@@ -7,55 +7,94 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
-// ScopeOwnerConfigScopes maps each of scopes that a tenant owns
-// (context_tenant_scopes, one scope = one tenant) to the scope that tenant's
-// configuration resolves under in the background pipeline: the _global base
-// for the default tenant, and for any other tenant its first owned scope in
-// scope order. That is the rule of events.backgroundTenantFor (the scheduler's
-// owned[0] of TenantScopes, ORDER BY scope; min() reads the same collation);
-// a change to one has to follow in the other, and
+// ScopeOwnerConfig is what ScopeOwnerConfigs answers for a scope a tenant
+// owns.
+type ScopeOwnerConfig struct {
+	// ConfigScope is the scope the owning tenant's configuration resolves
+	// under in the background pipeline: the _global base for the default
+	// tenant, and for any other tenant its first owned scope in scope order.
+	ConfigScope string
+	// RowScopes are the scopes the owning tenant owns that hold a
+	// context_settings row of their own on the key, in scope order: the
+	// configuration scope among them when it has one, and every other scope
+	// a key of the tenant wrote the key at (a tenant admin's write lands at
+	// its key's home scope). One slice per tenant, shared by its scopes;
+	// read-only.
+	RowScopes []string
+}
+
+// scopeOwnerConfigsSQL is ScopeOwnerConfigs' statement: $1 the scopes asked
+// for, $2 the default tenant, $3 the _global scope, $4 the key.
+const scopeOwnerConfigsSQL = `SELECT t.scopes,
+		        CASE WHEN t.tenant_id = $2::uuid THEN $3
+		             ELSE (SELECT min(o.scope) FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id)
+		        END,
+		        ARRAY(SELECT r.scope
+		                FROM context_settings r
+		               WHERE r.key = $4
+		                 AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id))
+		               ORDER BY r.scope)
+		   FROM (SELECT ts.tenant_id, array_agg(ts.scope) AS scopes
+		           FROM context_tenant_scopes ts
+		          WHERE ts.scope = ANY($1::text[])
+		          GROUP BY ts.tenant_id) t`
+
+// ScopeOwnerConfigs maps each of scopes that a tenant owns
+// (context_tenant_scopes, one scope = one tenant) to the configuration of
+// that tenant: the scope its configuration resolves under in the background
+// pipeline and the scopes of the tenant that hold a row of their own on key.
+// The configuration scope is the rule of events.backgroundTenantFor (the
+// scheduler's owned[0] of TenantScopes, ORDER BY scope; min() reads the same
+// collation); a change to one has to follow in the other, and
 // events.TestBackgroundTenantRuleIsTheScopeOwnerRule holds the two against
 // each other for every scope of every tenant. A scope no tenant owns is
 // absent from the map: its blocks resolve under _global, as the scheduler's
 // unbounded legacy pass does.
 //
-// The caller is the query path's embed backfill (issue #253), which applies
-// the sensitivity floor of the tenant that owns a block, not only the one of
-// the tenant whose request triggered the embed. An empty scopes list reads
+// The callers are the owner fold of package settings (settings.OwnerFloor,
+// settings.OwnerAuditMin): the query path's embed backfill (issue #253) and
+// the annotation of its candidates, and the background (issue #750), which
+// apply the floor of the tenant that owns a block, and that floor is every
+// row the tenant keeps on the key, not only the one at its configuration
+// scope. One statement, grouped per owning tenant: the result is the size of
+// the scopes asked for plus, per owner, its scopes that hold a row (each
+// tenant's scopes capped by its max_scopes). An empty scopes list reads
 // nothing.
-func ScopeOwnerConfigScopes(ctx context.Context, db pgxdb.Querier, scopes []string) (map[string]string, error) {
-	out := make(map[string]string, len(scopes))
+//
+// The rows of an owner are read with one array search on the unique index
+// of context_settings (key, scope) over the owner's scope list, not with a
+// probe of that index per scope of the owner (issue #750: a third of the
+// buffers for a reader of scopes of many tenants, at the same answer;
+// TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
+func ScopeOwnerConfigs(ctx context.Context, db pgxdb.Querier, key string, scopes []string) (map[string]ScopeOwnerConfig, error) {
+	out := make(map[string]ScopeOwnerConfig, len(scopes))
 	if len(scopes) == 0 {
 		return out, nil
 	}
-	rows, err := db.Query(ctx,
-		`SELECT ts.scope,
-		        CASE WHEN ts.tenant_id = $2::uuid THEN $3
-		             ELSE (SELECT min(o.scope) FROM context_tenant_scopes o WHERE o.tenant_id = ts.tenant_id)
-		        END
-		   FROM context_tenant_scopes ts
-		  WHERE ts.scope = ANY($1::text[])`,
-		scopes, DefaultTenantID, GlobalScope)
+	rows, err := db.Query(ctx, scopeOwnerConfigsSQL, scopes, DefaultTenantID, GlobalScope, key)
 	if err != nil {
-		return nil, fmt.Errorf("store: scope owner config scopes: %w", err)
+		return nil, fmt.Errorf("store: scope owner configs: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var scope, configScope string
-		if err := rows.Scan(&scope, &configScope); err != nil {
-			return nil, fmt.Errorf("store: scope owner config scopes scan: %w", err)
+		var owned []string
+		var c ScopeOwnerConfig
+		if err := rows.Scan(&owned, &c.ConfigScope, &c.RowScopes); err != nil {
+			return nil, fmt.Errorf("store: scope owner configs scan: %w", err)
 		}
-		out[scope] = configScope
+		for _, s := range owned {
+			out[s] = c
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: scope owner config scopes rows: %w", err)
+		return nil, fmt.Errorf("store: scope owner configs rows: %w", err)
 	}
 	return out, nil
 }
 
 // ConfigScopeOwnedScopes maps each of configScopes that is the configuration
 // scope of a tenant other than the default one (its first owned scope in
-// scope order, the rule of ScopeOwnerConfigScopes) to every scope that tenant
+// scope order, the rule of ScopeOwnerConfigs) to every scope that tenant
 // owns. A scope that is no tenant's configuration scope is absent: the
 // default tenant's configuration is _global, and a settings row at any other
 // scope of a tenant is not the configuration the background resolves for it.
@@ -89,6 +128,44 @@ func ConfigScopeOwnedScopes(ctx context.Context, db pgxdb.Querier, configScopes 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: config scope owned scopes rows: %w", err)
+	}
+	return out, nil
+}
+
+// TenantScopesOf maps each of scopes that a tenant owns to every scope that
+// tenant owns, in scope order, the default tenant included. A scope no tenant
+// owns is absent. One slice per tenant, shared by its scopes; read-only. One
+// statement, grouped per owning tenant: the result is the size of the scopes
+// asked for plus the owners' scope lists (each capped by its tenant's
+// max_scopes). An empty scopes list reads nothing.
+func TenantScopesOf(ctx context.Context, db pgxdb.Querier, scopes []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(scopes))
+	if len(scopes) == 0 {
+		return out, nil
+	}
+	rows, err := db.Query(ctx,
+		`SELECT t.scopes,
+		        ARRAY(SELECT o.scope FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id ORDER BY o.scope)
+		   FROM (SELECT ts.tenant_id, array_agg(ts.scope) AS scopes
+		           FROM context_tenant_scopes ts
+		          WHERE ts.scope = ANY($1::text[])
+		          GROUP BY ts.tenant_id) t`,
+		scopes)
+	if err != nil {
+		return nil, fmt.Errorf("store: tenant scopes of: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var asked, owned []string
+		if err := rows.Scan(&asked, &owned); err != nil {
+			return nil, fmt.Errorf("store: tenant scopes of scan: %w", err)
+		}
+		for _, s := range asked {
+			out[s] = owned
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: tenant scopes of rows: %w", err)
 	}
 	return out, nil
 }

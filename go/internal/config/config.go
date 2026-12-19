@@ -2373,8 +2373,9 @@ type DistillConfig struct {
 	// (command, first hits) and whose tail is repetition.
 	//
 	// Coupled to promptguard.BudgetDistill through V24 (validate.go) and
-	// through the static gate TestDistillDefaultsFitPromptBudget: this
-	// value times RowsPerCall plus the rule reserve must fit the budget.
+	// through the static gate TestDistillDefaultsFitPromptBudget: RowsPerCall
+	// chunks of this many runes, each in its markup, plus the system prompt
+	// with its rule must fit the budget (distillPromptWorstCase).
 	MaxRowRunes int `key:"distill.max_row_runes" env:"CTX_DISTILL_MAX_ROW_RUNES" default:"4000" mut:"hot" tenancy:"global-only"`
 	// RowsPerCall is the batch size, i.e. the UPPER BOUND of rows per LLM
 	// call; promptguard.Assemble is the safety net that cuts earlier for
@@ -3531,7 +3532,9 @@ func (c *Config) DSN() string {
 // ArchiveConfig is the call archive (issues #677, #680, migration 204,
 // internal/callarchive/record): the wire of ctxd's own model calls (every
 // call site that sets a call context: today the non-streamed chat calls of
-// its pipelines) with the prompt builder's inputs and the decode options, written
+// its pipelines, the web chat's streams, and the embedding and cross-encoder
+// rerank calls) with the prompt builder's inputs
+// and the decode options, written
 // asynchronously into context_call_archive as test material for local
 // development (docs/operations.md, "The call archive").
 //
@@ -3563,9 +3566,10 @@ type ArchiveConfig struct {
 	OptOut bool `key:"archive.opt_out" env:"-" default:"false" mut:"hot" guard:"toward-off" tenancy:"tenant-overridable"`
 	// Pipelines are the pipelines recorded, comma-separated: by default
 	// every pipeline whose call sites set a call context (#677, #680 — the
-	// non-streamed chat calls); a pipeline without a call context records
+	// non-streamed chat calls, the web chat's streams, the embeddings and
+	// the cross-encoder rerank); a pipeline without a call context records
 	// nothing whatever this says.
-	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit" mut:"hot" tenancy:"global-only"`
+	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat,query-embed,embed-backfill,dream-keyword-embed,embed-migrate,query-rerank" mut:"hot" tenancy:"global-only"`
 	// RetentionDays drops a day's chunk once it is older (0: no time limit,
 	// the budget alone bounds the table).
 	RetentionDays int `key:"archive.retention_days" env:"-" default:"30" mut:"hot" tenancy:"global-only"`

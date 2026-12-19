@@ -71,6 +71,8 @@ func trustedSensitivities(rows ...*backends.Backend) []string {
 // by the migration's arm (or a reused abort's) — with what the arm embedded.
 type Anchor struct {
 	BlockID string
+	// Scope is the block's scope, read with its text.
+	Scope string
 	// Required is the block's sensitivity after the scope floor: what the
 	// row's trust admitted.
 	Required backends.Sensitivity
@@ -239,7 +241,7 @@ func readAnchor(ctx context.Context, q Querier, id, toModel string, b *backends.
 	if !b.Trust.Allows(s) {
 		return nil, nil
 	}
-	return &Anchor{BlockID: id, Required: s, Text: title + "\n\n" + content, Vec: v.Slice()}, nil
+	return &Anchor{BlockID: id, Scope: scope, Required: s, Text: title + "\n\n" + content, Vec: v.Slice()}, nil
 }
 
 // admittedAnchor is the oldest candidate block of from (stored vectors of
@@ -260,6 +262,7 @@ func admittedAnchor(ctx context.Context, q Querier, from, toModel string, exclud
 // embeds of it.
 type SharedBlock struct {
 	BlockID  string
+	Scope    string // the block's scope, read with its text
 	Required backends.Sensitivity
 	Text     string
 }
@@ -328,7 +331,7 @@ func readSharedBlock(ctx context.Context, q Querier, id string,
 	if !both(s) {
 		return nil, nil
 	}
-	return &SharedBlock{BlockID: id, Required: s, Text: title + "\n\n" + content}, nil
+	return &SharedBlock{BlockID: id, Scope: scope, Required: s, Text: title + "\n\n" + content}, nil
 }
 
 // SpaceCosine is the cosine between a row's vector of an anchor's text and

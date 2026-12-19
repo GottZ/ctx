@@ -1,10 +1,13 @@
 package topiclabel
 
 import (
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/util"
 )
 
@@ -109,13 +112,16 @@ type labelInputs struct {
 // cluster name is an abstraction OVER titles, and a title is single-line and
 // therefore fully normalisable by ClampLine while content legitimately carries
 // newlines.
+//
+// It renders the core it is given, every title of it: the budget pass that
+// decides which titles the prompt shows is labelPrompt's, and the call
+// archive keeps the core as that pass left it, so this function renders the
+// prompt on the wire from the archived inputs.
 func buildUser(nonce string, core promptCore) string {
 	var body strings.Builder
 	body.WriteString("Titles:\n")
 	for _, t := range core.Titles {
-		body.WriteString("- ")
-		body.WriteString(promptguard.ClampLine(t))
-		body.WriteString("\n")
+		body.WriteString(titleLine(t))
 	}
 	if len(core.Tags) > 0 {
 		body.WriteString("\nTags: ")
@@ -129,4 +135,65 @@ func buildUser(nonce string, core promptCore) string {
 	}
 	return "Name the cluster described by the following block titles.\n\n" +
 		promptguard.Wrap(nonce, "cluster-core", body.String())
+}
+
+// titleLine is a core title's line in the user message before Wrap
+// neutralises the block it stands in: one line, so a title cannot forge the
+// next one.
+func titleLine(t string) string { return "- " + promptguard.ClampLine(t) + "\n" }
+
+// renderTitleLine is a core title's line as the prompt carries it. Wrap
+// neutralises the whole block, and that is the sum of neutralising its parts
+// one by one: every part ends in "\n", so a token that crossed into the next
+// part would hold that line break; the tokens without one ("<|" and the
+// marker tags) cannot, and the two with one ("\n\nHuman:", "\n\nAssistant:")
+// would need the next part to start with "\nHuman:" or "\nAssistant:" — a
+// title line starts with "- ", the tag and category lines with "\nTags: " and
+// "\nCategories: ". Pinned by TestClusterLabelTitleLinesAddUpToTheRendering.
+func renderTitleLine(t string) string {
+	n, _ := promptguard.Neutralize(titleLine(t))
+	return n
+}
+
+// labelPrompt is the system prompt and the user message of one label call
+// with the verdict of their budget pass: shown is the core as the prompt
+// shows it, the first of its titles (the last of them possibly cut), and
+// "" for the user message when not one title fits.
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The system prompt and
+// everything of the user message but the title lines are fixed; each title
+// counts as its line as rendered (renderTitleLine), and promptguard.Fit holds
+// the whole to promptguard.BudgetClusterLabel, from the last title in the
+// order loadCore reads the core. graph_overview.label_prompt_max_titles has no
+// upper bound, and 24 titles at the write path's 500-rune cap rendered
+// 13 689 runes of prose and 19 929 of ChatML openers. A cut the budget gives
+// a title ends in the truncation marker.
+func labelPrompt(lang, nonce string, core promptCore) (system, user string, shown promptCore, rep promptguard.Report) {
+	system = systemPromptFor(lang, nonce)
+	shown = promptCore{Tags: core.Tags, Categories: core.Categories}
+	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(buildUser(nonce, shown))
+	items := make([]promptguard.Item, len(core.Titles))
+	for i, t := range core.Titles {
+		items[i] = promptguard.Item{
+			Ref:    strconv.Itoa(i + 1),
+			Shown:  t,
+			Render: renderTitleLine,
+			Marker: redact.Truncated,
+			Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
+		}
+	}
+	fitted, rep := promptguard.Fit(fixed, items, promptguard.BudgetClusterLabel)
+	if rep.Err != nil {
+		return system, "", shown, rep
+	}
+	for _, f := range fitted {
+		if f.Dropped {
+			break // the kept titles are a prefix (promptguard.Fit)
+		}
+		shown.Titles = append(shown.Titles, f.Text)
+	}
+	if len(shown.Titles) == 0 {
+		return system, "", shown, rep
+	}
+	return system, buildUser(nonce, shown), shown, rep
 }

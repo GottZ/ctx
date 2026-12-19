@@ -450,7 +450,11 @@ func TestSynthesizeVariantGetsItsOwnBudgetPass(t *testing.T) {
 		{ID: "00000000-0000-0000-0000-000000000002", Title: "b", Category: "c", Content: long, Score: 0.8, AgeDays: 1},
 	}
 	pick := map[string]string{promptSynthesisV52.ID: "plain-text"}
-	const window = 2048 // 3 686 runes: the two sources overflow it, the budget binds
+	// 4 320 runes: the two sources overflow it, the budget binds, and the
+	// last source keeps text in both renderings (at 2 048 tokens, with the
+	// markup charged since #733, the variant's longer system prompt leaves it
+	// none and the pass leaves it out).
+	const window = 2400
 	run := func(rows ...backends.Backend) {
 		t.Helper()
 		bpool := backends.NewPool(nil, nil)

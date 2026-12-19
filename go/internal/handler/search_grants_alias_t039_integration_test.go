@@ -216,6 +216,15 @@ func TestSearchOneRuleSetT039_Integration(t *testing.T) {
 		}
 	})
 
+	// A search under a sensitivity ceiling reads no grant, so the grant set
+	// it does not read cannot refuse it.
+	t.Run("rest_search_under_a_ceiling_reads_no_grants", func(t *testing.T) {
+		code, body := restSearch(arFor(scopeBig, big), `{"limit":10,"sensitivity":"credentials"}`)
+		if code != http.StatusOK {
+			t.Fatalf("REST search under a ceiling over the grant bound = %d, want 200 (body %s)", code, body)
+		}
+	})
+
 	t.Run("mcp_search_refuses_an_over_bound_grant_set", func(t *testing.T) {
 		isErr, body := mcpSearch(arFor(scopeBig, big), searchInput{})
 		if !isErr {

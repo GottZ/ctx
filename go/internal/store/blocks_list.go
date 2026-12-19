@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // The listings that read context_blocks newest first — browse, the
@@ -117,11 +119,18 @@ func listPageSQL(p listPage) (string, []any) {
 ORDER BY updated_at DESC, id DESC`, p.OuterCols, p.PageCols, filter.String(), limit), args
 }
 
-// listIndexes is a reading of the two indexes of migration 195: whether each
-// stands as the migration builds it.
+// listIndexes is a reading of the two indexes of migration 195 and of the
+// two of migration 206: whether each stands as its migration builds it.
 type listIndexes struct {
 	scope    bool // idx_blocks_scope_updated
 	category bool // idx_blocks_scope_category_updated
+	// sensitivity is idx_blocks_scope_sensitivity_updated (migration 206),
+	// which only a browse under a sensitivity ceiling reads (ceilingWalk).
+	sensitivity bool
+	// sensitivityCategory is idx_blocks_scope_category_sensitivity_updated
+	// (migration 206), which only a browse with a category under a
+	// sensitivity ceiling reads (ceilingWalk).
+	sensitivityCategory bool
 }
 
 // listWalks reports whether a listing with these filters reads the walk, given
@@ -206,7 +215,21 @@ const listIndexReadySQL = `SELECT
 		  AND pg_get_indexdef(indexrelid) = 'CREATE INDEX idx_blocks_scope_updated ON public.context_blocks USING btree (scope, updated_at DESC, id DESC) WHERE (NOT is_archived)'),
 	EXISTS (SELECT 1 FROM pg_index
 		WHERE indexrelid = to_regclass('public.idx_blocks_scope_category_updated') AND indisvalid AND indisready
-		  AND pg_get_indexdef(indexrelid) = 'CREATE INDEX idx_blocks_scope_category_updated ON public.context_blocks USING btree (scope, category, updated_at DESC, id DESC) WHERE (NOT is_archived)')`
+		  AND pg_get_indexdef(indexrelid) = 'CREATE INDEX idx_blocks_scope_category_updated ON public.context_blocks USING btree (scope, category, updated_at DESC, id DESC) WHERE (NOT is_archived)'),
+	EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_blocks_scope_sensitivity_updated') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = '` + scopeSensitivityIndexDef + `'),
+	EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_blocks_scope_category_sensitivity_updated') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = '` + scopeCategorySensitivityIndexDef + `')`
+
+// scopeSensitivityIndexDef and scopeCategorySensitivityIndexDef are the two
+// indexes of migration 206 as PostgreSQL deparses them, the definitions the
+// migration adopts and the readiness probe compares with
+// (TestCeilingIndexReadinessIsTheMigrationsDefinition).
+const scopeSensitivityIndexDef = `CREATE INDEX idx_blocks_scope_sensitivity_updated ON public.context_blocks USING btree (scope, sensitivity, updated_at DESC, id DESC) WHERE ((NOT is_archived) AND (sensitivity <> ''credentials''::text))`
+
+const scopeCategorySensitivityIndexDef = `CREATE INDEX idx_blocks_scope_category_sensitivity_updated ON public.context_blocks USING btree (scope, category, sensitivity, updated_at DESC, id DESC) WHERE ((NOT is_archived) AND (sensitivity <> ''credentials''::text))`
 
 // listIndexProbeInterval is how long a process trusts its last reading of
 // listIndexReadySQL for one database (the rule of
@@ -243,7 +266,7 @@ func listIndexReady(ctx context.Context, pool *pgxpool.Pool) (listIndexes, error
 		}
 	}
 	var ix listIndexes
-	if err := pool.QueryRow(ctx, listIndexReadySQL).Scan(&ix.scope, &ix.category); err != nil {
+	if err := pool.QueryRow(ctx, listIndexReadySQL).Scan(&ix.scope, &ix.category, &ix.sensitivity, &ix.sensitivityCategory); err != nil {
 		return listIndexes{}, fmt.Errorf("store: list index probe: %w", err)
 	}
 	if keep {
@@ -256,26 +279,156 @@ func listIndexReady(ctx context.Context, pool *pgxpool.Pool) (listIndexes, error
 
 // searchStatement is the statement searchBlocks sends for p: the walk for a
 // browse whose filters listWalks admits while the index its arms read
-// stands, else searchBlocksSQL's. The catalog is read only for a listing
-// that may walk.
-func searchStatement(ctx context.Context, pool *pgxpool.Pool, p searchParams) (string, []any, error) {
+// stands, under a sensitivity ceiling the ceiling's walk (ceilingWalk), else
+// searchBlocksSQL's. The catalog is read only for a listing that may walk.
+// customPlan says the statement is to be planned with its parameters
+// (searchBlocksSQL's under a ceiling; the walks read one range per arm
+// whatever the parameters are).
+func searchStatement(ctx context.Context, pool *pgxpool.Pool, p searchParams) (sql string, args []any, customPlan bool, err error) {
 	var ix listIndexes
 	if p.Query == "" && listMayWalk(p.Tags, p.TagsAll, p.Types, p.Cluster) {
-		var err error
 		if ix, err = listIndexReady(ctx, pool); err != nil {
-			return "", nil, err
+			return "", nil, false, err
 		}
 	}
-	sql, args := searchStatementFor(p, ix)
-	return sql, args, nil
+	sql, args = searchStatementFor(p, ix)
+	return sql, args, p.Sensitivity != nil && ceilingWalk(p, ix) == ceilingNoWalk, nil
 }
 
 // searchStatementFor is searchStatement for a known reading of the indexes.
 func searchStatementFor(p searchParams, ix listIndexes) (string, []any) {
-	if p.Query == "" && listWalks(ix, p.Category, p.Tags, p.TagsAll, p.Types, p.Cluster) {
+	if p.Query == "" && p.Sensitivity == nil && listWalks(ix, p.Category, p.Tags, p.TagsAll, p.Types, p.Cluster) {
 		return browseIndexSQL(p)
 	}
+	if p.Sensitivity != nil {
+		if kind := ceilingWalk(p, ix); kind != ceilingNoWalk {
+			return ceilingBrowseSQL(p, kind)
+		}
+	}
 	return searchBlocksSQL(p)
+}
+
+// The ways a browse under a sensitivity ceiling reads its page (ceilingWalk).
+const (
+	ceilingNoWalk     = iota // searchBlocksSQL's statement, planned with its parameters
+	ceilingScopeWalk         // one arm per admitted scope, on an index of migration 195
+	ceilingLevelsWalk        // one arm per admitted scope and level, on an index of migration 206
+)
+
+// ceilingWalk is how a search under a sensitivity ceiling reads its page,
+// given which indexes stand.
+//
+// searchBlocksSQL's statement under a ceiling reads every admitted row of the
+// read scopes for page 1 and every row of the read scopes after the cursor
+// for a later page, and sorts them: no index delivers `scope = ANY` and
+// `sensitivity = ANY` in the page order (review of #744, at 1 000 000 rows:
+// 80 389 to 200 094 buffers for page 1 of a scope of 400 000 rows under
+// `credentials`, 16 871 for a later page under any ceiling). A browse whose
+// other filters listWalks admits reads a page's worth instead:
+//
+//   - Under `credentials` every level is admitted, so the ceiling is the
+//     scope half alone: the walk of migration 195 over the admitted scopes
+//     (ceilingScopeWalk), on the index listWalks names for the listing.
+//   - Below it the arms of that walk would read past every row the ceiling
+//     leaves out, the whole scope where the admitted rows are few and old.
+//     The indexes of migration 206 carry the level as part of the range:
+//     one arm per admitted scope and admitted level (ceilingLevelsWalk),
+//     each an ordered range of (scope, sensitivity) from the cursor on, and
+//     of (scope, category, sensitivity) for a listing with a category, on
+//     the second index. Without that one a category under a ceiling read
+//     the category's admitted range for every page (second review of #744,
+//     at 1 000 000 rows: 1 387 to 16 759 buffers for page 1 where the same
+//     browse without the ceiling reads 14), and an export of a category
+//     pages through exactly this.
+//
+// A full-text query, tags, a type list and the cluster facet keep
+// searchBlocksSQL's statement, as without the ceiling, and so does every
+// browse while the index its arms would read does not stand. A Max that is no
+// level admits nothing; searchBlocksSQL states that with two empty binds.
+func ceilingWalk(p searchParams, ix listIndexes) int {
+	c := p.Sensitivity
+	if c == nil || p.Query != "" || !backends.ValidSensitivity(c.Max) || !listMayWalk(p.Tags, p.TagsAll, p.Types, p.Cluster) {
+		return ceilingNoWalk
+	}
+	if c.Max == backends.SensCredentials {
+		if listWalks(ix, p.Category, p.Tags, p.TagsAll, p.Types, p.Cluster) {
+			return ceilingScopeWalk
+		}
+		return ceilingNoWalk
+	}
+	if p.Category == "" && ix.sensitivity || p.Category != "" && ix.sensitivityCategory {
+		return ceilingLevelsWalk
+	}
+	return ceilingNoWalk
+}
+
+// ceilingBrowseSQL is the walk of a browse under a sensitivity ceiling, for
+// a kind ceilingWalk chose: the rows, columns, order, limit and probe row of
+// searchBlocksSQL's statement under the same ceiling
+// (TestCeilingWalkSameRowsAsTheFlatStatement).
+//
+//   - $1 is the admitted read scopes (ceilingBinds), deduplicated in the
+//     statement: one arm, or one arm per level, for each. As in
+//     searchBlocksSQL under a ceiling it is also what the guard redaction of
+//     the full columns reads, and there is no grant arm: a block reached
+//     through a block grant only lies outside the admitted scopes.
+//   - ceilingLevelsWalk crosses the scopes with the admitted levels. Each
+//     arm states `sensitivity <> 'credentials'` as constant text beside its
+//     level, the predicate of the indexes of migration 206, so the planner can
+//     prove the index holds the arm's rows whatever the level parameter is
+//     (below `credentials` the admitted levels never name it).
+//   - Every arm orders by the total order (updated_at, id) and returns its
+//     first limit rows after the cursor, so the page is among the arms' rows.
+//     A page reads one descent and up to limit rows per arm: (admitted
+//     scopes x admitted levels) arms, so a key of 500 read scopes under
+//     `personal` reads 1 500 descents and up to 1 500 x limit rows, whatever
+//     the scopes hold.
+//   - The type exclusion is a filter in the arm, as in the walk of 195
+//     (listWalks): the limit bounds the rows an arm returns, not the entries
+//     it examines, and an arm whose range holds mostly excluded types reads
+//     past them.
+func ceilingBrowseSQL(p searchParams, kind int) (string, []any) {
+	limit := ClampLimit(p.Limit, SearchDefaultLimit, SearchMaxLimit)
+	if p.ProbeNext {
+		limit++ // the probe row; searchBlocks drops it again
+	}
+	levels, scopes := p.Sensitivity.ceilingBinds(p.ReadScopes)
+	args := []any{scopes}
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	var arms, filter strings.Builder
+	if kind == ceilingLevelsWalk {
+		arms.WriteString("\n\tCROSS JOIN unnest(" + bind(levels) + "::text[]) AS lv(level)")
+		filter.WriteString(" AND sensitivity = lv.level AND sensitivity <> 'credentials'")
+	}
+	if p.Category != "" {
+		filter.WriteString(" AND category = " + bind(p.Category))
+	}
+	if len(p.TypesExclude) > 0 {
+		filter.WriteString(" AND NOT (type_name = ANY(" + bind(p.TypesExclude) + "::text[]))")
+	}
+	if p.After != nil {
+		at := bind(p.After.UpdatedAt)
+		filter.WriteString(" AND (updated_at, id) < (" + at + "::timestamptz, " + bind(p.After.ID) + "::uuid)")
+	}
+	pageCols, outerCols := compactPageCols, compactPreviewCols
+	if !p.Compact {
+		pageCols = fullPageCols
+		outerCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
+	}
+	lim := bind(limit)
+	return fmt.Sprintf(`SELECT %[1]s FROM (
+	SELECT arm.* FROM (SELECT DISTINCT s.scope FROM unnest($1::text[]) AS s(scope)) AS rs%[5]s
+	CROSS JOIN LATERAL (
+		SELECT %[2]s FROM context_blocks
+		 WHERE scope = rs.scope AND NOT is_archived%[3]s
+		 ORDER BY updated_at DESC, id DESC
+		 LIMIT %[4]s) AS arm
+	ORDER BY updated_at DESC, id DESC
+	LIMIT %[4]s) AS context_blocks
+ORDER BY updated_at DESC, id DESC`, outerCols, pageCols, filter.String(), lim, arms.String()), args
 }
 
 // recentStatement is the statement RecentBlocks sends, as searchStatement.

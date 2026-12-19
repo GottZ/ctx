@@ -15,7 +15,10 @@ Subcommands:
     print the subcommand ids one per line (the checklist's ``tool`` column).
 ``preflight --base-url URL --admin-key-env NAME [--partition spark-chat=4,spark-embed=1]``
     /health reachable (version printed); no ``foreign_load`` row of the
-    server-admin's /api/status suspected (live or hourly); every row named in
+    server-admin's /api/status suspected (live or hourly), and every row
+    measured: a row with a ``probe_error``, without a landed round, or of a
+    pass-through target without a current evaluated hour is a FAIL, never a
+    clean row (its flags are then defaults, not a verdict); every row named in
     ``--partition`` carries that ``limits.internal_reserved_slots`` and an
     ``abort_settle_ms`` (backend-list).
 ``flip-probe --base-url URL --expect off|on``
@@ -443,6 +446,46 @@ def t25(base_url: str, admin: str, chat, embed, rerank, report) -> tuple[int, st
 
 # ── preflight ───────────────────────────────────────────────────────────────
 
+def _time(value) -> datetime.datetime | None:
+    """An RFC 3339 time of the status section, None when absent or unreadable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _unmeasured(row) -> str | None:
+    """Why a foreign_load row of /api/status carries no verdict, or None when
+    it carries one (internal/handler/foreign_load.go foreignLoadRow), with
+    what to do. The round check (a) has a verdict when the last round read
+    the engine and the held count (delta set); the hourly check (b) when an
+    hour was evaluated (hourly set) and that hour is current: the hour before
+    the last round's, or the one before that within the grace after a
+    boundary. A failing rollup read leaves an old hour in place, so an older
+    one is no verdict. A probe error says the last round read nothing,
+    whatever an older hour said."""
+    if not isinstance(row, dict):
+        return "not an object"
+    if row.get("probe_error"):
+        return f"probe_error {row['probe_error']}; fix the probe or unmark the row (metadata.foreign_load_probe)"
+    probed = _time(row.get("probed_at"))
+    if probed is None:
+        return "no probe round has landed yet; run the preflight again after the next round"
+    if row.get("delta") is not None:
+        return None
+    hourly = row.get("hourly")
+    hour = _time(hourly.get("hour")) if isinstance(hourly, dict) else None
+    if hour is None:
+        return ("held is not known (a pass-through target) and no hour is evaluated yet; the first hour is "
+                "evaluated after the second hour boundary the probe sees")
+    if hour < probed.replace(minute=0, second=0, microsecond=0) - datetime.timedelta(hours=2):
+        return (f"held is not known (a pass-through target) and the last evaluated hour, {hourly.get('hour')}, "
+                "is older than the hour before the last round; the hourly rollup read may be failing (ctxd log)")
+    return None
+
+
 def preflight(base_url: str, admin: str, partition: dict[str, int], report) -> str:
     b = base(base_url)
     status, _, raw = http("GET", b + "/health")
@@ -458,6 +501,11 @@ def preflight(base_url: str, admin: str, partition: dict[str, int], report) -> s
     _need(rows is not None, "preflight", "/api/status has no foreign_load section (server-admin key? detector off?)")
     bad = [r.get("target") for r in rows if isinstance(r, dict) and (r.get("suspected") or r.get("suspected_hourly"))]
     _need(not bad, "preflight", f"foreign load suspected on {bad}")
+    # A row without a verdict is no evidence of "no foreign load": its
+    # suspected flags are the detector's defaults, not a measurement (#732).
+    # It fails the preflight like a missing section does.
+    unmeasured = [f"{r.get('target') if isinstance(r, dict) else repr(r)} ({why})" for r in rows if (why := _unmeasured(r))]
+    _need(not unmeasured, "preflight", "foreign load not measured on " + " | ".join(unmeasured))
     report("foreign-load", True, targets=len(rows))
     if partition:
         status, _, raw = http("POST", b + "/api/manage", {"action": "backend-list"}, {"X-Context-Key": admin})

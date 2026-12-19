@@ -7,8 +7,8 @@
 // base snapshot.
 //
 // Why this needs a container and cannot live in audit_clamp_test.go: the unit
-// probe (TestAuditOneBlockUsesPassedConfigNotProcessWide) pins that
-// auditOneBlock honours its cfg ARGUMENT. It says nothing about which
+// probe (TestAuditOneBlockUsesPassedFloorNotProcessWide) pins that
+// auditOneBlock honours its floor ARGUMENT. It says nothing about which
 // generation the drain loop hands down, and that is exactly where a wrong
 // read point would sit. Proving it needs a real pick set (PickAuditBlocks) and
 // a real verdict write (ApplyAuditVerdict).

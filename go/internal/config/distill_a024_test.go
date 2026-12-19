@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/derived"
@@ -243,25 +244,50 @@ func TestDistillSensitivityLockedWhileCtxEnabled(t *testing.T) {
 // asks for: the prompt-budget coupling must still refuse the value that is
 // barely over the line, not merely the coarse one the earlier wave probed.
 //
-// 6 x 4 000 + 400 = 24 400 against a 24 000-rune budget — 400 runes over. The
-// accepting neighbour (5, the default) is asserted next to it so the probe
-// pins the EDGE and not just "large values fail".
+// 6 x (4 000 + 150 + 2) + 2 300 = 27 212 against a 24 000-rune budget, 3 212
+// runes over; 5 x 4 152 + 2 300 = 23 060 fits. The accepting neighbour (5, the
+// default) is asserted next to it so the probe pins the EDGE and not just
+// "large values fail". The edge of max_row_runes at the default batch is
+// TestDistillBudgetCheckAcceptsNoCutProse (internal/events), against the
+// rendering.
 func TestDistillBudgetCouplingAtTheEdge(t *testing.T) {
-	if promptguard.BudgetDistill != 24000 || promptguard.RuleReserve != 400 {
-		t.Fatalf("budget constants moved (budget %d, reserve %d) — recompute the edge before trusting this probe",
-			promptguard.BudgetDistill, promptguard.RuleReserve)
+	if promptguard.BudgetDistill != 24000 || DistillSystemReserve != 2300 || DistillChunkMarkupReserve != 150 ||
+		promptguard.PartSeparatorRunes != 2 {
+		t.Fatalf("budget constants moved (budget %d, system %d, markup %d, separator %d) — recompute the edge before trusting this probe",
+			promptguard.BudgetDistill, DistillSystemReserve, DistillChunkMarkupReserve, promptguard.PartSeparatorRunes)
 	}
 	for _, tc := range []struct {
 		rows string
 		want Severity
 	}{
-		{"5", -1},            // the default: 20 400 runes, fits
-		{"6", SeverityError}, // 24 400 runes: 400 over
+		{"5", -1},            // the default: 23 060 runes, fits
+		{"6", SeverityError}, // 27 212 runes: 3 212 over
 	} {
 		issues := Validate(validCfg(t, map[string]string{"distill.rows_per_call": tc.rows}))
 		if got := severityFor(issues, "distill.rows_per_call"); got != tc.want {
 			t.Errorf("distill.rows_per_call %s severity = %v, want %v: %v",
 				tc.rows, got, tc.want, issuesOn(issues, "distill.rows_per_call"))
+		}
+	}
+
+	// The edge of max_row_runes, to the rune: a prompt of exactly the budget
+	// is accepted, one rune more is refused, and every post is charged. At
+	// both batch sizes the edge lands on the budget exactly (21 700 runes for
+	// the rows divide by 1 and by 5): 21 548 at 1 row, 4 188 at 5.
+	for _, rows := range []int{1, 5} {
+		edge := (promptguard.BudgetDistill-DistillSystemReserve)/rows - DistillChunkMarkupReserve - promptguard.PartSeparatorRunes
+		for _, tc := range []struct {
+			maxRowRunes int
+			want        Severity
+		}{{edge, -1}, {edge + 1, SeverityError}} {
+			issues := Validate(validCfg(t, map[string]string{
+				"distill.rows_per_call": strconv.Itoa(rows),
+				"distill.max_row_runes": strconv.Itoa(tc.maxRowRunes),
+			}))
+			if got := severityFor(issues, "distill.rows_per_call"); got != tc.want {
+				t.Errorf("distill.rows_per_call %d, distill.max_row_runes %d: severity = %v, want %v: %v",
+					rows, tc.maxRowRunes, got, tc.want, issuesOn(issues, "distill.rows_per_call"))
+			}
 		}
 	}
 }

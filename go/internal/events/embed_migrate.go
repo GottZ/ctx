@@ -179,7 +179,7 @@ func (s *Scheduler) runEmbedMigration(ctx context.Context) (full bool) {
 
 	cfg := s.cfg.SnapshotForTenant(ctx, store.GlobalScope)
 	router := s.newRouter(cfg, store.GlobalScope)
-	full, err := s.embedMigrationCycle(ctx, router, cfg)
+	full, err := s.embedMigrationCycle(ctx, router, cfg, s.migrationFloor)
 	switch {
 	case err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled):
 		// The shutdown ended the cycle: its rounds in flight rolled back, what
@@ -201,7 +201,14 @@ func (s *Scheduler) runEmbedMigration(ctx context.Context) (full bool) {
 // router/config (backfillOneEmbedding test convention).
 // Reports whether the cycle was full: its rounds ended on the quota or the
 // cycle's time, with blocks left to pick and nothing that stopped them.
-func (s *Scheduler) embedMigrationCycle(ctx context.Context, router *dream.Router, cfg *config.Config) (bool, error) {
+//
+// floor raises the router's floor to the one the cycle's sends take
+// (migrationFloor in production) before the cycle sends anything: the
+// check of the vector rows and the rounds. It runs only for a migration that
+// works (running, verifying) and whose model guard passed, so an install
+// without one pays nothing for it. Its error ends the cycle before any send
+// (and before the verify runner is kicked); the next cycle tries again.
+func (s *Scheduler) embedMigrationCycle(ctx context.Context, router *dream.Router, cfg *config.Config, floor migrationFloorFn) (bool, error) {
 	mig, err := embedmigration.Active(ctx, s.pool)
 	if err != nil {
 		return false, err
@@ -239,6 +246,15 @@ func (s *Scheduler) embedMigrationCycle(ctx context.Context, router *dream.Route
 	if msg, ok := migrationModelGuard(router, mig); !ok {
 		s.pauseMigrationModelGuard(ctx, mig, msg)
 		return false, nil
+	}
+	// The floor of the blocks the cycle sends (issue #750), from here on: the
+	// migration picks the blocks of every scope, and the check of the rows
+	// embeds an anchor block of any scope, so the floor is every tenant's
+	// rows folded in, not the base configuration's alone. The guard above
+	// sends nothing (it resolves the chain's head). A floor that cannot be
+	// read sends nothing in this cycle, and the cycle ends there.
+	if err := floor(ctx, router, cfg); err != nil {
+		return false, err
 	}
 	// The rows that supply the vectors, checked against the stored ones
 	// (embed_migrate_rows.go).

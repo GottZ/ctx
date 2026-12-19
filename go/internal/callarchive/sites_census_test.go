@@ -71,13 +71,9 @@ var wireEntries = map[string][]string{
 var chainLiterals = map[string][]string{"internal/llm": {"ChainCall"}}
 
 // contextConstructors are the functions that put a call context into ctx.
-var contextConstructors = []string{"archiveCall", "WithCall"}
+var contextConstructors = []string{"archiveCall", "WithCall", "WithSite"}
 
-const (
-	later2 = "#680 layer 2 (streams): the tee over the SSE bytes the reader read, booked against the archive's memory account"
-	later3 = "#680 layer 3 (embeddings and rerank): the call context of the embedding and rerank calls, raw against float32 decided on a measurement"
-	later4 = "#680 layer 4 (the /v1 backend side): recorded only for a consumer with record_bodies"
-)
+const later4 = "#680 layer 4 (the /v1 backend side): recorded only for a consumer with record_bodies"
 
 const (
 	probe     = "a backend probe of an operator (a fixed connectivity prompt or fixed sample texts, no block, no tenant): it tests the backend, it carries no call of ctx worth a replay"
@@ -104,6 +100,9 @@ var callSites = map[string]siteEntry{
 	"internal/rrf/rerank.go:Rerank":                                 {1, siteContext, "query-rerank-judge"},
 	"internal/topiclabel/topiclabel.go:ChainCall":                   {1, siteContext, "cluster-label"},
 	"internal/events/distill_extract.go:Scheduler.distillCall":      {1, siteContext, "distill-insights"},
+	// The streams (#680 layer 2): the web chat's runs, one call each, on the
+	// tee over the SSE bytes its reader read.
+	"internal/chat/engine.go:Engine.runStream": {1, siteContext, "web-chat"},
 
 	// The chat chain: plumbing between the sites and the wire.
 	"internal/llm/chain.go:ChainCall.Do":                        {1, sitePlumbing, "builds the call context from its literal's Archive (archiveCall) and walks the chain"},
@@ -119,27 +118,30 @@ var callSites = map[string]siteEntry{
 	"internal/dream/router.go:Router.chatSealed":                {2, sitePlumbing, "dream's chain walk, errors sealed"},
 	"internal/dream/validate_temporal.go:Router.temporalReview": {1, sitePlumbing, "the temporal review's timeout seam"},
 
-	// Streams (#680 layer 2).
-	"internal/chat/engine.go:Engine.runStream": {1, siteLater, later2 + " (web-chat)"},
-	"internal/llm/stream.go:ChatStreamBackend": {2, sitePlumbing, "the stream's protocol dispatch (" + later2 + ")"},
+	// The streams' plumbing (#680 layer 2).
+	"internal/llm/stream.go:ChatStreamBackend": {2, sitePlumbing, "the stream's protocol dispatch to the openai and the anthropic stream wire"},
 
-	// Embeddings and rerank (#680 layer 3).
-	"internal/embed/batch.go:EmbedBatch":                             {1, sitePlumbing, "the batch embedding over EmbedRaw (" + later3 + ")"},
-	"internal/embedcache/embedcache.go:EmbedChain":                   {1, sitePlumbing, "the embed chain walk (" + later3 + ")"},
-	"internal/embedcache/batch.go:EmbedBatchOn":                      {1, sitePlumbing, "the batch embed walk (" + later3 + ")"},
-	"internal/dream/dream.go:searchByKeywords":                       {1, siteLater, later3 + " (dream-keyword-embed)"},
-	"internal/events/backfill_batch.go:Scheduler.backfillList":       {1, siteLater, later3 + " (embed-backfill)"},
-	"internal/events/backfill_batch.go:Scheduler.backfillSingle":     {1, siteLater, later3 + " (embed-backfill)"},
-	"internal/events/embed_migrate_batch.go:Scheduler.migrateList":   {1, siteLater, later3 + " (embedding migration)"},
-	"internal/events/embed_migrate_batch.go:Scheduler.migrateSingle": {1, siteLater, later3 + " (embedding migration)"},
-	"internal/events/embed_migrate_rows.go:Scheduler.embedOn":        {1, siteLater, later3 + " (embedding migration)"},
-	"internal/handler/query.go:QueryHandler.HandleQuery":             {1, siteLater, later3 + " (query-embed)"},
-	"internal/handler/query.go:QueryHandler.backfillPending":         {1, siteLater, later3 + " (the read path's embed backfill)"},
-	"internal/rrf/rerank.go:rerankCrossEncoder":                      {1, siteLater, later3 + " (query-rerank, the cross-encoder)"},
+	// Embeddings and the cross-encoder rerank (#680 layer 3): the call
+	// sites set the call context (callarchive.WithSite); the walks below set
+	// each wire attempt's.
+	"internal/handler/query.go:QueryHandler.HandleQuery":             {1, siteContext, "query-embed"},
+	"internal/handler/query.go:QueryHandler.backfillPending":         {1, siteContext, "embed-backfill"},
+	"internal/events/backfill_batch.go:Scheduler.backfillList":       {1, siteContext, "embed-backfill"},
+	"internal/events/backfill_batch.go:Scheduler.backfillSingle":     {1, siteContext, "embed-backfill"},
+	"internal/dream/dream.go:searchByKeywords":                       {1, siteContext, "dream-keyword-embed"},
+	"internal/events/embed_migrate_batch.go:Scheduler.migrateList":   {1, siteContext, "embed-migrate"},
+	"internal/events/embed_migrate_batch.go:Scheduler.migrateSingle": {1, siteContext, "embed-migrate"},
+	"internal/events/embed_migrate_rows.go:Scheduler.embedOn":        {1, siteContext, "embed-migrate"},
+	"internal/rrf/rerank.go:rerankCrossEncoder":                      {1, siteContext, "query-rerank"},
+
+	// The embeddings' plumbing (#680 layer 3).
+	"internal/embed/batch.go:EmbedBatch":           {1, sitePlumbing, "a batch of one text is Embed"},
+	"internal/embedcache/embedcache.go:EmbedChain": {1, sitePlumbing, "the embed chain walk: each wire attempt carries its caller's call context and its own attempt context (archiveAttempt)"},
+	"internal/embedcache/batch.go:EmbedBatchOn":    {1, sitePlumbing, "the list on one row: its wire attempt carries its caller's call context and its own attempt context (archiveAttempt)"},
 
 	// The /v1 backend side (#680 layer 4).
 	"internal/oai/chat.go:chatCall.attempt":                       {1, siteLater, later4 + " (gateway-chat)"},
-	"internal/oai/chat_stream.go:chatCall.streamAttempt":          {1, siteLater, later4 + " and layer 2 (gateway-chat, streamed)"},
+	"internal/oai/chat_stream.go:chatCall.streamAttempt":          {1, siteLater, later4 + " (gateway-chat, streamed; the tee of layer 2 copies its bytes once it carries a context)"},
 	"internal/oai/embeddings.go:embedCall.wireBlock":              {1, siteLater, later4 + " (gateway-embeddings)"},
 	"internal/oai/rerank.go:rerankCall.wireBlock":                 {1, siteLater, later4 + " (gateway-rerank)"},
 	"internal/llm/recording_translate.go:TranslateRecordingBlock": {1, siteLater, later4 + ": the prompt carries the chunk of a /v1 recording, the content of a gateway consumer and of no block or scope; which scope stands for a consumer's tenant in the archive is decided with the /v1 backend side"},
@@ -159,13 +161,13 @@ var wireCallers = map[string]string{
 	"internal/llm/client.go:chatOllama":                    "chain (non-streamed chat, the sites above)",
 	"internal/llm/client.go:chatOpenAI":                    "chain (non-streamed chat, the sites above)",
 	"internal/llm/anthropic.go:chatAnthropic":              "chain (non-streamed chat, the sites above)",
-	"internal/llm/stream.go:ChatStream":                    later2,
-	"internal/llm/anthropic_stream.go:chatStreamAnthropic": later2,
-	"internal/embed/embed.go:embedOllama":                  later3,
-	"internal/embed/embed.go:embedOpenAI":                  later3,
-	"internal/rerank/rerank.go:Score":                      later3,
+	"internal/llm/stream.go:ChatStream":                    "stream (the web chat, its site above)",
+	"internal/llm/anthropic_stream.go:chatStreamAnthropic": "stream (the web chat, its site above)",
+	"internal/embed/embed.go:embedOllama":                  "embed (the embed sites above, through EmbedChain and EmbedBatchOn)",
+	"internal/embed/embed.go:embedOpenAI":                  "embed (the embed sites above, through EmbedChain and EmbedBatchOn)",
+	"internal/rerank/rerank.go:Score":                      "rerank (the cross-encoder, its site above)",
 	"internal/llm/passthrough.go:ChatRaw":                  later4,
-	"internal/llm/passthrough.go:ChatRawStream":            later4 + " and layer 2",
+	"internal/llm/passthrough.go:ChatRawStream":            later4,
 }
 
 // TestEveryDoRetryOnceCallerHasItsFamily: every function that calls

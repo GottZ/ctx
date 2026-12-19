@@ -63,6 +63,15 @@ const (
 	// from the DB is not honored). Not emitted by this package's Check —
 	// no settings wiring exists yet in W03-2.
 	ClassModeSourceDBOff DriftClass = "mode_source_db_off"
+	// ClassInactiveObject: declared, present with the declared definition,
+	// and not in effect (issue #753). An index PostgreSQL does not use
+	// (indisvalid false): breaking like a missing index when nothing builds
+	// it (the leftover of an aborted CREATE INDEX CONCURRENTLY), param while a
+	// build of it runs, so a boot in mode enforce during the build starts. A
+	// trigger that does not fire in an ordinary session (tgenabled D or R):
+	// breaking like a missing trigger. A not-null constraint that is NOT
+	// VALID: param like a not-null difference.
+	ClassInactiveObject DriftClass = "inactive_object"
 )
 
 // Drift is a single finding of the bidirectional diff.
@@ -256,4 +265,41 @@ type LiveSnapshot struct {
 	Policies []string
 	// PGMajor is the live server's major version (server_version_num / 10000).
 	PGMajor int
+
+	// The objects of the maps above that PostgreSQL holds but does not apply
+	// (issue #753); the maps above list them all the same, with their
+	// definitions. Nil when there are none.
+	//
+	// InvalidIndexes: the indexes with indisvalid false, keyed like Indexes.
+	InvalidIndexes map[string]InvalidIndex
+	// InactiveTriggers: the triggers that do not fire in a session of
+	// session_replication_role origin (ctx's sessions), keyed like Triggers,
+	// with their pg_trigger.tgenabled ("D" or "R").
+	InactiveTriggers map[string]string
+	// UnvalidatedNotNull: "table.column" of the columns whose not-null
+	// constraint is NOT VALID, with the constraint's name. PostgreSQL 18 sets
+	// attnotnull for such a column, so Tables reads it as not null.
+	UnvalidatedNotNull map[string]string
+}
+
+// InvalidIndex is what the catalog says about an index with indisvalid false.
+type InvalidIndex struct {
+	// Table is the indexed relation, schema-qualified and quoted as
+	// PostgreSQL quotes it; TableName is its bare name in public.
+	Table     string
+	TableName string
+	// Def is pg_get_indexdef: the statement that builds it again.
+	Def string
+	// Ready is pg_index.indisready: every write maintains the index, which
+	// no read uses.
+	Ready bool
+	// Building: a CREATE INDEX or REINDEX may be building it right now, or a
+	// build's last step has not committed yet.
+	Building bool
+	// Build names it: "<command>, phase <phase>" from
+	// pg_stat_progress_create_index, the transaction whose update of the
+	// index's pg_index row has not committed yet, or "" when the progress
+	// row belongs to a role whose target this role cannot read (no
+	// pg_read_all_stats) and holds or awaits a lock on the index or Table.
+	Build string
 }

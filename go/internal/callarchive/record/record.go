@@ -10,7 +10,10 @@
 //
 //   - Only calls whose call site put a callarchive.Call into the context:
 //     no call context, no row (skipped_no_context). Each physical attempt
-//     (the chain's attempts and httpx's retry) is one row.
+//     (the chain's attempts and httpx's retry) is one row. A call site
+//     outside the chat chain asks the recorder's admission first
+//     (callarchive.WithSite, Install): a call it refuses carries its
+//     refusal instead, and its attempts count under that reason.
 //   - Only while archive.record is on, for a pipeline in archive.pipelines,
 //     at or below archive.max_sensitivity (an unknown sensitivity ranks as
 //     credentials).
@@ -169,6 +172,13 @@ type Recorder struct {
 	now     func() time.Time
 	dbClock dbClock
 
+	// encoders compress a response copy of several chunks (encodeResponse);
+	// at most opts.Slots of them are kept.
+	encoders chan *zstd.Encoder
+	// hooks are test seams at the points where two goroutines meet (nil in
+	// production).
+	hooks hooks
+
 	jmu    sync.Mutex
 	jstats janitorStats
 	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
@@ -200,7 +210,7 @@ func New(opts Options) *Recorder {
 		// Only invalid options fail here; the options above are constant.
 		panic("record: zstd encoder: " + err.Error())
 	}
-	r := &Recorder{opts: opts, enc: enc, now: time.Now}
+	r := &Recorder{opts: opts, enc: enc, now: time.Now, encoders: make(chan *zstd.Encoder, opts.Slots)}
 	r.account.limit = opts.AccountBytes
 	r.budget.base = map[string]int64{}
 	r.budget.since = map[string]int64{}
@@ -211,15 +221,19 @@ func New(opts Options) *Recorder {
 // current is the installed recorder (Install), read by the status page.
 var current atomic.Pointer[Recorder]
 
-// Install makes r the process's tap (httpx.SetTap) and the recorder the
-// status page reads; nil removes both.
+// Install makes r the process's tap (httpx.SetTap), the admission the call
+// sites outside the chat chain ask before they build a call context
+// (callarchive.SetSiteCheck, siteRefusal) and the recorder the status page
+// reads; nil removes all three.
 func Install(r *Recorder) {
 	current.Store(r)
 	if r == nil {
 		httpx.SetTap(nil)
+		callarchive.SetSiteCheck(nil)
 		return
 	}
 	httpx.SetTap(r)
+	callarchive.SetSiteCheck(r.siteRefusal)
 }
 
 // Installed is the installed recorder, nil for none.
@@ -269,6 +283,66 @@ func (r *Recorder) Stats() Stats {
 	return s
 }
 
+// Admits reports whether p admits a call of pipeline acting for tenant at
+// sensitivity: recording on, the pipeline listed, the tenant listed, the
+// sensitivity at or below the ceiling (an unknown one ranks as
+// credentials, an invalid ceiling admits nothing) — the checks Begin and
+// the writer make, read once for the call site (callarchive.Admits).
+func (p Policy) Admits(pipeline, tenant, sensitivity string) bool {
+	return p.Record && p.Pipelines[pipeline] && p.Tenants[tenant] && !aboveCeiling(sensitivity, p)
+}
+
+// aboveCeiling: sensitivity ranks above p's archive.max_sensitivity (an
+// unknown one ranks as credentials), or the ceiling is invalid.
+func aboveCeiling(sensitivity string, p Policy) bool {
+	return !backends.ValidSensitivity(backends.Sensitivity(p.MaxSensitivity)) ||
+		backends.Sensitivity(sensitivity).Rank() > backends.Sensitivity(p.MaxSensitivity).Rank()
+}
+
+// siteRefusal is the admission of a call at its call site
+// (callarchive.WithSite, installed by Install): Begin's checks in Begin's
+// order, asked before the site copies or marshals anything for the call —
+// the pipeline, the sensitivity, the tenants (an anchor, the caller's
+// tenant listed, no scope known to belong to a tenant that does not record,
+// knownOff) and the budget's room. The per-caller row limit is left to
+// Begin: asking it takes a row of the limit. 0 admits the call, and Begin
+// and the writer decide its rows as before. With recording off it refuses
+// nothing: Begin records and counts nothing then.
+func (r *Recorder) siteRefusal(pipeline, sensitivity, tenant string, scopes []string, anchored bool) callarchive.Refusal {
+	pol := r.policy()
+	switch {
+	case !pol.Record:
+		return 0
+	case !pol.Pipelines[pipeline]:
+		return callarchive.RefusedUnlisted
+	case aboveCeiling(sensitivity, pol):
+		return callarchive.RefusedSensitivity
+	case !anchored || (tenant != "" && !pol.Tenants[tenant]) || r.knownOff(scopes, pol):
+		return callarchive.RefusedTenant
+	case !r.budget.room(pipeline, pol):
+		return callarchive.RefusedBudget
+	}
+	return 0
+}
+
+// countRefused counts an attempt that reached the wire without a call
+// context: under the reason its site refused the call for, as Begin counts
+// a call it refuses; skipped_no_context without one.
+func (r *Recorder) countRefused(why callarchive.Refusal) {
+	switch why {
+	case callarchive.RefusedUnlisted:
+		r.cnt.skippedPipeline.Add(1)
+	case callarchive.RefusedSensitivity:
+		r.cnt.skippedSensitivity.Add(1)
+	case callarchive.RefusedTenant:
+		r.cnt.skippedTenant.Add(1)
+	case callarchive.RefusedBudget:
+		r.cnt.skippedBudget.Add(1)
+	default:
+		r.cnt.skippedNoContext.Add(1)
+	}
+}
+
 func (r *Recorder) policy() Policy {
 	if r.opts.Policy == nil {
 		return Policy{}
@@ -285,15 +359,17 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 	}
 	call := callarchive.CallFrom(ctx)
 	if call == nil || call.ID == "" {
-		r.cnt.skippedNoContext.Add(1)
+		// A call its site refused before it built a context
+		// (callarchive.WithSite) counts under the reason, as Begin would
+		// have counted it; any other attempt without one is no_context.
+		r.countRefused(callarchive.RefusalFrom(ctx))
 		return nil
 	}
 	if !pol.Pipelines[call.Pipeline] {
 		r.cnt.skippedPipeline.Add(1)
 		return nil
 	}
-	if backends.Sensitivity(call.Sensitivity).Rank() > backends.Sensitivity(pol.MaxSensitivity).Rank() ||
-		!backends.ValidSensitivity(backends.Sensitivity(pol.MaxSensitivity)) {
+	if aboveCeiling(call.Sensitivity, pol) {
 		r.cnt.skippedSensitivity.Add(1)
 		return nil
 	}
@@ -360,8 +436,11 @@ func callerKey(c *callarchive.Call) string {
 }
 
 // tapAttempt is one attempt being recorded (httpx.TapAttempt). The response
-// copy is its own buffer, grown by hand so that every byte it allocates is
-// booked against the account first; no room ends the copy for good.
+// copy is a list of chunks (copyChunk) that grows by a chunk at a time, each
+// booked against the account before it is allocated and never copied again:
+// a long stream's copy holds no more than the account granted it, and its
+// growth neither copies what it holds nor leaves an old buffer behind. No
+// room ends the copy for good.
 //
 // Write and Done take the attempt's lock: a caller may close a body from
 // another goroutine than the one reading it (a stream ended from outside),
@@ -445,6 +524,7 @@ func (a *tapAttempt) finish() {
 		a.r.account.give(a.row.booked)
 		a.row.booked = 0
 		a.row.req, a.row.resp, a.row.headers, a.row.sent = nil, nil, nil, nil
+		a.row.respLen, a.row.respCap = 0, 0
 		a.r.cnt.teeOffMemory.Add(1)
 		a.r.warnLoss("call archive: memory account full, attempt not recorded", a.row.call.Pipeline)
 		return
@@ -461,35 +541,66 @@ func pairBytes(h [][2]string) int64 {
 	return n
 }
 
-// Write copies p into the response buffer, or nothing once the account had
-// no room. It never fails and never blocks.
+// The chunks of a response copy: the first holds minChunk bytes, each next
+// one as many as the copy holds already (the copy's room at most doubles, as
+// a doubling buffer's would), between minChunk and maxChunk — and more than
+// that only for a write that needs it, up to maxChunk. The unused room of a
+// copy is less than its last chunk: under maxChunk, and under what the copy
+// holds. A chunk is allocated once and never copied: a copy grows without a
+// second buffer beside it and without moving what it holds.
+const (
+	minChunk = 4 << 10
+	maxChunk = 1 << 20
+)
+
+// Write copies p into the response copy, or nothing once the account had no
+// room. It never fails and never blocks. A chunk is booked before it is
+// allocated; one that finds no room switches the copy off for good and gives
+// back every chunk it held (the row is written without its response and with
+// response_complete = false).
 func (a *tapAttempt) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.teeOff || a.done || a.lost {
 		return len(p), nil
 	}
-	buf := a.row.resp
-	if need := len(buf) + len(p); need > cap(buf) {
-		newCap := max(2*cap(buf), need, 4096)
-		grow := int64(newCap - cap(buf))
-		if !a.r.account.take(grow) {
-			a.teeOff = true
-			a.r.account.give(int64(cap(buf)))
-			a.row.booked -= int64(cap(buf))
-			a.row.resp = nil
-			a.row.teeOff = true
-			a.r.cnt.teeOffMemory.Add(1)
-			a.r.warnLoss("call archive: memory account full, response copy stopped", a.row.call.Pipeline)
+	for rest := p; len(rest) > 0; {
+		if n := len(a.row.resp); n > 0 {
+			last := a.row.resp[n-1]
+			if room := cap(last) - len(last); room > 0 {
+				k := min(room, len(rest))
+				a.row.resp[n-1] = append(last, rest[:k]...)
+				a.row.respLen += k
+				rest = rest[k:]
+				continue
+			}
+		}
+		size := min(max(a.row.respCap, len(rest), minChunk), maxChunk)
+		if h := a.r.hooks.beforeChunk; h != nil {
+			h()
+		}
+		if !a.r.account.take(int64(size)) {
+			a.stopCopy()
 			return len(p), nil
 		}
-		a.row.booked += grow
-		nb := make([]byte, len(buf), newCap)
-		copy(nb, buf)
-		buf = nb
+		a.row.booked += int64(size)
+		a.row.respCap += size
+		a.row.resp = append(a.row.resp, make([]byte, 0, size))
 	}
-	a.row.resp = append(buf, p...)
 	return len(p), nil
+}
+
+// stopCopy switches the response copy off for good: the chunks go back to
+// the account, the row keeps its request and headers and says its response
+// is not whole. Under a.mu.
+func (a *tapAttempt) stopCopy() {
+	a.teeOff = true
+	a.r.account.give(int64(a.row.respCap))
+	a.row.booked -= int64(a.row.respCap)
+	a.row.resp, a.row.respLen, a.row.respCap = nil, 0, 0
+	a.row.teeOff = true
+	a.r.cnt.teeOffMemory.Add(1)
+	a.r.warnLoss("call archive: memory account full, response copy stopped", a.row.call.Pipeline)
 }
 
 func (a *tapAttempt) Done(read int64, complete bool) {
@@ -500,7 +611,7 @@ func (a *tapAttempt) Done(read int64, complete bool) {
 	}
 	a.done = true
 	a.row.dur = a.r.now().Sub(a.row.start)
-	a.row.complete = complete && !a.teeOff && int64(len(a.row.resp)) == read
+	a.row.complete = complete && !a.teeOff && int64(a.row.respLen) == read
 	a.finish()
 }
 
@@ -525,6 +636,9 @@ func (r *Recorder) warnLoss(msg, pipeline string) {
 type account struct {
 	used  atomic.Int64
 	limit int64
+	// afterLoad is a test seam between take's read of used and its
+	// compare-and-swap (nil in production).
+	afterLoad func()
 }
 
 func (a *account) take(n int64) bool {
@@ -533,6 +647,9 @@ func (a *account) take(n int64) bool {
 	}
 	for {
 		u := a.used.Load()
+		if a.afterLoad != nil {
+			a.afterLoad()
+		}
 		if u+n > a.limit {
 			return false
 		}
@@ -540,6 +657,13 @@ func (a *account) take(n int64) bool {
 			return true
 		}
 	}
+}
+
+// hooks are the recorder's test seams.
+type hooks struct {
+	// beforeChunk runs in Write before a chunk of the response copy is
+	// booked, under the attempt's lock.
+	beforeChunk func()
 }
 
 func (a *account) give(n int64) {

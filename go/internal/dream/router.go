@@ -34,6 +34,13 @@ type Router struct {
 	// sensitivity at the gate (config.ScopeFloor.Apply — raise-only).
 	// nil = identity.
 	Floor func(s backends.Sensitivity, scope string) backends.Sensitivity
+	// FloorScopes are the scopes Floor names a level for (the scheduler's
+	// tenantRouter: the keys of the folded floor, issue #750). The embed
+	// pick that reaches every scope leaves out the blocks of each such scope
+	// whose floor lifts above every embed backend (events.backfillClasses),
+	// so that a block a tenant's row lifts does not hold the head of the
+	// pick. nil = the scopes of the configuration's own floor only.
+	FloorScopes []string
 	// Report feeds attempt outcomes into pool health (llm.PoolReporter).
 	Report llm.ReportFunc
 	// Admit is the dispatch binding of every chat this router walks (MW3,

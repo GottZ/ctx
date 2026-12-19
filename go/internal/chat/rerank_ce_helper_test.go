@@ -13,6 +13,6 @@ import (
 // "m".
 func rerankCE(ctx context.Context, b backends.Backend, maxDocs int, blend float64, timeout time.Duration, q string, results []rrf.SearchResult, adm llm.Admission) ([]rrf.SearchResult, rrf.RerankWire, error) {
 	b.ModelMap = map[string]backends.ModelSpec{"default": {Model: "m"}}
-	out, tel, _, err := rrf.RerankCrossEncoderChain(ctx, []backends.Backend{b}, maxDocs, blend, timeout, q, results, adm)
+	out, tel, _, err := rrf.RerankCrossEncoderChain(ctx, []backends.Backend{b}, maxDocs, blend, timeout, q, results, adm, backends.SensInternal, "")
 	return out, tel, err
 }

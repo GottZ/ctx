@@ -146,6 +146,172 @@ func SortedSet(xs ...string) []string {
 	return slices.Compact(out)
 }
 
+// Site is what a model call site outside the chat chain — an embedding, a
+// cross-encoder rerank (#680 layer 3) — tells the archive about its call
+// besides its pipeline (WithSite): the sensitivity of what it sends, the
+// caller it is attributed to, the inputs its body is built from, and the
+// scopes and ids of the blocks whose text or title the body carries. The
+// call's scopes and its anchor follow the rule of the chat chain (#716): a
+// row names the scopes of the blocks its input shows and is held to them by
+// those blocks; an input that carries the caller's own text (a search query)
+// acts for the caller, whose home scope joins the scopes and anchors the
+// call.
+type Site struct {
+	Sensitivity string
+	// Caller is the api key id the call is attributed to (Call.Caller),
+	// "" for a background call.
+	Caller string
+	// Inputs are the inputs the call's body is built from (Call.Inputs),
+	// marshalled only for a call the archive admits (WithSite).
+	Inputs any
+	// Scopes and BlockIDs are those of every block whose text or title the
+	// body carries.
+	Scopes, BlockIDs []string
+	// ForCaller: the body carries the caller's own text. The owner of ctx
+	// (WithOwner) joins the call (Call.Own); without one the call gets no
+	// context — the caller's text would otherwise go under the scopes of
+	// the blocks beside it alone, and the caller's tenant would neither
+	// decide nor offboard the row (llm.archiveCall's rule).
+	ForCaller bool
+}
+
+// WithSite puts the call context of a call of pipeline described by s into
+// ctx while recording is on (Enabled) and returns it with the call's id, for
+// the llmlog row's metadata.call_id; off, or for a ForCaller call without an
+// owner, ctx as it is and "". Off it costs one atomic load. The pipeline is
+// a parameter and no field of Site: a keyed pipeline literal is a prompt
+// site to promptguard's call-site census, and these calls build no prompt.
+//
+// The archive admits the call before anything is copied or marshalled for
+// it (the rule of #680 layer 2, Admits): a call the recorder would refuse —
+// its pipeline not listed, its sensitivity above the ceiling, a tenant that
+// does not record or no anchor, no room in the budget (SetSiteCheck) — gets
+// its refusal in place of a call context (WithRefusal) and "", and costs
+// what a call with recording off costs, plus the check. The recorder counts
+// its attempts under that reason, as it counted the refused call before.
+func WithSite(ctx context.Context, pipeline string, s Site) (context.Context, string) {
+	if !Enabled() {
+		return ctx, ""
+	}
+	o, owned := OwnerFrom(ctx)
+	if s.ForCaller && !owned {
+		return ctx, ""
+	}
+	if why := siteRefusal(pipeline, s, o); why != 0 {
+		return WithRefusal(ctx, why), ""
+	}
+	c := NewCall(pipeline)
+	c.Group = GroupFrom(ctx)
+	if s.Inputs != nil {
+		c.Inputs = MarshalInputs(s.Inputs)
+	}
+	c.Scopes = SortedSet(s.Scopes...)
+	c.BlockIDs = SortedSet(s.BlockIDs...)
+	c.Sensitivity = s.Sensitivity
+	c.Caller = s.Caller
+	if s.ForCaller {
+		c.Own(ctx)
+	}
+	return WithCall(ctx, c), c.ID
+}
+
+// Refusal is why the archive refused a call at its call site (WithSite),
+// before the site built its call context: the reason the recorder counts
+// the call's attempts under. 0 is none.
+type Refusal uint8
+
+// The reasons, in the order the recorder checks them (record.Recorder.Begin).
+const (
+	// RefusedUnlisted: the pipeline is not in archive.pipelines
+	// (skipped_pipeline).
+	RefusedUnlisted Refusal = 1 + iota
+	// RefusedSensitivity: the call's sensitivity is above
+	// archive.max_sensitivity (skipped_sensitivity).
+	RefusedSensitivity
+	// RefusedTenant: the caller's tenant is not in archive.tenants, a scope
+	// of the call is known to belong to a tenant that is not, or the call
+	// has no anchor (Call.Anchored) (skipped_tenant).
+	RefusedTenant
+	// RefusedBudget: the pipeline's share or the archive is full
+	// (skipped_budget).
+	RefusedBudget
+)
+
+// siteCheck is the recorder's admission of a call at its call site; the
+// recorder installs it (record.Install). nil: WithSite admits every call.
+var siteCheck atomic.Pointer[func(pipeline, sensitivity, tenant string, scopes []string, anchored bool) Refusal]
+
+// SetSiteCheck installs the check WithSite asks before it builds a call
+// context (nil: none, every call is built while Enabled). It gets the
+// call's pipeline and sensitivity, the tenant of the caller it acts for (""
+// for a background call), the scopes of the blocks it shows and whether
+// the call has an anchor (Call.Anchored, with at least one scope), and
+// answers the first reason the recorder would refuse the call for.
+func SetSiteCheck(f func(pipeline, sensitivity, tenant string, scopes []string, anchored bool) Refusal) {
+	if f == nil {
+		siteCheck.Store(nil)
+		return
+	}
+	siteCheck.Store(&f)
+}
+
+// siteRefusal is the installed check's answer for a call of pipeline
+// described by s, made under owner o (a ForCaller call has one): the
+// anchor is the owner's tenant for a call that acts for the caller (Own),
+// the blocks for one over blocks — reading s, copying nothing.
+func siteRefusal(pipeline string, s Site, o Owner) Refusal {
+	f := siteCheck.Load()
+	if f == nil {
+		return 0
+	}
+	tenant, anchored := "", anyNonEmpty(s.BlockIDs) && anyNonEmpty(s.Scopes)
+	if s.ForCaller {
+		tenant, anchored = o.Tenant, o.Tenant != ""
+	}
+	return (*f)(pipeline, s.Sensitivity, tenant, s.Scopes, anchored)
+}
+
+func anyNonEmpty(xs []string) bool {
+	for _, s := range xs {
+		if s != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// WithRefusal returns ctx carrying why in place of a call context: CallFrom
+// reads none (also where an outer context carried one), RefusalFrom reads
+// why. 0: ctx unchanged.
+func WithRefusal(ctx context.Context, why Refusal) context.Context {
+	if why == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, callKey{}, why)
+}
+
+// RefusalFrom is the refusal WithRefusal put into ctx, 0 for none.
+func RefusalFrom(ctx context.Context) Refusal {
+	why, _ := ctx.Value(callKey{}).(Refusal)
+	return why
+}
+
+// Onto returns onto carrying the call context of ctx — its call, or the
+// refusal in its place — and the call (nil for a refusal or none): for a
+// wire attempt that runs on a context of its own (a lease's, handed through
+// from a unit acquired before the call), so that the recorder reads the
+// call, or counts the refusal under its reason, at the attempt. One lookup;
+// without either, onto as it is.
+func Onto(onto, ctx context.Context) (context.Context, *Call) {
+	switch v := ctx.Value(callKey{}).(type) {
+	case *Call:
+		return context.WithValue(onto, callKey{}, v), v
+	case Refusal:
+		return context.WithValue(onto, callKey{}, v), nil
+	}
+	return onto, nil
+}
+
 // NewCall returns a call with a fresh id for pipeline.
 func NewCall(pipeline string) *Call {
 	c := &Call{ID: NewID()}
@@ -216,7 +382,8 @@ func WithCall(ctx context.Context, c *Call) context.Context {
 	return context.WithValue(ctx, callKey{}, c)
 }
 
-// CallFrom is the call WithCall put into ctx, nil for none.
+// CallFrom is the call WithCall put into ctx, nil for none (and for a
+// refusal, WithRefusal).
 func CallFrom(ctx context.Context) *Call {
 	c, _ := ctx.Value(callKey{}).(*Call)
 	return c
@@ -252,6 +419,34 @@ func SetEnabled(f func() bool) {
 func Enabled() bool {
 	f := enabled.Load()
 	return f != nil && (*f)()
+}
+
+// admits reports whether the archive's settings admit a call of a pipeline
+// for a tenant at a sensitivity; ctxd installs it from the recorder's policy.
+var admits atomic.Pointer[func(pipeline, tenant, sensitivity string) bool]
+
+// SetAdmits installs the check Admits reads (nil: Admits reads Enabled).
+func SetAdmits(f func(pipeline, tenant, sensitivity string) bool) {
+	if f == nil {
+		admits.Store(nil)
+		return
+	}
+	admits.Store(&f)
+}
+
+// Admits reports whether a call of pipeline acting for tenant at
+// sensitivity can be recorded at all under the settings now: recording
+// on, the pipeline in archive.pipelines, the tenant in archive.tenants,
+// the sensitivity at or below archive.max_sensitivity. A call site that
+// reads something only for its call context (a database read, a parse
+// of its prompt's parts) asks it first, so a call that can write no row
+// pays none of it: the recorder would refuse the call anyway (its home
+// scope is among its scopes). Without an installed check it is Enabled.
+func Admits(pipeline, tenant, sensitivity string) bool {
+	if f := admits.Load(); f != nil {
+		return (*f)(pipeline, tenant, sensitivity)
+	}
+	return Enabled()
 }
 
 // The levels of archive.headers (issue #697): which headers a row keeps.

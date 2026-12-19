@@ -96,6 +96,9 @@ const (
 	StateNoBackend      = "no-backend"
 	StateBelowThreshold = "below-threshold"
 	StateActive         = "active"
+	// StateFloorUnreadable: the tick's tenant has a sensitivity floor the
+	// caller could not read (issue #750), so the tick labels nothing for it.
+	StateFloorUnreadable = "floor-unreadable"
 )
 
 // Config is the resolved policy of one run. Passed as values rather than as a
@@ -131,7 +134,8 @@ type Deps struct {
 	// (tests, an unwired dispatcher).
 	Demand func() int
 	// Floor raises a required sensitivity to a scope's floor (raise-only). nil
-	// = no floor configured.
+	// = no floor configured. The scheduler sets the floor of the tick's tenant,
+	// its rows at every one of its scopes folded in (issue #750).
 	Floor func(backends.Sensitivity, string) backends.Sensitivity
 	// Chat is the dispatch seam. Production is chainCall; tests substitute a
 	// fake backend with a call counter, which is the only way the gates can
@@ -141,8 +145,9 @@ type Deps struct {
 
 // ChatFunc is one label call: system + user prompt in, the raw model answer and
 // the serving model's name out. arch is what the call archive keeps of the
-// call beyond its wire (#680).
-type ChatFunc func(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string, arch *llm.Archive) (answer, model string, err error)
+// call beyond its wire (#680); budget is the verdict of the prompt's budget
+// pass (labelPrompt, #733), for the llmlog row.
+type ChatFunc func(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string, arch *llm.Archive, budget promptguard.Report) (answer, model string, err error)
 
 // Stats is one tick's ledger.
 type Stats struct {
@@ -483,7 +488,7 @@ func runBatch(ctx context.Context, d Deps, batch []candidate, st *Stats) {
 // labelOne runs the whole per-topic path and returns the wire latency of the
 // model call (zero when no call happened).
 func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration {
-	core, shown, sensitive, required, err := loadCore(ctx, d, c)
+	core, shown, sensitiveAt, required, err := loadCore(ctx, d, c)
 	if err != nil {
 		slog.Warn("topiclabel: core read failed", "error", err, "topic", c.topicID, "scope", c.scope)
 		st.Failed++
@@ -505,21 +510,50 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	}
 
 	nonce := promptguard.NewNonce() // fresh PER PROMPT — not per run, not per process
-	system := systemPromptFor(d.Cfg.Language, nonce)
-	user := buildUser(nonce, core)
+	system, user, prompted, budget := labelPrompt(d.Cfg.Language, nonce, core)
+	if user == "" {
+		// Not one title fits the budget beside the rest of the prompt (#733):
+		// the same core builds the same prompt, so the topic is quiesced like
+		// an empty core instead of being re-selected every interval.
+		st.Quiesced++
+		slog.Warn("topiclabel: label prompt over its budget, no call",
+			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", budget.Dropped,
+			"budget", promptguard.BudgetClusterLabel, "error", budget.Err)
+		d.exec(ctx, quiesceSQL, c.topicID, c.coreHash, c.scope)
+		return 0
+	}
+	if budget.Cut() {
+		slog.Warn("topiclabel: label prompt cut to its budget",
+			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "shown", len(prompted.Titles),
+			"truncated", budget.Truncated, "dropped", budget.Dropped, "budget", promptguard.BudgetClusterLabel)
+	}
+	// The echo gate indexes every sensitive title read, the ones the budget
+	// left out of the prompt included (review of #743): the prompt's top
+	// tags are counted over every block read, so an identifier of a title
+	// the model did not see can stand in the prompt as a tag, and a label
+	// that echoes it carries it out all the same.
+	var sensitive []string
+	for i, title := range core.Titles {
+		if sensitiveAt[i] {
+			sensitive = append(sensitive, title)
+		}
+	}
 
 	// The call archive (#680): the builder's inputs, the nonce and the
-	// topic's scope (loadCore reads the core within it). The archive row's
-	// blocks are the ones whose titles the prompt shows (loadCore's), not
-	// the whole core (#716): a core block past PromptMaxTitles, archived or
-	// of a hidden type is not in the prompt. The llmlog row keeps the whole
-	// core, which ctx-armcost joins a call to its topic by.
-	arch := &llm.Archive{Inputs: labelInputs{Language: d.Cfg.Language, Core: core},
+	// topic's scope (loadCore reads the core within it). The inputs are the
+	// core as the budget pass left it, which buildUser renders as sent. The
+	// archive row's blocks are the ones loadCore read, not the whole core
+	// (#716): a core block past PromptMaxTitles, archived or of a hidden type
+	// is not in the prompt. A block whose title the budget left out (#733)
+	// stays named: the prompt's top tags are counted over every block read,
+	// so its tags can stand in the row. The llmlog row keeps the whole core,
+	// which ctx-armcost joins a call to its topic by.
+	arch := &llm.Archive{Inputs: labelInputs{Language: d.Cfg.Language, Core: prompted},
 		Nonces: []string{nonce}, Scopes: []string{c.scope}, BlockIDs: shown}
 
 	callCtx, cancel := context.WithTimeout(ctx, callTimeoutOf(d.Cfg))
 	wire := time.Now()
-	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch)
+	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch, budget)
 	took := time.Since(wire)
 	cancel()
 	if err != nil {
@@ -590,14 +624,15 @@ func (d Deps) exec(ctx context.Context, sql string, args ...any) {
 }
 
 // loadCore reads the core blocks of one topic and folds their sensitivity;
-// shown are the ids of the blocks it read, the ones whose titles the prompt
-// shows.
+// shown are the ids of the blocks it read, the ones whose titles and tags the
+// prompt can show (its budget can leave titles out, labelPrompt), and
+// sensitiveAt marks, per title, the ones the echo gate indexes.
 //
 // The fold is the B5 egress rule: MaxSensitivity over the core, then the scope
 // floor (raise-only). An empty parts list folds to credentials — a topic
 // without readable core blocks gets the strictest requirement and therefore, in
 // case of doubt, no chain at all. Fail-closed without a special case.
-func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, shown, sensitive []string, required backends.Sensitivity, err error) {
+func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, shown []string, sensitiveAt []bool, required backends.Sensitivity, err error) {
 	limit := d.Cfg.PromptMaxTitles
 	if limit <= 0 {
 		limit = 24
@@ -620,9 +655,7 @@ func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, shown,
 		shown = append(shown, id)
 		parts = append(parts, backends.Sensitivity(sens))
 		// The echo gate only indexes the titles that can carry substance.
-		if sens == string(backends.SensCredentials) || sens == string(backends.SensPersonal) {
-			sensitive = append(sensitive, title)
-		}
+		sensitiveAt = append(sensitiveAt, sens == string(backends.SensCredentials) || sens == string(backends.SensPersonal))
 		for _, tg := range tags {
 			if tg = strings.TrimSpace(tg); tg != "" {
 				tagCount[tg]++
@@ -639,7 +672,7 @@ func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, shown,
 	if d.Floor != nil {
 		required = d.Floor(required, c.scope)
 	}
-	return core, shown, sensitive, required, nil
+	return core, shown, sensitiveAt, required, nil
 }
 
 // topN returns the n most frequent keys, ties broken alphabetically so the
@@ -686,7 +719,7 @@ func percentiles(lat []time.Duration) (p50, p95 int64) {
 // the daily report — a short abstraction over corpus text — and a new role
 // would need its own backend assignment in every deployment before the feature
 // could do anything at all.
-func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string, arch *llm.Archive) (string, string, error) {
+func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string, arch *llm.Archive, budget promptguard.Report) (string, string, error) {
 	var served string
 	resp, err := llm.ChainCall{
 		Pool:     d.Backends,
@@ -712,6 +745,7 @@ func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, syste
 		// one the pool would have picked.
 		OnServed: func(_, model string) { served = model },
 		Archive:  arch,
+		Budget:   budget,
 	}.Do(ctx, d.Pool, d.Adm)
 	if err != nil {
 		return "", "", err

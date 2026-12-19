@@ -3,8 +3,10 @@ package events
 import (
 	"context"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/distillsource"
+	"github.com/GottZ/ctx/internal/embed"
 )
 
 // archiveGroup opens a group in the call archive (#680) for the calls made
@@ -35,4 +37,15 @@ func distillItemBlocks(items []distillsource.Item) []string {
 		}
 	}
 	return out
+}
+
+// documentEmbedSite is the call archive's part of an embed call over blocks
+// (#680 layer 3: the backfill and the embedding migration): the texts are the
+// blocks', so their scopes and ids name and anchor the row, and the call is
+// a background one (no caller). texts, ids and scopes are in the same order.
+func documentEmbedSite(required backends.Sensitivity, texts, ids, scopes []string) callarchive.Site {
+	return callarchive.Site{
+		Sensitivity: string(required), Scopes: scopes, BlockIDs: ids,
+		Inputs: embed.ArchiveInputs{Side: embed.PrefixDocument.Name(), Texts: texts, BlockIDs: ids},
+	}
 }

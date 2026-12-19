@@ -99,6 +99,13 @@ type searchArgs struct {
 	// (#342): with it on, a full-text search that names no type leaves the
 	// caller's never-ranked types out (store.SearchTypesExclude).
 	LeaveOutNeverRanked bool
+	// Sensitivity is the optional `sensitivity` ceiling of POST /api/search;
+	// nil = no filter and the store call is the one before the feature. The
+	// ceiling travels WITH the floor the transport resolved for the caller's
+	// read scopes (searchCeilingFloor: per scope the higher of the caller's
+	// and the owner's), because the store decides
+	// max(block.sensitivity, floor[scope]) in the statement.
+	Sensitivity *store.SearchSensitivityCeiling
 }
 
 // effectiveTypesExclude folds the canonical exclude list with its legacy alias
@@ -258,15 +265,23 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	// (log, empty set, read proceeds scope-only) and returns exactly one error
 	// class, store.ErrTooManyBlockGrants — which is why passing it up untouched
 	// is safe: there is no second class for a caller to mistake for it.
-	grants, err := resolveGrants(ctx, pool, ar)
-	if err != nil {
-		return searchPage{}, err
+	//
+	// Under a sensitivity ceiling no statement reads the grants (a block
+	// reached through a grant only lies outside the admitted read scopes), so
+	// they are not resolved: a grant set over the bound refuses the searches
+	// that would read it and not this one.
+	grants := []string{}
+	if a.Sensitivity == nil {
+		var err error
+		if grants, err = resolveGrants(ctx, pool, ar); err != nil {
+			return searchPage{}, err
+		}
 	}
 
 	limit := searchLimit(a.Limit)
 	exclude := store.SearchTypesExclude(set, a.LeaveOutNeverRanked, a.Query, types, a.effectiveTypesExclude())
 	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Tags, a.TagsAll,
-		limit, a.Compact, after, grants, types, exclude, facet)
+		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity)
 	if err != nil {
 		return searchPage{}, err
 	}

@@ -126,7 +126,7 @@ func ownfSetFloor(t *testing.T, f *bfsFixture, configScope string, floor map[str
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := store.UpsertSetting(ctx, tx, scopeFloorSettingKey, configScope, raw, nil); err != nil {
+	if err := store.UpsertSetting(ctx, tx, settings.ScopeFloorKey, configScope, raw, nil); err != nil {
 		t.Fatalf("write floor at %s: %v", configScope, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

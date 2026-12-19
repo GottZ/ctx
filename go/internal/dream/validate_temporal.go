@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -23,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/util"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -209,7 +211,21 @@ func ValidateTemporal(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 	}
 
 	// Phase 2: LLM review for implicit/missed references.
-	userPrompt := buildTemporalReviewPrompt(block)
+	userPrompt, budget := temporalReviewPrompt(block)
+	if userPrompt == "" {
+		// The prompt cannot show the whole title and the content up to
+		// temporalContentLimit within the dream role's ceiling (#733): no
+		// call, nothing recorded, the block stays due like after an LLM
+		// failure. A review of less would be recorded as the review of the
+		// version (review of #743). The block comes back only with its next
+		// pick, which the cycle's cooldown spaces (dream back-off), so the
+		// line is written once per pick of the block, not once per cycle.
+		slog.Warn("dream: temporal phase2 prompt cannot show the whole title and content within its budget, no call; the block stays due",
+			"block_id", block.ID, "title_runes", utf8.RuneCountInString(block.Title),
+			"content_runes", utf8.RuneCountInString(block.Content), "truncated", budget.Truncated,
+			"dropped", budget.Dropped, "budget", promptguard.BudgetDreamEval, "error", budget.Err)
+		return false, nil
+	}
 	validateOpts := llm.Options{
 		Temperature: 0.1,
 		// NumPredict 1000 (was 300). Live-audit 2026-05-04 found 7.8% (63/804)
@@ -227,6 +243,7 @@ func ValidateTemporal(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 
 	entry := newDreamEntry("dream-temporal", temporalValidationPrompt, userPrompt, []string{block.ID},
 		promptTemporalReview)
+	llm.StampBudget(entry, budget)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	if callarchive.Enabled() { // the inputs only while the archive records
 		ctx = archiveCall(ctx, "dream-temporal", promptTemporalReview,
@@ -332,21 +349,58 @@ func recordTemporalReview(ctx context.Context, pool *pgxpool.Pool, block *BlockI
 // and content sat as bare lines next to the instruction, so a newline in
 // either was indistinguishable from prompt structure. GuardText neutralises
 // the control tokens before the existing XML escaping runs (§4.2 order).
+//
+// Its budget pass is part of it (temporalReviewPrompt): the same block
+// renders the same prompt. "" when the prompt cannot show the whole title
+// and the content up to temporalContentLimit.
 func buildTemporalReviewPrompt(block *BlockInfo) string {
-	var sb strings.Builder
-	sb.WriteString("Block created: ")
-	sb.WriteString(block.CreatedAt.Format("2006-01-02"))
-	sb.WriteString("\n<block>\nTitle: ")
-	sb.WriteString(promptguard.GuardText(block.Title))
-	sb.WriteString("\nContent:\n")
-	// Rune-aware: a byte slice can split a multi-byte rune and emit invalid
-	// UTF-8 into the prompt (internal/llm/synthesize.go:304-308 names the same
-	// defect). Empty suffix keeps the byte image of ASCII content identical to
-	// the pre-H5 cut — the only behavioural change is the rune boundary.
-	content := util.TruncateRunesWithSuffix(block.Content, "", temporalContentLimit)
-	sb.WriteString(promptguard.GuardText(content))
-	sb.WriteString("\n</block>")
-	return sb.String()
+	user, _ := temporalReviewPrompt(block)
+	return user
+}
+
+// temporalReviewPrompt is buildTemporalReviewPrompt with the verdict of its
+// budget pass.
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The review runs on
+// the dream role, whose ceiling is promptguard.BudgetDreamEval; the system
+// prompt, the date line and the whole title as GuardText renders it are
+// fixed, the content counts as GuardText renders it, and promptguard.Fit
+// holds the whole to the ceiling. The content cap of 3 000 raw runes
+// rendered up to 18 000 runes of quotes (22 106 in all with a title at the
+// write path's cap), above the ceiling of 20 000 it held before; under the
+// ceiling the review holds since the review of #743 the budget cuts no
+// block the write path's caps allow (TestTemporalReviewCutsNoBlockOfTheStore).
+//
+// A review records its version, title and content (PopulateTemporalReview),
+// so it asks only with a prompt that shows the whole title and the content
+// up to temporalContentLimit, as before the pass (review of #743): the title
+// is never cut (an issue's title is not held to the write path's 500 bytes,
+// and a date past a cut would go unread while the version counts as
+// reviewed), and a prompt the budget would cut, or that leaves the content
+// no room at all (promptguard.ErrRuleOverBudget), renders "" (no call; the
+// block stays due). The cut at temporalContentLimit still shows no marker.
+func temporalReviewPrompt(block *BlockInfo) (string, promptguard.Report) {
+	head := "Block created: " + block.CreatedAt.Format("2006-01-02") +
+		"\n<block>\nTitle: " + promptguard.GuardText(block.Title) + "\nContent:\n"
+	const tail = "\n</block>"
+	fixed := utf8.RuneCountInString(temporalValidationPrompt) + utf8.RuneCountInString(head) + utf8.RuneCountInString(tail)
+	item := promptguard.Item{
+		Ref: "content",
+		// Rune-aware: a byte slice can split a multi-byte rune and emit
+		// invalid UTF-8 into the prompt (internal/llm/synthesize.go:304-308
+		// names the same defect). Empty suffix keeps the byte image of ASCII
+		// content identical to the pre-H5 cut — the only behavioural change
+		// is the rune boundary.
+		Shown:  util.TruncateRunesWithSuffix(block.Content, "", temporalContentLimit),
+		Render: promptguard.GuardText,
+		Marker: redact.Truncated,
+		Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
+	}
+	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{item}, promptguard.BudgetDreamEval)
+	if rep.Err != nil || fitted[0].Dropped || fitted[0].Text != item.Shown {
+		return "", rep
+	}
+	return head + item.Render(fitted[0].Text) + tail, rep
 }
 
 // getTemporalDimensions returns the count of temporal dimensions for a block.

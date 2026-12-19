@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -187,6 +188,13 @@ type Scheduler struct {
 	// capture regression swaps it to drive the loop over a controlled tenant set
 	// without a database (the dreamCycleFunc/classify seam pattern).
 	backgroundTenantsFn func(ctx context.Context) []backgroundTenant
+
+	// tenantFloorFn is the floor the background applies for an iterated
+	// tenant (tenantRouter, issue #750). Production value is tenantFloor, which
+	// reads the tenant's rows; the dream-loop tests without a database swap it
+	// for the configuration's floor alone. Same seam shape as
+	// backgroundTenantsFn.
+	tenantFloorFn func(ctx context.Context, cfg *config.Config, bt backgroundTenant) (config.ScopeFloor, error)
 
 	// distillSource builds the distiller arm's reader for one tick (A02-5,
 	// design/02 §4.8). nil is production: newDistillSource then constructs a
@@ -543,6 +551,7 @@ func NewScheduler(pool *pgxpool.Pool, store *config.Store, backendPool *backends
 		distillBreak: &distillBreaker{},
 	}
 	s.backgroundTenantsFn = s.backgroundTenants
+	s.tenantFloorFn = s.tenantFloor
 	return s
 }
 
@@ -811,8 +820,14 @@ func (s *Scheduler) enforcing() bool {
 // tenant is the iterated tenant's egress scope (T38 §4.4-(b)): every chain the
 // router resolves is filtered to '_global' ∪ this tenant via Pool.Chain(role, …,
 // tenant). The default tenant's '_global' is the shared-only view — byte-
-// identical to the pre-T38 hardcoded "". The per-tenant scope floor rides cfg
-// (Pool.ScopeSensitivityFloor from SnapshotForTenant, §4.4-(c)).
+// identical to the pre-T38 hardcoded "". The scope floor is cfg's
+// (Pool.ScopeSensitivityFloor from SnapshotForTenant, §4.4-(c)), the floor of
+// the configuration alone: the routers of the embed arm, the dream loop, the
+// guard verdicts, the daily report and the embed migration are built by
+// tenantRouter, which raises it by the floor of every row the iterated tenant
+// keeps (issue #750; the migration's over every tenant's rows). The callers
+// that only resolve a chain and send no block (the recall check's model, the
+// arm's worker count) build theirs here.
 func (s *Scheduler) newRouter(cfg *config.Config, tenant string) *dream.Router {
 	return &dream.Router{
 		Pool:       s.backendPool,
@@ -1127,35 +1142,48 @@ func (s *Scheduler) runDailySynthesis(ctx context.Context) {
 			slog.Info("scheduler: dangling-link cleanup", "removed", n)
 		}
 
-		// One report per tenant per day-iteration (06-C6 / T38): each runs under
-		// its own config generation, a tenant-visible Chain (newRouter tenant),
-		// and its entitlement-clamped home scope. Single-tenant: a 1-element loop
-		// over _global == the pre-T13 single pass.
-		for _, bt := range s.backgroundTenantsFn(ctx) {
-			cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
-			router := s.newRouter(cfg, bt.scope)
-			scope := effectiveHomeScope(cfg.Scheduler.HomeScope, bt.owned)
-			if scope == "" {
-				scope = "private"
-			}
+		s.dailyReports(ctx)
+	}
+}
 
-			slog.Info("scheduler: daily synthesis started", "scope", scope)
-
-			blockID, err := dream.GenerateDailyReport(bt.runCtx(ctx), s.pool, router, scope)
-			if errors.Is(err, store.ErrRunTenantGone) {
-				slog.Info("scheduler: daily synthesis skipped — its tenant is not active", "scope", scope)
-				continue
-			}
-			if err != nil {
-				slog.Error("scheduler: daily synthesis failed", "error", err, "scope", scope)
-				continue
-			}
-			if blockID == "" {
-				slog.Info("scheduler: daily synthesis skipped (no activity)", "scope", scope)
-				continue
-			}
-			slog.Info("scheduler: daily synthesis completed", "block_id", blockID, "scope", scope)
+// dailyReports writes the day's report of every tenant (06-C6 / T38): each
+// runs under its own config generation, a tenant-visible Chain (the router's
+// tenant), and its entitlement-clamped home scope. Single-tenant: a 1-element
+// loop over _global == the pre-T13 single pass.
+//
+// The report's prompt shows titles and categories of the scope's new blocks,
+// so its chain takes the tenant's floor, its rows at every one of its scopes
+// folded in (tenantRouter, issue #750). A floor that cannot be read skips
+// that tenant's report for the day; the other tenants' reports are written.
+func (s *Scheduler) dailyReports(ctx context.Context) {
+	for _, bt := range s.backgroundTenantsFn(ctx) {
+		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
+		scope := effectiveHomeScope(cfg.Scheduler.HomeScope, bt.owned)
+		if scope == "" {
+			scope = "private"
 		}
+		router, err := s.tenantRouter(ctx, cfg, bt)
+		if err != nil {
+			slog.Error("scheduler: daily synthesis of a tenant skipped, its sensitivity floor could not be read", "scope", scope, "error", err)
+			continue
+		}
+
+		slog.Info("scheduler: daily synthesis started", "scope", scope)
+
+		blockID, err := dream.GenerateDailyReport(bt.runCtx(ctx), s.pool, router, scope)
+		if errors.Is(err, store.ErrRunTenantGone) {
+			slog.Info("scheduler: daily synthesis skipped — its tenant is not active", "scope", scope)
+			continue
+		}
+		if err != nil {
+			slog.Error("scheduler: daily synthesis failed", "error", err, "scope", scope)
+			continue
+		}
+		if blockID == "" {
+			slog.Info("scheduler: daily synthesis skipped (no activity)", "scope", scope)
+			continue
+		}
+		slog.Info("scheduler: daily synthesis completed", "block_id", blockID, "scope", scope)
 	}
 }
 
@@ -2180,7 +2208,16 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 		}
 		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
 		scopes := store.IntersectWindow(cfg.Scheduler.ReadScopes, bt.owned)
-		st, err := dream.RunGuardVerdicts(bt.runCtx(ctx), s.pool, s.newRouter(cfg, bt.scope), set, scopes, opts)
+		// The floor of every row the tenant keeps (issue #750); a tenant
+		// whose floor cannot be read is not judged in this pass.
+		router, err := s.tenantRouter(ctx, cfg, bt)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Error("scheduler: guard verdict pass skipped a tenant", "tenant_scope", bt.scope, "error", err)
+			}
+			continue
+		}
+		st, err := dream.RunGuardVerdicts(bt.runCtx(ctx), s.pool, router, set, scopes, opts)
 		if err != nil {
 			if ctx.Err() == nil {
 				slog.Error("scheduler: guard verdict pass failed", "tenant_scope", bt.scope, "error", err)
@@ -2310,9 +2347,17 @@ func (s *Scheduler) runDreamLoop(ctx context.Context) {
 		// takes it explicitly). Single-tenant: the list is [{_global, nil}], so the
 		// cursor stays on the base generation, the Chain stays shared-only and the
 		// window is the raw read_scopes — byte-identical to the pre-T13 single pass.
+		//
+		// The router carries the floor of every row the tenant keeps
+		// (dreamRouter, issue #750), for the inline backfill and the cycle
+		// alike. When it cannot be read the tenant takes the idle wait: no
+		// backfill, no pick, no call on a lower floor.
 		bt := s.nextDreamTenant(ctx, &tenantCursor)
 		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
-		router := s.newRouter(cfg, bt.scope)
+		router, ok := s.dreamRouter(ctx, cfg, bt)
+		if !ok {
+			continue
+		}
 		readWindow := store.IntersectWindow(cfg.Scheduler.ReadScopes, bt.owned)
 
 		// Top priority: backfill blocks with missing embeddings.
@@ -2676,11 +2721,15 @@ var backfillSensLevels = [...]backends.Sensitivity{
 // owned binds the pick to the tenant's scopes: one pair per owned scope and
 // level it takes, so no block of another scope is read. Without owned (the
 // legacy unbounded pass) the levels up to the ceiling are Shared branches,
-// and the scopes whose floor lifts above the ceiling are Dead. The floors
-// come from the same snapshot the router was built from (newRouter: Floor =
-// cfg.Pool.ScopeSensitivityFloor.Apply) and are read through
-// router.FloorSens. A ceiling below 0 (the embed role is out for this tenant:
-// eject profile, disabled rows) gives no branch.
+// and the scopes whose floor lifts above the ceiling are Dead. The floors are
+// read through router.FloorSens (tenantRouter: cfg's floor raised by the
+// floor of every row of the tenant, issue #750). The Dead list of the
+// unbounded pass names the scopes of cfg's floor and the scopes of the
+// router's folded floor (Router.FloorScopes): a scope only a row beside a
+// configuration lifts is Dead there too, so its oldest block does not hold
+// the head of the pass (issue #750, the check of #755). A ceiling below 0
+// (the embed role is out for this tenant: eject profile, disabled rows)
+// gives no branch.
 func backfillClasses(router *dream.Router, cfg *config.Config, owned []string, ceiling int) store.PendingClasses {
 	cl := store.NewPendingClasses()
 	lifted := func(scope string) bool {
@@ -2707,12 +2756,13 @@ func backfillClasses(router *dream.Router, cfg *config.Config, owned []string, c
 		return cl
 	}
 	cl.Shared = append(cl.Shared, levels...)
-	for scope := range cfg.Pool.ScopeSensitivityFloor {
+	floored := slices.Concat(slices.Collect(maps.Keys(cfg.Pool.ScopeSensitivityFloor)), router.FloorScopes)
+	slices.Sort(floored)
+	for _, scope := range slices.Compact(floored) {
 		if lifted(scope) {
 			cl.Dead = append(cl.Dead, scope)
 		}
 	}
-	slices.Sort(cl.Dead)
 	return cl
 }
 
@@ -3025,6 +3075,15 @@ func (s *Scheduler) backfillArmTurn(ctx context.Context, pace *backfillArmPace, 
 	outcome, err := s.backfillArmOnce(ctx, s.cfg.SnapshotForTenant(ctx, bt.scope), bt)
 	if err != nil {
 		slog.Error("scheduler: embed backfill arm error", "error", err)
+		if errors.Is(err, errTenantFloor) {
+			// The tenant's floor could not be read: it sent nothing, and it
+			// is held for one interval, as a tenant whose backend failed,
+			// while the arm serves the other tenants (issue #750).
+			pace.mu.Lock()
+			pace.record(bt.scope, backfillFailed, time.Now())
+			pace.mu.Unlock()
+			return 0
+		}
 		return backfillArmErrorWait
 	}
 	pace.mu.Lock()
@@ -3054,7 +3113,13 @@ func (s *Scheduler) backfillArmOnce(ctx context.Context, cfg *config.Config, bt 
 	if boundEmpty(bt.owned) {
 		return backfillIdle, nil // see backfillOneEmbedding
 	}
-	return s.backfillStep(ctx, s.newRouter(cfg, bt.scope), cfg, bt.owned)
+	// The floor of every row the tenant keeps (issue #750); one that cannot
+	// be read sends nothing for the tenant on this turn.
+	router, err := s.tenantRouter(ctx, cfg, bt)
+	if err != nil {
+		return backfillIdle, err
+	}
+	return s.backfillStep(ctx, router, cfg, bt.owned)
 }
 
 // backfillOutcome is what one backfill pick did — the pacing signal of the

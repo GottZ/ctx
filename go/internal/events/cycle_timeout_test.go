@@ -52,6 +52,7 @@ func TestDreamCycleDeadlineTracksHotCycleTimeout(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow("http://dream.example", "dream-model-a")})
 	s := NewScheduler(deadPool(t), st, bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 
 	type deadlineObs struct {
 		budget     time.Duration // time.Until(ctx.Deadline()) as the cycle saw it
