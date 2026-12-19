@@ -42,29 +42,37 @@ var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuratio
 //
 // A tenant's configuration is the one the background resolves for it: the
 // _global base for the default tenant, its first owned scope for any other
-// (store.ScopeOwnerConfigScopes, the rule of events.backgroundTenantFor); a
-// scope no tenant owns takes the base's floor. A configuration without a row
-// of its own on the key inherits the base's floor.
+// (store.ScopeOwnerConfigs, the rule of events.backgroundTenantFor); a scope
+// no tenant owns takes the base's floor. A configuration without a row of its
+// own on the key inherits the base's floor. The owner's floor is that
+// configuration's and, next to it, the floor of every other row the tenant
+// keeps on the key at one of its scopes (foldOtherRows): a tenant admin's
+// write lands at its key's home scope, which need not be the configuration
+// scope.
 //
 // Which scopes are resolved is what the pick can reach. With the background
 // arm on (everyScope false) that is readScopes, the caller's read scopes:
-// one statement for their owners (primary key of context_tenant_scopes) and,
-// when an owner is not the default tenant, one for whether its configuration
-// has a floor row (unique index on key, scope); both the size of the key's
-// read scopes. With the arm off (everyScope true) the old end reaches every
-// scope: one statement for the configurations with a floor row, one for the
-// scopes each of them owns, and the base's floor for every other scope. A
-// configuration's floor is read for the scopes its tenant owns only, so the
-// cost follows the owners' scope lists (each capped by max_scopes), not what
-// a floor map names. The snapshots are config.Store's cached generations.
+// one statement for their owners and the owners' scopes that hold a floor
+// row (primary key and tenant index of context_tenant_scopes, unique index on
+// key, scope), the size of the key's read scopes plus the owners' row scopes.
+// With the arm off (everyScope true) the old end reaches every scope: one
+// statement for the settings rows on the key, one for the configurations
+// among them and the scopes each of them owns, one for the scopes the tenants
+// of the other rows own (only when there is such a row), and the base's
+// floor for every scope no configuration with a row covers. A row's floor is
+// read for the scopes its tenant owns only, so the cost follows the owners'
+// scope lists (each capped by max_scopes), not what a floor map names. The
+// snapshots are config.Store's cached generations, one per scope that holds
+// a row.
 //
 // HandleQuery applies the same fold to its candidates before rerank and
 // synthesis (annotateSensitivities, issue #372 part 2), over the scopes of
 // the candidates (everyScope false): a read scope another tenant granted and
 // the scope of a block grant carry the floor their owner set. A candidate of
-// a scope the default tenant owns resolves under _global, the base, so a
-// deployment without other tenants pays the read of the owners and nothing
-// else.
+// a scope the default tenant owns resolves under _global, the base, and
+// under the default tenant's rows at its scopes, so a deployment without
+// other tenants and without such rows pays the one read of the owners and
+// nothing else.
 //
 // SnapshotForTenantResolved on the request path: the scopes it is called
 // with come from the settings table and from context_tenant_scopes, never
@@ -83,7 +91,8 @@ var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuratio
 // ends with the budget ends this request's backfill and not the build, and a
 // later request finds the configuration built. Only a configuration with a
 // floor row of its own is built: one without inherits the base's floor
-// (floorOf).
+// (floorOf). The same holds for the generation of every other scope that
+// holds a floor row.
 func (h *QueryHandler) backfillFloor(ctx context.Context, callerFloor config.ScopeFloor, readScopes []string, everyScope bool) (config.ScopeFloor, error) {
 	r := &ownerFloors{cfg: h.cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}, out: maps.Clone(callerFloor)}
 	if r.out == nil {
@@ -157,31 +166,24 @@ func (r *ownerFloors) foldReadScopes(ctx context.Context, db pgxdb.Querier, read
 	if len(scopes) == 0 {
 		return nil
 	}
-	owners, err := store.ScopeOwnerConfigScopes(ctx, db, scopes)
-	if err != nil {
-		return fmt.Errorf("backfill floor: %w", err)
-	}
-	var tenantConfigs []string
-	for _, cs := range owners {
-		if cs != store.GlobalScope {
-			tenantConfigs = append(tenantConfigs, cs)
-		}
-	}
-	withRow, err := store.SettingScopesWithRow(ctx, db, scopeFloorSettingKey, tenantConfigs)
+	owners, err := store.ScopeOwnerConfigs(ctx, db, scopeFloorSettingKey, scopes)
 	if err != nil {
 		return fmt.Errorf("backfill floor: %w", err)
 	}
 	for _, s := range scopes {
-		cs, ok := owners[s]
+		owner, ok := owners[s]
 		if !ok {
-			cs = store.GlobalScope
+			owner.ConfigScope = store.GlobalScope
 		}
-		f, err := r.floorOf(cs, withRow[cs])
+		f, err := r.floorOf(owner.ConfigScope, slices.Contains(owner.RowScopes, owner.ConfigScope))
 		if err != nil {
 			return err
 		}
 		if level, ok := f[s]; ok {
 			r.fold(s, level)
+		}
+		if err := r.foldOtherRows(s, owner); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -220,6 +222,9 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 				r.fold(s, level)
 			}
 		}
+	}
+	if err := r.foldRowsBesideTheConfigs(ctx, db, rowScopes, owned); err != nil {
+		return err
 	}
 	baseFloor, err := r.floorOf(store.GlobalScope, false)
 	if err != nil {
