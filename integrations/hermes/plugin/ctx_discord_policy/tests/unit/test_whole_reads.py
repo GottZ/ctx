@@ -39,7 +39,7 @@ STATE = {".managed": MIB, "models_dev_cache.json": 16 * MIB, "models_dev_cache.e
          # dispatch path by tests/contract/test_dispatch_reads.py)
          "runtime/active_sessions.json": MIB, "state/rich_sent_index.json": MIB, "log_hash_salt": MIB, "ESTOP": MIB,
          "cache/left-core-notices.jsonl": MIB, "rate_limits/nous.json": MIB, "sessions/sessions.json": MIB,
-         "skills/SKILL.md": MIB}
+         "skills/SKILL.md": MIB, "pending_messages/pending-0123abcd.json": MIB}
 
 
 def _spoil(path, spoil: str, limit: int) -> str:
@@ -718,3 +718,96 @@ def test_a_dotenv_in_utf_16_is_read_as_utf_16_where_hermes_decoder_is_not_there(
     home = world.home("members")
     (home / ".env").write_bytes(("A=" + "x" * 150_000 + "\nB=${A}${A}\n").encode("utf-16"))
     assert hermes_api.home_unreadable(home) == [(home / ".env", hermes_api.GROWS)]
+
+
+def _holding(path: Path, how: str):
+    """A process of its own that holds ``path``'s ``flock`` (``LOCK_EX`` or ``LOCK_SH``) until it is killed."""
+    import subprocess
+    import sys
+
+    holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time; f = open(sys.argv[1], 'a+b'); "
+                               f"fcntl.flock(f, fcntl.{how}); print('held', flush=True); time.sleep(600)", str(path)],
+                              stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "held"
+    return holder
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="no flock here")
+@pytest.mark.parametrize("how", ["LOCK_EX", "LOCK_SH"])
+def test_the_lock_of_the_session_registry_held_by_another_process_is_named(world, how):
+    """The class review of 4.2.6 (executed on main, 1.0.6 and 0.23.2): the gateway takes ``flock(LOCK_EX)`` of
+    ``runtime/active_sessions.lock`` without a time limit on its event loop at every message that starts a turn; a lock
+    another process holds there, exclusive or shared (either keeps an exclusive one out), stopped the loop while the
+    check passed. The look asks the lock without waiting. Let go, the profile passes. Red on 4.2.6 before the class
+    review: no finding."""
+    home = world.home("members")
+    path = home / "runtime" / "active_sessions.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    holder = _holding(path, how)
+    try:
+        assert hermes_api.home_unreadable(home) == [(path, hermes_api.HELD)]
+        assert "end the process that holds it" in restricted._blocked_text(path, hermes_api.HELD, "")
+    finally:
+        holder.kill()
+        holder.wait()
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_write_lease_on_a_file_hermes_reads_is_named(world):
+    """A write lease another process holds on a file Hermes reads in a member's turn holds Hermes' open 45 s at a time
+    (the class review, executed on main at ``SOUL.md``): the look opens it without waiting and names it."""
+    import fcntl
+    import subprocess
+    import sys
+
+    if not hasattr(fcntl, "F_SETLEASE"):
+        pytest.skip("no leases here")
+    home = world.home("members")
+    path = home / "SOUL.md"
+    path.write_text("x\n", encoding="utf-8")
+    holder = subprocess.Popen([sys.executable, "-c", "import fcntl, os, signal, sys, time; "
+                               "signal.signal(signal.SIGIO, signal.SIG_IGN); fd = os.open(sys.argv[1], os.O_WRONLY); "
+                               "fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK); print('held', flush=True); "
+                               "time.sleep(600)", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        if holder.stdout.readline().strip() != "held":
+            pytest.skip("the kernel grants no lease here")
+        assert (path, hermes_api.HELD) in hermes_api.home_unreadable(home)
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_the_shape_of_aliases_of_an_earlier_document_is_linear_without_a_limit(tmp_path):
+    """The plugin's own readers ask ``_yaml_shape`` without a bound on values (before they hand a file to Hermes'
+    loader): an anchor counts in its own document only, so aliases of an earlier document's anchor cost nothing more
+    than their text (the class review's file took the look 515 s at 127 KB)."""
+    text, plain = _aliases_of_an_earlier_document(16 << 10), _plain_list(16 << 10)
+
+    def seconds(body):
+        best = None
+        for _ in range(3):
+            started = time.perf_counter()
+            hermes_api._yaml_shape(body)
+            took = time.perf_counter() - started
+            best = took if best is None else min(best, took)
+        return best
+    took, control = seconds(text), seconds(plain)
+    assert took <= 4 * control + 0.05, (round(took, 3), round(control, 3))
+
+
+def test_the_looks_work_on_key_hashes_is_bounded_by_the_values_it_may_count(world, monkeypatch):
+    """Each document may repeat its own anchor's number keys up to its bound of values (100 000), and a good copy of
+    config.yaml may hold many documents: the look stops counting after the document where the YAML passes the values it
+    lets Hermes load, so the key hashes it adds stay within that and one document more, whatever the file's size."""
+    calls = []
+    real = hermes_api._collides
+    monkeypatch.setattr(hermes_api, "_collides", lambda *args: (calls.append(1), real(*args))[1])
+    home = world.home("members")
+    doc = "a: &a {" + ", ".join(f"{i}: 0" for i in range(316)) + "}\nb: [" + ", ".join(["*a"] * 300) + "]\n---\n"
+    path = home / "backups" / "config" / "config.yaml.good.20261219-090000"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(doc * (400_000 // len(doc)), encoding="utf-8")
+    assert [named for named, _what in hermes_api.home_unreadable(home)] == [path]
+    assert len(calls) <= 2 * (hermes_api.HOME_VALUES + hermes_api.HOME_LOOK_VALUES), len(calls)
