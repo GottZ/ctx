@@ -25,6 +25,7 @@ import (
 func startCallArchive(ctx context.Context, pool *pgxpool.Pool, cfg *config.Store) {
 	pol := archivePolicySource(cfg)
 	callarchive.SetEnabled(func() bool { return pol().Record })
+	callarchive.SetAdmits(func(pipeline, tenant, sensitivity string) bool { return pol().Admits(pipeline, tenant, sensitivity) })
 	rec := record.New(record.Options{
 		Pool:    pool,
 		Policy:  pol,

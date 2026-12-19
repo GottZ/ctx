@@ -1,6 +1,7 @@
 package record
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -23,16 +25,20 @@ import (
 
 // row is one attempt on its way into context_call_archive.
 type row struct {
-	call     *callarchive.Call
-	att      *callarchive.Attempt
-	retry    bool
-	wire     string
-	path     string
-	req      []byte // the caller's request body: read, never written
-	status   int    // 0: no answer
-	headers  [][2]string
-	sent     []httpx.SentRequest // the requests the attempt wrote, with their header fields
-	resp     []byte
+	call    *callarchive.Call
+	att     *callarchive.Attempt
+	retry   bool
+	wire    string
+	path    string
+	req     []byte // the caller's request body: read, never written
+	status  int    // 0: no answer
+	headers [][2]string
+	sent    []httpx.SentRequest // the requests the attempt wrote, with their header fields
+	// resp is the response copy, in chunks (tapAttempt.Write): respLen bytes
+	// in chunks of respCap bytes in all, booked on the account.
+	resp     [][]byte
+	respLen  int
+	respCap  int
 	teeOff   bool
 	complete bool
 	errClass string
@@ -123,17 +129,21 @@ var errSkipTenant = errors.New("call archive: a scope's tenant does not record")
 func (r *Recorder) process(rw *row) {
 	pol := r.policy()
 	hdr := rowHeaders(pol.Headers, rw.sent, rw.headers)
-	req, resp := rw.req, rw.resp
+	req := rw.req
 	reqKey := requestKey(rw.wire, rw.path, req, rw.call.Nonces)
 	reqZ := r.enc.EncodeAll(req, nil)
 	var respZ, inZ []byte
 	if rw.status != 0 && !rw.teeOff {
-		respZ = r.enc.EncodeAll(resp, make([]byte, 0, len(resp)/4+64))
+		// A copy the stream encoder could not compress is stored as one
+		// whose copy stopped: no response, not whole.
+		if respZ = r.encodeResponse(rw.resp, rw.respLen); respZ == nil {
+			rw.complete = false
+		}
 	}
 	if len(rw.call.Inputs) > 0 {
 		inZ = r.enc.EncodeAll(rw.call.Inputs, nil)
 	}
-	reqBytes, respBytes := len(rw.req), len(rw.resp)
+	reqBytes, respBytes := len(rw.req), rw.respLen
 	r.account.give(rw.booked)
 	rw.req, rw.resp, rw.headers, rw.sent = nil, nil, nil, nil
 
@@ -166,6 +176,64 @@ func (r *Recorder) process(rw *row) {
 		slog.Debug("call archive: insert failed", "pipeline", rw.call.Pipeline, "error", err)
 		r.warnLoss("call archive: insert failed, attempt not recorded", rw.call.Pipeline)
 	}
+}
+
+// streamWindow is the window of the encoders that compress a response copy
+// of several chunks: an SSE stream or a long answer repeats itself within a
+// few frames, and a smaller window keeps what an idle encoder holds small
+// (about 4 MiB at 1 MiB, against about 18 MiB at the default 8 MiB, for
+// the same output on a stream of chat frames).
+const streamWindow = 1 << 20
+
+// encodeResponse compresses the response copy (n bytes in chunks) into one
+// zstd frame: a copy of one chunk (or none) with the recorder's encoder as
+// before, a longer one chunk by chunk through a stream encoder, so that the
+// copy is never joined into one buffer beside its chunks. nil when the
+// stream encoder fails (process writes the row without its response then,
+// not whole, as one whose copy stopped).
+func (r *Recorder) encodeResponse(chunks [][]byte, n int) []byte {
+	if len(chunks) <= 1 {
+		var src []byte
+		if len(chunks) == 1 {
+			src = chunks[0]
+		}
+		return r.enc.EncodeAll(src, make([]byte, 0, n/4+64))
+	}
+	enc := r.streamEncoder()
+	if enc == nil {
+		return nil
+	}
+	out := bytes.NewBuffer(make([]byte, 0, n/4+64))
+	enc.Reset(out)
+	for _, c := range chunks {
+		if _, err := enc.Write(c); err != nil {
+			return nil
+		}
+	}
+	if err := enc.Close(); err != nil {
+		return nil
+	}
+	enc.Reset(nil)
+	select {
+	case r.encoders <- enc:
+	default:
+	}
+	return out.Bytes()
+}
+
+// streamEncoder is an idle stream encoder, or a new one.
+func (r *Recorder) streamEncoder() *zstd.Encoder {
+	select {
+	case enc := <-r.encoders:
+		return enc
+	default:
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(streamWindow))
+	if err != nil {
+		return nil
+	}
+	return enc
 }
 
 // nullNonce replaces a call's nonces in the request key (promptguard's zero

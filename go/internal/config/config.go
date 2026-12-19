@@ -3531,7 +3531,8 @@ func (c *Config) DSN() string {
 // ArchiveConfig is the call archive (issues #677, #680, migration 204,
 // internal/callarchive/record): the wire of ctxd's own model calls (every
 // call site that sets a call context: today the non-streamed chat calls of
-// its pipelines) with the prompt builder's inputs and the decode options, written
+// its pipelines and the web chat's streams) with the prompt builder's inputs
+// and the decode options, written
 // asynchronously into context_call_archive as test material for local
 // development (docs/operations.md, "The call archive").
 //
@@ -3563,9 +3564,9 @@ type ArchiveConfig struct {
 	OptOut bool `key:"archive.opt_out" env:"-" default:"false" mut:"hot" guard:"toward-off" tenancy:"tenant-overridable"`
 	// Pipelines are the pipelines recorded, comma-separated: by default
 	// every pipeline whose call sites set a call context (#677, #680 — the
-	// non-streamed chat calls); a pipeline without a call context records
-	// nothing whatever this says.
-	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit" mut:"hot" tenancy:"global-only"`
+	// non-streamed chat calls and the web chat's streams); a pipeline
+	// without a call context records nothing whatever this says.
+	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat" mut:"hot" tenancy:"global-only"`
 	// RetentionDays drops a day's chunk once it is older (0: no time limit,
 	// the budget alone bounds the table).
 	RetentionDays int `key:"archive.retention_days" env:"-" default:"30" mut:"hot" tenancy:"global-only"`

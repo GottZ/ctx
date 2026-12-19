@@ -37,6 +37,8 @@
 cmd/ctxd/overviewworker_priority_linux.go	ioprioGet	# Prod setzt nur (IOPRIO_SET); die Rücklese-Hälfte der Prioritätsprobe, priority_linux_test.go:164/167
 cmd/ctxd/server.go	NewRouter	# Test-Fassade: Prod baut den Router über newRouter (main.go, F-W8: Router + Ingress-Registrierung für den Boot-Assert); die cmd/ctxd-Integrationstests bauen den Produktions-Router hierüber
 internal/armsweep/report.go	ReadReportBody	# Schreib-Hälfte WriteReport ist prod; den Leser braucht nur das Determinismus-Gate, 7x in 4 *_test.go
+internal/chat/archive_call.go	inputMsg.stored	# Teil von renderMessages (siehe dort)
+internal/chat/archive_call.go	renderMessages	# Rendert einen Web-Chat-Aufruf aus den Eingaben seiner Archivzeile (#680 Schicht 2); Aufrufer sind die Tests, die die Eingaben gegen die Leitung halten (archive_call_test.go, archive_integration_test.go über export_test.go); der spätere Prod-Aufrufer ist das Neu-Bauen aus dem Archiv (#679)
 internal/config/envonly.go	EnvOnlyServerNames	# Zubringer des Env-only-Gates envonly_test.go:94/170/192; die Map ist Daten, Prod liest sie nie
 internal/config/envscan.go	EnvNameRef.String	# Stringer nur implizit über %s in envonly_test.go:138 und cmd/envnames_test.go:181 (Gate-Fehlertexte)
 internal/config/envscan.go	ScanEnvNames	# AST-Scanner beider Env-Zäune; 5 Aufrufe in envonly_test.go + cmd/envnames_test.go, kein Prod-Leser

@@ -254,6 +254,34 @@ func Enabled() bool {
 	return f != nil && (*f)()
 }
 
+// admits reports whether the archive's settings admit a call of a pipeline
+// for a tenant at a sensitivity; ctxd installs it from the recorder's policy.
+var admits atomic.Pointer[func(pipeline, tenant, sensitivity string) bool]
+
+// SetAdmits installs the check Admits reads (nil: Admits reads Enabled).
+func SetAdmits(f func(pipeline, tenant, sensitivity string) bool) {
+	if f == nil {
+		admits.Store(nil)
+		return
+	}
+	admits.Store(&f)
+}
+
+// Admits reports whether a call of pipeline acting for tenant at
+// sensitivity can be recorded at all under the settings now: recording
+// on, the pipeline in archive.pipelines, the tenant in archive.tenants,
+// the sensitivity at or below archive.max_sensitivity. A call site that
+// reads something only for its call context (a database read, a parse
+// of its prompt's parts) asks it first, so a call that can write no row
+// pays none of it: the recorder would refuse the call anyway (its home
+// scope is among its scopes). Without an installed check it is Enabled.
+func Admits(pipeline, tenant, sensitivity string) bool {
+	if f := admits.Load(); f != nil {
+		return (*f)(pipeline, tenant, sensitivity)
+	}
+	return Enabled()
+}
+
 // The levels of archive.headers (issue #697): which headers a row keeps.
 // The level that applied when the writer wrote a row is stored in it
 // (header_level).

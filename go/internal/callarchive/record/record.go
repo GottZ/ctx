@@ -169,6 +169,13 @@ type Recorder struct {
 	now     func() time.Time
 	dbClock dbClock
 
+	// encoders compress a response copy of several chunks (encodeResponse);
+	// at most opts.Slots of them are kept.
+	encoders chan *zstd.Encoder
+	// hooks are test seams at the points where two goroutines meet (nil in
+	// production).
+	hooks hooks
+
 	jmu    sync.Mutex
 	jstats janitorStats
 	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
@@ -200,7 +207,7 @@ func New(opts Options) *Recorder {
 		// Only invalid options fail here; the options above are constant.
 		panic("record: zstd encoder: " + err.Error())
 	}
-	r := &Recorder{opts: opts, enc: enc, now: time.Now}
+	r := &Recorder{opts: opts, enc: enc, now: time.Now, encoders: make(chan *zstd.Encoder, opts.Slots)}
 	r.account.limit = opts.AccountBytes
 	r.budget.base = map[string]int64{}
 	r.budget.since = map[string]int64{}
@@ -267,6 +274,17 @@ func (r *Recorder) Stats() Stats {
 		s.LastJanitor = &a
 	}
 	return s
+}
+
+// Admits reports whether p admits a call of pipeline acting for tenant at
+// sensitivity: recording on, the pipeline listed, the tenant listed, the
+// sensitivity at or below the ceiling (an unknown one ranks as
+// credentials, an invalid ceiling admits nothing) — the checks Begin and
+// the writer make, read once for the call site (callarchive.Admits).
+func (p Policy) Admits(pipeline, tenant, sensitivity string) bool {
+	return p.Record && p.Pipelines[pipeline] && p.Tenants[tenant] &&
+		backends.ValidSensitivity(backends.Sensitivity(p.MaxSensitivity)) &&
+		backends.Sensitivity(sensitivity).Rank() <= backends.Sensitivity(p.MaxSensitivity).Rank()
 }
 
 func (r *Recorder) policy() Policy {
@@ -360,8 +378,11 @@ func callerKey(c *callarchive.Call) string {
 }
 
 // tapAttempt is one attempt being recorded (httpx.TapAttempt). The response
-// copy is its own buffer, grown by hand so that every byte it allocates is
-// booked against the account first; no room ends the copy for good.
+// copy is a list of chunks (copyChunk) that grows by a chunk at a time, each
+// booked against the account before it is allocated and never copied again:
+// a long stream's copy holds no more than the account granted it, and its
+// growth neither copies what it holds nor leaves an old buffer behind. No
+// room ends the copy for good.
 //
 // Write and Done take the attempt's lock: a caller may close a body from
 // another goroutine than the one reading it (a stream ended from outside),
@@ -445,6 +466,7 @@ func (a *tapAttempt) finish() {
 		a.r.account.give(a.row.booked)
 		a.row.booked = 0
 		a.row.req, a.row.resp, a.row.headers, a.row.sent = nil, nil, nil, nil
+		a.row.respLen, a.row.respCap = 0, 0
 		a.r.cnt.teeOffMemory.Add(1)
 		a.r.warnLoss("call archive: memory account full, attempt not recorded", a.row.call.Pipeline)
 		return
@@ -461,35 +483,66 @@ func pairBytes(h [][2]string) int64 {
 	return n
 }
 
-// Write copies p into the response buffer, or nothing once the account had
-// no room. It never fails and never blocks.
+// The chunks of a response copy: the first holds minChunk bytes, each next
+// one as many as the copy holds already (the copy's room at most doubles, as
+// a doubling buffer's would), between minChunk and maxChunk — and more than
+// that only for a write that needs it, up to maxChunk. The unused room of a
+// copy is less than its last chunk: under maxChunk, and under what the copy
+// holds. A chunk is allocated once and never copied: a copy grows without a
+// second buffer beside it and without moving what it holds.
+const (
+	minChunk = 4 << 10
+	maxChunk = 1 << 20
+)
+
+// Write copies p into the response copy, or nothing once the account had no
+// room. It never fails and never blocks. A chunk is booked before it is
+// allocated; one that finds no room switches the copy off for good and gives
+// back every chunk it held (the row is written without its response and with
+// response_complete = false).
 func (a *tapAttempt) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.teeOff || a.done || a.lost {
 		return len(p), nil
 	}
-	buf := a.row.resp
-	if need := len(buf) + len(p); need > cap(buf) {
-		newCap := max(2*cap(buf), need, 4096)
-		grow := int64(newCap - cap(buf))
-		if !a.r.account.take(grow) {
-			a.teeOff = true
-			a.r.account.give(int64(cap(buf)))
-			a.row.booked -= int64(cap(buf))
-			a.row.resp = nil
-			a.row.teeOff = true
-			a.r.cnt.teeOffMemory.Add(1)
-			a.r.warnLoss("call archive: memory account full, response copy stopped", a.row.call.Pipeline)
+	for rest := p; len(rest) > 0; {
+		if n := len(a.row.resp); n > 0 {
+			last := a.row.resp[n-1]
+			if room := cap(last) - len(last); room > 0 {
+				k := min(room, len(rest))
+				a.row.resp[n-1] = append(last, rest[:k]...)
+				a.row.respLen += k
+				rest = rest[k:]
+				continue
+			}
+		}
+		size := min(max(a.row.respCap, len(rest), minChunk), maxChunk)
+		if h := a.r.hooks.beforeChunk; h != nil {
+			h()
+		}
+		if !a.r.account.take(int64(size)) {
+			a.stopCopy()
 			return len(p), nil
 		}
-		a.row.booked += grow
-		nb := make([]byte, len(buf), newCap)
-		copy(nb, buf)
-		buf = nb
+		a.row.booked += int64(size)
+		a.row.respCap += size
+		a.row.resp = append(a.row.resp, make([]byte, 0, size))
 	}
-	a.row.resp = append(buf, p...)
 	return len(p), nil
+}
+
+// stopCopy switches the response copy off for good: the chunks go back to
+// the account, the row keeps its request and headers and says its response
+// is not whole. Under a.mu.
+func (a *tapAttempt) stopCopy() {
+	a.teeOff = true
+	a.r.account.give(int64(a.row.respCap))
+	a.row.booked -= int64(a.row.respCap)
+	a.row.resp, a.row.respLen, a.row.respCap = nil, 0, 0
+	a.row.teeOff = true
+	a.r.cnt.teeOffMemory.Add(1)
+	a.r.warnLoss("call archive: memory account full, response copy stopped", a.row.call.Pipeline)
 }
 
 func (a *tapAttempt) Done(read int64, complete bool) {
@@ -500,7 +553,7 @@ func (a *tapAttempt) Done(read int64, complete bool) {
 	}
 	a.done = true
 	a.row.dur = a.r.now().Sub(a.row.start)
-	a.row.complete = complete && !a.teeOff && int64(len(a.row.resp)) == read
+	a.row.complete = complete && !a.teeOff && int64(a.row.respLen) == read
 	a.finish()
 }
 
@@ -525,6 +578,9 @@ func (r *Recorder) warnLoss(msg, pipeline string) {
 type account struct {
 	used  atomic.Int64
 	limit int64
+	// afterLoad is a test seam between take's read of used and its
+	// compare-and-swap (nil in production).
+	afterLoad func()
 }
 
 func (a *account) take(n int64) bool {
@@ -533,6 +589,9 @@ func (a *account) take(n int64) bool {
 	}
 	for {
 		u := a.used.Load()
+		if a.afterLoad != nil {
+			a.afterLoad()
+		}
 		if u+n > a.limit {
 			return false
 		}
@@ -540,6 +599,13 @@ func (a *account) take(n int64) bool {
 			return true
 		}
 	}
+}
+
+// hooks are the recorder's test seams.
+type hooks struct {
+	// beforeChunk runs in Write before a chunk of the response copy is
+	// booked, under the attempt's lock.
+	beforeChunk func()
 }
 
 func (a *account) give(n int64) {
