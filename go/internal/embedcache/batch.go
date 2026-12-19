@@ -38,7 +38,7 @@ func EmbedBatchOn(ctx context.Context, b *backends.Backend, role string, texts [
 	bb.Model = bb.ModelFor(role).Model
 	waitMs := leases[0].WaitDur().Milliseconds()
 	start := time.Now()
-	vecs, ptoks, werr := embed.EmbedBatch(run, bb, texts, prefix)
+	vecs, ptoks, werr := embed.EmbedBatch(archiveAttempt(ctx, run, &bb, 0, prefix), bb, texts, prefix)
 	elapsed := time.Since(start).Milliseconds()
 	if werr == nil {
 		if ptoks > 0 {

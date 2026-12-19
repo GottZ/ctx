@@ -70,6 +70,7 @@ func TestDreamLoopSkipsBoundTenantWithEmptyWindow(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow("http://dream.example", "dream-model")})
 	s := NewScheduler(deadPool(t), config.NewStore(base), bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 
 	const switchAt, stopAt = 8, 20
 	var calls atomic.Int64

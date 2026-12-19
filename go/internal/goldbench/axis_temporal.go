@@ -36,9 +36,17 @@ func axisTemporalBlock() axisDef {
 				return nil, fmt.Errorf("goldbench: temporal-block %s: block_created: %w", c.ID, err)
 			}
 			bi := &dream.BlockInfo{Title: in.Title, Content: in.Content, CreatedAt: created}
+			user := dream.BenchBuildTemporalReviewPrompt(bi)
+			if user == "" {
+				// ValidateTemporal fragt nichts, wenn der Prompt den ganzen
+				// Titel und den Inhalt bis zu seiner Kappe nicht zeigen kann
+				// (#733, zweite Prüfung von #743): kein Request, der Fall
+				// findet kein Datum.
+				return []ChatRequest{}, nil
+			}
 			return []ChatRequest{{
 				System: dream.BenchTemporalValidationPrompt(),
-				User:   dream.BenchBuildTemporalReviewPrompt(bi),
+				User:   user,
 				// Sampling wie validate_temporal.go:114-124 (0.1 / NumPredict 1000).
 				Opts: SamplingOpts{Temperature: 0.1, MaxTokens: 1000},
 			}}, nil

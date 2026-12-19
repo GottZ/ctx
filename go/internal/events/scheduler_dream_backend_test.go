@@ -44,6 +44,7 @@ func TestDreamLoopReportsAMissingDreamBackendOncePerChange(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{}) // a new installation: no backend at all
 	s := NewScheduler(deadPool(t), config.NewStore(base), bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 
 	// Iterations 1–6: no backend; 7–10: a dream backend serves; 11–16: gone
 	// again (a disable profile, a deleted row — the same empty chain).
@@ -187,6 +188,7 @@ func TestDreamGateAsksTheWindowFirst(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{})
 	s := NewScheduler(deadPool(t), config.NewStore(base), bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 	var cycles atomic.Int64
 	s.runCycle = func(_ context.Context, _ *pgxpool.Pool, _ *dream.Router, _ llm.Options, _ dream.BackoffConfig, _ []string, _ dream.Throttle) (int, error) {
 		cycles.Add(1)
@@ -233,6 +235,7 @@ func TestDreamLoopForgetsTenantsThatLeftTheList(t *testing.T) {
 			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}, Priority: 100, Enabled: false},
 	})
 	s := NewScheduler(deadPool(t), config.NewStore(base), bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 	s.runCycle = func(_ context.Context, _ *pgxpool.Pool, _ *dream.Router, _ llm.Options, _ dream.BackoffConfig, _ []string, _ dream.Throttle) (int, error) {
 		return 0, nil
 	}

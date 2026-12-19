@@ -419,7 +419,7 @@ func TestSearchSensitivityCeilingOwnerFloor(t *testing.T) {
 		pool := h.pool
 		t.Cleanup(func() {
 			_, _ = pool.Exec(context.Background(),
-				`DELETE FROM context_settings WHERE key = $1 AND scope = 'private'`, scopeFloorSettingKey)
+				`DELETE FROM context_settings WHERE key = $1 AND scope = 'private'`, settings.ScopeFloorKey)
 		})
 	}
 	t.Run("caller_floor_applies_from_the_resolved_generation", func(t *testing.T) {

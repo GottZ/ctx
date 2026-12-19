@@ -228,3 +228,24 @@ func TestTheAnchorReadsHoldTheSizeTheLookupHeld(t *testing.T) {
 		}
 	})
 }
+
+// #680 layer 3: the block a space check sends carries its scope, read with
+// its text, so the call archive's row of the check names the block's scope.
+func TestTheAnchorReadsNameTheBlocksScope(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	id := insertStoredBlock(t, pool, "anchor-scoped", "internal", "anchor-scope-x", time.Hour)
+	full := &backends.Backend{Name: "embed-full", Trust: backends.TrustFull}
+	other := &backends.Backend{Name: "embed-full-2", Trust: backends.TrustFull}
+	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, true, full, nil, nil)
+	if err != nil || a == nil || a.BlockID != id || a.Scope != "anchor-scope-x" {
+		t.Errorf("FindAnchor = %+v, %v; want block %s in scope anchor-scope-x", a, err, id)
+	}
+	blk, err := embedmigration.FindSharedBlock(ctx, pool, full, other, nil)
+	if err != nil || blk == nil || blk.BlockID != id || blk.Scope != "anchor-scope-x" {
+		t.Errorf("FindSharedBlock = %+v, %v; want block %s in scope anchor-scope-x", blk, err, id)
+	}
+}

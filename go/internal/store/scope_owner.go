@@ -23,6 +23,22 @@ type ScopeOwnerConfig struct {
 	RowScopes []string
 }
 
+// scopeOwnerConfigsSQL is ScopeOwnerConfigs' statement: $1 the scopes asked
+// for, $2 the default tenant, $3 the _global scope, $4 the key.
+const scopeOwnerConfigsSQL = `SELECT t.scopes,
+		        CASE WHEN t.tenant_id = $2::uuid THEN $3
+		             ELSE (SELECT min(o.scope) FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id)
+		        END,
+		        ARRAY(SELECT r.scope
+		                FROM context_settings r
+		               WHERE r.key = $4
+		                 AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id))
+		               ORDER BY r.scope)
+		   FROM (SELECT ts.tenant_id, array_agg(ts.scope) AS scopes
+		           FROM context_tenant_scopes ts
+		          WHERE ts.scope = ANY($1::text[])
+		          GROUP BY ts.tenant_id) t`
+
 // ScopeOwnerConfigs maps each of scopes that a tenant owns
 // (context_tenant_scopes, one scope = one tenant) to the configuration of
 // that tenant: the scope its configuration resolves under in the background
@@ -35,34 +51,27 @@ type ScopeOwnerConfig struct {
 // absent from the map: its blocks resolve under _global, as the scheduler's
 // unbounded legacy pass does.
 //
-// The callers are the query path's embed backfill (issue #253) and the
-// annotation of its candidates, which apply the sensitivity floor of the
-// tenant that owns a block, not only the one of the tenant whose request
-// triggered them, and that floor is every row the tenant keeps on the key,
-// not only the one at its configuration scope. One statement, grouped per
-// owning tenant: the result is the size of the scopes asked for plus, per
-// owner, its scopes that hold a row (each tenant's scopes capped by its
-// max_scopes). An empty scopes list reads nothing.
+// The callers are the owner fold of package settings (settings.OwnerFloor,
+// settings.OwnerAuditMin): the query path's embed backfill (issue #253) and
+// the annotation of its candidates, and the background (issue #750), which
+// apply the floor of the tenant that owns a block, and that floor is every
+// row the tenant keeps on the key, not only the one at its configuration
+// scope. One statement, grouped per owning tenant: the result is the size of
+// the scopes asked for plus, per owner, its scopes that hold a row (each
+// tenant's scopes capped by its max_scopes). An empty scopes list reads
+// nothing.
+//
+// The rows of an owner are read with one array search on the unique index
+// of context_settings (key, scope) over the owner's scope list, not with a
+// probe of that index per scope of the owner (issue #750: a third of the
+// buffers for a reader of scopes of many tenants, at the same answer;
+// TestScopeOwnerConfigsReadsTheRowsByOneArraySearch).
 func ScopeOwnerConfigs(ctx context.Context, db pgxdb.Querier, key string, scopes []string) (map[string]ScopeOwnerConfig, error) {
 	out := make(map[string]ScopeOwnerConfig, len(scopes))
 	if len(scopes) == 0 {
 		return out, nil
 	}
-	rows, err := db.Query(ctx,
-		`SELECT t.scopes,
-		        CASE WHEN t.tenant_id = $2::uuid THEN $3
-		             ELSE (SELECT min(o.scope) FROM context_tenant_scopes o WHERE o.tenant_id = t.tenant_id)
-		        END,
-		        ARRAY(SELECT r.scope
-		                FROM context_tenant_scopes o
-		                JOIN context_settings r ON r.key = $4 AND r.scope = o.scope
-		               WHERE o.tenant_id = t.tenant_id
-		               ORDER BY r.scope)
-		   FROM (SELECT ts.tenant_id, array_agg(ts.scope) AS scopes
-		           FROM context_tenant_scopes ts
-		          WHERE ts.scope = ANY($1::text[])
-		          GROUP BY ts.tenant_id) t`,
-		scopes, DefaultTenantID, GlobalScope, key)
+	rows, err := db.Query(ctx, scopeOwnerConfigsSQL, scopes, DefaultTenantID, GlobalScope, key)
 	if err != nil {
 		return nil, fmt.Errorf("store: scope owner configs: %w", err)
 	}

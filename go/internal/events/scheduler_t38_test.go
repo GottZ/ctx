@@ -69,6 +69,7 @@ func captureDreamWindow(t *testing.T, base *config.Config, bt backgroundTenant, 
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow("http://dream.example", "dream-model")})
 	s := NewScheduler(deadPool(t), st, bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 	s.backgroundTenantsFn = func(context.Context) []backgroundTenant { return []backgroundTenant{bt} }
 
 	got := make(chan []string, 1)

@@ -39,9 +39,9 @@ func TemporalSystemForTest(now time.Time) string {
 
 // RenderSynthesisForTest renders a synthesis prompt with the body of
 // settings' prompt version from archived inputs (buildPromptWith, #680).
-func RenderSynthesisForTest(s SynthesisSettings, nonce string, now time.Time, query string, sources []Source, rooms []int, dates []TemporalDate, cut int) (system, user string) {
+func RenderSynthesisForTest(s SynthesisSettings, nonce string, now time.Time, query string, sources []Source, keeps []int, dates []TemporalDate, cut int) (system, user string) {
 	body, _ := selectSystemPrompt(s)
-	return buildPromptWith(synthesisVariant{body: body}, nonce, now, query, sources, rooms, dates, cut)
+	return buildPromptWith(synthesisVariant{body: body}, nonce, now, query, sources, keeps, dates, cut)
 }
 
 // ClassifyPromptForTest is the audit question's prompt (classifySystemPrompt

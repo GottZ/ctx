@@ -94,7 +94,7 @@ func TestAuditDecisionTable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := auditTestScheduler(tc.answers)
 			blk := auditBlockFixture()
-			sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg(), blk, true)
+			sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, blk, true)
 			if abort != tc.wantAbort {
 				t.Fatalf("abort = %v, want %v", abort, tc.wantAbort)
 			}
@@ -123,7 +123,7 @@ func TestAuditCredentialsSkipsPersonalQuestion(t *testing.T) {
 		llm.QuestionCredentials: {val: true},
 		llm.QuestionPersonal:    {err: errors.New("must not be asked")},
 	})
-	sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg(), auditBlockFixture(), true)
+	sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, auditBlockFixture(), true)
 	if abort {
 		t.Fatal("credentials-ja aborted — the personal question must be skipped, not asked")
 	}
