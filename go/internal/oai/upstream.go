@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,10 +47,41 @@ const (
 )
 
 // failedAttempt is one failed wire attempt as the route saw it: the row and
-// the raw error (the walker returns only the last, wrapped).
+// the raw error (the walker returns one of them, wrapped: walkAnswer). lo
+// and hi are the inputs [lo, hi) of the embeddings block that failed.
 type failedAttempt struct {
-	b   *backends.Backend
-	err error
+	b      *backends.Backend
+	err    error
+	lo, hi int
+}
+
+// walkAnswer is the failed attempt whose answer a failed walk gives and the
+// failed attempts that answer reads (its Retry-After, the loop check), as
+// llm.WalkChain names them (#732): after the failure of a row that could
+// still take the prompt (llm.ExhaustedError) that failure, read against the
+// failures of such rows only; any other walk error answers by the attempt
+// whose error it carries — a refusal of the prompt is the refusing
+// attempt's own — else by the last attempt, read against all of them.
+// Attempts are matched by their error's identity: the walker holds the very
+// value the attempt returned.
+func walkAnswer(err error, last failedAttempt, failed []failedAttempt) (failedAttempt, []failedAttempt) {
+	if ee, ok := errors.AsType[*llm.ExhaustedError](err); ok {
+		var open []failedAttempt
+		for _, f := range failed {
+			if slices.ContainsFunc(ee.OpenFailures, func(e error) bool { return errors.Is(e, f.err) }) {
+				open = append(open, f)
+			}
+		}
+		if len(open) > 0 {
+			failed = open
+		}
+	}
+	for i := len(failed) - 1; i >= 0; i-- {
+		if errors.Is(err, failed[i].err) {
+			return failed[i], failed
+		}
+	}
+	return last, failed
 }
 
 // attemptAnswer is the client answer of a failed walk.

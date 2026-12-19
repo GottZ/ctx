@@ -131,13 +131,14 @@ func peerChainRow(name string, numCtx int) backends.Backend {
 // failed for another reason — busy, a 5xx, a dead connection — or that the
 // busy rule left out may take the prompt on a retry: the walk then ends as
 // one that ran out of rows (the busy refusal after a busy answer, else the
-// last attempt's error), never with a refusal of the prompt (#726 review).
+// failure of that row), never with a refusal of the prompt (#726 review,
+// #732).
 func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 	type want int
 	const (
 		wantOver  want = iota // ErrPromptOverWindow
 		wantBusy              // the peer-busy refusal (an admission error)
-		want503               // the last attempt's 503, wrapped
+		want503               // the 503 of the failed open row, wrapped
 		want400               // the refusal of the row that set the floor
 	)
 	busy := ptStep{err: busyPeerAnswer(4 * time.Second)}
@@ -165,6 +166,14 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 			map[string]ptStep{"open": {status: 400}}, []string{"open"}, wantOver},
 		{"a row of unknown window that does not know the model", overWindowRules(), []backends.Backend{ptChainRow("open", 0), ptChainRow("small", 1000)},
 			map[string]ptStep{"open": {status: 404}}, []string{"open"}, wantOver},
+		// A far row behind a busy peer is not asked (the busy rule): the walk
+		// answers for the busy answer that kept it out, also when the window
+		// rules the busy peer out. Asked before the peer, its own failure is
+		// the answer (#732: the order decides whether the row is asked).
+		{"a far row left out behind a busy row the window rules out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), ptChainRow("far", 0), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy, "far": {status: 503}}, []string{"peer"}, wantBusy},
+		{"the same far row asked before the busy row", overWindowRules(), []backends.Backend{ptChainRow("far", 0), peerChainRow("peer", 500), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy, "far": {status: 503}}, []string{"far", "peer"}, want503},
 		{"a row the busy rule left out and the check rules out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), ptChainRow("smallfar", 2000), peerChainRow("small", 1000)},
 			map[string]ptStep{"peer": busy}, []string{"peer"}, wantOver},
 		{"a row without a model for the role", overWindowRules(), []backends.Backend{ptChainRow("narrow", 500), {Name: "other", Host: "http://other.invalid:1", ModelMap: map[string]backends.ModelSpec{"embed": {Model: "e"}}}, ptChainRow("small", 1000)},
@@ -172,8 +181,10 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 		// A refusal ends the walk (K27).
 		{"K27: a busy peer of unknown window before the refusal", k27, []backends.Backend{peerChainRow("peer", 0), peerChainRow("spark", 262144), ptChainRow("cpu", 98304)},
 			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"peer", "spark"}, wantBusy},
+		// The refusal is no answer while a larger row that may take the
+		// prompt failed for another reason (#732 point 6).
 		{"K27: a failed row of a larger window before the refusal", k27, []backends.Backend{ptChainRow("wide", 500000), ptChainRow("spark", 262144)},
-			map[string]ptStep{"wide": {status: 503}, "spark": {status: 400}}, []string{"wide", "spark"}, want400},
+			map[string]ptStep{"wide": {status: 503}, "spark": {status: 400}}, []string{"wide", "spark"}, want503},
 		{"K27: a busy peer the floor rules out", k27, []backends.Backend{peerChainRow("peer", 100000), peerChainRow("spark", 262144)},
 			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"peer", "spark"}, want400},
 	}
@@ -191,8 +202,12 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 					t.Fatalf("err = %v, want ErrPromptOverWindow: no row of the chain can take the prompt", err)
 				}
 			case wantBusy:
-				if !peerBusy || over {
+				var rej *dispatch.RejectionError
+				if !peerBusy || over || !errors.As(err, &rej) {
 					t.Fatalf("err = %v, want the peer-busy refusal: the busy row may take the prompt once it has room", err)
+				}
+				if rej.RetryAfter != 4*time.Second {
+					t.Fatalf("Retry-After %s, want the busy answer's 4s", rej.RetryAfter)
 				}
 			case want503:
 				if over || !errors.As(err, &se) || se.Code != 503 {
