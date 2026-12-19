@@ -756,3 +756,25 @@ def test_each_guard_against_a_document_the_parser_cannot_read_holds_on_its_own(t
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_NESTED)]
     (home / "config.yaml").write_text("\tx: [[1]]\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("form", ["130 KiB of comments", "25 000 values", "1 100 values"])
+def test_the_timer_reads_a_config_beyond_what_a_turn_may_load_as_4_2_5_read_it(world, form):
+    """The class review of 4.2.6 (executed): the timer's reader took the bounds of what a member's turn may load (128
+    KiB, 20 000 values together, 1 000 in config.yaml), so a member's config.yaml of 130 KiB or 25 000 values counted as
+    a lost second line and the timer withdrew the server; 4.2.5 read it. Those bounds are the check's: it refuses such a
+    profile, and members' messages are refused with it, while Hermes still reads the file and the plugin's copy there.
+    The timer reads it as 4.2.5 did (up to 1 MiB, 100 000 values with aliases written out). Red on 4.2.6 before the
+    class review: "too much to read", "too many values for one turn"."""
+    from dsp.managed import withdraw
+
+    home = world.home("members")
+    path = home / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    extra = {"130 KiB of comments": "# " + "x" * (130 << 10) + "\n",
+             "25 000 values": "x_values: [" + ", ".join(["v"] * 25_000) + "]\n",
+             "1 100 values": "x_values: [" + ", ".join(["v"] * 1_100) + "]\n"}[form]
+    path.write_text(text + extra, encoding="utf-8")
+    assert hermes_api.home_unreadable(home), "the check refuses it"
+    assert hermes_api.config_unreadable(home) == []
+    assert withdraw.lost_second_line("members", world.root) is None

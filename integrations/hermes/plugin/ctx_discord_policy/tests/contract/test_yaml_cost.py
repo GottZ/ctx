@@ -77,21 +77,28 @@ def _values(text: str) -> int:
     return count
 
 
-def _seconds(load, text: str) -> float:
-    """The shortest of three loads of ``text``, one where it took a second or more (a load that raises counts as well:
-    Hermes' load fails then, after that time)."""
-    best = None
-    for _ in range(3):
-        started = time.perf_counter()
-        try:
-            load(text)
-        except Exception:  # noqa: BLE001 -- the cost of a load that fails is a cost too
-            pass
-        took = time.perf_counter() - started
-        best = took if best is None else min(best, took)
-        if best >= 1.0:
+def _once(load, text: str) -> float:
+    started = time.perf_counter()
+    try:
+        load(text)
+    except Exception:  # noqa: BLE001 -- the cost of a load that fails is a cost too
+        pass
+    return time.perf_counter() - started
+
+
+def _growth(load, small: str, large: str, runs: int = 5) -> tuple[float, float]:
+    """``(the shortest load of small, the shortest load of large)`` of ``runs`` each, taken in turns (a busy moment of
+    the host lands on both sizes alike, and the shortest of each is the load's own time); the large one stops early
+    where it took a second or more."""
+    best_small = best_large = None
+    for _ in range(runs):
+        took = _once(load, small)
+        best_small = took if best_small is None else min(best_small, took)
+        took = _once(load, large)
+        best_large = took if best_large is None else min(best_large, took)
+        if best_large >= 1.0:
             break
-    return best
+    return best_small, best_large
 
 
 def _loaders():
@@ -105,17 +112,21 @@ def _loaders():
     return {"hermes": hermes_yaml.safe_load, "pure": pure}
 
 
-# Two sizes 16 times apart, the larger within what the look lets Hermes load in a turn (HOME_TURN_BYTES, 128 KiB): a
-# load whose time is linear in the size takes about 16 times as long at the larger one, one that is quadratic about 256
-# times. The bound sits between (16 ** 1.4), far enough from both for a loaded runner.
-SMALL, LARGE = 7 * KIB + 512, 120 * KIB
-GROWTH = 48
+# Two sizes 8 times apart, the larger within what the look lets Hermes load in a turn (HOME_TURN_BYTES, 128 KiB): a
+# load whose time is linear in the size takes about 8 times as long at the larger one, one that is quadratic about 64
+# times. The bound sits between (8 ** 1.5). The smaller size is 15 KiB, not 7.5: the class review of 4.2.6 saw a load
+# of 7.5 KiB take 5 ms, and one slow run of the larger size under load failed a linear form (``comment``, 58 times);
+# each size is now the shortest of five loads taken in turns, the smaller one counted as at least 3 ms, and a form over
+# the bound is measured once more before it counts.
+SMALL, LARGE = 15 * KIB, 120 * KIB
+GROWTH = 22
+FLOOR = 0.003
 
 
 def test_red_no_yaml_document_the_look_passes_costs_hermes_loader_more_than_its_size(api, tmp_path):
-    """Each form of the family at 7.5 KiB and at 120 KiB, placed where Hermes reads it in every routed turn
+    """Each form of the family at 15 KiB and at 120 KiB, placed where Hermes reads it in every routed turn
     (``status_phrases.yaml``): where the look passes both, the time of each loader (Hermes' ``safe_load``, ruamel's pure
-    parser alone) at the larger size stays within 48 times its time at the smaller one (linear: 16 times). A form whose
+    parser alone) at the larger size stays within 22 times its time at the smaller one (linear: 8 times). A form whose
     cost grows faster than its size stands out by far: on 4.2.5 the look passed 512 KiB of ``1:00:00…``, which took
     Hermes' loader about 16 s. Red on 4.2.5: the sexagesimal integers in every spelling, int keys of one hash."""
     loaders = _loaders()
@@ -131,8 +142,11 @@ def test_red_no_yaml_document_the_look_passes_costs_hermes_loader_more_than_its_
         if not passed:
             continue                         # refused by the look: Hermes is never asked to load it for a member
         for name, load in loaders.items():
-            before, after = _seconds(load, small[form]), _seconds(load, large[form])
-            if after > GROWTH * max(before, 0.002):
+            before, after = _growth(load, small[form], large[form])
+            if after > GROWTH * max(before, FLOOR):
+                again = _growth(load, small[form], large[form])           # once more: a busy host, not the form?
+                before, after = min(before, again[0]), min(after, again[1])
+            if after > GROWTH * max(before, FLOOR):
                 over.append((form, name, round(before, 4), round(after, 3)))
     assert not over, over
 
@@ -263,3 +277,115 @@ def test_red_a_dotenv_whose_values_grow_as_hermes_fills_them_in_is_named(api, tm
     assert [path.name for path, _what in api.home_unreadable(home)] == [".env"]
     (home / ".env").write_text("A=x # " + "${B}" * 9 + "\n", encoding="utf-8")
     assert api.home_unreadable(home) == []
+
+
+# ── the class review of 4.2.6 ─────────────────────────────────────────────────────────────────────────────────
+
+def _aliases_of_an_earlier_document(n: int) -> str:
+    head = "a: &a {" + ", ".join(f"{i}: 0" for i in range(800)) + "}\nb: &b [" + ", ".join(["*a"] * 60) + "]\n"
+    return head + "--- *b\n" * max(0, (n - len(head)) // 7)
+
+
+def _anchors_of_each_document(n: int) -> str:
+    doc = "a: &a {" + ", ".join(f"{i}: 0" for i in range(300)) + "}\nb: [" + ", ".join(["*a"] * 60) + "]\n---\n"
+    return doc * max(1, n // len(doc))
+
+
+def _a_mapping_merged_again_and_again(n: int) -> str:
+    head = "a: &a {" + ", ".join(f"k{i}: {i}" for i in range(40)) + "}\nl:\n"
+    return head + "- {<<: *a}\n" * max(0, (n - len(head)) // 11)
+
+
+def _look_seconds(api, home, runs: int = 3) -> float:
+    best = None
+    for _ in range(runs):
+        started = time.perf_counter()
+        api.home_unreadable(home)
+        took = time.perf_counter() - started
+        best = took if best is None else min(best, took)
+    return best
+
+
+@pytest.mark.parametrize("form", ["aliases of an earlier document's anchor", "anchors of each document repeated",
+                                  "a mapping merged again and again"])
+def test_red_the_looks_own_time_with_hermes_parsers_grows_with_what_it_reads(api, tmp_path, form):
+    """The class review of 4.2.6 (executed on main): the look replayed the keys of an anchor at each alias, also of an
+    earlier document's anchor, and counted values only after the file; 127 KB at the top of a member's home took it
+    515 s (4.2.5: 1.2 s), and every member's message waited. With Hermes' two parsers (ruamel's C one and its pure one),
+    the look at 24 KiB of each form at the top of the home takes at most four times what it takes for a plain list of
+    that size, and names the file. Red on 4.2.6 before the class review: the first form."""
+    text = {"aliases of an earlier document's anchor": _aliases_of_an_earlier_document,
+            "anchors of each document repeated": _anchors_of_each_document,
+            "a mapping merged again and again": _a_mapping_merged_again_and_again}[form](24 * KIB)
+    home, plain = tmp_path / "members", tmp_path / "plain"
+    for folder, body in ((home, text), (plain, "x: [" + ", ".join(["p"] * (24 * KIB // 3)) + "]\n")):
+        folder.mkdir()
+        (folder / "x.yaml").write_text(body, encoding="utf-8")
+    took, control = _look_seconds(api, home), _look_seconds(api, plain)
+    assert took <= 4 * control + 0.05, (form, round(took, 3), round(control, 3))
+    assert [path.name for path, _what in api.home_unreadable(home)] == ["x.yaml"]
+
+
+@pytest.mark.parametrize("field", ["{minutes:>1000000000}", "{minutes:.65}", "{detail:>{minutes}}",
+                                   "{minutes:>\u0661\u0660\u0660}", "{minutes:9}", "{minutes:>64}"])
+def test_red_hermes_formats_no_locale_text_the_look_passes_beyond_its_width(api, tmp_path, monkeypatch, field):
+    """The class review of 4.2.6 (executed on main): Hermes fills in its language overlay with ``str.format``
+    (``agent/i18n.py:t``) and catches no ``MemoryError``; ``{minutes:>1000000000}`` in ``locales/en.yaml`` made the
+    progress notice of a long turn 1 GB. Where the look passes the overlay, Hermes' ``t()`` of the notice (the catalogs
+    loaded) allocates at most 1 MiB. Red on 4.2.6 before the class review: the look passed every form."""
+    import tracemalloc
+
+    from agent import i18n
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = tmp_path / "members"
+    (home / "locales").mkdir(parents=True)
+    (home / "locales" / "en.yaml").write_text(
+        "gateway:\n  progress:\n    working_heartbeat: \"" + field + " min {detail}\"\n", encoding="utf-8")
+    if api.home_unreadable(home):
+        return                               # refused by the look: Hermes is never asked to read it for a member
+    monkeypatch.setenv("HERMES_LANGUAGE", "en")
+    token = set_hermes_home_override(str(home))
+    try:
+        i18n.reset_language_cache()
+        assert field in i18n.t("gateway.progress.working_heartbeat")       # the overlay loaded, not yet formatted
+        tracemalloc.start()
+        try:
+            text = i18n.t("gateway.progress.working_heartbeat", minutes=5, detail="x")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    finally:
+        reset_hermes_home_override(token)
+        i18n.reset_language_cache()
+    assert peak <= 1 << 20 and len(text) <= 1 << 16, (peak, len(text))
+
+
+@pytest.mark.parametrize("value", ["", "x"])
+def test_red_the_dotenv_the_look_passes_costs_hermes_resolver_little(api, tmp_path, value):
+    """The class review of 4.2.6 (executed on main): Hermes fills in each line of a ``.env`` from a copy of the
+    environment and of every name before it, in time that grows with the square of the names; 19 349 names with empty
+    values (128 KiB) passed the look and took the check 138 s. The largest ``.env`` of distinct names the look passes
+    (for a ``.env`` of short names) costs Hermes' reading of the home's dotenv layers at most 0.1 s (the shortest of
+    three; 14 ms measured on two cores at 1 024 names), and one name more is named. Red on 4.2.6 before the class
+    review: the look passed 128 KiB of names."""
+    resolve = pytest.importorskip("hermes_cli.env_loader").resolve_home_dotenv
+    home = tmp_path / "members"
+    home.mkdir()
+    names = getattr(api, "HOME_ENV_NAMES", None)
+    count = names if names is not None else (128 * KIB) // len(f"A{0:x}={value}\n")
+    lines = "".join(f"A{i:x}={value}\n" for i in range(count))
+    while len(lines.encode()) > api.SMALL_FILE_LIMIT:
+        lines = lines[: len(lines) // 2]
+    (home / ".env").write_text(lines, encoding="utf-8")
+    if api.home_unreadable(home):
+        pytest.fail("the look refuses the largest .env it is to pass")
+    best = None
+    for _ in range(3):
+        started = time.perf_counter()
+        resolve(home)
+        took = time.perf_counter() - started
+        best = took if best is None else min(best, took)
+    assert best <= 0.1, (count, round(best, 3))
+    (home / ".env").write_text(lines + f"B={value}\n", encoding="utf-8")
+    assert api.home_unreadable(home), "one name more passes"

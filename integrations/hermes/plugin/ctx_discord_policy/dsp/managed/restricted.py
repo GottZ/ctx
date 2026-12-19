@@ -438,6 +438,12 @@ def _unread_config_text(home: Optional[Path]) -> str:
             "tools")
 
 
+# Said of config.yaml where the preview judges the file the plugin is about to write: the plugin names every skill of the
+# profile twice there (``skills.disabled`` and ``skills.platform_disabled.discord``), about two values a skill.
+PREPARED_NOTE = (" (as the plugin would write it: it names each of the profile's skills twice there, to keep them off "
+                 "for members, so a profile with many skills passes this bound only with fewer skills)")
+
+
 def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (),
           prepared: bool = False) -> ProfileCheck:
     """The rules above for profile ``name`` as it is now; with ``prepared``, as it would be once the plugin has
@@ -459,6 +465,12 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
         config, changed, why = _as_prepared(name, home)
         if why:
             return ProfileCheck(name, (why,))
+        if changed and config is not None:
+            # the bounds of the look on the file as the apply will write it, which its check after the write applies
+            blocked = [_blocked_text(path, what, "") + (PREPARED_NOTE if path == hermes_api.config_path(home) else "")
+                       for path, what in hermes_api.prepared_unreadable(home, config)]
+            if blocked:
+                return ProfileCheck(name, tuple(blocked))
     state = workspace.inspect(home)[0]
     return check_with_config(name, home, config, unlocked=unlocked, pending=prepared and changed,
                              workspace_pending=prepared and state == workspace.MISSING,
@@ -594,6 +606,20 @@ def _blocked_text_of(path: Path, what: str, reading: str) -> str:
                 f"lines before it), or, a config.yaml, more than {hermes_api.HOME_CONFIG_REFS} such references: Hermes "
                 f"fills them in each time it reads the file{reading}, so the profile cannot be checked; write the "
                 "values out")
+    if what == hermes_api.ENV_NAMES:
+        return (f"{shown} is where .env and .op.env set more than {hermes_api.HOME_ENV_NAMES} names together (an empty "
+                f"value counts): Hermes fills in each line from a copy of every name before it, in time that grows with "
+                f"the square of the names, each time it reads the file{reading}, so the profile cannot be checked; take "
+                "out the names a member profile does not need")
+    if what == hermes_api.WIDE:
+        return (f"{shown} holds a text whose format field asks for a width or precision above "
+                f"{hermes_api.HOME_FORMAT_WIDTH}, or for one from another field: Hermes fills in its language overlay "
+                f"with str.format and allocates what a field asks for{reading}, so the profile cannot be checked; "
+                "write the field without such a width")
+    if what == hermes_api.HELD:
+        return (f"{shown} is {what} (a lock Hermes takes there without a time limit, or a lease that holds Hermes' "
+                f"open): Hermes waits for it when it reads the profile's home{reading}, so the profile cannot be "
+                "checked; end the process that holds it")
     if what == hermes_api.TURN_VALUES:
         return (f"{shown} is where the YAML Hermes loads in every member's turn (config.yaml, status phrases, locales, "
                 f"skins and the other YAML at the top of the home) passes {hermes_api.HOME_TURN_VALUES} values "

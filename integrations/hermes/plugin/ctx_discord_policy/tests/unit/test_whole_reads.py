@@ -16,6 +16,7 @@ import os
 import shutil
 import socket
 import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -33,7 +34,12 @@ STATE = {".managed": MIB, "models_dev_cache.json": 16 * MIB, "models_dev_cache.e
          "bot-desktop/sandbox.json": MIB, "cache/plugin-catalog.json": 16 * MIB,
          "cache/prompt_cache_routes.json": MIB, "cache/local_endpoint_probes.json": MIB,
          "cache/image_token_costs.json": MIB, "cache/tool_discovery_cache.json": MIB,
-         "cache/model_metadata_of_a_later_release.json": MIB, ".skills_prompt_snapshot.json": MIB}
+         "cache/model_metadata_of_a_later_release.json": MIB, ".skills_prompt_snapshot.json": MIB,
+         # what the gateway reads whole in a member's dispatch (the class review of 4.2.6, recorded on Hermes' own
+         # dispatch path by tests/contract/test_dispatch_reads.py)
+         "runtime/active_sessions.json": MIB, "state/rich_sent_index.json": MIB, "log_hash_salt": MIB, "ESTOP": MIB,
+         "cache/left-core-notices.jsonl": MIB, "rate_limits/nous.json": MIB, "sessions/sessions.json": MIB,
+         "skills/SKILL.md": MIB}
 
 
 def _spoil(path, spoil: str, limit: int) -> str:
@@ -98,13 +104,15 @@ def test_a_fifo_or_device_among_hermes_state_is_named_by_any_name(world, where):
 
 
 def test_what_hermes_keeps_there_and_does_not_read_whole_passes(world):
-    """A socket (the desktop's ``rfb.sock``; an open of one fails at once), folders, a log that grows, a notice log of
-    JSON lines and the shared metrics database (SQLite reads it in pages) are no findings by their size. Holds on
-    4.2.5 too."""
+    """A socket (the desktop's ``rfb.sock``; an open of one fails at once), folders, logs that grow, the session
+    database with its WAL and the shared metrics database (SQLite reads them in pages) are no findings by their size.
+    (The notice log of plugins that left the core, ``cache/left-core-notices.jsonl``, was here until the class review of
+    4.2.6: Hermes reads it whole, recorded on its dispatch path.) Holds on 4.2.5 too."""
     home = world.home("members")
-    for folder in ("cache/scratch", "bot-desktop/xdg", "telemetry/shared_metrics"):
-        (home / folder).mkdir(parents=True)
-    for where in ("bot-desktop/launcher.log", "cache/left-core-notices.jsonl", "telemetry/shared_metrics/metrics.sqlite3"):
+    for folder in ("cache/scratch", "bot-desktop/xdg", "telemetry/shared_metrics", "logs"):
+        (home / folder).mkdir(parents=True, exist_ok=True)
+    for where in ("bot-desktop/launcher.log", "logs/agent.log", "state.db", "state.db-wal",
+                  "telemetry/shared_metrics/metrics.sqlite3"):
         with open(home / where, "wb") as out:
             out.truncate(2 * MIB)
     short = Path(tempfile.mkdtemp(prefix="dsp-"))   # a socket's path must be short: bound here, linked from the home
@@ -537,3 +545,176 @@ def test_a_config_yaml_with_many_references_is_named_and_a_few_pass(world):
     found = hermes_api.home_unreadable(home)
     assert [named for named, _what in found] == [path], found        # on 4.2.5: []
     assert found[0][1] == hermes_api.GROWS
+
+
+# ── the class review of 4.2.6 ─────────────────────────────────────────────────────────────────────────────────
+
+def _aliases_of_an_earlier_document(n: int) -> str:
+    """The class review's file (executed on main: 127 KB took the look 515 s, 4.2.5 1.2 s): an anchor of 800 number
+    keys, one of 60 aliases of it, and as many documents ``--- *b`` as the bytes hold."""
+    head = "a: &a {" + ", ".join(f"{i}: 0" for i in range(800)) + "}\nb: &b [" + ", ".join(["*a"] * 60) + "]\n"
+    return head + "--- *b\n" * max(0, (n - len(head)) // 7)
+
+
+def _anchors_of_each_document(n: int) -> str:
+    doc = "a: &a {" + ", ".join(f"{i}: 0" for i in range(300)) + "}\nb: [" + ", ".join(["*a"] * 60) + "]\n---\n"
+    return doc * max(1, n // len(doc))
+
+
+def _a_mapping_merged_again_and_again(n: int) -> str:
+    head = "a: &a {" + ", ".join(f"k{i}: {i}" for i in range(40)) + "}\nl:\n"
+    return head + "- {<<: *a}\n" * max(0, (n - len(head)) // 11)
+
+
+def _anchors_in_anchors(n: int) -> str:
+    text = "a0: &a0 {" + ", ".join(f"{i}: 0" for i in range(60)) + "}\n"
+    level = 1
+    while len(text) < n:
+        text += f"a{level}: &a{level} [" + ", ".join([f"*a{level - 1}"] * 2) + "]\n"
+        level += 1
+    return text
+
+
+def _plain_list(n: int) -> str:
+    return "x: [" + ", ".join(["p"] * (n // 3)) + "]\n"
+
+
+_LOOK_COST_FORMS = {"aliases of an earlier document's anchor": _aliases_of_an_earlier_document,
+                    "anchors of each document repeated": _anchors_of_each_document,
+                    "a mapping merged again and again": _a_mapping_merged_again_and_again,
+                    "anchors in anchors": _anchors_in_anchors}
+
+
+def _look_seconds(home: Path, runs: int = 3) -> float:
+    best = None
+    for _ in range(runs):
+        started = time.perf_counter()
+        hermes_api.home_unreadable(home)
+        took = time.perf_counter() - started
+        best = took if best is None else min(best, took)
+    return best
+
+
+@pytest.mark.parametrize("where", ["status_phrases.yaml", "backups/config/config.yaml.good.20261219-090000"])
+@pytest.mark.parametrize("form", sorted(_LOOK_COST_FORMS))
+def test_the_looks_own_time_grows_with_what_it_reads_and_no_faster(world, where, form):
+    """The class review of 4.2.6 (executed on main): the look's own count of key hashes replayed every key of an
+    anchor at each of its aliases, also of an anchor of an earlier document, and counted the values of a file only after
+    the file: 127 KB at the top of a member's home took the look 515 s before it named the file (4.2.5: 1.2 s), and the
+    check of every member's message waited for it. The look at a file of 16 KiB in each form of aliases, where Hermes
+    reads it in a turn and as a good copy of config.yaml, takes at most four times what it takes for a plain list of the
+    same size (the shortest of three runs each), and the look still names the file where it holds more than its bounds
+    let Hermes load. Red on 4.2.6 before the class review: the first form took about 230 times as long at 13 KB."""
+    home = world.home("members")
+    plain = home.parent / "plain-control"
+    shutil.copytree(home, plain, symlinks=True)
+    path, beside = home / where, plain / where
+    for target, text in ((path, _LOOK_COST_FORMS[form](16 << 10)), (beside, _plain_list(16 << 10))):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    took, control = _look_seconds(home), _look_seconds(plain)
+    assert took <= 4 * control + 0.05, (form, round(took, 3), round(control, 3))
+    assert [named for named, _what in hermes_api.home_unreadable(home)] == [path]
+
+
+def test_keys_an_alias_merges_are_counted_each_time_it_merges_them(world):
+    """An anchored mapping of 40 keys of one hash costs nothing much once; merged into two more mappings, Hermes' loader
+    checks 120 such keys (the look counts a document's keys of one hash wherever an alias merges them: mutant M11 of the
+    class review, which dropped that count, passed every test). Two merges are named, the anchor alone passes."""
+    home = world.home("members")
+    anchor = "a: &a {" + ", ".join(f"{_P * i}: 1" for i in range(1, 41)) + "}\n"
+    path = home / "status_phrases.yaml"
+    path.write_text(anchor, encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    path.write_text(anchor + "b: {<<: *a}\nc: {<<: *a}\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.COLLIDES)]
+
+
+@pytest.mark.parametrize("value", ["", "x"])
+def test_a_dotenv_of_more_names_than_hermes_fills_in_cheaply_is_named(world, value):
+    """The class review of 4.2.6 (executed on main): Hermes fills in each line of ``.env`` from a copy of every name
+    set before it, so 19 349 names with empty values (128 KiB, no reference) passed the look and took the check 138 s.
+    ``.env`` and ``.op.env`` may set 1 024 names together; one more is named, in either file. Red on 4.2.6 before the
+    class review: no finding."""
+    home = world.home("members")
+    names = "".join(f"A{i:x}={value}\n" for i in range(hermes_api.HOME_ENV_NAMES))
+    (home / ".env").write_text(names, encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    (home / ".env").write_text(names + f"B={value}\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / ".env", hermes_api.ENV_NAMES)]
+    (home / ".env").write_text(names[: len(names) // 2], encoding="utf-8")
+    (home / ".op.env").write_text(names[len(names) // 2:] + f"B={value}\n" + f"C={value}\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / ".op.env", hermes_api.ENV_NAMES)]
+    assert "more than 1024 names together" in restricted._blocked_text(home / ".op.env", hermes_api.ENV_NAMES, "")
+
+
+def test_a_dotenv_that_repeats_its_names_is_counted_by_name(world):
+    """A name set again does not widen Hermes' copy: 5 000 lines of the same ten names pass."""
+    home = world.home("members")
+    (home / ".env").write_text("".join(f"A{i % 10}=x\n" for i in range(5_000)), encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("field", ["{minutes:>1000000000}", "{minutes:.65}", "{detail:>{minutes}}",
+                                   "{minutes:>\u0661\u0660\u0660}", "{minutes:>99999999999999999999}"])
+def test_a_locale_text_whose_format_field_asks_for_a_large_width_is_named(world, field):
+    """The class review of 4.2.6 (executed on main): Hermes fills in its language overlay with ``str.format`` and
+    catches no ``MemoryError``; ``{minutes:>1000000000}`` in ``locales/en.yaml`` made a long turn's progress notice
+    1 GB. A width or precision above 64 (any Unicode digits), or one from another field, is named; Hermes' own widths
+    (``{verb:9}``) and fields without one pass. Red on 4.2.6 before the class review: no finding."""
+    home = world.home("members")
+    path = home / "locales" / "en.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("gateway:\n  progress:\n    working_heartbeat: \"" + field + " min {detail}\"\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.WIDE)]
+    assert "format field" in restricted._blocked_text(path, hermes_api.WIDE, "")
+    path.write_text("gateway:\n  progress:\n    working_heartbeat: \"{verb:9} {minutes:>64} min {detail!r}\"\n"
+                    "    broken: \"{unclosed\"\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_wide_format_field_outside_the_language_overlay_is_no_finding(world):
+    """Hermes formats no other YAML of the home (the class review's sweep): a status phrase may hold such a text."""
+    home = world.home("members")
+    (home / "status_phrases.yaml").write_text("status: [\"{x:>1000000000}\"]\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+_PROC_FILE = "/proc/version"     # regular to stat, size 0: what a read of it gives is no file of the home
+
+
+@pytest.mark.skipif(not os.path.isfile(_PROC_FILE), reason="no /proc here")
+@pytest.mark.parametrize("where", ["logs/agent.log", "runtime/active_sessions.lock", "cache/scratch/.last_prune"])
+def test_a_link_to_a_regular_file_of_proc_in_a_swept_folder_is_named(world, where):
+    """Files the look sweeps by their kind only (the gateway writes or locks them by name): a link there to a file of
+    /proc, which looks regular, is named by the sweep alone (mutant M02 of the class review of 4.2.6, which dropped
+    that branch of the sweep, passed every test: they linked only /dev/zero, which a device test names)."""
+    home = world.home("members")
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(_PROC_FILE)
+    assert (path, hermes_api.VIRTUAL) in hermes_api.home_unreadable(home)
+
+
+@pytest.mark.skipif(not os.path.isfile(_PROC_FILE), reason="no /proc here")
+@pytest.mark.parametrize("where", ["cron/jobs.json", "skills/one/SKILL.md"])
+def test_a_link_to_a_regular_file_of_proc_where_hermes_reads_a_file_whole_is_named(world, where):
+    """Files Hermes reads whole outside every swept folder: a link to a file of /proc is named by the look's bound on
+    whole reads alone (mutant M26 of the class review, which dropped that branch, passed every test)."""
+    home = world.home("members")
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    path.symlink_to(_PROC_FILE)
+    assert (path, hermes_api.VIRTUAL) in hermes_api.home_unreadable(home)
+
+
+def test_a_dotenv_in_utf_16_is_read_as_utf_16_where_hermes_decoder_is_not_there(world):
+    """Without Hermes' decoder (0.23.2, and the plugin's unit tests) a UTF-16 ``.env`` is read as UTF-16 too: read as
+    UTF-8, its byte order mark garbles the first name, and a chain through it counted as a name the file does not set
+    (mutant M18 of the class review, which dropped the UTF-16 reading, passed every test). A first value of 150 000
+    characters named twice by the next line grows past 256 KiB."""
+    home = world.home("members")
+    (home / ".env").write_bytes(("A=" + "x" * 150_000 + "\nB=${A}${A}\n").encode("utf-16"))
+    assert hermes_api.home_unreadable(home) == [(home / ".env", hermes_api.GROWS)]
