@@ -34,9 +34,10 @@ func TestArchivePipelineDistillNamesEveryBlockItsInputsHold(t *testing.T) {
 
 	// Four items of about 12 000 runes each against the 24 000 of
 	// promptguard.BudgetDistill: Assemble keeps the first, cuts the second
-	// and drops the last two (the last part goes first). A source hands out
-	// such a group when distill.rows_per_call × distill.max_row_runes
-	// exceeds the budget (both hot settings; 5 × 4 000 by default fits).
+	// and drops the last two (the last part goes first). V24 keeps a group of
+	// prose inside the budget (5 × 4 000 by default fits); a real group gets
+	// here when its rows grow as their marker tokens are neutralised, and this
+	// source hands one out directly.
 	long := strings.Repeat(a8Body, 12000/len([]rune(a8Body))+1)
 	served := false
 	src := &fakeDistillSource{

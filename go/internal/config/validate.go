@@ -488,9 +488,44 @@ func validateDistillCtxSensitivity(d *DistillConfig) []Issue {
 			d.BlockSensitivity, backends.SensCredentials)}}
 }
 
+// The rendered parts of a distill prompt that are not row text, as V24 charges
+// them (#733). The prompt is rendered in internal/events, which imports this
+// package, so config cannot render it; these are its measured sizes, rounded
+// up. TestDistillBudgetReservesCoverTheRendering (internal/events) renders
+// both through the production builder and goes red the day one of them grows
+// past its reserve.
+const (
+	// DistillSystemReserve is the system part the budget pass charges: the
+	// extraction body plus promptguard's rule, for the longest of the body and
+	// its variants (events.distillVariants). Rendered 2 062 runes for the body
+	// and 2 272 for the variant source-language.
+	DistillSystemReserve = 2300
+	// DistillChunkMarkupReserve is the wrapper around one chunk: Wrap's opening
+	// and closing marker with the nonce, the kind and two attributes, block
+	// (the part number, at most rows_per_call: three digits for every batch V24
+	// accepts) and chunk (the reader's chunk index, charged at the widest
+	// decimal an int renders to, 20 runes, so neither the source nor the
+	// length of a block can widen it). Rendered 144 runes at those widths, 123
+	// for part 1, chunk 1.
+	DistillChunkMarkupReserve = 150
+)
+
 // validateDistillBudget is V24: the prompt-budget coupling. One distill batch
-// is rows_per_call rows at max_row_runes each plus the nonce-bound rule, and
-// that product must fit promptguard.BudgetDistill.
+// renders the system prompt (body and rule) and rows_per_call chunks of up to
+// max_row_runes each, every chunk in its markup and joined to the part before
+// it by Assemble's separator. That rendering of prose must fit
+// promptguard.BudgetDistill (distillPromptWorstCase).
+//
+// It charges what the budget pass of events.distillBuildPromptWith charges,
+// not the row text alone (#733). Until then it charged rows x max_row_runes
+// plus promptguard.RuleReserve (400) for a system part that renders 2 062
+// runes and markup it did not count, and accepted max_row_runes up to 4 720 at
+// rows_per_call 5, where a batch of prose is cut from 4 263 on.
+//
+// Prose, not every text: Neutralize lengthens a chunk by one rune per marker
+// token it breaks, and that depends on the content. No static check can see
+// it; the budget pass measures the rendered chunk and cuts it, and the arm
+// logs the cut ("distiller prompt was cut to budget").
 //
 // The same arithmetic runs in TestDistillDefaultsFitPromptBudget against the
 // registry DEFAULTS — on THIS side of the layering border, because promptguard
@@ -506,19 +541,47 @@ func validateDistillCtxSensitivity(d *DistillConfig) []Issue {
 // is the same relation V16c has to dream.KeywordsTimeout. promptguard imports
 // nothing from this package, so the direction is free of a cycle.
 //
-// int64 on purpose: the product of two operator-supplied ints is the one place
-// in this file where an overflow could turn a refusal into an accept.
+// A size past the budget is refused before the product is taken. Each size
+// alone is then a prompt past the budget, and the product of two
+// operator-supplied ints can wrap: 4294967296 x 4294967296 is 0 in int64,
+// which the earlier form of this check accepted.
+//
+// ONE ISSUE PER KEY OF THE COUPLING, the same message on each. build.go's
+// dropOffenders withdraws the overrides it can attribute by Field; an issue on
+// distill.rows_per_call alone left a stored override of max_row_runes
+// unattributable, and Build then withdrew every DB override of the
+// generation. That matters since #733: a max_row_runes the earlier
+// arithmetic accepted (4 189 to 4 720 at 5 rows) is refused now.
 func validateDistillBudget(d *DistillConfig) []Issue {
 	if d.RowsPerCall < 1 || d.MaxRowRunes < 1 {
 		return nil // the range check below owns this shape; no product to take
 	}
-	worst := int64(d.RowsPerCall)*int64(d.MaxRowRunes) + int64(promptguard.RuleReserve)
+	refuse := func(msg string) []Issue {
+		return []Issue{
+			{Field: "distill.rows_per_call", Severity: SeverityError, Msg: msg},
+			{Field: "distill.max_row_runes", Severity: SeverityError, Msg: msg},
+		}
+	}
+	if d.RowsPerCall > promptguard.BudgetDistill || d.MaxRowRunes > promptguard.BudgetDistill {
+		return refuse(fmt.Sprintf("distill.rows_per_call %d or distill.max_row_runes %d alone exceeds the %d-rune distill prompt budget — lower it, or raise promptguard.BudgetDistill AND re-check it against the smallest context window the digest role's chain can resolve to",
+			d.RowsPerCall, d.MaxRowRunes, promptguard.BudgetDistill))
+	}
+	worst := distillPromptWorstCase(d.RowsPerCall, d.MaxRowRunes)
 	if worst <= int64(promptguard.BudgetDistill) {
 		return nil
 	}
-	return []Issue{{Field: "distill.rows_per_call", Severity: SeverityError,
-		Msg: fmt.Sprintf("distill.rows_per_call %d x distill.max_row_runes %d + rule reserve %d = %d runes exceeds the %d-rune distill prompt budget — lower either key, or raise promptguard.BudgetDistill AND re-check it against the smallest context window the digest role's chain can resolve to",
-			d.RowsPerCall, d.MaxRowRunes, promptguard.RuleReserve, worst, promptguard.BudgetDistill)}}
+	return refuse(fmt.Sprintf("distill.rows_per_call %d x (distill.max_row_runes %d + chunk markup %d + separator %d) + system prompt %d = %d runes exceeds the %d-rune distill prompt budget — lower either key, or raise promptguard.BudgetDistill AND re-check it against the smallest context window the digest role's chain can resolve to",
+		d.RowsPerCall, d.MaxRowRunes, DistillChunkMarkupReserve, promptguard.PartSeparatorRunes, DistillSystemReserve, worst, promptguard.BudgetDistill))
+}
+
+// distillPromptWorstCase is the rune length of the largest prose prompt one
+// distill call renders at these sizes, as promptguard.Assemble measures it: the
+// system part, and per row its text at the cap, its markup and the separator
+// that joins it to the part before it. Sizes up to BudgetDistill keep the
+// product far inside int64.
+func distillPromptWorstCase(rows, maxRowRunes int) int64 {
+	perRow := int64(maxRowRunes) + DistillChunkMarkupReserve + int64(promptguard.PartSeparatorRunes)
+	return DistillSystemReserve + int64(rows)*perRow
 }
 
 // validateDistillSpendWindow is V32: the spend window may not be zero.
