@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
@@ -268,11 +269,13 @@ func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.R
 	refused *spaceRefusal) error {
 	texts := make([]string, len(list))
 	ids := make([]string, len(list))
+	scopes := make([]string, len(list))
 	for k, i := range list {
-		texts[k], ids[k] = rows[i].text(), rows[i].id
+		texts[k], ids[k], scopes[k] = rows[i].text(), rows[i].id, rows[i].scope
 	}
 	served := &chain[member]
-	vecs, att, err := embedcache.EmbedBatchOn(ctx, served, role, texts, embed.PrefixDocument,
+	listCtx, callID := callarchive.WithSite(ctx, "embed-backfill", documentEmbedSite(required, texts, ids, scopes))
+	vecs, att, err := embedcache.EmbedBatchOn(listCtx, served, role, texts, embed.PrefixDocument,
 		embedcache.ReportFunc(router.Report), units.leases, units.runCtxs)
 	logServed := served
 	if err != nil {
@@ -280,7 +283,7 @@ func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.R
 	}
 	// "" → NULL: scheduler backfill is background, no request-bound caller
 	// (T35b); one row for the one wire call, every block id attached.
-	llm.LogEmbedWire(s.pool, "embed-backfill", role, required, logServed, []embedcache.WireAttempt{att}, ids, err, "", guarded.Class)
+	llm.LogEmbedWire(s.pool, "embed-backfill", role, required, logServed, []embedcache.WireAttempt{att}, ids, err, "", guarded.Class, callID)
 	if err != nil {
 		if att.Class == "preempted" || att.Class == "reaped" || att.Class == backends.ClassBusy.String() || ctx.Err() != nil {
 			// A unit was taken away (interactive work), a ctx peer answered
@@ -335,14 +338,16 @@ func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream
 	// acquireBackfillUnits; under the tx the guard hands the held units
 	// through and answers follow-ups non-blocking (Q-I3). MW11: the
 	// telemetry rows below take their class from the SAME guarded admission.
+	text := r.text()
+	callCtx, callID := callarchive.WithSite(ctx, "embed-backfill", documentEmbedSite(required, []string{text}, []string{r.id}, []string{r.scope}))
 	vec, served, attempts, wired, err := embedcache.EmbedChain(
-		ctx, nil, chain, role, r.text(), embed.PrefixDocument,
+		callCtx, nil, chain, role, text, embed.PrefixDocument,
 		embedcache.ReportFunc(router.Report), guarded)
 	if wired {
 		// "" → NULL: scheduler backfill is background, no request-bound caller (T35b).
 		// MW11: duration/queue_wait derive from the attempts (§4.4a).
 		llm.LogEmbedWire(s.pool, "embed-backfill", role, required, served, attempts,
-			[]string{r.id}, err, "", guarded.Class)
+			[]string{r.id}, err, "", guarded.Class, callID)
 	} else if err != nil {
 		// K9 rejection line (MW11, design/05 §3.2): a never-admitted
 		// background acquire (queue_full/acquire_expired) persists its

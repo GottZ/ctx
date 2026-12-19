@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedcache"
@@ -382,7 +383,7 @@ func (s *Scheduler) checkMigrationRowOnAnchor(ctx context.Context, router *dream
 		return rowSpaceUnmade, "anchor: " + err.Error(), true
 	}
 	if a != nil {
-		vec, err := s.embedOn(ctx, router, b, a.BlockID, a.Required, a.Text)
+		vec, err := s.embedOn(ctx, router, b, a.BlockID, a.Scope, a.Required, a.Text)
 		if err != nil {
 			return rowSpaceUnmade, "embed: " + err.Error(), true
 		}
@@ -457,12 +458,12 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 		// The reference first: one that fails on the wire leaves the check to
 		// the next checked row (issue #650), the row under check is asked
 		// only beside a reference that answered.
-		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Required, blk.Text)
+		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Scope, blk.Required, blk.Text)
 		if err != nil {
 			wireErr = "embed on " + q.Name + ": " + err.Error()
 			continue
 		}
-		vb, err := s.embedOn(ctx, router, b, blk.BlockID, blk.Required, blk.Text)
+		vb, err := s.embedOn(ctx, router, b, blk.BlockID, blk.Scope, blk.Required, blk.Text)
 		if err != nil {
 			return rowSpaceUnmade, "embed: " + err.Error()
 		}
@@ -482,13 +483,16 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 // embedOn embeds text on b alone, as the arm embeds a block (the embed_next
 // key, the document prefix of the model the row resolves for it, no query
 // cache), under the router's background admission — no transaction is open.
-func (s *Scheduler) embedOn(ctx context.Context, router *dream.Router, b backends.Backend, blockID string, required backends.Sensitivity, text string) ([]float32, error) {
+// text is block blockID's of scope: the call archive's row names both (#680
+// layer 3).
+func (s *Scheduler) embedOn(ctx context.Context, router *dream.Router, b backends.Backend, blockID, scope string, required backends.Sensitivity, text string) ([]float32, error) {
 	adm := router.EmbedAdmit()
-	vec, served, attempts, wired, err := embedcache.EmbedChain(ctx, nil, []backends.Backend{b},
+	callCtx, callID := callarchive.WithSite(ctx, "embed-migrate", documentEmbedSite(required, []string{text}, []string{blockID}, []string{scope}))
+	vec, served, attempts, wired, err := embedcache.EmbedChain(callCtx, nil, []backends.Backend{b},
 		embedmigration.ModelMapKeyEmbedNext, text, embed.PrefixDocument, embedcache.ReportFunc(router.Report), adm)
 	if wired {
 		llm.LogEmbedWire(s.pool, "embed-migrate", embedmigration.ModelMapKeyEmbedNext, required, served, attempts,
-			[]string{blockID}, err, "", adm.Class)
+			[]string{blockID}, err, "", adm.Class, callID)
 	}
 	return vec, err
 }

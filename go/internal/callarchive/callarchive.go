@@ -146,6 +146,63 @@ func SortedSet(xs ...string) []string {
 	return slices.Compact(out)
 }
 
+// Site is what a model call site outside the chat chain — an embedding, a
+// cross-encoder rerank (#680 layer 3) — tells the archive about its call
+// besides its pipeline (WithSite): the sensitivity of what it sends, the
+// caller it is attributed to, the inputs its body is built from, and the
+// scopes and ids of the blocks whose text or title the body carries. The
+// call's scopes and its anchor follow the rule of the chat chain (#716): a
+// row names the scopes of the blocks its input shows and is held to them by
+// those blocks; an input that carries the caller's own text (a search query)
+// acts for the caller, whose home scope joins the scopes and anchors the
+// call.
+type Site struct {
+	Sensitivity string
+	// Caller is the api key id the call is attributed to (Call.Caller),
+	// "" for a background call.
+	Caller string
+	// Inputs are the inputs the call's body is built from (Call.Inputs),
+	// marshalled only while recording is on.
+	Inputs any
+	// Scopes and BlockIDs are those of every block whose text or title the
+	// body carries.
+	Scopes, BlockIDs []string
+	// ForCaller: the body carries the caller's own text. The owner of ctx
+	// (WithOwner) joins the call (Call.Own); without one the call gets no
+	// context — the caller's text would otherwise go under the scopes of
+	// the blocks beside it alone, and the caller's tenant would neither
+	// decide nor offboard the row (llm.archiveCall's rule).
+	ForCaller bool
+}
+
+// WithSite puts the call context of a call of pipeline described by s into
+// ctx while recording is on (Enabled) and returns it with the call's id, for
+// the llmlog row's metadata.call_id; off, or for a ForCaller call without an
+// owner, ctx as it is and "". Off it costs one atomic load. The pipeline is
+// a parameter and no field of Site: a keyed pipeline literal is a prompt
+// site to promptguard's call-site census, and these calls build no prompt.
+func WithSite(ctx context.Context, pipeline string, s Site) (context.Context, string) {
+	if !Enabled() {
+		return ctx, ""
+	}
+	if _, ok := OwnerFrom(ctx); s.ForCaller && !ok {
+		return ctx, ""
+	}
+	c := NewCall(pipeline)
+	c.Group = GroupFrom(ctx)
+	if s.Inputs != nil {
+		c.Inputs = MarshalInputs(s.Inputs)
+	}
+	c.Scopes = SortedSet(s.Scopes...)
+	c.BlockIDs = SortedSet(s.BlockIDs...)
+	c.Sensitivity = s.Sensitivity
+	c.Caller = s.Caller
+	if s.ForCaller {
+		c.Own(ctx)
+	}
+	return WithCall(ctx, c), c.ID
+}
+
 // NewCall returns a call with a fresh id for pipeline.
 func NewCall(pipeline string) *Call {
 	c := &Call{ID: NewID()}

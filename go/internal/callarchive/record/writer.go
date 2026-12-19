@@ -241,7 +241,8 @@ func (r *Recorder) streamEncoder() *zstd.Encoder {
 const nullNonce = "0000000000000000"
 
 // requestKey is sha256(wire ‖ path ‖ the canonical messages): the request's
-// messages (and an anthropic system field) re-marshalled with sorted keys,
+// messages (and an anthropic system field; an embedding's input; a rerank's
+// query and documents, #680 layer 3) re-marshalled with sorted keys,
 // with exactly the call's own nonces replaced by the null nonce — never a
 // pattern, so a user's "id=<16 hex>" in a block stays as written (ENTWURF
 // §E3, A13). The sampling and thinking fields are not part of it: a later
@@ -253,11 +254,14 @@ func requestKey(wire, path string, body []byte, nonces []string) []byte {
 		return nil
 	}
 	var parts struct {
-		System   any `json:"system,omitempty"`
-		Messages any `json:"messages,omitempty"`
-		Input    any `json:"input,omitempty"`
+		System    any `json:"system,omitempty"`
+		Messages  any `json:"messages,omitempty"`
+		Input     any `json:"input,omitempty"`
+		Query     any `json:"query,omitempty"`
+		Documents any `json:"documents,omitempty"`
 	}
-	for k, dst := range map[string]*any{"system": &parts.System, "messages": &parts.Messages, "input": &parts.Input} {
+	for k, dst := range map[string]*any{"system": &parts.System, "messages": &parts.Messages, "input": &parts.Input,
+		"query": &parts.Query, "documents": &parts.Documents} {
 		if raw, ok := m[k]; ok {
 			_ = json.Unmarshal(raw, dst)
 		}

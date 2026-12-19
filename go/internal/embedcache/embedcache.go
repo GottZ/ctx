@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -301,10 +302,11 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 		waitMs := lease.WaitDur().Milliseconds()
 		start := time.Now()
 		var okTokens int
+		callCtx := archiveAttempt(ctx, runCtx, &b, i, prefix)
 		v, werr := func() ([]float32, error) {
 			// defer is the only allowed release form (B1: panic-safe).
 			defer lease.Release()
-			v, ptoks, werr := embed.Embed(runCtx, b, text, prefix)
+			v, ptoks, werr := embed.Embed(callCtx, b, text, prefix)
 			if werr == nil && ptoks > 0 {
 				// Embeds charge their prompt side only (C1); booked at Release.
 				lease.ReportUsage(dispatch.Usage{PromptTokens: ptoks})
@@ -360,6 +362,26 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 		}
 	}
 	return nil, nil, attempts, wired, onward.Exhausted(fmt.Errorf("embedcache: chain exhausted: %w", lastErr))
+}
+
+// archiveAttempt is the context an embed wire attempt runs in: runCtx, the
+// attempt's lease context, carrying the call context of ctx (the caller's,
+// callarchive.WithSite) and the attempt's — the row it went to, its place
+// in the walk, the model and the options its request was built and its
+// answer read with (embed.ArchiveDecode), as ChatChainVia sets them on a
+// chat attempt (#680 layer 3). The call is put on runCtx itself: a lease
+// handed through from a unit the caller acquired before (the backfill's
+// guard, EmbedBatchOn's units) runs on a context of its own. Without a call
+// context runCtx is returned as it is.
+func archiveAttempt(ctx, runCtx context.Context, b *backends.Backend, index int, prefix embed.Prefix) context.Context {
+	call := callarchive.CallFrom(ctx)
+	if call == nil {
+		return runCtx
+	}
+	return callarchive.WithAttempt(callarchive.WithCall(runCtx, call), &callarchive.Attempt{
+		Backend: b.Name, Index: index, ProviderClass: b.ProviderClass, Model: b.Model,
+		Decode: embed.ArchiveDecode(b, b.Model, prefix),
+	})
 }
 
 // Flush drops the ENTIRE cache. Called when an embed-cache-coupled config
