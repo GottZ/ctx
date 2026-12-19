@@ -16,6 +16,7 @@ import os
 import shutil
 import socket
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -246,9 +247,9 @@ def test_yaml_hermes_does_not_load_in_a_turn_is_not_counted_toward_it(world):
     home = world.home("members")
     for where in ("plugins/other/plugin.yaml", "backups/config/config.yaml.good.20261219-101742"):
         (home / where).parent.mkdir(parents=True, exist_ok=True)
-        (home / where).write_text(_values(30_000, "name"), encoding="utf-8")
+        (home / where).write_text(_values(7_000, "name"), encoding="utf-8")
     (home / "skills" / "notes").mkdir(parents=True)
-    (home / "skills" / "notes" / "SKILL.md").write_text("---\n" + _values(30_000, "name") + "---\nbody\n",
+    (home / "skills" / "notes" / "SKILL.md").write_text("---\n" + _values(7_000, "name") + "---\nbody\n",
                                                          encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
 
@@ -350,3 +351,110 @@ def test_a_fifo_beside_the_shared_metrics_database_is_named(world):
     folder.mkdir(parents=True)
     os.mkfifo(folder / "metrics.sqlite3-wal")
     assert hermes_api.home_unreadable(home) == [(folder / "metrics.sqlite3-wal", "a FIFO")]
+
+
+# ── the independent review's second round ─────────────────────────────────────────────────────────────────────
+
+_P = (1 << 61) - 1       # every multiple of it has Python's hash 0: the hash of a number is not salted
+
+
+@pytest.mark.parametrize("form", ["a mapping", "a mapping in hex", "merged from anchors", "an ordered map",
+                                  "keys that are lists"])
+def test_keys_hermes_reads_into_one_dict_with_one_hash_are_named(world, form):
+    """The independent review of 4.2.6, second round (executed on main): 9 943 int keys of one hash in
+    ``model.extra_body`` (an allowed key) held every member's turn beyond 150 s; ruamel checks each key against those
+    before it and Hermes deep-copies the configuration at every ``load_config()``. Keys Hermes reads as numbers are
+    counted by hash in each document, also where an alias merges or repeats them and across an ``!!omap``, and keys that
+    are collections: more than 64 of one hash is a finding. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    keys = [_P * i for i in range(1, 70)]
+    body = {"a mapping": "x: {" + ", ".join(f"{k}: 1" for k in keys) + "}\n",
+            "a mapping in hex": "x: {" + ", ".join(f"0x{k:x}: 1" for k in keys) + "}\n",
+            "merged from anchors": "".join(f"a{j}: &a{j} {{" + ", ".join(f"{k}: 1" for k in keys[j * 23:j * 23 + 23])
+                                           + "}\n" for j in range(3)) + "m:\n  <<: [*a0, *a1, *a2]\n",
+            "an ordered map": "x: !!omap [" + ", ".join(f"{{{k}: 1}}" for k in keys) + "]\n",
+            "keys that are lists": "x: {" + ", ".join(f"? [{k}]: 1" for k in keys) + "}\n"}[form]
+    path = home / "status_phrases.yaml"
+    path.write_text(body, encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: []
+    assert found[0][1] == hermes_api.TOO_COSTLY
+
+
+def test_keys_of_one_text_or_of_real_ids_pass(world):
+    """Strings (their hash is salted per process), Discord ids as keys, and a key repeated in a few mappings pass.
+    Holds on 4.2.5 too."""
+    home = world.home("members")
+    (home / "status_phrases.yaml").write_text(
+        "x: {" + ", ".join(f"'{_P * i}': 1" for i in range(1, 200)) + "}\n"
+        + "y: {" + ", ".join(f"{1200000000000000000 + i}: 1" for i in range(500)) + "}\n"
+        + "".join(f"z{j}: {{1200000000000000001: a}}\n" for j in range(10)), encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_the_yaml_of_a_turn_is_bounded_in_bytes_and_all_yaml_the_check_reads_in_values(world):
+    """Second round: four status phrase files of comments with one error at the end (0 values) cost a turn's reader
+    3 to 4.5 s (Hermes reads a file that fails twice, C then pure) and the check 16 s; good copies of many documents
+    each took the check 106 s. The YAML Hermes loads in every turn is bounded in bytes (128 KiB together), and all YAML
+    the check reads in values (25 000 together). Red on 4.2.5: no finding."""
+    home = world.home("members")
+    (home / "status_phrases").mkdir()
+    comments = home / "status_phrases" / "p0.yaml"
+    comments.write_text("#\n" * (70 << 10) + "]\n", encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [comments], found     # on 4.2.5: []
+    assert found[0][1] == hermes_api.TOO_MUCH
+    comments.unlink()
+    copies = home / "backups" / "config"
+    copies.mkdir(parents=True)
+    for number in range(3):
+        (copies / f"config.yaml.good.2026121{number}-090000").write_text(
+            "".join("---\nx: [" + ", ".join(["p"] * 3_000) + "]\n" for _ in range(3)), encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [what for _named, what in found] == [hermes_api.LOOK_VALUES], found
+
+
+def test_a_check_longer_than_its_reuse_is_reused(world, monkeypatch):
+    """Second round (executed): the runtime hook stamped a check with the time before it, so one longer than
+    ``CHECK_TTL`` was never reused and every member's message ran it again. It is stamped when it is done. Red on
+    4.2.5: the second message checked again."""
+    from dsp.policy import hooks
+
+    clock = [1000.0]
+    runs = []
+
+    def slow_check(name, root):
+        runs.append(name)
+        clock[0] += hooks.CHECK_TTL + 5            # the check takes longer than the reuse
+        return types.SimpleNamespace(ok=True)
+    monkeypatch.setattr(hooks.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(hooks.manage, "serves_members", lambda name, root: True)
+    monkeypatch.setattr(hooks.manage, "check_member_profile", slow_check)
+    hooks._CHECKS.pop("members", None)
+    assert hooks.member_profile_ok("members", world.root)
+    clock[0] += 1
+    assert hooks.member_profile_ok("members", world.root)
+    assert runs == ["members"], runs
+
+
+def test_a_member_profiles_config_yaml_is_bounded_in_values_and_its_extra_body_in_size(world):
+    """Second round (executed on main): Hermes loads a member profile's ``config.yaml`` several times in a routed turn
+    and deep-copies it at every load; 2 000 values more in ``model.extra_body`` (an allowed key) took a turn 8 s more,
+    5 000 13 s, the check 2.6 and 4.5 s. ``config.yaml`` holds 1 000 values at most (real member profiles: 163 to
+    457), and any ``extra_body`` 64 (Hermes adds it to every model call). Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + "x_many:\n" + "".join(f"  k{i}: v\n" for i in range(600)), encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found         # on 4.2.5: []
+    assert found[0][1] == hermes_api.CONFIG_VALUES
+    path.write_text(text, encoding="utf-8")
+    config = world.read("members")
+    config.setdefault("model", {})["extra_body"] = {f"option_{i}": i for i in range(40)}
+    world.write("members", config)
+    problems = restricted.check("members", world.root).problems
+    assert any(p.startswith("model.extra_body holds more than 64 values") for p in problems), problems
+    config["model"]["extra_body"] = {"reasoning": {"effort": "high"}, "provider": {"order": ["a", "b"]}}
+    world.write("members", config)
+    assert not any("extra_body" in p for p in restricted.check("members", world.root).problems)

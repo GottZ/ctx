@@ -46,8 +46,8 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   reads each part with Python's `int()`, which takes spaces, a sign and every Unicode digit: the independent review of
   this release passed such forms through the first build); the plugin's own readers hand none to Hermes' loader. A
   contract test
-  times each form of the measured family at 32 KiB and 512 KiB where the look passes both, with Hermes' loader and with
-  the pure parser alone, and fails where the time grows more than 48 times (linear: 16).
+  times each form of the measured family at 7.5 KiB and 120 KiB where the look passes both, with Hermes' loader and
+  with the pure parser alone, and fails where the time grows more than 48 times (linear: 16).
 - **What the YAML Hermes loads in every routed turn costs together is bounded.** Hermes' loader takes about 16 us a
   value with its C parser and 44 us with its pure one, and loads `config.yaml`, the status phrases, the language
   overlay and the skin of a member's home in every routed turn: each file within the bound of one document (100 000
@@ -55,7 +55,23 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   hold 20 000 values now (at most 0.3 s with the C parser, 0.9 s with the pure one; the homes of a gateway in use held
   at most about 600). A file Hermes' loader reads to an error (a list without its closing bracket) counts with what it
   read until then, which Hermes reads in every turn before it fails (the independent review: ten such files passed,
-  counted 0 and cost a turn 45 s more).
+  counted 0 and cost a turn 45 s more). That YAML may hold 128 KiB together (the homes held at most 12 KB): Hermes'
+  loader reads a file that fails twice, and comments cost bytes without values.
+- **What a member profile's `config.yaml` costs a turn is bounded.** Hermes loads it several times in a routed turn and
+  copies it at every load: 2 000 values more in `model.extra_body`, an allowed key, took a turn 8 s more and the check
+  2.6 s (main; 5 000: 13 s and 4.5 s). The file may hold 1 000 values (member profiles in use: 163 to 457), and any
+  `extra_body` 64 values (Hermes adds it to every model call; real profiles set a few provider options there).
+- **Keys of one hash are bounded.** Python's hash of a number is not salted: every multiple of 2^61 - 1 hashes to 0,
+  and a dict of such keys is built in time that grows with the square of its keys (ruamel checks each key against those
+  before it; Hermes copies the configuration at every load). 9 943 of them in `model.extra_body` held every member's
+  turn beyond 150 s and the check 192 s (the independent review, main). Keys Hermes reads as numbers are counted by
+  hash in each YAML document, also where an alias merges or repeats them and across an `!!omap`, and keys that are
+  collections: more than 64 of one hash is a finding.
+- **The check itself is bounded in time.** It reads all YAML of the home with both parsers before members' messages:
+  good copies of many documents took it 106 s (the review). The YAML it reads may hold 512 KiB (4 MiB before; homes in
+  use held 43 to 139 KB) and 25 000 values together (homes in use: 2 700 to 7 900); within one check it is read once,
+  not twice; and the runtime hook stamps a check when it is done, so one that took longer than its reuse of 10 s is
+  reused like any other (stamped before it, it was never reused).
 
 ### Fixed
 
@@ -107,8 +123,10 @@ device or a link into `/proc`, `/sys` or `/dev`, where one of those folders or a
 listed by the gateway's user, where a file of Hermes' own state is beyond its bound (`models_dev_cache.json` or
 `cache/plugin-catalog.json` above 16 MiB, `.managed`, the install record, the launcher's files, another `*.json` at the
 top of the home or another file in `cache/` above 1 MiB), where a YAML file holds a number of more than 64 parts
-separated by colons, or where `config.yaml` and the YAML Hermes loads in every routed turn hold more than 20 000 values
-together; each finding names the file or folder. A copy of `config.yaml` Hermes never loads no longer fails a profile.
+separated by colons or more than 64 keys of one hash, where its `config.yaml` holds more than 1 000 values or an
+`extra_body` more than 64, where `config.yaml` and the YAML Hermes loads in every routed turn hold more than 20 000
+values or 128 KiB together, or where all YAML the check reads holds more than 512 KiB or 25 000 values; each finding
+names the file, folder or key. A copy of `config.yaml` Hermes never loads no longer fails a profile.
 
 ## 4.2.5
 

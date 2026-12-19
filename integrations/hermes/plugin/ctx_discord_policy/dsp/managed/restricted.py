@@ -376,8 +376,50 @@ def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[
         return ProfileCheck(name, (_unread_config_text(home),))
     off = toolsets_to_disable(home, config) if toolsets_off is _COMPUTE else toolsets_off
     found = tuple(allowed.findings(config, context=context(home, platform_plugins, toolsets_off=off),
-                                   unlocked=unlocked))
+                                   unlocked=unlocked)) + _extra_body_findings(config)
     return ProfileCheck(name, tuple(f.text for f in found), found)
+
+
+# What a model call carries beside the messages (``model.extra_body``, and the same under the auxiliary, fallback and
+# delegation routes): Hermes adds it to every model call of a member's turn (measured on main for #738: 1 000 keys there
+# took a turn 8 s more, 2 500 keys 13 s). A real profile sets a few provider options there; more values than this, in
+# any ``extra_body`` of the file, are a finding.
+EXTRA_BODY_VALUES = 64
+
+
+def _extra_body_findings(config: Any) -> tuple[allowed.Finding, ...]:
+    """A finding for each ``extra_body`` of ``config`` (plain data) holding more than :data:`EXTRA_BODY_VALUES` values
+    (each mapping, list, key and item counted)."""
+    found = []
+    stack: list[tuple[str, Any]] = [("", config)]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, dict):
+            for key, child in value.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                if str(key) == "extra_body" and _count_values(child) > EXTRA_BODY_VALUES:
+                    found.append(allowed.Finding(child_path, allowed.LOCKED, (
+                        f"{child_path} holds more than {EXTRA_BODY_VALUES} values: Hermes adds it to every model call of "
+                        "a member's turn and works through it each time, so it is bounded; keep it to the options "
+                        "the provider needs")))
+                else:
+                    stack.append((child_path, child))
+        elif isinstance(value, list):
+            stack.extend((f"{path}[{i}]", child) for i, child in enumerate(value))
+    return tuple(sorted(found))
+
+
+def _count_values(value: Any) -> int:
+    count, stack = 0, [value]
+    while stack:
+        item = stack.pop()
+        count += 1
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return count
 
 
 def _unread_config_text(home: Optional[Path]) -> str:
@@ -420,19 +462,22 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
     state = workspace.inspect(home)[0]
     return check_with_config(name, home, config, unlocked=unlocked, pending=prepared and changed,
                              workspace_pending=prepared and state == workspace.MISSING,
-                             row_replaced=prepared and changed)
+                             row_replaced=prepared and changed, looked=True)
 
 
 def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *, unlocked: Iterable[str] = (),
                       platform_plugins: Optional[Iterable[str]] = None, pending: bool = False,
-                      workspace_pending: bool = False, row_replaced: bool = False) -> ProfileCheck:
+                      workspace_pending: bool = False, row_replaced: bool = False,
+                      looked: bool = False) -> ProfileCheck:
     """The rules above for profile ``name`` whose home is ``home``, with ``config`` (plain data, ``None`` = missing or
     unreadable) as its ``config.yaml``: the file as written, the same file as Hermes loads it, its ``.env`` and its
     home, each with the operator's ``unlocked`` entries. :func:`check` reads the file (or prepares it in memory);
     the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``,
     ``row_replaced``: see :func:`home_problems`). One composition for both, so the two can never see a profile differently. A file of the
-    home Hermes would open that is no regular file ends the check before Hermes is asked (:func:`home_blocked`)."""
-    blocked = home_blocked(home) if name != "default" else []
+    home Hermes would open that is no regular file ends the check before Hermes is asked (:func:`home_blocked`);
+    ``looked``: the caller has just looked and found nothing (the look is not repeated: it reads every YAML file of the
+    home with two parsers)."""
+    blocked = home_blocked(home) if name != "default" and not looked else []
     if blocked:
         return ProfileCheck(name, tuple(blocked))
     plugins = None if platform_plugins is None else frozenset(platform_plugins)
@@ -508,8 +553,18 @@ def _blocked_text_of(path: Path, what: str, reading: str) -> str:
                 "checked; make it a regular file or remove it")
     if what == hermes_api.TOO_MUCH:
         return (f"{shown} is where the files Hermes reads whole pass {hermes_api.HOME_READ_BYTES} bytes together, or "
-                f"their YAML {hermes_api.HOME_YAML_BYTES} bytes: Hermes reads them when it reads the profile's "
-                f"home{reading}, so the profile cannot be checked; take out what a member profile does not need")
+                f"their YAML {hermes_api.HOME_YAML_BYTES} bytes, or the YAML Hermes loads in every member's turn "
+                f"{hermes_api.HOME_TURN_BYTES} bytes: Hermes reads them when it reads the profile's home{reading}, so "
+                "the profile cannot be checked; take out what a member profile does not need")
+    if what == hermes_api.CONFIG_VALUES:
+        return (f"{shown} holds more than {hermes_api.HOME_CONFIG_VALUES} values: Hermes loads a member profile's "
+                f"config.yaml several times in every routed turn and copies it at each load{reading}, so the profile "
+                "cannot be checked; take out what a member profile does not need")
+    if what == hermes_api.LOOK_VALUES:
+        return (f"{shown} is where the YAML the check reads in the profile's home (config.yaml, its good copies, the "
+                f"plugins' manifests, the skills' frontmatter, the YAML of a member's turn) passes "
+                f"{hermes_api.HOME_LOOK_VALUES} values together: the check reads it before members' messages, so the "
+                "profile cannot be checked; take out what a member profile does not need")
     if what == hermes_api.TOO_NESTED:
         return (f"{shown} holds YAML nested more than {hermes_api.HOME_YAML_DEPTH} deep: Hermes' YAML loader, written "
                 f"in C, ends the whole process on such a document on Python 3.11 to 3.13 when it reads the profile's "

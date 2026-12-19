@@ -816,8 +816,23 @@ HOME_ENTRIES = 10_000      # entries of skills/ (walked, links followed), plugin
                            # home, its YAML folders, backups/config/, cache/ and bot-desktop/ together
 HOME_DEPTH = 32            # folders below skills/
 HOME_READ_BYTES = 32 << 20     # bytes of the files Hermes reads whole, together
-HOME_YAML_BYTES = 4 << 20      # YAML the look parses, together: config.yaml and its copies, the manifests under
-                               # plugins/, frontmatter, the YAML Hermes reads in a turn
+HOME_YAML_BYTES = 512 << 10    # YAML the look parses, together: config.yaml and its good copies, the manifests under
+                               # plugins/, frontmatter, the YAML Hermes reads in a turn. 4 MiB until 4.2.5; the look
+                               # parses it with both parsers before every member's message (cached 10 s), about 4 s a
+                               # MiB of comments on a loaded host (the independent review of 4.2.6), and the homes of
+                               # a gateway in use held 43 to 139 KB (2026-12-19)
+HOME_LOOK_VALUES = 25_000      # values of all YAML the look parses, together, every document counted (the review of
+                               # 4.2.6: good copies of many documents each took the check 106 s); those homes held
+                               # 2 700 to 7 900
+HOME_CONFIG_VALUES = 1_000     # values of a member profile's config.yaml: Hermes loads it several times in a routed
+                               # turn and deep-copies it at every load_config() (the independent review of 4.2.6, and
+                               # measured on main: 2 000 values more in model.extra_body took a turn 8 s more, 5 000
+                               # 13 s, and the check 2.6 and 4.5 s); the member profiles of a gateway in use held 163 to
+                               # 457 (2026-12-19)
+HOME_TURN_BYTES = 128 << 10    # YAML Hermes loads in every routed turn, together (config.yaml and the YAML at the top
+                               # of the home and in its YAML folders): Hermes' loader reads a file that fails twice (C,
+                               # then pure; the review of 4.2.6: 4 MiB of comments cost a turn's reader 3 to 4.5 s);
+                               # those homes held at most 12 KB
 HOME_YAML_DEPTH = 100          # nesting of the collections of one YAML document
 HOME_VALUES = 100_000      # values of one YAML document with its aliases expanded (:func:`to_plain` counts the same way)
 # Values of the YAML Hermes loads in every routed turn of a member, together (``config.yaml`` and the files of
@@ -837,13 +852,15 @@ TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
 TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
 LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
 TOO_LARGE = "too large"                         # a file Hermes reads whole, larger than SMALL_FILE_LIMIT
-TOO_MUCH = "too much to read"                   # beyond HOME_READ_BYTES or HOME_YAML_BYTES, together
+TOO_MUCH = "too much to read"                   # beyond HOME_READ_BYTES, HOME_YAML_BYTES or HOME_TURN_BYTES, together
+LOOK_VALUES = "too many values to look at"     # the YAML the look parses holds more than HOME_LOOK_VALUES together
 TOO_NESTED = "nested too deep"                  # a YAML document nested deeper than HOME_YAML_DEPTH
 TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOME_VALUES values with its aliases expanded
 VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that a link takes there
 TWO_WAYS = "read two ways"                      # a YAML file that starts with more than one byte order mark
 TOO_COSTLY = "a number that costs more than its size"   # a YAML scalar beyond HOME_YAML_PARTS (:func:`_costly`)
 TURN_VALUES = "too many values for one turn"    # the YAML Hermes loads in every routed turn, beyond HOME_TURN_VALUES
+CONFIG_VALUES = "too many values for config.yaml"   # a member profile's config.yaml, beyond HOME_CONFIG_VALUES
 
 
 class HomeTooLarge(RuntimeError):
@@ -1313,7 +1330,7 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
                 total += info.st_size
                 if total > HOME_READ_BYTES:
                     return [(path, TOO_MUCH)]
-    parsed = turn = 0
+    parsed = turn = looked = turn_bytes = 0
     for path in paths:
         if path == config or (plugins is not None and path.name in MANIFESTS and plugins in path.parents) \
                 or (home is not None and _home_yaml_file(home, path)):
@@ -1341,14 +1358,23 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
             return [(path, TOO_MUCH)]
         each_turn = path == config or (home is not None and _home_yaml_file(home, path)
                                        and not any(path.parent == home / folder for folder in CONFIG_COPIES))
+        if each_turn:
+            turn_bytes += len(text)
+            if turn_bytes > HOME_TURN_BYTES:
+                return [(path, TOO_MUCH)]
         values: list[int] = []
         what = _yaml_shape(text, values)
         if what is not None:
             return [(path, what)]
+        if path == config and home is not None and max(values, default=0) > HOME_CONFIG_VALUES:
+            return [(path, CONFIG_VALUES)]
         if each_turn:
             turn += max(values, default=0)       # YAML Hermes loads in every routed turn (HOME_TURN_VALUES)
             if turn > HOME_TURN_VALUES:
                 return [(path, TURN_VALUES)]
+        looked += max(values, default=0)
+        if looked > HOME_LOOK_VALUES:
+            return [(path, LOOK_VALUES)]
     return []
 
 
@@ -1418,25 +1444,39 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
     """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
     within the bounds). ``counted``: where the values of all its documents together go, also those read before the
     parser stopped at an error or the count stopped at a bound (Hermes' loader reads them each time too: the
-    independent review of 4.2.6, a status phrase file without its closing bracket cost a turn 3 s and counted 0)."""
+    independent review of 4.2.6, a status phrase file without its closing bracket cost a turn 3 s and counted 0).
+    Keys that Hermes' loader would put into one dict with one hash are counted too (:func:`_key_hash`)."""
     anchors: dict[Any, int] = {}
-    stack: list[list[Any]] = []      # [values so far, anchor] of each open collection
+    stack: list[list[Any]] = []      # [values so far, anchor, mapping?, a key comes next?] of each open collection
     total = seen = 0                 # values of the open document; of all documents, aliases expanded
+    hashes: dict[int, int] = {}      # hash of a key that is a number -> how often, in the open document (aliases too)
+    anchored: dict[Any, dict[int, int]] = {}     # those of an anchored collection, for its aliases
+    complex_keys = 0                 # keys that are collections or aliases, in the open document
     try:
         for event in events:
             kind = type(event).__name__
+            keyed = bool(stack) and stack[-1][2] and stack[-1][3]       # this node is a key of a mapping
             if kind in ("MappingStartEvent", "SequenceStartEvent"):
                 if len(stack) >= HOME_YAML_DEPTH:
                     return TOO_NESTED
-                stack.append([1, getattr(event, "anchor", None)])
+                if keyed:
+                    complex_keys += 1
+                    if complex_keys > HOME_KEY_COLLISIONS:
+                        return TOO_COSTLY
+                anchor = getattr(event, "anchor", None)
+                if anchor is not None:
+                    anchored[anchor] = {}
+                stack.append([1, anchor, kind == "MappingStartEvent", True])
                 seen += 1
                 continue
             if kind in ("MappingEndEvent", "SequenceEndEvent"):
-                size, anchor = stack.pop()
+                size, anchor, _mapping, _key_next = stack.pop()
             elif kind == "ScalarEvent":
                 size, anchor = 1, getattr(event, "anchor", None)
                 seen += 1
                 if _costly(event):
+                    return TOO_COSTLY
+                if keyed and _collides(hashes, anchored, stack, _key_hash(event)):
                     return TOO_COSTLY
             elif kind == "AliasEvent":
                 name = getattr(event, "anchor", None)
@@ -1444,10 +1484,21 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
                     return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
                 size, anchor = anchors.get(name, 1), None
                 seen += size
+                if keyed:
+                    complex_keys += 1
+                    if complex_keys > HOME_KEY_COLLISIONS:
+                        return TOO_COSTLY
+                # what the aliased collection's keys add where it is merged or repeated
+                for value, times in list(anchored.get(name, {}).items()):
+                    for _ in range(times):
+                        if _collides(hashes, anchored, stack, value):
+                            return TOO_COSTLY
             else:
                 if kind == "DocumentEndEvent":
-                    total = 0
+                    total, hashes, complex_keys = 0, {}, 0
                 continue
+            if stack and stack[-1][2]:
+                stack[-1][3] = not stack[-1][3]  # key, value, key, ...
             if anchor is not None:
                 anchors[anchor] = size
             if stack:
@@ -1462,6 +1513,58 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
     finally:
         if counted is not None:
             counted.append(seen)
+
+
+# Python's hash of a number is not salted (``hash(n * (2**61 - 1)) == 0`` for every int ``n``; a float's derives from
+# its value the same way), and a dict whose keys share one hash is built in time that grows with the square of its keys:
+# ruamel's constructor checks each key against those before it (``check_mapping_key``), and Hermes deep-copies the
+# loaded configuration at every ``load_config()`` (the independent review of 4.2.6, executed on main: 9 943 such keys in
+# ``model.extra_body`` held every member's turn beyond 150 s, the check 192 s). A hash of a string is salted per process.
+# The keys of one document that Hermes reads as numbers are counted by hash (the keys of an anchored collection again
+# wherever an alias repeats or merges it: ``<<`` puts them into one dict, and so does ``!!omap`` across its items), and so
+# are keys that are collections or aliases (a tuple's hash derives from its items'): more than this many is a finding.
+# A real document uses a number as a key for a Discord id, a few times at most.
+HOME_KEY_COLLISIONS = 64
+_KEY_NUMBER = (("int", re.compile(r"[-+]?(?:0|[1-9][0-9]*)"), 10), ("int", re.compile(r"[-+]?0x[0-9a-fA-F]+"), 16),
+               ("int", re.compile(r"[-+]?0b[01]+"), 2), ("int", re.compile(r"[-+]?0o?[0-7]+"), 8),
+               ("float", re.compile(r"[-+]?(?:[0-9]+)?\.[0-9]*(?:[eE][-+]?[0-9]+)?"), 0))
+
+
+def _key_hash(event: Any) -> Optional[int]:
+    """The hash of the key ``event`` (a scalar) as Hermes' loader builds it where that is a number (YAML 1.1: plain, or
+    with an explicit tag), else None (a string: its hash is salted)."""
+    tag, style = getattr(event, "tag", None), getattr(event, "style", None)
+    value = getattr(event, "value", None)
+    if not isinstance(value, str) or (tag is None and style not in (None, "")):
+        return None
+    if tag is not None and not str(tag).endswith((":int", ":float")):
+        return None
+    text = value.replace("_", "").strip()
+    for kind, pattern, base in _KEY_NUMBER:
+        if pattern.fullmatch(text):
+            try:
+                if kind == "float":
+                    return hash(float(text))
+                sign = -1 if text.startswith("-") else 1
+                digits = text.lstrip("+-")
+                digits = digits[2:] if base in (16, 2) or digits[:2] in ("0o",) else digits
+                return hash(sign * int(digits or "0", base))
+            except (ValueError, OverflowError):
+                return None
+    return None
+
+
+def _collides(hashes: dict[int, int], anchored: dict[Any, dict[int, int]], stack: list[list[Any]],
+              value: Optional[int]) -> bool:
+    """Count the key hash ``value`` in the document and in each open anchored collection; whether it passed
+    :data:`HOME_KEY_COLLISIONS`."""
+    if value is None:
+        return False
+    hashes[value] = hashes.get(value, 0) + 1
+    for frame in stack:
+        if frame[1] is not None and frame[1] in anchored:
+            anchored[frame[1]][value] = anchored[frame[1]].get(value, 0) + 1
+    return hashes[value] > HOME_KEY_COLLISIONS
 
 
 # A YAML 1.1 sexagesimal integer (``1:30`` is 90): Hermes' loader computes it part by part with a growing base

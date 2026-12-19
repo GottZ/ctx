@@ -521,7 +521,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
                                                         platform_plugins=platform_plugins, pending=written,
                                                         row_replaced=written,
-                                                        workspace_pending=profile in workspaces)
+                                                        workspace_pending=profile in workspaces, looked=True)
                 except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
                     checks[profile] = _failed_check(profile, exc)
             if changes:

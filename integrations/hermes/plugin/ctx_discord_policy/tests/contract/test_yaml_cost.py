@@ -56,6 +56,8 @@ def _forms(n: int) -> dict[str, str]:
         "double quoted, escapes": 'x: "' + "\\x41" * (n // 4) + '"\n',
         "block literal": "x: |\n" + "  a\n" * (n // 4),
         "comment": "x: 1 #" + "c" * n + "\n",
+        # keys Hermes reads as numbers with one hash (the hash of a number is not salted): every multiple of 2**61 - 1
+        "int keys of one hash": "x: {" + ", ".join(f"{((1 << 61) - 1) * i}: 1" for i in range(1, n // 22)) + "}\n",
     }
 
 
@@ -103,19 +105,19 @@ def _loaders():
     return {"hermes": hermes_yaml.safe_load, "pure": pure}
 
 
-# Two sizes 16 times apart: a load whose time is linear in the size takes about 16 times as long at the larger one,
-# one that is quadratic about 256 times. The bound sits between (16 ** 1.4), far enough from both for a loaded runner.
-SMALL, LARGE = 32 * KIB, 512 * KIB
+# Two sizes 16 times apart, the larger within what the look lets Hermes load in a turn (HOME_TURN_BYTES, 128 KiB): a
+# load whose time is linear in the size takes about 16 times as long at the larger one, one that is quadratic about 256
+# times. The bound sits between (16 ** 1.4), far enough from both for a loaded runner.
+SMALL, LARGE = 7 * KIB + 512, 120 * KIB
 GROWTH = 48
 
 
 def test_red_no_yaml_document_the_look_passes_costs_hermes_loader_more_than_its_size(api, tmp_path):
-    """Each form of the family at 32 KiB and at 512 KiB, placed where Hermes reads it in every routed turn
+    """Each form of the family at 7.5 KiB and at 120 KiB, placed where Hermes reads it in every routed turn
     (``status_phrases.yaml``): where the look passes both, the time of each loader (Hermes' ``safe_load``, ruamel's pure
     parser alone) at the larger size stays within 48 times its time at the smaller one (linear: 16 times). A form whose
     cost grows faster than its size stands out by far: on 4.2.5 the look passed 512 KiB of ``1:00:00…``, which took
-    Hermes' loader about 16 s against about 0.01 s for 32 KiB. Red on 4.2.5: the sexagesimal integers, plain, tagged
-    and quoted with a tag."""
+    Hermes' loader about 16 s. Red on 4.2.5: the sexagesimal integers in every spelling, int keys of one hash."""
     loaders = _loaders()
     small, large = _forms(SMALL), _forms(LARGE)
     over = []

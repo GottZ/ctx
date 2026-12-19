@@ -153,10 +153,13 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). So is a YAML number of more than 64
   parts separated by colons (`1:00:00:...`, which YAML 1.1 reads as one base-60 number and Hermes' loader computes in
-  time that grows with the square of its parts; with an explicit tag, any value with as many colons), and YAML that
-  Hermes loads in every routed turn (`config.yaml` and
-  the files at the top of the home and in those folders) holding more than 20 000 values together (Hermes' loader
-  takes time for each; the homes of a gateway in use held at most about 600). Hermes' own state it reads whole while
+  time that grows with the square of its parts; with an explicit tag, any value with as many colons), more than 64
+  keys Hermes reads as numbers with one hash in a document (the hash of a number is not salted, and such a dict costs
+  the square of its keys), a member profile's `config.yaml` of more than 1 000 values (Hermes loads and copies it
+  several times a turn) or an `extra_body` of more than 64, all the YAML the check reads beyond 512 KiB or 25 000
+  values together, and YAML that Hermes loads in every routed turn (`config.yaml` and
+  the files at the top of the home and in those folders) holding more than 20 000 values or 128 KiB together (Hermes'
+  loader takes time for each; the homes of a gateway in use held at most about 600 values and 12 KB). Hermes' own state it reads whole while
   it prepares and runs a member's turn is bounded the same way, never parsed: `.managed`, the models.dev registry
   (`models_dev_cache.json`, and its ETag), the plugins' install record, every `*.json` at the top of the home, every
   file in `cache/` but the logs Hermes appends to (the live plugin catalog among them) and the desktop launcher's state
@@ -709,10 +712,13 @@ after every update. A member profile that passed under 4.2.5 fails only where
    of the home or any other file in `cache/` (but a `*.jsonl` or `*.log`) above 1 MiB, or all the files Hermes reads
    whole above 32 MiB together: remove it (Hermes fetches its caches again);
 3. one of its YAML files holds a number of more than 64 parts separated by colons (`1:00:00:...`, or any value with
-   as many colons under an explicit tag): write the value as a plain number;
+   as many colons under an explicit tag), or more than 64 keys of one hash (numbers chosen so): write the value as a
+   plain number, the keys as text;
 4. `config.yaml` and the YAML at the top of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` hold
-   more than 20 000 values together (a file that does not parse to its end counts with what it holds up to there):
-   take out what a member profile does not need.
+   more than 20 000 values or 128 KiB together (a file that does not parse to its end counts with what it holds up to
+   there), its `config.yaml` more than 1 000 values or an `extra_body` there more than 64, or all YAML the check reads
+   (with the good copies of `config.yaml`, the plugins' manifests and the skills' frontmatter) more than 512 KiB or
+   25 000 values: take out what a member profile does not need.
 
 The other way round, a copy of `config.yaml` Hermes never loads (one under `backups/config/` of another kind than
 `good`, or one beside the file) no longer fails a profile. Two findings read otherwise: a `config.yaml` with two keys

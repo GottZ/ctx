@@ -277,7 +277,9 @@ def member_profile_ok(name: str, root: Any) -> bool:
     if not ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
                        name)
-    _CHECKS[name] = (now, inputs, ok)
+    # stamped when the check is done, with the signature taken before it: a check that takes longer than CHECK_TTL is
+    # reused for CHECK_TTL like any other (the independent review of 4.2.6: stamped before, it was never reused)
+    _CHECKS[name] = (time.monotonic(), inputs, ok)
     return ok
 
 
