@@ -17,7 +17,9 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.config_effective._effective`` (:func:`effective_config`: the configuration as Hermes loads it),
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
-process's environment reads it),
+process's environment reads it), ``hermes_cli.dotenv_parser.decode_dotenv_bytes`` and
+``hermes_cli.dotenv_parser.parse_dotenv_text`` (:func:`_dotenv_readings`: a profile's .env decoded and parsed as Hermes
+does before it fills in its references, uninterpolated; 1.0.4 and newer),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``

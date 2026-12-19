@@ -1089,7 +1089,7 @@ the plugin").
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Eighteen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Twenty names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1114,6 +1114,11 @@ the plugin").
     reads it): on Hermes 0.23.2 that loader and the secret scope's reader are two tokenizers, which read some lines as
     two different names, so the check takes the findings of both readings; where it is there and fails, that is a
     finding;
+  - `hermes_cli.dotenv_parser.decode_dotenv_bytes` and `hermes_cli.dotenv_parser.parse_dotenv_text` (a member
+    profile's `.env` and `.op.env` decoded and parsed as Hermes does before it fills in their `${...}` references,
+    uninterpolated; Hermes 1.0.4 and newer, python-dotenv's parser on 0.23.2): the look bounds what the values grow to
+    without building them, and a reading other than Hermes' hid what they grow to; where they are missing, the look
+    reads the file with the same rules itself;
   - `speech.transcription.settings.BUILTIN_STT_PROVIDERS` and `speech.command_provider.BUILTIN_TTS_PROVIDERS`
     (`tools.transcription_common.BUILTIN_STT_PROVIDERS` and `tools.tts_tool.BUILTIN_TTS_PROVIDERS` on 0.23.2):
     Hermes' own speech providers, so a member profile names only one the running Hermes ships; where they cannot be

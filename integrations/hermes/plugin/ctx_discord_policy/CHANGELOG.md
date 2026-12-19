@@ -79,7 +79,9 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   one line more ended it out of memory (the independent review, fourth round, main). The look bounds what the values
   grow to without building them (256 KiB a value, 1 MiB together; a name the file does not set counted as 32 KiB),
   reading the file with Hermes' own decoder and parser (a quoted value over two lines, a NUL dropped and UTF-16 hid
-  such a chain from a reading line by line, the fifth round), and `config.yaml`, whose references Hermes fills in
+  such a chain from a reading line by line, the fifth round; two more names outside Hermes' published plugin API,
+  `hermes_cli.dotenv_parser.decode_dotenv_bytes` and `parse_dotenv_text`, the README lists them: twenty now), and
+  `config.yaml`, whose references Hermes fills in
   from them at every load, may hold 16 references, each counted where an alias repeats it (homes in use: no reference
   in a `.env`, at most 2 in a `config.yaml`).
 - **The check itself is bounded in time.** It reads all YAML of the home with both parsers before members' messages:
