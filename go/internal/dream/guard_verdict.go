@@ -852,6 +852,14 @@ func verdictRefs(name, kind string, b *guard.VerdictBlock, partnerID, nonce stri
 // and C then takes what N leaves. Each cut is the longest whose rendering
 // fits (promptguard.CutToFit), counted like promptguard.Fit counts them; a
 // content that cannot keep its floor is left out (the caller asks nothing).
+//
+// N's share is held between the shortest rendering each content can have
+// (shortestVerdictRendering): never below N's, never above what leaves C
+// its own. A half split alone gave C half the room before it knew what N's
+// shortest cut needs, so where the room held both shortest cuts a dense N
+// beside a plain C (or a plain N beside a dense C) was left out and the pair
+// recorded as not asked (review of #743). Where both fit their halves the
+// split is the half split it was.
 func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fitted, rep promptguard.Report) {
 	rep = promptguard.Report{Budget: promptguard.BudgetGuardVerdict}
 	size := func(it promptguard.Item, text string) int { return utf8.RuneCountInString(it.Render(text)) }
@@ -871,7 +879,11 @@ func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fi
 		return promptguard.Fitted{Text: text, Keep: keep}
 	}
 	room := promptguard.BudgetGuardVerdict - fixed
-	fn = fit(in, room-min(size(ic, ic.Shown), room/2))
+	share := room - min(size(ic, ic.Shown), room/2)
+	if least, leastC := shortestVerdictRendering(in), shortestVerdictRendering(ic); least+leastC <= room {
+		share = min(max(share, least), room-leastC)
+	}
+	fn = fit(in, share)
 	if fn.Dropped {
 		return fn, promptguard.Fitted{Dropped: true, Keep: -1}, rep
 	}
@@ -880,6 +892,26 @@ func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fi
 		rep.Runes = fixed + size(in, fn.Text) + size(ic, fc.Text)
 	}
 	return fn, fc, rep
+}
+
+// shortestVerdictRendering is the fewest runes a content of the verdict
+// prompt renders in: shown at its cap or whole, or cut at its floor with its
+// marker, whichever is shortest (a cut's rendering grows with every rune it
+// keeps, promptguard.CutToFit). Below that room splitVerdictRoom's fit leaves
+// the content out.
+func shortestVerdictRendering(it promptguard.Item) int {
+	src := it.Source
+	if src == "" {
+		src = it.Shown
+	}
+	least := utf8.RuneCountInString(it.Render(it.Shown))
+	if src != it.Shown {
+		least = min(least, utf8.RuneCountInString(it.Render(src)))
+	}
+	if runes := []rune(src); max(it.Floor, 0) < len(runes) {
+		least = min(least, utf8.RuneCountInString(it.Render(string(runes[:max(it.Floor, 0)])+it.Marker)))
+	}
+	return least
 }
 
 // verdictItem is the content of one block of the verdict prompt as an item

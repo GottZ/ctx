@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/redact"
@@ -282,5 +283,68 @@ func TestGuardVerdictCapCutKeepsOneMarker(t *testing.T) {
 	}
 	if strings.Contains(text, redact.Truncated) {
 		t.Error("the verdict's cut carries the English marker")
+	}
+}
+
+// TestGuardVerdictSplitKeepsBothShortestCuts (review of #743): where the
+// room the fixed part leaves holds the shortest cut of both contents, the
+// pair is asked, whichever content is the dense one. The split gave C up to
+// half the room before it knew what N's shortest cut needs: N of quotes
+// (a cut at its floor renders about 320 runes) beside C of plain text (about
+// 195) at a room of 515 got 258 runes, was left out, and the pair was
+// recorded as not asked. Rooms below that need are left out as before.
+//
+// The room is set through a tag of N (no cap holds the reference lines);
+// what the fixed part takes is read off a prompt of two one-rune contents,
+// not from the builder's own arithmetic.
+func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
+	dense, plain := budgetText(budgetKinds["quote"], 5000), budgetText("c", 5000)
+	pair := func(nText, cText string, tagRunes int) (*guard.VerdictBlock, *guard.VerdictBlock) {
+		n, c := budgetVerdictBlock("n", "x", 1), budgetVerdictBlock("c", "x", 1)
+		n.Content, c.Content = nText, cText
+		n.Tags = []string{budgetText("t", tagRunes)}
+		return n, c
+	}
+	fixedOf := func(tagRunes int) int {
+		n, c := pair("a", "b", tagRunes)
+		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce)
+		return budgetRunes(system, user) - budgetRunes(verdictItem("neu", n, budgetNonce).Render("a")) -
+			budgetRunes(verdictItem("kandidat", c, budgetNonce).Render("b"))
+	}
+	shortest := func(it promptguard.Item) int {
+		return budgetRunes(it.Render(string([]rune(it.Source)[:it.Floor]) + it.Marker))
+	}
+	for _, tc := range []struct{ name, n, c string }{{"N dense", dense, plain}, {"C dense", plain, dense}} {
+		n, c := pair(tc.n, tc.c, 1)
+		need := shortest(verdictItem("neu", n, budgetNonce)) + shortest(verdictItem("kandidat", c, budgetNonce))
+		base := fixedOf(1) - 1
+		checked, failed := 0, 0
+		// Every room around the need, then a coarser step up to where the half
+		// split holds both shortest cuts by itself.
+		for room := need - 5; room <= need+700; room += max(1, (room-need)/16) {
+			tagRunes := promptguard.BudgetGuardVerdict - base - room
+			if fixedOf(tagRunes) != promptguard.BudgetGuardVerdict-room {
+				t.Fatalf("%s: a tag of %d runes leaves a room of %d, want %d", tc.name, tagRunes, promptguard.BudgetGuardVerdict-fixedOf(tagRunes), room)
+			}
+			n, c := pair(tc.n, tc.c, tagRunes)
+			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce)
+			if room < need {
+				if user != "" {
+					t.Errorf("%s, room %d below the shortest cuts' %d: a prompt of %d runes", tc.name, room, need, budgetRunes(system, user))
+				}
+				continue
+			}
+			checked++
+			if user == "" || budgetRunes(system, user) > promptguard.BudgetGuardVerdict {
+				failed++
+				if failed <= 3 {
+					t.Errorf("%s, room %d (the shortest cuts need %d): prompt of %d runes, report %+v; want both contents cut within the budget",
+						tc.name, room, need, budgetRunes(system, user), rep)
+				}
+			}
+		}
+		if failed > 0 {
+			t.Errorf("%s: %d of %d rooms that hold both shortest cuts left the pair without a prompt", tc.name, failed, checked)
+		}
 	}
 }
