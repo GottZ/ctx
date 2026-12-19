@@ -2373,8 +2373,9 @@ type DistillConfig struct {
 	// (command, first hits) and whose tail is repetition.
 	//
 	// Coupled to promptguard.BudgetDistill through V24 (validate.go) and
-	// through the static gate TestDistillDefaultsFitPromptBudget: this
-	// value times RowsPerCall plus the rule reserve must fit the budget.
+	// through the static gate TestDistillDefaultsFitPromptBudget: RowsPerCall
+	// chunks of this many runes, each in its markup, plus the system prompt
+	// with its rule must fit the budget (distillPromptWorstCase).
 	MaxRowRunes int `key:"distill.max_row_runes" env:"CTX_DISTILL_MAX_ROW_RUNES" default:"4000" mut:"hot" tenancy:"global-only"`
 	// RowsPerCall is the batch size, i.e. the UPPER BOUND of rows per LLM
 	// call; promptguard.Assemble is the safety net that cuts earlier for

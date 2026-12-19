@@ -1,6 +1,8 @@
 package config
 
 import (
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -113,20 +115,25 @@ func TestDistillBlockSensitivityFloor(t *testing.T) {
 // both halves are visible and the import direction config -> promptguard is the
 // allowed one.
 //
-// It says exactly what the sibling gate says: the pipeline's worst case —
-// item cap x item count plus the nonce-bound rule — must fit its budget, and it
-// goes red the day a default grows without its budget growing with it. Measured
-// against its falsifying mutation: distill.rows_per_call default 12 puts the
-// worst case at 48 400 runes against 24 000.
+// It says what the sibling gate says, in V24's arithmetic
+// (distillPromptWorstCase): the pipeline's worst case of prose as the budget
+// pass renders it — item count x (item cap + chunk markup + separator) plus
+// the system prompt with its rule — must fit its budget, and it goes red the
+// day a default grows without its budget growing with it. The two reserves are
+// held to the rendering by TestDistillBudgetReservesCoverTheRendering
+// (internal/events). Measured against its falsifying mutation:
+// distill.rows_per_call default 12 puts the worst case at 52 124 runes against
+// 24 000.
 func TestDistillDefaultsFitPromptBudget(t *testing.T) {
 	d := Defaults().Distill
-	worst := d.RowsPerCall*d.MaxRowRunes + promptguard.RuleReserve
-	if worst > promptguard.BudgetDistill {
-		t.Errorf("distill-insights worst case = %d runes (%d x %d + rule %d), budget %d.\n"+
+	worst := distillPromptWorstCase(d.RowsPerCall, d.MaxRowRunes)
+	if worst > int64(promptguard.BudgetDistill) {
+		t.Errorf("distill-insights worst case = %d runes (%d x (%d + markup %d + separator %d) + system %d), budget %d.\n"+
 			"A cap grew without its budget: either lower the default again, or raise "+
 			"promptguard.BudgetDistill AND re-check it against the smallest context window "+
 			"the digest role's chain can resolve to.",
-			worst, d.MaxRowRunes, d.RowsPerCall, promptguard.RuleReserve, promptguard.BudgetDistill)
+			worst, d.RowsPerCall, d.MaxRowRunes, DistillChunkMarkupReserve, promptguard.PartSeparatorRunes,
+			DistillSystemReserve, promptguard.BudgetDistill)
 	}
 }
 
@@ -150,6 +157,17 @@ func TestDistillBudgetCoupling(t *testing.T) {
 		{"batch size over budget", map[string]string{"distill.rows_per_call": "12"}, "distill.rows_per_call", SeverityError},
 		{"row cap over budget", map[string]string{"distill.max_row_runes": "20000"}, "distill.rows_per_call", SeverityError},
 		{"both lowered stays clean", map[string]string{"distill.rows_per_call": "10", "distill.max_row_runes": "2000"}, "distill.rows_per_call", -1},
+		// Sizes whose product wraps int64 to a prompt that fits (#733). Each
+		// size past the budget is refused before any product is taken. 2^32 x
+		// 2^32 is 0, which the earlier form (rows x cap + 400) accepted. The
+		// other two wrap the product of this form: 2 rows of a cap whose row
+		// cost is 2^63, and 2^56 rows whose row cost is 256 (cap 104 at the
+		// shipped reserves).
+		{"a product that wraps int64", map[string]string{"distill.rows_per_call": "4294967296", "distill.max_row_runes": "4294967296"}, "distill.rows_per_call", SeverityError},
+		{"a row cost that wraps int64", map[string]string{"distill.rows_per_call": "2",
+			"distill.max_row_runes": strconv.FormatInt(math.MaxInt64-DistillChunkMarkupReserve-int64(promptguard.PartSeparatorRunes)+1, 10)}, "distill.rows_per_call", SeverityError},
+		{"a row count that wraps int64", map[string]string{"distill.rows_per_call": strconv.FormatInt(1<<56, 10),
+			"distill.max_row_runes": strconv.Itoa(256 - DistillChunkMarkupReserve - promptguard.PartSeparatorRunes)}, "distill.rows_per_call", SeverityError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			issues := Validate(validCfg(t, tc.sources))
@@ -159,6 +177,31 @@ func TestDistillBudgetCoupling(t *testing.T) {
 		})
 	}
 
+}
+
+// TestDistillBudgetDropsOnlyTheOffendingOverride: a stored override of either
+// key of V24 that breaks the budget is withdrawn alone when the settings are
+// built, and the other DB overrides of the generation stay (#733). V24 used to
+// report on distill.rows_per_call only, so an override of max_row_runes could
+// not be attributed and Build withdrew every DB override.
+func TestDistillBudgetDropsOnlyTheOffendingOverride(t *testing.T) {
+	resetBuildEnv(t)
+	for _, o := range []Override{
+		{Key: "distill.max_row_runes", Value: "5000"},
+		{Key: "distill.rows_per_call", Value: "6"},
+	} {
+		c, issues := Build([]Override{o, {Key: "rerank.blend_weight", Value: "0.7"}}, nil)
+		if HasErrors(issues) {
+			t.Fatalf("%s = %s: the override layer produced errors: %v", o.Key, o.Value, issues)
+		}
+		if c.Source(o.Key) == SourceSettings {
+			t.Errorf("%s = %s breaks the budget and stayed applied", o.Key, o.Value)
+		}
+		if c.Source("rerank.blend_weight") != SourceSettings || c.Rerank.BlendWeight != 0.7 {
+			t.Errorf("%s = %s: the unrelated override rerank.blend_weight was withdrawn with it (source %q): %v",
+				o.Key, o.Value, c.Source("rerank.blend_weight"), issues)
+		}
+	}
 }
 
 // TestDistillCounterFloors is V25. Two readings of zero are kept apart on
