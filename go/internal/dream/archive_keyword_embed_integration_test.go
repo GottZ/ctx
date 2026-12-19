@@ -5,18 +5,23 @@ package dream
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/prompts"
 )
 
@@ -124,4 +129,100 @@ func TestArchivePipelineKeywordEmbed(t *testing.T) {
 		}
 		aplCheckSkippedTenant(t, ctx, pool, rec, w)
 	})
+}
+
+// kweSpy is the recorder behind a tap that keeps the call context each
+// embed wire attempt reached the recorder with (nil: none).
+type kweSpy struct {
+	rec *record.Recorder
+	mu  sync.Mutex
+	got []*callarchive.Call
+}
+
+func (s *kweSpy) Begin(ctx context.Context, w httpx.Wire, path string, body []byte) httpx.TapAttempt {
+	if w == httpx.WireOllamaEmbed || w == httpx.WireOpenAIEmbed {
+		s.mu.Lock()
+		s.got = append(s.got, callarchive.CallFrom(ctx))
+		s.mu.Unlock()
+	}
+	return s.rec.Begin(ctx, w, path, body)
+}
+
+func (s *kweSpy) take() []*callarchive.Call {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.got
+	s.got = nil
+	return out
+}
+
+// TestArchiveKeywordEmbedIsAdmittedFirst (#748, the rule of #680 layer 2): a
+// keyword embed the archive would refuse — the pipeline not listed, the
+// source block above archive.max_sensitivity, the source block of a tenant
+// the recorder has read and that does not record — reaches the wire without
+// a call context, so the keyword is not marshalled for one, and counts
+// under the reason as before. The backend embeds every keyword; an admitted
+// one still writes its row.
+func TestArchiveKeywordEmbedIsAdmittedFirst(t *testing.T) {
+	ctx, pool, a, b := aplSetup(t)
+	w := kweBackend(t)
+	r := kweRouter(t, ctx, pool, w.srv.URL)
+	block := aplBlock(t, ctx, pool, r, aplScopeA1, "Schwelle des Modells", "Die Schwelle liegt bei 0,995.", backends.SensPersonal)
+	var pol atomic.Pointer[record.Policy]
+	setPol := func(p record.Policy) { pol.Store(&p) }
+	setPol(aplPolicy(a, "dream-keyword-embed"))
+	rec := record.New(record.Options{Pool: pool, Version: "test", Policy: func() record.Policy { return *pol.Load() }})
+	record.Install(rec)
+	spy := &kweSpy{rec: rec}
+	httpx.SetTap(spy)
+	callarchive.SetEnabled(func() bool { return true })
+	t.Cleanup(func() {
+		record.Install(nil)
+		callarchive.SetEnabled(nil)
+	})
+	n := 0
+	embedOne := func() ([]*callarchive.Call, record.Stats, record.Stats) {
+		t.Helper()
+		n++
+		sent, _ := w.calls()
+		before := rec.Stats()
+		if _, _, err := searchByKeywords(ctx, pool, r, r.TypeSet(ctx), []string{fmt.Sprintf("Stichwort%d", n)}, []string{aplScopeA1}, &block); err != nil {
+			t.Fatalf("searchByKeywords: %v", err)
+		}
+		aplSettle(t, ctx, pool, rec)
+		if now, _ := w.calls(); len(now) != len(sent)+1 {
+			t.Fatalf("the backend got %d calls for the keyword, want 1", len(now)-len(sent))
+		}
+		return spy.take(), before, rec.Stats()
+	}
+	refused := func(name string, got []*callarchive.Call, before, after record.Stats, counter func(record.Stats) int64) {
+		t.Helper()
+		if len(got) != 1 || got[0] != nil {
+			t.Errorf("%s: attempts %v, want one without a call context (none is built for a call the archive refuses)", name, got)
+		}
+		if counter(after)-counter(before) != 1 || after.SkippedNoContext != before.SkippedNoContext || after.Recorded != before.Recorded {
+			t.Errorf("%s: counters %+v → %+v, want the attempt under its reason, not as no context", name, before, after)
+		}
+	}
+
+	got, before, after := embedOne()
+	if len(got) != 1 || got[0] == nil || len(got[0].Inputs) == 0 || after.Recorded != before.Recorded+1 {
+		t.Fatalf("admitted: attempts %v, recorded %d → %d; want one with its inputs and its row", got, before.Recorded, after.Recorded)
+	}
+	setPol(aplPolicy(a, "dream-keywords"))
+	got, before, after = embedOne()
+	refused("pipeline not listed", got, before, after, func(s record.Stats) int64 { return s.SkippedUnlisted })
+	p := aplPolicy(a, "dream-keyword-embed")
+	p.MaxSensitivity = string(backends.SensInternal) // the source block is personal
+	setPol(p)
+	got, before, after = embedOne()
+	refused("above the ceiling", got, before, after, func(s record.Stats) int64 { return s.SkippedSensitivity })
+	// The writer read the source scope's tenant when it wrote the admitted
+	// row: the call knows that tenant does not record now.
+	setPol(aplPolicy(b, "dream-keyword-embed"))
+	got, before, after = embedOne()
+	refused("a tenant that does not record", got, before, after, func(s record.Stats) int64 { return s.SkippedTenant })
+	if rows := aplRows(t, ctx, pool); len(rows) != 1 {
+		t.Errorf("%d rows, want the admitted one", len(rows))
+	}
 }

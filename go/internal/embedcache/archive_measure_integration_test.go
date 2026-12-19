@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -28,8 +29,10 @@ import (
 // its first entry) and with that server's response headers, under the
 // register row of the serving model (a 92-byte query prefix, no document
 // prefix). The texts have the sizes of the production averages of December
-// 2026 (prompt tokens × 4 bytes) and are cut from docs/operations.md, text
-// of a natural language's compressibility. Skipped without the directory.
+// 2026 (prompt tokens × 4 bytes) and are cut on rune boundaries from a fixed
+// snapshot of docs/operations.md (measureCorpus), text of a natural
+// language's compressibility that does not move with the documentation.
+// Skipped without the directory.
 //
 //	CTX_EMBED_WIRE_DIR=… go test -tags=integration ./internal/embedcache/ -run TestMeasureEmbedArchiveRows -count=1 -v
 func TestMeasureEmbedArchiveRows(t *testing.T) {
@@ -47,13 +50,12 @@ func TestMeasureEmbedArchiveRows(t *testing.T) {
 	if err := json.Unmarshal(batch, &parts); err != nil || len(parts.Data) != 4 {
 		t.Fatalf("the captured answer: %v (%d entries, want 4)", err, len(parts.Data))
 	}
-	head, _, _ := bytes.Cut(batch, []byte(`"data":[`))
-	single := append(append(append(append([]byte{}, head...), `"data":[`...), parts.Data[0]...), `]}`...)
-	corpus, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "operations.md"))
+	single, err := firstEntryAnswer(batch)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("the captured answer: %v", err)
 	}
-	cut := func(off, n int) string { return string(corpus[off : off+n]) }
+	corpus := measureCorpus(t)
+	cut := func(off, n int) string { return runeWindow(corpus, off, n) }
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -124,4 +126,72 @@ func TestMeasureEmbedArchiveRows(t *testing.T) {
 	measure("document, 2 554 tokens (embed-backfill's mean)", embed.PrefixDocument, []string{cut(40000, 10216)})
 	measure("document, 1 786 tokens (embed-migrate's mean)", embed.PrefixDocument, []string{cut(60000, 7144)})
 	measure("a list of four documents of the mean", embed.PrefixDocument, []string{cut(80000, 10216), cut(100000, 10216), cut(120000, 10216), cut(140000, 10216)})
+}
+
+// measureCorpus is the text the measurements cut their documents from: the
+// first 351 108 bytes of docs/operations.md at 83c548f8, kept fixed so that
+// a measurement does not change with the documentation.
+func measureCorpus(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "callarchive", "testdata", "measure-corpus.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// runeWindow is about n bytes of b from off, both ends moved forward to the
+// start of a rune: valid UTF-8 whatever the offsets.
+func runeWindow(b []byte, off, n int) string {
+	start := off
+	for start < len(b) && !utf8.RuneStart(b[start]) {
+		start++
+	}
+	end := min(off+n, len(b))
+	for end < len(b) && !utf8.RuneStart(b[end]) {
+		end++
+	}
+	return string(b[start:end])
+}
+
+// firstEntryAnswer is the answer of the first text of a batch answer: the
+// batch's bytes with its data list cut to the first entry, everything before
+// and after the list (the fields that follow it included) as it came; the
+// list is found by reading the JSON, whitespace around it is no matter.
+func firstEntryAnswer(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, os.ErrInvalid
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var entry json.RawMessage
+		if key != "data" {
+			if err := dec.Decode(&entry); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || !dec.More() {
+			return nil, os.ErrInvalid
+		}
+		if err := dec.Decode(&entry); err != nil {
+			return nil, err
+		}
+		first := dec.InputOffset()
+		for dec.More() {
+			if err := dec.Decode(&entry); err != nil {
+				return nil, err
+			}
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim(']') {
+			return nil, os.ErrInvalid
+		}
+		out := append([]byte{}, raw[:first]...)
+		return append(out, raw[dec.InputOffset()-1:]...), nil
+	}
+	return nil, os.ErrInvalid
 }

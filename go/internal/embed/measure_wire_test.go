@@ -110,22 +110,45 @@ func TestMeasureEmbedAnswerForms(t *testing.T) {
 }
 
 // singleOf is the answer of the first text of a batch answer: the batch's
-// bytes up to its data list, the list's first entry as it came, and the
-// list's end.
+// bytes with its data list cut to the list's first entry — everything before
+// and after the list (the fields that follow it included) as it came. The
+// list is found by reading the JSON, so whitespace around it is no matter.
 func singleOf(raw []byte) ([]byte, error) {
-	var a struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, err
-	}
-	head, _, ok := bytes.Cut(raw, []byte(`"data":[`))
-	if !ok || len(a.Data) == 0 {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return nil, os.ErrInvalid
 	}
-	out := append([]byte{}, head...)
-	out = append(out, `"data":[`...)
-	out = append(out, a.Data[0]...)
-	out = append(out, `]}`...)
-	return out, nil
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if key != "data" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || !dec.More() {
+			return nil, os.ErrInvalid
+		}
+		var entry json.RawMessage
+		if err := dec.Decode(&entry); err != nil {
+			return nil, err
+		}
+		first := dec.InputOffset() // just past the first entry
+		for dec.More() {
+			if err := dec.Decode(&entry); err != nil {
+				return nil, err
+			}
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim(']') {
+			return nil, os.ErrInvalid
+		}
+		closing := dec.InputOffset() - 1 // the ']'
+		out := append([]byte{}, raw[:first]...)
+		return append(out, raw[closing:]...), nil
+	}
+	return nil, os.ErrInvalid
 }

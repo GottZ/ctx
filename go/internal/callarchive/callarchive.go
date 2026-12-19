@@ -162,7 +162,7 @@ type Site struct {
 	// "" for a background call.
 	Caller string
 	// Inputs are the inputs the call's body is built from (Call.Inputs),
-	// marshalled only while recording is on.
+	// marshalled only for a call the archive admits (WithSite).
 	Inputs any
 	// Scopes and BlockIDs are those of every block whose text or title the
 	// body carries.
@@ -181,12 +181,24 @@ type Site struct {
 // owner, ctx as it is and "". Off it costs one atomic load. The pipeline is
 // a parameter and no field of Site: a keyed pipeline literal is a prompt
 // site to promptguard's call-site census, and these calls build no prompt.
+//
+// The archive admits the call before anything is copied or marshalled for
+// it (the rule of #680 layer 2, Admits): a call the recorder would refuse —
+// its pipeline not listed, its sensitivity above the ceiling, a tenant that
+// does not record or no anchor, no room in the budget (SetSiteCheck) — gets
+// its refusal in place of a call context (WithRefusal) and "", and costs
+// what a call with recording off costs, plus the check. The recorder counts
+// its attempts under that reason, as it counted the refused call before.
 func WithSite(ctx context.Context, pipeline string, s Site) (context.Context, string) {
 	if !Enabled() {
 		return ctx, ""
 	}
-	if _, ok := OwnerFrom(ctx); s.ForCaller && !ok {
+	o, owned := OwnerFrom(ctx)
+	if s.ForCaller && !owned {
 		return ctx, ""
+	}
+	if why := siteRefusal(pipeline, s, o); why != 0 {
+		return WithRefusal(ctx, why), ""
 	}
 	c := NewCall(pipeline)
 	c.Group = GroupFrom(ctx)
@@ -201,6 +213,103 @@ func WithSite(ctx context.Context, pipeline string, s Site) (context.Context, st
 		c.Own(ctx)
 	}
 	return WithCall(ctx, c), c.ID
+}
+
+// Refusal is why the archive refused a call at its call site (WithSite),
+// before the site built its call context: the reason the recorder counts
+// the call's attempts under. 0 is none.
+type Refusal uint8
+
+// The reasons, in the order the recorder checks them (record.Recorder.Begin).
+const (
+	// RefusedUnlisted: the pipeline is not in archive.pipelines
+	// (skipped_pipeline).
+	RefusedUnlisted Refusal = 1 + iota
+	// RefusedSensitivity: the call's sensitivity is above
+	// archive.max_sensitivity (skipped_sensitivity).
+	RefusedSensitivity
+	// RefusedTenant: the caller's tenant is not in archive.tenants, a scope
+	// of the call is known to belong to a tenant that is not, or the call
+	// has no anchor (Call.Anchored) (skipped_tenant).
+	RefusedTenant
+	// RefusedBudget: the pipeline's share or the archive is full
+	// (skipped_budget).
+	RefusedBudget
+)
+
+// siteCheck is the recorder's admission of a call at its call site; the
+// recorder installs it (record.Install). nil: WithSite admits every call.
+var siteCheck atomic.Pointer[func(pipeline, sensitivity, tenant string, scopes []string, anchored bool) Refusal]
+
+// SetSiteCheck installs the check WithSite asks before it builds a call
+// context (nil: none, every call is built while Enabled). It gets the
+// call's pipeline and sensitivity, the tenant of the caller it acts for (""
+// for a background call), the scopes of the blocks it shows and whether
+// the call has an anchor (Call.Anchored, with at least one scope), and
+// answers the first reason the recorder would refuse the call for.
+func SetSiteCheck(f func(pipeline, sensitivity, tenant string, scopes []string, anchored bool) Refusal) {
+	if f == nil {
+		siteCheck.Store(nil)
+		return
+	}
+	siteCheck.Store(&f)
+}
+
+// siteRefusal is the installed check's answer for a call of pipeline
+// described by s, made under owner o (a ForCaller call has one): the
+// anchor is the owner's tenant for a call that acts for the caller (Own),
+// the blocks for one over blocks — reading s, copying nothing.
+func siteRefusal(pipeline string, s Site, o Owner) Refusal {
+	f := siteCheck.Load()
+	if f == nil {
+		return 0
+	}
+	tenant, anchored := "", anyNonEmpty(s.BlockIDs) && anyNonEmpty(s.Scopes)
+	if s.ForCaller {
+		tenant, anchored = o.Tenant, o.Tenant != ""
+	}
+	return (*f)(pipeline, s.Sensitivity, tenant, s.Scopes, anchored)
+}
+
+func anyNonEmpty(xs []string) bool {
+	for _, s := range xs {
+		if s != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// WithRefusal returns ctx carrying why in place of a call context: CallFrom
+// reads none (also where an outer context carried one), RefusalFrom reads
+// why. 0: ctx unchanged.
+func WithRefusal(ctx context.Context, why Refusal) context.Context {
+	if why == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, callKey{}, why)
+}
+
+// RefusalFrom is the refusal WithRefusal put into ctx, 0 for none.
+func RefusalFrom(ctx context.Context) Refusal {
+	why, _ := ctx.Value(callKey{}).(Refusal)
+	return why
+}
+
+// Onto returns onto carrying the call context of ctx — its call, or the
+// refusal in its place — and the call (nil for a refusal or none): for a
+// wire attempt that runs on a context of its own (a lease's, handed through
+// from a unit acquired before the call), so that the recorder reads the
+// call, or counts the refusal under its reason, at the attempt. One lookup;
+// without either, onto as it is.
+func Onto(onto, ctx context.Context) (context.Context, *Call) {
+	switch v := ctx.Value(callKey{}).(type) {
+	case *Call:
+		return context.WithValue(onto, callKey{}, v), v
+	case Refusal:
+		return context.WithValue(onto, callKey{}, v), nil
+	}
+	return onto, nil
 }
 
 // NewCall returns a call with a fresh id for pipeline.
@@ -273,7 +382,8 @@ func WithCall(ctx context.Context, c *Call) context.Context {
 	return context.WithValue(ctx, callKey{}, c)
 }
 
-// CallFrom is the call WithCall put into ctx, nil for none.
+// CallFrom is the call WithCall put into ctx, nil for none (and for a
+// refusal, WithRefusal).
 func CallFrom(ctx context.Context) *Call {
 	c, _ := ctx.Value(callKey{}).(*Call)
 	return c

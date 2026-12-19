@@ -371,14 +371,16 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 // answer read with (embed.ArchiveDecode), as ChatChainVia sets them on a
 // chat attempt (#680 layer 3). The call is put on runCtx itself: a lease
 // handed through from a unit the caller acquired before (the backfill's
-// guard, EmbedBatchOn's units) runs on a context of its own. Without a call
-// context runCtx is returned as it is.
+// guard, EmbedBatchOn's units) runs on a context of its own; so is the
+// refusal a call site got in place of a call context, for the recorder to
+// count the attempt under its reason. Without either runCtx is returned as
+// it is.
 func archiveAttempt(ctx, runCtx context.Context, b *backends.Backend, index int, prefix embed.Prefix) context.Context {
-	call := callarchive.CallFrom(ctx)
+	callCtx, call := callarchive.Onto(runCtx, ctx)
 	if call == nil {
-		return runCtx
+		return callCtx
 	}
-	return callarchive.WithAttempt(callarchive.WithCall(runCtx, call), &callarchive.Attempt{
+	return callarchive.WithAttempt(callCtx, &callarchive.Attempt{
 		Backend: b.Name, Index: index, ProviderClass: b.ProviderClass, Model: b.Model,
 		Decode: embed.ArchiveDecode(b, b.Model, prefix),
 	})

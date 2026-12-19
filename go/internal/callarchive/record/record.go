@@ -10,7 +10,10 @@
 //
 //   - Only calls whose call site put a callarchive.Call into the context:
 //     no call context, no row (skipped_no_context). Each physical attempt
-//     (the chain's attempts and httpx's retry) is one row.
+//     (the chain's attempts and httpx's retry) is one row. A call site
+//     outside the chat chain asks the recorder's admission first
+//     (callarchive.WithSite, Install): a call it refuses carries its
+//     refusal instead, and its attempts count under that reason.
 //   - Only while archive.record is on, for a pipeline in archive.pipelines,
 //     at or below archive.max_sensitivity (an unknown sensitivity ranks as
 //     credentials).
@@ -218,15 +221,19 @@ func New(opts Options) *Recorder {
 // current is the installed recorder (Install), read by the status page.
 var current atomic.Pointer[Recorder]
 
-// Install makes r the process's tap (httpx.SetTap) and the recorder the
-// status page reads; nil removes both.
+// Install makes r the process's tap (httpx.SetTap), the admission the call
+// sites outside the chat chain ask before they build a call context
+// (callarchive.SetSiteCheck, siteRefusal) and the recorder the status page
+// reads; nil removes all three.
 func Install(r *Recorder) {
 	current.Store(r)
 	if r == nil {
 		httpx.SetTap(nil)
+		callarchive.SetSiteCheck(nil)
 		return
 	}
 	httpx.SetTap(r)
+	callarchive.SetSiteCheck(r.siteRefusal)
 }
 
 // Installed is the installed recorder, nil for none.
@@ -282,9 +289,58 @@ func (r *Recorder) Stats() Stats {
 // credentials, an invalid ceiling admits nothing) — the checks Begin and
 // the writer make, read once for the call site (callarchive.Admits).
 func (p Policy) Admits(pipeline, tenant, sensitivity string) bool {
-	return p.Record && p.Pipelines[pipeline] && p.Tenants[tenant] &&
-		backends.ValidSensitivity(backends.Sensitivity(p.MaxSensitivity)) &&
-		backends.Sensitivity(sensitivity).Rank() <= backends.Sensitivity(p.MaxSensitivity).Rank()
+	return p.Record && p.Pipelines[pipeline] && p.Tenants[tenant] && !aboveCeiling(sensitivity, p)
+}
+
+// aboveCeiling: sensitivity ranks above p's archive.max_sensitivity (an
+// unknown one ranks as credentials), or the ceiling is invalid.
+func aboveCeiling(sensitivity string, p Policy) bool {
+	return !backends.ValidSensitivity(backends.Sensitivity(p.MaxSensitivity)) ||
+		backends.Sensitivity(sensitivity).Rank() > backends.Sensitivity(p.MaxSensitivity).Rank()
+}
+
+// siteRefusal is the admission of a call at its call site
+// (callarchive.WithSite, installed by Install): Begin's checks in Begin's
+// order, asked before the site copies or marshals anything for the call —
+// the pipeline, the sensitivity, the tenants (an anchor, the caller's
+// tenant listed, no scope known to belong to a tenant that does not record,
+// knownOff) and the budget's room. The per-caller row limit is left to
+// Begin: asking it takes a row of the limit. 0 admits the call, and Begin
+// and the writer decide its rows as before. With recording off it refuses
+// nothing: Begin records and counts nothing then.
+func (r *Recorder) siteRefusal(pipeline, sensitivity, tenant string, scopes []string, anchored bool) callarchive.Refusal {
+	pol := r.policy()
+	switch {
+	case !pol.Record:
+		return 0
+	case !pol.Pipelines[pipeline]:
+		return callarchive.RefusedUnlisted
+	case aboveCeiling(sensitivity, pol):
+		return callarchive.RefusedSensitivity
+	case !anchored || (tenant != "" && !pol.Tenants[tenant]) || r.knownOff(scopes, pol):
+		return callarchive.RefusedTenant
+	case !r.budget.room(pipeline, pol):
+		return callarchive.RefusedBudget
+	}
+	return 0
+}
+
+// countRefused counts an attempt that reached the wire without a call
+// context: under the reason its site refused the call for, as Begin counts
+// a call it refuses; skipped_no_context without one.
+func (r *Recorder) countRefused(why callarchive.Refusal) {
+	switch why {
+	case callarchive.RefusedUnlisted:
+		r.cnt.skippedPipeline.Add(1)
+	case callarchive.RefusedSensitivity:
+		r.cnt.skippedSensitivity.Add(1)
+	case callarchive.RefusedTenant:
+		r.cnt.skippedTenant.Add(1)
+	case callarchive.RefusedBudget:
+		r.cnt.skippedBudget.Add(1)
+	default:
+		r.cnt.skippedNoContext.Add(1)
+	}
 }
 
 func (r *Recorder) policy() Policy {
@@ -303,15 +359,17 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 	}
 	call := callarchive.CallFrom(ctx)
 	if call == nil || call.ID == "" {
-		r.cnt.skippedNoContext.Add(1)
+		// A call its site refused before it built a context
+		// (callarchive.WithSite) counts under the reason, as Begin would
+		// have counted it; any other attempt without one is no_context.
+		r.countRefused(callarchive.RefusalFrom(ctx))
 		return nil
 	}
 	if !pol.Pipelines[call.Pipeline] {
 		r.cnt.skippedPipeline.Add(1)
 		return nil
 	}
-	if backends.Sensitivity(call.Sensitivity).Rank() > backends.Sensitivity(pol.MaxSensitivity).Rank() ||
-		!backends.ValidSensitivity(backends.Sensitivity(pol.MaxSensitivity)) {
+	if aboveCeiling(call.Sensitivity, pol) {
 		r.cnt.skippedSensitivity.Add(1)
 		return nil
 	}

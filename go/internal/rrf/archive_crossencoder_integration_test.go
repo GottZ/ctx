@@ -26,8 +26,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -35,6 +37,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/rrf"
 	"github.com/GottZ/ctx/internal/store"
@@ -284,11 +287,14 @@ func unzstCE(t *testing.T, b []byte) []byte {
 
 // TestMeasureCrossEncoderArchiveRow measures what one cross-encoder call
 // stores in the call archive (#680 layer 3): a full window of
-// RerankCrossEncoderMaxDocs documents, each the live median size of a block
-// (6 792 bytes, December 2026) cut from docs/operations.md (text of a
-// natural language's compressibility), against a local backend answering in
-// llama.cpp's form (one index and relevance_score per document). Skipped
-// without CTX_ARCHIVE_MEASURE.
+// RerankCrossEncoderMaxDocs documents of 6 752 bytes each (an upper case:
+// the blocks a query returned in December 2026 have a median of 2 571 and a
+// mean of 5 516 bytes) cut on rune boundaries from a fixed snapshot
+// of docs/operations.md (internal/callarchive/testdata/measure-corpus.txt:
+// text of a natural language's compressibility that does not move with the
+// documentation), against a local backend answering in llama.cpp's form
+// (one index and relevance_score per document). Skipped without
+// CTX_ARCHIVE_MEASURE.
 //
 //	CTX_ARCHIVE_MEASURE=1 go test -tags=integration ./internal/rrf/ -run TestMeasureCrossEncoderArchiveRow -count=1 -v
 func TestMeasureCrossEncoderArchiveRow(t *testing.T) {
@@ -304,13 +310,13 @@ func TestMeasureCrossEncoderArchiveRow(t *testing.T) {
 	if _, err := store.AssignTenantScope(ctx, pool, tn.ID, "cem-a1", nil); err != nil {
 		t.Fatal(err)
 	}
-	corpus, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "operations.md"))
+	corpus, err := os.ReadFile(filepath.Join("..", "callarchive", "testdata", "measure-corpus.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	docs := make([]rrf.SearchResult, rrf.RerankCrossEncoderMaxDocs)
 	for i := range docs {
-		content := string(corpus[i*7000 : i*7000+6752])
+		content := runeWindow(corpus, i*7000, 6752)
 		title := fmt.Sprintf("Block %02d of the measurement window", i)
 		b, err := store.UpsertBlock(ctx, pool, "learnings", title, content, nil, nil, "cem-a1", true,
 			store.SensitivityWrite{Value: backends.SensInternal}, "")
@@ -367,4 +373,191 @@ func TestMeasureCrossEncoderArchiveRow(t *testing.T) {
 	}
 	t.Logf("cross-encoder, %d documents of %d B: request %d → %d B, answer %d → %d B, inputs %d B, headers %d + %d B | stored_bytes %d",
 		len(docs), len(docs[0].Content), reqRaw, reqZ, respRaw, respZ, inZ, reqHdr, hdr, stored)
+}
+
+// ceSpy is the recorder behind a tap that keeps the call context each wire
+// attempt reached the recorder with (nil: none).
+type ceSpy struct {
+	rec *record.Recorder
+	mu  sync.Mutex
+	got []*callarchive.Call
+}
+
+func (s *ceSpy) Begin(ctx context.Context, w httpx.Wire, path string, body []byte) httpx.TapAttempt {
+	s.mu.Lock()
+	s.got = append(s.got, callarchive.CallFrom(ctx))
+	s.mu.Unlock()
+	return s.rec.Begin(ctx, w, path, body)
+}
+
+func (s *ceSpy) take() []*callarchive.Call {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.got
+	s.got = nil
+	return out
+}
+
+// TestArchiveCrossEncoderAdmitsBeforeItReadsTheDocuments (#748, the rule of
+// #680 layer 2): a cross-encoder call the archive would refuse — its
+// pipeline not listed, the caller's tenant not listed, a document of a
+// tenant the recorder knows does not record, the call above
+// archive.max_sensitivity — reaches the wire without a call context, so
+// none of its documents is copied or marshalled for one, and its attempt
+// counts under the reason as before (not as skipped_no_context); the
+// backend is called each time, and an admitted call still writes its row.
+func TestArchiveCrossEncoderAdmitsBeforeItReadsTheDocuments(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	tenant := func(slug string, scopes ...string) string {
+		tn, err := store.CreateTenant(ctx, pool, slug, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range scopes {
+			if _, err := store.AssignTenantScope(ctx, pool, tn.ID, s, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tn.ID
+	}
+	a, b := tenant("arch-cea-a", "cea-a1", "cea-a2"), tenant("arch-cea-b", "cea-b1")
+	doc := func(scope, title string) rrf.SearchResult {
+		blk, err := store.UpsertBlock(ctx, pool, "learnings", title, "Inhalt von "+title+".", nil, nil, scope, true,
+			store.SensitivityWrite{Value: backends.SensInternal}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rrf.SearchResult{ID: blk.ID, Scope: scope, Title: title, Content: blk.Content, RRFScore: 0.5}
+	}
+	docsA := []rrf.SearchResult{doc("cea-a1", "Port"), doc("cea-a1", "Host"), doc("cea-a2", "Dienst")}
+	docsB := []rrf.SearchResult{doc("cea-a1", "Port, wieder"), doc("cea-b1", "Fremd"), doc("cea-a2", "Dienst, wieder")}
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var req struct {
+			Documents []string `json:"documents"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		results := make([]string, len(req.Documents))
+		for i := range req.Documents {
+			results[i] = fmt.Sprintf(`{"index":%d,"relevance_score":%g}`, i, 2.5-float64(i))
+		}
+		_, _ = io.WriteString(w, `{"model":"m","results":[`+strings.Join(results, ",")+`]}`)
+	}))
+	defer srv.Close()
+	row := backends.Backend{ID: "ce", Name: "ce", Host: srv.URL, Protocol: backends.Protocol("rerank"),
+		ProviderClass: backends.ProviderLlamaCpp, Scope: backends.GlobalScope,
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}
+
+	var pol atomic.Pointer[record.Policy]
+	setPol := func(pipelines map[string]bool, tenants ...string) {
+		p := record.Policy{Record: true, Tenants: map[string]bool{}, Pipelines: pipelines,
+			MaxSensitivity: string(backends.SensPersonal), MaxBytes: 1 << 30, PipelineShare: 1}
+		for _, tn := range tenants {
+			p.Tenants[tn] = true
+		}
+		pol.Store(&p)
+	}
+	setPol(map[string]bool{"query-rerank": true}, a)
+	rec := record.New(record.Options{Pool: pool, Policy: func() record.Policy { return *pol.Load() }})
+	record.Install(rec)
+	spy := &ceSpy{rec: rec}
+	httpx.SetTap(spy)
+	callarchive.SetEnabled(func() bool { return true })
+	t.Cleanup(func() {
+		record.Install(nil)
+		callarchive.SetEnabled(nil)
+	})
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	adm := llm.Admission{Admitter: d, Class: dispatch.ClassInteractive}
+	ownerA := callarchive.WithOwner(ctx, callarchive.Owner{Tenant: a, HomeScope: "cea-a2"})
+	ownerB := callarchive.WithOwner(ctx, callarchive.Owner{Tenant: b, HomeScope: "cea-b1"})
+	rows := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive WHERE pipeline = 'query-rerank'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// call reranks docs at required for the caller of cctx and reports the
+	// call contexts its attempts carried and the counters' change.
+	call := func(cctx context.Context, docs []rrf.SearchResult, required backends.Sensitivity) (string, []*callarchive.Call, record.Stats, record.Stats) {
+		t.Helper()
+		before, wired := rec.Stats(), hits.Load()
+		_, tel, _, err := rrf.RerankCrossEncoderChain(cctx, []backends.Backend{row}, 50, 1, 0, "Welcher Port?", docs, adm, required, "key-a")
+		if err != nil {
+			t.Fatalf("RerankCrossEncoderChain: %v", err)
+		}
+		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := rec.Settle(sctx); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != wired+1 {
+			t.Fatalf("the backend got %d calls, want 1 — recording must not change a call", hits.Load()-wired)
+		}
+		return tel.CallID, spy.take(), before, rec.Stats()
+	}
+	refused := func(name string, got []*callarchive.Call, id string, before, after record.Stats, counter func(record.Stats) int64) {
+		t.Helper()
+		for i, c := range got {
+			if c != nil {
+				t.Errorf("%s: attempt %d reached the wire with a call context (inputs %d B) — it was built for a call the archive refuses", name, i, len(c.Inputs))
+			}
+		}
+		if len(got) != 1 || id != "" {
+			t.Errorf("%s: %d attempts, call id %q; want one and none", name, len(got), id)
+		}
+		if counter(after)-counter(before) != 1 || after.SkippedNoContext != before.SkippedNoContext || after.Recorded != before.Recorded {
+			t.Errorf("%s: counters %+v → %+v, want the attempt under its reason, not as no context", name, before, after)
+		}
+	}
+
+	id, got, before, after := call(ownerA, docsA, backends.SensInternal)
+	if len(got) != 1 || got[0] == nil || len(got[0].Inputs) == 0 || id == "" || after.Recorded != before.Recorded+1 || rows() != 1 {
+		t.Fatalf("admitted: %d attempts (call %v), id %q, recorded %d → %d, %d rows; want one call with its inputs and a row",
+			len(got), got, id, before.Recorded, after.Recorded, rows())
+	}
+
+	setPol(map[string]bool{"query-embed": true}, a)
+	id, got, before, after = call(ownerA, docsA, backends.SensInternal)
+	refused("pipeline not listed", got, id, before, after, func(s record.Stats) int64 { return s.SkippedUnlisted })
+	setPol(map[string]bool{"query-rerank": true}, a)
+
+	id, got, before, after = call(ownerA, docsA, backends.SensCredentials)
+	refused("above archive.max_sensitivity", got, id, before, after, func(s record.Stats) int64 { return s.SkippedSensitivity })
+
+	id, got, before, after = call(ownerB, docsA, backends.SensInternal)
+	refused("the caller's tenant not listed", got, id, before, after, func(s record.Stats) int64 { return s.SkippedTenant })
+
+	// A document of a tenant that does not record: the first call reads
+	// its scope's tenant (the writer refuses the row), the next one knows it.
+	_, _, before, after = call(ownerA, docsB, backends.SensInternal)
+	if after.SkippedTenant != before.SkippedTenant+1 {
+		t.Fatalf("a foreign document's first call: skipped_tenant %d → %d", before.SkippedTenant, after.SkippedTenant)
+	}
+	id, got, before, after = call(ownerA, docsB, backends.SensInternal)
+	refused("a document of a tenant known not to record", got, id, before, after, func(s record.Stats) int64 { return s.SkippedTenant })
+
+	if n := rows(); n != 1 {
+		t.Errorf("%d rows, want still the admitted one", n)
+	}
+}
+
+// runeWindow is about n bytes of b from off, both ends moved forward to the
+// start of a rune: valid UTF-8 whatever the offsets.
+func runeWindow(b []byte, off, n int) string {
+	start := off
+	for start < len(b) && !utf8.RuneStart(b[start]) {
+		start++
+	}
+	end := min(off+n, len(b))
+	for end < len(b) && !utf8.RuneStart(b[end]) {
+		end++
+	}
+	return string(b[start:end])
 }
