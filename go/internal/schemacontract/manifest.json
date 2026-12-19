@@ -1,11 +1,11 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 205,
-    "migration_count": 93,
-    "migration_chain_sha256": "6126d712e27c7cfd07e68ec77219a84a002845a81d912ed34b516786b47b6414",
+    "migration_max": 207,
+    "migration_count": 95,
+    "migration_chain_sha256": "d05c27bdc9b6ec513f00b47120661c896eb47e6d52c2bf4b6766006cf3ff4daa",
     "pg_major": 18,
-    "image": "pgvector-timescaledb:pg18"
+    "image": "timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1"
   },
   "extensions": {
     "pg_trgm": {
@@ -5622,6 +5622,89 @@
         }
       ],
       "row_security": false
+    },
+    "pack_imports": {
+      "columns": [
+        {
+          "name": "pack_uuid",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "scope",
+          "type": "character varying(50)",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "pack_name",
+          "type": "character varying(19)",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "pack_version",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "manifest_sha256",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "manifest",
+          "type": "jsonb",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "windows_total",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "windows_done",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "blocks_expected",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "state",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "sensitivity",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
     }
   },
   "indexes": {
@@ -6015,6 +6098,9 @@
     },
     "idx_context_metadata": {
       "def_hash": "e5a94e1f7e2069aa51978cca91c20dce54d6971777c5592eaea0a1fe99a0bc46"
+    },
+    "idx_context_pack_identity": {
+      "def_hash": "ff9476ca14879d46bef0efa7177e967826c0033c1cbb6f52916707bb1624d228"
     },
     "idx_context_scope": {
       "def_hash": "04b00cd94d2121f3ba3072f7ede99f4e2f6634f8e0ff29e450d41284bb109601"
@@ -6434,6 +6520,9 @@
     "idx_write_log_scope": {
       "def_hash": "1804e1562c902dabe2e1807bd00cfd51dcd34b5aa83482d89aecd68dccb1f62b"
     },
+    "pack_imports_pkey": {
+      "def_hash": "c468dab8c2016011d56b0f21df0c3d6ca55fe9aada0630a54af9854c945d5907"
+    },
     "uq_backends_scope_name": {
       "def_hash": "381d90961735938a0c39ad754e0cb1dcad5b9d58ab69ad8fd686a8befab06981"
     },
@@ -6481,6 +6570,9 @@
     },
     "uq_model_keys_hash": {
       "def_hash": "afc5fe713f3f2df1370977ca428d61f369b9b83f5ddd1897f1fe57fd6c6d3d45"
+    },
+    "uq_pack_imports_identity": {
+      "def_hash": "83584b7721dbd7715f94e8fcaff0e7dcb95bd5f2686f526650d2c42234469287"
     },
     "uq_projects_identity": {
       "def_hash": "a510155665d945fb7cf6d59cc3f4016355a00a2e196e9b913f2fb976f179a0ee"
@@ -6604,6 +6696,9 @@
     "context_blocks_fulltext()": {
       "src_hash": "14475d5dcc5558fd31d2aeec963a26ebab9d54a3e83b25fdca952128a6499c3f"
     },
+    "context_blocks_pack_type()": {
+      "src_hash": "9aeb75ea14e25c04f6a9aa2761e01d0e33fc2ece7ca4b5545194139ab577612a"
+    },
     "context_blocks_retype()": {
       "src_hash": "9d26418f2f8cc8ba4e662c06c91901c1a91e7ca83d8d687f96a03717b9221278"
     },
@@ -6726,6 +6821,9 @@
     },
     "context_block_types.trg_block_types_notify": {
       "def_hash": "bcdb355eb429d68b7c32db9216e0cf4c4e8210aa82bc6cc550b13b0f9591da23"
+    },
+    "context_blocks.trg_block_a_pack_type": {
+      "def_hash": "91e97df6348329733d143e96f936e9328a54adee5554ea4fc2e36a0afa028c3a"
     },
     "context_blocks.trg_block_counts_del": {
       "def_hash": "73325d94effceb9bdc205988c074d0b424bda66ab64455134f7833a0c878b53e"

@@ -225,6 +225,12 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 	if rej := writeConflictReject(err); rej != nil {
 		return errResultReject(rej)
 	}
+	// The issue insert guard answers 403 pack_protected like the other
+	// insert paths; provenance_protected and a pack-marked target map through
+	// the same helper as REST/manage (provenanceRejectOr).
+	if rej := provenanceRejectOr(err, nil); rej != nil {
+		return errResultReject(rej)
+	}
 	switch {
 	case errors.Is(err, errIssueRegistryUnavailable):
 		// Pre-store class from the core (issues_core.go): no policy data wired.

@@ -693,6 +693,16 @@ func TestNULSweep(t *testing.T) {
 		{id: "R76", route: "GET /api/graph/ego", field: "?id", method: http.MethodGet, url: "/api/graph/ego?id=" + baseID + m, cred: "admin"},
 		{id: "R77", route: "GET /auth/callback/{provider}", field: "?state", method: http.MethodGet, url: "/auth/callback/github?state=" + m + "&code=c"},
 		{id: "R78", route: "* /authorize", field: "?client_id", method: http.MethodGet, url: "/authorize?response_type=code&client_id=" + clientID + m + "&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb", oauth: true},
+		// Pack import and removal: the group refuses a NUL
+		// in its middleware (RefuseNUL, server.go) before any handler decodes —
+		// foreign text above all. The bodies need not be valid imports.
+		post("R80", "POST /api/pack/import/begin", "scope", "/api/pack/import/begin", map[string]any{"scope": "default:pack-n519" + m, "manifest": map[string]any{"format": "ctx-pack/1"}}),
+		post("R81", "POST /api/pack/import/begin", "manifest.title", "/api/pack/import/begin", map[string]any{"scope": "default:pack-n519", "manifest": map[string]any{"title": m}}),
+		post("R82", "POST /api/pack/import/window", "blocks[0]: content", "/api/pack/import/window",
+			map[string]any{"pack_uuid": baseID, "window": 0, "blocks": []any{map[string]any{"file": "blocks/0001-n519.md", "content": m}}}),
+		post("R83", "POST /api/pack/import/window", "pack_uuid", "/api/pack/import/window", map[string]any{"pack_uuid": baseID + m, "window": 0}),
+		post("R84", "POST /api/pack/import/finish", "pack_uuid", "/api/pack/import/finish", map[string]any{"pack_uuid": baseID + m}),
+		post("R85", "POST /api/pack/remove", "scope", "/api/pack/remove", map[string]any{"scope": "default:pack-n519" + m, "pack_uuid": baseID, "dry_run": true}),
 		// Legitimate NUL bytes: the REST blob file is base64 (its bytes carry a
 		// NUL, stored as bytea).
 		post("R79", "POST /api/blob/store", "file", "/api/blob/store", blob(map[string]any{"file": base64.StdEncoding.EncodeToString([]byte("A\x00B")), "title": "n519 blob nul"})),

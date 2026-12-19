@@ -215,12 +215,12 @@ type contentEditPlan struct {
 }
 
 // editTargetWhere is the WHERE of the reads of an update's edits: UpdateBlock's,
-// so a block outside the write scopes, an archived block and a derivative are
-// a miss here as there — no match count is computed over text the caller may
-// not write.
+// so a block outside the write scopes, an archived block, a derivative and a
+// pack block are a miss here as there — no match count is computed over text
+// the caller may not write.
 const editTargetWhere = `
 	 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-	   AND ` + notDerivedSQL
+	   AND ` + notServerMarkedSQL
 
 // readEditTargetSQL reads the content an update's edits apply to, and its
 // version (content_hash), without a lock.
@@ -321,9 +321,9 @@ func updateMetadataExpr(data UpdateBlockData, contentSent bool, args []any) (str
 			// The replacement AND the guard_checked_at strip in one expression.
 			metaExpr += " - 'guard_checked_at'"
 		}
-		args = append(args, stripGuardKeys(data.Metadata))
+		args = append(args, stripPackKeys(stripGuardKeys(data.Metadata)))
 	case data.MetadataMerge != nil:
-		set, drop := splitMetadataMerge(stripGuardKeys(data.MetadataMerge))
+		set, drop := splitMetadataMerge(stripPackKeys(stripGuardKeys(data.MetadataMerge)))
 		metaExpr = fmt.Sprintf("(COALESCE(metadata, '{}'::jsonb) || $%d::jsonb) - $%d::text[]", len(args)+1, len(args)+2)
 		args = append(args, set, drop)
 		if contentSent {

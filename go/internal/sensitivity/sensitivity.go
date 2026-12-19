@@ -174,3 +174,24 @@ func Scan(content string) (Match, bool) {
 	}
 	return Match{}, false
 }
+
+// ScanBlock runs the SAME detector over every text field a block carries:
+// content, title, each tag, category (in that order, first hit wins). The
+// G40 server path scans content alone because the write-time verdict is about
+// what a reader retrieves; the pack export re-scans all fields because a
+// secret in a title, tag or category has no stored sensitivity level a level
+// gate could rely on (gate 2). One rule set, two callers.
+func ScanBlock(content, title, category string, tags []string) (Match, bool) {
+	if m, hit := Scan(content); hit {
+		return m, true
+	}
+	if m, hit := Scan(title); hit {
+		return m, true
+	}
+	for _, tag := range tags {
+		if m, hit := Scan(tag); hit {
+			return m, true
+		}
+	}
+	return Scan(category)
+}

@@ -123,11 +123,12 @@ func TestDreamCandidateTypes_BuiltinSet_BehaviourMatchesContract(t *testing.T) {
 		names = append(names, n)
 	}
 	// session-digest (M196): agent session text, dream.linkable=false like the
-	// tool types — retrievable, but never a dream candidate.
-	if len(names) != 4 {
-		t.Errorf("visible-but-not-candidate types = %v, want the four known ones (comment, session-digest, tool-evidence, tool-overview)", names)
+	// tool types — retrievable, but never a dream candidate. pack (M204) is the
+	// fifth: imported foreign text must not shape the dream graph either.
+	if len(names) != 5 {
+		t.Errorf("visible-but-not-candidate types = %v, want the five known ones (comment, pack, session-digest, tool-evidence, tool-overview)", names)
 	}
-	for _, n := range []string{"comment", "session-digest", "tool-evidence", "tool-overview"} {
+	for _, n := range []string{"comment", "pack", "session-digest", "tool-evidence", "tool-overview"} {
 		if !dropped[n] {
 			t.Errorf("%s must leave the dream candidate allowlist", n)
 		}

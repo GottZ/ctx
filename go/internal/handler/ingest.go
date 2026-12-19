@@ -239,8 +239,10 @@ func (h *IngestHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	//
 	// Scale: one indexed EXISTS per chunk, bounded by maxIngestChunks = 200
 	// (store.ProvenanceClaimed: one descent of idx_context_derived_identity
-	// since migration 187), alongside the per-chunk hash check this endpoint
-	// already runs.
+	// since migration 187), plus the pack claim probe which answers without a
+	// statement outside the pack-scope convention and descends
+	// idx_context_pack_identity inside it, alongside the per-chunk hash check
+	// this endpoint already runs.
 	// A chunk whose value carries a NUL character fails on its own, before
 	// any statement (issue #519; the NUL guard leaves the chunks to this
 	// handler), and the others are written. The claim check reads the chunk
@@ -266,6 +268,24 @@ func (h *IngestHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 		if claimed {
 			writeJSONReject(w, classProvenanceProtected.reject(fmt.Sprintf(
 				"chunk[%d]: block carries derived provenance — a client write cannot replace its content or metadata", i)))
+			return
+		}
+		// The pack claim of the same identity: an archived pack block
+		// still owns its slot; the pre-flight refuses the whole batch with the
+		// same 403 shape as provenance. The probe skips every scope outside
+		// the import convention and uses idx_context_pack_identity inside it
+		// (store.PackClaimed).
+		packed, err := store.PackClaimed(ctx, h.pool, chunk.Category, chunk.Title, writeScope)
+		if err != nil {
+			logRequestError(ctx, "ingest: pack claim probe failed", "error", err, "index", i, "request_id", reqID)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"success": false, "error": "Internal server error",
+			})
+			return
+		}
+		if packed {
+			writeJSONReject(w, classPackProtected.reject(fmt.Sprintf(
+				"chunk[%d]: block carries a pack mark — a client write cannot replace its content or metadata", i)))
 			return
 		}
 	}
@@ -390,6 +410,12 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			// meets first: the caller's input, no ERROR line.
 			return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg}
 		}
+		if errors.Is(err, store.ErrPackProtected) {
+			// The race backstop behind the batch claim sweep: a pack
+			// block claimed the identity between the sweep and InsertChunk.
+			return IngestResult{Index: index, Status: "failed",
+				Error: "block carries a pack mark — not client-writable"}
+		}
 		if rej := identityTakenReject(err); rej != nil {
 			// Another active block holds the chunk's identity (issue #275):
 			// the caller's input, no ERROR line.
@@ -417,6 +443,11 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			if errors.Is(err, store.ErrProvenanceProtected) {
 				return IngestResult{Index: index, Status: "failed",
 					Error: "block carries derived provenance — not client-writable"}
+			}
+			if errors.Is(err, store.ErrPackProtected) {
+				// The race backstop behind the batch claim sweep.
+				return IngestResult{Index: index, Status: "failed",
+					Error: "block carries a pack mark — not client-writable"}
 			}
 			if rej := requestKeyGoneReject(err); rej != nil {
 				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // issue #555

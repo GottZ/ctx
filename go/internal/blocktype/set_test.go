@@ -16,7 +16,7 @@ func builtinTestSet(t *testing.T) *Set {
 
 func TestBuiltinSetShape(t *testing.T) {
 	s := builtinTestSet(t)
-	// Eleven builtins since M143: the four M035 enum classes + issue/comment
+	// Thirteen builtins since M204: the four M035 enum classes + issue/comment
 	// (Welle I-C) + checkpoint (ID-anchored evidence, out of every pipeline) +
 	// the two tool-evidence axes (query-anchored evidence, damped instead of
 	// excluded — that difference IS why they are not checkpoint) + the two
@@ -25,7 +25,9 @@ func TestBuiltinSetShape(t *testing.T) {
 	// pipeline permanently).
 	// + session-digest (M196): the plugin's digests and facts, damped and
 	// untrusted, claimable by a client.
-	want := []string{"audit-trail", "catalog", "checkpoint", "comment", "insight", "issue", "knowledge", "reference", "session-digest", "system-meta", "tool-evidence", "tool-overview"}
+	// + pack (M204): an imported foreign block, damped and untrusted,
+	// write.internal_only — claimable by no client.
+	want := []string{"audit-trail", "catalog", "checkpoint", "comment", "insight", "issue", "knowledge", "pack", "reference", "session-digest", "system-meta", "tool-evidence", "tool-overview"}
 	if got := s.Names(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Names() = %v, want %v", got, want)
 	}
@@ -42,8 +44,10 @@ func TestBuiltinSetShape(t *testing.T) {
 	// excluded until the pilots), which is what makes that wave deployable —
 	// p_types_visible stays byte-identical and ctx_rrf sees no change.
 	// session-digest (M196) is damped and therefore visible: recall is its point.
-	if got := s.VisibleTypes(); !reflect.DeepEqual(got, []string{"audit-trail", "comment", "issue", "knowledge", "reference", "session-digest", "tool-evidence", "tool-overview"}) {
-		t.Errorf("VisibleTypes() = %v (system-meta + checkpoint must be excluded; comment is aggregate-visible, the tool types and session-digest damped-visible)", got)
+	// pack (M204) is damped too: an import nobody can retrieve would be
+	// pointless, and 0.8 keeps it below first-party text.
+	if got := s.VisibleTypes(); !reflect.DeepEqual(got, []string{"audit-trail", "comment", "issue", "knowledge", "pack", "reference", "session-digest", "tool-evidence", "tool-overview"}) {
+		t.Errorf("VisibleTypes() = %v (system-meta + checkpoint must be excluded; comment is aggregate-visible, the tool types, session-digest and pack damped-visible)", got)
 	}
 	// guard.check: the 4 builtins + issue; comment, checkpoint and the two M136
 	// tool types are OUT (guard.check=false — consecutive evidence blocks of one
