@@ -39,7 +39,7 @@ class), and an apply repairs a member profile whose Discord row names a toolset 
   hook's signature covers those Hermes reads in every turn (a change to another is seen within the check's 10 s). `display.skin` must be a plain name, and the `path` and `paths` of a `display` status
   phrase section (also per platform, also `generic_status_phrases`), which name further such files, are locked; the
   phrases themselves stay allowed.
-- **What Hermes reads of the home to prepare a member's turn is looked at.** A third round of that review found
+- **More of what Hermes reads of the home to prepare a member's turn is looked at.** A third round of that review found
   `SOUL.md`, which Hermes reads whole when a process first loads the home's configuration (the check's own process
   included, without a time limit) and in every routed Discord turn: 64 MiB took a turn's prompt 52 to 84 s, a link to
   `/dev/zero` ended the process out of memory, a FIFO held the check (executed on 0.23.2, 1.0.6 and main). It is
@@ -50,6 +50,13 @@ class), and an apply repairs a member profile whose Discord row names a toolset 
   newest good one of which Hermes loads with its YAML loader when the file breaks (bounded like `config.yaml`). Left
   out on purpose: the plugin's own copy (its code) and the JSON Hermes keeps for itself under `cache/` and
   `bot-desktop/`.
+- **Not bounded yet** (the independent check of this release's pull request, executed on main). Hermes also reads
+  `models_dev_cache.json` at the top of the home, which the contract test did not see: it records the files Hermes
+  opens, and Hermes opens that one only where it exists. The look bounds neither it nor the JSON under `cache/` and
+  `bot-desktop/` in kind or size: a FIFO in place of one of them holds a member's turn while the check passes. The
+  look counts the values and the nesting of a YAML file, not the cost of one scalar: a YAML 1.1 base-60 integer of
+  512 KiB in `status_phrases.yaml` passes and costs Hermes' loader 4 to 8 s in every routed turn. Both need a writer
+  of the member profile's home, as every finding of this round does, and both are next.
 - **A manifest's hooks under their older spelling count.** Hermes' manifest reader takes `hooks:` for
   `provides_hooks` where that is not there; a plugin Hermes installed by default that declares hooks so counted as a
   quiet platform plugin. It no longer does, and the plugin turns it off in member profiles like any other default.
@@ -74,8 +81,8 @@ class), and an apply repairs a member profile whose Discord row names a toolset 
   lets members in and routes there; a server let in before keeps its members where the written profile passes. Such a
   profile can be chosen for members, and `plan` and the preview of `/policy` judge it as the apply's check of the
   written file will (the plugin's row in place); `check-profile` names the row on disk until an apply has written it.
-  Where Hermes counts the profile as using such a feature for another reason too, the check of the written file names
-  it, and nobody is let in.
+  Where Hermes counts the profile as using such a feature for another reason too, only the check of the written file
+  names it, and nobody is let in: `plan` and the preview pass such a profile before.
   A member profile whose write fails or does not read back now fails its check and the run goes on, so the default
   profile's file takes the members of its servers out; before, the run ended with the error after writing those
   removals. Hermes installing such a plugin while the apply runs (its marker `cache/left-core.installing-*`) stays open
