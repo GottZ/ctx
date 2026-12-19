@@ -118,21 +118,30 @@ func IntersectWindow(readScopes, owned []string) []string {
 // a running turn only when found && status != "active". This is a status lookup,
 // NOT a re-auth — it never touches read_scopes or last_used_at (design/01 §5.2).
 func TenantStatusForScope(ctx context.Context, pool *pgxpool.Pool, scope string) (status string, found bool, err error) {
+	_, status, found, err = TenantOfScope(ctx, pool, scope)
+	return status, found, err
+}
+
+// TenantOfScope is TenantStatusForScope with the owning tenant's id, read in
+// the same statement: the chat harness's per-turn cut reads it once and
+// names the tenant as the owner of the turn's archived model calls (#680
+// layer 2).
+func TenantOfScope(ctx context.Context, pool *pgxpool.Pool, scope string) (tenantID, status string, found bool, err error) {
 	if scope == "" {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	err = pool.QueryRow(ctx,
-		`SELECT t.status
+		`SELECT t.id::text, t.status
 		   FROM context_tenant_scopes ts
 		   JOIN context_tenants t ON t.id = ts.tenant_id
-		  WHERE ts.scope = $1`, scope).Scan(&status)
+		  WHERE ts.scope = $1`, scope).Scan(&tenantID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("store: tenant status for scope: %w", err)
+		return "", "", false, fmt.Errorf("store: tenant status for scope: %w", err)
 	}
-	return status, true, nil
+	return tenantID, status, true, nil
 }
 
 // Tenant is a row in context_tenants — the owner/management register (059).

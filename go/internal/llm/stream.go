@@ -399,6 +399,9 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 	if err != nil {
 		return nil, err
 	}
+	// The stream was read to its end ([DONE], or its end of file after a
+	// finish reason): the call archive's copy holds it whole (#680).
+	httpx.StreamEnded(resp.Body)
 	// Provider provenance is an openrouter-class contract, exactly as on the
 	// non-streaming wire (chatOpenAI): local /v1 servers echo an id and a
 	// model string too, but only OpenRouter's model may legitimately differ

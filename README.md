@@ -370,7 +370,10 @@ Three plugins for [Hermes](https://github.com/NousResearch/hermes-agent) live in
 - **Stored by the server:** your blocks and blobs. A log of ctx's own model calls with their prompts and answers,
   except for content classed as credentials; the text is cleared after 90 days (`CTX_LLMLOG_RETENTION_DAYS`).
   Calls through `/v1` keep no text unless you switch that on. Web chat sessions, kept until you set
-  `CTX_WEBCHAT_SESSION_RETENTION`. A log of block reads.
+  `CTX_WEBCHAT_SESSION_RETENTION`. A log of block reads. Only when a server admin switches it on for a tenant: a
+  call archive of the non-streamed model calls of ctx's own pipelines and of the web chat's streams, byte for byte
+  and backend keys included, for 30 days (`archive.retention_days`); deleting a web chat session leaves its calls
+  there ([operations](docs/operations.md#the-call-archive-context_call_archive-and-ctx-callarchive)).
 - **Background work, server:** embeddings and duplicate checks for new blocks; on days with new activity, a daily
   report at 03:00 per tenant, written by the chat model and saved as a block; Dream Mode, on a new installation from
   the start, on an upgraded one as it was.

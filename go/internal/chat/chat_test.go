@@ -63,7 +63,7 @@ func TestBuildHistoryBudget(t *testing.T) {
 		{Role: "tool", Content: strings.Repeat("t", 1000), ToolCallID: "c1"},
 		{Role: "user", Content: strings.Repeat("z", 30)},
 	}
-	out := e.buildHistory(msgs)
+	out, _, _ := e.historyWindow(msgs)
 	if len(out) == 0 {
 		t.Fatal("history empty")
 	}

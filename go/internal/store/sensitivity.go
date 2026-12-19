@@ -77,6 +77,33 @@ func FetchSensitivities(ctx context.Context, pool *pgxpool.Pool, ids []string) (
 	return out, nil
 }
 
+// BlockScopes maps each id of ids to its block's scope, archived blocks
+// included: the scopes of the blocks a web chat call shows in its tool
+// results, for the call archive (#680 layer 2). An id without a row (the
+// block is gone) is missing from the map.
+func BlockScopes(ctx context.Context, pool *pgxpool.Pool, ids []string) (map[string]string, error) {
+	out := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := pool.Query(ctx, `SELECT id::text, scope FROM context_blocks WHERE id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("store: block scopes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, scope string
+		if err := rows.Scan(&id, &scope); err != nil {
+			return nil, fmt.Errorf("store: block scopes scan: %w", err)
+		}
+		out[id] = scope
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: block scopes rows: %w", err)
+	}
+	return out, nil
+}
+
 // G41 sensitivity LLM audit — pick / verdict / progress.
 //
 // The audit only ever touches sensitivity_source='default' rows: 'manual' is
