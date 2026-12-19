@@ -17,7 +17,7 @@ import (
 // (every id accounted for: resolved XOR skipped+reason).
 
 type guardListInput struct {
-	Status   string   `json:"status,omitempty" jsonschema:"filter by guard status (needs_review, near_duplicate, possible_duplicate; archived_verdict lists the blocks the guard's LLM verdict archived, verdict_exhausted the waiting ones whose attempts are used up); empty = all flagged"`
+	Status   string   `json:"status,omitempty" jsonschema:"filter by guard status (needs_review, near_duplicate, possible_duplicate; archived_verdict lists the blocks the guard's LLM verdict archived, verdict_exhausted the waiting ones whose attempts are used up or none of whose pairs could be asked); empty = all flagged"`
 	Category string   `json:"category,omitempty" jsonschema:"filter by category"`
 	Types    []string `json:"types,omitempty" jsonschema:"only these block types (e.g. knowledge, checkpoint)"`
 	Limit    int      `json:"limit,omitempty" jsonschema:"max results (default 50, server cap 200)"`

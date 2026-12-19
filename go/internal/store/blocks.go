@@ -370,8 +370,8 @@ type GuardStats struct {
 	// includes them.
 	VerdictArchived int `json:"verdict_archived"`
 	// VerdictExhausted counts the blocks that wait for the LLM verdict with
-	// their attempts used up (GuardVerdictExhaustedSQL); NeedsReview
-	// includes them.
+	// their attempts used up, or with no pair the verdict could ask about
+	// (GuardVerdictExhaustedSQL); NeedsReview includes them.
 	VerdictExhausted int `json:"verdict_exhausted"`
 	// VerdictWaiting counts the blocks that still wait for the LLM verdict
 	// (issue #673): needs_review, not exhausted, no person's resolution. It

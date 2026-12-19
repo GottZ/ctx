@@ -68,10 +68,21 @@ var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "
 // LLM verdict — never a text of the backend's, whose error answer can quote
 // the prompt (a 400 that echoes the input) or name an internal address
 // (review B2 of #635, round 2).
-var GuardVerdictDeferCodes = []string{"backend", "cut", "no_backend", "no_letter", "preempted", "rejected", "stale", "store"}
+var GuardVerdictDeferCodes = []string{"backend", "cut", "no_backend", "no_letter", "no_room", "preempted", "rejected", "stale", "store"}
 
 // guardVerdictDeferCodesSQL is GuardVerdictDeferCodes as a text[] literal.
-const guardVerdictDeferCodesSQL = `'{backend,cut,no_backend,no_letter,preempted,rejected,stale,store}'::text[]`
+const guardVerdictDeferCodesSQL = `'{backend,cut,no_backend,no_letter,no_room,preempted,rejected,stale,store}'::text[]`
+
+// GuardVerdictDeferNoRoom is the code a block carries when no pair of its
+// verdict could be asked: no pair's prompt fits its budget (#733, review of
+// #743). While the pairs stay as they are, the next pass would not fit them
+// either, so the block is exhausted at once (GuardVerdictExhaustedSQL): the
+// pass leaves it alone, needs_review and on the review list for a person,
+// the state the guard gives a review case when no model judges
+// (guard.verdict = off). A change of a candidate (its tags shortened, the
+// candidate gone) does not bring the block back by itself: a person's retry
+// does, so no pass returns it to the model on its own.
+const GuardVerdictDeferNoRoom = "no_room"
 
 // GuardVerdictAttemptsMax is how many counted attempts a block waiting for
 // the guard's LLM verdict gets — an attempt counts only when a model was
@@ -82,8 +93,9 @@ const guardVerdictDeferCodesSQL = `'{backend,cut,no_backend,no_letter,preempted,
 const GuardVerdictAttemptsMax = 16
 
 // GuardListVerdictExhausted is the guard-list status filter for the blocks
-// that wait for the verdict with their attempts used up. It names no
-// guard_status of its own: such a block is needs_review.
+// that wait for the verdict with their attempts used up, or with no pair that
+// could be asked (GuardVerdictExhaustedSQL). It names no guard_status of its
+// own: such a block is needs_review.
 const GuardListVerdictExhausted = "verdict_exhausted"
 
 // GuardVerdictAttemptsSQL is the counted attempts of the metadata expression
@@ -103,9 +115,15 @@ func GuardVerdictWaitsSQL(m string) string {
 }
 
 // GuardVerdictExhaustedSQL is true when the metadata expression m has used
-// up its attempts (GuardVerdictAttemptsMax).
+// up its attempts (GuardVerdictAttemptsMax), or carries the code that no pair
+// of the block could be asked (GuardVerdictDeferNoRoom): the verdict pass
+// leaves such a block alone either way, and the same readers list and count
+// it (guard-list status=verdict_exhausted, guard-stats verdict_exhausted);
+// guard-resolve retry, a new text and the next check of the guard batch drop
+// both keys.
 func GuardVerdictExhaustedSQL(m string) string {
-	return GuardVerdictAttemptsSQL(m) + ` >= ` + strconv.Itoa(GuardVerdictAttemptsMax)
+	return `(` + GuardVerdictAttemptsSQL(m) + ` >= ` + strconv.Itoa(GuardVerdictAttemptsMax) +
+		` OR ` + m + `->>'guard_verdict_deferred' IS NOT DISTINCT FROM '` + GuardVerdictDeferNoRoom + `')`
 }
 
 // guardDeferLegacySQL is true when the metadata expression m carries a

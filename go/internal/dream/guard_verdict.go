@@ -132,7 +132,10 @@ type GuardVerdictOptions struct {
 }
 
 // GuardVerdictStats count one pass. Preempted counts the blocks whose call
-// the dispatcher took for interactive work; they are among Deferred.
+// the dispatcher took for interactive work; they are among Deferred. Kept
+// counts every block written without an archive, a block none of whose
+// pairs could be asked included (guard.ApplyVerdict leaves it to a person,
+// a WARN line names it).
 type GuardVerdictStats struct {
 	Picked, Archived, Kept, Deferred, Stale, Preempted int
 }
@@ -329,6 +332,13 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	if archived {
 		return errVerdictArchived
 	}
+	if len(plan.Pairs) > 0 && !slices.ContainsFunc(plan.Pairs, func(p guard.PairVerdict) bool { return !p.NotAsked() }) {
+		// No pair could be asked: ApplyVerdict left the block needs_review
+		// for a person (no_room), not clean. Once per block: the pass does
+		// not take it again.
+		slog.Warn("dream: guard verdict: no pair of the block fits its prompt budget; the block is left to a person",
+			"block_id", id, "pairs", len(plan.Pairs), "reason", string(guard.VerdictDeferNoRoom))
+	}
 	return nil
 }
 
@@ -452,7 +462,9 @@ var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token ca
 // reason in its detail) and the block's other candidates are still judged;
 // a pair too long for the ceiling is the same on every retry, and deferring
 // the whole block on it would keep N from every other candidate until it is
-// given up.
+// given up. A pair not asked never names the block's verdict beside a judged
+// one; a block none of whose pairs could be asked is not written clean but
+// left needs_review for a person (guard.ApplyVerdict, review of #743).
 var errVerdictNoRoom = errors.New("dream: guard verdict: the pair's prompt does not fit its budget")
 
 // errVerdictNoAnswer: the call answered, but with no letter to read.
@@ -478,7 +490,7 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 		// as not asked, the block goes on with its other candidates. Both
 		// orders render the same parts, so the second would not fit either.
 		p.Verdict, p.Action = guard.VerdictUnsure, guard.VerdictActionNone
-		p.Detail["not_asked"] = "the pair's prompt does not fit its budget"
+		p.Detail[guard.VerdictDetailNotAsked] = "the pair's prompt does not fit its budget"
 		return p, nil
 	}
 	if err != nil {
@@ -531,7 +543,7 @@ type verdictAnswer struct {
 	d              llm.Decision
 	thought        bool
 	logprobs       bool // read from logprobs, not parsed from the text
-	nWhole         bool // the prompt showed N's content whole (guardVerdictPrompt)
+	nWhole         bool // the prompt showed N's content and title whole (guardVerdictPrompt)
 	model, backend string
 }
 
@@ -545,7 +557,9 @@ func wantsArchive(a verdictAnswer) bool {
 // whole (review M3: a letter without logprobs counted as certainty, and a row
 // without thinking was measured at half the hits). Whole means within
 // guardVerdictContentCap and not cut by the prompt budget either (nWhole,
-// #733): an N the budget cut is as little proof as one over the cap.
+// #733): an N the budget cut is as little proof as one over the cap. Nor is
+// an N whose title the prompt cut at promptTitleRunes (review of #743): every
+// essential statement of N must stand in C, and the title is one of them.
 func eligible(a verdictAnswer, n *guard.VerdictBlock) bool {
 	return a.thought && a.logprobs && a.nWhole && len([]rune(n.Content)) <= guardVerdictContentCap
 }
@@ -746,7 +760,8 @@ var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehre
 // keeps the archive possible — every essential statement of N must stand in
 // what the prompt shows of C, so it stands in C. Only where C cannot keep a
 // cut at all beside N whole is N cut too (splitVerdictRoom); such an answer
-// is not eligible (nWhole false), like one on an N over the cap. A cut, by
+// is not eligible (nWhole false), like one on an N over the cap, and so is
+// an answer on an N whose title promptTitle cut (verdictRefs). A cut, by
 // the cap or by the budget, ends in the German marker and its head says
 // "hier gekürzt". A pair whose fixed part outgrows the ceiling, or that
 // cannot show both contents, renders "" (askVerdict: no call,
@@ -782,7 +797,7 @@ func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (sy
 	if !nFirst {
 		parts = []string{tc, tn}
 	}
-	return system, strings.Join(parts, "\n\n") + tail, fn.Text == n.Content, rep
+	return system, strings.Join(parts, "\n\n") + tail, fn.Text == n.Content && promptTitle(n.Title) == n.Title, rep
 }
 
 // verdictLine guards a value of a line position outside the blocks (a title,
@@ -885,6 +900,10 @@ func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fi
 	}
 	fn = fit(in, share)
 	if fn.Dropped {
+		// C is left out with N: counted like N, so the no-call warning
+		// reports both contents (review of #743).
+		rep.Dropped++
+		rep.DroppedRefs = append(rep.DroppedRefs, ic.Ref)
 		return fn, promptguard.Fitted{Dropped: true, Keep: -1}, rep
 	}
 	fc = fit(ic, room-size(in, fn.Text))

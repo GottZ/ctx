@@ -331,8 +331,12 @@ var dailySQLLimit = regexp.MustCompile(`LIMIT (\d+)`)
 // SQL LIMIT. Today: fetchDailyDecisions, fetchDailyDreamLinks and
 // fetchDailyStructuralLinks — all three are GROUP BY aggregations whose row
 // count is bounded by a vocabulary (decision labels, relationship classes,
-// link_class x origin pairs), not by a clause. That is a real but SMALL bound,
-// and it is the reason the three are tolerated rather than fixed.
+// link_class x origin pairs), not by a clause. For the first two that is a
+// real but SMALL bound, and it is the reason they are tolerated rather than
+// fixed. The third is small for the shipped block types only: a tenant's own
+// types add link classes of their own (up to 64 a type, no cap on the number
+// of types), so with them the section has no bound (review of #743;
+// dream:TestDailyReportPromptStaysInItsBudget renders the shipped ones).
 //
 // A FOURTH unlimited section is the drift this number exists to catch: the next
 // aggregation added here may well not be vocabulary-bounded, and nothing else

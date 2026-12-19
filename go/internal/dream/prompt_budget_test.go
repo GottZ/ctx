@@ -366,6 +366,14 @@ func TestGuardVerdictWithoutRoomMakesNoCall(t *testing.T) {
 // (validRelationships) and the structural link classes of the shipped types
 // by origin. The prompt runs no budget pass; clampField escapes nothing, so
 // it grows by the CGJ of the ChatML openers only.
+//
+// What it proves holds for the shipped block types only (review of #743).
+// The structural link section reads one row per class and origin without a
+// LIMIT (fetchDailyStructuralLinks), and a tenant's own block types add
+// classes of their own: up to 64 a type, of up to 50 runes, with no cap on
+// the number of types. With such types the section, and with it the prompt,
+// has no bound this test could render; bounding it would be a change of the
+// report (a LIMIT on the section), which this test does not make.
 func TestDailyReportPromptStaysInItsBudget(t *testing.T) {
 	limit := dailyNewBlocksLimit(t)
 	// The decision labels written today: the guard's three, dream's two,

@@ -1,0 +1,177 @@
+//go:build integration
+
+package dream
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// A pair whose prompt does not fit its budget is not asked (#733). The
+// second review of #743 (head 5bf0744b): a block none of whose pairs could
+// be asked is not judged, so it is not clean; it goes where the guard puts a
+// review case when no model judges, needs_review for a person, and the pass
+// leaves it there. Beside a judged pair an unasked one never names the
+// block's verdict.
+//
+//	go test -tags=integration ./internal/dream/ -run TestGuardVerdictR5 -count=1 -v
+
+// gvR5Unfit gives a candidate reference lines no prompt of the verdict can
+// hold: a tag of 20 000 ChatML openers (the form of
+// TestGuardVerdictWithoutRoomMakesNoCall; tags is a text array without a cap
+// in the table).
+func gvR5Unfit(t *testing.T, pool *pgxpool.Pool, id string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET tags = ARRAY[$2::text] WHERE id = $1::uuid`,
+		id, budgetText(budgetKinds["openers"], 20000)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gvR5CheckedAt(t *testing.T, pool *pgxpool.Pool, id string) string {
+	t.Helper()
+	var at string
+	if err := pool.QueryRow(context.Background(), `SELECT COALESCE(metadata->>'guard_checked_at', '') FROM context_blocks WHERE id = $1::uuid`, id).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+
+// TestGuardVerdictR5_NoPairAskedLeavesTheBlockToAPerson: N's only candidate
+// cannot be shown beside it. The pass asks no model, writes the pair's audit
+// (not_asked) and leaves N needs_review with the code no_room, its flag time
+// unchanged; the next pass does not take it (no call, no loop), the review
+// list and guard-stats show it as exhausted, and guard-resolve retry hands
+// it back — once the candidate fits, it is judged. Base (5bf0744b): N was
+// written clean and never shown again.
+func TestGuardVerdictR5_NoPairAskedLeavesTheBlockToAPerson(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	scopes := []string{"private"}
+	gvSeed(t, pool)
+	gvR5Unfit(t, pool, gvOld)
+	flagged := gvR5CheckedAt(t, pool, gvNew)
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+
+	if st := gvRun(t, pool); st.Picked != 1 || *calls != 0 {
+		t.Fatalf("first pass: %+v, %d calls; want N picked, no call", st, *calls)
+	}
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "needs_review" || n.verdict != "" {
+		t.Fatalf("N after a pass that could ask about no pair: %+v; want needs_review, no verdict", n)
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoRoom) || w.retry != "" || w.attempts != 0 {
+		t.Errorf("N's wait: %+v; want no_room, no pause, no attempt", w)
+	}
+	if at := gvR5CheckedAt(t, pool, gvNew); at != flagged {
+		t.Errorf("guard_checked_at %q, want the batch's flag time %q", at, flagged)
+	}
+	var audit int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_write_log
+		WHERE block_id = $1::uuid AND matched_block_id = $2::uuid AND decision = 'verdict_unsure' AND metadata ? 'not_asked'`,
+		gvNew, gvOld).Scan(&audit); err != nil || audit != 1 {
+		t.Errorf("audit rows of the unasked pair: %d (%v), want 1", audit, err)
+	}
+
+	gvR2Due(t, pool, gvNew)
+	if st := gvRun(t, pool); st.Picked != 0 || *calls != 0 {
+		t.Errorf("second pass: %+v, %d calls; want N left alone", st, *calls)
+	}
+	list, err := store.GuardList(ctx, pool, scopes, "", store.GuardListVerdictExhausted, nil, 50)
+	if err != nil || len(list) != 1 || list[0].ID != gvNew {
+		t.Errorf("guard list verdict_exhausted: %+v (%v); want N", list, err)
+	}
+	gs, err := store.GetGuardStats(ctx, pool, scopes)
+	if err != nil || gs.VerdictExhausted != 1 || gs.VerdictWaiting != 0 {
+		t.Errorf("guard stats: %+v (%v); want N exhausted, nothing waiting", gs, err)
+	}
+
+	// A person's retry hands N back; with the candidate unchanged it is
+	// left to the person again, without a call.
+	if b, err := store.GuardResolve(ctx, pool, gvNew, store.GuardResolutionRetry, scopes); err != nil || b == nil {
+		t.Fatalf("guard-resolve retry: %v %v", b, err)
+	}
+	if st := gvRun(t, pool); st.Picked != 1 || *calls != 0 {
+		t.Errorf("pass after the retry: %+v, %d calls; want N picked, no call", st, *calls)
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoRoom) {
+		t.Errorf("after the retry: %+v; want no_room again", w)
+	}
+	// Once the candidate fits, a retry gets N judged.
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET tags = '{}' WHERE id = $1::uuid`, gvOld); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GuardResolve(ctx, pool, gvNew, store.GuardResolutionRetry, scopes); err != nil {
+		t.Fatal(err)
+	}
+	if st := gvRun(t, pool); st.Picked != 1 || *calls != 1 {
+		t.Errorf("pass with a candidate that fits: %+v, %d calls; want N judged", st, *calls)
+	}
+	if n := gvRead(t, pool, gvNew); n.status != "clean" || n.verdict != guard.VerdictDistinct {
+		t.Errorf("N judged distinct: %+v; want clean, distinct", n)
+	}
+}
+
+// TestGuardVerdictR5_AnUnaskedPairDoesNotNameTheVerdict: N has two
+// candidates, one whose pair cannot be asked and one the model calls
+// distinct. N is clean, and its verdict is the judged pair's: distinct,
+// naming the judged candidate. The unasked pair stays in the audit. Base
+// (5bf0744b): the unasked pair's unsure outranked distinct, and the block's
+// verdict named the candidate no model had seen.
+func TestGuardVerdictR5_AnUnaskedPairDoesNotNameTheVerdict(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gvInsert(t, pool, gvOld, "private", "Messung Guard", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", gvVec(0), t0)
+	gvInsert(t, pool, gvOther, "private", "Messung Guard qwen", "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", gvVec(0), t0.Add(12*time.Hour))
+	gvInsert(t, pool, gvNew, "private", "Messung Guard neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: harrier braucht 0,995.", gvVec(0), t0.Add(24*time.Hour))
+	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
+		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
+		t.Fatalf("guard batch: %v", err)
+	}
+	gvR2Keep(t, pool, gvOld, gvOther)
+	gvR5Unfit(t, pool, gvOld)
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+
+	if st := gvRun(t, pool); st.Picked != 1 || *calls != 1 {
+		t.Fatalf("pass: %+v, %d calls; want N picked, one call (the pair that fits)", st, *calls)
+	}
+	var status, verdict, candidate, source string
+	if err := pool.QueryRow(ctx, `SELECT guard_status, COALESCE(metadata->'guard_verdict'->>'verdict', ''),
+			COALESCE(metadata->'guard_verdict'->>'candidate', ''), COALESCE(metadata->'guard_verdict'->>'source', '')
+		FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&status, &verdict, &candidate, &source); err != nil {
+		t.Fatal(err)
+	}
+	if status != "clean" || verdict != guard.VerdictDistinct || candidate != gvOther || source != guard.VerdictSourceLLM {
+		t.Errorf("N: status %q, verdict %q, candidate %q, source %q; want clean, distinct, %s, llm", status, verdict, candidate, source, gvOther)
+	}
+	rows, err := pool.Query(ctx, `SELECT matched_block_id::text, decision, metadata ? 'not_asked' FROM context_write_log
+		WHERE block_id = $1::uuid ORDER BY matched_block_id`, gvNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for rows.Next() {
+		var m, d string
+		var notAsked bool
+		if err := rows.Scan(&m, &d, &notAsked); err != nil {
+			t.Fatal(err)
+		}
+		if notAsked {
+			d += "+not_asked"
+		}
+		got[m] = d
+	}
+	rows.Close()
+	if got[gvOld] != "verdict_unsure+not_asked" || got[gvOther] != "verdict_distinct" {
+		t.Errorf("audit rows %v; want the unasked pair unsure with not_asked, the judged one distinct", got)
+	}
+}

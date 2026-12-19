@@ -107,7 +107,9 @@ const (
 	// BudgetDailyReport is dream-daily-synthesis: ten new-block titles plus the
 	// aggregate sections. The section count is guarded separately — three of
 	// its sections carry no SQL LIMIT and are bounded only by their vocabulary
-	// (see TestDailyReportUnlimitedSectionCount).
+	// (see TestDailyReportUnlimitedSectionCount); the structural link classes
+	// are that vocabulary for the shipped block types only, a tenant's own
+	// types extend it without a bound (review of #743).
 	BudgetDailyReport = 12000
 	// BudgetDistill is distill-insights: distill.rows_per_call rows at
 	// distill.max_row_runes each, plus the system prompt with its rule and

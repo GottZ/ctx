@@ -2,9 +2,13 @@ package goldbench
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // The bench scores what production does with a prompt its budget pass cut
@@ -100,5 +104,95 @@ func TestClusterLabelAxisMakesNoCallWithoutATitle(t *testing.T) {
 	_, perCase := scoreClusterLabel([]caseRun{{c: c, reqs: reqs, outputs: []string{}}})
 	if perCase[0].Parsed || perCase[0].Score != 0 {
 		t.Errorf("parsed %v, score %v; want no label", perCase[0].Parsed, perCase[0].Score)
+	}
+}
+
+func linksBudgetID(i int) string { return fmt.Sprintf("019d7330-0000-7000-9000-%012d", i) }
+
+// linksBudgetInput is a links case: a source with the category given and n
+// candidates of 400 quotes each (2 400 runes rendered).
+func linksBudgetInput(category string, n int) linksInput {
+	in := linksInput{Source: blockJSON{ID: linksBudgetID(0), Title: "source", Category: category, Updated: "2026-12-01", Content: "source content"}}
+	for i := 1; i <= n; i++ {
+		in.Candidates = append(in.Candidates, blockJSON{ID: linksBudgetID(i), Title: "t", Category: "c", Updated: "2026-12-01",
+			Content: strings.Repeat(`"`, 400)})
+	}
+	return in
+}
+
+func linksBudgetGold(target string) map[string]any {
+	if target == "" {
+		return map[string]any{"links": []any{}}
+	}
+	return map[string]any{"links": []map[string]string{{"target_id": target, "type": "topical"}}}
+}
+
+// TestLinksAxisMakesNoCallWithoutRoom: a source whose category alone
+// outgrows the eval's budget shows no candidate; production returns
+// ErrEvalNoRoom without a call, so the bench sends nothing and scores the
+// case as production ends it, without a link and without a parsed answer.
+// Base (5bf0744b): a request went out with a prompt that showed no
+// candidate.
+func TestLinksAxisMakesNoCallWithoutRoom(t *testing.T) {
+	for _, tc := range []struct {
+		gold string
+		want float64
+	}{{"", 1}, {linksBudgetID(1), 0}} {
+		c := benchCase(t, linksBudgetInput(strings.Repeat(`"`, promptguard.BudgetDreamEval/6+1), 3), linksBudgetGold(tc.gold))
+		reqs, err := axisLinks().build(c)
+		if err != nil || len(reqs) != 0 {
+			t.Fatalf("gold %q: %d requests, err %v; want none", tc.gold, len(reqs), err)
+		}
+		res, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{}}})
+		if perCase[0].Parsed || perCase[0].Score != tc.want || res.ParseRate != 0 {
+			t.Errorf("gold %q: parsed %v, score %v, parse rate %v; want no answer parsed, score %v", tc.gold, perCase[0].Parsed, perCase[0].Score, res.ParseRate, tc.want)
+		}
+	}
+}
+
+// TestLinksAxisScoresOnlyTheCandidatesThePromptShows: twenty-five candidates
+// of quotes outgrow the eval's budget, the prompt shows a prefix. A link the
+// model names to a candidate the prompt left out is dropped by production's
+// answer filter, so it scores nothing; a link to a shown candidate scores as
+// before. Base: the left-out candidate's gold link scored 1.
+func TestLinksAxisScoresOnlyTheCandidatesThePromptShows(t *testing.T) {
+	const n = 25
+	for _, tc := range []struct {
+		name   string
+		target int
+		want   float64
+	}{{"shown", 1, 1}, {"left out", n, 0}} {
+		c := benchCase(t, linksBudgetInput("c", n), linksBudgetGold(linksBudgetID(tc.target)))
+		reqs, err := axisLinks().build(c)
+		if err != nil || len(reqs) != 1 {
+			t.Fatalf("%s: %d requests, err %v; want one", tc.name, len(reqs), err)
+		}
+		if shown := dream.BenchEvalShown(reqs[0].User); shown == 0 || shown >= n {
+			t.Fatalf("%s: premise: the prompt shows %d of %d candidates; want a prefix", tc.name, shown, n)
+		}
+		out := fmt.Sprintf(`[{"target_id": %q, "type": "topical", "confidence": 0.9}]`, linksBudgetID(tc.target))
+		_, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{out}}})
+		if !perCase[0].Parsed || perCase[0].Score != tc.want {
+			t.Errorf("%s: parsed %v, score %v; want parsed, %v", tc.name, perCase[0].Parsed, perCase[0].Score, tc.want)
+		}
+	}
+}
+
+// TestTemporalBlockAxisMakesNoCallWithoutRoom: a title that leaves the
+// content no room (the temporal review shows the whole title since the
+// second review of #743, and an issue's title has no cap) makes
+// ValidateTemporal ask nothing; the bench sends nothing either, and the case
+// finds no date. Before the fix of the axis, a request with an empty user
+// message went out.
+func TestTemporalBlockAxisMakesNoCallWithoutRoom(t *testing.T) {
+	c := benchCase(t, temporalBlockInput{BlockCreated: "2026-12-01", Title: strings.Repeat(`"`, 20000), Content: "Am 2026-03-15 gemessen."},
+		temporalBlockGold{Dates: []string{"2026-03-15"}})
+	reqs, err := axisTemporalBlock().build(c)
+	if err != nil || len(reqs) != 0 {
+		t.Fatalf("%d requests, err %v; want none", len(reqs), err)
+	}
+	_, perCase := scoreTemporalBlock([]caseRun{{c: c, reqs: reqs, outputs: []string{}}})
+	if perCase[0].Parsed || perCase[0].Score != 0 {
+		t.Errorf("parsed %v, score %v; want no answer and no date found", perCase[0].Parsed, perCase[0].Score)
 	}
 }

@@ -11,6 +11,8 @@
 package dream
 
 import (
+	"strings"
+
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 )
@@ -56,6 +58,17 @@ func BenchParseKeywords(raw string) ([]string, error) {
 func BenchBuildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, user string) {
 	return buildEvalPrompt(source, candidates)
 }
+
+// BenchEvalShown zählt die Kandidaten, die ein dream-eval-User-Prompt zeigt:
+// die ersten so vielen der übergebenen (Budget-Pass, #733). Gezählt werden
+// die Nonce-Blöcke der Kandidaten; Titel, Kategorie und Inhalt laufen durch
+// GuardLine/GuardText (Anführungszeichen escaped) und können keinen
+// fälschen, die IDs sind UUIDs (in der Produktion aus der Datenbank, im Bench
+// aus den Gold-Fällen) und gehen roh in den Prompt. 0: der Prompt zeigt keinen Kandidaten, die Produktion ruft das
+// Modell nicht auf (ErrEvalNoRoom), und eine Antwort zu einem nicht
+// gezeigten Kandidaten verwirft ihr Antwortfilter (buildEvalRequest,
+// candidateIDs).
+func BenchEvalShown(user string) int { return strings.Count(user, `kind="candidate"`) }
 
 // BenchParseLinks parst eine dream-eval-Antwort mit allen produktiven
 // Drift-Formen (parse.go:40). Rückgabe wie parseLinks: (links, format, err).

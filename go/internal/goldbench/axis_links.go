@@ -70,6 +70,13 @@ func axisLinks() axisDef {
 				candidates = append(candidates, bi)
 			}
 			system, user := dream.BenchBuildEvalPrompt(source, candidates)
+			if dream.BenchEvalShown(user) == 0 {
+				// Die Produktion ruft nichts auf, wenn der Prompt keinen
+				// Kandidaten zeigt (Quelle über dem Budget oder kein Kandidat
+				// daneben, ErrEvalNoRoom, #733): kein Request, scoreLinks
+				// wertet den Fall ohne Link.
+				return []ChatRequest{}, nil
+			}
 			return []ChatRequest{{
 				System: system,
 				User:   user,
@@ -90,6 +97,13 @@ func axisLinks() axisDef {
 //
 // Zusätzlich die Typ-Konfusionsmatrix gold-Typ → prädizierter Typ; „none"
 // steht für „kein Link", „other-target" für einen Link auf ein falsches Ziel.
+//
+// Bewertet wird, was die Produktion täte (#733): der Prompt zeigt die ersten
+// shown Kandidaten (Budget-Pass), und ein Link zu einem nicht gezeigten
+// verwirft der Antwortfilter (filterValidCandidates gegen candidateIDs), er
+// zählt also nicht. Ohne gezeigten Kandidaten ruft die Produktion nichts auf
+// (ErrEvalNoRoom) und schreibt keinen Link; der Fall zählt so, ohne geparste
+// Antwort.
 func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 	var scores []float64
 	parsed := 0
@@ -107,6 +121,14 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 		_ = json.Unmarshal(r.c.Gold, &gold)
 
 		cs := CaseScore{ID: r.c.ID}
+		if len(r.reqs) == 0 && len(r.outputs) == 0 {
+			// Kein Request gebaut: der Prompt zeigt keinen Kandidaten, die
+			// Produktion schreibt keinen Link.
+			cs.Score = scoreLinksCase(gold, nil, bump)
+			scores = append(scores, cs.Score)
+			perCase = append(perCase, cs)
+			continue
+		}
 		out := strings.TrimSpace(firstOutput(r))
 		// ABWEICHUNG (links): parseLinks wertet "" als validen Leer-Verdict
 		// (parse.go:44) — für den Bench ist ein leerer Output aber „kein
@@ -119,7 +141,7 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 		}
 		parsed++
 		cs.Parsed = true
-		cs.Score = scoreLinksCase(gold, links, bump)
+		cs.Score = scoreLinksCase(gold, shownLinks(r, links), bump)
 		scores = append(scores, cs.Score)
 		perCase = append(perCase, cs)
 	}
@@ -130,6 +152,32 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 		PrimaryScore:  meanOrZero(scores),
 		Confusion:     confusion,
 	}, perCase
+}
+
+// shownLinks sind die Links einer Antwort, deren Ziel der Prompt des Falls
+// zeigte: die ersten dream.BenchEvalShown Kandidaten der Eingabe, wie der
+// Antwortfilter der Produktion sie zulässt. Links zu gezeigten Kandidaten
+// bleiben, wie sie sind. Ein Lauf ohne gebauten Request (eine Antwort, die
+// ein Test von Hand einsetzt) wird ungefiltert gewertet: ohne Request ist
+// nicht bekannt, was ein Prompt gezeigt hätte.
+func shownLinks(r caseRun, links []dream.Link) []dream.Link {
+	if len(r.reqs) == 0 {
+		return links
+	}
+	var in linksInput
+	_ = json.Unmarshal(r.c.Input, &in)
+	shown := min(dream.BenchEvalShown(r.reqs[0].User), len(in.Candidates))
+	ids := make(map[string]bool, shown)
+	for _, c := range in.Candidates[:shown] {
+		ids[c.ID] = true
+	}
+	out := make([]dream.Link, 0, len(links))
+	for _, l := range links {
+		if ids[l.TargetID] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // scoreLinksCase bewertet einen geparsten Fall und pflegt die Konfusionsmatrix.

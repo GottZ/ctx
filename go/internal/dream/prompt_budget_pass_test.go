@@ -172,8 +172,8 @@ func TestDreamEvalNoRoomIsErrEvalNoRoom(t *testing.T) {
 }
 
 // TestTemporalReviewBudgetMeasuresTheRenderedPrompt: the pass's count is the
-// prompt's length, and a title past the write path's cap is cut to
-// promptTitleRunes, so it cannot leave the content without room.
+// prompt's length; the title is shown whole (review of #743), so a title that
+// outgrows the budget gets no prompt rather than a cut one.
 func TestTemporalReviewBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	for kind, unit := range budgetKinds {
 		for _, titleRunes := range budgetTitleRunes {
@@ -190,8 +190,8 @@ func TestTemporalReviewBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	b := budgetBlock(0, budgetKinds["quote"], 1)
 	b.Title = budgetText(budgetKinds["quote"], 20000)
 	user, rep := temporalReviewPrompt(&b)
-	if user == "" || rep.Dropped != 0 || !strings.Contains(user, promptguard.GuardText(redact.Truncated)) {
-		t.Errorf("a title of 20 000 quotes: prompt of %d runes, report %+v; want the title cut and the content shown",
+	if user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
+		t.Errorf("a title of 20 000 quotes: prompt of %d runes, report %+v; want none, the title alone over the budget",
 			budgetRunes(user), rep)
 	}
 }
