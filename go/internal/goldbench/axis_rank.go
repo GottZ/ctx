@@ -35,15 +35,14 @@ func axisRerank() axisDef {
 			if err := decodeInto(c.Input, &in, "rerank input", c.ID); err != nil {
 				return nil, err
 			}
-			docs := make([]rrf.SearchResult, 0, len(in.Docs))
-			for _, d := range in.Docs {
-				docs = append(docs, rrf.SearchResult{Title: d.Title, Category: d.Category, Content: d.Content})
+			system, user, shown := rrf.BenchBuildRerankJudgePrompt(in.Query, rerankBenchDocs(in))
+			if shown == 0 {
+				// Rerank ruft den Judge nicht auf, wenn sein Prompt kein
+				// Dokument zeigt (Budget-Pass, #733), und gibt die
+				// Eingangsreihenfolge zurück: kein Request, scoreRerank
+				// bewertet diese Reihenfolge.
+				return []ChatRequest{}, nil
 			}
-			// Cap wie Rerank (rerank.go:103-106): maximal RerankMaxDocs (15).
-			if len(docs) > rrf.RerankMaxDocs {
-				docs = docs[:rrf.RerankMaxDocs]
-			}
-			system, user := rrf.BenchBuildRerankJudgePrompt(in.Query, docs)
 			return []ChatRequest{{
 				System: system,
 				User:   user,
@@ -55,10 +54,32 @@ func axisRerank() axisDef {
 	}
 }
 
+// rerankBenchDocs sind die Dokumente eines Falls, gekappt wie in Rerank
+// (rerank.go): maximal RerankMaxDocs (15).
+func rerankBenchDocs(in rerankInput) []rrf.SearchResult {
+	docs := make([]rrf.SearchResult, 0, len(in.Docs))
+	for _, d := range in.Docs {
+		docs = append(docs, rrf.SearchResult{Title: d.Title, Category: d.Category, Content: d.Content})
+	}
+	if len(docs) > rrf.RerankMaxDocs {
+		docs = docs[:rrf.RerankMaxDocs]
+	}
+	return docs
+}
+
 // scoreRerank: nDCG@15 mit binärer Relevanz aus gold.relevant_indices
 // (0-basiert), zusätzlich mean(score relevant) − mean(score irrelevant) auf
 // der rohen 0-10-Skala. Parse mit dem Original-Parser inkl. Längen-Match
-// (rerank.go:349).
+// (rerank.go, parseRerankScores).
+//
+// Bewertet wird, was Rerank täte (#733): der Judge-Prompt zeigt die ersten
+// shown Dokumente (Budget-Pass), die Antwort trägt einen Score je gezeigtem
+// Dokument, und ein nicht gezeigtes rangiert hinter jedem gezeigten in der
+// Eingangsreihenfolge (rerankNorm 0 auf der gemischten Skala, der Rest der
+// Liste ist ein Präfix-Rest). Ohne gezeigtes Dokument ruft Rerank nichts auf
+// und gibt die Eingangsreihenfolge zurück; der Fall zählt mit dieser
+// Reihenfolge, ohne geparste Antwort. Die Trennschärfe liest nur die Scores
+// des Judge.
 func scoreRerank(runs []caseRun) (AxisResult, []CaseScore) {
 	var ndcgs, separations []float64
 	parsed := 0
@@ -69,13 +90,21 @@ func scoreRerank(runs []caseRun) (AxisResult, []CaseScore) {
 		var gold rerankGold
 		_ = json.Unmarshal(r.c.Gold, &gold)
 
-		docCount := len(in.Docs)
-		if docCount > rrf.RerankMaxDocs {
-			docCount = rrf.RerankMaxDocs
+		docs := rerankBenchDocs(in)
+		_, _, shown := rrf.BenchBuildRerankJudgePrompt(in.Query, docs)
+		ranked := make([]float64, len(docs))
+		for i := range ranked {
+			ranked[i] = -1 // hinter jedem Score des Judge (0-10), in Eingangsreihenfolge
 		}
 
 		cs := CaseScore{ID: r.c.ID}
-		scores, err := rrf.BenchParseRerankScores(firstOutput(r), docCount)
+		if shown == 0 {
+			cs.Score = ndcgBinary(ranked, gold.RelevantIndices, rrf.RerankMaxDocs)
+			ndcgs = append(ndcgs, cs.Score)
+			perCase = append(perCase, cs)
+			continue
+		}
+		scores, err := rrf.BenchParseRerankScores(firstOutput(r), shown)
 		if err != nil {
 			ndcgs = append(ndcgs, 0)
 			perCase = append(perCase, cs)
@@ -83,7 +112,8 @@ func scoreRerank(runs []caseRun) (AxisResult, []CaseScore) {
 		}
 		parsed++
 		cs.Parsed = true
-		cs.Score = ndcgBinary(scores, gold.RelevantIndices, rrf.RerankMaxDocs)
+		copy(ranked, scores)
+		cs.Score = ndcgBinary(ranked, gold.RelevantIndices, rrf.RerankMaxDocs)
 		ndcgs = append(ndcgs, cs.Score)
 		if sep, ok := scoreSeparation(scores, gold.RelevantIndices); ok {
 			separations = append(separations, sep)

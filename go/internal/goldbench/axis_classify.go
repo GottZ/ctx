@@ -140,9 +140,16 @@ func axisClusterLabel() axisDef {
 			// topiclabel-Run-Loop (topiclabel.go:631-634 nutzt beide Builder
 			// mit derselben Nonce).
 			nonce := promptguard.NewNonce()
+			user := topiclabel.BenchBuildUser(nonce, in.Titles, in.TopTags, in.TopCategories)
+			if user == "" {
+				// Kein Titel passt ins Budget: labelOne ruft nichts auf und
+				// schreibt kein Label (#733). Kein Request; scoreClusterLabel
+				// wertet den Fall ohne Label.
+				return []ChatRequest{}, nil
+			}
 			return []ChatRequest{{
 				System: topiclabel.BenchSystemPromptFor("de", nonce),
-				User:   topiclabel.BenchBuildUser(nonce, in.Titles, in.TopTags, in.TopCategories),
+				User:   user,
 				// Sampling wie topiclabel.go:634: 0.2 / 128.
 				Opts: SamplingOpts{Temperature: 0.2, MaxTokens: 128},
 			}}, nil

@@ -13,10 +13,17 @@
 // Source: https://github.com/GottZ/ctx
 package rrf
 
+import "github.com/GottZ/ctx/internal/promptguard"
+
 // BenchBuildRerankJudgePrompt baut System- und User-Prompt des LLM-Judge
-// (rerank.go:205) — inklusive promptguard-Nonce, exakt wie in Produktion.
-func BenchBuildRerankJudgePrompt(query string, docsToRerank []SearchResult) (system, user string) {
-	return buildRerankJudgePrompt(query, docsToRerank)
+// (rerankJudgePrompt) — inklusive promptguard-Nonce und Budget-Pass, exakt
+// wie in Produktion — und nennt, wie viele der Dokumente der Prompt zeigt
+// (die ersten shown, #733). shown == 0: Rerank ruft den Judge nicht auf und
+// gibt die Eingangsreihenfolge zurück. Die Zahl hängt nicht von der Nonce ab
+// (feste Länge), ein zweiter Aufruf liefert dieselbe.
+func BenchBuildRerankJudgePrompt(query string, docsToRerank []SearchResult) (system, user string, shown int) {
+	system, user, shown, _ = rerankJudgePrompt(promptguard.NewNonce(), query, docsToRerank)
+	return system, user, shown
 }
 
 // BenchParseRerankScores parst das Integer-Score-Array des Judge mit
