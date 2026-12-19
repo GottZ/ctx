@@ -144,7 +144,9 @@ def bundled_platform_plugins() -> frozenset[str]:
 INSTALL_RECORD = ".install-metadata.json"
 INSTALL_RECORDS = frozenset({INSTALL_RECORD, f"{INSTALL_RECORD}.lock"})
 _PLUGIN_NAME = re.compile(r"[a-z0-9_-]{1,64}")      # a catalog name (``hermes_cli/plugin_catalog.py:_NAME_RE``)
-_DECLARED = ("provides_tools", "provides_hooks", "provides_middleware")
+# ``hooks`` is the spelling Hermes' manifest reader takes for ``provides_hooks`` where that is not there
+# (``hermes_cli/plugins_manifest.py:parse_manifest_file``; the fremd review of 4.2.5): either counts.
+_DECLARED = ("provides_tools", "provides_hooks", "hooks", "provides_middleware")
 # The catalog tiers whose entries Hermes installs by default (``hermes_cli/plugin_catalog.py:DEFAULT_TIERS``).
 DEFAULT_TIERS = frozenset({"official", "verified"})
 
@@ -402,17 +404,18 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
             return ProfileCheck(name, (why,))
     state = workspace.inspect(home)[0]
     return check_with_config(name, home, config, unlocked=unlocked, pending=prepared and changed,
-                             workspace_pending=prepared and state == workspace.MISSING)
+                             workspace_pending=prepared and state == workspace.MISSING,
+                             row_replaced=prepared and changed)
 
 
 def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *, unlocked: Iterable[str] = (),
                       platform_plugins: Optional[Iterable[str]] = None, pending: bool = False,
-                      workspace_pending: bool = False) -> ProfileCheck:
+                      workspace_pending: bool = False, row_replaced: bool = False) -> ProfileCheck:
     """The rules above for profile ``name`` whose home is ``home``, with ``config`` (plain data, ``None`` = missing or
     unreadable) as its ``config.yaml``: the file as written, the same file as Hermes loads it, its ``.env`` and its
     home, each with the operator's ``unlocked`` entries. :func:`check` reads the file (or prepares it in memory);
-    the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``: see
-    :func:`home_problems`). One composition for both, so the two can never see a profile differently. A file of the
+    the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``,
+    ``row_replaced``: see :func:`home_problems`). One composition for both, so the two can never see a profile differently. A file of the
     home Hermes would open that is no regular file ends the check before Hermes is asked (:func:`home_blocked`)."""
     blocked = home_blocked(home) if name != "default" else []
     if blocked:
@@ -423,7 +426,8 @@ def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *
     loaded = effective_findings(config, home, result.findings, unlocked=unlocked, platform_plugins=plugins,
                                 toolsets_off=off) if name != "default" else ()
     env = env_check(home, unlocked=unlocked) if name != "default" else ()
-    extra = home_problems(name, home, pending=pending, workspace_pending=workspace_pending, config=config)
+    extra = home_problems(name, home, pending=pending, workspace_pending=workspace_pending, config=config,
+                          row_replaced=row_replaced)
     return ProfileCheck(name, result.problems + tuple(f.text for f in loaded) + tuple(f.text for f in env)
                         + tuple(extra), result.findings + loaded + tuple(env))
 
@@ -485,6 +489,10 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
         return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
                 f"alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
                 "profile cannot be checked; write it without such aliases")
+    if what == hermes_api.TWO_WAYS:
+        return (f"{shown} starts with more than one byte order mark: Hermes' readers drop one, two or none of them and "
+                f"read the file two ways when they read the profile's home{reading}, so the profile cannot be checked; "
+                "save it as UTF-8 with one byte order mark at most")
     return (f"{shown} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
             "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
 
@@ -528,14 +536,26 @@ def env_categories(home: Optional[Path] = None) -> tuple[dict[str, str], dict[st
 
 
 def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding, ...]:
-    """The findings for the names the profile's ``.env`` sets (names only, never values)."""
-    values = hermes_api.dotenv_values(home)
-    if values is None:
-        return (allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED,
-                                "its .env cannot be read: what it sets for members' turns cannot be known"),)
+    """The findings for the names the profile's ``.env`` and ``.op.env`` set (names only, never values), as each of
+    Hermes' two readers of a file reads it: the secret scope's (``hermes_api.dotenv_values``) and the loader of a
+    process's environment (``hermes_api.dotenv_loaded_values``), which are two parsers on Hermes 0.23.2."""
     categories, terminal = env_categories(home)
     context_ = allowed.EnvContext(categories, terminal)
-    found = list(allowed.env_findings(values, context=context_, unlocked=unlocked))
+    found: list[allowed.Finding] = []
+    seen: set[str] = set()
+    # ``.op.env``: the layer Hermes reads beside ``.env`` (it fills what ``.env`` leaves unset), its names alike
+    for name in (".env", ".op.env"):
+        values = hermes_api.dotenv_values(home, name)
+        loaded = hermes_api.dotenv_loaded_values(home, name) if values is not None else None
+        if values is None or loaded is None:
+            return (allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED,
+                                    f"its {name} cannot be read: what it sets for members' turns cannot be known"),)
+        for reading in (values, loaded):
+            for f in allowed.env_findings(reading, context=context_, unlocked=unlocked):
+                if f.path not in seen:
+                    seen.add(f.path)
+                    found.append(f if name == ".env" else allowed.Finding(
+                        f.path, f.kind, f.text.replace("its .env sets", "its .op.env sets", 1)))
     managed = hermes_api.managed_env_values()
     if managed is None:
         found.append(allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED, "the administrator's managed .env cannot be "
@@ -568,14 +588,15 @@ def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool,
 
 
 def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False,
-                  config: Optional[dict[str, Any]] = None) -> list[str]:
+                  config: Optional[dict[str, Any]] = None, row_replaced: bool = False) -> list[str]:
     """What the profile's home adds to its configuration: its ``.env``, its hook handlers and plugin folders,
     its working directory, its skills (against ``config``, plain data; not looked at without it), the plugin's own
     copy (:func:`second_line_problems`, named profiles only), and Hermes' own toolset resolution. ``pending``:
     ``config`` is the file as it is about to be written, and Hermes' resolver is asked about it (in memory) instead
     of the file on disk, which still holds the old one: the configuration manager lets members in, and writes routes,
     only into a profile Hermes resolves narrowly as it will be written; ``workspace_pending``: a missing working
-    directory is about to be created."""
+    directory is about to be created; ``row_replaced``: whether the profile can be chosen at all (``check(prepared=
+    True)``), where its Discord row on disk is about to be replaced by the plugin's (:func:`left_core_problems`)."""
     problems = _folder_problems(home, config) + _cron_problems(home) + _gateway_json_problems(home)
     state, why = workspace.inspect(home)
     if state == workspace.BAD:
@@ -586,7 +607,7 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     if config is not None:
         problems += _skill_problems(home, config)
     if name != "default":
-        problems += second_line_problems(home, config) + left_core_problems(home)
+        problems += second_line_problems(home, config) + left_core_problems(home, row_replaced=row_replaced)
     written = pending and config is not None
     try:
         present = written or hermes_api.config_path(home).is_file()
@@ -615,7 +636,7 @@ LEFT_CORE_HINTS = {
 }
 
 
-def left_core_problems(home: Path) -> list[str]:
+def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
     """A feature that left Hermes' core whose catalog plugin Hermes would install into the member profile by itself
     (:func:`hermes_api.left_core_installs`): Hermes counts the profile as using it (its own reading of the home's
     config.yaml, .env, auth.json and files), and its records in the home's config.yaml do not rule the install out (the
@@ -628,7 +649,12 @@ def left_core_problems(home: Path) -> list[str]:
     A file of the home Hermes would open for that reading that is no regular file (a FIFO, a device:
     ``hermes_api.left_core_unreadable``) is a finding of its own, and Hermes is not asked
     (``hermes_api.LeftCoreBlocked``): its reading would wait on a FIFO without a writer, and the check runs before
-    members' turns."""
+    members' turns.
+
+    A feature the profile's own ``platform_toolsets.discord`` names (:func:`_discord_row_left_core`) is one an apply
+    takes out: it writes the plugin's list there before it decides anything, then asks Hermes again about the home as
+    written, and only that check lets members in (#730). With ``row_replaced`` (whether the profile can be chosen for
+    members at all) such a feature is no finding; every other check, ``plan`` included, names it."""
     try:
         found = hermes_api.left_core_installs(home)
     except hermes_api.LeftCoreBlocked as exc:
@@ -645,13 +671,14 @@ def left_core_problems(home: Path) -> list[str]:
                 f"failed reading the profile's home ({cause}; the log has the details): what a member's turn would "
                 "run cannot be known"]
     in_row = _discord_row_left_core(home) if found else {}
+    if row_replaced:
+        found = [(plugin, label) for plugin, label in found if plugin not in in_row]
     return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
             f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
             f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
             + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
             + (f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}: apply writes the "
-               "plugin's own list there, but not while that list makes Hermes install the plugin, so take "
-               f"{', '.join(in_row[plugin])} out of that list in config.yaml by hand, then apply" if plugin in in_row
+               "plugin's own list there first and asks Hermes again before it lets members in" if plugin in in_row
                else "")
             for plugin, label in found]
 
@@ -659,9 +686,9 @@ def left_core_problems(home: Path) -> list[str]:
 def _discord_row_left_core(home: Path) -> dict[str, list[str]]:
     """plugin -> the toolsets of the profile's ``platform_toolsets.discord`` as it is on disk that Hermes counts as use
     of that feature which left its core (``allowed.LEFT_CORE_TOOLSETS``, read as Hermes reads a saved list:
-    ``allowed._toolset_names``). Apply replaces that list with the plugin's, but checks the home as it is on disk
-    (:func:`left_core_problems`), where Hermes would install the plugin at its next start; until the operator takes
-    such a name out, a first apply refuses, and the finding says so."""
+    ``allowed._toolset_names``). The check reads the home as it is on disk (:func:`left_core_problems`), where Hermes
+    would install the plugin at its next start; apply replaces that list with the plugin's first and asks Hermes again
+    about the written home before it lets members in (#730), and the finding says so."""
     config = hermes_api.read_config_plain(home) or {}
     section = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
     out: dict[str, list[str]] = {}

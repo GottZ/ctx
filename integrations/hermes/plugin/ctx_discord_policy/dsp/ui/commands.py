@@ -111,7 +111,7 @@ def _downgrade(caps: Caps, mode: Optional[str]) -> Caps:
 def spill_section(home: Path) -> Optional[dict]:
     """``hooks.output_spill`` of the profile ``home`` (Hermes spills hook context above its ``max_chars``), or
     None when unset or unreadable (the prompt engine then assumes Hermes' default limit)."""
-    data = hermes_api.read_yaml_cached(hermes_api.config_path(home))
+    data = hermes_api.read_yaml_cached(hermes_api.config_path(home), distinct=False)
     hooks = data.get("hooks") if isinstance(data, dict) else None
     section = hooks.get("output_spill") if isinstance(hooks, dict) else None
     return section if isinstance(section, dict) else None

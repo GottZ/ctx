@@ -136,6 +136,22 @@ def _engine(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
         "a context engine other than Hermes' compressor runs plugin code in every turn and adds its own tools"
 
 
+# A skin's name as Hermes looks it up (``hermes_cli/skin_engine.py:load_skin``: ``<home>/skins/<name>.yaml`` first, then
+# its built-in skins): a plain name stays inside the home's ``skins/``, which the look at the home bounds.
+_SKIN_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _skin(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # hermes_cli/skin_engine.py:configured_skin_name, load_skin (the fremd review of 4.2.5: ``../cache/x/b`` made Hermes
+    # read and expand ``<home>/cache/x/b.yaml`` in members' turns; an absolute name reaches any YAML file of the host)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, (dict, list)) and _SKIN_NAME.fullmatch(_text(value)):
+        return None
+    return ("a skin that is no plain name names a YAML file outside the profile's skins/ folder, which Hermes reads and "
+            "parses in members' turns beyond what the check looks at")
+
+
 def _memory_provider(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
     # agent/agent_init.py:1187-1214
     return None if empty(value) or _text(value) == "" else \
@@ -727,13 +743,23 @@ RULES += _rules(ALLOWED, _under("display", "background_process_notifications bat
                                            "resume_display resume_exchanges resume_last_session "
                                            "resume_max_assistant_chars resume_max_assistant_lines "
                                            "resume_max_user_chars resume_skip_tool_only show_commentary show_cost "
-                                           "show_reasoning skin spinner_token_flow status_bar status_phrases streaming "
+                                           "show_reasoning spinner_token_flow status_bar status_phrases streaming "
                                            "suppress_warning_notifications timestamp_format timestamps "
                                            "tool_preview_length tool_progress tool_progress_command "
                                            "tool_progress_grouping tui_agents_nudge tui_auto_resume_recent tui_native "
                                            "tui_status_indicator turn_completion_explainer turn_summary "
                                            "user_message_preview vim_mode"),
                 f"{_N}: display only, no file or host access", "gateway/display_config.py:3-38,100-120")
+# The status phrases of every turn may come from files the section names (``path``, ``paths``: YAML files or folders
+# of them under the profile's home, which Hermes reads and parses in each routed turn); the look at the home bounds the
+# conventional ones only (the YAML at the top of the home and in its phrase folders), so naming others is locked (the
+# fremd review of 4.2.5: aliases there held every turn 97 s). The phrases themselves stay allowed.
+RULES += _rules(LOCKED, " ".join(f"{section}.{key}.{field}" for section in ("display", "display.platforms.*")
+                                 for key in ("status_phrases", "generic_status_phrases") for field in ("path", "paths")),
+                "names YAML files of the profile's home that Hermes reads and parses in every routed turn, beyond "
+                "what the check looks at", "gateway/status_phrases.py:_merge_phrase_config,_iter_phrase_files")
+RULES += _rules(ALLOWED, "display.skin", f"{_N}: display only; a plain name (the home's skins/ is looked at)",
+                "hermes_cli/skin_engine.py:load_skin", refuse=_skin)
 # Hermes 1.0.2 (855147e50bc) and main (78d70a1a1ff): how the CLI wraps answer rows; the next-prompt ghost text of the
 # CLI, TUI and Desktop composers (one text-only request on the session's model, only for those surfaces: a Discord
 # turn has no composer).

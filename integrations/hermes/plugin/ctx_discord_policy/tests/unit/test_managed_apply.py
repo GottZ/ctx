@@ -222,8 +222,11 @@ def test_a_profile_with_another_plugin_gets_no_route(world):
     with pytest.raises(Refused) as refused:
         run(world, desired(server(member_profile="busy")))
     assert "other_plugin" in str(refused.value)
-    assert len(world.read("default")["profile_routes"]) == 1      # nothing written
-    assert world.read("busy") == {"plugins": {"enabled": ["ctx_discord_policy", "other_plugin"]}}
+    assert len(world.read("default")["profile_routes"]) == 1      # no route written
+    # from 4.2.5 on the member profile is written before anything is decided (#730): only narrowed, the other plugin
+    # stays enabled, and the check of the written profile refuses the route
+    assert world.read("busy")["plugins"]["enabled"] == ["ctx_discord_policy", "other_plugin"]
+    assert world.read("busy")["gateway"]["strict"] is True
 
 
 def test_the_default_profile_is_never_a_member_profile(world):

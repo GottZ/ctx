@@ -244,7 +244,7 @@ def answers_unaddressed(root: Path, keys: set[str]) -> bool:
     from ..managed import docpath
 
     path = hermes_api.config_path(root)
-    doc = hermes_api.read_yaml_cached(path)
+    doc = hermes_api.read_yaml_cached(path, distinct=False)
     if doc is None:
         if path.exists():
             return True

@@ -443,13 +443,13 @@ def test_the_bound_holds_for_skills_plugins_and_saved_logins_together(tmp_path, 
     """One bound for the whole look: entries of ``plugins/`` or ``weixin/accounts/`` count with those under
     ``skills/``, so a home cannot spread its entries over the folders. (Mutants of the fourth round's review: either
     folder counted on its own budget passed the other tests.)"""
-    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 10)
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 12)
     home = tmp_path / "members"
     _wide(home / folder, 6)
-    _wide(home / "skills" / "many", 4)               # skills/many and 4 files: 5 entries, 11 with the other folder
-    found = hermes_api.home_unreadable(home)
+    _wide(home / "skills" / "many", 4)               # skills/many and 4 files: 5 entries, 11 with the other folder,
+    found = hermes_api.home_unreadable(home)         # 13 with the top of the home (4.2.5: its YAML is looked at)
     assert found == [(home / "skills", hermes_api.TOO_MANY)], found
-    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 11)
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 13)
     assert hermes_api.home_unreadable(home) == []
 
 

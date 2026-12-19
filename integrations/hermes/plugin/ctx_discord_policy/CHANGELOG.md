@@ -2,6 +2,107 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.5
+
+The look at a member profile's home reads each file as Hermes' readers read it, or refuses it (#731, point 1, as a
+class), and an apply repairs a member profile whose Discord row names a toolset of a feature that left Hermes' core
+(#730).
+
+### Security
+
+- **What either of Hermes' YAML parsers reads is counted.** Hermes loads every YAML file of a home with
+  `hermes_yaml.safe_load`: ruamel's C parser first, its pure parser where C raises a YAML error. The look took its
+  events from the pure parser alone, and where that stopped it counted brackets. The two parsers do not read the same
+  documents alike: a tab after a key's colon stops the pure parser, the C parser reads on, and 380 bytes of aliases
+  that Hermes' loader expands to 10^8 values passed the check (the review bot on PR #714, executed on Hermes main). A
+  differential run of Hermes' loader and the look over 1 500 generated documents found 472 that Hermes loads beyond
+  the bound, 342 of them read by the C parser only; 4.2.4's look passed 337 of them. The look now counts the events of
+  both parsers, each up to where it stops, and names what either reads beyond 100 000 values or 100 levels; the
+  plugin's own YAML readers hand Hermes' loader no document nested that deep by either parser's reading. The same run
+  is a contract test now.
+- **A YAML file Hermes' readers read two ways is a finding.** Hermes' readers do not drop the same byte order marks:
+  config.yaml is read as UTF-8 with one dropped and as plain UTF-8 (`read_config_doc_readonly`), a skill's
+  frontmatter with two dropped, and ruamel's C parser drops two more where its pure parser drops one. A `config.yaml`,
+  manifest or `SKILL.md` that starts with two byte order marks is read with its first key renamed by one reader and
+  not by another (executed on main), and a `SKILL.md` with two hid its frontmatter, aliases and all, from 4.2.4's look
+  while Hermes' skill finder loaded it. Such a file fails the check; one mark reads alike everywhere. The plugin's own
+  readers of manifests and of the runtime hook's `config.yaml` decode as Hermes' readers do (one mark dropped,
+  universal newlines).
+- **The YAML Hermes reads in every routed turn is bounded too.** Hermes resolves the status phrases of every routed
+  turn from `status_phrases.yaml` and `status_phrases/` of the member profile's home and reads its language overlay
+  (`locales/`), `profile.yaml` and its context-length cache; 1 153 bytes of aliases in `status_phrases.yaml` held every
+  routed turn 97 s on main, and the look read none of it (the independent review of this round, executed on 0.23.2,
+  1.0.6 and main). A second round of that review found the skin: Hermes loads `skins/<name>.yaml` of the home at the
+  first tool of a member's turn, the default skin's too, and `display.skin: ../cache/x/b` made it read a YAML file
+  elsewhere in the home (an absolute name reaches any file of the host). The look now bounds every YAML file at the
+  top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` like `config.yaml`, and the runtime
+  hook's signature covers those Hermes reads in every turn (a change to another is seen within the check's 10 s). `display.skin` must be a plain name, and the `path` and `paths` of a `display` status
+  phrase section (also per platform, also `generic_status_phrases`), which name further such files, are locked; the
+  phrases themselves stay allowed.
+- **More of what Hermes reads of the home to prepare a member's turn is looked at.** A third round of that review found
+  `SOUL.md`, which Hermes reads whole when a process first loads the home's configuration (the check's own process
+  included, without a time limit) and in every routed Discord turn: 64 MiB took a turn's prompt 52 to 84 s, a link to
+  `/dev/zero` ended the process out of memory, a FIFO held the check (executed on 0.23.2, 1.0.6 and main). It is
+  bounded like every file Hermes reads whole. A contract test now records every file of the member home Hermes opens
+  for reading while it prepares a routed Discord turn (its configuration, status phrases, agent, system prompt, skin)
+  and fails on one the look does not bound; it found `.op.env`, a second dotenv layer Hermes reads beside `.env`
+  (its names are now checked like those of `.env`), and Hermes' copies of `config.yaml` under `backups/config/`, the
+  newest good one of which Hermes loads with its YAML loader when the file breaks (bounded like `config.yaml`). Left
+  out on purpose: the plugin's own copy (its code) and the JSON Hermes keeps for itself under `cache/` and
+  `bot-desktop/`.
+- **Not bounded yet** (the independent check of this release's pull request, executed on main). Hermes also reads
+  `models_dev_cache.json` at the top of the home, which the contract test did not see: it records the files Hermes
+  opens, and Hermes opens that one only where it exists. The look bounds neither it nor the JSON under `cache/` and
+  `bot-desktop/` in kind or size: a FIFO in place of one of them holds a member's turn while the check passes. The
+  look counts the values and the nesting of a YAML file, not the cost of one scalar: a YAML 1.1 base-60 integer of
+  512 KiB in `status_phrases.yaml` passes and costs Hermes' loader 4 to 8 s in every routed turn. Both need a writer
+  of the member profile's home, as every finding of this round does, and both are next.
+- **A manifest's hooks under their older spelling count.** Hermes' manifest reader takes `hooks:` for
+  `provides_hooks` where that is not there; a plugin Hermes installed by default that declares hooks so counted as a
+  quiet platform plugin. It no longer does, and the plugin turns it off in member profiles like any other default.
+- **Two keys Hermes keeps apart are no copy the check compares.** The check compares a plain copy of the file in which
+  every key is text: `1` and `"1"` of one mapping were one key there, and the check saw one of two values Hermes keeps.
+  Such a member profile's file now counts as one the check cannot read; readers of the default profile's own file take
+  it as before.
+- **A `.env` as both of Hermes' readers read it.** On Hermes 0.23.2 the secret scope's reader and the loader of a
+  process's environment (python-dotenv) are two tokenizers: `'DISCORD_BOT_TOKEN'=x`, `export<TAB>DISCORD_BOT_TOKEN=x`
+  or two byte order marks set `DISCORD_BOT_TOKEN` for the loader and another name for the secret scope (executed), so
+  an operator's entry for the odd name passed the platform's credential. The check takes the findings of both
+  readings (from Hermes 1.0.4 on both read through one tokenizer). It reads one more name outside Hermes' published
+  plugin API for that, `hermes_cli.env_loader._parse_dotenv_file`; the README lists it.
+
+### Changed
+
+- **Apply writes the member profiles first, asks Hermes again, then admits** (#730). A member profile whose
+  `platform_toolsets.discord` on disk names a toolset of a feature that left Hermes' core (`[spotify]`) failed its
+  check, since Hermes installs that feature's plugin there at its next start, and 4.2.4's first apply refused before
+  it wrote anything: the operator had to take the name out by hand. An apply now writes every member profile before
+  it decides anything (that only narrows), checks each again as it is on disk, Hermes asked anew, and only that check
+  lets members in and routes there; a server let in before keeps its members where the written profile passes. Such a
+  profile can be chosen for members, and `plan` and the preview of `/policy` judge it as the apply's check of the
+  written file will (the plugin's row in place); `check-profile` names the row on disk until an apply has written it.
+  Where Hermes counts the profile as using such a feature for another reason too, only the check of the written file
+  names it, and nobody is let in: `plan` and the preview pass such a profile before.
+  A member profile whose write fails or does not read back now fails its check and the run goes on, so the default
+  profile's file takes the members of its servers out; before, the run ended with the error after writing those
+  removals. Hermes installing such a plugin while the apply runs (its marker `cache/left-core.installing-*`) stays open
+  by design: the plugin's copy in the member profile then names the plugin's folder, and members' turns are refused.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes; a member profile
+whose Discord row names `spotify` or another toolset that left Hermes' core is repaired by `hermes ctx-discord-policy
+apply` (the CLI runs the installed version), which must happen before the restart, since the gateway's start installs
+that plugin. Then restart the gateway, then apply once, as after every update. A member profile that passed under
+4.2.4 fails only where one of its YAML files holds aliases or nesting only the C parser reads beyond the bound, starts
+with two byte order marks, or holds two keys that read as one, where a YAML file at the top of its home or in
+`status_phrases/`, `locales/`, `skins/` or `proxy/` is beyond the bound, where a `display` section names status
+phrase files (`path`, `paths`), where `display.skin` is no plain name, where its `SOUL.md` is no regular file, larger
+than 1 MiB or a link into `/proc`, `/sys` or `/dev`, where its `.op.env` sets a name its `.env` may not, where a copy
+of its `config.yaml` under `backups/config/` is beyond the bound, or where on Hermes 0.23.2 its `.env` sets a name one of Hermes' two readers reads otherwise; each finding
+names the file, the key or the name.
+
 ## 4.2.4
 
 Three gaps the independent review of 4.2.3 named, each closed as a class: the member-profile check now knows every
