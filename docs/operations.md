@@ -3103,7 +3103,7 @@ and a browse under a ceiling reads a walk (`store/blocks_list.go`, `ceilingWalk`
 
 The rows and their order are the ones of the statement before (`TestCeilingWalkSameRowsAsTheFlatStatement`: 1 549 pages, 1 387 of them on a walk, with the indexes and again without them — the four ceilings, floors that take a scope out, one, three and duplicated scopes, a scope without rows, an empty list, a category, type exclusions, limits 1 to 50, the probe row, full pagings and cursors on rows, on ties and between rows, compact and full).
 
-**Cost per page.** A page reads one descent and up to the page's rows per arm, and there are (admitted scopes × admitted levels) arms below `credentials`, one per admitted scope under it. It does not depend on what the scopes hold or on how much of it the ceiling admits. `TestSearchSensitivityCeilingPageCost` holds page 1 and a page at four fifths of each case to 30 buffers per arm, at `random_page_cost` 1.1 and 4 (60 000 rows, three read scopes of 15 000 rows, limit 10, compact; measured in the cloud container on `timescale/timescaledb-ha:pg18.6`):
+**Cost per page.** A page reads one descent and up to the page's rows per arm, and there are (admitted scopes × admitted levels) arms below `credentials`, one per admitted scope under it. It does not depend on what the scopes hold or on how much of it the ceiling admits. One qualification, the one the walk of 195 has: `types_exclude` stays in the arms as a filter, so the limit bounds the rows an arm returns and not the entries it examines. An arm whose range holds mostly excluded types reads past them, its whole range when every row is excluded. `TestSearchSensitivityCeilingPageCost` holds page 1 and a page at four fifths of each case to 30 buffers per arm, at `random_page_cost` 1.1 and 4 (60 000 rows, three read scopes of 15 000 rows, limit 10, compact; measured in the cloud container on `timescale/timescaledb-ha:pg18.6`):
 
 | read scopes, ceiling | admitted rows | arms | buffers per page |
 |---|---:|---:|---:|
@@ -3144,7 +3144,12 @@ CREATE INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated
     WHERE NOT is_archived AND sensitivity <> 'credentials';
 ```
 
-Until the index stands with its definition the schema-contract manifest stays red. **Way back:** `DROP INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated;`, then `DELETE FROM _migrations WHERE version = 206;` — a browse under a ceiling sends the statement before from its next reading of the catalog on. An older binary ignores the `sensitivity` field, reads no statement of this index and pays its writes.
+Until the index stands with its definition the schema-contract manifest stays red: a missing index is a breaking drift, so in mode `warn` (the default) the binary starts and `/health` reports `degraded`, and in mode `enforce` it refuses to start. So a deployment above the threshold that runs `CTX_CONTRACT_MODE=enforce` builds the index by the statement above **before** the upgrade (the migration then adopts it), or starts the new binary in mode `warn` until the build is done.
+
+**Way back.** Two different things:
+
+- *Removing the index while this release keeps running:* only when the check above shows an index of this definition (any validity; an index of another definition under the name is not the migration's and is not ctx's to drop) — `DROP INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated;`. Keep the row in `_migrations`: without it the next start of a binary that embeds 206 runs the file again and, below the threshold, builds the index again. A browse under a ceiling sends the statement before from its next reading of the catalog on (within a minute); the manifest is red until the index is back.
+- *Going back to a binary before 206:* stop every instance that embeds 206, drop the index as above when it is the migration's, then `DELETE FROM _migrations WHERE version = 206;` and start the older binary. An older binary on a database that still has the row finds `_migrations:206` without an embedded file and an index it does not know: it starts in mode `warn` and refuses in mode `enforce` until `CTX_CONTRACT_MODE=warn` or `off` is set. It ignores the `sensitivity` field, reads no statement of this index and pays its writes while the index stands.
 
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 

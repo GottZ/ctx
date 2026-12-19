@@ -369,6 +369,10 @@ func ceilingWalk(p searchParams, ix listIndexes) int {
 //     scopes x admitted levels) arms, so a key of 500 read scopes under
 //     `personal` reads 1 500 descents and up to 1 500 x limit rows, whatever
 //     the scopes hold.
+//   - The type exclusion is a filter in the arm, as in the walk of 195
+//     (listWalks): the limit bounds the rows an arm returns, not the entries
+//     it examines, and an arm whose range holds mostly excluded types reads
+//     past them.
 func ceilingBrowseSQL(p searchParams, kind int) (string, []any) {
 	limit := ClampLimit(p.Limit, SearchDefaultLimit, SearchMaxLimit)
 	if p.ProbeNext {

@@ -36,6 +36,9 @@
 -- descent and up to LIMIT rows per arm, (admitted scopes x admitted levels)
 -- arms: a key of 500 read scopes under `personal` 1 500 descents and up to
 -- 1 500 x LIMIT rows, whatever the scopes hold (computed, not measured).
+-- The type exclusion (types_exclude) stays in the arms as a filter, as in
+-- the walk of 195: the LIMIT bounds the rows an arm returns, and an arm whose
+-- range holds mostly excluded types reads past them.
 --
 -- WHY THE PREDICATE ON THE LEVEL. Under a `credentials` ceiling every level
 -- is admitted, so that browse is the walk of migration 195 over the admitted
@@ -127,11 +130,22 @@
 -- alone; its schema-contract check finds _migrations:206 without an embedded
 -- file and an index it does not know, as described for migration 195.
 --
--- WAY BACK: only when the check above shows an index of this definition (any
--- validity) — DROP INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated;
--- then DELETE FROM _migrations WHERE version = 206. A browse under a ceiling
--- sends the statement before from its next reading of the catalog on (within
--- a minute).
+-- WAY BACK, two different things (docs/operations.md, "Migration 206"):
+--   * Removing the index while this release keeps running: only when the
+--     check above shows an index of this definition (any validity) — DROP
+--     INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated; and keep the
+--     row in _migrations. Without the row the next start of a binary that
+--     embeds this file runs it again and, below the threshold, builds the
+--     index again. A browse under a ceiling sends the statement before from
+--     its next reading of the catalog on (within a minute).
+--   * Going back to a binary before 206: stop every instance that embeds
+--     this file, drop the index as above when it is this file's, then DELETE
+--     FROM _migrations WHERE version = 206, and start the older binary.
+--
+-- SCHEMA CONTRACT IN MODE ENFORCE. Above the threshold the file records 206
+-- without the index, and the manifest of this release requires it: in mode
+-- enforce the binary refuses to start until the index stands. Build it by
+-- the runbook before the upgrade, or start in mode warn until it is built.
 --
 -- Index change only, no table or column: the test.sh T07 counts stay. The
 -- schema-contract manifest gains the index and migration_max 205 -> 206.
