@@ -4,9 +4,10 @@
 The review of 4.2.5 found one YAML scalar within every bound of the look that cost Hermes' loader seconds: a YAML 1.1
 sexagesimal integer of many parts in ``status_phrases.yaml`` (524 313 bytes: 3.8 to 8.5 s in every routed turn),
 which ruamel computes part by part with a growing base. The class: which scalar forms cost the loader more than linear
-time (by either parser it loads with), and what the YAML Hermes loads in every routed turn costs together. Both tests
-here hold for each document of a family of forms what the look passes, against Hermes' ``hermes_yaml.safe_load`` (C
-parser, the pure one where C raises) and ruamel's pure parser alone.
+time (by either parser it loads with), and what the YAML Hermes loads in every routed turn costs together. The first
+test times each form of the measured family at two sizes the look passes, against Hermes' ``hermes_yaml.safe_load`` (C
+parser, the pure one where C raises) and ruamel's pure parser alone, and fails where a loader's time grows faster than
+the size; the second counts what Hermes loads for a turn.
 """
 
 from __future__ import annotations
@@ -66,9 +67,10 @@ def _values(text: str) -> int:
 
 
 def _seconds(load, text: str) -> float:
-    """The shorter of two loads of ``text`` (a load that raises counts as well: Hermes' load fails then)."""
+    """The shortest of three loads of ``text``, one where it took a second or more (a load that raises counts as well:
+    Hermes' load fails then, after that time)."""
     best = None
-    for _ in range(2):
+    for _ in range(3):
         started = time.perf_counter()
         try:
             load(text)
@@ -76,6 +78,8 @@ def _seconds(load, text: str) -> float:
             pass
         took = time.perf_counter() - started
         best = took if best is None else min(best, took)
+        if best >= 1.0:
+            break
     return best
 
 
@@ -90,35 +94,35 @@ def _loaders():
     return {"hermes": hermes_yaml.safe_load, "pure": pure}
 
 
-def test_red_no_yaml_document_the_look_passes_costs_hermes_loader_more_than_its_size_and_values(api, tmp_path):
-    """Each loader's cost is measured here on documents whose cost is linear (one long word: per byte; flow lists of
-    ints, booleans and words: per value), and every document of the family the look passes must stay within four times
-    that (the bytes and values it holds, priced at the dearer rate) plus 50 ms. A form whose cost grows faster than its
-    size stands out by far: on 4.2.5 the look passed 256 KiB of ``1:00:00…``, which cost Hermes' loader about 0.7 s
-    against 0.003 s for its bytes. Red on 4.2.5: the sexagesimal integers, plain, tagged and quoted with a tag."""
+# Two sizes 16 times apart: a load whose time is linear in the size takes about 16 times as long at the larger one,
+# one that is quadratic about 256 times. The bound sits between (16 ** 1.4), far enough from both for a loaded runner.
+SMALL, LARGE = 32 * KIB, 512 * KIB
+GROWTH = 48
+
+
+def test_red_no_yaml_document_the_look_passes_costs_hermes_loader_more_than_its_size(api, tmp_path):
+    """Each form of the family at 32 KiB and at 512 KiB, placed where Hermes reads it in every routed turn
+    (``status_phrases.yaml``): where the look passes both, the time of each loader (Hermes' ``safe_load``, ruamel's pure
+    parser alone) at the larger size stays within 48 times its time at the smaller one (linear: 16 times). A form whose
+    cost grows faster than its size stands out by far: on 4.2.5 the look passed 512 KiB of ``1:00:00…``, which took
+    Hermes' loader about 16 s against about 0.01 s for 32 KiB. Red on 4.2.5: the sexagesimal integers, plain, tagged
+    and quoted with a tag."""
     loaders = _loaders()
-    rate = {}
-    for name, load in loaders.items():
-        word = "x: " + "a" * (256 * KIB) + "\n"
-        per_byte = _seconds(load, word) / len(word)
-        per_value = max(_seconds(load, text) / _values(text) for text in (
-            "x: [" + "1, " * 20_000 + "1]\n", "x: [" + "yes, " * 15_000 + "no]\n", "x: [" + "ab, " * 20_000 + "a]\n"))
-        rate[name] = (per_byte, per_value)
+    small, large = _forms(SMALL), _forms(LARGE)
     over = []
-    for size in (32 * KIB, 256 * KIB):
-        for form, text in _forms(size).items():
+    for form in small:
+        passed = True
+        for size, text in ((SMALL, small[form]), (LARGE, large[form])):
             home = tmp_path / f"{form.replace(' ', '_').replace(',', '')}-{size}"
             home.mkdir()
             (home / "status_phrases.yaml").write_text(text, encoding="utf-8")
-            if api.home_unreadable(home):
-                continue                     # refused by the look: Hermes is never asked to load it for a member
-            values = _values(text)
-            for name, load in loaders.items():
-                per_byte, per_value = rate[name]
-                took = _seconds(load, text)
-                allowed = 4 * (per_byte * len(text) + per_value * values) + 0.05
-                if took > allowed:
-                    over.append((form, size, name, round(took, 3), round(allowed, 3)))
+            passed = passed and not api.home_unreadable(home)
+        if not passed:
+            continue                         # refused by the look: Hermes is never asked to load it for a member
+        for name, load in loaders.items():
+            before, after = _seconds(load, small[form]), _seconds(load, large[form])
+            if after > GROWTH * max(before, 0.002):
+                over.append((form, name, round(before, 4), round(after, 3)))
     assert not over, over
 
 

@@ -37,8 +37,8 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   long keys, merge keys, anchors, tags, plain, quoted and block scalars, comments), only that one, plain or with an
   explicit `!!int` tag in any style, grows faster than its size. A scalar of digits and colons with more than 64 parts
   is a finding wherever the look parses YAML, and the plugin's own readers hand none to Hermes' loader. A contract test
-  prices each loader per byte and per value on documents that cost it linear time and fails on any document of the
-  measured family the look passes that costs it more than four times that.
+  times each form of the measured family at 32 KiB and 512 KiB where the look passes both, with Hermes' loader and with
+  the pure parser alone, and fails where the time grows more than 48 times (linear: 16).
 - **What the YAML Hermes loads in every routed turn costs together is bounded.** Hermes' loader takes about 16 us a
   value with its C parser and 44 us with its pure one, and loads `config.yaml`, the status phrases, the language
   overlay and the skin of a member's home in every routed turn: each file within the bound of one document (100 000
