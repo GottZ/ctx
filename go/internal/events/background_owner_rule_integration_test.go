@@ -3,7 +3,7 @@
 // Issue #372, part 3: the rule which configuration a tenant's scope resolves
 // under in the background exists twice: in Go (Scheduler.backgroundTenantFor,
 // the default tenant to _global, any other tenant to its first owned scope)
-// and in SQL (store.ScopeOwnerConfigScopes, which the query path's backfill
+// and in SQL (store.ScopeOwnerConfigs, which the query path's backfill
 // and its candidate annotation use to apply an owner's sensitivity floor, and
 // store.ConfigScopeOwnedScopes, the arm-off fold's reverse reading).
 // A store test pins the SQL side alone; this test holds the two against each
@@ -60,9 +60,13 @@ func TestBackgroundTenantRuleIsTheScopeOwnerRule(t *testing.T) {
 			t.Fatalf("tenant scopes of %s: %v", tn.ID, err)
 		}
 		bt, ok := s.backgroundTenantFor(ctx, tn)
-		sql, err := store.ScopeOwnerConfigScopes(ctx, pool, owned)
+		configs, err := store.ScopeOwnerConfigs(ctx, pool, "pool.scope_sensitivity_floor", owned)
 		if err != nil {
 			t.Fatal(err)
+		}
+		sql := make(map[string]string, len(configs))
+		for sc, c := range configs {
+			sql[sc] = c.ConfigScope
 		}
 		if !ok {
 			// No background resolution: a non-default tenant without scopes,
@@ -75,7 +79,7 @@ func TestBackgroundTenantRuleIsTheScopeOwnerRule(t *testing.T) {
 		for _, sc := range owned {
 			compared++
 			if sql[sc] != bt.scope {
-				t.Errorf("tenant %s, scope %s: background resolves under %q, ScopeOwnerConfigScopes under %q", tn.ID, sc, bt.scope, sql[sc])
+				t.Errorf("tenant %s, scope %s: background resolves under %q, ScopeOwnerConfigs under %q", tn.ID, sc, bt.scope, sql[sc])
 			}
 		}
 		// The arm-off fold reads the same rule the other way round: a
