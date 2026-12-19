@@ -36,13 +36,49 @@ func TestDreamEvalBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	}
 }
 
-// TestDreamEvalBudgetSizesProse: the budget holds the prose worst case of its
-// caps with one-rune titles without cutting anything (17 628 runes).
+// budgetProseUnits are the two kinds of text the guard leaves as they are:
+// prose with spaces, which the content caps cut back to a word, and prose
+// without (a long compound, a script without spaces), which they cut at the
+// cap itself.
+var budgetProseUnits = []string{budgetKinds["prose"], "abcdefghij"}
+
+// TestDreamEvalBudgetSizesProse: the budget holds the prose worst case of all
+// its caps without cutting anything: the source and MaxCandidatesPerKeyword x
+// MaxKeywords candidates, every title at the write path's 500 bytes
+// (promptTitleRunes), every category at the column's 100 characters, the
+// contents at MaxContentLen and its half. 33 206 runes for prose without
+// spaces (truncate cuts prose with spaces back to a word). Sized with
+// one-rune titles before (17 628 runes; review of #743): from titles of
+// about 40 runes on, the pass left the last candidates of a full cycle out.
 func TestDreamEvalBudgetSizesProse(t *testing.T) {
-	cands := budgetCandidates(budgetKinds["prose"], 1)
-	_, _, shown, rep := evalPrompt(budgetNonce, budgetBlock(0, budgetKinds["prose"], 1), cands)
-	if rep.Err != nil || rep.Cut() || shown != len(cands) {
-		t.Errorf("prose at the caps: %d of %d candidates shown, report %+v; want all, nothing cut", shown, len(cands), rep)
+	for _, unit := range budgetProseUnits {
+		cands := budgetCandidates(unit, budgetTitleCap)
+		system, user, shown, rep := evalPrompt(budgetNonce, budgetBlock(0, unit, budgetTitleCap), cands)
+		if rep.Err != nil || rep.Cut() || shown != len(cands) {
+			t.Errorf("prose %q at the caps: %d of %d candidates shown, report %+v; want all, nothing cut within %d",
+				unit[:4], shown, len(cands), rep, promptguard.BudgetDreamEval)
+		}
+		t.Logf("prose %q at the caps renders %d of %d runes", unit[:4], budgetRunes(system, user), promptguard.BudgetDreamEval)
+	}
+}
+
+// TestTemporalReviewCutsNoBlockOfTheStore: the temporal review holds the
+// dream-eval ceiling, and every block the store can hold renders under it
+// whole at the content cap, for every kind of text with the title at the
+// write path's cap (quotes: 22 106 runes). A review records the version it
+// read (store.PopulateTemporalReview); a cut would record a version whose
+// tail it never read. Base (ceiling 20 000): quotes from titles of about 150
+// runes on were cut.
+func TestTemporalReviewCutsNoBlockOfTheStore(t *testing.T) {
+	for kind, unit := range budgetKinds {
+		for _, titleRunes := range []int{1, budgetTitleCap} {
+			b := budgetBlock(0, unit, titleRunes)
+			user, rep := temporalReviewPrompt(&b)
+			if user == "" || rep.Cut() {
+				t.Errorf("%s, title of %d runes: report %+v (%d runes); want the content whole at its cap",
+					kind, titleRunes, rep, budgetRunes(temporalValidationPrompt, user))
+			}
+		}
 	}
 }
 
@@ -111,7 +147,7 @@ func TestDreamEvalRequestLeavesOutWhatTheBudgetDrops(t *testing.T) {
 func TestDreamEvalNoRoomIsErrEvalNoRoom(t *testing.T) {
 	cands := budgetCandidates(budgetKinds["prose"], 1)
 	over := budgetBlock(0, budgetKinds["quote"], 1)
-	over.Category = budgetText(budgetKinds["quote"], 4000)
+	over.Category = budgetText(budgetKinds["quote"], promptguard.BudgetDreamEval/6+1)
 	if _, err := buildEvalRequest(over, cands, 0); !errors.Is(err, ErrEvalNoRoom) || !errors.Is(err, promptguard.ErrRuleOverBudget) {
 		t.Errorf("source over the budget: %v, want ErrEvalNoRoom over promptguard.ErrRuleOverBudget", err)
 	}

@@ -732,7 +732,8 @@ var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehre
 // (BenchBuildGuardVerdictPrompt).
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
-// is promptguard.BudgetGuardVerdict, the largest of the dream role. The system
+// is promptguard.BudgetGuardVerdict, below the dream role's largest
+// (promptguard.BudgetDreamEval). The system
 // prompt with its rule, both reference blocks and the frame are fixed; each
 // content counts as its head line and its block as rendered
 // (verdictContent), and promptguard.Fit holds the whole to the ceiling.

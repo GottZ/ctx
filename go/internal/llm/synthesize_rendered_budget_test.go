@@ -184,21 +184,35 @@ func escapedRun(user, marker string) int {
 }
 
 // TestSynthesisBudgetSizesProse: BudgetSynthesis holds the prose worst case
-// of its caps (MaxPromptSources sources at MaxBlockChars, a question at
-// QuestionReserve, the W02-4 sentence, short titles) as the builder renders
-// it, without cutting anything. It goes red the day a cap or the count
-// grows without the budget.
+// of all its caps as the builder renders it, without cutting anything:
+// MaxPromptSources sources at MaxBlockChars, every title at the write path's
+// 500 bytes, every category at the column's 100 characters, the question at
+// the query handler's 10 KiB (handler/query.go refuses a longer one), the
+// W02-4 sentence and a date line of three references. 58 115 runes. Sized
+// with short titles and a question of QuestionReserve before (39 287 of the
+// old 40 000; review of #743): categories at their cap alone left the last
+// source cut. It goes red the day a cap or the count grows without the
+// budget.
 func TestSynthesisBudgetSizesProse(t *testing.T) {
-	sources := renderedSources(renderedKinds["prose"], MaxPromptSources, 2*MaxBlockChars)
-	for i := range sources {
-		sources[i].Title, sources[i].Category, sources[i].Untrusted = "t", "c", i == 0
+	const questionCap = 10 * 1024
+	end := "2026-12-07"
+	dates := []TemporalDate{
+		{Ref: "last week", Date: "2026-11-30", End: &end},
+		{Ref: "since march", Date: "2026-03-01", Dir: DirFrom},
+		{Ref: "before christmas", Date: "2026-12-24", Dir: DirUntil},
 	}
-	body, _ := selectSystemPrompt(SynthesisSettings{})
-	question := renderedText(renderedKinds["prose"], promptguard.QuestionReserve)
-	_, _, rep := fitSourcesToBudget(synthesisVariant{body: body}, oneCutNonce, time.Now(), question, sources, nil,
-		promptguard.BudgetSynthesis, MaxBlockChars)
-	if rep.Err != nil || rep.Cut() {
-		t.Errorf("prose at the caps: report %+v; want nothing cut within BudgetSynthesis (%d)", rep, promptguard.BudgetSynthesis)
+	for _, unit := range []string{renderedKinds["prose"], "abcdefghij"} {
+		sources := renderedSources(unit, MaxPromptSources, 2*MaxBlockChars)
+		for i := range sources {
+			sources[i].Title, sources[i].Category, sources[i].Untrusted = renderedText(unit, 500), renderedText(unit, 100), true
+		}
+		body, _ := selectSystemPrompt(SynthesisSettings{})
+		question := renderedText(unit, questionCap)
+		_, _, rep := fitSourcesToBudget(synthesisVariant{body: body}, oneCutNonce, time.Now(), question, sources, dates,
+			promptguard.BudgetSynthesis, MaxBlockChars)
+		if rep.Err != nil || rep.Cut() {
+			t.Errorf("prose %q at the caps: report %+v; want nothing cut within BudgetSynthesis (%d)", unit[:4], rep, promptguard.BudgetSynthesis)
+		}
+		t.Logf("prose %q at the caps renders %d of %d runes", unit[:4], rep.Runes, promptguard.BudgetSynthesis)
 	}
-	t.Logf("prose at the caps renders %d of %d runes", rep.Runes, promptguard.BudgetSynthesis)
 }

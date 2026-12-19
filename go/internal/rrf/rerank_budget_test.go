@@ -66,14 +66,24 @@ func TestRerankJudgePromptStaysInItsBudget(t *testing.T) {
 }
 
 // TestRerankJudgeBudgetSizesProse: the budget holds the prose worst case of
-// its caps (15 documents at RerankContentLimit, a query at QuestionReserve)
-// without cutting anything. It goes red the day the cap or the count grows
+// all its caps without cutting anything: 15 documents at RerankContentLimit,
+// every title at the write path's 500 bytes, every category at the column's
+// 100 characters, and the query at the query handler's 10 KiB
+// (handler/query.go refuses a longer one; it is the judge's only caller).
+// 27 776 runes. Sized with one-rune titles and a query of QuestionReserve
+// before (14 039; review of #743), where 500-rune titles left two documents
+// out beside a one-word query. It goes red the day a cap or the count grows
 // without the budget.
 func TestRerankJudgeBudgetSizesProse(t *testing.T) {
-	_, _, shown, rep := rerankJudgePrompt("0123456789abcdef", judgeText(judgeKinds["prose"], promptguard.QuestionReserve),
-		judgeWorstDocs(judgeKinds["prose"], 1))
-	if rep.Err != nil || rep.Cut() || shown != RerankMaxDocs {
-		t.Errorf("prose at the caps: %d documents shown, report %+v; want all %d, nothing cut", shown, rep, RerankMaxDocs)
+	const queryCap = 10 * 1024
+	for _, unit := range []string{judgeKinds["prose"], "abcdefghij"} {
+		system, user, shown, rep := rerankJudgePrompt("0123456789abcdef", judgeText(unit, queryCap), judgeWorstDocs(unit, 500))
+		if rep.Err != nil || rep.Cut() || shown != RerankMaxDocs {
+			t.Errorf("prose %q at the caps: %d documents shown, report %+v; want all %d, nothing cut within %d",
+				unit[:4], shown, rep, RerankMaxDocs, promptguard.BudgetRerankJudge)
+		}
+		t.Logf("prose %q at the caps renders %d of %d runes", unit[:4],
+			utf8.RuneCountInString(system)+utf8.RuneCountInString(user), promptguard.BudgetRerankJudge)
 	}
 }
 

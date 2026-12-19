@@ -182,8 +182,9 @@ func TestDreamEvalNamesTheCandidatesItLeftOut(t *testing.T) {
 // TestDreamEvalWithoutRoomMakesNoCall: a source block whose header alone
 // outgrows the budget makes no call and returns an error. The store cannot
 // hold such a block (title cut to promptTitleRunes, category column of 100
-// characters); the test builds one with a category of 4 000 quotes. Base:
-// the prompt went out at 24 000 runes and more.
+// characters); the test builds one with a category of quotes that alone
+// renders past the ceiling. Base: the prompt went out at 24 000 runes and
+// more.
 func TestDreamEvalWithoutRoomMakesNoCall(t *testing.T) {
 	calls := 0
 	mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, _, _ string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
@@ -191,7 +192,7 @@ func TestDreamEvalWithoutRoomMakesNoCall(t *testing.T) {
 		return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "[]"}}, nil
 	})
 	src := budgetBlock(0, budgetKinds["quote"], 1)
-	src.Category = budgetText(budgetKinds["quote"], 4000)
+	src.Category = budgetText(budgetKinds["quote"], promptguard.BudgetDreamEval/6+1)
 	if _, err := EvaluateRelationships(context.Background(), nil, newTestRouter(), DreamOptions(), src, budgetCandidates("x", 1)); err == nil {
 		t.Error("no error for a source block the budget cannot hold")
 	}

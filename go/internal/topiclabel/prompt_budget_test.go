@@ -9,6 +9,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/redact"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // Issue #733: the cluster-label prompt had no budget; it carries
@@ -94,11 +95,23 @@ func TestClusterLabelPromptStaysInItsBudget(t *testing.T) {
 }
 
 // TestClusterLabelBudgetSizesProse: the budget holds the setting's default,
-// 24 titles at the write path's 500 runes, of prose without cutting any.
+// 24 titles at the write path's 500 runes, of prose without cutting any, with
+// all of the prompt's other caps: the three top tags at store.MaxTagBytes and
+// the three top categories at the column's 100 characters. 19 513 runes; with
+// tags of 60 it was 13 569, and three tags at the cap left seven titles out
+// of 16 000 (review of #743).
 func TestClusterLabelBudgetSizesProse(t *testing.T) {
-	core := labelCore(labelKinds["prose"], 24, 500)
-	if _, _, shown, rep := labelPrompt("", labelNonce, core); rep.Cut() || len(shown.Titles) != 24 {
-		t.Errorf("24 titles of prose: %d shown, report %+v; want all, nothing cut", len(shown.Titles), rep)
+	for _, unit := range []string{labelKinds["prose"], "abcdefghij"} {
+		core := labelCore(unit, 24, 500)
+		for i := range core.Tags {
+			core.Tags[i] = labelText(unit, store.MaxTagBytes)
+		}
+		system, user, shown, rep := labelPrompt("pt-BR", labelNonce, core)
+		if rep.Cut() || len(shown.Titles) != 24 {
+			t.Errorf("prose %q at the caps: %d titles shown, report %+v; want all, nothing cut within %d",
+				unit[:4], len(shown.Titles), rep, promptguard.BudgetClusterLabel)
+		}
+		t.Logf("prose %q at the caps renders %d of %d runes", unit[:4], labelRunes(system, user), promptguard.BudgetClusterLabel)
 	}
 }
 
