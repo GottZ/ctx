@@ -702,10 +702,8 @@ type embedState struct {
 	usage    dispatch.Usage // Σ over every block with a result, saturated (usageTotal)
 	// failedBlock is the block whose wire call ended the latest attempt
 	// (-1: none); ≥ 1 is the sticky stop, unless the backend refused the
-	// block's inputs (outcome). failedLo and failedHi are its inputs.
+	// block's inputs (outcome). The failed attempt holds its inputs.
 	failedBlock int
-	failedLo    int
-	failedHi    int
 	abort       string // the dispatcher abort of that block's lease, if any
 	failed      []failedAttempt
 	last        failedAttempt
@@ -1139,8 +1137,8 @@ func (c *embedCall) blockFailure(st *embedState, b *backends.Backend, i, lo, hi 
 	if i > 0 && errors.Is(context.Cause(c.ctx), context.DeadlineExceeded) {
 		err = fmt.Errorf("block %d: %w", i, errBlockDeadline)
 	}
-	st.failedBlock, st.failedLo, st.failedHi, st.abort = i, lo, hi, llmlog.AbortClass(rc)
-	st.last = failedAttempt{b: b, err: err}
+	st.failedBlock, st.abort = i, llmlog.AbortClass(rc)
+	st.last = failedAttempt{b: b, err: err, lo: lo, hi: hi}
 	st.failed = append(st.failed, st.last)
 	return err
 }
@@ -1287,7 +1285,8 @@ func (c *embedCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, s
 	if st.abort != "" {
 		lastClass = st.abort
 	}
-	a := mapAttemptFailure(st.last, st.failed, lastClass, answerContext{
+	last, failed := walkAnswer(err, st.last, st.failed) // the attempt the walk names (chatCall.outcomeError)
+	a := mapAttemptFailure(last, failed, lastClass, answerContext{
 		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
 	// A block ≥ 2 whose inputs the backend refused gets the answer it would
@@ -1303,8 +1302,8 @@ func (c *embedCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, s
 		// The refusal names the refused block's inputs: input[i] for a block
 		// of one input, else input — the envelope's param as the parse names it.
 		param := "input"
-		if st.failedHi-st.failedLo == 1 {
-			param = fmt.Sprintf("input[%d]", st.failedLo)
+		if last.hi-last.lo == 1 {
+			param = fmt.Sprintf("input[%d]", last.lo)
 		}
 		c.refuseParam(&paramError{a.code, param, a.message})
 	} else {

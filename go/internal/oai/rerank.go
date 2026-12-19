@@ -882,7 +882,8 @@ func (c *rerankCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, 
 	if st.abort != "" {
 		lastClass = st.abort
 	}
-	a := mapAttemptFailure(st.last, st.failed, lastClass, answerContext{
+	last, failed := walkAnswer(err, st.last, st.failed) // the attempt the walk names (chatCall.outcomeError)
+	a := mapAttemptFailure(last, failed, lastClass, answerContext{
 		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
 	writeRetryAfter(c.w.Header(), a.retryAfter)

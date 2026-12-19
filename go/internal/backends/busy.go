@@ -128,7 +128,10 @@ func RetryAfterOf(err error) time.Duration {
 // when (Retry-After); the failures of the other rows are reported to the
 // pool and logged per attempt as before —, else walkErr, the walker's own
 // error. One decision for every walker and every order: the web chat's
-// saturation event, the model API's 429, the next run of background work.
+// saturation event, the next run of background work. The gateway walk
+// (llm.WalkChain) decides its end over the rows of its chain instead and
+// counts only the busy answers of rows that could still take the prompt
+// (#732); its 429 is BusyError of those.
 func (o *Onward) Exhausted(walkErr error) error {
 	if o.busy != nil {
 		return o.BusyError()
