@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"sync"
 	"sync/atomic"
 )
 
@@ -144,41 +145,84 @@ func safeTap(f func()) {
 // close. It reads nothing the caller does not read.
 //
 // Close may come from another goroutine than Read (a caller that ends a
-// stream by closing its body): the counters are atomic, and the tap's own
-// writer and Done keep their state under their own lock.
+// stream by closing its body). The close is where the caller stopped
+// reading: a read and its copy are one step under the body's lock, and Close
+// reports, under the same lock, exactly the bytes copied before it — the
+// bytes of a read that returns after the close (the caller had stopped) are
+// neither counted nor copied. The lock is never held while the read itself
+// waits on the connection, so a Close that ends a stuck read is never kept
+// waiting by it.
 type tapBody struct {
 	rc   io.ReadCloser
 	w    io.Writer
 	at   TapAttempt
 	want int64
-	read atomic.Int64
-	eof  atomic.Bool
-	done atomic.Bool
+
+	mu     sync.Mutex
+	read   int64
+	eof    bool
+	ended  bool // the caller read the stream to its end event (StreamEnded)
+	closed bool
 }
+
+// tapReadHook is a test seam between a read of the body and its copy (none
+// in production).
+var tapReadHook atomic.Pointer[func()]
 
 func (b *tapBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
+	if h := tapReadHook.Load(); h != nil {
+		(*h)()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return n, err
+	}
 	if n > 0 {
-		b.read.Add(int64(n))
+		b.read += int64(n)
 		if b.w != nil {
 			w := b.w
 			safeTap(func() { _, _ = w.Write(p[:n]) })
 		}
 	}
 	if errors.Is(err, io.EOF) {
-		b.eof.Store(true)
+		b.eof = true
 	}
 	return n, err
 }
 
 func (b *tapBody) Close() error {
 	err := b.rc.Close()
-	if b.done.CompareAndSwap(false, true) {
-		read := b.read.Load()
-		complete := b.eof.Load() || (b.want >= 0 && read == b.want)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		b.closed = true
+		read := b.read
+		complete := b.eof || b.ended || (b.want >= 0 && read == b.want)
 		safeTap(func() { b.at.Done(read, complete) })
 	}
 	return err
+}
+
+// StreamEnded tells the call archive's copy of body that its caller read a
+// stream to the event that ends it (an SSE stream's [DONE], the Messages
+// API's message_stop, or its end of file after the stop reason): the copy
+// holds the whole stream although the caller stopped reading there, without
+// waiting for the end of the body behind it. A server sends that end in its
+// own write after the last frame, so whether a read reached it before the
+// caller stopped depends on the timing of the two writes; without this
+// call such a row would say response_complete = false at random. The
+// bytes behind the end event that the caller did not read are not in the
+// copy. A body the archive does not copy is left as it is.
+func StreamEnded(body io.Reader) {
+	if b, ok := body.(*tapBody); ok {
+		b.mu.Lock()
+		if !b.closed {
+			b.ended = true
+		}
+		b.mu.Unlock()
+	}
 }
 
 // errKind names a transport error for the archive without its text (the

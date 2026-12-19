@@ -394,13 +394,21 @@ type foreignLoadState struct {
 	suspectedHourly bool
 	hourlyReadFail  bool // the last due rollup read failed (WARN once, not per round)
 	// gen is the state's history generation (#732): a fresh state takes a
-	// new one, and so does the state when a row leaves the origin and its
-	// hour boundary goes (syncLocked). A round takes the generation with its
-	// targets (the sync of its tick stamps them), a due rollup read from the
-	// state when the round starts (dueHours); either writes only into it
-	// (round): a sample or a read failure from before the history started
-	// over is not the new history's.
+	// new one, and so does the state when a row leaves the origin
+	// (syncLocked; the hour stays, read with markKeys). A round takes the
+	// generation with its targets (the sync of its tick stamps them), a due
+	// rollup read from the state when the round starts (dueHours); either
+	// writes only into it (round): a sample or a read failure from before
+	// the history started over, or from before a row left, is not the
+	// state's.
 	gen uint64
+	// markKeys are the rollup keys of every row the origin had since the
+	// mark was taken: the target's keys then, and every key a later sync
+	// saw. A row that leaves within the hour keeps its keys here (#732).
+	markKeys []string
+	// pendingKeys are the keys the pending hour is read with: the markKeys
+	// of its hour, fixed when the next boundary sample made it pending.
+	pendingKeys []string
 }
 
 // foreignLoadDetector holds the per-origin state, the published rows and the
@@ -533,15 +541,18 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 			d.states[t.origin] = st
 		default:
 			if !coversKeys(t.rollupKeys, st.target.rollupKeys) {
-				// A row left the origin (renamed, moved, deleted): the read of
-				// an hour it served would miss its calls and read ctx's side
-				// short, an excess no foreign client made. The hour boundary
-				// sample and a pending hour go; the next boundary starts over,
-				// and a round or a read in flight from before belongs to the
-				// old history (a new generation). A row that joins keeps it.
-				st.mark, st.pending = foreignLoadMark{}, nil
+				// A row left the origin (renamed, moved, deleted). Its calls
+				// of the hour so far stay in the rollup under its keys, so the
+				// hour boundary sample and a pending hour stay: the hour is
+				// read with every key the origin had since its boundary sample
+				// (markKeys, pendingKeys; #732 point 8). A round in flight
+				// from before still belongs to the old generation and writes
+				// nothing: its sample may have been taken before the row's
+				// last calls, which would then count in an hour whose keys
+				// start without the row. A row that joins keeps it.
 				st.gen = d.newGenLocked()
 			}
+			st.markKeys = unionKeys(st.markKeys, t.rollupKeys)
 			st.target = *t
 		}
 		t.gen = st.gen
@@ -573,6 +584,11 @@ func (s *foreignLoadState) retire(kind string, log *slog.Logger) {
 	if s.suspectedHourly {
 		log.Warn("status: foreign load hourly mismatch cleared", "target", s.target.origin, "reason", "probe kind changed", "kind", kind)
 	}
+}
+
+// unionKeys is the sorted union of two sorted key lists, a new slice.
+func unionKeys(a, b []string) []string {
+	return sortedUnique(append(slices.Clone(a), b...))
 }
 
 // coversKeys reports whether every key of old is in keys: no row left the
@@ -628,9 +644,11 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, r := range reads {
-		// A read of a state whose history started over while it ran (a
-		// fresh state, a row that left) is for an hour the state no longer
-		// holds: its outcome, a failure too, is not the state's.
+		// A read of a state whose generation moved on while it ran is not
+		// the state's: after a kind change it is for an hour the fresh state
+		// does not hold, and its outcome, a failure too, would mark it. After
+		// a row left, the hour is still pending with the same keys, and the
+		// next round reads it again.
 		if st := d.states[r.origin]; st != nil && st.gen == r.gen {
 			st.settleRead(r, set, log)
 		}
@@ -640,9 +658,10 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 		if st == nil || st.gen != t.gen {
 			// Unmarked while the round ran, marked with another kind (the
 			// body was read with the vocabulary the target no longer has),
-			// or a row left the origin (the sample may stand for a boundary
-			// whose hour the rollup keys no longer cover): the state's
-			// history started over after the round took its targets.
+			// or a row left the origin (the sample may have been taken
+			// before the row's last calls, which would count in an hour whose
+			// keys start without the row): the state's generation moved on
+			// after the round took its targets.
 			continue
 		}
 		held, weight, known := mergeHeld(before, after, wired, t.origin)
@@ -675,7 +694,7 @@ func (d *foreignLoadDetector) dueHours(now time.Time, set foreignLoadSettings) [
 	var due []foreignLoadRead
 	for origin, st := range d.states {
 		if p := st.pending; p != nil && now.Sub(p.Hour.Add(time.Hour)) >= set.grace {
-			due = append(due, foreignLoadRead{origin: origin, hour: p.Hour, keys: st.target.rollupKeys, gen: st.gen})
+			due = append(due, foreignLoadRead{origin: origin, hour: p.Hour, keys: st.pendingKeys, gen: st.gen})
 		}
 	}
 	return due
@@ -821,8 +840,10 @@ func optionalGauge(p *int64) any {
 // start boundary: the first successful reading of the hour, if it came within
 // grace of the boundary. When the previous hour's start sample exists too,
 // that hour's engine delta is known and the hour is pending until the rollup
-// side is read (dueHours, settleRead). A counter that went backwards is an engine
-// restart: that hour is not comparable and is skipped.
+// side is read (dueHours, settleRead) with the keys the origin had during it
+// (markKeys). A counter that went backwards is an engine restart: that hour
+// is not comparable and is skipped. The new hour's keys start with the
+// target's.
 func (s *foreignLoadState) observeHour(now time.Time, responses int64, set foreignLoadSettings) {
 	hour := now.UTC().Truncate(time.Hour)
 	if s.mark.ok && !s.mark.hour.Before(hour) {
@@ -833,8 +854,10 @@ func (s *foreignLoadState) observeHour(now time.Time, responses int64, set forei
 	}
 	if prev := hour.Add(-time.Hour); s.mark.ok && s.mark.hour.Equal(prev) && responses >= s.mark.responses {
 		s.pending = &foreignLoadHour{Hour: prev, EngineRequests: responses - s.mark.responses}
+		s.pendingKeys = s.markKeys
 	}
 	s.mark = foreignLoadMark{hour: hour, responses: responses, ok: true}
+	s.markKeys = slices.Clone(s.target.rollupKeys)
 }
 
 // settleHour is check (b) for the pending hour: ctxRequests is the rollup's
@@ -850,7 +873,7 @@ func (s *foreignLoadState) settleHour(hour time.Time, ctxRequests int64, set for
 	if p == nil || !p.Hour.Equal(hour) {
 		return
 	}
-	s.pending = nil
+	s.pending, s.pendingKeys = nil, nil
 	tolerance := math.Max(float64(set.minAbs), set.minRatio*float64(ctxRequests))
 	excess := p.EngineRequests - ctxRequests
 	suspected := float64(excess) > tolerance

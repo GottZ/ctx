@@ -205,6 +205,10 @@ func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec,
 	if spec.Scope != nil {
 		cand.Scope = *spec.Scope
 	}
+	// The row's model-list rule reaches the probe (#732): a server that
+	// lists only its loaded model is read by id alone before the row exists
+	// too. Nothing else of the spec's metadata goes along.
+	cand.Metadata = backends.ModelListMetadata(spec.Metadata)
 	if len(spec.ExtraHeaders) > 0 {
 		// The row's routing headers go along as its saved probe sends them
 		// (#704 review): a proxy that routes on one answers the unsaved probe

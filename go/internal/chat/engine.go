@@ -22,6 +22,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -143,7 +144,8 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	// (060) never re-fires for an already-open session. A non-active owner ⇒ the
 	// turn is rejected outright: no claim, no persisted message, no tool, no
 	// corpus hit ("suspended = fully silent", addendum §6.4).
-	if active, serr := e.ownerActive(ctx, sess); serr != nil {
+	active, ownerTenant, serr := e.ownerActive(ctx, sess)
+	if serr != nil {
 		return fmt.Errorf("chat: owner tenant status: %w", serr)
 	} else if !active {
 		return sink.Event("error", map[string]any{"code": "tenant_suspended", "retryable": false})
@@ -191,7 +193,24 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	if err != nil {
 		return fmt.Errorf("chat: load history: %w", err)
 	}
-	msgs := append([]llm.ChatMsg{{Role: "system", Content: e.systemPrompt()}}, e.buildHistory(history)...)
+	clock := e.now()
+	staged := e.exec.HasStage()
+	window, from, condensed := e.historyWindow(history)
+	msgs := append([]llm.ChatMsg{{Role: "system", Content: systemPromptFor(clock, e.cfg.Timezone, staged)}}, window...)
+	// The call archive (#680 layer 2): the turn's stream runs act for the
+	// session's owner — its scope and the tenant read above, before the
+	// history — and keep the builder's inputs (chatInputs). Set whether the
+	// archive records now or not: archive.record is hot. Off, this is the
+	// one small value per turn; the inputs are built only for a recorded
+	// call.
+	ctx = withTurnArchive(ctx, &turnArchive{
+		pool: e.pool, owner: callarchive.Owner{Tenant: ownerTenant, HomeScope: sess.Scope}, apiKeyID: apiKeyID,
+		history: history, histWire: len(window), group: sess.ID,
+		base: chatInputs{
+			Clock: clock, Timezone: e.cfg.Timezone, ToolsStaged: staged, HistoryBudgetChars: e.cfg.HistoryBudgetChars,
+			Condensed: condensed, Dropped: from,
+		},
+	})
 
 	budgetLeft := e.cfg.CompletionBudget
 	finalReason := "tool_limit"
@@ -248,7 +267,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 		// thinking block is accepted only while the system prompt, the tools
 		// and every earlier message are unchanged, and the next turn's
 		// history is neither (the system prompt carries the date,
-		// buildHistory condenses and drops turns past its budget), so a
+		// historyWindow condenses and drops turns past its budget), so a
 		// persisted block would turn into a 400 on enforced accounts.
 		msgs = append(msgs, llm.ChatMsg{Role: "assistant", Content: res.Content, ToolCalls: res.ToolCalls, ProviderBlocks: res.ProviderBlocks})
 
@@ -312,15 +331,19 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 // weil ein Status-Lookup pro Turn — eine Naht, keine Architektur-Änderung. The
 // fail-closed scope-intersection hardening (design/01 §5.2-a) + RequireScopes
 // wiring (§5.4) are T07's defense-in-depth behind this primary cut, not T05c.
-func (e *Engine) ownerActive(ctx context.Context, sess *store.ChatSession) (bool, error) {
-	status, found, err := store.TenantStatusForScope(ctx, e.pool, sess.Scope)
+//
+// tenant is the owning tenant's id ("" for a scope without one): the call
+// archive names it as the owner of the turn's stream calls (#680 layer 2),
+// read here before the turn reads the session's messages.
+func (e *Engine) ownerActive(ctx context.Context, sess *store.ChatSession) (active bool, tenant string, err error) {
+	tenant, status, found, err := store.TenantOfScope(ctx, e.pool, sess.Scope)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if !found {
-		return true, nil
+		return true, "", nil
 	}
-	return status == "active", nil
+	return status == "active", tenant, nil
 }
 
 // streamOutcome is one iteration's stream result plus failover bookkeeping.
@@ -506,6 +529,11 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 	// How the walk goes on after a failed attempt (backends.Onward, F-W10):
 	// the rest can shrink after a busy answer, so the loop reads len(chain).
 	onward := backends.NewOnward("chat", adm.Class)
+	// The call archive (#680 layer 2): each run is one call of the turn
+	// (archive_call.go); none outside a turn. What the archive reads for
+	// the runs, it reads before the first lease.
+	arch := turnArchiveFrom(ctx).forStream(msgs, required)
+	arch.ready(ctx)
 chainLoop:
 	for i := 0; i < len(chain); i++ {
 		if !hasChatModel(&chain[i]) {
@@ -591,13 +619,18 @@ chainLoop:
 			// and the wait travels as its own column.
 			waitMs := lease.WaitDur().Milliseconds()
 
+			// The run's call context while the archive records (a fresh call
+			// id per run, its attempt on this row), and its id for the llmlog
+			// row's metadata.call_id.
+			callCtx, callID := archiveCall(runCtx, &arch, b, i, model, opts)
+
 			st := e.now()
 			res, err := func() (*llm.StreamResult, error) {
 				// defer is the only allowed release form (B1: panic-safe) — it
 				// fires after ChatStream drained the stream, so the lease spans
 				// first byte to stream end.
 				defer lease.Release()
-				res, err := llm.ChatStreamBackend(runCtx, b, model, msgs, tools, opts, e.cfg.LLMTimeout,
+				res, err := llm.ChatStreamBackend(callCtx, b, model, msgs, tools, opts, e.cfg.LLMTimeout,
 					func(ev llm.StreamEvent) error {
 						started = true
 						if ev.ContentDelta != "" {
@@ -618,7 +651,7 @@ chainLoop:
 			}()
 			elapsed := e.now().Sub(st)
 			dur := elapsed.Milliseconds()
-			e.recordLLM(sessID, apiKeyID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun)
+			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun)
 			if err == nil && noAnswer(res) && opts.ThinkingOn() && !rerun {
 				slog.Warn("chat: a step that thought gave no answer — rerunning it without thinking",
 					"backend", b.Name, "iteration", iter, "finish_reason", res.FinishReason,
@@ -856,8 +889,9 @@ var recordEntry = llmlog.Record
 //
 // rerun marks the run without thinking that repeats a step cut in the
 // thinking (runStream): metadata.thinking_rerun, so the two rows of such a
-// step can be told apart.
-func (e *Engine) recordLLM(sessID, apiKeyID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool) {
+// step can be told apart. callID is the run's call archive id (none: ""),
+// stamped as metadata.call_id.
+func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool) {
 	entry := llmlog.Entry{
 		Pipeline:            "web-chat",
 		Model:               model,
@@ -876,6 +910,10 @@ func (e *Engine) recordLLM(sessID, apiKeyID string, required backends.Sensitivit
 	}
 	if rerun {
 		entry.Metadata["thinking_rerun"] = true
+	}
+	// The bridge from the run's call archive row (#680 layer 2).
+	if callID != "" {
+		entry.Metadata["call_id"] = callID
 	}
 	if res != nil {
 		entry.PromptTokens = res.PromptTokens
@@ -948,44 +986,80 @@ func (e *Engine) chatOptions(b backends.Backend, numPredict int) llm.Options {
 	return opts
 }
 
-// buildHistory converts stored messages to wire form within the char budget:
-// older tool contents condense to 400 chars, then oldest messages drop, and any
-// orphaned leading tool/assistant message is trimmed so the first history turn
-// starts on a user message (the Qwen template tolerates the tail, not the head).
-func (e *Engine) buildHistory(msgs []store.ChatMessage) []llm.ChatMsg {
-	wire := make([]llm.ChatMsg, len(msgs))
-	for i, m := range msgs {
-		wire[i] = toWire(m)
-	}
+// historyWindow converts stored messages to wire form within the char
+// budget: older tool contents condense to 400 chars, then oldest messages
+// drop, and any orphaned leading tool/assistant message is trimmed so the
+// first history turn starts on a user message (the Qwen template tolerates
+// the tail, not the head). It also returns what the call archive keeps of it
+// (#680 layer 2): the index of the first stored message the window keeps
+// (the ones before it are left out) and whether it condensed. The window is
+// decided on the contents' lengths and rendered by renderHistory from the
+// messages it keeps and that flag, which is all a later render needs: the
+// condensing cuts every tool message but the last one of the whole history
+// (the last one kept), and the drops only take messages from the front.
+func (e *Engine) historyWindow(msgs []store.ChatMessage) (wire []llm.ChatMsg, from int, condensed bool) {
 	budget := e.cfg.HistoryBudgetChars
-	if budget <= 0 || totalChars(wire) <= budget {
-		return wire
+	total := 0
+	for _, m := range msgs {
+		total += len(m.Content)
 	}
-	for i := 0; i < len(wire)-1; i++ {
-		if wire[i].Role == "tool" {
-			if r := []rune(wire[i].Content); len(r) > 400 {
-				wire[i].Content = string(r[:400]) + "…"
-			}
+	if budget <= 0 || total <= budget {
+		return renderHistory(msgs, false), 0, false
+	}
+	size := make([]int, len(msgs))
+	total = 0
+	for i, m := range msgs {
+		size[i] = len(m.Content)
+		if i < len(msgs)-1 && m.Role == "tool" {
+			size[i] = len(condense(m.Content))
 		}
+		total += size[i]
 	}
-	for len(wire) > 1 && totalChars(wire) > budget {
-		wire = wire[1:]
+	for len(msgs)-from > 1 && total > budget {
+		total -= size[from]
+		from++
 	}
-	for len(wire) > 1 && wire[0].Role != "user" {
-		wire = wire[1:]
+	for len(msgs)-from > 1 && msgs[from].Role != "user" {
+		from++
+	}
+	return renderHistory(msgs[from:], true), from, true
+}
+
+// condense cuts a tool content to 400 runes and marks the cut.
+func condense(content string) string {
+	if r := []rune(content); len(r) > 400 {
+		return string(r[:400]) + "…"
+	}
+	return content
+}
+
+// renderHistory renders the history window from the stored messages it kept
+// and whether it condensed (historyWindow): every tool message but the last
+// one cut by condense.
+func renderHistory(kept []store.ChatMessage, condensed bool) []llm.ChatMsg {
+	wire := make([]llm.ChatMsg, len(kept))
+	for i, m := range kept {
+		wire[i] = toWire(m)
+		if condensed && i < len(kept)-1 && m.Role == "tool" {
+			wire[i].Content = condense(m.Content)
+		}
 	}
 	return wire
 }
 
-func (e *Engine) systemPrompt() string {
-	loc, err := time.LoadLocation(e.cfg.Timezone)
+// systemPromptFor is the system prompt of a turn whose clock read clock, in
+// the zone named timezone (UTC when the name does not load), with the
+// staging tools or without: a pure function of its inputs, so the call
+// archive's inputs render it again (#680 layer 2).
+func systemPromptFor(clock time.Time, timezone string, staged bool) string {
+	loc, err := time.LoadLocation(timezone)
 	if err != nil {
 		loc = time.UTC
 	}
-	today := e.now().In(loc).Format("2006-01-02")
+	today := clock.In(loc).Format("2006-01-02")
 	storeLine := ""
 	access := "read-only tool access"
-	if e.exec.HasStage() {
+	if staged {
 		access = "tool access"
 		storeLine = "\n- ctx_store: save a NEW knowledge block. The write is STAGED, never immediate: the user must approve a confirmation card in the UI. After staging, ask the user to confirm or dismiss the card; never call ctx_store twice for the same content." +
 			"\n- ctx_update: change an EXISTING block (partial: only passed fields change). Also STAGED behind a confirmation card; if the block changes before the user confirms, the confirmation is rejected — re-stage then. Never call ctx_update twice for the same change."
@@ -996,7 +1070,7 @@ Today is %s (%s). Answer in the user's language.
 - ctx_search: browse/list by keywords, category or tags (titles + previews).
 - ctx_get: read one full block by id (or unique id prefix).
 - ctx_recent: list recently saved/updated blocks.%s
-Cite used blocks inline as [title](ctx:<id>). If retrieval finds nothing relevant, say so instead of guessing. Never invent block ids.`, access, today, e.cfg.Timezone, storeLine)
+Cite used blocks inline as [title](ctx:<id>). If retrieval finds nothing relevant, say so instead of guessing. Never invent block ids.`, access, today, timezone, storeLine)
 }
 
 func toWire(m store.ChatMessage) llm.ChatMsg {
@@ -1019,14 +1093,6 @@ func marshalToolCalls(tcs []llm.ToolCall) []byte {
 		return nil
 	}
 	return b
-}
-
-func totalChars(msgs []llm.ChatMsg) int {
-	n := 0
-	for _, m := range msgs {
-		n += len(m.Content)
-	}
-	return n
 }
 
 func normalizeSens(s backends.Sensitivity) backends.Sensitivity {

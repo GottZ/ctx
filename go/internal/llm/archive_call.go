@@ -109,3 +109,21 @@ func variantBlockIDs(body []string, v *PromptVariants) []string {
 	}
 	return out
 }
+
+// StreamAttempt puts the attempt context of one stream attempt into ctx
+// while ctx carries a call context (callarchive.WithCall): the row the
+// attempt goes to, its place in the caller's walk and the decode options of
+// its stream (whether a reasoning trace may stand in for the answer, the
+// thinking stage, the output limit, the caller). The chat harness walks its
+// own chain (it fails over only before the first byte reached the client)
+// and sets it per attempt, as ChatChainVia does for a chain call. Without a
+// call context ctx is returned as it is.
+func StreamAttempt(ctx context.Context, b backends.Backend, index int, model string, opts Options) context.Context {
+	if callarchive.CallFrom(ctx) == nil {
+		return ctx
+	}
+	return callarchive.WithAttempt(ctx, &callarchive.Attempt{
+		Backend: b.Name, Index: index, ProviderClass: b.ProviderClass, Model: model,
+		Decode: opts.archiveDecode(""),
+	})
+}
