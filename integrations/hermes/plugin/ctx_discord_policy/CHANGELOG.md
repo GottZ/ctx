@@ -2,6 +2,102 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.6
+
+What Hermes reads of a member profile's home in a member's routed turn is bounded in kind and size, also the state
+Hermes keeps there for itself, and so is what the YAML it loads there costs (#738, points 1 and 2, each as a class).
+The dry run judges a member profile as the apply's check of the written file will, and findings and action texts name
+what happened (#738, points 3, 4, 8, 9 and 10).
+
+### Security
+
+- **Hermes' own state in a member's home is bounded like `SOUL.md`.** Hermes reads files it keeps for itself whole
+  while it prepares and runs a member's routed turn, without looking at what they are: `.managed`, the models.dev
+  registry (`models_dev_cache.json`, read behind an existence check, so 4.2.5's contract test did not see it), the
+  plugins' install record, the JSON under `cache/` (prompt-cache routes, endpoint probes, image token costs, the live
+  plugin catalog; on 0.23.2 the tool discovery cache) and the desktop launcher's state under `bot-desktop/`. A FIFO
+  at any of them held the turn while the check passed (executed on main, 1.0.6 and 0.23.2), and a link to `/dev/zero`
+  ran the turn out of memory (main). Each is bounded in kind, size and link, never parsed: the models.dev registry and
+  the plugin catalog up to 16 MiB each (3.2 to 7.1 MB and 6.5 MB in the homes of a gateway in use; Hermes refuses a
+  catalog download beyond 16 MiB), every other `*.json` at the top of the home and in `cache/` and the named files up
+  to 1 MiB (at most 359 KB there), all of them within the 32 MiB Hermes may read whole together. Since Hermes opens
+  files there by names that change with the release, any entry at the top of the home, in `cache/` or in
+  `bot-desktop/` that is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev`, is a finding whatever its name
+  (a socket is not: an open of one fails at once). The contract test now records, besides every file Hermes opens,
+  every place it asks about first (`os.stat`, `os.lstat`, `os.access`), puts a candidate there and runs the turn
+  again until no new place shows, and it runs the turn against a stand-in for the model; a file a later Hermes reads
+  in such a turn fails it, and the look must name a FIFO, a link to `/dev/zero` and an oversized file at every file
+  it found. The runtime hook's signature carries the kind of every entry of `cache/` and `bot-desktop/` (a FIFO put
+  there is seen by the next message; Hermes rewriting its caches costs no new check); a file grown in place is seen
+  within the check's 10 s, as before.
+- **What one YAML scalar costs is bounded.** Hermes' loader reads a YAML 1.1 base-60 integer (`1:00:00:...`) part by
+  part with a growing base, in time that grows with the square of its parts: 524 313 bytes in `status_phrases.yaml`
+  cost every routed turn 3.8 to 8.5 s (main, 1.0.6, 0.23.2), within every bound of 4.2.5. Of 33 forms measured
+  against Hermes' loader and ruamel's pure parser (ints in every base, floats, base-60 floats, timestamps, binary,
+  long keys, merge keys, anchors, tags, plain, quoted and block scalars, comments), only that one, plain or with an
+  explicit `!!int` tag in any style, grows faster than its size. A scalar of digits and colons with more than 64 parts
+  is a finding wherever the look parses YAML, and the plugin's own readers hand none to Hermes' loader. A contract test
+  prices each loader per byte and per value on documents that cost it linear time and fails on any document of the
+  measured family the look passes that costs it more than four times that.
+- **What the YAML Hermes loads in every routed turn costs together is bounded.** Hermes' loader takes about 16 us a
+  value with its C parser and 44 us with its pure one, and loads `config.yaml`, the status phrases, the language
+  overlay and the skin of a member's home in every routed turn: each file within the bound of one document (100 000
+  values) cost a turn 1.6 to 4.4 s, and `status_phrases/` holds as many files as the bytes allow. Together they may
+  hold 20 000 values now (at most 0.3 s with the C parser, 0.9 s with the pure one; the homes of a gateway in use held
+  at most about 600).
+
+### Fixed
+
+- **The dry run judges a profile as the apply's check of the written file will** (point 3). `plan`, the preview of
+  `/policy` and the choice of a member profile dropped a left-core feature that the profile's Discord row names, also
+  where Hermes counts the profile as using it for a second reason (a Spotify login in `auth.json`), and so passed a
+  profile the apply then kept out. Hermes gives no reasons with its answer and reads the home's files only, so it is
+  now asked about a stand-in home whose `config.yaml` is the file the apply would write and whose other entries are
+  links to the home's: the feature stays a finding exactly where the apply's check names it.
+- **Findings name their cause** (point 4). A member profile's `config.yaml` with two keys of one mapping that read as one
+  text is named as such; 4.2.5 said the file was missing or could not be read and added that the plugin was not in
+  `plugins.enabled`, while Hermes reads the file and the plugin is enabled. A name of `.env` or `.op.env` that is not
+  on the plugin's list now names the entry that allows it (`env:<NAME>` in `member_profile_keys`), such as
+  `OP_SERVICE_ACCOUNT_TOKEN` in `.op.env` (Hermes' 1Password path). Hermes parses one copy of `config.yaml`, its
+  newest good one under `backups/config/`, and no other (0.23.2, 1.0.6 and main): the look bounds the good copies
+  only, so a broken `corrupt` or `pre-setup` copy no longer fails a profile, and a good copy beyond a bound is named
+  with the remedy to remove it instead of rewriting a file Hermes wrote.
+- **An action says what the run did** (point 8). Since 4.2.5 a member profile whose write fails leaves the run going
+  without the route into it: `/policy` → Activate said "Hermes' configuration has the routes of this server" all the
+  same, and Apply configuration said "written" without the problems. Activate says now that the routes are not written
+  yet and what to do, and Apply configuration names what was not done.
+- **A refusal after the member profiles are written says so** (point 9). A key of the default profile set in two places,
+  a run that would open Hermes' allowlist and a new route into a profile that fails its check refuse after the member
+  profiles were written (their writes only narrow); the refusal names the member profiles written before.
+- **A write of Hermes' that raises after it replaced the file keeps the ledger's claim** (point 10). Hermes' writer
+  copies the file in place where a rename cannot be used (another device, a busy file) and its cleanup can raise after
+  that (`utils/files.py:_copy_fallback`, 0.23.2, 1.0.6 and main); the apply then dropped its claim to what was on
+  disk, which `release` would not have given back. The claim is dropped now only where the file is as it was.
+- **4.2.5's note on keys that read as one was narrower than the code** (point 6): besides the default profile's own
+  readers, the runtime hooks' readers of a profile's own Discord row (the history tool, whether an answer is held
+  back) take such a file as before; without effect, since the check fails such a member profile and its turns are
+  refused.
+
+### Not covered
+
+- `SOUL.md` as a link to a small regular file outside the home passes the look, and its text reaches members' system
+  prompt (executed on main). Whoever can write the home can also change the plugin's copy there, which runs with the
+  gateway's rights, so this reaches nothing new under the model the check documents.
+- A file that changes between the look and Hermes' own read, the gateway's session store and transcripts, and turns
+  with tool calls, compaction or titles: not recorded by the contract test, which prepares and runs one plain turn.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
+gateway, then apply once, as after every update. A member profile that passed under 4.2.5 fails only where an entry at
+the top of its home, in `cache/` or in `bot-desktop/` is a FIFO, a device or a link into `/proc`, `/sys` or `/dev`,
+where a file of Hermes' own state is beyond its bound (`models_dev_cache.json` or `cache/plugin-catalog.json` above
+16 MiB, `.managed`, the install record, the launcher's files or another `*.json` at the top of the home or in `cache/`
+above 1 MiB), where a YAML file holds a number of more than 64 parts separated by colons, or where `config.yaml` and
+the YAML Hermes loads in every routed turn hold more than 20 000 values together; each finding names the file. A copy
+of `config.yaml` Hermes never loads no longer fails a profile.
+
 ## 4.2.5
 
 The look at a member profile's home reads each file as Hermes' readers read it, or refuses it (#731, point 1, as a

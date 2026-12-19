@@ -140,17 +140,28 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
   each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
-  link makes counted), `plugins/`, `weixin/accounts/`, the top of the home, its YAML folders and `backups/config/`
-  together, folders more than 32 deep or a loop of links under
+  link makes counted), `plugins/`, `weixin/accounts/`, the top of the home, its YAML folders, `backups/config/`,
+  `cache/` and `bot-desktop/` together, folders more than 32 deep or a loop of links under
   `skills/`, a file Hermes reads whole that is larger than 1 MiB, a link from one into `/proc`, `/sys` or `/dev`, such
   files over 32 MiB together, and YAML
   (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter, and the YAML Hermes reads in every routed turn:
-  each YAML file at the top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, and Hermes' copies
-  of `config.yaml` under `backups/config/`) nested more than 100 deep or whose aliases
+  each YAML file at the top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, and Hermes' good
+  copies of `config.yaml` under `backups/config/`, the newest of which it loads when the file breaks) nested more
+  than 100 deep or whose aliases
   expand to more than 100 000 values are findings too (a real profile holds a few hundred entries and values), as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
-  mark (Hermes' readers drop different numbers of them and read it two ways). The
+  mark (Hermes' readers drop different numbers of them and read it two ways). So is a YAML number of more than 64
+  parts separated by colons (`1:00:00:...`, which YAML 1.1 reads as one base-60 number and Hermes' loader computes in
+  time that grows with the square of its parts), and YAML that Hermes loads in every routed turn (`config.yaml` and
+  the files at the top of the home and in those folders) holding more than 20 000 values together (Hermes' loader
+  takes time for each; the homes of a gateway in use held at most about 600). Hermes' own state it reads whole while
+  it prepares and runs a member's turn is bounded the same way, never parsed: `.managed`, the models.dev registry
+  (`models_dev_cache.json`, and its ETag), the plugins' install record, every `*.json` at the top of the home and in
+  `cache/` (the live plugin catalog among them) and the desktop launcher's state in `bot-desktop/`; the models.dev
+  registry and the plugin catalog may hold up to 16 MiB each (Hermes keeps them at a few MB), the others 1 MiB. Any
+  entry at the top of the home, in `cache/` or in `bot-desktop/` that is a FIFO or a device, or a link into `/proc`,
+  `/sys` or `/dev`, is a finding whatever its name (a socket is not: an open of one fails at once). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
   profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
@@ -675,6 +686,33 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.5
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. A member profile that passed under 4.2.5 fails only where
+
+1. an entry at the top of its home, in `cache/` or in `bot-desktop/` is a FIFO or a device, or a link into `/proc`,
+   `/sys` or `/dev` (Hermes opens files there in a member's turn without looking at what they are): remove it;
+2. a file of Hermes' own state it reads whole in a member's turn is too large: `models_dev_cache.json` or
+   `cache/plugin-catalog.json` above 16 MiB, or `.managed`, `models_dev_cache.etag`, `plugins/.install-metadata.json`,
+   a file of `bot-desktop/` Hermes reads (`launcher.pid`, `lease.json`, `sandbox.json`) or any other `*.json` at the
+   top of the home or in `cache/` above 1 MiB, or all the files Hermes reads whole above 32 MiB together: remove it
+   (Hermes fetches its caches again);
+3. one of its YAML files holds a number of more than 64 parts separated by colons (`1:00:00:...`): write the value as
+   a plain number;
+4. `config.yaml` and the YAML at the top of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` hold
+   more than 20 000 values together: take out what a member profile does not need.
+
+The other way round, a copy of `config.yaml` Hermes never loads (one under `backups/config/` of another kind than
+`good`, or one beside the file) no longer fails a profile. Two findings read otherwise: a `config.yaml` with two keys
+of one mapping that read as one text is named as such (before: "missing or cannot be read", with "not in
+plugins.enabled" beside it), and a name of `.env` or `.op.env` that is not on the plugin's list names the entry that
+allows it (`env:<NAME>` in `member_profile_keys`; `OP_SERVICE_ACCOUNT_TOKEN` in `.op.env`, Hermes' 1Password path,
+is one such name).
 
 ## Upgrading from 4.2.4
 
