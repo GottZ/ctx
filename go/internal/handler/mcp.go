@@ -665,6 +665,9 @@ type mcpRetrievalSource struct {
 	Content      string  `json:"content,omitempty"`
 	// Truncated (#234): /api/query's flag on a cut snippet, under its name.
 	Truncated bool `json:"truncated,omitempty"`
+	// RerankRelevance: /api/query's field under the same name, the value the
+	// confidence label reads when a cross-encoder scored the sources.
+	RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
 }
 
 // renderMCPRetrievalOnly answers a synthesize:false call: the ranked sources in

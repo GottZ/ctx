@@ -124,8 +124,9 @@ func evalSemanticFloor(results []rrf.SearchResult, floor, confidentThreshold flo
 
 // rawRRFScore returns the fusion score on the scale query.confident_threshold
 // is calibrated for: RRFScoreOriginal is set precisely when the reranker
-// replaced RRFScore with its own (Step 6b), and the retrieval-only path in
-// query.go reads it the same way.
+// replaced RRFScore with its own (Step 6b), and llm.ClassifySources reads it
+// the same way after the reranker for query.score_threshold and after the
+// LLM judge for the label.
 func rawRRFScore(r *rrf.SearchResult) float64 {
 	if r.RRFScoreOriginal != nil {
 		return *r.RRFScoreOriginal

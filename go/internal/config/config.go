@@ -512,6 +512,29 @@ type RerankConfig struct {
 	// cooldown — backends/classify.go), the same report a tenant's large
 	// rerank.max_docs already produces.
 	Timeout time.Duration `key:"rerank.timeout" env:"CTX_RERANK_TIMEOUT" default:"180" mut:"hot" tenancy:"tenant-overridable"`
+	// ConfidentThreshold is the confidence label's threshold when a
+	// cross-encoder ranked the answer (llm.ClassifySources): the highest
+	// cross-encoder relevance among the sources — the sigmoid of the model's
+	// logit, a probability in (0,1) — at or above it is confident, below it
+	// low_confidence (the low-confidence cut, query.low_confidence_max_sources,
+	// then applies). query.confident_threshold does not apply to such an
+	// answer: it is calibrated for the fusion's scores, and the blended score
+	// of the best candidate is at least the blend weight, whatever the
+	// cross-encoder made of it.
+	//
+	// The default is a measurement of bge-reranker-v2-m3 (Q8_0, llama.cpp)
+	// on the production corpus (2026-12-20, 392 questions, readers' grades):
+	// eval.sh's five off-topic questions reach at most 0.048, the weakest
+	// question it expects to be confident 0.071, and 0.06 lies between them
+	// in the logit; at 0.06 six of 341 questions with a carrying source
+	// among the first five fall to low_confidence. The value belongs to the
+	// model: another cross-encoder needs its own measurement. 0 labels every
+	// cross-encoder answer confident (the label before the key). V79 keeps it
+	// in [0,1].
+	//
+	// tenant-overridable with the rest of the group: it changes only how the
+	// tenant's OWN answers are labelled and cut.
+	ConfidentThreshold float64 `key:"rerank.confident_threshold" env:"CTX_RERANK_CONFIDENT_THRESHOLD" default:"0.06" mut:"hot" tenancy:"tenant-overridable"`
 }
 
 // GraphConfig is the dream-graph expansion stage (post-RRF 1-hop traversal).
@@ -3381,14 +3404,15 @@ func (c *Config) GuardSearch() guard.Search {
 // copy).
 func (c *Config) SynthesisSettings() llm.SynthesisSettings {
 	return llm.SynthesisSettings{
-		ScoreThreshold:          c.Query.ScoreThreshold,
-		ConfidentThreshold:      c.Query.ConfidentThreshold,
-		LowConfidenceMaxSources: c.Query.LowConfidenceMaxSources,
-		MaxSourceRunes:          c.Query.MaxSourceRunes,
-		PromptVersion:           c.Query.PromptVersion,
-		ExternalNumCtxFallback:  c.Pool.ExternalNumCtxFallback,
-		OpenRouterWindowTTL:     c.Pool.OpenRouterWindowTTL,
-		Devmode:                 c.Tenant.Devmode,
+		ScoreThreshold:           c.Query.ScoreThreshold,
+		ConfidentThreshold:       c.Query.ConfidentThreshold,
+		RerankConfidentThreshold: c.Rerank.ConfidentThreshold,
+		LowConfidenceMaxSources:  c.Query.LowConfidenceMaxSources,
+		MaxSourceRunes:           c.Query.MaxSourceRunes,
+		PromptVersion:            c.Query.PromptVersion,
+		ExternalNumCtxFallback:   c.Pool.ExternalNumCtxFallback,
+		OpenRouterWindowTTL:      c.Pool.OpenRouterWindowTTL,
+		Devmode:                  c.Tenant.Devmode,
 	}
 }
 

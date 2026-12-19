@@ -103,6 +103,14 @@ type SynthesisSettings struct {
 	// classification.
 	ConfidentThreshold float64
 
+	// RerankConfidentThreshold is the minimum cross-encoder relevance
+	// (Source.RerankRelevance) for "confident" when a cross-encoder ranked the
+	// answer — settings key rerank.confident_threshold. Below it the label is
+	// low_confidence. 0, the value of a struct built literally, labels every
+	// cross-encoder answer confident, which is what the blended score did
+	// before the key existed.
+	RerankConfidentThreshold float64
+
 	// LowConfidenceMaxSources is how many of the filtered sources a
 	// low_confidence answer's prompt carries — settings key
 	// query.low_confidence_max_sources (#226). A value at or above the source
@@ -368,6 +376,12 @@ type Source struct {
 	RRFScoreOriginal *float64 `json:"rrf_score_original,omitempty"`
 	AgeDays          int      `json:"age_days"`
 
+	// RerankRelevance is the cross-encoder's relevance of the block, the
+	// value the confidence label reads when a cross-encoder ranked the answer
+	// (rrf.SearchResult.RerankRelevance, ClassifySources). nil for a source it
+	// did not score.
+	RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
+
 	// CitationIndex is the id="N" ordinal this source carried in the RENDERED
 	// synthesis prompt — the number the model writes as [N] (V-W1, design/05
 	// §2.2 seam S1). nil means the source never reached the prompt, so no [N]
@@ -439,23 +453,94 @@ type SynthesisResult struct {
 	SkipLLM     bool     `json:"-"`
 }
 
-// ClassifySources labels an answer from its sources: ClassifyConfidence over
-// the highest Score among the sources at or above s.ScoreThreshold — exactly
-// what FilterByScore hands the synthesis, i.e. the final score every stage
-// behind the fusion left (gravity, cluster, graph, reranker). The
+// ClassifySources labels an answer from its sources at or above
+// s.ScoreThreshold — exactly what FilterByScore hands the synthesis. The
 // retrieval-only path and the synthesis both call it on the same source list,
 // so one answer carries one label on both paths (issue #528: the
 // retrieval-only path read rrf_score_original and disagreed whenever a stage
-// had lifted the top score across the threshold).
+// had lifted the top score across the threshold). Which value it reads
+// depends on what ranked the answer last, because the thresholds are
+// calibrated for one scale each:
 //
-// Decision taken by measurement (issue #528): the other reading, the fusion's
-// score on both paths, turned 202 synthesis labels of 1 768 restored-corpus
-// answers into low_confidence and dropped the gold block from 17 prompts of
-// questions whose top score the graph and the cluster prior had lifted; this
-// reading changes no synthesis label and no prompt.
+//   - a cross-encoder scored the sources (a source carries RerankRelevance,
+//     whatever the blend weight): the highest relevance among the sources
+//     against s.RerankConfidentThreshold — confident at or above it,
+//     low_confidence below; no_relevant_blocks_found when every source's
+//     score before the reranker (RRFScoreOriginal) lies below
+//     s.ScoreThreshold, the score filter's rule on the scale it is
+//     calibrated for (the blend lifts the best candidate to at least the
+//     blend weight, so FilterByScore no longer drops it). The blended Score is
+//     not read: the blend divides the cross-encoder's values by the best one
+//     of the call, so the best candidate scores 1 (and the blend at least the
+//     blend weight) whether it answers the question or not, and every
+//     reranked answer was confident (rerank measurement 2026-12-19, §B6). The
+//     relevance never says no_relevant_blocks_found on its own: a question
+//     about a date ranks by the dates the cross-encoder does not see, and the
+//     model's refusal still lowers the label (ApplyConfidenceOverride).
+//   - the LLM judge (a source carries RerankScore but no relevance): its
+//     integer verdicts are on no calibrated scale, so the label reads the
+//     highest score the sources had before the judge rewrote it
+//     (RRFScoreOriginal) — ClassifyConfidence on the fusion's scale, as
+//     without a reranker.
+//   - no reranker (a failed or skipped one included: it returns the input
+//     unchanged): ClassifyConfidence over the highest Score, the final score
+//     every stage behind the fusion left (gravity, cluster, graph).
+//
+// Decision taken by measurement (issue #528): the other reading of the last
+// case, the fusion's score, turned 202 synthesis labels of 1 768
+// restored-corpus answers into low_confidence and dropped the gold block from
+// 17 prompts of questions whose top score the graph and the cluster prior had
+// lifted; this reading changes no synthesis label and no prompt. Decision for
+// the first case (2026-12-20, 392 questions graded by readers): the highest
+// relevance separates questions with a carrying source among the first five
+// from questions without one at AUROC 0.85 (the score before the reranker:
+// 0.67 to 0.74); the five off-topic questions of eval.sh top out at 0.048,
+// the weakest question it expects to be confident sits at 0.071.
 func ClassifySources(sources []Source, s SynthesisSettings) string {
-	_, maxScore := FilterByScore(sources, s)
+	filtered, maxScore := FilterByScore(sources, s)
+	if rel, ok := maxRelevance(filtered); ok {
+		if orig, ok := maxRerankedOriginal(filtered); ok && orig < s.ScoreThreshold {
+			return ConfidenceNoRelevant
+		}
+		if rel >= s.RerankConfidentThreshold {
+			return ConfidenceConfident
+		}
+		return ConfidenceLow
+	}
+	if orig, ok := maxRerankedOriginal(filtered); ok {
+		return ClassifyConfidence(orig, s)
+	}
 	return ClassifyConfidence(maxScore, s)
+}
+
+// maxRelevance is the highest RerankRelevance among sources, false when no
+// source carries one (no cross-encoder ranked them).
+func maxRelevance(sources []Source) (float64, bool) {
+	best, ok := 0.0, false
+	for _, src := range sources {
+		if src.RerankRelevance != nil && (!ok || *src.RerankRelevance > best) {
+			best, ok = *src.RerankRelevance, true
+		}
+	}
+	return best, ok
+}
+
+// maxRerankedOriginal is the highest RRFScoreOriginal among the sources of a
+// reranked list (RerankScore set — the tail past the reranker's window
+// carries it too), false without a reranker. A source the gravity alone
+// touched carries RRFScoreOriginal without RerankScore and is not read here:
+// without a reranker the label stays on the final score.
+func maxRerankedOriginal(sources []Source) (float64, bool) {
+	best, ok := 0.0, false
+	for _, src := range sources {
+		if src.RerankScore == nil || src.RRFScoreOriginal == nil {
+			continue
+		}
+		if !ok || *src.RRFScoreOriginal > best {
+			best, ok = *src.RRFScoreOriginal, true
+		}
+	}
+	return best, ok
 }
 
 // ClassifyConfidence determines the confidence level from the max RRF score.
@@ -1044,9 +1129,15 @@ func applyCitationIndexes(responseSources, promptSources []Source) {
 // tenant's visible synthesis backends (04-W2/T34 egress isolation); "" sees
 // only shared '_global' backends (background/no-caller paths).
 func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, settings SynthesisSettings, querySens backends.Sensitivity, originalQuery string, sources []Source, temporalDates []TemporalDate, apiKeyID, scope string, adm Admission) (*SynthesisResult, error) {
-	// Step 1: Filter by score threshold.
+	// Step 1: Filter by score threshold. Step 2: Classify confidence
+	// (ClassifySources — the function the retrieval-only path labels with).
+	// A label of no_relevant_blocks_found skips the model like an empty
+	// filter: without a reranker it means exactly that, after a reranker it
+	// means every source scored below query.score_threshold before the
+	// reranker rewrote its score.
 	filtered, _ := FilterByScore(sources, settings)
-	if len(filtered) == 0 {
+	confidence := ClassifySources(filtered, settings)
+	if len(filtered) == 0 || confidence == ConfidenceNoRelevant {
 		return &SynthesisResult{
 			Answer:     fmt.Sprintf(noResultsTemplate, originalQuery),
 			Sources:    []Source{},
@@ -1054,10 +1145,6 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 			SkipLLM:    true,
 		}, nil
 	}
-
-	// Step 2: Classify confidence (ClassifySources — the function the
-	// retrieval-only path labels with; the same maximum FilterByScore found).
-	confidence := ClassifySources(filtered, settings)
 
 	// Step 3: Build sources metadata (without content, for the response).
 	responseSources := make([]Source, len(filtered))
@@ -1069,6 +1156,7 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 			Score:            math.Round(s.Score*10000) / 10000,
 			RerankScore:      s.RerankScore,
 			RRFScoreOriginal: s.RRFScoreOriginal,
+			RerankRelevance:  s.RerankRelevance,
 			AgeDays:          s.AgeDays,
 			Untrusted:        s.Untrusted,       // V-11, issue #295: as on the retrieval-only list
 			UntrustedOrigin:  s.UntrustedOrigin, // issue #280: the answer's source list

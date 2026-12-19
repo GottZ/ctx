@@ -95,7 +95,7 @@ services:
       CTX_DREAM_BACKOFF_MIN: ${CTX_DREAM_BACKOFF_MIN:-}
       CTX_DREAM_BACKOFF_INERT_OFFSET: ${CTX_DREAM_BACKOFF_INERT_OFFSET:-}
 
-      # ── rerank.* (4) ──
+      # ── rerank.* (5) ──
       # Reranker (post-RRF re-score). Opt-in since v5.0.0, and the default is
       # OFF for the same reason the tuples above are gone: whether a reranker
       # exists is a pool question, and a fresh install has no row of role
@@ -120,6 +120,7 @@ services:
       # (R@10 0.715->0.571). bw0.5 keeps RRF/graph and is the only setting that
       # didn't hurt (graph+ce-bw0.5 R@20 0.811, best overall).
       CTX_RERANK_BLEND_WEIGHT: ${CTX_RERANK_BLEND_WEIGHT:-0.5}
+      CTX_RERANK_CONFIDENT_THRESHOLD: ${CTX_RERANK_CONFIDENT_THRESHOLD:-}
 
       # ── graph.* (16) ──
       # Dream-graph expansion (Wave 1). Post-RRF stage that 1-hop-expands the top

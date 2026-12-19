@@ -80,6 +80,13 @@ type synthesisSourceInput struct {
 	Score     float64 `json:"score"`
 	AgeDays   int     `json:"age_days"`
 	Untrusted bool    `json:"untrusted,omitempty"`
+	// RerankRelevance and RRFScoreOriginal are the values the answer's
+	// confidence label read when a reranker ranked it (ClassifySources): the
+	// cross-encoder's relevance, and the score before a reranker. The builder
+	// renders neither. Absent without a reranker (RRFScoreOriginal: or the
+	// gravity's pre-boost score).
+	RerankRelevance  *float64 `json:"rerank_relevance,omitempty"`
+	RRFScoreOriginal *float64 `json:"rrf_score_original,omitempty"`
 }
 
 // synthesisArchive is the call archive's part of a synthesis call over
@@ -103,7 +110,7 @@ func synthesisArchive(query string, dates []TemporalDate, now time.Time, nonce s
 				return nil
 			}
 			r.Sources[i] = synthesisSourceInput{ID: s.ID, Scope: s.Scope, Title: s.Title, Category: s.Category,
-				Content: s.Content, Score: s.Score, AgeDays: s.AgeDays, Untrusted: s.Untrusted}
+				Content: s.Content, Score: s.Score, AgeDays: s.AgeDays, Untrusted: s.Untrusted, RerankRelevance: s.RerankRelevance, RRFScoreOriginal: s.RRFScoreOriginal}
 			scopes = append(scopes, s.Scope)
 		}
 		in.Renderings[name] = r

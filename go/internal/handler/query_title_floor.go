@@ -62,7 +62,14 @@ import (
 //     issue #528). The floor therefore never lifts the label and never lowers
 //     it: the first place's score stays the list's highest. The block's own
 //     score stays readable in TitleFloorScore (title_floor_score on the wire,
-//     issue #528).
+//     issue #528). The block keeps its own RerankScore and RerankRelevance:
+//     on a cross-encoder's scale the label reads each source's relevance, the
+//     former first stays among the sources one place down, so the floor never
+//     lowers that label (at limit 1 the named block is the only source left:
+//     its own relevance decides, or, for a block from past rerank.max_docs,
+//     which carries none, the former first's RRFScoreOriginal on the fusion's
+//     scale), and a named block the cross-encoder scored above every other
+//     source can lift it.
 //
 // A block the candidate window (the fusion's internal limit, 200 or the
 // aggregate over-fetch) does not hold cannot be placed; the pass only reorders

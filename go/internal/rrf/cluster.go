@@ -890,6 +890,7 @@ func injectClusterMembers(results []SearchResult, cands []clusterCandidate,
 		// how a synthetic result starts to look native.
 		nb.RRFScoreOriginal = nil
 		nb.RerankScore = nil
+		nb.RerankRelevance = nil
 		nb.CosineSim = nil
 		nb.ClusterBoost = share
 		nb.ViaCluster = true
