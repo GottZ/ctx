@@ -654,11 +654,13 @@ def test_a_dotenv_of_more_names_than_hermes_fills_in_cheaply_is_named(world, val
     ``.env`` and ``.op.env`` may set 1 024 values together; one more is named, in either file. Red on 4.2.6 before the
     class review: no finding."""
     home = world.home("members")
-    names = "".join(f"A{i:x}={value}\n" for i in range(hermes_api.HOME_ENV_NAMES))
+    names = "".join(f"A{i:x}={value}\n" for i in range(1_024))
     (home / ".env").write_text(names, encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
     (home / ".env").write_text(names + f"B={value}\n", encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == [(home / ".env", hermes_api.ENV_NAMES)]
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [home / ".env"], found  # first the finding, then its name
+    assert found[0][1] == hermes_api.ENV_NAMES and hermes_api.HOME_ENV_NAMES == 1_024
     (home / ".env").write_text(names[: len(names) // 2], encoding="utf-8")
     (home / ".op.env").write_text(names[len(names) // 2:] + f"B={value}\n" + f"C={value}\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == [(home / ".op.env", hermes_api.ENV_NAMES)]
@@ -698,8 +700,10 @@ def test_a_locale_text_whose_format_field_asks_for_a_large_width_is_named(world,
     path = home / "locales" / "en.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("gateway:\n  progress:\n    working_heartbeat: \"" + field + " min {detail}\"\n", encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == [(path, hermes_api.WIDE)]
-    assert "format field" in restricted._blocked_text(path, hermes_api.WIDE, "")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found          # first the finding, then its name
+    assert found[0][1] == hermes_api.WIDE
+    assert "format fields" in restricted._blocked_text(path, hermes_api.WIDE, "")
     path.write_text("gateway:\n  progress:\n    working_heartbeat: \"{verb:9} {minutes:>64} min {detail!r}\"\n"
                     "    broken: \"{unclosed\"\n    many: \"" + "{detail}" * 12 + "\"\n"
                     "    long: \"" + "x" * 4_000 + "{minutes}\"\n", encoding="utf-8")
@@ -779,7 +783,9 @@ def test_the_lock_of_the_session_registry_held_by_another_process_is_named(world
     path.write_bytes(b"")
     holder = _holding(path, how)
     try:
-        assert hermes_api.home_unreadable(home) == [(path, hermes_api.HELD)]
+        found = hermes_api.home_unreadable(home)
+        assert [named for named, _what in found] == [path], found      # first the finding, then its name
+        assert found[0][1] == hermes_api.HELD
         assert "end the process that holds it" in restricted._blocked_text(path, hermes_api.HELD, "")
     finally:
         holder.kill()
@@ -806,7 +812,9 @@ def test_a_write_lease_on_a_file_hermes_reads_is_named(world):
     try:
         if holder.stdout.readline().strip() != "held":
             pytest.skip("the kernel grants no lease here")
-        assert (path, hermes_api.HELD) in hermes_api.home_unreadable(home)
+        found = hermes_api.home_unreadable(home)
+        assert path in [named for named, _what in found], found        # first the finding, then its name
+        assert (path, hermes_api.HELD) in found
     finally:
         holder.kill()
         holder.wait()
@@ -861,9 +869,10 @@ def test_a_busy_profile_with_many_entries_in_the_swept_folders_passes_and_a_boun
     for number in range(12_000):
         (home / "sessions" / f"2026121{number % 10}_{number:06d}.jsonl").touch()
     assert hermes_api.home_unreadable(home) == []
-    monkeypatch.setattr(hermes_api, "SWEPT_ENTRIES", 11_000)
+    monkeypatch.setattr(hermes_api, "SWEPT_ENTRIES", 11_000, raising=False)
     found = hermes_api.home_unreadable(home)
-    assert found == [(home / "sessions", hermes_api.SWEPT_MANY)], found
+    assert [named for named, _what in found] == [home / "sessions"], found   # first the finding, then its name
+    assert found[0][1] == hermes_api.SWEPT_MANY
     assert "remove old entries" in restricted._blocked_text(home / "sessions", hermes_api.SWEPT_MANY, "")
 
 
