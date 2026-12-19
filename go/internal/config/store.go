@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +35,7 @@ type Store struct {
 	// finishes AFTER a Replace stamps a stale gen and is rejected on first read.
 	baseGen atomic.Uint64
 
-	// tenants maps tenantScope -> *tenantEntry. It is held behind an
+	// tenants maps tenantScope -> *tenantSlot. It is held behind an
 	// atomic.Pointer so Replace can wipe the whole cache with a single O(1)
 	// pointer swap (a fresh empty map) without racing concurrent readers — a
 	// plain sync.Map value cannot be reassigned safely under concurrency.
@@ -44,8 +45,17 @@ type Store struct {
 	// _global Replace wipes the cache; under load that means every active tenant
 	// rebuilds on its next request, and each rebuild is a full config.Build —
 	// without single-flight, M concurrent requests for one tenant would run the
-	// build M times (LoadOrStore dedups storage, not computation).
+	// build M times (LoadOrStore dedups storage, not computation). A build is
+	// keyed by its scope's slot AND the stamps it starts from (flightKey): a
+	// read that starts after a Replace or an InvalidateTenant starts a build of
+	// its own instead of joining one that read the rows before them.
 	flight singleflight.Group
+
+	// slotSeq numbers the tenant slots, so a flight key names one slot: a
+	// Replace swaps in a new map whose slots count invalidations from 0 again,
+	// and a slot of the new map must not share a build with the slot of the
+	// same scope in the old one.
+	slotSeq atomic.Uint64
 
 	// overlay builds the effective per-tenant Config from the base generation.
 	// Implemented in a higher layer (DB + resolver) and injected post-boot by a
@@ -90,12 +100,41 @@ func (s *Store) LockReload(ctx context.Context) (unlock func(), err error) {
 // and does not cache, so the next access retries (fail-safe, self-healing).
 type TenantOverlay func(ctx context.Context, base *Config, tenantScope string) (*Config, error)
 
-// tenantEntry is a cached tenant generation stamped with the baseGen it derived
-// from, so a stale generation (built against a since-replaced base) is detected
-// and rebuilt rather than served.
+// tenantSlot is one scope's place in the tenant cache. id is unique in the
+// store; inval counts the scope's invalidations (InvalidateTenant); entry is
+// the generation last built for it, nil after an invalidation.
+type tenantSlot struct {
+	id    uint64
+	inval atomic.Uint64
+	entry atomic.Pointer[tenantEntry]
+}
+
+// tenantEntry is a cached tenant generation stamped with what its build read
+// before it read the settings rows: the baseGen and the slot's inval. It is
+// current while both still hold. A build that a Replace (baseGen) or a
+// settings write of the scope (inval, through InvalidateTenant) overtook
+// carries an older stamp, so it is rebuilt rather than served: InvalidateTenant
+// alone used to delete the entry, and a build that had read the rows before
+// the write stored its generation after the delete with a baseGen that was
+// still current (issue #749).
 type tenantEntry struct {
-	cfg *Config
-	gen uint64
+	cfg   *Config
+	gen   uint64
+	inval uint64
+}
+
+// slot returns tenantScope's slot in m, adding an empty one.
+func (s *Store) slot(m *sync.Map, tenantScope string) *tenantSlot {
+	if v, ok := m.Load(tenantScope); ok {
+		return v.(*tenantSlot)
+	}
+	v, _ := m.LoadOrStore(tenantScope, &tenantSlot{id: s.slotSeq.Add(1)})
+	return v.(*tenantSlot)
+}
+
+// flightKey names a build by its slot and the stamps it starts from.
+func flightKey(sl *tenantSlot, gen, inval uint64) string {
+	return strconv.FormatUint(sl.id, 10) + "/" + strconv.FormatUint(gen, 10) + "/" + strconv.FormatUint(inval, 10)
 }
 
 // requestScopeHook extracts the authenticated tenant scope from a request
@@ -188,11 +227,13 @@ func (s *Store) SnapshotForTenant(ctx context.Context, tenantScope string) *Conf
 //
 // ctx bounds the caller's wait and not the build (issue #372, part 4). A
 // cached generation answers at once. A generation that has to be built is
-// built once for every caller that asks for it meanwhile (single-flight), on
-// a context of its own: detached from ctx and ended after
-// resolvedBuildTimeout. When ctx ends first the call answers with the base
-// and false, as for a failed build, and the build goes on: its generation is
-// cached for the next call, and no other waiter loses it to this caller's
+// built once for every caller that asks for it meanwhile (single-flight; a
+// caller that starts after a Replace or an invalidation of the scope starts a
+// build of its own), on a context of its own: detached from ctx and ended
+// after resolvedBuildTimeout. When ctx ends first the call answers with the
+// base and false, as for a failed build, and the build goes on: its generation
+// is cached for the next call unless a Replace or an invalidation of the
+// scope overtook it, and no other waiter loses it to this caller's
 // deadline. (A build that SnapshotForRequest or SnapshotForTenant started
 // runs on that caller's context, as before, and a caller here that joins it
 // shares its outcome.) A caller-bound build context would end the build for
@@ -253,10 +294,11 @@ func (s *Store) cached(base *Config, tenantScope string) (cfg *Config, resolved,
 	}
 	gen := s.baseGen.Load()
 	if v, ok := s.tenants.Load().Load(tenantScope); ok {
-		if e := v.(*tenantEntry); e.gen == gen {
-			return e.cfg, true, true // hit: one atomic load, current generation
+		sl := v.(*tenantSlot)
+		if e := sl.entry.Load(); e != nil && e.gen == gen && e.inval == sl.inval.Load() {
+			return e.cfg, true, true // hit: current generation
 		}
-		// stale (base advanced under it): rebuild
+		// none, or stale (a Replace or an invalidation overtook it): rebuild
 	}
 	return nil, false, false
 }
@@ -266,18 +308,25 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 	if cfg, resolved, ok := s.cached(base, tenantScope); ok {
 		return cfg, resolved
 	}
-	res, err, _ := s.flight.Do(tenantScope, func() (any, error) {
-		// Read baseGen BEFORE the base pointer: Replace publishes the new base
-		// and only THEN bumps baseGen, so a build that observed the new base can
-		// never carry a stamp that still looks current. The worst case is a
-		// build that read gen=N and base=N+1's value — it stamps N and is
-		// rebuilt, never served stale.
-		g := s.baseGen.Load()
-		b := s.p.Load()
-		if v, ok := s.tenants.Load().Load(tenantScope); ok {
-			if e := v.(*tenantEntry); e.gen == g {
-				return e.cfg, nil // another flight built it while we queued
-			}
+	// The slot first, then the stamps, all before the build reads anything.
+	// The slot first: Replace swaps the map last, so a build whose slot is in
+	// the current map reads a baseGen and a base at least as new as the ones
+	// that map was swapped in with, and a read that joins its flight took the
+	// same slot, before any later swap. baseGen BEFORE the base pointer:
+	// Replace publishes the new base and only THEN bumps baseGen, so a build
+	// that observed the new base can never carry a stamp that still looks
+	// current. The worst case is a build that read gen=N and base=N+1's value
+	// — it stamps N and is rebuilt, never served stale. The slot's inval
+	// before the overlay reads the rows: InvalidateTenant runs after the write
+	// committed, so a build that read the count it left reads the written
+	// rows, and one that read an older count is stamped older.
+	sl := s.slot(s.tenants.Load(), tenantScope)
+	g := s.baseGen.Load()
+	b := s.p.Load()
+	k := sl.inval.Load()
+	res, err, _ := s.flight.Do(flightKey(sl, g, k), func() (any, error) {
+		if e := sl.entry.Load(); e != nil && e.gen == g && e.inval == k {
+			return e.cfg, nil // another flight built it while we queued
 		}
 		cfg, err := s.overlay(ctx, b, tenantScope)
 		if err != nil {
@@ -286,7 +335,16 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 		if cfg == nil {
 			return nil, nil // overlay declined a generation; caller falls back to base
 		}
-		s.tenants.Load().Store(tenantScope, &tenantEntry{cfg: cfg, gen: g})
+		// Published only while no Replace or invalidation has overtaken the
+		// build. One that lands between this check and the store leaves an
+		// entry with an older stamp, which no read serves (cached); if a newer
+		// build published meanwhile, the next read builds once more. The
+		// generation answers the callers of this flight either way: each of
+		// them took this slot and read these stamps, so each started before
+		// what overtook it.
+		if s.baseGen.Load() == g && sl.inval.Load() == k {
+			sl.entry.Store(&tenantEntry{cfg: cfg, gen: g, inval: k})
+		}
 		return cfg, nil
 	})
 	// Fail-safe, self-healing: an overlay error or decline yields the base
@@ -299,9 +357,17 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 
 // InvalidateTenant drops exactly one tenant generation; the next
 // SnapshotForRequest/SnapshotForTenant for that scope rebuilds it lazily.
-// Called by the NOTIFY listener dispatch on a tenant-scope settings write.
+// Called by the NOTIFY listener dispatch on a tenant-scope settings write,
+// after the write committed. It counts the invalidation in the scope's slot,
+// so a build that read the rows before the write is not served after it
+// (tenantEntry). A scope without a slot has no generation and no build that
+// has read its stamps; the next build reads the rows after this call.
 func (s *Store) InvalidateTenant(tenantScope string) {
-	s.tenants.Load().Delete(tenantScope)
+	if v, ok := s.tenants.Load().Load(tenantScope); ok {
+		sl := v.(*tenantSlot)
+		sl.inval.Add(1)
+		sl.entry.Store(nil)
+	}
 }
 
 // Replace validates and atomically publishes a new base generation. Any
