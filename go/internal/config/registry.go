@@ -26,7 +26,7 @@ type entry struct {
 	Guard   string // "" | "sensitivity-downgrade" — lowering needs a confirm flag (F3 §3.5) | "federation-ingress" (bool) — turning it on needs the registered federation ingress (F-W8) | "toward-off" (bool) — a tenant may only switch it off past the _global value (#677)
 	Tenancy string // tenant-overridable | global-only — MT3-W2: may a tenant override this key on top of _global?
 	Scale   string // "" | "cosine": the value is a cosine (or cosine distance) of the serving embedding model's space (migration 202, cosine.go)
-	Merge   string // "" | MergeMax: a tenant row raises the _global value per entry instead of replacing it (MergesByMax, issue #750)
+	Merge   string // "" | MergeMax: a tenant row raises the _global value (per entry for a floor) instead of replacing it (MergesByMax, issue #750)
 
 	defRaw string       // raw default tag value
 	defVal any          // default parsed through the same typed parser
@@ -262,37 +262,57 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 }
 
 // mergeTag is the merge tag of f: "" or MergeMax, on a tenant-overridable
-// scope floor field only (the composition config.Build applies exists for
-// that type).
+// scope floor or sensitivity field only (the compositions config.Build
+// applies exist for those types).
 func mergeTag(loc string, f reflect.StructField, tenancy string) (string, error) {
 	merge := f.Tag.Get("merge")
-	if merge != "" && (merge != MergeMax || f.Type != typScopeFloor || tenancy != TenancyOverridable) {
-		return "", fmt.Errorf("%s: invalid merge tag %q (only %q, on a tenant-overridable scope floor field)", loc, merge, MergeMax)
+	if merge != "" && (merge != MergeMax || (f.Type != typScopeFloor && f.Type != typSensitivity) || tenancy != TenancyOverridable) {
+		return "", fmt.Errorf("%s: invalid merge tag %q (only %q, on a tenant-overridable scope floor or sensitivity field)", loc, merge, MergeMax)
 	}
 	return merge, nil
 }
 
 // MergeMax is the merge tag of a tenant-overridable key whose _global value
 // is a lower bound for every tenant (issue #750; the owner's decision of
-// 2026-12-19: a floor the operator sets at _global holds for every tenant, a
-// tenant can make its scopes stricter, never looser). Its one carrier is
-// pool.scope_sensitivity_floor.
+// 2026-12-19: _global is a compliance bound, it ensures that no backend of a
+// lower classification than the operator's value is used; a tenant can make
+// itself stricter, never looser). Its carriers are the four sensitivity keys
+// of PoolConfig: pool.scope_sensitivity_floor, pool.llm_audit_min_sensitivity,
+// pool.default_query_sensitivity and pool.default_block_sensitivity.
 //
 // A generation built from rows at several scopes (a tenant generation:
 // _global and the tenant's scope) does not take the highest scope's row in
-// place of the others for such a key: it takes, per entry, the highest level
-// any of the rows sets (config.Build, settings.toOverrides). A tenant row that
-// sets a scope lower than _global, or leaves it out, lowers nothing. The rule
-// lives in the generation, so every reader of a tenant generation gets it:
-// the request generation of a key, the configuration the background resolves
-// for a tenant, the owner fold (settings.OwnerFloor) and every caller that
-// reads Pool.ScopeSensitivityFloor of a generation directly.
+// place of the others for such a key: a tenant row raises the value before it
+// — the _global row's, else the environment's or the default — to the higher
+// level, per entry for a floor (config.Build, settings.toOverrides). A tenant
+// row that sets a lower level, or for a floor leaves a scope out, lowers
+// nothing. The rule lives in the generation, so every reader of a tenant
+// generation gets it: the request generation of a key, the configuration the
+// background resolves for a tenant, the owner fold (settings.OwnerFloor,
+// settings.OwnerAuditMin) and every caller that reads one of the four fields
+// of a generation directly.
+//
+// A row on such a key that does not take effect leaves the value unknown:
+// Build records the key (Config.RowRefused), and sets a sensitivity field to
+// credentials, the level no operator value is above (withRefused).
 const MergeMax = "max"
 
-// MergesByMax reports whether key's tenant rows raise its _global value per
-// entry instead of replacing it (MergeMax). Unknown keys do not.
+// MergesByMax reports whether key's tenant rows raise its _global value
+// instead of replacing it (MergeMax). Unknown keys do not.
 func MergesByMax(key string) bool {
 	return entryByKey()[key].Merge == MergeMax
+}
+
+// MergeMaxKeys lists the MergeMax keys in registry order: the keys whose
+// _global value bounds the sensitivity at which content leaves the instance.
+func MergeMaxKeys() []string {
+	var out []string
+	for _, e := range registry() {
+		if e.Merge == MergeMax {
+			out = append(out, e.Key)
+		}
+	}
+	return out
 }
 
 // IsGlobalOnly reports whether a registry key is server-global — never

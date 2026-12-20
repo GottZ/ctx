@@ -94,10 +94,12 @@ type Hours float64
 //	         backends and per-tenant credentials come from the F3 pool's own
 //	         scope dimension now. The rule is unchanged, only its examples.
 //	merge    "" | max (MergeMax, issue #750): on a tenant-overridable scope
-//	         floor, a tenant row raises the _global value per entry instead
-//	         of replacing it — the operator's value is a lower bound no
-//	         tenant row goes below. Without it a tenant row replaces the
-//	         _global value of the key (precedence tenant > _global).
+//	         floor or sensitivity, a tenant row raises the _global value
+//	         (per entry for a floor) instead of replacing it — the
+//	         operator's value, its row or else the env/default value, is a
+//	         lower bound no tenant row goes below. Without it a tenant row
+//	         replaces the _global value of the key (precedence tenant >
+//	         _global).
 
 // Config is the complete runtime configuration. One immutable value per
 // generation; consumers take one snapshot per operation and pass values down
@@ -1429,8 +1431,18 @@ type PoolConfig struct {
 	// eligibility. The floor only RAISES (ScopeFloor.Apply is monotone) and the
 	// defaults stay guard:"sensitivity-downgrade" (lowering needs a confirm flag),
 	// so per-tenant override stays fail-closed within the tenant.
-	DefaultQuerySensitivity backends.Sensitivity `key:"pool.default_query_sensitivity" env:"-" default:"personal" mut:"hot" guard:"sensitivity-downgrade" tenancy:"tenant-overridable"`
-	DefaultBlockSensitivity backends.Sensitivity `key:"pool.default_block_sensitivity" env:"-" default:"credentials" mut:"hot" guard:"sensitivity-downgrade" tenancy:"tenant-overridable"`
+	//
+	// The four sensitivity keys are merge:"max" (issue #750, the owner's
+	// decision of 2026-12-19: _global is a compliance bound, no backend of a
+	// lower classification than the operator's value is used): a tenant row
+	// raises the _global value — the operator's row, else the default — and
+	// cannot lower it. A row on one of them that does not take effect, or a
+	// start that did not read the rows, leaves the generation's value unknown:
+	// Build sets a scalar one to credentials (fail-closed, nothing below any
+	// level an operator can set) and records it (RowRefused); the floor
+	// readers send nothing on it (settings.RefusedRow).
+	DefaultQuerySensitivity backends.Sensitivity `key:"pool.default_query_sensitivity" env:"-" default:"personal" mut:"hot" guard:"sensitivity-downgrade" merge:"max" tenancy:"tenant-overridable"`
+	DefaultBlockSensitivity backends.Sensitivity `key:"pool.default_block_sensitivity" env:"-" default:"credentials" mut:"hot" guard:"sensitivity-downgrade" merge:"max" tenancy:"tenant-overridable"`
 	// ScopeSensitivityFloor is merge:"max" (issue #750, the owner's decision
 	// of 2026-12-19): a tenant generation's floor is, per scope, the higher
 	// of the _global row's and the tenant row's level. A tenant raises the
@@ -1454,8 +1466,9 @@ type PoolConfig struct {
 	// tenant may only make ITSELF stricter. That promise is only true if the
 	// read point is the per-tenant snapshot the audit batch already takes
 	// (internal/events/audit.go auditTenantScope) — reading the process-wide
-	// base generation would silently serve the _global value.
-	LLMAuditMinSensitivity backends.Sensitivity `key:"pool.llm_audit_min_sensitivity" env:"-" default:"internal" mut:"hot" guard:"sensitivity-downgrade" tenancy:"tenant-overridable"`
+	// base generation would silently serve the _global value. merge:"max"
+	// (issue #750): the _global value is the tenant's lower bound.
+	LLMAuditMinSensitivity backends.Sensitivity `key:"pool.llm_audit_min_sensitivity" env:"-" default:"internal" mut:"hot" guard:"sensitivity-downgrade" merge:"max" tenancy:"tenant-overridable"`
 	// BlobRateLimitWrite caps /api/blob/store per api key and 60-second window
 	// (B2/E1-A). It counts its OWN action (store.ActionBlobWrite), NOT the
 	// block-write action query.rate_limit_write gates: a 50 MB binary upload and

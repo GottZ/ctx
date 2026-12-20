@@ -144,19 +144,20 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 
 // unreadBoundKeys are the keys whose value bounds the sensitivity at which
 // content leaves the instance and that a settings row at _global may set
-// stricter than the environment knows: the scope floor and the floor of the
-// audit verdict (issue #750). A generation built without reading the rows
-// cannot know their values.
+// stricter than the environment knows: the MergeMax keys (the scope floor,
+// the floor of the audit verdict and the two default sensitivities, issue
+// #750). A generation built without reading the rows cannot know their
+// values.
 func unreadBoundKeys() []string {
-	return []string{ScopeFloorKey, AuditMinKey}
+	return config.MergeMaxKeys()
 }
 
 // unreadSettingsConfig is the env config of a start whose settings read
 // failed (Bootstrap): config.Build over no rows, with every key of
 // unreadBoundKeys marked refused (config.Override.Refused), so the
 // generation reports Config.RowRefused for them and every reader that
-// checks RefusedRow sends nothing on them. A reload that reads the rows
-// replaces it.
+// checks RefusedRow sends nothing on them; Build sets the default
+// sensitivities to credentials. A reload that reads the rows replaces it.
 func unreadSettingsConfig() (*config.Config, []config.Issue) {
 	keys := unreadBoundKeys()
 	overrides := make([]config.Override, 0, len(keys))
@@ -406,11 +407,12 @@ func poolResolver(ctx context.Context, pool *pgxpool.Pool) (config.SecretResolve
 //     records that its value on the key is not the row's (Config.RowRefused,
 //     issue #758).
 //
-// A MergeMax key (config.MergesByMax: pool.scope_sensitivity_floor, issue
-// #750) takes no winner: every row of the key becomes an override, lowest
-// precedence first, and config.Build raises each by the next per entry, so a
-// tenant row cannot take a scope below the _global row's level. A row whose
-// value is not a scalar is a WARN and a Refused override, and the others still
+// A MergeMax key (config.MergesByMax: the four sensitivity keys, issue #750)
+// takes no winner: every row of the key becomes an override, lowest
+// precedence first, and config.Build raises the value by each tenant row (per
+// entry for a floor), so a tenant row cannot go below the _global row's level,
+// nor, without a _global row, below the env/default value. A row whose value
+// is not a scalar is a WARN and a Refused override, and the others still
 // count.
 //
 // Messages never embed the raw value — a corrupt value on a sensitive key could
@@ -464,15 +466,17 @@ func sourceOf(scope string) string {
 	return ""
 }
 
-// readOverride is the override of one row: its scalar value, or a Refused
-// override with a (value-free) WARN when the value is not a scalar.
+// readOverride is the override of one row of a MergeMax key: its scalar
+// value, raising the value before it when the row is a tenant's (its lower
+// bound is the _global value, issue #750), or a Refused override with a
+// (value-free) WARN when the value is not a scalar.
 func readOverride(key string, row store.SettingOverride) (config.Override, []config.Issue) {
 	val, err := ScalarValue(row.Value)
 	if err != nil {
 		return config.Override{Key: key, Refused: true}, []config.Issue{{Field: key, Severity: config.SeverityWarn,
 			Msg: fmt.Sprintf("%v — override ignored, env/default value stays", err)}}
 	}
-	return config.Override{Key: key, Value: val, Source: sourceOf(row.Scope)}, nil
+	return config.Override{Key: key, Value: val, Source: sourceOf(row.Scope), Raise: row.Scope != store.GlobalScope}, nil
 }
 
 // mergeOverrideRows runs the global-only gate then groups the surviving rows by

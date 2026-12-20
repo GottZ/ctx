@@ -447,28 +447,14 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Guarded sensitivity defaults (F3 §3.5): LOWERING needs an explicit
-	// confirm — the value is already type-valid (candidate build passed), so
-	// the rank comparison is sound. Raising stays free.
+	// confirm (downgradeGuard).
 	if info.Guard == "sensitivity-downgrade" {
-		curVal, _ := config.RenderValue(prev, key)
-		curSens := backends.Sensitivity(fmt.Sprint(curVal))
-		newSens := backends.Sensitivity(raw)
-		if newSens.Rank() < curSens.Rank() {
-			if !body.ConfirmSensitivityDowngrade {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-					"success": false,
-					"error": fmt.Sprintf(
-						"validation: %s: lowering %s → %s marks new unclassified content as eligible for lower-trust backends — repeat with \"confirm_sensitivity_downgrade\": true",
-						key, curSens, newSens),
-				})
-				return
-			}
-			slog.Warn("settings: confirmed sensitivity default downgrade",
-				"key", key, "from", string(curSens), "to", string(newSens),
-				"request_id", RequestIDFromContext(r.Context()))
-			warnings = append(warnings, fmt.Sprintf(
-				"sensitivity default lowered %s → %s (confirmed)", curSens, newSens))
+		lowered, refusal := downgradeGuard(r, key, raw, prev, candidate, body.ConfirmSensitivityDowngrade)
+		if refusal != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
+			return
 		}
+		warnings = append(warnings, lowered...)
 	}
 
 	displaced, err := h.writeSetting(r, key, normalized, ws)
@@ -513,6 +499,36 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// downgradeGuard is the guard of a guard:"sensitivity-downgrade" key (F3
+// §3.5): a value below the current effective one (prev) needs the confirm
+// flag; refusal is the 422 text without it. The value is already type-valid
+// (the candidate build passed), so the rank comparison is sound; raising
+// stays free. With the flag the write is logged, and the warning names what
+// takes effect (cand): a tenant's value does not go below the _global value
+// (config.MergeMax, issue #750; heldByGlobalFloor names it), so nothing may
+// have been lowered, and then there is no such warning.
+func downgradeGuard(r *http.Request, key, raw string, prev, cand *config.Config, confirmed bool) (warnings []string, refusal string) {
+	curVal, _ := config.RenderValue(prev, key)
+	curSens := backends.Sensitivity(fmt.Sprint(curVal))
+	newSens := backends.Sensitivity(raw)
+	if newSens.Rank() >= curSens.Rank() {
+		return nil, ""
+	}
+	if !confirmed {
+		return nil, fmt.Sprintf(
+			"validation: %s: lowering %s → %s marks new unclassified content as eligible for lower-trust backends — repeat with \"confirm_sensitivity_downgrade\": true",
+			key, curSens, newSens)
+	}
+	slog.Warn("settings: confirmed sensitivity default downgrade",
+		"key", key, "from", string(curSens), "to", string(newSens),
+		"request_id", RequestIDFromContext(r.Context()))
+	effVal, _ := config.RenderValue(cand, key)
+	if effSens := backends.Sensitivity(fmt.Sprint(effVal)); effSens.Rank() < curSens.Rank() {
+		return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed)", curSens, effSens)}, ""
+	}
+	return nil, ""
+}
+
 // shippedCopyWarning: a PUT of mcp.instructions whose text equals a shipped
 // wording stores no own text (#315) — said at the write, where the operator
 // would otherwise read back "their" value while the newest wording is sent.
@@ -552,24 +568,34 @@ func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config
 }
 
 // heldByGlobalFloor: a tenant admin's write (writeScope is not _global) of a
-// key whose _global value is a lower bound (config.MergesByMax,
-// pool.scope_sensitivity_floor; issue #750) is accepted as written, and a
-// scope it sets below the operator's level keeps the operator's. Said at the write, naming those scopes and the level
-// that holds, since the answer's value is the effective map and not the one
-// written. Accepted rather than refused: the row is the tenant's own value,
-// and it takes effect as written for a scope the operator lowers or drops
-// later. The levels named are what GET /api/settings shows the same caller
-// as the effective value.
+// key whose _global value is a lower bound (config.MergesByMax, the four
+// sensitivity keys; issue #750) is accepted as written, and a level it sets
+// below the operator's keeps the operator's: per scope for the floor, the
+// value itself for a sensitivity, whose _global value is the operator's row
+// or else the default. Said at the write, naming what holds, since the
+// answer's value is the effective one and not the one written. Accepted
+// rather than refused: the row is the tenant's own value, and it takes effect
+// as written where the operator lowers its value later. The levels named are
+// what GET /api/settings shows the same caller as the effective value.
 func heldByGlobalFloor(key, raw, writeScope string, cand *config.Config) []string {
 	if !config.MergesByMax(key) || writeScope == store.GlobalScope {
 		return nil
+	}
+	v, _ := config.RenderValue(cand, key)
+	effective, isFloor := v.(config.ScopeFloor)
+	if !isFloor {
+		level := backends.Sensitivity(fmt.Sprint(v))
+		if level.Rank() <= backends.Sensitivity(raw).Rank() {
+			return nil
+		}
+		return []string{fmt.Sprintf(
+			"%s: the _global value (the operator's row, else the default) is a lower bound, a tenant's value only raises it: stays %s",
+			key, level)}
 	}
 	var written map[string]string
 	if json.Unmarshal([]byte(raw), &written) != nil {
 		return nil // the candidate build accepted it, so this does not happen
 	}
-	v, _ := config.RenderValue(cand, key)
-	effective, _ := v.(config.ScopeFloor)
 	var held []string
 	for scope, level := range written {
 		if e, ok := effective[scope]; ok && e.Rank() > backends.Sensitivity(level).Rank() {

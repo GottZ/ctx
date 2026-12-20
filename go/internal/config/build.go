@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // Source labels recorded in the sources map for an admitted override. Build
@@ -26,16 +28,20 @@ const (
 // (06-C2). It does not affect the effective value, only its attribution.
 //
 // Several overrides of one key are applied in order: the last one wins, and
-// on a MergeMax key each one after the first raises the value per entry
-// instead (the caller passes them lowest precedence first). Refused marks a
-// row the caller could not read a value from (settings: a value that is not
-// a JSON scalar; the caller has said why): Build applies nothing for it and
-// records the key as refused (Config.RowRefused), as it does for an override
-// it refuses itself.
+// on a MergeMax key each one after the first raises the value (per entry for
+// a floor) instead (the caller passes them lowest precedence first). Raise
+// marks an override of a MergeMax key that raises the value before it even
+// as the first: a tenant row (settings.toOverrides), whose lower bound is the
+// _global value — the _global row's, else the environment's or the default
+// (issue #750). Refused marks a row the caller could not read a value from
+// (settings: a value that is not a JSON scalar; the caller has said why):
+// Build applies nothing for it and records the key as refused
+// (Config.RowRefused), as it does for an override it refuses itself.
 type Override struct {
 	Key     string
 	Value   string
 	Source  string
+	Raise   bool
 	Refused bool
 }
 
@@ -62,6 +68,7 @@ type admittedOverride struct {
 	e      entry
 	val    any
 	source string
+	raise  bool
 }
 
 // Build constructs the effective runtime config: env base overlaid with
@@ -141,9 +148,23 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 // withRefused records refused in c (Config.RowRefused). An empty set leaves
 // the field nil, so a build without refusals equals the env build it starts
 // from.
+//
+// A refused MergeMax sensitivity key is set to credentials (issue #750): its
+// value bounds the level at which content leaves the instance, and the row
+// that did not take effect may have set it higher than what the generation
+// holds; credentials is above every level an operator can set, so no reader
+// of the field sends below the operator's value. A floor has no such value
+// (it names scopes); its readers check RowRefused and send nothing.
 func withRefused(c *Config, refused map[string]bool) *Config {
-	if len(refused) > 0 {
-		c.refused = refused
+	if len(refused) == 0 {
+		return c
+	}
+	c.refused = refused
+	rv := reflect.ValueOf(c).Elem()
+	for key := range refused {
+		if e, ok := entryByKey()[key]; ok && e.Merge == MergeMax && e.typ == typSensitivity {
+			rv.FieldByIndex(e.path).Set(reflect.ValueOf(backends.SensCredentials))
+		}
 	}
 	return c
 }
@@ -197,7 +218,7 @@ func admitOverride(o Override, resolve SecretResolver) (admittedOverride, *Issue
 		// path keeps its SeverityError, the DB path never aborts a boot.
 		return admittedOverride{}, warn(fmt.Sprintf("%v — override ignored, env/default value stays", err))
 	}
-	return admittedOverride{e: e, val: val, source: o.Source}, nil
+	return admittedOverride{e: e, val: val, source: o.Source, raise: o.Raise && e.Merge == MergeMax}, nil
 }
 
 // buildCandidate assembles env base + admitted overrides and validates. The
@@ -217,10 +238,16 @@ func buildCandidate(adm []admittedOverride) (*Config, []Issue) {
 		if r, isRoles := val.(RoleList); isRoles {
 			val = slices.Clone(r)
 		}
-		if f, isFloor := val.(ScopeFloor); isFloor && a.e.Merge == MergeMax && set[a.e.Key] {
-			// A later row of a MergeMax key raises what the earlier rows set,
-			// per scope; it does not replace it (issue #750).
-			val = raiseFloor(rv.FieldByIndex(a.e.path).Interface().(ScopeFloor), f)
+		if a.e.Merge == MergeMax && (set[a.e.Key] || a.raise) {
+			// A later row of a MergeMax key, and a tenant row, raises what is
+			// there — the earlier rows, else the env/default value — per scope
+			// for a floor; it does not replace it (issue #750).
+			switch v := val.(type) {
+			case ScopeFloor:
+				val = raiseFloor(rv.FieldByIndex(a.e.path).Interface().(ScopeFloor), v)
+			case backends.Sensitivity:
+				val = backends.MaxSensitivity(rv.FieldByIndex(a.e.path).Interface().(backends.Sensitivity), v)
+			}
 		}
 		set[a.e.Key] = true
 		rv.FieldByIndex(a.e.path).Set(reflect.ValueOf(val))

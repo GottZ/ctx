@@ -118,11 +118,13 @@ func (s *Scheduler) dreamRouter(ctx context.Context, cfg *config.Config, bt back
 // the scope the iterated tenant's audit drains: cfg's
 // pool.llm_audit_min_sensitivity raised by the value of every row the tenant
 // that owns scope keeps on that key (settings.OwnerAuditMin, the rule of
-// tenantFloor for this key). An error wraps errTenantFloor; the audit then
-// skips the tenant for this run. That includes a row on the key that did not
-// take effect in cfg (issue #758): OwnerAuditMin returns cfg's value as it is
-// for a scope no tenant owns (the unbounded pass drains scheduler.home_scope,
-// which need not be owned), so cfg is checked here.
+// tenantFloor for this key), and by the base's value, the lower bound (issue
+// #750). An error wraps errTenantFloor; the audit then skips the tenant for
+// this run. That includes a row on the key that did not take effect in cfg
+// (issue #758): OwnerAuditMin reads the base and the owner's generations,
+// not cfg itself (for a scope no tenant owns — the unbounded pass drains
+// scheduler.home_scope, which need not be owned — it reads no owner), so cfg
+// is checked here.
 func (s *Scheduler) tenantAuditMin(ctx context.Context, cfg *config.Config, scope string) (backends.Sensitivity, error) {
 	if err := settings.RefusedRow(cfg, scope, settings.AuditMinKey); err != nil {
 		return "", fmt.Errorf("%w (audit scope %s): %w", errTenantFloor, scope, err)

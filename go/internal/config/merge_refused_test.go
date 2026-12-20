@@ -42,19 +42,99 @@ func TestMergeMaxRaisesTheFloorPerScope(t *testing.T) {
 }
 
 // TestKeyWithoutMergeKeepsTheLastRow: the control. A key without the tag
-// takes the last override, as before (pool.llm_audit_min_sensitivity, the
-// other key that only raises a level, is not covered by the decision).
+// takes the last override, as before, a Raise mark on it changes nothing.
 func TestKeyWithoutMergeKeepsTheLastRow(t *testing.T) {
 	resetBuildEnv(t)
 	c, _ := Build([]Override{
-		{Key: "pool.llm_audit_min_sensitivity", Value: "personal"},
-		{Key: "pool.llm_audit_min_sensitivity", Value: "internal", Source: SourceTenant},
+		{Key: "rerank.blend_weight", Value: "0.6"},
+		{Key: "rerank.blend_weight", Value: "0.2", Source: SourceTenant, Raise: true},
 	}, nil)
-	if c.Pool.LLMAuditMinSensitivity != backends.SensInternal {
-		t.Errorf("audit min = %s, want internal (the last row replaces)", c.Pool.LLMAuditMinSensitivity)
+	if c.Rerank.BlendWeight != 0.2 {
+		t.Errorf("blend weight = %v, want 0.2 (the last row replaces)", c.Rerank.BlendWeight)
 	}
-	if MergesByMax("pool.llm_audit_min_sensitivity") || !MergesByMax(floorKey) || MergesByMax("no.such.key") {
-		t.Error("MergesByMax names a key other than pool.scope_sensitivity_floor")
+	if MergesByMax("rerank.blend_weight") || !MergesByMax(floorKey) || MergesByMax("no.such.key") {
+		t.Error("MergesByMax names a key without the tag")
+	}
+}
+
+// The three sensitivity keys that carry merge:"max" next to the floor (issue
+// #750, after #762).
+const (
+	auditMinKey     = "pool.llm_audit_min_sensitivity"
+	defaultQueryKey = "pool.default_query_sensitivity"
+	defaultBlockKey = "pool.default_block_sensitivity"
+)
+
+// TestMergeMaxKeysAreTheFourSensitivityKeys: the keys a start that did not
+// read the settings marks refused (settings.Bootstrap) are exactly these.
+func TestMergeMaxKeysAreTheFourSensitivityKeys(t *testing.T) {
+	want := []string{defaultQueryKey, defaultBlockKey, floorKey, auditMinKey}
+	if got := MergeMaxKeys(); !reflect.DeepEqual(got, want) {
+		t.Errorf("MergeMaxKeys = %v, want %v", got, want)
+	}
+}
+
+// TestMergeMaxRaisesASensitivity: on a scalar sensitivity key a tenant row
+// (Raise, as settings.toOverrides marks it) raises the _global value and
+// cannot lower it; without a _global row its lower bound is the default. The
+// operator's own row sets the value, also below the default. RED before: the
+// tenant row replaced the _global value and the default.
+func TestMergeMaxRaisesASensitivity(t *testing.T) {
+	resetBuildEnv(t)
+	tenant := func(key, v string) Override { return Override{Key: key, Value: v, Source: SourceTenant, Raise: true} }
+	for _, c := range []struct {
+		name      string
+		overrides []Override
+		key       string
+		want      backends.Sensitivity
+	}{
+		{"tenant_lower_than_global", []Override{{Key: auditMinKey, Value: "personal"}, tenant(auditMinKey, "internal")}, auditMinKey, backends.SensPersonal},
+		{"tenant_higher_than_global", []Override{{Key: auditMinKey, Value: "personal"}, tenant(auditMinKey, "credentials")}, auditMinKey, backends.SensCredentials},
+		{"tenant_lower_than_the_default", []Override{tenant(defaultQueryKey, "public")}, defaultQueryKey, backends.SensPersonal},
+		{"operator_lower_than_the_default", []Override{{Key: defaultBlockKey, Value: "internal"}}, defaultBlockKey, backends.SensInternal},
+		{"tenant_lower_than_the_operator_below_the_default", []Override{{Key: defaultBlockKey, Value: "internal"}, tenant(defaultBlockKey, "public")}, defaultBlockKey, backends.SensInternal},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, issues := Build(c.overrides, nil)
+			if HasErrors(issues) {
+				t.Fatalf("issues: %v", issues)
+			}
+			got, _ := RenderValue(cfg, c.key)
+			if got != string(c.want) {
+				t.Errorf("%s = %v, want %s", c.key, got, c.want)
+			}
+			if cfg.RowRefused(c.key) {
+				t.Error("readable rows recorded as refused")
+			}
+		})
+	}
+}
+
+// TestRefusedSensitivityIsCredentials: a row on a scalar sensitivity key that
+// does not take effect leaves the value unknown; the generation holds
+// credentials and records the key, whatever the readable rows beside it say.
+// A refused floor keeps its readable rows (its readers check RowRefused).
+func TestRefusedSensitivityIsCredentials(t *testing.T) {
+	resetBuildEnv(t)
+	for _, c := range []struct {
+		name      string
+		overrides []Override
+	}{
+		{"global_row_refused_beside_a_tenant_row", []Override{
+			{Key: defaultQueryKey, Refused: true},
+			{Key: defaultQueryKey, Value: "internal", Source: SourceTenant, Raise: true},
+		}},
+		{"unknown_level", []Override{{Key: auditMinKey, Value: "bogus"}}},
+		{"not_read", []Override{{Key: defaultBlockKey, Refused: true}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, _ := Build(c.overrides, nil)
+			key := c.overrides[0].Key
+			got, _ := RenderValue(cfg, key)
+			if got != string(backends.SensCredentials) || !cfg.RowRefused(key) {
+				t.Errorf("%s = %v, RowRefused %v; want credentials, true", key, got, cfg.RowRefused(key))
+			}
+		})
 	}
 }
 
@@ -134,6 +214,10 @@ func TestRowRefusedOnTheWithdrawalOfAllOverrides(t *testing.T) {
 }
 
 type mergeOnScalarGroup struct {
+	Level float64 `key:"t.level" env:"-" default:"0.5" mut:"hot" merge:"max" tenancy:"tenant-overridable"`
+}
+
+type mergeOnSensitivityGroup struct {
 	Level backends.Sensitivity `key:"t.level" env:"-" default:"internal" mut:"hot" merge:"max" tenancy:"tenant-overridable"`
 }
 
@@ -146,7 +230,8 @@ type mergeUnknownGroup struct {
 }
 
 // TestMergeTagIsBoundToATenantScopeFloor: the tag is refused anywhere but on
-// a tenant-overridable scope floor (the composition exists for that type).
+// a tenant-overridable scope floor or sensitivity (the compositions exist for
+// those types).
 func TestMergeTagIsBoundToATenantScopeFloor(t *testing.T) {
 	for name, typ := range map[string]reflect.Type{
 		"scalar":      reflect.TypeOf(mergeOnScalarGroup{}),
@@ -156,5 +241,8 @@ func TestMergeTagIsBoundToATenantScopeFloor(t *testing.T) {
 		if _, err := buildRegistry(typ); err == nil || !strings.Contains(err.Error(), "merge tag") {
 			t.Errorf("%s: buildRegistry = %v, want the merge tag refused", name, err)
 		}
+	}
+	if _, err := buildRegistry(reflect.TypeOf(mergeOnSensitivityGroup{})); err != nil {
+		t.Errorf("sensitivity: buildRegistry = %v, want the merge tag admitted", err)
 	}
 }
