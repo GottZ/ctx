@@ -218,7 +218,7 @@ func admitOverride(o Override, resolve SecretResolver) (admittedOverride, *Issue
 		// path keeps its SeverityError, the DB path never aborts a boot.
 		return admittedOverride{}, warn(fmt.Sprintf("%v — override ignored, env/default value stays", err))
 	}
-	return admittedOverride{e: e, val: val, source: o.Source, raise: o.Raise && e.Merge == MergeMax}, nil
+	return admittedOverride{e: e, val: val, source: o.Source, raise: o.Raise}, nil
 }
 
 // buildCandidate assembles env base + admitted overrides and validates. The

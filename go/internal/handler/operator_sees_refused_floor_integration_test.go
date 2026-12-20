@@ -23,10 +23,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/schemacontract"
@@ -77,7 +79,13 @@ type osRefused struct {
 
 func osGetRefused(t *testing.T, f *tfrFixture, key string) *osRefused {
 	t.Helper()
-	rec := f.api.as(operatorAR()).do(t, http.MethodGet, "/api/settings/"+key, "")
+	return osGetRefusedAs(t, f, operatorAR(), key)
+}
+
+// osGetRefusedAs is osGetRefused as ar.
+func osGetRefusedAs(t *testing.T, f *tfrFixture, ar *auth.AuthResult, key string) *osRefused {
+	t.Helper()
+	rec := f.api.as(ar).do(t, http.MethodGet, "/api/settings/"+key, "")
 	var get struct {
 		Setting struct {
 			Refused *osRefused `json:"refused"`
@@ -163,16 +171,57 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 		}
 	})
 
+	// A tenant PUT on a scalar key whose _global row cannot be read: the
+	// current value is credentials because of the refusal, not because the
+	// operator set it; the guard's refusal and the warnings say so, and no
+	// warning calls credentials the _global value.
+	t.Run("put_beside_an_unreadable_scalar_row", func(t *testing.T) {
+		f := lbSetup(t)
+		const key = "pool.default_query_sensitivity"
+		body := func(v string, confirm bool) string {
+			b, _ := json.Marshal(map[string]any{"value": v, "confirm_sensitivity_downgrade": confirm})
+			return string(b)
+		}
+		if rec := f.api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+key, body("personal", false)); rec.Code != http.StatusOK {
+			t.Fatalf("operator PUT: status %d, body %s", rec.Code, rec.Body.String())
+		}
+		lbBreakRow(t, f, key, store.GlobalScope, `"bogus"`)
+		if err := settings.Reload(context.Background(), f.pool, f.api.cfg); err != nil {
+			t.Fatal(err)
+		}
+		rec := f.api.as(f.admin).do(t, http.MethodPut, "/api/settings/"+key, body("internal", false))
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "does not take effect") {
+			t.Errorf("tenant PUT without confirm: status %d, body %s; want 422 saying the current credentials come from a row that does not take effect", rec.Code, rec.Body.String())
+		}
+		rec = f.api.as(f.admin).do(t, http.MethodPut, "/api/settings/"+key, body("internal", true))
+		var put struct {
+			Warnings []string `json:"warnings"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &put); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("tenant PUT with confirm: status %d, body %s (%v)", rec.Code, rec.Body.String(), err)
+		}
+		if !slicesContainsSubstring(put.Warnings, "row at _global does not take effect") {
+			t.Errorf("warnings %q do not name the _global row that does not take effect", put.Warnings)
+		}
+		if slicesContainsSubstring(put.Warnings, "stays credentials") {
+			t.Errorf("warnings %q call credentials the _global value; it comes from the refusal", put.Warnings)
+		}
+	})
+
 	// A start that did not read the settings: every sensitivity bound key is
 	// refused at _global, settings_unread says why; a reload lifts it.
 	t.Run("unread_start", func(t *testing.T) {
 		f := lbSetup(t)
+		// tfr's admin keeps a floor row of its own: its request generation is
+		// built from the rows, not the stopped base.
+		f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensInternal)}, tfrHome)
 		envCfg, envIssues := config.FromEnv()
 		envIssues = append(envIssues, config.Validate(envCfg)...)
 		cctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		boot, _ := settings.Bootstrap(cctx, f.pool, envCfg, envIssues)
 		cs := config.NewStore(boot)
+		cs.SetOverlay(settings.TenantOverlay(f.pool))
 		if st, fl := osHealth(t, f, cs); st != "degraded" || fl != "unreadable" {
 			t.Errorf("/health after an unread start is %s with sensitivity_floor %q, want degraded, unreadable", st, fl)
 		}
@@ -195,9 +244,16 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 		saved := f.api
 		f.api = api
 		r := osGetRefused(t, f, floorKey)
+		// The tenant admin's own generation reads its rows and holds no
+		// refusal, yet its sends on the floor stand (every fold reads the
+		// stopped base): it sees the stop as well.
+		rt := osGetRefusedAs(t, f, f.admin, floorKey)
 		f.api = saved
 		if r == nil || len(r.Scopes) != 0 || !r.SettingsUnread {
 			t.Errorf("GET %s after an unread start: refused %+v, want no scopes and settings_unread true", floorKey, r)
+		}
+		if rt == nil || !rt.SettingsUnread {
+			t.Errorf("GET %s as a tenant admin with a row of its own after an unread start: refused %+v, want settings_unread true", floorKey, rt)
 		}
 		if err := settings.Reload(context.Background(), f.pool, cs); err != nil {
 			t.Fatal(err)

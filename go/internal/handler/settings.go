@@ -258,12 +258,25 @@ func (h *SettingsHandler) loadOverrideMap(r *http.Request, scopes []string) (map
 // caller's view, rs) that do not take effect when built by themselves
 // through the reload's path at the caller's write scope, and
 // settings.SettingsUnread. Rows are built only for a refused key.
+//
+// On a MergeMax key the base generation counts as well: its value is every
+// tenant's lower bound, and the folds read it, so a base on which the key is
+// refused (a start that did not read the settings) stops the caller's sends
+// on it while the caller's own generation, built from its rows, holds no
+// refusal.
 func (h *SettingsHandler) refusedViewOf(r *http.Request, c *config.Config, key string, rows []store.SettingOverride, rs []string, ws string) *refusedView {
-	if !c.RowRefused(key) {
+	var base *config.Config
+	if config.MergesByMax(key) {
+		base = h.cfg.Snapshot() //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global generation, every tenant's lower bound on a MergeMax key (issue #750), never in place of the caller's.
+	}
+	baseRefused := base != nil && base.RowRefused(key)
+	if !c.RowRefused(key) && !baseRefused {
 		return nil
 	}
-	v := &refusedView{Scopes: h.refusedScopes(r, key, rows, rs, ws, ""), SettingsUnread: settings.SettingsUnread(c)}
-	return v
+	return &refusedView{
+		Scopes:         h.refusedScopes(r, key, rows, rs, ws, ""),
+		SettingsUnread: settings.SettingsUnread(c) || (baseRefused && settings.SettingsUnread(base)),
+	}
 }
 
 // refusedScopes lists the scopes of the rows on key (but skip) that do not
@@ -575,6 +588,14 @@ func downgradeGuard(r *http.Request, key, raw string, prev, cand *config.Config,
 		return nil, ""
 	}
 	if !confirmed {
+		if prev.RowRefused(key) {
+			// The current value is credentials because a settings row on the
+			// key does not take effect (config.MergeMax, issue #750), not
+			// because anyone set it.
+			return nil, fmt.Sprintf(
+				"validation: %s: the current value is %s because a settings row on the key does not take effect; writing %s marks new unclassified content as eligible for lower-trust backends once that row is fixed — repeat with \"confirm_sensitivity_downgrade\": true",
+				key, curSens, newSens)
+		}
 		return nil, fmt.Sprintf(
 			"validation: %s: lowering %s → %s marks new unclassified content as eligible for lower-trust backends — repeat with \"confirm_sensitivity_downgrade\": true",
 			key, curSens, newSens)
@@ -638,7 +659,9 @@ func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config
 // as written where the operator lowers its value later. The levels named are
 // what GET /api/settings shows the same caller as the effective value.
 func heldByGlobalFloor(key, raw, writeScope string, cand *config.Config) []string {
-	if !config.MergesByMax(key) || writeScope == store.GlobalScope {
+	if !config.MergesByMax(key) || writeScope == store.GlobalScope || cand.RowRefused(key) {
+		// A refused row leaves the value unknown (a scalar holds credentials
+		// for it): refusedRowWarning says so, this would call it _global's.
 		return nil
 	}
 	v, _ := config.RenderValue(cand, key)
