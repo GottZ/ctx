@@ -1114,6 +1114,13 @@ func validateRerankGraph(c *Config) []Issue {
 		issues = append(issues, Issue{Field: "rerank.blend_weight", Severity: SeverityError,
 			Msg: fmt.Sprintf("blend_weight %g must be in [0,1]", c.Rerank.BlendWeight)})
 	}
+	// V79 — rerank.confident_threshold is compared against a cross-encoder
+	// relevance, a probability in (0,1): above 1 no answer is ever confident,
+	// a negative value acts like 0 while it presents as a configured number.
+	if !(c.Rerank.ConfidentThreshold >= 0 && c.Rerank.ConfidentThreshold <= 1) { // NaN-safe
+		issues = append(issues, Issue{Field: "rerank.confident_threshold", Severity: SeverityError,
+			Msg: fmt.Sprintf("rerank.confident_threshold %g must be in [0,1] (a cross-encoder relevance; 0 labels every reranked answer confident)", c.Rerank.ConfidentThreshold)})
+	}
 	// V64 (#223) — rerank.timeout is capped by the wire's own rerank.Timeout:
 	// rerank.Score ends every call there, so a larger value renders as
 	// configured and acts as the cap. 0 is the default (the timeout keys'

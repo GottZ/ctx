@@ -477,6 +477,9 @@ func TestRegistryTenancySet(t *testing.T) {
 		// #223: the deadline of the tenant's OWN cross-encoder call; it can only
 		// shorten the time a call holds the shared sidecar (capped at rerank.Timeout).
 		"rerank.timeout": true,
+		// the label threshold of the tenant's OWN reranked answers (like the
+		// query.* thresholds: it decides only how its answers are labelled and cut)
+		"rerank.confident_threshold": true,
 		// graph query-time expansion tuning (all knobs)
 		"graph.enabled": true, "graph.directed": true, "graph.hop_depth": true,
 		"graph.seed_count": true, "graph.seed_score_floor": true, "graph.per_seed_cap": true,
@@ -586,8 +589,8 @@ func TestRegistryTenancySet(t *testing.T) {
 			t.Errorf("%s: non-overridable key must be %q, got %q", e.Key, TenancyGlobalOnly, e.Tenancy)
 		}
 	}
-	if got := len(overridable); got != 74 {
-		t.Errorf("tenant-overridable allowlist has %d keys, expected 74 (change it with intent)", got)
+	if got := len(overridable); got != 75 {
+		t.Errorf("tenant-overridable allowlist has %d keys, expected 75 (change it with intent)", got)
 	}
 	// The NAMED global-only keys (design 03 §3.3) — the R-SCALE6 invariant: a
 	// tenant override here would flush the process-wide embed cache / flip the

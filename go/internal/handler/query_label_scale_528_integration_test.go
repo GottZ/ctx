@@ -6,9 +6,10 @@
 // dream.WriteLinks: the retrieval-only path and the synthesis label an answer
 // with one function on the final score — the one the synthesis has always
 // classified — whatever stage behind the fusion lifted it (the graph
-// reinforcement, the linear gravity, the cyclic gravity before the linear one,
-// the reranker behind the gravity), and the synthesis prompt carries every
-// filtered source of such an answer. The retrieval-only label counts the
+// reinforcement, the linear gravity, the cyclic gravity before the linear one),
+// and the synthesis prompt carries every filtered source of such an answer.
+// An answer a reranker ranked is labelled on the reranker's scale instead
+// (query_rerank_label_integration_test.go). The retrieval-only label counts the
 // sources at or above query.score_threshold only. Every threshold is read off
 // a response whose numbers do not depend on the change (a source's score).
 
@@ -259,9 +260,6 @@ func tuesdayEnv(t *testing.T) *scaleEnv {
 // query.low_confidence_max_sources sources.
 func TestQueryOneLabelOnTheFinalScore(t *testing.T) {
 	graph, ops, tue := graphEnv(t), operationsEnv(t), tuesdayEnv(t)
-	rerankOn := func(c *config.Config) {
-		c.Rerank = config.RerankConfig{Enabled: true, MaxDocs: 50, BlendWeight: 0.5, Timeout: 5 * time.Second}
-	}
 	for _, c := range []struct {
 		name string
 		env  *scaleEnv
@@ -271,7 +269,6 @@ func TestQueryOneLabelOnTheFinalScore(t *testing.T) {
 		{"graph reinforcement, no date", graph, "How is the cache layer sized?", graphOn},
 		{"linear gravity", ops, operationsQuestion, nil},
 		{"cyclic then linear gravity", tue, "Was war am Dienstag?", nil},
-		{"gravity then reranker", ops, operationsQuestion, rerankOn},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ro := c.env.ask(t, c.env.handler(t, c.mod), c.q, false)

@@ -206,3 +206,49 @@ func TestRerankCrossEncoder_BelowMin(t *testing.T) {
 		t.Errorf("below-min should pass through unchanged, got %v", ids(out))
 	}
 }
+
+// The cross-encoder keeps each scored candidate's own relevance (the sigmoid
+// of its logit) beside the normalised RerankScore: the confidence label reads
+// it (llm.ClassifySources), because the normalised score is 1 for the best
+// candidate of every call. A call whose candidates are all unrelated keeps
+// low relevances and still a RerankScore of 1 on its best; the tail past
+// maxDocs stays without a value, and a failed call adds none.
+func TestRerankCrossEncoder_KeepsTheRelevance(t *testing.T) {
+	results := []SearchResult{
+		rc("A", 0.009, "about apples"),
+		rc("B", 0.008, "about bears"),
+		rc("C", 0.007, "about cats"),
+		rc("D", 0.006, "beyond the window"),
+	}
+	logits := map[string]float64{"apples": -3.0, "bears": -6.0, "cats": -4.5}
+	url := crossEncoderServer(t, http.StatusOK, logits)
+	for _, w := range []float64{0.5, 1.0} {
+		out, _, err := rerankCE(context.Background(), backends.Backend{Host: url}, 3, w, 0, "q", results, rerankTestAdmission(t))
+		if err != nil {
+			t.Fatalf("blend %v: unexpected error: %v", w, err)
+		}
+		want := map[string]float64{"A": sigmoid(-3.0), "B": sigmoid(-6.0), "C": sigmoid(-4.5)}
+		for _, r := range out {
+			wv, scored := want[r.ID]
+			switch {
+			case !scored && r.RerankRelevance != nil:
+				t.Errorf("blend %v: tail result %s carries relevance %v, want none", w, r.ID, *r.RerankRelevance)
+			case scored && (r.RerankRelevance == nil || math.Abs(*r.RerankRelevance-wv) > 1e-12):
+				t.Errorf("blend %v: result %s relevance %v, want sigmoid of its logit %v", w, r.ID, r.RerankRelevance, wv)
+			}
+			if r.ID == "A" && (r.RerankScore == nil || *r.RerankScore != 1) {
+				t.Errorf("blend %v: precondition: the best candidate's RerankScore is %v, want 1", w, r.RerankScore)
+			}
+		}
+	}
+	failed := crossEncoderServer(t, http.StatusInternalServerError, nil)
+	out, _, err := rerankCE(context.Background(), backends.Backend{Host: failed}, 3, 0.5, 0, "q", results, rerankTestAdmission(t))
+	if err == nil {
+		t.Fatal("expected an error from the failing sidecar")
+	}
+	for _, r := range out {
+		if r.RerankRelevance != nil || r.RerankScore != nil {
+			t.Errorf("failed call: result %s carries rerank values, want the input unchanged", r.ID)
+		}
+	}
+}

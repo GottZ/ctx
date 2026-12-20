@@ -633,6 +633,11 @@ type sourceResponse struct {
 	// citation of a block that now sits in a trusted type still says its text
 	// came from an agent session. Absent for a block without a record.
 	UntrustedOrigin string `json:"untrusted_origin,omitempty"`
+	// RerankRelevance is the cross-encoder's relevance of the source
+	// (rrf.SearchResult.RerankRelevance): the value the confidence label
+	// reads when a cross-encoder ranked the answer (llm.ClassifySources).
+	// Absent for a source it did not score.
+	RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
 }
 
 // sourceOrigins reads the untrusted_origin record (issue #280) of the results
@@ -670,6 +675,7 @@ func buildSourceResponses(sources []llm.Source, supersedesMap map[string][]strin
 			AgeDays:          s.AgeDays,
 			RerankScore:      s.RerankScore,
 			RRFScoreOriginal: s.RRFScoreOriginal,
+			RerankRelevance:  s.RerankRelevance,
 			CitationIndex:    s.CitationIndex,
 			Untrusted:        s.Untrusted, // V-11
 			UntrustedOrigin:  s.UntrustedOrigin,
@@ -1540,6 +1546,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			Score:            r.RRFScore,
 			RerankScore:      r.RerankScore,
 			RRFScoreOriginal: r.RRFScoreOriginal,
+			RerankRelevance:  r.RerankRelevance,
 			AgeDays:          ageDays,
 			Scope:            r.Scope,
 			Sensitivity:      r.Sensitivity,
@@ -1888,6 +1895,10 @@ func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult
 			"score":  math.Round(r.RRFScore*10000) / 10000,
 			"scope":  r.Scope,
 			"source": source,
+		}
+		if r.RerankRelevance != nil {
+			// The value the confidence label read (llm.ClassifySources).
+			metadata["rerank_relevance"] = math.Round(*r.RerankRelevance*10000) / 10000
 		}
 		if withSelector {
 			metadata["sel_mode"] = dec.Mode

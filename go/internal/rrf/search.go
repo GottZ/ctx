@@ -24,6 +24,16 @@ type SearchResult struct {
 	RerankScore      *float64  `json:"rerank_score,omitempty"`
 	RRFScoreOriginal *float64  `json:"rrf_score_original,omitempty"`
 
+	// RerankRelevance is the cross-encoder's own relevance of the block to the
+	// query: the sigmoid of its logit, a calibrated probability in (0,1) that
+	// does not depend on the other candidates. RerankScore is the same value
+	// divided by the best one of the call, so it is 1 for the best candidate
+	// of every call, relevant or not; the confidence label reads this field
+	// (llm.ClassifySources). Set only for a candidate the cross-encoder scored:
+	// nil without a cross-encoder call, for the tail past rerank.max_docs, and
+	// on the LLM judge's path, whose integer verdicts are not on this scale.
+	RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
+
 	// Sensitivity is the scope-floor-adjusted content classification, set by
 	// the batch lookup AFTER GraphExpand over ALL result IDs (not top-N: a
 	// supersedes/graph straggler from rank >50 can advance into the final

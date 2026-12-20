@@ -778,6 +778,7 @@ func fuseNeighborsReport(results []SearchResult, edges []graphEdge, cfg GraphCon
 		nb.RRFScore = topScore * cfg.NewPlacementFrac * n.inj
 		nb.RRFScoreOriginal = nil
 		nb.RerankScore = nil
+		nb.RerankRelevance = nil
 		nb.CosineSim = nil
 		nb.ViaGraph = true
 		nb.GraphSeedID = n.acc.seedID

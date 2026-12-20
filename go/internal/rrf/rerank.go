@@ -475,7 +475,27 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 		scores[i] = 1.0 / (1.0 + math.Exp(-l))
 	}
 
-	return applyRerankScores(results, scores, len(docsToRerank), blendWeight), tel, &b, nil
+	reranked := applyRerankScores(results, scores, len(docsToRerank), blendWeight)
+	keepRelevance(reranked, docsToRerank, scores)
+	return reranked, tel, &b, nil
+}
+
+// keepRelevance sets RerankRelevance on every result the cross-encoder
+// scored: the sigmoid of its logit, by block id (applyRerankScores re-sorts).
+// The blend normalises the scores to the best one of the call, so a call
+// whose best candidate is unrelated still puts 1 on it; the label needs the
+// value before that division (llm.ClassifySources). The tail past maxDocs
+// stays without a value: it was not scored.
+func keepRelevance(reranked, scored []SearchResult, sigmoid []float64) {
+	byID := make(map[string]float64, len(scored))
+	for i, r := range scored {
+		byID[r.ID] = sigmoid[i]
+	}
+	for i := range reranked {
+		if v, ok := byID[reranked[i].ID]; ok {
+			reranked[i].RerankRelevance = &v
+		}
+	}
 }
 
 // crossEncoderTimeout resolves the configured cross-encoder deadline (#223):
