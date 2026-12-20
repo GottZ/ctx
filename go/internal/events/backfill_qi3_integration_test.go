@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,8 +35,9 @@ import (
 )
 
 // backfillPickMarker identifies the backfill pick statement in
-// pg_stat_activity — the only backfill query carrying this clause.
-const backfillPickMarker = "%FOR UPDATE SKIP LOCKED%"
+// pg_stat_activity — the only backfill query carrying this clause (its row
+// lock, backfillLockSQL; probe_sees_old_shape holds the two together).
+const backfillPickMarker = "%FOR NO KEY UPDATE SKIP LOCKED%"
 
 // openBackfillTxCount counts foreign sessions of this database sitting in an
 // OPEN transaction whose last statement was the backfill pick — the D3-W5
@@ -239,6 +241,9 @@ func TestBackfillQI3_Integration(t *testing.T) {
 	// the pg_stat_activity probe detects exactly this hazard. Without this,
 	// a zero count in the order probe below could mean "probe is blind".
 	t.Run("probe_sees_old_shape", func(t *testing.T) {
+		if !strings.Contains(backfillLockSQL, strings.Trim(backfillPickMarker, "%")) {
+			t.Fatalf("the probe's marker %q is not the backfill pick's lock clause:\n%s", backfillPickMarker, backfillLockSQL)
+		}
 		seedPendingBlock(t, pool, "old-shape", time.Hour)
 		defer clearBlocks(t, pool)
 
@@ -253,7 +258,7 @@ func TestBackfillQI3_Integration(t *testing.T) {
 			WHERE embedding IS NULL AND NOT is_archived
 			ORDER BY created_at ASC
 			LIMIT 1
-			FOR UPDATE SKIP LOCKED`).Scan(&id)
+			FOR NO KEY UPDATE SKIP LOCKED`).Scan(&id)
 		if err != nil {
 			t.Fatalf("old-shape pick: %v", err)
 		}

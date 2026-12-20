@@ -401,7 +401,7 @@ func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream
 	}
 
 	// StoreEmbeddingFrom within tx (pgxdb.Execer: pgx.Tx satisfies it too).
-	// Atomic with the FOR UPDATE SKIP LOCKED pick: lock holds until commit.
+	// Atomic with the FOR NO KEY UPDATE SKIP LOCKED pick: lock holds until commit.
 	// Model is the ACTUALLY SERVING backend's role model (served, not the
 	// configured/requested one — W04-1 provenance), as this instance's
 	// snapshot names it. A confirm or rollback that committed before the

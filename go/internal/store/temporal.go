@@ -493,9 +493,9 @@ const temporalReviewGuardSQL = `SELECT ` + temporalReviewVersionCol + ` FROM con
 // RecordEmbedFailureIfUnchanged) neither wait for this transaction nor skip
 // the block because of it, and neither do the pre-read of UpsertBlock and
 // the lock pass of UpsertBlocks since issue #284 (FOR NO KEY UPDATE). FOR
-// UPDATE does, as it did before: the FOR UPDATE SKIP LOCKED picks of the embed
-// arm, the dream and the embed migration skip the block meanwhile; the guard
-// batch picks FOR NO KEY UPDATE SKIP LOCKED (issue #359) and does not. Before, the guard also took the row
+// UPDATE does, as it did before: the FOR UPDATE SKIP LOCKED pick of the dream
+// skips the block meanwhile; the guard batch (issue #359), the embed arm and
+// the embed migration (#751) pick FOR NO KEY UPDATE SKIP LOCKED and do not. Before, the guard also took the row
 // lock FOR NO KEY UPDATE (the UPDATE of content_times) and held it to the
 // commit.
 //

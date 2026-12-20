@@ -42,8 +42,10 @@ func TestMigratePeekSQL_CursorVariants(t *testing.T) {
 
 func TestMigratePickSQL_LocksAndMatchesPeek(t *testing.T) {
 	pick := migratePickSQL(true)
-	if !strings.Contains(pick, "FOR UPDATE SKIP LOCKED") {
-		t.Errorf("pick lacks FOR UPDATE SKIP LOCKED:\n%s", pick)
+	// FOR NO KEY UPDATE: the call archive's key-share lock on the round's
+	// blocks does not wait for the round's commit (#751 point 1).
+	if !strings.Contains(pick, "FOR NO KEY UPDATE SKIP LOCKED") {
+		t.Errorf("pick lacks FOR NO KEY UPDATE SKIP LOCKED:\n%s", pick)
 	}
 	if !strings.Contains(pick, "created_at >= $2") ||
 		!strings.Contains(pick, "f.migration_id = $1::uuid") {

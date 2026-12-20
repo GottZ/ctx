@@ -1236,7 +1236,7 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 //
 // The write is unconditional, so the caller must hold the block's row lock
 // from the read of the embedded text to this write: the scheduler backfill
-// does (its FOR UPDATE SKIP LOCKED pick and this write share one
+// does (its FOR NO KEY UPDATE SKIP LOCKED pick and this write share one
 // transaction), so a title or content change waits for the commit and then
 // marks this vector stale. A caller without the lock writes through
 // StoreEmbeddingIfUnchanged.
