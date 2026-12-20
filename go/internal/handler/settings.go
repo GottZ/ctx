@@ -122,9 +122,9 @@ type settingView struct {
 	Instructions *mcpInstructionsView `json:"instructions,omitempty"`
 	// Refused is set on a key on which a settings row did not take effect in
 	// the caller's generation (config.Config.RowRefused, issue #750): value
-	// and source are then not what the settings hold. On a sensitivity bound
-	// key nothing is sent on it, and a default sensitivity holds credentials,
-	// until it is fixed.
+	// and source are then not what the settings hold. On the scope floor and
+	// the audit floor nothing is sent on it, and a default sensitivity holds
+	// credentials and goes on sending at that level, until it is fixed.
 	Refused *refusedView `json:"refused,omitempty"`
 }
 
@@ -259,11 +259,12 @@ func (h *SettingsHandler) loadOverrideMap(r *http.Request, scopes []string) (map
 // through the reload's path at the caller's write scope, and
 // settings.SettingsUnread. Rows are built only for a refused key.
 //
-// On a MergeMax key the base generation counts as well: its value is every
-// tenant's lower bound, and the folds read it, so a base on which the key is
+// On a MergeMax key the base generation counts as well: the floor folds read
+// its value as every tenant's lower bound, so a base on which the key is
 // refused (a start that did not read the settings) stops the caller's sends
-// on it while the caller's own generation, built from its rows, holds no
-// refusal.
+// on the scope floor and the audit floor while the caller's own generation,
+// built from its rows, holds no refusal (and on the two default
+// sensitivities the values the rows set).
 func (h *SettingsHandler) refusedViewOf(r *http.Request, c *config.Config, key string, rows []store.SettingOverride, rs []string, ws string) *refusedView {
 	var base *config.Config
 	if config.MergesByMax(key) {
@@ -579,7 +580,10 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 // stays free. With the flag the write is logged, and the warning names what
 // takes effect (cand): a tenant's value does not go below the _global value
 // (config.MergeMax, issue #750; heldByGlobalFloor names it), so nothing may
-// have been lowered, and then there is no such warning.
+// have been lowered, and then there is no such warning. In a start that did
+// not read the settings (settings.SettingsUnread) prev holds credentials in
+// place of the value the rows set, and the refusal and the warning say so
+// without naming a row.
 func downgradeGuard(r *http.Request, key, raw string, prev, cand *config.Config, confirmed bool) (warnings []string, refusal string) {
 	curVal, _ := config.RenderValue(prev, key)
 	curSens := backends.Sensitivity(fmt.Sprint(curVal))
@@ -587,7 +591,17 @@ func downgradeGuard(r *http.Request, key, raw string, prev, cand *config.Config,
 	if newSens.Rank() >= curSens.Rank() {
 		return nil, ""
 	}
+	unread := prev.RowRefused(key) && settings.SettingsUnread(prev)
 	if !confirmed {
+		if unread {
+			// A start that did not read the settings (issue #750): the
+			// generation holds credentials in place of whatever the rows set,
+			// which may be credentials as well (the block default's default,
+			// an operator's row); it does not know which.
+			return nil, fmt.Sprintf(
+				"validation: %s: the current value is %s: the settings were not read at start, and this generation holds %s in place of the value the rows set; writing %s can mark new unclassified content as eligible for lower-trust backends once a reload reads the settings — repeat with \"confirm_sensitivity_downgrade\": true",
+				key, curSens, curSens, newSens)
+		}
 		if prev.RowRefused(key) {
 			// The current value is credentials because a settings row on the
 			// key does not take effect (config.MergeMax, issue #750), not
@@ -605,6 +619,10 @@ func downgradeGuard(r *http.Request, key, raw string, prev, cand *config.Config,
 		"request_id", RequestIDFromContext(r.Context()))
 	effVal, _ := config.RenderValue(cand, key)
 	if effSens := backends.Sensitivity(fmt.Sprint(effVal)); effSens.Rank() < curSens.Rank() {
+		if unread {
+			return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed); %s was held in place of the value the rows set, since the settings were not read at start",
+				curSens, effSens, curSens)}, ""
+		}
 		return []string{fmt.Sprintf("sensitivity default lowered %s → %s (confirmed)", curSens, effSens)}, ""
 	}
 	return nil, ""
@@ -698,8 +716,9 @@ func heldByGlobalFloor(key, raw, writeScope string, cand *config.Config) []strin
 // and another row on key in the candidate still does not — on a MergeMax key
 // every row counts, so a valid tenant write beside an unreadable _global row
 // (B4 of the check of #762, issue #750). Said at the write, naming the
-// scopes and never the value: the sends on a sensitivity bound key stand,
-// and a default sensitivity holds credentials, until that row is fixed.
+// scopes and never the value: nothing is sent on the scope floor or the
+// audit floor, and a default sensitivity holds credentials and goes on
+// sending at that level, until that row is fixed.
 func (h *SettingsHandler) refusedRowWarning(r *http.Request, cand *config.Config, key string, rows []store.SettingOverride, rs []string, ws string) []string {
 	if !cand.RowRefused(key) {
 		return nil
@@ -708,9 +727,18 @@ func (h *SettingsHandler) refusedRowWarning(r *http.Request, cand *config.Config
 	if len(scopes) == 0 {
 		return nil
 	}
+	var effect string
+	switch {
+	case key == settings.ScopeFloorKey || key == settings.AuditMinKey:
+		effect = "; nothing is sent on it until that row is fixed"
+	case config.MergesByMax(key):
+		// The two default sensitivities: Build sets the value to
+		// credentials, and what the key governs is still sent at it.
+		effect = "; it holds credentials until that row is fixed, and what it governs still goes to backends that take credentials"
+	}
 	return []string{fmt.Sprintf(
-		"%s: the row at %s does not take effect (a value this binary cannot read) — the value is not the one the settings hold; on a sensitivity key nothing is sent on it and a default sensitivity holds credentials until that row is fixed",
-		key, strings.Join(scopes, ", "))}
+		"%s: the row at %s does not take effect (a value this binary cannot read) — the value is not the one the settings hold%s",
+		key, strings.Join(scopes, ", "), effect)}
 }
 
 // mcpInstructionsEnabledKey is the switch of the MCP instructions.

@@ -82,9 +82,11 @@ type healthResponse struct {
 	SchemaContract string `json:"schema_contract"`
 	// SensitivityFloor is "ok" or "unreadable" (issue #750,
 	// sensitivity_floor_state.go): a _global row on one of the sensitivity
-	// bound keys did not take effect, or the start did not read the settings,
-	// and the sends on it stand for every tenant. Name-free: no key, no scope,
-	// no value; those are in /api/status and the settings API.
+	// bound keys did not take effect, or the start did not read the settings:
+	// the sends on the scope floor and the audit floor stand for every tenant,
+	// a default sensitivity holds credentials where it is refused. Name-free:
+	// no key, no scope, no value; those are in /api/status and the settings
+	// API.
 	SensitivityFloor string `json:"sensitivity_floor"`
 	// Version names the build that answers (FOLGE-X, LOOP Queue 72):
 	// provenance.BuildVersion — the release stamp the image build sets

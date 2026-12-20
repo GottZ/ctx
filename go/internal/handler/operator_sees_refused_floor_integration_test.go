@@ -162,6 +162,11 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 		if !slicesContainsSubstring(put.Warnings, "row at _global does not take effect") {
 			t.Errorf("tenant PUT beside an unreadable _global row warns %q, want the _global row named", put.Warnings)
 		}
+		// On the floor nothing is sent; it holds no level in place of the
+		// row, as a default sensitivity does (#750, after #766).
+		if !slicesContainsSubstring(put.Warnings, "nothing is sent on it") || slicesContainsSubstring(put.Warnings, "holds credentials") {
+			t.Errorf("tenant PUT beside an unreadable _global floor row warns %q; want nothing sent on it, no credentials held", put.Warnings)
+		}
 
 		if st, fl := osHealth(t, f, f.api.cfg); st != "degraded" || fl != "unreadable" {
 			t.Errorf("/health is %s with sensitivity_floor %q, want degraded, unreadable", st, fl)
@@ -205,6 +210,11 @@ func TestOperatorSeesARefusedSensitivityRow(t *testing.T) {
 		}
 		if slicesContainsSubstring(put.Warnings, "stays credentials") {
 			t.Errorf("warnings %q call credentials the _global value; it comes from the refusal", put.Warnings)
+		}
+		// A default sensitivity holds credentials and its sends go on (#750,
+		// after #766): the warning does not say that nothing is sent.
+		if slicesContainsSubstring(put.Warnings, "nothing is sent") || !slicesContainsSubstring(put.Warnings, "holds credentials") {
+			t.Errorf("warnings %q; want the default sensitivity named as holding credentials, not as sending nothing", put.Warnings)
 		}
 	})
 
