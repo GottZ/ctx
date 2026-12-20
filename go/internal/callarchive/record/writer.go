@@ -45,7 +45,7 @@ type row struct {
 	errClass string
 	start    time.Time // this process's clock (Recorder.now); the writer moves it onto the database's (dbClock)
 	dur      time.Duration
-	booked   int64 // bytes of this row on the memory account
+	booked   int64 // the row's own bytes on the memory account (request body, inputs, headers); its copy's are respCap
 }
 
 // enqueue hands a finished attempt to the writer; a full queue drops it
@@ -54,7 +54,8 @@ func (r *Recorder) enqueue(rw *row) {
 	r.mu.Lock()
 	if len(r.queue) >= r.opts.MaxQueue {
 		r.mu.Unlock()
-		r.account.give(rw.booked)
+		r.account.giveRow(rw.booked)
+		r.account.give(int64(rw.respCap))
 		r.cnt.droppedQueue.Add(1)
 		r.warnLoss("call archive: queue full, attempt not recorded", rw.call.Pipeline)
 		return
@@ -145,7 +146,8 @@ func (r *Recorder) process(rw *row) {
 		inZ = r.enc.EncodeAll(rw.call.Inputs, nil)
 	}
 	reqBytes, respBytes := len(rw.req), rw.respLen
-	r.account.give(rw.booked)
+	r.account.giveRow(rw.booked)
+	r.account.give(int64(rw.respCap))
 	rw.req, rw.resp, rw.headers, rw.sent = nil, nil, nil, nil
 
 	// The budget counts what the row holds: the three compressed columns
