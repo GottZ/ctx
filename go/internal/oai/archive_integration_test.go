@@ -164,7 +164,7 @@ func (f *v1Arch) switchOff(t *testing.T, c v1Consumer) {
 // archRow is one row of context_call_archive.
 type archRow struct {
 	callID, groupID, pipeline, wire, path, backend, model string
-	attempt                                               int
+	try                                                   int // the attempt column
 	status                                                int
 	complete                                              bool
 	scopes                                                []string
@@ -187,13 +187,13 @@ func (f *v1Arch) rows(t *testing.T) []archRow {
 	var out []archRow
 	for rows.Next() {
 		var r archRow
-		var attempt, status int16
+		var try, status int16
 		var reqZ, respZ, inZ []byte
-		if err := rows.Scan(&r.callID, &r.groupID, &r.pipeline, &r.wire, &r.path, &r.backend, &r.model, &attempt, &status,
+		if err := rows.Scan(&r.callID, &r.groupID, &r.pipeline, &r.wire, &r.path, &r.backend, &r.model, &try, &status,
 			&r.complete, &r.scopes, &reqZ, &respZ, &inZ, &r.decode, &r.reqHeaders, &r.headers); err != nil {
 			t.Fatal(err)
 		}
-		r.attempt, r.status = int(attempt), int(status)
+		r.try, r.status = int(try), int(status)
 		r.req, r.resp, r.inputs = unzstd(t, reqZ), unzstd(t, respZ), unzstd(t, inZ)
 		out = append(out, r)
 	}
@@ -445,7 +445,7 @@ func TestArchiveGatewayWiresAreByteEqual(t *testing.T) {
 		}
 		r := rows[0]
 		got, sent := c.exchange(t, 0)
-		if r.wire != "openai-chat-raw" || r.path != "/v1/chat/completions" || r.pipeline != "gateway-chat" || r.attempt != 0 ||
+		if r.wire != "openai-chat-raw" || r.path != "/v1/chat/completions" || r.pipeline != "gateway-chat" || r.try != 0 ||
 			r.backend != "gw-chat" || r.model != "MODEL-CANARY" || r.status != 200 || !r.complete {
 			t.Errorf("row %+v", r)
 		}
@@ -550,7 +550,7 @@ func TestArchiveGatewayWiresAreByteEqual(t *testing.T) {
 			recID, _, _ := f.recording(t, f.scoped)
 			for i, r := range rows {
 				got, sent := c.exchange(t, i)
-				if r.wire != p.wire || r.path != p.path || r.pipeline != "gateway-embeddings" || r.attempt != i || r.status != 200 || !r.complete {
+				if r.wire != p.wire || r.path != p.path || r.pipeline != "gateway-embeddings" || r.try != i || r.status != 200 || !r.complete {
 					t.Errorf("row %d: %+v", i, r)
 				}
 				if !bytes.Equal(r.req, got) || !bytes.Equal(r.resp, sent) {
@@ -586,7 +586,7 @@ func TestArchiveGatewayWiresAreByteEqual(t *testing.T) {
 		}
 		for i, r := range rows {
 			got, sent := c.exchange(t, i)
-			if r.wire != "rerank" || r.pipeline != "gateway-rerank" || r.attempt != i || r.status != 200 {
+			if r.wire != "rerank" || r.pipeline != "gateway-rerank" || r.try != i || r.status != 200 {
 				t.Errorf("row %d: %+v", i, r)
 			}
 			if !bytes.Equal(r.req, got) || !bytes.Equal(r.resp, sent) {
@@ -781,7 +781,7 @@ func TestArchiveGatewaySwitchOffDuringARequest(t *testing.T) {
 		go func() { done <- rig.post(t, chatBody("chat")) }()
 		<-entered
 		f.settle(t) // the first attempt's row is in before the switch
-		if rows := f.rows(t); len(rows) != 1 || rows[0].status != http.StatusBadGateway || rows[0].attempt != 0 {
+		if rows := f.rows(t); len(rows) != 1 || rows[0].status != http.StatusBadGateway || rows[0].try != 0 {
 			t.Fatalf("before the switch: rows %+v, want the first attempt's", rows)
 		}
 		f.switchOff(t, f.scoped)
