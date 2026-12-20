@@ -22,3 +22,11 @@ func SetCacheProbeForTest(f func(ctx context.Context, pool *pgxpool.Pool, key []
 func CacheProbeForTest(ctx context.Context, pool *pgxpool.Pool, key []byte, model string) ([]float32, bool) {
 	return cacheProbe(ctx, pool, key, model)
 }
+
+// SetCacheWriteHookForTest installs cacheWriteHook (a step between an embed's
+// answer and its cache write) and returns the restore func.
+func SetCacheWriteHookForTest(h func()) (restore func()) {
+	prev := cacheWriteHook
+	cacheWriteHook = h
+	return func() { cacheWriteHook = prev }
+}

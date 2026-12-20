@@ -234,18 +234,14 @@ func coupledSetOf(p *backends.Pool) coupledSet {
 	out := make(coupledSet, len(rows))
 	for i := range rows {
 		b := &rows[i]
-		if !b.Enabled || disabledBy[b.ID] != "" {
-			continue
-		}
-		if !b.HasRole(backends.RoleEmbed) && !b.HasRole(backends.RoleDreamEmbed) {
-			continue
-		}
 		// Only the operator's _global rows feed the shared embed cache
 		// (embedcache.cacheable), so only they can move the vector space the
 		// cache holds — a tenant-admin creating, toggling or re-hosting its
 		// own embed row must not flush every tenant's cache (GHSA 2026-10-31
-		// §8, the denial-of-service half).
-		if b.Scope != "" && b.Scope != backends.GlobalScope {
+		// §8, the denial-of-service half). The one definition of a feeding
+		// row is backends.FeedsEmbedCache: the embed cache checks the row of
+		// an answer against it too (issue #754).
+		if !backends.FeedsEmbedCache(b, disabledBy) {
 			continue
 		}
 		out[coupledPair{host: b.Host, protocol: string(b.Protocol)}] = struct{}{}

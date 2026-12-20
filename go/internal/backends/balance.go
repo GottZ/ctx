@@ -36,6 +36,11 @@ type RouteMark struct {
 	Cooled  bool
 	SitsOut bool
 	Busy    bool
+
+	// pool is the pool whose chain the row came out of: what the embed
+	// cache checks the row's connection identity against when it caches the
+	// row's answer (Backend.FeedsEmbedCacheNow). nil outside a pool's chain.
+	pool *Pool
 }
 
 // sitsOutAfter reports whether a failure of class c is one about the row's

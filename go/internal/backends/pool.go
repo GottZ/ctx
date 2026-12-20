@@ -791,6 +791,7 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 		// and the busy hint of its last busy answer.
 		eligible[i].Route = marks[eligible[i].ID]
 		eligible[i].Route.Pooled = true
+		eligible[i].Route.pool = p
 	}
 	cooled := func(id string) bool { return marks[id].Cooled }
 	sort.SliceStable(eligible, func(i, j int) bool {
