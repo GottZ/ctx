@@ -185,7 +185,7 @@ var keyDescriptions = map[string]string{ //nolint:gosec // G101-Fehlalarm: Schl√
 	"writes.batch_max_items":                         "Most blocks one all-or-none batch (MCP store_batch, POST /api/store/batch) may write in its single transaction, at most 1000; 0 switches batches off",
 	"pool.default_query_sensitivity":                 "Sensitivity assumed for query text without an explicit classification; decides which backend trust tiers may receive the prompt",
 	"pool.default_block_sensitivity":                 "Sensitivity assigned to new blocks without an explicit classification; decides which backend trust tiers may ever see them",
-	"pool.scope_sensitivity_floor":                   "JSON map of scope to minimum sensitivity; raises the effective sensitivity of blocks in that scope, never lowers it",
+	"pool.scope_sensitivity_floor":                   "JSON map of scope to minimum sensitivity; raises the effective sensitivity of blocks in that scope, never lowers it; the _global map is a lower bound a tenant's map raises per scope but never lowers",
 	"pool.llm_audit_min_sensitivity":                 "Floor under the LLM audit's sensitivity verdict; the classification may rate a block higher than this but never lower",
 	"pool.blob_rate_limit_write":                     "Maximum blob uploads per API key per 60-second window; 0 falls back to the block write limit rather than unlimited",
 	"pool.blob_stage_max_bytes":                      "Largest decoded payload a confirm_writes key may have staged on the MCP blob_store tool; a bigger one is refused by name instead of written direct, and 0 disables blob staging for such keys entirely",

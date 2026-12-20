@@ -191,19 +191,29 @@ func (h *ChatHandler) turnExecutor(ctx context.Context, cfg *config.Config) *cha
 // by the floor the tenant that owns the scope sets, its rows at every one of
 // its scopes folded in (settings.OwnerFloor, the fold the query path applies
 // to its candidates before rerank and synthesis). The result's level raises
-// the session's, and with it the chat chain of the next model call. One
-// statement per tool result with blocks; config.Store's cached generations.
-// A handler without config wiring (unit tests) applies none.
+// the session's, and with it the chat chain of the next model call. The
+// turn's floor is read by callerFloor, as the query path reads its own: a
+// floor row of cfg that did not take effect (issue #758), or the base in
+// cfg's place for a home whose generation did not build, is an error, and the
+// result is credentials, logged at WARN as the query path logs its
+// candidates. Two statements per tool result with blocks; config.Store's
+// cached generations. The tools run on the turn's request context, the one
+// cfg was resolved for. A handler without config wiring (unit tests) applies
+// none.
 func (h *ChatHandler) toolFloor(cfg *config.Config) chat.FloorFunc {
 	if h.cfg == nil {
 		return nil
 	}
 	return func(ctx context.Context, scopes []string) (func(backends.Sensitivity, string) backends.Sensitivity, error) {
-		f, err := settings.OwnerFloor(ctx, h.pool, h.cfg, cfg.Pool.ScopeSensitivityFloor, scopes)
-		if err != nil {
-			return nil, err
+		from, err := callerFloor(ctx, h.cfg, h.pool, cfg, cfg.Pool.ScopeSensitivityFloor)
+		if err == nil {
+			var f config.ScopeFloor
+			if f, err = settings.OwnerFloor(ctx, h.pool, h.cfg, from, scopes); err == nil {
+				return f.Apply, nil
+			}
 		}
-		return f.Apply, nil
+		slog.Warn("chat: sensitivity floors unreadable; the tool result acts as credentials", "error", err)
+		return nil, err
 	}
 }
 

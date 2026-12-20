@@ -243,8 +243,11 @@ func TestToOverridesWarnsWithoutEmbeddingValue(t *testing.T) {
 		row("dream.language", `"pt-br"`),
 		row("digest.mode", `{"oops":"`+pasted+`"}`),
 	}, []string{store.GlobalScope})
-	if len(overrides) != 1 || overrides[0].Key != "dream.language" {
-		t.Fatalf("overrides = %+v, want exactly dream.language", overrides)
+	// digest.mode travels on as a Refused marker (issue #758) without its
+	// value; dream.language is the one override applied.
+	if len(overrides) != 2 || overrides[0] != (config.Override{Key: "digest.mode", Refused: true}) ||
+		overrides[1].Key != "dream.language" || overrides[1].Refused {
+		t.Fatalf("overrides = %+v, want a value-free Refused digest.mode and dream.language", overrides)
 	}
 	if len(issues) != 1 || issues[0].Field != "digest.mode" {
 		t.Fatalf("issues = %+v, want one on digest.mode", issues)

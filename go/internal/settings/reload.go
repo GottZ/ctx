@@ -359,7 +359,17 @@ func poolResolver(ctx context.Context, pool *pgxpool.Pool) (config.SecretResolve
 //     key the candidates are tried in priority DESCENDING; the first whose
 //     ScalarValue succeeds wins; a ScalarValue failure on a higher-priority row
 //     emits a (value-free) WARN and falls through to the next candidate. None
-//     valid ⇒ no override (env/default stays).
+//     valid ⇒ no override (env/default stays). A row read and not used is
+//     passed on as a Refused override (config.Override), so the generation
+//     records that its value on the key is not the row's (Config.RowRefused,
+//     issue #758).
+//
+// A MergeMax key (config.MergesByMax: pool.scope_sensitivity_floor, issue
+// #750) takes no winner: every row of the key becomes an override, lowest
+// precedence first, and config.Build raises each by the next per entry, so a
+// tenant row cannot take a scope below the _global row's level. A row whose
+// value is not a scalar is a WARN and a Refused override, and the others still
+// count.
 //
 // Messages never embed the raw value — a corrupt value on a sensitive key could
 // BE a mistakenly-pasted plaintext secret. Output (overrides and issues) is in
@@ -379,20 +389,48 @@ func toOverrides(rows []store.SettingOverride, scopePriority []string) ([]config
 
 	overrides := make([]config.Override, 0, len(keys))
 	for _, key := range keys {
-		raw, winScope, convIssues, ok := firstValidValue(key, winners[key])
-		issues = append(issues, convIssues...)
-		if ok {
-			// Attribute a tenant-won key to the tenant; a _global-won key keeps
-			// the default SourceSettings (config.Build stamps it on an empty
-			// Source), so the boot/reload _global path stays byte-identical.
-			src := ""
-			if winScope != store.GlobalScope {
-				src = config.SourceTenant
+		if config.MergesByMax(key) {
+			// Every row of the key counts (issue #750): lowest precedence
+			// first, config.Build raises each value by the next.
+			group := winners[key]
+			for i := len(group) - 1; i >= 0; i-- {
+				o, convIssues := readOverride(key, group[i])
+				issues = append(issues, convIssues...)
+				overrides = append(overrides, o)
 			}
-			overrides = append(overrides, config.Override{Key: key, Value: raw, Source: src})
+			continue
+		}
+		raw, winScope, refused, convIssues, ok := firstValidValue(key, winners[key])
+		issues = append(issues, convIssues...)
+		if len(refused) > 0 {
+			overrides = append(overrides, config.Override{Key: key, Refused: true})
+		}
+		if ok {
+			overrides = append(overrides, config.Override{Key: key, Value: raw, Source: sourceOf(winScope)})
 		}
 	}
 	return overrides, issues
+}
+
+// sourceOf attributes a key won at scope: a tenant-won key to the tenant; a
+// _global-won key keeps the default SourceSettings (config.Build stamps it on
+// an empty Source), so the boot/reload _global path stays byte-identical.
+func sourceOf(scope string) string {
+	if scope != store.GlobalScope {
+		return config.SourceTenant
+	}
+	return ""
+}
+
+// readOverride is the override of one row: its scalar value, or a Refused
+// override with a (value-free) WARN when the value is not a scalar.
+func readOverride(key string, row store.SettingOverride) (config.Override, []config.Issue) {
+	val, err := ScalarValue(row.Value)
+	if err != nil {
+		return config.Override{Key: key, Refused: true}, []config.Issue{{Field: key, Severity: config.SeverityWarn,
+			Msg: fmt.Sprintf("%v — override ignored, env/default value stays", err)}}
+	}
+	return config.Override{Key: key, Value: val, Source: sourceOf(row.Scope)}, nil
 }
 
 // mergeOverrideRows runs the global-only gate then groups the surviving rows by
@@ -434,19 +472,21 @@ func mergeOverrideRows(rows []store.SettingOverride, scopePriority []string) (ma
 // firstValidValue picks the first candidate (already sorted priority-descending)
 // whose ScalarValue succeeds; each higher-priority failure emits a value-free
 // WARN and falls through to the next DB tier. It returns the winning row's scope
-// so the caller can attribute the override (06-C2). ok=false ⇒ no override
-// survives.
-func firstValidValue(key string, candidates []store.SettingOverride) (raw, scope string, issues []config.Issue, ok bool) {
+// so the caller can attribute the override (06-C2), and the scopes of the rows
+// it read and could not use (refused: config.Build records the key as
+// refused, issue #758). ok=false ⇒ no override survives.
+func firstValidValue(key string, candidates []store.SettingOverride) (raw, scope string, refused []string, issues []config.Issue, ok bool) {
 	for _, row := range candidates {
 		val, err := ScalarValue(row.Value)
 		if err != nil {
 			issues = append(issues, config.Issue{Field: key, Severity: config.SeverityWarn,
 				Msg: fmt.Sprintf("%v — override ignored, env/default value stays", err)})
+			refused = append(refused, row.Scope)
 			continue
 		}
-		return val, row.Scope, issues, true
+		return val, row.Scope, refused, issues, true
 	}
-	return "", "", issues, false
+	return "", "", refused, issues, false
 }
 
 // ScalarValue unwraps one JSONB scalar: strings unquote, numbers and booleans
