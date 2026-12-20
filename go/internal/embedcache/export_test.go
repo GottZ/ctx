@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // SetCacheProbeForTest swaps the cache fast-path lookup (DB-free negative
@@ -21,4 +23,20 @@ func SetCacheProbeForTest(f func(ctx context.Context, pool *pgxpool.Pool, key []
 // testdb (testdb → store → ... → embedcache would be an import cycle).
 func CacheProbeForTest(ctx context.Context, pool *pgxpool.Pool, key []byte, model string) ([]float32, bool) {
 	return cacheProbe(ctx, pool, key, model)
+}
+
+// SetCacheWriteHookForTest installs cacheWriteHook (a step between an embed's
+// answer and its cache write) and returns the restore func.
+func SetCacheWriteHookForTest(h func()) (restore func()) {
+	prev := cacheWriteHook
+	cacheWriteHook = h
+	return func() { cacheWriteHook = prev }
+}
+
+// SetFeedCheckForTest swaps the check of an answering row after its cache
+// write and returns the restore func.
+func SetFeedCheckForTest(f func(b *backends.Backend) bool) (restore func()) {
+	prev := feedsEmbedCacheNow
+	feedsEmbedCacheNow = f
+	return func() { feedsEmbedCacheNow = prev }
 }

@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -182,6 +183,20 @@ var cacheProbe = func(ctx context.Context, pool *pgxpool.Pool, key []byte, model
 	return cached.Slice(), true
 }
 
+// cacheWriteHook runs between an embed's answer and its cache write: a test
+// seam for a coupled topology change and its flush in that window (issue
+// #754); nil in production.
+var cacheWriteHook func()
+
+// feedsEmbedCacheNow is the check of an answering row after its cache write
+// (Backend.FeedsEmbedCacheNow); a package var as a test seam, so a test can
+// see what the table holds when the check runs.
+var feedsEmbedCacheNow = (*backends.Backend).FeedsEmbedCacheNow
+
+// dropRowTimeout bounds the delete of a cache row whose host the topology no
+// longer has.
+const dropRowTimeout = 5 * time.Second
+
 // PeekByHash is the TOUCH-FREE cache read for the recall_check sampler
 // (design/01 §4.2.2): a plain SELECT, deliberately NOT the cacheProbe
 // UPDATE...RETURNING path above. Two reasons the probe must never touch:
@@ -326,6 +341,10 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 				if len(preview) > previewLen {
 					preview = preview[:previewLen]
 				}
+				key := HashKey(prefix, embed.PrefixFor(&b, b.Model, prefix), text)
+				if cacheWriteHook != nil {
+					cacheWriteHook()
+				}
 				_, _ = pool.Exec(ctx,
 					`INSERT INTO context_embed_cache
 						(text_hash, model, embedding, text_preview)
@@ -333,8 +352,35 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 					ON CONFLICT (text_hash, model) DO UPDATE SET
 						hit_count   = context_embed_cache.hit_count + 1,
 						last_access = now()`,
-					HashKey(prefix, embed.PrefixFor(&b, b.Model, prefix), text), b.Model, pgvector.NewVector(v), preview,
+					key, b.Model, pgvector.NewVector(v), preview,
 				)
+				// The chain may be older than a coupled change of the
+				// topology (a host or protocol moved, a profile ejected the
+				// row) and the flush that change brought (issue #754): a
+				// dream keyword loop walks one chain for a whole block, a
+				// query embed one for its request. Checked AFTER the write
+				// has committed, against the pool's current snapshot: a
+				// snapshot read here that does not have the change yet is
+				// replaced, and flushed after, only once this row is
+				// committed, so the flush removes it; a snapshot that has it
+				// shows the row's host gone, and the row is dropped here. A
+				// row under the same key that another embed wrote goes too:
+				// one miss more, never a vector of a host the cache no
+				// longer holds.
+				// The delete runs on a context of its own: the caller's may
+				// end right after the write committed (a client that went
+				// away), and the row would stay for good, since every hit
+				// refreshes last_access.
+				if !feedsEmbedCacheNow(&b) {
+					dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropRowTimeout)
+					_, derr := pool.Exec(dctx,
+						`DELETE FROM context_embed_cache WHERE text_hash = $1 AND model = $2`, key, b.Model)
+					cancel()
+					if derr != nil {
+						slog.Warn("embedcache: dropping the row of a host the topology no longer has failed — its vector stays until the next coupled flush",
+							"backend", b.Name, "model", b.Model, "error", derr)
+					}
+				}
 			}
 			return v, &chain[i], attempts, true, nil
 		}

@@ -103,6 +103,18 @@ type TenantOverlay func(ctx context.Context, base *Config, tenantScope string) (
 // tenantSlot is one scope's place in the tenant cache. id is unique in the
 // store; inval counts the scope's invalidations (InvalidateTenant); entry is
 // the generation last built for it, nil after an invalidation.
+//
+// A slot lives in the map only while its scope has a generation or a build
+// on the way to one (issue #754). InvalidateTenant takes the slot out of the
+// map, and a build that caches nothing (failed, declined or panicked) takes
+// its slot out when no generation is in it: the map holds no slot for a
+// scope that has none, however many scopes are invalidated or fail between
+// two Replaces. A build overtaken by an invalidation stores into a slot no
+// later read finds, so it cannot displace the generation a later read
+// built. The next read of the scope adds a fresh slot with a new id. Only a
+// read that found the old slot before it went out (a read that overlapped
+// the invalidation) can still look into it; it sees the count moved and
+// rebuilds rather than take what an overtaken build stored there.
 type tenantSlot struct {
 	id    uint64
 	inval atomic.Uint64
@@ -294,14 +306,27 @@ func (s *Store) cached(base *Config, tenantScope string) (cfg *Config, resolved,
 	}
 	gen := s.baseGen.Load()
 	if v, ok := s.tenants.Load().Load(tenantScope); ok {
-		sl := v.(*tenantSlot)
-		if e := sl.entry.Load(); e != nil && e.gen == gen && e.inval == sl.inval.Load() {
-			return e.cfg, true, true // hit: current generation
+		if cfg := v.(*tenantSlot).current(gen); cfg != nil {
+			return cfg, true, true // hit: current generation
 		}
 		// none, or stale (a Replace or an invalidation overtook it): rebuild
 	}
 	return nil, false, false
 }
+
+// current answers the slot's generation while its stamps hold under gen, and
+// nil when there is none or a Replace or an invalidation overtook it.
+func (sl *tenantSlot) current(gen uint64) *Config {
+	if e := sl.entry.Load(); e != nil && e.gen == gen && e.inval == sl.inval.Load() {
+		return e.cfg
+	}
+	return nil
+}
+
+// publishHook runs in a build between its check of the stamps and its store
+// of the entry: a test seam for an invalidation or a Replace in that window
+// (issue #754); nil in production.
+var publishHook func(tenantScope string)
 
 func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Config, bool) {
 	base := s.p.Load()
@@ -320,7 +345,20 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 	// before the overlay reads the rows: InvalidateTenant runs after the write
 	// committed, so a build that read the count it left reads the written
 	// rows, and one that read an older count is stamped older.
-	sl := s.slot(s.tenants.Load(), tenantScope)
+	m := s.tenants.Load()
+	sl := s.slot(m, tenantScope)
+	// A build that leaves no generation in its slot (it failed, was declined,
+	// panicked, or was overtaken) does not keep the slot it added: with no
+	// generation in it, the slot goes out of the map (tenantSlot), and the
+	// next read adds a fresh one. An overtaken build's slot is out of the map
+	// already or in a map a Replace swapped out; then this does nothing. A
+	// read that took the slot just before shares its flight or builds into
+	// it, and the read after that builds once more.
+	defer func() {
+		if sl.entry.Load() == nil {
+			m.CompareAndDelete(tenantScope, sl)
+		}
+	}()
 	g := s.baseGen.Load()
 	b := s.p.Load()
 	k := sl.inval.Load()
@@ -336,13 +374,18 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 			return nil, nil // overlay declined a generation; caller falls back to base
 		}
 		// Published only while no Replace or invalidation has overtaken the
-		// build. One that lands between this check and the store leaves an
-		// entry with an older stamp, which no read serves (cached); if a newer
-		// build published meanwhile, the next read builds once more. The
-		// generation answers the callers of this flight either way: each of
-		// them took this slot and read these stamps, so each started before
-		// what overtook it.
+		// build. One that lands between this check and the store has taken
+		// the slot out of the map (InvalidateTenant) or swapped the map
+		// (Replace) before the store: the entry lands where no later read
+		// looks, so it cannot displace a newer build's generation (issue
+		// #754), and it keeps the stamps the build started from, which a read
+		// that found the slot before rejects (cached). The generation answers
+		// the callers of this flight either way: each of them took this slot
+		// and read these stamps, so each started before what overtook it.
 		if s.baseGen.Load() == g && sl.inval.Load() == k {
+			if publishHook != nil {
+				publishHook(tenantScope)
+			}
 			sl.entry.Store(&tenantEntry{cfg: cfg, gen: g, inval: k})
 		}
 		return cfg, nil
@@ -358,12 +401,16 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 // InvalidateTenant drops exactly one tenant generation; the next
 // SnapshotForRequest/SnapshotForTenant for that scope rebuilds it lazily.
 // Called by the NOTIFY listener dispatch on a tenant-scope settings write,
-// after the write committed. It counts the invalidation in the scope's slot,
-// so a build that read the rows before the write is not served after it
-// (tenantEntry). A scope without a slot has no generation and no build that
-// has read its stamps; the next build reads the rows after this call.
+// after the write committed. It takes the scope's slot out of the map, then
+// counts the invalidation in it: a build that read the rows before the write
+// stores into a slot no later read finds, and a read that found the slot
+// before sees the count moved past the build's stamp (tenantEntry). The
+// slot goes rather than stays empty, so the map does not grow with every
+// scope invalidated between two Replaces (issue #754). A scope without a slot
+// has no generation and no build that has read its stamps; the next build
+// reads the rows after this call.
 func (s *Store) InvalidateTenant(tenantScope string) {
-	if v, ok := s.tenants.Load().Load(tenantScope); ok {
+	if v, ok := s.tenants.Load().LoadAndDelete(tenantScope); ok {
 		sl := v.(*tenantSlot)
 		sl.inval.Add(1)
 		sl.entry.Store(nil)

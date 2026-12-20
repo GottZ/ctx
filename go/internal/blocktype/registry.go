@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,16 +57,24 @@ type Registry struct {
 	// rejected on the first read.
 	baseGen atomic.Uint64
 
-	// tenants maps tenantScope -> *tenantEntry behind an atomic.Pointer so a
+	// tenants maps tenantScope -> *tenantSlot behind an atomic.Pointer so a
 	// Reload can wipe the whole cache with a single O(1) pointer swap (a fresh
 	// empty map) without racing concurrent readers.
 	tenants atomic.Pointer[sync.Map]
 
-	// flight deduplicates concurrent MISS builds of the same tenantScope. A base
-	// Reload wipes the cache; under load every active tenant would otherwise run
-	// a full buildTenantSet per concurrent request (LoadOrStore dedups storage,
-	// not computation).
+	// flight deduplicates concurrent MISS builds of one tenant generation. A
+	// base Reload wipes the cache; under load every active tenant would
+	// otherwise run a full buildTenantSet per concurrent request (LoadOrStore
+	// dedups storage, not computation). A build is keyed by its tenant's slot
+	// AND the stamps it starts from (flightKey): a read that starts after a
+	// Reload or an InvalidateTenant starts a build of its own instead of
+	// joining one that read the rows before them (issue #754).
 	flight singleflight.Group
+
+	// slotSeq numbers the tenant slots, so a flight key names one slot: a
+	// Reload swaps in a new map, and an invalidation takes a slot out, and a
+	// slot added after either must not share a build with the one before.
+	slotSeq atomic.Uint64
 
 	// pool is the connection pool used for lazy per-tenant overlay builds. It is
 	// stored on the first Reload (Boot) and read atomically thereafter; nil (the
@@ -89,12 +98,60 @@ type Registry struct {
 	retryOnce sync.Once
 }
 
-// tenantEntry is a cached tenant generation stamped with the baseGen it derived
-// from, so a stale generation (built against a since-reloaded base) is detected
-// and rebuilt rather than served (config.Store.tenantEntry twin).
+// tenantSlot is one tenant's place in the tenant cache (config.Store's
+// tenantSlot twin). id is unique in the registry; inval counts the tenant's
+// invalidations; entry is the set last built for it.
+//
+// A slot lives in the map only while its tenant has a set or a build on the
+// way to one. InvalidateTenant takes the slot out of the map, and a build that
+// fails or panics takes its own slot out while no set is in it, so the map
+// holds no slot for a tenant without a set. A build overtaken by an
+// invalidation stores into a slot no later read finds; only a read that
+// found the slot before it went out (one that overlapped the invalidation)
+// can still look into it, and it sees the count moved and rebuilds.
+type tenantSlot struct {
+	id    uint64
+	inval atomic.Uint64
+	entry atomic.Pointer[tenantEntry]
+}
+
+// tenantEntry is a cached tenant set stamped with what its build read before
+// it read the tenant's rows: the baseGen and the slot's inval. It is current
+// while both still hold. A build that a Reload or a type write of the tenant
+// (through InvalidateTenant) overtook carries an older stamp, so it is
+// rebuilt rather than served. The entry used to carry the baseGen alone, and
+// InvalidateTenant only deleted it: a build that read the rows before the
+// write stored its set after the delete with a baseGen that was still
+// current, and it answered every read until the next invalidation of the
+// tenant or the next Reload (issue #754, the cache config.Store had before
+// #752).
 type tenantEntry struct {
-	set *Set
-	gen uint64
+	set   *Set
+	gen   uint64
+	inval uint64
+}
+
+// current answers the slot's set while its stamps hold under gen, and nil
+// when there is none or a Reload or an invalidation overtook it.
+func (sl *tenantSlot) current(gen uint64) *Set {
+	if e := sl.entry.Load(); e != nil && e.gen == gen && e.inval == sl.inval.Load() {
+		return e.set
+	}
+	return nil
+}
+
+// slot returns tenantScope's slot in m, adding an empty one.
+func (r *Registry) slot(m *sync.Map, tenantScope string) *tenantSlot {
+	if v, ok := m.Load(tenantScope); ok {
+		return v.(*tenantSlot)
+	}
+	v, _ := m.LoadOrStore(tenantScope, &tenantSlot{id: r.slotSeq.Add(1)})
+	return v.(*tenantSlot)
+}
+
+// flightKey names a build by its slot and the stamps it starts from.
+func flightKey(sl *tenantSlot, gen, inval uint64) string {
+	return strconv.FormatUint(sl.id, 10) + "/" + strconv.FormatUint(gen, 10) + "/" + strconv.FormatUint(inval, 10)
 }
 
 // requestScopeHook extracts the authenticated tenant scope from a request
@@ -165,32 +222,56 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 		return base
 	}
 	gen := r.baseGen.Load()
-	m := r.tenants.Load()
-	if v, ok := m.Load(tenantScope); ok {
-		if e := v.(*tenantEntry); e.gen == gen {
-			return e.set // hit: one atomic load, current generation
+	if v, ok := r.tenants.Load().Load(tenantScope); ok {
+		if set := v.(*tenantSlot).current(gen); set != nil {
+			return set // hit: current generation
 		}
-		// stale (base advanced under it): fall through to rebuild
+		// none, or stale (a Reload or an invalidation overtook it): rebuild
 	}
-	res, err, _ := r.flight.Do(tenantScope, func() (any, error) {
-		// Read baseGen BEFORE the base pointer: Reload publishes the new base and
-		// only THEN bumps baseGen, so a build that observed the new base can never
-		// carry a stamp that still looks current. The worst case is a build that
-		// read gen=N and base=N+1's value — it stamps N and is rebuilt, never
-		// served stale.
-		g := r.baseGen.Load()
-		b := r.base.Load()
-		p := r.pool.Load()
-		if v, ok := r.tenants.Load().Load(tenantScope); ok {
-			if e := v.(*tenantEntry); e.gen == g {
-				return e.set, nil // another flight built it while we queued
-			}
+	// The slot first, then the stamps, all before the build reads anything
+	// (config.Store.snapshotForScope, same order and reasons). The slot first:
+	// Reload swaps the map last, so a build whose slot is in the current map
+	// reads a baseGen and a base at least as new as the ones that map came
+	// with. baseGen BEFORE the base pointer: Reload publishes the new base and
+	// only THEN bumps baseGen, so a build that observed the new base can never
+	// carry a stamp that still looks current. The slot's inval before the
+	// build reads the rows: InvalidateTenant runs after the write committed,
+	// so a build that read the count it left reads the written rows.
+	m := r.tenants.Load()
+	sl := r.slot(m, tenantScope)
+	// A build that leaves no set in its slot (it failed, panicked or was
+	// overtaken) does not keep the slot it added (tenantSlot); an overtaken
+	// build's slot is out of the map already or in a map a Reload swapped
+	// out, and then this does nothing.
+	defer func() {
+		if sl.entry.Load() == nil {
+			m.CompareAndDelete(tenantScope, sl)
 		}
-		set, err := r.buildTenantSet(ctx, b, p, tenantScope)
+	}()
+	g := r.baseGen.Load()
+	b := r.base.Load()
+	k := sl.inval.Load()
+	res, err, _ := r.flight.Do(flightKey(sl, g, k), func() (any, error) {
+		if e := sl.entry.Load(); e != nil && e.gen == g && e.inval == k {
+			return e.set, nil // another flight built it while we queued
+		}
+		set, err := buildTenant(r, ctx, b, pool, tenantScope)
 		if err != nil {
 			return nil, err
 		}
-		r.tenants.Load().Store(tenantScope, &tenantEntry{set: set, gen: g})
+		// Published only while no Reload or invalidation has overtaken the
+		// build. One that lands between this check and the store has swapped
+		// the map or taken the slot out of it: the entry lands where no later
+		// read looks and keeps the stamps the build started from. The set
+		// answers the callers of this flight either way: each of them took
+		// this slot and read these stamps, so each started before what
+		// overtook it.
+		if r.baseGen.Load() == g && sl.inval.Load() == k {
+			if publishHook != nil {
+				publishHook(tenantScope)
+			}
+			sl.entry.Store(&tenantEntry{set: set, gen: g, inval: k})
+		}
 		return set, nil
 	})
 	// Fail-safe, self-healing: a build error yields the base generation and is
@@ -207,6 +288,16 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 	}
 	return res.(*Set)
 }
+
+// buildTenant is the build of a tenant's set; a package var as a test seam
+// (the cache's own tests build without a database). buildTenantSet in
+// production.
+var buildTenant = (*Registry).buildTenantSet
+
+// publishHook runs in a build between its check of the stamps and its store
+// of the entry: a test seam for an invalidation or a Reload in that window
+// (issue #754); nil in production.
+var publishHook func(tenantScope string)
 
 // thresholdsModelCol reads a registry row's stamp: the embedding model its
 // guard thresholds were set under (metadata.embed_model, migration 202;
@@ -354,10 +445,22 @@ func warnUntrustedDropped(p Policy, compiled map[string]Policy) {
 // InvalidateTenant drops exactly one tenant's cached generation; the next
 // SnapshotForRequest/SnapshotForTenant for that scope rebuilds it lazily. Called
 // by the NOTIFY listener dispatch on a tenant-scope registry write
-// (events/listener.go — the branch wired since T3).
+// (events/listener.go — the branch wired since T3), after the write committed.
+// It takes the tenant's slot out of the map, then counts the invalidation in
+// it: a build that read the rows before the write stores into a slot no later
+// read finds, and a read that found the slot before sees the count moved past
+// the build's stamp (tenantEntry). A tenant without a slot has no set and no
+// build that has read its stamps; the next build reads the rows after this
+// call.
 func (r *Registry) InvalidateTenant(scope string) {
-	if m := r.tenants.Load(); m != nil {
-		m.Delete(scope)
+	m := r.tenants.Load()
+	if m == nil {
+		return
+	}
+	if v, ok := m.LoadAndDelete(scope); ok {
+		sl := v.(*tenantSlot)
+		sl.inval.Add(1)
+		sl.entry.Store(nil)
 	}
 }
 
@@ -504,20 +607,24 @@ func (r *Registry) Reload(ctx context.Context, pool *pgxpool.Pool) error {
 		return err
 	}
 
-	// Publish the new base, THEN bump the generation, THEN wipe the tenant cache
-	// (config.Store.Replace order): every tenant generation derives from the
-	// base, so a new base makes all derivations stale. The wipe is O(1) (pointer
-	// swap to a fresh map); rebuilds happen lazily on the next per-tenant access.
-	// The gen bump AFTER the base swap upholds the read-order invariant in
-	// snapshotForScope (read gen before base).
-	r.base.Store(set)
-	r.baseGen.Add(1)
-	r.tenants.Store(&sync.Map{})
+	r.publishBase(set)
 	if r.degraded.Swap(false) {
 		slog.Info("blocktype: registry healed — DB config active, degraded state cleared")
 	}
 	r.sweepOrphans(ctx, pool, set)
 	return nil
+}
+
+// publishBase publishes a new base, THEN bumps the generation, THEN wipes the
+// tenant cache (config.Store.Replace order): every tenant generation derives
+// from the base, so a new base makes all derivations stale. The wipe is O(1)
+// (pointer swap to a fresh map); rebuilds happen lazily on the next
+// per-tenant access. The gen bump AFTER the base swap upholds the read-order
+// invariant in snapshotForScope (read gen before base).
+func (r *Registry) publishBase(set *Set) {
+	r.base.Store(set)
+	r.baseGen.Add(1)
+	r.tenants.Store(&sync.Map{})
 }
 
 // sweepOrphans WARNs for every type_name on context_blocks that the freshly
