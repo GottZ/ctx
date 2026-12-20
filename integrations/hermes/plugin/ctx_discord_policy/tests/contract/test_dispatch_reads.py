@@ -240,7 +240,7 @@ def _held_elsewhere(path: Path) -> subprocess.Popen:
 
 
 @pytest.mark.parametrize("kind", ["fifo", "dev-zero", "oversize", "held"])
-def test_the_look_names_each_file_of_a_members_dispatch_spoiled(dispatched, kind):
+def test_the_look_names_each_file_of_a_members_dispatch_spoiled(dispatched, monkeypatch, kind):
     """At every file the dispatch touched, a FIFO (an open for reading or writing waits for the other end: the
     dispatch hangs, on the event loop for the gateway's own files); at every file it read, a link to /dev/zero (read
     without end) and, where it read the file whole, one larger than every bound; at every file it locked without a time
@@ -253,6 +253,7 @@ def test_the_look_names_each_file_of_a_members_dispatch_spoiled(dispatched, kind
     if kind == "dev-zero" and not os.path.exists("/dev/zero"):
         pytest.skip("no /dev/zero")
     held = getattr(hermes_api, "HELD", "held by another process")
+    monkeypatch.setattr(hermes_api, "HELD_AFTER_OTHER", 2.0, raising=False)  # how long it must last: test_registry_lock
     places = {"fifo": _touched(found), "dev-zero": found["opened"], "oversize": found["opened"],
               "held": found["locked"]}[kind]
     missed = []

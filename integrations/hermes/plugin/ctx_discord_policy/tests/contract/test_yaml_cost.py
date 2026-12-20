@@ -420,3 +420,32 @@ def test_red_the_dotenv_the_look_passes_costs_hermes_resolver_little(api, tmp_pa
     assert best <= 0.1, (count, round(best, 3))
     (home / ".env").write_text(lines + f"B={value}\n", encoding="utf-8")
     assert api.home_unreadable(home), "one line more passes"
+
+
+# Every character Python's str.splitlines ends a line at, and CR LF.
+_LINE_ENDS = {"LF": "\n", "CR": "\r", "CRLF": "\r\n", "VT": "\x0b", "FF": "\x0c", "FS": "\x1c", "GS": "\x1d",
+              "RS": "\x1e", "NEL": "\x85", "LS": "\u2028", "PS": "\u2029"}
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+@pytest.mark.parametrize("end", list(_LINE_ENDS))
+def test_red_a_dotenv_of_more_lines_than_the_look_lets_hermes_parse_is_named_whatever_ends_them(api, tmp_path, end,
+                                                                                                 encoding):
+    """The second review of 4.2.6 (NB2, executed on main, 1.0.6 and 0.23.2): Hermes' parser ends a ``.env`` line at CR
+    too, and 500 000 bare names in a mebibyte of CR lines passed the look (it counted LF bytes) and took the check
+    158.6 s. For each character that can end a line, a ``.env`` of one more bare name than ``HOME_ENV_LINES``, each
+    ended by it: where Hermes' own reading (its decoder and its parser) takes more lines than that, the look names the
+    file. Red before: the CR forms passed."""
+    home = tmp_path / "members"
+    home.mkdir()
+    path = home / ".env"
+    path.write_bytes((("A" + _LINE_ENDS[end]) * (api.HOME_ENV_LINES + 1)).encode(encoding))
+    try:
+        from hermes_cli.dotenv_parser import parse_dotenv_file
+    except ImportError:                              # 0.23.2
+        from hermes_cli.env_loader import _parse_dotenv_file as parse_dotenv_file
+    bindings = len(parse_dotenv_file(path))
+    if bindings <= api.HOME_ENV_LINES:
+        assert bindings <= 1, (end, bindings)        # no line end for Hermes: one statement, or none
+        return
+    assert api._dotenv_grows(home) == [(path, api.ENV_NAMES)], (end, bindings)

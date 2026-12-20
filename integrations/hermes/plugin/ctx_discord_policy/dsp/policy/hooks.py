@@ -221,10 +221,31 @@ def check_inputs(name: str, root: Any) -> Any:
         # its folders that is no regular file or folder, so a FIFO, a device or a link put there is seen by the next
         # message, and a folder that can no longer be listed; not the regular files, which Hermes writes in members'
         # turns (one grown in place is seen within CHECK_TTL). Those at the top of the home change the home's own
-        # signature when one is added, replaced or renamed.
-        tuple(_entry_kinds(home / name) for name in hermes_api.STATE_FOLDERS),
+        # signature when one is added, replaced or renamed. A folder whose entries grow with the use of the profile
+        # (``hermes_api.GROWN_FOLDERS``: request dumps) is not listed here, so a message costs the same in a profile's
+        # first week and after a year: its own kind and mode, and the kind of each file of STATE_FILES in it.
+        tuple(_entry_kinds(home / name) for name in hermes_api.STATE_FOLDERS if name not in hermes_api.GROWN_FOLDERS),
+        tuple(_kind(home / name) for name in hermes_api.GROWN_FOLDERS),
+        tuple(_kind(home / name) for name in hermes_api.STATE_FILES if name.split("/")[0] in hermes_api.GROWN_FOLDERS),
         tuple(_stat(home / name) for name in hermes_api.STATE_FILES if "/" not in name),
     )
+
+
+def _kind(path: Any) -> Any:
+    """``(kind, mode, kind with links followed)`` of ``path``, None where it is missing, the error's name where it
+    cannot be looked at: what tells a FIFO, a device or a link put in its place, or a folder made unlistable, and not a
+    file rewritten (Hermes rewrites its own state at every turn)."""
+    try:
+        own = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        return type(exc).__name__
+    try:
+        followed: Any = stat.S_IFMT(os.stat(path).st_mode)
+    except OSError as exc:
+        followed = type(exc).__name__
+    return stat.S_IFMT(own.st_mode), stat.S_IMODE(own.st_mode), followed
 
 
 def _entry_kinds(folder: Any) -> tuple:
@@ -246,7 +267,10 @@ def _entry_kinds(folder: Any) -> tuple:
                     break
                 path = os.path.join(folder, entry.name)
                 try:
-                    own = stat.S_IFMT(os.lstat(path).st_mode)
+                    # what the listing tells, without a call of its own for a regular file or a folder
+                    if entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False):
+                        continue
+                    own = stat.S_IFMT(entry.stat(follow_symlinks=False).st_mode)
                 except OSError as exc:
                     out.append((entry.name, type(exc).__name__))
                     continue

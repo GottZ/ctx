@@ -125,6 +125,11 @@ sys.addaudithook(_hook)
 answers: list = []
 sent: list = []
 error = None
+# ``DISPATCH_TEXTS`` (texts apart by \x1f): the messages of one member in place of the two above, each a message of its
+# own (no reply to the bot), each given up to 120 s; one that raises or does not end is recorded and the next runs
+# (``tests/contract/test_command_reads.py``: the commands an operator may let members run)
+TEXTS = [text for text in os.environ.get("DISPATCH_TEXTS", "").split("\x1f") if text]
+failures: list = []
 
 
 def _hermes_objects():
@@ -198,7 +203,7 @@ async def _dispatch() -> None:
     runner, adapter, d, captured = _hermes_objects()
     world = SimpleNamespace(d=d)
     previous = None
-    for number, text in enumerate(("hello there", "and one more thing")):
+    for number, text in enumerate(TEXTS or ("hello there", "and one more thing")):
         msg = message(world, d.member, d.channel, 700 + number, text)
         admitted, role = adapter._discord_message_admission(msg, claim=True)
         if not admitted:
@@ -208,6 +213,19 @@ async def _dispatch() -> None:
         if len(captured) != before + 1:
             raise RuntimeError("the adapter dispatched no event")
         event = captured[-1]
+        if TEXTS:
+            try:
+                answer = await asyncio.wait_for(adapter._message_handler(event), timeout=120)
+                answers.append(None if answer is None else str(answer)[:300])
+            except BaseException as exc:  # noqa: BLE001 -- recorded; the next command runs
+                failures.append(f"{text!r}: {type(exc).__name__}: {exc}"[:300])
+                answers.append(None)
+            for _ in range(20):
+                pending = [task for task in asyncio.all_tasks() if task is not asyncio.current_task() and not task.done()]
+                if not pending:
+                    break
+                await asyncio.wait(pending, timeout=0.25)
+            continue
         if previous is not None:
             # plumbing (by hand): a reply to the bot's answer, as the adapter sets it from Discord's reference
             event.reply_to_message_id = previous
@@ -243,7 +261,8 @@ if error is None and not any(answers) and not sent:
     except Exception as exc:  # noqa: BLE001 -- a diagnosis only
         print("no diagnosis:", type(exc).__name__, exc, file=sys.stderr)
 data = {key: sorted(value) for key, value in seen.items()}
-data.update(answers=answers, sent=len(sent), error=error, threads=[t.name for t in threading.enumerate()][:20])
+data.update(answers=answers, sent=len(sent), error=error, failures=failures,
+            threads=[t.name for t in threading.enumerate()][:20])
 out_path.write_text(json.dumps(data, indent=1), encoding="utf-8")
 print("ok", len(data["opened"]), len(data["written"]), len(data["locked"]), flush=True)
 os._exit(0)

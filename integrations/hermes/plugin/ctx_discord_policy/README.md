@@ -141,8 +141,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
   each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
   link makes counted), `plugins/`, `weixin/accounts/`, the top of the home, its YAML folders, `backups/config/`,
-  `cache/` and `pending_messages/` together (and more than 100 000 entries in the other folders of Hermes' state the
-  check sweeps, below, together), folders more than 32 deep or a loop of links under
+  `cache/` and `pending_messages/` together (and more than a million entries in the other folders of Hermes' state
+  the check sweeps, below, together), folders more than 32 deep or a loop of links under
   `skills/`, a file Hermes reads whole that is larger than 1 MiB, a link from one into `/proc`, `/sys` or `/dev`, such
   files over 32 MiB together, and YAML
   (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter, and the YAML Hermes reads in every routed turn:
@@ -176,18 +176,24 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   the bot's sent messages (`state/rich_sent_index.json`, at a member's reply to the bot), the salt of its log
   (`log_hash_salt`), the pause sentinel (`ESTOP`), the notices of plugins that left its core
   (`cache/left-core-notices.jsonl`), the legacy session index, the Nous provider's rate-limit state and the messages
-  it keeps when its session database fails (`pending_messages/`); the models.dev registry and the plugin catalog may
-  hold up to 16 MiB each (Hermes keeps them at a few MB), the others 1 MiB. Any entry at the top of the home, in
-  `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/`, `telemetry/shared_metrics/`, `runtime/`, `state/`,
-  `backups/config/`, `sessions/`, `pending_messages/` or `rate_limits/` that is a FIFO or a device, or a link into
+  it keeps when its session database fails (`pending_messages/`), and what the commands an operator may let members
+  run read (`/suggestions`: `cron/suggestions.json`, `/memory`: `memories/MEMORY.md`, `memories/USER.md` and the
+  records of `pending/memory/`, `/skills`: those of `pending/skills/`, `/status`: the egress proxy's
+  `proxy/iron-proxy.pid` and `proxy/mappings.json`, `/debug`: `pastes/pending.json`); the models.dev registry and the
+  plugin catalog may hold up to 16 MiB each (Hermes keeps them at a few MB), the others 1 MiB. Any entry at the top of
+  the home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/`, `telemetry/shared_metrics/`, `runtime/`, `state/`,
+  `backups/config/`, `sessions/`, `pending_messages/`, `rate_limits/`, `cron/`, `memories/`, `pending/memory/`,
+  `pending/skills/`, `pastes/` or `proxy/` that is a FIFO or a device, or a link into
   `/proc`, `/sys` or `/dev`, is a finding whatever its name (a socket is not: an open of one fails at once; Hermes
   opens files there for reading and for writing): the rule is the folder, and a contract test records every folder in
   which the gateway opens, writes or locks a file while it dispatches a member's message, on Hermes' own dispatch
   path, and fails on one the check does not sweep. So is one of those folders, or a YAML folder of the home, that the
-  gateway's user cannot list (Hermes opens files in it by their names), a lock another process holds on the registry
-  of active sessions (`runtime/active_sessions.lock`: the gateway waits for it without a time limit, on its event
-  loop; asked at the check and again at every member's message), and a lease another process holds on a file Hermes
-  reads whole (an open waits 45 s for it). The
+  gateway's user cannot list (Hermes opens files in it by their names), a lock a process other than the gateway keeps
+  on the registry of active sessions (`runtime/active_sessions.lock`: the gateway waits for it without a time limit,
+  on its event loop; asked at the check and again at every member's message, and named once it has stayed held 5 s,
+  or 30 s where the kernel's list of locks names no holder; the gateway's own hold, which it takes at every turn, is
+  never a finding), and a lease another process holds on a
+  file Hermes reads whole (an open waits 45 s for it). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
   profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
@@ -722,26 +728,37 @@ then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 after every update. A member profile that passed under 4.2.5 fails only where
 
 1. an entry at the top of its home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/`,
-   `telemetry/shared_metrics/`, `runtime/`, `state/`, `backups/config/`, `sessions/`, `pending_messages/` or
-   `rate_limits/` is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev` (Hermes opens files there in a
-   member's dispatch and turn without looking at what they are): remove it; or one of those folders, or `skins/`,
+   `telemetry/shared_metrics/`, `runtime/`, `state/`, `backups/config/`, `sessions/`, `pending_messages/`,
+   `rate_limits/`, `cron/`, `memories/`, `pending/memory/`, `pending/skills/`, `pastes/` or `proxy/` is a FIFO or a
+   device, or a link into `/proc`, `/sys` or `/dev` (Hermes opens files there in a member's dispatch and turn, and in
+   the commands an operator may let members run, without looking at what they are): remove it; or one of those
+   folders, or `skins/`,
    `locales/`, `status_phrases/` or `proxy/`, cannot be listed by the gateway's user: let it list the folder; or
-   another process holds the lock of `runtime/active_sessions.lock`, or a lease on a file Hermes reads: end that
-   process;
+   a process other than the gateway has kept the lock of `runtime/active_sessions.lock` for 5 s (30 s where the
+   kernel's list of locks names no holder), or holds a lease on
+   a file Hermes reads: end that process (`fuser -v runtime/active_sessions.lock` in the profile's home names it); or
+   those folders hold more than a million entries together: remove old entries (the request dumps Hermes writes to
+   `sessions/` at every failed model call, `request_dump_*.json`, and keeps unless `sessions.auto_prune` is on; old
+   session transcripts, rotated logs);
 2. a file of Hermes' own state it reads whole in a member's dispatch or turn is too large: `models_dev_cache.json` or
    `cache/plugin-catalog.json` above 16 MiB, or `.managed`, `models_dev_cache.etag`, `plugins/.install-metadata.json`,
    a file of `bot-desktop/` Hermes reads (`launcher.pid`, `lease.json`, `sandbox.json`), `runtime/active_sessions.json`,
    `state/rich_sent_index.json`, `log_hash_salt`, `ESTOP`, `cache/left-core-notices.jsonl`, `sessions/sessions.json`,
-   `rate_limits/nous.json`, `skills/SKILL.md`, a file of `pending_messages/`, any other `*.json` at the top of the
-   home or any other file in `cache/` (but a `*.jsonl` or `*.log`) above 1 MiB, or all the files Hermes reads whole
-   above 32 MiB together: remove it (Hermes fetches its caches again);
+   `rate_limits/nous.json`, `skills/SKILL.md`, `cron/suggestions.json`, `memories/MEMORY.md`, `memories/USER.md`, a
+   record of `pending/memory/` or `pending/skills/`, `proxy/iron-proxy.pid`, `proxy/mappings.json`,
+   `pastes/pending.json`, any other `*.json` at the top of the home or any other file in `cache/` (but a `*.jsonl` or
+   `*.log`) above 1 MiB, or all the files Hermes reads whole above 32 MiB together: remove it (Hermes fetches its
+   caches again; Hermes keeps the memory files far smaller, a few KB); a file of `pending_messages/` above 1 MiB: those are messages Hermes
+   keeps while its session database fails, each far smaller, so one that large is none Hermes wrote: move it out of
+   the folder (do not delete the others: Hermes writes them back to the session database once it works again);
 3. one of its YAML files holds a number of more than 64 parts separated by colons (`1:00:00:...`, or any value with
    as many colons under an explicit tag), more than 64 keys of one hash (numbers chosen so), more than 1 MiB of text
    once its aliases are written out, or keys of more than 1 KiB along one path: write the value as a plain number,
    the keys as text, the file without such aliases; or a value of its `.env` or `.op.env` grows beyond 256 KiB with
    its `${...}` references filled in (1 MiB together), or its `config.yaml` holds more than 16 references: write the
    values out; or its `.env` and `.op.env` hold more than 1 024 lines with a value together (a name set again counts
-   again), or one of them more than 16 384 lines: take out the lines a member profile does not need; or a text of its
+   again), or one of them more than 16 384 lines (as Hermes' parser ends a line: at CR LF, at LF and at CR): take out
+   the lines a member profile does not need; or a text of its
    language overlay (`locales/`) has a format field of a width or precision above 64, or one taken from another
    field, or more than 12 fields or 4 096 characters: write the text without it;
 4. `config.yaml` and the YAML at the top of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` hold
@@ -1239,13 +1256,43 @@ the plugin").
 - **macOS and Windows** are listed as platforms, but the test suites run on Linux only.
 - **A lock or a lease taken after the plugin looked**: the gateway takes the lock of `runtime/active_sessions.lock`
   without a time limit on its event loop, and opens the files of a turn without a time limit for a lease. The plugin
-  asks both without waiting, the lock at every member's message, so a lock or lease held then is a finding; a lock
+  asks both without waiting, the lock at every member's message and at the check. A hold of the gateway's own process,
+  or of the live gateway of the default profile (its records, not the member profile's), is the gateway's claim (the
+  kernel's list of locks names the holder); any other holder that list names is a finding once the lock has stayed
+  held 5 s, one it does not name (on a platform without `/proc/locks`, or a holder outside the gateway's pid
+  namespace) after 30 s, and the first member's message waits that long in the gateway's thread pool (later ones are
+  refused at once while the same process holds it). A process that keeps the lock less than 5 s at a time and lets it
+  go between is not named, and each of the gateway's claims waits for it as long. A lock
   another process takes between that question and the gateway's own claim a moment later, or a lease taken after a
-  check (seen at the next check, at most 10 s later), holds the gateway until it is let go (a lease: 45 s at a time). Only a process that can open the file can take either (a lease needs its owner's account or
+  check (seen at the next check, at most 10 s later), holds the gateway until it is let go (a lease: 45 s at a time);
+  so does a lock left by a process that ended, under the pid the gateway has now (the kernel's list names the pid
+  that took the lock). Only a process that can open the file can take either (a lease needs its owner's account or
   `CAP_LEASE`); such a process can change the plugin's copy there too. Let no account but the gateway's own open a
   member profile's home, and where the gateway stops answering, end the process that holds the lock (`fuser -v
   runtime/active_sessions.lock` in the member profile's home names it); a time limit on that lock belongs in Hermes.
   A read lease, which holds Hermes' writes (its logs) and not its reads, is not looked at.
+- **The check's cost under CPU load in the gateway**: each entry the check lists in a member profile's home waits for
+  Python's interpreter lock while other threads of the gateway compute (beside one thread of CPU work, 10 000 entries
+  listed took 6.3 s, measured; 100 000 request dumps cost a check 0.09 s alone and 46.6 s beside one thread of CPU
+  work). The runtime hook's signature at a member's message lists no folder that grows with the use of the profile
+  (request dumps in `sessions/`); the check lists them all, every 10 s while members write and once for each message
+  that arrives while no result is held (checks of one profile run side by side). Keep `sessions.auto_prune` on in a
+  member profile, or remove old request dumps. A check in a process of its own would not wait so; it is not built.
+- **Commands you let members run**: Hermes lets members run `/help` and `/whoami`; what you add in
+  `discord.group_user_allowed_commands` or `discord.user_allowed_commands` (the plugin leaves both lists to you) runs
+  with the member profile's home. A contract test runs every command the gateway knows (63 on main and 1.0.6, 69 on
+  0.23.2, with all of them allowed) and the check bounds what they open, but for those it does not run: `/restart`,
+  `/update`, `/debug` (`/debug upload` uploads the profile's logs to a paste service, reading `logs/agent.log`,
+  `logs/errors.log` and `.install_method` whole), `/billing`, `/topup`, `/login` and `/moa` (they reach the network).
+  `/curator pin` and `unpin` take a lock of `skills/.usage.json.lock` without a time limit, on the curator's thread.
+  And some commands change the member profile for every member: `/footer`, `/reasoning <level> --global` and
+  `/sethome` write keys into its `config.yaml` (and `/sethome` into its `.env`) that the check refuses, so after one
+  member ran one of them the profile fails its check and its members are refused until you take the key out again;
+  `/pause` writes `ESTOP` and pauses every member's turn; `/memory approve|reject` and `/skills approve|reject` apply
+  or drop what waits in the approval queues; `/autoprune`, `/busy`, `/memory approval`, `/model ... --global`,
+  `/personality`, `/reasoning show|hide` and `/verbose` change its settings for all of them. Let members run none of
+  these (recorded on main, 1.0.6 and 0.23.2). The contract test runs each command without arguments; the forms with
+  arguments were recorded once, by hand, and opened the same files.
 - **Work Hermes does in a member profile's home outside a member's message**: its housekeeping for every served
   profile (the curator, the session database's upkeep, the plugin update checks with their locks under
   `cache/plugin-update-locks/` and `git` in `plugins/<name>/`), on its own thread. The check bounds what a member's

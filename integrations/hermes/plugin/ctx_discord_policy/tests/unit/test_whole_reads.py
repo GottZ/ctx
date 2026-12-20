@@ -39,7 +39,12 @@ STATE = {".managed": MIB, "models_dev_cache.json": 16 * MIB, "models_dev_cache.e
          # dispatch path by tests/contract/test_dispatch_reads.py)
          "runtime/active_sessions.json": MIB, "state/rich_sent_index.json": MIB, "log_hash_salt": MIB, "ESTOP": MIB,
          "cache/left-core-notices.jsonl": MIB, "rate_limits/nous.json": MIB, "sessions/sessions.json": MIB,
-         "skills/SKILL.md": MIB, "pending_messages/pending-0123abcd.json": MIB}
+         "skills/SKILL.md": MIB, "pending_messages/pending-0123abcd.json": MIB,
+         # what the commands an operator lets members run read whole on the gateway's event loop or in its threads
+         # (the second review of 4.2.6, NB3, recorded on main, 1.0.6 and 0.23.2 by dispatching each command)
+         "cron/suggestions.json": MIB, "memories/MEMORY.md": MIB, "memories/USER.md": MIB,
+         "pending/memory/abcdef01.json": MIB, "pending/skills/abcdef02.json": MIB, "proxy/iron-proxy.pid": MIB,
+         "proxy/mappings.json": MIB, "pastes/pending.json": MIB}
 
 
 def _spoil(path, spoil: str, limit: int) -> str:
@@ -92,7 +97,11 @@ def test_the_large_state_hermes_keeps_passes_up_to_its_bound(world, where):
                                    # by a name no list holds
                                    "runtime/a_file_of_a_later_release", "state/a_file_of_a_later_release",
                                    "backups/config/config.yaml.next.20261219-090000",
-                                   "sessions/20261219_000000_0123abcd.jsonl", "rate_limits/another_provider.json"])
+                                   "sessions/20261219_000000_0123abcd.jsonl", "rate_limits/another_provider.json",
+                                   # the folders of the commands an operator lets members run (NB3)
+                                   "cron/a_file_of_a_later_release", "memories/a_file_of_a_later_release",
+                                   "pending/memory/a_file_of_a_later_release", "pending/skills/abcdef02.json.tmp",
+                                   "pastes/a_file_of_a_later_release", "proxy/a_file_of_a_later_release"])
 def test_a_fifo_or_device_among_hermes_state_is_named_by_any_name(world, where):
     """Hermes opens files at the top of the home, in ``cache/`` and ``bot-desktop/`` by names that change from release
     to release, and writes the logs of a member's turn and its scratch marker by name (a FIFO holds a writer as it
@@ -688,6 +697,51 @@ def test_a_dotenv_that_repeats_its_names_is_counted_by_line(world):
     assert parsed == []                                       # named before the look parsed it
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+@pytest.mark.parametrize("end", ["\n", "\r\n", "\r"], ids=["LF", "CRLF", "CR"])
+def test_a_dotenv_is_counted_by_the_lines_hermes_parser_reads(world, end, encoding):
+    """The second review of 4.2.6 (NB2, executed on main, 1.0.6 and 0.23.2): Hermes' parser (python-dotenv's on every
+    release) ends a line at CR, at LF and at CR LF, and no other character (a form feed, a vertical tab, NEL, U+2028
+    end none); 500 000 bare names in 1.0 MB of CR lines passed the look, which counted LF bytes, took the check 158.6 s
+    and a member's turn 148.9 s, and the look itself 5 to 12 s. Lines count as the parser reads them, in UTF-16 too: a
+    file of more than HOME_ENV_LINES is named before it is parsed, in each form; one of as many lines passes. Red
+    before: the CR forms passed."""
+    home = world.home("members")
+    path = home / ".env"
+    path.write_bytes((("A" + end) * hermes_api.HOME_ENV_LINES).encode(encoding))
+    assert hermes_api.home_unreadable(home) == []
+    path.write_bytes((("A" + end) * (hermes_api.HOME_ENV_LINES + 1)).encode(encoding))
+    parsed = []
+    real = hermes_api._dotenv_readings
+    hermes_api._dotenv_readings = lambda raw: (parsed.append(1), real(raw))[1]
+    try:
+        found = hermes_api.home_unreadable(home)
+    finally:
+        hermes_api._dotenv_readings = real
+    assert [named for named, _what in found] == [path], found   # first the finding, then its name
+    assert found[0][1] == hermes_api.ENV_NAMES
+    assert parsed == []                                       # named before the look parsed it
+    # a last line without an end is a line too (the review bot on PR #759): as many lines with it pass, one more not
+    path.write_bytes((("A" + end) * (hermes_api.HOME_ENV_LINES - 1) + "# a last line").encode(encoding))
+    assert hermes_api.home_unreadable(home) == []
+    path.write_bytes((("A" + end) * hermes_api.HOME_ENV_LINES + "# a last line").encode(encoding))
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.ENV_NAMES)]
+
+
+@pytest.mark.parametrize("end", ["\r", "\n", "\r\n"], ids=["CR", "LF", "CRLF"])
+def test_the_looks_own_reading_of_a_dotenv_of_a_mebibyte_of_lines_is_bounded(world, end):
+    """The second review's file: ``A`` and a line end, up to a mebibyte (500 000 lines in CR form): the look names it
+    without parsing it, in well under a second (the look took 5 to 12 s over it before, Hermes' check 158.6 s). Red
+    before: the CR form passed after the look's parse."""
+    home = world.home("members")
+    (home / ".env").write_bytes(("A" + end).encode() * ((1 << 20) // len(("A" + end).encode())))
+    started = time.monotonic()
+    found = hermes_api._dotenv_grows(home)
+    took = time.monotonic() - started
+    assert found == [(home / ".env", hermes_api.ENV_NAMES)], found
+    assert took < 0.5, took
+
+
 @pytest.mark.parametrize("field", ["{minutes:>1000000000}", "{minutes:.65}", "{detail:>{minutes}}",
                                    "{minutes:>\u0661\u0660\u0660}", "{minutes:>99999999999999999999}",
                                    "{detail}" * 13, "x" * 4_097 + "{minutes}"],
@@ -773,12 +827,13 @@ def _holding(path: Path, how: str):
 
 @pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="no flock here")
 @pytest.mark.parametrize("how", ["LOCK_EX", "LOCK_SH"])
-def test_the_lock_of_the_session_registry_held_by_another_process_is_named(world, how):
+def test_the_lock_of_the_session_registry_held_by_another_process_is_named(world, monkeypatch, how):
     """The class review of 4.2.6 (executed on main, 1.0.6 and 0.23.2): the gateway takes ``flock(LOCK_EX)`` of
     ``runtime/active_sessions.lock`` without a time limit on its event loop at every message that starts a turn; a lock
     another process holds there, exclusive or shared (either keeps an exclusive one out), stopped the loop while the
     check passed. The look asks the lock without waiting. Let go, the profile passes. Red on 4.2.6 before the class
     review: no finding."""
+    monkeypatch.setattr(hermes_api, "HELD_AFTER_OTHER", 2.0, raising=False)  # how long it must last: test_registry_lock
     home = world.home("members")
     path = home / "runtime" / "active_sessions.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -878,6 +933,97 @@ def test_a_busy_profile_with_many_entries_in_the_swept_folders_passes_and_a_boun
     assert "remove old entries" in restricted._blocked_text(home / "sessions", hermes_api.SWEPT_MANY, "")
 
 
+def _best(fn, times: int = 5) -> float:
+    best = None
+    for _ in range(times):
+        started = time.perf_counter()
+        fn()
+        took = time.perf_counter() - started
+        best = took if best is None else min(best, took)
+    return best
+
+
+def _request_dumps(folder: Path, count: int) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for number in range(count):
+        (folder / f"request_dump_20261219_{number:06d}_120000_000000.json").touch()
+
+
+def test_the_signature_of_a_members_message_does_not_grow_with_the_profiles_sessions(world):
+    """The second review of 4.2.6 (NB4, executed): the runtime hook's signature, taken at every member's message,
+    listed the first 10 000 entries of ``sessions/`` with a stat each: 0.3 ms a message on 4.2.5, 32 to 35 ms with
+    10 000 request dumps or more there (Hermes writes one at every failed model call and never removes it without
+    ``sessions.auto_prune``, which is off by default); under CPU load in the gateway's process each listed entry waits
+    for the interpreter lock besides (10 000 entries listed took 6.3 s beside one thread of CPU work, measured). The
+    signature lists no folder whose entries grow with the use of the profile: with 20 000 request dumps it costs at
+    most 1.5 times what it costs without (and 2 ms). Red before: it listed them."""
+    from dsp.policy import hooks
+
+    home = world.home("members")
+    (home / "sessions").mkdir()
+    without = _best(lambda: hooks.check_inputs("members", world.root))
+    _request_dumps(home / "sessions", 20_000)
+    with_dumps = _best(lambda: hooks.check_inputs("members", world.root))
+    assert with_dumps <= 1.5 * without + 0.002, (round(without * 1000, 2), round(with_dumps * 1000, 2))
+
+
+def test_a_spoiled_file_among_the_sessions_is_seen_by_the_signature_where_named_and_by_the_check(world):
+    """``sessions/`` is no longer listed at every message: its named file (the legacy index ``sessions/sessions.json``,
+    which the dispatch reads) made a FIFO changes the signature at once, and a FIFO among the request dumps (where
+    Hermes appends a session's transcript when its session database was replaced, ``<id>.jsonl``) is named by the
+    check, which the hook asks again within ``CHECK_TTL``."""
+    from dsp.policy import hooks
+
+    home = world.home("members")
+    _request_dumps(home / "sessions", 50)
+    before = hooks.check_inputs("members", world.root)
+    os.mkfifo(home / "sessions" / "sessions.json")
+    assert hooks.check_inputs("members", world.root) != before
+    os.unlink(home / "sessions" / "sessions.json")
+    os.mkfifo(home / "sessions" / "20261219_120000_abcdef.jsonl")
+    assert (home / "sessions" / "20261219_120000_abcdef.jsonl", "a FIFO") in hermes_api.home_unreadable(home)
+
+
+def test_the_looks_sweep_of_the_request_dumps_costs_about_their_listing(world):
+    """NB4: the look looked at every entry of its swept folders (a stat, and a resolved path for each regular file):
+    42 µs an entry measured, 4.2 s a check with 99 900 request dumps. A regular file or a folder now costs it what the
+    listing tells; only a link, a FIFO, a device or a socket is looked at. With 20 000 request dumps the look costs at
+    most four times a bare listing of them more than without (and 20 ms). Red before: a stat and a resolved path
+    each."""
+    home = world.home("members")
+    (home / "sessions").mkdir()
+    without = _best(lambda: hermes_api.home_unreadable(home), 3)
+    _request_dumps(home / "sessions", 20_000)
+    listing = _best(lambda: sum(1 for _entry in os.scandir(home / "sessions")), 3)
+    with_dumps = _best(lambda: hermes_api.home_unreadable(home), 3)
+    assert hermes_api.home_unreadable(home) == []
+    assert with_dumps - without <= 4 * listing + 0.02, (round(without, 3), round(with_dumps, 3), round(listing, 3))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/sys/kernel"), reason="no /proc here")
+def test_a_swept_folder_that_leads_into_proc_is_named(world):
+    """A swept folder that is a link into ``/proc`` holds files that look regular and read without end: the sweep,
+    which takes a regular file from the listing without a call of its own, resolves the folder's own path once and
+    names it. Red before: each file named (one call each)."""
+    home = world.home("members")
+    (home / "logs").symlink_to("/proc/sys/kernel")
+    found = hermes_api.home_unreadable(home)
+    assert any(path in (home / "logs", ) or path.parent == home / "logs" for path, what in found
+               if what == hermes_api.VIRTUAL), found[:3]
+
+
+def test_a_long_used_profile_of_more_than_a_hundred_thousand_request_dumps_passes(world):
+    """NB4: past 100 000 entries in the swept folders the look named ``sessions/`` and failed the profile, while
+    Hermes keeps every request dump of a profile without ``sessions.auto_prune``: a healthy profile in long use. Each
+    dump holds a whole request (in the contract world's member profile a system prompt of about 1 150 tokens and tools
+    of about 550, some 7 KB at the least), so the bound of the swept folders is a million entries, gigabytes of
+    dumps. 100 001 pass. Red before: too many entries to sweep."""
+    home = world.home("members")
+    _request_dumps(home / "sessions", 100_001)
+    assert hermes_api.home_unreadable(home) == []
+    assert hermes_api.SWEPT_ENTRIES >= 1_000_000
+
+
 def test_a_lease_on_a_file_hermes_does_not_open_is_no_finding(world):
     """A skill's other files (its references, scripts, assets) Hermes does not open: a lease there holds nothing, and
     the look does not ask it (the class review's second look: on a network file system every open counts)."""
@@ -915,6 +1061,7 @@ def test_the_runtime_check_asks_the_registry_lock_at_every_message(world, monkey
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"")
     monkeypatch.setattr(hooks.manage, "serves_members", lambda name, root=None: True)
+    monkeypatch.setattr(hermes_api, "HELD_AFTER_OTHER", 2.0, raising=False)  # how long it must last: test_registry_lock
     hooks._CHECKS.clear()
     assert hooks.member_profile_ok("members", world.root)
     holder = _holding(path, "LOCK_EX")

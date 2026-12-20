@@ -49,6 +49,7 @@ import re
 import stat
 import string
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -897,20 +898,39 @@ class _Budget:
             raise HomeTooLarge(top, self.what)
 
 
-def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]:
+class _Sweep:
+    """What a look's listings leave for the sweep by kind (:func:`_swept`): each entry that is neither a folder nor a
+    regular file by what the listing tells (a link, a FIFO, a device, a socket, or a kind the file system does not
+    tell), and each folder that holds regular files (whose own path the sweep resolves once). A regular file or a
+    folder costs the sweep nothing more than its listing (the second review of 4.2.6: a stat and a resolved path of
+    each came to 42 us an entry, 4.2 s a check with 99 900 request dumps)."""
+
+    def __init__(self) -> None:
+        self.odd: list[Path] = []
+        self.folders: set[Path] = set()
+
+
+def _listing(folder: Path, budget: _Budget, top: Path, sweep: Optional[_Sweep] = None) -> list[tuple[str, bool]]:
     """``(name, whether it is a folder, links followed)`` of each entry of ``folder``, each one taken from ``budget``
     (``top``: the folder the finding names); what was listed until a listing fails, [] where it cannot be listed (not
     there, no folder, not allowed), as Hermes' own walk passes such a folder over. An entry that cannot be looked at
-    counts as no folder (a file whose look fails later)."""
+    counts as no folder (a file whose look fails later). ``sweep``: where the entries are left for the sweep."""
     found: list[tuple[str, bool]] = []
     try:
         with os.scandir(folder) as entries:
             for entry in entries:
                 budget.take(top)
                 try:
-                    is_dir = entry.is_dir()
+                    own_dir = entry.is_dir(follow_symlinks=False)
+                    own_file = not own_dir and entry.is_file(follow_symlinks=False)
+                    is_dir = own_dir or (not own_file and entry.is_dir())
                 except OSError:
-                    is_dir = False
+                    own_dir = own_file = is_dir = False
+                if sweep is not None and not own_dir:
+                    if own_file:
+                        sweep.folders.add(folder)
+                    else:
+                        sweep.odd.append(folder / entry.name)
                 found.append((entry.name, is_dir))
     except OSError:
         pass
@@ -997,10 +1017,22 @@ SKILL_ROOT_FILES = tuple(f"skills/{name}" for name in ("SKILL.md", "DESCRIPTION.
 DISPATCH_FILES = ("runtime/active_sessions.json", "state/rich_sent_index.json", "log_hash_salt", "ESTOP",
                   "cache/left-core-notices.jsonl", "rate_limits/nous.json", "rate_limits/nous-anonymous.json",
                   "sessions/sessions.json")
+# What the commands an operator may let members run (``discord.group_user_allowed_commands``,
+# ``discord.user_allowed_commands``; Hermes lets them run ``/help`` and ``/whoami`` alone) read whole of the member
+# profile's home, besides what a message reads (the second review of 4.2.6, NB3: each command dispatched on main, 1.0.6
+# and 0.23.2): on the gateway's event loop, ``/suggestions`` its suggestions (``cron/suggestions.py``), ``/memory`` the
+# memory files (``tools/memory_tool_store.py``), and on 0.23.2 ``/egress`` the egress proxy's pid and mappings
+# (``agent/proxy_sources/iron_proxy.py``); in a thread, ``/status`` that pid and ``/debug`` its record of pastes
+# (``hermes_cli/debug.py``). A FIFO at the first two passed the check and stopped the event loop. ``/memory`` and
+# ``/skills`` read every record of ``pending/memory/`` and ``pending/skills/`` whole too (STATE_WHOLE_FOLDERS).
+# ``tests/contract/test_command_reads.py`` dispatches every command the operator can allow and fails on a file the look
+# does not bound.
+COMMAND_FILES = ("cron/suggestions.json", "memories/MEMORY.md", "memories/USER.md", "proxy/iron-proxy.pid",
+                 "proxy/mappings.json", "pastes/pending.json")
 STATE_FILES = (".managed", "models_dev_cache.json", "models_dev_cache.etag", "plugins/.install-metadata.json",
                "bot-desktop/launcher.pid", "bot-desktop/lease.json", "bot-desktop/sandbox.json",
                "cache/prompt_cache_routes.json", "cache/local_endpoint_probes.json", "cache/image_token_costs.json",
-               "cache/tool_discovery_cache.json") + DISPATCH_FILES
+               "cache/tool_discovery_cache.json") + DISPATCH_FILES + COMMAND_FILES
 # State Hermes keeps larger than SMALL_FILE_LIMIT, with its bound (bytes). The models.dev registry: 3.2 to 7.1 MB in the
 # homes of a gateway in use on 2026-12-19 (4.3 MB in August, growing): 16 MiB. The live plugin catalog
 # (``hermes_cli/plugin_catalog.py``: ``_stale_live_cache`` reads it whole): 6.5 MB there; Hermes refuses a download of
@@ -1017,7 +1049,7 @@ STATE_JSON_FOLDERS = ("",)
 # (and every file of ``pending_messages/``, the messages Hermes keeps when its session database fails and reads back
 # whole when it drains them, ``gateway/shutdown_flush.py``: the class review of 4.2.6, read; a writer of the home can
 # bring that failure about)
-STATE_WHOLE_FOLDERS = ("cache", "pending_messages")
+STATE_WHOLE_FOLDERS = ("cache", "pending_messages", "pending/memory", "pending/skills")
 # Logs Hermes appends to there and does not read whole in a turn (``cache/left-core-notices.jsonl``): their kind is
 # bounded, not their size; the contract test fails where a later Hermes reads one whole.
 APPENDED = (".jsonl", ".log")
@@ -1038,9 +1070,12 @@ STATE_PAGED = ("telemetry/shared_metrics/metrics.sqlite3", "state.db", "state.db
 # the dispatch on Hermes' own path and fails on a folder that is neither. Besides those, the folders Hermes writes
 # in a member's turn only after its session database failed (``sessions/``: a transcript's rescue copy, the legacy
 # index; ``pending_messages/``), and those of the Nous provider's rate guard (``rate_limits/``): a failure of the
-# database a writer of the home can bring about, and a provider an operator can choose.
+# database a writer of the home can bring about, and a provider an operator can choose. And the folders the commands an
+# operator may let members run open files in (COMMAND_FILES: ``cron/``, ``memories/``, ``pending/memory/``,
+# ``pending/skills/``, ``pastes/``, ``proxy/``; ``tests/contract/test_command_reads.py``).
 STATE_FOLDERS = ("cache", "bot-desktop", "telemetry/shared_metrics", "logs", "cache/scratch", "runtime", "state",
-                 "backups/config", "sessions", "pending_messages", "rate_limits")
+                 "backups/config", "sessions", "pending_messages", "rate_limits",
+                 "cron", "memories", "pending/memory", "pending/skills", "pastes", "proxy")
 # Files on which the gateway takes a lock without a time limit in a member's dispatch, on its event loop
 # (``hermes_cli/active_sessions.py:_FileLock``: ``fcntl.flock(LOCK_EX)``, at every message that starts a turn): a lock
 # another process holds there stops the event loop until it is let go (the class review of 4.2.6, executed on main,
@@ -1048,11 +1083,21 @@ STATE_FOLDERS = ("cache", "bot-desktop", "telemetry/shared_metrics", "logs", "ca
 # (:func:`_held`). The contract test records every blocking lock of the dispatch and fails on one not named here.
 LOCKED_FILES = ("runtime/active_sessions.lock",)
 # Entries of the folders the look lists only to sweep them by kind (STATE_FOLDERS but STATE_WHOLE_FOLDERS), together:
-# Hermes keeps state there that grows with a busy profile (``sessions/``: a transcript per session where the session
-# database cannot be opened, the legacy layout; ``logs/``, ``backups/config/``), so they do not take from
-# HOME_ENTRIES, and a profile of many sessions is no finding; a stat of each costs about a microsecond, at the check
-# and in the runtime hook's signature (which lists the first HOME_ENTRIES of each folder).
-SWEPT_ENTRIES = 100_000
+# Hermes keeps state there that grows with a busy profile, so they do not take from HOME_ENTRIES: ``sessions/`` holds a
+# request dump of every failed model call (``agent/agent_runtime_helpers.py``, ``agent/turn_recovery.py``), which
+# Hermes removes only with its session and only with ``sessions.auto_prune`` (off by default), and a transcript per
+# session where the session database cannot be opened; ``logs/`` and ``backups/config/`` Hermes rotates. A profile in
+# long use is no finding (the second review of 4.2.6: past 100 000 the look failed one): each dump holds a whole
+# request, some 7 KB at the least in the contract world's member profile, so a million entries are gigabytes of dumps.
+# The sweep costs what the listing costs (:class:`_Sweep`); in the gateway's process under CPU load each entry listed
+# waits for the interpreter lock besides (one thread of CPU work beside it: 10 000 entries listed in 6.3 s, measured).
+SWEPT_ENTRIES = 1_000_000
+# The swept folders whose entries grow with the use of the profile (``sessions/``, above): swept at the check, not
+# listed in the runtime hook's signature at every member's message (``hooks.check_inputs``), which takes the folder's
+# own kind and mode and the kind of each file of STATE_FILES there; a FIFO put among its entries after a check is named
+# by the next check, at most ``hooks.CHECK_TTL`` later (Hermes appends to a session's transcript there only after its
+# session database was replaced or quarantined).
+GROWN_FOLDERS = ("sessions",)
 
 # YAML Hermes reads from a profile's home in a member's routed turn beside config.yaml, the manifests and the skills'
 # frontmatter (the fremd review of 4.2.5, executed on main, 1.0.6 and 0.23.2: 1 153 bytes of aliases in
@@ -1105,8 +1150,9 @@ def home_paths(home: Path) -> list[Path]:
     return _home_look(Path(home))[0]
 
 
-def _home_look(home: Path) -> tuple[list[Path], list[Path]]:
-    """``(home_paths(home), the entries of the top of the home and of its STATE_FOLDERS)``, under one budget."""
+def _home_look(home: Path) -> tuple[list[Path], _Sweep]:
+    """``(home_paths(home), what the listings of the top of the home and of its STATE_FOLDERS leave for the sweep)``,
+    under one budget."""
     budget = _Budget()
     paths = left_core_paths(home, budget) + [home / name for name in HOME_FILES + HOME_READ_FILES + SKILL_ROOT_FILES]
     plugins = home / "plugins"
@@ -1118,32 +1164,32 @@ def _home_look(home: Path) -> tuple[list[Path], list[Path]]:
         platforms = plugins / "platforms"
         found = sorted(name for name, is_dir in _listing(platforms, budget, platforms) if is_dir)
         paths += [platforms / name / manifest for name in found for manifest in MANIFESTS]
-    top = _listing(home, budget, home)
+    sweep = _Sweep()
+    top = _listing(home, budget, home, sweep)
     paths += _home_yaml(home, budget, top)
-    state, swept = _state_paths(home, budget, top)
-    paths += state + _skill_files(home / "skills", budget)
-    return list(dict.fromkeys(paths)), swept
+    paths += _state_paths(home, budget, top, sweep) + _skill_files(home / "skills", budget)
+    return list(dict.fromkeys(paths)), sweep
 
 
-def _state_paths(home: Path, budget: _Budget, top: list[tuple[str, bool]]) -> tuple[list[Path], list[Path]]:
-    """``(the files of Hermes' own state in home it reads whole or in pages in a member's turn, every entry of the top
-    of the home and of its STATE_FOLDERS)``: :data:`STATE_FILES`, :data:`STATE_LIMITS`, :data:`STATE_PAGED` whether
-    they are there or not, each ``*.json`` that is no folder at the top of the home (:data:`STATE_JSON_FOLDERS`) and
-    each entry of ``cache/`` that is no folder (:data:`STATE_WHOLE_FOLDERS`); ``top``: the listing of the home, each
-    further entry listed taken from ``budget``."""
+def _state_paths(home: Path, budget: _Budget, top: list[tuple[str, bool]], sweep: _Sweep) -> list[Path]:
+    """The files of Hermes' own state in home it reads whole or in pages in a member's turn: :data:`STATE_FILES`,
+    :data:`STATE_LIMITS`, :data:`STATE_PAGED` whether they are there or not, each ``*.json`` that is no folder at the
+    top of the home (:data:`STATE_JSON_FOLDERS`) and each entry of ``cache/`` that is no folder
+    (:data:`STATE_WHOLE_FOLDERS`); ``top``: the listing of the home, each further entry listed taken from ``budget``,
+    and the entries of the STATE_FOLDERS left in ``sweep``."""
     listed = {"": top}
     swept = _Budget(SWEPT_ENTRIES, SWEPT_MANY)
     for folder in STATE_FOLDERS:
         # a folder whose files are named (cache/, pending_messages/) takes from the home's budget; one the look lists
-        # only to sweep it by kind from its own, larger one (old session transcripts and logs pile up there)
-        listed[folder] = _listing(home / folder, budget if folder in STATE_WHOLE_FOLDERS else swept, home / folder)
+        # only to sweep it by kind from its own, larger one (request dumps, old session transcripts, logs pile up)
+        listed[folder] = _listing(home / folder, budget if folder in STATE_WHOLE_FOLDERS else swept, home / folder,
+                                  sweep)
     named = [home / name for name in STATE_FILES + tuple(STATE_LIMITS) + STATE_PAGED + LOCKED_FILES]
     found = sorted([home / folder / name for folder in STATE_JSON_FOLDERS for name, is_dir in listed.get(folder, ())
                     if not is_dir and name.lower().endswith(".json")]
                    + [home / folder / name for folder in STATE_WHOLE_FOLDERS for name, is_dir in listed.get(folder, ())
                       if not is_dir and not name.lower().endswith(APPENDED)])
-    swept = sorted(home / folder / name for folder, entries in listed.items() for name, _is_dir in entries)
-    return list(dict.fromkeys(named + found)), swept
+    return list(dict.fromkeys(named + found))
 
 
 def _home_yaml(home: Path, budget: _Budget, top: Optional[list[tuple[str, bool]]] = None) -> list[Path]:
@@ -1238,25 +1284,161 @@ def home_unreadable(home: Path, config_text: Optional[str] = None) -> list[tuple
 
 
 HELD = "held by another process"                # a lock of LOCKED_FILES, or a lease on a file Hermes opens
-LOCK_TRIES = 5                                  # tries at a lock of LOCKED_FILES, LOCK_PAUSE apart: the gateway itself
-LOCK_PAUSE = 0.02                               # holds it for a read and a write of a small file
+# How long a lock of LOCKED_FILES that the gateway does not hold itself must stay held before the look names it. The
+# gateway takes it at every message that starts a turn and at the turn's end, for a read and a write of a small file
+# with fsync and a liveness check of each entry, and under load holds it far longer than that work: the second review
+# of 4.2.6 measured 35 to 200 ms at the median and 919 ms at most in one process with Hermes' own registry and 1 to 8
+# threads of CPU work, and five tries 20 ms apart named it in 0.9 to 19 % of the questions while only the gateway held
+# it. A hold of the gateway's own process, or of the live gateway of the home's root, is never a finding
+# (:func:`_gateway_pids`); this bound is for every other holder, and for a holder the kernel's list does not name (no
+# /proc/locks: another platform, or a holder outside this pid namespace), where the gateway's own holds count too. With
+# no holder named, eight threads of CPU work on two cores and turns back to back (the harshest load measured for this
+# bound, 2026-12-20), the look saw the lock held without a free moment for 7.9 s at the longest, Hermes' single holds
+# 0.8 s at most: the bound is four times that span. A lock another process keeps holds the gateway's event loop for
+# good; one held this long is no healthy holder's.
+HELD_AFTER = 30.0
+# The same for a holder the kernel's list names, other than the gateway: a process of Hermes' own beside the gateway
+# (its CLI in the same profile claims a slot in the same registry) holds the lock as briefly as the gateway does, the
+# plugin's own ``check-profile`` and ``apply`` for a moment. Five times the gateway's longest hold under load: a holder
+# that keeps the lock 25 s at a time and lets it go for 60 ms between (the independent look at this answer, executed)
+# is named after 5 s, not never.
+HELD_AFTER_OTHER = 5.0
+LOCK_PAUSE = 0.02                               # seconds between two questions while a lock is held
+HELD_GAP = 1.0                                  # a lock seen held twice this far apart may have been let go between
+LOCKS_READ = 8 << 20                            # bytes of /proc/locks read at most
+# (device, inode) of a lock file -> [first seen held, last seen held, the other processes that held it]: how long a
+# lock has been seen held, shared by every question of this process (the hook's at each message, the check's), so a
+# lock that stays held is waited for once and then named at once while the same processes hold it.
+_HELD_SINCE: dict[tuple[int, int], list] = {}
+_HELD_GUARD = threading.Lock()
+# (device, inode) by stat -> the file's key in the kernel's list of locks, ``<major>:<minor>:<inode>`` (learned from
+# this process's own lock of it, ``/proc/self/fdinfo``): where a file system reports another device to stat than
+# the one the kernel's list names (btrfs subvolumes), the key made from stat finds no holder.
+_LOCK_KEYS: dict[tuple[int, int], bytes] = {}
+_FDINFO_KEY = re.compile(rb"^lock:\s*\d+:\s*FLOCK\s+\S+\s+\S+\s+\d+\s+([0-9a-f]+:[0-9a-f]+:\d+)\s", re.M)
+
+
+def _lock_holders(info: os.stat_result) -> Optional[frozenset[int]]:
+    """The processes that hold a ``flock`` of the file ``info`` describes, by the kernel's list ``/proc/locks`` (the
+    pid of each lock of the file's device and inode; a process that waits for it, ``->``, left out); None where the
+    list cannot be read (no /proc: another platform). The pid is the process that took the lock (a thread's lock is
+    its process's); a holder outside this pid namespace is not listed."""
+    known = _LOCK_KEYS.get((info.st_dev, info.st_ino))
+    key = b" " + known + b" " if known else \
+        f" {os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino} ".encode()
+    try:
+        with open("/proc/locks", "rb") as fh:
+            data = fh.read(LOCKS_READ)
+    except OSError:
+        return None
+    pids = set()
+    for line in data.split(b"\n"):
+        if key not in line:
+            continue
+        fields = line.split()
+        if len(fields) < 6 or fields[1] != b"FLOCK":        # "<n>: FLOCK ADVISORY WRITE <pid> <dev>:<ino> 0 EOF"
+            continue                                        # a waiter ("<n>: -> FLOCK ..."), or a POSIX/OFD lock
+        try:
+            pids.add(int(fields[4]))
+        except ValueError:
+            pids.add(0)
+    return frozenset(pids)
+
+
+def _learn_key(fd: int, key: tuple[int, int]) -> None:
+    """Learn the kernel's key of the file open as ``fd`` while this process holds its lock (once a process and file:
+    one read of ``/proc/self/fdinfo/<fd>``, which lists the lock with the key the kernel's list of locks uses)."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as fh:
+            found = _FDINFO_KEY.search(fh.read(1 << 16))
+    except OSError:
+        return
+    if found:
+        _LOCK_KEYS[key] = found.group(1)
+
+
+def _gateway_pids(home: Path) -> frozenset[int]:
+    """This process and the live gateway of the default home where ``home`` is a profile's (``<root>/profiles/<name>``:
+    a multiplexing gateway serves its profiles in its own process), as Hermes' liveness reader names it from the
+    default home's records; this process alone where it cannot be asked (the plugin's ``check-profile`` and ``apply``
+    run beside the gateway, the runtime hook in it). Never from the profile's own home: whoever can write it could
+    name a process of theirs there (the gateway's pid file and state record), and a FIFO there would hold the reader
+    (the independent look at this answer, executed)."""
+    pids = {os.getpid()}
+    if home.parent.name == "profiles":
+        try:
+            pid = live_gateway_pid(home.parent.parent)
+        except Exception:  # noqa: BLE001 -- no Hermes here, or its reader failed: this process only
+            pid = None
+        if pid:
+            pids.add(pid)
+    return frozenset(pids)
+
+
+def _stays_held(fd: int, info: os.stat_result, home: Path) -> bool:
+    """Whether the lock of the open file ``fd`` (``info`` its stat, in ``home``) stays held by a process other than the
+    gateway, :data:`HELD_AFTER_OTHER` seconds where the kernel's list names it, :data:`HELD_AFTER` where it names none:
+    asked without waiting (``flock(LOCK_EX | LOCK_NB)``, let go at once)
+    every :data:`LOCK_PAUSE` seconds until it is free, or held by the gateway alone (:func:`_gateway_pids`, by
+    :func:`_lock_holders`), or has been seen held that long (by this question or another of this process,
+    :data:`_HELD_SINCE`; while the same other processes hold it, from their first sight on)."""
+    import fcntl
+
+    key = (info.st_dev, info.st_ino)
+    gateway: Optional[frozenset[int]] = None
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        except OSError:
+            return False                                    # cannot be asked here (as the gateway's own lock cannot)
+        else:
+            if key not in _LOCK_KEYS:
+                _learn_key(fd, key)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            with _HELD_GUARD:
+                _HELD_SINCE.pop(key, None)
+            return False
+        holders = _lock_holders(info)
+        others = None
+        if holders:
+            if not holders <= {os.getpid()} and gateway is None:
+                gateway = _gateway_pids(home)               # asked once a question, where this process holds none
+            if holders <= (gateway or {os.getpid()}):
+                with _HELD_GUARD:
+                    _HELD_SINCE.pop(key, None)
+                return False                                # the gateway's own claim
+            others = holders - (gateway or {os.getpid()})
+        now = time.monotonic()
+        with _HELD_GUARD:
+            seen = _HELD_SINCE.get(key)
+            if seen is None or not (now - seen[1] <= HELD_GAP or (others and seen[2] == others)):
+                seen = _HELD_SINCE[key] = [now, now, others]
+            seen[1] = now
+            lasted = now - seen[0]
+        if lasted >= (HELD_AFTER_OTHER if others else HELD_AFTER):
+            return True
+        time.sleep(LOCK_PAUSE)
 
 
 def _held(home: Path) -> list[tuple[Path, str]]:
-    """``[(path, HELD)]`` for each file of :data:`LOCKED_FILES` of ``home`` that is a regular file whose lock another
-    process holds now: asked without waiting (``flock(LOCK_EX | LOCK_NB)``, let go at once), :data:`LOCK_TRIES` times,
-    since the gateway itself holds it for a moment at every message that starts a turn. What it cannot see: a lock
-    taken after the check (until the next check, at most ``hooks.CHECK_TTL`` later), and a lock of a kind Hermes does
-    not take there (``lockf``)."""
+    """``[(path, HELD)]`` for each file of :data:`LOCKED_FILES` of ``home`` that is a regular file whose lock a process
+    other than the gateway keeps (:func:`_stays_held`), or that another process holds a lease on. A hold that ends
+    sooner costs the question its time; a hold of the gateway's costs it one read of /proc/locks. What it cannot see: a
+    lock taken after the question (the hook asks at every message), a lock of a kind Hermes does not take there
+    (``lockf``), and one left by a process that ended under the pid the gateway has now (the kernel's list names the
+    pid that took it)."""
     try:
-        import fcntl
+        import fcntl  # noqa: F401
     except ImportError:                              # no flock (Windows): Hermes' registry has none there either
         return []
     out: list[tuple[Path, str]] = []
     for name in LOCKED_FILES:
         path = Path(home) / name
         try:
-            if not stat.S_ISREG(os.stat(path).st_mode):
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode):
                 continue                              # not there, or another kind: named by the sweep
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         except BlockingIOError:
@@ -1265,17 +1447,7 @@ def _held(home: Path) -> list[tuple[Path, str]]:
         except OSError:
             continue
         try:
-            for _ in range(LOCK_TRIES):
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    time.sleep(LOCK_PAUSE)
-                    continue
-                except OSError:
-                    break
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                break
-            else:
+            if _stays_held(fd, info, Path(home)):
                 out.append((path, HELD))
         finally:
             os.close(fd)
@@ -1335,6 +1507,7 @@ HOME_ENV_LINES = 16 * HOME_ENV_NAMES
 _ENV_REFERENCE_ANY = re.compile(r"\$\{[^}]*\}")     # as Hermes finds them in config.yaml's values
 _ENV_REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
 _ENV_LINE = re.compile(r"\s*(?:export\s+)?([^=\s#]+)\s*=(.*)")
+_ENV_LINE_END = re.compile(r"\r\n|\n|\r")             # python-dotenv's line ends
 
 
 def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
@@ -1353,7 +1526,7 @@ def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
             raw = read_small(path)
         except (OSError, ValueError):
             continue
-        if raw.count(b"\n") > HOME_ENV_LINES:
+        if _dotenv_lines(raw) > HOME_ENV_LINES:
             return [(path, ENV_NAMES)]       # before it is parsed: the look's own reading of it is bounded too
         readings = _dotenv_readings(raw)
         names += max((sum(1 for _key, value in assignments if value is not None) for assignments in readings),
@@ -1376,11 +1549,9 @@ def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
     return []
 
 
-def _dotenv_readings(raw: bytes) -> list[list[tuple[str, Optional[str]]]]:
-    """The assignments of a ``.env`` file's ``raw`` bytes as each of Hermes' readings takes them, uninterpolated: its
-    decoder (``hermes_cli.dotenv_parser.decode_dotenv_bytes``, 1.0.4 and newer: UTF-16, a NUL dropped) or the same
-    rules here, then its parser (``parse_dotenv_text``) or python-dotenv's (0.23.2), which take a quoted value over
-    several lines. Without either parser (the plugin's unit tests) each line ``NAME=value``."""
+def _dotenv_texts(raw: bytes) -> list[str]:
+    """A ``.env`` file's ``raw`` bytes as each of Hermes' readings decodes them: its decoder
+    (``hermes_cli.dotenv_parser.decode_dotenv_bytes``, 1.0.4 and newer: UTF-16, a NUL dropped) or the same rules here."""
     texts = []
     try:
         from hermes_cli.dotenv_parser import decode_dotenv_bytes
@@ -1390,8 +1561,25 @@ def _dotenv_readings(raw: bytes) -> list[list[tuple[str, Optional[str]]]]:
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         texts.append(raw.decode("utf-16", errors="replace"))
     texts.append(raw.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", ""))
+    return list(dict.fromkeys(texts))
+
+
+def _dotenv_lines(raw: bytes) -> int:
+    """The most lines any of Hermes' readings of a ``.env`` file's ``raw`` bytes takes them to hold: its parser
+    (python-dotenv's, 0.23.2 to main) ends a line at CR LF, at LF and at CR, and at no other character (a vertical tab,
+    a form feed, NEL, U+2028 end none: the second review of 4.2.6, NB2, executed on main), and reads a last line
+    without an end too; counted without parsing."""
+    return max((text.count("\n") + text.count("\r") - text.count("\r\n") + (text[-1:] not in ("", "\n", "\r"))
+                for text in _dotenv_texts(raw)), default=0)
+
+
+def _dotenv_readings(raw: bytes) -> list[list[tuple[str, Optional[str]]]]:
+    """The assignments of a ``.env`` file's ``raw`` bytes as each of Hermes' readings takes them, uninterpolated:
+    decoded as Hermes decodes them (:func:`_dotenv_texts`), then its parser (``parse_dotenv_text``) or python-dotenv's
+    (0.23.2), which take a quoted value over several lines. Without either parser (the plugin's unit tests) each line
+    ``NAME=value``, the lines ended as python-dotenv ends them."""
     readings: list[list[tuple[str, Optional[str]]]] = []
-    for text in dict.fromkeys(texts):
+    for text in _dotenv_texts(raw):
         parsed = None
         try:
             from hermes_cli.dotenv_parser import parse_dotenv_text
@@ -1405,7 +1593,8 @@ def _dotenv_readings(raw: bytes) -> list[list[tuple[str, Optional[str]]]]:
             except Exception:  # noqa: BLE001 -- no python-dotenv (the unit tests)
                 parsed = None
         if parsed is None:
-            parsed = [(m.group(1).strip("'\""), m.group(2)) for m in map(_ENV_LINE.match, text.split("\n")) if m]
+            parsed = [(m.group(1).strip("'\""), m.group(2)) for m in map(_ENV_LINE.match, _ENV_LINE_END.split(text))
+                      if m]
         readings.append(parsed)
     return readings
 
@@ -1519,13 +1708,14 @@ def _unreadable(paths: list[Path], whole: Any, limit: Any = None) -> list[tuple[
     return out
 
 
-def _swept(entries: list[Path]) -> list[tuple[Path, str]]:
-    """``(path, what it is)`` of each of ``entries`` (the top of a home and its :data:`STATE_FOLDERS`, listed) that is
-    a FIFO or a device (a link followed), or a regular file a link takes into :data:`_VIRTUAL_ROOTS`: Hermes opens files
+def _swept(sweep: _Sweep) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each entry the listings of the top of a home and of its :data:`STATE_FOLDERS` left in
+    ``sweep`` that is a FIFO or a device (a link followed), or a regular file a link takes into
+    :data:`_VIRTUAL_ROOTS`, and of each folder there with regular files whose own path leads there: Hermes opens files
     there by names no list of the plugin can hold for every release, without looking at what they are. A folder, a
-    socket (an open fails at once) and an entry that cannot be looked at are passed over."""
-    out: list[tuple[Path, str]] = []
-    for path in entries:
+    socket (an open fails at once) and an entry that cannot be looked at are passed over. In path order."""
+    out = [(folder, VIRTUAL) for folder in sweep.folders if _virtual(folder)]
+    for path in sweep.odd:
         try:
             mode = os.stat(path).st_mode
         except OSError:
@@ -1534,7 +1724,7 @@ def _swept(entries: list[Path]) -> list[tuple[Path, str]]:
             out.append((path, next(what for test, what in _KINDS if test(mode))))
         elif stat.S_ISREG(mode) and _virtual(path):
             out.append((path, VIRTUAL))
-    return out
+    return sorted(out)
 
 
 # Where a link may lead to a file that looks regular and is none: ``/proc``, ``/sys`` and ``/dev`` show regular files of
