@@ -2,6 +2,7 @@ package record
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -62,6 +63,11 @@ func TestSiteRefusalIsBeginsAdmissionAhead(t *testing.T) {
 			owner: &callarchive.Owner{HomeScope: "home"}}, want: callarchive.RefusedTenant},
 		{name: "the caller of a tenant not listed", site: site{pipeline: "guard-verdict", sensitivity: "internal",
 			owner: &callarchive.Owner{Tenant: "t-off", HomeScope: "home"}}, want: callarchive.RefusedTenant, beyond: true},
+		{name: "the caller's home scope known under a tenant that does not record", site: site{pipeline: "guard-verdict", sensitivity: "internal",
+			owner: &callarchive.Owner{Tenant: "t-on", HomeScope: "home"}},
+			setup: func(r *Recorder, _ *Policy) {
+				r.tenantOf.Store("home", tenantSeen{tenant: "t-former", at: time.Now()})
+			}, want: callarchive.RefusedTenant},
 		{name: "the pipeline's share is full", site: bg("s1"),
 			setup: func(r *Recorder, pol *Policy) {
 				pol.MaxBytes = 1000
@@ -95,12 +101,14 @@ func TestSiteRefusalIsBeginsAdmissionAhead(t *testing.T) {
 			if c.setup != nil {
 				c.setup(r, &pol)
 			}
-			// The site's question, as callarchive.WithSite asks it.
-			tenant, anchored := "", len(c.site.blocks) > 0 && len(c.site.scopes) > 0
+			// The site's question, as callarchive.WithSite asks it: a call
+			// for the caller names the home scope too.
+			tenant, anchored, scopes := "", len(c.site.blocks) > 0 && len(c.site.scopes) > 0, c.site.scopes
 			if c.site.owner != nil {
 				tenant, anchored = c.site.owner.Tenant, c.site.owner.Tenant != ""
+				scopes = append(slices.Clip(scopes), c.site.owner.HomeScope)
 			}
-			got := r.siteRefusal(c.site.pipeline, c.site.sensitivity, tenant, c.site.scopes, anchored)
+			got := r.siteRefusal(c.site.pipeline, c.site.sensitivity, tenant, scopes, anchored)
 			if got != c.want {
 				t.Fatalf("siteRefusal = %d, want %d", got, c.want)
 			}
@@ -153,6 +161,56 @@ func TestBeginCountsARefusalUnderItsReason(t *testing.T) {
 	if r.Stats() != before {
 		t.Error("recording off counted a refusal")
 	}
+}
+
+// TestSiteRefusalSeesTheCallersHomeScope (#751, the comment on the bot
+// review of #748): a call for the caller names the caller's home scope only
+// once WithSite adds it (Call.Own), so the site's admission is asked about
+// it too. A home scope the writer last read under a tenant that does not
+// record — a former owner, its entry still fresh — is refused at the site,
+// as Begin refuses the call: before, the site admitted it (the caller's
+// tenant is listed), marshalled its inputs and returned a call id for an
+// attempt Begin then refused. The same home scope under the caller's own
+// tenant stays admitted.
+func TestSiteRefusalSeesTheCallersHomeScope(t *testing.T) {
+	t.Cleanup(func() {
+		Install(nil)
+		callarchive.SetEnabled(nil)
+	})
+	callarchive.SetEnabled(func() bool { return true })
+	pol := testPolicy()
+	r := New(Options{Policy: func() Policy { return pol }})
+	Install(r)
+	owned := callarchive.WithOwner(context.Background(), callarchive.Owner{Tenant: "t-on", HomeScope: "home"})
+	marshalled := 0
+	site := callarchive.Site{Sensitivity: "internal", ForCaller: true, Inputs: countMarshal{&marshalled}}
+
+	r.tenantOf.Store("home", tenantSeen{tenant: "t-former", at: time.Now()})
+	ctx, id := callarchive.WithSite(owned, "guard-verdict", site)
+	if id != "" || callarchive.RefusalFrom(ctx) != callarchive.RefusedTenant || marshalled != 0 {
+		t.Errorf("home scope known under a tenant that does not record: id %q, refusal %d, inputs marshalled %d times — want the tenant's refusal and nothing marshalled",
+			id, callarchive.RefusalFrom(ctx), marshalled)
+	}
+	call := callarchive.NewCall("guard-verdict")
+	call.Sensitivity = "internal"
+	call.Own(owned)
+	if a := r.Begin(callarchive.WithCall(owned, call), httpx.WireOpenAIEmbed, "/v1/embeddings", []byte("{}")); a != nil {
+		t.Error("Begin admitted the call the site refuses")
+	}
+
+	r.tenantOf.Store("home", tenantSeen{tenant: "t-on", at: time.Now()})
+	if ctx, id := callarchive.WithSite(owned, "guard-verdict", site); id == "" || callarchive.CallFrom(ctx) == nil || marshalled != 1 {
+		t.Errorf("home scope known under the caller's listed tenant: id %q, marshalled %d — want the call built", id, marshalled)
+	}
+}
+
+// countMarshal counts its marshals (the site marshals the inputs of a call
+// it admits only).
+type countMarshal struct{ n *int }
+
+func (c countMarshal) MarshalJSON() ([]byte, error) {
+	*c.n++
+	return []byte(`{}`), nil
 }
 
 // TestInstallInstallsTheSiteCheck: the installed recorder is the admission
