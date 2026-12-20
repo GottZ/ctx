@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/backends"
 )
 
 // SetCacheProbeForTest swaps the cache fast-path lookup (DB-free negative
@@ -29,4 +31,12 @@ func SetCacheWriteHookForTest(h func()) (restore func()) {
 	prev := cacheWriteHook
 	cacheWriteHook = h
 	return func() { cacheWriteHook = prev }
+}
+
+// SetFeedCheckForTest swaps the check of an answering row after its cache
+// write and returns the restore func.
+func SetFeedCheckForTest(f func(b *backends.Backend) bool) (restore func()) {
+	prev := feedsEmbedCacheNow
+	feedsEmbedCacheNow = f
+	return func() { feedsEmbedCacheNow = prev }
 }

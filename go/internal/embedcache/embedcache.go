@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -187,6 +188,15 @@ var cacheProbe = func(ctx context.Context, pool *pgxpool.Pool, key []byte, model
 // #754); nil in production.
 var cacheWriteHook func()
 
+// feedsEmbedCacheNow is the check of an answering row after its cache write
+// (Backend.FeedsEmbedCacheNow); a package var as a test seam, so a test can
+// see what the table holds when the check runs.
+var feedsEmbedCacheNow = (*backends.Backend).FeedsEmbedCacheNow
+
+// dropRowTimeout bounds the delete of a cache row whose host the topology no
+// longer has.
+const dropRowTimeout = 5 * time.Second
+
 // PeekByHash is the TOUCH-FREE cache read for the recall_check sampler
 // (design/01 §4.2.2): a plain SELECT, deliberately NOT the cacheProbe
 // UPDATE...RETURNING path above. Two reasons the probe must never touch:
@@ -357,9 +367,19 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 				// row under the same key that another embed wrote goes too:
 				// one miss more, never a vector of a host the cache no
 				// longer holds.
-				if !b.FeedsEmbedCacheNow() {
-					_, _ = pool.Exec(ctx,
+				// The delete runs on a context of its own: the caller's may
+				// end right after the write committed (a client that went
+				// away), and the row would stay for good, since every hit
+				// refreshes last_access.
+				if !feedsEmbedCacheNow(&b) {
+					dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropRowTimeout)
+					_, derr := pool.Exec(dctx,
 						`DELETE FROM context_embed_cache WHERE text_hash = $1 AND model = $2`, key, b.Model)
+					cancel()
+					if derr != nil {
+						slog.Warn("embedcache: dropping the row of a host the topology no longer has failed — its vector stays until the next coupled flush",
+							"backend", b.Name, "model", b.Model, "error", derr)
+					}
 				}
 			}
 			return v, &chain[i], attempts, true, nil

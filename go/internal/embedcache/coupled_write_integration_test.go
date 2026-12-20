@@ -78,28 +78,51 @@ func TestEmbedCacheWriteAfterACoupledChange_Integration(t *testing.T) {
 		// atWrite lands the change and its flush after the embed answered,
 		// right before its cache write, instead of during the wire call.
 		atWrite bool
+		// callerGone ends the caller's context once the write committed,
+		// before the row's check: the client went away at that moment.
+		callerGone bool
 	}{
 		{"host_replaced", func(p *backends.Pool, _, other backends.Backend) {
 			p.SeedSnapshotForTest([]backends.Backend{other})
-		}, false, false},
+		}, false, false, false},
 		{"host_ejected_by_a_profile", func(p *backends.Pool, old, other backends.Backend) {
 			p.SeedSnapshotDisabledByForTest([]backends.Backend{old, other}, map[string]string{old.ID: "eject"})
-		}, false, false},
+		}, false, false, false},
 		{"host_stays_beside_a_new_one", func(p *backends.Pool, old, other backends.Backend) {
 			p.SeedSnapshotForTest([]backends.Backend{old, other})
-		}, true, false},
+		}, true, false, false},
 		// The change lands between the answer and the write: a check of the
 		// topology before the write would still see the old one.
 		{"host_replaced_right_before_the_write", func(p *backends.Pool, _, other backends.Backend) {
 			p.SeedSnapshotForTest([]backends.Backend{other})
-		}, false, true},
+		}, false, true, false},
+		{"host_replaced_and_the_caller_gone_after_the_write", func(p *backends.Pool, _, other backends.Backend) {
+			p.SeedSnapshotForTest([]backends.Backend{other})
+		}, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := "a question embedded across a topology change: " + tc.name
 			key := embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), text)
-			oldURL, enter, release, _ := host(0, true) // component 0 is 0
+			oldURL, enter, release, _ := host(0, true)   // component 0 is 0
 			otherURL, _, _, otherCalls := host(1, false) // component 0 is set
 			old, other := row("old-"+tc.name, oldURL, 20), row("other-"+tc.name, otherURL, 10)
+
+			// Every check of an answering row must find the row written
+			// already: a check before the write's commit would see the old
+			// topology and let the write land after the flush.
+			var checks, beforeWrite atomic.Int32
+			callCtx, cancelCall := context.WithCancel(ctx)
+			defer cancelCall()
+			t.Cleanup(embedcache.SetFeedCheckForTest(func(b *backends.Backend) bool {
+				if tc.callerGone {
+					cancelCall()
+				}
+				checks.Add(1)
+				if _, hit, err := embedcache.PeekByHash(ctx, db, key, model); err != nil || !hit {
+					beforeWrite.Add(1)
+				}
+				return b.FeedsEmbedCacheNow()
+			}))
 
 			p := backends.NewPool(nil, nil)
 			p.SeedSnapshotForTest([]backends.Backend{old})
@@ -113,7 +136,7 @@ func TestEmbedCacheWriteAfterACoupledChange_Integration(t *testing.T) {
 			}
 			done := make(chan answer, 1)
 			go func() {
-				vec, _, _, _, err := embedcache.EmbedChain(ctx, db, chain, backends.RoleEmbed, text, embed.PrefixQuery, nil, adm)
+				vec, _, _, _, err := embedcache.EmbedChain(callCtx, db, chain, backends.RoleEmbed, text, embed.PrefixQuery, nil, adm)
 				done <- answer{vec, err}
 			}()
 			changeAndFlush := func() {
@@ -135,6 +158,9 @@ func TestEmbedCacheWriteAfterACoupledChange_Integration(t *testing.T) {
 				t.Fatalf("premise: the held embed answers with the old host's vector; err %v", a.err)
 			}
 
+			if checks.Load() == 0 || beforeWrite.Load() != 0 {
+				t.Errorf("checks of the answering row: %d, %d of them before the row was written; want at least one, all after the write", checks.Load(), beforeWrite.Load())
+			}
 			vec, hit, err := embedcache.PeekByHash(ctx, db, key, model)
 			if err != nil {
 				t.Fatalf("peek: %v", err)
