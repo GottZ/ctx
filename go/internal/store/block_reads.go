@@ -200,8 +200,8 @@ func (w *blockReadWriter) drain() {
 			slog.Debug("access log: read record insert failed", "rows", rows, "error", err)
 			warnBlockReadLoss("access log: read record insert failed, rows lost", batch[0].action, err)
 		case inserted < int64(rows):
-			// Skips are part of normal operation (the embedding backfill
-			// holds its blocks FOR UPDATE over the embed call), so they are
+			// Skips are part of normal operation (a delete in flight holds
+			// its blocks, the dream pick for its statement), so they are
 			// counted and named in every loss line, but raise no WARN of
 			// their own.
 			blockReadSkipped.Add(int64(rows) - inserted)
@@ -264,10 +264,10 @@ func SettleBlockReads(ctx context.Context, pool *pgxpool.Pool) error {
 //     with a delete and with an explicit FOR UPDATE, never with an update or
 //     an archive (FOR NO KEY UPDATE). SKIP LOCKED therefore skips the rows a
 //     delete in flight holds — the insert never waits behind a purge — and
-//     also the rows a picker holds FOR UPDATE at that moment: the embedding
-//     backfill and migration (over the embed call) and the dream pick. The
-//     guard batch holds its blocks FOR NO KEY UPDATE (issue #359), which does
-//     not conflict, so a block under its duplicate check is recorded. Waiting
+//     also the rows a picker holds FOR UPDATE at that moment: the dream pick.
+//     The guard batch (issue #359) and the embedding backfill and migration
+//     (over the embed call, #751) hold their blocks FOR NO KEY UPDATE, which
+//     does not conflict, so a block under their work is recorded. Waiting
 //     instead would hold one of the two insert slots for as long as those
 //     run. A skipped row is counted (BlockReadsLost); the types the record
 //     exists for (checkpoint, insight) are on none of those pickers' paths;

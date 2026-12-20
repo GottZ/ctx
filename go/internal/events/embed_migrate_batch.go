@@ -30,7 +30,7 @@ import (
 // blocks past the cycle's cursor that no other worker holds, take the units
 // for them before any transaction (Q-I3: the first by the blocking door in
 // the head group, more by the non-blocking door on the same target, never
-// more than the target's slots), pick under FOR UPDATE SKIP LOCKED, embed the
+// more than the target's slots), pick under FOR NO KEY UPDATE SKIP LOCKED, embed the
 // picked blocks in ONE wire call (one text per unit), and store every vector
 // in the pick's transaction. A list that fails is sent again text by text
 // under the same units (the single path, which classifies and memoizes each
@@ -744,7 +744,7 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 }
 
 // migratePick picks up to limit pending blocks past cursor under the
-// transaction (FOR UPDATE SKIP LOCKED) and books them in the ledger.
+// transaction (FOR NO KEY UPDATE SKIP LOCKED) and books them in the ledger.
 func (s *Scheduler) migratePick(ctx context.Context, tx pgx.Tx, run *migrateRun, cursor *time.Time, limit int) ([]migrateRow, error) {
 	args := []any{run.mig.ID}
 	if cursor != nil {

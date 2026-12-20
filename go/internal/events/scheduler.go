@@ -1004,7 +1004,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// with dream.enabled=false (the default) or Dream switched off at runtime
 	// nothing embedded them in the background. The arm runs regardless of
 	// Dream; the dream loop keeps its inline call, the tx-wrapped
-	// FOR UPDATE SKIP LOCKED pick makes two pickers safe (Welle-49).
+	// FOR NO KEY UPDATE SKIP LOCKED pick makes two pickers safe (Welle-49).
 	go s.runEmbedBackfillLoop(ctx)
 
 	// The guard verdict (guard.verdict=llm): its own loop, because a pass
@@ -1017,7 +1017,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// SKIP LOCKED ensures distinct blocks per worker. Pending embeddings have
 	// more than one picker now: the dedicated arm above, plus each dream
 	// worker's inline backfillOneEmbedding before its own dream cycle. The
-	// tx-wrapped FOR UPDATE SKIP LOCKED pick keeps them on distinct blocks.
+	// tx-wrapped FOR NO KEY UPDATE SKIP LOCKED pick keeps them on distinct
+	// blocks.
 	if s.startup.DreamEnabled {
 		workers := s.startup.DreamParallelism
 		if workers < 1 {
@@ -2776,13 +2777,23 @@ func backfillClasses(router *dream.Router, cfg *config.Config, owned []string, c
 // lock holds to the vector write: a title or content change waits for the
 // commit and then marks the written vector stale (store.StoreEmbedding,
 // issue #198 part B).
+//
+// The lock is FOR NO KEY UPDATE, the lock the vector write itself takes (it
+// changes no key column), as the guard batch's pick (issue #359): it keeps
+// every other pick, every write of the row and every delete out until the
+// commit, and lets a key-share lock through — the call archive's writer
+// holds the blocks a row names so (callarchive/record), as does the foreign
+// key of an insert that names the block. Under FOR UPDATE the archive rows
+// of the pick's own calls waited in the writer for the pick's commit, which
+// a refused list gone block by block or a failover put seconds away (#751
+// point 1).
 var backfillPickSQL = store.PendingPickSQL("id, sensitivity, scope", false, store.EmbedFailureExcludedPredicate)
 
 const backfillLockSQL = `SELECT id, title, content, sensitivity, scope FROM context_blocks
 			WHERE id = $1 AND scope = $2 AND sensitivity = $3
 			  AND ` + store.EmbedPendingPredicate +
 	store.EmbedFailureExcludedPredicate + store.RetrievalExcludedTypePredicate + `
-			FOR UPDATE SKIP LOCKED`
+			FOR NO KEY UPDATE SKIP LOCKED`
 
 // lockBackfillPick picks under the backfill tx and locks the block it
 // returns: the oldest servable block of the classes cl that no other

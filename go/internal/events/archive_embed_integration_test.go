@@ -9,8 +9,10 @@
 // in the order of their ids, the request and the answer byte for byte as the
 // backend received and sent them, and the bridge to its llmlog row. The
 // backfill's rows are written while its pick still holds the blocks' row
-// locks: the writer's insert waits for the pick's commit. Blocks of a tenant
-// that does not record leave no row, and the backend is called all the same.
+// locks, without waiting for the pick's commit (FOR NO KEY UPDATE against
+// the writer's key share, #751 point 1:
+// TestArchiveRowsDoNotWaitForThePick). Blocks of a tenant that does not
+// record leave no row, and the backend is called all the same.
 //
 //	go test -tags=integration ./internal/events/ -run TestArchivePipelineEmbed -count=1 -v
 package events

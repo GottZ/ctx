@@ -169,7 +169,7 @@ func OversizeEstimateMessage(estimatedTokens, maxTokens int) string {
 // REGULAR backfill paths (migration_id IS NULL — Pfad A/B, Achse 04 W04-2;
 // the migration-scoped counterpart is W04-3+). It accepts any pgxdb.Execer so
 // callers can run it standalone on the pool (query.go) or inside the SAME
-// tx that holds the FOR UPDATE SKIP LOCKED pick (scheduler.go) — the memo
+// tx that holds the FOR NO KEY UPDATE SKIP LOCKED pick (scheduler.go) — the memo
 // write must be atomic with the pick the same way StoreEmbedding's write is
 // (Welle-49 tx-wrap doctrine): otherwise a concurrent picker could grab the
 // row between the failed attempt and the memo commit.
@@ -445,7 +445,7 @@ func isInfinityClass(class EmbedFailureClass) bool {
 // an independent memo per migration AND per regular backfill (migration_id
 // NULL) without the two bookkeeping streams overwriting each other.
 // Same pgxdb.Execer doctrine as RecordEmbedFailure: the migration worker
-// passes the SAME tx that holds its FOR UPDATE SKIP LOCKED pick, so the
+// passes the SAME tx that holds its FOR NO KEY UPDATE SKIP LOCKED pick, so the
 // memo commit is atomic with the pick. Same server-side backoff exponent
 // (base * 2^(attempts-1), capped); oversize AND sensitivity_ineligible
 // short-circuit to next_attempt_at='infinity' (permanent park, §4.4).

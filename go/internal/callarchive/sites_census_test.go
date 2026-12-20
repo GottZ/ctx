@@ -77,6 +77,7 @@ const later4 = "#680 layer 4 (the /v1 backend side): recorded only for a consume
 
 const (
 	probe     = "a backend probe of an operator (a fixed connectivity prompt or fixed sample texts, no block, no tenant): it tests the backend, it carries no call of ctx worth a replay"
+	metadata  = "a request for a backend row's metadata, no inference: no pipeline's model call"
 	migration = "the probe of an embedding migration (an operator's check of a candidate model on sample texts before the migration runs), no block's call"
 )
 
@@ -193,6 +194,216 @@ func TestEveryDoRetryOnceCallerHasItsFamily(t *testing.T) {
 	if len(found) < 10 {
 		t.Errorf("only %d callers found — the census lost its anchor", len(found))
 	}
+}
+
+// outboundCalls are the functions that build an outbound HTTP request or
+// send one on a client without httpx.DoRetryOnce (#751 point 4): the tap
+// that copies a model call for the archive lives in DoRetryOnce, so a
+// model wire that sends some other way records nothing, and neither census
+// above sees it — it references no wire entry of its own and calls no
+// DoRetryOnce. Each such function is listed with why it is no model call
+// (or why its call is recorded through DoRetryOnce all the same); the
+// callers of DoRetryOnce (wireCallers) need no line here.
+var outboundCalls = map[string]string{
+	// The tap's own path under DoRetryOnce.
+	"internal/httpx/tap.go:doTapped":                    "the tap itself: DoRetryOnce's attempt, sent after Tap.Begin copied it",
+	"internal/httpx/sent.go:sentLogTransport.RoundTrip": "the tap itself: the transport under doTapped that marks the start of each request an admitted attempt writes",
+
+	// Probes of a backend row: model lists, health, engine capabilities,
+	// OpenRouter catalogs — metadata of the row, no inference of a pipeline.
+	"internal/backends/capability.go:capRequest":          metadata + " (the capability probe's model list and the window discovery's /api/show)",
+	"internal/backends/orwindow.go:EndpointCache.fetch":   metadata + " (OpenRouter's endpoint list of a model: the providers' context windows)",
+	"internal/handler/backends_manage.go:probeBackendURL": metadata + " (backend-test: a GET of the row's model list)",
+	"internal/handler/backends_manage.go:openRouterGET":   metadata + " (backend-test: OpenRouter's key and model details)",
+	"internal/handler/health.go:pingHost":                 metadata + " (/health: a GET of the row's health endpoint)",
+	"internal/handler/foreign_load.go:fetchForeignLoad":   "a GET of a ctx peer's /metrics (the foreign load probe): no model call",
+
+	// Requests served in-process: a handler called with a built request,
+	// nothing leaves the process (its own model calls carry their contexts).
+	"internal/handler/chat.go:chatQueryRunner.RunQuery": "the web chat's ctx_query tool: /api/query served in-process (ServeHTTP on a recorder), its model calls are the query pipeline's own",
+	"internal/handler/mcp.go:mcpQueryHandler":           "the MCP query tool: /api/query served in-process (ServeHTTP on a recorder), its model calls are the query pipeline's own",
+
+	// Sign-in, forges, image proxy: no model.
+	"internal/handler/auth_sso.go:SSOHandler.exchangeCode":    "the OAuth code exchange at an identity provider",
+	"internal/oidc/cache.go:Cache.fetch":                      "OIDC discovery and keys of an identity provider",
+	"internal/oidc/provider_github.go:githubProvider.getJSON": "GitHub's user API at sign-in",
+	"internal/forge/github.go:githubClient.do":                "the GitHub API of a project's forge",
+	"internal/forge/github.go:githubClient.doWrite":           "the GitHub API of a project's forge",
+	"internal/forge/github.go:githubClient.send":              "the GitHub API of a project's forge (the origin-bound redirect rule)",
+	"internal/camo/fetch.go:Fetcher.Fetch":                    "the image proxy's fetch of a remote image",
+
+	// The command line client and ctxd's own health check: requests to a
+	// ctxd, whose model calls are recorded there.
+	"cmd/ctxd/healthmode.go:runHealthCheck":               "the container health check against the loopback /health",
+	"internal/cli/client.go:Client.Do":                    "the CLI's request to ctxd",
+	"internal/cli/client.go:Client.Get":                   "the CLI's request to ctxd",
+	"internal/cli/client.go:Client.Post":                  "the CLI's request to ctxd",
+	"internal/cli/client.go:Client.send":                  "the CLI's request to ctxd (the key's transport)",
+	"internal/cli/ingest.go:postIngest":                   "the CLI's ingest request to ctxd",
+	"internal/cli/init.go:stepServer":                     "ctx init: ctxd's /health",
+	"internal/cli/init.go:stepDream":                      "ctx init: ctxd's /health",
+	"internal/cli/init.go:stepVersion":                    "ctx init: GitHub's latest release",
+	"internal/cli/mcp_serve.go:mcpKeyTransport.RoundTrip": "the local MCP server's transport to ctxd",
+	"internal/clientkey/transport.go:Transport.RoundTrip": "the client key's signing transport of the CLI and the bench tools",
+
+	// The bench tools (cmd/ctx-goldbench, cmd/ctx-goldset, cmd/ctx-armsweep):
+	// separate binaries, not ctxd. Their model calls go to an endpoint the
+	// operator names for a measurement; no pipeline of ctxd makes them.
+	"internal/goldbench/client.go:Client.ChatWithUsage": "ctx-goldbench, a bench binary: a measurement's chat call against the endpoint its operator names",
+	"internal/goldbench/client.go:Client.send":          "ctx-goldbench, a bench binary: the origin-bound send of its chat call",
+	"internal/goldset/generate.go:ChatClient.Ask":       "ctx-goldset, a bench binary: a gold set's judge call against the endpoint its operator names",
+	"internal/armsweep/client.go:Client.do":             "ctx-armsweep, a bench binary: its requests to a ctxd",
+}
+
+// TestEveryOutboundRequestIsAWireOrNamed: every function that builds an
+// outbound HTTP request (http.NewRequest, http.NewRequestWithContext, an
+// http.Request literal, http.Get/Post/Head/PostForm) or sends one on a
+// client (a Do, Get, Post, Head or PostForm on a value named *client* or
+// on http.DefaultClient) calls httpx.DoRetryOnce (wireCallers) or is in
+// outboundCalls with its reason; every line of outboundCalls is still such a
+// function. A new model wire that sends without DoRetryOnce is red here.
+func TestEveryOutboundRequestIsAWireOrNamed(t *testing.T) {
+	root := censusModuleRoot(t)
+	found := scanOutbound(t, root)
+	retry := scanRetryCallers(t, root)
+	var bad []string
+	for _, key := range slices.Sorted(mapKeys(found)) {
+		_, listed := outboundCalls[key]
+		_, wire := wireCallers[key]
+		switch {
+		case wire && retry[key] > 0 && listed:
+			bad = append(bad, key+": a DoRetryOnce caller (wireCallers) needs no line in outboundCalls")
+		case wire && retry[key] > 0:
+		case !listed:
+			bad = append(bad, key+": builds or sends an outbound HTTP request without httpx.DoRetryOnce, not in the census — send a model call through DoRetryOnce (the archive's tap), or name why it is none")
+		}
+	}
+	for key := range outboundCalls {
+		if found[key] == 0 {
+			bad = append(bad, key+": listed, but builds and sends no outbound request any more — a stale line")
+		}
+	}
+	slices.Sort(bad)
+	if len(bad) > 0 {
+		t.Errorf("outbound request census:\n\t%s", strings.Join(bad, "\n\t"))
+	}
+	if len(found) < 20 {
+		t.Errorf("only %d functions with an outbound request found — the census lost its anchor", len(found))
+	}
+}
+
+// outboundBuilders are the net/http functions that build a request (or
+// build and send one on the default client).
+var outboundBuilders = []string{"NewRequest", "NewRequestWithContext", "Get", "Post", "Head", "PostForm"}
+
+// clientSends are the http.Client methods that send a request.
+var clientSends = []string{"Do", "Get", "Post", "Head", "PostForm"}
+
+// requestArg: one of args is an identifier named *req* (any case) — a
+// request handed to a Do.
+func requestArg(args []ast.Expr) bool {
+	for _, a := range args {
+		if id, ok := a.(*ast.Ident); ok && strings.Contains(strings.ToLower(id.Name), "req") {
+			return true
+		}
+	}
+	return false
+}
+
+// scanOutbound returns, per "<file>:<function>", the outbound HTTP requests
+// it builds or sends on a client (TestEveryOutboundRequestIsAWireOrNamed),
+// by whatever name the file imports net/http.
+func scanOutbound(t *testing.T, root string) map[string]int {
+	t.Helper()
+	fset := token.NewFileSet()
+	found := map[string]int{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case "testdata", "node_modules", "web", "vendor":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, perr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if perr != nil {
+			return perr
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		httpName := ""
+		for _, im := range f.Imports {
+			if p, err := strconv.Unquote(im.Path.Value); err == nil && p == "net/http" {
+				httpName = "http"
+				if im.Name != nil {
+					httpName = im.Name.Name
+				}
+			}
+		}
+		if httpName == "" || httpName == "_" {
+			return nil
+		}
+		isHTTP := func(e ast.Expr) bool {
+			id, ok := e.(*ast.Ident)
+			return ok && id.Name == httpName
+		}
+		// clientValue: an expression that names a client — an identifier
+		// or a field whose name ends in "client" (any case), or
+		// http.DefaultClient.
+		clientValue := func(e ast.Expr) bool {
+			switch v := e.(type) {
+			case *ast.Ident:
+				return strings.HasSuffix(strings.ToLower(v.Name), "client")
+			case *ast.SelectorExpr:
+				return strings.HasSuffix(strings.ToLower(v.Sel.Name), "client") || (isHTTP(v.X) && v.Sel.Name == "DefaultClient")
+			case *ast.CallExpr:
+				// httpx.PooledClient().Do(…) and the like.
+				if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+					return strings.HasSuffix(strings.ToLower(sel.Sel.Name), "client")
+				}
+			}
+			return false
+		}
+		for _, b := range fileBodies(f) {
+			key := rel + ":" + b.name
+			ast.Inspect(b.node, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.CallExpr:
+					sel, ok := v.Fun.(*ast.SelectorExpr)
+					if !ok {
+						break
+					}
+					switch {
+					case isHTTP(sel.X) && slices.Contains(outboundBuilders, sel.Sel.Name):
+						found[key]++
+					case slices.Contains(clientSends, sel.Sel.Name) && clientValue(sel.X):
+						found[key]++
+					case sel.Sel.Name == "RoundTrip" || (sel.Sel.Name == "Do" && requestArg(v.Args)):
+						// A transport's send, and a Do of a request on a
+						// client the census cannot name (a copy, a pool's
+						// pick): the request is an argument named *req*.
+						found[key]++
+					}
+				case *ast.CompositeLit:
+					if sel, ok := v.Type.(*ast.SelectorExpr); ok && isHTTP(sel.X) && sel.Sel.Name == "Request" {
+						found[key]++
+					}
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
 }
 
 // scanRetryCallers returns, per "<file>:<function>", the references to
@@ -338,7 +549,7 @@ func fileImports(f *ast.File) (named map[string]string, dot []string) {
 
 func TestEveryModelCallSiteCarriesACallContext(t *testing.T) {
 	root := censusModuleRoot(t)
-	found, constructors, literals := scanSites(t, root)
+	found, constructors, literals, flows := scanSites(t, root)
 	var bad []string
 	for _, key := range slices.Sorted(mapKeys(found)) {
 		n := found[key]
@@ -366,6 +577,18 @@ func TestEveryModelCallSiteCarriesACallContext(t *testing.T) {
 			bad = append(bad, key+": listed, but reaches no model wire any more — a stale line")
 		}
 	}
+	// A call context that is built and then not handed to the wire (#751
+	// point 4): bound to _, never used, or used for something else than the
+	// function's wire calls. The recorder then sees no call context, and the
+	// table above stays green.
+	for _, key := range slices.Sorted(mapKeys(flows)) {
+		for _, p := range flows[key] {
+			bad = append(bad, key+": "+p)
+		}
+	}
+	if len(flows) < 10 {
+		bad = append(bad, fmt.Sprintf("the context flow was followed in only %d functions — the census lost its anchor", len(flows)))
+	}
 	if len(bad) > 0 {
 		t.Errorf("model call-site census:\n\t%s", strings.Join(bad, "\n\t"))
 	}
@@ -382,11 +605,13 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 }
 
 // scanSites returns, per "<file>:<function>", the references to model wire
-// entry points, the calls of context constructors, and per ChainCall
-// literal whether it names an Archive.
-func scanSites(t *testing.T, root string) (found, constructors map[string]int, literals map[string][]bool) {
+// entry points, the calls of context constructors, per ChainCall literal
+// whether it names an Archive, and for a function that calls a context
+// constructor and makes a wire call, each constructor whose context reaches
+// none of its wire calls (contextFlows).
+func scanSites(t *testing.T, root string) (found, constructors map[string]int, literals map[string][]bool, flows map[string][]string) {
 	t.Helper()
-	found, constructors, literals = map[string]int{}, map[string]int{}, map[string][]bool{}
+	found, constructors, literals, flows = map[string]int{}, map[string]int{}, map[string][]bool{}, map[string][]string{}
 	entries := map[string]map[string]bool{} // package directory → entry names
 	for dir, names := range wireEntries {
 		entries[dir] = map[string]bool{}
@@ -439,8 +664,39 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 				ownLit[n] = true
 			}
 		}
+		// wireCall: a call expression's function is a model wire entry point,
+		// as the references below count them.
+		wireCall := func(c *ast.CallExpr) bool {
+			switch fn := c.Fun.(type) {
+			case *ast.SelectorExpr:
+				if x, ok := fn.X.(*ast.Ident); ok && entries[named[x.Name]][fn.Sel.Name] && named[x.Name] != dir {
+					return true
+				}
+				return own[fn.Sel.Name] && dir == "internal/dream"
+			case *ast.Ident:
+				return (own[fn.Name] && (dir != "internal/dream" || fn.Name == "dreamChat")) || dotRef[fn.Name]
+			}
+			return false
+		}
+		// constructorCall: a call of a context constructor.
+		constructorCall := func(c *ast.CallExpr) (string, bool) {
+			switch fn := c.Fun.(type) {
+			case *ast.SelectorExpr:
+				if x, ok := fn.X.(*ast.Ident); ok && named[x.Name] == "internal/callarchive" && slices.Contains(contextConstructors, fn.Sel.Name) {
+					return fn.Sel.Name, true
+				}
+			case *ast.Ident:
+				if slices.Contains(contextConstructors, fn.Name) {
+					return fn.Name, true
+				}
+			}
+			return "", false
+		}
 		for _, b := range fileBodies(f) {
 			key := rel + ":" + b.name
+			if p, checked := contextFlows(b.node, wireCall, constructorCall); checked {
+				flows[key] = p
+			}
 			// Identifiers that are a selector's name or a literal's key are
 			// no reference to a package-level entry point.
 			notRef := map[*ast.Ident]bool{}
@@ -512,7 +768,132 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 	if err != nil {
 		t.Fatal(err)
 	}
-	return found, constructors, literals
+	return found, constructors, literals, flows
+}
+
+// contextFlows follows, in one function, the context each context
+// constructor call returns to the function's wire calls, by name: the
+// variable its first result is bound to, and every variable assigned from
+// an expression that names one of those (a lease's context carrying it,
+// callarchive.Onto, an attempt context on top). A constructor whose result
+// is bound to _, not bound at all, or whose names reach no argument of a
+// wire call of the function is reported. A function that calls no
+// constructor, or makes no wire call (a constructor of its own, such as a
+// package's archiveCall, that returns the context to its site), reports
+// nothing. Names, not objects: a shadowed name counts as the same
+// variable, which errs toward a flow.
+func contextFlows(body ast.Node, wireCall func(*ast.CallExpr) bool, constructorCall func(*ast.CallExpr) (string, bool)) (problems []string, checked bool) {
+	type ctorUse struct {
+		name  string
+		bound string // the variable of its first result, "" for none, "_" for the blank
+		fed   bool   // the call itself is (inside) an argument of a wire call
+	}
+	var ctors []*ctorUse
+	byCall := map[*ast.CallExpr]*ctorUse{}
+	var wires []*ast.CallExpr
+	type assign struct{ lhs, rhs []ast.Expr }
+	var assigns []assign
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.CallExpr:
+			if name, ok := constructorCall(v); ok {
+				u := &ctorUse{name: name}
+				ctors = append(ctors, u)
+				byCall[v] = u
+			}
+			if wireCall(v) {
+				wires = append(wires, v)
+			}
+		case *ast.AssignStmt:
+			assigns = append(assigns, assign{v.Lhs, v.Rhs})
+		case *ast.ValueSpec:
+			lhs := make([]ast.Expr, len(v.Names))
+			for i, id := range v.Names {
+				lhs[i] = id
+			}
+			assigns = append(assigns, assign{lhs, v.Values})
+		}
+		return true
+	})
+	if len(ctors) == 0 || len(wires) == 0 {
+		return nil, false
+	}
+	for _, a := range assigns {
+		if len(a.rhs) != 1 || len(a.lhs) == 0 {
+			continue
+		}
+		if c, ok := a.rhs[0].(*ast.CallExpr); ok && byCall[c] != nil {
+			if id, ok := a.lhs[0].(*ast.Ident); ok {
+				byCall[c].bound = id.Name
+			}
+		}
+	}
+	names := func(e ast.Node) map[string]bool {
+		out := map[string]bool{}
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				out[id.Name] = true
+			}
+			return true
+		})
+		return out
+	}
+	for _, w := range wires {
+		for _, arg := range w.Args {
+			ast.Inspect(arg, func(n ast.Node) bool {
+				if c, ok := n.(*ast.CallExpr); ok && byCall[c] != nil {
+					byCall[c].fed = true
+				}
+				return true
+			})
+		}
+	}
+	var out []string
+	for _, u := range ctors {
+		switch {
+		case u.fed:
+			continue
+		case u.bound == "_":
+			out = append(out, "the call context of "+u.name+" is bound to _ — the wire call runs without it")
+			continue
+		case u.bound == "":
+			out = append(out, "the call context of "+u.name+" is not bound to a variable — it reaches no wire call")
+			continue
+		}
+		tainted := map[string]bool{u.bound: true}
+		for changed := true; changed; {
+			changed = false
+			for _, a := range assigns {
+				hit := false
+				for _, r := range a.rhs {
+					for n := range names(r) {
+						hit = hit || tainted[n]
+					}
+				}
+				if !hit {
+					continue
+				}
+				for _, l := range a.lhs {
+					if id, ok := l.(*ast.Ident); ok && id.Name != "_" && !tainted[id.Name] {
+						tainted[id.Name] = true
+						changed = true
+					}
+				}
+			}
+		}
+		reached := false
+		for _, w := range wires {
+			for _, arg := range w.Args {
+				for n := range names(arg) {
+					reached = reached || tainted[n]
+				}
+			}
+		}
+		if !reached {
+			out = append(out, fmt.Sprintf("the call context of %s (%s) reaches none of the function's %d wire call(s)", u.name, u.bound, len(wires)))
+		}
+	}
+	return out, true
 }
 
 // isChainLiteral reports whether a composite literal's type is a chain
@@ -691,7 +1072,7 @@ var post = func() { _, _ = httpx.DoRetryOnce(nil, nil, nil, "") }
 			t.Fatal(err)
 		}
 	}
-	found, _, literals := scanSites(t, root)
+	found, _, literals, _ := scanSites(t, root)
 	want := map[string]int{"internal/zz/alias.go:Aliased": 2, "internal/zz/dot.go:Dotted": 2, "internal/zz/plain.go:Plain": 1}
 	for key, n := range want {
 		if found[key] != n {
@@ -710,6 +1091,99 @@ var post = func() { _, _ = httpx.DoRetryOnce(nil, nil, nil, "") }
 	for _, key := range []string{"internal/zz/alias.go:Aliased", "internal/zz/dot.go:Dotted", "internal/zz/elided.go:post"} {
 		if retry[key] != 1 {
 			t.Errorf("%s: %d DoRetryOnce call(s) found, want 1 (all found: %v)", key, retry[key], retry)
+		}
+	}
+}
+
+// TestCensusSeesADroppedContextAndASendWithoutTheTap (#751 point 4): the
+// census reports a call context a function builds and does not hand to its
+// wire call — bound to _, bound and unused, not bound at all — and accepts
+// one that reaches it directly, through a variable, through a context
+// derived from it, or inline; and it finds a function that builds an
+// outbound request or sends one on a client without DoRetryOnce.
+func TestCensusSeesADroppedContextAndASendWithoutTheTap(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "internal", "zz")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"flows.go": `package zz
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/embedcache"
+)
+
+func Blank(ctx context.Context) {
+	_, id := callarchive.WithSite(ctx, "embed-backfill", callarchive.Site{})
+	_, _ = embedcache.EmbedChain(ctx, id)
+}
+
+func Unused(ctx context.Context) {
+	callCtx, id := callarchive.WithSite(ctx, "embed-backfill", callarchive.Site{})
+	_ = callCtx
+	_, _ = embedcache.EmbedChain(ctx, id)
+}
+
+func Unbound(ctx context.Context) {
+	callarchive.WithCall(ctx, nil)
+	_, _ = embedcache.EmbedChain(ctx)
+}
+
+func Direct(ctx context.Context) {
+	callCtx, id := callarchive.WithSite(ctx, "embed-backfill", callarchive.Site{})
+	_, _ = embedcache.EmbedChain(callCtx, id)
+}
+
+func Derived(ctx, runCtx context.Context) {
+	ctx, id := callarchive.WithSite(ctx, "embed-backfill", callarchive.Site{})
+	wire, _ := callarchive.Onto(runCtx, ctx)
+	_, _ = embedcache.EmbedBatchOn(wire, id)
+}
+
+func Inline(ctx context.Context) {
+	_, _ = embedcache.EmbedChain(callarchive.WithCall(ctx, nil))
+}
+
+func Send(ctx context.Context, hc *http.Client) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://model/v1/embeddings", nil)
+	_, _ = hc.Do(req)
+}
+
+func SendOn(c *http.Client, r *http.Request) {
+	_, _ = c.Transport.RoundTrip(r)
+}
+
+func Plain() { _, _ = http.Get("http://model/health") }
+
+func ClientCall(client *http.Client) { _, _ = client.Get("http://model/health") }
+`,
+	}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, _, flows := scanSites(t, root)
+	for _, fn := range []string{"Blank", "Unused", "Unbound"} {
+		if len(flows["internal/zz/flows.go:"+fn]) != 1 {
+			t.Errorf("%s: %v, want one dropped call context reported", fn, flows["internal/zz/flows.go:"+fn])
+		}
+	}
+	for _, fn := range []string{"Direct", "Derived", "Inline"} {
+		if p, ok := flows["internal/zz/flows.go:"+fn]; !ok || len(p) != 0 {
+			t.Errorf("%s: followed %v, reports %v — want it followed and nothing reported", fn, ok, p)
+		}
+	}
+	out := scanOutbound(t, root)
+	want := map[string]int{"Send": 2, "SendOn": 1, "Plain": 1, "ClientCall": 1, "Direct": 0}
+	for fn, n := range want {
+		if out["internal/zz/flows.go:"+fn] != n {
+			t.Errorf("%s: %d outbound request(s) found, want %d (all found: %v)", fn, out["internal/zz/flows.go:"+fn], n, out)
 		}
 	}
 }

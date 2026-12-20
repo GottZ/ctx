@@ -244,7 +244,8 @@ var siteCheck atomic.Pointer[func(pipeline, sensitivity, tenant string, scopes [
 // SetSiteCheck installs the check WithSite asks before it builds a call
 // context (nil: none, every call is built while Enabled). It gets the
 // call's pipeline and sensitivity, the tenant of the caller it acts for (""
-// for a background call), the scopes of the blocks it shows and whether
+// for a background call), the scopes of the blocks it shows (and the
+// caller's home scope for a call that acts for the caller) and whether
 // the call has an anchor (Call.Anchored, with at least one scope), and
 // answers the first reason the recorder would refuse the call for.
 func SetSiteCheck(f func(pipeline, sensitivity, tenant string, scopes []string, anchored bool) Refusal) {
@@ -258,17 +259,22 @@ func SetSiteCheck(f func(pipeline, sensitivity, tenant string, scopes []string, 
 // siteRefusal is the installed check's answer for a call of pipeline
 // described by s, made under owner o (a ForCaller call has one): the
 // anchor is the owner's tenant for a call that acts for the caller (Own),
-// the blocks for one over blocks — reading s, copying nothing.
+// the blocks for one over blocks. A call for the caller names the owner's
+// home scope too (Own adds it), so the check gets it among the scopes: a
+// home scope known to belong to a tenant that does not record refuses the
+// call here, as Begin would (#751). It reads s and copies its scopes only
+// for such a call.
 func siteRefusal(pipeline string, s Site, o Owner) Refusal {
 	f := siteCheck.Load()
 	if f == nil {
 		return 0
 	}
-	tenant, anchored := "", anyNonEmpty(s.BlockIDs) && anyNonEmpty(s.Scopes)
+	tenant, anchored, scopes := "", anyNonEmpty(s.BlockIDs) && anyNonEmpty(s.Scopes), s.Scopes
 	if s.ForCaller {
 		tenant, anchored = o.Tenant, o.Tenant != ""
+		scopes = append(slices.Clip(s.Scopes), o.HomeScope)
 	}
-	return (*f)(pipeline, s.Sensitivity, tenant, s.Scopes, anchored)
+	return (*f)(pipeline, s.Sensitivity, tenant, scopes, anchored)
 }
 
 func anyNonEmpty(xs []string) bool {

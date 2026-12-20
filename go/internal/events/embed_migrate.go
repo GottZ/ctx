@@ -86,11 +86,15 @@ func migratePeekSQL(withCursor bool) string {
 		LIMIT $%d`, n, n+1)
 }
 
-// migratePickSQL is the in-tx pick of a round: identical predicate + FOR
-// UPDATE SKIP LOCKED (Welle-49 tx-wrap doctrine — the row locks hold over the
-// wire call so a concurrent picker lands on distinct rows). Same positional
-// contract for $1/$2 as migratePeekSQL; the limit follows (a round picks as
-// many blocks as it holds units, embed_migrate_batch.go).
+// migratePickSQL is the in-tx pick of a round: identical predicate + FOR NO
+// KEY UPDATE SKIP LOCKED (Welle-49 tx-wrap doctrine — the row locks hold over
+// the wire call so a concurrent picker lands on distinct rows). FOR NO KEY
+// UPDATE is the lock of the round's own write (embedding_next is no key
+// column): it holds off every other pick, write and delete of the row and
+// lets a key-share lock through, so the call archive's rows of the round's
+// own calls do not wait for its commit (backfillLockSQL, #751 point 1).
+// Same positional contract for $1/$2 as migratePeekSQL; the limit follows (a
+// round picks as many blocks as it holds units, embed_migrate_batch.go).
 func migratePickSQL(withCursor bool) string {
 	sql := `SELECT id, title, content, sensitivity, scope, created_at FROM context_blocks
 		WHERE ` + migratePendingWhere + store.EmbedMigrationFailureExcludedPredicate
@@ -103,7 +107,7 @@ func migratePickSQL(withCursor bool) string {
 	return sql + fmt.Sprintf(`
 		ORDER BY created_at ASC
 		LIMIT $%d
-		FOR UPDATE SKIP LOCKED`, n)
+		FOR NO KEY UPDATE SKIP LOCKED`, n)
 }
 
 // migrateOutcome classifies one migrateOneEmbedding round (one block):
