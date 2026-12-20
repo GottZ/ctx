@@ -284,6 +284,10 @@ type LiveSnapshot struct {
 
 // InvalidIndex is what the catalog says about an index with indisvalid false.
 type InvalidIndex struct {
+	// OID is the index's pg_class OID: which index a read saw under its name,
+	// so that a later read can tell it from one built again under the same
+	// name (issue #761).
+	OID uint32
 	// Table is the indexed relation, schema-qualified and quoted as
 	// PostgreSQL quotes it; TableName is its bare name in public.
 	Table     string

@@ -60,8 +60,8 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 		return report, nil
 	}
 
-	// An index that reads as the leftover of an aborted build is read once
-	// more before it counts as one (issue #753).
+	// An index that reads as the leftover of an aborted build counts as one
+	// when two reads a pause apart saw the same index so (issues #753, #761).
 	if err := secondIndexRead(ctx, pool, m, &live); err != nil {
 		report.Status = StatusUnchecked
 		return report, fmt.Errorf("introspect indexes, second read: %w", err)

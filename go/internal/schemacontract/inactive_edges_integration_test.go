@@ -421,8 +421,11 @@ func TestCheck_InvalidIndex_SecondReadReplacesTheFirst(t *testing.T) {
 		release := holdSnapshot(t, pool)
 		outcome := startBuild(t, pool, concurrentBuild(def))
 		pid := waitForPhase(t, pool, other, phaseWaitSnapshots)
-		countSecondReads(t, func(ctx context.Context) error {
-			cancelBuild(t, pool, pid, outcome)
+		var pauses *int
+		pauses = countSecondReads(t, func(ctx context.Context) error {
+			if *pauses == 1 {
+				cancelBuild(t, pool, pid, outcome)
+			}
 			return nil
 		})
 		report := mustCheck(t, pool)
@@ -430,6 +433,12 @@ func TestCheck_InvalidIndex_SecondReadReplacesTheFirst(t *testing.T) {
 		wantOnly(t, report, 2)
 		wantInactive(t, report, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
 		wantInactive(t, report, "index:"+other, SeverityBreaking, "leftover of an aborted")
+		// The cancelled build's index reads as a leftover first in the
+		// second read: that read may meet the commit that ends a build, so it
+		// is read once more (issue #761).
+		if *pauses != 2 {
+			t.Errorf("%d pauses, want 2", *pauses)
+		}
 	})
 
 	t.Run("replaced in the pause by another definition", func(t *testing.T) {
@@ -445,6 +454,105 @@ func TestCheck_InvalidIndex_SecondReadReplacesTheFirst(t *testing.T) {
 			t.Errorf("the index replaced in the pause: %+v, want definition_drift", d)
 		}
 	})
+}
+
+// indexOID reads the OID of a public index.
+func indexOID(t *testing.T, pool *pgxpool.Pool, name string) uint32 {
+	t.Helper()
+	var oid uint32
+	if err := pool.QueryRow(context.Background(), `SELECT ('public.'||quote_ident($1))::regclass::oid`, name).Scan(&oid); err != nil {
+		t.Fatalf("oid of %s: %v", name, err)
+	}
+	return oid
+}
+
+// TestCheck_InvalidIndex_LeftoverFirstSeenInALaterRead (issue #761, point
+// 1): the operator drops the leftover and starts the runbook's CREATE INDEX
+// CONCURRENTLY inside the pause, and the second read meets the new index in
+// the moment between the commit that makes it visible and the progress row
+// that names it: invalid, no build seen, and its first observation. The
+// second read replaced the first by name and called it the leftover, so a
+// boot in mode enforce exited. An index counts as a leftover only when two
+// reads a pause apart saw the same index (its OID) as one; a candidate a read
+// sees first is read once more. Here the pause replaces the leftover by
+// another one (another OID, as the new index of the runbook reads in that
+// moment) and the next pause decides what that index is by the next read.
+func TestCheck_InvalidIndex_LeftoverFirstSeenInALaterRead(t *testing.T) {
+	replace := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		before := indexOID(t, pool, scopeUpdatedIndex)
+		abortedBuild(t, pool, phaseWaitSnapshots)
+		if indexOID(t, pool, scopeUpdatedIndex) == before {
+			t.Fatal("the replacement has the leftover's OID: not the case under test")
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		next   func(t *testing.T, pool *pgxpool.Pool) func() // the second pause; returns what ends its holder
+		pauses int
+		want   func(t *testing.T, report Report)
+	}{
+		{"built by the next read", func(t *testing.T, pool *pgxpool.Pool) func() {
+			if _, err := pool.Exec(context.Background(), `REINDEX INDEX `+scopeUpdatedIndex); err != nil {
+				t.Fatalf("reindex: %v", err)
+			}
+			return func() {}
+		}, 2, func(t *testing.T, report Report) {
+			if report.Status != StatusOK {
+				t.Errorf("status=%s drifts=%+v, want ok", report.Status, report.Drifts)
+			}
+		}},
+		{"being built at the next read", func(t *testing.T, pool *pgxpool.Pool) func() {
+			release := holdWriter(t, pool, "context_blocks")
+			outcome := startBuild(t, pool, scopeUpdatedRIC)
+			waitForCommandPhase(t, pool, "REINDEX CONCURRENTLY", phaseWaitWriters)
+			return func() {
+				release()
+				if err := <-outcome; err != nil {
+					t.Errorf("the REINDEX: %v", err)
+				}
+			}
+		}, 2, func(t *testing.T, report Report) {
+			wantNoBreaking(t, "the replacement being built", report)
+			wantInactive(t, report, "index:"+scopeUpdatedIndex, SeverityParam, "being built", "REINDEX CONCURRENTLY")
+		}},
+		{"still a leftover at the next read", func(t *testing.T, pool *pgxpool.Pool) func() {
+			return func() {}
+		}, 2, func(t *testing.T, report Report) {
+			wantOnly(t, report, 1)
+			wantInactive(t, report, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
+		}},
+		// A leftover replaced in every pause: the reads end after
+		// maxIndexReads, and the last one counts as it reads.
+		{"replaced in every pause", func(t *testing.T, pool *pgxpool.Pool) func() {
+			replace(t, pool)
+			return func() {}
+		}, maxIndexReads - 1, func(t *testing.T, report Report) {
+			wantOnly(t, report, 1)
+			wantInactive(t, report, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			abortedBuild(t, pool, phaseWaitWriters)
+			end := func() {}
+			var pauses *int
+			pauses = countSecondReads(t, func(ctx context.Context) error {
+				if *pauses == 1 {
+					replace(t, pool)
+				} else {
+					end = tc.next(t, pool)
+				}
+				return nil
+			})
+			report := mustCheck(t, pool)
+			end()
+			if *pauses != tc.pauses {
+				t.Errorf("%d pauses, want %d", *pauses, tc.pauses)
+			}
+			tc.want(t, report)
+		})
+	}
 }
 
 // TestCheck_InvalidIndex_BuildInAnotherDatabaseDoesNotExcuseALeftover: two
