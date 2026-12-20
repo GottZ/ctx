@@ -137,7 +137,8 @@ func (f *v1Arch) settle(t *testing.T) {
 }
 
 // switchOff sets the consumer's record_bodies off the way store.UpdateConsumer
-// does: the row locked FOR UPDATE, then the UPDATE, in one transaction.
+// does: the consumer's archive gate exclusively, the row FOR UPDATE, then
+// the UPDATE, in one transaction.
 func (f *v1Arch) switchOff(t *testing.T, c v1Consumer) {
 	t.Helper()
 	ctx := context.Background()
@@ -146,6 +147,9 @@ func (f *v1Arch) switchOff(t *testing.T, c v1Consumer) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-consumer'), hashtext($1::uuid::text))`, c.id); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM context_model_consumers WHERE id = $1::uuid FOR UPDATE`, c.id); err != nil {
 		t.Fatal(err)
 	}
@@ -891,6 +895,9 @@ func TestMeasureGatewayArchive(t *testing.T) {
 	t.Logf("latency with row p50 %v p90 %v p99 %v; without p50 %v p90 %v p99 %v (n=%d each)",
 		q(with, 0.5), q(with, 0.9), q(with, 0.99), q(without, 0.5), q(without, 0.9), q(without, 0.99), len(with))
 	t.Logf("rows %d: stored %d B (request %d → %d B, answer %d → %d B, headers %d B)", rowsN, stored, reqB, reqZ, respB, respZ, hdr)
+	// A row still queued when the block of requests with the archive on
+	// ends is written after the switch to off: skipped_off, not a loss.
+	t.Logf("recorder %+v", f.rec.Stats())
 }
 
 // measureText is n bytes of natural language: the documentation, read from

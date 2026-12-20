@@ -1115,7 +1115,7 @@ func (c *chatCall) attempt(st *walkState, spec llm.UpstreamSpec, runCtx context.
 	// st.wired counts the wire calls for the census (Σ acquire = Σ wire);
 	// c.wired is the meter's wire contact (wireContext).
 	st.wired++
-	xctx := archiveCall(runCtx, &c.arch, c, b, b.ModelFor(spec.Role).Model, st.wired-1, 0, 0)
+	xctx := archiveCall(runCtx, &c.arch, c, b, b.ModelFor(spec.Role).Model, st.n-1, 0, 0)
 	actx, done := c.wireContext(xctx, timeout)
 	res, err := llm.ChatRaw(actx, *b, body, timeout, c.s.MaxResponseBytes)
 	done(err)

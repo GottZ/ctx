@@ -79,10 +79,10 @@ type Call struct {
 	// 4): the backend side of a gateway request and the translation of a
 	// recording carry that consumer's content and no block's. The recorder
 	// writes such a row only while the consumer records its requests
-	// (record_bodies), read at the insert under a share lock on the
-	// consumer's row — a switch-off that commits before the insert leaves
-	// no row, and one that comes later waits for the insert — and the row
-	// names the consumer's scopes as they stand then: its tenant scope, or
+	// (record_bodies), read at the insert under the consumer's archive gate
+	// (store.HoldArchiveConsumer) — a switch-off that commits before the
+	// insert leaves no row, and one that comes later waits for the insert —
+	// and the row names the consumer's scopes as they stand then: its tenant scope, or
 	// every scope of its tenant for a consumer without one. For such a call
 	// HomeTenant, HomeScope and Scopes are what the door read: the
 	// recorder's early checks use them, the insert reads them again. ""
@@ -97,7 +97,7 @@ type Call struct {
 // prompt shows (a hard delete of one of them takes the row, and a block of
 // a deleted tenant is gone), through the caller's home scope and tenant, or
 // through the consumer the call is made for (Consumer: the insert reads the
-// consumer's tenant and scopes under a lock on its row). A home scope
+// consumer's tenant and scopes under the consumer's archive gate). A home scope
 // without its tenant is no anchor. An unanchored call writes no row: a
 // scope that changed hands between the call and the insert would otherwise
 // give its row to the next owner.

@@ -691,6 +691,14 @@ func UpdateConsumerChecked(ctx context.Context, pool *pgxpool.Pool, consumerID s
 			if err := stampAudit(ctx, tx, stamp); err != nil {
 				return err
 			}
+			// A write of the recording switch waits for the call archive's
+			// inserts of the consumer's rows and goes before every later one
+			// (archive_consumer.go, #680 layer 4); first, before any row lock.
+			if patch.RecordBodies != nil {
+				if err := lockArchiveConsumer(ctx, tx, consumerID); err != nil {
+					return err
+				}
+			}
 			activating := patch.Active != nil && *patch.Active
 			var (
 				limit *int

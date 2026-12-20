@@ -329,8 +329,8 @@ const insertSQL = `INSERT INTO context_call_archive
   $32::jsonb, $33, $34::text[], $35::text[])`
 
 // insert writes the row in one transaction: for the call of a /v1
-// consumer first the consumer's row (shared — holdConsumer: its switch, and
-// its scopes, which are the row's), then the tenants of its scopes (and
+// consumer first the consumer's archive gate (shared — holdConsumer: its
+// switch, and its scopes, which are the row's), then the tenants of its scopes (and
 // the attempt's start on the database's clock, dbClock), for a row without
 // block ids its scopes' archive gates (shared, sorted —
 // store.HoldArchiveScopes, which an unfiltered scope purge takes
@@ -351,21 +351,21 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		homeScope, homeTenant, wide := rw.call.HomeScope, rw.call.HomeTenant, ""
 		if id := rw.call.Consumer; id != "" {
 			// A call made for a /v1 consumer (#680 layer 4): the consumer's
-			// switch, tenant and tenant scope as they stand now, under a
-			// share lock on its row (holdConsumer) — the row's scopes and
-			// anchor are the consumer's, not what the door read.
+			// switch, tenant and tenant scope as they stand now, under its
+			// archive gate (holdConsumer) — the row's scopes and anchor are
+			// the consumer's, not what the door read.
 			k, err := holdConsumer(ctx, tx, id)
 			if err != nil {
 				return err
 			}
-			if homeTenant != "" && !strings.EqualFold(homeTenant, k.tenant) {
+			if homeTenant != "" && !strings.EqualFold(homeTenant, k.Tenant) {
 				return errSkipConsumer
 			}
-			homeScope, homeTenant, scopes = k.scope, k.tenant, nil
-			if k.scope != "" {
-				scopes = []string{k.scope}
+			homeScope, homeTenant, scopes = k.Scope, k.Tenant, nil
+			if k.Scope != "" {
+				scopes = []string{k.Scope}
 			} else {
-				wide = k.tenant
+				wide = k.Tenant
 			}
 		}
 		tenants, owner, rd, err := r.tenantsOf(ctx, tx, scopes, wide)
@@ -549,37 +549,23 @@ func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string, wi
 	return tenants, owner, rd, nil
 }
 
-// consumerHeld is a /v1 consumer as the insert of its row reads it
-// (holdConsumer): its tenant and its tenant scope ("" for none).
-type consumerHeld struct {
-	tenant, scope string
-}
-
-// holdConsumerSQL reads a /v1 consumer's recording switch, tenant and tenant
-// scope under a share lock on its row (#680 layer 4). Every write of the
-// switch updates that row — the model-consumer update locks it FOR UPDATE
-// first —, so it waits for this insert to commit, and an insert after the
-// write reads the switch as it wrote it: a switch-off leaves no row after
-// it. The lock is the transaction's first, before the gates below it: no
-// holder of those gates waits for a consumer's row (a tenant's delete
-// locks its consumers in a transaction of its own, without them), so the
-// order makes no cycle.
-const holdConsumerSQL = `SELECT tenant_id::text, coalesce(tenant_scope, ''), record_bodies
- FROM context_model_consumers WHERE id = $1::uuid FOR SHARE`
-
-// holdConsumer locks the consumer's row (shared) until the insert commits
-// and returns its tenant and tenant scope; errSkipConsumer when the
-// consumer is gone or does not record its requests (record_bodies off).
-func holdConsumer(ctx context.Context, tx pgx.Tx, id string) (consumerHeld, error) {
-	var k consumerHeld
-	var records bool
-	if err := tx.QueryRow(ctx, holdConsumerSQL, id).Scan(&k.tenant, &k.scope, &records); err != nil {
-		if pgxdb.AbsentOrMalformed(err) {
-			return k, errSkipConsumer
-		}
+// holdConsumer takes the archive gate of the /v1 consumer id (shared,
+// store.HoldArchiveConsumer: a write of its record_bodies takes it
+// exclusively, so it waits for this insert to commit, and an insert after
+// the write reads the switch as it wrote it — a switch-off leaves no row
+// after it) and returns the consumer as it reads after the gate;
+// errSkipConsumer when the consumer is gone or does not record its
+// requests. The gate is the transaction's first lock, before the gates
+// below: only a write of the switch takes it exclusively, and that write
+// takes none of them, so the order makes no cycle.
+func holdConsumer(ctx context.Context, tx pgx.Tx, id string) (store.ArchiveConsumer, error) {
+	k, err := store.HoldArchiveConsumer(ctx, tx, id)
+	switch {
+	case errors.Is(err, store.ErrArchiveConsumerGone):
+		return k, errSkipConsumer
+	case err != nil:
 		return k, err
-	}
-	if !records {
+	case !k.Records:
 		return k, errSkipConsumer
 	}
 	return k, nil

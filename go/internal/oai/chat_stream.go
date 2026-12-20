@@ -102,7 +102,7 @@ func (c *chatCall) streamAttempt(st *walkState, spec llm.UpstreamSpec, lane stri
 	// ledger before the replacement is made. A refusal is an admission
 	// outcome, as a refused upstream body (outcomeError: 503 before the
 	// commit, the error frame server_overloaded after it).
-	xctx := archiveCall(runCtx, &c.arch, c, b, b.ModelFor(spec.Role).Model, st.wired-1, 0, 0)
+	xctx := archiveCall(runCtx, &c.arch, c, b, b.ModelFor(spec.Role).Model, st.n-1, 0, 0)
 	actx, done := c.wireContext(xctx, timeout)
 	res, err := llm.ChatRawStream(actx, *b, body, timeout, c.s.MaxStreamFrameBytes, func(payload []byte) error {
 		if need := rewriteBufferLen(viewBufferLen(view, len(payload)), id, c.name()); cap(line) > 0 && cap(line) < need && !c.cover(int64(cap(line))) {

@@ -28,11 +28,11 @@
 //     from the settings of the run that made the call.
 //   - For a call made for a /v1 consumer (callarchive.Call.Consumer, #680
 //     layer 4): only while the consumer records its requests
-//     (record_bodies), read at the insert under a share lock on its row —
-//     a switch-off that committed before the insert leaves no row, and one
-//     that comes later waits for the insert to commit — and under the
-//     consumer's scopes as they stand then: its tenant scope, or every
-//     scope of its tenant for a consumer without one.
+//     (record_bodies), read at the insert under the consumer's archive gate
+//     (store.HoldArchiveConsumer) — a switch-off that committed before the
+//     insert leaves no row, and one that comes later waits for the insert
+//     to commit — and under the consumer's scopes as they stand then: its
+//     tenant scope, or every scope of its tenant for a consumer without one.
 //   - Within the budget: archive.max_bytes in all and
 //     archive.pipeline_share of it per pipeline, counted from the janitor's
 //     last measurement plus what was written since; at most

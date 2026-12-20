@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -241,13 +242,15 @@ func (f *fixture) archiveScopeGate(t *testing.T, scope string) (release func()) 
 }
 
 // TestRecordConsumerSwitchAndInsertInFlight orders the switch against an
-// insert that is running (acceptance 4: no row after the switch). A switch
-// that holds the consumer's row (the production update's FOR UPDATE and
-// UPDATE, not yet committed) when an insert reaches its share lock: the
-// insert waits and, after the commit, reads the switch off — no row. An
-// insert that holds the share lock (stopped behind a purge's scope gate)
-// when the production update starts: the update waits until the row is
-// committed — the row is there, and it came before the switch.
+// insert that is running (acceptance 4: no row after the switch), both
+// through the production update (store.UpdateConsumerChecked). A switch
+// that holds the consumer's archive gate (stopped in the update's check,
+// not yet committed) when an insert reaches the gate: the insert waits
+// and, after the commit, reads the switch off — no row. An insert that
+// holds the gate (stopped behind a purge's scope gate) when the update
+// starts: the update waits until the row is committed — the row is there,
+// and it came before the switch. Neither waits on the consumer's row: a
+// key rotation goes through beside the waiting insert.
 func TestRecordConsumerSwitchAndInsertInFlight(t *testing.T) {
 	f := newFixture(t, record.Options{InsertTimeout: 15 * time.Second})
 	a := f.tenant(t, "cons-r", "cons-r1")
@@ -259,19 +262,25 @@ func TestRecordConsumerSwitchAndInsertInFlight(t *testing.T) {
 	ctx := context.Background()
 
 	// The switch first.
-	tx, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM context_model_consumers WHERE id = $1::uuid FOR UPDATE`, id); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `UPDATE context_model_consumers SET record_bodies = false WHERE id = $1::uuid`, id); err != nil {
-		t.Fatal(err)
-	}
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var resumed sync.Once
+	t.Cleanup(func() { resumed.Do(func() { close(resume) }) })
+	switched := make(chan error, 1)
+	go func() {
+		off := false
+		_, err := store.UpdateConsumerChecked(ctx, f.pool, id, store.ModelAccess{ServerAdmin: true},
+			store.ModelConsumerPatch{RecordBodies: &off}, func(store.ModelConsumer) error {
+				close(paused)
+				<-resume
+				return nil
+			}, store.AuditStamp{})
+		switched <- err
+	}()
+	<-paused
 	f.consumerCall(t, f.srv.URL, k, nil)
-	f.waitingOn(t, "%FROM context_model_consumers%FOR SHARE%")
-	if err := tx.Commit(ctx); err != nil {
+	f.waitingOn(t, "%pg_advisory_xact_lock_shared(hashtext('ctx:archive-consumer')%")
+	resumed.Do(func() { close(resume) })
+	if err := <-switched; err != nil {
 		t.Fatal(err)
 	}
 	f.settle(t)
@@ -287,14 +296,27 @@ func TestRecordConsumerSwitchAndInsertInFlight(t *testing.T) {
 	release := f.archiveScopeGate(t, "cons-r1")
 	f.consumerCall(t, f.srv.URL, k, nil)
 	f.waitingOn(t, "%pg_advisory_xact_lock_shared(hashtext('ctx:archive-scope')%")
-	switched := make(chan error, 1)
+	// A key rotation of the consumer does not wait for the insert.
+	rotated := make(chan error, 1)
+	go func() {
+		_, _, err := store.RotateKey(context.Background(), f.pool, id, store.ModelAccess{ServerAdmin: true}, 0, nil, store.AuditStamp{})
+		rotated <- err
+	}()
+	select {
+	case err := <-rotated:
+		if err != nil {
+			t.Fatalf("key rotation beside an insert: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a key rotation waited for an insert of the consumer's archive row")
+	}
 	go func() {
 		off := false
 		_, err := store.UpdateConsumer(context.Background(), f.pool, id, store.ModelAccess{ServerAdmin: true},
 			store.ModelConsumerPatch{RecordBodies: &off}, store.AuditStamp{})
 		switched <- err
 	}()
-	f.waitingOn(t, "%context_model_consumers%FOR UPDATE%")
+	f.waitingOn(t, "%pg_advisory_xact_lock(hashtext('ctx:archive-consumer')%")
 	select {
 	case err := <-switched:
 		t.Fatalf("the switch committed while an insert held the consumer's row (err %v)", err)
@@ -313,13 +335,12 @@ func TestRecordConsumerSwitchAndInsertInFlight(t *testing.T) {
 	}
 }
 
-// TestRecordConsumerPruneBesideAWaitingInsert: the insert of a consumer's
-// row takes the consumer's row first, before the gates; a tenant delete
-// that locks the tenant's consumers while such an insert waits behind a
-// gate does not deadlock with it — the insert goes on, reads the tenant
-// offboarding at its run gate and writes nothing, and the delete ends
-// without error.
-func TestRecordConsumerPruneBesideAWaitingInsert(t *testing.T) {
+// TestRecordConsumerPruneBesideAnInsertInFlight: the insert of a
+// consumer's row holds the consumer's archive gate, never its row; a tenant
+// delete that deletes the tenant's consumers while such an insert waits
+// behind a scope gate ends without waiting for it, and the insert then
+// reads the tenant gone at its run gate and writes nothing.
+func TestRecordConsumerPruneBesideAnInsertInFlight(t *testing.T) {
 	f := newFixture(t, record.Options{InsertTimeout: 15 * time.Second})
 	a := f.tenant(t, "cons-p", "cons-p1")
 	f.setPolicy(func(p *record.Policy) {
@@ -331,8 +352,6 @@ func TestRecordConsumerPruneBesideAWaitingInsert(t *testing.T) {
 	f.waitingOn(t, "%pg_advisory_xact_lock_shared(hashtext('ctx:archive-scope')%")
 	pruned := make(chan error, 1)
 	go func() { pruned <- store.PruneTenant(context.Background(), f.pool, a, store.AuditStamp{}) }()
-	f.waitingOn(t, "%context_model_consumers%FOR UPDATE%")
-	release()
 	select {
 	case err := <-pruned:
 		if err != nil {
@@ -345,6 +364,7 @@ func TestRecordConsumerPruneBesideAWaitingInsert(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the tenant delete did not end beside the insert")
 	}
+	release()
 	f.settle(t)
 	if n := f.rows(t, `true`); n != 0 {
 		t.Errorf("%d rows of the deleted tenant", n)

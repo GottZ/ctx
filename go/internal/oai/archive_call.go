@@ -25,22 +25,23 @@ import (
 //     metadata.call_id — and the request's id, which is its recording's id
 //     (adoptRecording), as the group: group_id names the
 //     context_llm_recordings row of the client side.
-//   - Each wire call is one attempt: the row it went to, its place among
-//     the request's wire calls (attempt = n − 1 for the server-side request
-//     id <id>-a<n> the wire carries), the row's model and what decoding
-//     the answer into the client's needs and the wire does not carry
-//     (decode).
+//   - Each wire call is one attempt: the row it went to, its place in the
+//     request (attempt = n − 1 for the server-side request id <id>-a<n>
+//     the wire carries; a chat attempt that failed before its wire call —
+//     its body refused, its run ended — keeps its number and leaves no
+//     row), the row's model and what decoding the answer into the client's
+//     needs and the wire does not carry (decode).
 //   - A consumer that does not record gets no call context: its refusal in
 //     its place (callarchive.RefusedConsumer, skipped_consumer). The writer
-//     reads the switch again at each insert, under a share lock on the
-//     consumer's row (callarchive.Call.Consumer): switching it off during
-//     a request leaves no row after the switch.
+//     reads the switch again at each insert, under the consumer's archive
+//     gate (callarchive.Call.Consumer): switching it off during a request
+//     leaves no row after the switch.
 //   - The row's scopes are the consumer's: its tenant scope, or every scope
 //     of its tenant for a consumer without one — read at the insert.
 //
 // Off (archive.record false) a request pays one atomic load at its first
-// wire call; a consumer that does not record pays the same plus a refusal
-// value on each wire call's context.
+// wire call and nothing more; a consumer that does not record pays its
+// site's few values once and a refusal value on each wire call's context.
 
 // requestArchive is the call archive's call of one request's backend side,
 // built once (archiveCall).
@@ -71,6 +72,9 @@ type archiveSite interface {
 func archiveCall(rc context.Context, a *requestArchive, site archiveSite,
 	b *backends.Backend, model string, n, lo, hi int) context.Context {
 	a.once.Do(func() {
+		if !callarchive.Enabled() {
+			return
+		}
 		pipeline, group, s := site.archiveSite()
 		ctx, _ := callarchive.WithSite(callarchive.WithGroup(context.Background(), group), pipeline, s)
 		a.call, a.why = callarchive.CallFrom(ctx), callarchive.RefusalFrom(ctx)
