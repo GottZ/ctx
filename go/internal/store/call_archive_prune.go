@@ -93,12 +93,13 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asO
 // tenant still listed in archive.tenants records again from its next call.
 // Batched, so no lock or WAL burst spans the whole table.
 //
-// Before its batches it waits at the archive gate of each tenant that owns
-// one of scopes (waitArchiveTenants): a row that read the opt-out before it
-// was set and is still on its way into the table — waiting for a lock on a
-// block it shows — is committed before the first batch reads, and the
-// batches delete it; every row after the gate reads an opt-out that
-// committed before the clear began (#751 point 2).
+// Before its batches it waits for the inserts that hold the archive gate of
+// a tenant owning one of scopes (waitArchiveTenants): a row that read the
+// opt-out before it was set and is still on its way into the table —
+// waiting for a lock on a block it shows — is committed before the first
+// batch reads, and the batches delete it; every insert that takes the gate
+// later reads an opt-out that committed before the clear began (#751 point
+// 2).
 func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) (int64, error) {
 	if len(scopes) == 0 {
 		return 0, nil
@@ -117,63 +118,84 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 }
 
 // The archive gate of a tenant (#751 point 2): an advisory lock per tenant
-// that orders a clear of the archive against the inserts of call archive
-// rows. The writer takes it shared for each tenant of a row
+// that marks the inserts of call archive rows in flight, so that a clear of
+// the archive can wait for them. The writer takes it (shared, never
+// contended: nothing takes it exclusively) for each tenant of a row
 // (QueueArchiveTenantGates) before it reads whether one of them opted out
 // (archive.opt_out), in a statement of its own after the gates, and holds it
 // to its commit; the insert may wait after that read for a lock on a block
-// the row shows. A clear takes the gate of each tenant of its scopes
-// exclusively and lets it go before its first batch (waitArchiveTenants): an
-// insert that held it before has committed by then, and the batches see its
-// row; an insert after it reads every opt-out that committed before the
-// clear. Only the writer's inserts (each under its insert timeout) and a
-// clear take this gate — not the run gate (HoldRunTenant), whose holders
-// include runs that write for minutes. A hash collision of two tenants costs
-// waiting, not a wrong answer.
-const (
-	archiveTenantSharedSQL    = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-tenant'), hashtext($1::uuid::text))`
-	archiveTenantExclusiveSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-tenant'), hashtext($1::uuid::text))`
-)
+// the row shows. A clear reads which transactions hold the gate of a tenant
+// of its scopes and waits until each of them has ended, before its first
+// batch (waitArchiveTenants): their rows are committed by then and the
+// batches see them, and an insert that took the gate after that read reads
+// every opt-out that committed before the clear. The clear queues no lock:
+// an exclusive request would hold every later insert of the tenant behind
+// an insert that waits for a block (up to its insert timeout), and with
+// them the writer's slots that every tenant shares. Only the writer's
+// inserts hold this gate — not the run gate (HoldRunTenant), whose holders
+// include runs that write for minutes. A hash collision of two tenants
+// costs waiting, not a wrong answer.
+const archiveTenantSharedSQL = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-tenant'), hashtext($1::uuid::text))`
 
 // QueueArchiveTenantGates queues, in b, the archive gate of each of tenants
-// (shared, in the order given: the writer's tenants are sorted, as
-// waitArchiveTenants takes them) for the insert of a call archive row; the
-// caller reads one result per tenant before its next statements. The gates
-// hold until the transaction ends.
+// (shared) for the insert of a call archive row; the caller reads one
+// result per tenant before its next statements. The gates hold until the
+// transaction ends.
 func QueueArchiveTenantGates(b *pgx.Batch, tenants []string) {
 	for _, t := range tenants {
 		b.Queue(archiveTenantSharedSQL, t)
 	}
 }
 
-// archiveTenantsOfSQL is the tenants that own one of the scopes $1.
-const archiveTenantsOfSQL = `SELECT DISTINCT ts.tenant_id::text FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[])`
+// archiveTenantHoldersSQL is the transactions (pg_locks.virtualtransaction,
+// unique among the running ones) that hold the archive gate of one of the
+// tenants owning a scope of $1 — a two-key advisory lock shows its keys as
+// classid and objid, objsubid 2. With $2 (not NULL) only those of them.
+const archiveTenantHoldersSQL = `SELECT DISTINCT l.virtualtransaction FROM pg_locks l
+ WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
+   AND l.classid = hashtext('ctx:archive-tenant')::oid
+   AND l.objid IN (SELECT hashtext(ts.tenant_id::text)::oid FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[]))
+   AND ($2::text[] IS NULL OR l.virtualtransaction = ANY($2::text[]))`
 
-// waitArchiveTenants takes the archive gate of each tenant that owns one of
-// scopes exclusively, in the writer's order (the ids' bytes, sorted in Go:
-// a database collation may order them otherwise), and lets them go: every
-// insert of a
-// row of those tenants that held its gate has committed (or rolled back)
-// when it returns. A scope of no tenant has no gate: the writer writes no
-// row for it.
+// archiveTenantPoll is the interval at which a clear looks whether the
+// inserts it waits for have ended; each ends within its insert timeout.
+const archiveTenantPoll = 20 * time.Millisecond
+
+// waitArchiveTenants waits until every transaction that holds the archive
+// gate of a tenant owning one of scopes when it looks has ended: every
+// insert of a row of those tenants that had taken its gate has committed
+// (or rolled back) when it returns. It takes no lock and holds no later
+// insert back. A scope of no tenant has no gate: the writer writes no row
+// for it.
 func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string) error {
-	return pgxdb.Write(ctx, pool, pgxdb.At("store: clear archive gate"), func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, archiveTenantsOfSQL, scopes)
+	holders := func(of []string) ([]string, error) {
+		rows, err := pool.Query(ctx, archiveTenantHoldersSQL, scopes, of)
 		if err != nil {
-			return fmt.Errorf("store: clear archive gate: tenants: %w", err)
+			return nil, fmt.Errorf("store: clear archive gate: %w", err)
 		}
-		tenants, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		out, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		if err != nil {
-			return fmt.Errorf("store: clear archive gate: tenants: %w", err)
+			return nil, fmt.Errorf("store: clear archive gate: %w", err)
 		}
-		slices.Sort(tenants)
-		for _, t := range tenants {
-			if _, err := tx.Exec(ctx, archiveTenantExclusiveSQL, t); err != nil {
-				return fmt.Errorf("store: clear archive gate: %w", err)
-			}
+		return out, nil
+	}
+	waiting, err := holders(nil)
+	if err != nil {
+		return err
+	}
+	tick := time.NewTicker(archiveTenantPoll)
+	defer tick.Stop()
+	for len(waiting) > 0 {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("store: clear archive gate: %d insert(s) in flight: %w", len(waiting), ctx.Err())
+		case <-tick.C:
 		}
-		return nil
-	})
+		if waiting, err = holders(waiting); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // clearCallArchiveSQL deletes up to $2 rows that name one of the scopes $1.

@@ -20,7 +20,8 @@ import (
 // waits for the row that read the opt-out before it was set, and deletes it
 // once it is in. Before, the clear ran beside the waiting row, did not see
 // it, and the row was committed after the clear: an opted-out tenant kept a
-// row it had cleared.
+// row it had cleared. The clear queues no lock: a row of the same tenant
+// that comes while it waits is not held back by it.
 //
 //	go test -tags=integration ./internal/callarchive/record/ -run TestOptOutAndClearBesideAWaitingRow -count=1 -v
 func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
@@ -31,6 +32,11 @@ func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
 	tn := f.tenant(t, "arch-optclear", "arch-optclear-s")
 	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{tn: true} })
 	b, err := store.UpsertBlock(ctx, f.pool, "learnings", "opt-out beside a waiting row", "content", nil, nil,
+		"arch-optclear-s", true, store.SensitivityWrite{Value: backends.SensInternal}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.UpsertBlock(ctx, f.pool, "learnings", "a row while the clear waits", "content", nil, nil,
 		"arch-optclear-s", true, store.SensitivityWrite{Value: backends.SensInternal}, "")
 	if err != nil {
 		t.Fatal(err)
@@ -77,11 +83,19 @@ func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
 		n, err := store.ClearCallArchive(ctx, f.pool, scopes)
 		done <- cleared{n, err}
 	}()
+	// A row of the same tenant that comes while the clear waits reads the
+	// opt-out and is not written — without waiting for the clear (a clear
+	// that queued for the tenant's gate would hold it, and the writer's
+	// slot it takes, until the waiting row is in).
+	f.callShowing(t, "guard-verdict", []string{other.ID}, "arch-optclear-s")
+	waitFor(t, 5*time.Second, "the later row refused while the clear may wait", func() bool { return f.rec.Stats().SkippedTenant == 1 })
+	// Without the wait a clear of a near-empty table returns in
+	// milliseconds; with it, it cannot return before the block is released.
 	var res cleared
 	waited := false
 	select {
 	case res = <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(3 * time.Second):
 		waited = true
 		release()
 		res = <-done
@@ -96,8 +110,8 @@ func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
 		t.Errorf("%d row(s) of the opted-out tenant after its clear (the clear deleted %d, waited for the row: %v): the row that read the opt-out before it was set was committed after the clear",
 			n, res.n, waited)
 	}
-	if st := f.rec.Stats(); st.Recorded != 1 || st.Failed != 0 {
-		t.Errorf("stats %+v, want the row written (and cleared), none failed", st)
+	if st := f.rec.Stats(); st.Recorded != 1 || st.Failed != 0 || st.SkippedTenant != 1 {
+		t.Errorf("stats %+v, want the waiting row written (and cleared), the later one refused, none failed", st)
 	}
 	if !waited || res.n != 1 {
 		t.Errorf("the clear waited for the row: %v, deleted %d — want it to wait and delete the row", waited, res.n)

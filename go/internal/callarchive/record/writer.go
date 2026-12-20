@@ -327,8 +327,8 @@ const insertSQL = `INSERT INTO context_call_archive
 // exclusively before its archive pass; errSkipGone after such a purge), each
 // tenant's run gate (shared, sorted — store.HoldRunTenant, which a tenant's
 // delete takes exclusively before it drains the archive), each tenant's
-// archive gate (shared, sorted — tenantsStillRecord, which a clear takes
-// exclusively before its batches) with the scopes still theirs and nobody
+// archive gate (shared — tenantsStillRecord, whose holders a clear waits
+// for before its batches) with the scopes still theirs and nobody
 // opted out, the blocks it shows, then the insert. Any other "no" is
 // errSkipTenant.
 func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
@@ -394,20 +394,16 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 	})
 }
 
-// tenantsStillRecord takes the archive gate of each of tenants (shared,
-// sorted — store.QueueArchiveTenantGates, which a clear of the archive
-// takes exclusively before its first batch) and then reads, in statements of
-// their own, how many of scopes still belong to tenants and whether one of
-// tenants opted out: one round trip. A clear that follows an opt-out so
-// waits for this insert, which may still wait for a block's lock after
-// this read, and deletes its row; an insert after the clear's gate reads
-// the opt-out (#751 point 2).
+// tenantsStillRecord takes the archive gate of each of tenants (shared —
+// store.QueueArchiveTenantGates, whose holders a clear of the archive waits
+// for before its first batch) and then reads, in statements of their own,
+// how many of scopes still belong to tenants and whether one of tenants
+// opted out: one round trip (stillRecordBatch). A clear that follows an
+// opt-out so waits for this insert, which may still wait for a block's lock
+// after this read, and deletes its row; an insert that takes the gate after
+// the clear looked reads the opt-out (#751 point 2).
 func (r *Recorder) tenantsStillRecord(ctx context.Context, tx pgx.Tx, scopes, tenants []string) (owned int, out bool, err error) {
-	b := &pgx.Batch{}
-	store.QueueArchiveTenantGates(b, tenants)
-	b.Queue(stillOwnedSQL, scopes, tenants)
-	b.Queue(optedOutSQL, tenants)
-	br := tx.SendBatch(ctx, b)
+	br := tx.SendBatch(ctx, stillRecordBatch(scopes, tenants))
 	var lockErr error
 	for range tenants {
 		if _, err := br.Exec(); err != nil && lockErr == nil {
@@ -428,6 +424,18 @@ func (r *Recorder) tenantsStillRecord(ctx context.Context, tx pgx.Tx, scopes, te
 		return 0, false, closeErr
 	}
 	return owned, out, nil
+}
+
+// stillRecordBatch is tenantsStillRecord's round trip: the gates first, so
+// that the two reads after them take their snapshots once every gate is
+// held — a read before its gate could miss an opt-out whose clear did not
+// see this insert yet.
+func stillRecordBatch(scopes, tenants []string) *pgx.Batch {
+	b := &pgx.Batch{}
+	store.QueueArchiveTenantGates(b, tenants)
+	b.Queue(stillOwnedSQL, scopes, tenants)
+	b.Queue(optedOutSQL, tenants)
+	return b
 }
 
 // errSkipGone: a block the prompt showed no longer exists (a purge deleted
