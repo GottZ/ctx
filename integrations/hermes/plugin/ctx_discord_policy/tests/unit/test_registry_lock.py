@@ -219,25 +219,6 @@ def test_a_holder_that_lets_go_for_a_moment_now_and_then_is_named(world, monkeyp
         _end(holder)
 
 
-@pytest.mark.skipif(not os.path.isfile("/proc/self/fdinfo/0"), reason="no /proc here")
-def test_the_kernels_key_of_the_lock_file_is_learned_where_stat_names_another_device(world, monkeypatch):
-    """btrfs reports a subvolume's own device to stat and the file system's to the kernel's list of locks: a key made
-    from stat finds no holder there, and the gateway's own holds would be waited out at every message. The look learns
-    the file's key from its own lock of it (``/proc/self/fdinfo``) at the first question that finds the lock free.
-    Stood in for by a stat key that is wrong."""
-    monkeypatch.setattr(hermes_api, "_LOCK_KEYS", {}, raising=False)
-    monkeypatch.setattr(hermes_api.os, "major", lambda dev: 0xFFF)
-    home, path = _registry(world)
-    assert hermes_api.held_locks(home) == []            # free: the key is learned now
-    thread = _hold_here(path, 2.0)
-    started = time.monotonic()
-    found = hermes_api.held_locks(home)
-    took = time.monotonic() - started
-    thread.join()
-    assert found == [], found
-    assert took < 1.0, took
-
-
 def test_a_process_waiting_for_the_lock_holds_nothing(world):
     """A process that waits for the lock (``/proc/locks`` lists it with ``->`` beside the holder) is no holder: while
     a thread of this process holds the lock and another process waits for it, the question at a message names nothing

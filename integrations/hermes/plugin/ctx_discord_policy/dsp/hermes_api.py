@@ -1311,21 +1311,15 @@ LOCKS_READ = 8 << 20                            # bytes of /proc/locks read at m
 # lock that stays held is waited for once and then named at once while the same processes hold it.
 _HELD_SINCE: dict[tuple[int, int], list] = {}
 _HELD_GUARD = threading.Lock()
-# (device, inode) by stat -> the file's key in the kernel's list of locks, ``<major>:<minor>:<inode>`` (learned from
-# this process's own lock of it, ``/proc/self/fdinfo``): where a file system reports another device to stat than
-# the one the kernel's list names (btrfs subvolumes), the key made from stat finds no holder.
-_LOCK_KEYS: dict[tuple[int, int], bytes] = {}
-_FDINFO_KEY = re.compile(rb"^lock:\s*\d+:\s*FLOCK\s+\S+\s+\S+\s+\d+\s+([0-9a-f]+:[0-9a-f]+:\d+)\s", re.M)
 
 
 def _lock_holders(info: os.stat_result) -> Optional[frozenset[int]]:
     """The processes that hold a ``flock`` of the file ``info`` describes, by the kernel's list ``/proc/locks`` (the
     pid of each lock of the file's device and inode; a process that waits for it, ``->``, left out); None where the
     list cannot be read (no /proc: another platform). The pid is the process that took the lock (a thread's lock is
-    its process's); a holder outside this pid namespace is not listed."""
-    known = _LOCK_KEYS.get((info.st_dev, info.st_ino))
-    key = b" " + known + b" " if known else \
-        f" {os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino} ".encode()
+    its process's); a holder outside this pid namespace is not listed, and where a file system reports another device
+    to stat than the kernel's list does, no holder is found: every hold then counts as one the list does not name."""
+    key = f" {os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino} ".encode()
     try:
         with open("/proc/locks", "rb") as fh:
             data = fh.read(LOCKS_READ)
@@ -1343,18 +1337,6 @@ def _lock_holders(info: os.stat_result) -> Optional[frozenset[int]]:
         except ValueError:
             pids.add(0)
     return frozenset(pids)
-
-
-def _learn_key(fd: int, key: tuple[int, int]) -> None:
-    """Learn the kernel's key of the file open as ``fd`` while this process holds its lock (once a process and file:
-    one read of ``/proc/self/fdinfo/<fd>``, which lists the lock with the key the kernel's list of locks uses)."""
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", "rb") as fh:
-            found = _FDINFO_KEY.search(fh.read(1 << 16))
-    except OSError:
-        return
-    if found:
-        _LOCK_KEYS[key] = found.group(1)
 
 
 def _gateway_pids(home: Path) -> frozenset[int]:
@@ -1394,8 +1376,6 @@ def _stays_held(fd: int, info: os.stat_result, home: Path) -> bool:
         except OSError:
             return False                                    # cannot be asked here (as the gateway's own lock cannot)
         else:
-            if key not in _LOCK_KEYS:
-                _learn_key(fd, key)
             fcntl.flock(fd, fcntl.LOCK_UN)
             with _HELD_GUARD:
                 _HELD_SINCE.pop(key, None)

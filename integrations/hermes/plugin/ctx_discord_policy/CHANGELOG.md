@@ -46,9 +46,7 @@ every member's message that grew with the profile's use; the bullets marked *(se
   member's message while a check is reused. The gateway takes that lock itself at every message that starts a turn and
   at the turn's end: a hold of the gateway's own process, or of the live gateway of the profile's root (the plugin's
   `check-profile` and `apply` run beside it), is its claim and never a finding; the kernel's list of locks
-  (`/proc/locks`) names the process that holds it (the file's key there is learned from the plugin's own lock of it,
-  where a file system reports another device to `stat`, as btrfs does for a subvolume), and only the default
-  profile's records name the gateway (the
+  (`/proc/locks`) names the process that holds it, and only the default profile's records name the gateway (the
   member profile's own pid file and state record are written by whoever can write that home: an independent look at
   this answer passed a lock kept by a process named there, and a FIFO there held the question). Any other holder the
   list names is named once the lock has stayed held 5 s (a holder that let it go for 60 ms every 25 s was never named
@@ -268,7 +266,8 @@ every member's message that grew with the profile's use; the bullets marked *(se
   member's message waits 30 s before the lock is named, else 5 s; a process that keeps the lock less than 5 s at a
   time, and lets it go between, is not named, and each of the gateway's claims waits for it as long *(second review)*.
   A device bind-mounted over a file of a swept folder reads as the file the listing names (it needs the right to
-  mount, which reaches anything).
+  mount, which reaches anything). Where a file system reports another device to `stat` than the kernel's list of
+  locks (btrfs subvolumes may; not run here), no holder is found and the gateway's own holds count by time (30 s).
 - Commands an operator lets members run that the contract test does not run (`/restart`, `/update`, `/debug`, whose
   `upload` reads the profile's logs whole and sends them to a paste service, `/billing`, `/topup`, `/login`, `/moa`),
   the lock `/curator pin` and `unpin` take without a time limit on the curator's thread (`skills/.usage.json.lock`),
