@@ -26,6 +26,13 @@
 //     the insert, under the tenant's run gate (store.HoldRunTenant) that a
 //     tenant's delete takes exclusively before it drains the archive — never
 //     from the settings of the run that made the call.
+//   - For a call made for a /v1 consumer (callarchive.Call.Consumer, #680
+//     layer 4): only while the consumer records its requests
+//     (record_bodies), read at the insert under the consumer's archive gate
+//     (store.HoldArchiveConsumer) — a switch-off that committed before the
+//     insert leaves no row, and one that comes later waits for the insert
+//     to commit — and under the consumer's scopes as they stand then: its
+//     tenant scope, or every scope of its tenant for a consumer without one.
 //   - Within the budget: archive.max_bytes in all and
 //     archive.pipeline_share of it per pipeline, counted from the janitor's
 //     last measurement plus what was written since; at most
@@ -126,6 +133,7 @@ type Stats struct {
 	SkippedUnlisted    int64      `json:"skipped_pipeline"`
 	SkippedOff         int64      `json:"skipped_off"`
 	SkippedGone        int64      `json:"skipped_gone"`
+	SkippedConsumer    int64      `json:"skipped_consumer"`
 	TeeOffMemory       int64      `json:"tee_off_memory"`
 	Bytes              int64      `json:"bytes"`
 	Oldest             *time.Time `json:"oldest,omitempty"`
@@ -143,7 +151,7 @@ type counters struct {
 	recorded, droppedQueue, failed                      atomic.Int64
 	skippedSensitivity, skippedBudget, skippedNoContext atomic.Int64
 	skippedTenant, skippedPipeline, skippedOff          atomic.Int64
-	skippedGone                                         atomic.Int64
+	skippedGone, skippedConsumer                        atomic.Int64
 	teeOffMemory, chunksDropped, strataLost             atomic.Int64
 }
 
@@ -264,6 +272,7 @@ func (r *Recorder) Stats() Stats {
 		SkippedUnlisted:    r.cnt.skippedPipeline.Load(),
 		SkippedOff:         r.cnt.skippedOff.Load(),
 		SkippedGone:        r.cnt.skippedGone.Load(),
+		SkippedConsumer:    r.cnt.skippedConsumer.Load(),
 		TeeOffMemory:       r.cnt.teeOffMemory.Load(),
 		ChunksDropped:      r.cnt.chunksDropped.Load(),
 		StrataLost:         r.cnt.strataLost.Load(),
@@ -338,6 +347,8 @@ func (r *Recorder) countRefused(why callarchive.Refusal) {
 		r.cnt.skippedTenant.Add(1)
 	case callarchive.RefusedBudget:
 		r.cnt.skippedBudget.Add(1)
+	case callarchive.RefusedConsumer:
+		r.cnt.skippedConsumer.Add(1)
 	default:
 		r.cnt.skippedNoContext.Add(1)
 	}
@@ -374,8 +385,12 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		return nil
 	}
 	// A call no block and no caller ties to its tenants writes no row
-	// (callarchive.Call.Anchored, #698 point 11).
-	if len(call.Scopes) == 0 || !call.Anchored() || r.knownOff(call.Scopes, pol) {
+	// (callarchive.Call.Anchored, #698 point 11). A call made for a /v1
+	// consumer may name no scope yet (a consumer without a tenant scope:
+	// the insert names its tenant's); its tenant as the door read it is
+	// checked here, the insert reads it again (#680 layer 4).
+	if (len(call.Scopes) == 0 && call.Consumer == "") || !call.Anchored() || r.knownOff(call.Scopes, pol) ||
+		(call.Consumer != "" && call.HomeTenant != "" && !pol.Tenants[call.HomeTenant]) {
 		r.cnt.skippedTenant.Add(1)
 		return nil
 	}

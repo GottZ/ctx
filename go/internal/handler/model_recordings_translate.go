@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/recblocks"
@@ -92,6 +94,8 @@ func (h *ManageHandler) handleModelRecordingTranslate(w http.ResponseWriter, r *
 		DB: h.pool, Pool: h.backendPool, Quota: h.quota, QuotaScope: ar.HomeScope, APIKeyID: ar.ApiKeyID,
 		WindowFallback: cfg.Pool.ExternalNumCtxFallback,
 		Admission:      llm.Admission{Admitter: h.admitter, Class: dispatch.ClassInteractive},
+		Consumer:       h.recordingConsumer(r.Context(), meta.Consumer),
+		RecordingID:    meta.ID,
 	}
 	// Nothing is audited that will not be sent: the chain, the tenant quota
 	// and the window are checked first, with the call that is then sent (no
@@ -193,4 +197,24 @@ func errorClassOf(err error) string {
 func isUUID(s string) bool {
 	_, err := uuid.Parse(s)
 	return err == nil
+}
+
+// recordingConsumer is the consumer of a recording as the call archive
+// needs it for the translation's row (#680 layer 4): its id and whether it
+// records its requests now (record_bodies), read only while the archive
+// records; the writer reads the switch, the tenant and the scopes again at
+// the insert. A read that fails counts as not recording: the translation
+// goes on, its row is not written.
+func (h *ManageHandler) recordingConsumer(ctx context.Context, id string) callarchive.Consumer {
+	k := callarchive.Consumer{ID: id}
+	if !callarchive.Enabled() || id == "" {
+		return k
+	}
+	on, err := store.ConsumerRecordBodies(ctx, h.pool, []string{id})
+	if err != nil {
+		slog.Debug("recording translate: the consumer's recording switch could not be read; no archive row", "error", err)
+		return k
+	}
+	k.Records = on[id]
+	return k
 }

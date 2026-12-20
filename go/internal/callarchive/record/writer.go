@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/textproto"
 	"slices"
 	"strings"
@@ -170,6 +171,9 @@ func (r *Recorder) process(rw *row) {
 	case errors.Is(err, errSkipGone):
 		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.skippedGone.Add(1)
+	case errors.Is(err, errSkipConsumer):
+		r.budget.refund(rw.call.Pipeline, stored)
+		r.cnt.skippedConsumer.Add(1)
 	default:
 		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.failed.Add(1)
@@ -289,6 +293,10 @@ func requestKey(wire, path string, body []byte, nonces []string) []byte {
 // database's clock for the row's start (dbClock) in the same round trip.
 const tenantsOfSQL = `SELECT ts.scope::text, ts.tenant_id::text, clock_timestamp() FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[])`
 
+// tenantScopesSQL is tenantsOfSQL for the row of a /v1 consumer without a
+// tenant scope: every scope its tenant holds (idx_tenant_scopes_tenant).
+const tenantScopesSQL = `SELECT ts.scope::text, ts.tenant_id::text, clock_timestamp() FROM context_tenant_scopes ts WHERE ts.tenant_id = $1::uuid`
+
 // stillOwnedSQL counts, after the gates, the row's scopes that still belong
 // to the tenants read before them.
 const stillOwnedSQL = `SELECT count(*)::int FROM context_tenant_scopes ts
@@ -320,7 +328,9 @@ const insertSQL = `INSERT INTO context_call_archive
   $22::jsonb, $23, $24, $25, $26, $27, $28, $29, $30,
   $32::jsonb, $33, $34::text[], $35::text[])`
 
-// insert writes the row in one transaction: the tenants of its scopes (and
+// insert writes the row in one transaction: for the call of a /v1
+// consumer first the consumer's archive gate (shared — holdConsumer: its
+// switch, and its scopes, which are the row's), then the tenants of its scopes (and
 // the attempt's start on the database's clock, dbClock), for a row without
 // block ids its scopes' archive gates (shared, sorted —
 // store.HoldArchiveScopes, which an unfiltered scope purge takes
@@ -338,9 +348,34 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 	slices.Sort(scopes)
 	scopes = slices.Compact(scopes)
 	return pgxdb.Write(ctx, r.opts.Pool, pgxdb.At("call archive: insert"), func(tx pgx.Tx) error {
-		tenants, owner, rd, err := r.tenantsOf(ctx, tx, scopes)
+		homeScope, homeTenant, wide := rw.call.HomeScope, rw.call.HomeTenant, ""
+		if id := rw.call.Consumer; id != "" {
+			// A call made for a /v1 consumer (#680 layer 4): the consumer's
+			// switch, tenant and tenant scope as they stand now, under its
+			// archive gate (holdConsumer) — the row's scopes and anchor are
+			// the consumer's, not what the door read.
+			k, err := holdConsumer(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if homeTenant != "" && !strings.EqualFold(homeTenant, k.Tenant) {
+				return errSkipConsumer
+			}
+			homeScope, homeTenant, scopes = k.Scope, k.Tenant, nil
+			if k.Scope != "" {
+				scopes = []string{k.Scope}
+			} else {
+				wide = k.Tenant
+			}
+		}
+		tenants, owner, rd, err := r.tenantsOf(ctx, tx, scopes, wide)
 		if err != nil {
 			return err
+		}
+		if wide != "" {
+			// A consumer without a tenant scope acts for its whole tenant:
+			// the row names every scope the tenant holds now.
+			scopes = slices.Sorted(maps.Keys(owner))
 		}
 		// The row's start on the purge's clock: created_at and the purge
 		// check below compare it with an as_of the database read.
@@ -351,7 +386,7 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		// to another — writes no row under the next owner (#698 point 11);
 		// the gate below then holds that tenant, so its delete waits for
 		// this insert or comes first.
-		if h := rw.call.HomeScope; h != "" && (owner[h] == "" || !strings.EqualFold(owner[h], rw.call.HomeTenant)) {
+		if h := homeScope; h != "" && (owner[h] == "" || !strings.EqualFold(owner[h], homeTenant)) {
 			return errSkipTenant
 		}
 		for _, t := range tenants {
@@ -469,10 +504,17 @@ func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids []string) erro
 
 // tenantsOf is the sorted tenants of scopes and the tenant of each scope,
 // and the reading of the database's clock the statement made; errSkipTenant
-// when a scope has none. It refreshes the early-skip cache.
-func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([]string, map[string]string, clockReading, error) {
+// when a scope has none. With wide (a tenant id; scopes empty) it reads the
+// scopes that tenant holds instead — the row of a /v1 consumer without a
+// tenant scope — and answers errSkipTenant when it holds none. It refreshes
+// the early-skip cache.
+func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string, wide string) ([]string, map[string]string, clockReading, error) {
 	var rd clockReading
-	rows, err := tx.Query(ctx, tenantsOfSQL, scopes)
+	sql, arg := tenantsOfSQL, any(scopes)
+	if wide != "" {
+		sql, arg = tenantScopesSQL, wide
+	}
+	rows, err := tx.Query(ctx, sql, arg)
 	if err != nil {
 		return nil, nil, rd, err
 	}
@@ -500,12 +542,38 @@ func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([
 	if err := rows.Err(); err != nil {
 		return nil, nil, rd, err
 	}
-	if len(owner) != len(scopes) {
+	if (wide == "" && len(owner) != len(scopes)) || len(owner) == 0 {
 		return nil, nil, rd, errSkipTenant
 	}
 	slices.Sort(tenants)
 	return tenants, owner, rd, nil
 }
+
+// holdConsumer takes the archive gate of the /v1 consumer id (shared,
+// store.HoldArchiveConsumer: a write of its record_bodies takes it
+// exclusively, so it waits for this insert to commit, and an insert after
+// the write reads the switch as it wrote it — a switch-off leaves no row
+// after it) and returns the consumer as it reads after the gate;
+// errSkipConsumer when the consumer is gone or does not record its
+// requests. The gate is the transaction's first lock, before the gates
+// below: only a write of the switch takes it exclusively, and that write
+// takes none of them, so the order makes no cycle.
+func holdConsumer(ctx context.Context, tx pgx.Tx, id string) (store.ArchiveConsumer, error) {
+	k, err := store.HoldArchiveConsumer(ctx, tx, id)
+	switch {
+	case errors.Is(err, store.ErrArchiveConsumerGone):
+		return k, errSkipConsumer
+	case err != nil:
+		return k, err
+	case !k.Records:
+		return k, errSkipConsumer
+	}
+	return k, nil
+}
+
+// errSkipConsumer: the /v1 consumer a row's call was made for is gone or no
+// longer records its requests — the row is not written.
+var errSkipConsumer = errors.New("call archive: the consumer does not record its requests")
 
 func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time.Time, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
 	c := rw.call

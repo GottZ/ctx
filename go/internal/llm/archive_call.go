@@ -39,6 +39,12 @@ type Archive struct {
 	// at most PromptMaxTitles of it (#716). A hard delete of a named block
 	// takes the row.
 	BlockIDs []string
+	// Consumer, when not nil, is the /v1 consumer whose content the prompt
+	// carries (the translation of a recording, #680 layer 4): the consumer,
+	// not the request's owner, anchors the call and names its scopes
+	// (callarchive.Call.Consumer), and a consumer that does not record its
+	// requests gets no call context — its refusal in its place.
+	Consumer *callarchive.Consumer
 }
 
 // archiveCall puts the call context of one chain call into ctx while the
@@ -59,11 +65,15 @@ func archiveCall(ctx context.Context, a *Archive, pipeline string, prompt prompt
 	if a == nil || !callarchive.Enabled() {
 		return ctx, ""
 	}
+	if k := a.Consumer; k != nil && (!k.Records || k.ID == "") {
+		return callarchive.WithRefusal(ctx, callarchive.RefusedConsumer), ""
+	}
 	// A call made for a caller carries the caller's query or text: without
 	// the request's owner it would name only the scopes of the blocks it
 	// shows, and the caller's tenant would neither decide nor offboard the
-	// row. No owner, no call context.
-	if _, ok := callarchive.OwnerFrom(ctx); apiKeyID != "" && !ok {
+	// row. No owner, no call context. A call for a consumer carries that
+	// consumer's content, and the consumer anchors it.
+	if _, ok := callarchive.OwnerFrom(ctx); apiKeyID != "" && !ok && a.Consumer == nil {
 		return ctx, ""
 	}
 	c := callarchive.NewCall(pipeline)
@@ -78,7 +88,11 @@ func archiveCall(ctx context.Context, a *Archive, pipeline string, prompt prompt
 	c.BlockIDs = callarchive.SortedSet(blockIDs...)
 	c.Sensitivity = string(required)
 	c.Caller = apiKeyID
-	c.Own(ctx)
+	if a.Consumer != nil {
+		c.ForConsumer(*a.Consumer)
+	} else {
+		c.Own(ctx)
+	}
 	return callarchive.WithCall(ctx, c), c.ID
 }
 

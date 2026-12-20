@@ -30,8 +30,6 @@ import (
 //   - sitePlumbing: the function passes the context of its caller through
 //     to the wire (the chain walk, the protocol dispatch, a test seam); the
 //     site above it carries the context.
-//   - siteLater: a named, temporary exemption — the wire follows in a later
-//     layer of #680; the layer that builds it strikes the line.
 //   - siteExempt: a lasting exemption, with its reason.
 //
 // A new function that reaches a model wire, one more reference in a listed
@@ -44,7 +42,6 @@ type siteKind int
 const (
 	siteContext siteKind = iota
 	sitePlumbing
-	siteLater
 	siteExempt
 )
 
@@ -72,8 +69,6 @@ var chainLiterals = map[string][]string{"internal/llm": {"ChainCall"}}
 
 // contextConstructors are the functions that put a call context into ctx.
 var contextConstructors = []string{"archiveCall", "WithCall", "WithSite"}
-
-const later4 = "#680 layer 4 (the /v1 backend side): recorded only for a consumer with record_bodies"
 
 const (
 	probe     = "a backend probe of an operator (a fixed connectivity prompt or fixed sample texts, no block, no tenant): it tests the backend, it carries no call of ctx worth a replay"
@@ -140,12 +135,16 @@ var callSites = map[string]siteEntry{
 	"internal/embedcache/embedcache.go:EmbedChain": {1, sitePlumbing, "the embed chain walk: each wire attempt carries its caller's call context and its own attempt context (archiveAttempt)"},
 	"internal/embedcache/batch.go:EmbedBatchOn":    {1, sitePlumbing, "the list on one row: its wire attempt carries its caller's call context and its own attempt context (archiveAttempt)"},
 
-	// The /v1 backend side (#680 layer 4).
-	"internal/oai/chat.go:chatCall.attempt":                       {1, siteLater, later4 + " (gateway-chat)"},
-	"internal/oai/chat_stream.go:chatCall.streamAttempt":          {1, siteLater, later4 + " (gateway-chat, streamed; the tee of layer 2 copies its bytes once it carries a context)"},
-	"internal/oai/embeddings.go:embedCall.wireBlock":              {1, siteLater, later4 + " (gateway-embeddings)"},
-	"internal/oai/rerank.go:rerankCall.wireBlock":                 {1, siteLater, later4 + " (gateway-rerank)"},
-	"internal/llm/recording_translate.go:TranslateRecordingBlock": {1, siteLater, later4 + ": the prompt carries the chunk of a /v1 recording, the content of a gateway consumer and of no block or scope; which scope stands for a consumer's tenant in the archive is decided with the /v1 backend side"},
+	// The /v1 backend side (#680 layer 4): each wire call of a request puts
+	// the request's call context (built at its first wire call, oai's
+	// archiveCall) onto its own context, for a consumer that records its
+	// requests; a stream's bytes go through the tee of layer 2. The
+	// translation of a recording is that recording's consumer's call.
+	"internal/oai/chat.go:chatCall.attempt":                       {1, siteContext, "gateway-chat"},
+	"internal/oai/chat_stream.go:chatCall.streamAttempt":          {1, siteContext, "gateway-chat"},
+	"internal/oai/embeddings.go:embedCall.wireBlock":              {1, siteContext, "gateway-embeddings"},
+	"internal/oai/rerank.go:rerankCall.wireBlock":                 {1, siteContext, "gateway-rerank"},
+	"internal/llm/recording_translate.go:TranslateRecordingBlock": {1, siteContext, "recording-translate"},
 
 	// Lasting exemptions.
 	"internal/handler/backends_manage.go:chatProbe":                                 {1, siteExempt, probe},
@@ -156,8 +155,7 @@ var callSites = map[string]siteEntry{
 }
 
 // wireCallers are the callers of httpx.DoRetryOnce — the wire functions —
-// each with its family: the chat chain's carry the context of the sites
-// above, the others follow in their layer of #680.
+// each with its family: each carries the context of its sites above.
 var wireCallers = map[string]string{
 	"internal/llm/client.go:chatOllama":                    "chain (non-streamed chat, the sites above)",
 	"internal/llm/client.go:chatOpenAI":                    "chain (non-streamed chat, the sites above)",
@@ -167,8 +165,8 @@ var wireCallers = map[string]string{
 	"internal/embed/embed.go:embedOllama":                  "embed (the embed sites above, through EmbedChain and EmbedBatchOn)",
 	"internal/embed/embed.go:embedOpenAI":                  "embed (the embed sites above, through EmbedChain and EmbedBatchOn)",
 	"internal/rerank/rerank.go:Score":                      "rerank (the cross-encoder, its site above)",
-	"internal/llm/passthrough.go:ChatRaw":                  later4,
-	"internal/llm/passthrough.go:ChatRawStream":            later4,
+	"internal/llm/passthrough.go:ChatRaw":                  "gateway (the /v1 chat site above)",
+	"internal/llm/passthrough.go:ChatRawStream":            "gateway (the /v1 chat stream site above)",
 }
 
 // TestEveryDoRetryOnceCallerHasItsFamily: every function that calls

@@ -75,6 +75,19 @@ type Call struct {
 	// its scopes by this pair alone, and without it the recorder refuses
 	// the call. Both "" for a background run.
 	HomeScope, HomeTenant string
+	// Consumer is the /v1 model consumer the call is made for (#680 layer
+	// 4): the backend side of a gateway request and the translation of a
+	// recording carry that consumer's content and no block's. The recorder
+	// writes such a row only while the consumer records its requests
+	// (record_bodies), read at the insert under the consumer's archive gate
+	// (store.HoldArchiveConsumer) — a switch-off that commits before the
+	// insert leaves no row, and one that comes later waits for the insert —
+	// and the row names the consumer's scopes as they stand then: its tenant scope, or
+	// every scope of its tenant for a consumer without one. For such a call
+	// HomeTenant, HomeScope and Scopes are what the door read: the
+	// recorder's early checks use them, the insert reads them again. ""
+	// for every other call.
+	Consumer string
 
 	tries atomic.Int32 // physical attempts begun without an Attempt context
 }
@@ -82,11 +95,16 @@ type Call struct {
 // Anchored reports whether the recorder can tie every scope of c to the
 // tenant it belonged to when the call was made: through the blocks the
 // prompt shows (a hard delete of one of them takes the row, and a block of
-// a deleted tenant is gone) or through the caller's home scope and tenant.
-// A home scope without its tenant is no anchor. An unanchored call writes
-// no row: a scope that changed hands between the call and the insert would
-// otherwise give its row to the next owner.
+// a deleted tenant is gone), through the caller's home scope and tenant, or
+// through the consumer the call is made for (Consumer: the insert reads the
+// consumer's tenant and scopes under the consumer's archive gate). A home scope
+// without its tenant is no anchor. An unanchored call writes no row: a
+// scope that changed hands between the call and the insert would otherwise
+// give its row to the next owner.
 func (c *Call) Anchored() bool {
+	if c.Consumer != "" {
+		return true
+	}
 	if c.HomeScope != "" && c.HomeTenant == "" {
 		return false
 	}
@@ -147,7 +165,8 @@ func SortedSet(xs ...string) []string {
 }
 
 // Site is what a model call site outside the chat chain — an embedding, a
-// cross-encoder rerank (#680 layer 3) — tells the archive about its call
+// cross-encoder rerank (#680 layer 3), the backend side of a /v1 request
+// (layer 4) — tells the archive about its call
 // besides its pipeline (WithSite): the sensitivity of what it sends, the
 // caller it is attributed to, the inputs its body is built from, and the
 // scopes and ids of the blocks whose text or title the body carries. The
@@ -173,12 +192,31 @@ type Site struct {
 	// the blocks beside it alone, and the caller's tenant would neither
 	// decide nor offboard the row (llm.archiveCall's rule).
 	ForCaller bool
+	// Consumer, when not nil, is the /v1 consumer the call is made for
+	// (#680 layer 4, Call.Consumer): the call carries that consumer's
+	// content, and the consumer, not an owner of ctx, anchors it — ForCaller
+	// is then not read. A consumer that does not record its requests gets
+	// no call context: its refusal (RefusedConsumer) in its place.
+	Consumer *Consumer
+}
+
+// Consumer is a /v1 model consumer as the door read it (auth.ConsumerAuth)
+// for a call made for it (Site.Consumer): its id, its tenant, its tenant
+// scope ("" for a consumer without one) and whether it records its
+// requests (record_bodies). Recording never covers more of a consumer than
+// that switch does: a call of a consumer that does not record writes no
+// row, and the recorder reads the switch again at each row's insert.
+type Consumer struct {
+	ID, Tenant, Scope string
+	Records           bool
 }
 
 // WithSite puts the call context of a call of pipeline described by s into
 // ctx while recording is on (Enabled) and returns it with the call's id, for
 // the llmlog row's metadata.call_id; off, or for a ForCaller call without an
-// owner, ctx as it is and "". Off it costs one atomic load. The pipeline is
+// owner, ctx as it is and "". A call for a /v1 consumer that does not record
+// (Site.Consumer) gets its refusal (RefusedConsumer) in place of a context.
+// Off it costs one atomic load. The pipeline is
 // a parameter and no field of Site: a keyed pipeline literal is a prompt
 // site to promptguard's call-site census, and these calls build no prompt.
 //
@@ -193,8 +231,11 @@ func WithSite(ctx context.Context, pipeline string, s Site) (context.Context, st
 	if !Enabled() {
 		return ctx, ""
 	}
+	if k := s.Consumer; k != nil && (!k.Records || k.ID == "") {
+		return WithRefusal(ctx, RefusedConsumer), ""
+	}
 	o, owned := OwnerFrom(ctx)
-	if s.ForCaller && !owned {
+	if s.ForCaller && !owned && s.Consumer == nil {
 		return ctx, ""
 	}
 	if why := siteRefusal(pipeline, s, o); why != 0 {
@@ -209,10 +250,22 @@ func WithSite(ctx context.Context, pipeline string, s Site) (context.Context, st
 	c.BlockIDs = SortedSet(s.BlockIDs...)
 	c.Sensitivity = s.Sensitivity
 	c.Caller = s.Caller
-	if s.ForCaller {
+	switch {
+	case s.Consumer != nil:
+		c.ForConsumer(*s.Consumer)
+	case s.ForCaller:
 		c.Own(ctx)
 	}
 	return WithCall(ctx, c), c.ID
+}
+
+// ForConsumer makes c a call made for the /v1 consumer k (Call.Consumer):
+// the consumer's id, and its tenant and tenant scope as the door read them —
+// the scope joins the scopes, for the recorder's early checks.
+func (c *Call) ForConsumer(k Consumer) {
+	c.Consumer = k.ID
+	c.HomeTenant, c.HomeScope = k.Tenant, k.Scope
+	c.Scopes = SortedSet(append(c.Scopes, k.Scope)...)
 }
 
 // Refusal is why the archive refused a call at its call site (WithSite),
@@ -235,6 +288,11 @@ const (
 	// RefusedBudget: the pipeline's share or the archive is full
 	// (skipped_budget).
 	RefusedBudget
+	// RefusedConsumer: the call is made for a /v1 consumer that does not
+	// record its requests, record_bodies off (skipped_consumer, #680 layer
+	// 4). Checked first, at the call site; the writer reads the switch again
+	// at each insert.
+	RefusedConsumer
 )
 
 // siteCheck is the recorder's admission of a call at its call site; the
@@ -259,6 +317,7 @@ func SetSiteCheck(f func(pipeline, sensitivity, tenant string, scopes []string, 
 // siteRefusal is the installed check's answer for a call of pipeline
 // described by s, made under owner o (a ForCaller call has one): the
 // anchor is the owner's tenant for a call that acts for the caller (Own),
+// the consumer for a call made for one (its tenant as the door read it),
 // the blocks for one over blocks. A call for the caller names the owner's
 // home scope too (Own adds it), so the check gets it among the scopes: a
 // home scope known to belong to a tenant that does not record refuses the
@@ -270,7 +329,15 @@ func siteRefusal(pipeline string, s Site, o Owner) Refusal {
 		return 0
 	}
 	tenant, anchored, scopes := "", anyNonEmpty(s.BlockIDs) && anyNonEmpty(s.Scopes), s.Scopes
-	if s.ForCaller {
+	switch {
+	case s.Consumer != nil:
+		// The consumer anchors the call (Call.Anchored); its tenant as the
+		// door read it decides here, and its tenant scope joins the scopes.
+		tenant, anchored = s.Consumer.Tenant, true
+		if s.Consumer.Scope != "" {
+			scopes = append(slices.Clip(s.Scopes), s.Consumer.Scope)
+		}
+	case s.ForCaller:
 		tenant, anchored = o.Tenant, o.Tenant != ""
 		scopes = append(slices.Clip(s.Scopes), o.HomeScope)
 	}

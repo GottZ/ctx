@@ -162,6 +162,38 @@ func TestBeginAdmission(t *testing.T) {
 	}
 }
 
+// TestBeginAdmissionOfAConsumersCall (#680 layer 4): a call made for a /v1
+// consumer is anchored by the consumer and admitted without a scope (the
+// insert names its tenant's), unless the tenant the door read is not
+// listed — then Begin refuses it, before anything is copied; a consumer's
+// refusal at its call site counts as skipped_consumer.
+func TestBeginAdmissionOfAConsumersCall(t *testing.T) {
+	pol := testPolicy()
+	r := New(Options{Policy: func() Policy { return pol }})
+	ctx := context.Background()
+	call := func(tenant, scope string) *callarchive.Call {
+		c := testCall()
+		c.BlockIDs = nil
+		c.ForConsumer(callarchive.Consumer{ID: "c-1", Tenant: tenant, Scope: scope, Records: true})
+		return c
+	}
+	if a := r.Begin(callarchive.WithCall(ctx, call("t-on", "")), httpx.WireOpenAIChatRaw, "/", []byte("{}")); a == nil {
+		t.Error("a consumer's call without a tenant scope was refused")
+	}
+	if a := r.Begin(callarchive.WithCall(ctx, call("t-on", "s1")), httpx.WireOpenAIChatRaw, "/", []byte("{}")); a == nil {
+		t.Error("a consumer's call with its tenant scope was refused")
+	}
+	if a := r.Begin(callarchive.WithCall(ctx, call("t-elsewhere", "")), httpx.WireOpenAIChatRaw, "/", []byte("{}")); a != nil {
+		t.Error("a consumer's call of a tenant the archive does not list was admitted")
+	}
+	if a := r.Begin(callarchive.WithRefusal(ctx, callarchive.RefusedConsumer), httpx.WireOpenAIChatRaw, "/", []byte("{}")); a != nil {
+		t.Error("a call its site refused for its consumer was admitted")
+	}
+	if s := r.Stats(); s.SkippedTenant != 1 || s.SkippedConsumer != 1 || s.SkippedNoContext != 0 {
+		t.Errorf("counters %+v, want one skipped_tenant and one skipped_consumer", s)
+	}
+}
+
 // TestRowsPerMinute: the per-caller limit.
 func TestRowsPerMinute(t *testing.T) {
 	pol := testPolicy()

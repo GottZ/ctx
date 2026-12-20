@@ -174,6 +174,11 @@ type chatCall struct {
 	// recording is the request's recording (record.go): nil for a consumer
 	// that does not record.
 	recording *requestRecording
+
+	// spec is the walk's upstream spec; arch the call archive's call of
+	// the request's backend side (archive_call.go, #680 layer 4).
+	spec llm.UpstreamSpec
+	arch requestArchive
 }
 
 func newChatCall(d Deps, w http.ResponseWriter, r *http.Request, ca *auth.ConsumerAuth, entry time.Time) *chatCall {
@@ -1008,6 +1013,7 @@ func (c *chatCall) walk(chain []backends.Backend, spec llm.UpstreamSpec) {
 	defer stop()
 
 	var st walkState
+	c.spec = spec
 	// The window check before the call (#721, promptfloor.go): a row whose
 	// declared counter proves the prompt over its window is passed over as
 	// if it had refused it.
@@ -1109,7 +1115,8 @@ func (c *chatCall) attempt(st *walkState, spec llm.UpstreamSpec, runCtx context.
 	// st.wired counts the wire calls for the census (Σ acquire = Σ wire);
 	// c.wired is the meter's wire contact (wireContext).
 	st.wired++
-	actx, done := c.wireContext(runCtx, timeout)
+	xctx := archiveCall(runCtx, &c.arch, c, b, b.ModelFor(spec.Role).Model, st.n-1, 0, 0)
+	actx, done := c.wireContext(xctx, timeout)
 	res, err := llm.ChatRaw(actx, *b, body, timeout, c.s.MaxResponseBytes)
 	done(err)
 	if err != nil {
@@ -1519,6 +1526,7 @@ func (c *chatCall) record(plan Plan, served *backends.Backend, attempts []llm.Ch
 	// rollup and the boot seed read the columns, not metadata.
 	tel := llmlog.Entry{RequiredSensitivity: string(c.required), Metadata: map[string]any{},
 		PromptTokens: st.tokens.PromptTokens, CompletionTokens: st.tokens.CompletionTokens}
+	c.arch.stampCallID(&tel)
 	switch {
 	case st.result != nil:
 		tel.CostUSD = st.result.CostUSD

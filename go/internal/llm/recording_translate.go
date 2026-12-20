@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,12 +30,17 @@ import (
 //     no ctx peer — another instance): the text never leaves the instance's
 //     own backends. An empty chain is the caller's error
 //     (*backends.ErrNoEligibleBackend), never a walk onto a less trusted row.
-//   - no second copy: the call is an llm.ChainCall, whose context_llm_log row
-//     is the slim one — no prompt, no answer (newChainEntry sets neither) —
-//     and nothing here writes the answer anywhere; it goes back to the caller.
-//     Its errors are sealed (ChainCall.SealErrors): a backend's error answer
-//     that quotes the chunk reaches neither the row's error column nor a log
-//     line of the walk nor the caller — only class, status and "sealed".
+//   - no second copy in the log: the call is an llm.ChainCall, whose
+//     context_llm_log row is the slim one — no prompt, no answer
+//     (newChainEntry sets neither) — and nothing here writes the answer
+//     anywhere; it goes back to the caller. Its errors are sealed
+//     (ChainCall.SealErrors): a backend's error answer that quotes the chunk
+//     reaches neither the row's error column nor a log line of the walk nor
+//     the caller — only class, status and "sealed". The call archive keeps
+//     the call's wire as it keeps every model call's (#680 layer 4): as the
+//     consumer's row, while the consumer records its requests (record_bodies,
+//     read again at the insert) — recording never covers more of a consumer
+//     than that switch does.
 //   - the block is foreign text (often a prompt itself): it stands in one
 //     promptguard block (Wrap: markers carrying this call's nonce, control
 //     tokens neutralised), the system prompt names it data and carries the
@@ -160,12 +166,15 @@ func byteIndexOfRune(s string, n int) int {
 type RecordingTranslateInput struct {
 	// Address, Kind and Role describe the block (the server's values; Role
 	// is reduced to [a-z_] before it enters the prompt).
-	Address, Kind, Role string
+	Address string `json:"address"`
+	Kind    string `json:"kind"`
+	Role    string `json:"role"`
 	// Text is the chunk; Chunk and Chunks its place in the block.
-	Text          string
-	Chunk, Chunks int
+	Text   string `json:"text"`
+	Chunk  int    `json:"chunk"`
+	Chunks int    `json:"chunks"`
 	// Language is a key of RecordingLanguages.
-	Language string
+	Language string `json:"language"`
 }
 
 // RecordingTranslateCall carries what the call needs of its caller.
@@ -179,6 +188,12 @@ type RecordingTranslateCall struct {
 	// snapshot (0: an undeclared window refuses).
 	WindowFallback int
 	Admission      Admission
+	// Consumer is the consumer whose recording the chunk is from and
+	// RecordingID the recording's id: the call archive's row of the
+	// translation is that consumer's, grouped with the recording (#680
+	// layer 4); a consumer that does not record its requests leaves none.
+	Consumer    callarchive.Consumer
+	RecordingID string
 }
 
 // RecordingTranslateResult is the rendering and the model that wrote it.
@@ -324,6 +339,9 @@ func TranslateRecordingBlock(ctx context.Context, c RecordingTranslateCall, in R
 		return nil, err
 	}
 	var model string
+	if c.RecordingID != "" {
+		ctx = callarchive.WithGroup(ctx, c.RecordingID)
+	}
 	resp, err := ChainCall{
 		Pool:         c.Pool,
 		Role:         backends.RoleChat,
@@ -341,6 +359,7 @@ func TranslateRecordingBlock(ctx context.Context, c RecordingTranslateCall, in R
 		Quota:        c.Quota,
 		QuotaScope:   c.QuotaScope,
 		OnServed:     func(_, m string) { model = m },
+		Archive:      &Archive{Inputs: in, Nonces: []string{nonce}, Consumer: &c.Consumer},
 	}.Do(ctx, c.DB, c.Admission)
 	if err != nil {
 		return nil, err
