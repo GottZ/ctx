@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The slot design the tenant cache took over from config.Store (#752, #754):
@@ -21,6 +22,19 @@ func holdPublish(scope string, enter, release chan struct{}) {
 			close(enter)
 			<-release
 		}
+	}
+}
+
+// readWithin reads scope in a goroutine and answers what it got, or nil and
+// false when the read did not return within 5 s (it waits for a held build).
+func readWithin(ctx context.Context, r *Registry, scope string) (*Set, bool) {
+	got := make(chan *Set, 1)
+	go func() { got <- r.SnapshotForTenant(ctx, scope) }()
+	select {
+	case s := <-got:
+		return s, true
+	case <-time.After(5 * time.Second):
+		return nil, false
 	}
 }
 
@@ -100,8 +114,9 @@ func TestRegistryOvertakenPublishDoesNotDisplaceAFresherEntry(t *testing.T) {
 	<-enter
 	row.Store(v2)
 	r.InvalidateTenant(scope)
-	if got := r.SnapshotForTenant(ctx, scope); got != v2 {
-		t.Fatal("premise: the read after the invalidation builds the written set")
+	if got, ok := readWithin(ctx, r, scope); !ok || got != v2 {
+		close(release)
+		t.Fatalf("premise: the read after the invalidation builds the written set (returned within 5 s: %v)", ok)
 	}
 	close(release)
 	<-first
@@ -183,8 +198,9 @@ func TestRegistryKeepsNoSlotForATenantWithoutASet(t *testing.T) {
 		go func() { first <- r.SnapshotForTenant(ctx, scope) }()
 		<-enter
 		r.InvalidateTenant(scope)
-		if got := r.SnapshotForTenant(ctx, scope); got != v2 {
-			t.Fatal("premise: the read after the invalidation caches the new set")
+		if got, ok := readWithin(ctx, r, scope); !ok || got != v2 {
+			close(release)
+			t.Fatalf("premise: the read after the invalidation caches the new set (returned within 5 s: %v)", ok)
 		}
 		close(release)
 		<-first
