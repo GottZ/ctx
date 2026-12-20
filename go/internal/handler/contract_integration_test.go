@@ -40,7 +40,7 @@ func adminAuthRouter(ar *auth.AuthResult, h *ContractHandler) *chi.Mux {
 
 // TestContractHandler_ParallelRefresh_ExactlyOneIntrospection is design/03
 // §7 W03-4 Gate 3: N concurrent GET /api/contract?refresh=1 requests must
-// perform exactly ONE Check execution — the SAME CAS single-flight guard
+// perform exactly ONE Check execution — the SAME single-flight guard
 // RunCheckSingleFlight already proves at the schemacontract-package level
 // (recheck_integration_test.go), now proven end-to-end through the HTTP
 // handler via schemacontract.CheckRunCountForTest (the W03-4 testonly

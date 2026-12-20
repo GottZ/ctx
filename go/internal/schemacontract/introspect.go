@@ -237,8 +237,8 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 // They are not exact at one edge: the statement reads pg_index with its
 // snapshot but the progress rows and the locks when it reaches them, and a
 // CREATE INDEX CONCURRENTLY reports its index's OID a moment after the commit
-// that makes the index visible. Check therefore reads the indexes a second
-// time before an index counts as the leftover of an aborted build
+// that makes the index visible. Check therefore reads the indexes again
+// before an index counts as the leftover of an aborted build
 // (secondIndexRead).
 func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot) error {
 	specs, invalid, err := readIndexes(ctx, q)
@@ -254,29 +254,55 @@ func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot) error
 // the manifest, of its declared definition, invalid, and no build of it
 // seen. Only such an index turns on that read (a breaking drift); the drift
 // of an index of another definition or of no manifest, a _ccnew for one, is
-// the same whatever the second read says. The second read replaces the first
+// the same whatever the next read says. Each read replaces the one before
 // for every index: it is the later state, a build seen first may have ended
 // and an index may have been replaced in the pause.
+//
+// A candidate counts as a leftover only when two reads a pause apart saw it,
+// the same index by its OID, as one (issue #761). One that a read sees first,
+// a replacement the operator's runbook started in the pause (dropped and
+// built again by CREATE INDEX CONCURRENTLY, met in the moment before its
+// progress row names it) or a build seen before that ended at the read, is
+// read once more after another pause. At most maxIndexReads reads: the last
+// one counts as it reads, so an index replaced in every pause is reported as
+// what each read found, the leftover of an aborted build.
 func secondIndexRead(ctx context.Context, q Querier, m Manifest, live *LiveSnapshot) error {
-	if !hasLeftover(m, *live) {
-		return nil
+	seen := leftovers(m, *live)
+	for read := 1; len(seen) > 0 && read < maxIndexReads; read++ {
+		if err := recheckInvalidIndexWait(ctx); err != nil {
+			return err
+		}
+		specs, invalid, err := readIndexes(ctx, q)
+		if err != nil {
+			return err
+		}
+		live.Indexes, live.InvalidIndexes = specs, invalid
+		now := leftovers(m, *live)
+		confirmed := true
+		for name, oid := range now {
+			if prev, ok := seen[name]; !ok || prev != oid {
+				confirmed = false
+				break
+			}
+		}
+		if confirmed {
+			return nil
+		}
+		seen = now
 	}
-	if err := recheckInvalidIndexWait(ctx); err != nil {
-		return err
-	}
-	specs, invalid, err := readIndexes(ctx, q)
-	if err != nil {
-		return err
-	}
-	live.Indexes, live.InvalidIndexes = specs, invalid
 	return nil
 }
 
-// recheckInvalidIndexWait is the pause before the second read: it covers the
+// maxIndexReads bounds the reads of the indexes in one check: the first, the
+// second that confirms a leftover, and the reads that confirm a candidate a
+// read saw first.
+const maxIndexReads = 4
+
+// recheckInvalidIndexWait is the pause before the next read: it covers the
 // moment between the commit that makes a CREATE INDEX CONCURRENTLY's index
 // visible and the progress row that names it, and the skew of one statement
 // between its snapshot and its reads of the progress rows and locks. It runs
-// only while a leftover stands. A variable for the tests that change the
+// only while a candidate stands. A variable for the tests that change the
 // indexes in the pause.
 var recheckInvalidIndexWait = func(ctx context.Context) error {
 	select {
@@ -287,23 +313,27 @@ var recheckInvalidIndexWait = func(ctx context.Context) error {
 	}
 }
 
-// hasLeftover reports whether live holds an invalid index that Diff would
-// call the leftover of an aborted build.
-func hasLeftover(m Manifest, live LiveSnapshot) bool {
+// leftovers returns the invalid indexes of live that Diff would call the
+// leftover of an aborted build, by name, with their OIDs.
+func leftovers(m Manifest, live LiveSnapshot) map[string]uint32 {
+	var out map[string]uint32
 	for name, inv := range live.InvalidIndexes {
 		spec, declared := m.Indexes[name]
 		if declared && !inv.Building && describeIndexDiff(spec, live.Indexes[name]) == "" {
-			return true
+			if out == nil {
+				out = map[string]uint32{}
+			}
+			out[name] = inv.OID
 		}
 	}
-	return false
+	return out
 }
 
 // readIndexes is one read of the public indexes: every index's spec, and what
 // the catalog says about the ones with indisvalid false.
 func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[string]InvalidIndex, error) {
 	const sqlIdx = `
-SELECT c.relname, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
+SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
        quote_ident(pgi.schemaname) || '.' || quote_ident(pgi.tablename) AS tbl, pgi.tablename,
        CASE WHEN NOT i.indisvalid THEN COALESCE((
            SELECT COALESCE(p.command || ', phase ' || p.phase, '')
@@ -341,10 +371,11 @@ SELECT c.relname, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 	var invalid map[string]InvalidIndex
 	for rows.Next() {
 		var name, def, table, relname string
+		var oid uint32
 		var relopts []string
 		var valid, ready bool
 		var build *string
-		if err := rows.Scan(&name, &def, &relopts, &valid, &ready, &table, &relname, &build); err != nil {
+		if err := rows.Scan(&name, &oid, &def, &relopts, &valid, &ready, &table, &relname, &build); err != nil {
 			return nil, nil, err
 		}
 		specs[name] = IndexSpec{
@@ -357,7 +388,7 @@ SELECT c.relname, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 		if invalid == nil {
 			invalid = map[string]InvalidIndex{}
 		}
-		inv := InvalidIndex{Table: table, TableName: relname, Def: def, Ready: ready, Building: build != nil}
+		inv := InvalidIndex{OID: oid, Table: table, TableName: relname, Def: def, Ready: ready, Building: build != nil}
 		if build != nil {
 			inv.Build = *build
 		}
