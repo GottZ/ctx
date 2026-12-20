@@ -141,6 +141,7 @@ func assertHealthBody(t *testing.T, body []byte, needles []string) {
 		Services          map[string]string `json:"services"`
 		BlocktypeRegistry string            `json:"blocktype_registry"`
 		SchemaContract    string            `json:"schema_contract"`
+		SensitivityFloor  string            `json:"sensitivity_floor"`
 		Version           string            `json:"version"`
 	}
 	if err := dec.Decode(&resp); err != nil {
@@ -167,6 +168,12 @@ func assertHealthBody(t *testing.T, body []byte, needles []string) {
 	case "ok", "attention", "off":
 	default:
 		t.Errorf("schema_contract %q outside the fixed vocabulary", resp.SchemaContract)
+	}
+	// Issue #750: sensitivity_floor is name-free, ok|unreadable.
+	switch resp.SensitivityFloor {
+	case "ok", "unreadable":
+	default:
+		t.Errorf("sensitivity_floor %q outside the fixed vocabulary", resp.SensitivityFloor)
 	}
 	// FOLGE-X (LOOP Queue 72): version names the build — a release tag, a
 	// module version, a VCS revision or "dev" (provenance.BuildVersion),

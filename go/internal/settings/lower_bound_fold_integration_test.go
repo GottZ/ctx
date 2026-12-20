@@ -53,3 +53,38 @@ func TestOwnerFoldHoldsTheBaseOverAGeneration(t *testing.T) {
 		t.Errorf("OwnerFloorEveryScope = %v, %v; want lbf:x internal (the base's level)", f, err)
 	}
 }
+
+// TestOwnerAuditMinHoldsTheBaseOverAGeneration: the same for the audit floor
+// (issue #750, after #762): a generation of the tenant's configuration that
+// holds a value below the base's does not lower OwnerAuditMin's answer, for
+// a scope the tenant owns and for one no tenant owns.
+func TestOwnerAuditMinHoldsTheBaseOverAGeneration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	resetEnv(t)
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	tn, err := store.CreateTenant(ctx, pool, "lba", "lba")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"lba:a", "lba:x"} {
+		if _, err := store.AssignTenantScope(ctx, pool, tn.ID, s, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsertScopeIT(t, pool, AuditMinKey, "lba:a", `"internal"`)
+
+	base, _ := config.Build([]config.Override{{Key: AuditMinKey, Value: "personal"}}, nil)
+	older, _ := config.Build([]config.Override{{Key: AuditMinKey, Value: "internal"}}, nil)
+	cs := config.NewStore(base)
+	cs.SetOverlay(func(context.Context, *config.Config, string) (*config.Config, error) { return older, nil })
+
+	for _, scope := range []string{"lba:x", "lbu:unowned"} {
+		got, err := OwnerAuditMin(ctx, pool, cs, backends.SensPublic, scope)
+		if err != nil || got != backends.SensPersonal {
+			t.Errorf("OwnerAuditMin(%s) = %s, %v; want personal (the base's value)", scope, got, err)
+		}
+	}
+}

@@ -168,8 +168,17 @@ func TestSettingsReload_Integration(t *testing.T) {
 			t.Fatalf("drop table: %v", err)
 		}
 		eff, issues := settings.Bootstrap(ctx, pool, envCfg, envIssues)
-		if eff != envCfg {
-			t.Errorf("missing table must fall back to the env config unchanged")
+		if eff.Dream.Language != "de" || eff.Source("dream.language") != "env" ||
+			eff.Rerank.BlendWeight != 0.4 || eff.Source("rerank.blend_weight") != "env" {
+			t.Errorf("missing table must fall back to the env values: language=%q (%q) blend=%v (%q)",
+				eff.Dream.Language, eff.Source("dream.language"), eff.Rerank.BlendWeight, eff.Source("rerank.blend_weight"))
+		}
+		// The rows were not read (issue #750): the sensitivity bound keys are
+		// marked refused, so nothing is sent on them until a reload reads them.
+		for _, key := range []string{settings.ScopeFloorKey, settings.AuditMinKey} {
+			if !eff.RowRefused(key) {
+				t.Errorf("missing table: %s is not marked refused, its env value would count as the operator's", key)
+			}
 		}
 		if config.HasErrors(issues) {
 			t.Errorf("missing table must never be fatal: %v", issues)

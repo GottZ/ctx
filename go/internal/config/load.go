@@ -111,9 +111,13 @@ func parseSensitivityValue(raw string, _ any) (any, error) {
 // The value travels as a JSON STRING through the scalar settings layer
 // (consistent with scopes/timezone — the registry is string-sourced). Scope
 // keys are free-form (scope is the generalized VARCHAR); levels are hard.
+// JSON null is no map (issue #750, B7 of the check of #762): it decoded to an
+// empty floor and counted as "no floor"; it is refused like any other value
+// that is not an object, so a write gets a 422 and a stored row stops the
+// sends on the floor (Config.RowRefused). "No floor" is written {}.
 func parseScopeFloorValue(raw string, _ any) (any, error) {
 	var m map[string]string
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || m == nil {
 		return nil, fmt.Errorf("invalid scope floor (want JSON object {\"scope\":\"sensitivity\"})")
 	}
 	out := make(ScopeFloor, len(m))

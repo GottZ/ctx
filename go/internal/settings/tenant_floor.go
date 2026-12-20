@@ -43,10 +43,10 @@ import (
 // scopes of its own tenant only, and the fold takes the higher level, so
 // nothing here lowers what the caller started from.
 //
-// The _global floor is a lower bound for every scope (issue #750, the owner's
-// decision of 2026-12-19). The rule lives in the generation: config.Build
-// raises a tenant generation's pool.scope_sensitivity_floor by the _global
-// row per scope (config.MergeMax), so the configuration and every row
+// The _global value is a lower bound for every scope (issue #750, the owner's
+// decision of 2026-12-19), for both keys. The rule lives in the generation:
+// config.Build raises a tenant generation's value by the _global value, per
+// scope for the floor (config.MergeMax), so the configuration and every row
 // generation read here already hold it, and so does every reader of a
 // generation that does not come here. The fold states it once more for the
 // scopes it answers for, from the base generation it reads anyway: its
@@ -129,26 +129,30 @@ func OwnerFloorEveryScope(ctx context.Context, db *pgxpool.Pool, gens Generation
 // OwnerAuditMin returns from raised by the pool.llm_audit_min_sensitivity of
 // the tenant that owns scope: the higher of its configuration's value and the
 // value of every other row the tenant keeps on the key, by the rule of
-// OwnerFloor. A scope no tenant owns leaves from as it is (the caller's
-// configuration, the one the background resolved). One statement and the
-// cached generations of the scopes that hold a row.
+// OwnerFloor. The base's value holds for every scope, owned or not, as the
+// lower bound (issue #750: the key is config.MergeMax, so every generation
+// already holds it; the fold states it once more from the base it reads, as
+// OwnerFloor does). One statement and the cached generations of the scopes
+// that hold a row.
 //
-// The _global value is not a lower bound here: a tenant row on this key
-// replaces it (the owner's decision of 2026-12-19 names
-// pool.scope_sensitivity_floor alone). A row that did not take effect is an
-// error as for the scope floor (RefusedRow), at the configuration (the base
-// for a configuration without a row of its own) and at every other row.
+// A row that did not take effect is an error as for the scope floor
+// (RefusedRow): at the base, at the configuration (the base for a
+// configuration without a row of its own) and at every other row.
 func OwnerAuditMin(ctx context.Context, db pgxdb.Querier, gens Generations, from backends.Sensitivity, scope string) (backends.Sensitivity, error) {
 	owners, err := store.ScopeOwnerConfigs(ctx, db, AuditMinKey, []string{scope})
 	if err != nil {
 		return "", fmt.Errorf("owner audit floor: %w", err)
 	}
+	r := newOwnerFold(ctx, gens, AuditMinKey, nil)
+	base, err := r.generation(store.GlobalScope, false)
+	if err != nil {
+		return "", err
+	}
+	level := backends.MaxSensitivity(from, base.Pool.LLMAuditMinSensitivity)
 	owner, ok := owners[scope]
 	if !ok {
-		return from, nil
+		return level, nil
 	}
-	r := newOwnerFold(ctx, gens, AuditMinKey, nil)
-	level := from
 	g, err := r.generation(owner.ConfigScope, slices.Contains(owner.RowScopes, owner.ConfigScope))
 	if err != nil {
 		return "", err

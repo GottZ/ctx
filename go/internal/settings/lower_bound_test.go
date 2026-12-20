@@ -42,21 +42,29 @@ func TestTenantGenerationKeepsTheGlobalFloor(t *testing.T) {
 	if cfg.Source(ScopeFloorKey) != config.SourceTenant || cfg.RowRefused(ScopeFloorKey) {
 		t.Errorf("source %q refused %v, want tenant, false", cfg.Source(ScopeFloorKey), cfg.RowRefused(ScopeFloorKey))
 	}
-	// The audit key is not covered by the decision: its tenant row replaces.
+	// The three scalar sensitivity keys (issue #750, after #762): a tenant row
+	// below the _global row, or without one below the default, keeps that
+	// level; one above raises it. RED before: the tenant row replaced it.
 	cfg = buildTenant(t,
 		row(AuditMinKey, `"personal"`),
 		tenantRow(AuditMinKey, testTenant, `"internal"`),
+		tenantRow("pool.default_query_sensitivity", testTenant, `"public"`),
+		row("pool.default_block_sensitivity", `"internal"`),
+		tenantRow("pool.default_block_sensitivity", testTenant, `"personal"`),
 	)
-	if cfg.Pool.LLMAuditMinSensitivity != backends.SensInternal {
-		t.Errorf("audit min = %s, want internal (the tenant row replaces)", cfg.Pool.LLMAuditMinSensitivity)
+	if p := cfg.Pool; p.LLMAuditMinSensitivity != backends.SensPersonal ||
+		p.DefaultQuerySensitivity != backends.SensPersonal || p.DefaultBlockSensitivity != backends.SensPersonal {
+		t.Errorf("audit min %s, default query %s, default block %s; want personal (the _global row), personal (the default), personal (raised)",
+			p.LLMAuditMinSensitivity, p.DefaultQuerySensitivity, p.DefaultBlockSensitivity)
 	}
 }
 
 // TestRowThatDidNotTakeEffectIsRecorded: a row the build reads and cannot use
 // is recorded on the generation (config.Config.RowRefused), whether its value
 // is not a scalar or names an unknown level, at the tenant's scope or at
-// _global. A _global row a readable tenant row shadows on a key without the
-// merge is not read, and not recorded. RED before: nothing recorded it.
+// _global. On a merge:"max" key every row is read: a _global row a readable
+// tenant row would have shadowed before (B6 of the check of #762) is recorded.
+// RED before: nothing recorded it.
 func TestRowThatDidNotTakeEffectIsRecorded(t *testing.T) {
 	resetEnv(t)
 	for _, c := range []struct {
@@ -78,9 +86,12 @@ func TestRowThatDidNotTakeEffectIsRecorded(t *testing.T) {
 			tenantRow(AuditMinKey, testTenant, `{"x":1}`)}, true},
 		{"audit_tenant_unknown_level", AuditMinKey, []store.SettingOverride{
 			tenantRow(AuditMinKey, testTenant, `"bogus"`)}, true},
-		{"audit_global_shadowed", AuditMinKey, []store.SettingOverride{
+		{"audit_global_not_a_scalar_beside_a_tenant_row", AuditMinKey, []store.SettingOverride{
 			row(AuditMinKey, `{"x":1}`),
-			tenantRow(AuditMinKey, testTenant, `"personal"`)}, false},
+			tenantRow(AuditMinKey, testTenant, `"personal"`)}, true},
+		{"default_global_unknown_level_beside_a_tenant_row", "pool.default_query_sensitivity", []store.SettingOverride{
+			row("pool.default_query_sensitivity", `"bogus"`),
+			tenantRow("pool.default_query_sensitivity", testTenant, `"internal"`)}, true},
 		{"readable", ScopeFloorKey, []store.SettingOverride{
 			row(ScopeFloorKey, `"{\"a\":\"internal\"}"`),
 			tenantRow(ScopeFloorKey, testTenant, `"{\"a\":\"personal\"}"`)}, false},

@@ -217,6 +217,11 @@ type statusResponse struct {
 	// verify_report content (those live ONLY on the admin-gated manage endpoint,
 	// embed_migration_manage.go).
 	EmbedMigration *embedMigrationStatus `json:"embed_migration,omitempty"`
+	// SensitivityFloor names the sensitivity bound keys whose _global row did
+	// not take effect, or that a start did not read (issue #750,
+	// sensitivity_floor_state.go). Server-admin only, omitted while every row
+	// takes effect.
+	SensitivityFloor *sensitivityFloorStatus `json:"sensitivity_floor,omitempty"`
 	// LLMLog is the server-admin-only llmlog write-path section (W06-1,
 	// design/06 §7): the process-wide loss counters of the async
 	// context_llm_log writer — inserts the database refused or that timed out,
@@ -629,6 +634,9 @@ type cheapSnapshot struct {
 	// empty aggregate) each swallow on their own.
 	degraded bool
 	health   healthResponse
+	// floor is the sensitivity_floor section (issue #750), from the base
+	// generation the pass reads; nil when every row took effect.
+	floor    *sensitivityFloorStatus
 	backends []backends.BackendStatus
 	// targetCaps are the capability probe results per dispatch origin
 	// (FOLGE-Z Z1), captured with the dispatch snapshot below.
@@ -1173,6 +1181,8 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	contractReport, hasReport := schemacontract.LatestReport()
 	health.SchemaContract = schemaContractHealthValue(contractReport, hasReport)
 	health.Status = foldSchemaContractStatus(health.Status, health.SchemaContract)
+	health.SensitivityFloor = sensitivityFloorHealthValue(cfg)
+	health.Status = foldSensitivityFloorStatus(health.Status, health.SensitivityFloor)
 
 	mode, throttle := c.dreams.GetDreamMode()
 	llm24h, complete := c.queryLLM24h(ctx)
@@ -1180,6 +1190,7 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	snap := &cheapSnapshot{
 		asOf:           time.Now().UTC(),
 		health:         health,
+		floor:          buildSensitivityFloorStatus(cfg),
 		backends:       c.backendPool.Status(), // in-memory, leak-safe admin shape
 		dreamMode:      dreamModeString(mode),
 		dreamThrottleS: int(throttle / time.Second),
@@ -1637,6 +1648,10 @@ func (c *StatusCollector) assemble(cheap *cheapSnapshot, qs *dream.QueueStats, d
 		// SnapshotForTenant never calls assemble, so its field stays nil → absent
 		// (§5 Bruchpfad 9: model/backend names + infra details go tenants nothing).
 		EmbedMigration: cheap.embedMigration,
+		// sensitivity_floor is server-admin-only and PRESENT only while a
+		// _global row on a sensitivity bound key does not take effect (issue
+		// #750); the per-tenant SnapshotForTenant never calls assemble.
+		SensitivityFloor: cheap.floor,
 		// guard_review is present on BOTH paths (guard W2): here the global
 		// aggregate from the tick; the tenant path builds its own scope-filtered
 		// read in SnapshotForTenant.

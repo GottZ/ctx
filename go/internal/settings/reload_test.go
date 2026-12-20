@@ -294,8 +294,20 @@ func TestBootstrapUnreachableDBFallsBackToEnv(t *testing.T) {
 	defer cancel()
 	got, gotIssues := Bootstrap(ctx, deadPool(t), envCfg, envIssues)
 
-	if got != envCfg {
-		t.Errorf("Bootstrap must return the env config unchanged on load failure")
+	// The env values, with the sensitivity bound keys marked refused (issue
+	// #750): the rows were not read, so a floor the operator set at _global is
+	// unknown, and every reader sends nothing on it until a reload.
+	if got.Rerank.BlendWeight != envCfg.Rerank.BlendWeight || got.Source("rerank.blend_weight") != envCfg.Source("rerank.blend_weight") {
+		t.Errorf("Bootstrap must keep the env values on load failure: blend %v (%q), env %v (%q)",
+			got.Rerank.BlendWeight, got.Source("rerank.blend_weight"), envCfg.Rerank.BlendWeight, envCfg.Source("rerank.blend_weight"))
+	}
+	for _, key := range []string{ScopeFloorKey, AuditMinKey} {
+		if !got.RowRefused(key) {
+			t.Errorf("%s is not marked refused after a failed settings read: its env value would count as the operator's", key)
+		}
+	}
+	if got.RowRefused("rerank.blend_weight") {
+		t.Errorf("a key that bounds no sensitivity is marked refused")
 	}
 	if len(gotIssues) != len(envIssues) {
 		t.Errorf("issues = %v, want env issues unchanged", gotIssues)

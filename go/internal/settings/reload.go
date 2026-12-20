@@ -9,7 +9,10 @@
 // ever fatal. Kill switch, unreachable DB, missing table (pre-051 schema),
 // corrupt values, missing or wrong master key — each degrades to a WARN (or
 // one Info line for the kill switch) while the env/default config stays
-// active.
+// active. Where the value of a key bounds the sensitivity at which content
+// leaves the instance, degrading means sending nothing on it (issue #750):
+// a row that cannot be read, and a start whose rows were not read, mark the
+// key refused (Config.RowRefused, RefusedRow).
 //
 // Logging invariant (§3.3): log lines name KEYS and SOURCES, never resolved
 // sensitive values — resolved secret_ref plaintexts exist only inside the
@@ -25,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -96,8 +100,19 @@ func Disabled() bool {
 // effective config on top of the validated env config. envCfg/envIssues are
 // the env-only build the boot already fail-fasted on; they are returned
 // unchanged whenever the override layer contributes nothing (kill switch,
-// load failure, zero rows) — the no-override boot is then BYTE-identical to
-// the pre-F2 boot by construction, not by re-derivation.
+// zero rows) — the no-override boot is then BYTE-identical to the pre-F2 boot
+// by construction, not by re-derivation.
+//
+// A load failure is not "contributes nothing" (issue #750): the rows were not
+// read, so the environment's values of the sensitivity bound keys
+// (unreadBoundKeys) may be below what the operator set at _global. The boot
+// goes on with the env config, those keys marked as refused
+// (unreadSettingsConfig): every reader that applies one as a floor sends
+// nothing on it (RefusedRow), as for a row it cannot read, until a reload
+// reads the settings. The settings listener reloads on its first connect and
+// retries a failed reload in the background. The kill switch is the
+// operator's own decision to run without the override layer and stays
+// env-only without that mark.
 func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, envIssues []config.Issue) (*config.Config, []config.Issue) {
 	warnCosineEnv()
 	if Disabled() {
@@ -107,9 +122,14 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 
 	rows, err := loadOverrideRows(ctx, pool)
 	if err != nil {
-		// Missing table (pre-051 DB), DB hiccup, anything: WARN + env-only.
-		slog.Warn("settings: loading overrides failed — continuing with env-only config", "error", err)
-		return envCfg, envIssues
+		// Missing table (pre-051 DB), DB hiccup, anything: WARN, env-only, and
+		// no send on the sensitivity bound keys until a reload reads them.
+		slog.Warn("settings: loading overrides failed — continuing with env-only config; the sends on the sensitivity bound keys stand until a reload reads the settings",
+			"error", err, "keys", unreadBoundKeys())
+		cfg, issues := unreadSettingsConfig()
+		logIssues(diffIssues(issues, envIssues))
+		unreadStart.Store(cfg)
+		return cfg, issues
 	}
 	if len(rows) == 0 {
 		return envCfg, envIssues
@@ -122,6 +142,44 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 	logIssues(diffIssues(issues, envIssues))
 	logApplied(cfg, rows)
 	return cfg, issues
+}
+
+// unreadBoundKeys are the keys whose value bounds the sensitivity at which
+// content leaves the instance and that a settings row at _global may set
+// stricter than the environment knows: the MergeMax keys (the scope floor,
+// the floor of the audit verdict and the two default sensitivities, issue
+// #750). A generation built without reading the rows cannot know their
+// values.
+func unreadBoundKeys() []string {
+	return config.MergeMaxKeys()
+}
+
+// unreadStart is the generation Bootstrap built after a failed read of the
+// rows. A reload replaces it in config.Store, and a reader then holds another
+// generation, so SettingsUnread compares by identity.
+var unreadStart atomic.Pointer[config.Config]
+
+// SettingsUnread reports whether c is the generation of a start that did not
+// read the settings (Bootstrap): its sensitivity bound keys are refused
+// without a row, until a reload reads the rows. For what the operator sees
+// (GET /api/settings, /health, /api/status, issue #750).
+func SettingsUnread(c *config.Config) bool {
+	return c != nil && unreadStart.Load() == c
+}
+
+// unreadSettingsConfig is the env config of a start whose settings read
+// failed (Bootstrap): config.Build over no rows, with every key of
+// unreadBoundKeys marked refused (config.Override.Refused), so the
+// generation reports Config.RowRefused for them and every reader that
+// checks RefusedRow sends nothing on them; Build sets the default
+// sensitivities to credentials. A reload that reads the rows replaces it.
+func unreadSettingsConfig() (*config.Config, []config.Issue) {
+	keys := unreadBoundKeys()
+	overrides := make([]config.Override, 0, len(keys))
+	for _, k := range keys {
+		overrides = append(overrides, config.Override{Key: k, Refused: true})
+	}
+	return config.Build(overrides, nil)
 }
 
 // Reload is the F2 contract function (§2.4): LoadOverrides → Build (with
@@ -364,11 +422,12 @@ func poolResolver(ctx context.Context, pool *pgxpool.Pool) (config.SecretResolve
 //     records that its value on the key is not the row's (Config.RowRefused,
 //     issue #758).
 //
-// A MergeMax key (config.MergesByMax: pool.scope_sensitivity_floor, issue
-// #750) takes no winner: every row of the key becomes an override, lowest
-// precedence first, and config.Build raises each by the next per entry, so a
-// tenant row cannot take a scope below the _global row's level. A row whose
-// value is not a scalar is a WARN and a Refused override, and the others still
+// A MergeMax key (config.MergesByMax: the four sensitivity keys, issue #750)
+// takes no winner: every row of the key becomes an override, lowest
+// precedence first, and config.Build raises the value by each tenant row (per
+// entry for a floor), so a tenant row cannot go below the _global row's level,
+// nor, without a _global row, below the env/default value. A row whose value
+// is not a scalar is a WARN and a Refused override, and the others still
 // count.
 //
 // Messages never embed the raw value — a corrupt value on a sensitive key could
@@ -422,15 +481,17 @@ func sourceOf(scope string) string {
 	return ""
 }
 
-// readOverride is the override of one row: its scalar value, or a Refused
-// override with a (value-free) WARN when the value is not a scalar.
+// readOverride is the override of one row of a MergeMax key: its scalar
+// value, raising the value before it when the row is a tenant's (its lower
+// bound is the _global value, issue #750), or a Refused override with a
+// (value-free) WARN when the value is not a scalar.
 func readOverride(key string, row store.SettingOverride) (config.Override, []config.Issue) {
 	val, err := ScalarValue(row.Value)
 	if err != nil {
 		return config.Override{Key: key, Refused: true}, []config.Issue{{Field: key, Severity: config.SeverityWarn,
 			Msg: fmt.Sprintf("%v — override ignored, env/default value stays", err)}}
 	}
-	return config.Override{Key: key, Value: val, Source: sourceOf(row.Scope)}, nil
+	return config.Override{Key: key, Value: val, Source: sourceOf(row.Scope), Raise: row.Scope != store.GlobalScope}, nil
 }
 
 // mergeOverrideRows runs the global-only gate then groups the surviving rows by

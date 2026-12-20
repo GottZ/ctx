@@ -37,7 +37,9 @@ func TestParseScopeFloorValue(t *testing.T) {
 		t.Errorf("empty floor: v=%v err=%v", v, err)
 	}
 
-	for _, bad := range []string{`{"a":"secret"}`, `["personal"]`, `not-json`, `{"a":3}`} {
+	// null is no map (issue #750, B7 of the check of #762): it decoded to an
+	// empty floor before.
+	for _, bad := range []string{`{"a":"secret"}`, `["personal"]`, `not-json`, `{"a":3}`, `null`, ` null `} {
 		if _, err := parseScopeFloorValue(bad, nil); err == nil {
 			t.Errorf("parse %q: want error", bad)
 		}
