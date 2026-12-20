@@ -106,13 +106,15 @@ type TenantOverlay func(ctx context.Context, base *Config, tenantScope string) (
 //
 // A slot lives in the map only while its scope has a generation or a build
 // on the way to one (issue #754). InvalidateTenant takes the slot out of the
-// map, and a build that caches nothing (failed or declined) takes its slot
-// out when no generation is in it: the map holds no slot for a scope that has
-// none, however many scopes are invalidated or fail between two Replaces. A
-// build overtaken by an invalidation stores into a slot no later read finds,
-// so it cannot displace the generation a later read built. The next read of
-// the scope adds a fresh slot with a new id; a read that found the old slot
-// before it went out sees its count moved and rebuilds.
+// map, and a build that caches nothing (failed, declined or panicked) takes
+// its slot out when no generation is in it: the map holds no slot for a
+// scope that has none, however many scopes are invalidated or fail between
+// two Replaces. A build overtaken by an invalidation stores into a slot no
+// later read finds, so it cannot displace the generation a later read
+// built. The next read of the scope adds a fresh slot with a new id. Only a
+// read that found the old slot before it went out (a read that overlapped
+// the invalidation) can still look into it; it sees the count moved and
+// rebuilds rather than take what an overtaken build stored there.
 type tenantSlot struct {
 	id    uint64
 	inval atomic.Uint64
@@ -345,6 +347,18 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 	// rows, and one that read an older count is stamped older.
 	m := s.tenants.Load()
 	sl := s.slot(m, tenantScope)
+	// A build that leaves no generation in its slot (it failed, was declined,
+	// panicked, or was overtaken) does not keep the slot it added: with no
+	// generation in it, the slot goes out of the map (tenantSlot), and the
+	// next read adds a fresh one. An overtaken build's slot is out of the map
+	// already or in a map a Replace swapped out; then this does nothing. A
+	// read that took the slot just before shares its flight or builds into
+	// it, and the read after that builds once more.
+	defer func() {
+		if sl.entry.Load() == nil {
+			m.CompareAndDelete(tenantScope, sl)
+		}
+	}()
 	g := s.baseGen.Load()
 	b := s.p.Load()
 	k := sl.inval.Load()
@@ -377,15 +391,8 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 		return cfg, nil
 	})
 	// Fail-safe, self-healing: an overlay error or decline yields the base
-	// generation and is NOT cached, so the next access retries. Nor does it
-	// keep the slot it added: with no generation in it, the slot goes out
-	// of the map (tenantSlot), and the retry adds a fresh one. A read that
-	// took the slot just before shares its flight or builds into it, and the
-	// read after that builds once more.
+	// generation and is NOT cached, so the next access retries.
 	if err != nil || res == nil {
-		if sl.entry.Load() == nil {
-			m.CompareAndDelete(tenantScope, sl)
-		}
 		return base, false
 	}
 	return res.(*Config), true

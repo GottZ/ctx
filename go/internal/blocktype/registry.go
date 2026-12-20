@@ -104,10 +104,11 @@ type Registry struct {
 //
 // A slot lives in the map only while its tenant has a set or a build on the
 // way to one. InvalidateTenant takes the slot out of the map, and a build that
-// fails takes its own slot out while no set is in it, so the map holds no slot
-// for a tenant without a set. A build overtaken by an invalidation stores into
-// a slot no later read finds; a read that found the slot before it went out
-// sees its count moved and rebuilds.
+// fails or panics takes its own slot out while no set is in it, so the map
+// holds no slot for a tenant without a set. A build overtaken by an
+// invalidation stores into a slot no later read finds; only a read that
+// found the slot before it went out (one that overlapped the invalidation)
+// can still look into it, and it sees the count moved and rebuilds.
 type tenantSlot struct {
 	id    uint64
 	inval atomic.Uint64
@@ -238,6 +239,15 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 	// so a build that read the count it left reads the written rows.
 	m := r.tenants.Load()
 	sl := r.slot(m, tenantScope)
+	// A build that leaves no set in its slot (it failed, panicked or was
+	// overtaken) does not keep the slot it added (tenantSlot); an overtaken
+	// build's slot is out of the map already or in a map a Reload swapped
+	// out, and then this does nothing.
+	defer func() {
+		if sl.entry.Load() == nil {
+			m.CompareAndDelete(tenantScope, sl)
+		}
+	}()
 	g := r.baseGen.Load()
 	b := r.base.Load()
 	k := sl.inval.Load()
@@ -265,15 +275,11 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 		return set, nil
 	})
 	// Fail-safe, self-healing: a build error yields the base generation and is
-	// NOT cached, so the next access retries; nor does it keep the slot it
-	// added while no set is in it. LOUD (GA7): silently serving base
+	// NOT cached, so the next access retries. LOUD (GA7): silently serving base
 	// would mask a poisoned tenant overlay — e.g. a pre-existing row that the
 	// GA6 reservedGraphClasses guard now rejects on load (M105 preflights the
 	// deploy, but psql can still plant one afterwards).
 	if err != nil || res == nil {
-		if sl.entry.Load() == nil {
-			m.CompareAndDelete(tenantScope, sl)
-		}
 		if err != nil {
 			slog.Warn("blocktype: tenant set build failed — serving base (self-healing, retried on next access)",
 				"tenant", tenantScope, "err", err)
@@ -447,7 +453,11 @@ func warnUntrustedDropped(p Policy, compiled map[string]Policy) {
 // build that has read its stamps; the next build reads the rows after this
 // call.
 func (r *Registry) InvalidateTenant(scope string) {
-	if v, ok := r.tenants.Load().LoadAndDelete(scope); ok {
+	m := r.tenants.Load()
+	if m == nil {
+		return
+	}
+	if v, ok := m.LoadAndDelete(scope); ok {
 		sl := v.(*tenantSlot)
 		sl.inval.Add(1)
 		sl.entry.Store(nil)

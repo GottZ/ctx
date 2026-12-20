@@ -69,7 +69,9 @@ func TestRegistryBuildPublishesTheStampsItStartedFrom(t *testing.T) {
 				t.Fatal("premise: the held build answers its caller with what it read")
 			}
 			if held.current(r.baseGen.Load()) != nil {
-				t.Errorf("the overtaken build's entry is current in its slot: a read that found the slot before the %s is served the set the build read", tc.name)
+				// Only a read that overlapped the invalidation can still find
+				// this slot; the entry must still not be current (tenantEntry).
+				t.Errorf("the overtaken build's entry is current in its slot: it carries stamps read after the %s instead of the ones it started from", tc.name)
 			}
 			if got := r.SnapshotForTenant(ctx, scope); got != v2 {
 				t.Errorf("read after the %s answered the set the held build read", tc.name)
@@ -148,6 +150,19 @@ func TestRegistryKeepsNoSlotForATenantWithoutASet(t *testing.T) {
 		}
 		if got := slotCount(r); got != 0 {
 			t.Errorf("%d tenants whose build failed keep %d slots, want 0", n, got)
+		}
+	})
+
+	t.Run("panicked", func(t *testing.T) {
+		r := cacheRegistry(t, func(string) (*Set, error) { panic("build bug") })
+		for _, sc := range scopes[:10] {
+			func() {
+				defer func() { _ = recover() }()
+				r.SnapshotForTenant(ctx, sc)
+			}()
+		}
+		if got := slotCount(r); got != 0 {
+			t.Errorf("10 tenants whose build panicked keep %d slots, want 0", got)
 		}
 	})
 

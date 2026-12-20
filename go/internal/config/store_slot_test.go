@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 )
@@ -28,6 +29,19 @@ func holdPublish(t *testing.T, scope string, enter, release chan struct{}) {
 		}
 	}
 	t.Cleanup(func() { publishHook = nil })
+}
+
+// readWithin reads scope in a goroutine and answers what it got, or nil and
+// false when the read did not return within 5 s (it waits for a held build).
+func readWithin(ctx context.Context, s *Store, scope string) (*Config, bool) {
+	got := make(chan *Config, 1)
+	go func() { got <- s.SnapshotForTenant(ctx, scope) }()
+	select {
+	case c := <-got:
+		return c, true
+	case <-time.After(5 * time.Second):
+		return nil, false
+	}
 }
 
 // slotCount counts the slots in the store's current map.
@@ -63,7 +77,13 @@ func TestStoreOvertakenPublishDoesNotDisplaceAFresherEntry(t *testing.T) {
 	<-enter // the build passed its check
 	row.Store(high)
 	s.InvalidateTenant(scope)
-	if got := s.SnapshotForTenant(ctx, scope); got != high {
+	got, ok := readWithin(ctx, s, scope)
+	if !ok {
+		close(release)
+		t.Fatal("the read after the invalidation waited for the held build")
+	}
+	if got != high {
+		close(release)
 		t.Fatalf("premise: the read after the invalidation builds the written floor; got %q", floorOf(got, scope))
 	}
 	close(release)
@@ -79,11 +99,13 @@ func TestStoreOvertakenPublishDoesNotDisplaceAFresherEntry(t *testing.T) {
 
 // TestStoreBuildPublishesTheStampsItStartedFrom: an invalidation or a Replace
 // that lands between a build's stamp check and its store must leave an entry
-// that no read serves, also for a read that found the slot before the
-// invalidation removed it. The entry has to carry the stamps the build read
+// that no read serves. The entry has to carry the stamps the build read
 // before it read the rows. A build that read the stamps again at the store
 // (the mutant of the independent check of #752) stamps the overtaken
-// generation as current.
+// generation as current. Since an invalidation takes the slot out of the map,
+// only a read that overlapped it can still find the slot; the white-box look
+// at the slot is what catches the mutant, and the read after the overtaking
+// step checks the rest.
 func TestStoreBuildPublishesTheStampsItStartedFrom(t *testing.T) {
 	ctx := context.Background()
 	const scope = "acme"
@@ -128,7 +150,12 @@ func TestStoreBuildPublishesTheStampsItStartedFrom(t *testing.T) {
 			}
 
 			if cfg := held.current(s.baseGen.Load()); cfg != nil {
-				t.Errorf("the overtaken build's entry is current in its slot (floor %q): a read that found the slot before the %s is served what the build read before it", floorOf(cfg, scope), tc.name)
+				// Only a read that overlapped the invalidation can still find
+				// this slot, so no read that starts after it is affected; the
+				// entry must still not be current (tenantEntry: an overtaken
+				// build is never served), and it must not become so if the
+				// slot stayed in the map again.
+				t.Errorf("the overtaken build's entry is current in its slot (floor %q): it carries stamps read after the %s instead of the ones it started from", floorOf(cfg, scope), tc.name)
 			}
 			if got := s.SnapshotForTenant(ctx, scope); got != high {
 				t.Errorf("read after the %s: floor %q, want %q", tc.name, floorOf(got, scope), backends.SensPersonal)
@@ -170,6 +197,20 @@ func TestStoreKeepsNoSlotForAScopeWithoutAGeneration(t *testing.T) {
 		}
 		if got := s.SnapshotForTenant(ctx, scopes[0]); floorOf(got, scopes[0]) != backends.SensInternal {
 			t.Errorf("read after the invalidation: floor %q, want %q", floorOf(got, scopes[0]), backends.SensInternal)
+		}
+	})
+
+	t.Run("panicked", func(t *testing.T) {
+		s := NewStore(base)
+		s.overlay = func(context.Context, *Config, string) (*Config, error) { panic("overlay bug") }
+		for _, sc := range scopes[:10] {
+			func() {
+				defer func() { _ = recover() }()
+				s.SnapshotForTenant(ctx, sc)
+			}()
+		}
+		if got := slotCount(s); got != 0 {
+			t.Errorf("10 scopes whose build panicked keep %d slots, want 0", got)
 		}
 	})
 
@@ -219,7 +260,13 @@ func TestStoreFailedBuildTakesOutOnlyItsOwnSlot(t *testing.T) {
 	go func() { first <- s.SnapshotForTenant(ctx, scope) }()
 	<-enter
 	s.InvalidateTenant(scope)
-	if got := s.SnapshotForTenant(ctx, scope); got != high {
+	got, ok := readWithin(ctx, s, scope)
+	if !ok {
+		close(release)
+		t.Fatal("the read after the invalidation waited for the held build")
+	}
+	if got != high {
+		close(release)
 		t.Fatalf("premise: the read after the invalidation caches floor %q; got %q", backends.SensPersonal, floorOf(got, scope))
 	}
 	close(release)
