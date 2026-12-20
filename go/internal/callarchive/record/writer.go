@@ -162,7 +162,13 @@ func (r *Recorder) process(rw *row) {
 		r.cnt.skippedBudget.Add(1)
 		return
 	}
-	err := r.insert(rw, pol, hdr, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+	xid, err := r.insert(rw, pol, hdr, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+	if err != nil && pgxdb.FailedAtCommit(err) && r.committed(xid) {
+		// The COMMIT went out and its answer did not come back: the
+		// database stored the row, so it is recorded and its bytes stay
+		// booked, whatever the deadline said (#775).
+		err = nil
+	}
 	switch {
 	case err == nil:
 		r.budget.commit(rw.call.Pipeline, stored)
@@ -179,7 +185,7 @@ func (r *Recorder) process(rw *row) {
 	default:
 		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.failed.Add(1)
-		slog.Debug("call archive: insert failed", "pipeline", rw.call.Pipeline, "error", err)
+		slog.Debug("call archive: insert failed", "pipeline", rw.call.Pipeline, "at_commit", pgxdb.FailedAtCommit(err), "error", err)
 		r.warnLoss("call archive: insert failed, attempt not recorded", rw.call.Pipeline)
 	}
 }
@@ -328,7 +334,8 @@ const insertSQL = `INSERT INTO context_call_archive
   $9, $10, $11, $12, $13, $31::uuid[], $14,
   $15, $16, $17, $18, $19, $20, $21,
   $22::jsonb, $23, $24, $25, $26, $27, $28, $29, $30,
-  $32::jsonb, $33, $34::text[], $35::text[])`
+  $32::jsonb, $33, $34::text[], $35::text[])
+ RETURNING pg_current_xact_id()::text`
 
 // insert writes the row in one transaction: for the call of a /v1
 // consumer first the consumer's archive gate (shared — holdConsumer: its
@@ -342,14 +349,14 @@ const insertSQL = `INSERT INTO context_call_archive
 // archive gate (shared — tenantsStillRecord, whose holders a clear waits
 // for before its batches) with the scopes still theirs and nobody
 // opted out, the blocks it shows, then the insert. Any other "no" is
-// errSkipTenant.
-func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
+// errSkipTenant. xid is the transaction's id once the row is inserted.
+func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) (xid string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
 	defer cancel()
 	scopes := slices.Clone(rw.call.Scopes)
 	slices.Sort(scopes)
 	scopes = slices.Compact(scopes)
-	return pgxdb.Write(ctx, r.opts.Pool, pgxdb.At("call archive: insert"), func(tx pgx.Tx) error {
+	err = pgxdb.WriteOpts(ctx, r.opts.Pool, insertTxOptions(r.opts.InsertTimeout), pgxdb.At("call archive: insert"), func(tx pgx.Tx) error {
 		homeScope, homeTenant, wide := rw.call.HomeScope, rw.call.HomeTenant, ""
 		if id := rw.call.Consumer; id != "" {
 			// A call made for a /v1 consumer (#680 layer 4): the consumer's
@@ -427,8 +434,67 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		if err := r.holdBlocks(ctx, tx, rw.call.BlockIDs); err != nil {
 			return err
 		}
-		return r.insertRow(ctx, tx, rw, start, hdr, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+		var ierr error
+		xid, ierr = r.insertRow(ctx, tx, rw, start, hdr, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+		return ierr
 	})
+	return xid, err
+}
+
+// insertTxOptions open the insert's transaction as pgxdb.Write does (READ
+// COMMITTED) and end it on the database's side once it has been idle for
+// the insert timeout: the writer's statements follow one another, so only a
+// transaction whose client has gone sits idle that long: one whose COMMIT
+// never arrived while the end of its connection was lost on the way. The
+// database then rolls it back and frees its locks instead of keeping it open
+// until TCP gives up, and committed, which waits for the transaction's end,
+// gets its answer.
+func insertTxOptions(timeout time.Duration) pgx.TxOptions {
+	return pgx.TxOptions{BeginQuery: fmt.Sprintf(
+		"BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL idle_in_transaction_session_timeout = %d", max(timeout.Milliseconds(), 1))}
+}
+
+// xactStatusSQL is what became of a transaction: committed, aborted, in
+// progress, or NULL for one too old to tell (pg_xact_status).
+const xactStatusSQL = `SELECT pg_xact_status($1::xid8)`
+
+// committed asks the database whether xid, the transaction of a row's
+// insert, committed after its COMMIT returned an error: the deadline passed
+// while the database was still writing the COMMIT, or the connection broke
+// while it was out. pgx then cancels the statement and closes the
+// connection, but PostgreSQL holds interrupts while it commits, so a COMMIT
+// the database has begun completes whether anybody still listens or not;
+// under load such COMMITs landed 0.3 to 1.4 s after the deadline (#775).
+// While the transaction is in progress the database is still deciding, and
+// committed asks again: the database's answer decides, not a clock (a
+// transaction whose client has gone ends at the latest after the insert
+// timeout of idleness, insertTxOptions). Each question is bounded by the
+// insert timeout and holds no connection between two questions, so a
+// shutdown that closes the pool ends the next one. A question the database
+// does not answer leaves the outcome unknown, and the row counts as failed,
+// as before.
+func (r *Recorder) committed(xid string) bool {
+	if xid == "" {
+		return false
+	}
+	pause := 10 * time.Millisecond
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
+		var st *string
+		err := r.opts.Pool.QueryRow(ctx, xactStatusSQL, xid).Scan(&st)
+		cancel()
+		switch {
+		case err != nil:
+			slog.Debug("call archive: the outcome of an insert's COMMIT is unknown", "xid", xid, "error", err)
+			return false
+		case st == nil:
+			return false
+		case *st != "in progress":
+			return *st == "committed"
+		}
+		time.Sleep(pause)
+		pause = min(2*pause, time.Second)
+	}
 }
 
 // tenantsStillRecord takes the archive gate of each of tenants (shared —
@@ -577,7 +643,9 @@ func holdConsumer(ctx context.Context, tx pgx.Tx, id string) (store.ArchiveConsu
 // longer records its requests — the row is not written.
 var errSkipConsumer = errors.New("call archive: the consumer does not record its requests")
 
-func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time.Time, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
+// insertRow writes the row and returns its transaction's id, which
+// committed asks about when the COMMIT's answer does not come back.
+func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time.Time, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) (string, error) {
 	c := rw.call
 	var attempt *int16
 	var backend, model *string
@@ -606,15 +674,16 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time
 		respSize = &n
 	}
 	dur := int32(min(rw.dur.Milliseconds(), 1<<31-1)) //nolint:gosec // G115: clamped
-	_, err := tx.Exec(ctx, insertSQL,
+	var xid string
+	err := tx.QueryRow(ctx, insertSQL,
 		nullStr(c.ID), nullStr(c.Group), attempt, rw.retry, c.Pipeline,
 		nullStr(promptID), nullStr(promptVersion), nullStr(promptVariant),
 		nullStr(rw.wire), nullStr(rw.path), backend, model, scopes, nullStr(c.Sensitivity),
 		reqKey, reqZ, int32(min(reqBytes, 1<<31-1)), status, respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
 		jsonOrNull(hdr.response), nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),
 		int32(min(stored, 1<<31-1)), start.UTC(), nullIDs(c.BlockIDs), //nolint:gosec // G115: clamped
-		jsonOrNull(hdr.request), hdr.level, nullIDs(hdr.credential), nullIDs(hdr.withheld))
-	return err
+		jsonOrNull(hdr.request), hdr.level, nullIDs(hdr.credential), nullIDs(hdr.withheld)).Scan(&xid)
+	return xid, err
 }
 
 // headerCols are the header columns of one row (migration 205).
