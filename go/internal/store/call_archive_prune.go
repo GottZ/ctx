@@ -92,6 +92,13 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asO
 // stops new rows; this removes the old ones. It does not stop recording: a
 // tenant still listed in archive.tenants records again from its next call.
 // Batched, so no lock or WAL burst spans the whole table.
+//
+// Before its batches it waits at the archive gate of each tenant that owns
+// one of scopes (waitArchiveTenants): a row that read the opt-out before it
+// was set and is still on its way into the table — waiting for a lock on a
+// block it shows — is committed before the first batch reads, and the
+// batches delete it; every row after the gate reads an opt-out that
+// committed before the clear began (#751 point 2).
 func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) (int64, error) {
 	if len(scopes) == 0 {
 		return 0, nil
@@ -103,7 +110,70 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 	if !have["context_call_archive"] {
 		return 0, nil
 	}
+	if err := waitArchiveTenants(ctx, pool, scopes); err != nil {
+		return 0, err
+	}
 	return drainBatched(ctx, pool, clearCallArchiveSQL, scopes, pruneBatchSize)
+}
+
+// The archive gate of a tenant (#751 point 2): an advisory lock per tenant
+// that orders a clear of the archive against the inserts of call archive
+// rows. The writer takes it shared for each tenant of a row
+// (QueueArchiveTenantGates) before it reads whether one of them opted out
+// (archive.opt_out), in a statement of its own after the gates, and holds it
+// to its commit; the insert may wait after that read for a lock on a block
+// the row shows. A clear takes the gate of each tenant of its scopes
+// exclusively and lets it go before its first batch (waitArchiveTenants): an
+// insert that held it before has committed by then, and the batches see its
+// row; an insert after it reads every opt-out that committed before the
+// clear. Only the writer's inserts (each under its insert timeout) and a
+// clear take this gate — not the run gate (HoldRunTenant), whose holders
+// include runs that write for minutes. A hash collision of two tenants costs
+// waiting, not a wrong answer.
+const (
+	archiveTenantSharedSQL    = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-tenant'), hashtext($1::uuid::text))`
+	archiveTenantExclusiveSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-tenant'), hashtext($1::uuid::text))`
+)
+
+// QueueArchiveTenantGates queues, in b, the archive gate of each of tenants
+// (shared, in the order given: the writer's tenants are sorted, as
+// waitArchiveTenants takes them) for the insert of a call archive row; the
+// caller reads one result per tenant before its next statements. The gates
+// hold until the transaction ends.
+func QueueArchiveTenantGates(b *pgx.Batch, tenants []string) {
+	for _, t := range tenants {
+		b.Queue(archiveTenantSharedSQL, t)
+	}
+}
+
+// archiveTenantsOfSQL is the tenants that own one of the scopes $1.
+const archiveTenantsOfSQL = `SELECT DISTINCT ts.tenant_id::text FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[])`
+
+// waitArchiveTenants takes the archive gate of each tenant that owns one of
+// scopes exclusively, in the writer's order (the ids' bytes, sorted in Go:
+// a database collation may order them otherwise), and lets them go: every
+// insert of a
+// row of those tenants that held its gate has committed (or rolled back)
+// when it returns. A scope of no tenant has no gate: the writer writes no
+// row for it.
+func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("store: clear archive gate"), func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, archiveTenantsOfSQL, scopes)
+		if err != nil {
+			return fmt.Errorf("store: clear archive gate: tenants: %w", err)
+		}
+		tenants, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return fmt.Errorf("store: clear archive gate: tenants: %w", err)
+		}
+		slices.Sort(tenants)
+		for _, t := range tenants {
+			if _, err := tx.Exec(ctx, archiveTenantExclusiveSQL, t); err != nil {
+				return fmt.Errorf("store: clear archive gate: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 // clearCallArchiveSQL deletes up to $2 rows that name one of the scopes $1.
