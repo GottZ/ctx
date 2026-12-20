@@ -4,9 +4,16 @@ package schemacontract
 
 import (
 	"context"
+	"errors"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -173,6 +180,84 @@ func TestRunCheckSingleFlight_ErrorSemantics_NeverServesStaleOK(t *testing.T) {
 	}
 	if stored.Status != StatusUnchecked {
 		t.Errorf("stored report Status = %s, want unchecked — the old ok-Stand is still readable, Gate 4 violated", stored.Status)
+	}
+}
+
+// cancelOnQuery is a pgx tracer that calls cancel when a statement whose
+// text holds needle starts, and records that it did.
+type cancelOnQuery struct {
+	needle string
+	cancel func()
+	fired  bool
+}
+
+func (c *cancelOnQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, c.needle) {
+		c.fired = true
+		c.cancel()
+	}
+	return ctx
+}
+
+func (c *cancelOnQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestRunCheckSingleFlight_DatabaseFailureThenCallerGoneStoresUnchecked
+// (issue #761, point 2): a check that failed on the database, whose caller
+// went away afterwards, during the read of contract.mode, is a check that
+// could not run. Its report replaces the stored one with unchecked. The
+// exception for a gone caller decided by the context's state when the run
+// ended, not by the error Check returned, and kept the stored ok.
+func TestRunCheckSingleFlight_DatabaseFailureThenCallerGoneStoresUnchecked(t *testing.T) {
+	t.Setenv(EnvContractMode, "")
+	admin, dsn := testdb.SetupTestDBWithDSN(t)
+	bg := context.Background()
+	if _, err := RunCheckSingleFlight(bg, admin); err != nil {
+		t.Fatalf("first check: %v", err)
+	}
+	if stored, ok := LatestReport(); !ok || stored.Status != StatusOK {
+		t.Fatalf("stored after the first check: ok=%v status=%s, want ok", ok, stored.Status)
+	}
+
+	// A role that may not read _migrations: Check fails on the database
+	// (42501) in its migration-integrity step, after the introspection.
+	const role = "contract_nomig_761"
+	if _, err := admin.Exec(bg, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '`+role+
+		`') THEN CREATE ROLE `+role+` LOGIN PASSWORD 'role761' NOSUPERUSER; END IF; END $$`); err != nil {
+		t.Fatalf("role: %v", err)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	u.User = url.UserPassword(role, "role761")
+	cfg, err := pgxpool.ParseConfig(u.String())
+	if err != nil {
+		t.Fatalf("pool config: %v", err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	tracer := &cancelOnQuery{needle: "FROM context_settings WHERE scope = '_global' AND key = 'contract.mode'", cancel: cancel}
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(bg, cfg)
+	if err != nil {
+		t.Fatalf("pool of %s: %v", role, err)
+	}
+	t.Cleanup(pool.Close)
+
+	report, err := RunCheckSingleFlight(ctx, pool)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" || errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the database's 42501 and no cancellation", err)
+	}
+	if !tracer.fired || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("the caller did not go away during the read of contract.mode (fired=%v ctx=%v): not the case under test", tracer.fired, ctx.Err())
+	}
+	if report.Status != StatusUnchecked {
+		t.Errorf("returned status = %s, want unchecked", report.Status)
+	}
+	stored, ok := LatestReport()
+	if !ok || stored.Status != StatusUnchecked {
+		t.Errorf("stored report: ok=%v status=%s, want unchecked (the check failed on the database before its caller went away)", ok, stored.Status)
 	}
 }
 

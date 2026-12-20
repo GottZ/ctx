@@ -125,10 +125,13 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 	// client that went away, the process shutting down) failed on the
 	// caller, not on the database: it says nothing about the schema, and the
 	// stored report stays (issue #753: the pause before the second read of a
-	// leftover made that window a second long). A deadline is not that: it
-	// bounds the check, and a check that does not finish in it is a check
-	// that could not run.
-	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+	// leftover made that window a second long). The error Check returned
+	// decides that, not the context's state now: a check that failed on the
+	// database and whose caller went away afterwards, during the read of
+	// contract.mode above, is a check that could not run (issue #761). A
+	// deadline is not a cancellation either: it bounds the check, and a check
+	// that does not finish in it is a check that could not run.
+	if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
 		return report, err
 	}
 
