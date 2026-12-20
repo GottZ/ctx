@@ -2,7 +2,6 @@ package oai
 
 import (
 	"context"
-	"sync"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
@@ -44,11 +43,13 @@ import (
 // site's few values once and a refusal value on each wire call's context.
 
 // requestArchive is the call archive's call of one request's backend side,
-// built once (archiveCall).
+// built once (archiveCall). A request's wire calls run one after the other
+// on its walk (the chat attempts, the blocks of an embeddings or a rerank
+// request), and its llmlog row is written after the walk: no lock.
 type requestArchive struct {
-	once sync.Once
-	call *callarchive.Call
-	why  callarchive.Refusal
+	built bool
+	call  *callarchive.Call
+	why   callarchive.Refusal
 }
 
 // archiveSite is a route's request as its backend side's call site
@@ -71,14 +72,14 @@ type archiveSite interface {
 // archive) rc carries the refusal or nothing.
 func archiveCall(rc context.Context, a *requestArchive, site archiveSite,
 	b *backends.Backend, model string, n, lo, hi int) context.Context {
-	a.once.Do(func() {
-		if !callarchive.Enabled() {
-			return
+	if !a.built {
+		a.built = true
+		if callarchive.Enabled() {
+			pipeline, group, s := site.archiveSite()
+			ctx, _ := callarchive.WithSite(callarchive.WithGroup(context.Background(), group), pipeline, s)
+			a.call, a.why = callarchive.CallFrom(ctx), callarchive.RefusalFrom(ctx)
 		}
-		pipeline, group, s := site.archiveSite()
-		ctx, _ := callarchive.WithSite(callarchive.WithGroup(context.Background(), group), pipeline, s)
-		a.call, a.why = callarchive.CallFrom(ctx), callarchive.RefusalFrom(ctx)
-	})
+	}
 	if a.call == nil {
 		return callarchive.WithRefusal(rc, a.why)
 	}
