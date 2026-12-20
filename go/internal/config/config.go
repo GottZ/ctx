@@ -3634,10 +3634,12 @@ type ArchiveConfig struct {
 	OptOut bool `key:"archive.opt_out" env:"-" default:"false" mut:"hot" guard:"toward-off" tenancy:"tenant-overridable"`
 	// Pipelines are the pipelines recorded, comma-separated: by default
 	// every pipeline whose call sites set a call context (#677, #680 — the
-	// non-streamed chat calls, the web chat's streams, the embeddings and
-	// the cross-encoder rerank); a pipeline without a call context records
-	// nothing whatever this says.
-	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat,query-embed,embed-backfill,dream-keyword-embed,embed-migrate,query-rerank" mut:"hot" tenancy:"global-only"`
+	// non-streamed chat calls, the web chat's streams, the embeddings, the
+	// cross-encoder rerank, and the backend side of the /v1 requests of the
+	// consumers that record theirs with the translation of their
+	// recordings); a pipeline without a call context records nothing
+	// whatever this says.
+	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat,query-embed,embed-backfill,dream-keyword-embed,embed-migrate,query-rerank,gateway-chat,gateway-embeddings,gateway-rerank,recording-translate" mut:"hot" tenancy:"global-only"`
 	// RetentionDays drops a day's chunk once it is older (0: no time limit,
 	// the budget alone bounds the table).
 	RetentionDays int `key:"archive.retention_days" env:"-" default:"30" mut:"hot" tenancy:"global-only"`

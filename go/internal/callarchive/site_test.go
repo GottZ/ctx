@@ -175,3 +175,66 @@ func TestOntoCarriesTheCallOrItsRefusal(t *testing.T) {
 		t.Error("no refusal changed the context")
 	}
 }
+
+// TestWithSiteForAConsumer (#680 layer 4): a call made for a /v1 consumer
+// that does not record its requests gets no call context but its refusal
+// (RefusedConsumer), marshals no input and asks the archive nothing; one
+// that records gets a context with the consumer, its tenant and tenant
+// scope as the door read them, anchored by the consumer — also without a
+// tenant scope, and whatever owner ctx carries (the consumer's content is
+// not the owner's). The archive's check gets the consumer's tenant and its
+// tenant scope.
+func TestWithSiteForAConsumer(t *testing.T) {
+	t.Cleanup(func() { SetEnabled(nil); SetSiteCheck(nil) })
+	SetEnabled(func() bool { return true })
+	var asks []siteAsk
+	SetSiteCheck(func(pipeline, sensitivity, tenant string, scopes []string, anchored bool) Refusal {
+		asks = append(asks, siteAsk{pipeline, sensitivity, tenant, slices.Clone(scopes), anchored})
+		return 0
+	})
+	var marshalled atomic.Int32
+	owned := WithOwner(context.Background(), Owner{Tenant: "t-owner", HomeScope: "owner-home"})
+
+	off := Site{Sensitivity: "credentials", Caller: "c-1", Inputs: countedInputs{&marshalled},
+		Consumer: &Consumer{ID: "c-1", Tenant: "t-1", Scope: "s-1"}}
+	ctx, id := WithSite(owned, "gateway-chat", off)
+	if CallFrom(ctx) != nil || id != "" || RefusalFrom(ctx) != RefusedConsumer {
+		t.Fatalf("a consumer without record_bodies: call %v id %q refusal %d, want no call and RefusedConsumer", CallFrom(ctx), id, RefusalFrom(ctx))
+	}
+	if marshalled.Load() != 0 || len(asks) != 0 {
+		t.Fatalf("a consumer without record_bodies: %d marshal(s), %d ask(s), want none", marshalled.Load(), len(asks))
+	}
+
+	on := off
+	on.Consumer = &Consumer{ID: "c-1", Tenant: "t-1", Scope: "s-1", Records: true}
+	ctx, id = WithSite(WithGroup(owned, "req-1"), "gateway-chat", on)
+	c := CallFrom(ctx)
+	if c == nil || id == "" || c.Consumer != "c-1" || c.HomeTenant != "t-1" || c.HomeScope != "s-1" ||
+		!slices.Equal(c.Scopes, []string{"s-1"}) || c.Group != "req-1" || c.Caller != "c-1" || !c.Anchored() {
+		t.Fatalf("a recording consumer's call %+v: want the consumer, its tenant scope as home and scope, anchored", c)
+	}
+	if marshalled.Load() != 1 {
+		t.Errorf("%d marshal(s), want 1", marshalled.Load())
+	}
+	if len(asks) != 1 || asks[0].tenant != "t-1" || !asks[0].anchored || !slices.Equal(asks[0].scopes, []string{"s-1"}) ||
+		asks[0].pipeline != "gateway-chat" || asks[0].sensitivity != "credentials" {
+		t.Errorf("asks %+v: want one with the consumer's tenant, its tenant scope and an anchor", asks)
+	}
+
+	wide := Site{Sensitivity: "credentials", Caller: "c-2", Consumer: &Consumer{ID: "c-2", Tenant: "t-2", Records: true}}
+	ctx, _ = WithSite(context.Background(), "gateway-embeddings", wide)
+	c = CallFrom(ctx)
+	if c == nil || c.Consumer != "c-2" || c.HomeScope != "" || len(c.Scopes) != 0 || !c.Anchored() {
+		t.Fatalf("a consumer without a tenant scope: call %+v, want a context anchored by the consumer, no scope yet", c)
+	}
+	if last := asks[len(asks)-1]; last.tenant != "t-2" || !last.anchored || len(last.scopes) != 0 {
+		t.Errorf("ask %+v: want the consumer's tenant, an anchor and no scope", last)
+	}
+
+	refuse := Refusal(0)
+	SetSiteCheck(func(string, string, string, []string, bool) Refusal { return refuse })
+	refuse = RefusedTenant
+	if ctx, id := WithSite(context.Background(), "gateway-chat", on); CallFrom(ctx) != nil || id != "" || RefusalFrom(ctx) != RefusedTenant {
+		t.Error("a recording consumer of a tenant the archive refuses got a call context")
+	}
+}

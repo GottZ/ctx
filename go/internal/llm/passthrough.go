@@ -642,6 +642,11 @@ func ChatRawStream(ctx context.Context, b backends.Backend, body []byte, timeout
 	rl := &sseRelay{onFrame: onFrame, grow: growthBookingFrom(ctx), data: sseFrame{limit: frameCap}}
 	rl.data.grow = rl.grow
 	err = rl.run(resp.Body, frameCap)
+	if rl.done {
+		// The relay read the stream to its [DONE]: the call archive's copy
+		// is whole, whatever the server writes behind it (#680 layer 4).
+		httpx.StreamEnded(resp.Body)
+	}
 	res := rl.result()
 	if b.ProviderClass != backends.ProviderOpenRouter {
 		res.CostUSD, res.ServedModel, res.ProviderRequestID = nil, "", ""

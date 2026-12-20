@@ -241,6 +241,9 @@ type embedCall struct {
 	// recording is the request's recording (record.go): nil for a consumer
 	// that does not record.
 	recording *requestRecording
+	// arch is the call archive's call of the request's backend side
+	// (archive_call.go, #680 layer 4).
+	arch requestArchive
 }
 
 func newEmbedCall(d Deps, w http.ResponseWriter, r *http.Request, ca *auth.ConsumerAuth, entry time.Time) *embedCall {
@@ -1081,7 +1084,8 @@ func (c *embedCall) wireBlock(st *embedState, b *backends.Backend, model string,
 	st.wires++
 	var conn atomic.Bool
 	bw := &blockWire{lo: lo, hi: hi}
-	tctx := httptrace.WithClientTrace(rc, wireContactTrace(&c.wired, &conn))
+	xctx := archiveCall(rc, &c.arch, c, b, model, st.wires-1, lo, hi)
+	tctx := httptrace.WithClientTrace(xctx, wireContactTrace(&c.wired, &conn))
 	tctx = httptrace.WithClientTrace(tctx, wireContactTrace(&bw.contact, &conn))
 	wctx, cancel := context.WithTimeout(tctx, timeout)
 	defer cancel()
@@ -1597,6 +1601,7 @@ func renormalize(v []float32) []float32 {
 func (c *embedCall) record(plan Plan, served *backends.Backend, attempts []llm.ChainAttempt, err error, st *embedState, out embedOutcome) {
 	tel := llmlog.Entry{RequiredSensitivity: string(c.required), PromptTokens: st.usage.PromptTokens,
 		Metadata: map[string]any{"sub_batches": st.k, "sub_batches_done": st.done}}
+	c.arch.stampCallID(&tel)
 	llm.StampServed(&tel, c.alias.Role, served)
 	var class dispatch.Class
 	if plan.Acquirer != nil {
