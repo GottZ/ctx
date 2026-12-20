@@ -114,7 +114,8 @@ const (
 	// defaultSlots: two concurrent inserts out of ctxd's 20 connections
 	// (llmlog takes four, the gateway's recordings four).
 	defaultSlots = 2
-	// defaultInsertTimeout bounds one insert, gate included.
+	// defaultInsertTimeout bounds one insert, gate included; a COMMIT whose
+	// answer it cuts off is asked about afterwards (committed).
 	defaultInsertTimeout = 5 * time.Second
 	// defaultJanitorEvery is the janitor's interval.
 	defaultJanitorEvery = 10 * time.Minute
