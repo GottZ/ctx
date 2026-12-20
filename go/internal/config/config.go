@@ -93,6 +93,11 @@ type Hours float64
 //	         (R-SCALE6). All of them left the registry in β3–β8; per-tenant
 //	         backends and per-tenant credentials come from the F3 pool's own
 //	         scope dimension now. The rule is unchanged, only its examples.
+//	merge    "" | max (MergeMax, issue #750): on a tenant-overridable scope
+//	         floor, a tenant row raises the _global value per entry instead
+//	         of replacing it — the operator's value is a lower bound no
+//	         tenant row goes below. Without it a tenant row replaces the
+//	         _global value of the key (precedence tenant > _global).
 
 // Config is the complete runtime configuration. One immutable value per
 // generation; consumers take one snapshot per operation and pass values down
@@ -136,6 +141,11 @@ type Config struct {
 	// sources records the origin per registry key ("env" | "default"; F2 adds
 	// "settings"). Written once by the loader, read-only afterwards.
 	sources map[string]string
+
+	// refused records the keys on which a settings row this generation was
+	// built from did not take effect (RowRefused). Written once by Build, nil
+	// when every row did; read-only afterwards.
+	refused map[string]bool
 }
 
 // ServerConfig is the restart-only process surface: DB connection + listener.
@@ -1398,7 +1408,12 @@ type PoolConfig struct {
 	// so per-tenant override stays fail-closed within the tenant.
 	DefaultQuerySensitivity backends.Sensitivity `key:"pool.default_query_sensitivity" env:"-" default:"personal" mut:"hot" guard:"sensitivity-downgrade" tenancy:"tenant-overridable"`
 	DefaultBlockSensitivity backends.Sensitivity `key:"pool.default_block_sensitivity" env:"-" default:"credentials" mut:"hot" guard:"sensitivity-downgrade" tenancy:"tenant-overridable"`
-	ScopeSensitivityFloor   ScopeFloor           `key:"pool.scope_sensitivity_floor" env:"-" default:"{}" mut:"hot" tenancy:"tenant-overridable"`
+	// ScopeSensitivityFloor is merge:"max" (issue #750, the owner's decision
+	// of 2026-12-19): a tenant generation's floor is, per scope, the higher
+	// of the _global row's and the tenant row's level. A tenant raises the
+	// operator's floor for a scope, it cannot lower it or drop it by leaving
+	// the scope out of its map.
+	ScopeSensitivityFloor ScopeFloor `key:"pool.scope_sensitivity_floor" env:"-" default:"{}" mut:"hot" merge:"max" tenancy:"tenant-overridable"`
 	// LLMAuditMinSensitivity is the floor of the G41 audit verdict (design 04
 	// §4.5-c): the LLM classification may go HIGHER than this value, never
 	// lower. Composed with backends.MaxSensitivity, which is monotone — the
@@ -3218,6 +3233,22 @@ type GatewayTenantAliasCeiling struct {
 // "env" | "default" (F2 adds "settings"). Unknown keys return "".
 func (c *Config) Source(key string) string {
 	return c.sources[key]
+}
+
+// RowRefused reports whether a context_settings row on key that this
+// generation was built from did not take effect (issue #758): its value was
+// not a JSON scalar, did not parse (an unknown sensitivity level, a map of
+// another form), or failed validation. Build keeps the generation and the
+// key's value is then the next scope's row, the environment's or the
+// default, not what the row says. A row a higher scope's row shadows is not
+// read and not refused; on a MergeMax key every row is read.
+//
+// The value of such a key is not the one the settings hold. A caller that
+// applies it as a floor sends nothing on it (settings.RefusedRow): the
+// generation builds, so the rule "a generation that does not build sends
+// nothing" alone would read the row as no floor.
+func (c *Config) RowRefused(key string) bool {
+	return c.refused[key]
 }
 
 // ChatBackend died with the primary chat tuple in β8 — the last of the five

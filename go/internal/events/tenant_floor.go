@@ -37,9 +37,13 @@ var errTenantFloor = errors.New("scheduler: the tenant's sensitivity floor could
 // cached generations, one per scope of the tenant that holds a row.
 //
 // A generation of a row that does not build, a configuration with a row of
-// its own that falls back to the base, or a failed statement is an error
-// wrapping errTenantFloor: the caller sends nothing for this tenant in this
-// round, and never sends on the lower floor of cfg alone.
+// its own that falls back to the base, a generation on which a floor row did
+// not take effect (settings.RefusedRow, issue #758; the fold reads cfg's own
+// generation when it has a row, the base when it inherits), or a failed
+// statement is an error wrapping errTenantFloor: the caller sends nothing for
+// this tenant in this round, and never sends on the lower floor of cfg alone.
+// cfg's floor holds the _global floor as its lower bound (config.MergeMax,
+// issue #750), and so does the fold.
 func (s *Scheduler) tenantFloor(ctx context.Context, cfg *config.Config, bt backgroundTenant) (config.ScopeFloor, error) {
 	var f config.ScopeFloor
 	var err error
@@ -115,8 +119,14 @@ func (s *Scheduler) dreamRouter(ctx context.Context, cfg *config.Config, bt back
 // pool.llm_audit_min_sensitivity raised by the value of every row the tenant
 // that owns scope keeps on that key (settings.OwnerAuditMin, the rule of
 // tenantFloor for this key). An error wraps errTenantFloor; the audit then
-// skips the tenant for this run.
+// skips the tenant for this run. That includes a row on the key that did not
+// take effect in cfg (issue #758): OwnerAuditMin returns cfg's value as it is
+// for a scope no tenant owns (the unbounded pass drains scheduler.home_scope,
+// which need not be owned), so cfg is checked here.
 func (s *Scheduler) tenantAuditMin(ctx context.Context, cfg *config.Config, scope string) (backends.Sensitivity, error) {
+	if err := settings.RefusedRow(cfg, scope, settings.AuditMinKey); err != nil {
+		return "", fmt.Errorf("%w (audit scope %s): %w", errTenantFloor, scope, err)
+	}
 	l, err := settings.OwnerAuditMin(ctx, s.pool, s.cfg, cfg.Pool.LLMAuditMinSensitivity, scope)
 	if err != nil {
 		return "", fmt.Errorf("%w (audit scope %s): %w", errTenantFloor, scope, err)

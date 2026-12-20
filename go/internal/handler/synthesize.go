@@ -212,14 +212,23 @@ func writeLogBoundaryRefusal(boundary time.Time) string {
 // home scope (issue #750): the floor of the caller's configuration raised by
 // the floor the tenant that owns scope sets, its rows at every one of its
 // scopes folded in (settings.OwnerFloor, the rule of the query path; the
-// 03:00 run takes the same fold through the scheduler's tenantRouter). An
-// error leaves the request no floor to apply, and HandleDaily sends nothing.
-// A handler without config wiring applies none (unit tests).
+// 03:00 run takes the same fold through the scheduler's tenantRouter). The
+// caller's configuration is read by callerFloor: a floor row of it that did
+// not take effect (issue #758), or the base in its place for a home whose
+// generation did not build, is an error. The owners' fold does not read the
+// caller's row when no tenant owns its home. An error leaves the request no
+// floor to apply, and HandleDaily sends nothing. A handler without config
+// wiring applies none (unit tests).
 func (h *SynthesizeHandler) dailyFloor(ctx context.Context, scope string) (func(backends.Sensitivity, string) backends.Sensitivity, error) {
 	if h.cfg == nil {
 		return nil, nil
 	}
-	f, err := settings.OwnerFloor(ctx, h.pool, h.cfg, h.cfg.SnapshotForRequest(ctx).Pool.ScopeSensitivityFloor, []string{scope})
+	cfg := h.cfg.SnapshotForRequest(ctx)
+	from, err := callerFloor(ctx, h.cfg, h.pool, cfg, cfg.Pool.ScopeSensitivityFloor)
+	if err != nil {
+		return nil, err
+	}
+	f, err := settings.OwnerFloor(ctx, h.pool, h.cfg, from, []string{scope})
 	if err != nil {
 		return nil, err
 	}

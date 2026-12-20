@@ -68,7 +68,7 @@ func TestOwnerFoldSeesTheFallbackOfItsOwnCall(t *testing.T) {
 			}
 			return nil, broken
 		})
-		f, err := newOwnerFold(ctx, cs, nil).floorOf(owner, true)
+		f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf(owner, true)
 		if !errors.Is(err, ErrOwnerConfigFallback) {
 			t.Fatalf("floorOf = %v, %v; want ErrOwnerConfigFallback (the configuration did not build)", f, err)
 		}
@@ -84,7 +84,7 @@ func TestOwnerFoldSeesTheFallbackOfItsOwnCall(t *testing.T) {
 			}
 			return nil, broken
 		})
-		r := newOwnerFold(ctx, cs, nil)
+		r := newOwnerFold(ctx, cs, ScopeFloorKey, nil)
 		if f, err := r.floorOf(owner, true); err != nil || f[owner] != backends.SensCredentials {
 			t.Fatalf("premise: the first owner's floor = %v, %v; want its own", f, err)
 		}
@@ -103,7 +103,7 @@ func TestOwnerFoldSeesTheFallbackOfItsOwnCall(t *testing.T) {
 		cs.SetOverlay(func(_ context.Context, base *config.Config, _ string) (*config.Config, error) {
 			return base, nil
 		})
-		f, err := newOwnerFold(ctx, cs, nil).floorOf(owner, true)
+		f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf(owner, true)
 		if err != nil || f[owner] != backends.SensPublic {
 			t.Fatalf("floorOf = %v, %v; want the inherited floor of the base", f, err)
 		}
@@ -115,7 +115,7 @@ func TestOwnerFoldSeesTheFallbackOfItsOwnCall(t *testing.T) {
 		cs.SetOverlay(func(context.Context, *config.Config, string) (*config.Config, error) {
 			return nil, broken
 		})
-		if f, err := newOwnerFold(ctx, cs, nil).floorOf(owner, true); !errors.Is(err, ErrOwnerConfigFallback) {
+		if f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf(owner, true); !errors.Is(err, ErrOwnerConfigFallback) {
 			t.Fatalf("floorOf = %v, %v; want ErrOwnerConfigFallback", f, err)
 		}
 	})
@@ -124,7 +124,7 @@ func TestOwnerFoldSeesTheFallbackOfItsOwnCall(t *testing.T) {
 		cs.SetOverlay(func(context.Context, *config.Config, string) (*config.Config, error) {
 			return ownfGeneration(ownerFloor), nil
 		})
-		if f, err := newOwnerFold(ctx, cs, nil).floorOf(owner, true); err != nil || f[owner] != backends.SensCredentials {
+		if f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf(owner, true); err != nil || f[owner] != backends.SensCredentials {
 			t.Fatalf("floorOf = %v, %v; want the owner's own floor", f, err)
 		}
 	})
@@ -135,7 +135,7 @@ func TestOwnerFoldSeesTheFallbackOfItsOwnCall(t *testing.T) {
 // config convention) is never written.
 func TestOwnerFoldStartsFromACopy(t *testing.T) {
 	from := config.ScopeFloor{"a": backends.SensPublic}
-	r := newOwnerFold(context.Background(), config.NewStore(ownfGeneration(nil)), from)
+	r := newOwnerFold(context.Background(), config.NewStore(ownfGeneration(nil)), ScopeFloorKey, from)
 	r.fold("a", backends.SensCredentials)
 	r.fold("b", backends.SensInternal)
 	if from["a"] != backends.SensPublic || len(from) != 1 {

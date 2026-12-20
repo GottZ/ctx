@@ -1367,9 +1367,20 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// Resolve the grantee tenant's strictest floor ONCE — only when grants are in
 	// play (no grants ⇒ no result has a scope outside readScopes ⇒ the floor is
 	// never consulted ⇒ the lookup is skipped and the path stays byte-identical).
+	//
+	// The caller's own floor is read once for both (callerFloor), when there
+	// is a candidate: a floor row of this request's configuration that did
+	// not take effect (issue #758), or the base in its place for a home whose
+	// generation did not build, leaves floor short of what the settings hold,
+	// and every candidate is then credentials, like a failed lookup.
+	var callerOwn config.ScopeFloor
+	var cferr error
+	if len(sensIDs) > 0 {
+		callerOwn, cferr = callerFloor(ctx, h.cfg, h.pool, cfg, floor)
+	}
 	granteeFloor := backends.SensPublic
-	if len(grantedBlockIDs) > 0 {
-		granteeFloor = h.granteeScopeFloor(ctx, ar.TenantID, floor)
+	if cferr == nil && len(grantedBlockIDs) > 0 {
+		granteeFloor = h.granteeScopeFloor(ctx, ar.TenantID, callerOwn)
 	}
 	// The floor of a candidate is its scope owner's as well as the caller's
 	// (issue #372, part 2; the fold of the embed backfill, issue #253): a
@@ -1381,7 +1392,10 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	if sensMap, serr := store.FetchSensitivities(ctx, h.pool, sensIDs); serr != nil {
 		slog.Warn("sensitivity lookup failed; candidates act as credentials",
 			"error", serr, "request_id", requestID)
-	} else if resultFloor, ferr := h.backfillFloor(ctx, floor, sensitivityScopes(sensMap), false); ferr != nil {
+	} else if cferr != nil {
+		slog.Warn("the caller's sensitivity floor is unreadable; candidates act as credentials",
+			"error", cferr, "request_id", requestID)
+	} else if resultFloor, ferr := h.backfillFloor(ctx, callerOwn, sensitivityScopes(sensMap), false); ferr != nil {
 		slog.Warn("owner sensitivity floors unreadable; candidates act as credentials",
 			"error", ferr, "request_id", requestID)
 	} else {
@@ -2035,7 +2049,7 @@ func (h *QueryHandler) backfillPending(ctx context.Context, callerFloor config.S
 		floorCtx, cancelFloor = context.WithDeadline(ctx, budgetDeadline)
 		defer cancelFloor()
 	}
-	floor, err := h.backfillFloor(floorCtx, callerFloor, readScopes, !armRuns)
+	floor, err := h.callerBackfillFloor(floorCtx, cfg, callerFloor, readScopes, !armRuns)
 	if err != nil {
 		if floorCtx.Err() != nil && ctx.Err() == nil {
 			slog.Info("query backfill: sync budget spent resolving the sensitivity floors, backfill skipped",
