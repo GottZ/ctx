@@ -294,14 +294,27 @@ func (s *Store) cached(base *Config, tenantScope string) (cfg *Config, resolved,
 	}
 	gen := s.baseGen.Load()
 	if v, ok := s.tenants.Load().Load(tenantScope); ok {
-		sl := v.(*tenantSlot)
-		if e := sl.entry.Load(); e != nil && e.gen == gen && e.inval == sl.inval.Load() {
-			return e.cfg, true, true // hit: current generation
+		if cfg := v.(*tenantSlot).current(gen); cfg != nil {
+			return cfg, true, true // hit: current generation
 		}
 		// none, or stale (a Replace or an invalidation overtook it): rebuild
 	}
 	return nil, false, false
 }
+
+// current answers the slot's generation while its stamps hold under gen, and
+// nil when there is none or a Replace or an invalidation overtook it.
+func (sl *tenantSlot) current(gen uint64) *Config {
+	if e := sl.entry.Load(); e != nil && e.gen == gen && e.inval == sl.inval.Load() {
+		return e.cfg
+	}
+	return nil
+}
+
+// publishHook runs in a build between its check of the stamps and its store
+// of the entry: a test seam for an invalidation or a Replace in that window
+// (issue #754); nil in production.
+var publishHook func(tenantScope string)
 
 func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Config, bool) {
 	base := s.p.Load()
@@ -343,6 +356,9 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 		// them took this slot and read these stamps, so each started before
 		// what overtook it.
 		if s.baseGen.Load() == g && sl.inval.Load() == k {
+			if publishHook != nil {
+				publishHook(tenantScope)
+			}
 			sl.entry.Store(&tenantEntry{cfg: cfg, gen: g, inval: k})
 		}
 		return cfg, nil
