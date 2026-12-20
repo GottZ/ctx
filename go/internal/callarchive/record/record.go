@@ -104,8 +104,10 @@ type Options struct {
 const (
 	// defaultAccountBytes bounds the memory recording holds at once: the
 	// request bodies and response copies of attempts in flight and of the
-	// rows waiting to be compressed. A thinking guard verdict with logprobs
-	// is ≈ 0.8 MB raw (INVENTUR §1.3); 64 MiB hold about 80 of them.
+	// rows waiting to be compressed (the rows' own bytes and the copies each
+	// under it, together under twice it: account). A thinking guard verdict
+	// with logprobs is ≈ 0.8 MB raw (INVENTUR §1.3); 64 MiB hold about 80 of
+	// them.
 	defaultAccountBytes = 64 << 20
 	// defaultMaxQueue bounds the rows waiting for an insert slot.
 	defaultMaxQueue = 1024
@@ -399,9 +401,11 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		return nil
 	}
 	// The request body and the call's inputs stay referenced until the
-	// writer compressed the row: both are booked.
+	// writer compressed the row: both are booked, as the row's own bytes
+	// (account.takeRow: the response copies on the account take none of
+	// their room).
 	n := int64(len(body) + len(call.Inputs))
-	if !r.account.take(n) {
+	if !r.account.takeRow(n) {
 		r.cnt.teeOffMemory.Add(1)
 		r.warnLoss("call archive: memory account full, attempt not recorded", call.Pipeline)
 		return nil
@@ -516,15 +520,17 @@ func (a *tapAttempt) Sent(reqs []httpx.SentRequest) {
 	}
 }
 
-// bookHeaders books n bytes of headers for the row. A row whose headers do
-// not fit is not written at all (counted as tee_off_memory, like a request
-// body that does not fit at Begin): the recorder leaves no header out on its
-// own, only archive.headers does.
+// bookHeaders books n bytes of headers for the row, as its own bytes
+// (account.takeRow: another attempt's response copy that fills the account
+// takes none of their room). A row whose headers do not fit is not written
+// at all (counted as tee_off_memory, like a request body that does not fit
+// at Begin): the recorder leaves no header out on its own, only
+// archive.headers does.
 func (a *tapAttempt) bookHeaders(n int64) bool {
 	if a.lost {
 		return false
 	}
-	if !a.r.account.take(n) {
+	if !a.r.account.takeRow(n) {
 		a.lost = true
 		return false
 	}
@@ -536,7 +542,7 @@ func (a *tapAttempt) bookHeaders(n int64) bool {
 // Under a.mu.
 func (a *tapAttempt) finish() {
 	if a.lost {
-		a.r.account.give(a.row.booked)
+		a.r.account.giveRow(a.row.booked)
 		a.row.booked = 0
 		a.row.req, a.row.resp, a.row.headers, a.row.sent = nil, nil, nil, nil
 		a.row.respLen, a.row.respCap = 0, 0
@@ -598,7 +604,6 @@ func (a *tapAttempt) Write(p []byte) (int, error) {
 			a.stopCopy()
 			return len(p), nil
 		}
-		a.row.booked += int64(size)
 		a.row.respCap += size
 		a.row.resp = append(a.row.resp, make([]byte, 0, size))
 	}
@@ -611,7 +616,6 @@ func (a *tapAttempt) Write(p []byte) (int, error) {
 func (a *tapAttempt) stopCopy() {
 	a.teeOff = true
 	a.r.account.give(int64(a.row.respCap))
-	a.row.booked -= int64(a.row.respCap)
 	a.row.resp, a.row.respLen, a.row.respCap = nil, 0, 0
 	a.row.teeOff = true
 	a.r.cnt.teeOffMemory.Add(1)
@@ -646,10 +650,19 @@ func (r *Recorder) warnLoss(msg, pipeline string) {
 		"tee_off_memory_total", s.TeeOffMemory)
 }
 
-// account is the process-wide memory account of the recording: take books
-// without waiting and refuses when the limit would be passed.
+// account is the process-wide memory account of the recording. Nothing on
+// it waits. A response copy books its chunks with take, which refuses when
+// the limit would be passed. A row's own bytes (its request body and inputs,
+// its headers) are booked with takeRow, which refuses only when the own bytes
+// of all rows would pass the limit: copies that fill the account cost the
+// next chunk of a copy, never another attempt its row (#770). What is booked
+// stays under twice the limit: the rows' own bytes stay under it, and so do
+// the copies, since a chunk is booked only while used, which counts every
+// copy, leaves room for it. Above the limit it stays only until the copies
+// that filled it stop or are written: their next chunk finds no room.
 type account struct {
-	used  atomic.Int64
+	used  atomic.Int64 // everything booked: the rows' own bytes and the copies
+	rows  atomic.Int64 // the rows' own bytes
 	limit int64
 	// afterLoad is a test seam between take's read of used and its
 	// compare-and-swap (nil in production).
@@ -683,6 +696,32 @@ type hooks struct {
 
 func (a *account) give(n int64) {
 	if n > 0 {
+		a.used.Add(-n)
+	}
+}
+
+// takeRow books n of a row's own bytes: refused only when the rows' own
+// bytes would pass the limit, whatever the copies hold.
+func (a *account) takeRow(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	for {
+		u := a.rows.Load()
+		if u+n > a.limit {
+			return false
+		}
+		if a.rows.CompareAndSwap(u, u+n) {
+			a.used.Add(n)
+			return true
+		}
+	}
+}
+
+// giveRow gives back n of a row's own bytes.
+func (a *account) giveRow(n int64) {
+	if n > 0 {
+		a.rows.Add(-n)
 		a.used.Add(-n)
 	}
 }
