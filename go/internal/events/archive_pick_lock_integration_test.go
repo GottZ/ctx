@@ -15,7 +15,9 @@
 // Each case refuses the list (the blocks then go one at a time) and, inside
 // the first single's wire call, while the pick still holds every block,
 // looks for the list's row in the archive and for a FOR UPDATE NOWAIT on a
-// picked block being refused.
+// picked block being refused; inside the second single's call it looks for
+// the first single's row, whose block the pick has written by then (an
+// update of no key column) and still holds.
 //
 //	go test -tags=integration ./internal/events/ -run TestArchiveRowsDoNotWaitForThePick -count=1 -v
 package events
@@ -48,6 +50,51 @@ type pickLockProbe struct {
 	listRow  bool
 	held     bool
 	probeErr error
+	// The second single's call: whether the first single's row was in the
+	// archive while the pick held that block, after the pick wrote its
+	// vector (an UPDATE that changes no key column).
+	probedWritten bool
+	writtenRow    bool
+	writtenHeld   bool
+}
+
+// probeWritten runs once, in the call of the second block: it waits up to
+// wait for the row of the single call of the block titled prev, whose vector
+// the pick has written by then, and tries the lock on that block.
+func (p *pickLockProbe) probeWritten(pool *pgxpool.Pool, pipeline, prev string, wait time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.probedWritten {
+		return
+	}
+	p.probedWritten = true
+	ctx, cancel := context.WithTimeout(context.Background(), wait+5*time.Second)
+	defer cancel()
+	for deadline := time.Now().Add(wait); ; {
+		var rows int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive
+		 WHERE pipeline = $1 AND block_ids = ARRAY(SELECT id FROM context_blocks WHERE title = $2)`, pipeline, prev).Scan(&rows); err != nil {
+			p.probeErr = err
+			return
+		}
+		if rows > 0 {
+			p.writtenRow = true
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var one int
+	err := pool.QueryRow(ctx, `SELECT 1 FROM context_blocks WHERE title = $1 FOR UPDATE NOWAIT`, prev).Scan(&one)
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &pgErr) && pgErr.Code == "55P03":
+		p.writtenHeld = true
+	case err != nil:
+		p.probeErr = err
+	}
 }
 
 // probe runs once, in the first call of one block (titled block, which its
@@ -103,6 +150,14 @@ func (p *pickLockProbe) check(t *testing.T) {
 	case !p.listRow:
 		t.Error("the refused list's row was not in the archive while its pick held the blocks: the writer waited for the pick's commit")
 	}
+	switch {
+	case !p.probedWritten:
+		t.Fatal("no second single call — the written block's case would prove nothing")
+	case !p.writtenHeld:
+		t.Fatal("the first single's block was no longer held by its pick in the second single's call — the case would prove nothing")
+	case !p.writtenRow:
+		t.Error("the first single's row was not in the archive while its pick held the block it had written: the writer waited for the pick's commit")
+	}
 }
 
 func TestArchiveRowsDoNotWaitForThePick(t *testing.T) {
@@ -129,6 +184,9 @@ func TestArchiveRowsDoNotWaitForThePick(t *testing.T) {
 				return http.StatusInternalServerError, 0, 0
 			}
 			p.probe(pool, "embed-backfill", got[0], wait)
+			if got[0] == "blk-001" {
+				p.probeWritten(pool, "embed-backfill", "blk-000", wait)
+			}
 			return 0, embed.TargetDims, 0
 		})
 		bpool := backends.NewPool(nil, nil)
@@ -158,6 +216,9 @@ func TestArchiveRowsDoNotWaitForThePick(t *testing.T) {
 				return http.StatusInternalServerError, 0, 0
 			}
 			p.probe(pool, "embed-migrate", got[0], wait)
+			if got[0] == "blk-001" {
+				p.probeWritten(pool, "embed-migrate", "blk-000", wait)
+			}
 			return 0, embed.TargetDims, 0
 		})
 		bpool := backends.NewPool(nil, nil)
