@@ -100,11 +100,12 @@ func TestRunCheckSingleFlight_EnvOverridesDBEnforce(t *testing.T) {
 
 // TestRunCheckSingleFlight_ConcurrentBurst_ExactlyOneIntrospection is
 // design/03 §7 W03-3 Gate 3's single-flight probe: N concurrent
-// RunCheckSingleFlight calls must perform exactly ONE Check execution — the
-// single-flight guard (recheck.go) makes this a structural guarantee (a
-// caller that finds a check in flight waits for it and runs no code path
-// that could touch checkRunCount), not a timing-dependent probability, so
-// the assertion is exact rather than "at least 1, at most N".
+// RunCheckSingleFlight calls must perform exactly ONE Check execution — for
+// callers that arrive while the check runs, the single-flight guard
+// (recheck.go) makes this a structural guarantee (such a caller waits for it
+// and runs no code path that could touch checkRunCount), so the assertion is
+// exact rather than "at least 1, at most N". A caller whose goroutine starts
+// only after the check ended would run a second one.
 func TestRunCheckSingleFlight_ConcurrentBurst_ExactlyOneIntrospection(t *testing.T) {
 	t.Setenv(EnvContractMode, "")
 	pool := testdb.SetupTestDB(t)
@@ -295,13 +296,28 @@ func runCheckAsync(ctx context.Context, pool *pgxpool.Pool) <-chan checkResult {
 	return out
 }
 
+// waitHeld waits until the held check has entered its pause; a check that
+// never pauses (it read no leftover) fails the test instead of hanging it.
+func waitHeld(t *testing.T, entered chan struct{}, held <-chan checkResult) {
+	t.Helper()
+	select {
+	case <-entered:
+	case r := <-held:
+		t.Fatalf("the check ended without a pause: status=%s err=%v drifts=%+v", r.report.Status, r.err, r.report.Drifts)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the check did not reach its pause in 30s")
+	}
+}
+
 // answeredWhileHeld fails the test when a caller answered while the check in
 // flight is held in its pause: its answer is a report from before that check.
-func answeredWhileHeld(t *testing.T, got <-chan checkResult, release chan struct{}) {
+// It lets the held check end first, so that nothing of it outlives the test.
+func answeredWhileHeld(t *testing.T, got <-chan checkResult, release chan struct{}, held <-chan checkResult) {
 	t.Helper()
 	select {
 	case r := <-got:
 		close(release)
+		<-held
 		t.Fatalf("answered while the check was in flight: status=%s err=%v (a report from before that check)", r.report.Status, r.err)
 	case <-time.After(500 * time.Millisecond):
 	}
@@ -346,13 +362,13 @@ func TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight(t *testing.T) {
 
 	entered, release := holdCheckInPause(t)
 	before := checkRunCount.Load()
-	inFlight := runCheckAsync(bg, pool)
-	<-entered
+	held := runCheckAsync(bg, pool)
+	waitHeld(t, entered, held)
 	refresh := runCheckAsync(bg, pool)
-	answeredWhileHeld(t, refresh, release)
+	answeredWhileHeld(t, refresh, release, held)
 	close(release)
 
-	f, r := <-inFlight, <-refresh
+	f, r := <-held, <-refresh
 	if f.err != nil || r.err != nil {
 		t.Fatalf("errors: in flight %v, refresh %v", f.err, r.err)
 	}
@@ -377,14 +393,14 @@ func TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn(t *tes
 
 	entered, release := holdCheckInPause(t)
 	before := checkRunCount.Load()
-	inFlight := runCheckAsync(gone, pool)
-	<-entered
+	held := runCheckAsync(gone, pool)
+	waitHeld(t, entered, held)
 	waiter := runCheckAsync(bg, pool)
-	answeredWhileHeld(t, waiter, release)
+	answeredWhileHeld(t, waiter, release, held)
 	cancel()
 	close(release)
 
-	if f := <-inFlight; !errors.Is(f.err, context.Canceled) {
+	if f := <-held; !errors.Is(f.err, context.Canceled) {
 		t.Fatalf("the check whose caller went away: err=%v, want context.Canceled", f.err)
 	}
 	w := <-waiter
@@ -408,11 +424,11 @@ func TestRunCheckSingleFlight_WaiterWhoseCallerGoesAway(t *testing.T) {
 	bg := context.Background()
 
 	entered, release := holdCheckInPause(t)
-	inFlight := runCheckAsync(bg, pool)
-	<-entered
+	held := runCheckAsync(bg, pool)
+	waitHeld(t, entered, held)
 	gone, cancel := context.WithCancel(bg)
 	waiter := runCheckAsync(gone, pool)
-	answeredWhileHeld(t, waiter, release)
+	answeredWhileHeld(t, waiter, release, held)
 	cancel()
 	select {
 	case w := <-waiter:
@@ -424,7 +440,7 @@ func TestRunCheckSingleFlight_WaiterWhoseCallerGoesAway(t *testing.T) {
 	}
 	close(release)
 
-	f := <-inFlight
+	f := <-held
 	if f.err != nil {
 		t.Fatalf("the check in flight: %v", f.err)
 	}
