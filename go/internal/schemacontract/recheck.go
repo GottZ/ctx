@@ -3,17 +3,11 @@ package schemacontract
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-// errCheckInFlight is returned only in the narrow window where a caller
-// loses the CAS on the very first check this process has ever run (no
-// prior LatestReport to fall back to) — practically unreachable in
-// production (boot's first call never contends), reachable only by a
-// pathological test/refresh race.
-var errCheckInFlight = errors.New("schemacontract: check already in flight, no prior report to serve")
 
 // latestReport is the process-wide report holder (design/03 §4.1/§4.5):
 // written by RunCheckSingleFlight (boot's initial check, the periodic
@@ -42,26 +36,36 @@ func LatestReport() (Report, bool) {
 	return *p, true
 }
 
-// checkRunning is the CAS single-flight guard (design/03 §4.5/§7 W03-3 Gate
-// 3, the status.go:337-340 pattern named in the wave brief): a losing
-// caller performs NO work at all — it is not queued, not blocked, just a
-// no-op that returns whatever is currently stored. This mirrors
-// refreshCheapAsync/scanQueueAsync exactly (fire-and-forget on the winner,
-// immediate return for everyone else) rather than a blocking join, because
-// none of this wave's actual callers ever contend with themselves: boot's
-// one-time initial check has no concurrent caller, and the periodic
-// re-check ticker is a single goroutine that never calls itself
-// concurrently. The guard exists for the FUTURE ?refresh=1 admin endpoint
-// (W03-4, "geteilt nutzbar" per design/03 §4.5) and is proven here by Gate
-// 3's N-concurrent-callers test.
-var checkRunning atomic.Bool
+// flight is one run of the check cycle. A caller that asks for a check while
+// one runs waits for it and answers its report (issue #761): the callers that
+// ask for a fresh check (?refresh=1, so ctx contract, test.sh T07 and
+// state.sh) must not read the report stored before it, which can be an ok
+// from before a refresh whose caller went away while the check in flight
+// finds a drift. The boot check has no concurrent caller, and the periodic
+// re-check ticker is one goroutine; N concurrent ?refresh=1 callers still
+// cost one check.
+type flight struct {
+	done   chan struct{}
+	report Report
+	err    error
+	// stored: the run stored its report. One that stored nothing (its caller
+	// went away, or it panicked) is no answer, and a waiter runs a check of
+	// its own.
+	stored bool
+}
+
+// inFlight is the run in progress, nil when none runs; flightMu guards it.
+var (
+	flightMu sync.Mutex
+	inFlight *flight
+)
 
 // checkRunCount counts actual Check() executions RunCheckSingleFlight has
-// performed — incremented only inside the CAS-won branch, never by a
-// losing caller. Package-internal; the W03-3 Gate 3 integration test (same
+// performed — incremented only by the caller that runs the flight, never by
+// a waiter. Package-internal; the W03-3 Gate 3 integration test (same
 // package) reads it directly to prove a concurrent burst performs exactly
-// one introspection, deterministically (the CAS makes concurrent execution
-// of the winning branch structurally impossible, not just improbable).
+// one introspection, deterministically (flightMu makes a second run beside
+// the one in flight structurally impossible, not just improbable).
 var checkRunCount atomic.Int64
 
 // CheckRunCountForTest exposes checkRunCount to callers outside this
@@ -78,23 +82,49 @@ func CheckRunCountForTest() int64 {
 // RunCheckSingleFlight runs one full check cycle (Check + the §4.4 mode
 // resolution + the mode_source_db_off drift injection) and publishes the
 // result via StoreReport — UNLESS a check is already in flight, in which
-// case it is a no-op that returns the current stored report (or, before
-// any check has ever run, a zero unchecked report with a descriptive
-// error), or the check failed because ctx was cancelled, in which case the
-// stored report stays. It is shared by cmd/ctxd's schemaContractBoot (the boot-time
-// first check), the periodic re-check ticker, and — from W03-4 — the
-// ?refresh=1 admin endpoint. It NEVER decides enforce/warn boot behavior
-// (design/03 §4.5's last bullet: "Re-Check enforced nie") — that decision
-// stays exclusively in schemaContractBoot, which is the only caller
-// entitled to call os.Exit.
+// case it waits for that check and returns its report, or the check failed
+// because ctx was cancelled, in which case the stored report stays. A caller
+// whose ctx ends while it waits returns an unchecked report with ctx's
+// error: it got no fresh answer. It is shared by cmd/ctxd's
+// schemaContractBoot (the boot-time first check), the periodic re-check
+// ticker, and — from W03-4 — the ?refresh=1 admin endpoint. It NEVER decides
+// enforce/warn boot behavior (design/03 §4.5's last bullet: "Re-Check
+// enforced nie") — that decision stays exclusively in schemaContractBoot,
+// which is the only caller entitled to call os.Exit.
 func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
-	if !checkRunning.CompareAndSwap(false, true) {
-		if r, ok := LatestReport(); ok {
-			return r, nil
+	for {
+		flightMu.Lock()
+		f := inFlight
+		if f == nil {
+			f = &flight{done: make(chan struct{})}
+			inFlight = f
+			flightMu.Unlock()
+			runFlight(ctx, pool, f)
+			return f.report, f.err
 		}
-		return Report{Status: StatusUnchecked}, errCheckInFlight
+		flightMu.Unlock()
+		select {
+		case <-f.done:
+			if f.stored {
+				return f.report, f.err
+			}
+			// Its caller went away and it stored nothing: run (or wait
+			// for) a check of this caller's own.
+		case <-ctx.Done():
+			return Report{Status: StatusUnchecked}, ctx.Err()
+		}
 	}
-	defer checkRunning.Store(false)
+}
+
+// runFlight runs the check cycle of f on ctx, stores its report unless the
+// check failed on its caller's cancellation, and then ends f for its waiters.
+func runFlight(ctx context.Context, pool *pgxpool.Pool, f *flight) {
+	defer func() {
+		flightMu.Lock()
+		inFlight = nil
+		flightMu.Unlock()
+		close(f.done)
+	}()
 
 	checkRunCount.Add(1)
 	report, err := Check(ctx, pool)
@@ -131,8 +161,9 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 	// contract.mode above, is a check that could not run (issue #761). A
 	// deadline is not a cancellation either: it bounds the check, and a check
 	// that does not finish in it is a check that could not run.
+	f.report, f.err = report, err
 	if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
-		return report, err
+		return
 	}
 
 	// Every other run stores its report, success or failure — the
@@ -141,5 +172,5 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 	// failure (set by Check itself before returning), so overwriting is
 	// exactly the fail-closed behavior Gate 4 tests.
 	StoreReport(report)
-	return report, err
+	f.stored = true
 }

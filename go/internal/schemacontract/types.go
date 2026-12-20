@@ -7,7 +7,7 @@
 //
 // Since W03-3 this package owns its own boot-callable surface:
 // RunCheckSingleFlight (Check + the §4.4 env-dominant contract.mode
-// resolution + the process-wide Report holder, CAS single-flight guarded)
+// resolution + the process-wide Report holder, single-flight guarded)
 // is what cmd/ctxd's schemaContractBoot and periodic re-check ticker call —
 // this package deliberately stays free of internal/config/internal/settings
 // even so (mode.go reads os.Getenv + context_settings directly), so the

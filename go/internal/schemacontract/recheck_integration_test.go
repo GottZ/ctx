@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -100,10 +101,10 @@ func TestRunCheckSingleFlight_EnvOverridesDBEnforce(t *testing.T) {
 // TestRunCheckSingleFlight_ConcurrentBurst_ExactlyOneIntrospection is
 // design/03 §7 W03-3 Gate 3's single-flight probe: N concurrent
 // RunCheckSingleFlight calls must perform exactly ONE Check execution — the
-// CAS guard (recheck.go) makes this a structural guarantee (a losing
-// caller runs no code path that could touch checkRunCount at all), not a
-// timing-dependent probability, so the assertion is exact rather than
-// "at least 1, at most N".
+// single-flight guard (recheck.go) makes this a structural guarantee (a
+// caller that finds a check in flight waits for it and runs no code path
+// that could touch checkRunCount), not a timing-dependent probability, so
+// the assertion is exact rather than "at least 1, at most N".
 func TestRunCheckSingleFlight_ConcurrentBurst_ExactlyOneIntrospection(t *testing.T) {
 	t.Setenv(EnvContractMode, "")
 	pool := testdb.SetupTestDB(t)
@@ -125,12 +126,11 @@ func TestRunCheckSingleFlight_ConcurrentBurst_ExactlyOneIntrospection(t *testing
 	}
 	wg.Wait()
 
-	// A losing caller with no prior report returns errCheckInFlight — only
-	// possible on the very first burst in a fresh process before any
-	// report exists. Tolerate it (it is not the thing under test), but
-	// only up to n-1 (the winner must always succeed).
-	if int(atomic.LoadInt32(&errs)) >= n {
-		t.Fatalf("all %d calls errored — the winner itself must succeed", n)
+	// Every caller answers the one check's report (issue #761: a caller that
+	// found a check in flight returned the stored report, or an error before
+	// the first report of the process).
+	if e := atomic.LoadInt32(&errs); e != 0 {
+		t.Fatalf("%d of %d calls errored, want none", e, n)
 	}
 
 	got := checkRunCount.Load() - before
@@ -259,6 +259,180 @@ func TestRunCheckSingleFlight_DatabaseFailureThenCallerGoneStoresUnchecked(t *te
 	if !ok || stored.Status != StatusUnchecked {
 		t.Errorf("stored report: ok=%v status=%s, want unchecked (the check failed on the database before its caller went away)", ok, stored.Status)
 	}
+}
+
+// holdCheckInPause makes the next pause before a second read of the indexes
+// signal entered and wait for release; any later pause is the real one.
+func holdCheckInPause(t *testing.T) (entered, release chan struct{}) {
+	t.Helper()
+	entered, release = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	saved := recheckInvalidIndexWait
+	countSecondReads(t, func(ctx context.Context) error {
+		held := false
+		once.Do(func() { held = true })
+		if !held {
+			return saved(ctx)
+		}
+		close(entered)
+		<-release
+		return ctx.Err()
+	})
+	return entered, release
+}
+
+type checkResult struct {
+	report Report
+	err    error
+}
+
+func runCheckAsync(ctx context.Context, pool *pgxpool.Pool) <-chan checkResult {
+	out := make(chan checkResult, 1)
+	go func() {
+		r, err := RunCheckSingleFlight(ctx, pool)
+		out <- checkResult{r, err}
+	}()
+	return out
+}
+
+// answeredWhileHeld fails the test when a caller answered while the check in
+// flight is held in its pause: its answer is a report from before that check.
+func answeredWhileHeld(t *testing.T, got <-chan checkResult, release chan struct{}) {
+	t.Helper()
+	select {
+	case r := <-got:
+		close(release)
+		t.Fatalf("answered while the check was in flight: status=%s err=%v (a report from before that check)", r.report.Status, r.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// staleOKBeforeALeftover stores an ok report, then leaves the leftover of an
+// aborted build, which the next check reports as breaking.
+func staleOKBeforeALeftover(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	t.Setenv(EnvContractMode, "")
+	pool := testdb.SetupTestDB(t)
+	if r, err := RunCheckSingleFlight(context.Background(), pool); err != nil || r.Status != StatusOK {
+		t.Fatalf("first check: status=%s err=%v, want ok", r.Status, err)
+	}
+	abortedBuild(t, pool, phaseWaitSnapshots)
+	return pool
+}
+
+// TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight (issue #761,
+// point 3): a caller that asks for a check while one runs waits for it and
+// answers its report. It answered the stored report at once, and since #757
+// that can be the ok from before a refresh whose caller went away: ctx
+// contract, test.sh T07 and state.sh read ok while the check in flight finds
+// the leftover.
+func TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight(t *testing.T) {
+	pool := staleOKBeforeALeftover(t)
+	bg := context.Background()
+
+	// The refresh whose caller goes away in the pause: the stored ok stays.
+	gone, cancel := context.WithCancel(bg)
+	saved := recheckInvalidIndexWait
+	countSecondReads(t, func(ctx context.Context) error {
+		cancel()
+		return saved(ctx)
+	})
+	if _, err := RunCheckSingleFlight(gone, pool); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the refresh whose caller went away: err=%v, want context.Canceled", err)
+	}
+	if stored, _ := LatestReport(); stored.Status != StatusOK {
+		t.Fatalf("stored after the cancelled refresh: %s, want the ok from before: not the case under test", stored.Status)
+	}
+
+	entered, release := holdCheckInPause(t)
+	before := checkRunCount.Load()
+	inFlight := runCheckAsync(bg, pool)
+	<-entered
+	refresh := runCheckAsync(bg, pool)
+	answeredWhileHeld(t, refresh, release)
+	close(release)
+
+	f, r := <-inFlight, <-refresh
+	if f.err != nil || r.err != nil {
+		t.Fatalf("errors: in flight %v, refresh %v", f.err, r.err)
+	}
+	wantInactive(t, r.report, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
+	if !r.report.CheckedAt.Equal(f.report.CheckedAt) {
+		t.Errorf("the refresh answered a report of %v, the check in flight one of %v: want the same", r.report.CheckedAt, f.report.CheckedAt)
+	}
+	if n := checkRunCount.Load() - before; n != 1 {
+		t.Errorf("%d checks ran, want 1 (the refresh waits for the one in flight)", n)
+	}
+}
+
+// TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn
+// (issue #761, point 3): the check a caller waits for can end without a
+// report, because its own caller went away; the waiter then runs a check of
+// its own instead of answering the stored report.
+func TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn(t *testing.T) {
+	pool := staleOKBeforeALeftover(t)
+	bg := context.Background()
+	gone, cancel := context.WithCancel(bg)
+	defer cancel()
+
+	entered, release := holdCheckInPause(t)
+	before := checkRunCount.Load()
+	inFlight := runCheckAsync(gone, pool)
+	<-entered
+	waiter := runCheckAsync(bg, pool)
+	answeredWhileHeld(t, waiter, release)
+	cancel()
+	close(release)
+
+	if f := <-inFlight; !errors.Is(f.err, context.Canceled) {
+		t.Fatalf("the check whose caller went away: err=%v, want context.Canceled", f.err)
+	}
+	w := <-waiter
+	if w.err != nil {
+		t.Fatalf("the waiter: %v", w.err)
+	}
+	wantInactive(t, w.report, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
+	if stored, _ := LatestReport(); !stored.CheckedAt.Equal(w.report.CheckedAt) {
+		t.Errorf("stored a report of %v, the waiter's check one of %v: want the waiter's", stored.CheckedAt, w.report.CheckedAt)
+	}
+	if n := checkRunCount.Load() - before; n != 2 {
+		t.Errorf("%d checks ran, want 2 (the one whose caller went away and the waiter's own)", n)
+	}
+}
+
+// TestRunCheckSingleFlight_WaiterWhoseCallerGoesAway (issue #761, point 3):
+// a waiter whose own caller goes away returns at once, unchecked with the
+// cancellation, and the check in flight goes on and stores its report.
+func TestRunCheckSingleFlight_WaiterWhoseCallerGoesAway(t *testing.T) {
+	pool := staleOKBeforeALeftover(t)
+	bg := context.Background()
+
+	entered, release := holdCheckInPause(t)
+	inFlight := runCheckAsync(bg, pool)
+	<-entered
+	gone, cancel := context.WithCancel(bg)
+	waiter := runCheckAsync(gone, pool)
+	answeredWhileHeld(t, waiter, release)
+	cancel()
+	select {
+	case w := <-waiter:
+		if !errors.Is(w.err, context.Canceled) || w.report.Status != StatusUnchecked {
+			t.Errorf("the waiter whose caller went away: status=%s err=%v, want unchecked and context.Canceled", w.report.Status, w.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the waiter whose caller went away still waits for the check in flight")
+	}
+	close(release)
+
+	f := <-inFlight
+	if f.err != nil {
+		t.Fatalf("the check in flight: %v", f.err)
+	}
+	stored, _ := LatestReport()
+	if !stored.CheckedAt.Equal(f.report.CheckedAt) {
+		t.Errorf("stored a report of %v, want the check in flight's of %v", stored.CheckedAt, f.report.CheckedAt)
+	}
+	wantInactive(t, stored, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
 }
 
 // findDrift is defined in check_integration_test.go (same package,
