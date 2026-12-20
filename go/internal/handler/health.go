@@ -80,6 +80,12 @@ type healthResponse struct {
 	// poller must not get for free). The full Report — mode, mode_source,
 	// per-object drifts — is admin-only behind GET /api/contract.
 	SchemaContract string `json:"schema_contract"`
+	// SensitivityFloor is "ok" or "unreadable" (issue #750,
+	// sensitivity_floor_state.go): a _global row on one of the sensitivity
+	// bound keys did not take effect, or the start did not read the settings,
+	// and the sends on it stand for every tenant. Name-free: no key, no scope,
+	// no value; those are in /api/status and the settings API.
+	SensitivityFloor string `json:"sensitivity_floor"`
 	// Version names the build that answers (FOLGE-X, LOOP Queue 72):
 	// provenance.BuildVersion — the release stamp the image build sets
 	// (build-arg CTX_VERSION), the same value the boot line "starting HTTP
@@ -206,6 +212,10 @@ func (h *HealthHandler) Health(w http.ResponseWriter, r *http.Request) {
 	contractReport, hasReport := schemacontract.LatestReport()
 	resp.SchemaContract = schemaContractHealthValue(contractReport, hasReport)
 	resp.Status = foldSchemaContractStatus(resp.Status, resp.SchemaContract)
+	// Issue #750: the base generation's sensitivity bound keys, the same
+	// post-pass as the status collector's.
+	resp.SensitivityFloor = sensitivityFloorHealthValue(cfg)
+	resp.Status = foldSensitivityFloorStatus(resp.Status, resp.SensitivityFloor)
 
 	statusCode := http.StatusOK
 	if resp.Status == "unhealthy" {

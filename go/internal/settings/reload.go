@@ -28,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -127,6 +128,7 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 			"error", err, "keys", unreadBoundKeys())
 		cfg, issues := unreadSettingsConfig()
 		logIssues(diffIssues(issues, envIssues))
+		unreadStart.Store(cfg)
 		return cfg, issues
 	}
 	if len(rows) == 0 {
@@ -150,6 +152,19 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 // values.
 func unreadBoundKeys() []string {
 	return config.MergeMaxKeys()
+}
+
+// unreadStart is the generation Bootstrap built after a failed read of the
+// rows. A reload replaces it in config.Store, and a reader then holds another
+// generation, so SettingsUnread compares by identity.
+var unreadStart atomic.Pointer[config.Config]
+
+// SettingsUnread reports whether c is the generation of a start that did not
+// read the settings (Bootstrap): its sensitivity bound keys are refused
+// without a row, until a reload reads the rows. For what the operator sees
+// (GET /api/settings, /health, /api/status, issue #750).
+func SettingsUnread(c *config.Config) bool {
+	return c != nil && unreadStart.Load() == c
 }
 
 // unreadSettingsConfig is the env config of a start whose settings read
