@@ -75,11 +75,19 @@ var ErrOwnerConfigFallback = errors.New("owner floor: an owner's configuration i
 // hold. nil when every row on key took effect. A caller that applies key as
 // a floor from a generation it reads itself checks it the way the fold does,
 // and sends nothing on that floor when it is not nil.
+//
+// In the generation of a start that did not read the settings
+// (SettingsUnread) the key is refused without a row, and the error says so
+// instead of naming one: it is what a skipped send logs and what the audit
+// stores as last_error.
 func RefusedRow(g *config.Config, scope, key string) error {
-	if g.RowRefused(key) {
-		return fmt.Errorf("%w (%s): a settings row on %s did not take effect", ErrOwnerConfigFallback, scope, key)
+	if !g.RowRefused(key) {
+		return nil
 	}
-	return nil
+	if SettingsUnread(g) {
+		return fmt.Errorf("%w (%s): the settings were not read at start, so the value of %s is not known", ErrOwnerConfigFallback, scope, key)
+	}
+	return fmt.Errorf("%w (%s): a settings row on %s did not take effect", ErrOwnerConfigFallback, scope, key)
 }
 
 // Generations is where the fold reads a configuration from: config.Store

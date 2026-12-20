@@ -27,6 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/sealbox"
 	"github.com/GottZ/ctx/internal/store"
@@ -314,6 +315,17 @@ func TestBootstrapUnreachableDBFallsBackToEnv(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "loading overrides failed") {
 		t.Errorf("missing WARN, log: %s", buf.String())
+	}
+	// The WARN says what the start holds (#750, after #766): no send on the
+	// two floors, and the two default sensitivities at credentials, on which
+	// the sends go on.
+	if got.Pool.DefaultQuerySensitivity != backends.SensCredentials || got.Pool.DefaultBlockSensitivity != backends.SensCredentials {
+		t.Errorf("default sensitivities query %s, block %s after a failed settings read; want credentials",
+			got.Pool.DefaultQuerySensitivity, got.Pool.DefaultBlockSensitivity)
+	}
+	if log := buf.String(); !strings.Contains(log, "nothing is sent on the scope floor or the audit floor") ||
+		!strings.Contains(log, "the default sensitivities hold credentials") {
+		t.Errorf("the WARN does not say that the floors send nothing and the default sensitivities hold credentials, log: %s", log)
 	}
 }
 

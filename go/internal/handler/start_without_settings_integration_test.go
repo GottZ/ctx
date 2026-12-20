@@ -29,6 +29,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
@@ -128,5 +130,79 @@ func TestStartWithoutSettingsOnTheRequestPath(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// swsAPI is the production settings router over cs, the caller set per
+// request with as (tenantAPI).
+func swsAPI(f *tfrFixture, cs *config.Store) *tenantAPI {
+	api := &tenantAPI{cfg: cs, pool: f.pool}
+	router := chi.NewRouter()
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), authResultKey, api.ar)))
+		})
+	})
+	MountSettings(router, NewSettingsHandler(f.pool, cs))
+	api.router = router
+	return api
+}
+
+// TestStartWithoutSettingsNamesNoRow (#750, after #766): a start whose
+// settings read failed holds the two default sensitivities at credentials
+// without any row. A PUT below that answered 422 with "a settings row on the
+// key does not take effect", and with the confirm flag warned "lowered
+// credentials → personal" as if a row had set credentials. Both say now that
+// the settings were not read at start.
+//
+// Beside it, a pin of what docs/operations.md says of such a start: a key
+// whose home scope holds a settings row of its own gets a configuration built
+// from the rows, the _global rows among them, and holds what they set; the
+// base holds credentials.
+//
+// RED before the change (origin/root c47afc33): the 422 text and the
+// warning. The pin passes before and after.
+//
+//	go test -tags=integration ./internal/handler/ -run TestStartWithoutSettingsNamesNoRow -count=1 -v
+func TestStartWithoutSettingsNamesNoRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := lbSetup(t)
+	gvMustPut(t, f, operatorAR(), gvBlockKey, "personal", true)
+	// tfr's admin keeps a row of its own at its home (the query default at
+	// its default level).
+	gvMustPut(t, f, f.admin, gvQueryKey, "personal", false)
+	cs := bootStore(t, f, true, true)
+
+	base := cs.Snapshot().Pool
+	if base.DefaultBlockSensitivity != backends.SensCredentials || base.DefaultQuerySensitivity != backends.SensCredentials {
+		t.Fatalf("premise: the base of a start without settings holds block %s, query %s; want credentials, credentials",
+			base.DefaultBlockSensitivity, base.DefaultQuerySensitivity)
+	}
+	own := cs.SnapshotForRequest(context.WithValue(context.Background(), authResultKey, f.admin)).Pool
+	if own.DefaultBlockSensitivity != backends.SensPersonal || own.DefaultQuerySensitivity != backends.SensPersonal {
+		t.Errorf("a key whose home holds a row of its own: block %s, query %s; want personal, personal (what the rows set, the operator's _global row among them)",
+			own.DefaultBlockSensitivity, own.DefaultQuerySensitivity)
+	}
+
+	api := swsAPI(f, cs)
+	rec := api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+gvBlockKey, `{"value":"personal"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("premise: a PUT below the credentials of a start without settings needs the confirm flag: status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); strings.Contains(body, "settings row") || !strings.Contains(body, "the settings were not read at start") {
+		t.Errorf("422 of a PUT in a start without settings: %s; want it to say the settings were not read, not name a row", body)
+	}
+
+	rec = api.as(operatorAR()).do(t, http.MethodPut, "/api/settings/"+gvBlockKey, `{"value":"personal","confirm_sensitivity_downgrade":true}`)
+	var put struct {
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &put); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("PUT with confirm: status %d, body %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	if !slicesContainsSubstring(put.Warnings, "the settings were not read at start") {
+		t.Errorf("warnings %q of the confirmed PUT; want credentials named as what a start without settings holds, not a row's value", put.Warnings)
 	}
 }

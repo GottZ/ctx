@@ -151,8 +151,12 @@ func QueueArchiveTenantGates(b *pgx.Batch, tenants []string) {
 // unique among the running ones) that hold the archive gate of one of the
 // tenants owning a scope of $1 — a two-key advisory lock shows its keys as
 // classid and objid, objsubid 2. With $2 (not NULL) only those of them.
+// pg_locks shows the advisory locks of every database of the cluster, and
+// only this database's are its archive's gates (#751 point 4): a holder of
+// the same keys in another database made a clear wait for it.
 const archiveTenantHoldersSQL = `SELECT DISTINCT l.virtualtransaction FROM pg_locks l
  WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
+   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
    AND l.classid = hashtext('ctx:archive-tenant')::oid
    AND l.objid IN (SELECT hashtext(ts.tenant_id::text)::oid FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[]))
    AND ($2::text[] IS NULL OR l.virtualtransaction = ANY($2::text[]))`

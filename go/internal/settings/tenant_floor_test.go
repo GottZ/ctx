@@ -3,11 +3,46 @@ package settings
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/store"
 )
+
+// TestRefusedRowNamesNoRowInAStartWithoutSettings (#750, after #766): a
+// start whose settings read failed marks the four sensitivity bound keys as
+// refused without any row. RefusedRow's error, which a skipped send logs and
+// the audit stores as last_error, said "a settings row on <key> did not take
+// effect" there too. It says now that the settings were not read; a
+// generation with a row that did not take effect still names the row.
+func TestRefusedRowNamesNoRowInAStartWithoutSettings(t *testing.T) {
+	resetEnv(t)
+	envCfg, envIssues := envBuild(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	unread, _ := Bootstrap(ctx, deadPool(t), envCfg, envIssues)
+	if !SettingsUnread(unread) {
+		t.Fatal("premise: Bootstrap over a dead pool returns the generation of a start that did not read the settings")
+	}
+	for _, key := range []string{ScopeFloorKey, AuditMinKey} {
+		err := RefusedRow(unread, store.GlobalScope, key)
+		if !errors.Is(err, ErrOwnerConfigFallback) {
+			t.Fatalf("%s: RefusedRow = %v, want ErrOwnerConfigFallback", key, err)
+		}
+		if msg := err.Error(); strings.Contains(msg, "settings row") || !strings.Contains(msg, "the settings were not read at start") {
+			t.Errorf("%s: %q names a row a start without settings does not have; want it to say the settings were not read", key, msg)
+		}
+	}
+
+	refused, _ := config.Build([]config.Override{{Key: ScopeFloorKey, Refused: true}}, nil)
+	err := RefusedRow(refused, "tfr:a", ScopeFloorKey)
+	if !errors.Is(err, ErrOwnerConfigFallback) || !strings.Contains(err.Error(), "a settings row on "+ScopeFloorKey+" did not take effect") {
+		t.Errorf("RefusedRow over a row that did not take effect = %v, want it to name the row", err)
+	}
+}
 
 // TestTenantFloorKeysAreTheRegistryKeys pins the two keys the owner fold reads
 // to the registry and to their tenancy: the fold reads the rows on each key,

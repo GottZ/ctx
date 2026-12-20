@@ -122,9 +122,10 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 
 	rows, err := loadOverrideRows(ctx, pool)
 	if err != nil {
-		// Missing table (pre-051 DB), DB hiccup, anything: WARN, env-only, and
-		// no send on the sensitivity bound keys until a reload reads them.
-		slog.Warn("settings: loading overrides failed — continuing with env-only config; the sends on the sensitivity bound keys stand until a reload reads the settings",
+		// Missing table (pre-051 DB), DB hiccup, anything: WARN, env-only, no
+		// send on the two floors, and the two default sensitivities at
+		// credentials (Build), until a reload reads the rows.
+		slog.Warn("settings: loading overrides failed — continuing with env-only config; nothing is sent on the scope floor or the audit floor, and the default sensitivities hold credentials, until a reload reads the settings",
 			"error", err, "keys", unreadBoundKeys())
 		cfg, issues := unreadSettingsConfig()
 		logIssues(diffIssues(issues, envIssues))
