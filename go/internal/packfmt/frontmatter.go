@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Frontmatter is the strict block header.
@@ -69,7 +70,7 @@ func parseHeader(header string) (Frontmatter, error) {
 	}
 	seen := map[string]bool{}
 	for i, line := range strings.Split(header, "\n") {
-		if strings.TrimSpace(line) == "" {
+		if trimSpaces(line) == "" {
 			continue
 		}
 		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
@@ -82,29 +83,25 @@ func parseHeader(header string) (Frontmatter, error) {
 		if key != strings.TrimSpace(key) || !keyRe.MatchString(key) {
 			return fm, fmt.Errorf("line %d: %q is not a plain lowercase key — no spaces before the colon, no other characters", i+1, key)
 		}
-		value = strings.TrimSpace(value)
-		// A leading & or * in an UNQUOTED value is YAML anchor or alias syntax,
-		// "!!" a type tag. Refusing them is what makes "this is not a YAML
-		// parser" true rather than a claim. A quoted value is an explicit
-		// string and may start with anything; a plain "!" is legitimate.
-		if value != "" && !isQuoted(value) && (value[0] == '&' || value[0] == '*' || strings.HasPrefix(value, "!!")) {
-			return fm, fmt.Errorf("line %d: value %q starts with YAML anchor/alias/tag syntax — ctx-pack/1 has none", i+1, value)
-		}
+		// Only spaces are layout. A tab or another control at either end of a
+		// value stays in it and is refused as what it is.
+		value = trimSpaces(value)
 		if seen[key] {
 			return fm, fmt.Errorf("line %d: duplicate key %q", i+1, key)
 		}
 		seen[key] = true
+		var field *string
 		switch key {
 		case "id":
-			fm.ID = unquote(value)
+			field = &fm.ID
 		case "category":
-			fm.Category = unquote(value)
+			field = &fm.Category
 		case "title":
-			fm.Title = unquote(value)
+			field = &fm.Title
 		case "type":
-			fm.Type = unquote(value)
+			field = &fm.Type
 		case "sensitivity":
-			fm.Sensitivity = unquote(value)
+			field = &fm.Sensitivity
 		case "tags":
 			tags, err := parseTags(value)
 			if err != nil {
@@ -113,6 +110,13 @@ func parseHeader(header string) (Frontmatter, error) {
 			fm.Tags = tags
 		default:
 			return fm, fmt.Errorf("line %d: unknown key %q — ctx-pack/1 has id, category, title, tags, type, sensitivity", i+1, key)
+		}
+		if field != nil {
+			text, err := scalar(value)
+			if err != nil {
+				return fm, fmt.Errorf("line %d: %w", i+1, err)
+			}
+			*field = text
 		}
 	}
 	return fm, nil
@@ -127,7 +131,7 @@ func parseTags(v string) ([]string, error) {
 	if !strings.HasPrefix(v, "[") || !strings.HasSuffix(v, "]") {
 		return nil, fmt.Errorf("tags %q: want a bracketed list like [a, b]", v)
 	}
-	inner := strings.TrimSpace(v[1 : len(v)-1])
+	inner := trimSpaces(v[1 : len(v)-1])
 	if inner == "" {
 		return nil, nil
 	}
@@ -135,12 +139,15 @@ func parseTags(v string) ([]string, error) {
 	var cur strings.Builder
 	inQuote, escaped := false, false
 	flush := func() error {
-		part := strings.TrimSpace(cur.String())
+		part := trimSpaces(cur.String())
 		cur.Reset()
 		if part == "" {
 			return fmt.Errorf("tags %q: empty entry", v)
 		}
-		tag := unquote(part)
+		tag, err := scalar(part)
+		if err != nil {
+			return fmt.Errorf("tags: %w", err)
+		}
 		if tag == "" {
 			return fmt.Errorf("tags %q: empty entry", v)
 		}
@@ -179,13 +186,32 @@ func isQuoted(s string) bool {
 	return len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"'
 }
 
-func unquote(s string) string {
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if u, err := strconv.Unquote(s); err == nil {
-			return u
+// trimSpaces removes the spaces around a value. Only U+0020 is layout in a
+// header: strings.TrimSpace would also drop a tab or U+0085 at the end of a
+// value, and with it the character the header rules refuse.
+func trimSpaces(s string) string { return strings.Trim(s, " ") }
+
+// scalar reads one header value or one tag. A double-quoted value is a Go
+// string literal and must decode to valid UTF-8; anything else is taken as
+// written. A leading & or * in an UNQUOTED value is YAML anchor or alias
+// syntax, "!!" a type tag: refusing them is what makes "this is not a YAML
+// parser" true rather than a claim. A quoted value is an explicit string and
+// may start with anything; a plain "!" is legitimate.
+func scalar(value string) (string, error) {
+	if !isQuoted(value) {
+		if value != "" && (value[0] == '&' || value[0] == '*' || strings.HasPrefix(value, "!!")) {
+			return "", fmt.Errorf("value %q starts with YAML anchor/alias/tag syntax — ctx-pack/1 has none", value)
 		}
+		return value, nil
 	}
-	return s
+	text, err := strconv.Unquote(value)
+	if err != nil {
+		return "", fmt.Errorf("quoted value %s is not a string literal: %w", value, err)
+	}
+	if !utf8.ValidString(text) {
+		return "", fmt.Errorf("quoted value %s decodes to bytes that are not UTF-8", value)
+	}
+	return text, nil
 }
 
 // validateFrontmatter applies the schema and the store's own caps.

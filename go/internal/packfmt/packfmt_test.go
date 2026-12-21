@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -432,6 +433,8 @@ func TestVerifyManifestFields(t *testing.T) {
 		{"license_missing", func(m *Manifest) { m.License = "" }, "license_missing"},
 		{"generator_missing", func(m *Manifest) { m.GeneratedBy = "" }, "generator_missing"},
 		{"generated_at_with_offset", func(m *Manifest) { m.GeneratedAt = "2026-12-11T17:00:00+01:00" }, "generated_at_invalid"},
+		{"generated_at_no_such_time", func(m *Manifest) { m.GeneratedAt = "2026-02-30T99:99:99Z" }, "generated_at_invalid"},
+		{"generated_at_leap_day", func(m *Manifest) { m.GeneratedAt = "2028-02-29T23:59:59Z" }, ""},
 		{"no_blocks", func(m *Manifest) { m.Blocks = nil }, "blocks_empty"},
 	}
 	for _, c := range cases {
@@ -642,6 +645,18 @@ func TestVerifyRejectsHeaderControlAndBidi(t *testing.T) {
 		"title_bidi":       "---\nid: " + idA + "\ncategory: reference\ntitle: \"t\\u202ex\"\n---\nx\n",
 		"title_bidi_plain": "---\nid: " + idA + "\ncategory: reference\ntitle: t\u2066x\n---\nx\n",
 		"title_tab":        "---\nid: " + idA + "\ncategory: reference\ntitle: \"a\\tb\"\n---\nx\n",
+		// Only spaces are layout: a control at the end of an unquoted value is
+		// not trimmed away before it is judged.
+		"title_ends_in_tab": "---\nid: " + idA + "\ncategory: reference\ntitle: T\t\n---\nx\n",
+		"title_ends_in_nel": "---\nid: " + idA + "\ncategory: reference\ntitle: T\u0085\n---\nx\n",
+		"tag_ends_in_tab":   "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [a\t, b]\n---\nx\n",
+		"title_not_utf8":    "---\nid: " + idA + "\ncategory: reference\ntitle: \"\\xff\"\n---\nx\n",
+		"tag_not_utf8":      "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [\"\\xff\"]\n---\nx\n",
+		"title_bad_escape":  "---\nid: " + idA + "\ncategory: reference\ntitle: \"\\q\"\n---\nx\n",
+		"tag_bad_escape":    "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [\"\\q\"]\n---\nx\n",
+		"tag_anchor":        "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [&a item]\n---\nx\n",
+		"tag_alias":         "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [ok, *a]\n---\nx\n",
+		"tag_yaml_type":     "---\nid: " + idA + "\ncategory: reference\ntitle: T\ntags: [!!str item]\n---\nx\n",
 	}
 	for name, file := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -659,13 +674,13 @@ func TestVerifyRejectsHeaderControlAndBidi(t *testing.T) {
 }
 
 func TestVerifyQuotedTags(t *testing.T) {
-	file := block(idA, "reference", "T", `tags: ["a, b", "say \"hi\"", plain]`+"\n", "x\n")
+	file := block(idA, "reference", "T", `tags: ["a, b", "say \"hi\"", plain, "&quoted", !bang]`+"\n", "x\n")
 	wantOnly(t, verifyDir(t, oneBlock(file).write(t)))
 	fm, _, err := ParseFrontmatter([]byte(file))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"a, b", `say "hi"`, "plain"}; fmt.Sprint(fm.Tags) != fmt.Sprint(want) {
+	if want := []string{"a, b", `say "hi"`, "plain", "&quoted", "!bang"}; fmt.Sprint(fm.Tags) != fmt.Sprint(want) {
 		t.Fatalf("tags = %q, want %q", fm.Tags, want)
 	}
 }
@@ -765,6 +780,28 @@ func TestVerifyLinks(t *testing.T) {
 	}
 	t.Run("the_reverse_pair_is_another_link", func(t *testing.T) {
 		wantOnly(t, verifyDir(t, with(link(idA, idB, "")+link(idB, idA, "")).write(t)))
+	})
+	// A file of line feeds alone is within the size cap and millions of lines:
+	// it is read without a slice or a map slot per line.
+	t.Run("line_feeds_only", func(t *testing.T) {
+		const n = 4 << 20
+		dir := with(strings.Repeat("\n", n)).write(t)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		rep := verifyDir(t, dir)
+		runtime.ReadMemStats(&after)
+		if len(rep.Findings) != maxLinkFindings+1 {
+			t.Fatalf("%d findings, want %d and one line for the rest", len(rep.Findings), maxLinkFindings)
+		}
+		want := fmt.Sprintf("%d more lines", n-maxLinkFindings)
+		if last := rep.Findings[len(rep.Findings)-1].Detail; !strings.HasPrefix(last, want) {
+			t.Fatalf("last finding = %q, want %q", last, want)
+		}
+		// The file is read once (4 MiB) and held once more as text.
+		if grew := after.TotalAlloc - before.TotalAlloc; grew > 32<<20 {
+			t.Fatalf("verifying %d empty lines allocated %d MiB", n, grew>>20)
+		}
 	})
 	t.Run("many_faults_are_capped", func(t *testing.T) {
 		rep := verifyDir(t, with(strings.Repeat("x\n", maxLinkFindings+25)).write(t))

@@ -10,6 +10,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/GottZ/ctx/internal/packfmt"
 	"github.com/spf13/cobra"
@@ -56,7 +57,16 @@ func packVerifyCmd() *cobra.Command {
 			if !info.IsDir() {
 				return exitErr(1, "pack verify: %s is not a directory", dir)
 			}
-			rep, err := packfmt.Verify(os.DirFS(dir))
+			// Through an os.Root: no path the pack names, and no link placed
+			// in it while the check runs, leads a read out of the directory.
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				return exitErr(1, "pack verify: %v", err)
+			}
+			rep, err := packfmt.Verify(root.FS())
+			if closeErr := root.Close(); err == nil {
+				err = closeErr
+			}
 			if err != nil {
 				return exitErr(1, "pack verify: %v", err)
 			}
@@ -70,11 +80,11 @@ func packVerifyCmd() *cobra.Command {
 			}
 			summary := fmt.Sprintf("pack %s v%d: %d blocks, %d links, %d findings",
 				packLine(rep.Name), rep.Version, rep.Blocks, rep.Links, len(rep.Findings))
-			if !rep.OK() {
-				return exitErr(2, "%s", summary)
-			}
 			if rep.SignatureUnchecked {
 				summary += " (signature present, not checked by this version)"
+			}
+			if !rep.OK() {
+				return exitErr(2, "%s", summary)
 			}
 			if _, writeErr := fmt.Fprintln(cmd.OutOrStdout(), summary); writeErr != nil {
 				return exitErr(1, "pack verify: write summary: %v", writeErr)
@@ -85,14 +95,19 @@ func packVerifyCmd() *cobra.Command {
 }
 
 // packLine makes text from a pack safe to print as one line of a report: the
-// terminal filter, and a line break or tab shown as a space so one finding
-// cannot pose as two.
+// terminal filter, a line break or tab shown as a space so one finding cannot
+// pose as two, and no bidi override or isolate (U+202A–U+202E, U+2066–U+2069),
+// which would reorder what the reader sees of the line.
 func packLine(s string) string {
-	out := []rune(sanitizeTerminal(s))
-	for i, r := range out {
-		if r == '\n' || r == '\t' {
-			out[i] = ' '
+	var b strings.Builder
+	for _, r := range sanitizeTerminal(s) {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
+		default:
+			b.WriteRune(r)
 		}
 	}
-	return string(out)
+	return b.String()
 }

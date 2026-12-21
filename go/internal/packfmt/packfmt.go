@@ -32,6 +32,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -524,7 +525,7 @@ func validateManifest(man Manifest) []Finding {
 	if strings.TrimSpace(man.GeneratedBy) == "" {
 		add("generator_missing", "generated_by is empty")
 	}
-	if !isoRe.MatchString(man.GeneratedAt) {
+	if _, timeErr := time.Parse(time.RFC3339, man.GeneratedAt); timeErr != nil || !isoRe.MatchString(man.GeneratedAt) {
 		add("generated_at_invalid", fmt.Sprintf("%q, want RFC3339 UTC seconds (2026-12-11T16:00:00Z)", man.GeneratedAt))
 	}
 	if man.LinksSHA256 != "" && !hex64Re.MatchString(man.LinksSHA256) {
@@ -794,10 +795,14 @@ func validateLinks(fsys fs.FS, man Manifest, layout packLayout, ids map[string]b
 	if data[len(data)-1] != '\n' {
 		return 0, append(out, finding("link_invalid", "the last line does not end with a line feed")...), nil
 	}
-	lines := strings.Split(string(data[:len(data)-1]), "\n")
-	seen := make(map[string]int, len(lines))
+	// Line by line without a slice of all lines, and seen grows with the
+	// links that are kept: a file of line feeds alone is ten million lines.
+	seen := map[string]int{}
 	count, faults := 0, 0
-	for i, line := range lines {
+	rest := string(data)
+	for i := 0; rest != ""; i++ {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
 		link, detail := parseLink(line)
 		if detail == "" {
 			pair := link.Source + ">" + link.Target
@@ -830,10 +835,15 @@ func validateLinks(fsys fs.FS, man Manifest, layout packLayout, ids map[string]b
 // parseLink reads one line of links.jsonl. The returned detail is "" for a
 // well-formed link and says what is wrong otherwise.
 func parseLink(line string) (Link, string) {
-	var link Link
+	// The two refusals that need no decoder come before anything is
+	// allocated: an empty line costs nothing to refuse.
 	if strings.ContainsRune(line, '\r') {
-		return link, "CR in the line — ctx-pack/1 requires LF"
+		return Link{}, "CR in the line — ctx-pack/1 requires LF"
 	}
+	if !strings.HasPrefix(line, "{") {
+		return Link{}, "not a JSON object of a link"
+	}
+	var link Link
 	raw := []byte(line)
 	if detail := keyFault(raw, linkKeys); detail != "" {
 		return link, detail

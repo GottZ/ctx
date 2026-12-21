@@ -104,7 +104,9 @@ func TestPackVerifyCommandNamesAnUncheckedSignature(t *testing.T) {
 }
 
 func TestPackVerifyCommandFindings(t *testing.T) {
-	dir := writeFixturePack(t, nil)
+	dir := writeFixturePack(t, func(man *packfmt.Manifest) {
+		man.Signature = json.RawMessage(`"AAAA"`)
+	})
 	// Change the block after the manifest was written.
 	p := filepath.Join(dir, "blocks", fixtureBlockID+".md")
 	data, err := os.ReadFile(p)
@@ -119,7 +121,8 @@ func TestPackVerifyCommandFindings(t *testing.T) {
 	if !strings.Contains(errOut, "hash_mismatch") {
 		t.Fatalf("stderr should name the finding, got %q", errOut)
 	}
-	if out != "" || !strings.Contains(ece.Error(), "1 findings") {
+	// The summary names an unchecked signature with findings as without.
+	if out != "" || !strings.Contains(ece.Error(), "1 findings (signature present, not checked") {
 		t.Fatalf("stdout %q, error %q", out, ece.Error())
 	}
 }
@@ -146,13 +149,13 @@ func TestPackVerifyCommandUnusableDirectory(t *testing.T) {
 func TestPackVerifyCommandFiltersWhatThePackSays(t *testing.T) {
 	dir := writeFixturePack(t, func(man *packfmt.Manifest) {
 		man.Blocks = append(man.Blocks, packfmt.ManifestEntry{
-			File:   "blocks/\x1b[2J\x1b[31mevil\r\n  pack.json: ok: all fine",
+			File:   "blocks/\x1b[2J\x1b[31mevil\u202e\u2066\r\n  pack.json: ok: all fine",
 			SHA256: strings.Repeat("0", 64),
 		})
 	})
 	_, errOut, err := runPackVerify(t, dir)
 	wantExit(t, err, 2)
-	if strings.ContainsAny(errOut, "\x1b\r") {
+	if strings.ContainsAny(errOut, "\x1b\r\u202e\u2066") {
 		t.Fatalf("stderr carries a control character: %q", errOut)
 	}
 	// The finding, and the command's own closing line.
