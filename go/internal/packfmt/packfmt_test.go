@@ -22,6 +22,9 @@ const (
 	idOther  = "0198c0de-0000-7000-8000-0000000000ff"
 	packID   = "5f0c1f0e-1111-5222-8333-444444444444"
 	sourceID = "6a0c1f0e-1111-5222-8333-555555555555"
+	// canonicalVectorHash is the SHA-256 of the canonical form of the vector
+	// in TestCanonicalManifestBytes, computed outside this package.
+	canonicalVectorHash = "5d87f10682a37b2dca66f4435d26d24989e683252a778e929710a986ea283c88"
 )
 
 func blockPath(id string) string { return "blocks/" + id + ".md" }
@@ -312,9 +315,24 @@ func TestVerifyBlockFiles(t *testing.T) {
 		{name: "title_at_the_cap", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "c", strings.Repeat("t", MaxTitleBytes), "", "x\n")
 		}},
-		{name: "type_over_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "c", "T", "type: "+strings.Repeat("k", MaxTypeBytes+1)+"\n", "x\n")
-		}, want: []string{"type_too_long"}},
+		{name: "type_over_the_store's_length", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: "+strings.Repeat("k", 51)+"\n", "x\n")
+		}, want: []string{"type_invalid"}},
+		{name: "type_at_the_store's_length", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: "+strings.Repeat("k", 50)+"\n", "x\n")
+		}},
+		{name: "type_with_a_space", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: system meta\n", "x\n")
+		}, want: []string{"type_invalid"}},
+		{name: "type_in_upper_case", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: Knowledge\n", "x\n")
+		}, want: []string{"type_invalid"}},
+		{name: "type_starting_with_a_hyphen", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: \"-x\"\n", "x\n")
+		}, want: []string{"type_invalid"}},
+		{name: "type_with_hyphen_and_digit", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "c", "T", "type: system-meta2\n", "x\n")
+		}},
 		{name: "empty_tag", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "tags: [a, , b]\n", "x\n")
 		}, want: []string{"frontmatter_invalid"}},
@@ -436,6 +454,13 @@ func TestVerifyManifestFields(t *testing.T) {
 		{"generated_at_no_such_time", func(m *Manifest) { m.GeneratedAt = "2026-02-30T99:99:99Z" }, "generated_at_invalid"},
 		{"generated_at_leap_day", func(m *Manifest) { m.GeneratedAt = "2028-02-29T23:59:59Z" }, ""},
 		{"no_blocks", func(m *Manifest) { m.Blocks = nil }, "blocks_empty"},
+		{"title_with_line_separator", func(m *Manifest) { m.Title = "a\u2028b" }, "manifest_text_invalid"},
+		{"description_with_paragraph_separator", func(m *Manifest) { m.Description = "a\u2029b" }, "manifest_text_invalid"},
+		{"description_with_line_feed", func(m *Manifest) { m.Description = "a\nb" }, "manifest_text_invalid"},
+		{"license_with_escape", func(m *Manifest) { m.License = "MIT\x1b[31m" }, "manifest_text_invalid"},
+		{"generator_with_bidi", func(m *Manifest) { m.GeneratedBy = "ctx \u202e" }, "manifest_text_invalid"},
+		{"title_with_replacement_character", func(m *Manifest) { m.Title = "a\ufffdb" }, "manifest_text_invalid"},
+		{"text_beyond_ascii", func(m *Manifest) { m.Title, m.Description = "Wissen für DocuWare", "日本語 🙂 <b> & \"so\" \\" }, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -508,6 +533,29 @@ func TestCanonicalManifestBytes(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("canonical form:\n got %s\nwant %s", got, want)
 	}
+	// Text beyond ASCII, a quote and a backslash: the bytes and their hash as
+	// Python's json.dumps(m, ensure_ascii=False, separators=(",", ":")) gives
+	// them for the same fields in the same order.
+	man = Manifest{
+		Format: FormatV1, PackID: packID, Source: sourceID, Name: "docuware", Version: 7,
+		Title: "Wissen für DocuWare", Description: `Zitat: "so" \ Pfad, 日本語, 🙂, <b> & é`,
+		License: "CC-BY-4.0", Ceiling: "personal", GeneratedBy: "ctx 5.103.18", GeneratedAt: "2026-12-21T09:00:00Z",
+		Blocks: []ManifestEntry{{File: blockPath(idA), SHA256: strings.Repeat("0", 64)}},
+	}
+	got, err = CanonicalManifest(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = `{"format":"ctx-pack/1","pack_id":"` + packID + `","source":"` + sourceID + `","name":"docuware","version":7,` +
+		`"title":"Wissen für DocuWare","description":"Zitat: \"so\" \\ Pfad, 日本語, 🙂, <b> & é","license":"CC-BY-4.0",` +
+		`"ceiling":"personal","generated_by":"ctx 5.103.18","generated_at":"2026-12-21T09:00:00Z","links_sha256":"",` +
+		`"blocks":[{"file":"blocks/` + idA + `.md","sha256":"` + strings.Repeat("0", 64) + `"}]}`
+	if string(got) != want {
+		t.Fatalf("canonical form beyond ASCII:\n got %s\nwant %s", got, want)
+	}
+	if hash, hashErr := ManifestHash(man); hashErr != nil || hash != canonicalVectorHash {
+		t.Fatalf("manifest hash of the vector = %s (%v), want %s", hash, hashErr, canonicalVectorHash)
+	}
 	man.Blocks = nil
 	got, err = CanonicalManifest(man)
 	if err != nil {
@@ -546,6 +594,8 @@ func TestVerifyManifestIsReadOneWay(t *testing.T) {
 		{"not_json", func([]byte) []byte { return []byte(`name: x`) }, "manifest_invalid"},
 		{"version_as_text", replace(`"version": 1`, `"version": "1"`), "manifest_invalid"},
 		{"later_format", replace(`"ctx-pack/1"`, `"ctx-pack/2"`), "format_unsupported"},
+		// Both would decode to U+FFFD without a word from encoding/json.
+		{"raw_byte_that_is_not_utf8", replace(`"Test pack"`, "\"Test\xffpack\""), "manifest_invalid"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -554,6 +604,16 @@ func TestVerifyManifestIsReadOneWay(t *testing.T) {
 			wantOnly(t, verifyDir(t, f.write(t)), c.want)
 		})
 	}
+}
+
+// An escaped lone surrogate decodes to U+FFFD without a word from
+// encoding/json; the title is then not what the file says, and is refused.
+func TestVerifyManifestLoneSurrogateEscape(t *testing.T) {
+	f := twoBlocks()
+	f.raw = func(raw []byte) []byte {
+		return []byte(strings.Replace(string(raw), `"Test pack"`, `"Test \ud800 pack"`, 1))
+	}
+	wantOnly(t, verifyDir(t, f.write(t)), "manifest_hash_mismatch", "manifest_text_invalid")
 }
 
 // pack.json is judged by its directory entry before it is opened, and read up

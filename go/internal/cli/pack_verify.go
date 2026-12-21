@@ -52,23 +52,23 @@ func packVerifyCmd() *cobra.Command {
 			dir := args[0]
 			info, err := os.Stat(dir)
 			if err != nil {
-				return exitErr(1, "pack verify: %v", err)
+				return exitErr(1, "pack verify: %s", packLine(err.Error()))
 			}
 			if !info.IsDir() {
-				return exitErr(1, "pack verify: %s is not a directory", dir)
+				return exitErr(1, "pack verify: %s is not a directory", packLine(dir))
 			}
 			// Through an os.Root: no path the pack names, and no link placed
 			// in it while the check runs, leads a read out of the directory.
 			root, err := os.OpenRoot(dir)
 			if err != nil {
-				return exitErr(1, "pack verify: %v", err)
+				return exitErr(1, "pack verify: %s", packLine(err.Error()))
 			}
 			rep, err := packfmt.Verify(root.FS())
 			if closeErr := root.Close(); err == nil {
 				err = closeErr
 			}
 			if err != nil {
-				return exitErr(1, "pack verify: %v", err)
+				return exitErr(1, "pack verify: %s", packLine(err.Error()))
 			}
 			// Names, paths and details come from the pack, which may be a
 			// stranger's: nothing of it reaches the terminal unfiltered.

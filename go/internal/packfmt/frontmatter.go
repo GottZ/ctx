@@ -271,9 +271,9 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 				Detail: fmt.Sprintf("tag %d is %d bytes, limit %d per tag", i, len(tag), MaxTagBytes)})
 		}
 	}
-	if len(fm.Type) > MaxTypeBytes {
-		out = append(out, Finding{Code: "type_too_long",
-			Detail: fmt.Sprintf("%d bytes, limit %d", len(fm.Type), MaxTypeBytes)})
+	if fm.Type != "" && !typeRe.MatchString(fm.Type) && !headerHasForbidden(fm.Type) {
+		out = append(out, Finding{Code: "type_invalid",
+			Detail: fmt.Sprintf("%q: want a type name as the store registers them, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", fm.Type)})
 	}
 	if len(content) > MaxBlockBytes {
 		out = append(out, Finding{Code: "content_too_large",

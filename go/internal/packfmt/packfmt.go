@@ -61,13 +61,12 @@ const (
 	// MaxVersion is the highest version a pack may carry: the version is
 	// stored as a 32-bit integer on the importing side.
 	MaxVersion = 1<<31 - 1
-	// MaxCategoryBytes, MaxTitleBytes, MaxTagBytes and MaxTypeBytes mirror the
-	// store caps (category 100 B, title 500 B, EACH tag 2000 B). The tag cap is
-	// per tag, not over their sum — that is what the store checks.
+	// MaxCategoryBytes, MaxTitleBytes and MaxTagBytes mirror the store caps
+	// (category 100 B, title 500 B, EACH tag 2000 B). The tag cap is per tag,
+	// not over their sum — that is what the store checks.
 	MaxCategoryBytes = 100
 	MaxTitleBytes    = 500
 	MaxTagBytes      = 2000
-	MaxTypeBytes     = 100
 	// maxLinkFindings bounds the findings one links.jsonl can produce.
 	maxLinkFindings = 50
 )
@@ -84,10 +83,12 @@ var (
 	nameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$`)
 	uuidRe = regexp.MustCompile(`^` + uuidPattern + `$`)
 	// fileRe captures the id: blocks/<id>.md.
-	fileRe         = regexp.MustCompile(`^blocks/(` + uuidPattern + `)\.md$`)
-	hex64Re        = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	isoRe          = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`)
-	keyRe          = regexp.MustCompile(`^[a-z]+$`)
+	fileRe  = regexp.MustCompile(`^blocks/(` + uuidPattern + `)\.md$`)
+	hex64Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	isoRe   = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`)
+	keyRe   = regexp.MustCompile(`^[a-z]+$`)
+	// typeRe is the store's rule for a type name (blocktype.nameFormat).
+	typeRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}$`)
 	relationshipRe = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)
 )
 
@@ -241,8 +242,16 @@ type canonicalManifest struct {
 // hash of and that a signature covers: one compact JSON object with every
 // field of pack.json except manifest_sha256 and signature, in the order of
 // canonicalManifest, absent fields as empty strings, an empty block list as
-// [], no HTML escaping and no trailing newline. It does not depend on how
-// pack.json itself is laid out.
+// [], and no trailing newline. It does not depend on how pack.json itself is
+// laid out.
+//
+// A string is written as UTF-8 between double quotes with exactly two escapes,
+// \" and \\. Nothing else is ever escaped, because the text of a valid
+// manifest holds none of the characters JSON encoders disagree about
+// (validateManifest refuses controls, U+2028, U+2029 and U+FFFD), so every
+// encoder that leaves non-ASCII text as it is writes the same bytes. For a
+// manifest that breaks that rule the form is still defined, as Go writes it,
+// and the manifest is refused for the rule it breaks.
 func CanonicalManifest(man Manifest) ([]byte, error) {
 	blocks := man.Blocks
 	if blocks == nil {
@@ -423,6 +432,10 @@ func decodeManifest(raw []byte) (Manifest, []Finding, bool, error) {
 	invalid := func(detail string) (Manifest, []Finding, bool, error) {
 		return man, []Finding{{Code: "manifest_invalid", File: manifestFile, Detail: detail}}, true, nil
 	}
+	if !utf8.Valid(raw) {
+		// encoding/json would read the byte as U+FFFD and say nothing.
+		return invalid("pack.json is not valid UTF-8")
+	}
 	if detail := keyFault(raw, manifestKeys); detail != "" {
 		return invalid(detail)
 	}
@@ -495,6 +508,21 @@ func keyFault(raw []byte, allowed map[string]bool) string {
 	return ""
 }
 
+// firstManifestForbidden returns the first character a text field of the
+// manifest may not hold: what a block header refuses, and U+2028, U+2029 and
+// U+FFFD on top.
+func firstManifestForbidden(s string) (rune, bool) {
+	if r, bad := firstHeaderControl(s); bad {
+		return r, true
+	}
+	for _, r := range s {
+		if r == 0x2028 || r == 0x2029 || r == utf8.RuneError {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
 // validateManifest judges pack.json against the format and the caps.
 func validateManifest(man Manifest) []Finding {
 	var out []Finding
@@ -515,6 +543,19 @@ func validateManifest(man Manifest) []Finding {
 	}
 	if strings.TrimSpace(man.Title) == "" {
 		add("title_missing", "pack title is empty")
+	}
+	// The text fields go into the canonical form as they are. A character
+	// that JSON encoders write differently would give the same manifest
+	// different hashes, and one that only stands in for bytes that were not
+	// text (U+FFFD, from a raw byte or a lone surrogate escape) says the
+	// field was not read as written.
+	for _, f := range []struct{ key, value string }{
+		{"title", man.Title}, {"description", man.Description},
+		{"license", man.License}, {"generated_by", man.GeneratedBy},
+	} {
+		if r, bad := firstManifestForbidden(f.value); bad {
+			add("manifest_text_invalid", fmt.Sprintf("%s carries U+%04X — a control character, a line or paragraph separator, a bidi override or the replacement character", f.key, r))
+		}
 	}
 	if strings.TrimSpace(man.License) == "" {
 		add("license_missing", "license is empty (SPDX id, or \"proprietary\")")
