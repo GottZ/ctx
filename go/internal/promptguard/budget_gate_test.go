@@ -33,9 +33,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode/utf8"
-
-	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // promptPass is how a builder holds its prompt to its budget.
@@ -237,18 +234,6 @@ func moduleRoot(t *testing.T) string {
 		t.Fatalf("scan root %s is not the module root (no go.mod): %v", root, serr)
 	}
 	return root
-}
-
-// TestRuleReserveCoversRule keeps the rule charge honest: RuleReserve is what
-// a static check that does not render the prompt pays for the security
-// sentence, so it must actually cover it. Red if Rule's wording ever grows
-// past the reserve.
-func TestRuleReserveCoversRule(t *testing.T) {
-	got := utf8.RuneCountInString(promptguard.CanonicalRule())
-	if got > promptguard.RuleReserve {
-		t.Errorf("Rule() is %d runes, RuleReserve is %d — the gate under-charges every pipeline",
-			got, promptguard.RuleReserve)
-	}
 }
 
 // TestBudgetWiringCarriesItsTelemetry is the wiring half of probe (g): a

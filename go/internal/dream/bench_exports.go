@@ -11,10 +11,9 @@
 package dream
 
 import (
-	"strings"
-
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // BenchTemporalValidationPrompt liefert den System-Prompt der
@@ -59,16 +58,20 @@ func BenchBuildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, use
 	return buildEvalPrompt(source, candidates)
 }
 
-// BenchEvalShown zählt die Kandidaten, die ein dream-eval-User-Prompt zeigt:
-// die ersten so vielen der übergebenen (Budget-Pass, #733). Gezählt werden
-// die Nonce-Blöcke der Kandidaten; Titel, Kategorie und Inhalt laufen durch
-// GuardLine/GuardText (Anführungszeichen escaped) und können keinen
-// fälschen, die IDs sind UUIDs (in der Produktion aus der Datenbank, im Bench
-// aus den Gold-Fällen) und gehen roh in den Prompt. 0: der Prompt zeigt keinen Kandidaten, die Produktion ruft das
-// Modell nicht auf (ErrEvalNoRoom), und eine Antwort zu einem nicht
-// gezeigten Kandidaten verwirft ihr Antwortfilter (buildEvalRequest,
-// candidateIDs).
-func BenchEvalShown(user string) int { return strings.Count(user, `kind="candidate"`) }
+// BenchEvalShown ist die Zahl der Kandidaten, die der dream-eval-Prompt für
+// source und candidates zeigt: die ersten so vielen der übergebenen
+// (Budget-Pass, #733), so wie der Pass selbst sie zählt (evalPrompt), nicht
+// aus dem Prompt-Text gelesen. Die IDs gehen roh in den Prompt, und ein
+// Gold-Fall trägt beliebige: eine ID mit `kind="candidate"` zählte als ein
+// gezeigter Kandidat mehr (#745). Die Zahl hängt nicht an der Nonce: der Pass
+// misst Runen, und jede Nonce ist gleich lang (promptguard.NewNonce). 0: der
+// Prompt zeigt keinen Kandidaten, die Produktion ruft das Modell nicht auf
+// (ErrEvalNoRoom), und eine Antwort zu einem nicht gezeigten Kandidaten
+// verwirft ihr Antwortfilter (buildEvalRequest, candidateIDs).
+func BenchEvalShown(source BlockInfo, candidates []BlockInfo) int {
+	_, _, shown, _ := evalPrompt(promptguard.NewNonce(), source, candidates)
+	return shown
+}
 
 // BenchParseLinks parst eine dream-eval-Antwort mit allen produktiven
 // Drift-Formen (parse.go:40). Rückgabe wie parseLinks: (links, format, err).

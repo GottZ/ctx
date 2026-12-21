@@ -112,9 +112,11 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 	// Validate-with-individual-drop: build a fresh candidate per iteration
 	// (Validate normalizes in place, so every pass restarts from the env
 	// base), then drop exactly the overrides whose fields carry a
-	// SeverityError. An error not attributable to any override (env-level, or
-	// cross-field through an env value) withdraws ALL overrides — the final
-	// pass returns the pure env build: degraded, loud, never fatal.
+	// SeverityError (of several such keys, the ones that fail alone, all of
+	// them when none does: dropOffenders). An error not attributable to any
+	// override (env-level, or cross-field through an env value) withdraws ALL
+	// overrides — the final pass returns the pure env build: degraded, loud,
+	// never fatal.
 	for {
 		candidate, runIssues := buildCandidate(adm)
 		if !HasErrors(runIssues) {
@@ -278,6 +280,12 @@ func raiseFloor(below, above ScopeFloor) ScopeFloor {
 // SeverityError in issues, emitting one WARN per drop that names field and
 // reason. keep aliases nothing from adm's backing array growth path; the
 // returned warns are empty when no error was attributable to an override.
+//
+// A rule over several keys puts its issue on each of them (V24), so an error
+// on more than one overridden key may come from their combination. Those keys
+// are then tried one at a time (failsAlone) and only the ones that fail alone
+// are withdrawn; when each holds alone, the combination is the offence and
+// all of them go (#733).
 func dropOffenders(adm []admittedOverride, issues []Issue) (keep []admittedOverride, warns []Issue) {
 	reason := map[string]string{}
 	for _, is := range issues {
@@ -286,6 +294,9 @@ func dropOffenders(adm []admittedOverride, issues []Issue) (keep []admittedOverr
 				reason[is.Field] = is.Msg
 			}
 		}
+	}
+	if alone := failsAlone(adm, reason); len(alone) > 0 {
+		reason = alone
 	}
 	for _, a := range adm {
 		msg, offending := reason[a.e.Key]
@@ -297,4 +308,44 @@ func dropOffenders(adm []admittedOverride, issues []Issue) (keep []admittedOverr
 			Msg: fmt.Sprintf("settings override dropped: %s — keeping env/default value", msg)})
 	}
 	return keep, warns
+}
+
+// failsAlone returns, of the overridden keys reason names, the ones that fail
+// on their own, each with the reason of that build: every key is built on the
+// overrides that carry no error plus its own rows, and fails alone when that
+// build puts an error on it again. nil with fewer than two such keys (there is
+// nothing to tell apart) and when none fails alone.
+func failsAlone(adm []admittedOverride, reason map[string]string) map[string]string {
+	var base []admittedOverride
+	var offending []string
+	for _, a := range adm {
+		if _, bad := reason[a.e.Key]; !bad {
+			base = append(base, a)
+		} else if !slices.Contains(offending, a.e.Key) {
+			offending = append(offending, a.e.Key)
+		}
+	}
+	if len(offending) < 2 {
+		return nil
+	}
+	alone := map[string]string{}
+	for _, key := range offending {
+		try := slices.Clone(base)
+		for _, a := range adm {
+			if a.e.Key == key {
+				try = append(try, a)
+			}
+		}
+		_, issues := buildCandidate(try)
+		for _, is := range issues {
+			if is.Severity == SeverityError && is.Field == key {
+				alone[key] = is.Msg
+				break
+			}
+		}
+	}
+	if len(alone) == 0 {
+		return nil
+	}
+	return alone
 }

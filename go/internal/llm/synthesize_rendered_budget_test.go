@@ -112,8 +112,8 @@ func TestSynthesisQuestionOverTheBudgetIsRefused(t *testing.T) {
 	question := strings.Repeat(`"`, 2500) // 15 000 runes as GuardText renders it
 	_, err := Synthesize(testPrincipalCtx(), nil, bpool, nil, budgetSettings(0), backends.SensPublic,
 		question, budgetSources(3), nil, "", "", testAdmission(t, dispatch.ClassInteractive))
-	if !errors.Is(err, promptguard.ErrRuleOverBudget) {
-		t.Errorf("err = %v, want promptguard.ErrRuleOverBudget", err)
+	if !errors.Is(err, promptguard.ErrRuleOverBudget) || !errors.Is(err, ErrQuestionOverBudget) {
+		t.Errorf("err = %v, want ErrQuestionOverBudget over promptguard.ErrRuleOverBudget", err)
 	}
 	if body := rec.lastBody(); body != "" {
 		t.Errorf("the backend got a prompt of %d runes against a budget of %d", wirePromptRunes(t, body), promptguard.RuneBudget(window))

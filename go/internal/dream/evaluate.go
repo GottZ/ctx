@@ -306,6 +306,8 @@ var errEmptyCutAnswer = errors.New("empty answer cut at the output cap")
 // holds 100 characters and its content is cut to MaxContentLen, so the
 // source part stays near 10 000 runes and the first candidate fits beside
 // it. The error is the guard for the day a cap grows past the ceiling.
+// RunDreamCycle books it like a second cap hit (evalEndsInert), not as a
+// transient failure: the same prompt has no more room five minutes later.
 var ErrEvalNoRoom = errors.New("dream: the eval prompt does not fit its budget")
 
 // foldSensitivity is the chain sensitivity of a source-plus-candidates call

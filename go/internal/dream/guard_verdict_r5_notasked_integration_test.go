@@ -153,8 +153,11 @@ func TestGuardVerdictR5_AnUnaskedPairDoesNotNameTheVerdict(t *testing.T) {
 	if status != "clean" || verdict != guard.VerdictDistinct || candidate != gvOther || source != guard.VerdictSourceLLM {
 		t.Errorf("N: status %q, verdict %q, candidate %q, source %q; want clean, distinct, %s, llm", status, verdict, candidate, source, gvOther)
 	}
+	// The verdict rows only: the guard batch wrote an audit row for N too,
+	// which can name the same matched block, and rows of equal keys come in
+	// no fixed order (review of #743).
 	rows, err := pool.Query(ctx, `SELECT matched_block_id::text, decision, metadata ? 'not_asked' FROM context_write_log
-		WHERE block_id = $1::uuid ORDER BY matched_block_id`, gvNew)
+		WHERE block_id = $1::uuid AND starts_with(decision, 'verdict_') ORDER BY matched_block_id`, gvNew)
 	if err != nil {
 		t.Fatal(err)
 	}
