@@ -14,6 +14,7 @@ The `ctx` CLI reads its config from `~/.config/ctx/config` (`CTX_BASE_URL` + `CT
 | Server answered `success:false` | `1` | unchanged — the response is printed first, then the envelope sets the exit code, so `\| jq` keeps its bytes; the line answers (`ctx update` without `--json`, `ctx get --field`, `ctx search --lines`, `ctx guard list --ids-only`) print nothing | the server's reason |
 | Transport failure, bad arguments | `1` | — | the reason |
 | `ctx contract` | `0` ok, `1` drift, `2` unchecked, `3` cannot check | its own report | its own reason |
+| `ctx pack verify` | `0` consistent, `1` usage or a directory that cannot be judged, `2` findings | the summary, when consistent | the findings, one per line, then the summary |
 
 **Before v5.15.0, two dozen command paths printed the failure and exited `0`:** `stats`, `categories`, `get`, `delete`, `list-meta`, `digest`, `save`, `search`, `query --json`, `manage`, `dream` / `dream stats` / `dream review` / `dream enable` / `dream disable` / `dream throttle`, `mcp` / `mcp list`, `mcp delete`, `keys` / `keys list`, `keys delete`, and all three `block-grant` verbs. In a shell pipeline, a cron job or a git hook a rejected write was indistinguishable from a successful one. Rollout notes are in [operations](operations.md#cli-rollout-the-envelope-exit-code-contract-v5150).
 
@@ -177,6 +178,42 @@ The kanban board view: the project's issues grouped into the workflow-status col
 | Command | Description |
 |---------|-------------|
 | `ctx kanban [--project ID] [--limit N]` | On a **TTY**, an interactive, read-only board (bubbletea/lipgloss): arrows or `hjkl` navigate columns/cards, `q` quits (v1 does not mutate — re-status via `ctx project issues status`). **Piped**, the raw board JSON `{columns:[{status,count,issues,cursor}]}` (stable, scriptable). Each column carries a total `count` and only a **first page** of cards, so the board scales to 10k+ issues per column; `--limit` sets the page size (server default when 0). Page a hot column via its `cursor` with `ctx project issues list --state <col> --after <cursor>`. Titles are sanitized through the same escape allowlist on a TTY; the piped JSON stays verbatim. A `success:false` envelope (e.g. a foreign project) exits 1 |
+
+## Packs
+
+A pack is a **directory**, not an archive: `pack.json`, one Markdown file per block under `blocks/<id>.md`, optionally `links.jsonl`, and for the human reader `README.md` and `LICENSE`. It travels through git and diffs as one file per changed block. This release ships the format (`ctx-pack/1`, `internal/packfmt`) and its offline verifier; export and import follow in their own releases and use the same package, so what verifies here is what they write and read.
+
+| Command | Description |
+|---------|-------------|
+| `ctx pack verify <dir>` | Offline check of a pack directory: no daemon, no key, no network. Checks `pack.json` (keys, format string, identity, name, version, ceiling, `manifest_sha256`), every block file (hash, strict frontmatter, the store's size caps, id against file name, level against the ceiling, `(category, title)` collisions), both directions of the block list (a file the manifest does not list, a line whose file is missing) and `links.jsonl`. Findings go to stderr one per line as `<file>: <code>: <detail>`, sorted by file and code; the summary `pack <name> v<version>: <n> blocks, <n> links, <n> findings` goes to stdout when the pack is consistent and to stderr after the findings otherwise. Text from the pack is filtered for the terminal, and a line break in it prints as a space. **Exit status:** `0` consistent, `1` usage or a directory that cannot be judged (missing, no `pack.json`, a file the process may not read), `2` findings |
+
+**The directory.** Entries at the top level whose name starts with a dot (`.git`, `.gitignore`, `.github`) are not part of the pack and are skipped unread, so a pack can be the root of a git repository. Anything else beside the names above is a finding (`unexpected_entry`); `blobs` and `pack.sig` are reserved for a later version (`reserved_name`). Below `blocks/` every entry counts, dot entries included. The verifier opens regular files only and reads a bounded number of bytes of each: a symlink (`symlink_refused`), a directory where a file belongs, a FIFO, a device or a socket (`not_regular_file`) is judged by its directory entry and never opened, `pack.json` and a `blocks` that is itself a symlink included.
+
+**Block ids and file names.** A block's `id` is its UUID on the source, lowercase, and its file is `blocks/<id>.md`: the name says nothing about the position. The order of the blocks is the order of the `blocks` array in `pack.json` and lives nowhere else, so a block keeps its file name from one export to the next. A reference to another block by id inside a block's text therefore names the same block on every instance that keeps the ids.
+
+**`pack.json`.** One JSON object with exactly these keys, matched letter for letter (a key in another letter case, an unknown key, a key that appears twice, and a second JSON value after the object are each `manifest_invalid`, and the blocks are then not judged):
+
+| Key | Rule |
+|-----|------|
+| `format` | `ctx-pack/1`; anything else is the single finding `format_unsupported` |
+| `pack_id` | lowercase UUID. The identity of the pack: the source fixes it and writes the same id into every export of the pack. `name` is a label; two sources with the same name are two packs |
+| `source` | lowercase UUID. A stable pseudonym of the exporting instance, which that instance can recompute to recognise its own pack. It is not the instance id of the [federation layer](security.md#instance-identity) |
+| `name` | lowercase `[a-z0-9-]`, at most 19 characters, no hyphen at either end |
+| `version` | integer from 1 to 2147483647. Compared only between exports of one `pack_id` |
+| `title`, `license`, `generated_by` | not empty; `license` is an SPDX id or `proprietary` |
+| `description` | optional |
+| `ceiling` | `public`, `internal`, `personal` or `credentials`: the highest sensitivity level the export admitted |
+| `generated_at` | RFC 3339 in UTC to the second (`2026-12-11T16:00:00Z`) |
+| `links_sha256` | SHA-256 of `links.jsonl`; present exactly when the pack carries that file |
+| `blocks` | 1 to 1000 entries `{"file": "blocks/<id>.md", "sha256": "<lowercase hex>"}`, each file once |
+| `manifest_sha256` | SHA-256 of the canonical form below |
+| `signature` | optional and reserved. `ctx-pack/1` fixes the bytes a signature covers and not yet its form: the verifier reports a signature as present and not checked, in the summary, and it is not a finding |
+
+**The canonical form** is what `manifest_sha256` is the hash of and what a signature covers. It does not depend on the layout of `pack.json`: one compact JSON object with the keys `format`, `pack_id`, `source`, `name`, `version`, `title`, `description`, `license`, `ceiling`, `generated_by`, `generated_at`, `links_sha256`, `blocks` in this order (each block as `file`, `sha256`), an absent optional field as `""`, no whitespace between tokens, no escaping of `<`, `>` and `&`, no trailing line feed. So the hash moves with the identity, the version, the ceiling, the block list and its order, and the links, and it does not move when a signature is added.
+
+**Block files.** UTF-8 with LF line endings, at most 1 MiB, a header between two `---` lines and the content after it, byte for byte. The header is a **strict flat grammar**, deliberately not a YAML library: `id`, `category`, `title`, `tags: [a, b]`, `type`, `sensitivity`, each at most once, nothing else. Nesting, indented lines, a leading `&a` or `*a` in an unquoted value (anchor and alias syntax), a leading `!!` (type tag), multi-line values, unknown keys, a space before the colon and CRLF are refused as `frontmatter_invalid`; an unknown key is an error and not a comment, so a pack cannot carry data in a header the importer does not read. A value may be double-quoted, with the escapes of a Go string literal (`\"`, `\\`, `\u202e`, `\x1b`). A C0 or C1 control character or a bidi override or isolate (U+202A–U+202E, U+2066–U+2069) in a header field is `frontmatter_invalid`, also when it comes from an escape; the content keeps its tabs, line breaks and every other character except NUL (`content_nul`). The caps are the store's own, so a pack that verifies does not fail on one later: content 50 KB, title 500 bytes, category 100 bytes, **each** tag 2000 bytes, `type` 100 bytes. `type` is the author's type and does not bind the target. `sensitivity` is the block's level on the source; when present it must be one of the four levels and not above the pack's `ceiling` (`sensitivity_above_ceiling`). Two blocks may not share `(category, title)` (`identity_collision`).
+
+**`links.jsonl`** is optional. One link per line, each line one JSON object ending in a line feed: `{"source": "<uuid>", "target": "<uuid>", "relationship": "<lowercase letters and underscores, at most 32>", "confidence": <0 to 1, optional>}`, keys matched letter for letter. At least one end must be a block of the pack: a link whose other end is elsewhere travels with the pack, so that a later pack bringing that block completes it. A pair of source and target appears once; the reverse pair is another link. The file is at most 10 MiB and covered by `links_sha256`. A faulty line is `link_invalid` with its line number; after 50 of them one more finding counts the rest.
 
 ## Raw REST access
 
