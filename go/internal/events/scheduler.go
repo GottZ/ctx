@@ -2156,11 +2156,12 @@ func (s *Scheduler) runGuardVerdictLoop(ctx context.Context) {
 // return for the whole tick when a request was in the house, so an instance
 // that answered queries all the time judged nothing. Now verdictGap decides,
 // before the pass and before each block: under an enforcing dispatcher the
-// pass goes on and its calls wait at their target; otherwise it waits for a
-// gap within its interval, and a pass whose interval passes without one is
-// skipped — counted (guard.NoteVerdictPassSkipped, guard-stats) and logged
-// once per stretch, at info, when the next pass starts. A pass that started
-// waits for a gap before each block without a bound and finishes its pick.
+// pass goes on and its calls wait at their target if that has slots; otherwise
+// it waits for a gap within its interval, and a pass whose interval passes
+// without one is skipped — counted (guard.NoteVerdictPassSkipped, guard-stats)
+// and logged once per stretch, at info, when the next pass starts. A pass that
+// started waits for a gap before each block without a bound and finishes its
+// pick.
 func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 	defer guardPanic("guard verdict")
 	base := s.cfg.Snapshot() //nolint:forbidigo // MT 06 background: guard.verdict* and guard.ef_search are global-only; the per-tenant parts come from SnapshotForTenant below.
@@ -2244,11 +2245,21 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 // pick is a read without a claim (unlike dream's PickBlock), so a pass whose
 // call waits at the target changes nothing meanwhile.
 //
+// That holds for a target with slots in the policy only (issue #691).
+// Enforcing answers for the instance, and its coverage term exempts origins
+// that need no slots (dispatch.deriveCoverage): an external row, and a ctx row
+// whose limits do not count for its origin (coverageRows). A verdict call the
+// dream chain routes to such a target without slots passes through Acquire at
+// once, beside interactive requests too, as dream's own calls to it do. And
+// the answer is the one of this look, one per block: when it changes while the
+// block is judged (the switch, a policy reload), the block's remaining calls
+// meet the new state, and the next block is looked at again.
+//
 // Otherwise — the dispatcher switched off, its policy empty or not covering
-// every background target, so Acquire passes through and nothing holds the
-// call back — the pass waits here until no interactive request is in the
-// house, looking every guardYieldWait (the fallback loop of audit and dream),
-// for at most wait. false: wait passed without a gap, or ctx ended. Before
+// every background target the term counts, so Acquire passes through and
+// nothing holds the call back — the pass waits here until no interactive
+// request is in the house, looking every guardYieldWait (the fallback loop of
+// audit and dream), for at most wait. false: wait passed without a gap, or ctx ended. Before
 // the pass a false skips it; before each block (opts.Gap) the pass waits on,
 // so a pass that found a gap does not run on through the requests that come
 // after it, and still finishes its pick.
