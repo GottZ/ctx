@@ -277,14 +277,19 @@ var guardNotSupersededSQL = `(
 	       )`
 
 // guardCheckSourceExact is the same check computed exactly, with the same
-// parameters and the same six output columns as the function of migration
-// 201: the same candidate predicates (no block another block supersedes,
-// guardNotSupersededSQL, since that migration; the scope disjunction as the array of
-// the circle's scopes: the own scope, plus the tenant's scopes unless
-// p_same_scope_only is not false), the same similarity expression and
-// thresholds compared with the same types, clean with similarity 0 and no
-// match when the block has no vector or no candidate exists, and the whole
-// title of the match. The distance ordering carries "+ 0", which no index can
+// parameters and the same six output columns as the function (migrations 201
+// and 207): the same candidate predicates (no block another block
+// supersedes, guardNotSupersededSQL, since 201; the scope disjunction as the
+// array of the circle's scopes: the own scope, plus the tenant's scopes
+// unless p_same_scope_only is not false), the same similarity expression,
+// the same comparison — the full cosine against each threshold cast to
+// numeric, the decimal a real keeps rather than the float8 it widens to —,
+// the cosine rounded to four decimals in the answer only (207, issue #764
+// point 7: until then both rounded first and compared numeric with real, so
+// a cosine in [t, t + 0.00005) missed a threshold t of four decimals whose
+// real lies above its decimal), clean with similarity 0 and no match when the
+// block has no vector or no candidate exists, and the whole title of the
+// match. The distance ordering carries "+ 0", which no index can
 // serve, so the statement reads no HNSW block under any plan (a custom plan
 // as well as the generic one a prepared statement switches to); it reads the
 // candidates through the circle's scopes. Ties in distance are as open as in
@@ -309,10 +314,10 @@ var guardCheckSourceExactModel = guardCheckSourceExactWith(`
 func guardCheckSourceExactWith(cond string) string {
 	return `(SELECT
 	    CASE WHEN h.id IS NULL THEN 'clean'
-	         WHEN h.sim >= $2::real THEN 'near_duplicate'
-	         WHEN h.sim >= $3::real THEN 'needs_review'
+	         WHEN h.sim >= $2::real::numeric THEN 'near_duplicate'
+	         WHEN h.sim >= $3::real::numeric THEN 'needs_review'
 	         ELSE 'clean' END::varchar AS decision,
-	    coalesce(h.sim, 0) AS top_similarity,
+	    coalesce(round(h.sim, 4), 0) AS top_similarity,
 	    h.id AS matched_id,
 	    h.title::varchar AS matched_title,
 	    h.scope::varchar AS matched_scope,
@@ -331,7 +336,7 @@ func guardCheckSourceExactWith(cond string) string {
 	  ) b ON true
 	  LEFT JOIN LATERAL (
 	    SELECT cb.id, cb.title, cb.scope,
-	           round((1 - (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)))::numeric, 4) AS sim
+	           (1 - (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)))::numeric AS sim
 	      FROM context_blocks cb
 	     WHERE cb.id != $1::uuid
 	       AND NOT cb.is_archived
