@@ -374,8 +374,9 @@ type GuardStats struct {
 	// (GuardVerdictExhaustedSQL); NeedsReview includes them.
 	VerdictExhausted int `json:"verdict_exhausted"`
 	// VerdictWaiting counts the blocks that still wait for the LLM verdict
-	// (issue #673): needs_review, not exhausted, no person's resolution. It
-	// reads the flag, the attempts and the resolution only, so it includes
+	// (issue #673): needs_review, not exhausted, not left to a person
+	// (GuardVerdictPersonSQL). It reads the flag, the attempts and what is
+	// left to a person only, so it includes
 	// the blocks inside a retry pause and those the pass cannot take yet (no
 	// current vector, a vector of another model than the serving one, a type
 	// whose check is off). NeedsReview includes them.
@@ -488,9 +489,8 @@ func keptGuardKeysSQL(stored, incoming string) string {
 //     says (session_id, project, agent_type of `ctx persist --hook`).
 //   - The stored guard verdict on top: a request cannot forge or reset it.
 //     Wiping it would put the block back into the guard queue for an
-//     unchanged vector, and a block a person KEPT through guard-resolve could
-//     then be archived by the re-check (operations.md, "A guard-resolve
-//     trace").
+//     unchanged vector, and a block a person KEPT through guard-resolve would
+//     be flagged again although its text is the one they kept.
 //
 // stored is a column reference and incoming an already-typed jsonb
 // expression; both are code-owned SQL text, never input. A stored document
@@ -1366,7 +1366,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     write does not run this function, so a re-checked block stays checked.
 //     A person's guard-resolve verdict (keep) is a verdict on the old vector
 //     as well: the change puts the block up for a check again, as a content
-//     change always did, and metadata.guard_resolution stays as the trace.
+//     change always did, and metadata.guard_resolution stays as the trace,
+//     by which that check flags the block at most and never archives it
+//     (issue #481).
 //     The LLM verdict's keys (GuardVerdictTextKeysSQL: the verdict, and the
 //     count, pause and reason of the wait for it) describe the old text and
 //     go with the mark: the new text is judged afresh, without the old
@@ -3618,12 +3620,12 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	// The exhausted and the waiting blocks are needs_review: the statement
 	// reads the waiting blocks of the read scopes (idx_guard_status), not the
 	// store — under guard.verdict=llm the queue the verdict pass works off.
-	// Waiting reads the flag, the attempts and a person's resolution only
+	// Waiting reads the flag, the attempts and what is left to a person only
 	// (GuardStats.VerdictWaiting), not the rest of the pick's predicate.
 	if err := pool.QueryRow(ctx, `SELECT
 			count(*) FILTER (WHERE `+GuardVerdictExhaustedSQL("metadata")+`)::int,
 			count(*) FILTER (WHERE NOT (`+GuardVerdictExhaustedSQL("metadata")+`)
-			                   AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))::int
+			                   AND NOT `+GuardVerdictPersonSQL("metadata")+`)::int
 		  FROM context_blocks
 		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])`, readScopes).
 		Scan(&gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
@@ -3692,7 +3694,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 	} else if err = pool.QueryRow(ctx, query, id, writeScopes).Scan(dest...); errors.Is(err, pgx.ErrNoRows) {
 		// Not a live block: 'keep' on a block the guard's LLM verdict
 		// archived brings it back (keepVerdictArchive) — a person's
-		// correction of the verdict, which the verdict never revisits.
+		// correction of the verdict, after which the guard never archives it.
 		found, err = keepVerdictArchive(ctx, pool, id, writeScopes, dest...)
 	} else if err != nil {
 		err = fmt.Errorf("store: guard resolve: %w", err)
@@ -3715,10 +3717,10 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 var ErrGuardKeepTwin = errors.New("store: guard resolve keep: a live block holds the archived block's category and title")
 
 // keepVerdictArchive is 'keep' for a block the guard's LLM verdict archived
-// (guard_status archived_verdict, guard.ApplyVerdict): the
-// block is live again, active, with the person's trace (guard_resolution keep)
-// that the verdict pass never overrides. Its supersedes links count again, so
-// their targets are reconciled — in the lock order of a declaration: the
+// (guard_status archived_verdict, guard.ApplyVerdict): the block is live
+// again, active, with the person's trace (guard_resolution keep), by which the
+// guard never archives it again (issue #481). Its supersedes links count again,
+// so their targets are reconciled — in the lock order of a declaration: the
 // scope's supersedes lock exclusive first, then the block and its targets in
 // id order, then the statement and the reconcile. A cosine archive or a
 // person's (archived_dup) is not brought back here: found=false as before.

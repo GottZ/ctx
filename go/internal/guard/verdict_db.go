@@ -114,8 +114,8 @@ const verdictLinksShown = 8
 
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
 // checked types, $3 limit): flagged by the batch, not archived, a current
-// vector, never resolved by a person (guard-resolve's guard_resolution wins
-// for good), not inside a retry pause, and below VerdictAttemptsMax attempts.
+// vector, not left to a person (store.GuardVerdictPersonSQL), not inside a
+// retry pause, and below VerdictAttemptsMax attempts.
 //
 // They are two groups. The fresh ones no pass has tried yet, oldest flag
 // first; and the deferred ones, whose pause has ended, fewest tries first —
@@ -183,7 +183,7 @@ func verdictPendingQuery(cond string) string {
 		            AND embedding IS NOT NULL AND NOT embedding_stale` + cond + `
 		            AND scope = ANY($1::text[])
 		            AND type_name = ANY($2::text[])
-		            AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
+		            AND NOT ` + store.GuardVerdictPersonSQL("metadata") + `
 		            AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 		                      THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
 		            AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
@@ -582,11 +582,13 @@ func servingUnmoved(ctx context.Context, tx pgx.Tx, model string) error {
 var ErrVerdictStale = errors.New("guard: verdict stale")
 
 // verdictLockSQL re-reads the block under its lock: still waiting, the same
-// text as judged (VerdictState), never resolved by a person. SKIP LOCKED: the
-// pass waits for no row.
-const verdictLockSQL = `SELECT scope, type_name FROM context_blocks
+// text as judged (VerdictState), not left to a person
+// (store.GuardVerdictPersonSQL). It answers whether a person kept the block
+// (keptByPersonSQL), which then waits because its text was written since. SKIP
+// LOCKED: the pass waits for no row.
+var verdictLockSQL = `SELECT scope, type_name, metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep' FROM context_blocks
 	WHERE id = $1::uuid AND content_hash = $2 AND NOT is_archived AND guard_status = 'needs_review'
-	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
+	  AND NOT ` + store.GuardVerdictPersonSQL("metadata") + `
 	  AND title = $3 AND type_name = $4 AND scope = $5 AND category = $6 AND NOT embedding_stale
 	FOR NO KEY UPDATE SKIP LOCKED`
 
@@ -628,7 +630,10 @@ const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::te
 //     pair is then kept, with the verdict and not_archived "supersedes" in
 //     its record. Nor is N archived against a C that another block
 //     supersedes (not_archived "candidate_superseded", review C1 of #635,
-//     round 3), read with C's share lock;
+//     round 3), read with C's share lock. Nor is a block a person kept
+//     (issue #481): it waits because its text was written since, and a plan
+//     that would archive it puts it up for that person instead
+//     (applyVerdictReview, not_archived "kept");
 //   - otherwise: a pinned topical link N→C for each pair whose action is link
 //     — same scope and both types dream-linkable, the candidate held by a
 //     key-share lock taken without waiting (a candidate held otherwise loses
@@ -687,9 +692,10 @@ func ApplyVerdict(ctx context.Context, pool interface {
 			return fmt.Errorf("guard: apply verdict: lock context_blocks: %w", err)
 		}
 		var lockedScope, typeName string
+		var kept bool
 		b := plan.Block
 		if err := tx.QueryRow(ctx, verdictLockSQL, plan.BlockID, plan.ContentHash, b.Title, b.TypeName, b.Scope, b.Category).
-			Scan(&lockedScope, &typeName); err != nil {
+			Scan(&lockedScope, &typeName, &kept); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrVerdictStale
 			}
@@ -716,38 +722,58 @@ func ApplyVerdict(ctx context.Context, pool interface {
 				return fmt.Errorf("guard: apply verdict: candidate: %w", err)
 			}
 		}
-		// N is never archived against a C that counts as replaced (review C1
-		// of #635, round 3; F1 of its follow-up: by the query's definition,
-		// store.SupersededSQL, not the column alone): C "port 8080", D
-		// replaces C with 9090, N says 8080 again — the same text as C, and
-		// the only current statement of it. The pass judges no such
-		// candidate; this covers a C replaced while the model was asked.
-		if plan.Archive >= 0 && superseded[plan.Archive] {
-			plan = keepInstead(plan, "candidate_superseded")
+		done, err := writeVerdict(ctx, tx, set, plan, scope, typeName, superseded, kept)
+		if err != nil {
+			return err
 		}
-		if plan.Archive >= 0 {
-			done, err := applyVerdictArchive(ctx, tx, set, plan, typeName)
-			if err != nil {
-				return err
-			}
-			if archived = done; !done {
-				plan = keepInstead(plan, "supersedes")
-			}
-		}
-		if plan.Archive < 0 {
-			if err := applyVerdictKept(ctx, tx, set, plan, scope, typeName); err != nil {
-				return err
-			}
-		}
-		for _, p := range plan.Pairs {
-			if err := writeVerdictAudit(ctx, tx, plan.BlockID, p); err != nil {
-				return err
-			}
-		}
+		archived = done
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	return archived, nil
+}
+
+// writeVerdict is ApplyVerdict's write under its locks: superseded says of
+// each pair's candidate whether it counts as replaced, kept whether a person
+// kept N (verdictLockSQL).
+func writeVerdict(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string, superseded []bool, kept bool) (archived bool, err error) {
+	// N is never archived against a C that counts as replaced (review C1
+	// of #635, round 3; F1 of its follow-up: by the query's definition,
+	// store.SupersededSQL, not the column alone): C "port 8080", D
+	// replaces C with 9090, N says 8080 again — the same text as C, and
+	// the only current statement of it. The pass judges no such
+	// candidate; this covers a C replaced while the model was asked.
+	if plan.Archive >= 0 && superseded[plan.Archive] {
+		plan = keepInstead(plan, "candidate_superseded")
+	}
+	review := -1 // the pair whose archive a person's keep bars
+	if plan.Archive >= 0 && kept {
+		review, plan = plan.Archive, keepInstead(plan, "kept")
+	}
+	if plan.Archive >= 0 {
+		if archived, err = applyVerdictArchive(ctx, tx, set, plan, typeName); err != nil {
+			return false, err
+		}
+		if !archived {
+			plan = keepInstead(plan, "supersedes")
+		}
+	}
+	switch {
+	case review >= 0:
+		if err := applyVerdictReview(ctx, tx, set, plan, plan.Pairs[review], scope, typeName); err != nil {
+			return false, err
+		}
+	case plan.Archive < 0:
+		if err := applyVerdictKept(ctx, tx, set, plan, scope, typeName); err != nil {
+			return false, err
+		}
+	}
+	for _, p := range plan.Pairs {
+		if err := writeVerdictAudit(ctx, tx, plan.BlockID, p); err != nil {
+			return false, err
+		}
 	}
 	return archived, nil
 }
@@ -771,8 +797,8 @@ func lockVerdictScope(ctx context.Context, tx pgx.Tx, scope string, plan Verdict
 	return store.ShareSupersedesScope(ctx, tx, scope)
 }
 
-// planLinks reports whether a pair of plan has the link action: written by
-// applyVerdictKeep, also when an archive is barred (keepInstead).
+// planLinks reports whether a pair of plan has the link action: written when N
+// is kept, also when an archive is barred (keepInstead).
 func planLinks(plan VerdictPlan) bool {
 	for _, p := range plan.Pairs {
 		if p.Action == VerdictActionLink {
@@ -857,6 +883,34 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 	return true, nil
 }
 
+// applyVerdictReview leaves N, which a person kept before its text changed,
+// to a person: the pair p would archive it (issue #481). N stays needs_review
+// with the batch's flag time, by which the review queue ages it, and carries
+// p's verdict and candidate; with a verdict on its text no pass takes it
+// again (store.GuardVerdictPersonSQL), until its text is written again. N
+// stays live, so the links of the plan's other pairs are written, as for every
+// barred archive.
+func applyVerdictReview(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, p PairVerdict, scope, typeName string) error {
+	for _, other := range plan.Pairs {
+		if err := writeVerdictLink(ctx, tx, set, plan.BlockID, other, scope, typeName); err != nil {
+			return err
+		}
+	}
+	detail, err := json.Marshal(verdictDetail(p))
+	if err != nil {
+		return fmt.Errorf("guard: verdict detail: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET
+			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
+				'guard_similarity', $2::float8, 'guard_matched_id', $5::text,
+				'guard_verdict', `+verdictMetaSQL+`)
+		WHERE id = $1::uuid`,
+		plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail); err != nil {
+		return fmt.Errorf("guard: verdict review: %w", err)
+	}
+	return nil
+}
+
 // verdictLinkSQL writes the verdict's link ($1 N, $2 C, $3 scope, $4 the
 // confidence, $5 metadata): pinned, so a dream batch's replace sweep keeps
 // it. A link the pair already has stays as it is when it is someone's
@@ -918,8 +972,9 @@ func applyVerdictNotAsked(ctx context.Context, tx pgx.Tx, blockID string) error 
 	return nil
 }
 
-// applyVerdictKeep keeps N: links for the pairs that link, status clean.
-func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
+// writeVerdictLink writes the link N→C of a pair whose action is link
+// (verdictLinkSQL); any other pair writes none.
+func writeVerdictLink(ctx context.Context, tx pgx.Tx, set *blocktype.Set, blockID string, p PairVerdict, scope, typeName string) error {
 	linkable := func(name string) bool { p, ok := set.Resolve(name); return ok && p.Dream.Linkable }
 	// The link is a topical dream link, so N's type must allow that class
 	// (dream.link_classes; empty allows all), as for a link dream writes
@@ -929,6 +984,33 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 		p, ok := set.Resolve(name)
 		return ok && (len(p.Dream.LinkClasses) == 0 || slices.Contains(p.Dream.LinkClasses, "topical"))
 	}
+	if p.Action != VerdictActionLink || !linkable(typeName) || !topical(typeName) {
+		return nil
+	}
+	var cScope, cType string
+	err := tx.QueryRow(ctx, `SELECT scope, type_name FROM context_blocks WHERE id = $1::uuid AND NOT is_archived FOR KEY SHARE SKIP LOCKED`,
+		p.CandidateID).Scan(&cScope, &cType)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // gone, archived or held: the verdict stands, the link is not written
+	}
+	if err != nil {
+		return fmt.Errorf("guard: verdict link candidate: %w", err)
+	}
+	if cScope != scope || !linkable(cType) {
+		return nil
+	}
+	meta, err := json.Marshal(map[string]any{"origin": "guard-verdict", "guard_verdict": p.Verdict})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, verdictLinkSQL, blockID, p.CandidateID, scope, verdictLinkConfidence(p), meta); err != nil {
+		return fmt.Errorf("guard: verdict link: %w", err)
+	}
+	return nil
+}
+
+// applyVerdictKeep keeps N: links for the pairs that link, status clean.
+func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
 	verdict, action, candidate, source := VerdictDistinct, VerdictActionNone, "", VerdictSourceLLM
 	var summary PairVerdict
 	// A pair no model was asked about says nothing about the block: where a
@@ -941,27 +1023,8 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 		if (!judged || !p.NotAsked()) && (summary.Verdict == "" || verdictRank(p.Verdict) > verdictRank(summary.Verdict)) {
 			summary = p
 		}
-		if p.Action != VerdictActionLink || !linkable(typeName) || !topical(typeName) {
-			continue
-		}
-		var cScope, cType string
-		err := tx.QueryRow(ctx, `SELECT scope, type_name FROM context_blocks WHERE id = $1::uuid AND NOT is_archived FOR KEY SHARE SKIP LOCKED`,
-			p.CandidateID).Scan(&cScope, &cType)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue // gone, archived or held: the verdict stands, the link is not written
-		}
-		if err != nil {
-			return fmt.Errorf("guard: verdict link candidate: %w", err)
-		}
-		if cScope != scope || !linkable(cType) {
-			continue
-		}
-		meta, err := json.Marshal(map[string]any{"origin": "guard-verdict", "guard_verdict": p.Verdict})
-		if err != nil {
+		if err := writeVerdictLink(ctx, tx, set, plan.BlockID, p, scope, typeName); err != nil {
 			return err
-		}
-		if _, err := tx.Exec(ctx, verdictLinkSQL, plan.BlockID, p.CandidateID, scope, verdictLinkConfidence(p), meta); err != nil {
-			return fmt.Errorf("guard: verdict link: %w", err)
 		}
 	}
 	if summary.Verdict != "" {

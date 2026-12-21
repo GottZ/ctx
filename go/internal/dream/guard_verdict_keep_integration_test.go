@@ -1,0 +1,188 @@
+//go:build integration
+
+package dream
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// The LLM verdict and a person's keep (issue #481, and point 2 of #674): a
+// block a person kept is judged again once its text changed — the pass used
+// to skip every block with a guard_resolution for good, so it stayed
+// needs_review — and no verdict archives it.
+//
+//	go test -tags=integration ./internal/dream/ -run TestGuardVerdictKeep -count=1 -v
+
+// gvKeepChanged is gvSeed with N kept by a person and then written again with
+// content: N's new vector is C's, and the guard batch of the mode llm flags N
+// anew.
+func gvKeepChanged(t *testing.T, pool *pgxpool.Pool, content string) {
+	t.Helper()
+	gvSeed(t, pool)
+	gvKeep(t, pool, gvNew)
+	gvKeepWrite(t, pool, content)
+}
+
+// gvKeepWrite writes N's content (and a title, when one is given) through
+// the store, embeds it at C's vector and runs the guard batch.
+func gvKeepWrite(t *testing.T, pool *pgxpool.Pool, content string, title ...string) {
+	t.Helper()
+	ctx := context.Background()
+	data := store.UpdateBlockData{Content: &content}
+	if len(title) > 0 {
+		data.Title = &title[0]
+	}
+	if _, changed, err := store.UpdateBlock(ctx, pool, gvNew, data, []string{"private"}); err != nil || !changed {
+		t.Fatalf("update: changed %v err %v", changed, err)
+	}
+	if err := store.StoreEmbedding(ctx, pool, gvNew, "test-embed", gvVec(0)); err != nil {
+		t.Fatal(err)
+	}
+	gvR2Batch(t, pool)
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "needs_review" || n.verdict != "" {
+		t.Fatalf("N after the batch: %+v, want needs_review without a verdict", n)
+	}
+}
+
+// gvReview is what the guard wrote about N for the person: the candidate and
+// why the audit row of the pair says it was not archived.
+func gvReview(t *testing.T, pool *pgxpool.Pool) (matched, notArchived string) {
+	t.Helper()
+	if err := pool.QueryRow(context.Background(), `SELECT COALESCE(b.metadata->>'guard_matched_id', ''),
+			COALESCE((SELECT l.metadata->>'not_archived' FROM context_write_log l
+			           WHERE l.block_id = b.id AND l.decision LIKE 'verdict_%' AND l.metadata ? 'not_archived'
+			           ORDER BY l.created_at DESC LIMIT 1), '')
+		  FROM context_blocks b WHERE b.id = $1::uuid`, gvNew).Scan(&matched, &notArchived); err != nil {
+		t.Fatal(err)
+	}
+	return matched, notArchived
+}
+
+func TestGuardVerdictKeep_AnArchiveVerdictBecomesAReview(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvKeepChanged(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+	calls, _ := gvSeam(t, gvLetter("A"))
+	if stats, err := store.GetGuardStats(context.Background(), pool, []string{"private"}); err != nil || stats.VerdictWaiting != 1 {
+		t.Fatalf("guard-stats before the pass: %+v %v, want one block waiting for its verdict", stats, err)
+	}
+	st := gvRun(t, pool)
+	n := gvRead(t, pool, gvNew)
+	if n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame || n.action != guard.VerdictActionNone {
+		t.Fatalf("N judged same in both orders: %+v, want live, needs_review and the verdict on it (stats %+v, %d calls)", n, st, len(*calls))
+	}
+	if matched, why := gvReview(t, pool); matched != gvOld || why != "kept" {
+		t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, gvOld)
+	}
+	// Judged once: the next pass and a retry leave it to the person.
+	before := len(*calls)
+	if st := gvRun(t, pool); st.Picked != 0 || len(*calls) != before {
+		t.Errorf("the judged block was picked again: %+v", st)
+	}
+	if stats, err := store.GetGuardStats(context.Background(), pool, []string{"private"}); err != nil || stats.VerdictWaiting != 0 || stats.NeedsReview != 1 {
+		t.Errorf("guard-stats after the pass: %+v %v, want the block in review and none waiting", stats, err)
+	}
+	if b, err := store.GuardResolve(context.Background(), pool, gvNew, store.GuardResolutionRetry, []string{"private"}); err != nil || b != nil {
+		t.Errorf("retry took a block left to a person: %v %v", b, err)
+	}
+	// The next text is judged afresh, and a verdict that keeps N clears it.
+	gvKeepWrite(t, pool, "Etwas ganz anderes.")
+	gvSeam(t, gvLetter("F"))
+	gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "clean" || n.verdict != guard.VerdictDistinct {
+		t.Errorf("N judged distinct on its next text: %+v, want clean", n)
+	}
+}
+
+// The shortcut archives a pair whose texts are equal without asking a model;
+// it does not archive a kept block either.
+func TestGuardVerdictKeep_TheShortcutBecomesAReview(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	gvKeep(t, pool, gvNew)
+	// C's text, the title but for one more space.
+	gvKeepWrite(t, pool, "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", "Messung  Guard")
+	calls, _ := gvSeam(t, gvLetter("A"))
+	gvRun(t, pool)
+	n := gvRead(t, pool, gvNew)
+	if len(*calls) != 0 {
+		t.Fatalf("%d model calls, want the shortcut", len(*calls))
+	}
+	if n.archived || n.status != "needs_review" || n.verdict == "" || n.action != guard.VerdictActionNone {
+		t.Fatalf("N equal to C by its text: %+v, want live and needs_review with the shortcut's verdict", n)
+	}
+	if matched, why := gvReview(t, pool); matched != gvOld || why != "kept" {
+		t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, gvOld)
+	}
+}
+
+// A type in flag mode is never archived; the verdict flags it
+// possible_duplicate. A kept block of it stays needs_review.
+func TestGuardVerdictKeep_AFlagModeTypeStaysInReview(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		pool := testdb.SetupTestDB(t)
+		ctx := context.Background()
+		gvSeed(t, pool)
+		if keep {
+			gvKeep(t, pool, gvNew)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET type_name = 'issue', category = 'issue' WHERE id = ANY($1::uuid[])`, []string{gvOld, gvNew}); err != nil {
+			t.Fatal(err)
+		}
+		gvKeepWrite(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+		gvSeam(t, gvLetter("A"))
+		if _, err := RunGuardVerdicts(ctx, pool, newTestRouter(), blocktype.NewRegistry().Snapshot(), []string{"private"},
+			GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800}); err != nil {
+			t.Fatal(err)
+		}
+		want := "possible_duplicate"
+		if keep {
+			want = "needs_review"
+		}
+		if n := gvRead(t, pool, gvNew); n.archived || n.status != want || n.verdict != guard.VerdictSame {
+			t.Errorf("kept %v: %+v, want %s", keep, n, want)
+		}
+	}
+}
+
+// A kept block stays live after the barred archive, so an update the verdict
+// found for another candidate still gets its link.
+func TestGuardVerdictKeep_AReviewWritesTheOtherPairsLinks(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvSeed(t, pool)
+	third := gvVec(0)
+	third[1] = 0.2 // cosine 0.98 to N, behind C's 1
+	gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+	gvR2Batch(t, pool)
+	gvKeep(t, pool, gvNew, gvOther)
+	gvKeepWrite(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+	gvR2Seam(t, func(_ int, user string) (*llm.ChatResponse, error) {
+		if strings.Contains(user, "DRITTER Inhalt.") {
+			return gvLetter("A"), nil // same as the third
+		}
+		return gvLetter("C"), nil // an update of C
+	})
+	gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame {
+		t.Fatalf("N: %+v, want live and needs_review with the verdict same", n)
+	}
+	if matched, why := gvReview(t, pool); matched != gvOther || why != "kept" {
+		t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, gvOther)
+	}
+	var links int
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_dream_links WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND pinned`,
+		gvNew, gvOld).Scan(&links); err != nil || links != 1 {
+		t.Errorf("%d links to the block N updates (%v), want 1", links, err)
+	}
+}
