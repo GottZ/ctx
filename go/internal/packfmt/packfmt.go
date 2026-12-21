@@ -82,8 +82,7 @@ var (
 	// up to six digits that does not end in 0 (so 1.5 s has one form).
 	stampRe = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{0,5}[1-9])?Z$`)
 	// typeRe is the store's rule for a type name (blocktype.nameFormat).
-	typeRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}$`)
-	relationshipRe = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)
+	typeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}$`)
 	// classRe is the store's rule for a structural link class
 	// (blocktype: structural_link_classes).
 	classRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}$`)
@@ -95,9 +94,10 @@ const (
 	KindStructural = "structural"
 )
 
-// dreamRelationships are the relationship names of dream links. A structural
-// link may not carry one of them as its class: the store refuses that, because
-// a class filter could then not tell the two kinds apart.
+// dreamRelationships are the relationship names of dream links: the table
+// takes no other. A structural link may not carry one of them as its class:
+// the store refuses that, because a class filter could then not tell the two
+// kinds apart.
 var dreamRelationships = map[string]bool{
 	"topical": true, "factual": true, "causal": true, "recurrent": true, "supersedes": true,
 }
@@ -136,7 +136,8 @@ type Limits struct {
 	// one block file at a time. One value is held whole, though: a single
 	// string of pack.json or a single line of links.jsonl of real text takes
 	// several times its size in memory (measured about six and eight times),
-	// and only a bound limits that.
+	// and so does a block file (about three times its content, about seven
+	// times a single metadata line); only a bound limits that.
 	FileBytes int64
 }
 
@@ -233,8 +234,8 @@ type Manifest struct {
 // least one of them in the pack. A link whose other end is not in the pack
 // travels with it, so that a later pack bringing that block completes it.
 //
-// Kind names the table the link lives in, and every column of that table has
-// a key, so that a link exported and imported again is the same link. A dream
+// Kind names the table the link lives in, and every column of that table but
+// the scope, which the import chooses, has a key, so that a link exported and imported again is the same link. A dream
 // link is one per ordered pair; a structural link is one per ordered pair and
 // class, and Relationship is its class. What an importer does with Pinned or
 // Origin from a foreign pack is its own rule.
@@ -460,8 +461,10 @@ func readBlock(fsys fs.FS, name string, limit int64) (data []byte, tooLarge, nul
 	for err == nil && !tooLarge && !nul {
 		p := chunk
 		if limit > 0 {
-			if left := limit - int64(len(data)) + 1; int64(len(p)) > left {
-				p = p[:left]
+			// Compared before the one byte is added: at the largest bound
+			// the sum would overflow.
+			if left := limit - int64(len(data)); int64(len(p))-1 > left {
+				p = p[:left+1]
 			}
 		}
 		var n int
@@ -507,8 +510,10 @@ func (s *source) Read(p []byte) (int, error) {
 	// Never ask for more than the budget and the one byte that shows the
 	// file is longer.
 	if s.limit > 0 {
-		if left := s.limit - s.n + 1; int64(len(p)) > left {
-			p = p[:left]
+		// Compared before the one byte is added: at the largest bound the
+		// sum would overflow.
+		if left := s.limit - s.n; int64(len(p))-1 > left {
+			p = p[:left+1]
 		}
 	}
 	n, err := s.r.Read(p)
@@ -837,8 +842,8 @@ func validateManifest(man Manifest) []Finding {
 	if strings.TrimSpace(man.GeneratedBy) == "" {
 		add("generator_missing", "generated_by is empty")
 	}
-	if _, timeErr := time.Parse(time.RFC3339, man.GeneratedAt); timeErr != nil || !isoRe.MatchString(man.GeneratedAt) {
-		add("generated_at_invalid", fmt.Sprintf("%q, want RFC3339 UTC seconds (2026-12-11T16:00:00Z)", man.GeneratedAt))
+	if at, timeErr := time.Parse(time.RFC3339, man.GeneratedAt); timeErr != nil || !isoRe.MatchString(man.GeneratedAt) || at.Year() < 1 {
+		add("generated_at_invalid", fmt.Sprintf("%q, want RFC3339 UTC seconds in the years 0001 to 9999 (2026-12-11T16:00:00Z)", man.GeneratedAt))
 	}
 	if man.LinksSHA256 != "" && !hex64Re.MatchString(man.LinksSHA256) {
 		add("links_hash_invalid", fmt.Sprintf("%q is not a lowercase hex SHA-256", man.LinksSHA256))
@@ -1013,7 +1018,9 @@ func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIde
 		return "", out, fmt.Errorf("%s: %w", e.File, readErr)
 	}
 	if tooLarge {
-		return "", append(out, Finding{Code: "file_too_large", File: e.File,
+		// The block is in the pack and was not read: its id is the file's,
+		// so that a link to it is not reported as leading nowhere.
+		return stem, append(out, Finding{Code: "file_too_large", File: e.File,
 			Detail: fmt.Sprintf("more than the %d bytes this run reads of it", lim.FileBytes)}), nil
 	}
 	if nul {
@@ -1137,7 +1144,14 @@ func readLinks(f io.Reader, lim Limits, ids map[string]bool) (int, []Finding, st
 		if stop {
 			// No line of a link file holds such a byte, so nothing after it
 			// is worth the read: a sparse file ends here.
-			fault(lineNo, detail+" — the file is not read further")
+			// The line that ends the read is always written, past the cap
+			// too, and the count of the unlisted ones with it.
+			out = append(out, Finding{Code: "link_invalid", File: linksFile,
+				Detail: fmt.Sprintf("line %d: %s — the file is not read further", lineNo, detail)})
+			if faults > maxLinkFindings {
+				out = append(out, Finding{Code: "link_invalid", File: linksFile,
+					Detail: fmt.Sprintf("%d more lines with a fault are not listed", faults-maxLinkFindings)})
+			}
 			return count, out, "", src
 		}
 		if !terminated {
@@ -1235,6 +1249,15 @@ func parseLink(raw []byte) (Link, string) {
 	if !bytes.HasPrefix(raw, []byte("{")) || !bytes.HasSuffix(raw, []byte("}")) {
 		return link, "not a JSON object of a link: the line begins with { and ends with }"
 	}
+	// The line is text a person may read in a diff: like a block header it
+	// holds no raw C1 control, DEL or bidi character (the writer escapes
+	// them), and like metadata no escape of half a surrogate pair.
+	if r, bad := firstHeaderControl(string(raw)); bad {
+		return link, fmt.Sprintf("a raw control or bidi character U+%04X in the line — it is written as an escape", r)
+	}
+	if loneSurrogateEscape(raw) {
+		return link, "an escape of half a surrogate pair — it stands for no character"
+	}
 	if detail := keyFault(raw, linkKeys); detail != "" {
 		return link, detail
 	}
@@ -1291,8 +1314,6 @@ func structuralFault(link Link) string {
 func dreamFault(link Link) string {
 	unit := func(v *float64) bool { return v == nil || (*v >= 0 && *v <= 1) }
 	switch {
-	case !relationshipRe.MatchString(link.Relationship):
-		return fmt.Sprintf("relationship %q: want lowercase letters and underscores, at most 32", link.Relationship)
 	case link.Origin != nil:
 		return "origin belongs to a structural link"
 	case !unit(link.Confidence):
@@ -1301,10 +1322,49 @@ func dreamFault(link Link) string {
 		return fmt.Sprintf("raw_confidence %v is outside 0 to 1", *link.RawConfidence)
 	case link.DreamVersion != nil && (*link.DreamVersion < 0 || *link.DreamVersion > maxDreamVersion):
 		return fmt.Sprintf("dream_version %d is outside 0 to %d", *link.DreamVersion, maxDreamVersion)
-	case link.Rationale != nil && (strings.ContainsRune(*link.Rationale, 0) || strings.ContainsRune(*link.Rationale, utf8.RuneError)):
-		return "rationale carries NUL or U+FFFD"
+	case !dreamRelationships[link.Relationship]:
+		return fmt.Sprintf("relationship %q: a dream link is topical, factual, causal, recurrent or supersedes", link.Relationship)
+	case link.Rationale != nil && strings.ContainsRune(*link.Rationale, 0):
+		return "rationale carries NUL"
 	}
 	return ""
+}
+
+// loneSurrogateEscape reports a \uD800–\uDFFF escape in JSON text that is not
+// one half of a pair: a high one without a low one right behind it, or a low
+// one alone. A decoder reads it as U+FFFD, the character a text may also hold
+// for real, so it is told apart here, in the raw text. A literal U+FFFD
+// travels; this escape does not.
+func loneSurrogateEscape(raw []byte) bool {
+	unit := func(i int) (rune, bool) {
+		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		return rune(v), err == nil
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		r, isUnit := unit(i)
+		if !isUnit {
+			i++ // \\, \" and the other two-character escapes
+			continue
+		}
+		switch {
+		case r >= 0xd800 && r <= 0xdbff:
+			if low, ok := unit(i + 6); !ok || low < 0xdc00 || low > 0xdfff {
+				return true
+			}
+			i += 11
+		case r >= 0xdc00 && r <= 0xdfff:
+			return true
+		default:
+			i += 5
+		}
+	}
+	return false
 }
 
 // numericFits reports whether a JSON number is one PostgreSQL's numeric takes,
@@ -1351,6 +1411,9 @@ func metadataFault(raw []byte) string {
 		key    bool // an object: the next string is a key
 		seen   map[string]bool
 	}
+	if loneSurrogateEscape(raw) {
+		return "an escape of half a surrogate pair — it stands for no character and jsonb refuses it"
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -1364,8 +1427,8 @@ func metadataFault(raw []byte) string {
 			return "not valid JSON: " + err.Error()
 		}
 		if text, isString := tok.(string); isString {
-			if strings.ContainsRune(text, 0) || strings.ContainsRune(text, utf8.RuneError) {
-				return "a key or a string carries NUL or U+FFFD"
+			if strings.ContainsRune(text, 0) {
+				return "a key or a string carries NUL"
 			}
 			if top.object && top.key {
 				if top.seen[text] {

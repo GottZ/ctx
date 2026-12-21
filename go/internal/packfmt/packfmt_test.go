@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -423,6 +424,9 @@ func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
 		"parent: " + idOther + "\n", // like a link's other end, not in the pack
 		"metadata: {}\n",
 		"metadata:\n",
+		// A literal U+FFFD is text the store holds; a pair is a character; an
+		// escaped backslash before "ud800" is six characters of text.
+		"metadata: {\"a\":\"\ufffd\",\"b\":\"\\ufffd \\ud83e\\udded \\\\ud800\"}\n",
 		"created_at: 0001-01-01T00:00:00Z\nupdated_at: 9999-12-31T23:59:59.999999Z\n",
 		`metadata: {"a":0e999999,"b":-0.0E-9,"c":1e131071,"d":1e-16383,"e":12.5e+00000003,"f":123456789012345678901234567890}` + "\n",
 		`metadata: {"source":"docuware","file":"a: b.pdf","part":3,"project_id":"p","document_date":"2026-01-02","extraction_limits":{"pages":[1,2],"ok":true,"n":null},"source_separation":1.5e3,"text":"\u202e \\ \" ü"}` + "\n",
@@ -458,6 +462,9 @@ func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
 		{"metadata_nul", `metadata: {"a":"\u0000"}` + "\n", "metadata_invalid"},
 		{"metadata_nul_in_key", `metadata: {"a\u0000":1}` + "\n", "metadata_invalid"},
 		{"metadata_lone_surrogate", `metadata: {"a":"\udc00"}` + "\n", "metadata_invalid"},
+		{"metadata_lone_high", `metadata: {"a":"\uD83D"}` + "\n", "metadata_invalid"},
+		{"metadata_high_then_bmp", `metadata: {"a":"\ud83d\u0041"}` + "\n", "metadata_invalid"},
+		{"metadata_two_highs", `metadata: {"\ud83d\ud83d\udded":1}` + "\n", "metadata_invalid"},
 		{"metadata_guard_key", `metadata: {"guard_checked_at":"2026-01-02"}` + "\n", "metadata_invalid"},
 		{"metadata_guard_key_escaped", `metadata: {"gu\u0061rd_status":"clean"}` + "\n", "metadata_invalid"},
 		{"metadata_is_meta", `metadata: {"is_meta":true}` + "\n", "metadata_invalid"},
@@ -536,6 +543,8 @@ func TestVerifyManifestFields(t *testing.T) {
 		{"generator_missing", func(m *Manifest) { m.GeneratedBy = "" }, "generator_missing"},
 		{"generated_at_with_offset", func(m *Manifest) { m.GeneratedAt = "2026-12-11T17:00:00+01:00" }, "generated_at_invalid"},
 		{"generated_at_no_such_time", func(m *Manifest) { m.GeneratedAt = "2026-02-30T99:99:99Z" }, "generated_at_invalid"},
+		{"generated_at_year_zero", func(m *Manifest) { m.GeneratedAt = "0000-01-01T00:00:00Z" }, "generated_at_invalid"},
+		{"generated_at_year_one", func(m *Manifest) { m.GeneratedAt = "0001-01-01T00:00:00Z" }, ""},
 		{"generated_at_leap_day", func(m *Manifest) { m.GeneratedAt = "2028-02-29T23:59:59Z" }, ""},
 		{"no_blocks", func(m *Manifest) { m.Blocks = nil }, "blocks_empty"},
 		{"title_with_line_separator", func(m *Manifest) { m.Title = "a\u2028b" }, "manifest_text_invalid"},
@@ -978,6 +987,12 @@ func TestVerifyLinks(t *testing.T) {
 		"metadata_key_twice":      link(idA, idB, `,"metadata":{"a":{"b":1,"b":2}}`),
 		"metadata_nul":            link(idA, idB, `,"metadata":{"a":"x\u0000"}`),
 		"metadata_lone_surrogate": link(idA, idB, `,"metadata":{"a":"\ud800"}`),
+		"rationale_lone_low":      link(idA, idB, `,"rationale":"a\udc00"`),
+		"rationale_high_then_bmp": link(idA, idB, `,"rationale":"\ud83d\u0041"`),
+		"raw_c1_in_metadata":      structural(idA, idB, "references", `,"metadata":{"note":"a`+"\u0085"+`"}`),
+		"raw_bidi_in_metadata":    link(idA, idB, `,"metadata":{"note":"a`+"\u202e"+`"}`),
+		"raw_bidi_in_rationale":   link(idA, idB, `,"rationale":"a`+"\u2066"+`"`),
+		"dream_other_name":        `{"kind":"dream","source":"` + idA + `","target":"` + idB + `","relationship":"comment_of"}` + "\n",
 		"structural_class":        structural(idA, idB, "Duplicate_Of", ""),
 		"structural_dream_name":   structural(idA, idB, "supersedes", ""),
 		"structural_confidence":   structural(idA, idB, "references", `,"confidence":0.5`),
@@ -1012,7 +1027,7 @@ func TestVerifyLinks(t *testing.T) {
 		// A pair may carry a dream link and structural links of several
 		// classes: the keys of the two tables.
 		// Every column of the two tables has a key.
-		body := link(idA, idB, `,"confidence":0.5,"raw_confidence":0.75,"pinned":true,"rationale":"Zeile 1\nZeile 2","dream_version":3,"created_at":"2026-01-02T03:04:05.000001Z","metadata":{"model":"m","runs":[1,2],"note":{"a":null,"a2":"ü","guard_status":"nested"}}`) +
+		body := link(idA, idB, `,"confidence":0.5,"raw_confidence":0.75,"pinned":true,"rationale":"Zeile 1\nZeile 2 \ufffd `+"\ufffd"+` \ud83e\udded \\ud800 \u202e","dream_version":3,"created_at":"2026-01-02T03:04:05.000001Z","metadata":{"model":"m","runs":[1,2],"note":{"a":null,"a2":"ü `+"\ufffd"+`","guard_status":"nested"}}`) +
 			structural(idA, idB, "references", `,"origin":"system","created_at":"2026-01-02T03:04:05Z","metadata":{"issue":12}`) + structural(idA, idB, "duplicate-of", `,"origin":"forge-sync"`) +
 			structural(idB, idA, "references", "") + structural(idOther, idA, "references", "")
 		rep := verifyDir(t, with(body).write(t))
@@ -1039,6 +1054,42 @@ func TestVerifyLinks(t *testing.T) {
 				t.Errorf("%s: findings = %v, want the one that ends the read", name, rep.Findings)
 			}
 		}
+	})
+	t.Run("every_dream_relationship", func(t *testing.T) {
+		body := ""
+		for i, name := range []string{"topical", "factual", "causal", "recurrent", "supersedes"} {
+			other := fmt.Sprintf("0198c0de-0000-7000-8000-0000000001%02x", i)
+			body += strings.Replace(link(idA, other, ""), "topical", name, 1)
+		}
+		rep := verifyDir(t, with(body).write(t))
+		wantOnly(t, rep)
+		if rep.Links != 5 {
+			t.Fatalf("links = %d, want 5", rep.Links)
+		}
+	})
+	// Past the cap of listed faults the report still says that the read
+	// ended, and how many lines it did not list.
+	t.Run("the_read_ends_after_the_cap", func(t *testing.T) {
+		rep := verifyDir(t, with(strings.Repeat("\n", maxLinkFindings+7)+"\x00\n"+strings.Repeat("\n", 100)).write(t))
+		if len(rep.Findings) != maxLinkFindings+2 {
+			t.Fatalf("%d findings, want %d, the end of the read and the rest", len(rep.Findings), maxLinkFindings)
+		}
+		var ended, rest bool
+		for _, f := range rep.Findings {
+			ended = ended || strings.Contains(f.Detail, fmt.Sprintf("line %d: ", maxLinkFindings+8)) && strings.Contains(f.Detail, "not read further")
+			rest = rest || strings.HasPrefix(f.Detail, "7 more lines")
+		}
+		if !ended || !rest {
+			t.Fatalf("ended %v, rest %v in %v", ended, rest, rep.Findings)
+		}
+	})
+	// A link to a block that is over the bound is not reported as leading
+	// nowhere: the block is in the pack and was not read.
+	t.Run("a_link_to_a_block_over_the_bound", func(t *testing.T) {
+		f := with(link(idA, idB, ""))
+		f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", strings.Repeat("x", 64<<10))
+		rep := verifyDirWithin(t, f.write(t), Limits{FileBytes: 8 << 10})
+		wantOnly(t, rep, "file_too_large")
 	})
 	t.Run("sparse_file", func(t *testing.T) {
 		f := with("")
@@ -1133,13 +1184,25 @@ func (a *askRecorder) Read(p []byte) (int, error) {
 // the one byte that shows the file is longer.
 func TestSourceAsksForNoMoreThanItsBudget(t *testing.T) {
 	data := bytes.Repeat([]byte("x"), 1<<20)
-	for _, limit := range []int64{16, 4096, 1 << 20} {
+	for _, limit := range []int64{16, 4096, 1 << 20, math.MaxInt64 - 1, math.MaxInt64} {
 		rec := &askRecorder{r: bytes.NewReader(data)}
 		src := &source{r: rec, limit: limit}
 		n, _ := io.Copy(io.Discard, src)
 		wantLarge := limit < int64(len(data))
-		if src.tooLarge != wantLarge || n > limit || int64(rec.largest) > limit+1 {
+		if src.tooLarge != wantLarge || n > limit || int64(rec.largest)-1 > limit {
 			t.Errorf("limit %d: passed on %d bytes, largest read %d, tooLarge %v", limit, n, rec.largest, src.tooLarge)
 		}
+	}
+}
+
+// The largest bound a caller can name is a bound like any other: no sum with
+// it overflows, for pack.json, links.jsonl or a block file.
+func TestVerifyWithTheLargestBound(t *testing.T) {
+	f := twoBlocks()
+	links := link(idA, idB, "")
+	f.links = &links
+	dir := f.write(t)
+	for _, limit := range []int64{math.MaxInt64 - 1, math.MaxInt64} {
+		wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: limit}))
 	}
 }
