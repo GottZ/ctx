@@ -85,7 +85,10 @@ func CheckRunCountForTest() int64 {
 // case it waits for that check and returns its report, or the check failed
 // because ctx was cancelled, in which case the stored report stays. A caller
 // whose ctx ends while it waits returns an unchecked report with ctx's
-// error: it got no fresh answer. It is shared by cmd/ctxd's
+// error: it got no fresh answer. One whose ctx ends just as the check it
+// waits for stores its report can return that report instead: the stored
+// one, a fresh answer, as the caller that ran the check returns it whatever
+// its ctx says afterwards (#764). It is shared by cmd/ctxd's
 // schemaContractBoot (the boot-time first check), the periodic re-check
 // ticker, and — from W03-4 — the ?refresh=1 admin endpoint. It NEVER decides
 // enforce/warn boot behavior (design/03 §4.5's last bullet: "Re-Check
