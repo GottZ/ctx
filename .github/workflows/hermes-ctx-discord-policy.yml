@@ -163,7 +163,22 @@ jobs:
           DSP_CONTRACT_REQUIRED: "1"
         run: |
           echo "Hermes ${HERMES_REF} @ ${HERMES_SHA}"
-          "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs tests/contract --basetemp="$RUNNER_TEMP/pytest-contract"
+          mkdir -p "$CONTRACT_OUT/compat-$HERMES_REF"
+          "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs tests/contract --basetemp="$RUNNER_TEMP/pytest-contract" \
+            --junitxml="$CONTRACT_OUT/compat-$HERMES_REF/junit.xml"
+
+      # The daily run counts a skipped contract test as a finding (it checked nothing on that ref), pytest does not:
+      # counted here too, so that a test that skips on a current Hermes turns the pull request red, not the night
+      # after it. Not on the oldest supported release, which the daily run does not test: features that later left
+      # Hermes' core are still part of it, and the tests of that skip there.
+      - name: Findings as the daily run counts them
+        if: ${{ matrix.ref != 'v0.23.2' }}
+        env:
+          HERMES_REF: ${{ matrix.ref }}
+        run: |
+          python3 ci/compat_report.py summarize "$GITHUB_WORKSPACE/contract-out" --expect "$HERMES_REF" \
+            --out "$RUNNER_TEMP/report.json"
+          python3 ci/compat_report.py verdict "$RUNNER_TEMP/report.json"
 
       - name: Upload contract reports
         if: ${{ always() }}
