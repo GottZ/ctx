@@ -41,10 +41,13 @@ func addStreamed(l LimitReservation, runes int) {
 // afterwards, so the writer, which runs on the shutdown's goroutine, reads
 // nothing the handler still writes but the request's archive call id, which
 // it reads under a's lock (metadata.call_id, #680): the call the request's
-// first wire call built, the id of every archive row of the request. A request the shutdown settles before any
-// wire call carries none, and makes none afterwards: the gateway's lifecycle
-// ends before the HTTP drain, and each route ends its run with it and checks
-// it again right before every dial (syncLifecycle). Without a call
+// first wire call built, the id of every archive row of the request. It is
+// the id as it stands when the settle runs: a request the shutdown settles
+// before any wire call carries none. As a rule it makes none afterwards: the
+// gateway's lifecycle ends before the HTTP drain, and each route ends its run
+// with it and checks it again right before every dial (syncLifecycle). A
+// handler that passed that check just before the settle can still build a
+// call, which this row then does not name. Without a call
 // (recording off, a consumer that does not record, a refusal of the
 // archive) the row carries none either.
 func registerForcedRow(l LimitReservation, record func(llmlog.GatewayRow), build func() llmlog.GatewayRow, required string,
