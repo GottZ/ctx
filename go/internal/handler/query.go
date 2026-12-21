@@ -1703,6 +1703,15 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		// A question the synthesis prompt cannot hold beside the rest of it
+		// gets a message of its own instead of the generic one (#745). The
+		// 200 is committed on this path (commit above), so the client reads
+		// success:false and the message; the 400 does not travel, as the 429
+		// and 503 above do not.
+		if errors.Is(err, llm.ErrQuestionOverBudget) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "Query too long for synthesis"})
+			return
+		}
 		// In heartbeat mode the 200 is already committed -> success:false in body.
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "synthesis failed"})
 		return

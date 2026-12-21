@@ -42,6 +42,23 @@ type linksInput struct {
 	Candidates []blockJSON `json:"candidates"`
 }
 
+// blocks sind Quelle und Kandidaten des Falls, wie der Prompt-Bau sie nimmt.
+func (in linksInput) blocks() (dream.BlockInfo, []dream.BlockInfo, error) {
+	source, err := in.Source.toBlockInfo()
+	if err != nil {
+		return dream.BlockInfo{}, nil, fmt.Errorf("source: %w", err)
+	}
+	candidates := make([]dream.BlockInfo, 0, len(in.Candidates))
+	for i, cand := range in.Candidates {
+		bi, err := cand.toBlockInfo()
+		if err != nil {
+			return dream.BlockInfo{}, nil, fmt.Errorf("candidate %d: %w", i, err)
+		}
+		candidates = append(candidates, bi)
+	}
+	return source, candidates, nil
+}
+
 type linksGold struct {
 	Links []struct {
 		TargetID string `json:"target_id"`
@@ -57,20 +74,12 @@ func axisLinks() axisDef {
 			if err := decodeInto(c.Input, &in, "links input", c.ID); err != nil {
 				return nil, err
 			}
-			source, err := in.Source.toBlockInfo()
+			source, candidates, err := in.blocks()
 			if err != nil {
-				return nil, fmt.Errorf("goldbench: links %s: source: %w", c.ID, err)
-			}
-			candidates := make([]dream.BlockInfo, 0, len(in.Candidates))
-			for i, cand := range in.Candidates {
-				bi, err := cand.toBlockInfo()
-				if err != nil {
-					return nil, fmt.Errorf("goldbench: links %s: candidate %d: %w", c.ID, i, err)
-				}
-				candidates = append(candidates, bi)
+				return nil, fmt.Errorf("goldbench: links %s: %w", c.ID, err)
 			}
 			system, user := dream.BenchBuildEvalPrompt(source, candidates)
-			if dream.BenchEvalShown(user) == 0 {
+			if dream.BenchEvalShown(source, candidates) == 0 {
 				// Die Produktion ruft nichts auf, wenn der Prompt keinen
 				// Kandidaten zeigt (Quelle über dem Budget oder kein Kandidat
 				// daneben, ErrEvalNoRoom, #733): kein Request, scoreLinks
@@ -158,15 +167,19 @@ func scoreLinks(runs []caseRun) (AxisResult, []CaseScore) {
 // zeigte: die ersten dream.BenchEvalShown Kandidaten der Eingabe, wie der
 // Antwortfilter der Produktion sie zulässt. Links zu gezeigten Kandidaten
 // bleiben, wie sie sind. Ein Lauf ohne gebauten Request (eine Antwort, die
-// ein Test von Hand einsetzt) wird ungefiltert gewertet: ohne Request ist
-// nicht bekannt, was ein Prompt gezeigt hätte.
+// ein Test von Hand einsetzt) wird ungefiltert gewertet: ohne Request gab es
+// keinen Prompt, dessen Antwortfilter gälte.
 func shownLinks(r caseRun, links []dream.Link) []dream.Link {
 	if len(r.reqs) == 0 {
 		return links
 	}
 	var in linksInput
 	_ = json.Unmarshal(r.c.Input, &in)
-	shown := min(dream.BenchEvalShown(r.reqs[0].User), len(in.Candidates))
+	source, candidates, err := in.blocks()
+	if err != nil {
+		return links // unerreichbar: der Bau las dieselbe Eingabe ohne Fehler
+	}
+	shown := dream.BenchEvalShown(source, candidates)
 	ids := make(map[string]bool, shown)
 	for _, c := range in.Candidates[:shown] {
 		ids[c.ID] = true

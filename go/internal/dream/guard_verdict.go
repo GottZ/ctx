@@ -671,11 +671,12 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	stampDecision(entry, d, guardVerdictCodes)
 	entry.Metadata["thought"] = resp.Thought
-	a := verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, nWhole: nWhole, backend: backendName(served)}
-	if served != nil {
-		a.model = served.Model
-	}
-	return a, nil
+	// The model is the one the call's llmlog row records (applyChainTelemetry):
+	// the row's model for the dream role, or the model an OpenRouter fallback
+	// answered with. Backend.Model is empty on a row whose model comes from
+	// model_map, and the archive condition compared nothing then (#674).
+	return verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, nWhole: nWhole,
+		backend: backendName(served), model: entry.Model}, nil
 }
 
 // letterDecision reads the answer from the text, for a wire without logprobs

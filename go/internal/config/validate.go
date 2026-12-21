@@ -518,7 +518,7 @@ const (
 //
 // It charges what the budget pass of events.distillBuildPromptWith charges,
 // not the row text alone (#733). Until then it charged rows x max_row_runes
-// plus promptguard.RuleReserve (400) for a system part that renders 2 062
+// plus a rule reserve of 400 runes for a system part that renders 2 062
 // runes and markup it did not count, and accepted max_row_runes up to 4 720 at
 // rows_per_call 5, where a batch of prose is cut from 4 263 on.
 //
@@ -551,7 +551,9 @@ const (
 // distill.rows_per_call alone left a stored override of max_row_runes
 // unattributable, and Build then withdrew every DB override of the
 // generation. That matters since #733: a max_row_runes the earlier
-// arithmetic accepted (4 189 to 4 720 at 5 rows) is refused now.
+// arithmetic accepted (4 189 to 4 720 at 5 rows) is refused now. With both
+// keys overridden, Build withdraws the one that breaks the budget alone, and
+// both only when each holds alone and their pair does not (failsAlone).
 func validateDistillBudget(d *DistillConfig) []Issue {
 	if d.RowsPerCall < 1 || d.MaxRowRunes < 1 {
 		return nil // the range check below owns this shape; no product to take

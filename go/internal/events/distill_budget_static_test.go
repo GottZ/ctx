@@ -15,7 +15,7 @@ import (
 )
 
 // Issue #733, the static budget check of distill (V24 in config). It charged
-// rows_per_call x max_row_runes plus promptguard.RuleReserve (400), while the
+// rows_per_call x max_row_runes plus a rule reserve of 400 runes, while the
 // budget pass of distillBuildPromptWith charges the whole system prompt (body
 // and rule, 2 062 runes; 2 272 for the variant source-language), each chunk's
 // markup and Assemble's separator. So V24 accepted max_row_runes up to 4 720 at
@@ -94,9 +94,8 @@ func v24Largest(accepts func(int) bool) int {
 }
 
 // TestDistillBudgetReservesCoverTheRendering holds V24's two reserves to what
-// distillBuildPromptWith renders, the way TestRuleReserveCoversRule holds
-// promptguard.RuleReserve to Rule. It goes red the day the body, a variant
-// (a new one included) or the markup of a chunk grows past its reserve.
+// distillBuildPromptWith renders. It goes red the day the body, a variant (a
+// new one included) or the markup of a chunk grows past its reserve.
 //
 // The system part is read off the rendering of the body and of every variant.
 // The markup is read off a rendered chunk at its widest: the largest part

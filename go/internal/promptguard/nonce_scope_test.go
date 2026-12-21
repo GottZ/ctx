@@ -48,6 +48,7 @@ var nonceScopes = map[string]string{
 	"goldbench.axisClusterLabel":      "bench: one case",
 	"goldbench.axisLinksDecide":       "bench: one case = one decide series, as production sends it",
 	"goldbench.axisRecurrenceDecide":  "bench: one case",
+	"dream.BenchEvalShown":            "bench: one prompt build that is counted, never sent (#745)",
 }
 
 // takesNonce are the builders that must NOT draw a nonce: they render one

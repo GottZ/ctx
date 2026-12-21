@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -946,6 +947,14 @@ func chainWindows(chain []backends.Backend) []int {
 	return out
 }
 
+// ErrQuestionOverBudget is a synthesis refused because of its question: the
+// prompt does not fit its budget with the question and fits without it, so
+// the question alone outgrows the room the rest of the prompt leaves (#745).
+// It wraps promptguard.ErrRuleOverBudget. A prompt that does not fit even
+// without its question (a window smaller than the system prompt) is that
+// error alone.
+var ErrQuestionOverBudget = errors.New("the question does not fit the synthesis prompt budget")
+
 // fitSourcesToBudget shortens the source set until the prompt fits the budget
 // and returns the kept sources unchanged and, by index, the runes of content
 // the pass's cut keeps before the marker (noBudgetRoom where it did not
@@ -977,7 +986,8 @@ func chainWindows(chain []backends.Backend) []int {
 // The question is not shortened. Before #733 Assemble could shorten it on a
 // budget the system prompt and the question alone outgrew, while the builder
 // rendered it whole: a prompt over its budget. Now that case is
-// ErrRuleOverBudget, as for the system prompt.
+// ErrRuleOverBudget, as for the system prompt; Synthesize tells the question
+// as its cause apart (ErrQuestionOverBudget).
 //
 // sourceCut is the per-source cut the builder applies (SourceRuneCap), so a
 // source the pass leaves alone is charged at exactly what it renders, and a
@@ -1265,6 +1275,10 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	}
 	def, budgetErr := fit(synthesisVariant{body: body})
 	if budgetErr != nil {
+		if errors.Is(budgetErr, promptguard.ErrRuleOverBudget) &&
+			synthesisFixedRunes(synthesisVariant{body: body}, nonce, now, "", llmSources, temporalDates) <= budget {
+			budgetErr = fmt.Errorf("%w: %w", ErrQuestionOverBudget, budgetErr)
+		}
 		return nil, fmt.Errorf("llm: synthesize: %w", budgetErr)
 	}
 	// Step 8c: the variants a row of THIS chain picks (synthesisRenderings).

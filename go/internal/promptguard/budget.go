@@ -124,9 +124,9 @@ const (
 	// covers the compiled defaults, V24 (config/validate.go) refuses a settings
 	// write that would outgrow this number. They charge the system prompt and
 	// the markup of a chunk as config.DistillSystemReserve and
-	// config.DistillChunkMarkupReserve, not as RuleReserve: the system part is
-	// the extraction body plus the rule, rendered in internal/events, whose
-	// tests hold both reserves to the rendering.
+	// config.DistillChunkMarkupReserve: the system part is the extraction body
+	// plus the rule, rendered in internal/events, whose tests hold both
+	// reserves to the rendering.
 	//
 	// Derived, not set. 24 000 runes ≈ 13 333 prompt tokens at the pessimistic
 	// 9/5 ratio above; at the default cap (4 000) and batch size (5) the
@@ -158,12 +158,8 @@ const (
 // fail OPEN, which is the one direction this guard must never take.
 const PipelineDistill = "distill-insights"
 
-// Reserves the budget gate charges for the two non-item parts of a prompt.
+// Reserve the budget gate charges for a non-item part of a prompt.
 const (
-	// RuleReserve is the rune cost of the nonce-bound security sentence
-	// (Rule), rounded up. Measured, not estimated — pinned by
-	// TestRuleReserveCoversRule.
-	RuleReserve = 400
 	// QuestionReserve is what the gate charges for the caller's question. The
 	// query path does NOT cap the question text, so this is a policy number,
 	// not a derived one: a question longer than this is itself the drift the

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/promptguard"
 )
 
@@ -167,7 +166,7 @@ func TestLinksAxisScoresOnlyTheCandidatesThePromptShows(t *testing.T) {
 		if err != nil || len(reqs) != 1 {
 			t.Fatalf("%s: %d requests, err %v; want one", tc.name, len(reqs), err)
 		}
-		if shown := dream.BenchEvalShown(reqs[0].User); shown == 0 || shown >= n {
+		if shown := strings.Count(reqs[0].User, `<block id="`); shown == 0 || shown >= n {
 			t.Fatalf("%s: premise: the prompt shows %d of %d candidates; want a prefix", tc.name, shown, n)
 		}
 		out := fmt.Sprintf(`[{"target_id": %q, "type": "topical", "confidence": 0.9}]`, linksBudgetID(tc.target))

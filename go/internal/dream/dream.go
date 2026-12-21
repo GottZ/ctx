@@ -455,21 +455,22 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 		if errors.Is(err, dispatch.ErrPreempted) {
 			slog.Info("dream: evaluation preempted by interactive demand — transient cooldown, no back-off advance",
 				"block_id", block.ID)
-		} else if errors.Is(err, ErrOutputCapHit) {
+		} else if evalEndsInert(err) {
 			// The answer was truncated at the output cap AND again on the
 			// bounded retry at r.CapRetryFactor times the resolved cap
 			// (evaluateRelationships escalates only after the retry was
-			// actually spent). The transient path is the wrong home for that:
-			// it has no attempt counter, so the block would re-burn one eval
-			// call every five minutes on a prompt that will not fit. Book it
-			// as a completed-but-inert eval instead — dream_eval_count + 1,
+			// actually spent), or the prompt has no room for a candidate
+			// (ErrEvalNoRoom, no call made). The transient path is the wrong
+			// home for either: it has no attempt counter, so the block would
+			// come back every five minutes to a prompt that will not fit. Book
+			// it as a completed-but-inert eval instead — dream_eval_count + 1,
 			// dream_last_inert, InertOffset on the back-off curve — the same
 			// booking a "nothing relates" verdict gets. The block is not
-			// abandoned: it re-dreams later on the curve, and after the cap or
-			// the factor is raised the next cycle links it normally.
-			slog.Warn("dream: eval hit the output cap twice — booking a completed-but-inert eval",
-				"block_id", block.ID, "num_predict", opts.NumPredict, "factor", r.CapRetryFactor)
-			_ = SetDreamCooldown(ctx, pool, block.ID, true /* inert: cap hit twice */, backoff)
+			// abandoned: it re-dreams later on the curve, and after the cap,
+			// the factor or the budget is raised the next cycle links it
+			// normally.
+			logInertEval(err, block.ID, opts, r)
+			_ = SetDreamCooldown(ctx, pool, block.ID, true /* inert: cap hit twice, or no room */, backoff)
 			return 0, err
 		} else {
 			slog.Warn("dream: evaluation failed", "block_id", block.ID, "error", err)
@@ -580,6 +581,27 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	)
 
 	return written, nil
+}
+
+// evalEndsInert reports an evaluation that ended without an answer a retry in
+// five minutes could change: its answer was cut at the output cap twice
+// (ErrOutputCapHit), or its prompt has no room for a candidate and no call
+// was made (ErrEvalNoRoom, #745). RunDreamCycle books both as a
+// completed-but-inert eval instead of the transient cooldown.
+func evalEndsInert(err error) bool {
+	return errors.Is(err, ErrOutputCapHit) || errors.Is(err, ErrEvalNoRoom)
+}
+
+// logInertEval is the WARN line of an evaluation evalEndsInert books.
+func logInertEval(err error, blockID string, opts llm.Options, r *Router) {
+	if errors.Is(err, ErrEvalNoRoom) {
+		// buildEvalRequest logged the sizes already.
+		slog.Warn("dream: eval prompt has no room for a candidate — booking a completed-but-inert eval",
+			"block_id", blockID)
+		return
+	}
+	slog.Warn("dream: eval hit the output cap twice — booking a completed-but-inert eval",
+		"block_id", blockID, "num_predict", opts.NumPredict, "factor", r.CapRetryFactor)
 }
 
 // PromoteToCanonical upgrades a block to 'canonical' if it meets all criteria:

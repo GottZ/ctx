@@ -144,13 +144,14 @@ const (
 	// the wording the model was tuned on is unchanged; only its POSITION moves
 	// (inside the block, where foreign text belongs).
 	classifyTitleLabel = "Titel: "
-
-	// classifyMinContentRunes is the least content a block the budget cuts
-	// keeps before the marker; below it the audit is not asked
-	// (ErrClassifyNoRoom). The floor the synthesis pass keeps, marker
-	// included (minSourceContentRunes).
-	classifyMinContentRunes = minSourceContentRunes - len(classifyTruncSuffix)
 )
+
+// classifyMinContentRunes is the least content a block the budget cuts keeps
+// before the marker; below it the audit is not asked (ErrClassifyNoRoom). The
+// floor the synthesis pass keeps, marker included (minSourceContentRunes):
+// the marker counted in runes, as the floor is (#745), not in bytes, which
+// gives the same number only while the marker is ASCII.
+var classifyMinContentRunes = minSourceContentRunes - utf8.RuneCountInString(classifyTruncSuffix)
 
 // buildClassifyUser assembles the user message for one audit question.
 //

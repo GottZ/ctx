@@ -1,11 +1,14 @@
 package dream
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -168,6 +171,37 @@ func TestDreamEvalNoRoomIsErrEvalNoRoom(t *testing.T) {
 	}
 	if _, err := buildEvalRequest(tight, cands, 0); !errors.Is(err, ErrEvalNoRoom) {
 		t.Errorf("no candidate fits: %v, want ErrEvalNoRoom", err)
+	}
+}
+
+// TestEvalNoRoomEndsInert: an evaluation without room for a candidate makes
+// no call and cannot change in five minutes, so RunDreamCycle books it like a
+// second cap hit, a completed-but-inert eval on the back-off curve, and not
+// the transient cooldown (#745). The error is the one evaluateRelationships
+// returns for a source over the budget; no block of the store gets there
+// (TestDreamEvalNoRoomIsErrEvalNoRoom), so the cycle itself cannot be driven
+// to it. Base: only ErrOutputCapHit was booked inert, a block without room
+// came back every five minutes.
+func TestEvalNoRoomEndsInert(t *testing.T) {
+	over := budgetBlock(0, budgetKinds["quote"], 1)
+	over.Category = budgetText(budgetKinds["quote"], promptguard.BudgetDreamEval/6+1)
+	_, _, err := evaluateRelationships(context.Background(), nil, newTestRouter(), llm.Options{}, over,
+		budgetCandidates(budgetKinds["prose"], 1), 0)
+	if !errors.Is(err, ErrEvalNoRoom) {
+		t.Fatalf("premise: %v, want ErrEvalNoRoom", err)
+	}
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{err, true},
+		{fmt.Errorf("%w: %w", ErrOutputCapHit, errEmptyCutAnswer), true},
+		{errors.New("dream: evaluate: timeout"), false},
+		{fmt.Errorf("dream: evaluate: %w", dispatch.ErrPreempted), false},
+	} {
+		if got := evalEndsInert(tc.err); got != tc.want {
+			t.Errorf("evalEndsInert(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }
 
