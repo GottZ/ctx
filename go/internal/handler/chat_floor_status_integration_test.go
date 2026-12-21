@@ -295,3 +295,98 @@ func TestWebChatStatusLineSignals(t *testing.T) {
 		}
 	})
 }
+
+// A block a stored tool result showed is moved since to a scope the session
+// does not read: within tfr through POST /api/manage by a key that writes
+// both scopes, then to the default tenant's private (by SQL, the way of an
+// operator; no key of tfr writes it). floor_check, and with it the turn's
+// metadata.history_floor and its WARN line, names no scope outside the
+// session's read scopes: such a block counts as gone and takes every read
+// scope (finding L1 of the check of #789).
+//
+// RED on 1de29ac4: the detail names tfr:x, then private.
+func TestWebChatFloorCheckNamesOnlyTheSessionsReadScopes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := tfrSetup(t)
+	ctx := context.Background()
+	const title = "wcs moved block"
+	id := f.block(t, tfrFirst, title)
+	reader := f.key(t, "wcs-moved-reader", tfrFirst, nil, f.tenant, auth.RoleMember)
+	if strings.Join(reader.ReadScopes, ",") != tfrFirst {
+		t.Fatalf("premise: the reader reads %v, want %s alone", reader.ReadScopes, tfrFirst)
+	}
+	cs := f.wcsStore(backends.SensPublic, 0, nil)
+	llm := newChatLLM(t, id)
+	h := wcsHandler(t, f, cs, wcsRow("p", llm, backends.TrustPublic, 2), wcsRow("n", llm, backends.TrustNonPersonal, 1))
+	first := wcsTurn(t, h, reader, "")
+	sess := wcsEvents(t, first, "session")
+	if len(sess) != 1 || !llm.got("body of "+title) {
+		t.Fatalf("premise: the first turn did not send the tool result of %q:\n%s", title, first)
+	}
+	sid := sess[0]["session_id"].(string)
+
+	// Each read on a fresh configuration store: the floor rows are written
+	// through another one, and a store keeps a tenant generation it built
+	// until its own write invalidates it.
+	check := func(step string, want chat.FloorCheck) {
+		t.Helper()
+		got := wcsGet(t, wcsHandler(t, f, f.wcsStore(backends.SensPublic, 0, nil)), reader, sid, "").FloorCheck
+		for _, s := range got.Scopes {
+			if !contains(reader.ReadScopes, s) {
+				t.Errorf("%s: floor_check names %q, a scope the session does not read (%v)", step, s, reader.ReadScopes)
+			}
+		}
+		want.Route = backends.SensPublic
+		if got.State != want.State || got.Results != want.Results || got.Floor != want.Floor || got.Route != want.Route ||
+			strings.Join(got.Scopes, ",") != strings.Join(want.Scopes, ",") {
+			t.Errorf("%s: floor check %+v, want %+v", step, *got, want)
+		}
+	}
+
+	// Within tfr: a key of home tfr:a that also writes tfr:x moves the block.
+	mover := f.key(t, "wcs-mover", tfrFirst, []string{tfrFloored}, f.tenant, auth.RoleMember)
+	mover.WriteScopes = []string{tfrFloored}
+	raw, _ := json.Marshal(map[string]any{"action": "update", "id": id, "data": map[string]any{"scope": tfrFloored}})
+	req := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(string(raw))).
+		WithContext(context.WithValue(context.Background(), authResultKey, mover))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	NewManageHandler(f.pool, nil, nil, backends.NewPool(f.pool, nil), nil, nil, nil, f.reg).HandleManage(rec, req)
+	var scope string
+	if err := f.pool.QueryRow(ctx, `SELECT scope FROM context_blocks WHERE id = $1::uuid`, id).Scan(&scope); err != nil || scope != tfrFloored {
+		t.Fatalf("premise: the move answered %d %s, the block is in %q (%v), want %s", rec.Code, rec.Body.String(), scope, err, tfrFloored)
+	}
+
+	// tfr:x floored, tfr:a not: the moved block takes tfr:a, which has no floor.
+	f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensInternal)}, tfrHome)
+	check("moved to tfr:x, floored", chat.FloorCheck{State: chat.FloorOK})
+	// tfr:a floored as well: the result counts with tfr:a, the read scope.
+	f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensInternal), tfrFirst: string(backends.SensInternal)}, tfrHome)
+	check("moved to tfr:x, tfr:a floored", chat.FloorCheck{State: chat.FloorBelow, Results: 1, Floor: backends.SensInternal, Scopes: []string{tfrFirst}})
+
+	// Out of the tenant: the default tenant's private, floored there.
+	if _, err := f.pool.Exec(ctx, `UPDATE context_blocks SET scope = 'private' WHERE id = $1::uuid`, id); err != nil {
+		t.Fatal(err)
+	}
+	f.setFloor(t, f.defAdm, map[string]string{"private": string(backends.SensPersonal)}, "private")
+	check("moved to private", chat.FloorCheck{State: chat.FloorBelow, Results: 1, Floor: backends.SensInternal, Scopes: []string{tfrFirst}})
+
+	// The turn's llmlog rows carry the same check.
+	llm2 := newChatLLM(t, id)
+	cs2 := f.wcsStore(backends.SensPublic, 0, nil)
+	wcsTurn(t, wcsHandler(t, f, cs2, wcsRow("p", llm2, backends.TrustPublic, 2), wcsRow("n", llm2, backends.TrustNonPersonal, 1)), reader, sid)
+	if err := llmlog.Settle(ctx, f.pool); err != nil {
+		t.Fatal(err)
+	}
+	var marked, foreign int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE metadata ? 'history_floor'),
+		count(*) FILTER (WHERE metadata ? 'history_floor' AND metadata->'history_floor'->'scopes' IS DISTINCT FROM $2::jsonb)
+		FROM context_llm_log WHERE pipeline = 'web-chat' AND metadata->>'session_id' = $1`, sid, `["`+tfrFirst+`"]`).Scan(&marked, &foreign); err != nil {
+		t.Fatal(err)
+	}
+	if marked == 0 || foreign != 0 {
+		t.Errorf("llmlog rows of the turn after the move: %d marked, %d of them with scopes other than [%s]", marked, foreign, tfrFirst)
+	}
+}

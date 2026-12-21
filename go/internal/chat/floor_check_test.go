@@ -22,8 +22,9 @@ func TestCheckFloorCountsTheResultsSentBelowTodaysFloor(t *testing.T) {
 		idB = "01900000-0000-7000-8000-00000000000b" // scope s2
 		idC = "01900000-0000-7000-8000-00000000000c" // gone
 		idD = "01900000-0000-7000-8000-00000000000d" // scope s0, no floor
+		idE = "01900000-0000-7000-8000-00000000000e" // moved since to sx, a scope the session does not read
 	)
-	scopeOf := map[string]string{idA: "s1", idB: "s2", idD: "s0"}
+	scopeOf := map[string]string{idA: "s1", idB: "s2", idD: "s0", idE: "sx"}
 	var scopesErr error
 	orig := blockScopes
 	blockScopes = func(_ context.Context, _ *pgxpool.Pool, ids []string) (map[string]string, error) {
@@ -40,7 +41,8 @@ func TestCheckFloorCountsTheResultsSentBelowTodaysFloor(t *testing.T) {
 	}
 	t.Cleanup(func() { blockScopes = orig })
 
-	floor := map[string]backends.Sensitivity{"s1": backends.SensInternal, "s2": backends.SensPersonal, "s3": backends.SensCredentials}
+	floor := map[string]backends.Sensitivity{"s1": backends.SensInternal, "s2": backends.SensPersonal, "s3": backends.SensCredentials,
+		"sx": backends.SensCredentials}
 	apply := func(s backends.Sensitivity, scope string) backends.Sensitivity {
 		if f, ok := floor[scope]; ok {
 			return backends.MaxSensitivity(s, f)
@@ -113,6 +115,40 @@ func TestCheckFloorCountsTheResultsSentBelowTodaysFloor(t *testing.T) {
 			t.Fatalf("the check changed a stored level: %+v", s)
 		}
 	}
+
+	// A block a stored result showed, moved since to a scope the session does
+	// not read (by a key that writes both), counts as gone: it takes every
+	// read scope. The check names no scope outside readScopes, in the
+	// session detail, the WARN line or metadata.history_floor, and reads no
+	// floor for one.
+	t.Run("moved_out_of_the_read_scopes_counts_as_gone", func(t *testing.T) {
+		moved := []store.ChatMessage{tool(`{"id":"` + idE + `","scope":"s1","content":"e"}`)}
+		for _, c := range []struct {
+			read    []string
+			want    FloorCheck
+			wantAsk []string
+		}{
+			{[]string{"s0"}, FloorCheck{State: FloorOK, Route: backends.SensPublic}, []string{"s0"}},
+			{readScopes, FloorCheck{State: FloorBelow, Results: 1, Floor: backends.SensCredentials, Route: backends.SensPublic,
+				Scopes: []string{"s1", "s2", "s3"}}, []string{"s0", "s1", "s2", "s3"}},
+		} {
+			asked = nil
+			got := ex.CheckFloor(context.Background(), moved, c.read, backends.SensPublic)
+			if got.State != c.want.State || got.Results != c.want.Results || got.Floor != c.want.Floor ||
+				got.Route != c.want.Route || !slices.Equal(got.Scopes, c.want.Scopes) {
+				t.Errorf("read scopes %v: CheckFloor = %+v, want %+v", c.read, got, c.want)
+			}
+			for _, s := range got.Scopes {
+				if !slices.Contains(c.read, s) {
+					t.Errorf("read scopes %v: the check names %q, a scope the session does not read", c.read, s)
+				}
+			}
+			slices.Sort(asked)
+			if !slices.Equal(asked, c.wantAsk) {
+				t.Errorf("read scopes %v: floor asked for %v, want %v", c.read, asked, c.wantAsk)
+			}
+		}
+	})
 
 	t.Run("floor_unreadable", func(t *testing.T) {
 		floorErr = errors.New("injected")

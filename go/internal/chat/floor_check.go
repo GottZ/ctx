@@ -28,7 +28,8 @@ type FloorCheck struct {
 	State string `json:"state"`
 	// Results is the number of stored tool results the next turn sends
 	// below today's floor of their scopes, Floor the highest such floor,
-	// Scopes the scopes whose floor is above Route.
+	// Scopes the scopes whose floor is above Route (only scopes the session
+	// reads, CheckFloor).
 	Results int                  `json:"results,omitempty"`
 	Floor   backends.Sensitivity `json:"floor,omitempty"`
 	Route   backends.Sensitivity `json:"route"`
@@ -40,13 +41,15 @@ type FloorCheck struct {
 var blockScopes = store.BlockScopes
 
 // CheckFloor is the FloorCheck of msgs, a session's stored messages, for a
-// turn that sends them at route. The scopes of a result are those of the
-// blocks it shows (toolResultBlocks, the call archive's reading); a block
-// that is gone, or a result whose blocks cannot be read from it, takes
-// every one of readScopes, the session's, from which every tool reads. The
-// floor is the executor's (WithFloor), the one a new tool result is raised
-// to; without one the check is ok. A floor or a scope that cannot be read
-// is FloorUnreadable.
+// turn that sends them at route. The scopes of a result are those the
+// blocks it shows (toolResultBlocks, the call archive's reading) are in
+// today; a block that is gone, a block that is today in a scope outside
+// readScopes (moved since), or a result whose blocks cannot be read from
+// it, takes every one of readScopes, the session's, from which every tool
+// reads. So the check names no scope and reads no floor outside readScopes.
+// The floor is the executor's (WithFloor), the one a new tool result is
+// raised to; without one the check is ok. A floor or a scope that cannot
+// be read is FloorUnreadable.
 func (ex *Executor) CheckFloor(ctx context.Context, msgs []store.ChatMessage, readScopes []string, route backends.Sensitivity) FloorCheck {
 	check := FloorCheck{State: FloorOK, Route: route}
 	if ex.floor == nil {
@@ -60,6 +63,20 @@ func (ex *Executor) CheckFloor(ctx context.Context, msgs []store.ChatMessage, re
 	if err != nil {
 		slog.Warn("chat: the scopes of a session's stored tool results could not be read", "error", err)
 		return FloorCheck{State: FloorUnreadable, Route: route}
+	}
+	// A block is placed only in a scope the session reads. One moved since
+	// to a scope the session does not read counts as gone and takes every
+	// read scope, so neither that scope's name nor its floor reaches the
+	// check, its log line or a turn's llmlog rows (finding L1 of the check
+	// of #789).
+	read := make(map[string]bool, len(readScopes))
+	for _, s := range readScopes {
+		read[s] = true
+	}
+	for id, s := range scopeOf {
+		if !read[s] {
+			delete(scopeOf, id)
+		}
 	}
 	// The floor is read for the scopes the results show, and for the read
 	// scopes only when a result names a block it cannot place.
@@ -141,8 +158,9 @@ func showingBlocks(msgs []store.ChatMessage) ([]floorResult, []string) {
 	return results, ids
 }
 
-// scopes are the scopes of r: those of its blocks (scopeOf), and every one
-// of readScopes when one of them is not placed.
+// scopes are the scopes of r: those its blocks are in today (scopeOf, the
+// blocks placed in readScopes), and every one of readScopes when one of
+// them is not placed.
 func (r floorResult) scopes(scopeOf map[string]string, readScopes []string) []string {
 	var of []string
 	missing := r.unknown
