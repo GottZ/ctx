@@ -541,11 +541,15 @@ type RerankConfig struct {
 	// in the logit; at 0.06 six of 341 questions with a carrying source
 	// among the first five fall to low_confidence. The value belongs to the
 	// model: another cross-encoder needs its own measurement. 0 lets no
-	// relevance lower the label: a cross-encoder answer is confident unless
-	// every source the score filter keeps scored below query.score_threshold
-	// before the reranker, which stays no_relevant_blocks_found without a
-	// model call. Before the key that answer was confident, so 0 is not a
-	// complete way back (#764). V79 keeps it in [0,1].
+	// relevance lower the label; that settles the relevance comparison, not
+	// the final label. Before the comparison an answer whose kept sources all
+	// scored below query.score_threshold before the reranker is
+	// no_relevant_blocks_found without a model call; before the key that rule
+	// read the blended score, by which the score filter keeps a source, so 0
+	// is not a complete way back (#764). On the synthesis path an armed
+	// query.semantic_floor can refuse the answer before the synthesis, and a
+	// model refusal turns confident into low_confidence. V79 keeps it in
+	// [0,1].
 	//
 	// tenant-overridable with the rest of the group: it changes only how the
 	// tenant's OWN answers are labelled and cut.

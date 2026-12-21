@@ -298,13 +298,22 @@ func runCheckAsync(ctx context.Context, pool *pgxpool.Pool) <-chan checkResult {
 
 // waitHeld waits until the held check has entered its pause; a check that
 // never pauses (it read no leftover) fails the test instead of hanging it.
-func waitHeld(t *testing.T, entered chan struct{}, held <-chan checkResult) {
+// A check that does not reach its pause in time is released before the test
+// fails, so that it does not stop there once it arrives: it would hold the
+// flight, and a later caller on a background context in this test binary
+// would wait for it forever (#764).
+func waitHeld(t *testing.T, entered, release chan struct{}, held <-chan checkResult) {
 	t.Helper()
 	select {
 	case <-entered:
 	case r := <-held:
 		t.Fatalf("the check ended without a pause: status=%s err=%v drifts=%+v", r.report.Status, r.err, r.report.Drifts)
 	case <-time.After(30 * time.Second):
+		close(release)
+		select {
+		case <-held:
+		case <-time.After(30 * time.Second):
+		}
 		t.Fatal("the check did not reach its pause in 30s")
 	}
 }
@@ -363,7 +372,7 @@ func TestRunCheckSingleFlight_RefreshWaitsForTheCheckInFlight(t *testing.T) {
 	entered, release := holdCheckInPause(t)
 	before := checkRunCount.Load()
 	held := runCheckAsync(bg, pool)
-	waitHeld(t, entered, held)
+	waitHeld(t, entered, release, held)
 	refresh := runCheckAsync(bg, pool)
 	answeredWhileHeld(t, refresh, release, held)
 	close(release)
@@ -394,7 +403,7 @@ func TestRunCheckSingleFlight_WaiterOfACheckWhoseCallerWentAwayRunsItsOwn(t *tes
 	entered, release := holdCheckInPause(t)
 	before := checkRunCount.Load()
 	held := runCheckAsync(gone, pool)
-	waitHeld(t, entered, held)
+	waitHeld(t, entered, release, held)
 	waiter := runCheckAsync(bg, pool)
 	answeredWhileHeld(t, waiter, release, held)
 	cancel()
@@ -425,7 +434,7 @@ func TestRunCheckSingleFlight_WaiterWhoseCallerGoesAway(t *testing.T) {
 
 	entered, release := holdCheckInPause(t)
 	held := runCheckAsync(bg, pool)
-	waitHeld(t, entered, held)
+	waitHeld(t, entered, release, held)
 	gone, cancel := context.WithCancel(bg)
 	waiter := runCheckAsync(gone, pool)
 	answeredWhileHeld(t, waiter, release, held)
