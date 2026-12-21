@@ -1,10 +1,12 @@
 package packfmt
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -19,6 +21,17 @@ type Frontmatter struct {
 	// export did not carry it). An importer stores a block at the higher of
 	// this level and the operator's own.
 	Sensitivity string
+	// CreatedAt and UpdatedAt are the block's times on the source ("" when
+	// the export did not carry them), in UTC to the microsecond the store
+	// keeps.
+	CreatedAt string
+	UpdatedAt string
+	// Parent is the id of the block's structural parent, "" for none. Like a
+	// link's other end it need not be a block of the pack.
+	Parent string
+	// Metadata is the block's metadata as one JSON object, nil for none. It
+	// holds no key that stays on its instance (LocalMetadataKey).
+	Metadata json.RawMessage
 }
 
 // ParseFrontmatter splits a block file into its strict header and the content
@@ -102,6 +115,18 @@ func parseHeader(header string) (Frontmatter, error) {
 			field = &fm.Type
 		case "sensitivity":
 			field = &fm.Sensitivity
+		case "created_at":
+			field = &fm.CreatedAt
+		case "updated_at":
+			field = &fm.UpdatedAt
+		case "parent":
+			field = &fm.Parent
+		case "metadata":
+			// One JSON object on the line, taken as written and judged by
+			// validateFrontmatter: it is data, not a header scalar.
+			if value != "" {
+				fm.Metadata = json.RawMessage(value)
+			}
 		case "tags":
 			tags, err := parseTags(value)
 			if err != nil {
@@ -109,7 +134,7 @@ func parseHeader(header string) (Frontmatter, error) {
 			}
 			fm.Tags = tags
 		default:
-			return fm, fmt.Errorf("line %d: unknown key %q — ctx-pack/1 has id, category, title, tags, type, sensitivity", i+1, key)
+			return fm, fmt.Errorf("line %d: unknown key %q — ctx-pack/1 has id, category, title, tags, type, sensitivity, created_at, updated_at, parent, metadata", i+1, key)
 		}
 		if field != nil {
 			text, err := scalar(value)
@@ -182,23 +207,21 @@ func parseTags(v string) ([]string, error) {
 	return out, nil
 }
 
-func isQuoted(s string) bool {
-	return len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"'
-}
-
 // trimSpaces removes the spaces around a value. Only U+0020 is layout in a
 // header: strings.TrimSpace would also drop a tab or U+0085 at the end of a
 // value, and with it the character the header rules refuse.
 func trimSpaces(s string) string { return strings.Trim(s, " ") }
 
-// scalar reads one header value or one tag. A double-quoted value is a Go
-// string literal and must decode to valid UTF-8; anything else is taken as
-// written. A leading & or * in an UNQUOTED value is YAML anchor or alias
+// scalar reads one header value or one tag. A value that begins with a double
+// quote is, as a whole, a Go string literal and must decode to valid UTF-8
+// ("abc without its end, or "Hello" world, is refused: a reader that takes the
+// quote as text and one that takes it as a delimiter would disagree); anything
+// else is taken as written. A leading & or * in an UNQUOTED value is YAML anchor or alias
 // syntax, "!!" a type tag: refusing them is what makes "this is not a YAML
 // parser" true rather than a claim. A quoted value is an explicit string and
 // may start with anything; a plain "!" is legitimate.
 func scalar(value string) (string, error) {
-	if !isQuoted(value) {
+	if !strings.HasPrefix(value, "\"") {
 		if value != "" && (value[0] == '&' || value[0] == '*' || strings.HasPrefix(value, "!!")) {
 			return "", fmt.Errorf("value %q starts with YAML anchor/alias/tag syntax — ctx-pack/1 has none", value)
 		}
@@ -230,6 +253,10 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 		{"title", fm.Title},
 		{"type", fm.Type},
 		{"sensitivity", fm.Sensitivity},
+		{"created_at", fm.CreatedAt},
+		{"updated_at", fm.UpdatedAt},
+		{"parent", fm.Parent},
+		{"metadata", string(fm.Metadata)},
 	} {
 		if r, bad := firstHeaderControl(f.value); bad {
 			if f.field == "id" {
@@ -275,6 +302,7 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 		out = append(out, Finding{Code: "type_invalid",
 			Detail: fmt.Sprintf("%q: want a type name as the store registers them, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", fm.Type)})
 	}
+	out = append(out, validateCarried(fm)...)
 	if len(content) > MaxBlockBytes {
 		out = append(out, Finding{Code: "content_too_large",
 			Detail: fmt.Sprintf("%d bytes, limit %d (the store's own content cap)", len(content), MaxBlockBytes)})
@@ -283,6 +311,53 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 		out = append(out, Finding{Code: "content_nul", Detail: "content carries a NUL byte"})
 	}
 	return out
+}
+
+// validateCarried judges what a block carries beside its text so that it is
+// the same block after an import: its times, its parent and its metadata.
+func validateCarried(fm Frontmatter) []Finding {
+	var out []Finding
+	created, createdOK := stamp(fm.CreatedAt)
+	updated, updatedOK := stamp(fm.UpdatedAt)
+	if fm.CreatedAt != "" && !createdOK && !headerHasForbidden(fm.CreatedAt) {
+		out = append(out, Finding{Code: "created_at_invalid", Detail: stampDetail(fm.CreatedAt)})
+	}
+	if fm.UpdatedAt != "" && !updatedOK && !headerHasForbidden(fm.UpdatedAt) {
+		out = append(out, Finding{Code: "updated_at_invalid", Detail: stampDetail(fm.UpdatedAt)})
+	}
+	if createdOK && updatedOK && updated.Before(created) {
+		out = append(out, Finding{Code: "updated_before_created",
+			Detail: fmt.Sprintf("updated_at %s is before created_at %s", fm.UpdatedAt, fm.CreatedAt)})
+	}
+	if fm.Parent != "" && !headerHasForbidden(fm.Parent) {
+		switch {
+		case !uuidRe.MatchString(fm.Parent):
+			out = append(out, Finding{Code: "parent_invalid",
+				Detail: fmt.Sprintf("%q: want a lowercase UUID (8-4-4-4-12 hex digits)", fm.Parent)})
+		case fm.Parent == fm.ID:
+			out = append(out, Finding{Code: "parent_invalid", Detail: "a block is not its own parent"})
+		}
+	}
+	if fm.Metadata != nil && !headerHasForbidden(string(fm.Metadata)) {
+		if detail := metadataFault(fm.Metadata, true); detail != "" {
+			out = append(out, Finding{Code: "metadata_invalid", Detail: detail})
+		}
+	}
+	return out
+}
+
+// stamp reads a block time. ok is false for "" and for anything but the one
+// spelling of stampRe naming a time that exists.
+func stamp(value string) (time.Time, bool) {
+	if !stampRe.MatchString(value) {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, value)
+	return t, err == nil
+}
+
+func stampDetail(value string) string {
+	return fmt.Sprintf("%q: want RFC 3339 in UTC, to the second or with a fraction of up to six digits that does not end in 0 (2026-12-11T16:00:00.25Z)", value)
 }
 
 // firstHeaderControl returns the first forbidden header character: a C0

@@ -1,6 +1,10 @@
 package packfmt
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/GottZ/ctx/internal/derived"
+)
 
 func TestParseFrontmatter(t *testing.T) {
 	cases := []struct {
@@ -65,5 +69,47 @@ func TestParseFrontmatterLoneCRInContent(t *testing.T) {
 	}
 	if fm.ID != "a" || string(content) != "x\ry\n" {
 		t.Fatalf("unexpected parse: %+v %q", fm, content)
+	}
+}
+
+// A value or a tag that begins with a double quote is one string literal from
+// its first byte to its last, or it is refused.
+func TestParseFrontmatterQuoteOpensALiteral(t *testing.T) {
+	for _, line := range []string{
+		`title: "abc`, `title: "Hello" world`, `title: "`, `title: "a"b"`,
+		`tags: ["Hello" world]`, `tags: ["abc]`, `tags: [a, "b" c]`,
+	} {
+		in := "---\nid: a\ncategory: c\n" + line + "\n---\nx\n"
+		if fm, _, err := ParseFrontmatter([]byte(in)); err == nil {
+			t.Errorf("%q should be refused, got %+v", line, fm)
+		}
+	}
+	for _, line := range []string{`title: a "quoted" word`, `title: "a \"b\" c"`, `tags: ["c, d", e]`} {
+		in := "---\nid: a\ncategory: c\n" + line + "\n---\nx\n"
+		if _, _, err := ParseFrontmatter([]byte(in)); err != nil {
+			t.Errorf("%q should parse, got %v", line, err)
+		}
+	}
+}
+
+func TestLocalMetadataKey(t *testing.T) {
+	for _, key := range []string{"guard_status", "guard_checked_at", "guard_", "guard_anything_new", "is_meta", "sensitivity_audit", "sensitivity_detector", "provenance"} {
+		if !LocalMetadataKey(key) {
+			t.Errorf("%q stays on its instance", key)
+		}
+	}
+	for _, key := range []string{"source", "file", "part", "project_id", "document_date", "extraction_limits", "source_separation", "guard", "Guard_status", "is_metadata"} {
+		if LocalMetadataKey(key) {
+			t.Errorf("%q travels", key)
+		}
+	}
+}
+
+// Every key the store's writers reserve for the server stays on its instance.
+func TestLocalMetadataKeyCoversTheReservedKeys(t *testing.T) {
+	for _, key := range append([]string{derived.MetadataKey}, derived.ReservedMetadataKeys...) {
+		if !LocalMetadataKey(key) {
+			t.Errorf("%q is reserved for the server and would travel in a pack", key)
+		}
 	}
 }

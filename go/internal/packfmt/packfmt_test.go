@@ -1,6 +1,7 @@
 package packfmt
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -135,13 +137,18 @@ func (f *fixture) write(t *testing.T) string {
 
 func verifyDir(t *testing.T, dir string) Report {
 	t.Helper()
+	return verifyDirWithin(t, dir, Limits{})
+}
+
+func verifyDirWithin(t *testing.T, dir string, lim Limits) Report {
+	t.Helper()
 	type result struct {
 		rep Report
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
-		rep, err := Verify(os.DirFS(dir))
+		rep, err := Verify(os.DirFS(dir), lim)
 		done <- result{rep, err}
 	}()
 	select {
@@ -392,6 +399,77 @@ func TestVerifyBlockFiles(t *testing.T) {
 	}
 }
 
+// DEL (U+007F) is refused like the C0 and C1 controls, in the manifest's text
+// and in a block header.
+func TestVerifyRefusesDEL(t *testing.T) {
+	f := twoBlocks()
+	f.before = func(m *Manifest) { m.Title = "a\x7fb" }
+	wantOnly(t, verifyDir(t, f.write(t)), "manifest_text_invalid")
+	wantOnly(t, verifyDir(t, oneBlock(block(idA, "reference", "T\x7f", "", "x\n")).write(t)), "frontmatter_invalid")
+	wantOnly(t, verifyDir(t, oneBlock(block(idA, "reference", "T", "tags: [\"a\\x7f\"]\n", "x\n")).write(t)), "frontmatter_invalid")
+}
+
+// The header carries what makes a block the same block after export and
+// import: its times, its parent and its metadata.
+func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
+	with := func(extra string) *fixture {
+		return oneBlock(block(idA, "reference", "T", extra, "x\n"))
+	}
+	valid := []string{
+		"created_at: 2026-01-02T03:04:05Z\nupdated_at: 2026-01-02T03:04:05.000001Z\n",
+		"created_at: 2026-01-02T03:04:05.123456Z\nupdated_at: 2026-01-02T03:04:05.123456Z\n",
+		"updated_at: 2026-01-02T03:04:05.5Z\n",
+		"parent: " + idB + "\n",
+		"parent: " + idOther + "\n", // like a link's other end, not in the pack
+		"metadata: {}\n",
+		"metadata:\n",
+		`metadata: {"source":"docuware","file":"a: b.pdf","part":3,"project_id":"p","document_date":"2026-01-02","extraction_limits":{"pages":[1,2],"ok":true,"n":null},"source_separation":1.5e3,"text":"\u202e \\ \" ü"}` + "\n",
+		`metadata: {"a":{"k":1},"b":{"k":2},"guard":1,"nested":{"guard_status":"x","provenance":1}}` + "\n",
+	}
+	for i, extra := range valid {
+		t.Run(fmt.Sprintf("valid_%d", i), func(t *testing.T) {
+			wantOnly(t, verifyDir(t, with(extra).write(t)))
+		})
+	}
+	cases := []struct{ name, extra, want string }{
+		{"created_with_offset", "created_at: 2026-01-02T03:04:05+01:00\n", "created_at_invalid"},
+		{"created_trailing_zero", "created_at: 2026-01-02T03:04:05.50Z\n", "created_at_invalid"},
+		{"created_zero_fraction", "created_at: 2026-01-02T03:04:05.0Z\n", "created_at_invalid"},
+		{"created_seven_digits", "created_at: 2026-01-02T03:04:05.1234567Z\n", "created_at_invalid"},
+		{"created_no_such_day", "created_at: 2026-02-30T03:04:05Z\n", "created_at_invalid"},
+		{"created_lower_case", "created_at: 2026-01-02t03:04:05z\n", "created_at_invalid"},
+		{"updated_date_only", "updated_at: 2026-01-02\n", "updated_at_invalid"},
+		{"updated_before_created", "created_at: 2026-01-02T03:04:05.000002Z\nupdated_at: 2026-01-02T03:04:05.000001Z\n", "updated_before_created"},
+		{"parent_no_uuid", "parent: root\n", "parent_invalid"},
+		{"parent_upper_case", "parent: " + strings.ToUpper(idB) + "\n", "parent_invalid"},
+		{"parent_is_the_block", "parent: " + idA + "\n", "parent_invalid"},
+		{"metadata_array", "metadata: [1]\n", "metadata_invalid"},
+		{"metadata_text", "metadata: source=docuware\n", "metadata_invalid"},
+		{"metadata_cut", `metadata: {"a":1` + "\n", "metadata_invalid"},
+		{"metadata_two_objects", "metadata: {} {}\n", "metadata_invalid"},
+		{"metadata_key_twice", `metadata: {"a":1,"a":2}` + "\n", "metadata_invalid"},
+		{"metadata_key_twice_nested", `metadata: {"a":[{"b":1,"b":2}]}` + "\n", "metadata_invalid"},
+		{"metadata_nul", `metadata: {"a":"\u0000"}` + "\n", "metadata_invalid"},
+		{"metadata_nul_in_key", `metadata: {"a\u0000":1}` + "\n", "metadata_invalid"},
+		{"metadata_lone_surrogate", `metadata: {"a":"\udc00"}` + "\n", "metadata_invalid"},
+		{"metadata_guard_key", `metadata: {"guard_checked_at":"2026-01-02"}` + "\n", "metadata_invalid"},
+		{"metadata_guard_key_escaped", `metadata: {"gu\u0061rd_status":"clean"}` + "\n", "metadata_invalid"},
+		{"metadata_is_meta", `metadata: {"is_meta":true}` + "\n", "metadata_invalid"},
+		{"metadata_audit", `metadata: {"sensitivity_audit":[]}` + "\n", "metadata_invalid"},
+		{"metadata_provenance", `metadata: {"provenance":{"arm":"digest"}}` + "\n", "metadata_invalid"},
+		{"metadata_raw_tab", "metadata: {\"a\":\t1}\n", "frontmatter_invalid"},
+		{"metadata_raw_bidi", "metadata: {\"a\":\"\u202e\"}\n", "frontmatter_invalid"},
+		{"metadata_twice", "metadata: {}\nmetadata: {}\n", "frontmatter_invalid"},
+		{"key_in_upper_case", "Created_at: 2026-01-02T03:04:05Z\n", "frontmatter_invalid"},
+		{"key_with_double_underscore", "created__at: 2026-01-02T03:04:05Z\n", "frontmatter_invalid"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wantOnly(t, verifyDir(t, with(c.extra).write(t)), c.want)
+		})
+	}
+}
+
 // A file the process may not read is the environment, not the pack: an error,
 // which the command turns into exit 1.
 func TestVerifyUnreadableBlockIsAnError(t *testing.T) {
@@ -402,7 +480,7 @@ func TestVerifyUnreadableBlockIsAnError(t *testing.T) {
 	if err := os.Chmod(filepath.Join(dir, blockPath(idA)), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Verify(os.DirFS(dir)); err == nil {
+	if _, err := Verify(os.DirFS(dir), Limits{}); err == nil {
 		t.Fatal("want an error for an unreadable block file")
 	}
 }
@@ -653,14 +731,26 @@ func TestVerifyManifestThatIsNoBoundedRegularFile(t *testing.T) {
 			}
 			return f.Close()
 		})
-		wantOnly(t, verifyDir(t, dir), "manifest_too_large")
+		// Read as a stream, the first zero byte ends it: the size the file
+		// claims is never read, with a bound or without one.
+		wantOnly(t, verifyDir(t, dir), "manifest_invalid")
+		wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: 1 << 20}), "manifest_invalid")
+	})
+	t.Run("past_the_callers_bound", func(t *testing.T) {
+		dir := twoBlocks().write(t)
+		info, err := os.Stat(filepath.Join(dir, "pack.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: info.Size()}))
+		wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: info.Size() - 1}), "manifest_too_large")
 	})
 	t.Run("missing", func(t *testing.T) {
 		dir := twoBlocks().write(t)
 		if err := os.Remove(filepath.Join(dir, "pack.json")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Verify(os.DirFS(dir)); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := Verify(os.DirFS(dir), Limits{}); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("want a not-exist error for a missing pack.json, got %v", err)
 		}
 	})
@@ -745,22 +835,55 @@ func TestVerifyQuotedTags(t *testing.T) {
 	}
 }
 
-func TestVerifyMaxBlocksBoundary(t *testing.T) {
-	build := func(n int) *fixture {
-		f := &fixture{files: map[string]string{}}
-		for i := 0; i < n; i++ {
-			id := fmt.Sprintf("0198c0de-0000-7000-8000-%012x", i)
-			f.order = append(f.order, id)
-			f.files[blockPath(id)] = block(id, "reference", fmt.Sprintf("T %d", i), "", "x\n")
-		}
-		return f
+// The format has no cap on the number of blocks: a backup of a whole instance
+// is one pack.
+func TestVerifyHasNoBlockCountCap(t *testing.T) {
+	f := &fixture{files: map[string]string{}}
+	const n = 1500
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("0198c0de-0000-7000-8000-%012x", i)
+		f.order = append(f.order, id)
+		f.files[blockPath(id)] = block(id, "reference", fmt.Sprintf("T %d", i), "", "x\n")
 	}
-	wantOnly(t, verifyDir(t, build(MaxBlocks).write(t)))
-	wantOnly(t, verifyDir(t, build(MaxBlocks+1).write(t)), "blocks_too_many")
+	rep := verifyDir(t, f.write(t))
+	wantOnly(t, rep)
+	if rep.Blocks != n {
+		t.Fatalf("blocks = %d, want %d", rep.Blocks, n)
+	}
+}
+
+// pack.json is read as a stream. Whatever the reads cut — a character in two,
+// a token, an entry — the manifest decodes the same, and a wrong byte is found
+// wherever it stands.
+func TestManifestStreamIsReadOneByteAtATime(t *testing.T) {
+	man := Manifest{Format: FormatV1, Title: "Größe 漢字 🧭", Blocks: []ManifestEntry{{File: blockPath(idA), SHA256: sha("a")}}}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &source{r: iotest.OneByteReader(bytes.NewReader(raw))}
+	got, detail := decodeManifest(src)
+	if detail != "" || src.notUTF8 || got.Title != man.Title || len(got.Blocks) != 1 || got.Blocks[0] != man.Blocks[0] {
+		t.Fatalf("detail %q, notUTF8 %v, manifest %+v", detail, src.notUTF8, got)
+	}
+	for name, bad := range map[string][]byte{
+		"wrong_byte":        bytes.Replace(raw, []byte("漢"), []byte("\xe6\xbc\xff"), 1),
+		"cut_at_the_end":    raw[:bytes.Index(raw, []byte("漢"))+2],
+		"continuation_only": bytes.Replace(raw, []byte("漢"), []byte("\xa2"), 1),
+	} {
+		src := &source{r: iotest.OneByteReader(bytes.NewReader(bad))}
+		if _, detail := decodeManifest(src); detail == "" || !src.notUTF8 {
+			t.Errorf("%s: detail %q, notUTF8 %v, want a refused read", name, detail, src.notUTF8)
+		}
+	}
 }
 
 func link(source, target, rest string) string {
-	return `{"source":"` + source + `","target":"` + target + `","relationship":"topical"` + rest + "}\n"
+	return `{"kind":"dream","source":"` + source + `","target":"` + target + `","relationship":"topical"` + rest + "}\n"
+}
+
+func structural(source, target, class, rest string) string {
+	return `{"kind":"structural","source":"` + source + `","target":"` + target + `","relationship":"` + class + `"` + rest + "}\n"
 }
 
 func TestVerifyLinks(t *testing.T) {
@@ -809,7 +932,11 @@ func TestVerifyLinks(t *testing.T) {
 		wantOnly(t, verifyDir(t, dir), "symlink_refused")
 	})
 	t.Run("too_large", func(t *testing.T) {
-		wantOnly(t, verifyDir(t, with(strings.Repeat(" ", MaxLinksBytes+1)).write(t)), "links_too_large")
+		// Longer than pack.json, which the same bound holds for.
+		body := link(idA, idB, `,"metadata":{"pad":"`+strings.Repeat("x", 4096)+`"}`) + link(idB, idA, "")
+		dir := with(body).write(t)
+		wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: int64(len(body))}))
+		wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: int64(len(body)) - 1}), "links_too_large")
 	})
 
 	lines := map[string]string{
@@ -817,13 +944,13 @@ func TestVerifyLinks(t *testing.T) {
 		"same_block":              link(idA, idA, ""),
 		"source_no_uuid":          link("a", idB, ""),
 		"target_in_upper_case":    link(idA, strings.ToUpper(idB), ""),
-		"relationship_missing":    `{"source":"` + idA + `","target":"` + idB + `"}` + "\n",
-		"relationship_grammar":    `{"source":"` + idA + `","target":"` + idB + `","relationship":"Topical"}` + "\n",
+		"relationship_missing":    `{"kind":"dream","source":"` + idA + `","target":"` + idB + `"}` + "\n",
+		"relationship_grammar":    `{"kind":"dream","source":"` + idA + `","target":"` + idB + `","relationship":"Topical"}` + "\n",
 		"confidence_above_one":    link(idA, idB, `,"confidence":1.5`),
 		"confidence_negative":     link(idA, idB, `,"confidence":-0.1`),
 		"confidence_as_text":      link(idA, idB, `,"confidence":"high"`),
 		"unknown_key":             link(idA, idB, `,"scope":"private"`),
-		"key_in_another_case":     `{"Source":"` + idA + `","target":"` + idB + `","relationship":"topical"}` + "\n",
+		"key_in_another_case":     `{"kind":"dream","Source":"` + idA + `","target":"` + idB + `","relationship":"topical"}` + "\n",
 		"duplicate_key":           link(idA, idB, `,"target":"`+idC+`"`),
 		"two_objects_on_a_line":   strings.TrimSuffix(link(idA, idB, ""), "\n") + strings.TrimSuffix(link(idB, idA, ""), "\n") + "\n",
 		"not_json":                "source,target\n",
@@ -832,12 +959,46 @@ func TestVerifyLinks(t *testing.T) {
 		"no_final_line_feed":      strings.TrimSuffix(link(idA, idB, ""), "\n"),
 		"same_pair_twice":         link(idA, idB, "") + link(idA, idB, `,"confidence":0.1`),
 		"invalid_utf8":            "\xff\n",
+		"kind_missing":            `{"source":"` + idA + `","target":"` + idB + `","relationship":"topical"}` + "\n",
+		"kind_unknown":            `{"kind":"graph","source":"` + idA + `","target":"` + idB + `","relationship":"topical"}` + "\n",
+		"blank_before_the_object": " " + link(idA, idB, ""),
+		"blank_after_the_object":  strings.TrimSuffix(link(idA, idB, ""), "\n") + " \n",
+		"tab_in_the_line":         strings.Replace(link(idA, idB, ""), ",", ",\t", 1),
+		"del_in_the_line":         link(idA, idB, `,"metadata":{"a":"`+"\x7f"+`"}`),
+		"endless_line_of_zeros":   strings.Repeat("\x00", 300<<10) + "\n",
+		"endless_line_no_json":    "{" + strings.Repeat("\x00", 300<<10) + "\n",
+		"metadata_no_object":      link(idA, idB, `,"metadata":[1]`),
+		"metadata_null":           link(idA, idB, `,"metadata":null`) + link(idA, idB, ""),
+		"metadata_key_twice":      link(idA, idB, `,"metadata":{"a":{"b":1,"b":2}}`),
+		"metadata_nul":            link(idA, idB, `,"metadata":{"a":"x\u0000"}`),
+		"metadata_lone_surrogate": link(idA, idB, `,"metadata":{"a":"\ud800"}`),
+		"structural_class":        structural(idA, idB, "Duplicate_Of", ""),
+		"structural_dream_name":   structural(idA, idB, "supersedes", ""),
+		"structural_confidence":   structural(idA, idB, "references", `,"confidence":0.5`),
+		"structural_metadata":     structural(idA, idB, "references", `,"metadata":{}`),
+		"structural_class_twice":  structural(idA, idB, "references", "") + structural(idA, idB, "references", ""),
 	}
 	for name, body := range lines {
 		t.Run(name, func(t *testing.T) {
 			wantOnly(t, verifyDir(t, with(body).write(t)), "link_invalid")
 		})
 	}
+	t.Run("kinds_and_classes", func(t *testing.T) {
+		// A pair may carry a dream link and structural links of several
+		// classes: the keys of the two tables.
+		body := link(idA, idB, `,"confidence":0.5,"metadata":{"model":"m","runs":[1,2],"note":{"a":null,"a2":"ü"}}`) +
+			structural(idA, idB, "references", "") + structural(idA, idB, "duplicate-of", "") +
+			structural(idB, idA, "references", "") + structural(idOther, idA, "references", "")
+		rep := verifyDir(t, with(body).write(t))
+		wantOnly(t, rep)
+		if rep.Links != 5 {
+			t.Fatalf("links = %d, want 5", rep.Links)
+		}
+	})
+	t.Run("a_long_line_is_read_whole", func(t *testing.T) {
+		// Longer than the reader's buffer: metadata has no cap of its own.
+		wantOnly(t, verifyDir(t, with(link(idA, idB, `,"metadata":{"text":"`+strings.Repeat("ä", 100<<10)+`"}`)+link(idB, idA, "")).write(t)))
+	})
 	t.Run("the_reverse_pair_is_another_link", func(t *testing.T) {
 		wantOnly(t, verifyDir(t, with(link(idA, idB, "")+link(idB, idA, "")).write(t)))
 	})
@@ -858,8 +1019,8 @@ func TestVerifyLinks(t *testing.T) {
 		if last := rep.Findings[len(rep.Findings)-1].Detail; !strings.HasPrefix(last, want) {
 			t.Fatalf("last finding = %q, want %q", last, want)
 		}
-		// The file is read once (4 MiB) and held once more as text.
-		if grew := after.TotalAlloc - before.TotalAlloc; grew > 32<<20 {
+		// The file is read as a stream: nothing is held per line.
+		if grew := after.TotalAlloc - before.TotalAlloc; grew > 8<<20 {
 			t.Fatalf("verifying %d empty lines allocated %d MiB", n, grew>>20)
 		}
 	})

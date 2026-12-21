@@ -31,7 +31,8 @@ func packCmd() *cobra.Command {
 }
 
 func packVerifyCmd() *cobra.Command {
-	return &cobra.Command{
+	var maxFileBytes int64
+	cmd := &cobra.Command{
 		Use:   "verify <dir>",
 		Short: "Check a ctx-pack/1 directory offline (hashes, frontmatter, caps, links)",
 		Long: "Reads pack.json, every block file and links.jsonl and checks them against\n" +
@@ -41,14 +42,21 @@ func packVerifyCmd() *cobra.Command {
 			"Entries at the top level whose name starts with a dot (.git, .gitignore)\n" +
 			"are not part of the pack and are not read. Findings go to stderr, the\n" +
 			"summary to stdout.\n\n" +
+			"The format has no cap on the number of blocks or links. pack.json and\n" +
+			"links.jsonl are read as streams; --max-file-bytes bounds how much of each\n" +
+			"this run reads, for a pack from a stranger.\n\n" +
 			"Exit codes: 0 consistent · 1 usage or unreadable directory · 2 findings.",
 		Example: `  ctx pack verify ./infra-runbooks
-  ctx pack verify ./infra-runbooks 2>/dev/null && echo pack is consistent`,
+  ctx pack verify ./infra-runbooks 2>/dev/null && echo pack is consistent
+  ctx pack verify --max-file-bytes 10485760 ./from-a-stranger`,
 		Args: cobra.ExactArgs(1),
 		// A verifier is read by scripts and by people comparing findings: the
 		// finding list is the output, a usage block after it is noise.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if maxFileBytes < 0 {
+				return exitErr(1, "pack verify: --max-file-bytes is %d, want 0 (no bound) or more", maxFileBytes)
+			}
 			dir := args[0]
 			info, err := os.Stat(dir)
 			if err != nil {
@@ -63,7 +71,7 @@ func packVerifyCmd() *cobra.Command {
 			if err != nil {
 				return exitErr(1, "pack verify: %s", packLine(err.Error()))
 			}
-			rep, err := packfmt.Verify(root.FS())
+			rep, err := packfmt.Verify(root.FS(), packfmt.Limits{FileBytes: maxFileBytes})
 			if closeErr := root.Close(); err == nil {
 				err = closeErr
 			}
@@ -92,6 +100,9 @@ func packVerifyCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().Int64Var(&maxFileBytes, "max-file-bytes", 0,
+		"read at most this many bytes of pack.json and of links.jsonl, each (0 = no bound)")
+	return cmd
 }
 
 // packLine makes text from a pack safe to print as one line of a report: the

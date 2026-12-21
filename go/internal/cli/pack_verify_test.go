@@ -166,3 +166,19 @@ func TestPackVerifyCommandFiltersWhatThePackSays(t *testing.T) {
 		t.Fatalf("stderr should name the finding, got %q", errOut)
 	}
 }
+
+// --max-file-bytes is the caller's bound on pack.json and links.jsonl; the
+// format itself has none.
+func TestPackVerifyCommandMaxFileBytes(t *testing.T) {
+	dir := writeFixturePack(t, nil)
+	if _, _, err := runPackVerify(t, "--max-file-bytes", "1048576", dir); err != nil {
+		t.Fatalf("a pack within the bound: %v", err)
+	}
+	_, errOut, err := runPackVerify(t, "--max-file-bytes", "16", dir)
+	wantExit(t, err, 2)
+	if !strings.Contains(errOut, "manifest_too_large") {
+		t.Fatalf("stderr = %q, want manifest_too_large", errOut)
+	}
+	_, _, err = runPackVerify(t, "--max-file-bytes", "-1", dir)
+	wantExit(t, err, 1)
+}
