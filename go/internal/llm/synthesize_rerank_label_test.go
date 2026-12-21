@@ -82,8 +82,8 @@ func TestClassifySourcesReadsTheCrossEncodersRelevance(t *testing.T) {
 }
 
 // TestClassifySourcesCrossEncoderEdges: the tail past rerank.max_docs (no
-// relevance) does not count, the zero value of the threshold keeps the label
-// before the key (every cross-encoder answer confident), a source below
+// relevance) does not count, at the zero value of the threshold no relevance
+// lowers the label, a source below
 // query.score_threshold does not count, and the cross-encoder never says
 // no_relevant_blocks_found on its own.
 func TestClassifySourcesCrossEncoderEdges(t *testing.T) {
@@ -96,7 +96,7 @@ func TestClassifySourcesCrossEncoderEdges(t *testing.T) {
 	zero := s
 	zero.RerankConfidentThreshold = 0
 	if got := ClassifySources(low, zero); got != ConfidenceConfident {
-		t.Errorf("threshold 0: label %q, want confident (the label before rerank.confident_threshold)", got)
+		t.Errorf("threshold 0: label %q, want confident (no relevance lowers the label at 0)", got)
 	}
 	below := []Source{{ID: "a", Score: 0.0005, RerankScore: f64(1), RRFScoreOriginal: f64(0.01), RerankRelevance: f64(0.99)},
 		{ID: "b", Score: 0.5, RerankScore: f64(0.01), RRFScoreOriginal: f64(0.009), RerankRelevance: f64(0.01)}}

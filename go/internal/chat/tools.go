@@ -143,6 +143,10 @@ type QueryBlock struct {
 	// REST answer does (issue #295).
 	Untrusted       bool
 	UntrustedOrigin string
+	// RerankRelevance is the query source's rerank_relevance (#764): the
+	// cross-encoder's relevance, the value the confidence label reads when a
+	// cross-encoder scored the sources. nil for a source it did not score.
+	RerankRelevance *float64
 }
 
 // The trust fields every block row of the four read tools carries, named and
@@ -305,14 +309,15 @@ func (ex *Executor) runQuery(ctx context.Context, scope string, readScopes []str
 		return errOutcome("query failed") // laundered — raw error goes to slog upstream
 	}
 	type qb struct {
-		ID              string  `json:"id"`
-		Title           string  `json:"title"`
-		Category        string  `json:"category"`
-		Score           float64 `json:"score"`
-		AgeDays         int     `json:"age_days"`
-		Content         string  `json:"content,omitempty"`
-		Untrusted       bool    `json:"untrusted,omitempty"`
-		UntrustedOrigin string  `json:"untrusted_origin,omitempty"`
+		ID              string   `json:"id"`
+		Title           string   `json:"title"`
+		Category        string   `json:"category"`
+		Score           float64  `json:"score"`
+		AgeDays         int      `json:"age_days"`
+		Content         string   `json:"content,omitempty"`
+		Untrusted       bool     `json:"untrusted,omitempty"`
+		UntrustedOrigin string   `json:"untrusted_origin,omitempty"`
+		RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
 	}
 	blocks := make([]qb, len(res.Blocks))
 	ids := make([]string, len(res.Blocks))
@@ -325,6 +330,7 @@ func (ex *Executor) runQuery(ctx context.Context, scope string, readScopes []str
 			ID: b.ID, Title: guardText(b.Title), Category: guardText(b.Category),
 			Score: b.Score, AgeDays: b.AgeDays, Content: guardText(b.Content),
 			Untrusted: b.Untrusted, UntrustedOrigin: b.UntrustedOrigin,
+			RerankRelevance: b.RerankRelevance,
 		}
 		ids[i] = b.ID
 		events[i] = EventBlock{ID: b.ID, Title: b.Title, Category: b.Category, Score: b.Score}

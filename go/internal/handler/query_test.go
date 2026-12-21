@@ -147,6 +147,36 @@ func TestBuildSourceResponses(t *testing.T) {
 	}
 }
 
+// TestBuildSourceResponsesRoundsTheRerankedOriginal (issue #764 point 2): the
+// reranker keeps the score before it at full precision for the label's
+// comparisons; the response shows a reranked source's rrf_score_original at
+// four decimals, as the reranker stored it before, and the gravity's pre-boost
+// score of a source no reranker ranked as it is.
+func TestBuildSourceResponsesRoundsTheRerankedOriginal(t *testing.T) {
+	rs, zero := 0.5, 0.0
+	reranked, tail, gravity := 0.00096, 0.0079649, 0.0071234567
+	out := buildSourceResponses([]llm.Source{
+		{ID: "a", RerankScore: &rs, RRFScoreOriginal: &reranked},
+		{ID: "b", RerankScore: &zero, RRFScoreOriginal: &tail},
+		{ID: "c", RRFScoreOriginal: &gravity},
+		{ID: "d"},
+	}, nil, 0)
+	for i, want := range []float64{0.001, 0.008, 0.0071234567} {
+		switch got := out[i].RRFScoreOriginal; {
+		case got == nil:
+			t.Errorf("source %s: no rrf_score_original, want %v", out[i].ID, want)
+		case *got != want:
+			t.Errorf("source %s: rrf_score_original %v, want %v", out[i].ID, *got, want)
+		}
+	}
+	if out[3].RRFScoreOriginal != nil {
+		t.Errorf("source d gained an rrf_score_original: %v", *out[3].RRFScoreOriginal)
+	}
+	if reranked != 0.00096 || tail != 0.0079649 {
+		t.Errorf("the rounding wrote through to the source: %v, %v", reranked, tail)
+	}
+}
+
 // TestBuildSourceResponses_CitationIndex is the API half of V-W1: the ordinal
 // the synthesis step resolved has to reach the wire, and a source without one
 // must leave the field out entirely — a "citation_index": 0 would name source
