@@ -25,6 +25,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -1642,6 +1643,25 @@ func (c *Config) BlobWriteLimit() int {
 		return c.Pool.BlobRateLimitWrite
 	}
 	return c.Query.RateLimitWrite
+}
+
+// StricterWriteLimit is the stricter of two values of query.rate_limit_write:
+// the lower one, where 0 is no limit and so the laxest.
+func StricterWriteLimit(a, b int) int {
+	if a == 0 || (b != 0 && b < a) {
+		return b
+	}
+	return a
+}
+
+// WithWriteLimit is c with query.rate_limit_write at limit, set by a tenant.
+// A copy: c is a published generation, which its readers share.
+func (c *Config) WithWriteLimit(limit int) *Config {
+	next := *c
+	next.Query.RateLimitWrite = limit
+	next.sources = maps.Clone(c.sources)
+	next.sources["query.rate_limit_write"] = SourceTenant
+	return &next
 }
 
 // TenantConfig holds the per-tenant POLICY switches. Two shapes live here and

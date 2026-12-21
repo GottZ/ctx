@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -166,6 +168,36 @@ func TenantScopesOf(ctx context.Context, db pgxdb.Querier, scopes []string) (map
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: tenant scopes of rows: %w", err)
+	}
+	return out, nil
+}
+
+// tenantSettingRowsSQL is TenantSettingRows' statement: $1 the key, $2 the
+// scope. The owner's scopes are one array search on the unique index of
+// context_settings (key, scope), as in scopeOwnerConfigsSQL.
+const tenantSettingRowsSQL = `SELECT r.key, r.scope, r.value
+	   FROM context_settings r
+	  WHERE r.key = $1 AND r.scope <> $2
+	    AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o
+	                              WHERE o.tenant_id = (SELECT ts.tenant_id FROM context_tenant_scopes ts WHERE ts.scope = $2)))
+	  ORDER BY r.scope`
+
+// TenantSettingRows returns the context_settings rows on key at the other
+// scopes of the tenant that owns scope, in scope order: what that tenant's
+// admins with another home scope set. A scope no tenant owns has none. Key,
+// scope and value are filled.
+func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, scope string) ([]SettingOverride, error) {
+	rows, err := db.Query(ctx, tenantSettingRowsSQL, key, scope)
+	if err != nil {
+		return nil, fmt.Errorf("store: tenant setting rows: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (SettingOverride, error) {
+		var o SettingOverride
+		err := r.Scan(&o.Key, &o.Scope, &o.Value)
+		return o, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: tenant setting rows: %w", err)
 	}
 	return out, nil
 }

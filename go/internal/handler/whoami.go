@@ -84,9 +84,10 @@ type whoamiResponse struct {
 	// member — a client binding a group reads both answers, narrowed and not.
 	Narrowed *whoamiNarrowed `json:"narrowed"`
 	// RateLimitWrite is the write budget per key and 60 s that applies to
-	// this key: query.rate_limit_write after the settings overlay of the key's home scope
-	// (0 = unlimited). A client that paces its writes reads it here instead
-	// of planning with the default.
+	// this key: query.rate_limit_write after the settings overlay of the
+	// key's home scope, in which a stricter value the tenant set at another of
+	// its scopes counts (issue #597); 0 = unlimited. A client that paces its
+	// writes reads it here instead of planning with the default.
 	RateLimitWrite int `json:"rate_limit_write"`
 	// ScopeNarrowing is the key's scope_narrowing (Achse 02 C-2, migration
 	// 198): "optional" or "required". A required key answers nothing

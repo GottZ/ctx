@@ -336,9 +336,11 @@ func (h *SettingsWriteHandler) poolEntity(ctx context.Context, entity string) bo
 // (MT T32, 03-W6): it lets the listener invalidate the per-tenant config cache
 // SELECTIVELY instead of rebuilding every tenant generation on every write. An
 // absent scope (a pre-065 payload — backward-compat) unmarshals to "" and
-// routes to the full _global reload, the safe over-invalidating fallback.
+// routes to the full _global reload, the safe over-invalidating fallback. Key
+// is the row's key (or name).
 type settingsNotifyPayload struct {
 	Entity string `json:"entity"`
+	Key    string `json:"key"`
 	Scope  string `json:"scope"`
 }
 
@@ -462,7 +464,15 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 	// rides this same channel with a tenant scope; dropping that tenant's config
 	// generation is harmless (quota is cached separately, not in the snapshot).
 	if scope := p.Scope; scope != "" && !strings.HasPrefix(scope, "_") {
-		h.cfg.InvalidateTenant(scope)
+		if p.Entity == "context_settings" && p.Key == settings.WriteBudgetKey {
+			// The one key whose row the generations of the tenant's other
+			// scopes hold as well (settings.tenantWriteBudget, issue #597).
+			// All of them go: O(1) and without a read of the tenant's scopes
+			// that could fail here; each is built again on its next access.
+			h.cfg.InvalidateTenants()
+		} else {
+			h.cfg.InvalidateTenant(scope)
+		}
 		// A tenant-scope SETTINGS write can flip that tenant's
 		// tenant.allow_shared_secrets, and the pool holds the _global key it
 		// resolved through that opt-in in its snapshot — read directly at

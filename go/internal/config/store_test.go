@@ -504,3 +504,64 @@ func TestStoreSnapshotForTenantResolved(t *testing.T) {
 		}
 	})
 }
+
+// TestStoreInvalidateTenantsRebuildsEveryScope: every scope's generation is
+// built again after it, over the same base, and a build that had read its rows
+// before it is not served afterwards.
+func TestStoreInvalidateTenantsRebuildsEveryScope(t *testing.T) {
+	base := generation(t, "base")
+	s := NewStore(base)
+	ctx := context.Background()
+	enter, release := make(chan struct{}), make(chan struct{})
+	slow := true
+	var mu sync.Mutex
+	builds := map[string]int{}
+	s.overlay = func(_ context.Context, b *Config, scope string) (*Config, error) {
+		mu.Lock()
+		builds[scope]++
+		hold := slow && scope == "slow"
+		slow = slow && !hold
+		mu.Unlock()
+		if hold {
+			close(enter)
+			<-release
+		}
+		c := *b
+		return &c, nil
+	}
+	a, b := s.SnapshotForTenant(ctx, "a"), s.SnapshotForTenant(ctx, "b")
+	overtaken := make(chan *Config)
+	go func() { overtaken <- s.SnapshotForTenant(ctx, "slow") }()
+	<-enter
+	s.InvalidateTenants()
+	close(release)
+	old := <-overtaken
+	if s.Snapshot() != base {
+		t.Error("the base changed")
+	}
+	if s.SnapshotForTenant(ctx, "a") == a || s.SnapshotForTenant(ctx, "b") == b || s.SnapshotForTenant(ctx, "slow") == old {
+		t.Error("a generation from before InvalidateTenants was served after it")
+	}
+	if builds["a"] != 2 || builds["b"] != 2 || builds["slow"] != 2 {
+		t.Errorf("builds %v, want two of each", builds)
+	}
+}
+
+// TestStricterWriteLimit: the lower limit, 0 being none, and the copy that
+// carries it leaves its generation alone.
+func TestStricterWriteLimit(t *testing.T) {
+	for _, tc := range [][3]int{{100, 40, 40}, {40, 100, 40}, {0, 40, 40}, {40, 0, 40}, {0, 0, 0}, {7, 7, 7}} {
+		if got := StricterWriteLimit(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("StricterWriteLimit(%d, %d) = %d, want %d", tc[0], tc[1], got, tc[2])
+		}
+	}
+	c := generation(t, "g")
+	before, source := c.Query.RateLimitWrite, c.Source("query.rate_limit_write")
+	next := c.WithWriteLimit(3)
+	if next.Query.RateLimitWrite != 3 || next.Source("query.rate_limit_write") != SourceTenant {
+		t.Errorf("copy: %d from %q, want 3 from tenant", next.Query.RateLimitWrite, next.Source("query.rate_limit_write"))
+	}
+	if c.Query.RateLimitWrite != before || c.Source("query.rate_limit_write") != source {
+		t.Error("WithWriteLimit changed the generation it copied")
+	}
+}

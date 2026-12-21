@@ -556,6 +556,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	// reload Replaced the _global base and wiped the tenant cache, so this
 	// SnapshotForRequest rebuilds the caller's generation with the fresh row.
 	now := h.cfg.SnapshotForRequest(r.Context())
+	warnings = append(warnings, heldByTenantWriteBudget(key, raw, ws, now)...)
 	nowOverrides := prevOverrides
 	nowOverrides[key] = normalized
 	if warnings == nil {
@@ -571,6 +572,20 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	h.addInstructionsAfterWrite(r, now, key, resp)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// heldByTenantWriteBudget names the write budget in effect when a tenant
+// admin's value is not it: the tenant holds a stricter one at another of its
+// scopes, and the strictest counts for every key (settings.WriteBudgetKey,
+// issue #597).
+func heldByTenantWriteBudget(key, raw, writeScope string, now *config.Config) []string {
+	written, err := strconv.Atoi(raw)
+	if key != settings.WriteBudgetKey || writeScope == store.GlobalScope || err != nil || written == now.Query.RateLimitWrite {
+		return nil
+	}
+	return []string{fmt.Sprintf(
+		"%s: %d is stored, %d is in effect: the strictest value this tenant sets at one of its scopes holds for every key of the tenant",
+		key, written, now.Query.RateLimitWrite)}
 }
 
 // downgradeGuard is the guard of a guard:"sensitivity-downgrade" key (F3

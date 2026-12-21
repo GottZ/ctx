@@ -25,7 +25,9 @@ import (
 //   - (base, nil)  when the tenant has no own override rows — it inherits the
 //     base unchanged. The Store caches the base pointer cheaply, so the common
 //     "tenant without own settings" case adds one pointer, not a full config
-//     generation (the §10.2 footprint guard at N tenants).
+//     generation (the §10.2 footprint guard at N tenants). A stricter write
+//     budget at another scope of the same tenant is the exception: the base
+//     with that one value (tenantWriteBudget).
 //   - (cfg, nil)   a freshly built tenant generation when own rows exist.
 //   - (nil, err)   on a load failure — the Store falls back to base WITHOUT
 //     caching, so the next access retries (fail-safe, self-healing).
@@ -36,7 +38,7 @@ func TenantOverlay(pool *pgxpool.Pool) config.TenantOverlay {
 			return nil, err
 		}
 		if !hasScope(rows, tenantScope) {
-			return base, nil
+			return tenantWriteBudget(ctx, pool, base, tenantScope)
 		}
 		// Secret_refs in a tenant generation resolve at the TENANT scope, with the
 		// _global fallback gated on the tenant's own opt-in (03-W5 §4.3). A read
@@ -51,7 +53,7 @@ func TenantOverlay(pool *pgxpool.Pool) config.TenantOverlay {
 		cfg, issues := BuildFromRowsScoped(ctx, pool, rows,
 			[]string{store.GlobalScope, tenantScope}, tenantScope, allowShared)
 		logTenantIssues(tenantScope, issues)
-		return cfg, nil
+		return tenantWriteBudget(ctx, pool, cfg, tenantScope)
 	}
 }
 
