@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -446,6 +447,28 @@ func TestRecordBudgetAndRetention(t *testing.T) {
 	}
 }
 
+// TestJanitorRetentionPastADuration is #698 point 5: a retention of more
+// days than a time.Duration holds keeps every row. The product used to wrap
+// from 106752 days on, the cutoff lay in the future, and the run dropped
+// every chunk, the newest included.
+func TestJanitorRetentionPastADuration(t *testing.T) {
+	f := newFixture(t, record.Options{})
+	a := f.tenant(t, "arch-rd", "arch-rd1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
+	f.insertOld(t, 40*24*time.Hour, 1, 10, "arch-rd1")
+	f.call(t, "guard-verdict", "arch-rd1")
+	f.settle(t)
+	for _, days := range []int{106751, 106752, math.MaxInt} {
+		f.setPolicy(func(p *record.Policy) { p.RetentionDays = days })
+		if err := f.rec.Janitor(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n, s := f.rows(t, `true`), f.rec.Stats(); n != 2 || s.ChunksDropped != 0 {
+			t.Fatalf("archive.retention_days %d: %d rows, %d chunks dropped; want both rows and none dropped", days, n, s.ChunksDropped)
+		}
+	}
+}
+
 func (f *fixture) sum(t *testing.T, where string) int64 {
 	t.Helper()
 	var n int64
@@ -550,12 +573,25 @@ func TestRecordClearOfATenant(t *testing.T) {
 
 // insertOld puts n rows of pipeline into the archive at created_at = ago
 // before now, with the writer's shape and stored_bytes each (the writer
-// stamps a call's start, never a past day: old rows need a fixture).
+// stamps a call's start, never a past day: old rows need a fixture). The
+// counters of the insert (pg_stat_all_tables, what a janitor run compares)
+// are flushed when it returns (#698 point 16): a session can keep them back
+// for seconds, and a run that sees them only at its second look reads the
+// chunk again.
 func (f *fixture) insertOld(t *testing.T, ago time.Duration, n, stored int, scope string) {
 	t.Helper()
-	if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_call_archive (created_at, call_id, pipeline, scopes, request_z, stored_bytes)
+	ctx := context.Background()
+	conn, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `INSERT INTO context_call_archive (created_at, call_id, pipeline, scopes, request_z, stored_bytes)
 	  SELECT now() - $1::interval, uuidv7(), 'dream-eval', ARRAY[$4::text], decode(repeat(md5(g::text), 24), 'hex'), $3
 	    FROM generate_series(1, $2) g`, ago.String(), n, stored, scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_stat_force_next_flush()`); err != nil {
 		t.Fatal(err)
 	}
 }

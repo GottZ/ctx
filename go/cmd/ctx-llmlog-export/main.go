@@ -28,7 +28,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -96,11 +95,11 @@ func run(args []string, stderr io.Writer) int {
 	// Perimeter ZUERST — vor jeder DB-Verbindung (fail-closed); die Datei
 	// selbst entsteht erst nach erfolgreichem Verbindungsaufbau, damit ein
 	// Config-/DB-Fehler keine leere O_EXCL-Leiche hinterlässt.
-	if err := llmlogexport.CheckExportDir(filepath.Dir(*outPath)); err != nil {
+	if _, err := llmlogexport.CheckExportTarget(*outPath); err != nil {
 		return fail("perimeter", err)
 	}
 	if *summary != "" {
-		if err := llmlogexport.CheckExportDir(filepath.Dir(*summary)); err != nil {
+		if _, err := llmlogexport.CheckExportTarget(*summary); err != nil {
 			return fail("perimeter (-summary)", err)
 		}
 	}

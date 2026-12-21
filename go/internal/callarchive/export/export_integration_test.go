@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -363,6 +364,41 @@ func TestExportCredentialsAndBytes(t *testing.T) {
 			t.Fatalf("bad call id: %v", err)
 		}
 	})
+}
+
+// refusingWriter is a target that takes nothing (a full disk).
+type refusingWriter struct{}
+
+var errRefused = errors.New("the target takes no byte")
+
+func (refusingWriter) Write([]byte) (int, error) { return 0, errRefused }
+
+// TestExportCountsWhatItWrote is #698 point 15: a row whose write failed is in
+// no count of the summary. The row is larger than what the writer buffers and
+// does not compress, so the error comes back while the row is written.
+func TestExportCountsWhatItWrote(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	big := make([]byte, 4<<20)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = enc.Close() }()
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (pipeline, scopes, sensitivity, request_z, stored_bytes)
+	  VALUES ('dream', ARRAY['private'], 'credentials', $1, 1)`, enc.EncodeAll(big, nil)); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := export.Export(ctx, pool, refusingWriter{}, export.Options{IncludeCredentials: true})
+	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "write row") {
+		t.Fatalf("export onto a target that takes nothing: %v, want the row's write to fail", err)
+	}
+	if sum.Counts != (export.Counts{}) {
+		t.Errorf("counts %+v after no row was written, want none", sum.Counts)
+	}
 }
 
 func TestShow(t *testing.T) {

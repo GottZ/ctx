@@ -1296,14 +1296,15 @@ uncovered statements. Output goes to `.gotmp/coverage/` (`coverage.txt`, the mer
 profile `merged.out`, logs). The web UI (Svelte/TypeScript) is not part of the figures.
 
 `--system` never touches the live instance. It clones the live database
-TimescaleDB-aware (pre/post restore) into a throwaway database (`COV_DB`, default
-`ctx_cov`), starts the live image with an instrumented `ctxd` and the live
-container's environment pointed at the clone (`127.0.0.1:$COV_PORT`, default 18080),
-turns the background loops off there (Dream, distill, recall check, overview
-labelling — they would execute code no test asked for), and runs copies of
-`test.sh`/`eval.sh` whose `.env` points at the clone. Clone, container and the
-copied `.env` files are removed on exit, also on failure. Afterwards it checks the
-live database for test blocks written during the run and fails if it finds any.
+TimescaleDB-aware (pre/post restore), without the rows of the call archive, into a
+throwaway database (`COV_DB`, default `ctx_cov`), starts the live image with an
+instrumented `ctxd` and the live container's environment pointed at the clone
+(`127.0.0.1:$COV_PORT`, default 18080), turns the background loops off there (Dream,
+distill, recall check, overview labelling — they would execute code no test asked
+for), and runs copies of `test.sh`/`eval.sh` whose `.env` points at the clone. Clone,
+container and the copied `.env` files are removed on exit, also on failure. Afterwards
+it checks the live database for test blocks written during the run and fails if it
+finds any.
 
 Measured 2026-10-24 (v5.24.1) with `--system`: 79.3 % of the shipped code
 (29,619 of 37,341 statements), 77.3 % of the whole module; unit tests alone 43.3 %
