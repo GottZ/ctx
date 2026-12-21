@@ -890,8 +890,10 @@ func (c *rerankCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, 
 	a := mapAttemptFailure(last, failed, lastClass, answerContext{
 		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
+	a.namesWindow(err)
 	writeRetryAfter(c.w.Header(), a.retryAfter)
-	c.refuse(a.code, a.message, a.shouldRetry)
+	c.rec.Reason = a.code
+	writeCode(c.w, Error{Code: a.code, Message: a.message, ShouldRetry: a.shouldRetry, OverWindow: a.overWindow})
 	return embedOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Class: a.class, Status: a.status, Code: a.code}}
 }
 

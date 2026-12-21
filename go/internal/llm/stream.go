@@ -232,6 +232,10 @@ type StreamResult struct {
 type StreamError struct {
 	Code    string // provider code, number or string ("502", "server_error")
 	Message string
+	// OverWindow is error.over_window as it came (nil: none): the window a
+	// ctx gateway's refusal of the prompt names (backends.NamedWindow, #732
+	// point 5), read only for a ctx row.
+	OverWindow json.RawMessage
 }
 
 // ProviderErrorType exposes the provider's error type string to the failover
@@ -241,6 +245,10 @@ type StreamError struct {
 // them onto the classes the equivalent status codes get. OpenRouter's
 // numeric codes match nothing there and keep their stop-the-chain default.
 func (e *StreamError) ProviderErrorType() string { return e.Code }
+
+// NamedWindow exposes error.over_window to backends.NamedWindow, as
+// ProviderErrorType exposes the code.
+func (e *StreamError) NamedWindow() json.RawMessage { return e.OverWindow }
 
 func (e *StreamError) Error() string {
 	if e.Code != "" {
@@ -467,8 +475,9 @@ type timingsBody struct {
 }
 
 type streamErrorBody struct {
-	Code    json.RawMessage `json:"code"`
-	Message string          `json:"message"`
+	Code       json.RawMessage `json:"code"`
+	Message    string          `json:"message"`
+	OverWindow json.RawMessage `json:"over_window"`
 }
 
 func (b *streamErrorBody) toStreamError() *StreamError {
@@ -476,7 +485,7 @@ func (b *streamErrorBody) toStreamError() *StreamError {
 	if code == "null" {
 		code = ""
 	}
-	return &StreamError{Code: code, Message: b.Message}
+	return &StreamError{Code: code, Message: b.Message, OverWindow: b.OverWindow}
 }
 
 // pendingToolCall accumulates one tool call across its deltas.
