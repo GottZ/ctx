@@ -565,6 +565,7 @@ func TestArchiveGatewayWiresAreByteEqual(t *testing.T) {
 					t.Errorf("row %d decode %v, want block %v", i, r.decode, want)
 				}
 			}
+			checkLogCallID(t, rig.rows.all(), rows[0].callID)
 		})
 	}
 
@@ -584,6 +585,7 @@ func TestArchiveGatewayWiresAreByteEqual(t *testing.T) {
 		if len(rows) != 2 {
 			t.Fatalf("%d rows, want 2 (one per block)", len(rows))
 		}
+		recID, _, _ := f.recording(t, f.scoped)
 		for i, r := range rows {
 			got, sent := c.exchange(t, i)
 			if r.wire != "rerank" || r.pipeline != "gateway-rerank" || r.try != i || r.status != 200 {
@@ -596,8 +598,25 @@ func TestArchiveGatewayWiresAreByteEqual(t *testing.T) {
 			if r.decode["score_domain"] == nil {
 				t.Errorf("row %d decode %v, want the score domain", i, r.decode)
 			}
+			if r.groupID != recID || r.callID != rows[0].callID {
+				t.Errorf("row %d: group %q call %q, want the recording %q and one call", i, r.groupID, r.callID, recID)
+			}
 		}
+		checkLogCallID(t, rig.rows.all(), rows[0].callID)
 	})
+}
+
+// checkLogCallID: the request's one llmlog row — the route hands it to
+// Deps.Record, the production writer's input — carries the archive rows'
+// call id as metadata.call_id, the bridge from the archive to it.
+func checkLogCallID(t *testing.T, llmRows []llmlog.GatewayRow, callID string) {
+	t.Helper()
+	if len(llmRows) != 1 {
+		t.Fatalf("%d llmlog rows, want the request's one", len(llmRows))
+	}
+	if callID == "" || llmRows[0].Telemetry.Metadata["call_id"] != callID {
+		t.Errorf("the llmlog row's metadata.call_id is %v, want the archive rows' call id %q", llmRows[0].Telemetry.Metadata["call_id"], callID)
+	}
 }
 
 // TestArchiveGatewayRowsAreTheConsumers: the row of a consumer without a

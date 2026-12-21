@@ -39,8 +39,16 @@ func addStreamed(l LimitReservation, runes int) {
 // boot seed read the columns) with metadata.gw.usage "estimated", no body.
 // row is built at the admission from values the request never changes
 // afterwards, so the writer, which runs on the shutdown's goroutine, reads
-// nothing the handler still writes.
-func registerForcedRow(l LimitReservation, record func(llmlog.GatewayRow), build func() llmlog.GatewayRow, required string) {
+// nothing the handler still writes but the request's archive call id, which
+// it reads under a's lock (metadata.call_id, #680): the call the request's
+// first wire call built, the id of every archive row of the request. A request the shutdown settles before any
+// wire call carries none, and makes none afterwards: the gateway's lifecycle
+// ends before the HTTP drain, and each route ends its run with it and checks
+// it again right before every dial (syncLifecycle). Without a call
+// (recording off, a consumer that does not record, a refusal of the
+// archive) the row carries none either.
+func registerForcedRow(l LimitReservation, record func(llmlog.GatewayRow), build func() llmlog.GatewayRow, required string,
+	a *requestArchive) {
 	fs, ok := l.(ForcedSettler)
 	if !ok || record == nil {
 		return
@@ -54,6 +62,7 @@ func registerForcedRow(l LimitReservation, record func(llmlog.GatewayRow), build
 		r := row
 		r.Telemetry = llmlog.Entry{RequiredSensitivity: required, Metadata: map[string]any{},
 			PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens}
+		a.stampCallID(&r.Telemetry)
 		record(r)
 	})
 }

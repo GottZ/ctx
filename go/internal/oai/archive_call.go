@@ -2,6 +2,7 @@ package oai
 
 import (
 	"context"
+	"sync"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
@@ -21,8 +22,9 @@ import (
 //   - One call per request, built at its first wire call and shared by every
 //     later one (a failover's attempt, an embedding's or a rerank's next
 //     block): one call id — stamped on the request's llmlog row as
-//     metadata.call_id — and the request's id, which is its recording's id
-//     (adoptRecording), as the group: group_id names the
+//     metadata.call_id, also on the row the shutdown's forced settle writes
+//     (registerForcedRow) — and the request's id, which is its recording's
+//     id (adoptRecording), as the group: group_id names the
 //     context_llm_recordings row of the client side.
 //   - Each wire call is one attempt: the row it went to, its place in the
 //     request (attempt = n − 1 for the server-side request id <id>-a<n>
@@ -39,14 +41,18 @@ import (
 //     of its tenant for a consumer without one — read at the insert.
 //
 // Off (archive.record false) a request pays one atomic load at its first
-// wire call and nothing more; a consumer that does not record pays its
-// site's few values once and a refusal value on each wire call's context.
+// wire call and an uncontended lock per wire call and at its row; a
+// consumer that does not record pays its site's few values once and a
+// refusal value on each wire call's context.
 
 // requestArchive is the call archive's call of one request's backend side,
 // built once (archiveCall). A request's wire calls run one after the other
 // on its walk (the chat attempts, the blocks of an embeddings or a rerank
-// request), and its llmlog row is written after the walk: no lock.
+// request), and the route writes its llmlog row after the walk. mu is for
+// the one reader on another goroutine: the shutdown's forced settle, whose
+// writer reads the call id while the handler may still run (registerForcedRow).
 type requestArchive struct {
+	mu    sync.Mutex // held while the call is built or its id read; never across a wire call
 	built bool
 	call  *callarchive.Call
 	why   callarchive.Refusal
@@ -72,6 +78,7 @@ type archiveSite interface {
 // archive) rc carries the refusal or nothing.
 func archiveCall(rc context.Context, a *requestArchive, site archiveSite,
 	b *backends.Backend, model string, n, lo, hi int) context.Context {
+	a.mu.Lock()
 	if !a.built {
 		a.built = true
 		if callarchive.Enabled() {
@@ -80,10 +87,12 @@ func archiveCall(rc context.Context, a *requestArchive, site archiveSite,
 			a.call, a.why = callarchive.CallFrom(ctx), callarchive.RefusalFrom(ctx)
 		}
 	}
-	if a.call == nil {
-		return callarchive.WithRefusal(rc, a.why)
+	call, why := a.call, a.why
+	a.mu.Unlock()
+	if call == nil {
+		return callarchive.WithRefusal(rc, why)
 	}
-	return callarchive.WithAttempt(callarchive.WithCall(rc, a.call), &callarchive.Attempt{
+	return callarchive.WithAttempt(callarchive.WithCall(rc, call), &callarchive.Attempt{
 		Backend: b.Name, Index: n, ProviderClass: b.ProviderClass, Model: model, Decode: site.archiveDecode(b, lo, hi),
 	})
 }
@@ -91,6 +100,8 @@ func archiveCall(rc context.Context, a *requestArchive, site archiveSite,
 // callID is the request's archive call id, "" for none (the llmlog row's
 // metadata.call_id).
 func (a *requestArchive) callID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.call == nil {
 		return ""
 	}
