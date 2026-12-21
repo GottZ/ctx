@@ -3261,6 +3261,29 @@ CREATE INDEX CONCURRENTLY idx_blocks_scope_category_sensitivity_updated
 - *Removing an index while this release keeps running:* only when the check above shows an index of its definition (any validity; an index of another definition under the name is not the migration's and is not ctx's to drop) — `DROP INDEX CONCURRENTLY <name>;`. Keep the row in `_migrations`: without it the next start of a binary that embeds 206 runs the file again and, below the threshold, builds the index again. The browse that read it sends the statement before from its next reading of the catalog on (within a minute); the manifest is red until the index is back.
 - *Going back to a binary before 206:* stop every instance that embeds 206, drop both indexes as above where they are the migration's, then `DELETE FROM _migrations WHERE version = 206;` and start the older binary. An older binary on a database that still has the row finds `_migrations:206` without an embedded file and two indexes it does not know: it starts in mode `warn` and refuses in mode `enforce` until `CTX_CONTRACT_MODE=warn` or `off` is set. It ignores the `sensitivity` field, reads no statement of these indexes and pays their writes while they stand.
 
+### Migration 207: the guard compares the full cosine with its thresholds
+
+Issue #764, point 7. Both forms of `ctx_guard_check` and the exact statement of a small circle rounded the cosine to four decimals and then compared it with the thresholds, a `numeric` with a `real`. PostgreSQL evaluates that as `float8 >= float4`, and a `real` widened to `float8` is not its decimal: `0.935::real` is 0.9350000023841858, so `round(0.935, 4) >= 0.935::real` is false. A threshold t of at most four decimals whose `real` lies above its decimal was met only from t + 0.00005 on: the global defaults 0.98 and 0.92, the `issue` type's duplicate default 0.97, and the calibration [above](#migration-202-the-register-names-the-serving-model-and-a-model-carries-its-cosine-values) (0.995/0.935, `issue` 0.99/0.925). One whose `real` lies below its decimal (the `issue` type's review default 0.90, or 0.95, 0.96) was met already from t − 0.00005 on. A threshold of more decimals was met wherever the four decimal grid put it (0.93452 and 0.93458 both from 0.93455 on).
+
+Since 207 the full cosine is compared with each threshold cast to `numeric`, which keeps the six significant digits of a `real`: a cosine at or above the threshold as written meets it (a threshold of more than six significant digits compares at six). The value the guard returns and stores (`metadata.guard_similarity`, `context_write_log.similarity`) stays rounded to four decimals. Candidates, plans and the NaN rule of migration 188 (a nearest candidate at NaN counts as none) are unchanged.
+
+**What a check decides differently**, for a threshold of at most four decimals whose `real` lies above its decimal:
+
+| cosine in | before | since 207 |
+|---|---|---|
+| [review, review + 0.00005) | `clean` | `needs_review` |
+| [duplicate, duplicate + 0.00005), `guard.verdict = off`, a type in archive mode (every built-in type the guard checks but `issue`) | `needs_review` | `near_duplicate`: the block is **archived without a review** |
+| the same, a type in flag mode (`issue`) | `needs_review` | `possible_duplicate` |
+| the same, `guard.verdict = llm` | `needs_review` | `needs_review` (the batch checks with no duplicate threshold and archives nothing) |
+
+For a threshold whose `real` lies below its decimal (the `issue` type's review default 0.90 without a serving model) the band [t − 0.00005, t) moves the other way: `needs_review` becomes `clean` at the review threshold, `near_duplicate` becomes `needs_review` at the duplicate threshold. Under `guard.verdict = llm` the batch now flags the band the verdict pass takes its candidates from (its floor reads the full cosine since #782); before, a block whose nearest candidate lay in [t, t + 0.00005) stayed `clean` and never reached the pass.
+
+Blocks decided before keep their decision: nothing is checked again and no stored value is rewritten. A block's next check (a change of its text puts it up again) decides by the new rule.
+
+**Locks and older binaries.** `CREATE OR REPLACE FUNCTION` on both forms takes no table lock and keeps their oids, parameters, the default of `p_same_scope_only` and their privileges (`TestMigration207ReplacesBothFormsInPlace`: applied beside an open guard transaction that holds a block row; the statements prepared on that transaction's connection get the new answer at their next call). An older binary gets the new answers through the index, while its exact statement for a small circle still rounds, so in the bands above its two routes decide differently. Its schema-contract check finds `_migrations:207` without a file (breaking) and a body drift of both forms (mode `warn` starts, `enforce` refuses until `CTX_CONTRACT_MODE=warn`).
+
+**Way back:** stop every instance of a release that embeds 207, run the `CREATE OR REPLACE FUNCTION ctx_guard_check` block of `201_guard_check_superseded.sql` and the one of `203_guard_check_embed_model.sql`, then `DELETE FROM _migrations WHERE version = 207;`, and only then start the rollback image. Decisions recorded in between stay.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.
