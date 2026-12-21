@@ -6,8 +6,7 @@ import "testing"
 // answer is a hot, tenant-overridable key in the rerank group, it reaches the
 // synthesis settings, and V79 keeps it in [0,1] (a cross-encoder relevance is
 // a probability; above 1 no answer is ever confident, a negative value acts
-// like 0). 0 is allowed: every cross-encoder answer confident, the label
-// before the key.
+// like 0). 0 is allowed: no relevance lowers the label.
 func TestRerankConfidentThresholdKey(t *testing.T) {
 	k1Entry(t, "rerank.confident_threshold", "CTX_RERANK_CONFIDENT_THRESHOLD", "0.06")
 

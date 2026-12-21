@@ -88,14 +88,15 @@ func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes
 		Error      string `json:"error"`
 		ErrorCode  string `json:"error_code"`
 		Sources    []struct {
-			ID              string  `json:"id"`
-			Title           string  `json:"title"`
-			Category        string  `json:"category"`
-			Score           float64 `json:"score"`
-			AgeDays         int     `json:"age_days"`
-			Content         string  `json:"content"`
-			Untrusted       bool    `json:"untrusted"`
-			UntrustedOrigin string  `json:"untrusted_origin"`
+			ID              string   `json:"id"`
+			Title           string   `json:"title"`
+			Category        string   `json:"category"`
+			Score           float64  `json:"score"`
+			AgeDays         int      `json:"age_days"`
+			Content         string   `json:"content"`
+			Untrusted       bool     `json:"untrusted"`
+			UntrustedOrigin string   `json:"untrusted_origin"`
+			RerankRelevance *float64 `json:"rerank_relevance"`
 		} `json:"sources"`
 	}
 	// The recorded body may carry leading heartbeat whitespace (mcp.go note);
@@ -119,6 +120,7 @@ func (q *chatQueryRunner) RunQuery(ctx context.Context, scope string, readScopes
 			Score: s.Score, AgeDays: s.AgeDays, Content: s.Content,
 			// The source's trust fields (V-11, #280) reach the tool result (#295).
 			Untrusted: s.Untrusted, UntrustedOrigin: s.UntrustedOrigin,
+			RerankRelevance: s.RerankRelevance, // #764
 		}
 	}
 	return chat.QueryResult{Confidence: resp.Confidence, Blocks: blocks}, nil

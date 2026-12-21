@@ -326,7 +326,9 @@ func TestQueryRerankErrorKeepsTheFusionsLabel(t *testing.T) {
 // an enabled stage runs the LLM judge, whose blend puts at least 0.6 on its
 // best document. The label reads the highest score before the judge
 // (rrf_score_original) on the fusion's scale: low_confidence at a threshold
-// just above it, confident at it.
+// just above it, confident just below it. The response shows the value at
+// four decimals while the label compares it unrounded (#764), so both
+// thresholds lie one unit of that rounding away from the value shown.
 func TestQueryRerankJudgeLabelReadsTheScoreBeforeTheJudge(t *testing.T) {
 	e := newRLEnv(t)
 	ref := e.ask(t, e.handler(t, false, rerankAt(0.5)), rlQuestion, false)
@@ -343,10 +345,10 @@ func TestQueryRerankJudgeLabelReadsTheScoreBeforeTheJudge(t *testing.T) {
 			c.Query.ConfidentThreshold = thr
 		}
 	}
-	if got := e.ask(t, e.handler(t, false, at(orig*1.01)), rlQuestion, false).Confidence; got != llm.ConfidenceLow {
+	if got := e.ask(t, e.handler(t, false, at(orig+0.0001)), rlQuestion, false).Confidence; got != llm.ConfidenceLow {
 		t.Errorf("threshold above the highest score before the judge: label %q, want low_confidence", got)
 	}
-	if got := e.ask(t, e.handler(t, false, at(orig)), rlQuestion, false).Confidence; got != llm.ConfidenceConfident {
-		t.Errorf("threshold at the highest score before the judge: label %q, want confident", got)
+	if got := e.ask(t, e.handler(t, false, at(orig-0.0001)), rlQuestion, false).Confidence; got != llm.ConfidenceConfident {
+		t.Errorf("threshold below the highest score before the judge: label %q, want confident", got)
 	}
 }

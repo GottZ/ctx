@@ -106,9 +106,10 @@ type SynthesisSettings struct {
 	// RerankConfidentThreshold is the minimum cross-encoder relevance
 	// (Source.RerankRelevance) for "confident" when a cross-encoder ranked the
 	// answer — settings key rerank.confident_threshold. Below it the label is
-	// low_confidence. 0, the value of a struct built literally, labels every
-	// cross-encoder answer confident, which is what the blended score did
-	// before the key existed.
+	// low_confidence. 0, the value of a struct built literally, lets no
+	// relevance lower the label; an answer whose sources all scored below
+	// ScoreThreshold before the reranker stays no_relevant_blocks_found, which
+	// the blended score did not do before the key existed (#764).
 	RerankConfidentThreshold float64
 
 	// LowConfidenceMaxSources is how many of the filtered sources a

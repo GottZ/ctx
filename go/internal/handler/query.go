@@ -674,7 +674,7 @@ func buildSourceResponses(sources []llm.Source, supersedesMap map[string][]strin
 			Score:            s.Score,
 			AgeDays:          s.AgeDays,
 			RerankScore:      s.RerankScore,
-			RRFScoreOriginal: s.RRFScoreOriginal,
+			RRFScoreOriginal: originalForResponse(s),
 			RerankRelevance:  s.RerankRelevance,
 			CitationIndex:    s.CitationIndex,
 			Untrusted:        s.Untrusted, // V-11
@@ -696,6 +696,19 @@ func buildSourceResponses(sources []llm.Source, supersedesMap map[string][]strin
 		}
 	}
 	return out
+}
+
+// originalForResponse is rrf_score_original as the response shows it. The
+// reranker keeps the score before it at full precision, because the label
+// compares it with the query thresholds (#764); a reranked source (rerank_score
+// set) shows it at four decimals, as the reranker stored it before. The
+// gravity's pre-boost score of a source no reranker ranked keeps its precision.
+func originalForResponse(s llm.Source) *float64 {
+	if s.RRFScoreOriginal == nil || s.RerankScore == nil {
+		return s.RRFScoreOriginal
+	}
+	v := float64(int(*s.RRFScoreOriginal*10000+0.5)) / 10000
+	return &v
 }
 
 // withTitleFloorScore copies the title floor's record of the placed block's own

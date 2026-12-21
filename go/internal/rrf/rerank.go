@@ -575,8 +575,12 @@ func applyRerankScores(results []SearchResult, rerankScores []float64, docCount 
 	for i := range reranked {
 		originalRRF := reranked[i].RRFScore
 		rrfNorm := originalRRF / maxRRF
-		originalRRFRounded := float64(int(originalRRF*10000+0.5)) / 10000
-		reranked[i].RRFScoreOriginal = &originalRRFRounded
+		// The score before the reranker at full precision: the label compares
+		// it with query.score_threshold and query.confident_threshold
+		// (llm.ClassifySources), the semantic floor with the latter. Rounded
+		// here, 0.00096 passed 0.001 and 0.00796 counted as 0.008 (#764); the
+		// response rounds it for display (handler buildSourceResponses).
+		reranked[i].RRFScoreOriginal = &originalRRF
 
 		if i < docCount {
 			// This doc was reranked: blend the rerank score with RRF.
