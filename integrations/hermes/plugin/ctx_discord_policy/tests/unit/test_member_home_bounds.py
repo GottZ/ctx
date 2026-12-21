@@ -426,14 +426,15 @@ def test_json_files_nested_too_deep_are_findings_not_errors(tmp_path):
 
 def test_the_bounds_hold_a_real_profile_with_room(tmp_path):
     """The profiles of a gateway in use held up to 909 entries under skills/, 8 deep (measured 2026-12-18); Hermes'
-    bundled and optional skills about 1 600: well inside the bounds."""
+    bundled and optional skills about 1 600: well inside the bounds. Their config.yaml held up to 579 values (a member
+    profile's up to 457, 2026-12-19), inside the bound of 1 000 values a member profile's file has since 4.2.6."""
     assert hermes_api.HOME_ENTRIES >= 10 * 909 and hermes_api.HOME_DEPTH >= 4 * 8
     home = tmp_path / "members"
     for i in range(1600):
         (home / "skills" / f"s{i % 40}" / "references").mkdir(parents=True, exist_ok=True)
         (home / "skills" / f"s{i % 40}" / "references" / f"r{i}.md").write_text("x", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
-    (home / "config.yaml").write_text(json.dumps({"model": {"default": "m"}, "x": list(range(5000))}),
+    (home / "config.yaml").write_text(json.dumps({"model": {"default": "m"}, "x": list(range(800))}),
                                       encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
 
@@ -568,16 +569,21 @@ def test_a_skill_frontmatter_whose_aliases_expand_is_a_finding_and_hermes_skill_
 def test_many_aliases_of_a_part_under_the_bound_are_counted_without_expanding_them(tmp_path):
     """Twenty aliases of a part of 49 000 values: a million values expanded, counted from the parser's events in one
     pass (the review's mutant without the reuse of a counted part survived the earlier tests); the part and one alias
-    of it, 98 000 values, pass."""
+    of it, 98 000 values, pass the bound of one document, and since 4.2.6 not the bound of all YAML the check reads
+    together (#738 point 2). In a plugin's manifest: since 4.2.6 ``config.yaml`` is bounded in bytes and values by
+    tighter bounds of its own."""
     home = tmp_path / "members"
-    home.mkdir()
+    path = home / "plugins" / "other" / "plugin.yaml"
+    path.parent.mkdir(parents=True)
     part = "p: &p [" + ", ".join(["x"] * 49_000) + "]\n"
-    (home / "config.yaml").write_text(part + "q: [" + ", ".join(["*p"] * 20) + "]\n", encoding="utf-8")
+    path.write_text(part + "q: [" + ", ".join(["*p"] * 20) + "]\n", encoding="utf-8")
     started = time.monotonic()
-    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_MANY_VALUES)]
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_MANY_VALUES)]
     assert time.monotonic() - started < 30
-    (home / "config.yaml").write_text(part + "q: [*p]\n", encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == []
+    path.write_text(part + "q: [*p]\n", encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: [] (the finding before its name)
+    assert found[0][1] == hermes_api.LOOK_VALUES
 
 
 def test_a_skill_folder_hermes_walks_outside_the_home_is_looked_at_before_hermes_is_asked(world, monkeypatch, tmp_path):
@@ -750,3 +756,25 @@ def test_each_guard_against_a_document_the_parser_cannot_read_holds_on_its_own(t
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_NESTED)]
     (home / "config.yaml").write_text("\tx: [[1]]\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("form", ["130 KiB of comments", "25 000 values", "1 100 values"])
+def test_the_timer_reads_a_config_beyond_what_a_turn_may_load_as_4_2_5_read_it(world, form):
+    """The class review of 4.2.6 (executed): the timer's reader took the bounds of what a member's turn may load (128
+    KiB, 20 000 values together, 1 000 in config.yaml), so a member's config.yaml of 130 KiB or 25 000 values counted as
+    a lost second line and the timer withdrew the server; 4.2.5 read it. Those bounds are the check's: it refuses such a
+    profile, and members' messages are refused with it, while Hermes still reads the file and the plugin's copy there.
+    The timer reads it as 4.2.5 did (up to 1 MiB, 100 000 values with aliases written out). Red on 4.2.6 before the
+    class review: "too much to read", "too many values for one turn"."""
+    from dsp.managed import withdraw
+
+    home = world.home("members")
+    path = home / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    extra = {"130 KiB of comments": "# " + "x" * (130 << 10) + "\n",
+             "25 000 values": "x_values: [" + ", ".join(["v"] * 25_000) + "]\n",
+             "1 100 values": "x_values: [" + ", ".join(["v"] * 1_100) + "]\n"}[form]
+    path.write_text(text + extra, encoding="utf-8")
+    assert hermes_api.home_unreadable(home), "the check refuses it"
+    assert hermes_api.config_unreadable(home) == []
+    assert withdraw.lost_second_line("members", world.root) is None

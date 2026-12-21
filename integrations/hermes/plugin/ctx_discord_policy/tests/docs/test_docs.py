@@ -175,6 +175,10 @@ def test_readme_names_the_reads_outside_the_published_api():
                "from hermes_cli.config_effective import _effective": "`hermes_cli.config_effective._effective`",
                "from hermes_cli.managed_scope import load_managed_env": "`hermes_cli.managed_scope.load_managed_env`",
                "from hermes_cli.env_loader import _parse_dotenv_file": "`hermes_cli.env_loader._parse_dotenv_file`",
+               "from hermes_cli.dotenv_parser import decode_dotenv_bytes":
+                   "`hermes_cli.dotenv_parser.decode_dotenv_bytes`",
+               "from hermes_cli.dotenv_parser import parse_dotenv_text":
+                   "`hermes_cli.dotenv_parser.parse_dotenv_text`",
                "from hermes_cli.tools_config import _get_plugin_toolset_keys":
                    "`hermes_cli.tools_config._get_plugin_toolset_keys`",
                "from toolsets import TOOLSETS": "`toolsets.TOOLSETS`",
@@ -197,8 +201,8 @@ def test_readme_names_the_reads_outside_the_published_api():
         assert named in section, named
     assert "`hermes_cli.config_backups.list_config_backups`" in section
     assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
-    # the count the README gives is the number of names (the install contract test pins the same eighteen)
-    assert "Eighteen names outside Hermes' published plugin API" in section
+    # the count the README gives is the number of names (the install contract test pins the same twenty)
+    assert "Twenty names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -265,11 +269,13 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     texts = {
         "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.6": changelog[changelog.index("## 4.2.6"):changelog.index("\n## ", changelog.index("## 4.2.6"))],
         "CHANGELOG 4.2.5": changelog[changelog.index("## 4.2.5"):changelog.index("\n## ", changelog.index("## 4.2.5"))],
         "CHANGELOG 4.2.4": changelog[changelog.index("## 4.2.4"):changelog.index("\n## ", changelog.index("## 4.2.4"))],
-        "the apply's note": apply_mod.version_note("4.2.4", "4.2.5"),
+        "the apply's note": apply_mod.version_note("4.2.5", "4.2.6"),
         "the gateway's log line": (ROOT / "dsp" / "managed" / "withdraw.py").read_text(encoding="utf-8"),
     }
     for name, text in texts.items():

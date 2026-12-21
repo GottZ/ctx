@@ -181,7 +181,9 @@ def test_every_file_hermes_opens_in_the_whole_check_is_one_the_check_bounds_in_s
     inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)
                      and Path(p).relative_to(home).parts[0] not in ("backups", "ctx_discord_policy")
                      and Path(p).is_file()})
-    unbounded = [p for p in inside if p != "auth.lock" and not hermes_api.read_whole(home, home / p)]
+    # auth.lock and the locks the look asks (hermes_api.LOCKED_FILES) are opened and never read
+    unbounded = [p for p in inside if p != "auth.lock" and p not in hermes_api.LOCKED_FILES
+                 and not hermes_api.read_whole(home, home / p)]
     hermes.write_report("whole-check-read", {"opened": inside, "unbounded": unbounded})
     assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
     assert not unbounded, unbounded
@@ -276,3 +278,36 @@ def test_yaml_nested_too_deep_for_hermes_loader_is_named_before_the_loader_sees_
     result, took = _check_in_time(w)
     assert len(result.problems) == 1 and "holds YAML nested more than 100 deep" in result.problems[0], result.problems
     assert took < 30, took
+
+
+@pytest.mark.parametrize("skills", [20, 480])
+def test_red_the_preview_judges_the_file_the_apply_writes_by_the_looks_bounds(hermes, tmp_path, monkeypatch, skills):
+    """The class review of 4.2.6 (executed on main): the preview (``check(prepared=True)``: the plan, ``/policy``, the
+    choice of a member profile) judged the file on disk by the look and the prepared file only by the allowlist; with
+    480 skills the preview passed, the file the apply wrote held 1 037 values (the plugin names each skill twice), and
+    the apply's check after the write refused the profile. The preview now says what that check will say, and why; a
+    profile of a few skills passes both. Red on 4.2.6 before the class review: the preview passed 480 skills."""
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    w = build_world(hermes, tmp_path, monkeypatch)
+    root = Path(w.root)
+    member = root / "profiles" / "members"
+    for number in range(skills):
+        folder = member / "skills" / f"s{number:04d}"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(f"---\nname: s{number:04d}\ndescription: x\n---\nbody\n", encoding="utf-8")
+    try:
+        preview = restricted.check("members", root, prepared=True)
+        config, changed, why = restricted._as_prepared("members", member)
+        assert why is None and changed
+        hermes_api.write_config_raw(member, config)                # what the apply writes, through Hermes' writer
+        written = restricted.check("members", root)
+        assert preview.ok == written.ok, (preview.problems[:2], written.problems[:2])
+        if skills == 480:
+            assert not preview.ok and "names each of the profile's skills twice" in preview.problems[0], \
+                preview.problems[:2]
+        else:
+            assert preview.ok, preview.problems
+    finally:
+        _forget_plugin_modules()

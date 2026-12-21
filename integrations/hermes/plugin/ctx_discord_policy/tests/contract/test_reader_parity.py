@@ -14,9 +14,7 @@ side without Hermes.
 
 from __future__ import annotations
 
-import os
 import random
-from pathlib import Path
 
 import pytest
 
@@ -317,88 +315,5 @@ def test_red_a_skin_hermes_loads_in_a_members_turn_is_bounded_and_named_plainly(
     assert api.home_unreadable(home) == [(home / "skins" / "default.yaml", api.TOO_MANY_VALUES)]
 
 
-# What a fresh Hermes process reads of a member profile's home while it prepares a routed Discord turn (as
-# ``gateway/session_execution.py:_build_fresh_agent`` builds the turn's agent, in the profile's runtime scope): its
-# configuration (the first load initializes the home), the turn's status phrases, the agent and its system prompt, and
-# the skin of a tool's progress line. Every file opened for reading is recorded (an audit hook; ``open`` and
-# ``os.open``). A turn's model call is not made.
-_TURN_READS = r"""
-import json, os, sys
-from pathlib import Path
-member = Path(sys.argv[1]).resolve()
-opened = []
-def hook(event, args):
-    if event != "open" or not args or not isinstance(args[0], (str, bytes, os.PathLike)):
-        return
-    mode = args[1] if len(args) > 1 else None
-    flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
-    reading = ("r" in mode and not any(c in mode for c in "wax+")) if isinstance(mode, str) \
-        else (flags & 3) == os.O_RDONLY
-    path = os.fsdecode(args[0])
-    if reading and os.path.abspath(path).startswith(str(member) + os.sep):
-        opened.append(os.path.abspath(path))
-sys.addaudithook(hook)
-from gateway.run import _profile_runtime_scope
-from hermes_cli.config import load_config
-with _profile_runtime_scope(member):
-    config = load_config()
-    try:
-        from gateway.status_phrases import resolve_status_phrase_catalog
-        resolve_status_phrase_catalog(config, "discord")
-    except ImportError:
-        pass
-    from run_agent import AIAgent
-    agent = AIAgent(model="test-model", base_url="http://127.0.0.1:9/v1", api_key="x", provider="custom",
-                    quiet_mode=True, verbose_logging=False, enabled_toolsets=["ctx_discord_policy"],
-                    platform="discord", session_id="reads", skip_context_files=True, load_soul_identity=True)
-    from agent.system_prompt import build_system_prompt
-    build_system_prompt(agent)
-    from hermes_cli.skin_engine import get_active_skin
-    get_active_skin()
-print(json.dumps(sorted(set(opened))))
-"""
-
-
-def test_every_file_of_the_home_hermes_reads_to_prepare_a_members_turn_is_one_the_look_bounds(api, hermes, tmp_path,
-                                                                                              monkeypatch):
-    """The fremd review of 4.2.5 found three files of a member profile's home Hermes reads in a routed turn that the
-    look did not list (``status_phrases.yaml``, ``skins/default.yaml``, ``SOUL.md``), one round after the other. This
-    records what Hermes opens for reading while it prepares such a turn, with each of them and the other YAML places
-    present, and fails on a file the look does not list (``hermes_api.home_paths``): a new reading of a later Hermes
-    shows here first. Red on 4.2.4: those three files."""
-    import json
-    import subprocess
-    import sys
-
-    from contract.test_without_plugin import build_world
-
-    w = build_world(hermes, tmp_path, monkeypatch)
-    root = Path(w.root)
-    member = root / "profiles" / "members"
-    for name, text in (("status_phrases.yaml", "status: [one]\n"), ("status_phrases/more.yaml", "status: [two]\n"),
-                       ("skins/default.yaml", "name: default\n"), ("locales/en.yaml", "x: y\n"),
-                       ("SOUL.md", "You are the members' helper.\n"), ("profile.yaml", "description: members\n")):
-        (member / name).parent.mkdir(parents=True, exist_ok=True)
-        (member / name).write_text(text, encoding="utf-8")
-    env = {**os.environ, "HERMES_HOME": str(root), "PYTHONPATH": str(hermes.src)}
-    out = subprocess.run([sys.executable, "-c", _TURN_READS, str(member)], env=env, capture_output=True, text=True,
-                         timeout=300, check=False)
-    assert out.returncode == 0, out.stderr[-2000:]
-    opened = {Path(p) for p in json.loads(out.stdout.strip().splitlines()[-1])}
-    looked_at = {p.resolve() for p in api.home_paths(member)}
-    hermes.write_report("turn-reads", {"opened": sorted(str(p.relative_to(member.resolve())) for p in opened)})
-    assert member.resolve() / "SOUL.md" in opened, sorted(opened)          # the recording sees Hermes' reads
-    home = member.resolve()
-    unlooked = sorted(str(p.relative_to(home)) for p in opened - looked_at
-                      if not p.is_relative_to(home / "plugins" / "ctx_discord_policy")
-                      and not (any(p.is_relative_to(home / folder) for folder in _NOT_LOOKED_AT)
-                               and p.suffix in (".json", ".pid")))
-    assert not unlooked, unlooked
-
-
-# What Hermes reads of a member home to prepare a turn that the look does not bound, and why (each named in the PR's
-# "Not covered"): the plugin's own copy (its code: whoever can write the home can change it, as the check says), and
-# JSON Hermes keeps for itself (``cache/``: endpoint probes, prompt-cache routes; ``bot-desktop/``: the desktop
-# launcher's lease): no aliases, a JSON reader that raises on deep nesting, sizes not bounded. Only their JSON: anything
-# else Hermes reads there fails the test.
-_NOT_LOOKED_AT = ("cache", "bot-desktop")
+# What Hermes reads of a member's home to prepare and run a routed turn: tests/contract/test_turn_reads.py (4.2.6:
+# with a candidate at every place Hermes asks about, and the turn run against a stand-in for the model).

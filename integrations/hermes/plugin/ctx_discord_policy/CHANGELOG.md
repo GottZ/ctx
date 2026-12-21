@@ -2,6 +2,326 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.6
+
+What Hermes reads of a member profile's home in a member's routed turn is bounded in kind and size, also the state
+Hermes keeps there for itself and what the gateway reads while it dispatches a member's message, and so is what the
+YAML and the `.env` it loads there cost (#738, points 1 and 2, each as a class). The dry run judges a member profile
+as the apply's check of the written file will, and findings and action texts name what happened (#738, points 3, 4,
+8, 9 and 10). The class review of the first build found the gateway's dispatch outside the look, the look itself
+slower than linear, and more costs of what it passed; the bullets marked *(class review)* are its answers. The second
+review of those answers found the question about the registry's lock refusing a healthy gateway under load, a `.env`
+of CR lines past the count of its lines, the commands an operator may let members run outside the look, and a cost at
+every member's message that grew with the profile's use; the bullets marked *(second review)* are its answers.
+
+### Security
+
+- **What the gateway reads, writes and locks while it dispatches a member's message is bounded, by folder**
+  *(class review)*. The gateway opens files of the member profile's home on its event loop, which every server and
+  profile of a multiplexing gateway shares: the registry of active sessions at every message that starts a turn
+  (`runtime/active_sessions.json`, under a `flock` of `runtime/active_sessions.lock` without a time limit), and the
+  index of the bot's sent messages when a member replies to the bot (`state/rich_sent_index.json`). A FIFO at either,
+  or the lock held by another process, passed the check and stopped the event loop, every server and operator with
+  it (executed on main, 1.0.6 and 0.23.2). The first build's contract test recorded the agent's turn only, built by
+  hand, and could not see them. A new contract test (`tests/contract/test_dispatch_reads.py`) now dispatches a
+  member's messages on Hermes' own path (a real `GatewayRunner`, the handler it installs on the bot's adapter,
+  `_handle_message` in the member profile's scope with the plugin's gate, the session claim, the turn against a
+  stand-in for the model, a reply to the bot's answer), records every file the gateway opens, writes by its name or
+  locks, puts a candidate at every place it asks about and dispatches again until no new place shows, and fails on a
+  folder the look does not sweep or a file it does not name. The rule is the folder: `runtime/`, `state/`,
+  `backups/config/` (the gateway writes its next good copy there by a name of the clock), and, for what Hermes reads
+  only after its session database failed or with the Nous provider, `sessions/`, `pending_messages/` and
+  `rate_limits/` are swept like `cache/` (the folders the look lists only to sweep them take from a budget of their
+  own, a million entries, so a profile's request dumps, old session transcripts and logs are no finding, *second
+  review*); the files the gateway
+  reads whole there and beside them are bounded in size
+  (`log_hash_salt`, `ESTOP`, `cache/left-core-notices.jsonl`, which the first build took for a log it only appends to,
+  the legacy session index, the Nous rate-limit state, every file of `pending_messages/`, `skills/SKILL.md`, which
+  Hermes opens by name also where `skills/` cannot be listed), and the session database and its WAL in kind. An end to
+  end test dispatches a member's messages with each of the three spoiled: the plugin's gate refuses them, the dispatch
+  ends (the first build: it hung).
+- **A lock or a lease another process keeps is named, the gateway's own never** *(class review, second review)*. A
+  regular file is all its kind can tell: the look asks the lock of `runtime/active_sessions.lock` without waiting
+  (`flock` with `LOCK_NB`, let go at once), at the check and, since a lock changes no signature, again at every
+  member's message while a check is reused. The gateway takes that lock itself at every message that starts a turn and
+  at the turn's end: a hold of the gateway's own process, or of the live gateway of the profile's root (the plugin's
+  `check-profile` and `apply` run beside it), is its claim and never a finding; the kernel's list of locks
+  (`/proc/locks`) names the process that holds it, and only the default profile's records name the gateway (the
+  member profile's own pid file and state record are written by whoever can write that home: an independent look at
+  this answer passed a lock kept by a process named there, and a FIFO there held the question). Any other holder the
+  list names is named once the lock has stayed held 5 s (a holder that let it go for 60 ms every 25 s was never named
+  by this answer's first build), one the list does not name (another platform, a holder outside the gateway's pid
+  namespace) after 30 s; a hold that ends sooner is waited out, and while the same process keeps the lock later
+  questions name it at once. The first
+  answer to the class review asked five times 20 ms apart: under CPU load Hermes held its own lock 35 to 200 ms at the
+  median and 919 ms at most, so the look named it in 0.9 to 19 % of the questions while only the gateway held it,
+  dropped the member's message and, at the check, failed the profile for 10 s (the second review, executed in one
+  process with Hermes' own registry). Measured for this answer with Hermes' own registry in one process (20 standing
+  sessions, turns back to back, every 0.2 s or every 1 s), 0 to 8 threads of CPU work, on two cores and on twelve,
+  the host under a load of 8 to 19: 0 of 2.3 million questions at a message (420 000 of them beside CPU work, 84 000
+  while the lock was held) and 0 of 770 000 at the check named it, and 0 of 700 000 where the holders could not be
+  told; the five tries named it 1 640 times in 2.6 million questions of the same probe. Without a holder named, the
+  look saw the lock held without a free moment for 7.9 s at the longest (eight threads of CPU work on two cores, turns
+  back to back), Hermes' single holds 0.9 s at most: 30 s is four times that span, and 5 s, for a holder that is
+  named and is no gateway, five times Hermes' longest hold. A question takes the lock for a
+  moment where it is free: asked about 40 times a second beside four threads of CPU work on two cores, it lengthened
+  Hermes' own wait for the lock from 0.02 to 26 ms at the 99th percentile (eight threads: to 138 ms); at a member's
+  message it asks once. The look also opens every file Hermes reads whole without blocking, which fails at once where
+  a write lease would hold Hermes' open 45 s (executed on main at `SOUL.md`; `F_GETLEASE` cannot tell, it names the
+  caller's own lease only). A lock taken between that question and the gateway's own a moment later, and a lease
+  taken after the check, stay open ("Not covered").
+- **What the commands an operator may let members run open is bounded** *(second review)*. Hermes lets members run
+  `/help` and `/whoami`; an operator may let them run more (`discord.group_user_allowed_commands`,
+  `discord.user_allowed_commands`), and the plugin leaves those lists alone. With 37 commands allowed the second review
+  found `/suggestions` reading `cron/suggestions.json` and `/memory` reading `memories/MEMORY.md` and `USER.md` on the
+  event loop, outside the look: a FIFO there passed the check and stopped the loop (executed on main). Every command
+  the gateway knows was then dispatched on main, 1.0.6 and 0.23.2 (63, 63 and 69 an operator may allow): `/memory` and
+  `/skills` also read each record of `pending/memory/` and `pending/skills/` whole on the loop, `/status` (in a thread)
+  and on 0.23.2 `/egress` (on the loop) the egress proxy's `proxy/iron-proxy.pid` and `proxy/mappings.json`, `/debug`
+  its record of pastes. Those folders are swept now (`cron/`, `memories/`, `pending/memory/`, `pending/skills/`,
+  `pastes/`, `proxy/`), those files bounded to 1 MiB, each record of the queues too. A new contract test
+  (`tests/contract/test_command_reads.py`) dispatches every command the gateway of the Hermes at hand knows, plain,
+  with all of them allowed and both queues seeded, records what they open with candidates as for a message, and fails
+  on a file the look does not name, a folder it does not sweep, a lock it does not ask, and a FIFO it does not name;
+  it does not run `/restart`, `/update`, `/debug` and four commands that reach the network ("Not covered").
+- **Hermes' own state in a member's home is bounded like `SOUL.md`.** Hermes reads files it keeps for itself whole
+  while it prepares and runs a member's routed turn, without looking at what they are: `.managed`, the models.dev
+  registry (`models_dev_cache.json`, read behind an existence check, so 4.2.5's contract test did not see it), the
+  plugins' install record, the JSON under `cache/` (prompt-cache routes, endpoint probes, image token costs, the live
+  plugin catalog; on 0.23.2 the tool discovery cache) and the desktop launcher's state under `bot-desktop/`. A FIFO
+  at any of them held the turn while the check passed (executed on main, 1.0.6 and 0.23.2), and a link to `/dev/zero`
+  ran the turn out of memory (main). Each is bounded in kind, size and link, never parsed: the models.dev registry and
+  the plugin catalog up to 16 MiB each (3.2 to 7.1 MB and 6.5 MB in the homes of a gateway in use; Hermes refuses a
+  catalog download beyond 16 MiB), every other `*.json` at the top of the home, every other file in `cache/` (logs
+  Hermes appends to aside; on 0.23.2 it reads a failed install's marker there) and the named files up to 1 MiB (at
+  most 359 KB there), all of them within the 32 MiB Hermes may read whole together. Since Hermes opens files there by
+  names that change with the release, for reading and for writing (a FIFO holds a writer too: the logs of a member's
+  turn), any entry at the top of the home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/` or beside the shared
+  metrics database that is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev`, is a finding whatever its
+  name (a socket is not: an open of one fails at once). Hermes opens such files by their names, which a gateway that
+  may search a folder and not list it can do: the top of the home, its YAML folders and these folders must be ones the
+  check can list (the independent review of this release, executed on main without root's rights: a FIFO in a
+  `cache/` of mode 0311 passed and held the turn). The contract test now records, besides every file Hermes opens for
+  reading, every file it opens for writing by its name and every place it asks about first (`os.stat`, `os.lstat`,
+  `os.access`), puts a candidate there and runs the turn again until no new place shows, and it runs the turn against
+  a stand-in for the model; a file a later Hermes opens in such a turn fails it, and the look must name a FIFO, a link
+  to `/dev/zero` and an oversized file at every file it found, and every folder holding one that it cannot list. The
+  runtime hook's signature carries the kind of every entry of those folders (a FIFO put there is seen by the next
+  message; Hermes rewriting its caches costs no new check); a file grown in place is seen within the check's 10 s, as
+  before. Not so for `sessions/`, whose request dumps grow with the use of the profile *(second review)*: listed at
+  every member's message, 10 000 of them cost a message 30 to 36 ms (4.2.5: 0.4 ms), and beside one thread of CPU work
+  in the gateway each entry listed waits for the interpreter lock (6.9 s a message, measured on two cores). The
+  signature now takes that folder's own kind and mode and the kind of its legacy index: 0.4 ms a message with none,
+  10 000 or 100 000 dumps; a FIFO put among them is named by the next check, at most 10 s later. The sweep takes a
+  regular file and a folder from the listing without a call of its own (42 us an entry before, 3.4 s a check with
+  100 000 dumps; now 74 ms), and resolves the path of each folder with regular files once.
+- **What one YAML scalar costs is bounded.** Hermes' loader reads a YAML 1.1 base-60 integer (`1:00:00:...`) part by
+  part with a growing base, in time that grows with the square of its parts: 524 313 bytes in `status_phrases.yaml`
+  cost every routed turn 3.8 to 8.5 s (main, 1.0.6, 0.23.2), within every bound of 4.2.5. Of 33 forms measured
+  against Hermes' loader and ruamel's pure parser (ints in every base, floats, base-60 floats, timestamps, binary,
+  long keys, merge keys, anchors, tags, plain, quoted and block scalars, comments), only that one, plain or with an
+  explicit `!!int` tag in any style, grows faster than its size. A plain scalar of digits and colons with more than 64
+  parts is a finding wherever the look parses YAML, and so is any tagged scalar with as many colons (the constructor
+  reads each part with Python's `int()`, which takes spaces, a sign and every Unicode digit: the independent review of
+  this release passed such forms through the first build); the plugin's own readers hand none to Hermes' loader. A
+  contract test
+  times each form of the measured family at 15 KiB and 120 KiB where the look passes both, with Hermes' loader and
+  with the pure parser alone, and fails where the time grows more than 22 times (linear: 8); each size is the shortest
+  of five loads taken in turns, and a form over the bound is measured once more (the class review saw one slow run of
+  the larger size under load fail a linear form at the first build's 7.5 KiB).
+- **What the YAML Hermes loads in every routed turn costs together is bounded.** Hermes' loader takes about 16 us a
+  value with its C parser and 44 us with its pure one, and loads `config.yaml`, the status phrases, the language
+  overlay and the skin of a member's home in every routed turn: each file within the bound of one document (100 000
+  values) cost a turn 1.6 to 4.4 s, and `status_phrases/` holds as many files as the bytes allow. Together they may
+  hold 20 000 values now (at most 0.3 s with the C parser, 0.9 s with the pure one; the homes of a gateway in use held
+  at most about 600). A file Hermes' loader reads to an error (a list without its closing bracket) counts with what it
+  read until then, which Hermes reads in every turn before it fails (the independent review: ten such files passed,
+  counted 0 and cost a turn 45 s more). That YAML may hold 128 KiB together (the homes held at most 12 KB): Hermes'
+  loader reads a file that fails twice, and comments cost bytes without values.
+- **What a member profile's `config.yaml` costs a turn is bounded.** Hermes loads it several times in a routed turn and
+  copies it at every load: 2 000 values more in `model.extra_body`, an allowed key, took a turn 8 s more and the check
+  2.6 s (main; 5 000: 13 s and 4.5 s). The file may hold 1 000 values (member profiles in use: 163 to 457), and any
+  `extra_body` 64 values (Hermes adds it to every model call; real profiles set a few provider options there).
+- **Keys of one hash are bounded.** Python's hash of a number is not salted: every multiple of 2^61 - 1 hashes to 0,
+  and a dict of such keys is built in time that grows with the square of its keys (ruamel checks each key against those
+  before it; Hermes copies the configuration at every load). 9 943 of them in `model.extra_body` held every member's
+  turn beyond 150 s and the check 192 s (the independent review, main). Keys Hermes reads as numbers (in any base,
+  base-60 too) are counted by hash in each YAML document, also where an alias merges or repeats them and across an
+  `!!omap`, and keys that are collections or aliases: more than 64 of one hash is a finding, named as such.
+- **Text Hermes builds from YAML is bounded.** Hermes' readers build text from what they load: the status phrases of
+  a turn `str()` each item, the language overlay makes a key for each leaf from the keys above it. An alias is one
+  value there and its anchor's whole text (the independent review, third round, at Hermes' readers on main: 12 000
+  aliases of an 82 KB text took the phrases 3.8 s and 959 MB; a 20 000-character key repeated down 64 levels of
+  `locales/en.yaml` gave each leaf a key of 1.28 MB, 4 000 leaves more than 4 GB). A YAML document may grow to 1 MiB
+  of text with its aliases written out, and the keys along one path may hold 1 KiB.
+- **What a `.env` grows to is bounded.** Hermes fills in `${NAME}` in each value of a profile's `.env` and `.op.env`
+  from the lines before it, each time it reads the file, also when the check asks Hermes about the home: 2 498 bytes
+  whose lines each named the one before ten times grew to 10^9 characters, took the check 16 to 21 s and 1.2 GB, and
+  one line more ended it out of memory (the independent review, fourth round, main). The look bounds what the values
+  grow to without building them (256 KiB a value, 1 MiB together; a name the file does not set counted as 32 KiB),
+  reading the file with Hermes' own decoder and parser (a quoted value over two lines, a NUL dropped and UTF-16 hid
+  such a chain from a reading line by line, the fifth round; two more names outside Hermes' published plugin API,
+  `hermes_cli.dotenv_parser.decode_dotenv_bytes` and `parse_dotenv_text`, the README lists them: twenty now), and
+  `config.yaml`, whose references Hermes fills in
+  from them at every load, may hold 16 references, each counted where an alias repeats it (homes in use: no reference
+  in a `.env`, at most 2 in a `config.yaml`).
+- **What a `.env` costs to fill in is bounded by its lines** *(class review)*. Hermes fills in each line that carries
+  a value from a copy of the environment and of every name set before it, so its reading takes time that grows with
+  the lines times the names, an empty value too: 19 349 names with empty values (128 KiB, no reference) passed the look
+  and took the check 138 s and a member's turn 281 s more (executed on main); a second look at this answer passed 1 024
+  names over 177 249 lines (6.4 s a reading). `.env` and `.op.env` may hold 1 024 lines with a value together (a name
+  set again counts again; Hermes knows 333 names, its `.env.example` sets 225; at 1 024 one reading took 14 ms on two
+  cores, at 4 096 295 ms), and 16 384 lines each, counted before the look parses the file as Hermes' parser ends
+  lines: at CR LF, at LF and at CR, a last line without an end too, and no other character (the second review passed
+  500 000 bare names in a mebibyte of CR lines, counted as LF bytes: the check took 158.6 s, a member's turn 148.9 s,
+  the look itself 5 to 12 s; it names that file now in 4 ms, and the largest `.env` it passes costs its own reading
+  0.26 s on two cores). A contract test fills in the largest `.env` the look passes, of distinct names and of ten names
+  again and again, with Hermes' reader in at most 0.1 s, and one checks, for every character that can end a line, in
+  UTF-8 and UTF-16, that a file Hermes' parser reads as more lines than the bound is named.
+- **What a text of the language overlay grows to is bounded** *(class review)*. Hermes fills in the texts of
+  `locales/<lang>.yaml` with `str.format` and catches no `MemoryError`: `{minutes:>1000000000}` made the progress
+  notice of a long turn 1 GB, 4 * 10^9 ended the process (executed on main). Of the 97 calls of `format` and
+  `format_map` on main whose template is no literal, this is the only one whose template comes from a home's file.
+  Hermes also fills one text into another (the busy notice: a tool's line, its wrap, the notice), so a second look at
+  this answer made 24 characters 1.18 * 10^9 with two texts of 7 000 fields each. A field asking for a width or
+  precision above 64 (Hermes' own locales ask for 9 at most), or for one taken from another field, a text of more than
+  12 fields or more than 4 096 characters (Hermes' own: 7 and 1 110 at most) is a finding; the busy notice's texts at
+  those bounds, filled into each other, stay under 32 MiB (contract test).
+- **The check itself is bounded in time.** The look's own count of key hashes replayed every key of an anchor at each
+  of its aliases, also of an anchor of an earlier document, and counted a file's values only after the file: 127 KB at
+  the top of a member's home took the look 515 s before it named the file (4.2.5: 1.2 s; the class review, executed on
+  main). An anchor now counts in its own document only (as Hermes' composer reads it), an alias adds its anchor's key
+  hashes once per hash and only after its values passed the bound of one document, and the count of a file stops
+  after the document where the YAML passes the values the look lets Hermes load (the plugin's own readers, which ask
+  without a bound, stop after one document's bound: Hermes' loader reads one document); a key hash costs the same at
+  any depth of anchored collections (a second look at this answer: 97 levels made 12 KB cost the look 1.77 s). Unit
+  and contract tests hold the look's time at each form within four times its time for a plain list of the same size. It reads all YAML of the home
+  with both parsers before members' messages:
+  good copies of many documents took it 106 s (the review). The YAML it reads may hold 512 KiB (4 MiB before; homes in
+  use held 43 to 139 KB) and 25 000 values together (homes in use: 2 700 to 7 900); within one check it is read once,
+  not twice; and the runtime hook stamps a check when it is done, so one that took longer than its reuse of 10 s is
+  reused like any other (stamped before it, it was never reused).
+
+### Changed
+
+- **The withdrawal's timer reads a member's `config.yaml` as 4.2.5 did** *(class review)*: up to 1 MiB and 100 000
+  values with its aliases written out, the bounds of its own read. The first build gave it the bounds of what a
+  member's turn may load (128 KiB, 20 000 values, 1 000 in `config.yaml`): a member's `config.yaml` of 130 KiB then
+  counted as a lost second line and the timer withdrew the server, although Hermes reads the file and the plugin's copy
+  there; the check refuses such a profile, and that refusal holds members out. What Hermes' reader builds in more than
+  linear time (a number of many colons, keys of one hash, text that grows with its aliases) counts as a file it cannot
+  read, for the timer as for the check, and so does a `config.yaml` under a write lease of another process (Hermes'
+  reader would wait 45 s for it at every interval).
+
+### Fixed
+
+- **The preview judges `config.yaml` as the plugin will write it, by the look's bounds** *(class review)*. `plan`,
+  the preview of `/policy` and the choice of a member profile judged the file on disk by the look and the prepared file
+  only by the allowlist: with 480 skills the preview passed, the file the apply wrote held 1 037 values (the plugin
+  names each skill twice), and the apply's check after the write refused the profile (executed on main). The preview
+  now judges the prepared file in place of the one on disk and says that the plugin's own lists made it so.
+- **The dry run judges a profile as the apply's check of the written file will** (point 3). `plan`, the preview of
+  `/policy` and the choice of a member profile dropped a left-core feature that the profile's Discord row names, also
+  where Hermes counts the profile as using it for a second reason (a Spotify login in `auth.json`), and so passed a
+  profile the apply then kept out. Hermes gives no reasons with its answer and reads the home's files only, so it is
+  now asked about a stand-in home whose `config.yaml` is the file the apply would write and whose other entries are
+  links to the home's: the feature stays a finding exactly where the apply's check names it.
+- **Findings name their cause** (point 4). A member profile's `config.yaml` with two keys of one mapping that read as one
+  text is named as such; 4.2.5 said the file was missing or could not be read and added that the plugin was not in
+  `plugins.enabled`, while Hermes reads the file and the plugin is enabled. A name of `.env` or `.op.env` that is not
+  on the plugin's list now names the entry that allows it (`env:<NAME>` in `member_profile_keys`), such as
+  `OP_SERVICE_ACCOUNT_TOKEN` in `.op.env` (Hermes' 1Password path). Hermes parses one copy of `config.yaml`, its
+  newest good one under `backups/config/`, and no other (0.23.2, 1.0.6 and main): the look bounds the good copies
+  only, so a broken `corrupt` or `pre-setup` copy no longer fails a profile, and a good copy beyond a bound is named
+  with the remedy to remove it instead of rewriting a file Hermes wrote.
+- **An action says what the run did** (point 8). Since 4.2.5 a member profile whose write fails leaves the run going
+  without the route into it: `/policy` → Activate said "Hermes' configuration has the routes of this server" all the
+  same, and Apply configuration said "written" without the problems. Activate says now that the routes are not written
+  yet and what to do, and Apply configuration names what was not done.
+- **A refusal after the member profiles are written says so** (point 9). A key of the default profile set in two places,
+  a run that would open Hermes' allowlist and a new route into a profile that fails its check refuse after the member
+  profiles were written (their writes only narrow); the refusal names the member profiles written before.
+- **A write of Hermes' that raises after it replaced the file keeps the ledger's claim** (point 10). Hermes' writer
+  copies the file in place where a rename cannot be used (another device, a busy file) and its cleanup can raise after
+  that (`utils/files.py:_copy_fallback`, 0.23.2, 1.0.6 and main); the apply then dropped its claim to what was on
+  disk, which `release` would not have given back. The claim is dropped now only where the file is as it was.
+- **4.2.5's note on keys that read as one was narrower than the code** (point 6): besides the default profile's own
+  readers, the runtime hooks' readers of a profile's own Discord row (the history tool, whether an answer is held
+  back) take such a file as before; without effect, since the check fails such a member profile and its turns are
+  refused.
+
+### Not covered
+
+- `SOUL.md` as a link to a small regular file outside the home passes the look, and its text reaches members' system
+  prompt (executed on main). Whoever can write the home can also change the plugin's copy there, which runs with the
+  gateway's rights, so this reaches nothing new under the model the check documents.
+- A file that changes between the look and Hermes' own read, and turns with tool calls, compaction or titles: not
+  recorded by the contract tests, which dispatch two plain messages (the second a reply to the bot).
+- A lock of `runtime/active_sessions.lock` another process takes between the runtime hook's question (at every
+  member's message) and the gateway's own claim a moment later, and a lease taken after the check (seen at the next
+  check, at most 10 s later), hold the gateway until let go (a lease: 45 s at a time). The lock has no time limit in
+  Hermes, on its event loop; the plugin cannot add one *(class review)*. A read lease, which holds Hermes' writes and not
+  its reads, is not looked at. A lock left by a process that ended, under the pid the gateway has now, reads as the
+  gateway's own (the kernel's list names the pid that took a lock); where the list names no holder, the first
+  member's message waits 30 s before the lock is named, else 5 s; a process that keeps the lock less than 5 s at a
+  time, and lets it go between, is not named, and each of the gateway's claims waits for it as long *(second review)*.
+  A device bind-mounted over a file of a swept folder reads as the file the listing names (it needs the right to
+  mount, which reaches anything). Where a file system reports another device to `stat` than the kernel's list of
+  locks (btrfs subvolumes may; not run here), no holder is found and the gateway's own holds count by time (30 s).
+- Commands an operator lets members run that the contract test does not run (`/restart`, `/update`, `/debug`, whose
+  `upload` reads the profile's logs whole and sends them to a paste service, `/billing`, `/topup`, `/login`, `/moa`),
+  the lock `/curator pin` and `unpin` take without a time limit on the curator's thread (`skills/.usage.json.lock`),
+  and commands that change the member profile for every member: `/footer`, `/reasoning <level> --global` and
+  `/sethome` write keys the check refuses (one member's command then refuses them all until the operator takes the key
+  out), `/pause` writes `ESTOP`, `/memory approve|reject` and `/skills approve|reject` apply or drop what waits in
+  the approval queues, and `/autoprune`, `/busy`, `/memory approval`, `/model ... --global`, `/personality`,
+  `/reasoning show|hide` and `/verbose` change its settings (recorded on main, 1.0.6 and 0.23.2). The contract test
+  runs each command without arguments; the forms with arguments were recorded once, by hand, and opened the same
+  files. The README says to let members run none of these *(second review)*.
+- Under CPU load in the gateway's process each entry the check lists waits for Python's interpreter lock (beside one
+  thread of CPU work: 10 000 entries in 6.3 s, measured; an independent look measured a check of 100 000 request dumps
+  at 0.09 s alone and 46.6 s beside one thread of CPU work), so a check of a home with many request dumps takes
+  seconds to minutes there, at every check (every 10 s while members write, and once for each message that arrives
+  while no result is held: checks run side by side); the signature at each message lists none of them. A check in a
+  process of its own would not wait so; not built *(second review)*.
+- What Hermes reads only under a condition the contract tests do not bring about: an attachment whose content it
+  keeps already (`cache/documents/native-inputs/`, not walked: it grows with every attachment), the media folders of
+  `cache/` (new names, read back by Hermes itself), a file system other than `/proc`, `/sys` and `/dev` whose files
+  look regular and read without end (a FUSE mount a link leads into), and Hermes' housekeeping of a served profile on
+  its own thread (the curator, the session database's upkeep, the plugin update checks under
+  `cache/plugin-update-locks/` and `git` in `plugins/<name>/`) *(class review)*.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
+gateway, then apply once, as after every update. A member profile that passed under 4.2.5 fails only where an entry at
+the top of its home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/`, `telemetry/shared_metrics/`, `runtime/`,
+`state/`, `backups/config/`, `sessions/`, `pending_messages/`, `rate_limits/`, `cron/`, `memories/`, `pending/memory/`,
+`pending/skills/`, `pastes/` or `proxy/` is a FIFO, a device or a link into
+`/proc`, `/sys` or `/dev`, where one of those folders or a YAML folder of the home cannot be listed by the gateway's
+user, where those folders hold more than a million entries together (request dumps Hermes keeps in `sessions/`
+without `sessions.auto_prune`), where a process other than the gateway has kept the lock of
+`runtime/active_sessions.lock` for 5 s (30 s where the kernel's list of locks names no holder) or holds a lease on a
+file Hermes reads, where a
+file of Hermes' own state is beyond its bound (`models_dev_cache.json` or `cache/plugin-catalog.json` above 16 MiB,
+`.managed`, the install record, the launcher's files, the gateway's registry of active sessions, its index of sent
+messages, `log_hash_salt`, `ESTOP`, `cache/left-core-notices.jsonl`, a file of `pending_messages/`, the files the
+commands an operator may allow read (`cron/suggestions.json`, the memory files, a record of `pending/memory/` or
+`pending/skills/`, the egress proxy's pid and mappings, `pastes/pending.json`), another `*.json`
+at the top of the home or another file in `cache/` above 1 MiB), where its `.env` and `.op.env` hold more than 1 024
+lines with a value together (or one of them more than 16 384 lines, ended at CR LF, LF or CR), where a text of its language overlay asks for a
+format width above 64 or holds more than 12 fields or 4 096 characters, where a YAML file holds a number of more than 64 parts
+separated by colons or more than 64 keys of one hash, where a YAML file grows beyond 1 MiB of text with its aliases
+written out or holds keys of more than 1 KiB along one path, where a value of its `.env` or `.op.env` grows beyond
+256 KiB with its `${...}` references filled in (1 MiB together) or its `config.yaml` holds more than 16 such
+references, where its `config.yaml` holds more than 1 000 values or an
+`extra_body` more than 64, where `config.yaml` and the YAML Hermes loads in every routed turn hold more than 20 000
+values or 128 KiB together, or where all YAML the check reads holds more than 512 KiB or 25 000 values; each finding
+names the file, folder or key. A copy of `config.yaml` Hermes never loads no longer fails a profile. The preview
+(`plan`, `/policy`, the choice of a member profile) now fails a profile whose `config.yaml`, as the plugin would write
+it, holds more than 1 000 values (about 450 skills), which the apply's check of the written file refused before too.
+
 ## 4.2.5
 
 The look at a member profile's home reads each file as Hermes' readers read it, or refuses it (#731, point 1, as a

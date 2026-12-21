@@ -2120,13 +2120,21 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_apply_writes_the_
     """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
     Hermes, which installs the plugin at its next start (executed on 1.0.5). From 4.2.5 on an apply writes the plugin's
     list there before it decides anything and asks Hermes again (#730): the finding names the list and says so; for
-    the choice of a member profile (``row_replaced``) it is no finding."""
+    the choice of a member profile (``row_replaced``) Hermes is asked about the home as the apply writes it (4.2.6), so
+    it is no finding where the row was the only reason, and stays where Hermes counts the feature for another one (a
+    login, here where the row is the plugin's own)."""
     home = world.home("members")
     config = world.read("members")
     config["platform_toolsets"] = {"discord": row}
     world.write("members", config)
+    if named is None:
+        (home / "auth.json").write_text('{"spotify": "login"}', encoding="utf-8")
     module = _left_core_module(monkeypatch)
-    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify"
+
+    def in_use(feature, home_, process_env=False):
+        listed = str(((hermes_api.read_config_plain(home_) or {}).get("platform_toolsets") or {}).get("discord"))
+        return feature.plugin == "spotify" and ("spot" in listed or (home_ / "auth.json").is_file())
+    module.feature_in_use = in_use
     problems = restricted.left_core_problems(home)
     assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
     if named:

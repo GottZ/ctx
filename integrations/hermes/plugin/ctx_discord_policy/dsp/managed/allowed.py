@@ -28,7 +28,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json``: Hermes main 1c995639 and 6e1207a8890,
-0.23.2, 1.0.4 to 1.0.6).
+0.23.2, 1.0.4 to 1.0.6, main 6030806d3896).
 """
 
 from __future__ import annotations
@@ -423,6 +423,9 @@ RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox 
                 f"{_N}: only with a browser tool the member's turn does not have, or read by the CLI and dashboard",
                 "browser/session_cloud.py:browser_cfg; tools/browser_url_policy.py:123-150; "
                 "hermes_cli/browser_connect.py:575-585")
+# compression.context_hard_ceiling_seconds (main 6030806d3896): an opt-in outer limit on the wait for a compaction,
+# 0 = off (agent/conversation_compression_deadline.py:resolve_context_compression_hard_ceiling), a timing like its
+# neighbours.
 RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database sessions session human_delay "
                          "streaming timezone context_file_max_chars context_file_read_timeout tools vision",
                 f"{_N}: compaction, limits, timing, display",
@@ -1160,7 +1163,8 @@ def env_finding(name: str, value: str, context: EnvContext, unlocked: Iterable[s
     if any(str(e).strip() == path for e in unlocked):
         return None
     return Finding(path, UNCLASSIFIED, f"its .env sets {name}, which is not on the list of names a member "
-                                       "profile's .env may carry")
+                                       f"profile's .env may carry; an operator who wants it there adds {path} to "
+                                       "the plugin's member_profile_keys")
 
 
 def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(),

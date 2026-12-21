@@ -96,6 +96,8 @@ class Report:
     # the plugin did not write, or DISCORD_ALLOWED_ROLES): server -> those roles. From the file, not the ledger.
     allowlisted: dict[str, list[str]] = field(default_factory=dict)
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
+    # routes the run wanted and did not write (their profile could not be prepared): by name (``desired.route_name``)
+    unwritten_routes: list[str] = field(default_factory=list)
     # the plugin version installed beside the running code when it differs from the running one (:func:`version_note`)
     installed_version: Optional[str] = None
     restart_needed: bool = False
@@ -519,7 +521,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
                                                         platform_plugins=platform_plugins, pending=written,
                                                         row_replaced=written,
-                                                        workspace_pending=profile in workspaces)
+                                                        workspace_pending=profile in workspaces, looked=True)
                 except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
                     checks[profile] = _failed_check(profile, exc)
             if changes:
@@ -553,6 +555,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             planned.remove(item)
             home = hermes_api.profile_home(profile, root)
             replaced_now = False
+            before = _state_of(home)
             try:
                 hermes_api.write_config_raw(home, doc)
                 replaced_now = True
@@ -565,8 +568,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 report.problems.append(f"profile {profile!r}: {why}; the servers that use it are not let in and no "
                                        "new route leads there")
                 checks[profile] = ProfileCheck(profile, (why,))
-                if not replaced_now:
-                    failed.append(profile)  # written but not read back as written: the ledger keeps its claim
+                if not replaced_now and before is not None and _state_of(home) == before:
+                    # the file is as it was: the ledger claims nothing this run did not write there. One written but
+                    # not read back as written, or changed by a write that raised afterwards (Hermes' writer copies
+                    # the file in place where a rename cannot be used and can raise after that: 0.23.2, 1.0.6 and
+                    # main, ``utils/files.py:_copy_fallback``), or that cannot be read now keeps the claim (#738
+                    # point 10).
+                    failed.append(profile)
                 continue
             report.written.append(profile)
             try:
@@ -698,6 +706,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     kept.append(dict(current_routes[entry["name"]]))
                 report.problems.append(f"route {entry['name']} into profile {entry['profile']!r} is not written: "
                                        "that profile could not be prepared")
+                report.unwritten_routes.append(entry["name"])
             default.routes = kept
         refusals = []
         for entry in default.routes or []:
@@ -708,7 +717,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             if not result.ok and current_routes.get(entry["name"]) != entry:
                 refusals.append(f"route {entry['name']} would send members to profile {target!r}: "
                                 + "; ".join(result.problems))
+        narrowed = [profile for profile in report.written if profile in member_names]
         if refusals:
+            if narrowed:
+                refusals[-1] += _narrowed_note(narrowed)
             if not dry_run:
                 # Taking members out always works: the removals of the default profile's admission entries are
                 # written before the run is refused (nothing else is: no route; the member profiles written in step 1b
@@ -723,12 +735,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         try:
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
         except docpath.Conflict as exc:
-            raise Refused([f"default profile: {exc}"]) from exc
+            raise Refused([f"default profile: {exc}; the default profile is not written"
+                           + _narrowed_note(narrowed)]) from exc
         opens = None if open_admission or open_before else _opening(default_doc, admission_env)
         if opens:
-            raise Refused([_OPENS.format(why=opens) + "; the default profile is not written. Add a user allowlist "
-                           "(discord.allow_from) or remove that setting, then apply (with the plugin loaded, the "
-                           "members of a server the policy does not let in are dropped meanwhile)"])
+            raise Refused([_OPENS.format(why=opens) + "; the default profile is not written" + _narrowed_note(narrowed)
+                           + ". Add a user allowlist (discord.allow_from) or remove that setting, then apply (with the "
+                           "plugin loaded, the members of a server the policy does not let in are dropped meanwhile)"])
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
@@ -909,6 +922,28 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
         return []
     return ["default: written with removals only, so members of the servers this run does not let in are out of "
             "Hermes' allowlist all the same: " + "; ".join(c.line() for c in done.changes)]
+
+
+def _state_of(home: Path) -> Optional[tuple]:
+    """``config.yaml`` of ``home`` as it is: ``("missing",)``, ``("bytes", its bytes)``, or None where it cannot be
+    read (or is beyond what a check reads): two equal states are the same file."""
+    path = hermes_api.config_path(home)
+    try:
+        return ("bytes", hermes_api.read_small(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing",)
+    except (OSError, ValueError):
+        return None
+
+
+def _narrowed_note(written: list[str]) -> str:
+    """What a refusal after step 1b adds: the member profiles that run wrote stay written (their writes only narrow;
+    the review bot on PR #737 at a9d4f955: a refusal that came after them said nothing of them)."""
+    if not written:
+        return ""
+    return (f" (the member profile{'s' if len(written) > 1 else ''} {', '.join(repr(p) for p in written)} "
+            f"{'were' if len(written) > 1 else 'was'} written before: {'their' if len(written) > 1 else 'its'} "
+            "settings only narrow and stay)")
 
 
 def _problem_text(exc: BaseException) -> str:

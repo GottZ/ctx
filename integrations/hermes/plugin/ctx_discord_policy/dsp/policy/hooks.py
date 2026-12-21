@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -216,7 +217,74 @@ def check_inputs(name: str, root: Any) -> Any:
                                               *hermes_api.HOME_READ_FILES)),
         tuple(_entries(home / name) for name in hermes_api.HOME_YAML_FOLDERS),
         _gateway_record(base / "gateway_state.json"),
+        # Hermes' own state it opens in a member's turn (``hermes_api.STATE_FILES``, ``STATE_FOLDERS``): every entry of
+        # its folders that is no regular file or folder, so a FIFO, a device or a link put there is seen by the next
+        # message, and a folder that can no longer be listed; not the regular files, which Hermes writes in members'
+        # turns (one grown in place is seen within CHECK_TTL). Those at the top of the home change the home's own
+        # signature when one is added, replaced or renamed. A folder whose entries grow with the use of the profile
+        # (``hermes_api.GROWN_FOLDERS``: request dumps) is not listed here, so a message costs the same in a profile's
+        # first week and after a year: its own kind and mode, and the kind of each file of STATE_FILES in it.
+        tuple(_entry_kinds(home / name) for name in hermes_api.STATE_FOLDERS if name not in hermes_api.GROWN_FOLDERS),
+        tuple(_kind(home / name) for name in hermes_api.GROWN_FOLDERS),
+        tuple(_kind(home / name) for name in hermes_api.STATE_FILES if name.split("/")[0] in hermes_api.GROWN_FOLDERS),
+        tuple(_stat(home / name) for name in hermes_api.STATE_FILES if "/" not in name),
     )
+
+
+def _kind(path: Any) -> Any:
+    """``(kind, mode, kind with links followed)`` of ``path``, None where it is missing, the error's name where it
+    cannot be looked at: what tells a FIFO, a device or a link put in its place, or a folder made unlistable, and not a
+    file rewritten (Hermes rewrites its own state at every turn)."""
+    try:
+        own = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        return type(exc).__name__
+    try:
+        followed: Any = stat.S_IFMT(os.stat(path).st_mode)
+    except OSError as exc:
+        followed = type(exc).__name__
+    return stat.S_IFMT(own.st_mode), stat.S_IMODE(own.st_mode), followed
+
+
+def _entry_kinds(folder: Any) -> tuple:
+    """``(name, kind, kind with links followed, link target)`` of every entry of ``folder`` that is no regular file and
+    no folder (a link, a FIFO, a device, a socket), of the first ``hermes_api.HOME_ENTRIES`` entries, with a marker after
+    them where there are more: what the look's sweep of Hermes' state folders judges (``hermes_api._swept``), without
+    the regular files Hermes creates, rewrites and deletes there in members' turns (its caches, scratch files, logs, the
+    metrics database's journal), so those cost the next message no new check."""
+    from .. import hermes_api
+
+    out: list[tuple] = []
+    listed = 0
+    try:
+        with os.scandir(folder) as found:
+            for entry in found:
+                listed += 1
+                if listed > hermes_api.HOME_ENTRIES:
+                    out.append(("more",))
+                    break
+                path = os.path.join(folder, entry.name)
+                try:
+                    # what the listing tells, without a call of its own for a regular file or a folder
+                    if entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False):
+                        continue
+                    own = stat.S_IFMT(entry.stat(follow_symlinks=False).st_mode)
+                except OSError as exc:
+                    out.append((entry.name, type(exc).__name__))
+                    continue
+                if own in (stat.S_IFREG, stat.S_IFDIR):
+                    continue
+                target = os.readlink(path) if own == stat.S_IFLNK else None
+                try:
+                    followed = stat.S_IFMT(os.stat(path).st_mode)
+                except OSError as exc:
+                    followed = type(exc).__name__
+                out.append((entry.name, own, followed, target))
+    except OSError as exc:
+        return (type(exc).__name__,)
+    return tuple(sorted(out, key=repr))
 
 
 def member_profile_ok(name: str, root: Any) -> bool:
@@ -228,13 +296,31 @@ def member_profile_ok(name: str, root: Any) -> bool:
     inputs = check_inputs(name, root)
     cached = _CHECKS.get(name)
     if cached is not None and now - cached[0] < CHECK_TTL and cached[1] == inputs:
+        # a lock Hermes waits for without a time limit is asked at every message, not reused: one taken after the
+        # last check would hold this very message's dispatch (the class review of 4.2.6); free, it costs an open
+        if cached[2] and _held_now(name, root):
+            logger.warning("ctx_discord_policy: member profile %r: a lock the gateway waits for is held by another "
+                           "process", name)
+            return False
         return cached[2]
     ok = manage.serves_members(name, root) and manage.check_member_profile(name, root).ok
     if not ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
                        name)
-    _CHECKS[name] = (now, inputs, ok)
+    # stamped when the check is done, with the signature taken before it: a check that takes longer than CHECK_TTL is
+    # reused for CHECK_TTL like any other (the independent review of 4.2.6: stamped before, it was never reused)
+    _CHECKS[name] = (time.monotonic(), inputs, ok)
     return ok
+
+
+def _held_now(name: str, root: Any) -> bool:
+    """Whether another process holds a lock of ``hermes_api.LOCKED_FILES`` in the home of profile ``name`` now."""
+    from .. import hermes_api
+
+    if not hermes_api.valid_profile_name(name):
+        return False
+    base = Path(root) if root is not None else hermes_api.default_root()
+    return bool(hermes_api.held_locks(hermes_api.profile_home(name, base)))
 
 
 def _slug(name: str) -> str:

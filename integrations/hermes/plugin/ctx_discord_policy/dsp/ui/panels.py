@@ -1102,11 +1102,30 @@ async def _act_ok(ctx: Ctx) -> None:
     if report is None:
         return
     binding.drafts.drop(draft.token)
-    notice = ("✅ Hermes' configuration has the routes of this server and the operators' admin lists. Next step: "
-              "restart the gateway, then press **Finish activation**.")
+    missing = _routes_not_written(report, ctx.guild_id)
+    if missing:
+        # since 4.2.5 a member profile that cannot be written leaves the run going (the removals are written), and its
+        # routes are not written: the action says so instead of the activation's success (the review bot on #737)
+        notice = ("⚠️ The server is recorded as pending, but Hermes' configuration does not have its routes yet "
+                  f"({', '.join(missing)}). Next step: fix what is named below, then press **Apply configuration** on "
+                  "the status page; once the routes are written, restart the gateway and press **Finish activation**.")
+    else:
+        notice = ("✅ Hermes' configuration has the routes of this server and the operators' admin lists. Next step: "
+                  "restart the gateway, then press **Finish activation**.")
     if report.problems:
         notice += "\n⚠️ " + "; ".join(clean(p, 200, escape=False) for p in report.problems)
     await ctx.show_page("home", notice=notice)
+
+
+def _routes_not_written(report: Any, guild_id: str) -> list[str]:
+    """The routes that take members of ``guild_id`` to a profile (its own, the catch-all route) and its operators'
+    routes, which the run wanted and did not write (``apply.Report.unwritten_routes``)."""
+    from ..managed.desired import ROUTE_PREFIX, members_route_name, route_name
+
+    own = {members_route_name(str(guild_id)), route_name("catch-all")}
+    server = f"{ROUTE_PREFIX}server:{guild_id}:"
+    return [name for name in getattr(report, "unwritten_routes", ()) or ()
+            if name in own or str(name).startswith(server)]
 
 
 def _admission_notice(ctx: Ctx, report: Any) -> str:
@@ -1229,6 +1248,11 @@ async def _cfg_apply(ctx: Ctx) -> None:
             notice += " Some of them take effect after the next gateway restart."
         if report.installed_version:
             notice += "\n⚠️ " + clean(report.notes[0], 300, escape=False)
+        if report.problems:
+            # what the run did not do (a member profile it could not write, a route it did not write): since 4.2.5 the
+            # run goes on past them, so the action names them beside what it wrote
+            notice = notice.replace("✅", "⚠️", 1) + "\n⚠️ Not done: " + "; ".join(
+                clean(p, 200, escape=False) for p in report.problems)
         await ctx.show_page("status", notice=notice)
 
 
