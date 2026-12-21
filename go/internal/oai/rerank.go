@@ -517,7 +517,7 @@ func (c *rerankCall) admitLimiter() bool {
 	registerForcedRow(res, c.d.Record, func() llmlog.GatewayRow {
 		return llmlog.GatewayRow{Pipeline: rerankPipeline, ConsumerID: c.ca.ConsumerID, Recorded: c.recording != nil, RecordingID: c.recording.id(),
 			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.name(), Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID})}
-	}, string(c.required))
+	}, string(c.required), &c.arch)
 	return true
 }
 

@@ -79,11 +79,13 @@ func TestQueryArchivesItsEmbedCalls(t *testing.T) {
 		pipeline, callID, caller string
 		scopes, blocks           []string
 		inputs                   embed.ArchiveInputs
+		logged                   int // llmlog rows of the pipeline that carry the row's call id
 	}
 	rows := func() []row {
 		t.Helper()
 		rs, err := f.pool.Query(ctx, `SELECT a.pipeline, a.call_id::text, coalesce(l.api_key_id::text, ''), a.scopes,
-		    coalesce(a.block_ids::text[], '{}'), a.inputs_z
+		    coalesce(a.block_ids::text[], '{}'), a.inputs_z,
+		    (SELECT count(*)::int FROM context_llm_log c WHERE c.pipeline = a.pipeline AND c.metadata->>'call_id' = a.call_id::text)
 		  FROM context_call_archive a LEFT JOIN context_llm_log l ON l.metadata->>'call_id' = a.call_id::text
 		 WHERE a.pipeline IN ('query-embed', 'embed-backfill') ORDER BY a.created_at, a.id`)
 		if err != nil {
@@ -94,11 +96,16 @@ func TestQueryArchivesItsEmbedCalls(t *testing.T) {
 		for rs.Next() {
 			var r row
 			var inZ []byte
-			if err := rs.Scan(&r.pipeline, &r.callID, &r.caller, &r.scopes, &r.blocks, &inZ); err != nil {
+			if err := rs.Scan(&r.pipeline, &r.callID, &r.caller, &r.scopes, &r.blocks, &inZ, &r.logged); err != nil {
 				t.Fatal(err)
 			}
 			if err := json.Unmarshal(qaeUnz(t, inZ), &r.inputs); err != nil {
 				t.Fatal(err)
+			}
+			// The bridge (#680): the row's call id is on exactly one llmlog row
+			// of its pipeline — for the backfill too, whose row names no caller.
+			if r.logged != 1 {
+				t.Errorf("%s row %s: %d llmlog rows carry its call id, want 1", r.pipeline, r.callID, r.logged)
 			}
 			out = append(out, r)
 		}
