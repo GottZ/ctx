@@ -50,6 +50,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
+from .plain import plain_key
+
 PLUGIN = "ctx_discord_policy"
 # Hermes' profile id rule (``hermes_constants`` / ``hermes_cli.profiles``), mirrored so the plugin can
 # compute a profile's home without the private profiles module. ``default`` is the root home.
@@ -362,7 +364,8 @@ def to_plain(value: Any, limit: int = PLAIN_VALUES, *, distinct: bool = True) ->
     document holds itself (a YAML alias inside its own anchor): no file the plugin reads is that, and the copy would
     not end; and, with ``distinct``, where two keys of one mapping have the same text (``1`` and ``"1"``: the copy's
     keys are text, and the check would see one value where Hermes keeps two; a comparison of what the plugin wrote with
-    what reads back passes ``distinct=False``). Without recursion, so a deep document cannot end it either."""
+    what reads back passes ``distinct=False``). A key that is no text in the document is its text marked
+    (``plain.NotText``, :func:`plain.plain_key`). Without recursion, so a deep document cannot end it either."""
     if not isinstance(value, (dict, list, tuple)):
         return value
     out: Any = {} if isinstance(value, dict) else []
@@ -395,7 +398,7 @@ def to_plain(value: Any, limit: int = PLAIN_VALUES, *, distinct: bool = True) ->
             # check would see one of the two values, Hermes both
             raise ValueError(f"two keys of one mapping read as {shown(key)!r} in the plain copy")
         else:
-            target[str(key)] = copied
+            target[plain_key(key)] = copied
     return out
 
 

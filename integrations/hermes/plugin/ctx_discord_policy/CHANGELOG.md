@@ -2,6 +2,60 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.6
+
+The plugin follows Hermes 1.0.8 and Hermes main again (the daily compatibility run of 2026-12-21, #765): every key and
+default value the two added to `DEFAULT_CONFIG` was read in Hermes' code and classified. Run against Hermes 1.0.8
+(a6a705983d) and main (77ab3783930).
+
+### Security
+
+- **Four keys Hermes main added after 1.0.8 decide approvals, account detail and the Webapp's listener. Each has a
+  rule of its own; Hermes' default passes, and nothing that would let a member profile carry more than it.**
+  - `approvals.tools` (tool rule -> `allow`, `ask` or `deny`, checked at Hermes' tool dispatch): rules that say `deny`
+    or `ask` pass, they only narrow a member's tools, and so does no rule at all (`{}`, null or absent). Every other
+    verb or value is refused, whatever the operator allows. `allow`: Hermes runs such a call as one no rule matches
+    (the strictest matching rule decides), so it adds nothing today. Any other verb, an empty rule (`""`, null, `[]`,
+    `{}`), a rule whose name is blank or no text (`true: ask`), or `approvals.tools` as anything but a mapping or null
+    (`[]`, `""`, a text, a list): Hermes refuses every call for it today, and a newer Hermes may read it. The check does
+    not parse the form of a rule's name (`tool` or `tool(argument=glob)`); Hermes refuses every call for one it cannot
+    parse. The more open choice, every rule, would let an `allow` through, which would matter once a Hermes gives
+    `allow` a meaning of its own (waiving another guard), and a verb a newer Hermes adds.
+  - `webapp.isolate_listener` passes only as `false`, empty or absent (Hermes' default is `false`), and no entry
+    opens it: `true`, for a gateway started in that profile with the Webapp on, holds the Webapp's socket in an accept
+    process of the gateway's own and makes `hermes update` stop rather than update Hermes while that gateway does not
+    confirm its pause. No routed member turn reads the key. The more open choice, every value, would let a member
+    profile carry that.
+  - `approvals.shared_chat_always` (default `true`) and `privacy.private_account_usage` (default `false`) pass with
+    every value: Hermes' default is the widest each has. Only `false` changes the first (it withholds the Always answer
+    from an exec approval in a shared chat whose approvers are narrowed); `true` or any value that is no boolean
+    changes the second (account plan, spend and resets stay out of `/usage` and `/billing` outside the owner's private
+    chat, and a member runs neither under the plugin's admin list unless `user_allowed_commands` names it). The tighter
+    choice for either would be a value the plugin writes into every member profile; it is not made here.
+- **`approvals`, `privacy` and `webapp` are read key by key**, as `browser` and `voice` since 4.2.3. A rule allowed
+  each block whole before; now a key Hermes adds to one of them is a finding until it is read, with any value, an
+  empty one included (in Hermes an empty value can take the place of the key's default): `check-profile` names it, and
+  the operator may allow it. A value at `approvals`, `privacy` or `webapp` that is neither a block of settings nor
+  null (`approvals: off`, `approvals: []`) is a finding no operator entry opens: Hermes puts it in place of all of the
+  block's defaults. The keys Hermes 0.23.2 to main had keep their class.
+- **The other new defaults, each read in Hermes' code**, keep the class of their block:
+  `compression.context_hard_ceiling_seconds` (Hermes 1.0.8: an opt-in outer limit on the wait for a compaction, `0` =
+  off); `lsp.enabled`, `false` from Hermes 1.0.8 on (its schema 60 turns language servers off once, with
+  `lsp.install_strategy: manual`; the `lsp` block acts only with a file tool a member's turn does not have);
+  `voice.gpt_live.model`, unset on main (schema 61: the model follows the credential; the Desktop's live voice, which
+  no member's turn starts); `_config_version` 60 and 61, Hermes' schema stamp.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
+gateway, then apply once, as after every update. A member profile that passed under 4.2.5 fails only where its
+`approvals.tools` holds anything but rules that ask or deny for a tool named in text (or is neither a mapping nor
+null), where it sets
+`webapp.isolate_listener` to anything but `false` or an empty value, where it carries a key of `approvals`, `privacy`
+or `webapp` the plugin does not know (also with an empty value), or where one of those three is neither a block of
+settings nor null; each finding names the key.
+
 ## 4.2.5
 
 The look at a member profile's home reads each file as Hermes' readers read it, or refuses it (#731, point 1, as a

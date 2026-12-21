@@ -78,7 +78,8 @@ def test_the_most_specific_rule_wins_and_locked_breaks_a_tie():
 
 
 def test_a_rule_covers_what_is_below_it_except_an_exact_one():
-    found = findings(base(approvals={"mode": "smart", "nested": {"deep": 1}}, model={"default": "m"}), context=CTX)
+    # compression is allowed as a block (approvals was the example here until 4.2.6 read it key by key)
+    found = findings(base(compression={"enabled": True, "nested": {"deep": 1}}, model={"default": "m"}), context=CTX)
     assert found == []
     found = findings(base(model={"default": "m", "entra": {"tenant": "t"}}), context=CTX)
     assert paths(found) == [("model.entra.tenant", UNCLASSIFIED)]                 # model's exact rule stops at model
@@ -940,3 +941,183 @@ def test_env_names_hermes_reads_as_a_platform_a_left_core_feature_or_a_locked_ke
     found = allowed.env_findings({name: "x"}, unlocked=[f"env:{name}"])
     assert paths(found) == [(f"env:{name}", LOCKED)], found
     assert "locked" in allowed.unlock_problem(f"env:{name}")
+
+
+# ── Hermes main after 1.0.8 (77ab3783930, #765): the keys that decide approvals, account detail and the Webapp's
+# listener, one decision each, and the three blocks read key by key ──────────────────────────────────────────────
+
+# Every key of approvals, privacy and webapp in tests/contract/hermes_defaults.json (Hermes 0.23.2 to main 77ab3783930)
+# but the one that is locked.
+APPROVALS_PRIVACY_WEBAPP_KEYS = (
+    "approvals.approvers approvals.approvers_only approvals.cron_mode approvals.denial_breaker_threshold "
+    "approvals.deny approvals.destructive_slash_confirm approvals.discord_prompt_timeout approvals.mcp_reload_confirm "
+    "approvals.mode approvals.shared_chat_always approvals.single_query_mode approvals.smart_policy approvals.timeout "
+    "approvals.tools approvals.unattended_mode privacy.private_account_usage privacy.redact_pii webapp.enabled "
+    "webapp.host webapp.port webapp.public_url").split()
+
+
+@pytest.mark.parametrize("key", APPROVALS_PRIVACY_WEBAPP_KEYS)
+def test_the_approvals_privacy_and_webapp_keys_hermes_has_are_allowed_one_by_one(key):
+    assert classify(key) == ALLOWED
+
+
+@pytest.mark.parametrize("block", ["approvals", "privacy", "webapp"])
+def test_a_key_hermes_adds_to_approvals_privacy_or_webapp_is_not_classified(block):
+    """A blanket rule allowed each of these blocks before 4.2.6. Hermes main added keys to all three that decide
+    approvals, account detail and a listener, so a key Hermes adds there is a finding until it is read; the operator
+    may allow it. Red before: the block rule let ``brand_new_knob`` through."""
+    assert classify(f"{block}.brand_new_knob") == UNCLASSIFIED
+    found = findings(base(**{block: {"brand_new_knob": 1}}), context=CTX)
+    assert paths(found) == [(f"{block}.brand_new_knob", UNCLASSIFIED)], found
+    assert findings(base(**{block: {"brand_new_knob": 1}}), context=CTX, unlocked=[f"{block}.brand_new_knob"]) == []
+
+
+@pytest.mark.parametrize("unlocked", [[], ["approvals"], ["approvals.tools"]])
+@pytest.mark.parametrize("verb", ["allow", " Allow ", "ALLOW"])
+@pytest.mark.parametrize("rule", ["send_message", "policy_channel_history", "mcp_*",
+                                  "send_message(target=telegram:*)"])
+def test_an_approvals_tools_rule_that_allows_is_refused_whatever_the_operator_allows(rule, verb, unlocked):
+    """``approvals.tools`` (Hermes main after 1.0.8): tool rule -> allow, ask or deny. The strictest matching rule
+    decides and allow runs a call as one no rule matches (approval/tool_policy.py:206-213,290-302), so allow adds
+    nothing today; a member profile's tool rules only ask or deny, an allow is refused, also where a Hermes gives it a
+    meaning of its own, and no entry of the operator opens it. Red before: the block rule approvals let it through."""
+    assert classify("approvals.tools") == ALLOWED
+    found = findings(base(approvals={"tools": {rule: verb}}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [(f"approvals.tools.{rule}", LOCKED)], found
+    assert "names allow" in found[0].text
+
+
+@pytest.mark.parametrize("tools", [{}, None, {"policy_channel_history": "deny"}, {"*": "ask"}, {"send_message": " Deny "},
+                                   {"send_message(target=telegram:*)": "ASK", "mcp_*": "deny"}])
+def test_approvals_tools_rules_that_ask_or_deny_pass(tools):
+    """Rules that ask or deny, and no rules at all (``{}``, Hermes' default, or null, which Hermes' merge leaves at that
+    default). An empty rule (``{"x": ""}``) stood here until the review of 4.2.6: Hermes refuses every call for it, and
+    it is refused now (below)."""
+    assert findings(base(approvals={"tools": tools}), context=CTX) == []
+
+
+@pytest.mark.parametrize("unlocked", [[], ["approvals.tools"]])
+@pytest.mark.parametrize("tools, path", [({"x": "trust"}, "approvals.tools.x"), ({"x": False}, "approvals.tools.x"),
+                                         ({"x": ["allow"]}, "approvals.tools.x"),
+                                         ({"x": {"y": "deny"}}, "approvals.tools.x.y"),
+                                         ("deny", "approvals.tools"), (["x"], "approvals.tools")], ids=repr)
+def test_every_other_approvals_tools_value_is_refused(tools, path, unlocked):
+    """A verb Hermes does not read, or a value that is no mapping of rules to verbs: Hermes refuses every call for it
+    today (approval/tool_policy.py:170-204), and a newer Hermes may read it (a verb of its own). Only ask and deny
+    pass, whatever the operator allows."""
+    found = findings(base(approvals={"tools": tools}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [(path, LOCKED)], found
+    assert "only ask or deny" in found[0].text
+
+
+@pytest.mark.parametrize("value", [True, False, None, "false", "no", 0, 1, [], ["x"], {"x": 1}], ids=repr)
+@pytest.mark.parametrize("key", ["approvals.shared_chat_always", "privacy.private_account_usage"])
+def test_keys_whose_default_is_their_widest_value_pass_with_every_value_by_a_rule_of_their_own(key, value):
+    """``approvals.shared_chat_always`` (default true; only false changes anything: it withholds Always,
+    approval/gate.py:612-620) and ``privacy.private_account_usage`` (default false; true or any value that is no
+    boolean withholds account detail outside the owner's private chat, gateway/slash_commands_status.py:915-941): no
+    value opens more than Hermes' default, so every value passes. Each has a rule of its own, the decision the owner
+    can change in one place (red before: the block rules approvals and privacy covered them)."""
+    rule = allowed.rules_for().best(tuple(key.split(".")))
+    assert rule is not None and rule.pattern == tuple(key.split(".")) and rule.cls == ALLOWED, rule
+    assert findings(_at(key, value), context=CTX) == []
+
+
+@pytest.mark.parametrize("unlocked", [[], ["webapp"], ["webapp.isolate_listener"]])
+@pytest.mark.parametrize("value", [True, "true", 1, {"on": True}, ["x"]], ids=repr)
+def test_the_webapps_isolated_listener_passes_only_as_hermes_default(value, unlocked):
+    """``webapp.isolate_listener`` (Hermes main after 1.0.8, default false): true, for a gateway started in the
+    profile with the Webapp on, holds the Webapp's socket in an accept process of the gateway's own and makes ``hermes
+    update`` stop rather than update while that gateway does not confirm its pause. Only false, an empty value or
+    absent passes, the key's class (Hermes' default is false; an empty value keeps the Webapp off in Hermes, which only
+    narrows); any other value is refused, also one Hermes refuses as no boolean, as at every locked switch, and no entry
+    of the operator opens it. Red before: the block rule webapp let every value through."""
+    assert classify("webapp.isolate_listener") == LOCKED
+    assert "locked" in allowed.unlock_problem("webapp.isolate_listener")
+    found = findings(base(webapp={"enabled": True, "isolate_listener": value}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [("webapp.isolate_listener", LOCKED)], found
+    for default in (False, None, "", [], {}):            # false, empty or absent: part of the key's class
+        assert findings(base(webapp={"enabled": True, "isolate_listener": default}), context=CTX,
+                        unlocked=unlocked) == [], default
+
+
+# ── the review of 4.2.6 (#787): empty values in approvals, privacy and webapp. Hermes lays a profile's file over its
+# defaults key by key (hermes_cli/config.py:_deep_merge, main 77ab3783930): null at a block keeps its defaults, any
+# other value that is no mapping takes the place of the whole block, an empty value at a key whose default is no block
+# takes the place of that default, and approval/tool_policy.py:170-204 refuses every call for an empty rule, a rule
+# whose name is blank or no text, and approvals.tools as anything but a mapping or null. Each test that closes a case
+# was red at 1a082b37; the last one, like the loop over empty values above, holds what still passes. ───────────────
+
+@pytest.mark.parametrize("unlocked", [[], ["approvals"], ["approvals.tools"], ["approvals.tools.x"]])
+@pytest.mark.parametrize("rule", ["", None, [], {}], ids=repr)
+def test_an_empty_approvals_tools_rule_is_refused_whatever_the_operator_allows(rule, unlocked):
+    """The value-empty exemption skipped the rule of approvals.tools, so ``{"x": ""}``, null, ``[]`` and ``{}`` passed
+    as if they asked or denied (the review bot and the review of 1a082b37, M1)."""
+    found = findings(base(approvals={"tools": {"x": rule}}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [("approvals.tools.x", LOCKED)], found
+    assert "only ask or deny" in found[0].text
+
+
+@pytest.mark.parametrize("unlocked", [[], ["approvals"], ["approvals.tools"]])
+@pytest.mark.parametrize("tools", [[], ""], ids=repr)
+def test_approvals_tools_as_an_empty_list_or_text_is_refused_whatever_the_operator_allows(tools, unlocked):
+    """``[]`` and ``""`` are no mapping of tool rules: Hermes puts them in place of its default ``{}`` and refuses every
+    call for them (only absent, null and ``{}`` are no rules)."""
+    found = findings(base(approvals={"tools": tools}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [("approvals.tools", LOCKED)], found
+    assert "only ask or deny" in found[0].text
+
+
+@pytest.mark.parametrize("unlocked", [[], ["approvals"], ["approvals.tools"]])
+@pytest.mark.parametrize("key, verb", [(True, "ask"), (1, "deny"), (None, "ask"), ("", "deny"), ("  ", "ask")],
+                         ids=repr)
+def test_an_approvals_tools_rule_whose_name_is_blank_or_no_text_is_refused(key, verb, unlocked):
+    """A tool rule's name is text that is not blank, or Hermes refuses every call for it (``_parse_rule``). The check
+    turned every key into text, so ``true: ask`` passed as a rule named "True"."""
+    found = findings(base(approvals={"tools": {key: verb}}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [(f"approvals.tools.{key}", LOCKED)], found
+    assert "blank or no text" in found[0].text
+
+
+def test_a_tool_rule_whose_name_is_no_text_stays_one_in_the_plain_copy():
+    """The check reads the plain copy of the file (``hermes_api.to_plain``), whose keys are text: a key that is no text
+    there keeps that mark, and the copy still equals its text."""
+    from dsp import hermes_api
+
+    copy = hermes_api.to_plain({"approvals": {"tools": {True: "ask", "terminal": "deny"}}})
+    assert copy == {"approvals": {"tools": {"True": "ask", "terminal": "deny"}}}
+    found = findings(base(approvals=copy["approvals"]), context=CTX)
+    assert paths(found) == [("approvals.tools.True", LOCKED)], found
+
+
+@pytest.mark.parametrize("value", [None, "", [], {}], ids=repr)
+@pytest.mark.parametrize("block", ["approvals", "privacy", "webapp"])
+def test_a_key_hermes_adds_to_approvals_privacy_or_webapp_is_a_finding_also_when_empty(block, value):
+    """An empty value at a key no rule reads passed as absent; there it takes the place of whatever default a newer
+    Hermes gives the key (the review bot on 1a082b37). The operator may still allow the key."""
+    found = findings(base(**{block: {"brand_new_knob": value}}), context=CTX)
+    assert paths(found) == [(f"{block}.brand_new_knob", UNCLASSIFIED)], found
+    found = findings(base(**{block: {"brand_new_knob": {"deeper": value}}}), context=CTX)
+    assert paths(found) == [(f"{block}.brand_new_knob.deeper", UNCLASSIFIED)], found
+    for unlocked in ([f"{block}.brand_new_knob"], [block]):
+        assert findings(base(**{block: {"brand_new_knob": value}}), context=CTX, unlocked=unlocked) == [], unlocked
+
+
+@pytest.mark.parametrize("unlocked", [[], ["approvals", "privacy", "webapp"]])
+@pytest.mark.parametrize("value", ["", [], False, 0, "off", ["x"], "  "], ids=repr)
+@pytest.mark.parametrize("block", ["approvals", "privacy", "webapp"])
+def test_approvals_privacy_or_webapp_as_no_block_of_settings_is_a_finding_whatever_the_operator_allows(block, value,
+                                                                                                        unlocked):
+    """Hermes puts any value but a block or null at one of the three in place of all of the block's defaults. ``""``
+    and ``[]`` passed as empty, and an operator's entry for the block let the others through (the review bot on
+    1a082b37); the README says to remove such a value."""
+    found = findings(base(**{block: value}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [(block, LOCKED)], found
+    assert "no block of settings" in found[0].text
+
+
+@pytest.mark.parametrize("value", [None, {}], ids=repr)
+@pytest.mark.parametrize("block", ["approvals", "privacy", "webapp"])
+def test_approvals_privacy_or_webapp_as_null_or_an_empty_block_passes(block, value):
+    """Null and ``{}`` at a block keep Hermes' defaults of the block (``_deep_merge`` leaves them), as absent does."""
+    assert findings(base(**{block: value}), context=CTX) == []

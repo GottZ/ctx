@@ -675,6 +675,27 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.5
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. A member profile that passed under 4.2.5 fails only where
+
+1. its `approvals.tools` (Hermes main after 1.0.8) holds a rule that says `allow`, or anything but rules that ask or
+   deny: an empty rule (`terminal: ""`, `terminal:`), a rule whose name is blank or no text (`true: ask`), or
+   `approvals.tools` set to anything but a mapping or null (`tools: []`). Remove that rule there (a call no rule
+   matches runs the same as one an `allow` matches; Hermes refuses every call for the others);
+2. it sets `webapp.isolate_listener` (Hermes main after 1.0.8) to anything but `false` or an empty value: remove the
+   key there;
+3. it carries a key of `approvals`, `privacy` or `webapp` the plugin does not know (one a newer Hermes adds), with any
+   value, an empty one (`null`, `""`, `[]`, `{}`) included: in Hermes an empty value can take the place of the key's
+   default. Remove it there, or add it to `member_profile_keys` once you know what it does;
+4. it sets `approvals`, `privacy` or `webapp` to anything but a block of settings or null (`approvals: off`,
+   `approvals: []`): Hermes puts such a value in place of all of the block's defaults. Remove it there;
+   `member_profile_keys` does not let it through.
+
 ## Upgrading from 4.2.4
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
