@@ -21,7 +21,9 @@ a locked rule, except where Hermes reads a block of settings there (``Rule.block
 list, and a non-empty mapping is on for it (``is_truthy_value``, ``bool``) or its keys are what it reads (a
 launcher's argv, a command's text, a skill variable's text). Values that are empty (``null``, ``""``, ``[]``,
 ``{}``) are what Hermes does without the key and are not findings, nor is ``false`` at a locked switch, except where
-a required value is missing.
+a required value is missing, and except in ``approvals``, ``privacy`` and ``webapp`` (:data:`EMPTY_IS_A_VALUE`),
+where an empty value at a key no rule reads is a finding like any other value, and in ``approvals.tools``, whose rule
+reads empty values too (``Rule.refuse_empty``).
 
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
 commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
@@ -38,6 +40,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from ..plain import NotText, plain_key
 from .desired import MEMBER_TOOLSETS, PLUGIN
 
 LOCKED = "locked"
@@ -320,6 +323,7 @@ class Rule:
     why: str
     where: str = ""
     refuse: Optional[Check] = None            # allowed: a value it refuses (then a locked finding), with why
+    refuse_empty: bool = False                # allowed: refuse reads empty values too (Hermes reads one as no absence)
     ok: Callable[[Any], bool] = off           # locked: a value that does no harm (what Hermes does without it)
     exact: bool = False                       # the node itself only, not what is below it
     # locked: the nodes at and below the rule's own where Hermes reads a block of settings, relative to the rule's
@@ -393,6 +397,13 @@ RULES += _rules(ALLOWED, "known_plugin_toolsets known_builtin_toolsets",
 # that decide approvals (below, with privacy.private_account_usage and webapp.isolate_listener), so a key Hermes adds
 # here is a finding until it is read. The keys of the Hermes releases and commits tests/contract/hermes_defaults.json
 # names keep their class.
+# EMPTY_IS_A_VALUE: in these three blocks an empty value is no absence. Hermes lays a profile's file over its defaults
+# key by key (hermes_cli/config.py:_deep_merge, applied at hermes_cli/config_store.py:88, main 77ab3783930): null at a
+# block keeps the block's defaults, but any other value there that is no mapping takes the place of the whole block,
+# and an empty value at a key whose default is no block takes the place of that default. So a key no rule reads is a
+# finding whatever its value (the operator may allow it), and the block itself passes only as a block of settings or
+# nothing (null, {}), whatever the operator allows.
+EMPTY_IS_A_VALUE = frozenset({"approvals", "privacy", "webapp"})
 RULES += _rules(ALLOWED, _under("approvals", "approvers approvers_only cron_mode denial_breaker_threshold deny "
                                              "destructive_slash_confirm discord_prompt_timeout mcp_reload_confirm mode "
                                              "single_query_mode smart_policy timeout unattended_mode"),
@@ -461,15 +472,23 @@ _NARROWING_TOOL_VERBS = frozenset({"ask", "deny"})
 
 def _tool_rule(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
     # approval/tool_policy.py:49-50,170-204 at main 77ab3783930 (a rule's verb, stripped and in lower case, one of
-    # allow, ask and deny; any other rule makes Hermes refuse every call), 206-213 and 290-302 (the strictest matching
-    # rule decides, and allow runs the call as no rule does)
+    # allow, ask and deny, its tool a text that is not blank, approvals.tools absent, null or a mapping; any other rule
+    # or value makes Hermes refuse every call; only an absent or empty map is no policy), 206-213 and 290-302 (the
+    # strictest matching rule decides, and allow runs the call as no rule does). Read for empty values too
+    # (Rule.refuse_empty): an empty rule is one Hermes refuses every call for, and [] or "" at approvals.tools takes the
+    # place of its default {} (hermes_cli/config.py:_deep_merge), which Hermes refuses every call for too.
+    if len(path) == 2 and (value is None or value == {}):
+        return None
+    if len(path) == 3 and (isinstance(path[2], NotText) or not path[2].strip()):
+        return ("is a tool rule whose name is blank or no text (true, 1, null): Hermes refuses every call for it, and "
+                "a member profile's tool rules only ask or deny, each for a tool named in text")
     if len(path) == 3 and isinstance(value, str) and _text(value) in _NARROWING_TOOL_VERBS:
         return None
     if len(path) == 3 and isinstance(value, str) and _text(value) == "allow":
         return ("names allow: Hermes runs such a call as one no rule matches, and a member profile's tool rules only "
                 "ask or deny")
-    return ("a member profile's tool rules only ask or deny; Hermes refuses every call for a rule it does not read "
-            "today, and a newer Hermes may read it")
+    return ("a member profile's tool rules only ask or deny; Hermes refuses every call for a rule or value it does not "
+            "read today, and a newer Hermes may read it")
 
 
 # The four keys Hermes main added after 1.0.8 that decide approvals, account detail in chats and the Webapp's listener
@@ -487,10 +506,11 @@ RULES += _rules(ALLOWED, "approvals.shared_chat_always",
 #   narrow (an ask puts an approval card before a call that would run without it) and pass. allow adds nothing today
 #   and is refused, so a Hermes that gives allow a meaning of its own (waiving another guard) finds none in a member
 #   profile; so is every other value (a verb Hermes does not read makes it refuse every call today, and a newer Hermes
-#   may read it).
+#   may read it), an empty rule and a rule whose name is blank or no text (Hermes refuses every call for each), and
+#   approvals.tools as anything but a mapping or null (null and {} are no rules, as Hermes' default {}).
 RULES += _rules(ALLOWED, "approvals.tools",
                 f"{_N} for deny and ask: they only narrow the member's tools; every other rule is refused",
-                "approval/tool_policy.py:49-50,170-213,290-315", refuse=_tool_rule)
+                "approval/tool_policy.py:49-50,170-213,290-315", refuse=_tool_rule, refuse_empty=True)
 # - privacy.private_account_usage (default false): true, or any value that is no boolean, keeps account plan, spend
 #   and resets out of /usage and /billing outside the owner's private chat (gateway/slash_commands_status.py:909-941).
 #   Under the admin list the plugin writes, a member runs neither unless the operator's user_allowed_commands names it
@@ -1404,10 +1424,18 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         # (a switch, a text, a number, a list): there it is that value, read whole like a list (``Rule.blocks``).
         if isinstance(value, dict) and value and (rule is None or rule.cls != LOCKED or rule.reads_block_at(path)):
             for key, item in value.items():
-                visit(path + (str(key),), item)
+                visit(path + (plain_key(key),), item)          # a key that is no text stays marked (NotText)
             return
         if rule is None:
-            if empty(value) or _unlocked(path, entries):
+            if path[0] in EMPTY_IS_A_VALUE and len(path) == 1:
+                if value is not None and value != {}:
+                    out.append(Finding(dotted(path), LOCKED,
+                                       f"{dotted(path)} is {_shown(value)}, no block of settings: Hermes puts any "
+                                       "value but a block or null there in place of all of the block's defaults "
+                                       "(hermes_cli/config.py:_deep_merge); only a block of settings or null passes, "
+                                       "whatever the operator allows"))
+                return
+            if (empty(value) and path[0] not in EMPTY_IS_A_VALUE) or _unlocked(path, entries):
                 return
             out.append(Finding(dotted(path), UNCLASSIFIED,
                                f"{dotted(path)} is not on the list of settings a member profile may carry"))
@@ -1418,7 +1446,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                        if isinstance(value, dict) else "")
                 out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}"))
             return
-        if rule.refuse is not None and not empty(value):
+        if rule.refuse is not None and (rule.refuse_empty or not empty(value)):
             why = rule.refuse(path, value, context)
             if why:
                 text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
