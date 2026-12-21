@@ -93,6 +93,7 @@ const CHAT_FRAMES: SseFrame[] = [
   { event: 'backend', data: { backend: 'llama.cpp (local)', model: 'qwen3.5-9b', trust: 'full-trust', tools_active: false, fallback: false } },
   { event: 'delta', data: { text: 'Answer with a citation ' } },
   { event: 'delta', data: { text: CHAT_ANSWER_MD.slice('Answer with a citation '.length) } },
+  { event: 'usage', data: { iteration: 1, prompt_tokens: 640, completion_tokens: 48, draft_accept: 0, duration_ms: 1200 } },
   { event: 'done', data: { finish_reason: 'stop', assistant_seq: 2, iterations: 1, total_ms: 42 } },
 ]
 
@@ -111,8 +112,28 @@ const CHAT_DETAIL = {
   session: CHAT_SESSION_VIEW,
   messages: [
     { seq: 1, role: 'user', content: CHAT_PROMPT, sensitivity: 'internal', created_at: '2026-06-29T11:59:00Z' },
-    { seq: 2, role: 'assistant', content: CHAT_ANSWER_MD, sensitivity: 'internal', backend: 'llama.cpp (local)', created_at: '2026-06-29T12:00:00Z' },
+    { seq: 2, role: 'assistant', content: CHAT_ANSWER_MD, sensitivity: 'internal', backend: 'llama.cpp (local)', prompt_tokens: 640, completion_tokens: 48, duration_ms: 1200, metadata: { window: 32768 }, created_at: '2026-06-29T12:00:00Z' },
   ],
+}
+
+// /chat floor-warning state (issue #750, the owner's decision of 2026-12-21):
+// a stored session whose ctx_get result is below today's floor of its scope,
+// so the status line at the input warns next to the usage of the last turn.
+// The 390 px fit has to hold the line with both parts.
+const CHAT_FLOOR_ID = '0190000000007000800000000000se2'
+const CHAT_FLOOR_SESSION = { ...CHAT_SESSION_VIEW, id: CHAT_FLOOR_ID, title: 'Runbook question', max_sensitivity: 'public' }
+const CHAT_FLOOR_CALL = { id: 'c1', type: 'function', function: { name: 'ctx_get', arguments: '{"id":"550e8400-e29b-41d4-a716-446655440001"}' } }
+const CHAT_FLOOR_TURN = { sensitivity: 'public', backend: 'llama.cpp (local)', model: 'qwen3.5-9b', metadata: { window: 32768 } }
+const CHAT_FLOOR_DETAIL = {
+  success: true,
+  session: CHAT_FLOOR_SESSION,
+  messages: [
+    { seq: 1, role: 'user', content: 'What does the architecture block say?', sensitivity: 'public', created_at: '2026-06-29T11:59:00Z' },
+    { seq: 2, role: 'assistant', content: '', tool_calls: [CHAT_FLOOR_CALL], ...CHAT_FLOOR_TURN, prompt_tokens: 812, completion_tokens: 24, duration_ms: 610, created_at: '2026-06-29T11:59:01Z' },
+    { seq: 3, role: 'tool', content: '{"id":"550e8400-e29b-41d4-a716-446655440001","title":"Core Architecture","scope":"home","content":"canvas-first surface"}', sensitivity: 'public', tool_call_id: 'c1', tool_name: 'ctx_get', created_at: '2026-06-29T11:59:02Z' },
+    { seq: 4, role: 'assistant', content: 'It describes the canvas-first surface.', ...CHAT_FLOOR_TURN, prompt_tokens: 1290, completion_tokens: 96, duration_ms: 2400, created_at: '2026-06-29T12:00:00Z' },
+  ],
+  floor_check: { state: 'below', results: 1, floor: 'internal', route: 'public', scopes: ['home'] },
 }
 
 /** Contracts for the five smoke areas (Erstbelegung — consolidates the legacy smoke tests). */
@@ -257,13 +278,41 @@ export const contracts: PageContract[] = [
     name: 'chat',
     role: 'member',
     mode: 'thread',
-    states: [{ name: 'default', seed: { role: 'server-admin' } }],
+    states: [
+      { name: 'default', seed: { role: 'server-admin' } },
+      {
+        name: 'floor-warning',
+        seed: { role: 'server-admin' },
+        prepare: async (page) => {
+          await page.route(
+            (url) => url.pathname === '/api/chat/sessions',
+            (route) => route.fulfill({ json: { success: true, sessions: [{ ...CHAT_FLOOR_SESSION, message_count: 4 }] } }),
+          )
+          await page.route(
+            (url) => url.pathname === `/api/chat/sessions/${CHAT_FLOOR_ID}`,
+            (route) => route.fulfill({ json: CHAT_FLOOR_DETAIL }),
+          )
+          await page.reload()
+          await expect(page.locator('.shell')).toBeVisible()
+          // < sm the session list is a drawer behind its toggle.
+          const toggle = page.getByRole('button', { name: 'Sessions' })
+          if (await toggle.isVisible()) await toggle.click()
+          await page.locator('#session-list button.row').first().click()
+          const line = page.getByRole('status').filter({ hasText: 'tok/s' })
+          await expect(line).toContainText("⚠ 1 earlier tool result from home is below today's floor (internal); this chat sends it at public.")
+          await expect(line).toContainText('Context 1290 / 32768 tok · answer 120 tok · 39.9 tok/s')
+          // A warning, not a gate: sending stays possible.
+          await page.getByPlaceholder(/Ask the knowledge store/).fill('go on')
+          await expect(page.getByRole('button', { name: 'Send' })).toBeEnabled()
+        },
+      },
+    ],
     scale: {
       exempt:
         'Thread-Ansicht rendert nur die aktive Konversation; die Sitzungsliste ist im Ist-Bestand die einzige Liste und ohne 10k-Pfad im Mock — die Scale-Pflicht greift mit den virtualisierten Achse-04-Listenflächen (design 06 §6.2).',
     },
     flowDoc:
-      'Nutzer sendet einen Prompt, die Antwort streamt über SSE ins DOM und die Session persistiert in der Sidebar (sseRoute-Kernpfad, §7-PV7) — inklusive der XSS-Probe-Familie §5.6a auf der gerenderten Antwort (ctx:-Citation-Rewrite, escaped Raw-HTML, encodierte ctx:-Payloads, DOMPurify-URI-Allowlist).',
+      'Nutzer sendet einen Prompt, die Antwort streamt über SSE ins DOM und die Session persistiert in der Sidebar (sseRoute-Kernpfad, §7-PV7) — inklusive der XSS-Probe-Familie §5.6a auf der gerenderten Antwort (ctx:-Citation-Rewrite, escaped Raw-HTML, encodierte ctx:-Payloads, DOMPurify-URI-Allowlist), danach die Statuszeile am Eingabefeld mit der Token-Nutzung des Zugs (#750).',
     primaryFlow: async (page) => {
       // Deterministic stream + persisted truth — later page.route registrations
       // override the seedSession defaults exactly for this flow (§4.6).
@@ -299,6 +348,9 @@ export const contracts: PageContract[] = [
       await expect(page.locator('.msg .cursor')).toHaveCount(0)
       // Session persisted in the sidebar (title + the list reload after done).
       await expect(page.locator('#session-list')).toContainText('Renderer hardening probe')
+      // The status line at the input (#750): the usage of the turn, read from
+      // the persisted answer after the reload (the usage event fed it live).
+      await expect(page.getByRole('status').filter({ hasText: 'tok/s' })).toHaveText('Context 640 / 32768 tok · answer 48 tok · 40.0 tok/s')
 
       // ---- XSS probe family (§5.6a) on the rendered answer ----
       // (1) Legitimate ctx: citation → SPA graph route, link text intact.

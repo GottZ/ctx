@@ -1,0 +1,83 @@
+// The chat store's floor check and live usage (issue #750, the owner's
+// decision of 2026-12-21): the detail's floor_check is kept for the status
+// line, a send with a warning shown goes out (no dialog, no block) and marks
+// that warning as sent past, and the usage events of a turn are collected.
+
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('./stream', () => ({ streamTurn: vi.fn() }))
+vi.mock('./api', () => ({
+  listSessions: vi.fn().mockResolvedValue({ success: true, sessions: [] }),
+  getSession: vi.fn(),
+  deleteSession: vi.fn(),
+}))
+
+import { ApiError } from '../api'
+import { getSession } from './api'
+import { floorKey } from './status'
+import { streamTurn } from './stream'
+import { ChatStore } from './store.svelte'
+import type { FloorCheck } from './types'
+
+const streamMock = vi.mocked(streamTurn)
+const getMock = vi.mocked(getSession)
+const below: FloorCheck = { state: 'below', results: 1, floor: 'internal', route: 'public', scopes: ['tfr:a'] }
+
+function detail(floor: FloorCheck) {
+  return { success: true as const, session: { id: 's1', title: 't', scope: 'tfr:a', max_sensitivity: 'public' as const, created_at: '', updated_at: '' }, messages: [], floor_check: floor }
+}
+
+describe('ChatStore floor check (#750)', () => {
+  beforeEach(() => {
+    streamMock.mockReset()
+    getMock.mockReset()
+  })
+
+  it('keeps the floor check of an opened session and clears it for a new chat', async () => {
+    getMock.mockResolvedValueOnce(detail(below))
+    const s = new ChatStore(() => 'k')
+    await s.selectSession('s1')
+    expect(s.floor).toEqual(below)
+    expect(s.floorSent).toBeNull()
+    s.newSession()
+    expect(s.floor).toBeNull()
+  })
+
+  it('sends past a shown warning and marks it as sent past once the server took the turn', async () => {
+    const ok: FloorCheck = { state: 'ok', route: 'internal' }
+    getMock.mockResolvedValueOnce(detail(below)).mockResolvedValueOnce(detail(ok))
+    streamMock.mockImplementationOnce(async (req, _csrf, on) => {
+      expect(req.session_id).toBe('s1') // the turn goes out, on the same session
+      expect(s.floorSent).toBeNull() // not before the server took it
+      on('session', { session_id: 's1', user_seq: 5 })
+      expect(s.floorSent).toBe(floorKey('s1', below))
+      on('usage', { iteration: 1, prompt_tokens: 1200, completion_tokens: 30, draft_accept: 0, duration_ms: 900 })
+      expect(s.liveUsage).toHaveLength(1)
+      on('done', { finish_reason: 'stop', assistant_seq: 6, iterations: 1, total_ms: 950 })
+    })
+    const s = new ChatStore(() => 'k')
+    await s.selectSession('s1')
+    await s.send('go on')
+    expect(streamMock).toHaveBeenCalledTimes(1)
+    expect(s.floor).toEqual(ok) // the reload after the turn reads the check again
+    expect(s.liveUsage).toEqual([]) // the stored answer carries the numbers now
+  })
+
+  it('does not mark a warning as sent past when the turn never started', async () => {
+    getMock.mockResolvedValue(detail(below))
+    streamMock.mockRejectedValueOnce(new ApiError(409, 'conflict', 'a turn is already running for this session', null, null))
+    const s = new ChatStore(() => 'k')
+    await s.selectSession('s1')
+    await s.send('go on')
+    expect(s.floorSent).toBeNull()
+  })
+
+  it('marks nothing when the check is ok', async () => {
+    getMock.mockResolvedValue(detail({ state: 'ok', route: 'public' }))
+    streamMock.mockResolvedValueOnce(undefined)
+    const s = new ChatStore(() => 'k')
+    await s.selectSession('s1')
+    await s.send('go on')
+    expect(s.floorSent).toBeNull()
+  })
+})

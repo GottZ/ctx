@@ -55,11 +55,22 @@ export interface ChatMessage {
   created_at: string
 }
 
+// Source: chat.FloorCheck (floor_check.go, issue #750): the stored tool
+// results the next turn sends below today's floor of their scopes.
+export interface FloorCheck {
+  state: 'ok' | 'below' | 'unreadable'
+  results?: number
+  floor?: Sensitivity
+  route: Sensitivity
+  scopes?: string[]
+}
+
 // Source: GET /api/chat/sessions/{id} (HandleGetSession).
 export interface ChatSessionDetailResponse {
   success: true
   session: ChatSessionView
   messages: ChatMessage[]
+  floor_check?: FloorCheck
 }
 
 // Source: POST /api/chat/stream request body (streamRequest).
@@ -85,6 +96,7 @@ export interface BackendEvent {
   trust: string
   tools_active: boolean
   fallback: boolean
+  window?: number // the row's declared num_ctx
 }
 export interface DeltaEvent {
   text: string
@@ -155,6 +167,7 @@ export interface UsageEvent {
   prompt_tokens: number
   completion_tokens: number
   draft_accept: number
+  duration_ms?: number // the served run, admission to stream end
 }
 export interface DoneEvent {
   finish_reason: 'stop' | 'tool_limit' | 'budget' | 'length' | 'canceled'

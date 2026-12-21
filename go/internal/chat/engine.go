@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -193,6 +194,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	if err != nil {
 		return fmt.Errorf("chat: load history: %w", err)
 	}
+	ctx, reqSens = e.historyFloor(ctx, sess, history, apiKeyID, reqSens, sessHWM)
 	clock := e.now()
 	staged := e.exec.HasStage()
 	window, from, condensed := e.historyWindow(history)
@@ -232,6 +234,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 		if serr := sink.Event("usage", map[string]any{
 			"iteration": iter, "prompt_tokens": res.PromptTokens,
 			"completion_tokens": res.CompletionTokens, "draft_accept": res.DraftAccept,
+			"duration_ms": so.durationMs,
 		}); serr != nil {
 			return serr
 		}
@@ -241,7 +244,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 				Role: "assistant", Content: res.Content, Sensitivity: turnMax,
 				Backend: so.backend.Name, Model: so.model,
 				PromptTokens: intPtr(res.PromptTokens), CompletionTokens: intPtr(res.CompletionTokens),
-				DurationMs: intPtr(int(so.durationMs)),
+				DurationMs: intPtr(int(so.durationMs)), Metadata: windowMeta(so.backend),
 			})
 			if perr != nil {
 				return fmt.Errorf("chat: persist assistant: %w", perr)
@@ -258,6 +261,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 			Role: "assistant", Content: res.Content, ToolCalls: marshalToolCalls(res.ToolCalls), Sensitivity: turnMax,
 			Backend: so.backend.Name, Model: so.model,
 			PromptTokens: intPtr(res.PromptTokens), CompletionTokens: intPtr(res.CompletionTokens), DurationMs: intPtr(int(so.durationMs)),
+			Metadata: windowMeta(so.backend),
 		}); perr != nil {
 			return fmt.Errorf("chat: persist assistant tool_calls: %w", perr)
 		}
@@ -316,6 +320,29 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 	// tool_choice:"none" there — it emits tool syntax as plain text), with the
 	// loop's tools array plus tool_choice none on the anthropic wire (toolsFor).
 	return e.finalCall(ctx, sess, msgs, toolsEnabled, reqSens, sessHWM, turnMax, start, apiKeyID, finalReason, adm, sink)
+}
+
+// historyFloor runs the floor check of a turn's history (issue #750,
+// CheckFloor) over the whole history, as the call archive reads it: an
+// answer the window keeps can carry what a result it dropped showed, at
+// that result's level. The turn sends the results as stored (the owner's
+// decision of 2026-12-21: a warning, no block); when the check is not ok it
+// logs one WARN line and its llmlog rows are marked (withHistoryFloor). A
+// floor that cannot be read is the rule of every reader: in doubt nothing
+// goes below it, so the turn routes at credentials (the returned request
+// level; the messages it stored keep theirs).
+func (e *Engine) historyFloor(ctx context.Context, sess *store.ChatSession, history []store.ChatMessage, apiKeyID string, reqSens, sessHWM backends.Sensitivity) (context.Context, backends.Sensitivity) {
+	fc := e.exec.CheckFloor(ctx, history, sess.ReadScopes, backends.MaxSensitivity(reqSens, sessHWM))
+	if fc.State == FloorOK {
+		return ctx, reqSens
+	}
+	slog.Warn("chat: a turn sends stored tool results below today's floor of their scopes, or that floor cannot be read",
+		"session", sess.ID, "api_key_id", apiKeyID, "state", fc.State, "results", fc.Results,
+		"floor", fc.Floor, "route", fc.Route, "scopes", fc.Scopes)
+	if fc.State == FloorUnreadable {
+		reqSens = backends.SensCredentials
+	}
+	return withHistoryFloor(ctx, &fc), reqSens
 }
 
 // ownerActive resolves the session owner's tenant status fresh (the E6 per-turn
@@ -559,10 +586,12 @@ chainLoop:
 		lastBackend = b
 		model := b.ModelFor("chat").Model
 		tools, toolsActive, choiceNone := e.toolsFor(&b, toolsEnabled, closing)
-		if serr := sink.Event("backend", map[string]any{
+		ev := map[string]any{
 			"backend": b.Name, "model": model, "trust": string(b.Trust),
 			"tools_active": toolsActive, "fallback": i > 0,
-		}); serr != nil {
+		}
+		maps.Copy(ev, windowMeta(b))
+		if serr := sink.Event("backend", ev); serr != nil {
 			pre.drop()
 			return streamOutcome{err: serr}
 		}
@@ -651,7 +680,7 @@ chainLoop:
 			}()
 			elapsed := e.now().Sub(st)
 			dur := elapsed.Milliseconds()
-			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun)
+			e.recordLLM(sessID, apiKeyID, callID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun, historyFloorFrom(ctx))
 			if err == nil && noAnswer(res) && opts.ThinkingOn() && !rerun {
 				slog.Warn("chat: a step that thought gave no answer — rerunning it without thinking",
 					"backend", b.Name, "iteration", iter, "finish_reason", res.FinishReason,
@@ -808,11 +837,18 @@ func (e *Engine) finalCall(ctx context.Context, sess *store.ChatSession, msgs []
 	if !so.served {
 		return e.finishUnserved(ctx, sess, so, turnMax, start, e.cfg.MaxIterations, sink)
 	}
+	if serr := sink.Event("usage", map[string]any{
+		"iteration": e.cfg.MaxIterations + 1, "prompt_tokens": so.result.PromptTokens,
+		"completion_tokens": so.result.CompletionTokens, "draft_accept": so.result.DraftAccept,
+		"duration_ms": so.durationMs,
+	}); serr != nil {
+		return serr
+	}
 	arow, _, perr := store.AppendMessage(ctx, e.pool, sess.ID, store.NewMessage{
 		Role: "assistant", Content: so.result.Content, Sensitivity: turnMax,
 		Backend: so.backend.Name, Model: so.model,
 		PromptTokens: intPtr(so.result.PromptTokens), CompletionTokens: intPtr(so.result.CompletionTokens),
-		DurationMs: intPtr(int(so.durationMs)),
+		DurationMs: intPtr(int(so.durationMs)), Metadata: windowMeta(so.backend),
 	})
 	if perr != nil {
 		return fmt.Errorf("chat: persist final assistant: %w", perr)
@@ -891,7 +927,11 @@ var recordEntry = llmlog.Record
 // thinking (runStream): metadata.thinking_rerun, so the two rows of such a
 // step can be told apart. callID is the run's call archive id (none: ""),
 // stamped as metadata.call_id.
-func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool) {
+//
+// hf is the turn's FloorCheck when it was not ok (withHistoryFloor): the
+// row carries it as metadata.history_floor when row b does not take that
+// floor, or when the floor could not be read.
+func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool, hf *FloorCheck) {
 	entry := llmlog.Entry{
 		Pipeline:            "web-chat",
 		Model:               model,
@@ -914,6 +954,9 @@ func (e *Engine) recordLLM(sessID, apiKeyID, callID string, required backends.Se
 	// The bridge from the run's call archive row (#680 layer 2).
 	if callID != "" {
 		entry.Metadata["call_id"] = callID
+	}
+	if hf != nil && (hf.State == FloorUnreadable || !b.Trust.Allows(hf.Floor)) {
+		entry.Metadata["history_floor"] = hf
 	}
 	if res != nil {
 		entry.PromptTokens = res.PromptTokens
@@ -1110,6 +1153,17 @@ func doneReason(finish string) string {
 }
 
 func intPtr(v int) *int { return &v }
+
+// windowMeta is the window of row b, the num_ctx it declares, as the
+// metadata "window" of the backend event and of a stored answer: the
+// status line of the web chat reads the prompt's tokens against it. nil
+// for a row that declares none.
+func windowMeta(b backends.Backend) map[string]any {
+	if b.NumCtx <= 0 {
+		return nil
+	}
+	return map[string]any{"window": b.NumCtx}
+}
 
 // PoolProvider is the production BackendProvider over the F3 pool.
 type PoolProvider struct {

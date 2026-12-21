@@ -94,14 +94,25 @@
     "Verschiebung ohne Funktionsänderung, die diese Bauten zeigen (bis 267 B, Bau nur",
     "vite), und kleiner als ein weiterer Zuwachs dieser Art (471 B plus Verschiebung):",
     "der nächste echte Zuwachs braucht wieder eine sichtbare Entscheidung. Keine",
-    "Rückkehr zur Formel Summe x1.25."
+    "Rückkehr zur Formel Summe x1.25.",
+    "",
+    "RE-KALIBRIERT 2026-12-21 (#750, Statuszeile am Eingabefeld des Web-Chats; sichtbare",
+    "Gate-Entscheidung). Im gepinnten Container gemessen (toolchain.lock c7e39bf6a70e,",
+    "Release-Build ohne VITE_E2E, zwei Bauten byte-gleich), 124 Artefakte: root 68679c09",
+    "769277 B, mit der Statuszeile 770281 B (+1004 B). ChatPage.js 7097 -> 7772 B br und",
+    "ChatPage.css 2310 -> 2358 B br (+723 B) sind die Funktion: Token-Nutzung und TPS des",
+    "letzten Zugs, die Boden-Warnung mit ihrem Zustand im Store. Der Rest (+281 B netto, 32",
+    "Chunks, je -12 bis +67 B) ist Verschiebung durch neue Chunk-Hashes. Kein Ausgleich ohne",
+    "Funktionsverlust. total_transfer_bytes 770000 -> 771000: der Messwert 770281 B plus",
+    "719 B Reserve, nach der Regel vom 2026-12-17 (größer als die Verschiebung ohne",
+    "Funktionsänderung, kleiner als ein Zuwachs dieser Art)."
   ],
   "calibrated": true,
   "calibrated_at": "2026-09-19",
   "toolchain_lock_sha256_12": "c7e39bf6a70e",
   "brotli_quality": 11,
   "raw_threshold_bytes": 1024,
-  "total_transfer_bytes": 770000,
+  "total_transfer_bytes": 771000,
   "defaults": {
     "js_br_bytes": 6144,
     "css_br_bytes": 3072
