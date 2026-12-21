@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -340,7 +339,7 @@ func TestVerifyBlockFiles(t *testing.T) {
 			if err := os.Remove(p); err != nil {
 				t.Fatal(err)
 			}
-			if err := syscall.Mkfifo(p, 0o644); err != nil {
+			if err := mkfifo(p); err != nil {
 				t.Skipf("mkfifo: %v", err)
 			}
 		}, want: []string{"not_regular_file"}},
@@ -570,7 +569,7 @@ func TestVerifyManifestThatIsNoBoundedRegularFile(t *testing.T) {
 	}
 	t.Run("fifo", func(t *testing.T) {
 		dir := twoBlocks().write(t)
-		replace(t, dir, func(p string) error { return syscall.Mkfifo(p, 0o644) })
+		replace(t, dir, mkfifo)
 		wantOnly(t, verifyDir(t, dir), "not_regular_file")
 	})
 	t.Run("symlink_to_dev_zero", func(t *testing.T) {
