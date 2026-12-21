@@ -1,6 +1,7 @@
 package packfmt
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/derived"
@@ -110,6 +111,31 @@ func TestLocalMetadataKeyCoversTheReservedKeys(t *testing.T) {
 	for _, key := range append([]string{derived.MetadataKey}, derived.ReservedMetadataKeys...) {
 		if !LocalMetadataKey(key) {
 			t.Errorf("%q is reserved for the server and would travel in a pack", key)
+		}
+	}
+}
+
+// The vectors are answers of PostgreSQL 18 to select '{"a":<n>}'::jsonb.
+func TestNumericFits(t *testing.T) {
+	fits := []string{
+		"0", "-1", "12.5e+00000003", "1e131071", "9e131071", "1.5e131071", "123e131069",
+		"0.1e131072", "0.001e131074", "1e-16383", "1.0e-16382", "0e-16383", "0e999999", "0.00e999999",
+		"1" + strings.Repeat("0", 131071), "0." + strings.Repeat("0", 16382) + "1",
+	}
+	for _, n := range fits {
+		if !numericFits(n) {
+			t.Errorf("%.30s fits", n)
+		}
+	}
+	refused := []string{
+		"1e131072", "1e131073", "1e999999", "123e131070", "0.1e131073", "0.001e131075",
+		"1e-16384", "1.0e-16383", "10e-16384", "0e-16384", "0.0e-16383", "-0.0E-99999",
+		"1E+00000000000000000001000000",
+		"1" + strings.Repeat("0", 131072), "0." + strings.Repeat("0", 16383) + "1",
+	}
+	for _, n := range refused {
+		if numericFits(n) {
+			t.Errorf("%.30s is refused", n)
 		}
 	}
 }

@@ -303,10 +303,6 @@ func validateFrontmatter(fm Frontmatter, content []byte) []Finding {
 			Detail: fmt.Sprintf("%q: want a type name as the store registers them, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", fm.Type)})
 	}
 	out = append(out, validateCarried(fm)...)
-	if len(content) > MaxBlockBytes {
-		out = append(out, Finding{Code: "content_too_large",
-			Detail: fmt.Sprintf("%d bytes, limit %d (the store's own content cap)", len(content), MaxBlockBytes)})
-	}
 	if strings.ContainsRune(string(content), 0) {
 		out = append(out, Finding{Code: "content_nul", Detail: "content carries a NUL byte"})
 	}
@@ -339,25 +335,27 @@ func validateCarried(fm Frontmatter) []Finding {
 		}
 	}
 	if fm.Metadata != nil && !headerHasForbidden(string(fm.Metadata)) {
-		if detail := metadataFault(fm.Metadata, true); detail != "" {
+		if detail := metadataFault(fm.Metadata); detail != "" {
 			out = append(out, Finding{Code: "metadata_invalid", Detail: detail})
 		}
 	}
 	return out
 }
 
-// stamp reads a block time. ok is false for "" and for anything but the one
-// spelling of stampRe naming a time that exists.
+// stamp reads a time of a block or a link. ok is false for "" and for anything
+// but the one spelling of stampRe naming a time that exists, in the years 0001
+// to 9999.
 func stamp(value string) (time.Time, bool) {
 	if !stampRe.MatchString(value) {
 		return time.Time{}, false
 	}
 	t, err := time.Parse(time.RFC3339Nano, value)
-	return t, err == nil
+	// Year 0000 parses and is no year PostgreSQL takes.
+	return t, err == nil && t.Year() >= 1
 }
 
 func stampDetail(value string) string {
-	return fmt.Sprintf("%q: want RFC 3339 in UTC, to the second or with a fraction of up to six digits that does not end in 0 (2026-12-11T16:00:00.25Z)", value)
+	return fmt.Sprintf("%q: want RFC 3339 in UTC, year 0001 to 9999, to the second or with a fraction of up to six digits that does not end in 0 (2026-12-11T16:00:00.25Z)", value)
 }
 
 // firstHeaderControl returns the first forbidden header character: a C0

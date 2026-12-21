@@ -34,17 +34,18 @@ func packVerifyCmd() *cobra.Command {
 	var maxFileBytes int64
 	cmd := &cobra.Command{
 		Use:   "verify <dir>",
-		Short: "Check a ctx-pack/1 directory offline (hashes, frontmatter, caps, links)",
+		Short: "Check a ctx-pack/1 directory offline (hashes, frontmatter, links)",
 		Long: "Reads pack.json, every block file and links.jsonl and checks them against\n" +
 			"each other and against the format: the manifest hash, every file hash, the\n" +
-			"strict flat frontmatter, the store's own size caps, each block's level\n" +
-			"against the pack's ceiling, and that no two blocks share (category, title).\n" +
+			"strict flat frontmatter, the store's caps on the header fields, each block's\n" +
+			"level against the pack's ceiling, and that no two blocks share (category,\n" +
+			"title).\n" +
 			"Entries at the top level whose name starts with a dot (.git, .gitignore)\n" +
 			"are not part of the pack and are not read. Findings go to stderr, the\n" +
 			"summary to stdout.\n\n" +
 			"The format has no cap on the number of blocks or links. pack.json and\n" +
-			"links.jsonl are read as streams; --max-file-bytes bounds how much of each\n" +
-			"this run reads, for a pack from a stranger.\n\n" +
+			"links.jsonl are read as streams; --max-file-bytes bounds how much of any\n" +
+			"one file this run reads, for a pack from a stranger.\n\n" +
 			"Exit codes: 0 consistent · 1 usage or unreadable directory · 2 findings.",
 		Example: `  ctx pack verify ./infra-runbooks
   ctx pack verify ./infra-runbooks 2>/dev/null && echo pack is consistent
@@ -101,7 +102,7 @@ func packVerifyCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().Int64Var(&maxFileBytes, "max-file-bytes", 0,
-		"read at most this many bytes of pack.json and of links.jsonl, each (0 = no bound)")
+		"read at most this many bytes of any one file of the pack (0 = no bound)")
 	return cmd
 }
 

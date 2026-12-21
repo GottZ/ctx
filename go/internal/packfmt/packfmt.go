@@ -33,6 +33,7 @@ import (
 	"io/fs"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,19 +43,6 @@ import (
 const FormatV1 = "ctx-pack/1"
 
 const (
-	// MaxBlockBytes is the content cap of one block, mirroring the store's own
-	// content limit (50 KB, docs/api.md). A pack that verifies here must not
-	// fail later with 413 on the write path.
-	MaxBlockBytes = 50 * 1024
-	// MaxBlockFileBytes bounds one block file, header included: the store
-	// takes one block in a request body of at most 1 MB, so a larger file
-	// could never be written. The verifier reads no more than this of any
-	// block file, whatever its size on disk.
-	//
-	// The format has no cap on the number of blocks or links, and none on the
-	// size of pack.json or links.jsonl: a backup of a whole instance is one
-	// pack. See Limits for the bound a caller sets on the reader.
-	MaxBlockFileBytes = 1 << 20
 	// MaxNameLen is the pack-name limit. An import writes by default into the
 	// scope "<tenant-slug>:pack-<name>" and scopes follow a 24-character rule,
 	// so a longer name could never be registered as that scope.
@@ -70,6 +58,8 @@ const (
 	MaxTagBytes      = 2000
 	// maxLinkFindings bounds the findings one links.jsonl can produce.
 	maxLinkFindings = 50
+	// maxDreamVersion is the range of the column (a 16-bit integer).
+	maxDreamVersion = 1<<15 - 1
 )
 
 const (
@@ -133,11 +123,20 @@ func LocalMetadataKey(key string) bool {
 // format: a pack of any size is a valid pack, and a caller that takes packs
 // from strangers decides how much it is willing to read.
 type Limits struct {
-	// FileBytes is the most the verifier reads of pack.json and of
-	// links.jsonl, each; 0 means no bound. Without one the memory the
-	// verifier takes grows with the entries it has read, never with the size
-	// a file claims: both files are read as a stream, and the first byte that
-	// cannot belong to them ends the read.
+	// FileBytes is the most the verifier reads of any one file: pack.json,
+	// links.jsonl and each block file; 0 means no bound. The format itself
+	// has no cap on the number of blocks or links nor on the size of a file:
+	// a backup of a whole instance is one pack, and what a write path takes
+	// is for the import to say.
+	//
+	// Without a bound the files are still read as streams, and the first NUL
+	// or raw control byte that cannot belong to one ends its read, so a
+	// sparse file costs one read whatever size it claims. What is held grows
+	// with what was read: the manifest's entries, one entry per link kept,
+	// one block file at a time. One value is held whole, though: a single
+	// string of pack.json or a single line of links.jsonl of real text takes
+	// several times its size in memory (measured about six and eight times),
+	// and only a bound limits that.
 	FileBytes int64
 }
 
@@ -186,7 +185,8 @@ var (
 	entryKeys = map[string]bool{"file": true, "sha256": true}
 	linkKeys  = map[string]bool{
 		"kind": true, "source": true, "target": true, "relationship": true,
-		"confidence": true, "metadata": true,
+		"confidence": true, "raw_confidence": true, "pinned": true, "rationale": true,
+		"dream_version": true, "origin": true, "metadata": true, "created_at": true,
 	}
 )
 
@@ -233,16 +233,28 @@ type Manifest struct {
 // least one of them in the pack. A link whose other end is not in the pack
 // travels with it, so that a later pack bringing that block completes it.
 //
-// Kind names the table the link lives in. A dream link is one per ordered
-// pair and may carry a confidence and metadata; a structural link is one per
-// ordered pair and class, and Relationship is its class.
+// Kind names the table the link lives in, and every column of that table has
+// a key, so that a link exported and imported again is the same link. A dream
+// link is one per ordered pair; a structural link is one per ordered pair and
+// class, and Relationship is its class. What an importer does with Pinned or
+// Origin from a foreign pack is its own rule.
 type Link struct {
-	Kind         string          `json:"kind"`
-	Source       string          `json:"source"`
-	Target       string          `json:"target"`
-	Relationship string          `json:"relationship"`
-	Confidence   *float64        `json:"confidence,omitempty"`
-	Metadata     json.RawMessage `json:"metadata,omitempty"`
+	Kind         string `json:"kind"`
+	Source       string `json:"source"`
+	Target       string `json:"target"`
+	Relationship string `json:"relationship"`
+	// Dream links only. Confidence is the stored confidence, RawConfidence
+	// the value before calibration.
+	Confidence    *float64 `json:"confidence,omitempty"`
+	RawConfidence *float64 `json:"raw_confidence,omitempty"`
+	Pinned        *bool    `json:"pinned,omitempty"`
+	Rationale     *string  `json:"rationale,omitempty"`
+	DreamVersion  *int     `json:"dream_version,omitempty"`
+	// Structural links only: who wrote the link (forge-sync, manual, system).
+	Origin *string `json:"origin,omitempty"`
+	// Both kinds.
+	Metadata  json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt *string         `json:"created_at,omitempty"`
 }
 
 // Finding is one refusal. Code is stable and machine-readable, Detail is for
@@ -391,7 +403,7 @@ func Verify(fsys fs.FS, lim Limits) (rep Report, err error) {
 	if layoutErr != nil {
 		return rep, layoutErr
 	}
-	ids, blockFindings, blockErr := validateBlocks(fsys, man, layout)
+	ids, blockFindings, blockErr := validateBlocks(fsys, man, layout, lim)
 	rep.Findings = append(rep.Findings, blockFindings...)
 	if blockErr != nil {
 		return rep, blockErr
@@ -435,24 +447,39 @@ func refusal(path string, kind entryKind) Finding {
 		Detail: "a pack carries regular files only — a directory, FIFO, device or socket is not a block"}
 }
 
-// readBounded reads a regular file up to limit bytes. tooLarge is true when
-// the file holds more; the bytes are then not returned.
-func readBounded(fsys fs.FS, name string, limit int64) (data []byte, tooLarge bool, err error) {
+// readBlock reads a block file as a stream. tooLarge is true when the file
+// holds more than the caller's bound (0: none), nul when it carries a NUL
+// byte; the read ends there and the bytes are not returned. A block file may
+// hold no NUL anywhere, so a sparse file ends at its first chunk.
+func readBlock(fsys fs.FS, name string, limit int64) (data []byte, tooLarge, nul bool, err error) {
 	f, err := fsys.Open(name)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	data, err = io.ReadAll(io.LimitReader(f, limit+1))
+	chunk := make([]byte, 64<<10)
+	for err == nil && !tooLarge && !nul {
+		p := chunk
+		if limit > 0 {
+			if left := limit - int64(len(data)) + 1; int64(len(p)) > left {
+				p = p[:left]
+			}
+		}
+		var n int
+		n, err = f.Read(p)
+		nul = bytes.IndexByte(p[:n], 0) >= 0
+		data = append(data, p[:n]...)
+		tooLarge = limit > 0 && int64(len(data)) > limit
+	}
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil {
-		return nil, false, err
+	if err != nil || tooLarge || nul {
+		return nil, tooLarge, nul, err
 	}
-	if int64(len(data)) > limit {
-		return nil, true, nil
-	}
-	return data, false, nil
+	return data, false, false, nil
 }
 
 // source is the reader the two unbounded files are read through. It counts
@@ -476,6 +503,13 @@ var errSourceStop = errors.New("packfmt: read refused")
 func (s *source) Read(p []byte) (int, error) {
 	if s.tooLarge || s.notUTF8 {
 		return 0, errSourceStop
+	}
+	// Never ask for more than the budget and the one byte that shows the
+	// file is longer.
+	if s.limit > 0 {
+		if left := s.limit - s.n + 1; int64(len(p)) > left {
+			p = p[:left]
+		}
 	}
 	n, err := s.r.Read(p)
 	s.n += int64(n)
@@ -718,8 +752,10 @@ func errText(err error) string {
 	return ": " + err.Error()
 }
 
-// keyFault reads the keys of one JSON object by the rule of objectKey. "" means
-// no fault; a value that is not an object is left to the decoder.
+// keyFault reads the keys of one JSON object by the rule of objectKey, and
+// refuses a key whose value is null: absent and null would be two spellings of
+// the same link. "" means no fault; a value that is not an object is left to
+// the decoder.
 func keyFault(raw []byte, allowed map[string]bool) string {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
@@ -728,12 +764,16 @@ func keyFault(raw []byte, allowed map[string]bool) string {
 	}
 	seen := map[string]bool{}
 	for dec.More() {
-		if _, fault := objectKey(dec, seen, allowed); fault != "" {
+		key, fault := objectKey(dec, seen, allowed)
+		if fault != "" {
 			return fault
 		}
-		var skip json.RawMessage
-		if decErr := dec.Decode(&skip); decErr != nil {
+		var value json.RawMessage
+		if decErr := dec.Decode(&value); decErr != nil {
 			return ""
+		}
+		if string(value) == "null" {
+			return fmt.Sprintf("key %q is null — a key that says nothing is left out", key)
 		}
 	}
 	return ""
@@ -884,7 +924,7 @@ func readLayout(fsys fs.FS, top []fs.DirEntry) (packLayout, []Finding, error) {
 // matter: a file the manifest does not list, and a manifest line whose file is
 // missing, are both findings — otherwise a pack could hide a block from the
 // importer's completeness check.
-func validateBlocks(fsys fs.FS, man Manifest, layout packLayout) (map[string]bool, []Finding, error) {
+func validateBlocks(fsys fs.FS, man Manifest, layout packLayout, lim Limits) (map[string]bool, []Finding, error) {
 	ids := map[string]bool{}
 	var out []Finding
 	listed := make(map[string]bool, len(man.Blocks))
@@ -944,7 +984,7 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout) (map[string]boo
 			out = append(out, refusal(e.File, kind))
 			continue
 		}
-		id, findings, blockErr := validateBlock(fsys, e, ceiling, seenIdentity)
+		id, findings, blockErr := validateBlock(fsys, e, lim, ceiling, seenIdentity)
 		out = append(out, findings...)
 		if blockErr != nil {
 			return ids, out, blockErr
@@ -960,10 +1000,10 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout) (map[string]boo
 // frontmatter, the caps, its id against the file name, its level against the
 // pack's ceiling, and that no earlier block has its (category, title). It
 // returns the block's id when the header gave a valid one.
-func validateBlock(fsys fs.FS, e ManifestEntry, ceiling int, seenIdentity map[string]string) (string, []Finding, error) {
+func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIdentity map[string]string) (string, []Finding, error) {
 	var out []Finding
 	stem := fileRe.FindStringSubmatch(e.File)[1]
-	data, tooLarge, readErr := readBounded(fsys, e.File, MaxBlockFileBytes)
+	data, tooLarge, nul, readErr := readBlock(fsys, e.File, lim.FileBytes)
 	if readErr != nil {
 		if errors.Is(readErr, fs.ErrNotExist) {
 			return "", append(out, Finding{Code: "file_missing", File: e.File, Detail: readErr.Error()}), nil
@@ -974,7 +1014,11 @@ func validateBlock(fsys fs.FS, e ManifestEntry, ceiling int, seenIdentity map[st
 	}
 	if tooLarge {
 		return "", append(out, Finding{Code: "file_too_large", File: e.File,
-			Detail: fmt.Sprintf("more than %d bytes", MaxBlockFileBytes)}), nil
+			Detail: fmt.Sprintf("more than the %d bytes this run reads of it", lim.FileBytes)}), nil
+	}
+	if nul {
+		return "", append(out, Finding{Code: "content_nul", File: e.File,
+			Detail: "the file carries a NUL byte and is not read further"}), nil
 	}
 	sum := sha256.Sum256(data)
 	if got := hex.EncodeToString(sum[:]); got != e.SHA256 {
@@ -1058,7 +1102,8 @@ func validateLinks(fsys fs.FS, man Manifest, layout packLayout, ids map[string]b
 	case closeErr != nil:
 		return 0, nil, fmt.Errorf("%s: %w", linksFile, closeErr)
 	}
-	if sum != man.LinksSHA256 && hex64Re.MatchString(man.LinksSHA256) {
+	// sum is "" when the read ended early: the file is then refused already.
+	if sum != "" && sum != man.LinksSHA256 && hex64Re.MatchString(man.LinksSHA256) {
 		out = append(out, finding("links_hash_mismatch",
 			fmt.Sprintf("file hashes to %s, manifest says %s", sum, man.LinksSHA256))...)
 	}
@@ -1087,7 +1132,14 @@ func readLinks(f io.Reader, lim Limits, ids map[string]bool) (int, []Finding, st
 	for lineNo := 1; ; lineNo++ {
 		var detail string
 		var terminated, any bool
-		buf, detail, terminated, any = readLinkLine(br, buf)
+		var stop bool
+		buf, detail, terminated, any, stop = readLinkLine(br, buf)
+		if stop {
+			// No line of a link file holds such a byte, so nothing after it
+			// is worth the read: a sparse file ends here.
+			fault(lineNo, detail+" — the file is not read further")
+			return count, out, "", src
+		}
 		if !terminated {
 			if any {
 				fault(lineNo, "the last line does not end with a line feed")
@@ -1129,12 +1181,12 @@ func readLinks(f io.Reader, lim Limits, ids map[string]bool) (int, []Finding, st
 }
 
 // readLinkLine reads one line into buf, without its line feed. A line that
-// cannot be a link is recognised by its first bytes and then skipped without
-// being kept, so a file of line feeds, of zero bytes or of one endless line
-// that is no JSON costs no memory: detail names that fault. terminated is
-// false at the end of the file (or of the read, see source), and any then
-// says whether bytes without a line feed were left.
-func readLinkLine(br *bufio.Reader, buf []byte) (line []byte, detail string, terminated, any bool) {
+// does not begin with { is skipped without being kept, so a file of line feeds
+// or of one endless line that is no JSON costs no memory: detail names that
+// fault. stop is true at a NUL or another raw control byte: the caller ends
+// the read there. terminated is false at the end of the file (or of the read,
+// see source), and any then says whether bytes without a line feed were left.
+func readLinkLine(br *bufio.Reader, buf []byte) (line []byte, detail string, terminated, any, stop bool) {
 	buf = buf[:0]
 	first := true
 	for {
@@ -1144,23 +1196,22 @@ func readLinkLine(br *bufio.Reader, buf []byte) (line []byte, detail string, ter
 			chunk = chunk[:n-1]
 		}
 		any = any || len(chunk) > 0
-		if detail == "" {
-			switch {
-			case bytes.IndexByte(chunk, '\r') >= 0:
-				detail = "CR in the line — ctx-pack/1 requires LF"
-			case hasRawControl(chunk):
-				detail = "a raw control character in the line"
-			case first && (terminated || len(chunk) > 0) && !bytes.HasPrefix(chunk, []byte("{")):
-				detail = "not a JSON object of a link"
-			default:
-				buf = append(buf, chunk...)
-			}
+		switch {
+		case bytes.IndexByte(chunk, '\r') >= 0:
+			return buf, "CR in the line — ctx-pack/1 requires LF", terminated, any, true
+		case hasRawControl(chunk):
+			return buf, "a raw control character in the line", terminated, any, true
+		case detail != "":
+		case first && (terminated || len(chunk) > 0) && !bytes.HasPrefix(chunk, []byte("{")):
+			detail = "not a JSON object of a link"
+		default:
+			buf = append(buf, chunk...)
 		}
 		if len(chunk) > 0 {
 			first = false
 		}
 		if terminated || !errors.Is(err, bufio.ErrBufferFull) {
-			return buf, detail, terminated, any
+			return buf, detail, terminated, any, false
 		}
 	}
 }
@@ -1205,39 +1256,96 @@ func parseLink(raw []byte) (Link, string) {
 	case link.Source == link.Target:
 		return link, "source and target are the same block"
 	}
-	if link.Kind == KindStructural {
-		switch {
-		case !classRe.MatchString(link.Relationship):
-			return link, fmt.Sprintf("relationship %q: a structural link names its class, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", link.Relationship)
-		case dreamRelationships[link.Relationship]:
-			return link, fmt.Sprintf("relationship %q is a dream relationship and no class of a structural link", link.Relationship)
-		case link.Confidence != nil:
-			return link, "a structural link carries no confidence"
-		case link.Metadata != nil:
-			return link, "a structural link carries no metadata"
+	if link.CreatedAt != nil {
+		if _, ok := stamp(*link.CreatedAt); !ok {
+			return link, "created_at " + stampDetail(*link.CreatedAt)
 		}
-		return link, ""
-	}
-	switch {
-	case !relationshipRe.MatchString(link.Relationship):
-		return link, fmt.Sprintf("relationship %q: want lowercase letters and underscores, at most 32", link.Relationship)
-	case link.Confidence != nil && (*link.Confidence < 0 || *link.Confidence > 1):
-		return link, fmt.Sprintf("confidence %v is outside 0 to 1", *link.Confidence)
 	}
 	if link.Metadata != nil {
-		if detail := metadataFault(link.Metadata, false); detail != "" {
+		if detail := metadataFault(link.Metadata); detail != "" {
 			return link, "metadata: " + detail
 		}
 	}
-	return link, ""
+	if link.Kind == KindStructural {
+		return link, structuralFault(link)
+	}
+	return link, dreamFault(link)
+}
+
+// structuralFault judges what only a structural link carries.
+func structuralFault(link Link) string {
+	switch {
+	case !classRe.MatchString(link.Relationship):
+		return fmt.Sprintf("relationship %q: a structural link names its class, lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", link.Relationship)
+	case dreamRelationships[link.Relationship]:
+		return fmt.Sprintf("relationship %q is a dream relationship and no class of a structural link", link.Relationship)
+	case link.Confidence != nil, link.RawConfidence != nil, link.Pinned != nil, link.Rationale != nil, link.DreamVersion != nil:
+		return "confidence, raw_confidence, pinned, rationale and dream_version belong to a dream link"
+	case link.Origin != nil && !classRe.MatchString(*link.Origin):
+		return fmt.Sprintf("origin %q: want a name in lowercase [a-z0-9-], at most 50 characters, starting with a letter or digit", *link.Origin)
+	}
+	return ""
+}
+
+// dreamFault judges what only a dream link carries.
+func dreamFault(link Link) string {
+	unit := func(v *float64) bool { return v == nil || (*v >= 0 && *v <= 1) }
+	switch {
+	case !relationshipRe.MatchString(link.Relationship):
+		return fmt.Sprintf("relationship %q: want lowercase letters and underscores, at most 32", link.Relationship)
+	case link.Origin != nil:
+		return "origin belongs to a structural link"
+	case !unit(link.Confidence):
+		return fmt.Sprintf("confidence %v is outside 0 to 1", *link.Confidence)
+	case !unit(link.RawConfidence):
+		return fmt.Sprintf("raw_confidence %v is outside 0 to 1", *link.RawConfidence)
+	case link.DreamVersion != nil && (*link.DreamVersion < 0 || *link.DreamVersion > maxDreamVersion):
+		return fmt.Sprintf("dream_version %d is outside 0 to %d", *link.DreamVersion, maxDreamVersion)
+	case link.Rationale != nil && (strings.ContainsRune(*link.Rationale, 0) || strings.ContainsRune(*link.Rationale, utf8.RuneError)):
+		return "rationale carries NUL or U+FFFD"
+	}
+	return ""
+}
+
+// numericFits reports whether a JSON number is one PostgreSQL's numeric takes,
+// the type jsonb keeps a number in: at most 131072 digits before the decimal
+// point, counted from the first digit that is not 0, and at most 16383 after
+// it, counted as written (1.0e-16383 has 16384). Zero has no digit before the
+// point, whatever its exponent says. The rule is checked against PostgreSQL 18
+// by the vectors of TestNumericFits.
+func numericFits(num string) bool {
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(strings.TrimPrefix(num, "-")), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	exp := 0
+	if exponent != "" {
+		digits := strings.TrimLeft(strings.TrimLeft(exponent, "+-"), "0")
+		if len(digits) > 7 {
+			// Past any limit; a zero with such an exponent upward is the
+			// one number that would still fit, and nobody writes it.
+			return false
+		}
+		exp, _ = strconv.Atoi(digits)
+		if strings.HasPrefix(exponent, "-") {
+			exp = -exp
+		}
+	}
+	if len(fraction)-exp > 16383 {
+		return false
+	}
+	digits := whole + fraction
+	significant := strings.TrimLeft(digits, "0")
+	if significant == "" {
+		return true
+	}
+	return len(whole)+exp-(len(digits)-len(significant)) <= 131072
 }
 
 // metadataFault judges a metadata value, of a block or of a dream link: one
 // JSON object, no key twice in any object of it, and no string or key that
 // PostgreSQL's jsonb refuses or that only stands in for bytes that were not
-// text (NUL, U+FFFD from a lone surrogate escape). With local set, a
-// top-level key that stays on its instance is a fault as well. "" means none.
-func metadataFault(raw []byte, local bool) string {
+// text (NUL, U+FFFD from a lone surrogate escape), no number jsonb cannot
+// hold, and no top-level key that stays on its instance. "" means none.
+func metadataFault(raw []byte) string {
 	type frame struct {
 		object bool
 		key    bool // an object: the next string is a key
@@ -1264,12 +1372,15 @@ func metadataFault(raw []byte, local bool) string {
 					return fmt.Sprintf("duplicate key %q — two readers would disagree about its value", text)
 				}
 				top.seen[text] = true
-				if local && len(stack) == 1 && LocalMetadataKey(text) {
+				if len(stack) == 1 && LocalMetadataKey(text) {
 					return fmt.Sprintf("key %q belongs to the instance that wrote it and does not travel", text)
 				}
 				top.key = false
 				continue
 			}
+		}
+		if num, isNumber := tok.(json.Number); isNumber && !numericFits(string(num)) {
+			return fmt.Sprintf("number %.40s… is outside what PostgreSQL's numeric holds", string(num))
 		}
 		if delim, isDelim := tok.(json.Delim); isDelim && (delim == '}' || delim == ']') {
 			stack = stack[:len(stack)-1]

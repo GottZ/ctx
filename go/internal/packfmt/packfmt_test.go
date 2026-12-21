@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -289,15 +290,14 @@ func TestVerifyBlockFiles(t *testing.T) {
 		{name: "invalid_utf8", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", "x\xff\n")
 		}, want: []string{"frontmatter_invalid"}},
-		{name: "content_too_large", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", strings.Repeat("x", MaxBlockBytes+1))
-		}, want: []string{"content_too_large"}},
-		{name: "content_at_the_cap", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", strings.Repeat("x", MaxBlockBytes))
+		// No cap on the content: the store holds blocks larger than a client
+		// write takes, and a backup carries them.
+		{name: "content_of_any_size", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", strings.Repeat("x", 2<<20))
 		}},
-		{name: "file_too_large", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", strings.Repeat("x", MaxBlockFileBytes))
-		}, want: []string{"file_too_large"}},
+		{name: "nul_in_the_header", bend: func(f *fixture) {
+			f.files[blockPath(idB)] = "---\nid: " + idB + "\ncategory: c\x00\ntitle: T\n---\nx\n"
+		}, want: []string{"content_nul"}},
 		{name: "content_nul", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", "a\x00b\n")
 		}, want: []string{"content_nul"}},
@@ -423,6 +423,8 @@ func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
 		"parent: " + idOther + "\n", // like a link's other end, not in the pack
 		"metadata: {}\n",
 		"metadata:\n",
+		"created_at: 0001-01-01T00:00:00Z\nupdated_at: 9999-12-31T23:59:59.999999Z\n",
+		`metadata: {"a":0e999999,"b":-0.0E-9,"c":1e131071,"d":1e-16383,"e":12.5e+00000003,"f":123456789012345678901234567890}` + "\n",
 		`metadata: {"source":"docuware","file":"a: b.pdf","part":3,"project_id":"p","document_date":"2026-01-02","extraction_limits":{"pages":[1,2],"ok":true,"n":null},"source_separation":1.5e3,"text":"\u202e \\ \" ü"}` + "\n",
 		`metadata: {"a":{"k":1},"b":{"k":2},"guard":1,"nested":{"guard_status":"x","provenance":1}}` + "\n",
 	}
@@ -436,6 +438,10 @@ func TestVerifyBlockTimesParentAndMetadata(t *testing.T) {
 		{"created_trailing_zero", "created_at: 2026-01-02T03:04:05.50Z\n", "created_at_invalid"},
 		{"created_zero_fraction", "created_at: 2026-01-02T03:04:05.0Z\n", "created_at_invalid"},
 		{"created_seven_digits", "created_at: 2026-01-02T03:04:05.1234567Z\n", "created_at_invalid"},
+		{"created_year_zero", "created_at: 0000-01-01T00:00:00Z\n", "created_at_invalid"},
+		{"metadata_number_too_large", `metadata: {"a":1e999999}` + "\n", "metadata_invalid"},
+		{"metadata_number_too_small", `metadata: {"a":[1e-20000]}` + "\n", "metadata_invalid"},
+		{"metadata_number_long_exponent", `metadata: {"a":1E+00000000000000000001000000}` + "\n", "metadata_invalid"},
 		{"created_no_such_day", "created_at: 2026-02-30T03:04:05Z\n", "created_at_invalid"},
 		{"created_lower_case", "created_at: 2026-01-02t03:04:05z\n", "created_at_invalid"},
 		{"updated_date_only", "updated_at: 2026-01-02\n", "updated_at_invalid"},
@@ -975,7 +981,26 @@ func TestVerifyLinks(t *testing.T) {
 		"structural_class":        structural(idA, idB, "Duplicate_Of", ""),
 		"structural_dream_name":   structural(idA, idB, "supersedes", ""),
 		"structural_confidence":   structural(idA, idB, "references", `,"confidence":0.5`),
-		"structural_metadata":     structural(idA, idB, "references", `,"metadata":{}`),
+		"structural_pinned":       structural(idA, idB, "references", `,"pinned":true`),
+		"structural_rationale":    structural(idA, idB, "references", `,"rationale":"x"`),
+		"structural_raw":          structural(idA, idB, "references", `,"raw_confidence":0.5`),
+		"structural_version":      structural(idA, idB, "references", `,"dream_version":1`),
+		"structural_origin_form":  structural(idA, idB, "references", `,"origin":"By Hand"`),
+		"dream_origin":            link(idA, idB, `,"origin":"system"`),
+		"raw_confidence_above":    link(idA, idB, `,"raw_confidence":1.01`),
+		"pinned_as_text":          link(idA, idB, `,"pinned":"yes"`),
+		"pinned_null":             link(idA, idB, `,"pinned":null`),
+		"rationale_nul":           link(idA, idB, `,"rationale":"a\u0000"`),
+		"rationale_as_number":     link(idA, idB, `,"rationale":1`),
+		"version_negative":        link(idA, idB, `,"dream_version":-1`),
+		"version_past_smallint":   link(idA, idB, `,"dream_version":32768`),
+		"version_fraction":        link(idA, idB, `,"dream_version":1.5`),
+		"created_at_offset":       link(idA, idB, `,"created_at":"2026-01-02T03:04:05+01:00"`),
+		"created_at_year_zero":    link(idA, idB, `,"created_at":"0000-01-01T00:00:00Z"`),
+		"metadata_guard_key":      link(idA, idB, `,"metadata":{"guard_verdict":{"a":1}}`),
+		"metadata_provenance":     structural(idA, idB, "references", `,"metadata":{"provenance":1}`),
+		"metadata_is_meta":        link(idA, idB, `,"metadata":{"is_meta":true}`),
+		"metadata_number":         link(idA, idB, `,"metadata":{"a":1e999999}`),
 		"structural_class_twice":  structural(idA, idB, "references", "") + structural(idA, idB, "references", ""),
 	}
 	for name, body := range lines {
@@ -986,8 +1011,9 @@ func TestVerifyLinks(t *testing.T) {
 	t.Run("kinds_and_classes", func(t *testing.T) {
 		// A pair may carry a dream link and structural links of several
 		// classes: the keys of the two tables.
-		body := link(idA, idB, `,"confidence":0.5,"metadata":{"model":"m","runs":[1,2],"note":{"a":null,"a2":"ü"}}`) +
-			structural(idA, idB, "references", "") + structural(idA, idB, "duplicate-of", "") +
+		// Every column of the two tables has a key.
+		body := link(idA, idB, `,"confidence":0.5,"raw_confidence":0.75,"pinned":true,"rationale":"Zeile 1\nZeile 2","dream_version":3,"created_at":"2026-01-02T03:04:05.000001Z","metadata":{"model":"m","runs":[1,2],"note":{"a":null,"a2":"ü","guard_status":"nested"}}`) +
+			structural(idA, idB, "references", `,"origin":"system","created_at":"2026-01-02T03:04:05Z","metadata":{"issue":12}`) + structural(idA, idB, "duplicate-of", `,"origin":"forge-sync"`) +
 			structural(idB, idA, "references", "") + structural(idOther, idA, "references", "")
 		rep := verifyDir(t, with(body).write(t))
 		wantOnly(t, rep)
@@ -998,6 +1024,38 @@ func TestVerifyLinks(t *testing.T) {
 	t.Run("a_long_line_is_read_whole", func(t *testing.T) {
 		// Longer than the reader's buffer: metadata has no cap of its own.
 		wantOnly(t, verifyDir(t, with(link(idA, idB, `,"metadata":{"text":"`+strings.Repeat("ä", 100<<10)+`"}`)+link(idB, idA, "")).write(t)))
+	})
+	// A NUL or another raw control byte ends the read: one finding, and a
+	// sparse file costs one read whatever size it claims.
+	t.Run("the_read_ends_at_a_control_byte", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"zeros":  link(idA, idB, "") + strings.Repeat("\x00\n", 1000),
+			"crlf":   strings.Repeat(strings.TrimSuffix(link(idA, idB, ""), "\n")+"\r\n", 1000),
+			"tab":    "\t\n" + strings.Repeat("x\n", 1000),
+			"in_fat": "{" + strings.Repeat("a", 200<<10) + "\x01" + strings.Repeat("\nx", 1000) + "\n",
+		} {
+			rep := verifyDir(t, with(body).write(t))
+			if len(rep.Findings) != 1 || rep.Findings[0].Code != "link_invalid" || !strings.Contains(rep.Findings[0].Detail, "not read further") {
+				t.Errorf("%s: findings = %v, want the one that ends the read", name, rep.Findings)
+			}
+		}
+	})
+	t.Run("sparse_file", func(t *testing.T) {
+		f := with("")
+		f.before = func(m *Manifest) { m.LinksSHA256 = sha("claimed") }
+		dir := f.write(t)
+		file, err := os.Create(filepath.Join(dir, "links.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(1 << 40); err != nil {
+			_ = file.Close()
+			t.Skipf("cannot build the fixture: %v", err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wantOnly(t, verifyDir(t, dir), "link_invalid")
 	})
 	t.Run("the_reverse_pair_is_another_link", func(t *testing.T) {
 		wantOnly(t, verifyDir(t, with(link(idA, idB, "")+link(idB, idA, "")).write(t)))
@@ -1033,4 +1091,55 @@ func TestVerifyLinks(t *testing.T) {
 			t.Fatalf("last finding = %q", last)
 		}
 	})
+}
+
+// A block file falls under the caller's bound like pack.json and links.jsonl,
+// and without one a sparse block file still ends at its first chunk.
+func TestVerifyBlockFileBoundAndSparseFile(t *testing.T) {
+	f := twoBlocks()
+	f.files[blockPath(idB)] = block(idB, "infrastructure", "Vaultwarden-Backup", "", strings.Repeat("x", 64<<10))
+	dir := f.write(t)
+	size := int64(len(f.files[blockPath(idB)]))
+	wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: size}))
+	wantOnly(t, verifyDirWithin(t, dir, Limits{FileBytes: size - 1}), "file_too_large")
+
+	dir = twoBlocks().write(t)
+	file, err := os.Create(filepath.Join(dir, blockPath(idB)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(1 << 40); err != nil {
+		_ = file.Close()
+		t.Skipf("cannot build the fixture: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantOnly(t, verifyDir(t, dir), "content_nul")
+}
+
+// askRecorder notes the largest read it was asked for.
+type askRecorder struct {
+	r       io.Reader
+	largest int
+}
+
+func (a *askRecorder) Read(p []byte) (int, error) {
+	a.largest = max(a.largest, len(p))
+	return a.r.Read(p)
+}
+
+// With a bound the source never asks the file for more than the budget and
+// the one byte that shows the file is longer.
+func TestSourceAsksForNoMoreThanItsBudget(t *testing.T) {
+	data := bytes.Repeat([]byte("x"), 1<<20)
+	for _, limit := range []int64{16, 4096, 1 << 20} {
+		rec := &askRecorder{r: bytes.NewReader(data)}
+		src := &source{r: rec, limit: limit}
+		n, _ := io.Copy(io.Discard, src)
+		wantLarge := limit < int64(len(data))
+		if src.tooLarge != wantLarge || n > limit || int64(rec.largest) > limit+1 {
+			t.Errorf("limit %d: passed on %d bytes, largest read %d, tooLarge %v", limit, n, rec.largest, src.tooLarge)
+		}
+	}
 }
