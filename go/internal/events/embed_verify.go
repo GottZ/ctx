@@ -451,7 +451,7 @@ func (s *Scheduler) runEmbedVerifyLocked(ctx context.Context, mig *embedmigratio
 	rep.Index = idxSection
 	if err != nil {
 		rep.Index.Result = verifyRed
-		rep.Index.Detail = err.Error()
+		rep.Index.Detail = indexBuildFailureDetail(err)
 		return s.finishVerifyRed(ctx, mig, rep)
 	}
 

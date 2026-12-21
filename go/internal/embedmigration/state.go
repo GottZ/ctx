@@ -137,7 +137,10 @@ func WithRollbackReason(reason string) TransitionOption {
 // `running → paused` with `last_error = "model guard: resolved <X>,
 // expected <Y>"`). The caller passes an ALREADY normalized message (the
 // column's contract mirrors context_embed_failures.last_error, §3.2a —
-// never raw wire bodies, never embed text).
+// never raw wire bodies, never embed text). The value is the reason of the
+// pause it is written with; Transition empties it when the row moves to
+// running (issue #696), so it is no option of a transition to running (the
+// UPDATE would set the column twice, SQLSTATE 42601).
 func WithLastError(msg string) TransitionOption {
 	return func(o *transitionOpts) {
 		o.cols = append(o.cols, "last_error")
@@ -214,6 +217,13 @@ type sqlNow struct{}
 // itself means the row's status had already moved (or id is unknown, or,
 // under OnWatermark, the row carries another watermark) —
 // ErrTransitionRaceLost, never a silent no-op.
+//
+// A transition to running (the start, the resume, a verifying row sent
+// back) empties last_error in the same UPDATE (issue #696): the column holds
+// the reason of the pause a row is in, and status and the API read it as the
+// row's current state. Before, a red verify's text stayed on a migration
+// that was resumed, verified green and confirmed. An aborted row keeps it:
+// the reason of the pause it was aborted from stands beside abort_reason.
 func Transition(ctx context.Context, q Querier, id string, from, to Status, opts ...TransitionOption) error {
 	if !IsAllowedTransition(from, to) {
 		return fmt.Errorf("%w: %s -> %s", ErrTransitionNotAllowed, from, to)
@@ -231,6 +241,9 @@ func Transition(ctx context.Context, q Querier, id string, from, to Status, opts
 	}
 
 	setClauses := "status = $1"
+	if to == StatusRunning {
+		setClauses += ", last_error = NULL"
+	}
 	args := []any{string(to)}
 	for i, col := range o.cols {
 		if _, isNow := o.args[i].(sqlNow); isNow {

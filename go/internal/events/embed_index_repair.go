@@ -137,7 +137,7 @@ func (s *Scheduler) runEmbedIndexRepair(ctx context.Context, mig *embedmigration
 				// transaction of finishIndexRepairRed either.
 				return err
 			}
-			rep.Result, rep.Detail, rep.FinishedAt = verifyRed, err.Error(), time.Now().UTC()
+			rep.Result, rep.Detail, rep.FinishedAt = verifyRed, indexBuildFailureDetail(err), time.Now().UTC()
 			return s.finishIndexRepairRed(ctx, mig, &rep)
 		}
 		if action == indexActionReused {
@@ -168,6 +168,37 @@ func indexBuildSessionEnded(err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// indexBuildShmCause leads the detail of an index stage that failed at
+// /dev/shm (issue #695). pgvector's parallel HNSW build asks for one dynamic
+// shared memory segment of about maintenance_work_mem (measured: 1 GB asked
+// for 1 070 634 048 bytes); the server's own text then ends in "No space left
+// on device", which reads like a full disk.
+const indexBuildShmCause = "the database server's /dev/shm has no room for the shared memory segment of a parallel index build " +
+	"(not a disk error); a parallel HNSW build asks for about maintenance_work_mem: keep maintenance_work_mem " +
+	"well below the database container's shm_size"
+
+// indexBuildShmFull reports whether err is the server's refusal to size a
+// POSIX dynamic shared memory segment for want of space: SQLSTATE 53100
+// raised in dsm_impl_posix, whose segments live in /dev/shm. The routine
+// name is sent untranslated under every lc_messages. A 53100 of any other
+// routine (a data file that cannot grow, the mmap implementation's segments
+// in the data directory) is a disk.
+func indexBuildShmFull(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "53100" && pgErr.Routine == "dsm_impl_posix"
+}
+
+// indexBuildFailureDetail is the detail of a red index stage, of the gate and
+// of the repair: the error, after indexBuildShmCause when it is
+// indexBuildShmFull. The cause comes first so the 500-rune cut of the
+// summary never takes it.
+func indexBuildFailureDetail(err error) string {
+	if indexBuildShmFull(err) {
+		return indexBuildShmCause + ". Error: " + err.Error()
+	}
+	return err.Error()
 }
 
 // verifyNextIndexesStand reports whether every _next index stands valid with

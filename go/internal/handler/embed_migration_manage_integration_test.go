@@ -293,6 +293,74 @@ func TestEmbedMigrationControl_SteeringPath(t *testing.T) {
 	}
 }
 
+// TestEmbedMigrationControl_ResumeEmptiesLastError (issue #696): a migration
+// that paused with a reason (the model guard's or a red verify's, written by
+// the same CAS) shows it in status until the operator resumes it; from the
+// resume on, status shows last_error null, so a migration that runs and
+// later finishes does not read as failed. An abort from a pause keeps it.
+func TestEmbedMigrationControl_ResumeEmptiesLastError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	emcSeedBackend(t, pool)
+	vec := make([]float32, 1024)
+	vec[0] = 1
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding, embed_model, created_at, updated_at)
+		 VALUES ('learnings', 'emc-last-error', 'c', 'shared', 'internal', $1, $2, now(), now())`,
+		pgvec.NewVector(vec), emcFromModel); err != nil {
+		t.Fatalf("seed block: %v", err)
+	}
+
+	m := mustSuccess(t, manageAdmin(t, h, map[string]any{
+		"action": "embed-migration-create",
+		"data":   map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName},
+	}))
+	id, _ := m["id"].(string)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-resume"}))
+
+	const reason = `model guard: resolved "emc-embed", expected "emc-embed-next"`
+	if err := embedmigration.Transition(ctx, pool, id, embedmigration.StatusRunning, embedmigration.StatusPaused,
+		embedmigration.WithLastError(reason)); err != nil {
+		t.Fatalf("pause with a reason: %v", err)
+	}
+	lastError := func() any {
+		st := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-status", "id": id}))
+		mig, _ := st["migration"].(map[string]any)
+		if mig == nil {
+			t.Fatal("status returned nil migration")
+		}
+		return mig["last_error"]
+	}
+	if got := lastError(); got != reason {
+		t.Fatalf("paused: last_error = %v, want %q", got, reason)
+	}
+
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-resume"}))
+	if s := statusField(t, h); s != "running" {
+		t.Fatalf("after resume: %s, want running", s)
+	}
+	if got := lastError(); got != nil {
+		t.Errorf("after resume: last_error = %v, want null", got)
+	}
+
+	// An abort from the pause keeps the reason beside abort_reason.
+	if err := embedmigration.Transition(ctx, pool, id, embedmigration.StatusRunning, embedmigration.StatusPaused,
+		embedmigration.WithLastError(reason)); err != nil {
+		t.Fatalf("second pause with a reason: %v", err)
+	}
+	mustSuccess(t, manageAdmin(t, h, map[string]any{
+		"action": "embed-migration-abort", "data": map[string]any{"reason": "operator test abort"},
+	}))
+	if got := lastError(); got != reason {
+		t.Errorf("after abort: last_error = %v, want %q", got, reason)
+	}
+}
+
 // statusField reads the active migration's status through the handler.
 func statusField(t *testing.T, h *ManageHandler) string {
 	t.Helper()
