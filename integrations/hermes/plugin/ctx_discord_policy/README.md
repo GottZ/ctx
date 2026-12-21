@@ -64,7 +64,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   have, and your text for members' system prompt (`agent.system_prompt`, `personalities`, `platform_hints`) and
   their spoken turns (`voice.instructions`). Some
   allowed keys refuse values: a context engine other than Hermes' compressor, an external memory provider, a
-  Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own, a
+  Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own (a
+  streamer pinned in `tts.streaming.provider` too), a
   terminal backend other than `local` (`terminal.backend`, or its legacy name `terminal.env_type`), phone numbers
   left unmasked, `browser.cloud_provider: camofox` and a toolset in `platform_toolsets` or `toolsets` that Hermes
   reads as use of a feature that left its core (`spotify`, `homeassistant`, `hermes-qqbot`, ...; below), a plugin
@@ -105,7 +106,27 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   list, a command or a skill's variable can be what it runs or puts into the turn;
 - **the values the plugin writes are there** (above), and nothing allows them away;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
-  one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each;
+  one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
+  (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
+  `null` over a block of settings, and `{}` changes nothing in one). At a key the list leaves to you on purpose an empty
+  value passes where it leaves Hermes' own default standing. A block whose keys the list reads one by one (`agent`,
+  `stt`, `stt.openai`, `voice.grok_live`, ...) may only be a block of settings, `{}` or `null`: any other value there
+  takes the place of all its defaults, and no entry opens it;
+- **the blocks of Hermes' own speech providers are read key by key**: what chooses model, voice, language and quality,
+  and the profile's own key for the provider, passes. Left to you, each as an entry of `member_profile_keys`: an address
+  in place of the provider's, where the audio members send, or the text of a spoken answer, and the profile's key go
+  (`stt.<provider>.base_url`, `tts.<provider>.base_url`, `tts.xai.streaming_url`, `tts.elevenlabs.wss_url`), and a file
+  or folder of the host (`tts.gemini.persona_prompt_file`, `tts.neutts.ref_audio`, `tts.neutts.ref_text`,
+  `tts.piper.voices_dir`). In the `.env` a name Hermes files as a model provider's endpoint (`GEMINI_BASE_URL`,
+  `DEEPINFRA_BASE_URL`, `XAI_BASE_URL`) passes as before (below), also where Hermes' speech code reads it too;
+- **its model provider is one that answers there**: since Hermes 1.0.0 Google (`gemini`, `google`, ...) is a plugin
+  Hermes installs into every new profile, and no plugin that brings a model provider runs in a member profile (below),
+  so Hermes knows no provider of that name there and members would get no answer. The check names a profile whose
+  `model.provider` (or `HERMES_INFERENCE_PROVIDER`), or the only credential Hermes could pick a provider by, is for such a
+  provider, unless `fallback_providers` names another one (whether that one has a credential is not asked), and a channel
+  whose own provider (`discord.channel_overrides.<id>.provider`) is one: name a provider of Hermes' core, or an endpoint
+  of the profile's own (`providers`, `custom_providers`). A side route through it (vision, a summary) is no finding: the
+  turn still answers;
 - **its `.env` sets only names that may reach members' turns** (names are read, values never shown): model
   providers' credentials and endpoints (what Hermes files under `provider`) pass; `GATEWAY_PROXY_URL`,
   `GATEWAY_PROXY_KEY`, `DISCORD_BOT_TOKEN`, every platform adapter's setting or credential (what Hermes files under
@@ -152,7 +173,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
-  anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
+  anyway). The check names such a file or folder and asks Hermes nothing about it. An Apply, `plan` and the choice of a
+  profile look at `config.yaml` as it would be written, the plugin's own entries in it: a file they would push over one
+  of these bounds is not written, and the finding says so. Whatever else fails while one
   profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
   on with the others;
 - **Hermes installs no feature that left its core into it by itself**: for a feature that left Hermes' core for a catalog plugin (Camofox,
@@ -276,7 +299,9 @@ role out where Hermes would then let everyone in: Hermes reads `allow_all_users`
 refused or failed run; the run says so, and with the plugin loaded the members of a server the policy does not let
 in are dropped meanwhile. Add a user allowlist or remove that setting, then apply.
 
-**When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable runs
+**When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
+bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
+with its aliases expanded, more than one byte order mark; "The member-profile check") runs
 members' turns with Hermes' default tools, and one without the plugin's copy (not installed, or not in its
 `plugins.enabled`) runs them without any of the plugin's checks. With the plugin loaded in the bot's profile and
 `withdraw_on_lost_second_line` on (the default), the gateway checks every 30 seconds (and soon after a member's
@@ -286,8 +311,9 @@ out of Hermes' Discord allowlist in one write: those an apply wrote for it (the 
 and those the policy names now, which differ after a change whose apply failed (only the plugin's own entries; a
 change someone else made to `config.yaml` in the meantime is read again, not written over). The server counts as
 taken out only once no member role of the plugin's for it is left in the allowlist. It tells the operators in one direct message (when
-`notify_operators` is on), and `status` names the server. Restore the profile, then apply: the members are let in
-again once the profile passes its check. Any other finding of the check takes nobody out (the copy in the member
+`notify_operators` is on), and `status` names the server. **Repairing the profile lets nobody back in by itself:** the
+timer only takes members out. Repair the profile (cut a `config.yaml` that is too large down, for one), then apply: that
+apply lets the members in again when the profile passes its check; the log, the message and `status` say so. Any other finding of the check takes nobody out (the copy in the member
 profile refuses those turns itself). Nothing is taken out before an apply of the installed plugin version has run
 once, in a gateway that runs that version (update the member profiles first, then the default profile, check each
 member profile and fix what it finds, restart the gateway, then apply). Hermes reloads an updated plugin's hooks at once. From Hermes 1.0.4 on, an update that reaches
@@ -675,6 +701,39 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.6
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. A member profile that passed under 4.2.6 fails only where
+
+1. it names an address for one of Hermes' own speech providers: `stt.<provider>.base_url` (openai, xai, elevenlabs,
+   deepinfra), `tts.<provider>.base_url` (openai, xai, elevenlabs, gemini, mistral, minimax, deepinfra),
+   `tts.xai.streaming_url` or `tts.elevenlabs.wss_url`. This is the likely one: a profile created from a bot whose voice
+   messages go to a speech server of your own carries it. Where that server is yours, allow the key
+   (`hermes config set plugins.entries.ctx_discord_policy.settings.member_profile_keys "stt.openai.base_url"`, beside
+   the entries you have, or the settings page → Operators → Member profiles, which offers what your profiles carry);
+2. it names a file or folder of the host there: `tts.gemini.persona_prompt_file`, `tts.neutts.ref_audio`,
+   `tts.neutts.ref_text`, `tts.piper.voices_dir`. Remove it, or allow the key as above;
+3. it carries another key in a speech provider's block, or in `tts.streaming`, that the list does not know (Hermes reads
+   none there today), or `tts.streaming.provider` names something other than `auto` or one of Hermes' own providers:
+   remove it;
+4. it sets a key the list does not know, in any block or at the top of the file, to an empty value (`null`, `""`, `[]`,
+   `{}`), or one the list leaves to you on purpose to an empty value that takes the place of a default that is set
+   (`security.redact_secrets: ""`): remove it there, or allow the key;
+5. it sets a block the list reads key by key (`browser`, `voice`, `stt`, `stt.openai`, `voice.grok_live`,
+   `security.website_blocklist`, ...) to anything but a block of settings, `{}` or `null` (`voice: off`,
+   `tts.gemini: ""`): remove it there; `member_profile_keys` does not let it through (4.2.6 said so for `approvals`,
+   `privacy` and `webapp` only);
+6. its model provider is Google's (`model.provider: gemini`) or another one a plugin supplies, or the only credential it
+   could pick one by is, or a channel's own provider in `discord.channel_overrides` is: Hermes resolved none there under
+   4.2.6 either, and the members (of that channel) got no answer. Name a provider of Hermes' core, or, for the main one,
+   one in `fallback_providers`;
+7. an apply would push its `config.yaml` over a bound of the check (1 MiB, 100 000 values, 4 MiB of YAML or 32 MiB of
+   files together with the rest of its home): make the file smaller.
+
 ## Upgrading from 4.2.5
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
@@ -1052,7 +1111,7 @@ the plugin").
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Eighteen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Twenty names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1091,6 +1150,10 @@ the plugin").
     Hermes counts as used whose plugin it never installs there is no finding. A record counts only where the
     installer's `_pending` refers to it (only the names its code refers to are read; it is never called, as it
     writes); a name that is missing, or a call that fails, rules nothing out, and the finding stays;
+  - `hermes_cli.fallback_config.get_fallback_chain` and
+    `hermes_cli.runtime_provider_custom.named_custom_provider_config_path`: which providers a member profile's fallback
+    chain names, and whether a provider name is an endpoint of the profile's own, so that a main provider from a plugin
+    turned off for members is a finding only where nothing else answers; where either cannot be asked, it counts as no;
   - the write: `hermes_cli.config_backups.backup_config` with `hermes_cli.config_backups.list_config_backups`,
     after an apply wrote a member
     profile's `config.yaml` (of a file that parses only): the good copy Hermes falls back to when the file breaks,
@@ -1102,7 +1165,10 @@ the plugin").
   page), each file it writes left readable by its owner only; in each member profile's home its working directory
   `ctx_discord_policy/workspace` with an empty git repository; `plugin-data/ctx_discord_policy/` of the default
   profile: `policy.json` (server settings, readable by you alone, with the last 500 changes as hashes; before a
-  schema migration a copy `policy.json.bak-<schema>-<time>`; a file that cannot be used is kept as
+  schema migration a copy `policy.json.bak-<schema>-<time>`; while an apply, or the
+  choice of a profile, looks at a `config.yaml` of more than about 130 KB as it would be written, a copy of that file in a
+  folder `as-written-…`, readable by you alone and removed right after (one a killed process leaves goes with the next);
+  a file that cannot be used is kept as
   `policy.json.corrupt-<hash>`) and its lock file `policy.json.lock`, `managed.json` (what the plugin wrote into
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
   itself, the member roles and conversation channels an apply wrote for each server, the version whose apply turned

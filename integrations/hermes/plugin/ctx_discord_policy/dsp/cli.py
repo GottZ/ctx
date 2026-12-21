@@ -189,7 +189,7 @@ def _withdrawal_lines(root: Path) -> list[str]:
         when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at)) \
             if isinstance(at, (int, float)) and not isinstance(at, bool) else "?"
         lines.append(f"  server {guild_id}: taken out {when}: member profile {record.get('profile')}: "
-                     f"{record.get('reason')}; an apply lets its members in again once the profile passes its check")
+                     f"{record.get('reason')}. {withdraw.BACK_IN}")
     return lines
 
 

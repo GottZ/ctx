@@ -19,11 +19,24 @@ while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole
 a locked rule, except where Hermes reads a block of settings there (``Rule.blocks``: ``hooks``, ``secrets`` and
 ``secrets.<manager>``, a platform block, ...): everywhere else Hermes reads one value, a switch, a text, a number or a
 list, and a non-empty mapping is on for it (``is_truthy_value``, ``bool``) or its keys are what it reads (a
-launcher's argv, a command's text, a skill variable's text). Values that are empty (``null``, ``""``, ``[]``,
-``{}``) are what Hermes does without the key and are not findings, nor is ``false`` at a locked switch, except where
-a required value is missing, and except in ``approvals``, ``privacy`` and ``webapp`` (:data:`EMPTY_IS_A_VALUE`),
-where an empty value at a key no rule reads is a finding like any other value, and in ``approvals.tools``, whose rule
-reads empty values too (``Rule.refuse_empty``).
+launcher's argv, a command's text, a skill variable's text).
+
+An empty value (``null``, ``""``, ``[]``, ``{}``) is what Hermes does without the key only in part: Hermes lays a
+profile's file over its defaults key by key (``hermes_cli/config.py:_deep_merge``, applied at
+``hermes_cli/config_store.py:88``, main 7945d567ccb, the same on 0.23.2): ``null`` over a block of defaults is ignored
+and ``{}`` changes nothing in it, any other value there that is no mapping takes the place of the whole block, and an
+empty value at a key whose default is no block takes the place of that default. So
+
+* at a key a rule reads, an empty value is no finding (each rule's reader was looked at: it reads one as the key's
+  absence or as off), nor is ``false`` at a locked switch, except where a required value is missing and in
+  ``approvals.tools``, whose rule reads empty values too (``Rule.refuse_empty``);
+* a block the allowlist reads key by key (a node with rules below it and none of its own, ``agent``, ``stt``,
+  ``plugins.entries.<plugin>``, or one with a ``Rule.block``, ``stt.openai``) passes only as a block of settings or as
+  nothing (``null``, ``{}``), whatever the operator allows: any other value takes the place of all its defaults and
+  escapes the reading key by key;
+* at a deliberately unclassified key (:data:`UNCLASSIFIED_KNOWN`) an empty value is no finding only where it leaves
+  Hermes' own default standing or Hermes has none (:func:`_as_absent`);
+* at every other key no rule reads, a finding, as any value there.
 
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
 commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
@@ -56,7 +69,18 @@ def split(path: str) -> Path_:
 
 
 def dotted(path: Iterable[str]) -> str:
-    return ".".join(path)
+    """``path`` as text, for a reader: a key that holds a dot stands in quotes (``approvals."a.b"``), so that it does not
+    read as the nested path ``approvals.a.b`` (the review bot on PR #787)."""
+    return ".".join(f'"{key}"' if "." in key else key for key in path)
+
+
+def expressible(path: Iterable[str]) -> bool:
+    """Whether an entry of ``member_profile_keys`` can name ``path``: an entry is split at its dots
+    (:func:`unlock_problem`), so a key that holds one, is empty or ``*``, or starts or ends with a space, has none; and
+    one that starts with ``env:`` names a variable of the .env."""
+    path = tuple(path)
+    return not (path and path[0].startswith(ENV_PREFIX)) \
+        and all(key and key == key.strip() and key != "*" and "." not in key for key in path)
 
 
 # ── context a few rules need ─────────────────────────────────────────────────────────────────────────
@@ -71,7 +95,8 @@ class Context:
     ``agent.disabled_toolsets`` must name (``restricted.toolsets_to_disable``: every toolset Hermes could give a
     member's Discord turn but the plugin's; empty without Hermes, None where Hermes cannot say), and Hermes' own
     speech providers (``stt_providers``, ``tts_providers``: None where Hermes cannot say, then the plugin's reviewed
-    lists alone count)."""
+    lists alone count), and Hermes' ``DEFAULT_CONFIG`` (``defaults``, for what an empty value at a deliberately
+    unclassified key leaves standing, :func:`_as_absent`; empty without Hermes, None where Hermes cannot say)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
@@ -83,6 +108,7 @@ class Context:
     # as one): set by :func:`findings` from that configuration, so the file as written and as Hermes loads it are
     # each read with their own list
     plugins_disabled: frozenset[str] = frozenset()
+    defaults: Optional[Mapping[str, Any]] = field(default_factory=dict, compare=False, repr=False)
 
 
 # ── value tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -233,11 +259,11 @@ def speech_providers(reviewed: frozenset[str], shipped: Optional[frozenset[str]]
     return reviewed if shipped is None else reviewed & shipped
 
 
-def _speech_provider(names: frozenset[str], kind: str) -> Callable[[Path_, Any, Context], Optional[str]]:
+def _speech_provider(names: frozenset[str], kind: str, *more: str) -> Callable[[Path_, Any, Context], Optional[str]]:
     def rule(path: Path_, value: Any, ctx: Context) -> Optional[str]:
         # speech/command_provider.py:284-316
         allowed = speech_providers(names, ctx.stt_providers if kind == "stt" else ctx.tts_providers)
-        return None if empty(value) or _text(value) in allowed else \
+        return None if empty(value) or _text(value) in allowed or _text(value) in more else \
             (f"names {str(value)[:40]!r}, which is not one of Hermes' own providers: a provider of the profile's own "
              "can be a command that runs on the host with the member's audio or text")
     return rule
@@ -326,6 +352,7 @@ class Rule:
     refuse_empty: bool = False                # allowed: refuse reads empty values too (Hermes reads one as no absence)
     ok: Callable[[Any], bool] = off           # locked: a value that does no harm (what Hermes does without it)
     exact: bool = False                       # the node itself only, not what is below it
+    block: bool = False                       # exact: a block read key by key; only a mapping or null passes there
     # locked: the nodes at and below the rule's own where Hermes reads a block of settings, relative to the rule's
     # node (() the node itself, * any one key, ** as the last segment any depth). Everywhere else below a locked rule
     # Hermes reads one value, so a mapping there is read whole, like a list: off only while it is empty.
@@ -351,6 +378,11 @@ def _rules(cls: str, paths: str, why: str, where: str = "", **kw: Any) -> list[R
 
 def _under(prefix: str, names: str) -> str:
     return " ".join(f"{prefix}.{n}" for n in names.split())
+
+
+def _block(path: str, why: str, where: str = "") -> list[Rule]:
+    """The node ``path`` itself, a block whose keys are read one by one (each needs a rule of its own)."""
+    return [Rule(split(path), ALLOWED, why, where, exact=True, block=True)]
 
 
 # Every name Hermes takes as a platform (``gateway.config.Platform``: its members, and through ``Platform._missing_``
@@ -397,13 +429,6 @@ RULES += _rules(ALLOWED, "known_plugin_toolsets known_builtin_toolsets",
 # that decide approvals (below, with privacy.private_account_usage and webapp.isolate_listener), so a key Hermes adds
 # here is a finding until it is read. The keys of the Hermes releases and commits tests/contract/hermes_defaults.json
 # names keep their class.
-# EMPTY_IS_A_VALUE: in these three blocks an empty value is no absence. Hermes lays a profile's file over its defaults
-# key by key (hermes_cli/config.py:_deep_merge, applied at hermes_cli/config_store.py:88, main 77ab3783930): null at a
-# block keeps the block's defaults, but any other value there that is no mapping takes the place of the whole block,
-# and an empty value at a key whose default is no block takes the place of that default. So a key no rule reads is a
-# finding whatever its value (the operator may allow it), and the block itself passes only as a block of settings or
-# nothing (null, {}), whatever the operator allows.
-EMPTY_IS_A_VALUE = frozenset({"approvals", "privacy", "webapp"})
 RULES += _rules(ALLOWED, _under("approvals", "approvers approvers_only cron_mode denial_breaker_threshold deny "
                                              "destructive_slash_confirm discord_prompt_timeout mcp_reload_confirm mode "
                                              "single_query_mode smart_policy timeout unattended_mode"),
@@ -545,9 +570,9 @@ RULES += _rules(ALLOWED, _under("voice", "concise_responses instructions"),
                 "agent/voice_turn_route.py:207-231; speech/voice/live_policy.py:149-161")
 # The live engines of the Desktop's voice chat (hermes_cli/web_routers/audio.py:184-245, speech/voice/live_engines.py):
 # model, voice, persona text, credential and, for GPT-Live, its address; no member's turn starts one.
-RULES += [Rule(("voice", engine), ALLOWED, f"{_N}: a live voice engine of the profile's own",
-               "speech/voice/live_engines.py", exact=True)
-          for engine in ("gpt_live", "grok_live", "gemini_live", "elevenlabs_live")]
+for _engine_name in ("gpt_live", "grok_live", "gemini_live", "elevenlabs_live"):
+    RULES += _block(f"voice.{_engine_name}", f"{_N}: a live voice engine of the profile's own",
+                    "speech/voice/live_engines.py")
 RULES += _rules(ALLOWED, _under("voice.gpt_live", "auth model voice instructions api_key base_url")
                 + " " + _under("voice.gemini_live", "model voice instructions google_search turn_detection api_key")
                 + " " + _under("voice.elevenlabs_live", "model voice instructions api_key"),
@@ -723,8 +748,7 @@ RULES += _rules(ALLOWED, _under("security", "approval protected_instruction_file
                 f"{_N}: only with a tool, or startup notices", "hermes_cli/config_defaults.py:1721-1730")
 # The blocklist itself narrows what @url: and the web tools fetch; its shared_files are read from host paths, and a
 # refusal names the matching rule and its file (tools/website_policy.py:120-135): not classified.
-RULES += [Rule(("security", "website_blocklist"), ALLOWED, f"{_N}: narrows what is fetched", "tools/website_policy.py",
-               exact=True)]
+RULES += _block("security.website_blocklist", f"{_N}: narrows what is fetched", "tools/website_policy.py")
 RULES += _rules(ALLOWED, _under("security.website_blocklist", "enabled domains"), f"{_N}: narrows what is fetched",
                 "tools/website_policy.py:120-135")
 # Hermes 1.0.4 (c6f26285fdc): true refuses even a plain-http npm mirror for Hermes' package downloads; false is
@@ -763,24 +787,62 @@ RULES += _rules(LOCKED, _under("skills", "external_dirs create_dir trusted_proje
 RULES += _rules(LOCKED, "skills.config", "more skill sources, or host paths and values put into a member's turn",
                 "agent/skill_utils.py:759-803; agent/skill_commands.py:218-241", blocks=((),))
 
-# speech
+# speech: key by key at every provider's block since 4.2.7 (#672; lines at Hermes main 7945d567ccb, the same keys on
+# 0.23.2 under tools/transcription_*.py and tools/tts_*.py). A rule per provider allowed each block whole before, and
+# with it keys Hermes reads there and does not list in its DEFAULT_CONFIG, so no drift test names them: addresses that
+# take the place of the provider's (the member's audio, or the text of an answer, and the profile's key go there), and
+# files and folders of the host. Those are left to the operator (UNCLASSIFIED_KNOWN below); the keys that choose model,
+# voice, language and quality, and the profile's own key for the provider, are allowed here. A key Hermes adds is a
+# finding until it is read.
 RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language streaming cloud_trim_silence "
-                                       "cloud_trim_threshold_db cloud_trim_keep_ms local groq openai mistral xai "
-                                       "elevenlabs deepinfra"),
+                                       "cloud_trim_threshold_db cloud_trim_keep_ms"),
                 f"{_N}: settings of Hermes' own speech-to-text providers", "speech/transcription/transcriber.py:86-98")
-# Gemini speech-to-text (Hermes 1.0.3, 0d0f1d66743): model, language and mode (verbatim or smart) only. Its
-# base_url, where the member's audio and the profile's Google key would go instead of Google, is not classified:
-# the operator may allow it (an address, the same class as a model provider's base_url).
-RULES += [Rule(("stt", "gemini"), ALLOWED, f"{_N}: settings of Hermes' own Gemini speech-to-text",
-               "speech/transcription/cloud.py:_transcribe_gemini", exact=True)]
-RULES += _rules(ALLOWED, _under("stt.gemini", "model language mode"),
-                f"{_N}: model, language and transcription mode of Hermes' own Gemini speech-to-text",
-                "speech/transcription/cloud.py:_transcribe_gemini; hermes_cli/config_defaults.py (stt.gemini)")
+# provider -> the keys Hermes reads in its block that choose how it transcribes or speaks. ``language`` of a
+# speech-to-text provider: transcriber.py:_resolve_stt_language; ``max_text_length`` of a text-to-speech one:
+# synthesis/delivery.py:_resolve_max_text_length. A model, or a Piper voice, may be a local model's path: Hermes loads
+# weights from it, and no text of it reaches a turn.
+_STT_KEYS = {
+    "local": "model language initial_prompt vad vad_min_silence_ms no_speech_prob_threshold logprob_threshold "
+             "unload_after_idle_seconds device compute_type",       # transcription/local.py, transcriber.py:389
+    "groq": "model language", "mistral": "model language", "deepinfra": "model language",
+    "openai": "model streaming_model language timeout max_retries api_key",   # cloud.py:56,505-528, streaming.py:505
+    "xai": "model language format diarize",                                       # cloud.py:306-330
+    "elevenlabs": "model_id language language_code tag_audio_events diarize",       # cloud.py:369-380
+    "gemini": "model language mode"}                                              # cloud.py:439-444 (Hermes 1.0.3)
+_TTS_KEYS = {
+    "edge": "voice speed",                                                          # synthesis/providers.py:199
+    "elevenlabs": "voice_id model_id streaming_model_id",                           # providers.py:222, streaming.py:252
+    "openai": "model voice instructions consent_attestation pcm_sample_rate speed language api_key",
+    "gemini": "model voice audio_tags",                                             # providers.py:495-573
+    "xai": "voice_id language speed auto_speech_tags speech_tags optimize_streaming_latency sample_rate bit_rate "
+           "text_normalization",                                                    # providers.py:301-317
+    "mistral": "model voice_id",                                                    # providers.py:455-464
+    "minimax": "model voice_id region group_id speed vol pitch emotion sample_rate bitrate",    # providers.py:368-421
+    "kittentts": "model voice speed clean_text",                                    # synthesis/local.py:175-191
+    "neutts": "model device",                                                       # synthesis/local.py:62-71
+    "piper": "voice use_cuda speaker_id length_scale noise_scale noise_w_scale volume normalize_audio",
+    "deepinfra": "model voice speed"}                                               # openai_compatible.py:232-246
+for _name, _keys in _STT_KEYS.items():
+    RULES += _block(f"stt.{_name}", f"{_N}: settings of Hermes' own {_name} speech-to-text", "speech/transcription/")
+    RULES += _rules(ALLOWED, _under(f"stt.{_name}", _keys),
+                    f"{_N}: how Hermes' own {_name} speech-to-text transcribes, and the profile's key for it",
+                    "speech/transcription/cloud.py, local.py, streaming.py")
+for _name, _keys in _TTS_KEYS.items():
+    RULES += _block(f"tts.{_name}", f"{_N}: settings of Hermes' own {_name} text-to-speech", "speech/synthesis/")
+    RULES += _rules(ALLOWED, _under(f"tts.{_name}", _keys + " max_text_length"),
+                    f"{_N}: how Hermes' own {_name} text-to-speech speaks, and the profile's key for it",
+                    "speech/synthesis/providers.py, openai_compatible.py, local.py, streaming.py")
 RULES += _rules(ALLOWED, "stt.provider", "one of Hermes' own providers", "speech/transcription/settings.py:65-66",
                 refuse=_speech_provider(STT_PROVIDERS, "stt"))
-RULES += _rules(ALLOWED, _under("tts", "keep_warm_seconds streaming edge elevenlabs openai gemini xai mistral "
-                                       "minimax kittentts neutts piper deepinfra"),
-                f"{_N}: settings of Hermes' own text-to-speech providers", "tools/tts_tool.py:123-127")
+RULES += _rules(ALLOWED, "tts.keep_warm_seconds", f"{_N}: how long a local voice model stays loaded",
+                "speech/synthesis/lifecycle.py:_keep_warm_seconds")
+RULES += _block("tts.streaming", f"{_N}: how an answer is cut for speech", "speech/synthesis/streaming.py")
+RULES += _rules(ALLOWED, "tts.streaming.min_len", f"{_N}: how an answer is cut for speech",
+                "speech/synthesis/streaming.py:SentenceChunker.from_config")
+# auto: the first usable of Hermes' own streamers; any other name pins one, a plugin's provider among them
+RULES += _rules(ALLOWED, "tts.streaming.provider", "auto, or one of Hermes' own providers",
+                "speech/synthesis/streaming.py:resolve_streaming_provider",
+                refuse=_speech_provider(TTS_PROVIDERS, "tts", "auto"))
 RULES += _rules(ALLOWED, "tts.provider", "one of Hermes' own providers", "speech/command_provider.py:339-341",
                 refuse=_speech_provider(TTS_PROVIDERS, "tts"))
 RULES += _rules(LOCKED, "stt.providers tts.providers",
@@ -999,7 +1061,25 @@ def _copy(value: Any) -> Any:
 
 # ── known, deliberately not classified (the operator may allow them) ───────────────────────────────
 
+_AUDIO_ADDRESS = ("an address in place of the provider's: the audio members send and the profile's key for the provider go "
+                  "there")
+_ANSWER_ADDRESS = ("an address in place of the provider's: the text of answers that are spoken and the profile's key for "
+                   "the provider go there")
+
 UNCLASSIFIED_KNOWN: dict[str, str] = {
+    **{f"stt.{name}.base_url": _AUDIO_ADDRESS for name in ("openai", "xai", "elevenlabs", "deepinfra", "gemini")},
+    **{f"tts.{name}": _ANSWER_ADDRESS
+       for name in ("openai.base_url", "xai.base_url", "xai.streaming_url", "elevenlabs.base_url", "elevenlabs.wss_url",
+                    "gemini.base_url", "mistral.base_url", "minimax.base_url", "deepinfra.base_url")},
+    # speech/synthesis/providers.py:_read_gemini_persona_prompt, _rewrite_gemini_tts_audio_tags
+    "tts.gemini.persona_prompt_file": "a file of the host, read whole for each spoken answer: its text goes to Google's "
+                                      "speech model (and, with audio_tags, to the auxiliary model that rewrites what is "
+                                      "spoken)",
+    # speech/synthesis/local.py:62-71, neutts_synth.py:40-64
+    "tts.neutts.ref_audio": "a file of the host: the recording whose voice spoken answers imitate",
+    "tts.neutts.ref_text": "a file of the host, read whole for each spoken answer: the words of the reference recording",
+    "tts.piper.voices_dir": "a folder of the host where Hermes looks for voice models and downloads them to "
+                            "(speech/synthesis/local.py:120-124)",
     "cron": "jobs in the profile's cron/jobs.json run as the profile; what a cron agent of a member profile can do "
             "was not examined",
     "curator": "a background fork over the profile's skills; runs per served profile, not per turn",
@@ -1056,6 +1136,19 @@ class Rules:
             self.by_head.setdefault(rule.pattern[0], []).append(rule)
         self.known_heads = frozenset(self.by_head) | {split(k)[0] for k in UNCLASSIFIED_KNOWN} \
             | {p[0] for p in REQUIRED_VALUES}
+        # every node above one the allowlist names
+        self._above: dict[int, set[Path_]] = {}
+        for pattern in [r.pattern for rules in self.by_head.values() for r in rules] \
+                + [split(k) for k in UNCLASSIFIED_KNOWN] + list(REQUIRED_VALUES):
+            for size in range(1, len(pattern)):
+                self._above.setdefault(size, set()).add(pattern[:size])
+
+    def read_key_by_key(self, path: Path_, rule: Optional[Rule]) -> bool:
+        """Whether the allowlist reads the node ``path`` (``rule``: its rule) as a block, one key at a time: a rule says
+        so (``Rule.block``), or none reads the node itself while it names keys below it."""
+        if rule is not None:
+            return rule.block
+        return _known(path) is None and any(_matches(node, path, True) for node in self._above.get(len(path), ()))
 
     def best(self, path: Path_) -> Optional[Rule]:
         if not path:
@@ -1130,7 +1223,7 @@ def unlock_problem(entry: str, *, platforms: Iterable[str] = ()) -> Optional[str
             return f"{name} is locked: a platform adapter's setting or credential (a bot of the profile's own)"
         return None
     parts = split(text)
-    if not text or any(not p or p != p.strip() or p == "*" for p in parts):
+    if not text or not expressible(parts):
         return f"{text!r} is not a dotted key path"
     cls = classify(text, platforms=platforms)
     if cls == LOCKED:
@@ -1293,16 +1386,16 @@ def env_ref_findings(config: Any) -> list[Finding]:
                                f"{dotted(path)} holds a ${{...}} reference: Hermes replaces it with a value of the "
                                "profile's .env or environment when it loads the file, so the check cannot see the "
                                "value it uses, and text that reaches a member's turn could carry a credential (only "
-                               "a provider's api_key or base_url may be one reference as a whole)"))
+                               "a provider's api_key or base_url may be one reference as a whole)", path))
 
     walk((), config, False)
     return out
 
 
-def why(path: str, kind: str, *, platforms: Iterable[str] = ()) -> str:
-    """The reason for a finding at ``path`` from the rules alone, without its value: for a view whose values must
-    not be shown (the configuration as Hermes loads it, ``${...}`` expanded)."""
-    parts = split(path)
+def why(path: str, kind: str, *, keys: Path_ = (), platforms: Iterable[str] = ()) -> str:
+    """The reason for a finding at ``path`` (``keys``: its keys, :attr:`Finding.keys`) from the rules alone, without its
+    value: for a view whose values must not be shown (the configuration as Hermes loads it, ``${...}`` expanded)."""
+    parts = tuple(keys) or split(path)
     if parts in REQUIRED_VALUES:
         return f"{path} does not hold the value the plugin writes: {REQUIRED_VALUES[parts].why}"
     if kind == UNCLASSIFIED:
@@ -1319,10 +1412,13 @@ class Finding:
     path: str
     kind: str              # locked | required | unclassified
     text: str = field(compare=False)
+    keys: Path_ = field(default=(), compare=False)     # the path's keys, of a finding in config.yaml
 
     @property
     def unlockable(self) -> bool:
-        return self.kind == UNCLASSIFIED
+        """Whether an entry of ``member_profile_keys`` opens it: a path that is not classified, and that an entry can
+        name (:func:`expressible`)."""
+        return self.kind == UNCLASSIFIED and expressible(self.keys)
 
 
 def _shown(value: Any) -> str:
@@ -1339,6 +1435,24 @@ def _shown(value: Any) -> str:
 
 def _unlocked(path: Path_, entries: list[Path_]) -> bool:
     return any(path[:len(e)] == e for e in entries)
+
+
+def _as_absent(path: Path_, value: Any, defaults: Optional[Mapping[str, Any]]) -> bool:
+    """Whether the empty ``value`` at ``path``, a deliberately unclassified key, is what Hermes does without the key, by
+    its own merge of a profile's file over ``defaults`` (its ``DEFAULT_CONFIG``; ``hermes_cli/config.py:_deep_merge``):
+    null or ``{}`` over a block of defaults leaves the block standing, and where Hermes has no default, or an empty one,
+    nothing is set either way. Any other empty value takes the place of the default (``security.redact_secrets: ""``
+    is falsy where the default is true). Not, where Hermes cannot say its defaults (None)."""
+    node: Any = defaults
+    if node is None:
+        return False
+    for key in path:
+        if not isinstance(node, Mapping) or key not in node:
+            return True
+        node = node[key]
+    if isinstance(node, Mapping) and node:
+        return value is None or value == {}
+    return empty(node)
 
 
 def _names(names: list[str]) -> str:
@@ -1418,7 +1532,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         if rule is None and rules.may_be_a_platform_block(path, value):
             out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} holds settings: Hermes reads gateway.<name> as "
                                "the block of the platform of that name for any platform a plugin registers, also one "
-                               f"the check does not know, and {_PLATFORM_BLOCK_WHY}"))
+                               f"the check does not know, and {_PLATFORM_BLOCK_WHY}", path))
             return
         # A mapping is a block of settings, read key by key, except below a locked rule where Hermes reads one value
         # (a switch, a text, a number, a list): there it is that value, read whole like a list (``Rule.blocks``).
@@ -1426,32 +1540,41 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             for key, item in value.items():
                 visit(path + (plain_key(key),), item)          # a key that is no text stays marked (NotText)
             return
+        if rules.read_key_by_key(path, rule):
+            if value is not None and value != {}:
+                out.append(Finding(dotted(path), LOCKED,
+                                   f"{dotted(path)} is {_shown(value)}, no block of settings: Hermes puts any "
+                                   "value but a block or null there in place of all of the block's defaults "
+                                   "(hermes_cli/config.py:_deep_merge); only a block of settings or null passes, "
+                                   "whatever the operator allows", path))
+            return
         if rule is None:
-            if path[0] in EMPTY_IS_A_VALUE and len(path) == 1:
-                if value is not None and value != {}:
-                    out.append(Finding(dotted(path), LOCKED,
-                                       f"{dotted(path)} is {_shown(value)}, no block of settings: Hermes puts any "
-                                       "value but a block or null there in place of all of the block's defaults "
-                                       "(hermes_cli/config.py:_deep_merge); only a block of settings or null passes, "
-                                       "whatever the operator allows"))
+            if _unlocked(path, entries) or (empty(value) and _known(path) is not None
+                                            and _as_absent(path, value, context.defaults)):
                 return
-            if (empty(value) and path[0] not in EMPTY_IS_A_VALUE) or _unlocked(path, entries):
-                return
+            reason = _known(path)
             out.append(Finding(dotted(path), UNCLASSIFIED,
-                               f"{dotted(path)} is not on the list of settings a member profile may carry"))
+                               f"{dotted(path)} is not on the list of settings a member profile may carry"
+                               + (f": {reason}" if reason else "")
+                               + (" (set to an empty value, which Hermes can put in place of the key's default)"
+                                  if empty(value) else "")
+                               + ("; no entry of member_profile_keys names it (a key in it holds a dot, is empty or *, "
+                                  "starts or ends with a space, or reads as a variable of the .env): remove it"
+                                  if not expressible(path) else "; you may allow it (member_profile_keys)" if reason
+                                  else ""), path))
             return
         if rule.cls == LOCKED:
             if not rule.ok(value):
                 how = (" to a mapping, which Hermes reads as one value there, not as a block of settings"
                        if isinstance(value, dict) else "")
-                out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}"))
+                out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}", path))
             return
         if rule.refuse is not None and (rule.refuse_empty or not empty(value)):
             why = rule.refuse(path, value, context)
             if why:
                 text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
                     else f"{dotted(path)} is {_shown(value)}: {why}"
-                out.append(Finding(dotted(path), LOCKED, text))
+                out.append(Finding(dotted(path), LOCKED, text, path))
 
     if not isinstance(config, Mapping):
         return [Finding("", REQUIRED, "the configuration is not a mapping")]

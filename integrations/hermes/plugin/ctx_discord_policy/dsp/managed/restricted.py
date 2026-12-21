@@ -300,7 +300,8 @@ def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = No
     ``toolsets_off``: what ``agent.disabled_toolsets`` must name (:func:`toolsets_to_disable`; empty asks for
     nothing, for a view that collects only what the operator may allow). The other plugins Hermes' default installer
     put there (:func:`defaults_to_turn_off`) may stay in ``plugins.enabled`` while ``plugins.disabled`` names them;
-    a speech provider counts only where this Hermes ships it as its own (``hermes_api.builtin_speech_providers``)."""
+    a speech provider counts only where this Hermes ships it as its own (``hermes_api.builtin_speech_providers``);
+    ``defaults``: Hermes' own (``hermes_api.default_config``)."""
     quiet, off = _split_defaults(_installed_defaults(home))
     defaults = frozenset(quiet)
     stt, tts = hermes_api.builtin_speech_providers()
@@ -311,7 +312,8 @@ def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = No
         platforms=hermes_api.platform_names() | defaults,
         toolsets_off=toolsets_off,
         defaults_off=off,
-        stt_providers=stt, tts_providers=tts)
+        stt_providers=stt, tts_providers=tts,
+        defaults=hermes_api.default_config())
 
 
 def _resolver_view(config: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -385,8 +387,9 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
           prepared: bool = False) -> ProfileCheck:
     """The rules above for profile ``name`` as it is now; with ``prepared``, as it would be once the plugin has
     prepared it (its values written in a copy of the file, which Hermes' resolver is asked about too, a missing
-    working directory counted as created): whether it can be a member profile at all. Nothing is written either
-    way."""
+    working directory counted as created): whether it can be a member profile at all. The plugin writes nothing into the
+    profile either way (a larger ``config.yaml`` is laid out in a copy in the plugin's own folder, removed at once:
+    ``hermes_api.prepared_unreadable``)."""
     if not hermes_api.valid_profile_name(name):
         return ProfileCheck(str(name), ("not a Hermes profile name",))
     if name != "default" and not hermes_api.profile_exists(name, root):
@@ -443,6 +446,14 @@ def home_blocked(home: Path) -> list[str]:
     looks at, folders too deep or a loop of links under ``skills/``, a file Hermes reads whole that is too large, a
     ``config.yaml`` that expands too far. The check then asks Hermes nothing about the profile: it fails."""
     return [_blocked_text(path, what, "") for path, what in hermes_api.home_unreadable(home)]
+
+
+def prepared_blocked(home: Path, document: dict[str, Any]) -> list[str]:
+    """:func:`home_blocked` for the home as an apply is about to leave it: its ``config.yaml`` with ``document``, what
+    the plugin writes into it included, as Hermes' writer lays it out (``hermes_api.prepared_unreadable``). A file just
+    under a bound of the look is not pushed over it: it is not written, and the run says why (#731, point 2)."""
+    return [f"with the plugin's entries written into it, {_blocked_text(path, what, '')}"
+            for path, what in hermes_api.prepared_unreadable(home, document)]
 
 
 def _blocked_text(path: Path, what: str, reading: str) -> str:
@@ -518,7 +529,8 @@ def effective_findings(config: Optional[dict[str, Any]], home: Optional[Path], r
                                 "managed overlay, its ${...} references): what a member's turn gets cannot be known"),)
     ctx = context(home, platform_plugins, toolsets_off=toolsets_off)
     seen = {f.path for f in raw}
-    return tuple(allowed.Finding(f.path, f.kind, allowed.why(f.path, f.kind, platforms=ctx.platforms) + LOADED_NOTE)
+    return tuple(allowed.Finding(f.path, f.kind, allowed.why(f.path, f.kind, keys=f.keys, platforms=ctx.platforms)
+                                 + LOADED_NOTE, f.keys)
                  for f in allowed.findings(loaded, context=ctx, unlocked=unlocked) if f.path not in seen)
 
 
@@ -582,6 +594,9 @@ def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool,
         wish = member_wish(name, home, hermes_api.skill_names(home) or (), toolsets_to_disable(home, plain) or (),
                            defaults_to_turn_off(home))
         changes = reconcile(doc, {"lists": {}, "scalars": {}}, wish)
+        beyond = prepared_blocked(home, doc) if changes else []
+        if beyond:
+            raise ValueError("; ".join(beyond))
     except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
         return None, False, f"config.yaml cannot be prepared: {exc}"
     return hermes_api.to_plain(doc), bool(changes), None
@@ -607,7 +622,9 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     if config is not None:
         problems += _skill_problems(home, config)
     if name != "default":
-        problems += second_line_problems(home, config) + left_core_problems(home, row_replaced=row_replaced)
+        found, unknown = _left_core_installs(home)
+        problems += second_line_problems(home, config) + (unknown or _left_core_texts(home, found, row_replaced))
+        problems += model_provider_problems(home, config, installs={plugin for plugin, _label in found})
     written = pending and config is not None
     try:
         present = written or hermes_api.config_path(home).is_file()
@@ -655,21 +672,31 @@ def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
     takes out: it writes the plugin's list there before it decides anything, then asks Hermes again about the home as
     written, and only that check lets members in (#730). With ``row_replaced`` (whether the profile can be chosen for
     members at all) such a feature is no finding; every other check, ``plan`` included, names it."""
+    found, unknown = _left_core_installs(home)
+    return unknown or _left_core_texts(home, found, row_replaced)
+
+
+def _left_core_installs(home: Path) -> tuple[list[tuple[str, str]], list[str]]:
+    """``(what hermes_api.left_core_installs answers, why it cannot)`` for :func:`left_core_problems`: one of the two is
+    empty."""
     try:
-        found = hermes_api.left_core_installs(home)
+        return hermes_api.left_core_installs(home), []
     except hermes_api.LeftCoreBlocked as exc:
-        return [_blocked_text(path, what, " for the features that left its core") for path, what in exc.unreadable]
+        return [], [_blocked_text(path, what, " for the features that left its core") for path, what in exc.unreadable]
     except hermes_api.LeftCoreUnknown as exc:
         _log_left_core_unknown(exc, home)
         cause = type(exc.cause).__name__
         if exc.api:
-            return [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core "
-                    f"migration does not fit this version of the plugin ({cause}: a name the plugin reads is missing "
-                    "or changed; update the plugin, the log has the details): what a member's turn would run cannot "
-                    "be known"]
-        return [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core migration "
-                f"failed reading the profile's home ({cause}; the log has the details): what a member's turn would "
-                "run cannot be known"]
+            return [], [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core "
+                        f"migration does not fit this version of the plugin ({cause}: a name the plugin reads is "
+                        "missing or changed; update the plugin, the log has the details): what a member's turn would "
+                        "run cannot be known"]
+        return [], [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core "
+                    f"migration failed reading the profile's home ({cause}; the log has the details): what a member's "
+                    "turn would run cannot be known"]
+
+
+def _left_core_texts(home: Path, found: list[tuple[str, str]], row_replaced: bool) -> list[str]:
     in_row = _discord_row_left_core(home) if found else {}
     if row_replaced:
         found = [(plugin, label) for plugin, label in found if plugin not in in_row]
@@ -681,6 +708,144 @@ def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
                "plugin's own list there first and asks Hermes again before it lets members in" if plugin in in_row
                else "")
             for plugin, label in found]
+
+
+def model_provider_problems(home: Path, config: Optional[dict[str, Any]], *,
+                            installs: Iterable[str] = ()) -> list[str]:
+    """Why the profile's model would not answer a member, though every setting passes: its provider is one a plugin
+    supplies since it left Hermes' core (``hermes_api.left_core_providers``: Google's ``gemini`` and its other names
+    since Hermes 1.0.0, GitHub Copilot's), and no plugin that brings a model provider runs in a member profile: the one
+    Hermes' default installer puts into every new profile (Google) is turned off by the plugin
+    (:func:`defaults_to_turn_off`), and any other plugin's folder there is a finding. Hermes then knows no provider of
+    that name (executed on 1.0.6 to 1.0.8 and main: "Unknown provider") and the member gets no answer (#672, point 1).
+
+    The main provider is the one Hermes takes (:func:`_main_provider`), unless it names an endpoint of the profile's own.
+    Where the profile names none, Hermes picks one by a key it finds, and the finding stands only where Hermes counts the
+    home as using such a provider by its key and there is no other credential Hermes could pick
+    (:func:`_other_credentials`). No finding where a fallback of the profile's names another provider (Hermes walks the
+    chain when the main one does not resolve; whether that one has a credential is not asked), for a side route (vision, a
+    summary: the turn still answers), nor for a plugin of ``installs`` (:func:`left_core_problems` names what selects it
+    already). A channel's own provider (``discord.channel_overrides.<id>.provider``) is a finding whatever the main one
+    is: Hermes has no fallback for it (``gateway/run_turn_prepare.py:_resolve_channel_runtime``), so that channel stays
+    silent. ``config``: the file as it is or as it would be written, plain data."""
+    if config is None or not hermes_api.hermes_available():
+        return []
+    rows = hermes_api.left_core_providers(home)
+    if not rows:
+        return []
+    loaded = hermes_api.effective_config(config) or config
+
+    def supplier(name: str) -> Any:
+        """The row whose plugin supplies ``name``, None where a provider of core or of the profile's own answers."""
+        row = next((r for r in rows if name in r.names), None)
+        return None if row is None or hermes_api.names_own_endpoint(name, loaded) else row
+
+    problems = []
+    channels: dict[tuple[str, str], list[str]] = {}
+    for channel, name in _channel_providers(loaded):
+        row = supplier(name)
+        if row is not None:
+            channels.setdefault((name, row.plugin), []).append(channel)
+    for (name, plugin), ids in sorted(channels.items()):
+        problems.append(f"the model provider {name!r} of its discord.channel_overrides ({allowed._names(ids)}) "
+                        + _NO_ANSWER.format(plugin=plugin, who="members in "
+                                            + ("that channel" if len(ids) == 1 else "those channels")))
+    if any(supplier(name) is None for name in hermes_api.fallback_providers(loaded)):
+        return problems
+    asked, where = _main_provider(home, loaded)
+    taken = set(installs)
+    if asked not in ("", "auto"):
+        row = supplier(asked)
+        if row is not None and row.plugin not in taken:
+            problems.append(f"its model provider {asked!r} ({where}) "
+                            + _NO_ANSWER.format(plugin=row.plugin, who="members' turns"))
+    elif not str(_model_section(loaded).get("base_url") or "").strip() and not _other_credentials(home, rows):
+        problems += [f"its model has no provider (model.provider); the only credential Hermes could pick one by is for "
+                     f"{row.label}, which " + _NO_ANSWER.format(plugin=row.plugin, who="members' turns")
+                     for row in rows if row.used and row.plugin not in taken]
+    return problems
+
+
+_NO_ANSWER = ("comes from Hermes' plugin '{plugin}', and no plugin that brings a model provider runs in a member profile "
+              "(Hermes' own default is turned off there, plugins.disabled): Hermes knows no such provider there, and {who} "
+              "would get no answer; name a provider of Hermes' core, or an endpoint of the profile's own (providers, "
+              "custom_providers)")
+
+
+def _channel_providers(config: dict[str, Any]) -> list[tuple[str, str]]:
+    """``(channel id, provider)``, lower case, of each entry of ``discord.channel_overrides`` that names one: the place
+    the allowlist lets a member profile carry them, and where Hermes reads a routed profile's
+    (``gateway/run_config_loaders.py:_profile_channel_overrides``)."""
+    section = config.get("discord")
+    overrides = section.get("channel_overrides") if isinstance(section, dict) else None
+    if not isinstance(overrides, dict):
+        return []
+    return [(str(channel), entry["provider"].strip().lower()) for channel, entry in sorted(overrides.items(), key=str)
+            if isinstance(entry, dict) and isinstance(entry.get("provider"), str) and entry["provider"].strip()]
+
+
+def _model_section(config: dict[str, Any]) -> dict[str, Any]:
+    section = config.get("model")
+    return section if isinstance(section, dict) else {}
+
+
+def _main_provider(home: Path, config: dict[str, Any]) -> tuple[str, str]:
+    """``(the main provider the profile asks for, where)``, lower case, ``""`` where it asks for none, as Hermes reads it
+    (``hermes_cli/runtime_provider.py:_get_model_config``, ``resolve_requested_provider``): ``model.provider``, the
+    ``provider`` of a ``model.default`` that is a mapping, ``HERMES_INFERENCE_PROVIDER`` of the profile's .env or the
+    administrator's managed one."""
+    model = _model_section(config)
+    default = model.get("default")
+    for value, where in ((model.get("provider"), "model.provider"),
+                         (default.get("provider") if isinstance(default, dict) else None, "model.default")):
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower(), where
+    for values, where in ((hermes_api.managed_env_values(), "HERMES_INFERENCE_PROVIDER in the managed .env"),
+                          (hermes_api.dotenv_values(home), "HERMES_INFERENCE_PROVIDER in its .env")):
+        value = (values or {}).get("HERMES_INFERENCE_PROVIDER")
+        if value and value.strip():
+            return value.strip().lower(), where
+    return "", ""
+
+
+def _other_credentials(home: Path, rows: Iterable[Any]) -> bool:
+    """Whether Hermes could pick a main provider by a credential beside the keys of ``rows``
+    (``hermes_api.left_core_providers``), as it looks for one (``hermes_cli/auth.py:resolve_provider``, ``auto``): a name of
+    the home's .env, or of the administrator's managed one, that Hermes files under ``provider``; a login or pooled
+    credential of another provider in the home's ``auth.json`` (Hermes files the keys of the .env there by their provider,
+    theirs included); an OpenRouter credential pooled in the Hermes root's ``auth.json``, which every profile falls back
+    to (``read_credential_pool``). Counted generously (True keeps a finding away): a credential that does not serve a
+    model counts too, and so does what cannot be read (findings of their own)."""
+    theirs = {name for row in rows for name in row.env}
+    names = {name for row in rows for name in row.names}
+    categories = hermes_api.env_classification()[0]
+    for values in (hermes_api.dotenv_values(home), hermes_api.managed_env_values()):
+        if values is None or any(categories.get(name) == allowed.ENV_PROVIDER and name not in theirs
+                                 and str(value or "").strip() for name, value in values.items()):
+            return True
+    own, root = _logins(home), _logins(hermes_api.default_root())
+    if own is None or root is None or "openrouter" in root[1]:
+        return True
+    return bool((own[0] | own[1]) - names)
+
+
+def _logins(home: Path) -> Optional[tuple[set[str], set[str]]]:
+    """``(the active and the logged-in providers, those with a pooled credential)`` of ``home``'s ``auth.json``, lower
+    case; two empty sets without the file, None where it cannot be read."""
+    try:
+        data = json.loads(hermes_api.read_small(Path(home) / "auth.json").decode("utf-8-sig") or "{}")
+    except (FileNotFoundError, NotADirectoryError):
+        return set(), set()
+    except (OSError, ValueError, RecursionError):
+        return None
+    data = data if isinstance(data, dict) else {}
+
+    def named(key: str) -> set[str]:
+        section = data.get(key)
+        return {str(name).strip().lower() for name, value in section.items() if value} if isinstance(section, dict) \
+            else set()
+    active = str(data.get("active_provider") or "").strip().lower()
+    return named("providers") | ({active} if active else set()), named("credential_pool")
 
 
 def _discord_row_left_core(home: Path) -> dict[str, list[str]]:
