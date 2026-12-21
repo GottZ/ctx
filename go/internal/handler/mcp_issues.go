@@ -29,6 +29,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -222,7 +223,7 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 	// Issue #547: a write that lost to concurrent writes (a deadlock of the
 	// comment's sequence lock and its issue row) is the retryable
 	// write_conflict, as on the REST issue writes.
-	if rej := writeConflictReject(err); rej != nil {
+	if rej := cmp.Or(writeConflictReject(err), issueMilestoneReject(err)); rej != nil {
 		return errResultReject(rej)
 	}
 	switch {

@@ -1076,19 +1076,20 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	writer, badged := provenanceWriter(sens, metadata)
 	gate, args := provenanceGateSQL(writer, badged, args)
 
-	// The last RETURNING column is the statement's own answer to "did this
-	// write replace the content of an existing row" (issue #281): old.* is the
-	// conflicting row before the update and NULL on an insert (PostgreSQL 18),
-	// so it is true only on the conflict branch with a different content —
-	// whatever the pre-read in exec saw.
+	// The first RETURNING column after the block's is the statement's own
+	// answer to "did this write replace the content of an existing row" (issue
+	// #281): old.* is the conflicting row before the update and NULL on an
+	// insert (PostgreSQL 18), so it is true only on the conflict branch with a
+	// different content — whatever the pre-read in exec saw. The last one is
+	// milestoneChangedCol.
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
 			%s
 		WHERE %s
 		RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
-		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content)`,
-		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate)
+		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content), %s`,
+		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, milestoneChangedCol)
 	return upsertStatement{
 		query: query, args: args, writer: writer, badged: badged,
 		category: category, title: title, scope: scope,
@@ -1170,11 +1171,11 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 	}
 
 	b := &Block{}
-	var contentReplaced bool
+	var contentReplaced, milestone bool
 	if err := tx.QueryRow(ctx, u.query, u.args...).Scan(
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&contentReplaced,
+		&contentReplaced, &milestone,
 	); err != nil {
 		// No row: the conflict branch met a row the S3 gate does not admit
 		// (the WHERE of the DO UPDATE). It is the only way this statement
@@ -1189,6 +1190,9 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 			return nil, ErrRetypeBound
 		}
 		return nil, fmt.Errorf("store: upsert block: %w", err)
+	}
+	if milestone {
+		return nil, ErrIssueMilestone
 	}
 
 	// Only a REAL content change on an existing row invalidates the vector.
@@ -2112,6 +2116,9 @@ type blockUpdate struct {
 	// moved, the archived-claim probe runs right after the statement
 	// (guardIdentityMove).
 	identitySent bool
+	// metadataSent says the query returns milestoneChangedCol after that (the
+	// update names the metadata): a change of an issue's milestone is refused.
+	metadataSent bool
 	// edits is nil unless the update carries edits (issue #406); the content
 	// they produce fills args[contentArg] once the row is held.
 	edits *contentEditPlan
@@ -2273,12 +2280,17 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	//
 	// An update that names a field of the identity returns one more: whether
 	// the identity actually moved (identityMovedCol), which decides the
-	// archived-claim probe (guardIdentityMove). An update that names none runs
-	// the statement it always ran.
+	// archived-claim probe (guardIdentityMove). One that names the metadata
+	// returns whether an issue's milestone changed (milestoneChangedCol). An
+	// update that names neither runs the statement it always ran.
 	u.identitySent = data.Category != nil || data.Title != nil || data.Scope != nil
 	movedCol := ""
 	if u.identitySent {
 		movedCol = ",\n\t\t           " + identityMovedCol
+	}
+	u.metadataSent = data.Metadata != nil || data.MetadataMerge != nil
+	if u.metadataSent {
+		movedCol += ",\n\t\t           " + milestoneChangedCol
 	}
 	u.query = fmt.Sprintf(
 		`UPDATE context_blocks SET %s
@@ -2461,7 +2473,7 @@ var errUpdateMiss = errors.New("store: update block: no row")
 // its content-change path). A statement that finds no row answers
 // errUpdateMiss.
 func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held updateHold) (swept int, needsReEmbed bool, err error) {
-	var moved bool
+	var moved, milestone bool
 	dest := []any{
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
@@ -2469,6 +2481,9 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 	}
 	if u.identitySent {
 		dest = append(dest, &moved)
+	}
+	if u.metadataSent {
+		dest = append(dest, &milestone)
 	}
 	err = tx.QueryRow(ctx, u.query, u.args...).Scan(dest...)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -2482,6 +2497,9 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 		// statement changed one: it entered a write scope in between,
 		// unlocked (archiveSupersedesSource; issue #284). Run again.
 		return 0, false, errSupersedesSourceChanged
+	}
+	if milestone {
+		return 0, false, ErrIssueMilestone
 	}
 	if moved {
 		if err := guardIdentityMove(ctx, tx, b); err != nil {

@@ -424,6 +424,9 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			if errors.Is(err, store.ErrTagOverCap) {
 				return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg} // issue #569, as in chunk mode
 			}
+			if rej := issueMilestoneReject(err); rej != nil {
+				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // issue #508
+			}
 			logRequestError(ctx, "ingest: upsert block error",
 				"error", err, "index", index, "request_id", reqID, "write_outcome", writeOutcome(err))
 			return IngestResult{Index: index, Status: "failed", Error: "upsert failed"}
