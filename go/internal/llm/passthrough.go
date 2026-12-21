@@ -1113,7 +1113,9 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		// A refusal at a known window raises the floor (refusalWindow); every
 		// answer that does not is in ends.saw. An engine passed the floor, so
 		// its window is above it; a ctx row's named window may lie below it.
-		if win := refusalWindow(&rules, class, err, b); win > 0 && (!floored || win > floor) {
+		win := refusalWindow(&rules, class, err, b)
+		warnNamedAboveDeclared(role, b, win)
+		if win > 0 && (!floored || win > floor) {
 			floored, floor = true, win
 			if !laterWindowAbove(chain[i+1:], role, floor) {
 				return nil, attempts, ends.end(floored, floor, lastErr)
@@ -1144,6 +1146,7 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 // only this instance's guess about the peer, and a row of a window up to it
 // would be sent a prompt the peer showed too long for it. Believing it gives
 // the peer no reach it lacks: a 500 of its own ends this walk at its row. A
+// named window above the declared one is logged (warnNamedAboveDeclared). A
 // ctx row whose answer names none (an instance before #732 point 5, or one
 // that decided at no known window) refuses like a row of unknown window.
 func refusalWindow(rules *WalkRules, class backends.ErrClass, err error, b *backends.Backend) int {
@@ -1154,6 +1157,22 @@ func refusalWindow(rules *WalkRules, class backends.ErrClass, err error, b *back
 		return backends.NamedWindow(err, b.ProviderClass)
 	}
 	return max(b.NumCtx, 0)
+}
+
+// warnNamedAboveDeclared logs, once per answer, a ctx row's refusal whose
+// named window (win, refusalWindow) lies above the window declared for the
+// row. The walk believes it: the rows up to it are passed over, and a walk
+// that ends there answers 400 with x-should-retry false, which blames the
+// prompt. The line lets an operator see a peer that miscounts, a ctx row
+// that points at another instance than the one it was declared for, or a
+// declaration that is out of date. Numbers only: no byte of the answer or
+// the prompt.
+func warnNamedAboveDeclared(role string, b *backends.Backend, win int) {
+	if b.ProviderClass != backends.ProviderCtx || b.NumCtx <= 0 || win <= b.NumCtx {
+		return
+	}
+	slog.Warn("llm: gateway ctx row names a window above the one declared for it",
+		"role", role, "backend", b.Name, "num_ctx", b.NumCtx, "over_window", win)
 }
 
 // gatewaySkip decides whether the gateway walk passes row i over without an

@@ -17,7 +17,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,6 +213,81 @@ func TestWalkWindowAnswerNamesItsWindow(t *testing.T) {
 			}
 			if got := OverWindow(err); got != c.want {
 				t.Errorf("OverWindow = %d, want %d (err %v)", got, c.want, err)
+			}
+		})
+	}
+}
+
+// A ctx row's refusal that names a window above the one declared for the row
+// is believed — the rows up to it are passed over, and a walk that ends there
+// answers 400 — so the operator gets one WARN line per such answer (review
+// point 3 on #746): the row, the declared and the named window, numbers only,
+// no byte of the answer. A named window at or below the declared one, none, a
+// ctx row without a declared window and a row of another provider class log
+// nothing.
+func TestWalkWarnsOncePerPeerAnswerThatNamesAWindowAboveItsDeclaredOne(t *testing.T) {
+	const msg = `msg="llm: gateway ctx row names a window above the one declared for it"`
+	stream := ptStep{err: &StreamError{Code: "context_length_exceeded", Message: "m", OverWindow: json.RawMessage("300000")}}
+	for _, c := range []struct {
+		name   string
+		chain  []backends.Backend
+		script map[string]ptStep
+		end    string
+		lines  []string // the attributes of each WARN line after msg
+	}{
+		{"above the declared window, the walk goes on",
+			[]backends.Backend{peerChainRow("peer", 200000), ownChainRow("large", 1000000)},
+			map[string]ptStep{"peer": peerRefusal(300000)}, "200:large",
+			[]string{"role=chat backend=peer num_ctx=200000 over_window=300000"}},
+		{"above every row's window: the walk ends with the peer's refusal",
+			[]backends.Backend{peerChainRow("peer", 200000), ownChainRow("small", 2000)},
+			map[string]ptStep{"peer": peerRefusal(2000000)}, "400:peer@2000000",
+			[]string{"role=chat backend=peer num_ctx=200000 over_window=2000000"}},
+		{"an error event inside a stream",
+			[]backends.Backend{peerChainRow("peer", 200000), ownChainRow("large", 1000000)},
+			map[string]ptStep{"peer": stream}, "200:large",
+			[]string{"role=chat backend=peer num_ctx=200000 over_window=300000"}},
+		{"two peers, each above its own declaration: one line per answer",
+			[]backends.Backend{peerChainRow("peer", 100000), peerChainRow("peer2", 200000), ownChainRow("large", 1000000)},
+			map[string]ptStep{"peer": peerRefusal(150000), "peer2": peerRefusal(300000)}, "200:large",
+			[]string{"role=chat backend=peer num_ctx=100000 over_window=150000", "role=chat backend=peer2 num_ctx=200000 over_window=300000"}},
+		{"at the declared window",
+			[]backends.Backend{peerChainRow("peer", 200000), ownChainRow("large", 1000000)},
+			map[string]ptStep{"peer": peerRefusal(200000)}, "200:large", nil},
+		{"below the declared window",
+			[]backends.Backend{peerChainRow("peer", 200000), ownChainRow("small", 2000)},
+			map[string]ptStep{"peer": peerRefusal(1000)}, "200:small", nil},
+		{"no window named",
+			[]backends.Backend{peerChainRow("peer", 200000), ownChainRow("small", 2000)},
+			map[string]ptStep{"peer": peerRefusal(0)}, "200:small", nil},
+		{"a ctx row without a declared window",
+			[]backends.Backend{peerChainRow("peer", 0), ownChainRow("large", 1000000)},
+			map[string]ptStep{"peer": peerRefusal(300000)}, "200:large", nil},
+		{"an engine whose body names a window above its own",
+			[]backends.Backend{ownChainRow("peer", 1000), ownChainRow("large", 1000000)},
+			map[string]ptStep{"peer": peerRefusal(300000)}, "200:large", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := &pinLogBuffer{}
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			defer slog.SetDefault(prev)
+			_, served, _, err := ptRun(t, newPTAcquirer(t), c.chain, ptRules, c.script)
+			if got := peerEnd(served, err, c.script); got != c.end {
+				t.Errorf("end %s, want %s (err %v)", got, c.end, err)
+			}
+			var lines []string
+			for _, l := range strings.Split(logs.String(), "\n") {
+				if !strings.Contains(l, msg) {
+					continue
+				}
+				if !strings.Contains(l, "level=WARN") || strings.Contains(l, "maximum context length") || strings.Contains(l, "context_length_exceeded") {
+					t.Errorf("the line is no WARN or carries bytes of the answer: %s", l)
+				}
+				lines = append(lines, strings.TrimSpace(l[strings.Index(l, msg)+len(msg):]))
+			}
+			if !slices.Equal(lines, c.lines) {
+				t.Errorf("WARN lines %q, want %q\nlog:\n%s", lines, c.lines, logs.String())
 			}
 		})
 	}
