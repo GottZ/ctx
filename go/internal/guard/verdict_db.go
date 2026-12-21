@@ -335,6 +335,11 @@ func verdictNeighboursQuery(cond string) string {
 // in N's own scope, a candidate type, not archived, no chunk, a current
 // vector, not in the family and not counting as replaced
 // (store.SupersededSQL) — and of those, the ones at or above the threshold.
+// The threshold and the order read the full cosine; the row carries it
+// rounded to four decimals, the value the block's metadata and the audit row
+// record (issue #764, point 7: rounded before the comparison, a cosine of
+// 0.93497 passed a threshold of 0.935, and one of 0.93453 missed a threshold
+// of 0.93452).
 // The eligibility is part of the nearest-neighbour statement, before its
 // LIMIT (review of #641: filtered after the limit of the neighbour query, a
 // circle of replaced or foreign-scope neighbours left N "clean" without a
@@ -370,9 +375,9 @@ const verdictModelCond = "\n\t   AND c.embed_model = ANY($8::text[])"
 var verdictScopeLiveSQL = `SELECT COALESCE(sum(k.n), 0)::bigint FROM ` + store.BlockCountRowsSQL + ` k WHERE NOT k.is_archived AND k.scope = $1`
 
 func verdictCandidatesQuery(order, cond string) string {
-	return `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, x.sim FROM (
+	return `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, round(x.sim::numeric, 4)::float8 FROM (
 	SELECT c.id::text AS id, c.scope, c.title, COALESCE(c.sensitivity, '') AS sensitivity, c.created_at,
-	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8 AS sim
+	       1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) AS sim
 	  FROM context_blocks c
 	 WHERE c.id != $2::uuid
 	   AND c.scope = $3
