@@ -1,8 +1,8 @@
 """Every key the tested Hermes knows is classified by the member-profile allowlist (``dsp/managed/allowed.py``).
 
-``DEFAULT_CONFIG`` of the Hermes under test: each top-level key, and each key of a mixed block (one with rules
-below it: ``agent``, ``gateway``, ``memory``, ...), is required, allowed, locked, or deliberately not classified
-(``UNCLASSIFIED_KNOWN``). A key a newer Hermes adds turns this test red: the daily upstream run reports it as a
+``DEFAULT_CONFIG`` of the Hermes under test: each top-level key, and each key of a block the allowlist reads key by
+key, at any depth (``agent``, ``gateway``, ``stt.openai``, ``voice.grok_live``, ...), is required, allowed, locked, or
+deliberately not classified (``UNCLASSIFIED_KNOWN``). A key a newer Hermes adds turns this test red: the daily upstream run reports it as a
 security finding (``ci/compat_report.py``), while member profiles that carry the key stay closed until someone
 classifies it. Hermes' platform names must be in the allowlist's own list, which locks a bot of the profile's own.
 
@@ -40,11 +40,27 @@ def _covered(path: str) -> bool:
 def unclassified_defaults(defaults: Mapping[str, Any]) -> list[str]:
     """The keys of ``defaults`` the allowlist does not classify, sorted. A mixed block given as a mapping is looked
     at key by key also where a rule covers the block's own path: ``model`` is allowed as a plain name
-    (``model: <name>``, an exact rule), which says nothing about a key Hermes adds below it."""
+    (``model: <name>``, an exact rule), which says nothing about a key Hermes adds below it. The same for a block below
+    it whose rule covers only the block itself (``stt.openai``, ``voice.grok_live``: until 4.2.7 two levels were read,
+    and a key added to such a block was covered by the block, #672 point 3)."""
+    from dsp.managed import allowed
+
+    rules = allowed.rules_for()
+
+    def below(path: tuple[str, ...], block: Mapping[str, Any]) -> list[str]:
+        out = []
+        for sub, value in block.items():
+            node = path + (str(sub),)
+            if isinstance(value, dict) and value and rules.read_key_by_key(node, rules.best(node)):
+                out += below(node, value)
+            elif not _covered(".".join(node)):
+                out.append(".".join(node))
+        return out
+
     missing = []
     for key, value in defaults.items():
         if _mixed(key) and isinstance(value, dict):
-            missing += [f"{key}.{sub}" for sub in value if not _covered(f"{key}.{sub}")]
+            missing += below((str(key),), value)
         elif _covered(key):
             continue
         elif not (_mixed(key) and value in (None, "", {}, [])):
@@ -130,6 +146,150 @@ def test_red_a_new_key_is_reported():
     known = set(unclassified_defaults(DEFAULT_CONFIG))
     added = [key for key in unclassified_defaults(widened) if key not in known]
     assert added == ["agent.brand_new_knob", "brand_new_feature", "model.brand_new_knob"]
+
+
+def _nodes(config: Mapping[str, Any], prefix: tuple[str, ...] = ()):
+    """Every mapping of ``config`` that holds something, the whole one first, with its path."""
+    yield prefix, config
+    for key, value in config.items():
+        if isinstance(value, dict) and value:
+            yield from _nodes(value, prefix + (str(key),))
+
+
+def test_a_key_hermes_adds_to_any_block_at_any_depth_is_reported(hermes):
+    """#672, point 3: a key put into every block of the tested Hermes' ``DEFAULT_CONFIG``, one at a time and at every
+    depth. The comparison with the reviewed defaults names each one, also inside a block the allowlist admits as a whole
+    (``compression``, ``auxiliary.vision``); the classification names each one in a block it reads key by key. Red on
+    4.2.6 for the second: a key added to ``stt.openai``, ``tts.gemini`` or ``voice.grok_live`` was covered by the block."""
+    import copy
+
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    from dsp.managed import allowed
+
+    snapshot = json.loads(REVIEWED.read_text(encoding="utf-8"))["defaults"]
+    rules = allowed.rules_for()
+    known_drift, known_missing = set(drift(DEFAULT_CONFIG, snapshot)), set(unclassified_defaults(DEFAULT_CONFIG))
+    unseen, unclassified, blocks, by_key = [], [], 0, 0
+    for path, _node in list(_nodes(DEFAULT_CONFIG)):
+        widened = copy.deepcopy(DEFAULT_CONFIG)
+        node = widened
+        for key in path:
+            node = node[key]
+        node["brand_new_knob"] = "x"
+        name = ".".join(path + ("brand_new_knob",))
+        blocks += 1
+        if set(drift(widened, snapshot)) - known_drift != {f'{name} (new: "x")'}:
+            unseen.append(name)
+        if not path or rules.read_key_by_key(path, rules.best(path)):
+            by_key += 1
+            if set(unclassified_defaults(widened)) - known_missing != {name}:
+                unclassified.append(name)
+    hermes.write_report("added-keys", {"blocks": blocks, "read_key_by_key": by_key})
+    assert blocks > 100 and by_key > 30, (blocks, by_key)                      # the walk reaches the blocks
+    assert not unseen, unseen
+    assert not unclassified, unclassified
+
+
+EMPTIES = (None, "", [], {})
+
+
+def test_an_empty_value_passes_only_where_hermes_own_merge_loses_nothing_by_it_or_a_rule_reads_the_key(hermes):
+    """What Hermes makes of an empty value is its own merge of a profile's file over its defaults
+    (``hermes_cli.config._deep_merge``), asked here for every key of the tested Hermes' ``DEFAULT_CONFIG`` that no rule
+    reads, at any depth, and for a key it does not have in each block read key by key: an empty value that takes the
+    place of a default that is set is a finding there, and every value but null and ``{}`` is one at the block itself.
+    Red on 4.2.6: an empty value was a finding in approvals, privacy and webapp only."""
+    from hermes_cli.config import DEFAULT_CONFIG, _deep_merge
+
+    from dsp.managed import allowed, restricted
+
+    context = restricted.context(None)
+    rules = allowed.rules_for(context.platforms)
+
+    def at(path, value) -> dict:
+        out: dict[str, Any] = {}
+        node = out
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = value
+        return out
+
+    def named(path, value) -> bool:
+        return any(f.path == ".".join(path) for f in allowed.findings(at(path, value), context=context))
+
+    wrong, asked, blocks = [], 0, 0
+    for path, node in _nodes(DEFAULT_CONFIG):
+        if path and rules.read_key_by_key(path, rules.best(path)):
+            blocks += 1
+            wrong += [(".".join(path), value) for value in EMPTIES
+                      if named(path, value) is not (_deep_merge(DEFAULT_CONFIG, at(path, value)) != DEFAULT_CONFIG)]
+            wrong += [(".".join(path + ("brand_new_knob",)), value) for value in EMPTIES
+                      if not named(path + ("brand_new_knob",), value)]
+        for key, default in node.items():
+            below = path + (str(key),)
+            if rules.best(below) is not None or below in allowed.REQUIRED_VALUES or rules.read_key_by_key(below, None):
+                continue
+            for value in EMPTIES:
+                asked += 1
+                loses = _deep_merge(DEFAULT_CONFIG, at(below, value)) != DEFAULT_CONFIG and default not in EMPTIES
+                if named(below, value) is not loses:
+                    wrong.append((".".join(below), value))
+    hermes.write_report("empty-values", {"asked": asked, "blocks": blocks})
+    assert asked > 100 and blocks > 20, (asked, blocks)
+    assert not wrong, wrong
+
+
+def test_every_key_hermes_reads_in_a_speech_providers_block_is_one_of_the_tables(hermes):
+    """#672, point 2: Hermes reads keys of a provider's block it does not list in its ``DEFAULT_CONFIG``
+    (``stt.openai.base_url``, ``tts.piper.voices_dir``), so no comparison of defaults names them. Its speech modules are
+    read here (their syntax tree): every text a ``.get()`` or a helper of theirs asks a provider's block for is a key the
+    allowlist allows for that provider, or one it leaves to the operator; where the name Hermes gives the block does not
+    say whose it is, for some provider. A new one turns this red until it is looked at; the block is read key by key, so a
+    profile that carries it meanwhile fails its check."""
+    import ast
+
+    from dsp.managed import allowed
+
+    files = [p for folder in ("speech/transcription", "speech/synthesis") for p in (hermes.src / folder).glob("*.py")]
+    files += [p for pattern in ("tts*.py", "transcription*.py") for p in (hermes.src / "tools").glob(pattern)]
+    # the names Hermes' modules give a provider's block (the whole stt and tts section has others: stt_config, cfg, ...)
+    sections = {"openai_config", "openai_cfg", "oai_config", "xai_config", "elevenlabs_config", "el_config",
+                "gemini_config", "mi_config", "mm_config", "di_config", "edge_config", "kt_config", "neutts_config",
+                "piper_config", "local_cfg", "prov_cfg", "self.section", "section"}
+    # those that say whose block it is, for speech to text and for text to speech ("": either is not a block there)
+    whose = {"openai_config": ("openai", ""), "oai_config": ("", "openai"), "xai_config": ("xai", "xai"),
+             "elevenlabs_config": ("elevenlabs", ""), "el_config": ("", "elevenlabs"), "gemini_config": ("gemini", "gemini"),
+             "mi_config": ("", "mistral"), "mm_config": ("", "minimax"), "di_config": ("", "deepinfra"),
+             "edge_config": ("", "edge"), "kt_config": ("", "kittentts"), "neutts_config": ("", "neutts"),
+             "piper_config": ("", "piper"), "local_cfg": ("local", "")}
+    read: dict[str, set[str]] = {}
+    misplaced = []
+    for file in files:
+        for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                owner, key = ast.unparse(node.func.value), node.args[0]
+            elif ast.unparse(node.func).endswith("_config_number") and len(node.args) > 1:
+                owner, key = ast.unparse(node.args[0]), node.args[1]
+            else:
+                continue
+            if owner in sections and isinstance(key, ast.Constant) and isinstance(key.value, str):
+                read.setdefault(key.value, set()).add(f"{file.name}:{node.lineno}")
+                stt = "transcription" in str(file.relative_to(hermes.src))
+                name = whose.get(owner, ("", ""))[0 if stt else 1]
+                path = f"{'stt' if stt else 'tts'}.{name}.{key.value}"
+                if name and allowed.classify(path) != allowed.ALLOWED and path not in allowed.UNCLASSIFIED_KNOWN:
+                    misplaced.append(f"{path} ({file.name}:{node.lineno})")
+    allowed_keys = {k for keys in (*allowed._STT_KEYS.values(), *allowed._TTS_KEYS.values()) for k in keys.split()}
+    left = {k.split(".", 2)[2] for k in allowed.UNCLASSIFIED_KNOWN if k.startswith(("stt.", "tts."))}
+    hermes.write_report("speech-keys", {"read": sorted(read), "left_to_the_operator": sorted(left & set(read))})
+    assert {"base_url", "voices_dir", "persona_prompt_file", "voice_id", "timeout"} <= set(read), sorted(read)
+    # Hermes 0.23.2 to main also ask a cloud trim's settings of the whole stt section by the same helper
+    unknown = {k: sorted(v) for k, v in read.items()
+               if k not in allowed_keys | left | {"max_text_length", "cloud_trim_threshold_db", "cloud_trim_keep_ms"}}
+    assert not unknown and not misplaced, (unknown, misplaced)
 
 
 def test_every_block_with_a_rule_on_its_own_path_and_rules_below_it_is_looked_at_key_by_key():

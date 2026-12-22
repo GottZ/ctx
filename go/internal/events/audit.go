@@ -355,7 +355,7 @@ func (s *Scheduler) auditOneBlock(ctx context.Context, floor backends.Sensitivit
 		sample.Verdict = "no-verdict"
 		s.auditCount(func(st *AuditStatus) { st.NoVerdict++ })
 		if !dryRun {
-			if err := store.MarkAuditAttempt(ctx, s.pool, blk.ID); err != nil {
+			if err := store.MarkAuditAttempt(ctx, s.pool, blk.ID, blk.ContentMD5, blk.TitleMD5); err != nil {
 				slog.Error("scheduler: audit cooldown stamp failed", "block_id", blk.ID, "error", err)
 			}
 		}

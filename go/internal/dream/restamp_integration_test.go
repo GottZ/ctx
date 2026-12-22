@@ -37,6 +37,18 @@ func setEvalCount(t *testing.T, pool *pgxpool.Pool, id string, n int) {
 	}
 }
 
+// pickedBlock is the block as a cycle that picks it now holds it: the cooldown
+// is booked for the title and content the cycle read (issue #452).
+func pickedBlock(t *testing.T, pool *pgxpool.Pool, id string) *dream.BlockInfo {
+	t.Helper()
+	b := &dream.BlockInfo{ID: id}
+	if err := pool.QueryRow(context.Background(),
+		`SELECT title, content FROM context_blocks WHERE id = $1::uuid`, id).Scan(&b.Title, &b.Content); err != nil {
+		t.Fatalf("read block %s: %v", id, err)
+	}
+	return b
+}
+
 // TestRestampBackoff_ReevaluatesUnderNewPolicy pins the settings-save
 // immediacy path: stamps written by SetDreamCooldown under policy A are
 // recomputed by RestampBackoff under policy B as checked_at + curveB(n),
@@ -62,14 +74,14 @@ func TestRestampBackoff_ReevaluatesUnderNewPolicy(t *testing.T) {
 	// (active for block 1 at n:2→3, inert for block 2 at n:4→5), the
 	// transient path stamps block 3 with a 5-minute claim.
 	setEvalCount(t, pool, idActive, 2)
-	if err := dream.SetDreamCooldown(ctx, pool, idActive, false, oldPolicy); err != nil {
+	if err := dream.SetDreamCooldown(ctx, pool, pickedBlock(t, pool, idActive), false, oldPolicy); err != nil {
 		t.Fatalf("set active cooldown: %v", err)
 	}
 	setEvalCount(t, pool, idInert, 4)
-	if err := dream.SetDreamCooldown(ctx, pool, idInert, true, oldPolicy); err != nil {
+	if err := dream.SetDreamCooldown(ctx, pool, pickedBlock(t, pool, idInert), true, oldPolicy); err != nil {
 		t.Fatalf("set inert cooldown: %v", err)
 	}
-	if err := dream.SetDreamCooldownMinutes(ctx, pool, idTransient, 5); err != nil {
+	if err := dream.SetDreamCooldownMinutes(ctx, pool, pickedBlock(t, pool, idTransient), 5); err != nil {
 		t.Fatalf("set transient cooldown: %v", err)
 	}
 	transientBefore := stampHours(t, pool, idTransient)
@@ -113,10 +125,10 @@ func TestRestampBackoff_OffModeUsesFixedDays(t *testing.T) {
 		insertStatsTestBlock(t, pool, id, "test", "knowledge", &past, &past)
 	}
 	curve := dream.BackoffConfig{Mode: "exp", Factor: 1.6, Grace: 0, MinHours: 12, CapHours: 45 * 24, InertOffset: 7}
-	if err := dream.SetDreamCooldown(ctx, pool, idActive, false, curve); err != nil {
+	if err := dream.SetDreamCooldown(ctx, pool, pickedBlock(t, pool, idActive), false, curve); err != nil {
 		t.Fatalf("set active cooldown: %v", err)
 	}
-	if err := dream.SetDreamCooldown(ctx, pool, idInert, true, curve); err != nil {
+	if err := dream.SetDreamCooldown(ctx, pool, pickedBlock(t, pool, idInert), true, curve); err != nil {
 		t.Fatalf("set inert cooldown: %v", err)
 	}
 
