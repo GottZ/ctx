@@ -68,20 +68,28 @@ func dropPendingIndexAtConfirm(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// rollbackAnchorUnchanged is the rollback preflight's check that what stands
-// under the _old names is what the confirm left (ErrRollbackAnchorChanged):
-// the renames go by name alone and would put any object of the name back into
-// service. An optional index that is gone (cutoverOptionalIndexes) does not
-// refuse; missingOldResources asks for the others.
+// rollbackAnchorUnchanged is the rollback's check that what stands under the
+// _old names is what the confirm left (ErrRollbackAnchorChanged): the renames
+// go by name alone and would put any object of the name back into service. The
+// preflight runs it, and the swap tx again before its first write. An optional
+// index that is gone (cutoverOptionalIndexes) does not refuse;
+// missingOldResources asks for the others.
 func rollbackAnchorUnchanged(ctx context.Context, q schemacontract.Querier) error {
 	flaws, err := schemacontract.RollbackAnchorFlaws(ctx, q, anchorObjects(cutoverColumnRenames), anchorObjects(cutoverIndexRenames))
 	if err != nil {
 		return fmt.Errorf("embed-cutover: rollback: read the _old resources: %w", err)
 	}
-	if len(flaws) > 0 {
-		return fmt.Errorf("%w: %s", ErrRollbackAnchorChanged, strings.Join(flaws, "; "))
+	if len(flaws) == 0 {
+		return nil
 	}
-	return nil
+	named := make([]string, len(flaws))
+	for i, f := range flaws {
+		named[i] = f.Name + ": " + f.Detail
+		if cutoverOptionalIndexes[f.Name] {
+			named[i] += " (dropping it is enough for the rollback, which then ends without this index)"
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrRollbackAnchorChanged, strings.Join(named, "; "))
 }
 
 // anchorObjects are the pairs of renames that end on a name of the anchor.

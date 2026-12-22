@@ -1479,6 +1479,11 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			return fmt.Errorf("%w (validated %s, now %s)", ErrRollbackTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
 		}
+		// What stands under the _old names again too: the wait for the arms'
+		// rounds is long enough to build an index by hand.
+		if err := rollbackAnchorUnchanged(ctx, tx); err != nil {
+			return err
+		}
 		// A rollback that is the first move of the pointer (a confirm by a
 		// binary before 202) binds the values of before to to_model, before
 		// the swap touches context_blocks (issue #651, point 3; the

@@ -405,6 +405,7 @@ func TestContractRollbackAnchorRefusesTheRollback(t *testing.T) {
 	column := func(name, typ string) []string {
 		return []string{`ALTER TABLE context_blocks DROP COLUMN IF EXISTS ` + name, `ALTER TABLE context_blocks ADD COLUMN ` + name + ` ` + typ}
 	}
+	const otherHNSW = `CREATE INDEX idx_embedding_hnsw_old ON context_blocks (created_at) WHERE embedding_old IS NOT NULL`
 	vectorColumn := append(column("embedding_old", "vector(1024)"), `ALTER TABLE context_blocks ALTER COLUMN embedding_old SET STORAGE EXTERNAL`)
 	var unknownIndexes []string
 	for _, o := range anchorObjects[:8] {
@@ -440,17 +441,27 @@ func TestContractRollbackAnchorRefusesTheRollback(t *testing.T) {
 			drifts:  []string{"rollback_anchor index:idx_embedding_hnsw_old"},
 			objects: 9, refusal: "idx_embedding_hnsw_old"},
 		{name: "another index on the anchor's column",
-			change: []string{`DROP INDEX idx_embedding_hnsw_old`,
-				`CREATE INDEX idx_embedding_hnsw_old ON context_blocks (created_at) WHERE embedding_old IS NOT NULL`},
+			change:  []string{`DROP INDEX idx_embedding_hnsw_old`, otherHNSW},
 			drifts:  []string{"rollback_anchor index:idx_embedding_hnsw_old"},
 			objects: 9, refusal: "idx_embedding_hnsw_old"},
+		{name: "no record, another index on the anchor's column",
+			change:  []string{noRecord, `DROP INDEX idx_embedding_hnsw_old`, otherHNSW},
+			drifts:  []string{"unknown_object index:idx_embedding_hnsw_old"},
+			objects: 9, refusal: "idx_embedding_hnsw_old"},
+		// embedding_next added again as well: the order that counts is the one
+		// against the serving column.
+		{name: "the vector column and the _next one added again",
+			change: slices.Concat(vectorColumn, column("embedding_next", "vector(1024)"),
+				[]string{`ALTER TABLE context_blocks ALTER COLUMN embedding_next SET STORAGE EXTERNAL`}), rebuild: true,
+			drifts:  append([]string{"rollback_anchor table:context_blocks.embedding_old"}, unknownIndexes...),
+			objects: 1, refusal: "embedding_old"},
 		{name: "an index on the serving column where the confirm left none",
 			before: []string{`DROP INDEX idx_guard_pending_type`},
 			change: []string{`CREATE INDEX idx_guard_pending_type_old ON context_blocks (type_name, timezone('UTC', created_at))
 				WHERE NOT is_archived AND (metadata->>'guard_checked_at') IS NULL AND embedding IS NOT NULL
 				  AND NOT embedding_stale AND category <> 'index' AND lifecycle_state = 'knowledge'`},
 			drifts:  []string{"unknown_object index:idx_guard_pending_type_old"},
-			objects: 9, refusal: "idx_guard_pending_type_old"},
+			objects: 9, refusal: "dropping it is enough for the rollback"},
 		{name: "no record, an index on the serving column",
 			change: []string{noRecord, `DROP INDEX idx_dream_pending_old`, `CREATE INDEX idx_dream_pending_old ON context_blocks
 				(dream_checked_at ASC NULLS FIRST, quality_score ASC) WHERE NOT is_archived AND embedding IS NOT NULL`},
@@ -520,8 +531,8 @@ func TestContractRollbackAnchorColumnAddedAgain(t *testing.T) {
 // TestContractRollbackAnchorKeepsTheWayBack: a finding of the contract that is
 // no reason to refuse the way back. The storage of a column changes nothing
 // the rollback restores; an optional index that is gone was optional before;
-// and without a record another definition on the anchor's column may be the
-// one the older release's confirm left.
+// and an older release may have confirmed on an HNSW index with the storage
+// parameters of before migration 115, whose rebuild is the operator's.
 func TestContractRollbackAnchorKeepsTheWayBack(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -532,10 +543,10 @@ func TestContractRollbackAnchorKeepsTheWayBack(t *testing.T) {
 			"rollback_anchor table:context_blocks.embedding_old"},
 		{"an optional index gone", []string{`DROP INDEX idx_guard_pending_type_old`},
 			"rollback_anchor index:idx_guard_pending_type_old"},
-		{"no record, another definition on the anchor's column", []string{
-			`UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`, `DROP INDEX idx_dream_pending_old`,
-			`CREATE INDEX idx_dream_pending_old ON context_blocks (dream_checked_at) WHERE NOT is_archived AND embedding_old IS NOT NULL`},
-			"unknown_object index:idx_dream_pending_old"},
+		{"no record, other storage parameters", []string{
+			`UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`, `DROP INDEX idx_embedding_hnsw_old`,
+			`CREATE INDEX idx_embedding_hnsw_old ON context_blocks USING hnsw ((embedding_old::halfvec(1024)) halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)`},
+			"unknown_object index:idx_embedding_hnsw_old"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool, h, _ := anchorRig(t)
@@ -558,13 +569,17 @@ func TestContractRollbackAnchorAfterARestore(t *testing.T) {
 	served := blockIndexes(t, pool, isAnchored)
 	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
 
-	restored := testdb.RestoreIntoFreshDB(t, pool, pool.Config().ConnString(), "ctx693_restored")
-	wantAnchor(t, "restored", getContract(t, restored, true), id)
-	execAll(t, restored, `UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`)
-	wantAnchor(t, "restored, no record", getContract(t, restored, true), id)
-	mustSuccess(t, manageAdmin(t, emcHandler(restored), map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": "restored"}}))
-	if got := blockIndexes(t, restored, isAnchored); !maps.Equal(got, served) {
-		t.Errorf("serving indexes after the rollback\n%q\nwant the ones from before the confirm\n%q", got, served)
+	for _, step := range []string{"restored", "restored, no record"} {
+		if step != "restored" {
+			execAll(t, pool, `UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`)
+		}
+		restored := testdb.RestoreIntoFreshDB(t, pool, pool.Config().ConnString(), "ctx693_restored")
+		wantAnchor(t, step, getContract(t, restored, true), id)
+		mustSuccess(t, manageAdmin(t, emcHandler(restored), map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": step}}))
+		if got := blockIndexes(t, restored, isAnchored); !maps.Equal(got, served) {
+			t.Errorf("%s: serving indexes after the rollback\n%q\nwant the ones from before the confirm\n%q", step, got, served)
+		}
+		restored.Close()
 	}
 }
 
