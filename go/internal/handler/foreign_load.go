@@ -1139,11 +1139,16 @@ func unquoteLabelValue(b []byte) (string, int, bool) {
 // The log and not the hourly usage rollup, whose backend_name is a row's name:
 // names are unique per scope only, and a row keeps its name when it moves to
 // another base_url, so a name does not say which engine a call reached (#732).
-// It reads one hour of the log, by created_at, once for every probed origin
-// together.
+// A /v1 request that was split into sub-blocks is one row and as many calls as
+// it sent blocks (metadata.sub_batches_done of the embeddings and rerank
+// routes, and the block that failed on an error row): the engine answered each
+// of them. It reads one hour of the log, by created_at, once for every probed
+// origin together.
 func queryCallsByOrigin(ctx context.Context, pool *pgxpool.Pool, hour time.Time) (map[string]int64, error) {
 	rows, err := pool.Query(ctx, `
-		SELECT host, count(*)
+		SELECT host, sum(CASE WHEN jsonb_typeof(metadata->'sub_batches_done') = 'number'
+		                      THEN GREATEST((metadata->>'sub_batches_done')::numeric + (error IS NOT NULL)::int, 1)
+		                      ELSE 1 END)::bigint
 		  FROM context_llm_log
 		 WHERE created_at >= $1 AND created_at < $2
 		   AND duration_ms IS NOT NULL

@@ -682,7 +682,9 @@ func TestForeignLoadStatusReadStartsNoRound(t *testing.T) {
 // the wire calls of ONE hour per normalized origin of the base_url they went
 // to — whatever row made them and however it spells the origin, a call logged
 // without a backend name included —, never another hour, never a K9 rejection
-// row (no duration) nor a walk no backend answered (no host).
+// row (no duration) nor a walk no backend answered (no host). A /v1 request
+// the gateway split into sub-blocks is one row and one call per block it sent:
+// the blocks with a result, and on an error row the one that failed.
 func TestForeignLoadCallsByOrigin(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -706,10 +708,27 @@ func TestForeignLoadCallsByOrigin(t *testing.T) {
 	ins(hour.Add(-time.Microsecond), "spark-chat", "http://spark:30000", ms(1)) // previous hour
 	ins(hour.Add(time.Hour), "spark-chat", "http://spark:30000", ms(1))         // next hour
 
+	for _, r := range []struct{ metadata, err string }{
+		{`{"sub_batches": 4, "sub_batches_done": 4}`, ""},                  // 4 answers
+		{`{"sub_batches": 1, "sub_batches_done": 1}`, ""},                  // 1
+		{`{"sub_batches": 4, "sub_batches_done": 2}`, "bad_request 400"},   // 2 and the refusal
+		{`{"sub_batches": 4, "sub_batches_done": 0}`, "gateway 503"},       // the refusal
+		{`{"sub_batches": 4, "sub_batches_done": "no number"}`, "unknown"}, // the row
+	} {
+		if _, err := pool.Exec(ctx, `INSERT INTO context_llm_log (pipeline, model, host, backend_name, duration_ms, created_at, metadata, error)
+			VALUES ('gateway-embed', 'e', 'http://embed:1', 'spark-embed', 5, $1, $2::jsonb, NULLIF($3, ''))`, hour, r.metadata, r.err); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
 	calls, err := queryCallsByOrigin(ctx, pool, hour)
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
+	if n := calls["http://embed:1"]; n != 4+1+3+1+1 {
+		t.Errorf("calls of the split requests = %d, want 10", n)
+	}
+	delete(calls, "http://embed:1")
 	if len(calls) != 2 || calls["http://spark:30000"] != 9 || calls["http://other:1"] != 1 {
 		t.Fatalf("calls of hour 10 = %v, want 9 on http://spark:30000 and 1 on http://other:1", calls)
 	}
