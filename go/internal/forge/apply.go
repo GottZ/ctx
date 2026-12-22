@@ -689,8 +689,9 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		}
 	}
 	var res ApplyResult
+	var wrote *store.Block // the block a pull wrote, nil for every other decision
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		res = ApplyResult{}
+		res, wrote = ApplyResult{}, nil
 		cur, err := store.LockPulledBlock(ctx, tx, m.BlockID, writable, targets)
 		if errors.Is(err, store.ErrIssueNotFound) {
 			return nil // archived/vanished since the read — skip, as the read does
@@ -730,7 +731,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 			if err != nil {
 				return err
 			}
-			res.Applied = 1
+			res.Applied, wrote = 1, b
 			return store.UpdateSyncMapBase(ctx, tx, m.BlockID, p.forgeH, p.forgeFields, p.fUpdated, &b.UpdatedAt)
 		case decNoop, decConverge:
 			if d == decNoop && !noted && !waitsForPull(locked) {
@@ -748,6 +749,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 	}); err != nil {
 		return ApplyResult{}, a.holdRefused(ctx, m, p, err)
 	}
+	store.FinishBlockTemporal(ctx, a.pool, wrote)
 	return res, nil
 }
 
@@ -907,6 +909,7 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 // answers the mapping the entity has all the same, which the caller decides on
 // like any other: another instance created it since the page was read.
 func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(tx pgx.Tx) (*store.Block, error)) (now store.SyncMap, known bool, err error) {
+	var wrote *store.Block
 	err = pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		now, known, err = store.LockForgeEntity(ctx, tx, m.ProjectID, m.EntityKind, m.ForgeID)
 		if err != nil || known {
@@ -916,10 +919,13 @@ func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(t
 		if err != nil {
 			return err
 		}
-		now = m
+		now, wrote = m, b
 		now.BlockID = b.ID
 		return store.InsertSyncMap(ctx, tx, now)
 	})
+	if err == nil {
+		store.FinishBlockTemporal(ctx, a.pool, wrote)
+	}
 	return now, known, err
 }
 

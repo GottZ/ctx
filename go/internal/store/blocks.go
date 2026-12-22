@@ -800,8 +800,9 @@ func foreignProvenanceClaim(ctx context.Context, q pgxdb.Rower, category, title,
 // layer's server-path badge opens the gate. The gate has two halves, and each
 // decides on the rows the write actually meets:
 //
-//   - the CONFLICT half is the WHERE of the upsert's own DO UPDATE
-//     (provenanceGateSQL). PostgreSQL evaluates it on the conflicting row
+//   - the CONFLICT half is the WHERE of the upsert's own DO UPDATE, and of
+//     the UPDATE that takes its place over a row the pre-read holds (execHeld;
+//     provenanceGateSQL). PostgreSQL evaluates it on the conflicting row
 //     after locking it, in its latest committed version — also on a row
 //     another transaction created while this statement waited for it on the
 //     unique index, a row no read before the statement can see. A false WHERE
@@ -877,13 +878,13 @@ func provenanceWriter(sens SensitivityWrite, metadata map[string]any) (provenanc
 	return writer, true
 }
 
-// conflictRowDerivedSQL is the provenance test on the row an upsert's DO UPDATE
-// meets: qualified, because EXCLUDED is in scope there as well, and COALESCEd
+// conflictRowDerivedSQL is the provenance test on the row an upsert writes
+// over: qualified, because EXCLUDED is in scope in a DO UPDATE as well, and COALESCEd
 // for the reason notDerivedSQL is — a NULL metadata holds no provenance key.
 const conflictRowDerivedSQL = `COALESCE(context_blocks.metadata ? '` + derived.MetadataKey + `', false)`
 
 // provenanceGateSQL is the CONFLICT half of the gate (see provenanceWriter):
-// the WHERE of the upsert's DO UPDATE, with the writer's identity appended to
+// the WHERE of an upsert over a row, in both forms, with the writer's identity appended to
 // args. A write that may replace no derivative updates only a row without
 // provenance; a badged writer also its own (arm, stratum), read as TEXT for the
 // reason provenanceIdentity gives.
@@ -955,8 +956,12 @@ func UpsertBlock(ctx context.Context, pool *pgxpool.Pool, category, title, conte
 // transaction — UpsertBlock's own, or UpsertBlockSupersedes', which composes
 // the supersedes declaration into the same transaction (issue #197).
 type upsertStatement struct {
-	query                  string
-	args                   []any
+	query string
+	args  []any
+	// overHeld is the same write over a row the transaction holds, by its id
+	// (heldArgs[0]); see execHeld.
+	overHeld               string
+	heldArgs               []any
 	writer                 provenanceIdentity
 	badged                 bool
 	category, title, scope string
@@ -1028,28 +1033,11 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	insertVals := "$1, $2, $3, $4, $5::jsonb, $6"
 	args := []any{category, tags, title, content, metadata, scope}
 
-	setClauses := []string{
-		"content = EXCLUDED.content",
-		"tags = EXCLUDED.tags",
-		"metadata = " + upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata", typeName),
-		"updated_at = now()",
-	}
-	if scopeExplicit {
-		setClauses = append(setClauses, "scope = EXCLUDED.scope")
-	}
 	if sens.Value != "" {
-		applies, op, source := sensConflict(sens)
+		_, _, source := sensConflict(sens)
 		insertCols += ", sensitivity, sensitivity_source"
 		insertVals += ", $7, $8"
 		args = append(args, string(sens.Value), source)
-		if applies {
-			upgrades := fmt.Sprintf("%s %s %s",
-				sensRankSQL("EXCLUDED.sensitivity"), op, sensRankSQL("context_blocks.sensitivity"))
-			setClauses = append(setClauses,
-				fmt.Sprintf("sensitivity = CASE WHEN %s THEN EXCLUDED.sensitivity ELSE context_blocks.sensitivity END", upgrades),
-				fmt.Sprintf("sensitivity_source = CASE WHEN %s THEN '%s' ELSE context_blocks.sensitivity_source END", upgrades, source),
-			)
-		}
 	}
 
 	if typeName != "" {
@@ -1060,9 +1048,6 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 		insertCols += ", type_name, type_source"
 		insertVals += fmt.Sprintf(", $%d, 'manual'", len(args)+1)
 		args = append(args, typeName)
-		setClauses = append(setClauses,
-			"type_name = EXCLUDED.type_name",
-			"type_source = 'manual'")
 	}
 
 	// content_times is derived from the content this statement stores
@@ -1075,10 +1060,9 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	insertCols += ", content_times"
 	insertVals += fmt.Sprintf(", $%d::timestamptz[]", len(args)+1)
 	args = append(args, contentTimes)
-	setClauses = append(setClauses, "content_times = EXCLUDED.content_times")
 
-	// The WHERE of the DO UPDATE is the conflict half of the S3 gate (see
-	// provenanceWriter): it decides on the conflicting row as the statement
+	// The WHERE over the row, here and in overHeld below, is the conflict half
+	// of the S3 gate (see provenanceWriter): it decides on the row as the statement
 	// locked it, so a row that is not admitted is neither written nor
 	// returned. The metadata it reads the writer's identity from is the one
 	// the statement writes (after the detector above).
@@ -1086,29 +1070,83 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// The request's bounds (issue #569) are the condition beside it: a write
 	// they refuse is a row the statement leaves as it is (fitsSQL).
 	writer, badged := provenanceWriter(sens, metadata)
+	setClauses, bounded := upsertOverRow(func(column string) string { return "EXCLUDED." + column }, scopeExplicit, sens, typeName)
 	gate, args := provenanceGateSQL(writer, badged, args)
-	gate += bounds.fitsSQL(boundedWrite{tags: "EXCLUDED.tags", metadata: upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata", typeName)})
-
-	// The first RETURNING column after the block's is the statement's own
-	// answer to "did this write replace the content of an existing row" (issue
-	// #281): old.* is the conflicting row before the update and NULL on an
-	// insert (PostgreSQL 18), so it is true only on the conflict branch with a
-	// different content — whatever the pre-read in exec saw. The last one is
-	// milestoneChangedCol.
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
 			%s
 		WHERE %s
-		RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
-		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content), %s`,
-		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, milestoneChangedCol)
+		RETURNING %s`,
+		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate+bounds.fitsSQL(bounded), upsertReturning)
+
+	// The same write over a row the transaction holds (execHeld): what the
+	// SET list reads of the write are parameters of this statement, numbered as
+	// it asks for them, because PostgreSQL refuses one a statement never names.
+	heldArgs := []any{nil} // the row's id, known once it is held
+	sent := map[string]struct {
+		cast  string
+		value any
+	}{
+		"content": {"text", content}, "tags": {"text[]", tags}, "metadata": {"jsonb", metadata}, "scope": {"text", scope},
+		"sensitivity": {"text", string(sens.Value)}, "type_name": {"text", typeName}, "content_times": {"timestamptz[]", contentTimes},
+	}
+	param := map[string]string{}
+	setClauses, bounded = upsertOverRow(func(column string) string {
+		if _, ok := param[column]; !ok {
+			heldArgs = append(heldArgs, sent[column].value)
+			param[column] = fmt.Sprintf("$%d::%s", len(heldArgs), sent[column].cast)
+		}
+		return param[column]
+	}, scopeExplicit, sens, typeName)
+	gate, heldArgs = provenanceGateSQL(writer, badged, heldArgs)
+	overHeld := fmt.Sprintf(`UPDATE context_blocks SET
+			%s
+		WHERE id = $1::uuid AND %s
+		RETURNING %s`,
+		strings.Join(setClauses, ",\n\t\t\t"), gate+bounds.fitsSQL(bounded), upsertReturning)
 	return upsertStatement{
-		query: query, args: args, writer: writer, badged: badged,
+		query: query, args: args, overHeld: overHeld, heldArgs: heldArgs, writer: writer, badged: badged,
 		category: category, title: title, scope: scope, typeName: typeName,
 		bounds: bounds, sent: bounds.check(blockSizes{}, sizesOf(tags, metadata)),
 		written: writtenDates{content: content, times: contentTimes},
 	}, nil
+}
+
+// upsertReturning is what both forms of an upsert answer. The first column
+// after the block's is the statement's own answer to "did this write replace
+// the content of an existing row" (issue #281): old.* is the row before the
+// update and NULL on an insert (PostgreSQL 18), so it is true only for a row
+// that was there with a different content, whatever the pre-read in exec saw.
+// The last one is milestoneChangedCol.
+const upsertReturning = `id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
+		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content), ` + milestoneChangedCol
+
+// upsertOverRow is the SET list of an upsert over a row that is there, and
+// what it writes into the bounded columns. sent names a column of what the
+// write sends: EXCLUDED's, or a parameter.
+func upsertOverRow(sent func(column string) string, scopeExplicit bool, sens SensitivityWrite, typeName string) ([]string, boundedWrite) {
+	metadata := upsertMetadataSQL(sent("content"), sent("metadata"), typeName)
+	set := []string{
+		"content = " + sent("content"),
+		"tags = " + sent("tags"),
+		"metadata = " + metadata,
+		"updated_at = now()",
+	}
+	if scopeExplicit {
+		set = append(set, "scope = "+sent("scope"))
+	}
+	if applies, op, source := sensConflict(sens); applies {
+		upgrades := fmt.Sprintf("%s %s %s", sensRankSQL(sent("sensitivity")), op, sensRankSQL("context_blocks.sensitivity"))
+		set = append(set,
+			fmt.Sprintf("sensitivity = CASE WHEN %s THEN %s ELSE context_blocks.sensitivity END", upgrades, sent("sensitivity")),
+			fmt.Sprintf("sensitivity_source = CASE WHEN %s THEN '%s' ELSE context_blocks.sensitivity_source END", upgrades, source))
+	}
+	if typeName != "" {
+		set = append(set, "type_name = "+sent("type_name"), "type_source = 'manual'")
+	}
+	set = append(set, "content_times = "+sent("content_times"))
+	return set, boundedWrite{tags: sent("tags"), metadata: metadata}
 }
 
 // upsertMetadataSQL is the metadata an upsert writes over a row: merged into the
@@ -1165,8 +1203,8 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// das Clear gehören in EINE Tx" (design §7).
 	//
 	// Whether the content changed and whether the S3 gate admits the conflict
-	// row are the upsert statement's own answers (its last RETURNING column
-	// and the WHERE of its DO UPDATE, see prepareUpsert), not the pre-read's
+	// row are the upsert statement's own answers (a RETURNING column of
+	// upsertReturning and its WHERE, see prepareUpsert), not the pre-read's
 	// (issue #281 for the first). A row the pre-read does not see takes no
 	// lock: another writer's first create of the identity that commits after
 	// this SELECT sends the upsert down the conflict branch on a row this read
@@ -1179,10 +1217,11 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// predicate of the ON CONFLICT target. Two things hang on it: a row it
 	// sees stays the row the upsert conflicts with (nobody can archive, move,
 	// rename or delete it meanwhile), so the gate's INSERT half — the probe
-	// for an archived claim — is skipped only when the upsert cannot insert;
-	// and the block row is locked before the statement's BEFORE INSERT
-	// triggers take theirs (trg_block_embed_excluded's advisory locks), the
-	// order every conflicting write has always had.
+	// for an archived claim — is skipped only when the upsert cannot insert,
+	// and the write goes to that row by its id (execHeld);
+	// and the block row is locked before the statement's BEFORE triggers take
+	// theirs (trg_block_embed_excluded's advisory locks), the order every
+	// conflicting write has always had.
 	//
 	// FOR NO KEY UPDATE, the lock the upsert's own UPDATE takes (it changes no
 	// key column): it holds off every UPDATE and DELETE as FOR UPDATE did, and
@@ -1191,42 +1230,60 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// lock first (lockSupersedesPair, lockBatchMatch) and hold it while they
 	// wait for their next row; under FOR UPDATE a guard run that held that row
 	// and inserted an audit row naming this block waited for them in turn.
-	hadRow := false
+	rowID := ""
 	if err := tx.QueryRow(ctx,
-		`SELECT true FROM context_blocks
+		`SELECT id::text FROM context_blocks
 		 WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
 		 FOR NO KEY UPDATE`,
 		category, title, scope,
-	).Scan(&hadRow); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	).Scan(&rowID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("store: upsert block: pre-read: %w", err)
 	}
-	return u.execHeld(ctx, tx, hadRow)
+	return u.execHeld(ctx, tx, rowID)
 }
 
 // execHeld is exec after its pre-read: the caller's transaction holds the
-// identity row FOR NO KEY UPDATE under the pre-read's predicate (or found none,
-// hadRow false) — exec's own pre-read, or the locked comparison of a block
+// identity row rowID FOR NO KEY UPDATE under the pre-read's predicate (or found
+// none, rowID "") — exec's own pre-read, or the locked comparison of a block
 // batch (lockBatchMatch), which takes the same lock with the same predicate.
-func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (*Block, error) {
-	if !hadRow {
-		if err := guardInsertPath(ctx, tx, u.writer, u.badged, u.category, u.title, u.scope); err != nil {
-			return nil, err
-		}
-		if u.sent != nil {
-			return nil, u.sent
-		}
+//
+// Over a held row the write is an UPDATE of it by its id (overHeld), not the
+// INSERT … ON CONFLICT (issue #525). An INSERT runs the BEFORE INSERT
+// triggers on the row it proposes before it meets the conflict, and one of them
+// computes both full-text vectors (migration 178) — thrown away with the
+// proposal; the DO UPDATE then computed them again for a changed content, and
+// for an unchanged one they were computed for nothing. The row is the one the
+// INSERT would conflict with: while it is held nobody can archive, move,
+// rename or delete it. Without a row the INSERT stays, with its conflict branch
+// for one another writer creates meanwhile.
+func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, rowID string) (*Block, error) {
+	if rowID != "" {
+		args := slices.Clone(u.heldArgs)
+		args[0] = rowID
+		return u.write(ctx, tx, u.overHeld, args)
 	}
+	if err := guardInsertPath(ctx, tx, u.writer, u.badged, u.category, u.title, u.scope); err != nil {
+		return nil, err
+	}
+	if u.sent != nil {
+		return nil, u.sent
+	}
+	return u.write(ctx, tx, u.query, u.args)
+}
 
+// write runs one of the two forms of the upsert and what follows a content it
+// replaced.
+func (u upsertStatement) write(ctx context.Context, tx pgx.Tx, query string, args []any) (*Block, error) {
 	b := &Block{}
 	var contentReplaced, milestone bool
-	if err := tx.QueryRow(ctx, u.query, u.args...).Scan(
+	if err := tx.QueryRow(ctx, query, args...).Scan(
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
 		&contentReplaced, &milestone,
 	); err != nil {
-		// No row: the conflict branch met a row the S3 gate or the request's
-		// bounds do not admit (the WHERE of the DO UPDATE). It is the only way
-		// this statement returns none — an insert always returns its row, and
+		// No row: the write met a row the S3 gate or the request's bounds do
+		// not admit (the WHERE over the row, in both forms). It is the only way
+		// either returns none — an insert always returns its row, and
 		// no BEFORE trigger on context_blocks skips one.
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, u.refused(ctx, tx)

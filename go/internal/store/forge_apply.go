@@ -240,16 +240,18 @@ func PullCreateIssueBlock(ctx context.Context, tx pgx.Tx, scope string, c ForgeI
 	if c.WorkflowStatus != "" {
 		status = c.WorkflowStatus
 	}
+	times := temporalExtraction(c.Body)
 	for n := 1; ; n++ {
 		title := forgeTitle(c.Number, n, c.Title)
 		b, err := scanIssue(tx.QueryRow(ctx, `
 			INSERT INTO context_blocks
-			  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status)
-			VALUES ($1, '{}', $2, $3, $4, $5, '`+IssueTypeName+`', 'manual', $6)
+			  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status, content_times)
+			VALUES ($1, '{}', $2, $3, $4, $5, '`+IssueTypeName+`', 'manual', $6, $7::timestamptz[])
 			ON CONFLICT (category, title, scope) WHERE NOT is_archived DO NOTHING
 			RETURNING `+issueScanCols,
-			IssueTypeName, title, c.Body, forgeIssueMeta(c), scope, status))
+			IssueTypeName, title, c.Body, forgeIssueMeta(c), scope, status, times))
 		if err == nil {
+			b.handDates(c.Body, times)
 			return b, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -325,16 +327,17 @@ func PullUpdateIssueBlock(ctx context.Context, tx pgx.Tx, blockID string, c Forg
 	if c.WorkflowStatus != "" {
 		status = c.WorkflowStatus
 	}
+	times := temporalExtraction(c.Body)
 	row := tx.QueryRow(ctx, `
 		UPDATE context_blocks
-		   SET title = $2, content = $3,
+		   SET title = $2, content = $3, content_times = $7::timestamptz[],
 		       metadata = CASE WHEN title IS DISTINCT FROM $2 OR content IS DISTINCT FROM $3
 		                       THEN (metadata - '`+ForgeTruncatedFields+`' || $4::jsonb) - 'guard_checked_at'
 		                       ELSE metadata - '`+ForgeTruncatedFields+`' || $4::jsonb END,
 		       workflow_status = CASE WHEN $6 THEN workflow_status ELSE $5 END, updated_at = now()
 		 WHERE id = $1::uuid
 		RETURNING `+issueScanCols+`, `+textChangedCol,
-		blockID, title, c.Body, forgeIssueMeta(c), status, c.KeepWorkflowStatus)
+		blockID, title, c.Body, forgeIssueMeta(c), status, c.KeepWorkflowStatus, times)
 	var textChanged bool
 	b, err := scanIssue(row, &textChanged)
 	if err != nil {
@@ -346,6 +349,7 @@ func PullUpdateIssueBlock(ctx context.Context, tx pgx.Tx, blockID string, c Forg
 		}
 		dropInvalidatedMarks(b)
 	}
+	b.handDates(c.Body, times)
 	return b, nil
 }
 
@@ -427,11 +431,13 @@ func StampForgeTruncated(ctx context.Context, tx pgx.Tx, blockID string, truncat
 // is cut. Tx-bound; the vector is
 // invalidated (InvalidateEmbeddingTx) when the body differs (issue #236).
 func PullUpdateCommentBlock(ctx context.Context, tx pgx.Tx, blockID, body string, truncated bool) (*Block, error) {
+	times := temporalExtraction(body)
 	row := tx.QueryRow(ctx, `
 		UPDATE context_blocks
-		   SET content = $2, metadata = metadata || jsonb_build_object('`+ForgeTruncated+`', $3::boolean), updated_at = now()
+		   SET content = $2, content_times = $4::timestamptz[],
+		       metadata = metadata || jsonb_build_object('`+ForgeTruncated+`', $3::boolean), updated_at = now()
 		 WHERE id = $1::uuid
-		RETURNING `+issueScanCols+`, `+textChangedCol, blockID, body, truncated)
+		RETURNING `+issueScanCols+`, `+textChangedCol, blockID, body, truncated, times)
 	var textChanged bool
 	b, err := scanIssue(row, &textChanged)
 	if err != nil {
@@ -443,5 +449,6 @@ func PullUpdateCommentBlock(ctx context.Context, tx pgx.Tx, blockID, body string
 		}
 		dropInvalidatedMarks(b)
 	}
+	b.handDates(body, times)
 	return b, nil
 }

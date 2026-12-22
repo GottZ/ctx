@@ -240,13 +240,15 @@ var overviewNodesTopicSQL = `
 	ORDER BY n.size DESC, n.topic_id
 	LIMIT $3`
 
-// overviewNodesLegacySQL is the pre-W3 shape, byte-identical to what it was.
+// overviewNodesLegacySQL is the pre-W3 shape. scope_mix is in byte order, not
+// in the database's collation: the root map prints it, and its text must not
+// depend on the locale of the cluster (#525).
 var overviewNodesLegacySQL = `
 	SELECT n.cluster_id::text,
 	       sum(n.size)::int                                                         AS visible_size,
 	       (array_agg(n.repr_block_id ORDER BY n.repr_quality DESC, n.repr_block_id))[1]::text AS repr_id,
 	       (array_agg(n.repr_title    ORDER BY n.repr_quality DESC, n.repr_block_id))[1]       AS repr_title,
-	       array_agg(DISTINCT n.scope ORDER BY n.scope)                             AS scope_mix
+	       array_agg(DISTINCT n.scope COLLATE "C" ORDER BY n.scope COLLATE "C")     AS scope_mix
 	FROM graph_cluster_node n
 	WHERE ` + clustersql.NodeVisible("n", "$1") + `
 	GROUP BY n.cluster_id

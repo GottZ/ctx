@@ -2269,10 +2269,13 @@ func (s *Scheduler) distillWriteBlock(ctx context.Context, opts distillWriteOpts
 	sens := distillBlockSensitivity(st, opts.sensitivity)
 	md := distillBlockMetadata(st, opts, st.carry.count()+len(st.insights)-over)
 
-	if _, err := store.UpsertBlock(ctx, s.pool, opts.category, title, content,
-		nil, md, opts.scope, true, sens, opts.typeName); err != nil {
+	block, err := store.UpsertBlock(ctx, s.pool, opts.category, title, content,
+		nil, md, opts.scope, true, sens, opts.typeName)
+	if err != nil {
 		return fmt.Errorf("%w: %w", errDistillBlockWrite, err)
 	}
+	// Every run of a root writes its block again, with other dates in it.
+	store.FinishBlockTemporal(ctx, s.pool, block)
 	st.written++
 	return nil
 }
