@@ -154,7 +154,8 @@ func TestDreamCooldownOfAReplacedTextIsNotBooked(t *testing.T) {
 // TestDreamCooldownLeavesTheNextClaimAlone: the text was replaced and another
 // worker picked it before the cycle over the old text ended. That cycle's
 // booking must not replace the worker's claim, or a third worker takes the
-// same block.
+// same block. Nor may it move dream_checked_at: the restamp of the cooldowns
+// reads the time between the two as the claim's kind.
 func TestDreamCooldownLeavesTheNextClaimAlone(t *testing.T) {
 	rig := newLVRig(t)
 	rig.answer(crEvalMarker, func() (string, error) { return "", errors.New("lv: scripted eval failure") })
@@ -167,6 +168,9 @@ func TestDreamCooldownLeavesTheNextClaimAlone(t *testing.T) {
 	})
 	if b := rig.booking(t); b.cooldown < 2*time.Hour {
 		t.Errorf("the second worker's claim of 3h has %s left: the cycle over the old text wrote its own cooldown over it", b.cooldown)
+	}
+	if b := rig.booking(t); b.checked {
+		t.Error("the cycle over the old text stamped dream_checked_at over the second worker's claim")
 	}
 }
 
