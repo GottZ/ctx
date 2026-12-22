@@ -204,7 +204,7 @@ type tenantRowView struct {
 	Scope string `json:"scope"`
 	Value int    `json:"value"`
 	// InEffect: Value is the value in effect at the scope the answer shows,
-	// and a row of the tenant set it.
+	// and one of the rows shown set it.
 	InEffect bool `json:"in_effect"`
 }
 
