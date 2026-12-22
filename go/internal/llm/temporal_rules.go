@@ -2020,15 +2020,16 @@ var (
 	// that takes an object or a particle ("the team reviews the docs", "the
 	// vendor checks again", "the security reviews on Tuesday"). Both are open
 	// lists: a plural neither holds reads as a present, as before.
-	englishPluralHeads = toWordSet("notes", "docs", "logs", "nodes", "jobs", "tickets", "results", "details", "servers",
+	englishPluralHeads = toWordSet("notes", "docs", "nodes", "jobs", "tickets", "results", "details", "servers",
 		"backups", "snapshots", "alerts", "errors", "warnings", "metrics", "stats", "figures", "numbers", "rates", "fees",
-		"points", "slides", "minutes", "invoices", "contracts", "pages", "files", "scripts", "tools", "services", "clients",
+		"slides", "minutes", "invoices", "contracts", "scripts", "tools", "services", "clients",
 		"users", "customers", "systems", "clusters", "containers", "packages", "libraries", "modules", "plugins", "versions",
 		"entries", "records", "tables", "rows", "keys", "tokens", "pipelines", "workers", "migrations", "incidents",
-		"outages", "tasks", "bugs", "features", "events", "sessions", "meetings", "machines", "databases", "queues", "dashboards",
+		"outages", "tasks", "bugs", "features", "events", "sessions", "meetings", "machines", "databases", "dashboards",
 		"certificates", "settings", "values", "endpoints", "volumes", "disks")
 	englishObjectVerbs = toWordSet("tests", "checks", "builds", "updates", "fixes", "reviews", "reports", "issues", "requests",
-		"orders", "audits", "patches", "commits", "scans", "measures", "drafts", "images", "documents", "charts", "costs")
+		"orders", "audits", "patches", "commits", "scans", "measures", "drafts", "images", "documents", "charts", "costs",
+		"logs", "points", "files", "pages", "queues")
 	englishNounsOnS = toWordSet("news", "series", "chaos", "canvas", "atlas", "alias", "bias", "lens", "perhaps",
 		"always", "sometimes", "towards", "afterwards", "besides", "whereas", "thanks", "kubernetes", "postgres",
 		"jenkins", "devops", "ops", "sales", "means", "headquarters")

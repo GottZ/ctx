@@ -25,6 +25,9 @@ func TestRules_FollowUpsOfTheDayKeywordRules(t *testing.T) {
 		"The build broke on Monday and the vendor checks again on Tuesday.":     "2026-11-16/past 2026-11-24/future",
 		"The build broke on Monday and the client checks in on Tuesday.":        "2026-11-16/past 2026-11-24/future",
 		"The contract ended on Monday and the vendor sends invoices on Friday.": "2026-11-16/past 2026-11-27/future",
+		"The job ran on Monday and the client logs in on Tuesday.":              "2026-11-16/past 2026-11-24/future",
+		"The job ran on Monday and the client logs out on Tuesday.":             "2026-11-16/past 2026-11-24/future",
+		"The parser broke on Monday and the error logs on Tuesday?":             "2026-11-16/past 2026-11-17/past",
 		// 2: the clause of the main verb begins behind a relative clause
 		// without its pronoun, however short.
 		"Will the server we repaired on Monday be restarted on Friday?": "2026-11-16/past 2026-11-27/future",

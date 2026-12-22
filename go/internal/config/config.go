@@ -570,7 +570,9 @@ type RerankConfig struct {
 	// every model, the behaviour before the key; empty is the same.
 	//
 	// tenant-overridable with the threshold it belongs to: a tenant that
-	// brings its own rerank row sets the pair.
+	// brings its own rerank row, or overrides the threshold, sets the pair.
+	// Each key resolves by itself; changed threshold first and model second,
+	// no answer reads a mixed pair.
 	ConfidentModel string `key:"rerank.confident_model" env:"CTX_RERANK_CONFIDENT_MODEL" default:"bge-reranker-v2-m3" mut:"hot" tenancy:"tenant-overridable"`
 }
 
