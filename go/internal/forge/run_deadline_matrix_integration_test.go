@@ -366,14 +366,14 @@ func TestEveryDeadlineHoldPointLeavesTheSyncWhole(t *testing.T) {
 				h.reached.Load(), err, st.Applied, st.Pushed, st.Conflicts, len(m.sem), adv, idle, len(e.gh.landed())-patchesBefore)
 			t.Logf("cursor before: %s", cursorBefore)
 			t.Logf("cursor after : %s", e.i474mRaw(t))
+			if adv != 0 || idle != 0 || len(m.sem) != 0 {
+				t.Errorf("LEFT LOCKED after the deadline: advisory %d idle-in-tx %d sem %d", adv, idle, len(m.sem))
+			}
 			if !h.reached.Load() {
 				if err != nil && strings.Contains(err.Error(), "deadline") {
 					return false // the deadline came elsewhere
 				}
 				t.Errorf("hold point not reached: err %v", err)
-			}
-			if adv != 0 || idle != 0 || len(m.sem) != 0 {
-				t.Errorf("LEFT LOCKED after the deadline: advisory %d idle-in-tx %d sem %d", adv, idle, len(m.sem))
 			}
 			if err != nil && !strings.Contains(err.Error(), "deadline") {
 				t.Errorf("the run ended at the deadline with an error that does not name it: %v", err)

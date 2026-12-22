@@ -513,8 +513,19 @@ func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 	}
 	wg.Wait()
 	srv.Client().CloseIdleConnections()
-	if !waitFor(2*time.Second, func() bool { return e.door.Stats().Inflight == 0 }) {
-		t.Errorf("registry holds %d requests after the streams, want 0", e.door.Stats().Inflight)
+	// The clients are done, the server is not: a request whose client has gone
+	// still runs through the door. Close comes back when the last handler has
+	// returned, and what is counted below is what they left, not what they had
+	// no time to put back yet (3 of 100 runs on two busy cores, issue #369).
+	served := make(chan struct{})
+	go func() { srv.Close(); close(served) }()
+	select {
+	case <-served:
+	case <-time.After(testdb.CommitHoldBound):
+		t.Fatalf("a request never came back: the registry holds %d", e.door.Stats().Inflight)
+	}
+	if got := e.door.Stats().Inflight; got != 0 {
+		t.Errorf("registry holds %d requests after the last handler returned, want 0", got)
 	}
 	if !waitHeld(e.rig.disp, e.up.srv.URL, 0, 2*time.Second) {
 		held, _ := heldOn(e.rig.disp, e.up.srv.URL)

@@ -61,11 +61,13 @@ func TestInsertHeldPastTheDeadline(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.call(t, "guard-verdict", "dl-a1")
-			for !f.waits(t, "INSERT INTO context_call_archive%") {
+			for began := time.Now(); !f.waits(t, "INSERT INTO context_call_archive%"); time.Sleep(10 * time.Millisecond) {
 				if f.rec.Stats().Failed > 0 {
 					return false
 				}
-				time.Sleep(10 * time.Millisecond)
+				if time.Since(began) > d+testdb.CommitHoldBound {
+					t.Fatalf("no insert waits for the lock and none failed: %+v", f.rec.Stats())
+				}
 			}
 			// The writer gives the row up at its deadline while the lock still
 			// holds the INSERT; pgx cancels the statement as it closes the

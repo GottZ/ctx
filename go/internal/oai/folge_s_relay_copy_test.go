@@ -138,14 +138,14 @@ func TestRelayOversizeGrowthBooksWhatItAllocates(t *testing.T) {
 	for i := range chunks {
 		chunks[i] = relayChunk(uint64(i), 16<<10+i<<10)
 	}
-	alloc := testalloc.Own(func() { // the oversize buffers are made in put
+	alloc := testalloc.Own(func() { // put on this goroutine, the writer on its own
 		for _, c := range chunks {
 			if err := rl.put(c); err != nil {
 				t.Fatalf("put %d B: %v", len(c), err)
 			}
 			<-took
 		}
-	}).Bytes
+	}, testalloc.Frame((*streamRelay).run)).Bytes
 	rl.wait()
 	t.Logf("FOLGE-S F2: %d oversize chunks of 16 KiB … %d KiB: booked %d B, allocated %d B", k, 16+k-1, booked, alloc)
 	if booked+16<<10 < alloc {

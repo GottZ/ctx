@@ -5,7 +5,6 @@ package store_test
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -15,22 +14,26 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// atUpsert calls probe right before the upsert's own statement: the
-// transaction holds the lock of its pre-read and nothing more.
-type atUpsert struct {
+// afterPreRead calls probe when the statement behind the upsert's pre-read
+// starts, whichever form the write has: the transaction holds the lock of its
+// pre-read and nothing more.
+type afterPreRead struct {
 	probe func()
-	ran   atomic.Int64
+	held  bool // the last statement was the pre-read
+	ran   int
 }
 
-func (a *atUpsert) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(strings.TrimSpace(d.SQL), "INSERT INTO context_blocks") {
-		a.ran.Add(1)
+func (a *afterPreRead) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if a.held {
+		a.ran++
 		a.probe()
 	}
+	sql := strings.TrimSpace(d.SQL)
+	a.held = strings.HasPrefix(sql, "SELECT id::text FROM context_blocks") && strings.HasSuffix(sql, "UPDATE")
 	return ctx
 }
 
-func (*atUpsert) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*afterPreRead) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // TestUpsertPreReadLetsAKeyShareThrough (review of #544): a single upsert over
 // a standing block locks its row before its statement FOR NO KEY UPDATE, which
@@ -54,7 +57,7 @@ func TestUpsertPreReadLetsAKeyShareThrough(t *testing.T) {
 		_, err := pool.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = $1::uuid `+strength+` NOWAIT`, id)
 		return err
 	}
-	at := &atUpsert{probe: func() {
+	at := &afterPreRead{probe: func() {
 		if err := locks("FOR KEY SHARE"); err != nil {
 			t.Errorf("a foreign key's lock beside the upsert's pre-read: %v, want it through", err)
 		}
@@ -75,7 +78,7 @@ func TestUpsertPreReadLetsAKeyShareThrough(t *testing.T) {
 	if b := upsert(traced, "two"); b.ID != id {
 		t.Fatalf("the second upsert wrote block %s, want %s", b.ID, id)
 	}
-	if at.ran.Load() != 1 {
-		t.Fatalf("the probe ran %d times, want once", at.ran.Load())
+	if at.ran != 1 {
+		t.Fatalf("the probe ran %d times, want once", at.ran)
 	}
 }

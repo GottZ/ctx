@@ -319,10 +319,10 @@ type pruneWriterStats struct {
 // pg_blocking_pids).
 func TestTenantPruneBesideAuthenticatedWriters(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := testdb.HangGuard(t)
 	tenantID, scopes, key := pruneWritersTenant(t, f, "pw-load", 8)
 	f.tenant(t, "pw-other", "pw-other-s", "")
 	pruneWritersSeed(t, f, scopes, pruneLoadBlocks())
+	ctx := testdb.HangGuard(t) // the seed's size is the caller's (CTX_P547_LOAD_BLOCKS), its time too
 
 	var stats pruneWriterStats
 	var pruning atomic.Bool

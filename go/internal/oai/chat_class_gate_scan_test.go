@@ -85,10 +85,10 @@ func cgScanBoundaryBodies() ([]string, map[string][]byte) {
 // (cold pattern pools, as scanAlloc): the boundary part reads the larger of
 // two calls, not the smaller — what lies past the boundary is not noise
 // but a call's allocation, and the base is sized for the largest call.
-func scanAllocMost(booked int64, body []byte) int64 {
+func scanAllocMost(body []byte) int64 {
 	var most int64
 	for range 2 {
-		alloc, _ := scanAllocWithin(booked, backends.SensPublic, body)
+		alloc, _ := scanAlloc(backends.SensPublic, body)
 		most = max(most, alloc)
 	}
 	return most
@@ -117,9 +117,9 @@ func TestClassGateBytesPerScan(t *testing.T) {
 	for _, name := range names {
 		body := bodies[name]
 		depth := oai.JSONDepth(body)
-		booked := oai.ScanBooking(body, depth)
-		alloc := scanAllocMost(booked, body)
+		alloc := scanAllocMost(body)
 		scannedBoundaries++
+		booked := oai.ScanBooking(body, depth)
 		if d := alloc - booked; d > worst {
 			worst, worstAt = d, name
 		}
