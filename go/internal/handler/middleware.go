@@ -811,12 +811,16 @@ func SecurityHeaders(next http.Handler) http.Handler {
 func BlockBounds(cfg ConfigStore) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writes := cfg.Snapshot().Writes //nolint:forbidigo // MT 06 OWNER: two global-only keys, read before the request has a tenant.
-			next.ServeHTTP(w, r.WithContext(store.WithBlockBounds(r.Context(), store.BlockBounds{
-				TagsBytes: writes.BlockTagsMaxBytes, MetadataBytes: writes.BlockMetadataMaxBytes,
-			})))
+			next.ServeHTTP(w, r.WithContext(store.WithBlockBounds(r.Context(), BlockBoundsOf(cfg))))
 		})
 	}
+}
+
+// BlockBoundsOf is the two settings as they stand: for BlockBounds, and for the
+// forge's pull, which cuts at the metadata's (store.CapForgeMeta).
+func BlockBoundsOf(cfg ConfigStore) store.BlockBounds {
+	writes := cfg.Snapshot().Writes //nolint:forbidigo // MT 06 OWNER: two global-only keys, read before the request has a tenant.
+	return store.BlockBounds{TagsBytes: writes.BlockTagsMaxBytes, MetadataBytes: writes.BlockMetadataMaxBytes}
 }
 
 // MaxBodySize limits the request body to maxBytes. Returns 413 if exceeded.
