@@ -5,12 +5,15 @@
   // native <dialog>+showModal wiring lives in lib/ui/Modal.svelte). Trust
   // ELEVATION needs an explicit in-dialog confirm step → confirm_trust_elevation
   // :true; the server stays authoritative (it 400s without it). On edit only the
-  // changed fields are PATCHed (backendDiff).
+  // changed fields are PATCHed (backendDiff). A ctx model key for a plain http://
+  // base_url needs a confirm too, and only the server can tell: the dialog holds
+  // the secret's name. Its refusal opens the checkbox.
   import { untrack } from 'svelte'
   import { toApiError } from '../../../lib/api'
   import { testEmbedEquivalence } from '../../../lib/api/backends'
   import type { BackendListItem, EmbedEquivalenceResult } from '../../../lib/api/types'
   import {
+    asksPlaintextConfirm,
     backendDiff,
     createSpec,
     draftFromBackend,
@@ -49,6 +52,7 @@
       original: BackendListItem | null
       draft: ReturnType<typeof draftFromBackend>
       confirmTrust: boolean
+      confirmPlaintext: boolean
     }) => Promise<string[]>
     onclose: () => void
   } = $props()
@@ -116,15 +120,33 @@
   const equivStale = $derived(equiv !== null && equivFingerprint !== specFingerprint)
   const equivArmed = $derived(equiv?.verified === true && equiv.metadata_patch !== undefined && !equivStale)
 
+  // The plaintext confirm (confirm_plaintext_credential) covers ONE host and
+  // key: the pair the server refused, and the pair the box was ticked for.
+  // Another host or ref asks anew.
+  const keyRoute = $derived(JSON.stringify([baseUrl.trim(), apiKeyRef.trim()]))
+  let plaintextRefused = $state<string | null>(null)
+  let plaintextConfirmed = $state<string | null>(null)
+  const confirmPlaintext = $derived(plaintextConfirmed === keyRoute)
+
+  // route is the pair the failed request carried: the fields stay editable
+  // while the cosine test runs.
+  function showFailure(err: unknown, route: string): void {
+    error = toApiError(err).message
+    if (asksPlaintextConfirm(err)) plaintextRefused = route
+  }
+
   async function runEquivTest(): Promise<void> {
     equivRunning = true
     error = null
     const fingerprint = specFingerprint
+    const route = keyRoute
     try {
-      equiv = await testEmbedEquivalence({ name: name.trim() || undefined, ...collectDraft() }, backend?.id)
+      equiv = await testEmbedEquivalence({ name: name.trim() || undefined, ...collectDraft() }, backend?.id, {
+        confirmPlaintextCredential: confirmPlaintext,
+      })
       equivFingerprint = fingerprint
     } catch (err) {
-      error = toApiError(err).message
+      showFailure(err, route)
     } finally {
       equivRunning = false
     }
@@ -181,6 +203,7 @@
     saving = true
     error = null
     fieldErrs = []
+    const route = keyRoute
     try {
       const warnings = await save({
         mode,
@@ -188,11 +211,12 @@
         original: backend,
         draft: collectDraft(),
         confirmTrust: elevation,
+        confirmPlaintext,
       })
       void warnings
       dialogEl?.close()
     } catch (err) {
-      error = toApiError(err).message
+      showFailure(err, route)
       fieldErrs = fieldErrors(err)
       confirmStep = false // back to the form to fix
     } finally {
@@ -337,6 +361,17 @@
 
       {#if error}
         <p class="problem error" role="alert">{error}</p>
+      {/if}
+      {#if plaintextRefused === keyRoute}
+        <label class="pcheck">
+          <input
+            type="checkbox"
+            checked={confirmPlaintext}
+            disabled={saving || equivRunning}
+            onchange={(e) => (plaintextConfirmed = e.currentTarget.checked ? keyRoute : null)}
+          />
+          send this ctx model key unencrypted to {baseUrl.trim()}
+        </label>
       {/if}
       {#each fieldErrs as fe (fe.field)}
         <p class="problem error" role="alert"><code>{fe.field}</code>: {fe.message}</p>
