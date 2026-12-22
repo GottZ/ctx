@@ -253,10 +253,12 @@ func (e *ifEnv) still(t *testing.T, d time.Duration, what string) {
 }
 
 // revokedWithin asserts the stream ends within bound of at with the cause
-// auth.ErrCredentialRevoked and returns the latency.
+// auth.ErrCredentialRevoked and returns the latency; at may lie ahead (an
+// expiry), and an end before it is a negative latency.
 func (e *ifEnv) revokedWithin(t *testing.T, at time.Time, bound time.Duration, what string) time.Duration {
 	t.Helper()
-	x, ok := e.ended(t, bound+time.Second)
+	wait := max(time.Until(at), 0) + bound + time.Second
+	x, ok := e.ended(t, wait)
 	if !ok {
 		t.Fatalf("%s: the stream still runs %v after the act (frames %d)", what, bound+time.Second, e.stream.frames.Load())
 	}
@@ -269,6 +271,17 @@ func (e *ifEnv) revokedWithin(t *testing.T, at time.Time, bound time.Duration, w
 		t.Errorf("%s: ended %v after the act, want ≤ %v", what, took, bound)
 	}
 	return took
+}
+
+// expiresWithin asserts the stream ends by an expiry at exp: not before it,
+// and within bound of it (revokedWithin). It compares the end's own time with
+// the expiry; a wait "still running for so long" that starts late on a loaded
+// host meets the expiry itself.
+func (e *ifEnv) expiresWithin(t *testing.T, exp time.Time, bound time.Duration, what string) {
+	t.Helper()
+	if took := e.revokedWithin(t, exp, bound, what); took < 0 {
+		t.Errorf("%s: the stream ended %v before the expiry", what, -took)
+	}
 }
 
 func (e *ifEnv) emptyAfter(t *testing.T) {
@@ -460,7 +473,8 @@ func TestInflightRevokeTakesAnySpellingOfTheID(t *testing.T) {
 }
 
 // TestInflightExpiryEndsRunningRequest is B19: a key whose expires_at
-// passes while a request runs ends it within 2 s of the expiry — (entry)
+// passes while a request runs ends it within 2 s of the expiry and not
+// before it — (entry)
 // the expiry the door read at the request's entry arms the key's timer, no
 // query; (moved) an UPDATE of expires_at to now()+2 s reaches the timer
 // through the NOTIFY payload. Red against the base: the stream runs on.
@@ -477,7 +491,7 @@ func TestInflightExpiryEndsRunningRequest(t *testing.T) {
 		if s := e.door.Stats(); s.InflightTimers != 1 {
 			t.Errorf("%d expiry timers for one key with an expiry, want 1", s.InflightTimers)
 		}
-		e.revokedWithin(t, exp, 2*time.Second, "expiry known at entry")
+		e.expiresWithin(t, exp, 2*time.Second, "expiry known at entry")
 		e.emptyAfter(t)
 	})
 	t.Run("moved by NOTIFY", func(t *testing.T) {
@@ -489,8 +503,7 @@ func TestInflightExpiryEndsRunningRequest(t *testing.T) {
 			`UPDATE context_model_keys SET expires_at = now() + interval '2 seconds' WHERE id = $1::uuid RETURNING expires_at`, k.ID).Scan(&exp); err != nil {
 			t.Fatalf("set expiry: %v", err)
 		}
-		e.still(t, time.Second, "before the expiry")
-		e.revokedWithin(t, exp, 2*time.Second, "expiry moved by NOTIFY")
+		e.expiresWithin(t, exp, 2*time.Second, "expiry moved by NOTIFY")
 		e.emptyAfter(t)
 	})
 }
@@ -520,8 +533,7 @@ func TestInflightRotationGraceKeepsRunning(t *testing.T) {
 		t.Fatalf("read the predecessor's expiry: %v", err)
 	}
 	t.Logf("rotated at +0, the predecessor expires %v after the rotation", exp.Sub(at).Round(time.Millisecond))
-	e.still(t, time.Until(exp)-500*time.Millisecond, "inside the grace")
-	e.revokedWithin(t, exp, 2*time.Second, "end of the grace")
+	e.expiresWithin(t, exp, 2*time.Second, "end of the grace")
 	e.emptyAfter(t)
 }
 
