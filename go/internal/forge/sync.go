@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,6 +71,10 @@ type ApplyResult struct {
 	// (ApplyComments skips them); the comment leg holds its cursor for those
 	// a later run may still find a parent for (issue #509, holdOrphans).
 	orphans []orphanComment
+	// refused are the fetched entities this apply could not take in
+	// (entityRefused) or the client not read (IssuePage.Unread); the others of
+	// the page were applied.
+	refused []refusedEntity
 }
 
 // orphanComment is a fetched comment whose parent issue is not mapped.
@@ -122,6 +127,7 @@ type SyncStatus struct {
 	Pushed      int       `json:"pushed"`       // I-H: entities written back to the forge
 	PushSkipped int       `json:"push_skipped"` // I-H: entities the push left to the next run (another instance's push held them, wrote them since the listing, or a pull flagged them since)
 	PullSkipped int       `json:"pull_skipped"` // I-G: fetched entities not written — older than the forge observation their mapping records, with content other than the recorded base (a WARN names each)
+	PullFailed  int       `json:"pull_failed"`  // I-G: fetched entities the pull could not take in — unreadable, or refused by the database (a WARN names them, last_error the first); tried again by every run until they are
 	Conflicts   int       `json:"conflicts"`    // I-G pull + I-H push (truncated data-loss guard)
 	Aborted     bool      `json:"aborted"`
 	BackoffSet  bool      `json:"backoff_set"`
@@ -131,6 +137,13 @@ type SyncStatus struct {
 	// started from (noteAdvanced); with Applied and Pushed it is what
 	// truncated asks of a run a bound cut.
 	advanced bool
+	// firstRefused names the first of PullFailed, and refusedIssues are the
+	// issues among them: a comment on one has no parent yet, and is no comment
+	// on a pull request. nameless: one of them carried no number or id the
+	// client could read (canPush).
+	firstRefused  string
+	refusedIssues map[int64]bool
+	nameless      bool
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -457,7 +470,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
 	// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
 	// pass (batch-wise, the rest drain next run).
-	if m.push != nil && !dryRun && project.PushEnabled && token != "" {
+	if !dryRun && token != "" && m.canPush(project) {
 		key := pushThrottleKey(project.Forge, token)
 		pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
 		// The counts of a failed pass go into the run's status too: its
@@ -475,16 +488,29 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		}
 	}
 
-	// SUCCESS — also where the deadline passed while the push's last write
-	// was on the wire: the write is let finish (Pusher.section) and the pass
-	// had nothing left, so the deadline cut nothing (issue #474). Backoff/error are cleared and last_sync_at stamped; backoff_n reset.
-	// The etag/since fetch cursors were advanced per page inside the legs above (I-F
-	// with applyIssues==nil advances nothing — no apply happened).
-	_ = store.SetProjectSyncState(base, m.pool, project.ID, store.SyncStatePatch{
-		SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true,
-	})
-	_ = store.MergeProjectSyncCursor(base, m.pool, project.ID, json.RawMessage(`{"backoff_n":0}`))
-	m.finish(project.ID, runID, "", false, false)
+	m.succeed(base, project, runID)
+}
+
+// succeed ends a run whose legs are done — also where the deadline passed while
+// the push's last write was on the wire: the write is let finish
+// (Pusher.section) and the pass had nothing left, so the deadline cut nothing
+// (issue #474). Backoff/error are cleared and last_sync_at stamped; backoff_n
+// reset. The etag/since fetch cursors were advanced per page inside the legs (I-F
+// with applyIssues==nil advances nothing — no apply happened).
+//
+// Entities the pull could not take in stand in last_error, with sync_status
+// error: everything else is in sync, so there is nothing to back off from. The
+// next pull that takes them in ends without one.
+func (m *SyncManager) succeed(ctx context.Context, project store.ProjectRow, runID string) {
+	state := store.SyncStatePatch{SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true}
+	cur := decodeCursor(project.SyncCursor)
+	refused := m.refusedText(project.ID, !cur.UnwrittenIssues.IsZero() || !cur.UnwrittenComments.IsZero())
+	if refused != "" {
+		state.SyncStatus, state.ClearError, state.LastError = strptr("error"), false, &refused
+	}
+	_ = store.SetProjectSyncState(ctx, m.pool, project.ID, state)
+	_ = store.MergeProjectSyncCursor(ctx, m.pool, project.ID, json.RawMessage(`{"backoff_n":0}`))
+	m.finish(project.ID, runID, refused, false, false)
 }
 
 // setPendingHolds sets the holds push advances marked as pending and no
@@ -551,10 +577,12 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 	}
 	firstETag := page.ETag
 	hold := readHold(project.SyncCursor, "issues")
+	cur := decodeCursor(project.SyncCursor)
+	un := unwritten{leg: "issues", at: cur.UnwrittenIssues, unnamed: cur.UnnamedIssues}
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
-		res, err := m.applyPage(ctx, project, dryRun, page)
+		res, err := m.applyPage(ctx, project, dryRun, page, later(since, maxSeen))
 		if err != nil {
 			return err // cursor NOT advanced for this page (commit is below the apply)
 		}
@@ -570,9 +598,10 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 				maxSeen = page.Listed
 			}
 			relist = relistAt(relist, res.Relist)
-			if !maxSeen.IsZero() {
-				etag, at := legCursor(firstETag, n, page.NextURL, maxSeen, relist)
-				m.commitFetchCursor(ctx, project.ID, "issues", etag, at, hold, page.NextURL == "", nil)
+			un.note(res.refused)
+			if at := un.listed(maxSeen, since); !at.IsZero() {
+				etag, at := legCursor(firstETag, n, page.NextURL, at, un.hold(relist, page.NextURL))
+				m.commitFetchCursor(ctx, project.ID, "issues", etag, at, hold, page.NextURL == "", un.cursor(nil, page.NextURL))
 				m.noteAdvanced(project.ID, since, at)
 			}
 		}
@@ -601,11 +630,14 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 	}
 	firstETag := page.ETag
 	hold := readHold(project.SyncCursor, "comments")
-	orphans := orphanHolds{until: decodeCursor(project.SyncCursor).OrphansUntil, maxIssue: -1, issuesDone: issuesDone}
+	cur := decodeCursor(project.SyncCursor)
+	orphans := orphanHolds{until: cur.OrphansUntil, maxIssue: -1, issuesDone: issuesDone}
+	un := unwritten{leg: "comments", at: cur.UnwrittenComments, unnamed: cur.UnnamedComments}
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
 		res, err := m.applyComments(ctx, project, page.Comments)
+		err = m.addUnread(ctx, project.ID, entityKindComment, page.Unread, later(since, maxSeen), &res, err)
 		m.addApplied(project.ID, res) // a failed page's committed writes count too (issue #509)
 		if err != nil {
 			return err
@@ -613,14 +645,19 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 		if mu := maxCommentUpdated(page); mu.After(maxSeen) {
 			maxSeen = mu
 		}
-		at, err := m.holdOrphans(ctx, project.ID, &orphans, res.orphans)
+		un.note(res.refused)
+		at, err := m.holdOrphans(ctx, project.ID, &orphans, m.withoutRefusedParent(project.ID, &un, !cur.UnwrittenIssues.IsZero(), res.orphans))
 		if err != nil {
 			return err
 		}
 		relist = relistAt(relistAt(relist, res.Relist), at)
-		if !maxSeen.IsZero() {
-			etag, at := legCursor(firstETag, n, page.NextURL, maxSeen, relist)
-			m.commitFetchCursor(ctx, project.ID, "comments", etag, at, hold, page.NextURL == "", orphansUntil(maxSeen, page.NextURL != ""))
+		if at := un.listed(maxSeen, since); !at.IsZero() {
+			var top map[string]time.Time
+			if !maxSeen.IsZero() {
+				top = orphansUntil(maxSeen, page.NextURL != "")
+			}
+			etag, at := legCursor(firstETag, n, page.NextURL, at, un.hold(relist, page.NextURL))
+			m.commitFetchCursor(ctx, project.ID, "comments", etag, at, hold, page.NextURL == "", un.cursor(top, page.NextURL))
 			m.noteAdvanced(project.ID, since, at)
 		}
 		if page.NextURL == "" {
@@ -716,7 +753,9 @@ func legETag(first string, n int, next string) string {
 // run after the flagging one lists the entities from relist on once — the
 // cost of the rule — and saves the cursor as before. The listing is
 // ascending by updated_at, so relist is never below the since the run asked
-// with, and the cursor of an earlier page is never above it.
+// with, and the cursor of an earlier page is never above it — unless an earlier
+// run passed an entity it could not take in (unwritten), which the last page
+// turns back to.
 func legCursor(first string, n int, next string, maxSeen, relist time.Time) (string, time.Time) {
 	if relist.IsZero() {
 		return legETag(first, n, next), maxSeen
@@ -768,13 +807,100 @@ type orphanHolds struct {
 // comment page and carried in every later cursor commit — in a bounded
 // catch-up of 1000 pages of 100 orphans 0.9 MB of JSON, about 240 MB of WAL
 // and 20–28 s of database time per run.
-func orphansUntil(maxSeen time.Time, more bool) json.RawMessage {
+func orphansUntil(maxSeen time.Time, more bool) map[string]time.Time {
 	until := maxSeen.UTC()
 	if more {
 		until = until.Add(-time.Nanosecond)
 	}
-	b, _ := json.Marshal(map[string]time.Time{"orphans_until": until})
+	return map[string]time.Time{"orphans_until": until}
+}
+
+// unwritten is a leg's account of the entities the pull could not take in: at,
+// the earliest forge stamp among them, zero for none. The next listing of the
+// leg starts there, so they are tried again until they are written — once this
+// one is read to its end. Before that at stands in the cursor beside the legs,
+// and since goes on: held at the entity from its page on, a listing longer than
+// one run reads (maxPagesPerLeg, the run's deadline) would start there in every
+// run and never end. unnamed is at of those without a number or id alone: the
+// runs that read the rest of the listing do not push either (canPush).
+type unwritten struct {
+	leg         string
+	at, unnamed time.Time
+}
+
+func (u *unwritten) note(refused []refusedEntity) {
+	for _, r := range refused {
+		if u.at = relistAt(u.at, r.at); r.id <= 0 {
+			u.unnamed = relistAt(u.unnamed, r.at)
+		}
+	}
+}
+
+// listed is how far the leg has read: maxSeen, the newest stamp it saw, or since,
+// where it began, when it saw none and has at to turn back to. The forge can have
+// lost everything behind since, and with no cursor saved the leg would begin
+// there for good.
+func (u *unwritten) listed(maxSeen, since time.Time) time.Time {
+	if maxSeen.IsZero() && !u.at.IsZero() {
+		return since
+	}
+	return maxSeen
+}
+
+// later is the later of two stamps.
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// hold is the stamp the cursor saved after a page goes no further than: relist,
+// and on the last page at.
+func (u *unwritten) hold(relist time.Time, next string) time.Time {
+	if next == "" {
+		return relistAt(relist, u.at)
+	}
+	return relist
+}
+
+// cursor is top with at and unnamed while the listing goes on, and with neither
+// after its last page: since holds at then.
+func (u *unwritten) cursor(top map[string]time.Time, next string) json.RawMessage {
+	for key, at := range map[string]time.Time{"unwritten_" + u.leg: u.at, "unnamed_" + u.leg: u.unnamed} {
+		if at.IsZero() {
+			continue
+		}
+		if top == nil {
+			top = map[string]time.Time{}
+		}
+		if top[key] = at.UTC(); next == "" {
+			top[key] = time.Time{}
+		}
+	}
+	if top == nil {
+		return nil
+	}
+	b, _ := json.Marshal(top)
 	return b
+}
+
+// withoutRefusedParent takes the comments on an issue this run could not take in
+// out of orphans and into un: they come with the issue. Which issues these are is
+// not known where an earlier run passed them and its listing still goes on
+// (earlier), nor of an entry without a number it could read: then each comment
+// may be on one.
+func (m *SyncManager) withoutRefusedParent(projectID string, un *unwritten, earlier bool, orphans []orphanComment) []orphanComment {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[projectID]
+	return slices.DeleteFunc(orphans, func(c orphanComment) bool {
+		of := earlier || st != nil && (st.refusedIssues[c.parent] || st.refusedIssues[0])
+		if of {
+			un.at = relistAt(un.at, c.at)
+		}
+		return of
+	})
 }
 
 // holdOrphans answers the earliest stamp of the orphan comments the leg
@@ -853,28 +979,121 @@ func maxCommentUpdated(page CommentPage) time.Time {
 
 // applyPage streams one page to the Pull-APPLY hook (I-G). On I-F (nil hook) it is
 // a no-op — the page is fetched and counted, nothing is written. dryRun also skips
-// apply (fetch-only preview).
-func (m *SyncManager) applyPage(ctx context.Context, project store.ProjectRow, dryRun bool, page IssuePage) (ApplyResult, error) {
+// apply (fetch-only preview). before is where the listing stood before the page
+// (addUnread).
+func (m *SyncManager) applyPage(ctx context.Context, project store.ProjectRow, dryRun bool, page IssuePage, before time.Time) (ApplyResult, error) {
 	if m.applyIssues == nil || dryRun {
 		return ApplyResult{}, nil
 	}
 	res, err := m.applyIssues(ctx, project, page.Issues)
+	err = m.addUnread(ctx, project.ID, entityKindIssue, page.Unread, before, &res, err)
 	m.addApplied(project.ID, res) // a failed page's committed writes count too (issue #509)
 	return res, err
+}
+
+// addUnread adds the entries of a page the client could not read to what its
+// apply did, err of the apply first. One that is mapped goes behind the push
+// gate, as an entity whose new version the database refuses does
+// (Applier.holdRefused): a local change would be pushed over a version nobody
+// has seen. An entry without a number can be any of them: the run does not push
+// (canPush). An entry without a stamp stands where the listing was before its
+// page, at the start of all when it had none.
+func (m *SyncManager) addUnread(ctx context.Context, projectID, kind string, unread []refusedEntity, before time.Time, res *ApplyResult, err error) error {
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for i, r := range unread {
+		if r.at.IsZero() {
+			unread[i].at = before
+			if before.IsZero() {
+				unread[i].at = time.Unix(0, 0)
+			}
+		}
+		if r.id > 0 { // 0 is a local draft's
+			ids = append(ids, r.id)
+		}
+	}
+	maps, err := store.GetSyncMapsByForge(ctx, m.pool, projectID, kind, ids)
+	if err != nil {
+		return err
+	}
+	for _, r := range unread {
+		if sm, mapped := maps[r.id]; mapped {
+			if err := store.GateSyncMap(ctx, m.pool, sm.BlockID, "", &r.at); err != nil {
+				return err
+			}
+		}
+	}
+	res.refused = append(res.refused, unread...)
+	return nil
 }
 
 // addApplied adds what an apply of a page did to the run's status — also
 // for a page that failed midway: the issues before the failure committed
 // (each applies in its own transaction), and a failed run's status names
-// them, its skips included (issue #509).
+// them, its skips included (issue #509). The entities it could not take in are
+// named in one line a page.
 func (m *SyncManager) addApplied(projectID string, res ApplyResult) {
+	names := make([]string, len(res.refused))
+	for i, r := range res.refused {
+		names[i] = r.String()
+	}
 	m.mu.Lock()
 	if st := m.runs[projectID]; st != nil {
 		st.Applied += res.Applied
 		st.Conflicts += res.Conflicts
 		st.PullSkipped += res.Skipped
+		st.PullFailed += len(names)
+		if st.firstRefused == "" && len(names) > 0 {
+			st.firstRefused = names[0]
+		}
+		for _, r := range res.refused {
+			st.nameless = st.nameless || r.id <= 0
+			if r.kind == entityKindIssue {
+				if st.refusedIssues == nil {
+					st.refusedIssues = map[int64]bool{}
+				}
+				st.refusedIssues[r.id] = true
+			}
+		}
 	}
 	m.mu.Unlock()
+	if len(names) > 0 {
+		slog.Warn("forge: the pull could not take in some of a page's entities; the others were pulled, and every sync tries these again",
+			"project", projectID, "entities", names, "first_error", res.refused[0].err)
+	}
+}
+
+// canPush says whether a run of project pushes: where that is wired and
+// switched on, and every entity the pull could not take in is known, in this run
+// and in the earlier ones of a listing it goes on with (unwritten.unnamed), so
+// that the push leaves it alone (addUnread).
+func (m *SyncManager) canPush(project store.ProjectRow) bool {
+	cur := decodeCursor(project.SyncCursor)
+	if m.push == nil || !project.PushEnabled || !cur.UnnamedIssues.IsZero() || !cur.UnnamedComments.IsZero() {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[project.ID]
+	return st == nil || !st.nameless
+}
+
+// refusedText is the run's last_error for the entities the pull could not take
+// in, "" for none. earlier says that the run went on with a listing an earlier
+// one left at such an entity (unwritten), which it did not see itself.
+func (m *SyncManager) refusedText(projectID string, earlier bool) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[projectID]
+	if st == nil || st.PullFailed == 0 {
+		if earlier {
+			return "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again"
+		}
+		return ""
+	}
+	return fmt.Sprintf("forge: the pull could not take in %d of the forge's issues and comments, the first: %s; the others were pulled, and every sync tries these again (the log names them with the reason)", st.PullFailed, st.firstRefused)
 }
 
 // noteAdvanced records that a leg saved a fetch cursor at past since, the
@@ -1027,13 +1246,13 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		return
 	}
 	dbStatus := "done"
-	if aborted {
+	if aborted || errMsg != "" {
 		dbStatus = "error"
 	}
 	stats, _ := json.Marshal(map[string]int{
 		"fetched": statsSnapshot.Fetched, "prs_skipped": statsSnapshot.PRsSkipped,
 		"pages": statsSnapshot.Pages, "applied": statsSnapshot.Applied,
-		"pushed": statsSnapshot.Pushed, "push_skipped": statsSnapshot.PushSkipped, "pull_skipped": statsSnapshot.PullSkipped, "conflicts": statsSnapshot.Conflicts,
+		"pushed": statsSnapshot.Pushed, "push_skipped": statsSnapshot.PushSkipped, "pull_skipped": statsSnapshot.PullSkipped, "pull_failed": statsSnapshot.PullFailed, "conflicts": statsSnapshot.Conflicts,
 	})
 	_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 }
@@ -1211,6 +1430,13 @@ type cursor struct {
 	// commit replaces a leg's object, theirs survives it.
 	Holds        map[string]*holdJSON `json:"holds,omitempty"`
 	OrphansUntil time.Time            `json:"orphans_until,omitzero"`
+	// UnwrittenIssues and UnwrittenComments are what each leg could not take in
+	// of a listing that still goes on, and the Unnamed ones what of it had no
+	// number (unwritten).
+	UnwrittenIssues   time.Time `json:"unwritten_issues,omitzero"`
+	UnwrittenComments time.Time `json:"unwritten_comments,omitzero"`
+	UnnamedIssues     time.Time `json:"unnamed_issues,omitzero"`
+	UnnamedComments   time.Time `json:"unnamed_comments,omitzero"`
 }
 
 // legCursorJSON is one leg's cursor: the ETag and since the next run asks

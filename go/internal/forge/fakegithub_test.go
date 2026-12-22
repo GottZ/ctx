@@ -70,6 +70,7 @@ type fakeGitHub struct {
 	pagesServed atomic.Int64          // issue-listing requests served
 	auths       []string              // the Authorization header of every request, in order
 	moved       map[int64]string      // removed issues a PATCH is redirected for (301), by number
+	entry       func(map[string]any)  // changes an entry of a listing before it is served (setEntry)
 }
 
 // fakeStampAnswer is what a write's answer carries as updated_at.
@@ -149,6 +150,14 @@ func (f *fakeGitHub) repo() RepoRef { return RepoRef{Owner: "o", Repo: "r", APIB
 // client is the production GitHub client pointed at the fake; it reaches no
 // other host (see fakeGitHub).
 func (f *fakeGitHub) client() *githubClient { return &githubClient{http: f.http} }
+
+// setEntry installs what changes the entries of both listings as they are
+// served: a forge whose JSON is not GitHub's. nil serves them as they are.
+func (f *fakeGitHub) setEntry(change func(map[string]any)) {
+	f.mu.Lock()
+	f.entry = change
+	f.mu.Unlock()
+}
 
 // setStampAnswer sets what the answers of the writes from now on carry as
 // updated_at.
@@ -450,17 +459,22 @@ func (f *fakeGitHub) serveCommentListing(w http.ResponseWriter, r *http.Request)
 			"issue_url": f.srv.URL + "/repos/o/r/issues/" + strconv.FormatInt(c.Issue, 10),
 		})
 	}
-	body, _ := json.Marshal(items)
-	f.writeListing(w, r, body)
+	f.writeListing(w, r, items)
 }
 
 // writeListing writes a listing's body; with etags it carries an ETag
 // derived from the body, and a matching If-None-Match is answered 304, as
 // GitHub answers both listings.
-func (f *fakeGitHub) writeListing(w http.ResponseWriter, r *http.Request, body []byte) {
+func (f *fakeGitHub) writeListing(w http.ResponseWriter, r *http.Request, items []map[string]any) {
 	f.mu.Lock()
-	etags := f.etags
+	etags, entry := f.etags, f.entry
 	f.mu.Unlock()
+	if entry != nil {
+		for _, it := range items {
+			entry(it)
+		}
+	}
+	body, _ := json.Marshal(items)
 	if etags {
 		sum := sha256.Sum256(body)
 		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
@@ -722,6 +736,5 @@ func (f *fakeGitHub) serveListing(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
-	body, _ := json.Marshal(items)
-	f.writeListing(w, r, body)
+	f.writeListing(w, r, items)
 }

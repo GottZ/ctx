@@ -5,7 +5,11 @@
 package forge
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +26,7 @@ import (
 // of to a hand-kept copy of the mapping. When it goes red: add the new field to
 // BOTH *IssueBase mappings and to the projection tests below, then bump want.
 func TestProjection_IssueFieldCount(t *testing.T) {
-	const want = 7 // title, body, state, labels, assignees, milestone, truncated_fields
+	const want = 8 // title, body, state, labels, assignees, milestone, truncated_fields, body_cut (not hashed)
 	if got := reflect.TypeOf(issueProjection{}).NumField(); got != want {
 		t.Fatalf("issueProjection has %d fields, want %d — mirror the new field in "+
 			"ForgeIssueBase AND CtxIssueBase before bumping this pin", got, want)
@@ -47,6 +51,44 @@ func TestProjection_CutFields(t *testing.T) {
 	b := &store.Block{Title: "#5 T", Content: "B", Metadata: map[string]any{"forge_state": "open", "labels": []any{"l"}, "truncated_fields": []any{"labels"}}}
 	if _, got := CtxIssueBase(b, nil, false); got != cut {
 		t.Error("the block's projection of a cut list is not the forge's")
+	}
+}
+
+// TestProjection_BodyCut: the snapshots of a body that fills the cap say whether
+// it is cut, on both sides alike and for issue and comment, those of a shorter
+// one nothing, and the hash is the same in every case.
+func TestProjection_BodyCut(t *testing.T) {
+	full := strings.Repeat("b", store.MaxForgeBodyBytes)
+	for _, c := range []struct {
+		body string
+		cut  bool
+		note string
+	}{{full + "more", true, `"body_cut":true`}, {full, false, `"body_cut":false`}, {"short", false, ""}} {
+		capped, _ := store.CapForgeBody(c.body)
+		b := &store.Block{Title: "#5 T", Content: capped, Metadata: map[string]any{"forge_state": "open", "truncated": c.cut}}
+		bare := func(p any) string {
+			raw, _ := json.Marshal(p)
+			sum := sha256.Sum256(raw)
+			return hex.EncodeToString(sum[:])
+		}
+		issue, issueH, _, _ := ForgeIssueBase(IssueRemote{Number: 5, Title: "T", Body: c.body, State: "open"})
+		block, blockH := CtxIssueBase(b, nil, false)
+		comment, commentH, _, _ := ForgeCommentBase(c.body)
+		reply, replyH := CtxCommentBase(b)
+		if string(issue) != string(block) || string(comment) != string(reply) {
+			t.Errorf("a body of %d bytes: the two sides' snapshots differ", len(c.body))
+		}
+		for _, fields := range [][]byte{issue, comment} {
+			if has := strings.Contains(string(fields), "body_cut"); has != (c.note != "") || !strings.Contains(string(fields), c.note) {
+				t.Errorf("a body of %d bytes: the snapshot carries no %q or more", len(c.body), c.note)
+			}
+		}
+		if want := bare(issueProjection{Title: "T", Body: capped, State: "open", Labels: []string{}, Assignees: []string{}}); issueH != want || blockH != want {
+			t.Errorf("a body of %d bytes: the note is in the issue's hash", len(c.body))
+		}
+		if want := bare(commentProjection{Body: capped}); commentH != want || replyH != want {
+			t.Errorf("a body of %d bytes: the note is in the comment's hash", len(c.body))
+		}
 	}
 }
 

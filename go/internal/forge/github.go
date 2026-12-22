@@ -421,7 +421,7 @@ func (c *githubClient) fetchIssues(ctx context.Context, url, etag string) (Issue
 	if err != nil {
 		return IssuePage{}, fmt.Errorf("forge: read issues body: %w", err)
 	}
-	var items []ghIssue
+	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return IssuePage{}, fmt.Errorf("forge: decode issues: %w", err)
 	}
@@ -435,7 +435,17 @@ func (c *githubClient) fetchIssues(ctx context.Context, url, etag string) (Issue
 		NextURL: next,
 		Issues:  make([]IssueRemote, 0, len(items)),
 	}
-	for _, it := range items {
+	for _, item := range items {
+		var it ghIssue
+		if err := json.Unmarshal(item, &it); err != nil {
+			unread, pr := unreadEntry(item, entityKindIssue, "number", page.Listed, err)
+			if pr {
+				page.PRsSkipped++
+				continue
+			}
+			page.Unread = append(page.Unread, unread)
+			continue
+		}
 		if it.UpdatedAt.After(page.Listed) {
 			page.Listed = it.UpdatedAt
 		}
@@ -446,6 +456,29 @@ func (c *githubClient) fetchIssues(ctx context.Context, url, etag string) (Issue
 		page.Issues = append(page.Issues, projectIssue(it))
 	}
 	return page, nil
+}
+
+// unreadEntry is what can be told of a listing's entry the client cannot read,
+// for err: its number or id under key, and its stamp — or, without one it can
+// read, the newest listed before it on the page, zero for none: the listing is
+// ascending, so the next one that begins there carries the entry again. pr says
+// that it is a pull request, which the listing would drop: the field that marks
+// one holds an object. The error, which goes to the log, names the field and
+// nothing of what it holds.
+func unreadEntry(item json.RawMessage, kind, key string, before time.Time, err error) (r refusedEntity, pr bool) {
+	r = refusedEntity{kind: kind, at: before, err: fmt.Errorf("forge: unreadable entry of the listing: %T", err)}
+	var form *json.UnmarshalTypeError
+	if errors.As(err, &form) {
+		r.err = fmt.Errorf("forge: unreadable entry of the listing: %q is no %s", form.Field, form.Type)
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(item, &fields)
+	_ = json.Unmarshal(fields[key], &r.id)
+	var at time.Time
+	if json.Unmarshal(fields["updated_at"], &at) == nil && !at.IsZero() {
+		r.at = at
+	}
+	return r, strings.HasPrefix(string(fields["pull_request"]), "{")
 }
 
 func projectIssue(it ghIssue) IssueRemote {
@@ -501,7 +534,7 @@ func (c *githubClient) fetchComments(ctx context.Context, url, etag string) (Com
 	if err != nil {
 		return CommentPage{}, fmt.Errorf("forge: read comments body: %w", err)
 	}
-	var items []ghComment
+	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return CommentPage{}, fmt.Errorf("forge: decode comments: %w", err)
 	}
@@ -514,7 +547,15 @@ func (c *githubClient) fetchComments(ctx context.Context, url, etag string) (Com
 		NextURL:  next,
 		Comments: make([]CommentRemote, 0, len(items)),
 	}
-	for _, it := range items {
+	var listed time.Time
+	for _, item := range items {
+		var it ghComment
+		if err := json.Unmarshal(item, &it); err != nil {
+			unread, _ := unreadEntry(item, entityKindComment, "id", listed, err)
+			page.Unread = append(page.Unread, unread)
+			continue
+		}
+		listed = it.UpdatedAt
 		page.Comments = append(page.Comments, CommentRemote{
 			ID:          it.ID,
 			IssueNumber: issueNumberFromURL(it.IssueURL),
