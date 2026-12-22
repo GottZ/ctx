@@ -343,7 +343,7 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	}
 	// The request's key, the first lock of the caller's transaction (issue
 	// #555, holdRequestKey; issueTx and the forge's apply open it for this).
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, f.Scope); err != nil {
 		return nil, err
 	}
 	seq, title, err := nextLocalSeq(ctx, tx, numbering{

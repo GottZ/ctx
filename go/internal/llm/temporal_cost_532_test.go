@@ -14,10 +14,7 @@ import (
 // day keywords with a part of the day and beside weekdays; greetings and
 // parts of the day in a noun phrase; pairs of participle clauses; the
 // imperatives of a request.
-var shapes532 = []struct {
-	name  string
-	build func(n int) string
-}{
+var shapes532 = []costShape{
 	{"wh-ellipsis", func(n int) string { return wholeUnits("was war am Montag, was am Dienstag, ", n) }},
 	{"wh-ellipsis-und", func(n int) string { return wholeUnits("was haben wir am Montag gemacht und was am Dienstag ", n) }},
 	{"but", func(n int) string { return wholeUnits("it crashed on Monday but it will run on Tuesday ", n) }},
@@ -52,11 +49,24 @@ var shapes532 = []struct {
 // bounds of TestRules_CostIsLinearInTheQuestion: at most eight steps per
 // byte, and at 10 KB at most twelve times the count at 1 KB.
 func TestRules_CostIsLinearInTheShapesOfIssue532(t *testing.T) {
+	checkLinearCost(t, shapes532)
+}
+
+// costShape is a long question built from one form the rules read.
+type costShape struct {
+	name  string
+	build func(n int) string
+}
+
+// checkLinearCost holds the rules to the bounds of
+// TestRules_CostIsLinearInTheShapesOfIssue532 on each of shapes.
+func checkLinearCost(t *testing.T, shapes []costShape) {
+	t.Helper()
 	steps := 0
 	ruleScanHook = func(n int) { steps += n }
 	t.Cleanup(func() { ruleScanHook = nil })
 	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	for _, sh := range shapes532 {
+	for _, sh := range shapes {
 		counts := map[int]int{}
 		for _, kb := range []int{1, 5, 10} {
 			q := sh.build(kb * 1024)

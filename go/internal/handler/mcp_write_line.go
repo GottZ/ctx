@@ -82,18 +82,15 @@ func noteToolStatement(ctx context.Context, err error) {
 
 // noteToolStaged records that the call's write is a staged card (a
 // confirm_writes key): the block itself is untouched. err is the card's
-// write; labeled says whether it ran in a labeled bracket.
-func noteToolStaged(ctx context.Context, err error, labeled bool) {
+// write, which runs in a labeled bracket (store.StagePendingWrite,
+// stageWithIntent).
+func noteToolStaged(ctx context.Context, err error) {
 	tw := toolWriteOf(ctx)
 	if tw == nil {
 		return
 	}
 	tw.staged = true
-	if labeled {
-		noteToolWrite(ctx, err)
-		return
-	}
-	noteToolStatement(ctx, err)
+	noteToolWrite(ctx, err)
 }
 
 func noteToolOutcome(ctx context.Context, err error, failed func(error) string) {

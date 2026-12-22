@@ -124,7 +124,7 @@ func TestPendingWriteChunkLifecycleLeavesTheAuthTablesAlone(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StagePendingWrite(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "chunk-maker", time.Minute); err != nil {
+	if _, err := store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "chunk-maker", time.Minute); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	rows, err := pool.Query(ctx, `SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
@@ -235,7 +235,7 @@ func TestPendingWriteStageAndTenantPruneAreOrdered(t *testing.T) {
 		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.StagePendingWrite(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "held", time.Minute); err != nil {
+		if _, err := store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "held", time.Minute); err != nil {
 			t.Fatalf("stage: %v", err)
 		}
 		done := make(chan struct{})
@@ -434,7 +434,7 @@ func TestPendingWriteRearmAndConsumeBesideTheTenantPrune(t *testing.T) {
 		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.StagePendingWrite(ctx, tx, key, "private", "store", "mcp", payload, "rearm-tx", 2*time.Hour); err != nil {
+		if _, err := store.StagePendingWriteTx(ctx, tx, key, "private", "store", "mcp", payload, "rearm-tx", 2*time.Hour); err != nil {
 			t.Fatalf("re-arm: %v", err)
 		}
 		pruneDone := make(chan struct{})
@@ -565,10 +565,10 @@ func TestPendingWriteNoStageOutlivesItsPrunedKey(t *testing.T) {
 				return err
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
-			if err := store.ReserveWriteIntents(ctx, tx, store.WriteBudget{APIKeyID: key, Limit: 1000}, 1); err != nil {
+			if _, err := store.StagePendingWriteTx(ctx, tx, key, "private", "store_batch", "mcp", payload, "open", 2*time.Hour); err != nil {
 				return err
 			}
-			if _, err := store.StagePendingWrite(ctx, tx, key, "private", "store_batch", "mcp", payload, "open", 2*time.Hour); err != nil {
+			if err := store.ReserveWriteIntents(ctx, tx, store.WriteBudget{APIKeyID: key, Limit: 1000}, 1); err != nil {
 				return err
 			}
 			return tx.Commit(ctx)
