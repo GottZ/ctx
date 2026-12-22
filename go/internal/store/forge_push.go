@@ -185,11 +185,13 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID,
 			// Comment-title cascade — ONE UPDATE over all comments of this issue. Comment
 			// base_hash is title-INDEPENDENT (projection {body}, §3.6), so only the titles
 			// cascade; the "defensiv base rewrite" of §4.5.2 is a no-op for comments by
-			// construction (the issue's own base was rewritten above).
+			// construction (the issue's own base was rewritten above). A comment
+			// moved out of the issue's scope is not the project's to write.
 			cascaded, err := renamedBlockIDs(ctx, tx, `
 			UPDATE context_blocks
 			   SET title = regexp_replace(title, '^#L?\d+', $2), updated_at = now()
-			 WHERE parent_id = $1::uuid AND type_name = 'comment'
+			 WHERE id = ANY(ARRAY(SELECT c.id FROM context_blocks c JOIN context_blocks i ON i.id = c.parent_id AND i.scope = c.scope
+			                       WHERE c.parent_id = $1::uuid AND c.type_name = 'comment' ORDER BY c.id FOR NO KEY UPDATE OF c))
 			RETURNING id::text, old.title IS DISTINCT FROM new.title`, blockID, newPrefix)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create comment cascade: %w", err)

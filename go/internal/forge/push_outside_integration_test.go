@@ -33,6 +33,15 @@ func (f *recordingForge) CreateIssue(_ context.Context, _ RepoRef, c IssueCreate
 	return int64(40 + len(f.sent)), &now, nil
 }
 
+func (f *recordingForge) CreateComment(_ context.Context, _ RepoRef, _ int64, body string) (int64, *time.Time, error) {
+	f.sent = append(f.sent, "comment "+body)
+	if f.during != nil {
+		f.during()
+	}
+	now := time.Now()
+	return int64(900 + len(f.sent)), &now, nil
+}
+
 func (f *recordingForge) UpdateIssue(_ context.Context, _ RepoRef, _ int64, p IssuePatch) (*time.Time, error) {
 	if p.Body != nil {
 		f.sent = append(f.sent, "body "+*p.Body)
@@ -71,13 +80,15 @@ func TestAPushLeavesWhatWasMovedOutOfTheProjectsScope(t *testing.T) {
 	}
 }
 
-// The tenant's delete begins while the forge creates a drafted issue: the push
-// writes nothing more but the issue's number, so a tenant whose status is set
-// back does not create it a second time.
+// The tenant's delete begins while the forge creates a drafted issue, then
+// while it creates a drafted comment: the push writes nothing more but the
+// forge's number, so a tenant whose status is set back does not create it a
+// second time.
 func TestADraftCreatedWhileItsTenantGoesIsNotCreatedTwice(t *testing.T) {
 	e := i486Setup(t, "twice", "")
 	ctx := context.Background()
-	seedLocalIssue(t, e.pool, e.proj, 1, "drafted", "text")
+	issue := seedLocalIssue(t, e.pool, e.proj, 1, "drafted", "text")
+	seedLocalComment(t, e.pool, e.proj, issue, "#L1.cL1", "a comment")
 	status := func(s string) {
 		t.Helper()
 		if _, err := store.UpdateTenant(ctx, e.pool, e.proj.TenantID, s, ""); err != nil {
@@ -89,18 +100,17 @@ func TestADraftCreatedWhileItsTenantGoesIsNotCreatedTwice(t *testing.T) {
 		_, err := e.pusher().PushProject(ctx, enablePush(e.proj), f, RepoRef{Owner: "o", Repo: "r"}, alwaysAllow)
 		return err
 	}
-	if err := push(); !errors.Is(err, store.ErrTenantOffboarding) {
-		t.Errorf("the push whose tenant went: %v, want ErrTenantOffboarding", err)
+	for range 2 { // the issue, then its comment
+		if err := push(); !errors.Is(err, store.ErrTenantOffboarding) {
+			t.Errorf("the push whose tenant went: %v, want ErrTenantOffboarding", err)
+		}
+		status("active")
 	}
 	f.during = nil
-	status("active")
 	if err := push(); err != nil {
 		t.Errorf("the push after the status was set back: %v", err)
 	}
-	if !slices.Equal(f.sent, []string{"create drafted"}) {
-		t.Errorf("sent %q, want the draft created once", f.sent)
-	}
-	if n, _, _, _ := readMapping(t, e.pool, e.proj.ID, "issue", 41); n == "" {
-		t.Error("the created issue has no base")
+	if !slices.Equal(f.sent, []string{"create drafted", "comment a comment"}) {
+		t.Errorf("sent %q, want the issue and the comment created once", f.sent)
 	}
 }

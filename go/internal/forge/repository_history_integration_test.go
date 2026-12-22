@@ -365,7 +365,8 @@ func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
 		{"keep at the same repository first", false, [][2]string{step(a, "keep"), step(b, "new"), {run}, step(a, "new"), {run}}, false},
 		{"no record yet", true, [][2]string{step(b, "new"), {run}, step(a, "new"), {run}}, true},
 		{"no record yet, asked first", true, [][2]string{step(b, ""), {"stops"}, step(b, "new"), {run}, step(a, "new"), {run}}, true},
-		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {run}}, false},
+		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {run}}, true},
+		{"no record yet, back without a word", true, [][2]string{step(b, ""), {"stops"}, step(a, ""), {run}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newHistoryEnv(t, "histways")
@@ -592,7 +593,7 @@ func TestForgeHistoryOfAFirstSyncTheForgeFails(t *testing.T) {
 	}
 	e.a.failRepository(http.StatusBadGateway)
 	pages := e.a.pagesServed.Load()
-	if st := syncRow(t, e.m, e.row(t)); !st.BackoffSet || e.a.pagesServed.Load() != pages || decodeCursor(e.row(t).SyncCursor).Repository != nil {
+	if st := syncRow(t, e.m, e.row(t)); !st.BackoffSet || st.LastError != errRepositoryUnanswered.msg || e.a.pagesServed.Load() != pages || decodeCursor(e.row(t).SyncCursor).Repository != nil {
 		t.Errorf("first sync with a failing forge: %q, backoff %v, %d listings, cursor %s — want it ended before the listing and nothing recorded",
 			st.LastError, st.BackoffSet, e.a.pagesServed.Load()-pages, e.row(t).SyncCursor)
 	}

@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -21,18 +23,24 @@ import (
 // same issues under a new identity.
 var errOtherRepository = &configError{"forge: forge names another repository than the one this project's issues were synced with; nothing is pulled or pushed: " +
 	"set forge again with PATCH /api/project/{id} and forge_history \"new\" (another repository, one created again under the old name, or one this project synced with before: start at its first issue, the blocks synced so far stay as they are) " +
-	"or \"keep\" (the same issues under the same numbers, after an import)"}
+	"or \"keep\" (the same issues under the same numbers, after an import); the forge it was synced with, set again without forge_history, goes on"}
 
-// errRepositoryUnknown ends a run whose forge did not answer for the
-// repository, where there is one to compare it with.
-var errRepositoryUnknown = &configError{"forge: the forge did not say which repository forge names now (GET /repos/{owner}/{repo}); nothing is pulled or pushed, and the next sync asks again: " +
-	"where the forge never says it, set forge again with PATCH /api/project/{id} and forge_history \"keep\" (the issues synced so far are its issues) or \"new\" (another repository)"}
+// errRepositoryUnknown ends a run whose forge answers without a repository,
+// where there is one to compare it with; errRepositoryUnanswered one whose
+// forge failed to answer.
+var (
+	errRepositoryUnknown = &configError{"forge: the forge does not say which repository forge names now (GET /repos/{owner}/{repo}); nothing is pulled or pushed, and the next sync asks again: " +
+		"where the forge never says it, set forge again with PATCH /api/project/{id} and forge_history \"keep\" (the issues synced so far are its issues) or \"new\" (another repository)"}
+	errRepositoryUnanswered = &configError{"forge: the forge failed to say which repository forge names (GET /repos/{owner}/{repo}); nothing is pulled or pushed, and the next sync asks again"}
+)
 
 // RepositoryID is the identity GitHub gives a repository: its number and the
 // time it was created, which a rename, a transfer and a move of the whole
 // server to another host leave as they are. The number alone is not enough
 // between two servers, whose first repositories are both number 1. An answer
-// without one of the two gives none.
+// without one of the two gives none, and one that is no repository is
+// errNoRepository. A restored copy of a server gives its repositories the
+// identities of the original.
 func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, error) {
 	resp, err := c.do(ctx, fmt.Sprintf("%s/repos/%s/%s", apiBase(repo), url.PathEscape(repo.Owner), url.PathEscape(repo.Repo)), "")
 	if err != nil {
@@ -43,8 +51,16 @@ func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, 
 		ID        int64     `json:"id"`
 		CreatedAt time.Time `json:"created_at"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return "", withoutURL("forge: decode repository", err)
+	// The body first, then what it says: a connection that breaks is no answer.
+	var body json.RawMessage
+	var syntax *json.SyntaxError
+	if err := json.NewDecoder(resp.Body).Decode(&body); errors.Is(err, io.EOF) || errors.As(err, &syntax) {
+		return "", errNoRepository
+	} else if err != nil {
+		return "", withoutURL("forge: read repository", err)
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return "", errNoRepository
 	}
 	if r.ID <= 0 || r.CreatedAt.IsZero() {
 		return "", nil
@@ -58,33 +74,43 @@ func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, 
 // something to compare, that ends the run: nothing says that the repository is
 // still that one. Every other failure ends it either way — the forge is down,
 // limits the rate or redirects, and an identity left out for that would let a
-// repository that takes the name pass as this one later. A rate limit and a
-// failure with a text of its own keep theirs.
+// repository that takes the name pass as this one later. last_error says which
+// of the two it was; a rate limit and a failure with a text of its own keep
+// theirs.
 func repositoryID(ctx context.Context, client Forge, repo RepoRef, projectID string, compare bool) (string, error) {
 	id, err := client.RepositoryID(ctx, repo)
-	if err == nil || ctx.Err() != nil || !compare && !servesNoIdentity(err) {
+	if err == nil || ctx.Err() != nil {
 		return id, err
 	}
-	if compare {
-		slog.Warn("forge: the repository's identity cannot be read; the sync ends before it pulls or pushes", "project", projectID, "error", err)
-		var limited *RateLimitError
-		var said *configError
-		if !errors.As(err, &limited) && !errors.As(err, &said) {
-			err = errRepositoryUnknown
-		}
-		return "", err
+	none := servesNoIdentity(err)
+	if none && !compare {
+		slog.Warn("forge: the repository's identity is unknown; the next sync asks again", "project", projectID, "error", err)
+		return "", nil
 	}
-	slog.Warn("forge: the repository's identity is unknown; the next sync asks again", "project", projectID, "error", err)
-	return "", nil
+	slog.Warn("forge: the repository's identity cannot be read; the sync ends before it pulls or pushes", "project", projectID, "error", err)
+	var limited *RateLimitError
+	var said *configError
+	switch {
+	case errors.As(err, &limited), errors.As(err, &said):
+		return "", err
+	case none:
+		return "", errRepositoryUnknown
+	}
+	return "", errRepositoryUnanswered
 }
 
+// errNoRepository: the forge answered GET /repos/{owner}/{repo} with something
+// that is no repository.
+var errNoRepository = errors.New("forge: the answer is no repository")
+
 // servesNoIdentity: err is the answer of a forge that does not serve the
-// repository: a 4xx, or a body that is no repository.
+// repository: a 4xx that is not about the moment, or a body that is none.
 func servesNoIdentity(err error) bool {
 	var status statusError
-	var syntax *json.SyntaxError
-	var typed *json.UnmarshalTypeError
-	return errors.As(err, &status) && status < 500 || errors.As(err, &syntax) || errors.As(err, &typed)
+	if errors.As(err, &status) {
+		return status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooEarly
+	}
+	return errors.Is(err, errNoRepository)
 }
 
 // repositoryVerdict is what a run does about the repository its target names.

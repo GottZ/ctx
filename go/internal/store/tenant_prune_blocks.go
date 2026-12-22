@@ -27,9 +27,10 @@ const pruneLinksSQL = `DELETE FROM context_dream_links WHERE ctid IN (SELECT cti
 const prunePickSQL = `SELECT id::text FROM context_blocks WHERE scope = ANY($1::text[]) AND scope IN (SELECT ts.scope FROM context_tenant_scopes ts WHERE ts.tenant_id = $3::uuid) LIMIT $2`
 
 // pruneLockSQL locks the picked blocks $3 that still lie in the scopes $1 the
-// tenant $2 owns, in id order: the order of the writers that take several
-// blocks of a scope without its supersedes lock (LockPulledBlock, the
-// embed-exclusion reconcile; issue #619).
+// tenant $2 owns, in id order, as a writer that takes several blocks of a
+// scope without its supersedes lock does (LockPulledBlock, and the mark and the
+// clear pass of the embed-exclusion reconcile; its pass over stale blocks takes
+// them by sensitivity first; issue #619).
 const pruneLockSQL = `SELECT id::text FROM context_blocks WHERE id = ANY($3::uuid[]) AND scope IN ` + pruneOwnedSQL + ` ORDER BY id FOR UPDATE`
 
 // pruneChildrenSQL locks the children of one level of a batch's closure that
@@ -69,9 +70,10 @@ const (
 // tenant's gate but their own tenant's, and take the project row before its
 // mappings: so does this, in a transaction that holds no block. The cascade of
 // a batch held the blocks and took the mappings one by one, and met a stamp
-// reset or a project delete in a deadlock (issue #619). No mapping onto one of
-// the blocks comes after it: a move into one of the scopes names it, and the
-// key step has refused those.
+// reset or a project delete in a deadlock (issue #619). Only a move into one of
+// the scopes makes such a mapping later, and the key step has taken the scopes
+// from every key that named one then; one of a key minted since goes by the
+// cascade.
 func pruneForeignMaps(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
 	return pgxdb.Write(ctx, pool, pgxdb.At("store: prune mappings of other projects"), func(tx pgx.Tx) error {
 		if err := takePruneTurn(ctx, tx); err != nil {
@@ -455,7 +457,10 @@ func pruneClosingRound(ctx context.Context, tx pgx.Tx, tenantID string, scopes, 
 	if len(scopes) == 0 {
 		return 0, nil
 	}
-	left, _, err := pruneBatchTx(ctx, tx, tenantID, scopes, scopes, extra)
+	left, more, err := pruneBatchTx(ctx, tx, tenantID, scopes, scopes, extra)
+	if more && left == 0 {
+		left = 1 // a full batch that went before its lock: not the last round
+	}
 	if err != nil || left > 0 {
 		return left, err
 	}

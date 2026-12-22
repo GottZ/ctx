@@ -65,8 +65,8 @@ func holdProjectWriter(ctx context.Context, tx pgx.Tx, projectID string) error {
 // row and the mappings (LockProjectForCursor, RecordForgeRepository), an
 // issue's block with its mapping or the blocks it names (forge.Applier,
 // forge.Pusher). The tenant's delete takes the same rows in its own order —
-// the blocks as it finds them, their mappings by the cascade, the project at
-// the end —, and without the gate the two met in a deadlock (issue #619). A
+// the blocks, their mappings by the cascade, the project at the end —, and
+// without the gate the two met in a deadlock (issue #619). A
 // sync of a tenant whose delete has begun writes nothing more
 // (ErrTenantOffboarding); one of a suspended tenant ends as it began.
 func HoldProjectTenant(ctx context.Context, tx pgx.Tx, projectID string) error {

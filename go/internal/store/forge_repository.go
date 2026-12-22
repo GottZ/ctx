@@ -218,15 +218,9 @@ func decideForgeHistory(ctx context.Context, tx pgx.Tx, projectID string, forge 
 	if running {
 		return ErrProjectSyncRunning
 	}
-	was, _ := ForgeTargetText(stored)
-	if h == ForgeHistoryNew && built.Target == target && built.Identity() == "" && was != target {
-		// Back at the repository the mappings are of, before any sync elsewhere
-		// and before one had its identity: they stand.
-		return setForgeRepository(ctx, tx, projectID, *built, !synced)
-	}
 	now := ForgeRepository{Target: target}
 	if h == ForgeHistoryNew {
-		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(built, target, was)); err != nil {
+		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(built, target)); err != nil {
 			return err
 		}
 	} else if synced {
@@ -268,17 +262,17 @@ func asideKey(of string) string {
 }
 
 // asideFor is the key of the mappings built against built when a PATCH says
-// "new" about target, where forge named stored before: a later sync of built
-// takes them up again, the next one when the PATCH only leads back to it.
-// Where nothing but the PATCH tells two repositories apart — it sets the forge
-// that stands, the mappings are of it, and no sync has its identity —, no sync
-// could tell that it is back, and none takes them up; nor where nothing tells
-// what they are of.
-func asideFor(built *ForgeRepository, target, stored string) string {
+// "new" about target: a later sync of that repository takes them up again, by
+// its identity. Without one it is known by its target alone, and a sync takes
+// them up by that only where the forge still gives none (RecordForgeRepository).
+// "new" about the very target they are of says that another repository has it,
+// and nothing tells a later sync which of the two it is at: none takes them up;
+// nor where nothing tells what they are of.
+func asideFor(built *ForgeRepository, target string) string {
 	switch {
 	case built.Identity() != "":
 		return asideKey(built.Identity())
-	case built.Target == "", built.Target == target && stored == target:
+	case built.Target == "", built.Target == target:
 		return asideUnknown
 	}
 	return asideKey(built.Target)
