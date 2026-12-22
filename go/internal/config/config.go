@@ -25,6 +25,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -1007,6 +1008,8 @@ type QueryConfig struct {
 	ConfidentThreshold float64        `key:"query.confident_threshold" env:"CTX_CONFIDENT_THRESHOLD" default:"0.008" mut:"hot" tenancy:"tenant-overridable"`
 	PromptVersion      string         `key:"query.prompt_version" env:"CTX_PROMPT_VERSION" default:"v5.2" mut:"hot" tenancy:"tenant-overridable"`
 	Timezone           *time.Location `key:"query.timezone" env:"CTX_TIMEZONE" default:"" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
+	// RateLimitWrite is this scope's value alone. A key's write budget also
+	// counts the rows at its tenant's other scopes: settings.ReadWriteBudget.
 	RateLimitWrite     int            `key:"query.rate_limit_write" env:"CTX_RATE_LIMIT_WRITE" default:"100" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
 	RateLimitRead      int            `key:"query.rate_limit_read" env:"CTX_RATE_LIMIT_READ" default:"0" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
 	// SemanticFloor is the post-fusion confidence gate (E-M6). The 4-Way RRF
@@ -1096,6 +1099,25 @@ type QueryConfig struct {
 	// tenant's OWN questions reach retrieval, and "off" removes a wire call
 	// (the translation; the temporal fallback on the same role stays).
 	Translate string `key:"query.translate" env:"CTX_QUERY_TRANSLATE" default:"auto" mut:"hot" tenancy:"tenant-overridable"`
+	// EfSearch is the hnsw.ef_search of the semantic arm (issue #694): how
+	// many candidates the HNSW graph search keeps while it looks for the
+	// nearest vectors. rrf sets it for the transaction of the ctx_rrf
+	// statement, so a request and a dream candidate search use it and the
+	// pooled connection keeps the session's value.
+	//
+	// 0, the default, sets nothing: the value the connection has applies —
+	// pgvector's own, or the one an operator gave the database or the role
+	// (ALTER DATABASE … SET hnsw.ef_search). The depth a store needs is a
+	// property of its vectors and its graph, so the key carries no number of
+	// its own; docs/operations.md, "Check the search after the confirm", says
+	// what to read before and after a change. V80 keeps a set value inside the
+	// range pgvector takes.
+	//
+	// global-only, unlike the keys above and like guard.ef_search and
+	// cluster.centroid_ef_search: it sets how much of the shared index one
+	// search reads. parse:"strict" for guard.ef_search's reason: a value the
+	// parser cannot read must not run as "not set".
+	EfSearch int `key:"query.ef_search" env:"CTX_QUERY_EF_SEARCH" default:"0" mut:"hot" parse:"strict" tenancy:"global-only"`
 }
 
 // DigestConfig is the LINEAR topic map's remaining knob (plan-cluster-topicmap
@@ -1657,18 +1679,24 @@ type PoolConfig struct {
 	// guard while the row remains invisible to every list and UI.
 }
 
-// BlobWriteLimit resolves the effective /api/blob/store budget of this
-// snapshot: the dedicated pool.blob_rate_limit_write when it is set, otherwise
-// the VALUE of query.rate_limit_write as a fallback ceiling (B2/E1-A, see the
-// field doc). 0 means no limit — reachable only when BOTH keys are 0.
-//
-// Resolution lives here, not in the handler, so the fallback cannot drift
-// between the gate that refuses a request and any later reader of the budget.
-func (c *Config) BlobWriteLimit() int {
-	if c.Pool.BlobRateLimitWrite > 0 {
-		return c.Pool.BlobRateLimitWrite
+// StricterWriteLimit is the stricter of two values of query.rate_limit_write:
+// the lower one, where 0 is no limit and so the laxest.
+func StricterWriteLimit(a, b int) int {
+	if a == 0 || (b != 0 && b < a) {
+		return b
 	}
-	return c.Query.RateLimitWrite
+	return a
+}
+
+// WithWriteLimit is c with query.rate_limit_write at limit from source, for
+// a reader that shows the key beside the others (the settings API). A copy: c
+// is a published generation, which its readers share.
+func (c *Config) WithWriteLimit(limit int, source string) *Config {
+	next := *c
+	next.Query.RateLimitWrite = limit
+	next.sources = maps.Clone(c.sources)
+	next.sources["query.rate_limit_write"] = source
+	return &next
 }
 
 // TenantConfig holds the per-tenant POLICY switches. Two shapes live here and
@@ -2192,7 +2220,8 @@ type RecallCheckConfig struct {
 	// ParkMaxMS bounds the mid-run demand park loop (§4.3, W01-3); beyond it
 	// the run aborts with invalid_reason='demand_deferred'.
 	ParkMaxMS int `key:"recall_check.park_max_ms" env:"CTX_RECALL_CHECK_PARK_MAX_MS" default:"600000" mut:"hot" tenancy:"global-only"`
-	// EfSearch is the ANN-leg hnsw.ef_search; 0 = pgvector default (40).
+	// EfSearch is the ANN-leg hnsw.ef_search; 0 = the depth the search runs
+	// at (query.ef_search, and the connection's value when that is 0 too).
 	// Non-zero enables live tuning probes without a deploy.
 	EfSearch int `key:"recall_check.ef_search" env:"CTX_RECALL_CHECK_EF_SEARCH" default:"0" mut:"hot" tenancy:"global-only"`
 	// Epsilon is the tie tolerance of the distance-based recall definition
@@ -3439,6 +3468,9 @@ func (c *Config) SelectorRRF() rrf.SelectorPolicy {
 		GreyMax:        c.Selector.GreyMax,
 		GreyScanTuples: c.Selector.GreyScanTuples,
 		StatsTTL:       c.Selector.StatsTTL,
+		// #694: the one field of the query group. It holds with the selector
+		// off as well: the depth belongs to the ann arm, not to the dispatch.
+		EfSearch: c.Query.EfSearch,
 	}
 }
 

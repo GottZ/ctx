@@ -132,17 +132,14 @@ func (h *StoreHandler) HandleStore(w http.ResponseWriter, r *http.Request) {
 	// values (mcp.go does the same at its own call site) — reading req.Metadata
 	// again would drop the detector's annotation for a caller that sent none.
 	//
-	// ONE config snapshot for the whole chain — still per tenant, resolved from
-	// the request context (MT 06-C5), so a tenant's own default sensitivity and
-	// its own RateLimitWrite override still apply. What changes is the COUNT:
-	// the two values used to be read at two points (F3 §2.3b precedence for the
-	// default, the limit further down), so a settings Replace in between could
-	// serve them from two generations — the rule context_search.go states for
-	// its own surface, now held here too.
+	// ONE config snapshot for the whole request — per tenant, resolved from
+	// the request context (MT 06-C5), so a tenant's own default sensitivity
+	// applies. The write limit is not in it: the chain reads the key's budget
+	// from the settings rows where it counts against it (requestWriteLimit).
 	snap := h.cfg.SnapshotForRequest(ctx)
 	classifySet := h.classifySet(ctx)
 	res, rej := runStageWriteGates(ctx, h.pool, classifySet, authResult, req,
-		snap.Pool.DefaultBlockSensitivity, snap.Query.RateLimitWrite, reqID)
+		snap.Pool.DefaultBlockSensitivity, h.cfg, reqID)
 	if rej != nil {
 		h.reject(w, ctx, authResult, req, rej)
 		return

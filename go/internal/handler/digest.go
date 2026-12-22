@@ -60,7 +60,12 @@ func (h *DigestHandler) HandleDigest(w http.ResponseWriter, r *http.Request) {
 	// without a bucket while its read-only sibling GET /api/graph/overview has
 	// carried one for waves. 0 = disabled, same convention as everywhere else.
 	// The WRITE budget, deliberately — the read surfaces pass RateLimitRead.
-	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "digest", "digest: rate limit check error", "digest runs", cfg.Query.RateLimitWrite) {
+	limit, err := requestWriteLimit(ctx, h.pool, h.cfg, authResult)
+	if err != nil {
+		writeJSONReject(w, writeLimitReject(ctx, err, reqID))
+		return
+	}
+	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "digest", "digest: rate limit check error", "digest runs", limit) {
 		return
 	}
 

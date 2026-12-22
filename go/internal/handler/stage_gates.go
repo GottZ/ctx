@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -54,7 +55,8 @@ var extraWriteGates []func(req storeRequest) *writeReject
 // credentials detector → scope gate → write rate limit. It reuses the exact
 // direct-path building blocks (blockSizeLimit, storeSensitivity,
 // validateTypeNameAgainstSet, applyWriteDetector, writableBlockScopes,
-// store.CheckRateLimit) so stage and execute can never diverge.
+// requestWriteLimit, store.CheckRateLimit) so stage and execute can never
+// diverge.
 //
 // It started as the STAGED path's copy of that order, while the direct MCP
 // store arm still ran a hand-rolled subset. Gap-C6-a removed the split: the
@@ -71,7 +73,9 @@ var extraWriteGates []func(req storeRequest) *writeReject
 // type or sensitivity input of its own (chat_stage.go), so every gate that reads
 // one of those fields is inert there — inert, not absent.
 //
-// pool is only touched when rateLimitWrite > 0 (nil pool + limit 0 is a valid
+// budget is where the write rate limit is read from (requestWriteLimit); nil
+// skips the limit, for a store batch, which counts its items in its own
+// transaction. pool is only touched for it (nil pool + nil budget is a valid
 // test wiring). set == nil fails closed on an explicit type (never lets an
 // unvalidated name reach the manual-provenance write path).
 //
@@ -84,7 +88,7 @@ func runStageWriteGates(
 	ar *auth.AuthResult,
 	req storeRequest,
 	defaultSens backends.Sensitivity,
-	rateLimitWrite int,
+	budget ConfigStore,
 	reqID string,
 ) (*stageWriteGateResult, *writeReject) {
 	// Required fields.
@@ -137,6 +141,10 @@ func runStageWriteGates(
 
 	// Write rate limit (0 = disabled). Staging COUNTS as write intent: an LLM
 	// stage-storm is exactly the abuse the limit exists for.
+	rateLimitWrite, err := requestWriteLimit(ctx, pool, budget, ar)
+	if err != nil {
+		return nil, writeLimitReject(ctx, err, reqID)
+	}
 	if rateLimitWrite > 0 {
 		writeCount, err := store.CheckRateLimit(ctx, pool, ar.ApiKeyID)
 		if err != nil {
@@ -440,7 +448,8 @@ func reservedCategoryReject(category string) *writeReject {
 // store.ErrProvenanceProtected to a status, so a surface cannot answer the same
 // refusal with 500. Every write surface's failure mapping passes through it,
 // so it also answers a write that lost to concurrent writes (writeConflictReject,
-// issue #547) — before the provenance check, which such a write never reached.
+// issue #547) — before the provenance check, which such a write never reached —
+// and one that would change an issue's milestone (issueMilestoneReject).
 func provenanceRejectOr(err error, fallback *writeReject) *writeReject {
 	if rej := writeConflictReject(err); rej != nil {
 		return rej
@@ -449,7 +458,23 @@ func provenanceRejectOr(err error, fallback *writeReject) *writeReject {
 		return classProvenanceProtected.reject(
 			"block carries derived provenance — a client write cannot replace its content or metadata")
 	}
-	return fallback
+	return cmp.Or(issueMilestoneReject(err), fallback)
+}
+
+// issueMilestoneMsg is the one wording of the issue #508 refusal.
+const issueMilestoneMsg = `metadata: "milestone" of an issue is written by the forge pull alone and never pushed, so a local write cannot ` +
+	"set, change or remove it — a write that replaces the metadata sends the stored value back"
+
+// issueMilestoneReject maps store.ErrIssueMilestone onto the write surfaces'
+// verdict vocabulary: reserved_metadata, the class of a metadata key that is
+// not the client's, answered 422 (the key is the forge's only on an issue, and
+// there only with another value; the caller is authorised for the write). nil
+// = err is not that refusal.
+func issueMilestoneReject(err error) *writeReject {
+	if !errors.Is(err, store.ErrIssueMilestone) {
+		return nil
+	}
+	return classReservedMetadata.rejectStatus(http.StatusUnprocessableEntity, issueMilestoneMsg)
 }
 
 // derivativeTargetReject is the stage-time refusal of a by-id write (archive,

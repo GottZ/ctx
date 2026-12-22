@@ -13,6 +13,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -56,12 +57,10 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		set = s.blocktypes.SnapshotForRequest(ctx)
 	}
 	var defaultSens backends.Sensitivity
-	var rateLimit int
 	var ttl time.Duration
 	if s.cfg != nil {
 		snap := s.cfg.SnapshotForRequest(ctx)
 		defaultSens = snap.Pool.DefaultBlockSensitivity
-		rateLimit = snap.Query.RateLimitWrite
 		ttl = snap.Writes.ConfirmTTL
 	}
 
@@ -74,7 +73,7 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		Content:  content,
 		Tags:     tags,
 		Metadata: metadata,
-	}, defaultSens, rateLimit, reqID)
+	}, defaultSens, s.cfg, reqID)
 	if rej != nil {
 		return nil, rej.Msg, nil
 	}
@@ -98,7 +97,12 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 	}
 	// The write intent is booked with the card, in the stage's transaction
 	// (stageWithIntent), as the update stage does (issue #519).
-	pw, err := stageWithIntent(ctx, s.pool, updateWriteBudget(ctx, s.cfg, ar), func(q pgxdb.Rower) (*store.PendingWrite, error) {
+	budget, err := updateWriteBudget(ctx, s.pool, s.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "chat: stage write budget read error", "error", err, "request_id", reqID)
+		return nil, "", err
+	}
+	pw, err := stageWithIntent(ctx, s.pool, budget, func(q pgxdb.Rower) (*store.PendingWrite, error) {
 		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, res.WriteScope, "store", "chat", canonical, hash, ttl)
 	})
 	if rej := updateBudgetReject(err); rej != nil {
@@ -200,12 +204,10 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		return nil, "Block not found (or not in a writable scope of this key)", nil
 	}
 	// No card for an update of a derivative, which the confirm cannot execute
-	// (issue #275, the MCP update stage's check).
-	if rej := derivativeTargetReject(block); rej != nil {
+	// (issue #275, the MCP update stage's check), or that would leave the
+	// block over its bounds (issue #569).
+	if rej := cmp.Or(derivativeTargetReject(block), sizeCapReject(store.CheckUpdateBounds(ctx, block, data))); rej != nil {
 		return nil, rej.Msg, nil
-	}
-	if rej := sizeCapReject(store.CheckUpdateBounds(ctx, block, data)); rej != nil {
-		return nil, rej.Msg, nil // the block's bounds (issue #569)
 	}
 
 	cw := store.CanonicalWrite{
@@ -225,7 +227,12 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		slog.Error("chat: canonicalize staged update failed", "error", err, "request_id", reqID)
 		return nil, "", err
 	}
-	pw, err := stageWithIntent(ctx, s.pool, updateWriteBudget(ctx, s.cfg, ar), func(q pgxdb.Rower) (*store.PendingWrite, error) {
+	budget, err := updateWriteBudget(ctx, s.pool, s.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "chat: stage write budget read error", "error", err, "request_id", reqID)
+		return nil, "", err
+	}
+	pw, err := stageWithIntent(ctx, s.pool, budget, func(q pgxdb.Rower) (*store.PendingWrite, error) {
 		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, block.Scope, "update", "chat", canonical, hash, ttl)
 	})
 	if rej := updateBudgetReject(err); rej != nil {

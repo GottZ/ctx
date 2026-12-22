@@ -877,13 +877,11 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		// One config snapshot for the whole gate chain. MT 06-C5: per-tenant via
 		// the request context (the MCP ctx carries the resolved AuthResult, used
 		// for the scope above) — the tenant's own overrides apply, else the
-		// _global values.
-		rateLimit := 0
+		// _global values. The write limit is not in it: the chain reads the
+		// key's budget itself (requestWriteLimit).
 		var defaultSens backends.Sensitivity
 		if cfg.Cfg != nil {
-			snap := cfg.Cfg.SnapshotForRequest(ctx)
-			rateLimit = snap.Query.RateLimitWrite
-			defaultSens = snap.Pool.DefaultBlockSensitivity
+			defaultSens = cfg.Cfg.SnapshotForRequest(ctx).Pool.DefaultBlockSensitivity
 		}
 		// One registry snapshot for the gate chain AND the classify hook below —
 		// a single per-call view, never the compiled-in builtin set.
@@ -921,7 +919,7 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 			Sensitivity: input.Sensitivity,
 			Type:        input.Type,
 			Scope:       input.Scope,
-		}, defaultSens, rateLimit, RequestIDFromContext(ctx))
+		}, defaultSens, cfg.Cfg, RequestIDFromContext(ctx))
 		if rej != nil {
 			return errResultReject(rej), nil, nil
 		}

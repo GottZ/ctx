@@ -374,8 +374,9 @@ type GuardStats struct {
 	// (GuardVerdictExhaustedSQL); NeedsReview includes them.
 	VerdictExhausted int `json:"verdict_exhausted"`
 	// VerdictWaiting counts the blocks that still wait for the LLM verdict
-	// (issue #673): needs_review, not exhausted, no person's resolution. It
-	// reads the flag, the attempts and the resolution only, so it includes
+	// (issue #673): needs_review, not exhausted, not left to a person
+	// (GuardVerdictPersonSQL). It reads the flag, the attempts and what is
+	// left to a person only, so it includes
 	// the blocks inside a retry pause and those the pass cannot take yet (no
 	// current vector, a vector of another model than the serving one, a type
 	// whose check is off). NeedsReview includes them.
@@ -488,9 +489,8 @@ func keptGuardKeysSQL(stored, incoming string) string {
 //     says (session_id, project, agent_type of `ctx persist --hook`).
 //   - The stored guard verdict on top: a request cannot forge or reset it.
 //     Wiping it would put the block back into the guard queue for an
-//     unchanged vector, and a block a person KEPT through guard-resolve could
-//     then be archived by the re-check (operations.md, "A guard-resolve
-//     trace").
+//     unchanged vector, and a block a person KEPT through guard-resolve would
+//     be flagged again although its text is the one they kept.
 //
 // stored is a column reference and incoming an already-typed jsonb
 // expression; both are code-owned SQL text, never input. A stored document
@@ -1080,13 +1080,13 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	writer, badged := provenanceWriter(sens, metadata)
 	gate, args := provenanceGateSQL(writer, badged, args)
 
-	// The RETURNING column after updated_at is the statement's own answer to
-	// "did this write replace the content of an existing row" (issue #281):
-	// old.* is the conflicting row before the update and NULL on an insert
-	// (PostgreSQL 18), so it is true only on the conflict branch with a
-	// different content — whatever the pre-read in exec saw. The columns
-	// after it are the row's tags and metadata before the write, for the
-	// request's bounds (storedCols).
+	// The first RETURNING column after the block's is the statement's own
+	// answer to "did this write replace the content of an existing row" (issue
+	// #281): old.* is the conflicting row before the update and NULL on an
+	// insert (PostgreSQL 18), so it is true only on the conflict branch with a
+	// different content — whatever the pre-read in exec saw. The two after it
+	// are the row's tags and metadata before the write, for the request's
+	// bounds (storedCols); the last one is milestoneChangedCol.
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
@@ -1094,8 +1094,8 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 		WHERE %s
 		RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
 		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content),
-		          %s`,
-		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, bounds.storedCols())
+		          %s, %s`,
+		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, bounds.storedCols(), milestoneChangedCol)
 	return upsertStatement{
 		query: query, args: args, writer: writer, badged: badged,
 		category: category, title: title, scope: scope, bounds: bounds,
@@ -1177,12 +1177,12 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 	}
 
 	b := &Block{}
-	var contentReplaced bool
+	var contentReplaced, milestone bool
 	var stored blockHolds
 	if err := tx.QueryRow(ctx, u.query, u.args...).Scan(
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&contentReplaced, &stored.tags, &stored.metadata,
+		&contentReplaced, &stored.tags, &stored.metadata, &milestone,
 	); err != nil {
 		// No row: the conflict branch met a row the S3 gate does not admit
 		// (the WHERE of the DO UPDATE). It is the only way this statement
@@ -1200,6 +1200,9 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 	}
 	if err := u.bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
 		return nil, err
+	}
+	if milestone {
+		return nil, ErrIssueMilestone
 	}
 
 	// Only a REAL content change on an existing row invalidates the vector.
@@ -1390,7 +1393,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     write does not run this function, so a re-checked block stays checked.
 //     A person's guard-resolve verdict (keep) is a verdict on the old vector
 //     as well: the change puts the block up for a check again, as a content
-//     change always did, and metadata.guard_resolution stays as the trace.
+//     change always did, and metadata.guard_resolution stays as the trace,
+//     by which that check flags the block at most and never archives it
+//     (issue #481).
 //     The LLM verdict's keys (GuardVerdictTextKeysSQL: the verdict, and the
 //     count, pause and reason of the wait for it) describe the old text and
 //     go with the mark: the new text is judged afresh, without the old
@@ -1400,9 +1405,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     no new TOAST value). A document that carries the mark is rebuilt without
 //     it — one more metadata value per change, a new TOAST value when the
 //     document is large. That happens where the write's own statement did not
-//     strip the mark already: a title-only UpdateBlock, an UpdateIssueBlock of
-//     the title or body, the push rename; UpdateBlock and UpsertBlock strip it
-//     for a content write, PullUpdateIssueBlock in its metadata expression.
+//     strip the mark already: an UpdateBlock, an UpdateIssueBlock of the title
+//     or body, the push rename; UpsertBlock strips it for a content change,
+//     PullUpdateIssueBlock in its metadata expression.
 //
 // This is the pgxdb.Execer-parameterized primitive (same pattern as
 // StoreEmbedding): it does NOT own a transaction, so a caller that needs the
@@ -2136,6 +2141,9 @@ type blockUpdate struct {
 	// moved, the archived-claim probe runs right after the statement
 	// (guardIdentityMove).
 	identitySent bool
+	// metadataSent says the query returns milestoneChangedCol after that (the
+	// update names the metadata): a change of an issue's milestone is refused.
+	metadataSent bool
 	// edits is nil unless the update carries edits (issue #406); the content
 	// they produce fills args[contentArg] once the row is held.
 	edits *contentEditPlan
@@ -2181,10 +2189,8 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 		args = append(args, *data.Title)
 		argIdx++
 	}
-	// contentSent is presence, not difference: it keys the guard_checked_at
-	// strip below, which this statement has to decide before it has seen the
-	// old row. Whether the embed input changed is read off the row instead
-	// (see the RETURNING clause).
+	// contentSent is presence, not difference. Whether the embed input changed
+	// is read off the row instead (see the RETURNING clause).
 	//
 	// Edits are a content write as well; their argument is the content they
 	// resolve to, which exists only once the row is held, so the slot is
@@ -2216,7 +2222,7 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	var metaExpr string
 	var auditArg int
 	before := len(args)
-	metaExpr, args, auditArg = updateMetadataExpr(data, u.contentSent, args)
+	metaExpr, args, auditArg = updateMetadataExpr(data, args)
 	argIdx += len(args) - before
 	if metaExpr != "" {
 		u.assign = append(u.assign, updateAssignment{"metadata", metaExpr})
@@ -2301,13 +2307,18 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	//
 	// An update that names a field of the identity returns one more: whether
 	// the identity actually moved (identityMovedCol), which decides the
-	// archived-claim probe (guardIdentityMove). The two before it are the
-	// tags and the metadata the row held (storedCols), NULL for an update that
-	// names neither.
+	// archived-claim probe (guardIdentityMove). One that names the metadata
+	// returns whether an issue's milestone changed (milestoneChangedCol). The
+	// two before them are the tags and the metadata the row held (storedCols),
+	// NULL for an update that names neither.
 	u.identitySent = data.Category != nil || data.Title != nil || data.Scope != nil
 	movedCol := ""
 	if u.identitySent {
 		movedCol = ",\n\t\t           " + identityMovedCol
+	}
+	u.metadataSent = data.Metadata != nil || data.MetadataMerge != nil
+	if u.metadataSent {
+		movedCol += ",\n\t\t           " + milestoneChangedCol
 	}
 	u.query = fmt.Sprintf(
 		`UPDATE context_blocks SET %s
@@ -2491,7 +2502,7 @@ var errUpdateMiss = errors.New("store: update block: no row")
 // its content-change path). A statement that finds no row answers
 // errUpdateMiss.
 func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held updateHold) (swept int, needsReEmbed bool, err error) {
-	var moved bool
+	var moved, milestone bool
 	var stored blockHolds
 	dest := []any{
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
@@ -2500,6 +2511,9 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 	}
 	if u.identitySent {
 		dest = append(dest, &moved)
+	}
+	if u.metadataSent {
+		dest = append(dest, &milestone)
 	}
 	err = tx.QueryRow(ctx, u.query, u.args...).Scan(dest...)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -2516,6 +2530,9 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 	}
 	if err := u.bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
 		return 0, false, err
+	}
+	if milestone {
+		return 0, false, ErrIssueMilestone
 	}
 	if moved {
 		if err := guardIdentityMove(ctx, tx, b); err != nil {
@@ -3654,12 +3671,12 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	// The exhausted and the waiting blocks are needs_review: the statement
 	// reads the waiting blocks of the read scopes (idx_guard_status), not the
 	// store — under guard.verdict=llm the queue the verdict pass works off.
-	// Waiting reads the flag, the attempts and a person's resolution only
+	// Waiting reads the flag, the attempts and what is left to a person only
 	// (GuardStats.VerdictWaiting), not the rest of the pick's predicate.
 	if err := pool.QueryRow(ctx, `SELECT
 			count(*) FILTER (WHERE `+GuardVerdictExhaustedSQL("metadata")+`)::int,
 			count(*) FILTER (WHERE NOT (`+GuardVerdictExhaustedSQL("metadata")+`)
-			                   AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))::int
+			                   AND NOT `+GuardVerdictPersonSQL("metadata")+`)::int
 		  FROM context_blocks
 		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])`, readScopes).
 		Scan(&gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
@@ -3728,7 +3745,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 	} else if err = pool.QueryRow(ctx, query, id, writeScopes).Scan(dest...); errors.Is(err, pgx.ErrNoRows) {
 		// Not a live block: 'keep' on a block the guard's LLM verdict
 		// archived brings it back (keepVerdictArchive) — a person's
-		// correction of the verdict, which the verdict never revisits.
+		// correction of the verdict, after which the guard never archives it.
 		found, err = keepVerdictArchive(ctx, pool, id, writeScopes, dest...)
 	} else if err != nil {
 		err = fmt.Errorf("store: guard resolve: %w", err)
@@ -3751,10 +3768,10 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 var ErrGuardKeepTwin = errors.New("store: guard resolve keep: a live block holds the archived block's category and title")
 
 // keepVerdictArchive is 'keep' for a block the guard's LLM verdict archived
-// (guard_status archived_verdict, guard.ApplyVerdict): the
-// block is live again, active, with the person's trace (guard_resolution keep)
-// that the verdict pass never overrides. Its supersedes links count again, so
-// their targets are reconciled — in the lock order of a declaration: the
+// (guard_status archived_verdict, guard.ApplyVerdict): the block is live
+// again, active, with the person's trace (guard_resolution keep), by which the
+// guard never archives it again (issue #481). Its supersedes links count again,
+// so their targets are reconciled — in the lock order of a declaration: the
 // scope's supersedes lock exclusive first, then the block and its targets in
 // id order, then the statement and the reconcile. A cosine archive or a
 // person's (archived_dup) is not brought back here: found=false as before.

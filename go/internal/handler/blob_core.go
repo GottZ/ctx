@@ -179,7 +179,7 @@ func blobWriteGate(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar 
 // gate counts exactly the rows the booking writes (store.ActionBlobWrite), and
 // a caller that ran one without the other would either meter an ungated surface
 // or gate an unfed counter. The budget is the blob's OWN
-// (pool.blob_rate_limit_write, with Config.BlobWriteLimit owning the fallback
+// (pool.blob_rate_limit_write, with requestBlobWriteLimit owning the fallback
 // to query.rate_limit_write; 0 = disabled), NOT the block-write budget this
 // path used to borrow. MT 06-C5: per-tenant via the request context (tenant's
 // own override, else _global).
@@ -199,9 +199,9 @@ func blobWriteGate(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar 
 // limit" — it never skips the BOOKING, because a surface that books nothing
 // is a surface the gate can never see.
 func meterBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult, reqID string) (string, *writeReject) {
-	limit := 0
-	if cfg != nil {
-		limit = cfg.SnapshotForRequest(ctx).BlobWriteLimit()
+	limit, err := requestBlobWriteLimit(ctx, pool, cfg, ar)
+	if err != nil {
+		return "", writeLimitReject(ctx, err, reqID)
 	}
 	if limit > 0 {
 		writeCount, err := store.CheckRateLimitByAction(ctx, pool, ar.ApiKeyID, store.ActionBlobWrite)
