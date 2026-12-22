@@ -155,8 +155,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
   `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
 - **every file of its home that the check has Hermes read is a regular file, and the home is one Hermes reads in
-  bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `.managed`, `auth.json`, `auth.lock`, `gateway.json`,
-  `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under `skills/`): Hermes opens them without looking at what they
+  bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `.managed`, `auth.json`, `gateway.json`,
+  `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under `skills/`, Hermes' copies of
+  `config.yaml` it compares the file with, the locks `auth.lock` and `config.yaml.lock`): Hermes opens them without looking at what they
   are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
   walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
@@ -167,16 +168,19 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   files over 32 MiB together, and YAML
   (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter, and the YAML Hermes reads in every routed turn:
   each YAML file at the top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, and the one copy of
-  `config.yaml` under `backups/config/` Hermes can fall back to, the newest good one) nested more than 100 deep or whose
+  `config.yaml` under `backups/config/` Hermes can fall back to, the newest good one; the newest of every other reason,
+  which Hermes compares the file with, counts by kind and size) nested more than 100 deep or whose
   aliases expand to more than 100 000 values or 4 MiB of text are findings too (a real profile holds a few hundred entries
-  and values), and so is what would cost a reader of the document more than its length: a number of more than 64
-  characters (text in quotes is none), more than 64 whole numbers of 2^61 - 1 or more, more than 64 texts tagged `!!str`
-  or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${` that nothing closes; each as
+  and values), and so is what was found to cost a reader of the document more than its length: a number of more than 64
+  characters (text in quotes is none), more than 1 000 keys that are no text (put ids in quotes), a list as a key, more
+  than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64 merge keys (`<<`), a block with the tag of one value,
+  a text with more than 64 `${` that nothing closes; each as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). State Hermes keeps for itself directly in the
   home, in `cache/`, `bot-desktop/`, `runtime/` and `state/` is looked at by its kind only: a FIFO, a device, a link into
-  `/proc`, `/sys` or `/dev` there is a finding whatever its name, and a JSON file of more than 32 MiB. The
+  `/proc`, `/sys` or `/dev` (but `/dev/null`) there is a finding whatever its name, and a JSON file of more than 32 MiB,
+  among the first 10 000 entries of each folder. The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. An Apply, `plan` and the choice of a
   profile look at `config.yaml` as it would be written, the plugin's own entries in it: a file they would push over one
@@ -722,16 +726,17 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
 
 1. one of its YAML files (`config.yaml`, a manifest under `plugins/`, a skill's frontmatter, a file at the top of its home
    or in `status_phrases/`, `locales/`, `skins/` or `proxy/`, the newest good copy under `backups/config/`) holds a number of
-   more than 64 characters (put it in quotes if it is text), more than 64 whole numbers of 2^61 - 1 or more, more than 64
-   texts tagged `!!str` (put them in quotes) or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${`
-   that nothing closes, or aliases that make more than 4 MiB of text;
+   more than 64 characters (put it in quotes if it is text), more than 1 000 keys that are no text (put ids in quotes), a
+   list as a key, more than 64 values with a tag (`!!str`: put the texts in quotes) or numbers `.nan`, more than 64 merge
+   keys (`<<`), a block with the tag of one value, a text with more than 64 `${` that nothing closes, or aliases that make
+   more than 4 MiB of text;
 2. its `.managed`, or an entry directly in its home, in `cache/`, `bot-desktop/`, `runtime/` or `state/`, is a FIFO, a
    device or a link into `/proc`, `/sys` or `/dev`, or a JSON file there holds more than 32 MiB: remove it (Hermes writes
    its caches again).
 
 The choice of a profile and `plan` also name a feature that left Hermes' core where the profile uses it for another reason
-than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for an old or
-broken copy under `backups/config/` passes now.
+than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for what an old or
+broken copy under `backups/config/` holds passes now.
 
 ## Upgrading from 4.2.6
 
@@ -767,8 +772,8 @@ after every update. A member profile that passed under 4.2.6 fails only where
    files together with the rest of its home): make the file smaller.
 
 The last one is about the file itself. The good copy an apply has Hermes make of the file after the write
-(`backups/config/` of that profile) is part of the home's 4 MiB of YAML, once: from 4.2.9 on only the newest one counts,
-which is as large as the file. Under 4.2.7 and 4.2.8 every copy there counted, and several applies that changed a
+(`backups/config/` of that profile) is part of the home's 4 MiB of YAML, once: from 4.2.9 on only the newest good one
+counts there, which is as large as the file. Under 4.2.7 and 4.2.8 every copy there counted, and several applies that changed a
 `config.yaml` of about 700 KB or more could take the profile over that bound.
 
 ## Upgrading from 4.2.5

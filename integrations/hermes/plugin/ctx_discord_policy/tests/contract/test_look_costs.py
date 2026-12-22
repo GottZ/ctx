@@ -9,9 +9,11 @@ speed (``tests/fakes/text_cost.py``).
 
 from __future__ import annotations
 
+from contextlib import suppress
+
 import pytest
 from fakes import text_cost
-from fakes.costly_yaml import COSTLY, ORDINARY
+from fakes.costly_yaml import COSTLY, ORDINARY, REFUSED
 
 from contract.test_without_plugin import _forget_plugin_modules
 
@@ -46,13 +48,16 @@ def _written(api, home):
     """What an apply has Hermes write, on a copy of the file."""
     def write(text):
         (home / "config.yaml").write_text(text, encoding="utf-8")
-        api.config_as_written(home, api.read_config_raw(home))
+        with suppress(api.ConfigNotWritable):          # Hermes may refuse what it wrote, once it has written it
+            api.config_as_written(home, api.read_config_raw(home))
     return write
 
 
-# (form, which reader, the shorter of the two lengths): one for each cause
-GAPS = [("base 60", "loaded", 16_000), ("base 60 by a tag", "loaded", 16_000), ("keys of one hash", "loaded", 12_000),
-        ("tagged texts", "written", 3_000), ("open references", "viewed", 500), ("a text an alias repeats", "viewed", 8_000)]
+# (form, which reader, the shorter of the two lengths): one for each cause that holds every supported Hermes (many tagged
+# texts cost the writer of 1.0.6 and newer, not that of 0.23.2)
+GAPS = [("base 60", "loaded", 16_000), ("base 60 with the tag that is none", "loaded", 16_000),
+        ("base 60 in a block with its tag", "loaded", 16_000), ("keys of one hash", "loaded", 32_000),
+        ("merge keys", "written", 1_200), ("open references", "viewed", 500), ("a text an alias repeats", "viewed", 8_000)]
 
 
 @pytest.mark.parametrize("form, reader, length", GAPS, ids=[gap[0] for gap in GAPS])
@@ -93,6 +98,13 @@ def test_an_ordinary_document_is_read_by_hermes_and_passed_by_the_look(api, form
     if "documents" not in form:                    # Hermes' readers take one document of a file
         assert isinstance(_loaded(ORDINARY[form]), dict)
     assert api._yaml_shape(ORDINARY[form]) is None
+
+
+@pytest.mark.parametrize("form", sorted(REFUSED))
+def test_what_hermes_loader_refuses_costs_nothing_and_is_passed(api, form):
+    with pytest.raises(Exception):
+        _loaded(REFUSED[form])
+    assert api._yaml_shape(REFUSED[form]) is None
 
 
 @pytest.mark.parametrize("form", sorted(name for name, (_make, what) in COSTLY.items() if what != "TOO_MUCH_TEXT"))

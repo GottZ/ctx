@@ -494,8 +494,8 @@ def test_the_copy_of_config_yaml_hermes_can_load_is_bounded_and_no_other_fails_t
     """Hermes keeps copies of config.yaml under ``backups/config/`` and loads one of them, the newest good one, with its
     YAML loader when the file breaks (``config_backups.load_newest_good_backup``): bounded like config.yaml, whatever its
     suffix (red on 4.2.4: no finding). An older good copy, one made for another reason or beside the file it never loads,
-    so none of them fails the profile, and none counts toward what the home may hold (#738, point 4; red on 4.2.8: each
-    was a finding, with a remedy for a file somebody edits)."""
+    so what they hold fails no profile, and older ones count toward nothing (#738, point 4; red on 4.2.8: each was a
+    finding, with a remedy for a file somebody edits)."""
     home = world.home("members")
     copies = home / "backups" / "config"
     copies.mkdir(parents=True)
@@ -510,4 +510,33 @@ def test_the_copy_of_config_yaml_hermes_can_load_is_bounded_and_no_other_fails_t
     newest.write_text(_BOMB, encoding="utf-8")
     assert hermes_api.home_unreadable(home) == [(newest, hermes_api.TOO_MANY_VALUES)]
     text, = restricted.check("members", world.root).problems
-    assert text.endswith("remove it (a copy Hermes keeps of config.yaml and falls back to when that breaks)"), text
+    assert text.endswith("remove it (a copy Hermes keeps of config.yaml)"), text
+
+
+@pytest.mark.parametrize("how", ["large", "a link into /proc"])
+@pytest.mark.parametrize("name", ["backups/config/config.yaml.good.20270101-000000",
+                                  "backups/config/config.yaml.corrupt.20270101-000000",
+                                  "backups/config/config.yaml.pre-setup.20270101-000000", "config.yaml.corrupt.2.bak"])
+def test_a_copy_of_config_yaml_hermes_reads_to_compare_is_bounded_too(world, name, how):
+    """Before Hermes makes a copy it reads the newest one of the same reason whole (``backup_config``: ``corrupt`` when the
+    file does not parse, the check's own reading of it included), and it moves an old copy beside the file there first. The
+    independent check of this version: with the good one alone in the look, a 3 GB ``corrupt`` one was read into the
+    gateway's process. Each is in the look by kind and size; a member profile's reader and every other one refuse one Hermes
+    could not hold."""
+    home = world.home("members")
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    older = path.with_name("config.yaml.corrupt.20250101-000000")
+    older.symlink_to("/proc/self/status")                                      # not the newest: Hermes opens it never
+    if how == "large":
+        with open(path, "wb") as out:                                          # sparse: no disk
+            out.truncate(hermes_api.HOME_READ_BYTES + 1)
+    elif path.parent == home:
+        return                                                                 # Hermes moves no link
+    else:
+        path.symlink_to("/proc/self/status")
+    if "corrupt" not in name or path.parent == home:
+        older.unlink()
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_LARGE if how == "large" else hermes_api.VIRTUAL)]
+    with pytest.raises(hermes_api.ConfigNotWritable, match=path.name):
+        hermes_api._refuse_what_waits(home)

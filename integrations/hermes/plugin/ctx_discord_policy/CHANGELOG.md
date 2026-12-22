@@ -10,24 +10,28 @@ and main (0f69cbb382cc).
 
 ### Security
 
-- **Whatever the plugin has Hermes read of a profile's home is looked at first.** Hermes opens its files without looking at
-  what they are, and one that is no regular file keeps the reader waiting. The look of the member-profile check lists
-  `.managed` now (Hermes reads it when it first loads a home's configuration, and whenever it writes it: an apply waited
-  there with the plugin's configuration lock held), and the plugin refuses such a file wherever it has Hermes read or
-  write a profile's configuration without that look: an operators' profile, and the profiles `release` gives back. A
-  contract test records every file Hermes opens for the check, an apply and a release, those it only asks about too.
+- **What the plugin has Hermes read of a profile's configuration is looked at first.** Hermes opens its files without
+  looking at what they are, and one that is no regular file keeps the reader waiting. The look of the member-profile check
+  lists `.managed` now (Hermes reads it when it first loads a home's configuration, and whenever it writes it: an apply
+  waited there with the plugin's configuration lock held), and the plugin refuses such a file, and one far too large,
+  wherever it has Hermes read or write a profile's configuration without that look: an operators' profile, the profiles
+  `release` gives back, the timer that takes members out. A contract test records every file Hermes opens for the check,
+  an apply and a release, those it only asks about too, also with a `config.yaml` that does not parse.
 - **State Hermes keeps for itself is looked at by its kind.** An entry directly in a member profile's home, or in its
   `cache/`, `bot-desktop/`, `runtime/` and `state/`, that is a FIFO, a device or a link into `/proc`, `/sys` or `/dev` is a
-  finding, whatever its name, and so is a JSON file there of more than 32 MiB. The plugin opens none of them. What Hermes
-  reads elsewhere is not looked at (README, "What does not work").
-- **What of a YAML document costs its readers more than its length is a finding.** Hermes' loader, its reading of `${...}`
-  references, its writer and the check itself took time that grew with the square of some documents. Now they take time in
-  proportion to the length of every document the look passes. Named are a number of more than 64 characters (YAML 1.1 also
-  reads `1:20:30` as one), more than 64 whole numbers of 2^61 - 1 or more in one document, more than 64 texts tagged
-  `!!str` or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${` that nothing closes, and more than
-  4 MiB of text once the aliases are written out. Measured over
-  about 5 900 forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
-  number, and a Discord id is far below 2^61. The bot's own `config.yaml` is read as before.
+  finding, whatever its name (among the first 10 000 entries of each folder; a link to `/dev/null` is none), and so is a
+  JSON file there of more than 32 MiB. The plugin opens none of them. What Hermes reads elsewhere is not looked at (README,
+  "What does not work").
+- **What was found to cost the readers of a YAML document more than its length is a finding.** Hermes' loader, its reading
+  of `${...}` references, its reader and writer that keep comments, and the check itself took time that grew with the
+  square of some documents. Named are a number of more than 64 characters (YAML 1.1 also reads `1:20:30` as one), more than
+  1 000 keys that are no text, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
+  merge keys, a block with the tag of one value, a text with more than 64 `${` that nothing closes, and more than 4 MiB of
+  text once the aliases are written out. Searched for over about 5 900 forms of scalars, keys and documents, each at two
+  lengths, and by an independent reader; 4.2.8 passed all of these. Text in quotes is no number. The bot's own
+  `config.yaml` is read as before.
+- A finding shows a path shortened where its keys are very long. Every finding below such a key held it in full, and the
+  check of one file could take gigabytes of memory.
 - A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
 
 ### Fixes
@@ -46,13 +50,14 @@ and main (0f69cbb382cc).
   rename, Hermes copies the new content over it and can fail after that. The plugin's record gives up what it claims in a
   file only where the file is byte for byte the one from before, and a server counts as let in where a failed write left
   the default profile's file changed.
-- `release` gives back every profile it can, names the one it cannot and keeps the record of that one. Such a profile
-  ended the release before, and what had been given back by then was not recorded.
+- `release` gives back every profile it can, names the one it cannot, keeps the record of that one and ends with exit code 1
+  as before. Such a profile ended the release where it stood, and what had been given back by then was not recorded.
 - **Findings say what is wrong and what helps.** Two keys of one mapping that read as one (`1` and `'1'`) are named as
   that, without the guess that the plugin is not enabled. A name of the `.env` or `.op.env` that may be allowed comes with
-  its entry (`env:<NAME>` in `member_profile_keys`). Of the copies Hermes keeps of `config.yaml` only the one it can load,
-  the newest good one, is looked at, and the remedy for it is to remove it: an older or broken copy no longer fails a
-  profile, nor counts toward the 4 MiB of YAML, which several applies to a large `config.yaml` could pass (4.2.7).
+  its entry (`env:<NAME>` in `member_profile_keys`). Of the copies Hermes keeps of `config.yaml` it loads one, the newest
+  good one, and compares the file with the newest one of each reason: those are looked at, the first for what it holds, the
+  others for kind and size, and the remedy is to remove them. What another copy holds no longer fails a profile, and older
+  ones no longer count toward the 4 MiB of YAML, which several applies to a large `config.yaml` could pass (4.2.7).
 - A `${...}` reference's finding no longer hides the finding of another key whose path reads the same (one that holds a
   quotation mark, and one that holds a dot).
 

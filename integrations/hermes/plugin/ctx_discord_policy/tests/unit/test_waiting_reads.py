@@ -8,6 +8,7 @@ only Hermes reads, state of its own, is named by its kind.
 
 from __future__ import annotations
 
+import argparse
 import os
 import socket
 
@@ -15,7 +16,7 @@ import pytest
 from unit.test_manage import BOT, GUILD, OP, ROLE, roles, world  # noqa: F401  (fixture)
 from unit.test_member_home_bounds import _in_time
 
-from dsp import hermes_api, manage
+from dsp import cli, hermes_api, manage
 from dsp.managed import ledger, restricted
 
 # Hermes' own state in a profile's home: what the independent check of #737 found a turn waiting on, what Hermes reads as
@@ -45,7 +46,7 @@ def test_a_file_hermes_would_wait_on_fails_the_member_profile_at_once(world, nam
 
 @pytest.mark.parametrize("name", STATE)
 def test_state_of_hermes_as_it_really_is_fails_nothing(world, name):
-    """A file, also a large one, a link to one, a folder, a socket Hermes listens on, and many entries: no finding."""
+    """A file, also a large one, a link to one or to ``/dev/null`` (a cache somebody turned off), a folder: no finding."""
     home = world.home("members")
     path = home / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,6 +55,9 @@ def test_state_of_hermes_as_it_really_is_fails_nothing(world, name):
     assert hermes_api.home_unreadable(home) == []
     path.rename(home.parent / "elsewhere")
     path.symlink_to(home.parent / "elsewhere")
+    assert hermes_api.home_unreadable(home) == []
+    path.unlink()
+    path.symlink_to("/dev/null")
     assert hermes_api.home_unreadable(home) == []
     path.unlink()
     path.mkdir()
@@ -97,6 +101,12 @@ def test_a_configuration_hermes_would_wait_on_is_refused_where_it_is_read_and_wr
         with pytest.raises(hermes_api.ConfigNotWritable, match="Hermes would wait on it"):
             _in_time(lambda home=home: hermes_api.read_config_raw(home), 30)
     hermes_api._refuse_what_waits(tmp_path / "nothing-there")
+    home = tmp_path / "large"
+    home.mkdir()
+    with open(home / name, "wb") as out:                                        # sparse: no disk
+        out.truncate(hermes_api.HOME_READ_BYTES + 1)
+    with pytest.raises(hermes_api.ConfigNotWritable, match="would read it whole"):
+        hermes_api.read_config_raw(home)
 
 
 def test_an_operators_profile_that_cannot_be_read_keeps_its_servers_out_and_the_run_goes_on(world, monkeypatch):
@@ -142,6 +152,9 @@ def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_oth
     assert ("is a FIFO" if fails == "read" else "simulated failure") in report.problems[0], report.problems
     files = ledger.load(hermes_api.plugin_data_dir(world.root))["files"]
     assert files["another"] == record and "members" not in files, files
+    monkeypatch.setattr(cli, "_root", lambda: world.root)
+    assert cli._release(argparse.Namespace(dry_run=False)) == 1                 # a script does not go on as if it were done
     monkeypatch.setattr(hermes_api, "read_config_raw", real)
     world.fail_write = set()
-    assert manage.release(root=world.root).written == ["another"]
+    assert cli._release(argparse.Namespace(dry_run=False)) == 0
+    assert ledger.load(hermes_api.plugin_data_dir(world.root))["files"] == {}

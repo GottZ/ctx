@@ -1100,23 +1100,26 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
     home that has each file Hermes reads, a skill among them), is
     one the check looks at first (``hermes_api.home_paths``); the plugin's own reads that cannot wait
     (``read_small``: ``O_NONBLOCK``) are left out. Hermes asks about some files before it opens them (``exists()``), so a
-    candidate is put at every place asked about where nothing is, and everything runs once more. A file a later Hermes
-    opens in addition fails this. Red on 4.2.8: ``.managed``."""
+    candidate is put at every place asked about where nothing is, and everything runs once more; and a third time with a
+    ``config.yaml`` that does not parse and copies of it, of which Hermes reads the newest of a reason to compare it with
+    the file (``config_backups.backup_config``). A file a later Hermes opens in addition fails this. Red on 4.2.8:
+    ``.managed``."""
     import sys
     from contextlib import suppress
     from pathlib import PurePosixPath
 
     from contract.test_without_plugin import GUILD, MEMBER_ROLE, OP
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    # after the world, which forgets the plugin's modules: one set of them for the whole test
     from dsp import hermes_api
     from dsp.capabilities import Capabilities
     from dsp.managed import restricted, withdraw
     from dsp.managed.apply import Refused, apply, release_profiles
     from dsp.managed.desired import Desired, Server
     from dsp.managed.liveness import GatewayStart
-
-    _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
-    home = _home(w)
     _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
     for name, text in ((".env", "HASS_TOKEN=\nXAI_API_KEY=\n"), ("auth.json", "{}"), ("gateway.json", "{}"),
                        ("cron/jobs.json", '{"jobs": []}'), ("weixin/accounts/acc.json", "{}"), ("import-sync.json", "{}"),
@@ -1136,6 +1139,9 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
             flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
             if not flags & getattr(os, "O_NONBLOCK", 0):
                 opened.append(os.fsdecode(args[0]))
+                if flags & 3 == os.O_RDONLY:
+                    read.append(os.fsdecode(args[0]))
+    read: list[str] = []
     sys.addaudithook(hook)
     real_stat = os.stat
 
@@ -1170,9 +1176,29 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
                     continue                 # folders the check lists, or whose content fails it whatever it is
                 (home / where).parent.mkdir(parents=True, exist_ok=True)
                 (home / where).write_text("{}", encoding="utf-8")
+        copies = home / "backups" / "config"
+        with (home / "config.yaml").open("a", encoding="utf-8") as config:
+            config.write("\nbroken: [\n")
+        for reason in ("good", "corrupt", "pre-setup"):
+            for stamp in ("20200101-000000", "20300101-000000"):
+                (copies / f"config.yaml.{reason}.{stamp}").write_text("a: 1\n", encoding="utf-8")
+        (home / "config.yaml.corrupt.20310101-000000.bak").write_text("a: 1\n", encoding="utf-8")
+        copies_looked_at = {path.name for path in hermes_api.home_paths(home)}
+        read.clear()
+        recording[0] = True
+        restricted.check("members", w.root)
+        restricted.check("members", w.root, prepared=True)
+        withdraw.lost_second_line("members", w.root)
+        with suppress(Refused):
+            apply(wanted, root=w.root, start=GatewayStart(9, time.time() + 9 * 3600, ("default", "members")))
+        recording[0] = False
+        copies_read = {Path(p).name for p in read if Path(p).name.startswith("config.yaml.")
+                       and Path(p).is_relative_to(home)}
     finally:
         recording[0] = False
         _forget_plugin_modules()
+    assert "config.yaml.corrupt.20310101-000000.bak" in copies_read, copies_read       # the hook saw Hermes compare
+    assert copies_read <= copies_looked_at, sorted(copies_read - copies_looked_at)
     # Hermes 0.23.2 writes a good copy of config.yaml as it parses it (backups/config/config.yaml.good.<second>): a new
     # file named by the second it is made, not one of the home's files the check could look at first
     inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)

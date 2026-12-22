@@ -469,8 +469,8 @@ def prepared_blocked(home: Path, document: dict[str, Any]) -> list[str]:
 def _remedy(path: Path, remedy: str) -> str:
     """``remedy``, or for the copy of ``config.yaml`` Hermes keeps (``hermes_api.CONFIG_COPIES``), which nobody edits, to
     remove it."""
-    copy_of_hermes = path.name.startswith(hermes_api.GOOD_COPY) and path.parent.parts[-2:] == ("backups", "config")
-    return "remove it (a copy Hermes keeps of config.yaml and falls back to when that breaks)" if copy_of_hermes else remedy
+    copy_of_hermes = path.name.startswith("config.yaml.") and path.parent.parts[-2:] == ("backups", "config")
+    return "remove it (a copy Hermes keeps of config.yaml)" if copy_of_hermes else remedy
 
 
 def _blocked_text(path: Path, what: str, reading: str) -> str:
@@ -518,34 +518,16 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
         return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
                 f"alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
                 "profile cannot be checked; " + _remedy(path, "write it without such aliases"))
-    if what == hermes_api.TOO_MUCH_TEXT:
-        return (f"{shown} holds more than {hermes_api.HOME_TEXT} characters of text once its YAML aliases are expanded: "
-                f"Hermes writes each one out when it reads the file{reading}, so the profile cannot be checked; "
-                + _remedy(path, "write it without such aliases"))
-    if what in _COSTLY_TEXT:
-        return (f"{shown} holds {_COSTLY_TEXT[what][0]}: reading it takes Hermes, and the check, time that grows with the "
-                f"square of its length{reading}, so the profile cannot be checked; "
-                + _remedy(path, _COSTLY_TEXT[what][1]))
+    if what in hermes_api.COSTLY:
+        holds, remedy = hermes_api.COSTLY[what]
+        return (f"{shown} holds {holds}: reading it can take Hermes, and the check, far longer than its length says"
+                f"{reading}, so the profile cannot be checked; " + _remedy(path, remedy))
     if what == hermes_api.TWO_WAYS:
         return (f"{shown} starts with more than one byte order mark: Hermes' readers drop one, two or none of them and "
                 f"read the file two ways when they read the profile's home{reading}, so the profile cannot be checked; "
                 + _remedy(path, "save it as UTF-8 with one byte order mark at most"))
     return (f"{shown} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
             "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
-
-
-# What of a YAML document costs its readers more than its length, and the remedy (``hermes_api._costly``).
-_COSTLY_TEXT = {
-    hermes_api.LONG_NUMBER: (f"a number of more than {hermes_api.HOME_NUMBER} characters (YAML also reads 1:20:30 as one)",
-                             "put it in quotes if it is text, else write it shorter"),
-    hermes_api.BIG_NUMBERS: (f"more than {hermes_api.HOME_BIG_NUMBERS} whole numbers of {hermes_api._SAME_HASH} or more",
-                             "put them in quotes if they are ids, else take them out"),
-    hermes_api.ODD_VALUES: (f"more than {hermes_api.HOME_ODD_VALUES} texts tagged !!str or numbers .nan",
-                            "put the texts in quotes in place of the tag, and take the numbers out"),
-    hermes_api.KEY_NOT_ONE_VALUE: ("a mapping with a list or a mapping as a key", "write each key as one text"),
-    hermes_api.OPEN_REFS: (f"a text with more than {hermes_api.HOME_OPEN_REFS} '${{' that no '}}' closes",
-                           "close them, or write the text without them"),
-}
 
 
 LOADED_NOTE = (" (in the configuration as Hermes loads it: the administrator's managed overlay or an expanded ${...} "

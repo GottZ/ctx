@@ -9,11 +9,15 @@ PRIME = (1 << 61) - 1           # Python hashes a whole number to its value modu
 
 
 def _keys(make: Callable[[int], str], size: int) -> Callable[[int], str]:
-    return lambda n: "note:\n" + "".join(f"  {make(i)}: a\n" for i in range(1, max(n // size, 80)))
+    return lambda n: "note:\n" + "".join(f"  {make(i)}: a\n" for i in range(1, max(n // size, 1100)))
 
 
 def _base60(before: str, part: str, after: str = "") -> Callable[[int], str]:
     return lambda n: f"note: {before}1{part * (n // len(part))}{after}\n"
+
+
+def _items(item: str, first: str = "a") -> Callable[[int], str]:
+    return lambda n: f"note: [{first}" + f", {item}" * (n // (len(item) + 2)) + "]\n"
 
 
 # form -> (a document of about n characters, the name of the finding in ``dsp.hermes_api``)
@@ -25,28 +29,36 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "base 60 by a verbatim tag": (_base60('!<tag:yaml.org,2002:int> "', ":00", '"'), "LONG_NUMBER"),
     "base 60 by a named tag": (lambda n: "%TAG !y! tag:yaml.org,2002:\n---\n" + _base60("!y!int '", ":00", "'")(n),
                                "LONG_NUMBER"),
+    "base 60 with the tag that is none": (_base60("! ", ":00"), "LONG_NUMBER"),
     "base 60 with spaces": (_base60('!!int "', ": 0", '"'), "LONG_NUMBER"),
     "base 60 with signs": (_base60('!!int "', ":+0", '"'), "LONG_NUMBER"),
     "base 60 in other digits": (_base60('!!int "', ":\u0660", '"'), "LONG_NUMBER"),
     "base 60 in a block text": (lambda n: "note: !!int |-\n  1" + ":00" * (n // 3) + "\n", "LONG_NUMBER"),
+    "base 60 in a block with its tag": (lambda n: 'note: !!int {=: "1' + ":00" * (n // 3) + '"}\n', "TAGGED_BLOCK"),
     "a long binary number": (lambda n: "note: 0b" + "1" * n + "\n", "LONG_NUMBER"),
-    "keys of one hash": (_keys(lambda i: str(PRIME * i), 28), "BIG_NUMBERS"),
-    "keys of one hash, negative": (_keys(lambda i: str(-PRIME * i), 29), "BIG_NUMBERS"),
-    "keys of one hash, in hex": (_keys(lambda i: hex(PRIME * i), 28), "BIG_NUMBERS"),
-    "keys of one hash, in base 60": (_keys(lambda i: f"{PRIME * i // 60}:{PRIME * i % 60}", 28), "BIG_NUMBERS"),
+    "a long number of underscores": (lambda n: "note: +_7" + "_7" * (n // 2) + "\n", "LONG_NUMBER"),
+    "keys of one hash": (_keys(lambda i: str(PRIME * i), 28), "NUMBER_KEYS"),
+    "keys of one hash, negative": (_keys(lambda i: str(-PRIME * i), 29), "NUMBER_KEYS"),
+    "keys of one hash, in hex": (_keys(lambda i: hex(PRIME * i), 28), "NUMBER_KEYS"),
+    "keys of one hash, in base 60": (_keys(lambda i: f"{PRIME * i // 60}:{PRIME * i % 60}", 28), "NUMBER_KEYS"),
+    "keys of one hash, by a tag": (_keys(lambda i: f'? !!int "{PRIME * i}"\n  ', 38), "TAGGED"),
     "keys of one hash, by anchors": (lambda n: "note:\n  list: [" + ", ".join(
-        f"&n{i} {PRIME * i}" for i in range(1, max(n // 60, 80))) + "]\n  keys:\n" + "".join(
-        f"    *n{i} : a\n" for i in range(1, max(n // 60, 80))), "BIG_NUMBERS"),
+        f"&n{i} {PRIME * i}" for i in range(1, max(n // 60, 1100))) + "]\n  keys:\n" + "".join(
+        f"    *n{i} : a\n" for i in range(1, max(n // 60, 1100))), "NUMBER_KEYS"),
     "ordered keys of one hash": (lambda n: "note: !!omap [" + ", ".join(
-        f"{PRIME * i}: a" for i in range(1, max(n // 27, 80))) + "]\n", "BIG_NUMBERS"),
+        f"{PRIME * i}: a" for i in range(1, max(n // 27, 1100))) + "]\n", "NUMBER_KEYS"),
+    "many small keys": (_keys(lambda i: str(i << 20), 16), "NUMBER_KEYS"),
     "lists as keys": (lambda n: "note:\n" + "".join(
         "  ? [" + ",".join("-1" if i >> bit & 1 else "-2" for bit in range(13)) + "]\n  : a\n" for i in range(n // 50)),
-        "KEY_NOT_ONE_VALUE"),
+        "LIST_AS_KEY"),
     "a list as a key by an alias": (lambda n: "note:\n  list: &l [1, 2]\n  keys:\n    *l : a\n" + "#" * n + "\n",
-                                    "KEY_NOT_ONE_VALUE"),
-    "tagged texts": (lambda n: "note: [" + "!!str a, " * (n // 9) + "a]\n", "ODD_VALUES"),
-    "numbers that are none": (lambda n: "note:\n" + "  - .nan\n" * (n // 9), "ODD_VALUES"),
-    "numbers that are none, by a tag": (lambda n: "note: [" + "!!float .NaN, " * (n // 14) + "1]\n", "ODD_VALUES"),
+                                    "LIST_AS_KEY"),
+    "tagged texts": (_items("!!str a"), "TAGGED"),
+    "a tagged text an alias repeats": (_items("*t", "&t !!str a"), "TAGGED"),
+    "a list of tagged texts an alias repeats": (_items("*t", "&t [!!str a, !!str b]"), "TAGGED"),
+    "numbers that are none": (_items(".nan"), "TAGGED"),
+    "numbers that are none, by a tag": (_items("!!float 'nan'"), "TAGGED"),
+    "merge keys": (lambda n: "block: &a {x: 1}\nnote: [a" + ", {<<: *a}" * (n // 11) + "]\n", "MERGES"),
     "open references": (lambda n: "note: '" + "${" * (n // 2) + "'\n", "OPEN_REFS"),
     "open references with names": (lambda n: "note: 'x ${A} " + "${A " * (n // 4) + "'\n", "OPEN_REFS"),
     "open references as a key": (lambda n: "note:\n  ? '" + "${" * (n // 2) + "'\n  : a\n", "OPEN_REFS"),
@@ -58,19 +70,24 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
 
 ORDINARY = {
     "times": "note:\n  - 1:20\n  - 23:59:59\n  - 1:20:30.5\n  - 12:30:45.678901234567890123456789012345678901234567890\n",
-    "Discord ids as numbers": "note:\n" + "".join(f"  {1_490_000_000_000_000_000 + i}: a\n" for i in range(500)),
+    "ids as numbers": "note:\n" + "".join(f"  {1_490_000_000_000_000_000 + i}: {PRIME + i}\n" for i in range(1000)),
+    "ids as texts": "note:\n" + "".join(f"  '{1_490_000_000_000_000_000 + i}': a\n" for i in range(3000)),
+    "many texts as keys": "note:\n" + "".join(f"  k{i}: {i}\n" for i in range(5000)),
     "a number at the bound": "note: 0." + "1" * 62 + "\n",
-    "large numbers at the bound": "note:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 65)),
-    "a few tagged texts": "note: [" + "!!str 1, " * 40 + ".nan, " * 24 + "'.nan', '!!str a', nan, .inf]\n",
+    "a few tagged values": "note: [" + "!!int 1, " * 40 + ".nan, " * 24 + "'.nan', '!!str a', nan, .inf, ! a]\n",
+    "a few merges": "a: &a {x: 1}\nnote:\n" + "".join(f"  k{i}: {{<<: *a, y: 2}}\n" for i in range(64)),
     "text of digits and colons": "note: '1" + ":00" * 5_000 + "'\nmore: !!str 1" + ":00" * 5_000 + "\n",
     "a long text of digits in quotes": 'note: "' + "9" * 20_000 + '"\n',
     "a digest": "note: 0" + "a1b2c3d4e5f60718" * 8 + "\nmore: sk-" + "0123456789abcdef" * 8 + "\n",
+    "lines": "note: " + "_" * 80 + "\nmore: " + "-" * 80 + "\nlast: " + "." * 80 + "\n",
     "an address": "note: 2001:0db8:0000:0000:0000:ff00:0042:8329/64:2001:0db8:0000:0000:0000:ff00:0042:8330/64\n",
     "references": "note: '" + "${A} " * 5_000 + "'\nmore: '" + "${" * 64 + "'\nlast: '" + "$ { $x $$ " * 1_000 + "'\n",
     "a text an alias repeats a few times": "text: &t '" + "x" * 20_000 + "'\nnote: [" + ", ".join(["*t"] * 50) + "]\n",
     "aliases of blocks": "a: &a {x: 1, y: [1, 2]}\nb: *a\nc: {<<: *a, z: 3}\nd: {? k : v}\n",
     "documents that are each within the bounds": "".join(
-        "---\nnote: [" + "!!str a, " * 40 + "a]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 41))
-        for _document in range(3)),
+        "---\nnote: [a" + ", !!str a" * 40 + "]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 700))
+        + "a: &a {x: 1}\nmerged:\n" + "".join(f"  k{i}: {{<<: *a}}\n" for i in range(40)) for _document in range(3)),
     "a list that holds pairs": "note: [a: 1, b: [c, d], {e: [f]}]\n",
 }
+# What Hermes' loader refuses: no cost, and no finding of the look (a template's braces are a mapping whose key is one).
+REFUSED = {"a mapping as a key": "note: {{ topic }}\n"}

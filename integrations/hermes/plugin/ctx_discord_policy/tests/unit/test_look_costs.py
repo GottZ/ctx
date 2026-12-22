@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from fakes.costly_yaml import COSTLY, ORDINARY, PRIME
+from fakes.costly_yaml import COSTLY, ORDINARY, REFUSED
 from unit.test_manage import world  # noqa: F401  (fixture)
 from unit.test_reader_parity import _place
 
@@ -47,12 +47,13 @@ def test_a_costly_document_is_named_wherever_hermes_reads_yaml_of_the_home(tmp_p
     assert found == [(path, getattr(hermes_api, what))]
 
 
-@pytest.mark.parametrize("form", sorted(ORDINARY))
+@pytest.mark.parametrize("form", sorted({**ORDINARY, **REFUSED}))
 def test_an_ordinary_document_is_none(tmp_path, form):
-    """What real files hold, and each bound itself."""
+    """What real files hold, and each bound itself; and a skill's template (``{{ topic }}``), which Hermes' loader does not
+    load and its reader of skills takes as text."""
     for where in WHERE:
         home = tmp_path / where.replace("/", "-")
-        _put(home, where, ORDINARY[form])
+        _put(home, where, {**ORDINARY, **REFUSED}[form])
         assert hermes_api.home_unreadable(home) == [], where
 
 
@@ -66,8 +67,7 @@ def test_the_finding_names_the_file_the_reason_and_the_remedy(world, form):
         problems = manage.check_member_profile("members", world.root, prepared=prepared).problems
         assert len(problems) == 1 and problems[0].startswith(f"{path} holds "), problems
         assert "so the profile cannot be checked; " in problems[0], problems
-        assert "square of its length" in problems[0] \
-            or "characters of text once its YAML aliases are expanded" in problems[0], problems
+        assert "far longer than its length says" in problems[0], problems
     lost = withdraw.lost_second_line("members", world.root)
     assert lost is not None and "beyond what the check reads (" in lost, lost
     assert hermes_api.bound_text(getattr(hermes_api, what)) != getattr(hermes_api, what)          # said in words
@@ -77,7 +77,21 @@ def test_the_copy_hermes_keeps_is_to_be_removed_not_edited(tmp_path):
     make, _what = COSTLY["base 60"]
     _put(tmp_path / "members", WHERE[-1], make(20_000))
     text, = restricted.home_blocked(tmp_path / "members")
-    assert text.endswith("remove it (a copy Hermes keeps of config.yaml and falls back to when that breaks)"), text
+    assert text.endswith("remove it (a copy Hermes keeps of config.yaml)"), text
+
+
+def test_a_finding_shows_a_path_shortened_and_no_entry_is_offered_for_it():
+    """Each finding below a long key held the key again and again: a file of 240 KB took the check 4.9 GB (the independent
+    check of this version; the same on 4.2.8)."""
+    from dsp.managed import allowed
+
+    key = "k" * 100_000
+    found = [f for f in allowed.findings({key: {f"s{i}": i for i in range(200)}, "n": {"m" * 80: {"o" * 80: {"p" * 80: 1}}}})
+             if f.kind == allowed.UNCLASSIFIED]
+    assert len(found) == 201 and len({f.keys for f in found}) == 201
+    assert max(len(f.text) for f in found) < 2_000 and not any(f.unlockable for f in found), found[0].text
+    assert allowed.dotted((key, "s1")).startswith("kkkk") and allowed.dotted((key, "s1")).endswith("....s1")
+    assert allowed.dotted(("agent", "personalities", "p" * 80)) == "agent.personalities." + "p" * 80
 
 
 def test_the_default_profiles_file_is_read_as_before(tmp_path):
@@ -135,12 +149,3 @@ def test_a_check_that_takes_longer_than_it_is_reused_for_is_reused_all_the_same(
     during.append(lambda: world.write("members", {"model": {"default": "changed"}}))
     assert hooks.member_profile_ok("members", world.root) and len(ran) == 2          # older than CHECK_TTL
     assert hooks.member_profile_ok("members", world.root) and len(ran) == 3          # changed while that one ran
-
-
-@pytest.mark.parametrize("text, number", [
-    (str(PRIME), PRIME), (f"-{PRIME}", -PRIME), (f"+{PRIME}", PRIME), ("2_305_843_009_213_693_951", PRIME),
-    (hex(PRIME), PRIME), (bin(PRIME), PRIME), ("0" + oct(PRIME)[2:], PRIME), ("1:20:30", 4830), ("017", 15), ("0", 0),
-])
-def test_whole_numbers_are_read_as_yaml_1_1_reads_them(text, number):
-    yaml = pytest.importorskip("yaml")
-    assert hermes_api._whole(text) == number == yaml.safe_load(text)

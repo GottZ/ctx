@@ -73,16 +73,26 @@ def dotted(path: Iterable[str]) -> str:
     read as the nested path ``approvals.a.b`` (the review bot on PR #787). For a reader only: two paths can have the same
     text (a key ``a.b``, and the keys ``"a`` and ``b"`` one in the other), so what compares findings compares their keys
     (:attr:`Finding.keys`), never this text."""
-    return ".".join(f'"{key}"' if "." in key else key for key in path)
+    text = ".".join(f'"{_key_shown(key)}"' if "." in key else _key_shown(key) for key in path)
+    return text if len(text) <= PATH_SHOWN else text[:PATH_SHOWN // 2] + " ... " + text[-PATH_SHOWN // 2:]
+
+
+KEY_SHOWN, PATH_SHOWN = 80, 240     # characters of one key, and of a whole path, a text shows: every key Hermes knows is far
+                                    # shorter, and a file of long keys has a finding for each key below them
+
+
+def _key_shown(key: str) -> str:
+    return key if len(key) <= KEY_SHOWN else key[:KEY_SHOWN - 3] + "..."
 
 
 def expressible(path: Iterable[str]) -> bool:
     """Whether an entry of ``member_profile_keys`` can name ``path``: an entry is split at its dots
-    (:func:`unlock_problem`), so a key that holds one, is empty or ``*``, or starts or ends with a space, has none; and
-    one that starts with ``env:`` names a variable of the .env."""
+    (:func:`unlock_problem`), so a key that holds one, is empty or ``*``, or starts or ends with a space, has none; one
+    that starts with ``env:`` names a variable of the .env; and a path too long to be shown is offered by none."""
     path = tuple(path)
     return not (path and path[0].startswith(ENV_PREFIX)) \
-        and all(key and key == key.strip() and key != "*" and "." not in key for key in path)
+        and all(key and key == key.strip() and key != "*" and "." not in key and len(key) <= KEY_SHOWN for key in path) \
+        and len(dotted(path)) <= PATH_SHOWN
 
 
 # ── context a few rules need ─────────────────────────────────────────────────────────────────────────
@@ -1185,8 +1195,11 @@ def rules_for(platforms: Iterable[str] = ()) -> Rules:
     return _RULES_CACHE[key]
 
 
+_KNOWN_DEPTH = max(len(split(key)) for key in UNCLASSIFIED_KNOWN)
+
+
 def _known(path: Path_) -> Optional[str]:
-    for size in range(len(path), 0, -1):
+    for size in range(min(len(path), _KNOWN_DEPTH), 0, -1):
         why = UNCLASSIFIED_KNOWN.get(dotted(path[:size]))
         if why is not None:
             return why
@@ -1561,7 +1574,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                                + (" (set to an empty value, which Hermes can put in place of the key's default)"
                                   if empty(value) else "")
                                + ("; no entry of member_profile_keys names it (a key in it holds a dot, is empty or *, "
-                                  "starts or ends with a space, or reads as a variable of the .env): remove it"
+                                  "starts or ends with a space, is too long, or reads as a variable of the .env): remove it"
                                   if not expressible(path) else "; you may allow it (member_profile_keys)" if reason
                                   else ""), path))
             return
