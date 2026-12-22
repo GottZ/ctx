@@ -537,16 +537,21 @@ type pulled struct {
 }
 
 // noteBody is m with its base saying of its body what the fetch shows, that it
-// is cut or that it is whole (bodyCut), and whether that is new. It asks only a
-// base that holds the very text the fetch does: the hash does not carry the
-// note, so nothing else tells the two apart. The base is one an earlier release
-// wrote, which notes nothing, or of a body that filled the cap before it grew on
-// the forge, or shrank to it.
-func (p pulled) noteBody(m store.SyncMap) (store.SyncMap, bool) {
-	note := bodyCut(p.body, p.cut)
+// is cut or that it is whole (bodyCut), and whether that is new to the base or
+// to its block b. It asks only a base that holds the very text the fetch does:
+// the hash does not carry the note, so nothing else tells the two apart. The
+// base is one an earlier release wrote, which notes nothing, or of a body that
+// filled the cap before it grew on the forge, or shrank to it. The block's note
+// is behind the base's where a push sent a text while a pull found the version
+// before it to be cut.
+func (p pulled) noteBody(m store.SyncMap, b *store.Block) (store.SyncMap, bool) {
 	base, ok := parseIssueProjection(m.BaseFields)
-	if !ok || base.Body != p.body || note == nil || base.BodyCut != nil && *base.BodyCut == *note {
+	if !ok || base.Body != p.body {
 		return m, false
+	}
+	note := bodyCut(p.body, p.cut)
+	if note == nil || base.BodyCut != nil && *base.BodyCut == *note {
+		return m, metaBool(b.Metadata, store.ForgeTruncated) != p.cut
 	}
 	base.BodyCut = note
 	if m.EntityKind == entityKindComment {
@@ -647,7 +652,7 @@ func (a *Applier) holdRefused(ctx context.Context, m store.SyncMap, p pulled, er
 // at all (olderOrUnordered). A version the database refuses holds the push back
 // (holdRefused), and the error comes back.
 func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.SyncMap, block *store.Block, p pulled) (ApplyResult, error) {
-	m, noted := p.noteBody(m)
+	m, noted := p.noteBody(m, block)
 	read := decide(m.BaseHash, p.project(block, m.BaseFields), p.forgeH)
 	if !noted {
 		if res, done := endsOnRead(ctx, read, m, p); done {
@@ -675,7 +680,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		if err != nil || !ok {
 			return err
 		}
-		locked, noted := p.noteBody(locked)
+		locked, noted := p.noteBody(locked, cur)
 		if handled, conflict, stale := olderOrUnordered(locked, m, p.forgeH, p.fUpdated); handled {
 			if stale {
 				reportStale(ctx, &res, m.BlockID, p.fUpdated, locked.ForgeUpdatedAt)

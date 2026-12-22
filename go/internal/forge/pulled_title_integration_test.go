@@ -112,6 +112,7 @@ func TestTakenTitleOfADeletedProject(t *testing.T) {
 	e := i491Setup(t, "tdp", "", fakeIssue{Title: "Crane", Body: "b"})
 	e.gh.addComment(77, 5, "a comment")
 	e.i509MustRun(t)
+	old := e.id(t)
 	if ok, err := store.DeleteProject(ctx, e.pool, e.proj.ID); err != nil || !ok {
 		t.Fatalf("delete the project: %v %v", ok, err)
 	}
@@ -121,6 +122,13 @@ func TestTakenTitleOfADeletedProject(t *testing.T) {
 	}
 	if st := e.i509MustRun(t); st.Applied != 2 || e.issueBlock(t, 5).Title != "#05 Crane" {
 		t.Errorf("the first sync: %+v, #5 is %q", st, e.issueBlock(t, 5).Title)
+	}
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "b, edited" })
+	if st := e.i509MustRun(t); st.Applied != 1 || e.issueBlock(t, 5).Content != "b, edited" || getBlock(t, e.pool, e.proj.Scope, old).Content != "b" {
+		t.Errorf("the next sync: %+v, want the edit in the new block alone", st)
+	}
+	if i, c := e.count(t, "issue"), e.count(t, "comment"); i != 2 || c != 2 {
+		t.Errorf("%d issues and %d comments, want the old ones and the new", i, c)
 	}
 }
 

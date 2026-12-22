@@ -315,6 +315,10 @@ type PushProjection func(b *Block) string
 // entity's stamp and no ETag, so that pull lists the entity again —
 // forge.legCursor).
 //
+// What the row's base says of its body (body_cut) stays where the base this
+// writes has the same body: no body was sent then, and a pull can have found
+// since the section's check that the forge's grew behind it.
+//
 // The push gate (GateSyncMap) stays as well where a pull set it since the
 // section's check: it could not take in a version that landed after the PATCH,
 // and the next push would send a local change over it.
@@ -436,6 +440,8 @@ func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHas
 		AND COALESCE(` + row + `metadata->'forge_seen'->>'hash', ` + row + `base_hash) = ` + row + `base_hash)`
 	}
 	reverted := revertedOf("")
+	const written = `(metadata || CASE WHEN metadata->'base_fields' ? 'body_cut' AND metadata->'base_fields'->'body' = $3::jsonb->'base_fields'->'body'
+		THEN jsonb_set($3::jsonb, '{base_fields,body_cut}', metadata->'base_fields'->'body_cut') ELSE $3::jsonb END)`
 	// younger (Y below): the row's forge snapshot, or for a moved base the
 	// base itself, is an observation later than the PATCH's answer
 	// ($8; none without an answer stamp — the comparison is false, not NULL).
@@ -449,10 +455,10 @@ func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHas
 		       synced_at = CASE WHEN synced_at = 'infinity'::timestamptz THEN 'infinity'::timestamptz
 		                        WHEN $4 THEN $5::timestamptz ELSE '-infinity'::timestamptz END,
 		       metadata = CASE WHEN `+reverted+`
-		                       THEN (metadata || $3::jsonb) || jsonb_build_object('forge_seen', jsonb_build_object(
+		                       THEN `+written+` || jsonb_build_object('forge_seen', jsonb_build_object(
 		                              'fields', metadata->'base_fields', 'hash', base_hash, 'at', `+utcJSON(`forge_updated_at`)+`))
-		                       WHEN base_hash IN ($6, $2) AND `+seenYounger+` THEN metadata || $3::jsonb
-		                       WHEN base_hash IN ($6, $2) THEN (metadata || $3::jsonb) - 'forge_seen'
+		                       WHEN base_hash IN ($6, $2) AND `+seenYounger+` THEN `+written+`
+		                       WHEN base_hash IN ($6, $2) THEN `+written+` - 'forge_seen'
 		                       WHEN `+seenYounger+` THEN metadata - 'base_fields'
 		                       WHEN `+baseYounger+`
 		                       THEN (metadata - 'base_fields') || jsonb_build_object('forge_seen', jsonb_build_object(

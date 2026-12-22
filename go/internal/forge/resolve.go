@@ -184,11 +184,15 @@ func projectSide(pol issueTypePolicy, kind string, b *store.Block, baseFields js
 
 // localTruncated answers ErrLocalTruncated's question for the block with the
 // metadata meta and the projection ctx: does it differ from basis (no snapshot
-// counts as different) in its truncated body or in another field held cut.
-func localTruncated(meta map[string]any, basis, ctx json.RawMessage) bool {
+// counts as different) in its truncated body or in another field held cut. The
+// body is cut where the one of basis is, or where the block still holds the text
+// its base has cut. The note in meta can be of a version the forge has replaced
+// since: where basis is the version it holds, as far as the database knows
+// (seen), it does not count.
+func localTruncated(meta map[string]any, basis, ctx json.RawMessage, seen bool) bool {
 	b, ok := parseIssueProjection(basis)
 	c, _ := parseIssueProjection(ctx)
-	cut := metaBool(meta, store.ForgeTruncated) || bodyIsCut(b)
+	cut := bodyIsCut(b) || bodyIsCut(c) || !seen && metaBool(meta, store.ForgeTruncated)
 	return cut && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
 }
 
@@ -401,7 +405,7 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 	switch direction {
 	case ResolveLocal:
 		w, res.Basis = localBasis(m)
-		if localTruncated(cur.Metadata, w.BaseFields, ctxFields) {
+		if localTruncated(cur.Metadata, w.BaseFields, ctxFields, res.Basis == basisSeen) {
 			return ErrLocalTruncated
 		}
 		// A hold a push advance marked as pending (its hold write failed,
@@ -431,18 +435,29 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 		return err
 	}
 	res.Changed = true
+	if res.Basis == basisSeen {
+		// The push asks the block's note as well: it is of this base now.
+		seen, _ := parseIssueProjection(w.BaseFields)
+		if err := store.StampForgeTruncated(ctx, tx, blockID, bodyIsCut(seen)); err != nil {
+			return err
+		}
+	}
 	return store.WriteForgeSyncAudit(ctx, tx, stamp, project.TenantID, project.Scope, blockID, "resolve-"+direction,
 		map[string]any{"project_id": project.ID, "entity_kind": m.EntityKind, "forge_id": m.ForgeID,
 			"base_hash": m.BaseHash, "conflict_at": m.ConflictAt, "forge_updated_at": m.ForgeUpdatedAt, "block_hash": ctxH},
 		map[string]any{"base_hash": w.BaseHash, "basis": res.Basis, "leg": res.Leg, "held_since": res.HeldSince})
 }
 
+// basisSeen is the basis of a local resolution against the forge version the
+// flag recorded (ResolveResult.Basis).
+const basisSeen = "forge_seen"
+
 // localBasis is what a local resolution of the flagged row m writes as the
 // base, and the basis it names (ResolveConflict).
 func localBasis(m store.FlaggedSyncMap) (store.SyncMapResolution, string) {
 	switch {
 	case m.SeenValid():
-		return store.SyncMapResolution{BaseHash: m.Seen.Hash, BaseFields: m.Seen.Fields}, "forge_seen"
+		return store.SyncMapResolution{BaseHash: m.Seen.Hash, BaseFields: m.Seen.Fields}, basisSeen
 	case m.BaseHash == store.UnknownBaseHash:
 		return store.SyncMapResolution{BaseHash: m.BaseHash}, "unknown"
 	}
@@ -452,7 +467,7 @@ func localBasis(m store.FlaggedSyncMap) (store.SyncMapResolution, string) {
 // openGate is the local resolution of a gated row (ResolveConflict).
 func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.ProjectRow, cur *store.Block, m store.FlaggedSyncMap,
 	ctxFields json.RawMessage, ctxH string, stamp store.AuditStamp, res *ResolveResult) error {
-	if localTruncated(cur.Metadata, m.BaseFields, ctxFields) {
+	if localTruncated(cur.Metadata, m.BaseFields, ctxFields, false) {
 		return ErrLocalTruncated
 	}
 	opened, err := store.OpenPullGate(ctx, tx, m.BlockID)

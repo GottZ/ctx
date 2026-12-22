@@ -13,9 +13,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -465,5 +467,215 @@ func TestCutBodyOfAnOlderFetchIsCounted(t *testing.T) {
 		if err != nil || r.Skipped != 1 {
 			t.Errorf("the older fetch: %+v %v, want it counted", r, err)
 		}
+	})
+}
+
+// growing is a body of n bytes that fills the cap, and what the forge holds once
+// it grew: cut, it is the same text.
+func growing(n int) (whole, grown string) {
+	whole = strings.Repeat("c", n)
+	return whole, whole + strings.Repeat("\U0001F600", 1000)
+}
+
+// The note can come after a push listed the entity and before it holds it: the
+// push reads it again under its lock.
+func TestCutBodyNotedAfterTheListingIsNotPushed(t *testing.T) {
+	for n := store.MaxForgeBodyBytes - utf8.UTFMax + 1; n <= store.MaxForgeBodyBytes; n++ {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			whole, grown := growing(n)
+			eachCutEntity(t, "cbl", whole, func(t *testing.T, e cutEntity) {
+				e.write(t, store.UpdateBlockData{Content: str("a local text")})
+				held, hold := i491HoldStatementPool(t, e.dsn, i491AtThePushLock)
+				type out struct {
+					res PushResult
+					err error
+				}
+				done := make(chan out, 1)
+				go func() {
+					r, err := e.pushOnErr(held)
+					done <- out{r, err}
+				}()
+				select {
+				case <-hold.entered:
+				case o := <-done:
+					t.Fatalf("the push ended without taking its lock: %+v %v", o.res, o.err)
+				case <-time.After(i452Wait):
+					t.Fatal("the push did not come to its lock")
+				}
+				e.remoteEdit(t, grown)
+				if r := e.pullAll(t); r.Applied+r.Conflicts != 0 {
+					t.Errorf("the pull of the grown body: %+v, want the note alone", r)
+				}
+				close(hold.release)
+				if o := <-done; o.err != nil || o.res.Pushed != 0 || o.res.Conflicts != 0 || o.res.Skipped != 1 {
+					t.Errorf("the push: %+v %v, want the entity left to the next run", o.res, o.err)
+				}
+				e.wantNotSent(t, grown)
+			})
+		})
+	}
+}
+
+// A pull notes the grown body while a PATCH is on the wire. One without the body
+// leaves the note in the base it records. One with it leaves a whole text on both
+// sides: the note goes with the next pull, and the next edit is pushed.
+func TestCutBodyNotedDuringAPush(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	whole, grown := growing(store.MaxForgeBodyBytes)
+	setup := func(t *testing.T, change store.IssueUpdate) cutEntity {
+		e := cutEntity{i491Env: i491Setup(t, "cbd", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
+		e.edit(t, change)
+		e.gh.seam(func() {
+			e.remoteEdit(t, grown)
+			if r := e.pullAll(t); r.Applied+r.Conflicts != 0 {
+				t.Errorf("the pull during the push: %+v", r)
+			}
+		}, nil)
+		if r := e.pushOn(t, e.pool); r.Pushed != 1 || r.Conflicts != 0 {
+			t.Errorf("the push: %+v", r)
+		}
+		return e
+	}
+	t.Run("of the title", func(t *testing.T) {
+		e := setup(t, store.IssueUpdate{Title: str("Heron")})
+		if got := e.baseNote(t); got != "true" {
+			t.Errorf("the base says body_cut %q, want true", got)
+		}
+		e.dropNote(t)
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		e.wantNotSent(t, grown)
+	})
+	for name, first := range map[string]func(cutEntity, *testing.T){
+		"of the body": func(e cutEntity, t *testing.T) { e.pullAll(t) },
+		"of the body, and an edit before the next pull": func(cutEntity, *testing.T) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t, store.IssueUpdate{Content: str("a local text")})
+			first(e, t)
+			e.write(t, store.UpdateBlockData{Content: str("another local text")})
+			if r := e.pullAll(t); r.Applied+r.Conflicts != 0 {
+				t.Errorf("the next pull: %+v, want nothing", r)
+			}
+			if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.onForge(t) != "another local text" {
+				t.Errorf("the next push: %+v, the forge holds %q", r, e.onForge(t))
+			}
+		})
+	}
+}
+
+// A push that landed can be undone on the forge by a longer text that starts as
+// the listed one did, before the push records its write: the flag it leaves says
+// that this one is cut.
+func TestCutBodyGrownBehindAPushIsNotOverwritten(t *testing.T) {
+	whole, grown := growing(store.MaxForgeBodyBytes)
+	eachCutEntity(t, "cbp", whole, func(t *testing.T, e cutEntity) {
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		after := func() {
+			e.remoteEdit(t, grown)
+			e.pullAll(t)
+		}
+		e.gh.commentSeam(after)
+		if e.kind == entityKindIssue {
+			e.gh.seam(nil, after)
+		}
+		if r := e.pushOn(t, e.pool); r.Pushed != 1 || r.Conflicts != 1 {
+			t.Errorf("the push: %+v, want it flagged", r)
+		}
+		if err := e.resolveTo(ResolveLocal); !errors.Is(err, ErrLocalTruncated) {
+			t.Errorf("keeping the local text: %v, want ErrLocalTruncated", err)
+		}
+		e.pushOn(t, e.pool)
+		if got := e.onForge(t); got != grown {
+			t.Errorf("the forge holds %d bytes, want its own %d", len(got), len(grown))
+		}
+	})
+}
+
+// The note of a version the forge has replaced by one that fits does not keep
+// local out, and goes with it.
+func TestCutBodyOfAReplacedVersionLetsLocalThrough(t *testing.T) {
+	eachCutEntity(t, "cbv", longBody, func(t *testing.T, e cutEntity) {
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		e.remoteEdit(t, "a short one")
+		if r := e.pullAll(t); r.Conflicts != 1 {
+			t.Fatalf("the pull of both sides' change: %+v", r)
+		}
+		if err := e.resolveTo(ResolveLocal); err != nil {
+			t.Fatalf("keeping the local text: %v", err)
+		}
+		if b, flagged := e.block(t); flagged || b.Metadata["truncated"] != false {
+			t.Errorf("after it: flagged %v, truncated %v", flagged, b.Metadata["truncated"])
+		}
+		for _, text := range []string{"a local text", "another local text"} {
+			e.write(t, store.UpdateBlockData{Content: &text})
+			e.pullAll(t)
+			if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.onForge(t) != text {
+				t.Errorf("the push of %q: %+v, the forge holds %q", text, r, e.onForge(t))
+			}
+		}
+	})
+}
+
+// What local lets through is a text written here over one ctx has seen whole:
+// not where the forge's grew again since, and not the cut text itself, which the
+// block still holds under another change.
+func TestCutBodyIsNotKeptByLocal(t *testing.T) {
+	t.Run("the forge's grew again", func(t *testing.T) {
+		eachCutEntity(t, "cbx", longBody, func(t *testing.T, e cutEntity) {
+			e.write(t, store.UpdateBlockData{Content: str("a local text")})
+			e.remoteEdit(t, "a short one")
+			e.pullAll(t)
+			e.remoteEdit(t, longBody+"and more")
+			e.pullAll(t)
+			if err := e.resolveTo(ResolveLocal); !errors.Is(err, ErrLocalTruncated) {
+				t.Errorf("keeping the local text: %v, want ErrLocalTruncated", err)
+			}
+			e.pushOn(t, e.pool)
+			if got := e.onForge(t); got != longBody+"and more" {
+				t.Errorf("the forge holds %d bytes", len(got))
+			}
+		})
+	})
+	cut := func(t *testing.T) cutEntity {
+		if testing.Short() {
+			t.Skip("integration test")
+		}
+		e := cutEntity{i491Env: i491Setup(t, "cby", "", fakeIssue{Title: "Crane", Body: longBody}), kind: entityKindIssue, n: 5}
+		e.edit(t, store.IssueUpdate{Title: str("Heron")})
+		return e
+	}
+	t.Run("the block's is the cut one", func(t *testing.T) {
+		e := cut(t)
+		e.remoteEdit(t, "a short one")
+		if r := e.pullAll(t); r.Conflicts != 1 {
+			t.Fatalf("the pull: %+v", r)
+		}
+		if err := e.resolveTo(ResolveLocal); !errors.Is(err, ErrLocalTruncated) {
+			t.Errorf("keeping the cut text: %v, want ErrLocalTruncated", err)
+		}
+		e.pushOn(t, e.pool)
+		if got := e.onForge(t); got != "a short one" {
+			t.Errorf("the forge holds %d bytes, want its own text", len(got))
+		}
+	})
+	t.Run("both hold the cut one", func(t *testing.T) {
+		e := cut(t)
+		e.gh.edit(t, 5, func(f *fakeIssue) { f.Title = "Ibis" })
+		if r := e.pullAll(t); r.Conflicts != 1 {
+			t.Fatalf("the pull: %+v", r)
+		}
+		if err := e.resolveTo(ResolveLocal); err != nil {
+			t.Fatalf("keeping the local title: %v", err)
+		}
+		if b, _ := e.block(t); b.Metadata["truncated"] != true || e.baseNote(t) != "true" {
+			t.Errorf("after it: truncated %v, body_cut %q of the base", b.Metadata["truncated"], e.baseNote(t))
+		}
+		if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.gh.issue(t, 5).Title != "Heron" || e.onForge(t) != longBody {
+			t.Errorf("the push of the title: %+v, the forge holds %q and %d bytes", r, e.gh.issue(t, 5).Title, len(e.onForge(t)))
+		}
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		e.wantNotSent(t, longBody)
 	})
 }
