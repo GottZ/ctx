@@ -47,6 +47,27 @@ def _workflow() -> dict:
     return data
 
 
+def _commands(run: str) -> list[list[str]]:
+    """The commands of a step's ``run`` text as bash reads them, each split into words: a comment is none, a line that
+    ends in a backslash goes on in the next. A control operator (``||``, ``;``, ``|``, ``&``) hides the exit status of
+    the command before it from the job, so none may stand in the text."""
+    commands, begun = [], ""
+    for line in run.splitlines():
+        if not begun and line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            begun += line[:-1] + " "
+            continue
+        lexer = shlex.shlex(begun + line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        begun, words = "", list(lexer)
+        if words:
+            commands.append(words)
+    hiding = [words for words in commands if any(set(word) <= set("|&;()") for word in words if word)]
+    assert not begun and not hiding, hiding or begun
+    return commands
+
+
 def test_the_outside_files_exist():
     repo = _repo()
     assert all((repo / path).is_file() for path in OUTSIDE), [p for p in OUTSIDE if not (repo / p).is_file()]
@@ -62,7 +83,8 @@ def test_the_workflow_runs_for_every_file_of_the_plugin():
 def test_the_scan_covers_every_file_of_the_plugin():
     steps = _workflow()["jobs"]["scan"]["steps"]
     run = next(step["run"] for step in steps if "ci/private_scan.py" in step.get("run", ""))
-    argv = shlex.split(run)
+    [argv] = _commands(run)
+    assert argv[:2] == ["python", "ci/private_scan.py"], argv
     also = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--also"}
     assert also == OUTSIDE, also
     assert "--text-env" in argv and "PR_TEXT" in argv
@@ -87,19 +109,25 @@ def test_the_contract_job_counts_findings_as_the_daily_run_does():
     """#765: a contract test that skipped on every current Hermes passed the pull request of 4.2.5 and was reported as
     a security finding every night after it. The contract job runs the daily run's own count over its results
     (``ci/compat_report.py``: a skipped contract test is a finding), on every ref but the oldest supported release,
-    which the daily run does not test."""
-    job = _workflow()["jobs"]["contract"]
+    which the daily run does not test. Its step is the two commands and nothing beside them that could hide how one
+    ended (the review of #792: a command commented out, or followed by ``|| true``, went unseen)."""
+    workflow = _workflow()
+    job = workflow["jobs"]["contract"]
     oldest = "v" + _manifest()["requires_hermes"].removeprefix(">=")
     refs = job["strategy"]["matrix"]["ref"]
     assert oldest in refs and len(refs) > 1, refs
     tests = next(step for step in job["steps"] if step.get("name") == "Contract tests")
     out = tests["env"]["CONTRACT_OUT"].removeprefix("${{ github.workspace }}/")
-    assert '--junitxml="$CONTRACT_OUT/compat-$HERMES_REF/junit.xml"' in tests["run"]
+    assert "--junitxml=$CONTRACT_OUT/compat-$HERMES_REF/junit.xml" in _commands(tests["run"])[-1]
     count = next(step for step in job["steps"] if "ci/compat_report.py" in step.get("run", ""))
     assert count["if"] == f"${{{{ matrix.ref != '{oldest}' }}}}", count["if"]
     assert "continue-on-error" not in count and count["env"]["HERMES_REF"] == "${{ matrix.ref }}"
-    assert f'summarize "$GITHUB_WORKSPACE/{out}" --expect "$HERMES_REF"' in count["run"]
-    assert "verdict " in count["run"].split("summarize ", 1)[1]
+    assert workflow["defaults"]["run"]["shell"] == "bash" and "shell" not in count    # bash -e: a failure ends the step
+    report = "$RUNNER_TEMP/report.json"
+    assert _commands(count["run"]) == [
+        ["python3", "ci/compat_report.py", "summarize", f"$GITHUB_WORKSPACE/{out}", "--expect", "$HERMES_REF",
+         "--out", report],
+        ["python3", "ci/compat_report.py", "verdict", report]]
     assert job["steps"].index(tests) < job["steps"].index(count)
 
 
