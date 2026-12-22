@@ -524,3 +524,40 @@ func TestAnUnreadableEntryInsideAPushIsNotPushedOver(t *testing.T) {
 		t.Errorf("once it can be read: %+v %v, want the flag", st, err)
 	}
 }
+
+// An entry without a number or an id it can read may be any mapped one: the run
+// does not push, and the entry stands first in the next one.
+func TestAnUnreadableEntryWithoutANumberHoldsThePush(t *testing.T) {
+	for _, kind := range []string{entityKindIssue, entityKindComment} {
+		t.Run(kind, func(t *testing.T) {
+			if testing.Short() {
+				t.Skip("integration test")
+			}
+			e, box := i474mSetup(t, "uwn"+kind[:1], 100)
+			ent := cutEntity{i491Env: e, kind: kind, n: map[string]int64{entityKindIssue: 5, entityKindComment: 900}[kind]}
+			ent.remoteEdit(t, "a new version")
+			ent.write(t, store.UpdateBlockData{Content: str("a local text")})
+			e.gh.setEntry(func(item map[string]any) {
+				if item["body"] == "a new version" {
+					for _, k := range []string{"number", "id"} {
+						if _, ok := item[k]; ok {
+							item[k] = "five"
+						}
+					}
+				}
+			})
+			for run := range 2 {
+				if st, err := e.i509RunOn(e.i474mMgr(e.pool, box)); err == nil || pullFailed(t, st) != 1 || st.Pushed != 0 {
+					t.Errorf("run %d: %+v %v", run, st, err)
+				}
+			}
+			if got := ent.onForge(t); got != "a new version" {
+				t.Errorf("the forge holds %q", got)
+			}
+			e.gh.setEntry(nil)
+			if st, err := e.i509RunOn(e.i474mMgr(e.pool, box)); err != nil || st.Conflicts != 1 {
+				t.Errorf("once it can be read: %+v %v, want the flag", st, err)
+			}
+		})
+	}
+}

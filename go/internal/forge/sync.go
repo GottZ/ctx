@@ -139,9 +139,11 @@ type SyncStatus struct {
 	advanced bool
 	// firstRefused names the first of PullFailed, and refusedIssues are the
 	// issues among them: a comment on one has no parent yet, and is no comment
-	// on a pull request.
+	// on a pull request. nameless: one of them carried no number or id the
+	// client could read (canPush).
 	firstRefused  string
 	refusedIssues map[int64]bool
+	nameless      bool
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -468,7 +470,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
 	// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
 	// pass (batch-wise, the rest drain next run).
-	if m.push != nil && !dryRun && project.PushEnabled && token != "" {
+	if !dryRun && token != "" && m.canPush(project) {
 		key := pushThrottleKey(project.Forge, token)
 		pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
 		// The counts of a failed pass go into the run's status too: its
@@ -986,22 +988,26 @@ func (m *SyncManager) applyPage(ctx context.Context, project store.ProjectRow, d
 // apply did, err of the apply first. One that is mapped goes behind the push
 // gate, as an entity whose new version the database refuses does
 // (Applier.holdRefused): a local change would be pushed over a version nobody
-// has seen. An entry without a stamp stands where the listing was before its
-// page, at the start of all when it had none.
+// has seen. An entry without a number can be any of them: the run does not push
+// (canPush), and the leg's cursor does not pass it, so the next run knows it as
+// well. An entry without a stamp stands where the listing was before its page, at
+// the start of all when it had none.
 func (m *SyncManager) addUnread(ctx context.Context, projectID, kind string, unread []refusedEntity, before time.Time, res *ApplyResult, err error) error {
 	if err != nil {
 		return err
 	}
 	var ids []int64
 	for i, r := range unread {
-		if r.id > 0 { // 0 is a local draft's
-			ids = append(ids, r.id)
-		}
 		if r.at.IsZero() {
 			unread[i].at = before
 			if before.IsZero() {
 				unread[i].at = time.Unix(0, 0)
 			}
+		}
+		if r.id > 0 {
+			ids = append(ids, r.id)
+		} else {
+			res.Relist = relistAt(res.Relist, unread[i].at)
 		}
 	}
 	maps, err := store.GetSyncMapsByForge(ctx, m.pool, projectID, kind, ids)
@@ -1037,6 +1043,7 @@ func (m *SyncManager) addApplied(projectID string, res ApplyResult) {
 			st.firstRefused = names[0]
 		}
 		for _, r := range res.refused {
+			st.nameless = st.nameless || r.id <= 0
 			if r.kind == entityKindIssue {
 				if st.refusedIssues == nil {
 					st.refusedIssues = map[int64]bool{}
@@ -1050,6 +1057,19 @@ func (m *SyncManager) addApplied(projectID string, res ApplyResult) {
 		slog.Warn("forge: the pull could not take in some of a page's entities; the others were pulled, and every sync tries these again",
 			"project", projectID, "entities", names, "first_error", res.refused[0].err)
 	}
+}
+
+// canPush says whether a run of project pushes: where that is wired and
+// switched on, and every entity the run could not take in is known, so that the
+// push leaves it alone (addUnread).
+func (m *SyncManager) canPush(project store.ProjectRow) bool {
+	if m.push == nil || !project.PushEnabled {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.runs[project.ID]
+	return st == nil || !st.nameless
 }
 
 // refusedText is the run's last_error for the entities the pull could not take

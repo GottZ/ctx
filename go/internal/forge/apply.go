@@ -649,8 +649,10 @@ func (a *Applier) holdRefused(ctx context.Context, m store.SyncMap, p pulled, er
 func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.SyncMap, block *store.Block, p pulled) (ApplyResult, error) {
 	m, noted := p.noteBody(m)
 	read := decide(m.BaseHash, p.project(block, m.BaseFields), p.forgeH)
-	if res, done := endsOnRead(ctx, read, m, p); done && !noted {
-		return res, nil
+	if !noted {
+		if res, done := endsOnRead(ctx, read, m, p); done {
+			return res, nil
+		}
 	}
 	var targets []string
 	if p.targets != nil {
@@ -855,9 +857,7 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 
 // pullCreate makes the block of m's entity with insert and maps it — or, known,
 // answers the mapping the entity has all the same, which the caller decides on
-// like any other: another instance created it since the page was read, or the
-// block is there from a project deleted since (store.LeftBlockError) and is
-// mapped now.
+// like any other: another instance created it since the page was read.
 func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(tx pgx.Tx) (*store.Block, error)) (now store.SyncMap, known bool, err error) {
 	err = pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		now, known, err = store.LockForgeEntity(ctx, tx, m.ProjectID, m.EntityKind, m.ForgeID)
@@ -865,12 +865,6 @@ func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(t
 			return err
 		}
 		b, err := insert(tx)
-		var left *store.LeftBlockError
-		if errors.As(err, &left) {
-			known = true
-			now, err = store.MapLeftBlock(ctx, tx, m, left.BlockID)
-			return err
-		}
 		if err != nil {
 			return err
 		}
@@ -885,8 +879,7 @@ func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(t
 // 3-way apply over the {body} projection (§3.6). A comment attaches to its parent
 // issue via the issue mapping (project, 'issue', issue_number); a comment whose
 // parent is NOT yet pulled is SKIPPED (the next run, after the issue exists, adds
-// it). Three batch lookups per page (comment mappings, parent issue mappings, and
-// for the comments without a mapping the blocks a deleted project left) — no
+// it). Two batch lookups per page (comment mappings + parent issue mappings) — no
 // N+1. Each comment applies in its own Tx, and one that cannot be taken in does
 // not stop the next, as with the issues.
 func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, comments []CommentRemote) (ApplyResult, error) {
@@ -913,11 +906,6 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 		return ApplyResult{}, err
 	}
 
-	left, err := a.leftComments(ctx, comments, cmaps, imaps)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-
 	var res ApplyResult
 	for _, c := range comments {
 		if c.ID <= 0 {
@@ -931,7 +919,7 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 			continue
 		}
 		m, exists := cmaps[c.ID]
-		r, err := a.applyComment(ctx, project, writable, c, parent.BlockID, left[c.ID], m, exists)
+		r, err := a.applyComment(ctx, project, writable, c, parent.BlockID, m, exists)
 		if err := res.add(r, refusedEntity{entityKindComment, c.ID, c.UpdatedAt, err}); err != nil {
 			return res, err
 		}
@@ -939,31 +927,14 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 	return res, nil
 }
 
-// leftComments looks for the blocks of the page's unmapped comments that a
-// deleted project left (store.LeftComments).
-func (a *Applier) leftComments(ctx context.Context, comments []CommentRemote, mapped, issues map[int64]store.SyncMap) (map[int64]string, error) {
-	var parents []string
-	var ids []int64
-	for _, c := range comments {
-		parent, ok := issues[c.IssueNumber]
-		if _, known := mapped[c.ID]; ok && !known {
-			parents, ids = append(parents, parent.BlockID), append(ids, c.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	return store.LeftComments(ctx, a.pool, parents, ids)
-}
-
 func (a *Applier) applyComment(ctx context.Context, project store.ProjectRow, writable []string,
-	c CommentRemote, parentBlockID, leftBlockID string, m store.SyncMap, exists bool) (ApplyResult, error) {
+	c CommentRemote, parentBlockID string, m store.SyncMap, exists bool) (ApplyResult, error) {
 
 	forgeFields, forgeH, cappedBody, truncated := ForgeCommentBase(withoutNUL(c.Body))
 	fUpdated := c.UpdatedAt
 
 	if !exists {
-		known, ok, err := a.pullCreateComment(ctx, parentBlockID, leftBlockID, writable,
+		known, ok, err := a.pullCreateComment(ctx, parentBlockID, writable,
 			store.CommentFields{Content: cappedBody, ForgeCommentID: c.ID, Truncated: truncated}, store.SyncMap{
 				ProjectID: project.ID, EntityKind: entityKindComment, ForgeID: c.ID, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: &fUpdated})
 		if errors.Is(err, store.ErrLinkScopeViolation) {
@@ -997,9 +968,8 @@ func (a *Applier) applyComment(ctx context.Context, project store.ProjectRow, wr
 }
 
 // pullCreateComment makes the block of a comment the page read found no mapping
-// for (pullCreate), or maps leftBlockID, the one a deleted project left ("" for
-// none).
-func (a *Applier) pullCreateComment(ctx context.Context, parentBlockID, leftBlockID string, writable []string,
+// for (pullCreate).
+func (a *Applier) pullCreateComment(ctx context.Context, parentBlockID string, writable []string,
 	f store.CommentFields, m store.SyncMap) (store.SyncMap, bool, error) {
 
 	// This is the FOURTH store.InsertCommentBlock site (T02-11 Übergabe 4) and
@@ -1017,9 +987,6 @@ func (a *Applier) pullCreateComment(ctx context.Context, parentBlockID, leftBloc
 	// ErrCommentParentRequired before any write. Pinned by
 	// TestApply_CommentParentByConstruction (apply_comment_parent_integration_test.go).
 	return a.pullCreate(ctx, m, func(tx pgx.Tx) (*store.Block, error) {
-		if leftBlockID != "" {
-			return nil, &store.LeftBlockError{BlockID: leftBlockID}
-		}
 		return store.InsertCommentBlock(ctx, tx, parentBlockID, f, writable)
 	})
 }

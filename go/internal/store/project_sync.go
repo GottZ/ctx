@@ -276,19 +276,6 @@ func LockForgeEntity(ctx context.Context, tx pgx.Tx, projectID, kind string, for
 	return m, mapped, err
 }
 
-// MapLeftBlock maps m's entity to blockID, a block a deleted project's pull
-// left (LeftBlockError). What the forge held when that pull last ran is not
-// known, so the base is UnknownBaseHash and the row stands behind the push gate
-// (SyncMapResolution.PullGate) until the pull has decided over it: in sync where
-// block and forge agree, a conflict where they do not.
-func MapLeftBlock(ctx context.Context, tx pgx.Tx, m SyncMap, blockID string) (SyncMap, error) {
-	m.BlockID, m.BaseHash, m.BaseFields, m.ForgeUpdatedAt, m.PullGate = blockID, UnknownBaseHash, nil, nil, true
-	if err := InsertSyncMap(ctx, tx, m); err != nil {
-		return m, err
-	}
-	return m, GateSyncMap(ctx, tx, blockID)
-}
-
 // GateSyncMap puts the mapping of blockID behind the push gate
 // (SyncMapResolution.PullGate): the push leaves it alone until a pull decided
 // over its entity, which opens the gate whatever it decides. A flagged one is
