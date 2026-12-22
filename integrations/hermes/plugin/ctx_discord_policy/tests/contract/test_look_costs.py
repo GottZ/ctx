@@ -57,7 +57,7 @@ def _written(api, home):
 # texts cost the writer of 1.0.6 and newer, not that of 0.23.2)
 GAPS = [("base 60", "loaded", 16_000), ("base 60 with the tag that is none", "loaded", 16_000),
         ("base 60 in a block with its tag", "loaded", 16_000), ("keys of one hash", "loaded", 32_000),
-        ("merge keys", "written", 1_200), ("open references", "viewed", 500), ("a text an alias repeats", "viewed", 8_000)]
+        ("merge keys", "written", 1_200), ("folded lines", "written", 10_000), ("open references", "viewed", 500), ("a text an alias repeats", "viewed", 8_000)]
 
 
 @pytest.mark.parametrize("form, reader, length", GAPS, ids=[gap[0] for gap in GAPS])
@@ -111,9 +111,9 @@ def test_what_hermes_loader_refuses_costs_nothing_and_is_passed(api, form):
     assert api._yaml_shape(REFUSED[form]) is None
 
 
-@pytest.mark.parametrize("form", sorted(name for name, (_make, what) in COSTLY.items() if what != "TOO_MUCH_TEXT"))
+@pytest.mark.parametrize("form", sorted(name for name, (_make, what) in COSTLY.items() if what not in ("TOO_MUCH_TEXT", "COMMENTS")))
 def test_both_parsers_of_hermes_loader_show_the_look_a_costly_scalar(api, form):
-    """The look reads the parsers' events: a tag in any spelling, a base-60 number in any style."""
+    """The look reads the parsers' events: a tag in any spelling, a base-60 number in any style. (Comments are in none.)"""
     make, what = COSTLY[form]
     for name, parse in api._yaml_parsers():
         assert api._shape_of(parse(make(20_000))) == getattr(api, what), name

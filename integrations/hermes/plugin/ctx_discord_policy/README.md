@@ -174,7 +174,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   and values), and so is what was found to cost a reader of the document more than its length: a number of more than 64
   characters (text in quotes is none), more than 1 000 keys that are numbers (put ids in quotes), a list as a key, more
   than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64 merge keys (`<<`), a block with the tag of one value,
-  a text with more than 64 `${` that nothing closes; each as
+  a text with more than 64 `${` that nothing closes, folded texts (`>`) of more than 1 000 lines, more than 2 000 comment
+  lines in a row; each as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). State Hermes keeps for itself directly in the
@@ -728,8 +729,9 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
    or in `status_phrases/`, `locales/`, `skins/` or `proxy/`, the newest good copy under `backups/config/`) holds a number of
    more than 64 characters (put it in quotes if it is text), more than 1 000 keys that are numbers (put ids in quotes), a
    list as a key, more than 64 values with a tag (`!!str`: put the texts in quotes) or numbers `.nan`, more than 64 merge
-   keys (`<<`), a block with the tag of one value, a text with more than 64 `${` that nothing closes, or aliases that make
-   more than 4 MiB of text;
+   keys (`<<`), a block with the tag of one value, a text with more than 64 `${` that nothing closes, folded texts (`>`) of
+   more than 1 000 lines (write them as `|`), more than 2 000 comment lines in a row, or aliases that make more than 4 MiB
+   of text;
 2. its `.managed`, or an entry directly in its home, in `cache/`, `bot-desktop/`, `runtime/` or `state/`, is a FIFO, a
    device or a link into `/proc`, `/sys` or `/dev` (a link to `/dev/null` passes), or a JSON file there holds more than 32
    MiB: remove it (Hermes writes its caches again).

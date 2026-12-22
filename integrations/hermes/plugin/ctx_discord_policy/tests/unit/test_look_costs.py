@@ -97,6 +97,17 @@ def test_a_finding_shows_a_path_shortened_and_no_entry_is_offered_for_it():
     assert len(deep) < 300 and deep.startswith("top.mmm") and " ... " in deep and deep.endswith("mmm.last")
 
 
+def test_the_line_that_stands_in_for_a_file_is_yaml_whatever_its_texts_hold():
+    """What JSON leaves as it is and YAML takes for a line end or refuses is escaped; the rest stays, one beyond U+FFFF too
+    (JSON writes it as two, which YAML does not take)."""
+    texts = {"k": "a\x7fb \x85 \u2028\u2029 \x9f \uffff \U0001f600 \u00e9 \ufeff \t\n\x1b 'on' \\u0041"}
+    line = hermes_api._in_one_line(texts)
+    assert line.count(b"\n") == 1 and line.endswith(b"\n")
+    for name, parse in hermes_api._yaml_parsers():
+        values = [event.value for event in parse(line.decode("utf-8")) if type(event).__name__ == "ScalarEvent"]
+        assert values == ["k", texts["k"]], name
+
+
 def test_the_default_profiles_file_is_read_as_before(tmp_path):
     """The bounds are for member profiles: the bot's own file, which names its operators, reads whatever it holds, and a
     small file of a member profile the hooks read does not."""

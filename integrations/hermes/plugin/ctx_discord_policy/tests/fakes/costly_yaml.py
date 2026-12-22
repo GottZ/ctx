@@ -65,6 +65,10 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "open references": (lambda n: "note: '" + "${" * (n // 2) + "'\n", "OPEN_REFS"),
     "open references with names": (lambda n: "note: 'x ${A} " + "${A " * (n // 4) + "'\n", "OPEN_REFS"),
     "open references as a key": (lambda n: "note:\n  ? '" + "${" * (n // 2) + "'\n  : a\n", "OPEN_REFS"),
+    "folded lines": (lambda n: "note: >\n \U0001f600\n" + " a\n" * (n // 3), "FOLDED"),
+    "folded texts": (lambda n: "note:\n" + "  - >\n    a\n    b\n    c\n    d\n" * (n // 30), "FOLDED"),
+    "comment lines": (lambda n: "note:\n  a: 1\n" + "  # x\n" * (n // 6) + "  b: 1\n", "COMMENTS"),
+    "comment lines with empty ones": (lambda n: "note: [a,\r" + "\t#\r\r" * (n // 4) + "  b]\n", "COMMENTS"),
     "a text an alias repeats": (lambda n: "text: &t '" + "x" * (n // 2) + "'\nnote: [" + ", ".join(
         ["*t"] * max(n // 8, 10_000_000 // n)) + "]\n", "TOO_MUCH_TEXT"),
     "a block with a long text an alias repeats": (lambda n: "text: &t {k: ['" + "x" * (n // 2) + "']}\nnote: [" + ", ".join(
@@ -92,6 +96,8 @@ ORDINARY = {
     "documents that are each within the bounds": "".join(
         "---\nnote: [a" + ", !!str a" * 40 + "]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 700))
         + "a: &a {x: 1}\nmerged:\n" + "".join(f"  k{i}: {{<<: *a}}\n" for i in range(40)) for _document in range(3)),
+    "folded texts at the bound": "note: >\n" + "  a b c\n" * 499 + "more: >-\n" + "  a\n" * 499 + "last: |\n" + "  a\n" * 3_000,
+    "comments": "# x\n" * 2_000 + "k: 1   # y\n" + "# z\n" * 2_000 + "l: '#'\n",
     "a list that holds pairs": "note: [a: 1, b: [c, d], {e: [f]}]\n",
 }
 # What Hermes' loader refuses: no cost, and no finding of the look (a template's braces are a mapping whose key is one).

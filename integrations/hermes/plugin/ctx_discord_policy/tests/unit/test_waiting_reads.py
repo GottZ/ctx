@@ -143,13 +143,16 @@ def test_an_operators_profile_that_cannot_be_read_keeps_its_servers_out_and_the_
     assert any("profile 'owner'" in p and "is a FIFO" in p for p in report.problems), report.problems
 
 
-@pytest.mark.parametrize("fails", ["read", "write"])
+@pytest.mark.parametrize("fails", ["read", "write", "write, once the file is replaced"])
 def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_others(world, monkeypatch, fails):
     """One profile whose file cannot be read or written ended the release, and what it had given back before was not
-    recorded. Red on 4.2.8: the error ended it."""
+    recorded. Red on 4.2.8: the error ended it. Hermes' writer can also fail after it wrote: the report says so."""
     manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
     from fakes.managed_world import member_profile_config
     world.make_profile("another", member_profile_config())
+    config = world.read("another")
+    del config["memory"]                                    # the plugin writes it again, and the release takes it out
+    world.write("another", config)
     manage.set_general_profile(BOT, "another", by=OP, root=world.root)
     world.restart()
     manage.uninstall(BOT, by=OP, root=world.root, force=True)
@@ -162,17 +165,29 @@ def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_oth
         return real(home)
     monkeypatch.setattr(hermes_api, "read_config_raw", read)
     world.fail_write = {"another"} if fails == "write" else set()
+    written = hermes_api.write_config_raw
+
+    def write(home, document):
+        written(home, document)
+        if home == world.home("another") and fails.startswith("write, "):
+            raise hermes_api.ConfigNotWritable(f"{home}/config.yaml: simulated failure")
+    monkeypatch.setattr(hermes_api, "write_config_raw", write)
+    before = world.read("another")
     record = ledger.load(hermes_api.plugin_data_dir(world.root))["files"]["another"]
     report = manage.release(root=world.root)
     assert report.written == ["members"], report.lines()
     assert not any(c.profile == "another" for c in report.changes), report.lines()
     assert len(report.problems) == 1 and "profile 'another'" in report.problems[0], report.problems
     assert ("is a FIFO" if fails == "read" else "simulated failure") in report.problems[0], report.problems
+    replaced = fails.startswith("write, ")
+    assert ("memory" in before, "memory" in world.read("another")) == (True, not replaced)
+    assert ("the file was changed all the same" if replaced else "wrote there stays") in report.problems[0], report.problems
     files = ledger.load(hermes_api.plugin_data_dir(world.root))["files"]
     assert files["another"] == record and "members" not in files, files
     monkeypatch.setattr(cli, "_root", lambda: world.root)
     assert cli._release(argparse.Namespace(dry_run=False)) == 1                 # a script does not go on as if it were done
     monkeypatch.setattr(hermes_api, "read_config_raw", real)
+    monkeypatch.setattr(hermes_api, "write_config_raw", written)
     world.fail_write = set()
     assert cli._release(argparse.Namespace(dry_run=False)) == 0
     assert ledger.load(hermes_api.plugin_data_dir(world.root))["files"] == {}

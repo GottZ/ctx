@@ -26,8 +26,9 @@ and main (0f69cbb382cc).
   of `${...}` references, its reader and writer that keep comments, and the check itself took time that grew with the
   square of some documents. Named are a number of more than 64 characters (YAML 1.1 also reads `1:20:30` as one), more than
   1 000 keys that are numbers, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
-  merge keys, a block with the tag of one value, a text with more than 64 `${` that nothing closes, and more than 4 MiB of
-  text once the aliases are written out. Searched for over about 5 900 forms of scalars, keys and documents, each at two
+  merge keys, a block with the tag of one value, a text with more than 64 `${` that nothing closes, folded texts (`>`) of
+  more than 1 000 lines, more than 2 000 comment lines in a row, and more than 4 MiB of text once the aliases are written
+  out. Searched for over about 5 900 forms of scalars, keys and documents, each at two
   lengths, and by an independent reader; 4.2.8 passed all of these. Text in quotes is no number. The bot's own
   `config.yaml` is read as before.
 - A finding shows a path shortened where its keys are very long. Every finding below such a key held it in full, and the
@@ -49,7 +50,7 @@ and main (0f69cbb382cc).
 - **An error of Hermes' writer is no longer taken as proof that nothing was written.** Where a file cannot be replaced by a
   rename, Hermes copies the new content over it and can fail after that. The plugin's record gives up what it claims in a
   file only where the file is byte for byte the one from before, and a server counts as let in where a failed write left
-  the default profile's file changed.
+  the default profile's file changed; `release` says whether the file was changed all the same.
 - `release` gives back every profile it can, names the one it cannot, keeps the record of that one and ends with exit code 1
   as before. Such a profile ended the release where it stood, and what had been given back by then was not recorded.
 - **Findings say what is wrong and what helps.** Two keys of one mapping that read as one (`1` and `'1'`) are named as

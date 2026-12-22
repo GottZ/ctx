@@ -894,6 +894,10 @@ HOME_MERGES = 64           # merge keys (``<<``) of one document: the comment-pr
                            # others that merge the same block
 HOME_OPEN_REFS = 64        # ``${`` of one text after its last ``}``: Hermes' reference pattern (``\${([^}]+)}``) tries each to
                            # the end of the text
+HOME_FOLDED = 1_000        # lines of one document's folded texts (``>``): Hermes' writer marks each line's end in the text, and
+                           # copies the whole text for each
+HOME_COMMENTS = 2_000      # comment lines in a row (Hermes' example configuration has 300): the comment-preserving reader joins
+                           # them one by one, and copies what it has for each
 HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts with its aliases written out: each place an alias stands
                                # is expanded, searched and written as a text of its own
 # The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
@@ -918,6 +922,8 @@ TAGGED = "too many tagged values"
 TAGGED_BLOCK = "a block tagged as one value"
 MERGES = "too many merge keys"
 OPEN_REFS = "too many open references"
+FOLDED = "folded texts of too many lines"
+COMMENTS = "too many comment lines in a row"
 TOO_MUCH_TEXT = "too much text"
 # What a YAML document costs its readers more than its length by (:func:`_yaml_shape`): what it holds, and the remedy.
 COSTLY = {
@@ -932,6 +938,8 @@ COSTLY = {
     MERGES: (f"more than {HOME_MERGES} merge keys (<<)", "write the settings out where they belong"),
     OPEN_REFS: (f"a text with more than {HOME_OPEN_REFS} '${{' that no '}}' closes",
                 "close them, or write the text without them"),
+    FOLDED: (f"folded texts ('>') of more than {HOME_FOLDED} lines", "write them as blocks of lines ('|')"),
+    COMMENTS: (f"more than {HOME_COMMENTS} comment lines in a row", "take some of them out"),
     TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases are expanded",
                     "write it without such aliases"),
 }
@@ -1226,8 +1234,14 @@ def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> byte
 
 def _in_one_line(document: dict[str, Any]) -> bytes:
     """``document`` as YAML of one line, which Hermes' loader reads as the same values: every text stands in double
-    quotes, so none of them reads as anything but text (``on``, ``1:20``)."""
-    return json.dumps(to_plain(document), ensure_ascii=False, default=str).encode("utf-8", "replace") + b"\n"
+    quotes, so none of them reads as anything but text (``on``, ``1:20``), and a character YAML takes for a line end or for
+    not printable is escaped (JSON escapes only those below a space; the escape it has for one beyond U+FFFF is none of
+    YAML's, so the others stay as they are)."""
+    line = json.dumps(to_plain(document), ensure_ascii=False, default=str)
+    return _NOT_AS_IT_IS.sub(lambda m: f"\\u{ord(m[0]):04x}", line).encode("utf-8", "replace") + b"\n"
+
+
+_NOT_AS_IT_IS = re.compile("[\x7f-\x9f\u2028\u2029\ufffe\uffff]")
 
 
 def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path, str]]:
@@ -1520,7 +1534,10 @@ def _yaml_shape(text: str) -> Optional[str]:
     loads with reads it (:func:`_yaml_parsers`); else None, also for text
     neither parser reads (Hermes' load fails on it too, and other findings name that). Counted from each parser's events,
     in one pass: the size of an anchored node is known when it ends. A parser that stops at an error has its events up
-    to there counted: Hermes' C loader builds the nesting it reads before the error ends its load."""
+    to there counted: Hermes' C loader builds the nesting it reads before the error ends its load. Comments are in no
+    event: their lines are counted in ``text`` (:func:`_comment_lines`)."""
+    if text.count("#") > HOME_COMMENTS and _comment_lines(text) > HOME_COMMENTS:
+        return COMMENTS
     read = False
     for name, parse in _yaml_parsers():
         # The pure reader refuses a whole text with one character YAML calls not printable before its first event (the
@@ -1542,12 +1559,27 @@ def _yaml_shape(text: str) -> Optional[str]:
     return TOO_NESTED if opening > 10 * HOME_YAML_DEPTH else None
 
 
+def _comment_lines(text: str) -> int:
+    """The most lines of ``text`` with nothing but a comment that follow each other, empty ones between them or not (a line
+    ``# ...`` of a block of text counts as one: which it is only a parse tells)."""
+    most = run = 0
+    for line in text.splitlines():                  # every line end YAML knows is one of these
+        line = line.lstrip(" \t")
+        if line.startswith("#"):
+            run += 1
+            most = max(most, run)
+        elif line:
+            run = 0
+    return most
+
+
 def _shape_of(events: Iterable[Any]) -> Optional[str]:
     """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
     within the bounds)."""
     anchors: dict[Any, _Node] = {}
     stack: list[_Node] = []
     document = _Node(None, "document")              # what holds the document's own node
+    folded = 0                                      # lines of the document's folded texts; an alias is written as one
     for event in events:
         kind = type(event).__name__
         above = stack[-1] if stack else document
@@ -1571,6 +1603,10 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
                 return OPEN_REFS
             if len(value) > HOME_NUMBER and (tag in _NUMBER_TAGS or plain and _NUMBER.fullmatch(value)):
                 return LONG_NUMBER
+            if event.style == ">":
+                folded += event.end_mark.line - event.start_mark.line
+                if folded > HOME_FOLDED:
+                    return FOLDED
             what = "merge" if value == "<<" or tag == _MERGE_TAG else \
                 "number" if plain and _NUMBER.fullmatch(value) else "value"         # one with a tag counts among those
             node = _Node(getattr(event, "anchor", None), what, values=1, text=len(value),
@@ -1584,7 +1620,7 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
                 return LIST_AS_KEY
         else:
             if kind == "DocumentEndEvent":
-                document = _Node(None, "document")
+                document, folded = _Node(None, "document"), 0
             continue
         if kind != "AliasEvent" and node.anchor is not None:
             anchors[node.anchor] = node
