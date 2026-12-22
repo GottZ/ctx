@@ -21,12 +21,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/chat"
-	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -102,8 +102,8 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		logRequestError(ctx, "chat: stage write budget read error", "error", err, "request_id", reqID)
 		return nil, "", err
 	}
-	pw, err := stageWithIntent(ctx, s.pool, budget, func(q pgxdb.Rower) (*store.PendingWrite, error) {
-		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, res.WriteScope, "store", "chat", canonical, hash, ttl)
+	pw, err := stageWithIntent(ctx, s.pool, budget, 1, func(tx pgx.Tx) (*store.PendingWrite, error) {
+		return store.StagePendingWriteTx(ctx, tx, ar.ApiKeyID, res.WriteScope, "store", "chat", canonical, hash, ttl)
 	})
 	if rej := updateBudgetReject(err); rej != nil {
 		return nil, rej.Msg, nil
@@ -112,7 +112,7 @@ func (s *chatStageRunner) StageWrite(ctx context.Context, category, title, conte
 		return nil, rej.Msg, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "chat: stage pending write failed", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
+		logRequestError(ctx, "chat: stage pending write failed", "error", err, "write_outcome", writeOutcome(err), "request_id", reqID)
 		return nil, "", err
 	}
 
@@ -232,8 +232,8 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		logRequestError(ctx, "chat: stage write budget read error", "error", err, "request_id", reqID)
 		return nil, "", err
 	}
-	pw, err := stageWithIntent(ctx, s.pool, budget, func(q pgxdb.Rower) (*store.PendingWrite, error) {
-		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, block.Scope, "update", "chat", canonical, hash, ttl)
+	pw, err := stageWithIntent(ctx, s.pool, budget, 1, func(tx pgx.Tx) (*store.PendingWrite, error) {
+		return store.StagePendingWriteTx(ctx, tx, ar.ApiKeyID, block.Scope, "update", "chat", canonical, hash, ttl)
 	})
 	if rej := updateBudgetReject(err); rej != nil {
 		return nil, rej.Msg, nil
@@ -242,7 +242,7 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		return nil, rej.Msg, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "chat: stage pending update failed", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
+		logRequestError(ctx, "chat: stage pending update failed", "error", err, "write_outcome", writeOutcome(err), "request_id", reqID)
 		return nil, "", err
 	}
 

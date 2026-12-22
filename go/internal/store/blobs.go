@@ -111,7 +111,7 @@ func UpsertBlob(ctx context.Context, pool *pgxpool.Pool, category, title, filena
 	// holdRequestKey): a blob written after its tenant's delete passed its
 	// scope would stay in a scope no tenant owns.
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: upsert blob"), func(tx pgx.Tx) error {
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, scope); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx,

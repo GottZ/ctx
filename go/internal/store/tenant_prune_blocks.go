@@ -265,13 +265,14 @@ func pruneTenantClose(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 	for round := 1; ; round++ {
 		var left int64
 		err := writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: prune closing round"), func(tx pgx.Tx, extra []string) error {
-			// The run tenant's gate first, exclusively, as the delete's first
-			// step took it (markTenantOffboarding): a run's write that holds
-			// it commits before this round reads, and one that asks after it
-			// finds the tenant row gone or the round's rows deleted. The
-			// first step alone left a gap: a status set back to active while
-			// the delete ran (tenant-update) let a run hold the gate again,
-			// and its write committed after the delete had answered success.
+			// The run tenant's gate first, exclusively: a run's write that
+			// holds it commits before this round reads, and one that asks
+			// after it finds the tenant row gone or the round's rows deleted.
+			// The wait after the first step (awaitRunTenantWrites) leaves a
+			// gap: a status set back to active while the delete runs (an
+			// older instance, SQL — UpdateTenant refuses it) lets a run hold
+			// the gate again, and its write committed after the delete had
+			// answered success.
 			// A gate is every writer's first lock, so this adds no order.
 			if _, err := tx.Exec(ctx, runTenantExclusiveSQL, tenantID); err != nil {
 				return fmt.Errorf("run tenant gate: %w", err)
@@ -334,8 +335,8 @@ const pruneLateScopesSQL = `SELECT count(*)::int FROM context_tenant_scopes WHER
 // stay in a scope no tenant owns, and the next tenant assigned the name would
 // own them. AssignTenantScopeTx refuses an offboarding tenant, so only a
 // writer that does not ask adds such a scope — an older instance during a
-// rolling deploy, or an assign after an operator set the tenant's status back
-// while its delete ran. The tenant row is locked first, as every assign locks
+// rolling deploy, or an assign after the tenant's status was set back past
+// UpdateTenant while its delete ran. The tenant row is locked first, as every assign locks
 // it, and the count is a statement of its own: it sees every assign that
 // committed before the lock was granted, and none can come after. The delete
 // fails then and the tenant stays offboarding; the next delete reads the
@@ -351,9 +352,10 @@ func pruneNoLateScope(ctx context.Context, tx pgx.Tx, tenantID string, scopes []
 		return err
 	}
 	if status != tenantStatusOffboarding {
-		// An operator set the status back while the delete ran: the tenant's
-		// door is open again (its runs write, a new key authenticates), and
-		// a delete that went on would not be the one that closed it.
+		// The status was set back while the delete ran, past UpdateTenant:
+		// the tenant's door is open again (its runs write, a new key
+		// authenticates), and a delete that went on would not be the one
+		// that closed it.
 		return fmt.Errorf("%w: it is %q now; run the delete again", ErrTenantStatusSetBack, status)
 	}
 	var late int

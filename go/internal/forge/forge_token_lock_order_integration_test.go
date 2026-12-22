@@ -144,6 +144,38 @@ func (w lockWatcher) wait(t *testing.T, n int) {
 	t.Fatalf("%d session(s) wait for a lock, want %d", got, n)
 }
 
+// startDelete starts del, a delete of a tenant, and waits until it stands
+// behind a writer: it waits for a lock beside the one that does already, or
+// it has marked its tenant and looks again and again for the writers that
+// hold the tenant's gate (store.PruneTenant waits for them without queueing
+// for the gate). A delete that finds no holder looks once and goes on.
+func (w lockWatcher) startDelete(t *testing.T, del func()) {
+	t.Helper()
+	ctx := context.Background()
+	var since time.Time
+	if err := w.conn.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&since); err != nil {
+		t.Fatal(err)
+	}
+	go del()
+	looks := map[time.Time]bool{}
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		var waiting int
+		var look *time.Time
+		if err := w.conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE wait_event_type = 'Lock')::int,
+			  max(query_start) FILTER (WHERE query LIKE '%pg_locks l%ctx:run-tenant%' AND pid <> pg_backend_pid() AND query_start > $1)
+			  FROM pg_stat_activity WHERE datname = current_database()`, since).Scan(&waiting, &look); err != nil {
+			t.Fatal(err)
+		}
+		if look != nil {
+			looks[*look] = true
+		}
+		if waiting >= 2 || len(looks) >= 2 {
+			return
+		}
+	}
+	t.Fatal("the tenant delete does not wait for the writer")
+}
+
 // within receives from c, or fails the test after 30 s.
 func within[T any](t *testing.T, what string, c <-chan T) T {
 	t.Helper()
@@ -347,8 +379,7 @@ func TestATenantDeleteWaitsForATenantAdminWriterOfItsProject(t *testing.T) {
 			go func() { written <- write(wctx, *row) }()
 			w.wait(t, 1)
 			pruned := make(chan error, 1)
-			go func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) }()
-			w.wait(t, 2)
+			w.startDelete(t, func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) })
 			release()
 			errWrite, errPrune := within(t, "writer", (<-chan error)(written)), within(t, "tenant delete", (<-chan error)(pruned))
 			if isDeadlock(errWrite) || isDeadlock(errPrune) {

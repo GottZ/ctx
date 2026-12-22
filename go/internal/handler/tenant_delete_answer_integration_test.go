@@ -146,6 +146,61 @@ func TestTenantDeleteRunsOnWhenItsClientLeaves(t *testing.T) {
 	}
 }
 
+// TestTenantUpdateIsRefusedWhileTheDeleteRuns (issue #593): tenant-update to
+// active or suspended while a tenant-delete of the tenant works answers 409
+// with the reason and changes nothing; the delete goes on to its end. Before,
+// it answered 200, opened the tenant for writes in the middle of its delete,
+// and the delete stopped short of the tenant row with 500.
+func TestTenantUpdateIsRefusedWhileTheDeleteRuns(t *testing.T) {
+	plain, dsn := testdb.SetupTestDBWithDSN(t)
+	ctx := context.Background()
+	admin, _ := kaServerAdmin(ctx, t, plain)
+	setup := mcHandler(t, plain, false, false)
+	tn := auMakeTenant(ctx, t, plain, setup, admin, "i593-set")
+	hold := &statementHold{match: func(sql string) bool { return strings.Contains(sql, "DELETE FROM context_dream_links WHERE ctid IN") },
+		held: make(chan struct{}), release: make(chan struct{})}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Tracer = hold
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+	type answer struct {
+		status int
+		body   map[string]any
+	}
+	done := make(chan answer, 1)
+	h := mcHandler(t, traced, false, false)
+	go func() {
+		st, body := kaManage(t, h, admin, "0593-del", map[string]any{"action": "tenant-delete", "id": tn.id})
+		done <- answer{st, body}
+	}()
+	select {
+	case <-hold.held:
+	case a := <-done:
+		t.Fatalf("the delete answered before its first batch: %d %v", a.status, a.body)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the delete did not reach its first batch")
+	}
+	for _, status := range []string{"active", "suspended"} {
+		st, body := kaManage(t, setup, admin, "0593-set", map[string]any{"action": "tenant-update", "id": tn.id, "status": status})
+		if st != http.StatusConflict || body["error"] != tenantDeleteRunningMsg {
+			t.Errorf("tenant-update to %s while the delete runs: %d %v, want 409 %q", status, st, body, tenantDeleteRunningMsg)
+		}
+	}
+	close(hold.release)
+	if a := <-done; a.status != http.StatusOK {
+		t.Errorf("the delete beside the refused updates: %d %v, want 200", a.status, a.body)
+	}
+	if st, body := kaManage(t, setup, admin, "0593-gone", map[string]any{"action": "tenant-update", "id": tn.id, "status": "active"}); st != http.StatusNotFound {
+		t.Errorf("tenant-update after the delete: %d %v, want 404", st, body)
+	}
+}
+
 // TestTenantDeleteAnswersPastTheWriteTimeout: a delete that runs longer than
 // the server's write timeout (here 1 s, in production 120 s) still reaches
 // its client: the keepalive rolls the write deadline while the delete works.

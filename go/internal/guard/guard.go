@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/embedmigration"
@@ -404,7 +405,7 @@ func relockKept(ctx context.Context, tx pgx.Tx, stmts pickStatements, kept []loc
 	return blocks, nil
 }
 
-// guardBindLockSQL is the batch's first statement, taken before the serving
+// guardBindLockSQL is the batch's first table lock, taken before the serving
 // binding is read (BindServing) so that the binding holds for the whole
 // batch: the lock the batch's writes take anyway, as a vector write takes it
 // before it reads the pointer (store.servingSpaceLockSQL). Both commands
@@ -418,9 +419,21 @@ func relockKept(ctx context.Context, tx pgx.Tx, stmts pickStatements, kept []loc
 // bound itself to no model and decided its blocks with the values of before
 // after the commit. Readers of context_blocks and other batches do not wait
 // for it; a holder of SHARE or stronger (a naming, a swap, CREATE INDEX or
-// CREATE TRIGGER of a migration) waits for the batch's commit, and a batch
-// that starts meanwhile waits here, holding no row.
+// CREATE TRIGGER of a migration) waits for the batch's commit. The batch asks
+// for it NOWAIT (bindBatch): beside such a holder it does nothing and comes
+// back (ErrHeldBack), so it never stands in line with the round lock in hand.
+// A naming or a swap of a release with the round lock does not meet a batch
+// here: it waits for those in flight on that lock, before it asks for the
+// table.
 const guardBindLockSQL = `LOCK TABLE context_blocks IN ROW EXCLUSIVE MODE`
+
+// ErrHeldBack is a batch that did nothing: a swap of a re-embed migration or
+// a naming of the serving model holds the round lock or waits for it
+// (embedmigration.RoundMayStart, issue #706), or another session holds the
+// writes of context_blocks (an index build of a migration, say). The blocks
+// wait and are decided by a later batch, with the vectors and the thresholds
+// in effect then.
+var ErrHeldBack = errors.New("guard: held back — a swap of a re-embed migration or a naming of the serving model runs or waits to, or another session holds the writes of context_blocks")
 
 // lastGuardAtSQL stamps the end of a committed guard run. It is the guard's
 // only write of context_guard_state left (issue #341, migration 181); the
@@ -548,6 +561,16 @@ func RunGuardBatch(ctx context.Context, pool interface {
 // it leaves every block it picked waiting, counts them as deferred — the
 // scheduler comes back once per tick and decides once a calibration is
 // written — and stamps no last_guard_at, since it did not check.
+//
+// A batch holds the round lock from its first statement to its commit (issue
+// #706): beside a swap or a naming that holds it or waits for it the run does
+// nothing (ErrHeldBack, also beside a session that holds the writes of
+// context_blocks), and one that begins to wait while the batch checks
+// ends the batch after the block in hand — what it decided commits, the
+// blocks it did not get to count as deferred. Without it a naming waited for
+// the whole batch on the table, with every writer of blocks behind it, and
+// ended at its lock_timeout beside a store of 300 000 blocks (16 to 24 s per
+// batch) in most tries, a confirm and a rollback alike.
 func RunGuardBatchDeferring(ctx context.Context, pool interface {
 	pgxdb.Beginner
 	pgxdb.Execer
@@ -579,6 +602,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		processed int
 		deferred  int64
 		waiting   int64 // left for a calibration of the serving model, or a type set that reloaded
+		left      int64 // not reached: the batch ended early for a swap or a naming
 	)
 	err := pgxdb.Write(ctx, pool, pgxdb.Stages{
 		Begin:  "guard: begin tx",
@@ -610,11 +634,11 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		// pick takes only blocks of the pointed model, and only those are
 		// candidates (checkBlock): every check of the batch compares vectors
 		// of the space the thresholds belong to.
-		if _, err := tx.Exec(ctx, guardBindLockSQL); err != nil {
-			return fmt.Errorf("guard: lock context_blocks: %w", err)
-		}
+		//
+		// The round lock before all of it (issue #706), and neither lock
+		// waited for: a batch that cannot start holds nothing.
 		var err error
-		if set, err = BindServing(ctx, tx, set); err != nil {
+		if set, err = bindBatch(ctx, tx, set); err != nil {
 			return err
 		}
 		labels := set.GuardServingLabels()
@@ -638,7 +662,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 			return err
 		}
 
-		if processed, deferred, err = checkBlocks(ctx, tx, blocks, set, 0); err != nil || deferred == 0 {
+		if processed, deferred, left, err = checkBlocks(ctx, tx, blocks, set, 0, false); err != nil || deferred == 0 || left > 0 {
 			return err
 		}
 		// Deferred blocks stay at the front of the next pick (issue #547):
@@ -652,8 +676,8 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 			return err
 		}
 		blocks = append(blocks, more...)
-		n, d, err := checkBlocks(ctx, tx, more, set, processed)
-		processed, deferred = processed+n, deferred+d
+		n, d, l, err := checkBlocks(ctx, tx, more, set, processed, true)
+		processed, deferred, left = processed+n, deferred+d, l
 		return err
 	})
 
@@ -675,9 +699,30 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 	}
 
 	if len(blocks) > 0 {
-		slog.Info("guard: batch complete", "processed", processed, "total_pending", len(blocks))
+		slog.Info("guard: batch complete", "processed", processed, "total_pending", len(blocks), "left_for_a_swap", left)
 	}
-	return processed, deferred, nil
+	return processed, deferred + left, nil
+}
+
+// bindBatch takes the locks a batch holds from its start to its end — the
+// round lock, then guardBindLockSQL, both without waiting (ErrHeldBack) — and
+// binds set to the serving model it reads under them.
+func bindBatch(ctx context.Context, tx pgx.Tx, set *blocktype.Set) (*blocktype.Set, error) {
+	start, err := embedmigration.RoundMayStart(ctx, tx)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("guard: %w", err)
+	case !start:
+		return nil, ErrHeldBack
+	}
+	if _, err := tx.Exec(ctx, guardBindLockSQL+` NOWAIT`); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+			return nil, ErrHeldBack
+		}
+		return nil, fmt.Errorf("guard: lock context_blocks: %w", err)
+	}
+	return BindServing(ctx, tx, set)
 }
 
 // savepointName builds a PG-safe SAVEPOINT identifier from a block UUID.
