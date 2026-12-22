@@ -124,8 +124,9 @@ const (
 	guardVerdictTimeout = 5 * time.Minute
 	// guardVerdictWholeTries is after how many tries of its block, counted
 	// attempts and waits together, a long pair is no longer held for the rows
-	// that can show it whole: half of what a block gets, about three days
-	// with the doubling pause.
+	// that can show it whole, and is asked in the measured form: half of what
+	// a block gets, about three days with the doubling pause. The wait for a
+	// row that holds the measured form has no such end (errVerdictNoWindow).
 	guardVerdictWholeTries = guard.VerdictAttemptsMax / 2
 	// guardVerdictPreemptPause is the fixed pause after a call the
 	// dispatcher preempted for interactive work (guard.PreemptVerdict, issue
@@ -350,10 +351,10 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 	if lacks != "" {
 		// The windows of the rows are the reason, not the pair: the block
 		// waits (errVerdictNoWindow) and is judged against ALL its
-		// candidates once a row shows them. Judged without this one, or on
-		// a part of it, it would be written clean although it may be the
-		// duplicate; and no model is asked first, or every retry would ask
-		// about the others again.
+		// candidates once a row holds them. Judged without this one, or on
+		// the part of it a window shows, it would be written clean although
+		// it may be the duplicate; and no model is asked first, or every
+		// retry would ask about the others again.
 		return fmt.Errorf("%w: candidate %s: %w", errVerdictDeferred, lacks, errVerdictNoWindow)
 	}
 	for _, c := range cands {
@@ -400,8 +401,9 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 			break
 		}
 	}
-	if plan.Archive < 0 && n.Tries < guardVerdictWholeTries &&
-		slices.ContainsFunc(plan.Pairs, func(p guard.PairVerdict) bool { return p.Detail[guard.VerdictDetailNotAsked] == notAskedWindow }) {
+	if plan.Archive < 0 && slices.ContainsFunc(plan.Pairs, func(p guard.PairVerdict) bool {
+		return p.Detail[guard.VerdictDetailNotAsked] == notAskedWindow
+	}) {
 		// The same where the rows changed since the look above, or a shortcut
 		// it counted on did not archive.
 		return fmt.Errorf("%w: %w", errVerdictDeferred, errVerdictNoWindow)
@@ -409,17 +411,16 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 	return nil
 }
 
-// candidateWithoutWindow is the first candidate of n whose pair the windows of
-// the rows show less of than the verdict's ceiling would (errVerdictNoWindow),
-// "" without one. It reads what the pairs' prompts show only where the windows
-// are smaller than the ceiling at some sensitivity: a neighbour can raise the
-// pair's. Where a shortcut archives n without a model (never one a person
-// kept, whose other candidates are judged too), no window matters; nor
-// does it once n has been put off guardVerdictWholeTries times (verdictCallOf).
+// candidateWithoutWindow is the first candidate of n whose pair no row's window
+// holds as the verdict's ceiling shows it (errVerdictNoWindow), "" without one.
+// It builds the pairs' prompts only where the windows are smaller than the
+// ceiling at some sensitivity: a neighbour can raise the pair's. Where a
+// shortcut archives n without a model (never one a person kept, whose other
+// candidates are judged too), no window matters.
 func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, n *guard.VerdictBlock,
 	near []guard.VerdictNeighbour, cands []guard.VerdictNeighbour, blocks map[string]*guard.VerdictBlock, efSearch int,
 ) (candidate string, err error) {
-	if n.Tries >= guardVerdictWholeTries || !slices.ContainsFunc(backends.SensitivityLevels[:], func(s backends.Sensitivity) bool {
+	if !slices.ContainsFunc(backends.SensitivityLevels[:], func(s backends.Sensitivity) bool {
 		return r.promptBudget(backends.RoleDream, s, promptguard.BudgetGuardVerdict) < promptguard.BudgetGuardVerdict
 	}) {
 		return "", nil
@@ -582,21 +583,24 @@ var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token ca
 // left needs_review for a person (guard.ApplyVerdict, review of #743).
 var errVerdictNoRoom = errors.New("dream: guard verdict: the pair's prompt does not fit its budget")
 
-// errVerdictAwaitsRow: a pair waits for a row that can show it, and its block
-// with it: never an attempt, whatever an earlier candidate asked, and for at
-// most guardVerdictWholeTries tries of the block, counted attempts and waits
-// together. Then the pair is judged on what the rows at hand can show of it,
-// which never archives a cut N, or is not asked at all. Two reasons:
-//   - errVerdictParked: a row that would show the pair whole is in an active
-//     disable profile (#674);
-//   - errVerdictNoWindow: the windows of the rows show less of the pair than
-//     the verdict's own ceiling would, or nothing of it (#745). Where the
-//     block goes on without it the pair is one that was not asked
-//     (errVerdictNoRoom).
+// errVerdictAwaitsRow: a pair waits for a row, and its block with it: one more
+// wait of the block (guard_verdict_waits) and never an attempt, whatever an
+// earlier candidate asked, so a wait does not use a block up. Two reasons, and
+// what ends each:
+//   - errVerdictParked: a row that would show a long pair whole is in an
+//     active disable profile (#674). There is a second form to ask the pair
+//     in, the measured one, which never archives a cut N: the wait ends after
+//     guardVerdictWholeTries tries of the block, whatever they were spent on;
+//   - errVerdictNoWindow: no row's window holds the measured form as the
+//     verdict's ceiling builds it (#745). There is no third form: a verdict on
+//     the part a window shows would write N clean for good although the cut
+//     part of C can be what N repeats. So this wait ends only with a row that
+//     holds the pair. The pair is not asked (errVerdictNoRoom) where its block
+//     is settled without it: a kept N that already goes to its person.
 var (
 	errVerdictAwaitsRow = errors.New("dream: guard verdict: a row that can show the pair is awaited")
 	errVerdictParked    = fmt.Errorf("%w: it is in an active disable profile", errVerdictAwaitsRow)
-	errVerdictNoWindow  = fmt.Errorf("%w: no window shows what the ceiling would: %w", errVerdictAwaitsRow, errVerdictNoRoom)
+	errVerdictNoWindow  = fmt.Errorf("%w: no window holds what the ceiling shows: %w", errVerdictAwaitsRow, errVerdictNoRoom)
 )
 
 // The reasons a pair was not asked, in its audit detail.
@@ -851,20 +855,15 @@ type verdictCall struct {
 //
 // THE MEASURED FORM is for an N within the cap, for a pair no row holds whole,
 // and where cut asks for it (failedWhole). It is held to the verdict's ceiling
-// or to what the largest window of the chain holds below it (promptBudget,
-// #745), and goes to the rows whose window holds what was built
-// (llm.HoldingRows).
+// and to nothing less: a window that does not hold what the ceiling shows cuts
+// nothing, it leaves its row out (llm.HoldingRows, #745).
 //
-// The block waits for a row instead (errVerdictAwaitsRow) while one that would
-// show the pair whole is in an active disable profile, and while the windows
-// of the rows show less of the measured form than the ceiling would: a cut C
-// can lack the very statement of N, and a verdict of "distinct" on it would
-// write N clean for good. A row that never comes back holds no block for good:
-// from guardVerdictWholeTries tries of the block on every pair is judged on
-// what the rows at hand show, and one they cannot show at all is not asked.
+// The pair waits for a row instead of being asked (errVerdictAwaitsRow, there
+// is how long) while one that would show it whole is in an active disable
+// profile, and while no window holds its measured form.
 func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, required backends.Sensitivity, nonce string) (verdictCall, promptguard.Report, error) {
 	var call verdictCall
-	long, waits := utf8.RuneCountInString(n.Content) > guardVerdictContentCap, n.Tries < guardVerdictWholeTries
+	long := utf8.RuneCountInString(n.Content) > guardVerdictContentCap
 	// The chain comes before the prompt: whether it can show the pair whole
 	// is a question of the rows' windows.
 	rows, chainErr := r.Pool.Chain(backends.RoleDream, required, r.Tenant) // iterated tenant, see available()
@@ -874,13 +873,12 @@ func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, requi
 		size := len(system) + len(user)
 		if holding := verdictWholeRows(rows, size); len(holding) > 0 {
 			call.rows, call.whole = holding, true
-		} else if waits && r.wholeRowParked(required, size) {
+		} else if n.Tries < guardVerdictWholeTries && r.wholeRowParked(required, size) {
 			return call, promptguard.Report{}, errVerdictParked
 		}
 	}
-	budget := r.promptBudget(backends.RoleDream, required, promptguard.BudgetGuardVerdict)
 	var rep promptguard.Report
-	call.system, call.user, call.nWhole, rep = guardVerdictPrompt(n, c, nFirst, nonce, call.whole, budget)
+	call.system, call.user, call.nWhole, rep = guardVerdictPrompt(n, c, nFirst, nonce, call.whole, promptguard.BudgetGuardVerdict)
 	// A long pair without a chain waits even where its cut form has no room:
 	// a row that is away can hold it whole.
 	if chainErr != nil && (call.user != "" || long) {
@@ -889,13 +887,12 @@ func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, requi
 	if call.whole {
 		return call, rep, nil
 	}
-	if budget < promptguard.BudgetGuardVerdict && chainErr == nil {
-		if _, atCeiling, _, _ := guardVerdictPrompt(n, c, nFirst, nonce, false, promptguard.BudgetGuardVerdict); atCeiling != call.user && (waits || call.user == "") {
-			return call, rep, errVerdictNoWindow
-		}
-	}
 	if call.user == "" {
 		return call, rep, errVerdictNoRoom
+	}
+	runes := utf8.RuneCountInString(call.system) + utf8.RuneCountInString(call.user)
+	if runes > r.promptBudget(backends.RoleDream, required, promptguard.BudgetGuardVerdict) {
+		return call, rep, errVerdictNoWindow
 	}
 	holding, err := llm.HoldingRows(rows, backends.RoleDream, r.WindowFallback, call.system, call.user, nil)
 	if err != nil {
@@ -1121,8 +1118,8 @@ func (r *Router) wholeRowParked(required backends.Sensitivity, size int) bool {
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
 // is promptguard.BudgetGuardVerdict, below the dream role's largest
-// (promptguard.BudgetDreamEval); the largest window of the call's rows
-// lowers it (promptBudget, #745). The system prompt with its rule, both
+// (promptguard.BudgetDreamEval), and no window lowers it (verdictCallOf,
+// #745). The system prompt with its rule, both
 // reference blocks without their tags and the frame are fixed; each content
 // counts as its head line and its block as rendered (verdictContent), each
 // tag list as its line position renders it, and promptguard.Fit holds the

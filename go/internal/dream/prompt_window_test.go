@@ -81,9 +81,8 @@ func windowCalls() map[string]func(r *Router) error {
 		},
 		"guard verdict": func(r *Router) error {
 			n, c := budgetVerdictBlock("n", budgetKinds["quote"], 1), budgetVerdictBlock("c", budgetKinds["quote"], 1)
-			// The measured form, asked cut: a longer N goes whole to a row that
-			// holds it (#674), and before that many tries the pair would wait.
-			n.Content, n.Tries = budgetText(budgetKinds["quote"], guardVerdictContentCap), guardVerdictWholeTries
+			// The measured form: a longer N goes whole to a row that holds it (#674).
+			n.Content = budgetText(budgetKinds["quote"], guardVerdictContentCap)
 			var asked verdictAsked
 			_, err := askVerdict(context.Background(), nil, r, n, c, true, false, &asked)
 			return err
@@ -91,12 +90,17 @@ func windowCalls() map[string]func(r *Router) error {
 	}
 }
 
+// windowWaits are the calls no window cuts: where every row is small they are
+// not made (the guard verdict's block waits, errVerdictNoWindow).
+var windowWaits = map[string]error{"guard verdict": errVerdictNoWindow}
+
 // TestDreamPromptsFitTheLargestWindowOfTheirChain: every call builds its
 // prompt for the row that can show the most and sends it to a row whose window
 // holds it. A small row, before the large one or behind it, cuts nothing and
 // is not asked, also when the large one fails; where every row is small, the
-// prompt is cut to the largest of them. Base: the prompts were built for the
-// ceiling alone and went out over the window of the first row.
+// prompt is cut to the largest of them, or not sent at all (windowWaits).
+// Base: the prompts were built for the ceiling alone and went out over the
+// window of the first row.
 func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 	for name, call := range windowCalls() {
 		type sentTo struct {
@@ -117,7 +121,7 @@ func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 				return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: `["alpha","beta","gamma"]`}, EvalCount: 1,
 					TopLogprobs: logprobsFor(map[string]float64{"A": 0.9, "C": 0.05, "E": 0.05})}, nil
 			})
-			if err := call(windowRouter(windows...)); len(sent) == 0 {
+			if err := call(windowRouter(windows...)); len(sent) == 0 && (windowWaits[name] == nil || !errors.Is(err, windowWaits[name])) {
 				t.Fatalf("%s, windows %v: no call went out (err %v)", name, windows, err)
 			}
 			return sent
@@ -126,7 +130,11 @@ func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 		small := promptguard.TokenEstimate(full.runes) * 9 / 10 // one tenth short of the whole prompt
 		for _, windows := range [][]int{{small, 393216}, {393216, small}} {
 			for _, fail := range []bool{false, true} {
-				for _, s := range run(fail, windows...) {
+				sent := run(fail, windows...)
+				if len(sent) == 0 {
+					t.Errorf("%s, windows %v: no call beside a row that holds the prompt", name, windows)
+				}
+				for _, s := range sent {
 					if s.window != 393216 || s.runes != full.runes {
 						t.Errorf("%s, windows %v (failing %v): %d runes to the row of %d; want the whole %d on the large one alone",
 							name, windows, fail, s.runes, s.window, full.runes)
@@ -135,7 +143,14 @@ func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 			}
 		}
 		for _, windows := range [][]int{{small}, {small / 2, small}} {
-			s := run(false, windows...)[0]
+			sent := run(false, windows...)
+			if windowWaits[name] != nil {
+				if len(sent) != 0 {
+					t.Errorf("%s, windows %v: %d runes to the row of %d; want no call", name, windows, sent[0].runes, sent[0].window)
+				}
+				continue
+			}
+			s := sent[0]
 			if s.window != small || s.runes > promptguard.RuneBudget(small) {
 				t.Errorf("%s, windows %v: %d runes to the row of %d, which holds %d", name, windows, s.runes, s.window, promptguard.RuneBudget(s.window))
 			}
@@ -150,8 +165,9 @@ func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 
 // TestDreamPromptsAreBuiltForTheRowsOfTheirCall: a large row the call may not
 // go to (its trust is below the blocks') does not size the prompt: the small
-// row gets one it holds. Sized for the large one the small row would be left
-// out, and the call would end without a row. A large row in cooldown sizes it:
+// row gets one it holds, or none (windowWaits). Sized for the large one the
+// small row would be left out, and the call would end without a row. A large
+// row in cooldown sizes it:
 // the prompt stays whole and goes to that row, and nothing is decided on the
 // part the healthy small row could hold.
 func TestDreamPromptsAreBuiltForTheRowsOfTheirCall(t *testing.T) {
@@ -170,7 +186,7 @@ func TestDreamPromptsAreBuiltForTheRowsOfTheirCall(t *testing.T) {
 				return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: `["alpha","beta","gamma"]`}, EvalCount: 1,
 					TopLogprobs: logprobsFor(map[string]float64{"A": 0.9, "C": 0.05, "E": 0.05})}, nil
 			})
-			if err := call(r); window == 0 {
+			if err := call(r); window == 0 && (windowWaits[name] == nil || !errors.Is(err, windowWaits[name])) {
 				t.Errorf("%s: no call (err %v)", name, err)
 			}
 			return window, runes
@@ -180,8 +196,8 @@ func TestDreamPromptsAreBuiltForTheRowsOfTheirCall(t *testing.T) {
 		if w, n := run(small, func(p *backends.Pool, rows []backends.Backend) {
 			rows[0].Trust = backends.TrustPublic
 			p.SeedSnapshotForTest(rows)
-		}); w != small || n > promptguard.RuneBudget(small) {
-			t.Errorf("%s, the large row below the trust: %d runes to the row of %d, want the row of %d, which holds %d", name, n, w, small, promptguard.RuneBudget(small))
+		}); windowWaits[name] != nil && w != 0 || windowWaits[name] == nil && (w != small || n > promptguard.RuneBudget(small)) {
+			t.Errorf("%s, the large row below the trust: %d runes to the row of %d, want the row of %d, which holds %d, or no call", name, n, w, small, promptguard.RuneBudget(small))
 		}
 		if w, n := run(small, func(p *backends.Pool, rows []backends.Backend) {
 			p.ReportFailure(rows[0].ID, backends.ClassTransport, 0)

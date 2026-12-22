@@ -31,7 +31,9 @@ const (
 // happens to offer, so a 262 144-token provider does not silently turn a
 // 15-document judge prompt into a 400-document one. (The guard verdict's is
 // the ceiling of its measured form: a long pair, two blocks and never more,
-// goes by the window alone, dream.verdictWholeRows.) The other half is the
+// goes by the window alone, dream.verdictWholeRows; and a pair in that form
+// that no window holds waits instead of being cut to one,
+// dream.errVerdictNoWindow.) The other half is the
 // window of the rows that serve the call: ChainRuneBudget for the synthesis,
 // WindowBudget for every other pipeline (#745).
 //
