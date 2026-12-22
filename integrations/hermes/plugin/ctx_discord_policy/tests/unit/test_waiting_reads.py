@@ -73,8 +73,15 @@ def test_a_socket_and_a_busy_state_folder_are_no_finding(world, monkeypatch):
         assert hermes_api.home_unreadable(home) == []
     monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 200)
     (home / "cache").mkdir()
+    fifos = [home / "cache" / f"q{n}" for n in range(9)]
+    for path in fifos:
+        os.mkfifo(path)
     for n in range(300):
         (home / "cache" / f"f{n}").touch()
+        if n == 190:                                                            # 200 entries: each is looked at
+            assert hermes_api.home_unreadable(home) == [(path, "a FIFO") for path in fifos]
+    for path in fifos:
+        path.unlink()
     assert hermes_api.home_unreadable(home) == []
 
 

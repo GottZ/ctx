@@ -1569,7 +1569,7 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
             node = _Node(getattr(event, "anchor", None), "value", values=1, text=len(value),
                          tagged=tag is not None or plain and value in _NOT_A_NUMBER)
             if above.key_next():
-                document.odd_keys += tag not in (None, _TEXT_TAG) or plain and value[:1] in _NUMBER_STARTS
+                document.odd_keys += plain and value[:1] in _NUMBER_STARTS      # one with a tag counts among those
                 document.merges += value == "<<" or tag == _MERGE_TAG
         elif kind == "AliasEvent":
             name = getattr(event, "anchor", None)
@@ -1621,7 +1621,7 @@ def _tag(event: Any) -> Optional[str]:
 
 
 _YAML_TAG = "tag:yaml.org,2002:"
-_TEXT_TAG, _MERGE_TAG = _YAML_TAG + "str", _YAML_TAG + "merge"
+_MERGE_TAG = _YAML_TAG + "merge"
 _NUMBER_TAGS = frozenset({_YAML_TAG + "int", _YAML_TAG + "float"})
 _VALUE_TAGS = _NUMBER_TAGS | {_YAML_TAG + name for name in ("str", "bool", "null", "binary", "timestamp", "merge", "value")}
 # A plain scalar can be a number only where it starts like one, and one of these forms is every number of YAML 1.1 and 1.2 in

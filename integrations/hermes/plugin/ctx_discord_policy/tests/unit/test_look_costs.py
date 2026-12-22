@@ -92,6 +92,8 @@ def test_a_finding_shows_a_path_shortened_and_no_entry_is_offered_for_it():
     assert max(len(f.text) for f in found) < 2_000 and not any(f.unlockable for f in found), found[0].text
     assert allowed.dotted((key, "s1")).startswith("kkkk") and allowed.dotted((key, "s1")).endswith("....s1")
     assert allowed.dotted(("agent", "personalities", "p" * 80)) == "agent.personalities." + "p" * 80
+    deep = allowed.dotted(["top"] + ["m" * 80] * 98 + ["last"])
+    assert len(deep) < 300 and deep.startswith("top.mmm") and " ... " in deep and deep.endswith("mmm.last")
 
 
 def test_the_default_profiles_file_is_read_as_before(tmp_path):
