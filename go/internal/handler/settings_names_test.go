@@ -63,7 +63,8 @@ func TestSettingReaderByLayer(t *testing.T) {
 	admin := &auth.AuthResult{IsValid: true, HomeScope: "a:main", ReadScopes: []string{"a:main"}, TenantID: "t", TenantRole: auth.RoleAdmin}
 	info, _ := config.KeyByName("scheduler.read_scopes")
 	reader := func(ar *auth.AuthResult, owned []string, err error) *settingReader {
-		return &settingReader{ar: ar, owned: func() ([]string, error) { return owned, err }}
+		return &settingReader{ar: ar, owned: func() ([]string, error) { return owned, err },
+			foreignHome: func() (bool, error) { return false, errors.New("not asked") }}
 	}
 	t.Setenv("CTX_READ_SCOPES", "")
 	c, _ := config.FromEnv()

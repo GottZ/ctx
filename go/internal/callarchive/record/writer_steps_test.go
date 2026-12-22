@@ -115,6 +115,7 @@ func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
 		verdict         bool  // its copy stops
 		announced       int64 // the verdict's Content-Length, then read 4 KiB at a time
 		asks            int   // the verdict's answer (0: 300 KiB)
+		status          int   // its status (0: 200)
 	}{
 		{name: "the_bulk_waits_for_the_writer", limit: 1258291, queued: 800 * kib,
 			live: []int{4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib}, written: -1, verdict: true},
@@ -130,6 +131,10 @@ func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
 			live: []int{64 * kib, 128 * kib, 128 * kib, 64 * kib, 64 * kib}, written: -1, wanted: []int{1, 2}, announced: 300 * kib},
 		{name: "an_announced_answer_alone", limit: 1024 * kib, written: -1, announced: 300 * kib},
 		{name: "more_than_its_own_share", limit: 1100 * kib, live: []int{600 * kib}, written: -1, verdict: true, asks: 700 * kib},
+		{name: "an_announced_answer_of_many_chunks", limit: 4096 * kib, queued: 1800 * kib,
+			live: slices.Repeat([]int{64 * kib}, 28), written: -1, verdict: true, announced: 2300 * kib, asks: 2300 * kib},
+		{name: "an_error_answer_is_read_to_its_first_KiB", limit: 1056 * kib, queued: 800 * kib,
+			live: []int{4 * kib, 4 * kib, 8 * kib, 4 * kib, 4 * kib, 4 * kib}, written: -1, wanted: []int{2}, announced: 400 * kib, asks: 1 * kib, status: 502},
 		{name: "a_length_past_every_account", limit: 1258291, queued: 800 * kib,
 			live: []int{4 * kib, 4 * kib}, written: -1, verdict: true, announced: math.MaxInt64},
 	} {
@@ -159,11 +164,11 @@ func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
 			}
 			v := stream(t, r, callOf("guard-verdict"), 0)
 			if c.announced > 0 {
-				v.Response(200, [][2]string{{"Content-Length", strconv.FormatInt(c.announced, 10)}})
-				for range 300 / 4 {
-					_, _ = v.Write(make([]byte, 4*kib))
+				v.Response(cmp.Or(c.status, 200), [][2]string{{"Content-Length", strconv.FormatInt(c.announced, 10)}})
+				for n := cmp.Or(c.asks, 300*kib); n > 0; n -= 4 * kib {
+					_, _ = v.Write(make([]byte, min(n, 4*kib)))
 				}
-				if !c.verdict && v.row.respCap != 300*kib {
+				if !c.verdict && c.status == 0 && v.row.respCap != 300*kib {
 					t.Errorf("the copy of an answer of %d B books %d B", 300*kib, v.row.respCap)
 				}
 			} else {
@@ -262,6 +267,29 @@ func TestAnAnswerReadToItsEndIsNotStopped(t *testing.T) {
 		if rw := r.queue[0]; rw.call.Pipeline != "web-chat" || !rw.complete || rw.teeOff || rw.respLen != size {
 			t.Errorf("%s: the answer read to its end: pipeline %s complete %v copy stopped %v, %d B; want it whole", end, rw.call.Pipeline, rw.complete, rw.teeOff, rw.respLen)
 		}
+	}
+}
+
+// TestNoRoomFromACopyThatEnded: an attempt that ended while makeRoom looked
+// for room is a row of the queue. What it holds does not count as room and its
+// copy does not stop: the next longest one makes the room.
+func TestNoRoomFromACopyThatEnded(t *testing.T) {
+	pol := testPolicy()
+	pol.Pipelines["web-chat"] = true
+	pol.PipelineShare = 0.6
+	r := New(Options{Policy: func() Policy { return pol }, AccountBytes: 900 << 10, MaxQueue: 4, Slots: 1})
+	r.running = 1 // the rows stay in the queue
+	ended := stream(t, r, callOf("web-chat"), 500<<10)
+	next := stream(t, r, callOf("web-chat"), 200<<10)
+	ended.Done(500<<10, true)
+	r.copies.live[ended] = struct{}{} // as makeRoom saw it before the end
+	v := stream(t, r, callOf("guard-verdict"), 0)
+	_, _ = v.Write(make([]byte, 300<<10))
+	if v.teeOff || !next.teeOff {
+		t.Errorf("the verdict's copy stopped %v, the running one %v; want the running one alone", v.teeOff, next.teeOff)
+	}
+	if !ended.row.complete || ended.row.teeOff || ended.row.respLen != 500<<10 || r.Stats().TeeOffMemory != 1 {
+		t.Errorf("the ended one: whole %v, stopped %v, %d B, tee_off_memory %d; want it as it was", ended.row.complete, ended.row.teeOff, ended.row.respLen, r.Stats().TeeOffMemory)
 	}
 }
 

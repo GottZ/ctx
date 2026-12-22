@@ -421,6 +421,10 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r.Context(), "settings: read the value failed", err)
 		return
 	}
+	if audit, err = reader.history(key, audit); err != nil {
+		internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
+		return
+	}
 	if !h.stillNamed(w, r, lv) {
 		return
 	}
@@ -440,7 +444,7 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, lv.read, lv.write),
 			TenantRows:   tenantRows(cc, budgetRows),
 		},
-		"audit": reader.history(key, audit),
+		"audit": audit,
 	})
 }
 
@@ -543,9 +547,9 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
-	warnings := append([]string{}, newWarnings(candIssues, baseIssues)...)
-	warnings = append(warnings, shippedCopyWarning(key, raw)...)
 	reader := h.reader(r)
+	warnings := append([]string{}, newWarnings(reader.issues(candIssues), baseIssues)...)
+	warnings = append(warnings, shippedCopyWarning(key, raw)...)
 	held, err := reader.heldByGlobalFloor(key, raw, ws, candidate)
 	if err != nil {
 		internalError(w, r.Context(), "settings: read the scopes of the caller's tenant failed", err)

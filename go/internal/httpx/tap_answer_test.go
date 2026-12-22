@@ -135,6 +135,27 @@ func TestDecodeAnswerMarksTheCopyWhole(t *testing.T) {
 	AnswerRead(io.NopCloser(strings.NewReader("x")))
 }
 
+// TestTheAnnouncedLengthIsTheEnd: a body can give its last announced byte
+// without the end of file (net/http's HTTP/1 body gives both at once): the
+// answer is whole and reported there, once, before anybody closes it.
+func TestTheAnnouncedLengthIsTheEnd(t *testing.T) {
+	a := &fakeAttempt{tap: &fakeTap{}}
+	b := &tapBody{rc: io.NopCloser(strings.NewReader("abc")), w: &a.resp, at: a, want: 3}
+	if n, err := b.Read(make([]byte, 2)); n != 2 || err != nil || a.done {
+		t.Fatalf("the first two bytes: %d, %v, reported %v", n, err, a.done)
+	}
+	if n, err := b.Read(make([]byte, 2)); n != 1 || err != nil {
+		t.Fatalf("the last byte: %d, %v; want no end of file with it", n, err)
+	}
+	if !a.done || !a.complete || a.read != 3 || a.resp.String() != "abc" {
+		t.Errorf("after the last byte: reported %v, whole %v, %d B, copy %q", a.done, a.complete, a.read, a.resp.String())
+	}
+	a.done = false
+	if _ = b.Close(); a.done {
+		t.Error("the close reported the answer again")
+	}
+}
+
 // TestTapSentKeepsTheRedirectsAnswer (#698 points 8 and 23): the request a
 // redirect answered carries that answer, status and headers; the request
 // the attempt's own answer belongs to carries none.

@@ -20,8 +20,9 @@ import (
 // tenants or scopes, and the operator's value names those of every tenant: a
 // tenant-admin gets of it what concerns its own tenant. All answers of
 // /api/settings render a value through settingReader.value; what else can
-// carry such a name asks it as well (history, heldByGlobalFloor), and the
-// reason of a refused write is about the written value alone (writeRefused).
+// carry such a name asks it as well (history, issues, heldByGlobalFloor), and
+// the reason of a refused write is about the written value alone
+// (writeRefused).
 
 // settingNaming says what the value of a settings key names.
 type settingNaming int
@@ -47,13 +48,24 @@ type settingReader struct {
 	// owned reads the scopes ar's tenant owns, once and only when a value
 	// names a scope the key itself does not read.
 	owned func() ([]string, error)
+	// foreignHome reads whether another tenant owns the key's home scope
+	// (only a server-admin mints such a key), once and only for a row at it:
+	// the row there is the other tenant's.
+	foreignHome func() (bool, error)
 }
 
 func (h *SettingsHandler) reader(r *http.Request) *settingReader {
 	ar := AuthResultFromContext(r.Context())
-	return &settingReader{ar: ar, owned: sync.OnceValues(func() ([]string, error) {
-		return store.TenantScopes(r.Context(), h.pool, ar.TenantID)
-	})}
+	return &settingReader{
+		ar: ar,
+		owned: sync.OnceValues(func() ([]string, error) {
+			return store.TenantScopes(r.Context(), h.pool, ar.TenantID)
+		}),
+		foreignHome: sync.OnceValues(func() (bool, error) {
+			owner, _, owned, err := store.TenantOfScope(r.Context(), h.pool, ar.HomeScope)
+			return owned && owner != ar.TenantID, err
+		}),
+	}
 }
 
 // shown is what an answer at lv shows of the key info: c with the write budget
@@ -77,9 +89,17 @@ func (h *SettingsHandler) shown(r *http.Request, s *settingReader, c *config.Con
 // means that the scopes could not be read.
 func (s *settingReader) value(c *config.Config, info config.KeyInfo, overrides map[string]json.RawMessage) (any, error) {
 	v := renderEffective(c, info, overrides)
-	naming, ownRow := settingNames[info.Key], c.Source(info.Key) == config.SourceTenant
-	if naming == 0 || s.ar.IsServerAdmin() || apiSource(c.Source(info.Key)) == "default" {
+	naming, source := settingNames[info.Key], c.Source(info.Key)
+	if naming == 0 || s.ar.IsServerAdmin() || apiSource(source) == "default" {
 		return v, nil
+	}
+	ownRow := source == config.SourceTenant
+	if ownRow {
+		foreign, err := s.foreignHome()
+		if err != nil {
+			return nil, err
+		}
+		ownRow = !foreign
 	}
 	switch v := v.(type) {
 	case config.ScopeFloor:
@@ -165,20 +185,41 @@ func (s *settingReader) ownTenant(list string) string {
 
 // history is the audit rows of key as the caller may read them: the actors
 // masked (maskServerAdmins), and the values without the ids of other tenants.
-// The rows are those of the row at the caller's own level, so the scopes a
-// value names are what was written there.
-func (s *settingReader) history(key string, audit []store.SettingAudit) []store.SettingAudit {
+// They are the history of the row at the key's home scope, so the scopes a
+// value names are what its tenant wrote there; at a home scope of another
+// tenant the values are left out.
+func (s *settingReader) history(key string, audit []store.SettingAudit) ([]store.SettingAudit, error) {
 	audit = maskServerAdmins(s.ar, audit)
-	if settingNames[key] != namesTenants || s.ar.IsServerAdmin() {
-		return audit
+	naming := settingNames[key]
+	if naming == 0 || len(audit) == 0 || s.ar.IsServerAdmin() {
+		return audit, nil
+	}
+	foreign, err := s.foreignHome()
+	if err != nil {
+		return nil, err
 	}
 	for i := range audit {
 		for _, v := range []*json.RawMessage{&audit[i].OldValue, &audit[i].NewValue} {
-			if len(*v) > 0 {
+			switch {
+			case len(*v) == 0:
+			case naming == namesTenants:
 				list, _ := settings.ScalarValue(*v) // no scalar names nobody
 				*v, _ = json.Marshal(s.ownTenant(list))
+			case foreign:
+				*v = nil
 			}
 		}
 	}
-	return audit
+	return audit, nil
+}
+
+// issues are the findings of a build that the warnings of a PUT may quote. One
+// on a key of settingNames quotes the row it is about. For a tenant-admin that
+// row is not the written one (which took effect, writeRefused) but the
+// operator's or one that was there before, and this write changed neither.
+func (s *settingReader) issues(found []config.Issue) []config.Issue {
+	if s.ar.IsServerAdmin() {
+		return found
+	}
+	return slices.DeleteFunc(slices.Clone(found), func(is config.Issue) bool { return settingNames[is.Field] != 0 })
 }

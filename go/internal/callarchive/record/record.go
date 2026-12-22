@@ -501,7 +501,8 @@ type tapAttempt struct {
 	// held is row.respCap for makeRoom, which reads it without the lock.
 	held atomic.Int64
 	mu   sync.Mutex
-	// announced is the answer's Content-Length, 0 without one.
+	// announced is the Content-Length of an answer with status 200, 0
+	// without one.
 	announced int64
 	teeOff    bool
 	done      bool
@@ -529,8 +530,9 @@ func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
 	defer a.mu.Unlock()
 	a.row.status = status
 	for _, h := range headers {
-		if h[0] == "Content-Length" {
-			a.announced, _ = strconv.ParseInt(h[1], 10, 64) // net/http read it as a length
+		// Of an answer with another status the readers take the first KiB.
+		if status == 200 && h[0] == "Content-Length" {
+			a.announced, _ = strconv.ParseInt(h[1], 10, 64)
 		}
 	}
 	if a.bookHeaders(pairBytes(headers)) {
@@ -617,9 +619,9 @@ func pairBytes(h [][2]string) int64 {
 // that only for a write that needs it, or for the rest of an announced answer
 // on a full account (bookCopy), up to maxChunk. The last chunk of an answer
 // that announced its length ends with it, so such a copy books that length and
-// no more. The unused room of a copy is less than its last chunk:
-// under maxChunk, and under what the copy holds. A chunk is allocated once and never copied: a copy grows without a
-// second buffer beside it and without moving what it holds.
+// no more. The unused room of a copy is less than its last chunk. A chunk is
+// allocated once and never copied: a copy grows without a second buffer beside
+// it and without moving what it holds.
 const (
 	minChunk = 4 << 10
 	maxChunk = 1 << 20
@@ -726,14 +728,18 @@ func (c *copies) sub(pipeline string, n int64) {
 
 // bookCopy books a chunk of n bytes for a's response copy and returns what it
 // booked. A full account makes room when a pipeline holds more than its share
-// of it (makeRoom); an answer that announced its length then asks at once for
-// all that is still to come of it, up to maxChunk, so that no other copy stops
-// for the first part of one that finds no room for the rest. 0: there is no
-// room, and the copy stops. Under a.mu.
+// of it (makeRoom). An answer that announced its length then asks for all that
+// is still to come of it, and books that at once, up to maxChunk: no other
+// copy stops for the first part of one that finds no room for the rest. One
+// without a length can only ask for its next chunk, and a later chunk of it
+// may still find no room. 0: there is no room, and the copy stops. Under a.mu.
 func (r *Recorder) bookCopy(a *tapAttempt, n int64) int64 {
 	for !r.account.take(n) {
-		n = max(n, min(a.announced-int64(a.row.respCap), maxChunk))
-		if !r.makeRoom(a, n) {
+		// A length can be any int64: one past the account asks for one byte
+		// more than it has.
+		rest := max(n, min(a.announced-int64(a.row.respCap), r.account.limit+1))
+		n = min(rest, maxChunk)
+		if !r.makeRoom(a, rest) {
 			return 0
 		}
 	}

@@ -194,6 +194,49 @@ func TestSettingsNameNoOtherTenant(t *testing.T) {
 		}
 	})
 
+	// A scope another tenant granted is one the key reads: its name and its
+	// floor are the caller's to know, and no other scope of that tenant is.
+	t.Run("a_granted_scope", func(t *testing.T) {
+		if _, err := store.CreateTenantGrant(t.Context(), f.pool, f.other, tfrFloored, ""); err != nil {
+			t.Fatal(err)
+		}
+		granted := f.key(t, "sn-granted-admin", tfrOther, nil, f.other, auth.RoleAdmin)
+		got := field(t, do(t, granted, http.MethodGet, settings.ScopeFloorKey, "", http.StatusOK), "setting", "value")
+		if want := (map[string]any{tfrOther: credentials, tfrFloored: internal}); !reflect.DeepEqual(got, want) {
+			t.Errorf("GET with the grant: %v, want %v", got, want)
+		}
+	})
+
+	// A key homed in a scope of another tenant (only a server-admin mints
+	// one): the row there is that tenant's, and so are the names in it. The
+	// key learns the scope it is homed at and nothing more, from the value as
+	// from the history.
+	t.Run("a_home_of_another_tenant", func(t *testing.T) {
+		guest := f.key(t, "sn-guest-admin", tfrOther, nil, f.tenant, auth.RoleAdmin)
+		const secret = "tfo:secret"
+		for _, c := range []struct {
+			key, row string
+			want     any
+		}{
+			{settings.ScopeFloorKey, `{"` + tfrOther + `":"credentials","` + secret + `":"credentials"}`, map[string]any{tfrFloored: internal, tfrOther: credentials}},
+			{"scheduler.read_scopes", tfrOther + "," + secret, []any{tfrOther}},
+			{"scheduler.home_scope", secret, ""},
+		} {
+			rec := do(t, otherAdmin, http.MethodPut, c.key, put(c.row), http.StatusOK)
+			if !strings.Contains(rec.Body.String(), secret) {
+				t.Errorf("%s: the tenant that owns the row does not read it: %s", c.key, rec.Body.String())
+			}
+			rec = do(t, guest, http.MethodGet, c.key, "", http.StatusOK)
+			if got := field(t, rec, "setting", "value"); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("%s: the guest reads %v, want %v", c.key, got, c.want)
+			}
+			if n, _ := field(t, rec, "audit").([]any); len(n) == 0 || strings.Contains(rec.Body.String(), secret) {
+				t.Errorf("%s: the guest's answer has %d entries and names %s: %s", c.key, len(n), secret, rec.Body.String())
+			}
+			do(t, otherAdmin, http.MethodDelete, c.key, "", http.StatusOK)
+		}
+	})
+
 	// The operator's row cannot be read, and the reason it gives names a
 	// scope: a refused write of the tenant gives the reason of its own value.
 	t.Run("a_refusal", func(t *testing.T) {
@@ -201,6 +244,20 @@ func TestSettingsNameNoOtherTenant(t *testing.T) {
 		rec := clean(t, do(t, f.admin, http.MethodPut, settings.ScopeFloorKey, put(`{"`+tfrHome+`":"bogus"}`), http.StatusUnprocessableEntity), "the refusal")
 		if !strings.Contains(rec.Body.String(), "bogus") {
 			t.Errorf("the refusal does not name the value written: %s", rec.Body.String())
+		}
+	})
+
+	// The operator's row has two levels that cannot be read: each build quotes
+	// one of them, not always the same, so the finding of the build with the
+	// write is new to the one without. It is no warning of this write.
+	t.Run("a_warning_about_the_operators_row", func(t *testing.T) {
+		lbBreakRow(t, f, settings.ScopeFloorKey, store.GlobalScope, `"{\"`+tfrOther+`\":\"classified\",\"`+snFree+`\":\"secret\"}"`)
+		for range 20 {
+			clean(t, do(t, f.admin, http.MethodPut, "query.translate", put("auto"), http.StatusOK), "a PUT of another key")
+			clean(t, do(t, f.admin, http.MethodPut, settings.ScopeFloorKey, put(`{"`+tfrHome+`":"personal"}`), http.StatusOK), "a PUT of the floor")
+			if t.Failed() {
+				return
+			}
 		}
 	})
 }
