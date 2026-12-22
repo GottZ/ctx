@@ -820,7 +820,12 @@ func (h *ManageHandler) handleUpdate(w http.ResponseWriter, r *http.Request, ar 
 	}
 
 	// Issue #519: the update is a write of the key's budget (update_budget.go).
-	block, _, err := store.UpdateBlockBooked(ctx, h.pool, resolvedID, data, writableBlockScopes(ar), updateWriteBudget(ctx, h.cfg, ar))
+	budget, err := updateWriteBudget(ctx, h.pool, h.cfg, ar)
+	if err != nil {
+		writeJSONReject(w, writeLimitReject(ctx, err, reqID))
+		return
+	}
+	block, _, err := store.UpdateBlockBooked(ctx, h.pool, resolvedID, data, writableBlockScopes(ar), budget)
 	if rej := updateBudgetReject(err); rej != nil {
 		writeJSONReject(w, rej)
 		return

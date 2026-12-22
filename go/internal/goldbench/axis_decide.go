@@ -3,6 +3,7 @@ package goldbench
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
@@ -129,6 +130,7 @@ func scoreLinksDecide(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseSco
 			bi, _ := cand.toBlockInfo()
 			candidates = append(candidates, bi)
 		}
+		dateForDirection(&source, candidates)
 		decisions := make([]*llm.Decision, len(candidates))
 		complete := true
 		var rawLinks []dream.Link
@@ -183,6 +185,25 @@ func scoreLinksDecide(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseSco
 		},
 		Confusion: confusion,
 	}, perCase
+}
+
+// dateForDirection gives a case's blocks the dates finishDecideLinks holds a
+// supersedes link (the source's created_at after the candidate's updated_at)
+// and a causal link (before its created_at) against. A gold block names one
+// date, `updated`, by the day: it stands for both. Without it the source had
+// no creation date, every supersedes was scored as topical and no causal link
+// was ever checked (issue #605). Two blocks of one day have no known order;
+// production has the time and the bench does not, so such a pair keeps the
+// type the model named.
+func dateForDirection(source *dream.BlockInfo, candidates []dream.BlockInfo) {
+	source.CreatedAt = source.UpdatedAt
+	for i := range candidates {
+		c := &candidates[i]
+		c.CreatedAt = c.UpdatedAt
+		if c.UpdatedAt.Equal(source.UpdatedAt) {
+			c.UpdatedAt, c.CreatedAt = c.UpdatedAt.Add(-time.Second), c.CreatedAt.Add(time.Second)
+		}
+	}
 }
 
 // axisRecurrenceDecide scores at the write gates g (axisRegistryFor).

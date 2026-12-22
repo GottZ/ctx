@@ -49,9 +49,7 @@ func gvR2Batch(t *testing.T, pool *pgxpool.Pool) {
 
 func gvR2Keep(t *testing.T, pool *pgxpool.Pool, ids ...string) {
 	t.Helper()
-	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = ANY($1::uuid[])`, ids); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, ids...)
 }
 
 // TestGuardVerdictR2_B1_PrefixValueGoesToTheModel: N says the limit is 10, C

@@ -25,6 +25,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -1007,6 +1008,8 @@ type QueryConfig struct {
 	ConfidentThreshold float64        `key:"query.confident_threshold" env:"CTX_CONFIDENT_THRESHOLD" default:"0.008" mut:"hot" tenancy:"tenant-overridable"`
 	PromptVersion      string         `key:"query.prompt_version" env:"CTX_PROMPT_VERSION" default:"v5.2" mut:"hot" tenancy:"tenant-overridable"`
 	Timezone           *time.Location `key:"query.timezone" env:"CTX_TIMEZONE" default:"" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
+	// RateLimitWrite is this scope's value alone. A key's write budget also
+	// counts the rows at its tenant's other scopes: settings.ReadWriteBudget.
 	RateLimitWrite     int            `key:"query.rate_limit_write" env:"CTX_RATE_LIMIT_WRITE" default:"100" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
 	RateLimitRead      int            `key:"query.rate_limit_read" env:"CTX_RATE_LIMIT_READ" default:"0" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
 	// SemanticFloor is the post-fusion confidence gate (E-M6). The 4-Way RRF
@@ -1651,18 +1654,24 @@ type PoolConfig struct {
 	// guard while the row remains invisible to every list and UI.
 }
 
-// BlobWriteLimit resolves the effective /api/blob/store budget of this
-// snapshot: the dedicated pool.blob_rate_limit_write when it is set, otherwise
-// the VALUE of query.rate_limit_write as a fallback ceiling (B2/E1-A, see the
-// field doc). 0 means no limit — reachable only when BOTH keys are 0.
-//
-// Resolution lives here, not in the handler, so the fallback cannot drift
-// between the gate that refuses a request and any later reader of the budget.
-func (c *Config) BlobWriteLimit() int {
-	if c.Pool.BlobRateLimitWrite > 0 {
-		return c.Pool.BlobRateLimitWrite
+// StricterWriteLimit is the stricter of two values of query.rate_limit_write:
+// the lower one, where 0 is no limit and so the laxest.
+func StricterWriteLimit(a, b int) int {
+	if a == 0 || (b != 0 && b < a) {
+		return b
 	}
-	return c.Query.RateLimitWrite
+	return a
+}
+
+// WithWriteLimit is c with query.rate_limit_write at limit from source, for
+// a reader that shows the key beside the others (the settings API). A copy: c
+// is a published generation, which its readers share.
+func (c *Config) WithWriteLimit(limit int, source string) *Config {
+	next := *c
+	next.Query.RateLimitWrite = limit
+	next.sources = maps.Clone(c.sources)
+	next.sources["query.rate_limit_write"] = source
+	return &next
 }
 
 // TenantConfig holds the per-tenant POLICY switches. Two shapes live here and
