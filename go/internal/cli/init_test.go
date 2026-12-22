@@ -325,6 +325,9 @@ type initMock struct {
 	// "window" and "models" (#701): tokens/source/reason/limit. A row the mock
 	// holds unreachable answers reason unreachable.
 	window map[string]any
+	// windowCheck, when set, is the outcome of the chat probe "window" sent
+	// along ("check"): the one a server without window endpoints is sent.
+	windowCheck string
 	// models replaces the "models" answer of probe "models" for a row id
 	// (default: every role of the row ok).
 	models map[string][]map[string]any
@@ -437,7 +440,11 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 				writeMockJSON(w, map[string]any{"success": false, "error": m.windowRefusal})
 				return
 			}
-			writeMockJSON(w, map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window})
+			answer := map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window}
+			if m.windowCheck != "" {
+				answer["check"] = m.windowCheck
+			}
+			writeMockJSON(w, answer)
 		case "models":
 			answer := map[string]any{"success": true, "reachable": ok, "latency_ms": 1}
 			if !ok && m.models[req.ID] != nil {

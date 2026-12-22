@@ -187,6 +187,63 @@ func TestSeedWindowRefusesWithoutAWindowAndTakesAGivenOne(t *testing.T) {
 	assertAnswers(t, sh)
 }
 
+// A base URL with a wrong path (#708 point 5): it answers 404 to every
+// request, so no window given by hand helps. The seed names that and writes
+// nothing, on both wires; with the right one it answers.
+func TestSeedWindowNamesABaseURLWithAWrongPath(t *testing.T) {
+	sh := newSeedHarness(t, seedTestKeyHex, false)
+	openai := newModelStandIn(t, "openai", []string{"qwen4"}, []string{"embed"})
+	openai.maxModelLen["qwen4"] = 32768
+	ollama := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, []string{"qwen3-embedding:latest"})
+	for _, c := range []struct{ host, protocol, model, embed string }{
+		{openai.URL() + "/v1", "openai", "qwen4", "embed"},
+		{ollama.URL() + "/api", "ollama", "qwen3", "qwen3-embedding"},
+	} {
+		spec := `{"chat":{"host":"` + c.host + `","protocol":"` + c.protocol + `","model":"` + c.model + `"},` +
+			`"embed":{"host":"` + c.host + `","protocol":"` + c.protocol + `","model":"` + c.embed + `"}}`
+		out, err := sh.seed("--file", sh.specFile(spec))
+		if err == nil {
+			t.Fatalf("%s: a base URL without any API was seeded: %s", c.host, out)
+		}
+		for _, want := range []string{c.host + " does not answer for " + c.model, "404 to every request", "Nothing was written"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: refusal lacks %q: %v", c.host, want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "--num-ctx") {
+			t.Errorf("%s: a window does not help here: %v", c.host, err)
+		}
+		if rows := sh.rows(); len(rows) != 0 {
+			t.Fatalf("%s: the refusal wrote rows: %v", c.host, rows)
+		}
+	}
+	spec := `{"chat":{"host":"` + openai.URL() + `","protocol":"openai","model":"qwen4"},` +
+		`"embed":{"host":"` + openai.URL() + `","protocol":"openai","model":"embed"}}`
+	if out, err := sh.seed("--file", sh.specFile(spec)); err != nil {
+		t.Fatalf("the right base URL: %v (%s)", err, out)
+	}
+	assertAnswers(t, sh)
+}
+
+// A chat model named by an alias of a llama.cpp router (#708 point 4): the
+// router's window is the row's, and the question asked under the alias is
+// answered. Before, the seed refused with not_listed.
+func TestSeedWindowOfARouterModelNamedByItsAlias(t *testing.T) {
+	sh := newSeedHarness(t, seedTestKeyHex, false)
+	router := newModelStandIn(t, "openai", []string{"Qwen4-35B-A3B"}, []string{"harrier-oss-v1-0.6b"})
+	router.propsNCtx["Qwen4-35B-A3B"] = 24576
+	router.aliases = map[string]string{"chat": "Qwen4-35B-A3B"}
+	spec := `{"chat":{"host":"` + router.URL() + `","protocol":"openai","model":"chat"},` +
+		`"embed":{"host":"` + router.URL() + `","protocol":"openai","model":"harrier-oss-v1-0.6b"}}`
+	if out, err := sh.seed("--file", sh.specFile(spec)); err != nil {
+		t.Fatalf("seed: %v (%s)", err, out)
+	}
+	if got := sh.numCtxOf("chat-primary"); got != 24576 {
+		t.Fatalf("num_ctx = %d, want the router's 24576 for the alias", got)
+	}
+	assertAnswers(t, sh)
+}
+
 // The shorthand's own window: --num-ctx is declared as given, nothing asked
 // of the server; --embed-host puts the embedding row on its own server.
 func TestSeedWindowShorthandNumCtxAndEmbedHost(t *testing.T) {

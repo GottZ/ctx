@@ -9,8 +9,8 @@
   // animated unit. While a mutation is in flight the model's `mutating` guard
   // no-ops every other one; the INITIATING control stays enabled and carries
   // aria-busy — disabling it would drop keyboard focus. enabled toggles
-  // inline; Test runs the reachability/chat probe per row (read-only, own
-  // running state); Edit opens the tuple dialog; Delete confirms inline. The
+  // inline; test sends one real request per model of the row, reach asks the
+  // base URL alone (both read-only, own running state); Edit opens the tuple dialog; Delete confirms inline. The
   // secret column joins api_key_ref against the known secret names (a missing
   // one is the derived "fehlt" status; a row whose ref the server withholds —
   // a tenant-admin's view of a _global row — reads as managed at server
@@ -19,7 +19,8 @@
   import { flip } from 'svelte/animate'
   import { toApiError } from '../../../lib/api'
   import type { BackendListItem, BackendTestResult } from '../../../lib/api/types'
-  import { backendDiff, draftFromBackend, isEmptySpec } from '../../../lib/backends'
+  import type { BackendProbe } from '../../../lib/api/backends'
+  import { backendDiff, draftFromBackend, isEmptySpec, testFindings } from '../../../lib/backends'
   import Table from '../../../lib/ui/Table.svelte'
   import type { PoolModel } from './pool.svelte'
   import BackendDialog from './BackendDialog.svelte'
@@ -159,9 +160,11 @@
     original: BackendListItem | null
     draft: ReturnType<typeof draftFromBackend>
     confirmTrust: boolean
+    confirmPlaintext: boolean
   }): Promise<string[]> {
+    const confirm = { confirmTrustElevation: args.confirmTrust, confirmPlaintextCredential: args.confirmPlaintext }
     if (args.mode === 'create') {
-      notice = await pool.create(args.name, args.draft, { confirmTrustElevation: args.confirmTrust })
+      notice = await pool.create(args.name, args.draft, confirm)
       return notice
     }
     const spec = backendDiff(args.original as BackendListItem, args.draft)
@@ -169,9 +172,7 @@
       notice = []
       return [] // nothing changed — close without a round-trip
     }
-    notice = await pool.update((args.original as BackendListItem).id, spec, {
-      confirmTrustElevation: args.confirmTrust,
-    })
+    notice = await pool.update((args.original as BackendListItem).id, spec, confirm)
     return notice
   }
 
@@ -180,11 +181,11 @@
     return t !== undefined && 'running' in t
   }
 
-  async function runTest(id: string, probeChat: boolean): Promise<void> {
+  async function runTest(id: string, probe: BackendProbe): Promise<void> {
     if (isTesting(id)) return
     testResults[id] = { running: true }
     try {
-      testResults[id] = await pool.test(id, probeChat)
+      testResults[id] = await pool.test(id, probe)
     } catch (err) {
       testResults[id] = { error: toApiError(err).message }
     }
@@ -379,15 +380,17 @@
             <button
               type="button"
               class="ghost"
+              title="one real request per model of the row (a chat of one token, the embedding of one word) and the chat model's window"
               disabled={(pool.mutating && pool.busyId !== b.id) || isTesting(b.id)}
-              onclick={() => void runTest(b.id, false)}
+              onclick={() => void runTest(b.id, 'models')}
             >test</button>
             <button
               type="button"
               class="ghost"
+              title="ask only whether the base URL answers — no model request"
               disabled={(pool.mutating && pool.busyId !== b.id) || isTesting(b.id)}
-              onclick={() => void runTest(b.id, true)}
-            >test+chat</button>
+              onclick={() => void runTest(b.id, 'reachability')}
+            >reach</button>
             <button type="button" class="ghost" onclick={() => openDialog('edit', b)}>edit</button>
             {#if confirmDeleteId === b.id}
               <span class="confirm-del">
@@ -420,8 +423,8 @@
                 {:else}
                   <span class="t-verdict" class:bad={!t.reachable}>{t.reachable ? 'reachable' : 'unreachable'}</span>
                   <span class="t-lat">{t.latency_ms}ms</span>
-                  {#each Object.entries(t.checks) as [k, v] (k)}
-                    <span class="t-check" class:bad={v.startsWith('error')}>{k}: {v}</span>
+                  {#each testFindings(t, b.provider_class) as f, i (i)}
+                    <span class="t-check" class:bad={f.bad}>{f.text}</span>
                   {/each}
                   {#if t.openrouter}
                     {#if t.openrouter.credits_remaining !== undefined}<span class="t-check">credits: {t.openrouter.credits_remaining}</span>{/if}

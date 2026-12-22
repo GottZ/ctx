@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/store"
@@ -20,14 +23,15 @@ import (
 //
 //	{"action":"keyset-provision","data":{"tenant_id"?, "scopes":[<name>…],
 //	 "keys":[{"label","home_scope","allowed_scopes","write_scopes",
-//	          "scope_narrowing","replace_label"}…]}}
+//	          "scope_narrowing","replace_label"|"replace_ids","client_ref"?}…]}}
 //
 // The names in scopes are bare scope names (scope-create's rule; the server
 // puts the tenant's '<slug>:' in front). A key's scopes are bare names or full
 // '<slug>:<name>' names, which must be the tenant's own or created by the set.
 // The answer lists the scopes ({scope, created}) and the keys ({id, label,
-// home_scope, allowed_scopes, write_scopes, scope_narrowing, api_key}) in the
-// order of the call; a key's plaintext (api_key) is in this answer only.
+// home_scope, allowed_scopes, write_scopes, scope_narrowing, client_ref?,
+// api_key}) in the order of the call; a key's plaintext (api_key) is in this
+// answer only.
 
 // keysetMaxScopes and keysetMaxKeys bound one call (design §3.5 C-3): a set is
 // the groups of one community, and the tenant's row lock is held while all of
@@ -36,6 +40,16 @@ import (
 const (
 	keysetMaxScopes = 64
 	keysetMaxKeys   = 64
+)
+
+// keysetMaxLabel and keysetMaxClientRef are the widths of
+// context_api_keys.label and client_ref (migration 209) in characters. Checked
+// here because PostgreSQL cuts blanks past the width off without an error: the
+// key would carry another label than the one the set was checked for, and the
+// caller would not find the reference it sent.
+const (
+	keysetMaxLabel     = 100
+	keysetMaxClientRef = 64
 )
 
 // keysetProvisionSpec is req.Data of keyset-provision, decoded strictly (an
@@ -59,6 +73,13 @@ type keysetKeySpec struct {
 	WriteScopes    []string `json:"write_scopes"`
 	ScopeNarrowing string   `json:"scope_narrowing"`
 	ReplaceLabel   bool     `json:"replace_label"`
+	// ReplaceIDs names the keys of the label the caller verified: the set
+	// deactivates these and is refused while the label has another active one
+	// (issue #601). Absent and empty are one: no key of the label may be active.
+	ReplaceIDs []string `json:"replace_ids"`
+	// ClientRef is the caller's own reference, stored on the key and listed by
+	// api-key-list; "" is none.
+	ClientRef string `json:"client_ref"`
 }
 
 func (h *ManageHandler) handleKeysetProvision(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, req manageRequest) {
@@ -134,10 +155,11 @@ func (h *ManageHandler) handleKeysetProvision(w http.ResponseWriter, r *http.Req
 }
 
 // checkKeysetShape checks what needs neither the tenant nor the database: the
-// size bounds and one label per key of the set. Empty = ok, else the 400
-// message. A label the column cannot hold (over 100 characters) is the
-// database's 400 (writeCallerDataError); a scope_narrowing other than
-// optional and required is insertApiKeyTx's — both refuse the whole set.
+// size bounds, one label per key of the set, the form of replace_ids and the
+// lengths of label and client_ref. Empty = ok, else the 400 message. Text no
+// column can hold (a NUL) is the database's 400 (writeCallerDataError); a
+// scope_narrowing other than optional and required is insertApiKeyTx's — both
+// refuse the whole set.
 func checkKeysetShape(spec keysetProvisionSpec) string {
 	if len(spec.Scopes) > keysetMaxScopes {
 		return fmt.Sprintf("at most %d scopes per call", keysetMaxScopes)
@@ -153,12 +175,27 @@ func checkKeysetShape(spec keysetProvisionSpec) string {
 		switch {
 		case k.Label == "":
 			return fmt.Sprintf("keys[%d]: label is required", i)
+		case utf8.RuneCountInString(k.Label) > keysetMaxLabel:
+			return fmt.Sprintf("keys[%d]: label is longer than %d characters", i, keysetMaxLabel)
 		case labels[k.Label]:
 			// One key per label and set: two would both stay active, and
 			// replace_label could not tell them apart afterwards.
 			return fmt.Sprintf("keys[%d]: label %q named twice", i, k.Label)
 		}
 		labels[k.Label] = true
+		if k.ReplaceLabel && len(k.ReplaceIDs) > 0 {
+			return fmt.Sprintf("keys[%d]: name replace_label (every active key of the label) or replace_ids (these keys alone), not both", i)
+		}
+		for j, id := range k.ReplaceIDs {
+			// The form api-key-list answers; Validate also takes "urn:uuid:…",
+			// which PostgreSQL does not.
+			if len(id) != 36 || uuid.Validate(id) != nil {
+				return fmt.Sprintf("keys[%d]: replace_ids[%d] is not a key id", i, j)
+			}
+		}
+		if utf8.RuneCountInString(k.ClientRef) > keysetMaxClientRef {
+			return fmt.Sprintf("keys[%d]: client_ref is longer than %d characters", i, keysetMaxClientRef)
+		}
 	}
 	return ""
 }
@@ -208,6 +245,8 @@ func resolveKeysetNames(slug string, spec keysetProvisionSpec) (scopes []string,
 			WriteScopes:    full[1+nAllowed:],
 			ScopeNarrowing: narrowing,
 			ReplaceLabel:   k.ReplaceLabel,
+			ReplaceIDs:     k.ReplaceIDs,
+			ClientRef:      k.ClientRef,
 		})
 	}
 	return scopes, keys, ""
@@ -231,7 +270,7 @@ func keysetAnswer(set store.Keyset) map[string]any {
 	}
 	keys := make([]map[string]any, 0, len(set.Keys))
 	for _, m := range set.Keys {
-		keys = append(keys, map[string]any{
+		key := map[string]any{
 			"id":              m.Key.ID,
 			"label":           m.Key.Label,
 			"home_scope":      m.Key.HomeScope,
@@ -239,7 +278,11 @@ func keysetAnswer(set store.Keyset) map[string]any {
 			"write_scopes":    m.Key.WriteScopes,
 			"scope_narrowing": m.Key.ScopeNarrowing,
 			"api_key":         m.Plaintext, // Shown once.
-		})
+		}
+		if m.Key.ClientRef != "" { // only where the call named one, as api-key-list
+			key["client_ref"] = m.Key.ClientRef
+		}
+		keys = append(keys, key)
 	}
 	return map[string]any{"success": true, "scopes": scopes, "keys": keys}
 }
@@ -252,6 +295,7 @@ func writeKeysetError(w http.ResponseWriter, r *http.Request, err error) {
 		quota   *store.KeysetQuotaError
 		refusal *store.KeysetRefusal
 		taken   *store.KeysetLabelRefusal
+		badID   *store.KeysetReplaceIDRefusal
 	)
 	switch {
 	case errors.As(err, &quota):
@@ -266,13 +310,17 @@ func writeKeysetError(w http.ResponseWriter, r *http.Request, err error) {
 			"error": "not a scope of this tenant: " + refusal.Subject})
 	case errors.As(err, &refusal) && errors.Is(refusal.Err, store.ErrKeysetLabelProtected):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
-			"error":  "replace_label: an active key labelled " + fmt.Sprintf("%q", refusal.Subject) + " is not a member key; revoke it with api-key-delete",
+			"error":  "replace_label and replace_ids replace member keys only: an active key labelled " + fmt.Sprintf("%q", refusal.Subject) + " is not a member key; revoke it with api-key-delete",
 			"labels": []string{refusal.Subject}})
 	case errors.As(err, &taken):
 		// The same form as the refusal above: 409, the text, the labels.
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
-			"error":  "an active key of the tenant already carries the label " + quotedLabels(taken.Labels) + "; name replace_label to replace it",
+			"error":  "an active key of the tenant already carries the label " + quotedLabels(taken.Labels) + "; name replace_label to replace it, or its id in replace_ids",
 			"labels": taken.Labels})
+	case errors.As(err, &badID):
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
+			"error":  fmt.Sprintf("replace_ids: %s is not a key of this tenant with the label %q", badID.ID, badID.Label),
+			"labels": []string{badID.Label}})
 	case errors.Is(err, store.ErrWriteScopeNotAllowed):
 		// write_scopes ⊄ allowed_scopes ∪ {home_scope} (078, E4b): a blind writer.
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})

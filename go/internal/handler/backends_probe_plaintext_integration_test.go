@@ -111,6 +111,46 @@ func TestSeedPlaintextModelKeyNeverReachesTheHostBeforeTheCreateRefuses(t *testi
 	}
 }
 
+// The same seed with the confirm in its SeedSpec (#708 point 1): each leg
+// names it for its own key, the window is read with the key, both rows are
+// written, and the server's warning on each reaches the operator. A leg
+// without it is refused although the other one has it.
+func TestSeedPlaintextModelKeyWithTheConfirmOfTheSeedSpec(t *testing.T) {
+	sh := newSeedHarness(t, seedTestKeyHex, false)
+	srv := newModelStandIn(t, "openai", []string{"qwen4"}, []string{"embed"})
+	srv.maxModelLen["qwen4"] = 32768
+	key := newModelKey(t)
+	srv.requireKey = key
+	spec := func(chatConfirm, embedConfirm string) string {
+		leg := func(model, confirm string) string {
+			return `{"host":"` + srv.URL() + `","protocol":"openai","model":"` + model + `","api_key":"` + key + `"` + confirm + `}`
+		}
+		return `{"chat":` + leg("qwen4", chatConfirm) + `,"embed":` + leg("embed", embedConfirm) + `}`
+	}
+	const confirm = `,"confirm_plaintext_credential":true`
+
+	if out, err := sh.seed("--file", sh.specFile(spec("", confirm))); err == nil || !strings.Contains(err.Error(), plaintextModelKeyRefusal) {
+		t.Fatalf("the embed leg's confirm must not cover the chat leg: %v (%s)", err, out)
+	}
+	assertNoKeySent(t, srv, key)
+
+	out, stderr, err := sh.seedWithStderr("--file", sh.specFile(spec(confirm, confirm)))
+	if err != nil {
+		t.Fatalf("confirmed seed: %v (%s)", err, out)
+	}
+	if got := sh.numCtxOf("chat-primary"); got != 32768 {
+		t.Errorf("num_ctx = %d, want the window read with the confirmed key", got)
+	}
+	for _, name := range []string{"chat-primary", "embed-primary"} {
+		if !strings.Contains(stderr, name+": warning: "+plaintextModelKeyWarning) {
+			t.Errorf("%s: the server's warning is missing; stderr:\n%s", name, stderr)
+		}
+	}
+	if strings.Contains(out+stderr, key) {
+		t.Error("the seed printed the key")
+	}
+}
+
 // probe "window" on an unsaved spec: without the confirm a 400 with the
 // create's text and no request to the host; with it the probe runs with the
 // key, as the confirmed row's calls will. A key that is no model key (a
