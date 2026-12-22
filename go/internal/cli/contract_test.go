@@ -10,13 +10,14 @@ package cli
 
 import (
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // newContractRoot builds a minimal `ctx contract` cobra tree whose client
@@ -162,12 +163,7 @@ func TestContractCLI_Forbidden_Exit3NeverZeroOrOne(t *testing.T) {
 // failure mode design/03 §7 W03-4 Gate 5 names explicitly ("test.sh/state.sh
 // konsumieren sonst fail-open").
 func TestContractCLI_DeadServer_Exit3NeverZero(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	addr := "http://" + l.Addr().String()
-	_ = l.Close() // now nothing listens — every request refuses the connection
+	addr := testrefused.URL(t)
 
 	root := &cobra.Command{Use: "ctx", SilenceUsage: true, SilenceErrors: true}
 	root.AddCommand(contractCmd(func() (*Client, error) {

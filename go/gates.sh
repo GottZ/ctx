@@ -728,7 +728,9 @@ heap_runs() { # heap_runs <binary> <testname> <envvar> <matrix: wave|final> <for
    done
    if [ "$mx" = final ] && [ "$ev" = CTX_FOLGEP_FORM ]; then one 200MiB 80 1048576 "" "$f"; one off 80 1048576 "" "$f"; fi
    done
-   echo "heap $tn: runs=$runs over=$over rcfail=$bad matrix=$mx"
+   # by_hold: runs whose HeapInuse was over a bound and that the held heap
+   # decided (chat_parse_mem_test.go, memHeldGrowth)
+   echo "heap $tn: runs=$runs over=$over rcfail=$bad by_hold=$(grep -c 'held_MiB=[0-9]' "$out") matrix=$mx"
    [ "$bad" -eq 0 ] && [ "$over" -eq 0 ])
 }
 # every label of memForm's switch (several per case line), each also with _pub:
