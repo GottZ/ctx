@@ -122,6 +122,21 @@ func TestEmbedBatchOnOneListUnderItsUnits(t *testing.T) {
 	}
 }
 
+// A list refused for want of the row's key reports that class (issue #785):
+// it starts the pool reload that may bring the key.
+func TestEmbedBatchOnReportsAMissingKey(t *testing.T) {
+	srv, _ := listServer(t, http.StatusUnauthorized, false)
+	ls, rcs, _ := heldUnits(t, srv.URL, 1)
+	defer ls[0].Release()
+	row := listRow(srv.URL)
+	row.APIKeyRef = "row-key"
+	var rep reportLog
+	_, att, err := EmbedBatchOn(context.Background(), &row, "embed", []string{"a"}, embed.PrefixDocument, rep.fn, ls, rcs)
+	if err == nil || att.Class != "key_unresolved" || len(rep.calls) != 1 || rep.calls[0] != backends.ClassKeyUnresolved {
+		t.Fatalf("attempt %+v, reports %v, err %v; want key_unresolved, reported once", att, rep.calls, err)
+	}
+}
+
 func TestEmbedBatchOnFailedListReportsTheRow(t *testing.T) {
 	srv, _ := listServer(t, http.StatusBadGateway, false)
 	ls, rcs, _ := heldUnits(t, srv.URL, 2)
