@@ -196,6 +196,14 @@ func (f *sbFixture) counts(t *testing.T, k sbKey) sbCounts {
 	return c
 }
 
+// refused is c after a request a batch's item refused once n items were written:
+// nothing of them is left but their booking (store.BookRefusedWrites).
+func (c sbCounts) refused(n int) sbCounts {
+	c.writes += n
+	c.budget += n
+	return c
+}
+
 func (f *sbFixture) content(t *testing.T, id string) string {
 	t.Helper()
 	var s string
@@ -231,9 +239,11 @@ func sbItems(items ...map[string]any) map[string]any {
 }
 
 // TestStoreBatchRefusalsWriteNothing is the all-or-none contract, one case per
-// refusal: the class and the named item on both surfaces, and nothing written,
-// logged or spent. The in-transaction cases put a writing item IN FRONT of the
-// refused one in the batch's write order, so their rollback is what is tested.
+// refusal: the class and the named item on both surfaces, and nothing written
+// or logged. The in-transaction cases put a writing item IN FRONT of the
+// refused one in the batch's write order, so their rollback is what is tested,
+// and what it costs: the writes rolled back are spent (cost), a refusal ahead of
+// the first write is free.
 func TestStoreBatchRefusalsWriteNothing(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -258,35 +268,36 @@ func TestStoreBatchRefusalsWriteNothing(t *testing.T) {
 		code     string
 		text     string
 		restOnly bool // MCP's own schema refuses the shape before the core runs (no case left since #211's update items)
+		cost     int
 	}{
-		{"no item", sbItems(), "missing_fields", "items: a batch needs at least one item", false},
+		{"no item", sbItems(), "missing_fields", "items: a batch needs at least one item", false, 0},
 		{"above the cap", sbItems(sbItem("sb-c1", "a"), sbItem("sb-c2", "b"), sbItem("sb-c3", "c"), sbItem("sb-c4", "d"), sbItem("sb-c5", "e")),
-			"size_cap", "items: 5 items exceed the batch cap of 4", false},
+			"size_cap", "items: 5 items exceed the batch cap of 4", false, 0},
 		{"missing content", sbItems(sbItem("sb-m1", "a"), map[string]any{"category": "learnings", "title": "sb-m2"}),
-			"missing_fields", "items[1]: Missing required fields", false},
-		{"content above 50 KB", sbItems(sbItem("sb-s1", "a"), sbItem("sb-s2", big)), "size_cap", "items[1]: Content exceeds 50KB", false},
+			"missing_fields", "items[1]: Missing required fields", false, 0},
+		{"content above 50 KB", sbItems(sbItem("sb-s1", "a"), sbItem("sb-s2", big)), "size_cap", "items[1]: Content exceeds 50KB", false, 0},
 		{"invalid sensitivity", sbItems(sbItem("sb-v1", "a"), sbItem("sb-v2", "b", "sensitivity", "secret")),
-			"invalid_sensitivity", "items[1]: Invalid sensitivity", false},
+			"invalid_sensitivity", "items[1]: Invalid sensitivity", false, 0},
 		{"unknown type", sbItems(sbItem("sb-t1", "a"), sbItem("sb-t2", "b", "type", "no-such-type")),
-			"unknown_type", "items[1]: type: unknown block type", false},
+			"unknown_type", "items[1]: type: unknown block type", false, 0},
 		{"reserved type", sbItems(sbItem("sb-r1", "a"), sbItem("sb-r2", "b", "type", "issue")),
-			"reserved_type", "items[1]: type:", false},
+			"reserved_type", "items[1]: type:", false, 0},
 		{"reserved metadata", sbItems(sbItem("sb-p1", "a"), sbItem("sb-p2", "b", "metadata", md)),
-			"reserved_metadata", "items[1]: metadata:", false},
+			"reserved_metadata", "items[1]: metadata:", false, 0},
 		{"scope not writable", sbItems(sbItem("sb-w1", "a"), sbItem("sb-w2", "b", "scope", "sb-foreign")),
-			"scope_denied", "items[1]: Cannot write to requested scope", false},
+			"scope_denied", "items[1]: Cannot write to requested scope", false, 0},
 		{"one identity twice", sbItems(sbItem("sb-d1", "a"), sbItem("sb-d1", "b")),
-			"constraint", "items[1]: same category, title and scope as items[0]", false},
+			"constraint", "items[1]: same category, title and scope as items[0]", false, 0},
 		{"one supersedes target twice", sbItems(sbItem("sb-st1", "a"), sbItem("sb-st2", "b", "supersedes", existing),
 			sbItem("sb-st3", "c", "supersedes", strings.ToUpper(existing))),
-			"supersedes_conflict", "items[2]: supersedes the same block as items[1]", false},
+			"supersedes_conflict", "items[2]: supersedes the same block as items[1]", false, 0},
 		{"two blocks declaring each other in the transaction", sbItems(sbItem("sb-0-existing", "rewritten body"),
 			sbItem("sb-mut-p", "p rewritten", "supersedes", mutQ), sbItem("sb-mut-q", "q rewritten", "supersedes", mutP)),
-			"supersedes_conflict", "items[2]: supersedes: block " + mutP + " already supersedes this block", false},
+			"supersedes_conflict", "items[2]: supersedes: block " + mutP + " already supersedes this block", false, 3},
 		{"derivative in the transaction", sbItems(sbItem("sb-0-existing", "rewritten body"), sbItem("sb-a-new", "new"),
-			sbItem("sb-derivative", "client body")), "provenance_protected", "items[2]: block carries derived provenance", false},
+			sbItem("sb-derivative", "client body")), "provenance_protected", "items[2]: block carries derived provenance", false, 2},
 		{"unknown supersedes in the transaction", sbItems(sbItem("sb-0-existing", "rewritten body"), sbItem("sb-b-new", "new"),
-			sbItem("sb-c-new", "new", "supersedes", sbUnknownID)), "unknown_supersedes", "items[2]: supersedes:", false},
+			sbItem("sb-c-new", "new", "supersedes", sbUnknownID)), "unknown_supersedes", "items[2]: supersedes:", false, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -297,15 +308,17 @@ func TestStoreBatchRefusalsWriteNothing(t *testing.T) {
 			if status < 400 || resp["code"] != c.code || !strings.HasPrefix(fmt.Sprint(resp["error"]), c.text) {
 				t.Errorf("REST: status %d body %v; want code %s and text %q", status, resp, c.code, c.text)
 			}
-			if after := f.counts(t, k); after != before {
+			if after := f.counts(t, k); after != before.refused(c.cost) {
 				t.Errorf("REST refusal changed the store: before %+v after %+v", before, after)
 			}
 			if !c.restOnly {
+				k := f.key(t, false)
+				before := f.counts(t, k)
 				a := f.mcpCall(t, k, "store_batch", c.body)
 				if !a.IsError || a.Code != c.code || a.Text != resp["error"] {
 					t.Errorf("MCP: %+v; want code %s and the REST text %q", a, c.code, resp["error"])
 				}
-				if after := f.counts(t, k); after != before {
+				if after := f.counts(t, k); after != before.refused(c.cost) {
 					t.Errorf("MCP refusal changed the store: before %+v after %+v", before, after)
 				}
 			}
@@ -541,8 +554,8 @@ func TestStoreBatchStaged(t *testing.T) {
 		if !a.IsError || a.Code != "supersedes_conflict" || !strings.HasPrefix(a.Text, "items[1]: supersedes: block "+p) {
 			t.Fatalf("stage of two declarations closing a cycle: %+v; want the refusal, no card", a)
 		}
-		if after := f.counts(t, k); after != before {
-			t.Fatalf("refused stage changed the store, staged a card or spent budget: before %+v after %+v", before, after)
+		if after := f.counts(t, k); after != before.refused(2) { // the check wrote both
+			t.Fatalf("refused stage changed the store, staged a card or spent more than its writes: before %+v after %+v", before, after)
 		}
 	})
 
@@ -603,7 +616,7 @@ func TestStoreBatchSupersedesTargetAsTheBatchLeftIt(t *testing.T) {
 		if !a.IsError || a.Code != "supersedes_not_allowed" || !strings.HasPrefix(a.Text, wantRefusal(target)) {
 			t.Errorf("MCP: %+v; want supersedes_not_allowed for items[1]", a)
 		}
-		if after := f.counts(t, k); after != before {
+		if after := f.counts(t, k); after != before.refused(2) { // item 0 once on each surface
 			t.Fatalf("the batch changed the store: before %+v after %+v", before, after)
 		}
 	})
@@ -618,8 +631,8 @@ func TestStoreBatchSupersedesTargetAsTheBatchLeftIt(t *testing.T) {
 		if !a.IsError || a.Code != "supersedes_not_allowed" || !strings.HasPrefix(a.Text, wantRefusal(target)) {
 			t.Fatalf("stage: %+v; want the refusal and no card", a)
 		}
-		if after := f.counts(t, k); after != before {
-			t.Fatalf("refused stage changed the store, staged a card or spent budget: before %+v after %+v", before, after)
+		if after := f.counts(t, k); after != before.refused(1) {
+			t.Fatalf("refused stage changed the store, staged a card or spent more than its write: before %+v after %+v", before, after)
 		}
 	})
 

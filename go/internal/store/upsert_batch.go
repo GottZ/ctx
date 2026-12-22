@@ -101,6 +101,7 @@ func (e *BatchSameBlockError) Error() string {
 type BatchItemError struct {
 	Index int
 	Err   error
+	wrote int // the items written before it, rolled back with it (refusedWrites)
 }
 
 func (e *BatchItemError) Error() string {
@@ -160,7 +161,8 @@ type BatchResult struct {
 // budget is the key's write budget, spent inside this transaction after the
 // writes (WriteBudget.spend): the items that wrote are counted (a batch whose
 // writes do not fit is refused with *WriteBudgetError and its writes roll
-// back; a batch that writes nothing is neither counted nor refused) and
+// back; a batch that writes nothing is neither counted nor refused; one that an
+// item refuses costs the writes made until then, BookRefusedWrites) and
 // booked, one 'write' row per written block, with the commit — so a batch is
 // never written without its booking, and never booked without being written.
 // nil books nothing: the confirm of a staged batch, which paid
@@ -226,7 +228,7 @@ type BatchResult struct {
 // in 40P01. A batch that meets a cycle anyway answers the error with nothing
 // written; all-or-none holds either way.
 func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) ([]BatchResult, error) {
-	prep, err := prepareBatch(items)
+	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +253,9 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 		return budget.spend(ctx, tx, ids)
 	})
 	if err != nil {
+		if budget != nil {
+			BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
+		}
 		batchIdentityHolder(ctx, pool, items, err)
 		return nil, err
 	}
@@ -262,19 +267,26 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 	return results, nil
 }
 
-// CheckUpsertBlocks runs UpsertBlocks' transaction without its budget and
-// rolls it back: every refusal the batch would meet on the rows as they are
+// CheckUpsertBlocks runs UpsertBlocks' transaction and rolls it back: every refusal the batch would meet on the rows as they are
 // now — the supersedes declarations against each other included (two items
 // naming one target, two blocks declaring each other), which a check of one
 // item at a time cannot see. The staged MCP batch runs it, so a card never
 // promises a batch its confirm would refuse on today's rows; the confirm
-// decides again.
-func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set) error {
-	prep, err := prepareBatch(items)
+// decides again. It spends nothing of budget: a batch whose card would not fit
+// it — every item, as ReserveWriteIntents counts them — is refused before its
+// first write, and a refusal after it is booked as UpsertBlocks books one
+// (BookRefusedWrites). nil: neither.
+func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) error {
+	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return err
 	}
 	err = writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: check block batch"), func(tx pgx.Tx, extra []string) error {
+		if budget != nil {
+			if err := budget.check(ctx, tx, len(items)); err != nil {
+				return err
+			}
+		}
 		if _, err := upsertBlocksTx(ctx, tx, items, prep, apiKeyID, types, extra, nil); err != nil {
 			return err
 		}
@@ -282,6 +294,9 @@ func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUps
 	})
 	if errors.Is(err, pgxdb.ErrRollback) {
 		return nil
+	}
+	if budget != nil {
+		BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
 	}
 	batchIdentityHolder(ctx, pool, items, err)
 	return err
@@ -300,14 +315,14 @@ type batchPrep struct {
 // update the store would refuse unsent (CheckUpdatePatch, no field), and a
 // tag over MaxTagBytes on either kind of item (ErrTagOverCap) — before the
 // transaction, so the items ahead of it are not written first.
-func prepareBatch(items []BatchUpsert) (batchPrep, error) {
+func prepareBatch(bounds BlockBounds, items []BatchUpsert) (batchPrep, error) {
 	p := batchPrep{times: make([][]time.Time, len(items)), updates: make([]*blockUpdate, len(items))}
 	for i, it := range items {
 		if it.Update != nil {
 			if it.ParentID != "" || it.ParentItem != nil {
 				return batchPrep{}, &BatchItemError{Index: i, Err: ErrBatchParentItem}
 			}
-			u, err := prepareUpdate(it.Update.ID, it.Update.Data, it.Update.WriteScopes)
+			u, err := prepareUpdate(bounds, it.Update.ID, it.Update.Data, it.Update.WriteScopes)
 			if err != nil {
 				return batchPrep{}, &BatchItemError{Index: i, Err: err}
 			}
@@ -386,6 +401,7 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 		return nil, err
 	}
 	results := make([]BatchResult, len(items))
+	wrote := 0
 	for _, i := range order {
 		results[i].Match = holds[i].match
 		if holds[i].match.Unchanged() {
@@ -399,11 +415,16 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 			b, err = writeBatchItem(ctx, tx, items[i], prep.times[i], holds[i], apiKeyID, types)
 		}
 		if err != nil {
-			return nil, &BatchItemError{Index: i, Err: err}
+			return nil, &BatchItemError{Index: i, Err: err, wrote: wrote}
 		}
 		results[i].Block = b
+		wrote++
 	}
 	if err := linkBatchParents(ctx, tx, items, results, held); err != nil {
+		var item *BatchItemError
+		if errors.As(err, &item) {
+			item.wrote = wrote
+		}
 		return nil, err
 	}
 	return results, nil
@@ -596,7 +617,7 @@ func ReserveWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) e
 // of the batch may have upserted the target's identity with another type, and
 // the lock pass read it before that write (review of #389).
 func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes []time.Time, h batchHold, apiKeyID string, types *blocktype.Set) (*Block, error) {
-	u, err := prepareUpsert(it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
+	u, err := prepareUpsert(blockBoundsOf(ctx), it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
 	if err != nil {
 		return nil, err
 	}

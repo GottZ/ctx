@@ -13,6 +13,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -203,8 +204,9 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 		return nil, "Block not found (or not in a writable scope of this key)", nil
 	}
 	// No card for an update of a derivative, which the confirm cannot execute
-	// (issue #275, the MCP update stage's check).
-	if rej := derivativeTargetReject(block); rej != nil {
+	// (issue #275, the MCP update stage's check), or that would leave the
+	// block over its bounds (issue #569).
+	if rej := cmp.Or(derivativeTargetReject(block), sizeCapReject(store.CheckUpdateBounds(ctx, block, data))); rej != nil {
 		return nil, rej.Msg, nil
 	}
 

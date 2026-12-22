@@ -396,9 +396,11 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 		// payload, not a server fault (issue #275).
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmSupersedesPrefix)}
 	}
-	if rej := tagCapReject(err); rej != nil {
+	if rej := sizeCapReject(err); rej != nil {
 		// A card staged before the tag cap (issue #569): the size cap the
-		// stage gates answer since, not the index's 500.
+		// stage gates answer since, not the index's 500. Or metadata the
+		// store merges into the stored document of identical content, over
+		// the block's bound only together.
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmSupersedesPrefix)}
 	}
 	if err != nil {
@@ -470,7 +472,7 @@ func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.Au
 		// The key was deleted after the consume (issue #555): nothing written.
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmBlobStorePrefix)}
 	}
-	if rej := tagCapReject(err); rej != nil {
+	if rej := sizeCapReject(err); rej != nil {
 		// A card staged before the tag cap (issue #569): nothing written.
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmBlobStorePrefix)}
 	}

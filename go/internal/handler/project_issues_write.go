@@ -193,6 +193,7 @@ func (h *ProjectIssuesHandler) HandleCreate(w http.ResponseWriter, r *http.Reque
 		Title: p.Title, Content: p.Content, Tags: p.Tags, Metadata: p.Metadata,
 	}, p.Status)
 	if err != nil {
+		store.BookRefusedWrites(ctx, h.pool, env.ApiKeyID, err)
 		writeIssueWriteError(w, "issue-create", err, reqID)
 		return
 	}
@@ -234,6 +235,7 @@ func (h *ProjectIssuesHandler) HandlePatch(w http.ResponseWriter, r *http.Reques
 		Title: p.Title, Content: p.Content, Tags: p.Tags, Metadata: p.Metadata, Status: p.Status,
 	})
 	if err != nil {
+		store.BookRefusedWrites(ctx, h.pool, env.ApiKeyID, err)
 		writeIssueWriteError(w, "issue-update", err, reqID)
 		return
 	}
@@ -271,6 +273,7 @@ func (h *ProjectIssuesHandler) HandleCommentCreate(w http.ResponseWriter, r *htt
 		Author: p.Author, Content: p.Content, Metadata: p.Metadata,
 	})
 	if err != nil {
+		store.BookRefusedWrites(ctx, h.pool, env.ApiKeyID, err)
 		writeIssueWriteError(w, "issue-comment-create", err, reqID)
 		return
 	}

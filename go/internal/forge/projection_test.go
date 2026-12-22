@@ -22,10 +22,31 @@ import (
 // of to a hand-kept copy of the mapping. When it goes red: add the new field to
 // BOTH *IssueBase mappings and to the projection tests below, then bump want.
 func TestProjection_IssueFieldCount(t *testing.T) {
-	const want = 6 // title, body, state, labels, assignees, milestone
+	const want = 7 // title, body, state, labels, assignees, milestone, truncated_fields
 	if got := reflect.TypeOf(issueProjection{}).NumField(); got != want {
 		t.Fatalf("issueProjection has %d fields, want %d — mirror the new field in "+
 			"ForgeIssueBase AND CtxIssueBase before bumping this pin", got, want)
+	}
+}
+
+// TestProjection_CutFields: a field ctx holds cut is part of the hash, on both
+// sides alike, and an issue held whole hashes as it did before the field
+// existed — every mapping recorded until then.
+func TestProjection_CutFields(t *testing.T) {
+	iss := IssueRemote{Number: 5, Title: "T", Body: "B", State: "open", Labels: []string{"l"}}
+	const whole = `{"title":"T","body":"B","state":"open","labels":["l"],"assignees":[],"milestone":""}`
+	fields, h, _, _ := ForgeIssueBase(iss)
+	if string(fields) != whole {
+		t.Errorf("a whole issue projects %s, want %s", fields, whole)
+	}
+	iss.Cut = []string{"labels"}
+	_, cut, _, _ := ForgeIssueBase(iss)
+	if cut == h {
+		t.Error("the cut is not part of the hash")
+	}
+	b := &store.Block{Title: "#5 T", Content: "B", Metadata: map[string]any{"forge_state": "open", "labels": []any{"l"}, "truncated_fields": []any{"labels"}}}
+	if _, got := CtxIssueBase(b, nil, false); got != cut {
+		t.Error("the block's projection of a cut list is not the forge's")
 	}
 }
 
