@@ -97,12 +97,12 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 	for _, s := range embedEquivSamples {
 		refVec, err := h.admittedEmbed(ctx, *ref, s.text, s.prefix)
 		if err != nil {
-			failure = "reference " + ref.Name + ": " + backends.Classify(err, ref.ProviderClass).String()
+			failure = "reference " + ref.Name + ": " + ref.Classify(err).String()
 			break
 		}
 		candVec, err := h.admittedEmbed(ctx, *cand, s.text, s.prefix)
 		if err != nil {
-			failure = "candidate: " + backends.Classify(err, cand.ProviderClass).String()
+			failure = "candidate: " + cand.Classify(err).String()
 			break
 		}
 		cos := cosine32(refVec, candVec)

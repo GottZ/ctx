@@ -722,6 +722,27 @@ func renderConfirmTable(resp []byte) error {
 	return nil
 }
 
+// renderAbort is the terminal view of embed-migration-abort: what the abort of
+// the store's first migration cleared (issue #653), and its warnings.
+func renderAbort(resp []byte) error {
+	var r struct {
+		UncheckedCleared int64    `json:"unchecked_cleared"`
+		Warnings         []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(resp, &r); err != nil {
+		PrintJSON(resp)
+		return nil //nolint:nilerr // raw response already printed above
+	}
+	fmt.Println("abort: ok")
+	if r.UncheckedCleared > 0 {
+		fmt.Printf("unchecked_cleared: %d (vectors of another model than from_model; the backfill embeds their blocks again)\n", r.UncheckedCleared)
+	}
+	for _, warning := range r.Warnings {
+		fmt.Printf("warning: %s\n", sanitizeTerminal(warning))
+	}
+	return nil
+}
+
 // embedMigrationReasonCmd builds a reason-carrying action (abort/rollback) — the
 // mandatory reason is a --reason flag surfaced to the server (empty → the
 // mechanics refuse verbatim).
@@ -752,10 +773,7 @@ func embedMigrationReasonCmd(getClient func() (*Client, error), action, short st
 			if action == "rollback" {
 				return renderConfirm(resp) // same shape family (from/to/sweep/flipped)
 			}
-			return renderOrJSON(resp, func(resp []byte) error {
-				fmt.Printf("%s: ok\n", action)
-				return nil
-			})
+			return renderOrJSON(resp, renderAbort)
 		},
 	}
 	cmd.Flags().StringVar(&reason, "reason", "", "operator reason (mandatory)")

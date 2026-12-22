@@ -469,8 +469,8 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 		// the tenant scope by the resolver (store.TenantAllowsSharedSecrets),
 		// never through the config generation dropped above. Without a pool
 		// reload here a revoked opt-in kept the operator key serving on the
-		// tenant's rows until the next backend or secret write, a reconnect,
-		// a 401 self-heal or a restart (§B). Settings writes are rare and the
+		// tenant's rows until the next backend or secret write, a reconnect
+		// or a restart (§B). Settings writes are rare and the
 		// reload is O(backends) — the price the secret branch above already
 		// pays. A context_secrets write reloaded above; the quota trigger's
 		// tenant-scope notifications change nothing the pool resolves.

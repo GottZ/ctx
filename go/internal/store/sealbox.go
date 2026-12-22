@@ -205,6 +205,11 @@ func PutSecret(ctx context.Context, tx pgx.Tx, name, scope string, nonce, cipher
 	return created, nil
 }
 
+// ErrSecretNotRead marks a ResolveSecret error that says nothing about the
+// secret: the read of its row failed. Every other error is an answer — no such
+// row, a row that does not open, a name that never resolves.
+var ErrSecretNotRead = errors.New("secrets: load sealed row")
+
 // ResolveSecret loads one sealed secret and opens it with box. Its callers
 // are the server's own readers, each under a name it built (the webhook
 // verifier, SSO), and ResolveRefSecret, through which every name a caller
@@ -235,7 +240,7 @@ func ResolveSecret(ctx context.Context, pool *pgxpool.Pool, box *sealbox.Box, na
 		return nil, fmt.Errorf("secrets: no such secret in scope %q — create it first", scope)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("secrets: load sealed row: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrSecretNotRead, err)
 	}
 
 	// usedPrev is deliberately dropped: the §3.6 re-encrypt boot sweep is a

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -626,6 +627,15 @@ func (h *ManageHandler) loadMigrationStatus(w http.ResponseWriter, r *http.Reque
 // handleEmbedMigrationAbort transitions the active migration to aborted from its
 // CURRENT status (allowed from pending/running/paused/verifying). abort_reason is
 // mandatory (WithAbortReason → ErrReasonRequired when empty, surfaced verbatim).
+// After the abort of the store's first migration it clears the vectors of
+// another registered model that a write beside the create left in the serving
+// column (embedmigration.ClearUncheckedVectors); the answer counts them as
+// unchecked_cleared, and a failure of that step is a warning: the migration
+// is aborted either way. An aborted migration named by its id repeats the
+// step alone — the reason is not written again —: the way to it after a
+// failure, after a client that gave up (the step ends with the request, as
+// the same scan of the create does), or after a write that was still open the
+// first time.
 func (h *ManageHandler) handleEmbedMigrationAbort(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
 	d := parseEmbedMigrationData(req)
@@ -637,17 +647,30 @@ func (h *ManageHandler) handleEmbedMigrationAbort(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if err := embedmigration.Transition(ctx, h.pool, id, cur, embedmigration.StatusAborted,
-		embedmigration.WithAbortReason(d.Reason)); err != nil {
-		// A reason the database cannot store is the caller's mistake (issue
-		// #505); the transition is one statement and wrote nothing.
-		if writeCallerDataError(w, http.StatusBadRequest, err) {
+	if cur != embedmigration.StatusAborted {
+		if err := embedmigration.Transition(ctx, h.pool, id, cur, embedmigration.StatusAborted,
+			embedmigration.WithAbortReason(d.Reason)); err != nil {
+			// A reason the database cannot store is the caller's mistake (issue
+			// #505); the transition is one statement and wrote nothing.
+			if writeCallerDataError(w, http.StatusBadRequest, err) {
+				return
+			}
+			embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
 			return
 		}
-		embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
-		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "status": string(embedmigration.StatusAborted)})
+	resp := map[string]any{"success": true, "id": id, "status": string(embedmigration.StatusAborted)}
+	cleared, err := embedmigration.ClearUncheckedVectors(ctx, h.pool, id)
+	if err != nil {
+		logRequestError(ctx, "manage: embed-migration-abort: the vectors a write beside the create may have left were not looked for", "migration_id", id, "error", err)
+		resp["warnings"] = []string{"the migration is aborted; the look for vectors of another model that a write beside its create may have left in the serving column failed (the server log has the error) — " +
+			"repeat it: abort the same migration again by its id (" + id + ")"}
+	}
+	if cleared > 0 {
+		slog.Warn("manage: embed-migration-abort: vectors of another model than from_model cleared, their blocks are embedded again", "migration_id", id, "count", cleared)
+		resp["unchecked_cleared"] = cleared
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleEmbedMigrationConfirm runs the cutover (events.ConfirmEmbedMigration) and

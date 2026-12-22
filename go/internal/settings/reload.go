@@ -22,6 +22,7 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -42,7 +43,10 @@ import (
 // pool (F3-P1). The sealbox is constructed per call so a master-key rotation
 // (§3.6 sweep) needs no resolver rebuild; errors stay name- and value-free
 // by the store.ResolveSecret contract. Backends with unresolvable refs stay
-// keyless in the snapshot (401 → ClassAuth → reload self-heal).
+// keyless in the snapshot until a reload resolves them: the one a write
+// starts, or the one the row's next refusal starts (backends.ReloadForKey).
+// An error that answers that there is no key wraps backends.ErrNoKey; a read
+// the database refused does not.
 //
 // Resolution is bound to the ROW's scope and host (store.BackendSecretScopes):
 // a _global row reads _global; a tenant row reads its own tenant scope and —
@@ -60,11 +64,11 @@ import (
 func BackendSecretResolver(pool *pgxpool.Pool) backends.SecretResolver {
 	return func(ctx context.Context, name, scope, host string) (string, error) {
 		if strings.TrimSpace(os.Getenv(sealbox.EnvKey)) == "" {
-			return "", fmt.Errorf("secrets master key not configured")
+			return "", fmt.Errorf("%w: secrets master key not configured", backends.ErrNoKey)
 		}
 		box, err := sealbox.FromEnv()
 		if err != nil {
-			return "", fmt.Errorf("secrets master key unusable")
+			return "", fmt.Errorf("%w: secrets master key unusable", backends.ErrNoKey)
 		}
 		scopes, err := store.BackendSecretScopes(ctx, pool, scope, name, host)
 		if err != nil {
@@ -80,9 +84,15 @@ func BackendSecretResolver(pool *pgxpool.Pool) backends.SecretResolver {
 				}
 				return string(plaintext), nil
 			}
+			if errors.Is(rerr, store.ErrSecretNotRead) {
+				// No answer about this scope's secret. The next scope is not
+				// asked: the row would go out with the operator's key although
+				// the tenant may hold one of its own.
+				return "", rerr
+			}
 			last = rerr
 		}
-		return "", last
+		return "", fmt.Errorf("%w: %w", backends.ErrNoKey, last)
 	}
 }
 
