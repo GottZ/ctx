@@ -10,9 +10,8 @@
 // row, waited for that secret row (the token set also for the creator's key
 // row its secret write names) — 40P01, the tenant delete rolled back. Now
 // every such writer takes the project tenant's gate after its key's and
-// before the project row (store.holdProjectTenant), the gate the delete's
-// first step takes exclusively: the delete waits for the writer, and its
-// key step meets none.
+// before the project row (store.holdProjectTenant), the gate whose holders
+// the delete waits for before its key step, which therefore meets none.
 //
 // The order the key step's foreign-key triggers fire in follows their
 // generated names (RI_ConstraintTrigger_a_<oid>, compared as text), which
@@ -226,8 +225,7 @@ func TestATenantDeleteAndAServerAdminWriterOfItsProjectEndWithoutADeadlock(t *te
 						go func() { written <- wr.write(sactx, *row) }()
 						w.wait(t, 1)
 						pruned := make(chan error, 1)
-						go func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) }()
-						w.wait(t, 2)
+						w.startDelete(t, func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) })
 						release()
 						errWrite, errPrune := within(t, "writer", (<-chan error)(written)), within(t, "tenant delete", (<-chan error)(pruned))
 						if isDeadlock(errWrite) || isDeadlock(errPrune) {

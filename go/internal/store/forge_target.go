@@ -100,7 +100,7 @@ func SameForgeTarget(a, b json.RawMessage) bool {
 // token set for the target the caller read, and a project deleted in
 // between a secret no project names.
 func LockForgeTarget(ctx context.Context, tx pgx.Tx, projectID string, seen json.RawMessage) error {
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdProjectWriterKey(ctx, tx, projectID); err != nil {
 		return err
 	}
 	if err := holdProjectTenant(ctx, tx, projectID); err != nil {

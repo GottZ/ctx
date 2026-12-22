@@ -301,7 +301,7 @@ func UpsertBlockSupersedes(ctx context.Context, pool *pgxpool.Pool, category, ti
 	}
 	var b *Block
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: upsert block declaring supersedes"), func(tx pgx.Tx) error {
-		if err := holdRequestKey(ctx, tx); err != nil { // before the scope lock (issue #555)
+		if err := holdRequestKey(ctx, tx, scope); err != nil { // before the scope lock (issue #555)
 			return err
 		}
 		if err := LockSupersedesScope(ctx, tx, scope); err != nil {

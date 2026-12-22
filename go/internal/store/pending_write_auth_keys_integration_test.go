@@ -124,7 +124,7 @@ func TestPendingWriteChunkLifecycleLeavesTheAuthTablesAlone(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StagePendingWrite(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "chunk-maker", time.Minute); err != nil {
+	if _, err := store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "chunk-maker", time.Minute); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	rows, err := pool.Query(ctx, `SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
@@ -235,7 +235,7 @@ func TestPendingWriteStageAndTenantPruneAreOrdered(t *testing.T) {
 		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.StagePendingWrite(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "held", time.Minute); err != nil {
+		if _, err := store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "held", time.Minute); err != nil {
 			t.Fatalf("stage: %v", err)
 		}
 		done := make(chan struct{})
@@ -434,7 +434,7 @@ func TestPendingWriteRearmAndConsumeBesideTheTenantPrune(t *testing.T) {
 		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.StagePendingWrite(ctx, tx, key, "private", "store", "mcp", payload, "rearm-tx", 2*time.Hour); err != nil {
+		if _, err := store.StagePendingWriteTx(ctx, tx, key, "private", "store", "mcp", payload, "rearm-tx", 2*time.Hour); err != nil {
 			t.Fatalf("re-arm: %v", err)
 		}
 		pruneDone := make(chan struct{})
@@ -470,7 +470,7 @@ func TestPendingWriteRearmAndConsumeBesideTheTenantPrune(t *testing.T) {
 				if op == "re-arm" {
 					_, opErr = store.StagePendingWrite(ctx, opPool, key, "private", "store", "mcp", payload, hash, 2*time.Hour)
 				} else {
-					_, opErr = store.ConsumePendingWrite(ctx, opPool, key, hash)
+					_, opErr = store.ConsumePendingWrite(ctx, opPool, key, "private", hash)
 				}
 			}()
 			pruneDone := make(chan struct{})
@@ -523,7 +523,7 @@ func TestPendingWriteRearmOfAGoneKeyExtendsNothing(t *testing.T) {
 	if !expires.Equal(*staged.ExpiresAt) {
 		t.Errorf("the stage of the gone key expires at %s, staged with %s: the re-arm extended it", expires, *staged.ExpiresAt)
 	}
-	if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "gone-rearm"); !errors.Is(err, store.ErrPendingWriteNotFound) {
+	if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "gone-rearm"); !errors.Is(err, store.ErrPendingWriteNotFound) {
 		t.Errorf("consume under a gone key: %v, want ErrPendingWriteNotFound", err)
 	}
 	if n := pwCount(t, pool, "api_key_id = $1 AND consumed_at IS NULL", key.ID); n != 1 {
@@ -568,13 +568,13 @@ func TestPendingWriteNoStageOutlivesItsPrunedKey(t *testing.T) {
 			if err := store.ReserveWriteIntents(ctx, tx, store.WriteBudget{APIKeyID: key, Limit: 1000}, 1); err != nil {
 				return err
 			}
-			if _, err := store.StagePendingWrite(ctx, tx, key, "private", "store_batch", "mcp", payload, "open", 2*time.Hour); err != nil {
+			if _, err := store.StagePendingWriteTx(ctx, tx, key, "private", "store_batch", "mcp", payload, "open", 2*time.Hour); err != nil {
 				return err
 			}
 			return tx.Commit(ctx)
 		}},
 		{"consume", func(key string) error {
-			_, err := store.ConsumePendingWrite(ctx, pool, key, "open")
+			_, err := store.ConsumePendingWrite(ctx, pool, key, "private", "open")
 			return err
 		}},
 		{"lookup", func(key string) error {
@@ -729,14 +729,14 @@ func TestPendingWriteOfADeletedKeyIsUnreachable(t *testing.T) {
 	if _, err := store.LookupPendingWrite(ctx, pool, caller.ID, "same-hash"); !errors.Is(err, store.ErrPendingWriteNotFound) {
 		t.Errorf("lookup by another key: %v, want ErrPendingWriteNotFound", err)
 	}
-	if _, err := store.ConsumePendingWrite(ctx, pool, caller.ID, "same-hash"); !errors.Is(err, store.ErrPendingWriteNotFound) {
+	if _, err := store.ConsumePendingWrite(ctx, pool, caller.ID, "private", "same-hash"); !errors.Is(err, store.ErrPendingWriteNotFound) {
 		t.Errorf("consume by another key: %v, want ErrPendingWriteNotFound", err)
 	}
 	own, err := store.StagePendingWrite(ctx, pool, caller.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "same-hash", time.Hour)
 	if err != nil {
 		t.Fatalf("stage of the caller: %v", err)
 	}
-	pw, err := store.ConsumePendingWrite(ctx, pool, caller.ID, "same-hash")
+	pw, err := store.ConsumePendingWrite(ctx, pool, caller.ID, "private", "same-hash")
 	if err != nil {
 		t.Fatalf("consume of the caller's own stage: %v", err)
 	}

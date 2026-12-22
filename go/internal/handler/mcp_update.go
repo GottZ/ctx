@@ -44,11 +44,11 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/blocktype"
-	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -418,10 +418,10 @@ func mcpStageUpdate(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inp
 		logRequestError(ctx, "mcp: stage update write budget read error", "error", err, "block_id", resolvedID)
 		return errResult("stage failed: could not persist the staged write"), nil, nil
 	}
-	pw, err := stageWithIntent(ctx, cfg.Pool, budget, func(q pgxdb.Rower) (*store.PendingWrite, error) {
-		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, block.Scope, "update", "mcp", canonical, hash, ttl)
+	pw, err := stageWithIntent(ctx, cfg.Pool, budget, 1, func(tx pgx.Tx) (*store.PendingWrite, error) {
+		return store.StagePendingWriteTx(ctx, tx, ar.ApiKeyID, block.Scope, "update", "mcp", canonical, hash, ttl)
 	})
-	noteToolStaged(ctx, err, false)
+	noteToolStaged(ctx, err)
 	if rej := updateBudgetReject(err); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
@@ -429,7 +429,7 @@ func mcpStageUpdate(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inp
 		return errResultReject(rej), nil, nil // the key was deleted while the request ran (issue #555)
 	}
 	if err != nil {
-		logRequestError(ctx, "mcp: stage pending update failed", "error", err, "write_outcome", statementOutcome(err))
+		logRequestError(ctx, "mcp: stage pending update failed", "error", err, "write_outcome", writeOutcome(err))
 		return errResult("stage failed: could not persist the staged write"), nil, nil
 	}
 

@@ -43,7 +43,19 @@ const pruneKeyGateSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:request-key'
 // server-admin may mint one into another tenant's scope; its home dies with
 // the scope, and a key whose home names the next owner's scope would read and
 // write there).
-const pruneKeysDeleteSQL = `DELETE FROM context_api_keys WHERE tenant_id = $2::uuid OR home_scope = ANY(` + pruneKeyOwnedSQL + `) RETURNING id::text`
+const pruneKeysDeleteSQL = `DELETE FROM context_api_keys WHERE tenant_id = $2::uuid OR home_scope = ANY(` + pruneKeyOwnedSQL + `) RETURNING id::text, principal_id::text`
+
+// prunePrincipalsSQL takes the name and the mail address out of the
+// principals $1 of deleted keys (issue #593, point 7): a key's principal is
+// created with it and carries its label, and the row stays — the access log,
+// which outlives the tenant (TENANT-DECISION(prune-audit-tables)), names its
+// writer by it. The label is in the key's 'delete' audit row, the record of
+// the offboarding, and nowhere else then. Not a principal that still is
+// somebody: one another key belongs to, or one with an external login.
+const prunePrincipalsSQL = `UPDATE context_principals p SET display_name = NULL, primary_email = NULL
+ WHERE p.id = ANY($1::uuid[]) AND (p.display_name IS NOT NULL OR p.primary_email IS NOT NULL)
+   AND NOT EXISTS (SELECT 1 FROM context_api_keys k WHERE k.principal_id = p.id)
+   AND NOT EXISTS (SELECT 1 FROM context_external_identities i WHERE i.principal_id = p.id)`
 
 // pruneKeysStripSQL takes the scopes the tenant still owns out of the allowed
 // and write scopes of every other key that names one of them: the key lives
@@ -105,7 +117,8 @@ func collectRows[T any](ctx context.Context, tx pgx.Tx, fn pgx.RowToFunc[T], sql
 // writes into their own scopes wait for no more than it. Then, under the
 // gates of the keys that go, the tenant's model consumers with their grants,
 // limits and keys, and the knowledge keys — the tenant's and every key whose
-// home is one of its scopes — with their staged writes. The key delete sets
+// home is one of its scopes — with their staged writes, and the names of
+// their principals (prunePrincipalsSQL). The key delete sets
 // their access log rows' api_key_id to NULL (its foreign key), at the target
 // scale millions of rows: only writers of keys that go wait for that.
 func pruneTenantKeys(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string, stamp AuditStamp) error {
@@ -157,19 +170,27 @@ func pruneTenantKeys(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 		// stages of a key minted while the prune ran. The order key rows,
 		// then stage rows is the one the cascade had and the one every stage
 		// writer takes.
-		keyIDs, err := collectRows(ctx, tx, pgx.RowTo[string], pruneKeysDeleteSQL, scopes, tenantID)
+		type deleted struct{ ID, Principal string }
+		keys, err := collectRows(ctx, tx, pgx.RowToStructByPos[deleted], pruneKeysDeleteSQL, scopes, tenantID)
 		if err != nil {
 			return err
 		}
-		if len(keyIDs) == 0 {
+		if len(keys) == 0 {
 			// No key, no stage (issue #547): an empty id list deletes
 			// nothing and would still lock the hypertable — and wait for
 			// whoever holds it.
 			return nil
 		}
+		keyIDs, principals := make([]string, len(keys)), make([]string, len(keys))
+		for i, k := range keys {
+			keyIDs[i], principals[i] = k.ID, k.Principal
+		}
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM context_pending_writes WHERE api_key_id = ANY($1::uuid[])`, keyIDs); err != nil {
 			return fmt.Errorf("pending writes: %w", err)
+		}
+		if _, err := tx.Exec(ctx, prunePrincipalsSQL, principals); err != nil {
+			return fmt.Errorf("principals: %w", err)
 		}
 		return nil
 	})

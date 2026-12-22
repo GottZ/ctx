@@ -327,7 +327,7 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 // behind it met this write in a deadlock.
 func dropsForgeToken(ctx context.Context, tx pgx.Tx, id string, forge json.RawMessage) (bool, error) {
 	name := ForgeTokenSecretName(id)
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdProjectWriterKey(ctx, tx, id); err != nil {
 		return false, err
 	}
 	if err := holdProjectTenant(ctx, tx, id); err != nil {
@@ -383,7 +383,7 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 			// delete meets commits first, and the drain below sees its secret;
 			// before, the drain ran before a first token's secret was visible
 			// and left it behind.
-			if err := holdRequestKey(ctx, tx); err != nil {
+			if err := holdProjectWriterKey(ctx, tx, id); err != nil {
 				return err
 			}
 			if err := holdProjectTenant(ctx, tx, id); err != nil {

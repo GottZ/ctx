@@ -3,8 +3,8 @@
 // Issue #555, review round: the gate a request's write holds (a shared
 // advisory lock per key, store.holdRequestKey) and the one a server run's
 // write holds (per tenant, store.holdRunTenant), against the tenant-delete
-// that takes them exclusively — its key step for every key it deletes or
-// takes a scope from, its first step for the tenant.
+// that takes the first exclusively, in its key step, for every key it deletes
+// or takes a scope from, and waits for the holders of the second.
 package store_test
 
 import (
@@ -336,9 +336,9 @@ func TestTenantPruneEndsBesideAWriterWithoutAGate(t *testing.T) {
 }
 
 // TestTenantDeleteBesideARunWrite: a server run's write for the tenant
-// (store.WithRunTenant) held at its COMMIT makes the delete's first step wait
-// for it, and the passes after that step delete its row; a run's write after
-// that step writes nothing (ErrRunTenantGone) — also one that comes after the
+// (store.WithRunTenant) held at its COMMIT makes the delete wait for it before
+// its key step, and the passes delete its row; a run's write after the
+// delete's first step writes nothing (ErrRunTenantGone) — also one that comes after the
 // whole delete, when the scope belongs to no tenant — and the next tenant
 // with the slug reads nothing of it.
 func TestTenantDeleteBesideARunWrite(t *testing.T) {
@@ -352,10 +352,12 @@ func TestTenantDeleteBesideARunWrite(t *testing.T) {
 		_, err := store.UpsertBlock(run, held, "index", "grun digest", "a run's map", nil, nil, scopes[0], true, store.SensitivityWrite{}, "")
 		done <- err
 	}()
-	pid := hold.Wait(t)
+	hold.Wait(t)
+	pool, log := loggedPool(t, f.dsn)
 	pruned := make(chan error, 1)
-	go func() { pruned <- store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{}) }()
-	testdb.WaitBlockedBy(t, f.pool, pid, nil, "the delete's first step", "advisory")
+	go func() { pruned <- store.PruneTenant(ctx, pool, tenantID, store.AuditStamp{}) }()
+	// The delete has looked for the gate's holders twice: it waits.
+	eventually(t, "the delete waits for the run's write", pruned, func() bool { return len(log.at("ctx:run-tenant")) >= 2 })
 	hold.Release()
 	if err := <-done; err != nil {
 		t.Fatalf("held run write: %v", err)
@@ -548,7 +550,7 @@ func TestKeyStepWaitsForOneWriteOfALongRequest(t *testing.T) {
 	if err := f.pool.QueryRow(ctx, `INSERT INTO context_sources (file_path, file_hash, scope) VALUES ('/glr', 'h', $1) RETURNING id::text`, scopes[0]).Scan(&source); err != nil {
 		t.Fatal(err)
 	}
-	var started atomic.Int64 // the delete's start, unix nanos
+	var waits atomic.Bool // the key step waits for the gate
 	var afterStart, written atomic.Int64
 	refusedAt := make(chan time.Time, 1)
 	go func() {
@@ -564,7 +566,7 @@ func TestKeyStepWaitsForOneWriteOfALongRequest(t *testing.T) {
 				return
 			}
 			written.Add(1)
-			if s := started.Load(); s != 0 {
+			if waits.Load() {
 				afterStart.Add(1)
 			}
 		}
@@ -575,51 +577,50 @@ func TestKeyStepWaitsForOneWriteOfALongRequest(t *testing.T) {
 			t.Fatalf("the long request wrote %d chunks in 10 s", written.Load())
 		}
 	}
-	// The delete's pool marks when the key step asks for the first gate.
-	cfg, err := pgxpool.ParseConfig(f.dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Tracer = gateAskTracer{asked: &started}
-	dpool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(dpool.Close)
+	// The key step's request, once the lock manager has queued it. A key step
+	// that came between two chunks and never waited is not seen, and none is
+	// counted after it: the next chunk is refused.
+	over, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		for !waits.Load() {
+			select {
+			case <-over:
+				return
+			default:
+			}
+			var n int
+			if err := f.pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_locks
+				WHERE locktype = 'advisory' AND NOT granted AND mode = 'ExclusiveLock' AND classid = hashtext('ctx:request-key')::oid`).Scan(&n); err != nil {
+				t.Errorf("the key step's request: %v", err)
+				return
+			}
+			waits.Store(n > 0)
+		}
+	}()
 	start := time.Now()
-	if err := store.PruneTenant(ctx, dpool, tenantID, store.AuditStamp{}); err != nil {
+	err := store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{})
+	close(over)
+	<-watched
+	if err != nil {
 		t.Fatalf("tenant-delete: %v", err)
 	}
 	at := <-refusedAt
 	if at.IsZero() {
 		t.Fatalf("the long request was never refused (%d chunks written)", written.Load())
 	}
-	// At most the chunk in flight when the key step asked for the gate —
-	// and one more: the tracer notes the ask before pgx sends it, and on two
-	// cores a chunk committed and the next took its gate in between (6 of
-	// 130 runs in the review). The bound still tells a key step that waits
-	// for the request's 200 chunks from one that waits for a write.
-	if n := afterStart.Load(); n > 2 {
-		t.Fatalf("%d chunks of the long request committed after the key step asked for the gate — it waited for more than the write in flight", n)
+	// At most the chunk in flight when the key step asked for the gate: the
+	// next one queues behind the request. The ask was a statement noted
+	// before pgx sent it, and on a busy host up to three chunks committed in
+	// between; the queued request is the event itself.
+	if n := afterStart.Load(); n > 1 {
+		t.Fatalf("%d chunks of the long request committed while the key step waited for the gate — it waited for more than the write in flight", n)
 	}
 	if blocks, links, other, tenant := pruneLeftovers(t, f.pool, tenantID, scopes); blocks+links+other+tenant != 0 {
 		t.Fatalf("%d blocks, %d links, %d other rows, tenant %d left", blocks, links, other, tenant)
 	}
-	t.Logf("a 200-chunk ingest in flight: %d chunks before the key step asked for the gate, %d after, refused %s after the delete began", written.Load()-afterStart.Load(), afterStart.Load(), at.Sub(start).Round(time.Millisecond))
+	t.Logf("a 200-chunk ingest in flight: %d chunks before the key step waited for the gate, %d after, refused %s after the delete began", written.Load()-afterStart.Load(), afterStart.Load(), at.Sub(start).Round(time.Millisecond))
 }
-
-// gateAskTracer stores the time the key step first asks for a request key's
-// gate (pruneKeyGateSQL) on its pool.
-type gateAskTracer struct{ asked *atomic.Int64 }
-
-func (g gateAskTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(d.SQL, "pg_advisory_xact_lock(hashtext('ctx:request-key')") {
-		g.asked.CompareAndSwap(0, time.Now().UnixNano())
-	}
-	return ctx
-}
-
-func (gateAskTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // passTracer counts, on the delete's pool, the block picks of its passes
 // (prunePickSQL) before its last pass statement (the projects) and marks when

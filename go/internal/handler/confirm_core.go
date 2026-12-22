@@ -54,7 +54,8 @@ const (
 	// derived type, a reserved category or the provenance key. Rejects on the
 	// UN-consumed row like its D1-M1/D1-M3 neighbours; Outcome.Reject carries
 	// the class, so the surfaces answer the same status and the same code they
-	// would have answered at stage time.
+	// would have answered at stage time. Also the refusal of the consume for a
+	// key a tenant-delete took while the confirm ran (issue #593).
 	confirmClaimRejected
 	// confirmUnreadable — the server-held payload failed to unmarshal.
 	confirmUnreadable
@@ -299,11 +300,8 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 
 	// Atomic consume (exactly once) — a racing double-confirm loses here and
 	// gets the generic miss.
-	if _, err := store.ConsumePendingWrite(ctx, pool, ar.ApiKeyID, payloadHash); err != nil {
-		if errors.Is(err, store.ErrPendingWriteNotFound) {
-			return confirmOutcome{Kind: confirmMiss}
-		}
-		return confirmOutcome{Kind: confirmInfraErr, Op: cw.Op, Err: err}
+	if out := confirmConsume(ctx, pool, ar, pw, cw.Op); out != nil {
+		return *out
 	}
 
 	if cw.Op == store.OpBlobStore || cw.Op == store.OpBlobLink {
@@ -356,6 +354,24 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 	}
 
 	return executeConfirmedStore(ctx, pool, blocktypes, ar, cw, pw.ID)
+}
+
+// confirmConsume consumes the looked-up card and answers what ends the
+// confirm when it could not, nil when it did.
+func confirmConsume(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, pw *store.PendingWrite, op string) *confirmOutcome {
+	_, err := store.ConsumePendingWrite(ctx, pool, ar.ApiKeyID, pw.Scope, pw.PayloadHash)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrPendingWriteNotFound):
+		return &confirmOutcome{Kind: confirmMiss}
+	}
+	if rej := requestKeyGoneReject(err); rej != nil {
+		// The key was deleted, or lost the card's scope, while the confirm ran
+		// (issue #593): nothing was consumed.
+		return &confirmOutcome{Kind: confirmClaimRejected, Op: op, Reject: rej}
+	}
+	return &confirmOutcome{Kind: confirmInfraErr, Op: op, Err: err}
 }
 
 // executeConfirmedStore runs op 'store' AFTER the consume. Split out of
