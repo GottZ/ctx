@@ -199,6 +199,17 @@ func gvR5TwoCandidates(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
+// gvR5LastCandidateLarge is gvR5TwoCandidates with the long origin line at the
+// second candidate: the first pair fits the small window.
+func gvR5LastCandidateLarge(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	gvR5TwoCandidates(t, pool)
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks o SET metadata = o.metadata - 'source' || jsonb_strip_nulls(jsonb_build_object('source', c.metadata->'source'))
+		FROM context_blocks c WHERE (o.id, c.id) IN (($1::uuid, $2::uuid), ($2::uuid, $1::uuid))`, gvOld, gvOther); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestGuardVerdictR5_ACandidateWithoutAWindowHoldsTheBlock (#745): one of N's
 // two candidates fits the window, the other only a larger one. N waits
 // (no_backend, uncounted, no call: the retries would ask about the first one
@@ -260,6 +271,49 @@ func TestGuardVerdictR5_ACandidateTheWindowCutsHoldsTheBlock(t *testing.T) {
 	gvR2Due(t, pool, gvNew)
 	if st := gvLongRun(t, pool, windowRouter(393216)); st.Kept != 1 || len(*calls) != 1 || strings.Count((*calls)[0].user, said) != 2 {
 		t.Errorf("a window that shows C whole: %+v, %d calls; want N judged on both blocks whole", st, len(*calls))
+	}
+}
+
+// TestGuardVerdictR5_ARowLostBetweenTwoPairsHoldsTheBlock (#745): the row that
+// holds both pairs goes away after the first one was judged on it. The second
+// is not asked, and the block waits for the row without an attempt although a
+// model answered: written on the first pair alone, N was clean for good.
+func TestGuardVerdictR5_ARowLostBetweenTwoPairsHoldsTheBlock(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvR5LastCandidateLarge(t, pool)
+	r := windowRouter(393216)
+	calls := gvLongSeam(t, func(string) (*llm.ChatResponse, error) {
+		r.Pool.SeedSnapshotForTest(slices.Clone(windowRouter(8192).Pool.Snapshot()))
+		return gvLetter("F"), nil
+	})
+	if st := gvLongRun(t, pool, r); st.Deferred != 1 || len(*calls) != 1 {
+		t.Errorf("%+v, %d calls; want N deferred after the first pair", st, len(*calls))
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoBackend) || w.retry == "" || w.attempts != 0 {
+		t.Errorf("N's wait: %+v; want no_backend with a pause, no attempt", w)
+	}
+	if n := gvRead(t, pool, gvNew); n.status != "needs_review" || n.verdict != "" {
+		t.Errorf("N: %+v; want it unjudged", n)
+	}
+}
+
+// TestGuardVerdictR5_ARowWithoutAModelHoldsNoPair (#745): a row the walk
+// passes over, for it has no model for the dream role, holds nothing. Counted
+// as one that does, the pair would fail on every retry, and each retry would
+// ask about the other candidate first and use the block up.
+func TestGuardVerdictR5_ARowWithoutAModelHoldsNoPair(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvR5LastCandidateLarge(t, pool)
+	r := windowRouter(393216, 8192)
+	rows := slices.Clone(r.Pool.Snapshot())
+	rows[0].ModelMap = nil
+	r.Pool.SeedSnapshotForTest(rows)
+	calls := gvLongSeam(t, gvSays("F"))
+	if st := gvLongRun(t, pool, r); st.Deferred != 1 || len(*calls) != 0 {
+		t.Errorf("%+v, %d calls; want N deferred, no call", st, len(*calls))
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoBackend) || w.attempts != 0 {
+		t.Errorf("N's wait: %+v; want no_backend, no attempt", w)
 	}
 }
 
