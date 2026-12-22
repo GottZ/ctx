@@ -614,7 +614,7 @@ class _McpStore:
         rows = [{k: b[k] for k in ("id", "title", "scope")} for b in self.blocks.values() if b["title"] == text]
         return {"results": rows}
 
-    def get_block(self, *, block_id, timeout=None):
+    def get_block(self, *, block_id, timeout=None, fields=None):
         block = self.blocks[block_id]
         if self.unreadable and block["title"].startswith(self.unreadable):
             raise pc._PKG.CtxApiError("connection error: reset by peer")

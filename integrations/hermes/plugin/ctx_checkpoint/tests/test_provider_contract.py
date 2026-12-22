@@ -109,9 +109,11 @@ def test_provider_upserts_same_head_title_for_new_transcript_digest():
     )
 
     def dispatch(name, args, **kwargs):
-        calls.append((name, args))
         if name == "mcp__ctx__search":
             return json.dumps({"result": "[]"})
+        if name == "mcp__ctx__get":  # the second run: the scope of its part, and of the manifest the first wrote
+            return json.dumps({"id": args["id"], "scope": "t:main"})
+        calls.append((name, args))
         return json.dumps({"id": next(ids)})
 
     provider = CtxCheckpointMemoryProvider(dispatch=dispatch)
@@ -120,12 +122,13 @@ def test_provider_upserts_same_head_title_for_new_transcript_digest():
     first = provider.on_pre_compress([{"role": "user", "content": "first durable decision"}])
     second = provider.on_pre_compress([{"role": "user", "content": "second corrected decision"}])
 
-    # Each run: tagged head search, the one without the tag (#289), part, manifest, head.
-    assert calls[4][1]["title"] == calls[9][1]["title"]
-    assert calls[3][1]["title"] != calls[8][1]["title"]
+    # Each run stores part, manifest, head.
+    assert calls[2][1]["title"] == calls[5][1]["title"]
+    assert calls[1][1]["title"] != calls[4][1]["title"]
     assert "019f6000-0000-7000-8000-000000000062" in first
     assert "019f6000-0000-7000-8000-000000000065" in second
-    assert "019f6000-0000-7000-8000-000000000065" in calls[9][1]["content"]
+    assert "019f6000-0000-7000-8000-000000000065" in calls[5][1]["content"]
+    assert calls[4][1]["metadata"]["parent_manifest_id"] == "019f6000-0000-7000-8000-000000000062"
 
 
 def test_memory_manager_accepts_provider_as_required_checkpoint_api_v2():
