@@ -6,7 +6,8 @@
 // the I-G idempotency gate ropes off — a re-run with unchanged content must be
 // 0 writes / 0 conflicts).
 //
-//	Issue:   {title, body, state, labels: sorted, assignees: sorted, milestone}
+//	Issue:   {title, body, state, labels: sorted, assignees: sorted, milestone},
+//	         and the fields ctx holds cut, when it cut any
 //	Comment: {body}
 //
 // TITLE RULE (drift-killer, §3.6): `title` in the projection is the forge title
@@ -25,10 +26,13 @@
 package forge
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 
 	"github.com/GottZ/ctx/internal/store"
@@ -53,6 +57,12 @@ type issueProjection struct {
 	Labels    []string `json:"labels"`
 	Assignees []string `json:"assignees"`
 	Milestone string   `json:"milestone"`
+	// Cut are the fields ctx holds shortened (store.ForgeTruncatedFields),
+	// absent for an issue it holds whole, whose hash is the one it always was.
+	// Part of the projection, because a pull that cuts a longer list to the
+	// very names the block holds would otherwise change nothing and leave no
+	// note, and the next local label would be pushed over the forge's list.
+	Cut []string `json:"truncated_fields,omitempty"`
 }
 
 // commentProjection is the ordered canonical shape hashed for a comment ({body}).
@@ -70,6 +80,9 @@ type commentProjection struct {
 func issueProjectionJSON(p issueProjection) (json.RawMessage, string) {
 	p.Labels = sortedNonNil(p.Labels)
 	p.Assignees = sortedNonNil(p.Assignees)
+	if len(p.Cut) > 0 {
+		p.Cut = sortedNonNil(p.Cut)
+	}
 	raw, _ := json.Marshal(p)
 	sum := sha256.Sum256(raw)
 	return raw, hex.EncodeToString(sum[:])
@@ -98,7 +111,7 @@ func ForgeIssueBase(iss IssueRemote) (fields []byte, hash, cappedBody string, tr
 	cappedBody, truncated = store.CapForgeBody(iss.Body)
 	raw, h := issueProjectionJSON(issueProjection{
 		Title: iss.Title, Body: cappedBody, State: iss.State,
-		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone,
+		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone, Cut: iss.Cut,
 	})
 	return raw, h, cappedBody, truncated
 }
@@ -123,7 +136,30 @@ func ctxIssueBaseWithState(b *store.Block, state string) (fields []byte, hash st
 		Labels:    metaStrings(b.Metadata, "labels"),
 		Assignees: metaStrings(b.Metadata, "assignees"),
 		Milestone: metaString(b.Metadata, "milestone"),
+		Cut:       metaStrings(b.Metadata, store.ForgeTruncatedFields),
 	})
+}
+
+// withCutOf is b with the fields its base records as cut noted on it as well. A
+// local write that replaces the metadata drops the note, and the list ctx holds
+// is no more complete for it. Only a pull ends it, which writes the block and
+// the base anew.
+func withCutOf(b *store.Block, baseFields json.RawMessage) *store.Block {
+	if !bytes.Contains(baseFields, []byte(`"`+store.ForgeTruncatedFields+`"`)) {
+		return b
+	}
+	base, ok := parseIssueProjection(baseFields)
+	if !ok || len(base.Cut) == 0 {
+		return b
+	}
+	noted := *b
+	noted.Metadata = maps.Clone(b.Metadata)
+	if noted.Metadata == nil {
+		noted.Metadata = map[string]any{}
+	}
+	noted.Metadata[store.ForgeTruncatedFields] = slices.Compact(slices.Sorted(slices.Values(
+		slices.Concat(base.Cut, metaStrings(b.Metadata, store.ForgeTruncatedFields)))))
+	return &noted
 }
 
 // ForgeCommentBase / CtxCommentBase are the comment ({body}) snapshots.

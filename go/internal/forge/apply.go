@@ -60,15 +60,20 @@ type SnapshotFunc func(ctx context.Context, scope string) *blocktype.Set
 // per-issue transactions) and the registry snapshot function (for the workflow
 // status mapping + the structural-link-class gate).
 type Applier struct {
-	pool     *pgxpool.Pool
-	snapshot SnapshotFunc
-	clock    func() time.Time
+	pool          *pgxpool.Pool
+	snapshot      SnapshotFunc
+	metadataBound func() int
+	clock         func() time.Time
 }
 
 // NewApplier builds the Applier. snapshot may resolve to a Set without the issue
 // workflow — the apply then runs the §4.5.4 metadata-only fallback.
-func NewApplier(pool *pgxpool.Pool, snapshot SnapshotFunc) *Applier {
-	return &Applier{pool: pool, snapshot: snapshot, clock: time.Now}
+// metadataBound is writes.block_metadata_max_bytes as it stands (0 = no
+// bound), read for each page: what the pull takes into the metadata of a block
+// is cut there (store.CapForgeMeta). A run carries no bound in its context
+// (store.WithoutBlockBounds), whether a request or the webhook arm started it.
+func NewApplier(pool *pgxpool.Pool, snapshot SnapshotFunc, metadataBound func() int) *Applier {
+	return &Applier{pool: pool, snapshot: snapshot, metadataBound: metadataBound, clock: time.Now}
 }
 
 // issueTypePolicy is the resolved slice of the issue type config the apply needs.
@@ -164,7 +169,10 @@ func (p issueTypePolicy) keepsStatus(cur *store.Block, remoteState string) bool 
 // base without a snapshot (a legacy row, or a base the push recorded as
 // unknown) yields to metadata.forge_state, the state the last base write
 // left on the block, and a block without either keeps the terminal-set rule.
+//
+// The fields the base records as cut count as cut in the block (withCutOf).
 func (p issueTypePolicy) ctxIssueBase(b *store.Block, baseFields json.RawMessage) ([]byte, string) {
+	b = withCutOf(b, baseFields)
 	if !p.registryOK || b.WorkflowStatus == "" || slices.Contains(p.states, b.WorkflowStatus) {
 		return CtxIssueBase(b, p.terminalSet, p.registryOK)
 	}
@@ -199,12 +207,13 @@ func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, iss
 	}
 
 	var res ApplyResult
+	most := a.metadataBound()
 	for _, iss := range issues {
 		if iss.Number <= 0 {
 			continue // no forge identity — defensive (the client never yields this)
 		}
 		m, exists := maps[iss.Number]
-		r, err := a.applyIssue(ctx, project, pol, writable, iss, m, exists)
+		r, err := a.applyIssue(ctx, project, pol, writable, capIssue(iss, most), m, exists)
 		if err != nil {
 			return res, err // mid-page failure ⇒ page aborts, cursor un-advanced
 		}
@@ -216,13 +225,24 @@ func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, iss
 	return res, nil
 }
 
+// capIssue cuts what iss puts into its block beside the body (which
+// ForgeIssueBase caps) and notes the fields it cut (store.CapForgeMeta).
+func capIssue(iss IssueRemote, most int) IssueRemote {
+	c := store.ForgeIssueContent{Number: iss.Number, Title: iss.Title, ForgeState: iss.State,
+		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone}
+	store.CapForgeMeta(&c, most)
+	iss.Title, iss.State, iss.Labels, iss.Assignees, iss.Milestone, iss.Cut = c.Title, c.ForgeState, c.Labels, c.Assignees, c.Milestone, c.TruncatedFields
+	return iss
+}
+
+// applyIssue applies one fetched issue, capped (capIssue).
 func (a *Applier) applyIssue(ctx context.Context, project store.ProjectRow, pol issueTypePolicy,
 	writable []string, iss IssueRemote, m store.SyncMap, exists bool) (ApplyResult, error) {
 
 	forgeFields, forgeH, cappedBody, truncated := ForgeIssueBase(iss)
 	fUpdated := iss.UpdatedAt
 	content := store.ForgeIssueContent{
-		Number: iss.Number, Title: iss.Title, Body: cappedBody, Truncated: truncated,
+		Number: iss.Number, Title: iss.Title, Body: cappedBody, Truncated: truncated, TruncatedFields: iss.Cut,
 		ForgeState: iss.State, Labels: iss.Labels, Assignees: iss.Assignees,
 		Milestone: iss.Milestone, WorkflowStatus: pol.workflowStatusFor(iss.State),
 	}

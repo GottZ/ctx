@@ -87,6 +87,7 @@ func (h *DigestHandler) HandleDigest(w http.ResponseWriter, r *http.Request) {
 	// Run digest. The request path resolves the policy overlay against the
 	// caller's own tenant (HomeScope) — the same scope it writes the topic-map
 	// under (T12: tenant key == write scope on the request path).
+	ctx = store.WithoutBlockBounds(ctx) // ctx's own documents (issue #569)
 	res, err := digest.RunDigest(ctx, h.pool, h.blocktypes, cfg.Digest.Mode, cfg.Dream.Language, authResult.HomeScope, authResult.HomeScope, window)
 	if err != nil {
 		logRequestError(ctx, "digest: run error", "error", err, "request_id", reqID)
