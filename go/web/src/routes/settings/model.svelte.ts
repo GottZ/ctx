@@ -110,6 +110,7 @@ export class SettingsModel {
       const res = await this.#api.del(key)
       s.value = res.value
       s.source = res.source
+      delete s.tenant_rows
       this.drafts[key] = draftFor(s)
       this.#applyInstructions(res.instructions)
     } catch (err) {
@@ -125,9 +126,12 @@ export class SettingsModel {
     delete this.errors[key]
   }
 
+  // The answer of a write does not carry the tenant's rows (#597): the ones
+  // loaded before it go, and its warnings name a stricter one.
   #applyPut(s: SettingView, res: SettingPutResponse): void {
     s.value = res.value
     s.source = res.source
+    delete s.tenant_rows
     this.drafts[s.key] = draftFor(s)
     if (res.warnings.length > 0) this.warnings[s.key] = res.warnings
     this.#applyInstructions(res.instructions)

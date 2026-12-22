@@ -105,6 +105,18 @@ export interface SettingView {
   description?: string
   /** mcp.instructions only (#315): the comparison with the wording ctx ships. */
   instructions?: McpInstructionsView
+  /**
+   * The rows the tenant keeps on a key of which the strictest row holds for
+   * the whole tenant (#597); absent on every other key and without a row.
+   */
+  tenant_rows?: TenantRow[]
+}
+
+// Source: go/internal/handler/settings_scope.go (tenantRowView).
+export interface TenantRow {
+  scope: string
+  value: unknown
+  in_effect: boolean
 }
 
 // Source: go/internal/config/mcpinstructions.go (ShippedInstructions).

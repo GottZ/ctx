@@ -160,6 +160,23 @@ describe('SettingsModel', () => {
     expect(s?.source).toBe('env')
   })
 
+  // #597: the rows of the tenant were loaded before the write; the answer does
+  // not carry them, so they must not stay on the page.
+  it('drops the tenant rows of a key it wrote', async () => {
+    const rows = [{ scope: 'acme:side', value: 1, in_effect: true }]
+    const m = new SettingsModel(stubApi())
+    m.load([
+      view({ key: 'query.rate_limit_write', type: 'int', value: 1, tenant_rows: rows }),
+      view({ key: 'archive.opt_out', type: 'bool', value: true, tenant_rows: rows }),
+    ])
+    m.drafts['query.rate_limit_write'] = '100'
+    await m.saveGroup('query')
+    expect(m.byKey('query.rate_limit_write')?.tenant_rows).toBeUndefined()
+    expect(m.byKey('archive.opt_out')?.tenant_rows).toEqual(rows)
+    await m.reset('archive.opt_out')
+    expect(m.byKey('archive.opt_out')?.tenant_rows).toBeUndefined()
+  })
+
   // #315: a write of either mcp.instructions key changes the text field's
   // comparison; the page must not keep showing the state from before it.
   it('adopts the mcp.instructions comparison a write answers with', async () => {
