@@ -189,7 +189,7 @@ func Embeddings(d Deps) http.Handler {
 			defer c.close()
 			c.serve()
 		}()
-		rr.endInRoute(w) // a refused request's row inside its in-flight reservation (record.go)
+		rr.endInRoute(w, r) // a refused request's row inside its in-flight reservation (record.go)
 	})
 }
 
@@ -818,14 +818,23 @@ func (c *embedCall) walk(chain []backends.Backend) {
 		c.refuseParam(unsupportedValue("input", fmt.Sprintf("at most %d inputs per request", c.lim.subBatch)))
 		return
 	}
+	target := newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
 	// A recording consumer's request is held before its first attempt and
 	// before any queue wait (record.go); one that cannot be is not served.
 	if !c.recording.open(c.ctx) {
 		c.endLimit(func(l LimitReservation) { l.Abort() })
-		refuseRecording(c.rec, c.w)
+		// A run that ended while it waited (a revoked key, the shutdown, a
+		// client that left) gets that answer.
+		if ended, _ := c.verdict(); !ended {
+			refuseRecording(c.rec, c.w)
+		}
 		return
 	}
-	stop := c.d.watch(c.ctx, c.cancel, newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin))
+	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, target, c.verdict, c.w, c.r) {
+		c.endLimit(func(l LimitReservation) { l.Abort() })
+		return
+	}
+	stop := c.d.watch(c.ctx, c.cancel, target)
 	defer stop()
 
 	st := embedState{failedBlock: -1}
@@ -1615,7 +1624,7 @@ func (c *embedCall) record(plan Plan, served *backends.Backend, attempts []llm.C
 		usage = llmlog.UsageBackend
 	}
 	request := ""
-	if c.s.BodyLogging == llmlog.BodyLoggingFull || (c.s.BodyLogging == llmlog.BodyLoggingErrors && out.redacted != nil) {
+	if c.recording.logsBodies(c.s.BodyLogging, out.redacted != nil) {
 		// The row's text of the input is sized, then booked, then written
 		// (FOLGE-E, as the chat route since FOLGE-P hardening 6):
 		// string(input) copied the whole value outside the reservation, and

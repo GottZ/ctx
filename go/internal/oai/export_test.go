@@ -59,6 +59,22 @@ func FillRecordingAccount(n int64) (release func()) {
 	return func() { recAccount.release(n) }
 }
 
+// FillUnreadAccount is FillRecordingAccount for the account of the bodies read
+// for their row alone; the limit is a body's at maxBody.
+func FillUnreadAccount(maxBody int64) (release func()) {
+	n := unreadAccountLimit(Settings{MaxRequestBytes: maxBody})
+	unreadAccount.take(n)
+	return func() { unreadAccount.release(n) }
+}
+
+// SetRecordStatementLimit shortens the bound of one recording statement for a
+// test.
+func SetRecordStatementLimit(d time.Duration) (restore func()) {
+	prev := recordStatementLimit
+	recordStatementLimit = d
+	return func() { recordStatementLimit = prev }
+}
+
 // RecordingAccountLimit is recordAccountLimit.
 var RecordingAccountLimit = recordAccountLimit
 

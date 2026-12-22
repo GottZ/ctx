@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,16 +51,18 @@ import (
 //     model API switched off — heldStillServes) gets that refusal, never the
 //     answer, and its outcome supersedes the committed answer in the row;
 //     so does the 503 of an answer whose commit failed (it may have gone
-//     through). A
-//     stream keeps every line it relays (captured before the relay takes it)
-//     and commits them when it ends; what a stream already sent cannot be
-//     taken back, so a stream whose end cannot be committed leaves its row
-//     open — the request held, the answer not — and is counted
-//     (stream_answers_unrecorded).
+//     through), and the one of a panic after the commit. A stream keeps
+//     every line it relays (captured before the relay takes it) and the
+//     error frame that ends it, and commits them when it ends; what a stream
+//     already sent cannot be taken back, so a stream whose end cannot be
+//     committed leaves its row open — the request held, the answer not — and
+//     is counted (stream_answers_unrecorded).
 //   - When the request has ended — the stage, after the route returned or
 //     panicked — its outcome is committed: the open row is ended, or a
 //     request the gateway refused before it opened one gets its row there,
-//     with what was read of the body. A request for which no row could be
+//     with what was read of the body — a body no stage read (a declared
+//     length over the cap, an unknown path, a full in-flight budget) is read
+//     then, up to the cap (keepUnread). A request for which no row could be
 //     written at all is counted (unrecordable); it was refused, never served.
 //
 // The writes are synchronous and never queued; at most
@@ -70,7 +74,8 @@ import (
 // against the request's in-flight reservation: the switch changes no booking
 // of the request, so a recorded request meets the same refusals as any other
 // plus the one of its own. A write waits for a slot and for room in the
-// account (backpressure); it never drops what it was given. The final
+// account (backpressure, waiting_statements in GET /api/status), an outcome
+// as long as a hold; it never drops what it was given. The final
 // statement of a captured answer takes its copies even past the account's
 // bound (at most maxRecordingStatements at once): it already holds its
 // capture, and waiting for room the other captures hold could wait on itself.
@@ -83,6 +88,10 @@ const recordingMessage = "The request could not be recorded; retry shortly."
 // insertTimeout: it bounds the gateway's own bookkeeping, it is no policy of
 // anybody's.
 const recordWriteTimeout = 5 * time.Second
+
+// recordStatementLimit is the bound in use; tests shorten it
+// (export_test.go).
+var recordStatementLimit = recordWriteTimeout
 
 // recordAccountFloor is the recording account's size at the default caps:
 // with gateway.inflight_budget's default of 512 MiB inside the container's
@@ -97,6 +106,10 @@ const maxRecordingStatements = 4
 
 // recordSlots are the statement slots.
 var recordSlots = make(chan struct{}, maxRecordingStatements)
+
+// recordWaiting counts the statements that wait for room in the account or
+// for a slot (RecordingSnapshot.WaitingStatements): the recording's backlog.
+var recordWaiting atomic.Int64
 
 // recordCopyFactor is what one recording statement allocates per byte it
 // carries: pgx encodes the parameter into its argument buffer, the Bind
@@ -122,7 +135,7 @@ var errRecordingUnavailable = errors.New("oai: the request could not be recorded
 // recording_unavailable — the hold took the request past its time.
 var errHeldPastDeadline = errors.New("oai: the answer's commit ended past the request's deadline")
 
-// recordingAccount is the process-wide account of recorded bytes held
+// recordingAccount is a process-wide account of recorded bytes held
 // (statement copies, captured answers). acquire waits for room; release
 // wakes every waiter.
 type recordingAccount struct {
@@ -133,12 +146,28 @@ type recordingAccount struct {
 
 var recAccount = &recordingAccount{wake: make(chan struct{})}
 
-// RecordingHeld is the bytes the recording account holds now.
-func RecordingHeld() int64 {
-	recAccount.mu.Lock()
-	defer recAccount.mu.Unlock()
-	return recAccount.held
+// unreadAccount is the account of the bodies that are read for their row alone
+// (keepUnread). Its own, because such a body is booked while its client still
+// sends it: a client that stalls must not take the room the holds of other
+// requests wait for. Its size is the row of one body at the cap
+// (unreadAccountLimit) — small ones are read beside each other, the largest
+// one alone.
+var unreadAccount = &recordingAccount{wake: make(chan struct{})}
+
+// unreadAccountLimit is unreadAccount's size under s.
+func unreadAccountLimit(s Settings) int64 {
+	return (1 + recordCopyFactor) * s.MaxRequestBytes
 }
+
+func (a *recordingAccount) now() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.held
+}
+
+// RecordingHeld is the bytes the recording holds now: its account and the
+// bodies read for their row alone.
+func RecordingHeld() int64 { return recAccount.now() + unreadAccount.now() }
 
 // tryAcquire takes n bytes at once or not at all.
 func (a *recordingAccount) tryAcquire(n, limit int64) bool {
@@ -216,7 +245,16 @@ type RecordingStage struct {
 	consumer func(context.Context) *auth.ConsumerAuth
 	settings func() Settings
 	maxWait  func() time.Duration
+	// lifecycle ends when the daemon stops (StopsWith); nil: never.
+	lifecycle context.Context
 }
+
+// StopsWith binds the stage's waits to the daemon's lifecycle, before it
+// serves: once lifecycle has ended, a statement waits for its turn no longer
+// than one may run (recordStatementLimit), so that every row and outcome is
+// written, or counted and logged as not written, inside the shutdown's HTTP
+// drain — not cut off with the process after the longer wait of a hold.
+func (s *RecordingStage) StopsWith(lifecycle context.Context) { s.lifecycle = lifecycle }
 
 // NewRecordingStage builds the stage over store, the door's consumer
 // (handler.ConsumerAuthFromContext), the gateway settings and the
@@ -237,10 +275,10 @@ func (s *RecordingStage) Handler(next http.Handler) http.Handler {
 			return
 		}
 		rr := s.begin(ca, r)
-		rr.entry = w.Header().Clone() // what a replaced answer starts from (release)
+		rr.w, rr.entry = w, w.Header().Clone() // entry: what a replaced answer starts from (release)
 		defer func() {
 			p := recover()
-			rr.endStage(p, w)
+			rr.endStage(p, w, r)
 			if p != nil {
 				panic(p)
 			}
@@ -279,8 +317,11 @@ type requestRecording struct {
 	req    llmlog.RecordedRequest
 	stats  *recordingConsumerStats
 
+	w http.ResponseWriter // the stage's
+
 	statusMu sync.Mutex
 	status   int
+	writeBy  time.Time // the connection's write deadline, as the route set it last (keepWritable)
 	// The answer held from the client (hold, keep, release; under
 	// statusMu): a non-2xx answer the route wrote — its status heldCode and
 	// its bytes heldBody — is kept until its outcome is committed. passed:
@@ -297,8 +338,13 @@ type requestRecording struct {
 	// the client gets (end); inserted: the row of a request refused before
 	// its walk was attempted (once: endInRoute or the stage).
 	row, opened, ended, settled, inserted bool
+	// bodyRead: a route read the body, or what it got of it (setBody).
+	bodyRead bool
 	// unfinished: the outcome of an opened row could not be committed.
 	unfinished bool
+	// panicked: a panic ended the request (endStage): what it holds is the
+	// recovery's answer, and release does not run.
+	panicked bool
 	// withheld: an answer was committed — or may have been: its commit
 	// failed — and the client does not get it (withhold); the request's
 	// outcome supersedes it.
@@ -309,6 +355,15 @@ type requestRecording struct {
 	capture  []byte
 	held     int64
 	streamed bool
+
+	// inflight is the in-flight reservation a refused request's row still
+	// waits under (endInRoute); nil once the account holds the body.
+	inflight *Reservation
+	// booked is what unreadAccount holds of a body read for its row alone and
+	// of the row's copies of it (keepUnread); waitsUntil is when the wait of
+	// the two together ends.
+	booked     int64
+	waitsUntil time.Time
 }
 
 type recordingKey struct{}
@@ -348,7 +403,7 @@ func (rr *requestRecording) setBody(body []byte, complete bool) {
 	if rr == nil {
 		return
 	}
-	rr.req.Body, rr.req.Complete = body, complete
+	rr.req.Body, rr.req.Complete, rr.bodyRead = body, complete, true
 }
 
 // parsed notes the model name and the stream flag the route's parse read.
@@ -375,7 +430,7 @@ func (rr *requestRecording) open(ctx context.Context) bool {
 		slog.Error("gateway: a recording consumer's request without a recording store (wiring defect) — refused")
 		return false
 	}
-	err := rr.statement(ctx, rr.stage.maxWait(), recordCopyFactor*int64(len(rr.req.Body)), false,
+	err := rr.statement(ctx, rr.holdWait(), recordCopyFactor*int64(len(rr.req.Body)), false,
 		func(sctx context.Context) error { return rr.stage.store.Open(sctx, rr.req) })
 	if err != nil {
 		slog.Warn("gateway: a request could not be recorded — refused", "consumer_id", rr.req.ConsumerID, "bytes", len(rr.req.Body), "error", err)
@@ -383,6 +438,19 @@ func (rr *requestRecording) open(ctx context.Context) bool {
 	}
 	rr.row, rr.opened = true, true
 	return true
+}
+
+// holdWait is how long a recording statement waits for room in the account
+// and for a slot: the wait the gateway grants a request anyway (the
+// dispatcher's external wait budget), at least one statement's own bound. A
+// hold and an outcome wait alike — a backlog of a database that still takes
+// rows slows the answers of the consumer that records, and an outcome is
+// given up no earlier than a hold.
+func (rr *requestRecording) holdWait() time.Duration {
+	if !rr.waitsUntil.IsZero() { // keepUnread has waited for the same row
+		return max(time.Until(rr.waitsUntil), recordStatementLimit)
+	}
+	return max(rr.stage.maxWait(), recordStatementLimit)
 }
 
 // statement runs one recording statement: n bytes of the account first
@@ -393,34 +461,86 @@ func (rr *requestRecording) open(ctx context.Context) bool {
 // holds a slot: taking does not wait, and the forced copies at any moment
 // are those of at most maxRecordingStatements statements.
 func (rr *requestRecording) statement(ctx context.Context, wait time.Duration, n int64, force bool, fn func(context.Context) error) error {
-	wctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	if !force {
-		if err := rr.acct.acquire(wctx, n, recordAccountLimit(rr.stage.settings())); err != nil {
-			return fmt.Errorf("oai: no room to record: %w", err)
-		}
-		defer rr.acct.release(n)
+	defer rr.keepWritable()
+	if err := rr.admitStatement(ctx, wait, n, force); err != nil {
+		return err
 	}
-	select {
-	case recordSlots <- struct{}{}:
-	case <-wctx.Done():
-		return fmt.Errorf("oai: no recording slot: %w", wctx.Err())
+	if !force {
+		defer rr.acct.release(n)
 	}
 	defer func() { <-recordSlots }()
 	if force {
 		rr.acct.take(n)
 		defer rr.acct.release(n)
 	}
-	sctx, scancel := context.WithTimeout(ctx, recordWriteTimeout)
+	sctx, scancel := context.WithTimeout(ctx, recordStatementLimit)
 	defer scancel()
 	return fn(sctx)
+}
+
+// admitStatement is statement's wait: n bytes of the account (unless force),
+// then a slot. On nil the caller holds both; on an error neither. While it
+// runs the statement counts as waiting (RecordingSnapshot). Once the account
+// holds a refused request's body, the request's in-flight reservation is let
+// go (inflight): from there the body is booked where the recording's own
+// memory is, and the wait for the slot and the database is no longer
+// anybody else's (issue #574).
+func (rr *requestRecording) admitStatement(ctx context.Context, wait time.Duration, n int64, force bool) error {
+	recordWaiting.Add(1)
+	defer recordWaiting.Add(-1)
+	wctx, cancel := rr.waitContext(ctx, wait)
+	defer cancel()
+	if !force {
+		if err := rr.acct.acquire(wctx, n, recordAccountLimit(rr.stage.settings())); err != nil {
+			return fmt.Errorf("oai: no room to record: %w", err)
+		}
+		if rr.inflight != nil {
+			rr.inflight.ShrinkTo(0)
+			rr.inflight = nil
+		}
+	}
+	select {
+	case recordSlots <- struct{}{}:
+		return nil
+	case <-wctx.Done():
+		if !force {
+			rr.acct.release(n)
+		}
+		return fmt.Errorf("oai: no recording slot: %w", wctx.Err())
+	}
+}
+
+// waitContext bounds a wait for room or a slot: wait, and from the end of the
+// daemon's lifecycle on recordStatementLimit (StopsWith).
+func (rr *requestRecording) waitContext(ctx context.Context, wait time.Duration) (context.Context, context.CancelFunc) {
+	wctx, cancel := context.WithTimeout(ctx, wait)
+	if rr.stage.lifecycle == nil {
+		return wctx, cancel
+	}
+	stop := context.AfterFunc(rr.stage.lifecycle, func() { time.AfterFunc(recordStatementLimit, cancel) })
+	return wctx, func() { stop(); cancel() }
+}
+
+// keepWritable gives the answer the time every answer has to reach the socket
+// (writeMargin) after a statement: the wait for it can end past the write
+// deadline the route set, and the client would get a broken connection where
+// the row names an answer. It never shortens the deadline the route set.
+func (rr *requestRecording) keepWritable() {
+	by := time.Now().Add(writeMargin)
+	rr.statusMu.Lock()
+	set := rr.writeBy
+	rr.statusMu.Unlock()
+	if set.Before(by) {
+		setWriteDeadline(rr.w, by)
+	}
 }
 
 // answer commits the outcome of a non-streamed answer — status 200 and body
 // as the client will get it (nil: an answer not kept, the embedding
 // vectors) — before it is written; false when it cannot: the caller answers
 // refuseRecording instead. The answer is ready: the request's own deadline
-// does not cut its commit short (only recordWriteTimeout does).
+// does not cut its commit short (only the hold's wait and the statement's
+// own bound do).
 func (rr *requestRecording) answer(ctx context.Context, body []byte) bool {
 	if rr == nil {
 		return true
@@ -512,7 +632,7 @@ func refuseHeld(cause error, rec *AccessRecord, w http.ResponseWriter, r *http.R
 // bound — the capture is held already.
 func (rr *requestRecording) finish(ctx context.Context, o llmlog.RecordedOutcome) error {
 	captured := len(o.Response) > 0 && len(rr.capture) > 0 && &o.Response[0] == &rr.capture[0]
-	err := rr.statement(ctx, recordWriteTimeout, recordCopyFactor*int64(len(o.Response)), captured,
+	err := rr.statement(ctx, rr.holdWait(), recordCopyFactor*int64(len(o.Response)), captured,
 		func(sctx context.Context) error { return rr.stage.store.Finish(sctx, rr.req.ID, o) })
 	if err != nil {
 		return err
@@ -543,6 +663,30 @@ func (rr *requestRecording) addCapture(p []byte) bool {
 	}
 	rr.capture = append(rr.capture, p...)
 	return true
+}
+
+// keepErrorFrame appends the error frame that ends a committed stream to its
+// capture: it is what the client got last, and it can carry a backend's text
+// (gateway.relay_upstream_4xx_messages, on a stream its grace committed;
+// issue #574). It is taken past the account's bound — one envelope per
+// stream, whose message the gateway cuts (relayTextMax) — because a stream
+// that ends for want of room says so in this very frame. undo takes the
+// frame back when it did not go out.
+func (rr *requestRecording) keepErrorFrame(line []byte) (undo func()) {
+	streamed := rr.streamed
+	if need := len(rr.capture) + len(line); need > cap(rr.capture) {
+		next := make([]byte, len(rr.capture), need)
+		copy(next, rr.capture)
+		rr.acct.take(int64(need))
+		rr.acct.release(rr.held) // the old buffer: garbage from here on
+		rr.capture, rr.held = next, int64(need)
+	}
+	rr.capture = append(rr.capture, line...)
+	rr.streamed = true
+	return func() {
+		rr.dropCaptureTail(len(line))
+		rr.streamed = streamed
+	}
 }
 
 // captureWriter writes into the request's capture (a rerank answer, kept
@@ -581,6 +725,15 @@ func (rr *requestRecording) mark(row *llmlog.GatewayRow) {
 		return
 	}
 	row.Recorded, row.RecordingID = true, rr.req.ID
+}
+
+// logsBodies reports whether the request's llmlog row wants its bodies under
+// gateway.body_logging policy (failed: the request's outcome is an error).
+// Never for a request that records: its row carries none (mark), so the
+// route builds and books no text for it. Nil: a consumer that does not
+// record.
+func (rr *requestRecording) logsBodies(policy string, failed bool) bool {
+	return rr == nil && (policy == llmlog.BodyLoggingFull || policy == llmlog.BodyLoggingErrors && failed)
 }
 
 // noteStreamed marks that a stream relayed a line.
@@ -630,7 +783,7 @@ func (rr *requestRecording) end(code string) {
 		rr.req.Body = nil // in the row since the open
 		if err := rr.finish(ctx, o); err != nil {
 			rr.unfinished = true
-			if !rr.holdingAnswer() {
+			if rr.panicked || !rr.holdingAnswer() {
 				rr.logUnfinished(err)
 			} // a held answer: release answers 503 in its place and supersedes the row (endStage)
 			return
@@ -648,7 +801,15 @@ func (rr *requestRecording) end(code string) {
 		return
 	}
 	n := (1+recordCopyFactor)*int64(len(rr.req.Body)) + recordCopyFactor*int64(len(o.Response))
-	if err := rr.statement(ctx, recordWriteTimeout, n, false,
+	if rr.booked > 0 {
+		// keepUnread has booked the body and its copies: only the refusal's
+		// own bytes are missing — one envelope, taken past the bound, since
+		// waiting for room while holding some could wait on itself.
+		unreadAccount.take(n - rr.booked)
+		defer unreadAccount.release(n)
+		n, rr.booked = 0, 0
+	}
+	if err := rr.statement(ctx, rr.holdWait(), n, false,
 		func(sctx context.Context) error { return rr.stage.store.Insert(sctx, rr.req, o) }); err != nil {
 		slog.Error("gateway: a refused request of a recording consumer could not be recorded", "consumer_id", rr.req.ConsumerID, "error", err)
 		return
@@ -669,12 +830,13 @@ func (rr *requestRecording) logUnfinished(err error) {
 // supersedeReplaced writes the outcome o of a held answer that release
 // replaced — with 503 recording_unavailable when its row's commit failed
 // (it may have gone through all the same), with the 401 of a key revoked
-// after the commit —: o supersedes whatever the row holds. A failure stays
-// counted as unfinished.
+// after the commit —: o supersedes whatever the row holds. A failure counts
+// the request as unfinished: its row does not hold what the client got.
 func (rr *requestRecording) supersedeReplaced(o llmlog.RecordedOutcome) {
 	rr.withheld = true
 	o.Supersedes = true
 	if err := rr.finish(context.Background(), o); err != nil {
+		rr.unfinished = true
 		rr.logUnfinished(err)
 		return
 	}
@@ -686,16 +848,29 @@ func (rr *requestRecording) supersedeReplaced(o llmlog.RecordedOutcome) {
 // read: the budget stage (InflightBudget) runs inside the recording stage
 // and releases the reservation when the route returns, so a row written at
 // the stage would hold the body booked nowhere while it waits for room in
-// the recording account. Written here, that wait holds the reservation — it
-// is backpressure on the in-flight budget —, and the body is let go after
-// the attempt, written or not (a row that could not be written counts as
-// unrecordable, as at the stage). A request that was opened, and every
-// request a panic ends, ends at the stage. w is the route's writer: the
-// 503 recording_unavailable goes out before the attempt, as at the stage.
+// the recording account. Written here, that wait holds the body's own bytes
+// of the reservation — the rest (the request's copies, the scan's share, the
+// answer's reserve) goes back first, as it does when an unrecorded request
+// is refused — and once the account has room for the body nothing of it
+// (admitStatement): a refused request takes from the budget it shares with
+// every other consumer only what the recording cannot hold yet (issue
+// #574). The body is let go after the attempt, written or not (a row that
+// could not be written counts as unrecordable, as at the stage). A request
+// that was opened, and every request a panic ends, ends at the stage. w is
+// the route's writer: the 503 recording_unavailable goes out before the
+// attempt, as at the stage; r is the route's request (the reservation).
 // Nil-safe.
-func (rr *requestRecording) endInRoute(w http.ResponseWriter) {
-	if rr == nil || rr.opened || rr.ended || rr.inserted {
-		return
+func (rr *requestRecording) endInRoute(w http.ResponseWriter, r *http.Request) {
+	if rr == nil || rr.opened || rr.ended || rr.inserted || !rr.bodyRead {
+		return // a body the route did not read is read at the stage (keepUnread)
+	}
+	if cap(rr.req.Body) > len(rr.req.Body) {
+		// A declared body cut short stands in a buffer of its declared size:
+		// what waits is what was read.
+		rr.req.Body = bytes.Clone(rr.req.Body)
+	}
+	if rr.inflight = ReservationFrom(r.Context()); rr.inflight != nil {
+		rr.inflight.ShrinkTo(int64(len(rr.req.Body)))
 	}
 	code := ""
 	if rr.access != nil {
@@ -705,7 +880,67 @@ func (rr *requestRecording) endInRoute(w http.ResponseWriter) {
 		_ = http.NewResponseController(w).Flush()
 	}
 	rr.end(code)
-	rr.req.Body = nil
+	rr.req.Body, rr.inflight = nil, nil
+}
+
+// keepUnread reads the body of a request that was refused before anything
+// read it — a declared length over gateway.max_request_bytes, an unknown
+// path, a wrong method, a refusal of the ingress, a full in-flight budget —
+// for its row: up to gateway.max_request_bytes, as much as a route reads of
+// a chunked body, request_complete when that is all of it (issue #574). What
+// it can hold is booked in unreadAccount before the first byte is read, with
+// the copies the row will make of it: a body waits for room (holdWait) while
+// it holds none, and one that finds none leaves its declared size, as every
+// such row did before. The server's read timeout bounds the read like every
+// body's.
+func (rr *requestRecording) keepUnread(r *http.Request) {
+	if st := rr.writeStatus(); st >= http.StatusOK && st < http.StatusMultipleChoices {
+		return // answered: a model list, whose request has no body to keep
+	}
+	if rr.bodyRead || r.Body == nil || r.Body == http.NoBody || rr.stage.store == nil {
+		return
+	}
+	s := rr.stage.settings()
+	size := s.MaxRequestBytes // a chunked body can be any size
+	if r.ContentLength > 0 {
+		size = min(size, r.ContentLength)
+	}
+	booked := (1 + recordCopyFactor) * size
+	rr.waitsUntil = time.Now().Add(rr.holdWait())
+	if !rr.roomForUnread(booked, unreadAccountLimit(s)) {
+		return
+	}
+	declared := int64(-1)
+	if r.ContentLength > 0 {
+		declared = size
+	}
+	body, _, err := readBodyKeep(io.LimitReader(r.Body, size), declared, true)
+	complete := err == nil && r.ContentLength <= size
+	if complete && declared < 0 && int64(len(body)) == size { // whole only when nothing follows
+		var probe [1]byte
+		_, perr := io.ReadFull(r.Body, probe[:])
+		complete = errors.Is(perr, io.EOF)
+	}
+	if cap(body) > len(body) {
+		body = bytes.Clone(body)
+	}
+	rr.booked = (1 + recordCopyFactor) * int64(len(body))
+	unreadAccount.release(booked - rr.booked)
+	rr.setBody(body, complete)
+}
+
+// roomForUnread takes n bytes of unreadAccount, waiting until waitsUntil.
+func (rr *requestRecording) roomForUnread(n, limit int64) bool {
+	recordWaiting.Add(1)
+	defer recordWaiting.Add(-1)
+	wctx, cancel := rr.waitContext(context.Background(), time.Until(rr.waitsUntil))
+	defer cancel()
+	if err := unreadAccount.acquire(wctx, n, limit); err != nil {
+		slog.Warn("gateway: no room to read the body of a refused request for its recording — the row holds its declared size",
+			"consumer_id", rr.req.ConsumerID, "recording_id", rr.req.ID, "error", err)
+		return false
+	}
+	return true
 }
 
 // dropCapture gives the captured answer back to the account.
@@ -717,22 +952,29 @@ func (rr *requestRecording) dropCapture() {
 // endStage is the stage's end of the request, after the route returned or
 // panicked: the outcome with the access record's code — a recovered panic as
 // the 503 internal_error oai.Recover answers, unless the response had begun
-// —, then the request's count.
-func (rr *requestRecording) endStage(p any, w http.ResponseWriter) {
+// —, then the request's count. r is the request as the stage got it.
+func (rr *requestRecording) endStage(p any, w http.ResponseWriter, r *http.Request) {
 	code := ""
 	if rr.access != nil {
 		code = rr.access.Reason
 	}
 	if p != nil && !rr.answerPassed() {
 		// oai.Recover answers the panic: nothing of the route's went out, and
-		// its answer — the fixed bytes of WriteInternal — is the row's.
+		// its answer — the fixed bytes of WriteInternal — is the row's, over
+		// an answer the row holds already (issue #574).
+		if rr.ended {
+			rr.withhold()
+		}
 		rr.holdInstead(renderAnswer(WriteInternal))
-		code = CodeInternalError
+		code, rr.panicked = CodeInternalError, true
 	}
 	if p == nil && code == CodeRecordingUnavailable {
 		// The database is in trouble: the client gets its 503 now, not after
-		// the row's own attempt below (up to recordWriteTimeout more).
+		// the row's own attempt below (its wait and recordWriteTimeout more).
 		_ = http.NewResponseController(w).Flush()
+	}
+	if p == nil {
+		rr.keepUnread(r)
 	}
 	rr.end(code)
 	if p == nil {
@@ -951,6 +1193,15 @@ func (w recordingWriter) FlushError() error {
 
 func (w recordingWriter) Flush() { _ = w.FlushError() }
 
+// SetWriteDeadline notes the deadline on its way to the connection
+// (keepWritable).
+func (w recordingWriter) SetWriteDeadline(t time.Time) error {
+	w.rr.statusMu.Lock()
+	w.rr.writeBy = t
+	w.rr.statusMu.Unlock()
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(t)
+}
+
 func (w recordingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // recordingConsumerStats are one recording consumer's counts in this
@@ -1028,14 +1279,20 @@ type RecordingSnapshot struct {
 	ProcessID string    `json:"process_id"`
 	Since     time.Time `json:"since"`
 	// HeldBytes is what the recording account holds now.
-	HeldBytes int64               `json:"held_bytes"`
-	Consumers []RecordingConsumer `json:"consumers"`
+	HeldBytes int64 `json:"held_bytes"`
+	// WaitingStatements are the recording statements that wait now — for
+	// room in the account or for one of the statement slots: above 0 for
+	// longer than a moment, the database takes the rows slower than the
+	// recording consumers send them.
+	WaitingStatements int64               `json:"waiting_statements"`
+	Consumers         []RecordingConsumer `json:"consumers"`
 }
 
 // RecordingStats is the snapshot of this process's recording counts, sorted
 // by consumer.
 func RecordingStats() RecordingSnapshot {
-	snap := RecordingSnapshot{ProcessID: llmlog.ProcessID, HeldBytes: RecordingHeld(), Consumers: []RecordingConsumer{}}
+	snap := RecordingSnapshot{ProcessID: llmlog.ProcessID, HeldBytes: RecordingHeld(),
+		WaitingStatements: recordWaiting.Load(), Consumers: []RecordingConsumer{}}
 	recStats.mu.Lock()
 	snap.Since = recStats.from
 	for id, c := range recStats.by {

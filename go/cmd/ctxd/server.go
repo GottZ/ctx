@@ -529,6 +529,7 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 	// before the SPA fallback; each group's own catch-alls keep its prefix out
 	// of it. The route seam replaces each group's table alike.
 	gateway := newModelGateway(pool, cfgStore, meterClock...)
+	gateway.recorder.StopsWith(ctx)
 	// W01-8: the door's in-flight registry — the revoke actions end a dead
 	// key's running requests through it and report how many
 	// (cancelled_inflight), the NOTIFY listener (migration 165) feeds it.

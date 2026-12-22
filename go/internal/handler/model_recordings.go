@@ -39,6 +39,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/oai"
@@ -70,22 +72,49 @@ const (
 	recordingWindowMax     = 1 << 20
 )
 
-// recordingContentSlot admits one content read at a time, process-wide: a
-// read holds a recording's bodies (up to gateway.max_request_bytes plus the
-// answer) and their decomposition in memory, outside the gateway's in-flight
-// budget, so their number is bounded here. A second reader waits for the
-// slot within its request. The bound holds until every answer is written:
-// a read cuts what its answer needs under the slot (withRecording), and
-// nothing of the row outlives it.
-var recordingContentSlot = make(chan struct{}, 1)
+// recordingContent bounds the content reads that run at once, process-wide:
+// a read holds a recording's bodies and their decomposition in memory,
+// outside the gateway's in-flight budget. Each takes the share of it that
+// its bodies are of the largest recording the gateway's caps allow
+// (largestRecording); one that is as large or larger — a long
+// stream's answer has no cap — takes all of it. So the reads that run
+// together hold no more bodies than one read of the largest recording does,
+// and readers wait only for what would pass that, in the order they came
+// (issue #574: one slot made every reader wait for every other). The bound
+// holds until every answer is written: a read cuts what its answer needs
+// under its share (withRecording), and nothing of the row outlives it.
+var recordingContent = semaphore.NewWeighted(recordingContentShares)
 
-func acquireRecordingContent(ctx context.Context) (func(), error) {
-	select {
-	case recordingContentSlot <- struct{}{}:
-		return func() { <-recordingContentSlot }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+// recordingContentShares is the resolution of the shares, not a bound: how
+// finely the largest recording is divided.
+const recordingContentShares = 1 << 20
+
+// largestRecording is what one recording can hold under the gateway's caps: a
+// whole request and a whole non-streamed answer.
+func (h *ManageHandler) largestRecording() int64 {
+	c := consumerDefaults()
+	if h.cfg != nil {
+		c = h.cfg.Snapshot() //nolint:forbidigo // MT 06 BLIND: gateway.max_request_bytes and gateway.max_response_bytes are global-only (one gateway per process), and the view is a server-admin's.
 	}
+	return int64(c.Gateway.MaxRequestBytes) + int64(c.Gateway.MaxResponseBytes)
+}
+
+// recordingContentShare is the share of a read of n body bytes.
+func recordingContentShare(n, largest int64) int64 {
+	if n >= largest {
+		return recordingContentShares
+	}
+	return max(1, int64(math.Ceil(float64(n)/float64(largest)*recordingContentShares)))
+}
+
+// acquireRecordingContent takes the share of a read of n body bytes, waiting
+// for it until ctx ends.
+func acquireRecordingContent(ctx context.Context, n, largest int64) (func(), error) {
+	share := recordingContentShare(n, largest)
+	if err := recordingContent.Acquire(ctx, share); err != nil {
+		return nil, err
+	}
+	return func() { recordingContent.Release(share) }, nil
 }
 
 // writeRecordingError is the view's error envelope: the house shape plus a
@@ -292,24 +321,30 @@ func recordingInput(row *llmlog.RecordingRow) recblocks.Input {
 	return in
 }
 
-// withRecording reads a recording whole under the content slot and hands its
+// withRecording reads a recording whole under its content share (the sizes
+// its row names, read first) and hands its
 // decomposition input to cut, which decomposes it — a window of its blocks
 // (the detail) or the one block of an address (a read, a translation): the
 // walk meets every block, only those are kept, so the number of blocks of a
 // body (millions, for a body of tiny elements) never becomes a list — and
 // takes what its answer needs, bounded and copied out of the bodies (a page
 // of previews, a window, a chunk), or writes a refusal and reports false.
-// Nothing of the row or its blocks may outlive cut: the slot is released
+// Nothing of the row or its blocks may outlive cut: the share is released
 // when withRecording returns, and a reference kept past it would let the
 // next read load a whole recording beside this one while this answer is
 // audited, sent to a model or written. The metadata (no body) comes back.
 func (h *ManageHandler) withRecording(ctx context.Context, id string, cut func(recblocks.Input) bool) (*llmlog.RecordingMeta, bool, error) {
-	release, err := acquireRecordingContent(ctx)
+	rec := llmlog.Recordings{Pool: h.pool}
+	size, err := rec.GetRecordingMeta(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	release, err := acquireRecordingContent(ctx, size.RequestBytes+size.ResponseBytes, h.largestRecording())
 	if err != nil {
 		return nil, false, err
 	}
 	defer release()
-	row, err := llmlog.Recordings{Pool: h.pool}.GetRecording(ctx, id)
+	row, err := rec.GetRecording(ctx, id)
 	if err != nil {
 		return nil, false, err
 	}
