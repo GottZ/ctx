@@ -199,7 +199,7 @@ func ProvisionProject(ctx context.Context, pool *pgxpool.Pool, p ProvisionParams
 			// (NON-NIL empty: no '{shared}' inheritance), write = [] (NON-NIL empty). The
 			// role is 'member' (agents never own). This is the verbindlicher Vertrag §5.5.
 			agentKey, agentPlain, err := insertApiKeyTx(ctx, tx,
-				p.Slug+agentKeyLabelSuffix, p.Scope, []string{}, []string{}, tn.ID, "member", auth.ScopeNarrowingOptional)
+				p.Slug+agentKeyLabelSuffix, p.Scope, []string{}, []string{}, tn.ID, "member", auth.ScopeNarrowingOptional, "")
 			if err != nil {
 				return err
 			}

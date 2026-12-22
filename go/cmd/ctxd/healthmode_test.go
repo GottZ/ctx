@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/handler"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // healthServer answers one canned /health document with one status code.
@@ -125,12 +126,8 @@ func TestHealthUnjudgeableAnswersFail(t *testing.T) {
 
 // TestHealthUnreachableFails: no listener at all is the third failure state.
 func TestHealthUnreachableFails(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	url := srv.URL + "/health"
-	srv.Close() // the port is now dead
-
 	var stderr bytes.Buffer
-	if got := runHealthCheck(url, &stderr); got != 1 {
+	if got := runHealthCheck(testrefused.URL(t)+"/health", &stderr); got != 1 {
 		t.Errorf("exit code %d, want 1 — an unreachable server passed the healthcheck", got)
 	}
 	if !strings.Contains(stderr.String(), "health check failed") {

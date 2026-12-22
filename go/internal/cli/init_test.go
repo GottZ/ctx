@@ -14,6 +14,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 func TestNoColor(t *testing.T) {
@@ -324,6 +325,9 @@ type initMock struct {
 	// "window" and "models" (#701): tokens/source/reason/limit. A row the mock
 	// holds unreachable answers reason unreachable.
 	window map[string]any
+	// windowCheck, when set, is the outcome of the chat probe "window" sent
+	// along ("check"): the one a server without window endpoints is sent.
+	windowCheck string
 	// models replaces the "models" answer of probe "models" for a row id
 	// (default: every role of the row ok).
 	models map[string][]map[string]any
@@ -436,7 +440,11 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 				writeMockJSON(w, map[string]any{"success": false, "error": m.windowRefusal})
 				return
 			}
-			writeMockJSON(w, map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window})
+			answer := map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window}
+			if m.windowCheck != "" {
+				answer["check"] = m.windowCheck
+			}
+			writeMockJSON(w, answer)
 		case "models":
 			answer := map[string]any{"success": true, "reachable": ok, "latency_ms": 1}
 			if !ok && m.models[req.ID] != nil {
@@ -915,10 +923,7 @@ func TestRunInitDreamLineFollowsTheServer(t *testing.T) {
 	})
 
 	t.Run("no_server", func(t *testing.T) {
-		ln := httptest.NewServer(http.NotFoundHandler())
-		dead := ln.URL
-		ln.Close() // the port answers nothing any more
-		t.Setenv("CTX_BASE_URL", dead)
+		t.Setenv("CTX_BASE_URL", testrefused.URL(t))
 		out := captureStdout(t, func() {
 			if err := runInit(true); err != nil {
 				t.Errorf("runInit: %v", err)
@@ -1249,9 +1254,7 @@ func TestConfigStepRefusesRejectedKey(t *testing.T) {
 // config is written anyway and the line says the key is unverified.
 func TestConfigStepSavesUnverifiedWhenUnreachable(t *testing.T) {
 	cfgPath := isolatedConfigHome(t)
-	dead := httptest.NewServer(http.NotFoundHandler())
-	deadURL := dead.URL
-	dead.Close()
+	deadURL := testrefused.URL(t)
 
 	var ok bool
 	out := captureStdout(t, func() {

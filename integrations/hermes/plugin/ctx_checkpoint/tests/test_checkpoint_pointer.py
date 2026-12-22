@@ -246,7 +246,7 @@ def test_the_profile_keeps_a_bounded_number_of_heads(monkeypatch):
 
     heads = status.read_state(str(_isolated_home()))["heads"]
 
-    assert sorted(heads) == roots[1:]
+    assert sorted(key.partition(":")[2] for key in heads) == roots[1:]
     assert _provider(session=roots[0]).system_prompt_block() == ""
     assert _provider(session=roots[2]).system_prompt_block() != ""
 

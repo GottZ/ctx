@@ -48,18 +48,24 @@ logger = logging.getLogger(__name__)
 # ``state_retention_days``, and the status must still name the last checkpoint of a profile
 # that compacted nothing for longer than that.
 STATUS_FILE = "checkpoint-status.state"
+# The checkpoint head of each root session and binding (``heads``), so the system prompt block names it in
+# every process of the profile (gateway messages, a restart, a resumed session), and the head the prompt
+# Hermes built last for a root named (``prompt_heads``). A file of its own beside the outcome file: it is
+# written under the lock only, so no write built from an earlier read puts older heads back. Up to 0.21.0
+# both stood in the outcome file, one head per root; a process of such a version may run on beside this one
+# (a gateway that has not restarted since the update), so what stands there is carried on for it as it is and
+# read together with this file (:func:`read_state`). Bounded to the ones recorded last: a session older than
+# that shows the pointer again after its next successful checkpoint.
+HEADS_FILE = "checkpoint-heads.state"
+KNOWN_HEADS_MAX = 512
 # Writers of one profile (gateway sessions, a CLI session, threads of one process) take an
 # exclusive lock on this file around reading ``last_failure`` and replacing the outcome file,
 # so a success does not put back a failure older than one saved in between. A writer waits at
-# most STATE_LOCK_WAIT_S and then writes unserialized: the checkpoint must not hang on it.
+# most STATE_LOCK_WAIT_S and then writes its outcome unserialized (the checkpoint must not hang on it)
+# and leaves the heads as they are.
 STATE_LOCK_FILE = "checkpoint-status.lock"
 STATE_LOCK_WAIT_S = 2.0
 _PROCESS_STATE_LOCK = threading.Lock()
-# The outcome file also keeps the checkpoint head of each root session (``heads``), so the system
-# prompt block names it in every process of the profile (gateway messages, a restart, a resumed
-# session). Bounded to the roots checkpointed last: a session older than that shows the pointer
-# again after its next successful checkpoint.
-KNOWN_HEADS_MAX = 512
 _BLOCK_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}")
 # Error texts in the outcome file, the status and the user warning are cut to this length
 # (after redaction): long enough for the ctx error text, short enough for one notice.
@@ -465,12 +471,42 @@ def status_path(hermes_home: str) -> Path:
     return Path(hermes_home) / FACT_STATE_DIR / STATUS_FILE
 
 
-def read_state(hermes_home: str) -> dict[str, Any]:
+def heads_path(hermes_home: str) -> Path:
+    return Path(hermes_home) / FACT_STATE_DIR / HEADS_FILE
+
+
+def _read_object(path: Path) -> dict[str, Any]:
     try:
-        raw = json.loads(status_path(hermes_home).read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return raw if isinstance(raw, dict) else {}
+
+
+def read_state(hermes_home: str) -> dict[str, Any]:
+    """``last_checkpoint`` and ``last_failure`` of the outcome file, ``heads`` (:func:`_head_key`) and
+    ``prompt_heads`` of :data:`HEADS_FILE` together with those an older version keeps in the outcome file:
+    of two for the same root and binding the one ctx took later, of two prompts of a root the one built
+    later."""
+    state, own = _read_object(status_path(hermes_home)), _read_object(heads_path(hermes_home))
+    heads, prompts = _entries(own.get("heads")), _entries(own.get("prompt_heads"))
+    for root, entry in _entries(state.get("heads")).items():
+        slot = _head_key(root, str(entry.get("binding") or ""))
+        if slot not in heads or _published_before(entry, heads[slot]):
+            heads[slot] = entry
+    for root, entry in _entries(state.get("prompt_heads")).items():
+        if root not in prompts or prompts[root]["at"] < entry["at"]:
+            prompts[root] = entry
+    return {**state, "heads": heads, "prompt_heads": prompts}
+
+
+def _entries(raw: Any) -> dict[str, dict[str, Any]]:
+    """The entries of ``heads`` or ``prompt_heads`` that say when they were recorded (``at``)."""
+    return {
+        key: value
+        for key, value in (raw.items() if isinstance(raw, dict) else ())
+        if isinstance(value, dict) and isinstance(value.get("at"), (int, float))
+    }
 
 
 def checkpoint_outcome(
@@ -504,18 +540,21 @@ def checkpoint_outcome(
 
 
 @contextmanager
-def _state_lock(directory: Path, lock_file: str = STATE_LOCK_FILE) -> Iterator[None]:
+def _state_lock(directory: Path, lock_file: str = STATE_LOCK_FILE) -> Iterator[bool]:
     """Exclusive lock of the outcome file's writers (see :data:`STATE_LOCK_FILE`; ``lock_file``: the
-    lock of another set of files in *directory*, the access-group status files); never raises."""
+    lock of another set of files in *directory*, the access-group status files); never raises. Yields
+    False when another writer held it past :data:`STATE_LOCK_WAIT_S`, True otherwise (also where the file
+    system offers no lock: no writer can have it there)."""
     if fcntl is None:
         held = _PROCESS_STATE_LOCK.acquire(timeout=STATE_LOCK_WAIT_S)
         try:
-            yield
+            yield held
         finally:
             if held:
                 _PROCESS_STATE_LOCK.release()
         return
     fd = -1
+    busy = False
     try:
         directory.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(directory / lock_file), os.O_RDWR | os.O_CREAT, 0o600)
@@ -527,12 +566,13 @@ def _state_lock(directory: Path, lock_file: str = STATE_LOCK_FILE) -> Iterator[N
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     logger.debug("ctx_checkpoint: outcome file lock busy; writing unserialized")
+                    busy = True
                     break
                 time.sleep(0.01)
     except OSError:
         logger.debug("ctx_checkpoint: outcome file lock unavailable", exc_info=True)
     try:
-        yield
+        yield not busy
     finally:
         if fd >= 0:
             os.close(fd)  # releases the lock
@@ -545,70 +585,90 @@ def record_checkpoint(
     root: str = "",
     head_id: str = "",
     binding: str = "",
+    scope: str = "",
+    published_from: float | None = None,
     published_at: float | None = None,
 ) -> None:
     """Replace the outcome file atomically (mode 0600): ``last_checkpoint`` is this outcome,
     ``last_failure`` the latest outcome with an error (kept when this one succeeded, so a session
-    that keeps failing stays visible next to others that succeed), ``heads`` the checkpoint head
-    of each root session (``head_id`` of this attempt's chain under ``root``, when it wrote one,
-    with the ``binding`` it was written through and when ctx confirmed it, ``published_at``: a head
-    published before the one held for the same root and binding is not taken).
-    Reading the previous state and the replacement run under :func:`_state_lock`. Never raises:
-    the checkpoint path must not depend on a writable state directory."""
+    that keeps failing stays visible next to others that succeed). When the attempt wrote a chain, keep its
+    head in :data:`HEADS_FILE`: ``head_id`` under ``root`` and ``binding``, with the ``scope`` it was written
+    into (``""``: not known) and when ctx took it, between ``published_from`` and ``published_at`` (a head
+    published before the one held for the same root and binding is not taken, :func:`_published_before`).
+    Reading the previous state and the replacements run under :func:`_state_lock`; while another writer
+    keeps the lock, the outcome is written and this head is not (the next checkpoint of the root records
+    its own). Never raises: the checkpoint path must not depend on a writable state directory."""
     if not hermes_home:
         return
     path = status_path(hermes_home)
+    record = {"head_id": head_id, "binding": binding, "scope": scope}
+    record.update({"published_from": published_from, "published_at": published_at})
     try:
-        with _state_lock(path.parent):
-            _replace_state(
-                hermes_home, path, outcome, root=root, head_id=head_id, binding=binding, published_at=published_at
-            )
+        with _state_lock(path.parent) as serialized:
+            if head_id and not serialized:
+                logger.info("ctx_checkpoint: head %s not recorded: another writer holds the outcome file", head_id)
+            _replace_state(hermes_home, path, outcome, root=root, record=record if serialized else None)
     except Exception:
         logger.debug("ctx_checkpoint: outcome file not written: %s", path, exc_info=True)
 
 
-def _published_before(held: Any, binding: str, published_at: float | None) -> bool:
-    """Whether a head of ``binding`` published at ``published_at`` is older than the ``held`` record of
-    its root: same binding, both times known, and this one earlier."""
-    return (
-        isinstance(held, dict)
-        and str(held.get("binding") or "") == binding
-        and published_at is not None
-        and isinstance(held.get("published_at"), (int, float))
-        and published_at < held["published_at"]
-    )
+def _head_key(root: str, binding: str) -> str:
+    """Where ``heads`` keeps the head of ``root`` written through ``binding``."""
+    return f"{binding}:{root}" if binding else root
 
 
-def _known_heads(
-    state: dict[str, Any], root: str, head_id: str, binding: str, published_at: float | None = None
-) -> dict[str, Any]:
-    """``heads`` of the previous state with ``root`` → ``head_id`` (and ``binding``, ``published_at``)
-    set when given, unless the record of ``root`` holds a later head of the same binding; the
-    :data:`KNOWN_HEADS_MAX` roots checkpointed last."""
-    raw = state.get("heads")
-    heads = {
-        key: value
-        for key, value in (raw.items() if isinstance(raw, dict) else ())
-        if isinstance(value, dict) and isinstance(value.get("at"), (int, float))
-    }
-    if root and head_id and not _published_before(heads.get(root), binding, published_at):
-        heads[root] = {"head_id": head_id, "binding": binding, "at": time.time()}
-        if published_at is not None:
-            heads[root]["published_at"] = published_at
-    if len(heads) > KNOWN_HEADS_MAX:
-        keep = set(sorted(heads, key=lambda key: heads[key]["at"], reverse=True)[:KNOWN_HEADS_MAX])
-        heads = {key: value for key, value in heads.items() if key in keep}
-    return heads
+def _published_before(held: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    """Whether ``record``'s head was published before the ``held`` one of the same root and binding.
+
+    ctx took a head between the call that sent it (``published_from``) and its answer
+    (``published_at``): two such spans that do not overlap give the order. Where they overlap, the
+    answers may have come back in the other order than ctx wrote the heads; two different ids then mean
+    that ctx made the later head block after the earlier one was gone, and its ids (UUIDv7) grow with
+    the time a block was made. Without a time on either side (written before 0.20.0) nothing is known
+    to be older."""
+    at, held_at = record.get("published_at"), held.get("published_at")
+    if not isinstance(at, (int, float)) or not isinstance(held_at, (int, float)):
+        return False
+    sent, held_sent = record.get("published_from") or at, held.get("published_from") or held_at
+    one, other = str(record.get("head_id") or "").lower(), str(held.get("head_id") or "").lower()
+    overlap = sent <= held_at and held_sent <= at
+    if overlap and one != other and all(_BLOCK_ID_RE.fullmatch(head) and head[14] == "7" for head in (one, other)):
+        return one < other
+    return at < held_at
 
 
-def known_head(hermes_home: str, root: str, *, binding: str = "") -> str:
-    """The checkpoint head id recorded for ``root`` through ``binding``; ``""`` when none, when it
-    was written through another binding, or when it is not a block id."""
+def _known_heads(heads: Mapping[str, Any], root: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """``heads`` with the head of ``record`` kept for ``root`` and its binding when it names one, unless a
+    later one is held for them; the :data:`KNOWN_HEADS_MAX` recorded last."""
+    out = dict(heads)
+    binding = str(record.get("binding") or "")
+    slot = _head_key(root, binding)
+    if root and record.get("head_id") and not (slot in out and _published_before(out[slot], record)):
+        out[slot] = {
+            "head_id": record["head_id"],
+            "binding": binding,
+            "at": time.time(),
+            **{key: record[key] for key in ("scope", "published_from", "published_at") if record.get(key)},
+        }
+    return _latest(out)
+
+
+def _latest(entries: dict[str, Any]) -> dict[str, Any]:
+    """The :data:`KNOWN_HEADS_MAX` of ``entries`` recorded last."""
+    if len(entries) <= KNOWN_HEADS_MAX:
+        return entries
+    keep = sorted(entries, key=lambda key: entries[key]["at"], reverse=True)[:KNOWN_HEADS_MAX]
+    return {key: entries[key] for key in keep}
+
+
+def known_head(hermes_home: str, root: str, *, binding: str = "", scope: str = "") -> str:
+    """The checkpoint head id recorded for ``root`` through ``binding``; ``""`` when none, when it is not a
+    block id, or when it was written into another scope than ``scope`` (both known): the profile's key was
+    moved to another scope or tenant since, where that id does not resolve."""
     if not (hermes_home and root):
         return ""
-    heads = read_state(hermes_home).get("heads")
-    entry = heads.get(root) if isinstance(heads, dict) else None
-    if not isinstance(entry, dict) or str(entry.get("binding") or "") != binding:
+    entry = read_state(hermes_home)["heads"].get(_head_key(root, binding))
+    if entry is None or (scope and entry.get("scope") and entry["scope"] != scope):
         return ""
     head = str(entry.get("head_id") or "")
     return head if _BLOCK_ID_RE.fullmatch(head) else ""
@@ -618,29 +678,21 @@ def record_prompt_head(hermes_home: str, root: str, head_id: str, *, binding: st
     """Keep which head the system prompt block Hermes built last for ``root`` named (``""``: none), with
     the ``binding`` it was built through (``prompt_heads``, as many roots as ``heads``). Hermes stores the
     prompts it builds with the session and seeds an agent built later for the session with them, so this is
-    what such a seeded prompt names. Written only when it changes; never raises."""
+    what such a seeded prompt names. Written only when it changes, and not while another writer keeps the
+    lock (a checkpoint then keeps its receipt); never raises."""
     if not (hermes_home and root):
         return
     entry = {"head_id": head_id if _BLOCK_ID_RE.fullmatch(head_id or "") else "", "binding": binding}
-    path = status_path(hermes_home)
+    path = heads_path(hermes_home)
     try:
-        held = read_state(hermes_home).get("prompt_heads")
-        if isinstance(held, dict) and _same_prompt_head(held.get(root), entry):
+        if _same_prompt_head(read_state(hermes_home)["prompt_heads"].get(root), entry):
             return
-        with _state_lock(path.parent):
+        with _state_lock(path.parent) as serialized:
+            if not serialized:
+                return
             state = read_state(hermes_home)
-            raw = state.get("prompt_heads")
-            prompts = {
-                key: value
-                for key, value in (raw.items() if isinstance(raw, dict) else ())
-                if isinstance(value, dict) and isinstance(value.get("at"), (int, float))
-            }
-            prompts[root] = {**entry, "at": time.time()}
-            if len(prompts) > KNOWN_HEADS_MAX:
-                keep = set(sorted(prompts, key=lambda key: prompts[key]["at"], reverse=True)[:KNOWN_HEADS_MAX])
-                prompts = {key: value for key, value in prompts.items() if key in keep}
-            state["prompt_heads"] = prompts
-            _write_state(path, state)
+            prompts = _latest({**state["prompt_heads"], root: {**entry, "at": time.time()}})
+            _write_state(path, {"heads": state["heads"], "prompt_heads": prompts})
     except Exception:
         logger.debug("ctx_checkpoint: prompt head not written: %s", path, exc_info=True)
 
@@ -658,9 +710,8 @@ def prompt_head(hermes_home: str, root: str, *, binding: str = "") -> str:
     named none, was built through another binding, or nothing is recorded."""
     if not (hermes_home and root):
         return ""
-    prompts = read_state(hermes_home).get("prompt_heads")
-    entry = prompts.get(root) if isinstance(prompts, dict) else None
-    if not isinstance(entry, dict) or str(entry.get("binding") or "") != binding:
+    entry = read_state(hermes_home)["prompt_heads"].get(root)
+    if entry is None or str(entry.get("binding") or "") != binding:
         return ""
     head = str(entry.get("head_id") or "")
     return head if _BLOCK_ID_RE.fullmatch(head) else ""
@@ -671,28 +722,27 @@ def _replace_state(
     path: Path,
     outcome: dict[str, Any],
     *,
-    root: str = "",
-    head_id: str = "",
-    binding: str = "",
-    published_at: float | None = None,
+    root: str,
+    record: Mapping[str, Any] | None,
 ) -> None:
-    previous = read_state(hermes_home)
+    """The outcome file, and with ``record`` (the writer has the lock) the heads. What an older version
+    keeps in the outcome file besides stays as it is."""
+    previous = _read_object(path)
     state: dict[str, Any] = {"last_checkpoint": outcome}
     failure = outcome if outcome.get("error") else previous.get("last_failure")
     if isinstance(failure, dict):
         state["last_failure"] = failure
-    heads = _known_heads(previous, root, head_id, binding, published_at)
-    if heads:
-        state["heads"] = heads
-    prompts = previous.get("prompt_heads")
-    if isinstance(prompts, dict) and prompts:
-        state["prompt_heads"] = prompts
+    state.update({key: previous[key] for key in ("heads", "prompt_heads") if key in previous})
+    if record is not None and record.get("head_id"):
+        known = read_state(hermes_home)
+        heads = {"heads": _known_heads(known["heads"], root, record), "prompt_heads": known["prompt_heads"]}
+        _write_state(heads_path(hermes_home), heads)
     state["updated"] = time.time()
     _write_state(path, state)
 
 
 def _write_state(path: Path, state: dict[str, Any]) -> None:
-    """Replace the outcome file with ``state`` atomically (mode 0600)."""
+    """Replace the outcome or the heads file with ``state`` atomically (mode 0600)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".status-", dir=str(path.parent))
     try:
@@ -1078,16 +1128,21 @@ def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
 
 
 def unreadable_access(hermes_home: str) -> list[str]:
-    """The status files of the home that :func:`read_access` skips (unreadable, too large, no record)."""
+    """The status files of the home that :func:`read_access` skips (unreadable, too large, no record), or
+    their folder when it cannot be listed."""
     return _scan_access(hermes_home)[1]
 
 
 def _scan_access(hermes_home: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """(the records, the files that could not be read) of the access folder; the folder itself counts as
+    unreadable when it is there and cannot be listed: whatever binding it holds may be one that is off."""
     folder = Path(hermes_home) / FACT_STATE_DIR / ACCESS_DIR
     try:
-        paths = sorted(path for path in folder.iterdir() if path.suffix == ".json" and path.is_file())
-    except OSError:
+        paths = sorted(path for path in folder.iterdir() if path.suffix == ".json" and not path.is_dir())
+    except FileNotFoundError:
         return [], []
+    except OSError:
+        return [], [f"{FACT_STATE_DIR}/{ACCESS_DIR}"]
     rows: list[dict[str, Any]] = []
     unreadable: list[str] = []
     for path in paths:

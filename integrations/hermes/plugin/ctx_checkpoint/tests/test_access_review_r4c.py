@@ -52,6 +52,13 @@ def _sent(fake, action):
     return [r.body for r in fake.requests("/api/manage") if r.action == action]
 
 
+def _note(home):
+    """The one note of a run of *home* that sent its set and wrote no ``.env`` line."""
+    (note,) = cli._stopped_runs(str(home)).values()
+    assert note["label"] == LABEL
+    return note
+
+
 def _env(home):
     return (home / ".env").read_text(encoding="utf-8")
 
@@ -134,7 +141,7 @@ def test_a_set_that_never_reached_ctx_retires_no_key_another_machine_made_since(
     real = _unsent(monkeypatch)
     assert _provision(host_a, "a_b") == 1
     monkeypatch.setattr(cli, "_manage_once", real)
-    assert not _labelled(ctx) and cli._stopped_runs(str(host_a))[LABEL].get("group") == "a_b"
+    assert not _labelled(ctx) and _note(host_a).get("group") == "a_b"
     assert _provision(host_b, other_group) == 0
     (b_key,) = _active(ctx)
     capsys.readouterr()
@@ -154,7 +161,7 @@ def test_a_lost_answer_is_tied_to_its_key_by_the_request_id_ctx_recorded(ctx, tm
     assert _provision(home, "members") == 1
     monkeypatch.setattr(cli, "_manage_once", real)
     (stopped,) = _active(ctx)
-    note = cli._stopped_runs(str(home))[LABEL]
+    note = _note(home)
     assert "id" not in note and len(note.get("request", "")) == 32, note
     assert stopped.request_id == note["request"], "the set carried the noted X-Request-ID"
     noted = [

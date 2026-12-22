@@ -3,9 +3,12 @@ package goldbench
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/GottZ/ctx/internal/dream"
 )
 
 // WriteJSON schreibt den Report als eingerücktes JSON nach path.
@@ -51,7 +54,12 @@ func Markdown(report *Report) string {
 		for _, k := range keys {
 			parts = append(parts, fmt.Sprintf("`%s` %g", k, report.Env.WriteGates[k]))
 		}
-		fmt.Fprintf(&b, "- **Schreib-Gates** — Decide-Achsen werten bei %s (nicht bei den Registry-Defaults; nur mit Läufen bei gleichen Gates vergleichbar)\n", strings.Join(parts, ", "))
+		defaults := dream.DefaultWriteGates()
+		which := "nicht bei den Registry-Defaults"
+		if maps.Equal(report.Env.WriteGates, stampWriteGates(&defaults)) {
+			which = "die Registry-Defaults, mit -write-gates genannt"
+		}
+		fmt.Fprintf(&b, "- **Schreib-Gates** — Decide-Achsen werten bei %s (%s; nur mit Läufen bei gleichen Gates vergleichbar)\n", strings.Join(parts, ", "), which)
 	}
 	if len(report.Env.PromptVariants) > 0 {
 		ids := make([]string, 0, len(report.Env.PromptVariants))
