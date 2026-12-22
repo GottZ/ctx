@@ -1345,17 +1345,13 @@ func (c *embedCall) stickyStop(st *embedState) embedOutcome {
 	}
 	writeRetryAfter(c.w.Header(), ra)
 	c.refuse(CodeUpstreamUnavailable, upstreamUnavailableMessage, true)
-	providerClass := ""
-	if st.last.b != nil {
-		providerClass = st.last.b.ProviderClass
-	}
 	status := 0
 	var se *httpx.StatusError
 	if errors.As(st.last.err, &se) {
 		status = se.Code
 	}
 	return embedOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{
-		Class: backends.Classify(st.last.err, providerClass).String(), Status: status, Code: CodeUpstreamUnavailable,
+		Class: st.last.class().String(), Status: status, Code: CodeUpstreamUnavailable,
 	}}
 }
 

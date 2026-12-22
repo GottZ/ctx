@@ -939,9 +939,10 @@ func manageCmd(getClient func() (*Client, error)) *cobra.Command {
 			// The same call `ctx api POST /api/manage` makes — Post(endpoint) and
 			// Do(method, "/api/"+endpoint) build the identical URL, headers and
 			// body, so the two spellings are one request on the wire (E03-10 B).
-			// Only the client budget of a purge differs (purgeCallBudget).
+			// Only the client budget of a purge and of an embed-migration-abort,
+			// which may clear vectors for minutes, differs (purgeCallBudget).
 			get := getClient
-			if args[0] == "purge" {
+			if args[0] == "purge" || args[0] == "embed-migration-abort" {
 				get = func() (*Client, error) {
 					c, err := getClient()
 					if err != nil {

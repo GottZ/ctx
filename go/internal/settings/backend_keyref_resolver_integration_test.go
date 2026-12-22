@@ -16,11 +16,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/sealbox"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -127,6 +129,66 @@ func TestBackendSecretResolver_RowScope_Integration(t *testing.T) {
 			}
 		}
 	}
+}
+
+// An own secret that is there but not readable is no reason to send the
+// operator's key (review of #807): only a tenant without a secret of the name
+// falls back, behind the opt-in and on the operator row's origin.
+func TestBackendSecretResolver_OwnSecretDecides_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	keyHex := hex.EncodeToString([]byte(strings.Repeat("m", 32)))
+	t.Setenv(sealbox.EnvKey, keyHex)
+	t.Setenv(sealbox.EnvKeyPrev, "")
+	box, err := sealbox.New(keyHex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := sealbox.New(hex.EncodeToString([]byte(strings.Repeat("x", 32))), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "https://op.example.com"
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%.80s: %v", sql, err)
+		}
+	}
+	putSecretIT(t, pool, box, "k", store.GlobalScope, "OPERATOR")
+	exec(`INSERT INTO context_backends (name, base_url, scope, api_key_ref) VALUES ('op', $1, '_global', 'k')`, host)
+	seedOptIn(t, pool, "acme")
+	resolve := BackendSecretResolver(pool)
+	setting, issue := tenantSecretResolver(ctx, pool, "acme", true)
+	if issue != nil {
+		t.Fatal(issue)
+	}
+	check := func(when, want string, answered bool) {
+		t.Helper()
+		got, err := resolve(ctx, "k", "acme", host)
+		if got != want || (want == "" && errors.Is(err, backends.ErrNoKey) != answered) {
+			t.Errorf("%s: a row's api_key_ref = %q, %v; want %q (an answer: %t)", when, got, err, want, answered)
+		}
+		if got, err := setting("k"); got != want || (err == nil) != (want != "") {
+			t.Errorf("%s: a setting's secret_ref = %q, %v; want %q", when, got, err, want)
+		}
+	}
+	check("no own secret", "OPERATOR", true)
+	putSecretIT(t, pool, box, "k", "acme", "TENANT")
+	check("an own secret", "TENANT", true)
+	nonce, ct, err := other.Seal("k", "acme", []byte("TENANT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE context_secrets SET nonce = $1, ciphertext = $2 WHERE scope = 'acme'`, nonce, ct)
+	check("an own secret that does not open", "", true)
+	exec(`ALTER TABLE context_secrets RENAME TO context_secrets_away`)
+	exec(`CREATE FUNCTION not_acme(s text, b bytea) RETURNS bytea LANGUAGE plpgsql AS $$ BEGIN IF s = 'acme' THEN RAISE EXCEPTION 'passing'; END IF; RETURN b; END $$`)
+	exec(`CREATE VIEW context_secrets AS SELECT name, scope, not_acme(scope::text, nonce) AS nonce, ciphertext FROM context_secrets_away`)
+	check("an own secret the database does not give", "", false)
 }
 
 // seedOptIn writes the tenant's allow_shared_secrets=true row the way the

@@ -391,6 +391,9 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			// meets first: the caller's input, no ERROR line.
 			return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg}
 		}
+		if rej := sizeCapReject(err); rej != nil {
+			return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // over the block's bounds
+		}
 		if rej := identityTakenReject(err); rej != nil {
 			// Another active block holds the chunk's identity (issue #275):
 			// the caller's input, no ERROR line.
@@ -424,6 +427,9 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			}
 			if errors.Is(err, store.ErrTagOverCap) {
 				return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg} // issue #569, as in chunk mode
+			}
+			if rej := sizeCapReject(err); rej != nil {
+				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // over the block's bounds
 			}
 			if rej := issueMilestoneReject(err); rej != nil {
 				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // issue #508

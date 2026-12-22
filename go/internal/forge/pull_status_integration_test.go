@@ -98,7 +98,7 @@ func (e i486Env) set() *blocktype.Set {
 }
 
 func (e i486Env) applier(pool *pgxpool.Pool) *Applier {
-	return NewApplier(pool, e.reg.SnapshotForTenant)
+	return NewApplier(pool, e.reg.SnapshotForTenant, unbounded)
 }
 
 func (e i486Env) pusher() *Pusher { return NewPusher(e.pool, e.reg.SnapshotForTenant) }

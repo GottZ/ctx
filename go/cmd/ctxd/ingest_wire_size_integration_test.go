@@ -276,18 +276,17 @@ func TestIngestCLIWireSize_Integration(t *testing.T) {
 }
 
 // edgeBody is a valid one-chunk ingest request of exactly total bytes; the
-// padding sits in the chunk's metadata, so the content stays within the
-// per-chunk limit.
+// padding is white space between two of its fields, so no field meets a limit
+// of its own (the content's, the bound of a block's metadata).
 func edgeBody(t *testing.T, title string, total int) string {
 	t.Helper()
-	head := `{"source":"wire-edge","chunks":[{"category":"wireedge","title":"` + title +
-		`","content":"edge content for the body cap probe","metadata":{"pad":"`
-	tail := `"}}]}`
+	head := `{"source":"wire-edge",`
+	tail := `"chunks":[{"category":"wireedge","title":"` + title + `","content":"edge content for the body cap probe"}]}`
 	pad := total - len(head) - len(tail)
 	if pad < 0 {
 		t.Fatalf("total %d too small", total)
 	}
-	return head + strings.Repeat("a", pad) + tail
+	return head + strings.Repeat(" ", pad) + tail
 }
 
 // TestIngestBodyCapBoundary_Integration measures the mounted body limit at

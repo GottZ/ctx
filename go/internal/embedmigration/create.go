@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -80,8 +81,9 @@ var (
 	// the create on, through an abort, until the next migration — and every
 	// backend write is judged by it. A column that holds vectors carries
 	// from_model's label on at least one of them and no label of another
-	// registered model; labels of unregistered models (an alias the
-	// equivalence probe proved, a vector from before the label) stay.
+	// space (judgeLabels): a registered model that no equivalence proof
+	// names as from_model's alias. Labels of unregistered models (such an
+	// alias before its registration, a vector from before the label) stay.
 	ErrFromModelNotStored = errors.New("embedmigration: create: the stored vectors do not name from_model as the model of the vector column")
 	// ErrFromModelNotServed refuses a from_model the enabled _global embed
 	// rows do not embed with: a row whose embed or dream-embed role resolves
@@ -420,10 +422,8 @@ func eligibleBlockLabels(ctx context.Context, q Querier) (map[string]int64, int6
 // checkColumnModel holds from_model against the labels of the stored vectors
 // (ErrFromModelNotStored): a column without vectors says nothing; one with
 // vectors must carry from_model's label on one of them and no label of
-// another registered model (to_model's among them: a row that already
-// embeds with it). An unregistered label stays — an alias of the column's
-// model on a row the equivalence probe proved (lonius-style rows), which the
-// migration re-embeds like every other block.
+// another space (judgeLabels; to_model's among them: a row that already
+// embeds with it).
 func checkColumnModel(ctx context.Context, q Querier, fromModel string, labels map[string]int64) error {
 	if len(labels) == 0 {
 		return nil
@@ -433,29 +433,11 @@ func checkColumnModel(ctx context.Context, q Querier, fromModel string, labels m
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	registered := map[string]bool{}
-	rows, err := q.Query(ctx, `SELECT model_key FROM context_embed_models WHERE model_key = ANY($1)`, keys)
+	l, err := judgeLabels(ctx, q, fromModel, keys)
 	if err != nil {
-		return fmt.Errorf("embedmigration: create: read the register: %w", err)
+		return err
 	}
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			rows.Close()
-			return fmt.Errorf("embedmigration: create: read the register: %w", err)
-		}
-		registered[k] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("embedmigration: create: read the register: %w", err)
-	}
-	var foreign []string
-	for _, k := range keys {
-		if k != fromModel && registered[k] {
-			foreign = append(foreign, k)
-		}
-	}
+	foreign, registered := l.foreign, l.registered
 	if labels[fromModel] > 0 && len(foreign) == 0 {
 		return nil
 	}
@@ -476,4 +458,55 @@ func checkColumnModel(ctx context.Context, q Querier, fromModel string, labels m
 	}
 	return fmt.Errorf("%w (%q: %s; the column holds %s) — create the migration from the model the column holds; "+
 		"vectors of another registered model in the column are a mixed space already: re-embed them first", ErrFromModelNotStored, fromModel, why, strings.Join(held, ", "))
+}
+
+// spaceLabels is the labels of stored vectors held against fromModel
+// (judgeLabels).
+type spaceLabels struct {
+	// foreign is the labels that name another space than fromModel's, in the
+	// order of the keys judged; registered the ones that have a register row.
+	foreign    []string
+	registered map[string]bool
+	// rows is the backend rows the labels were judged by, proven their
+	// equivalence proofs (provenLabels): read only where a registered model
+	// beside fromModel is among the labels.
+	rows   []embedRow
+	proven map[string]map[string]bool
+}
+
+// judgeLabels says which of keys, labels of stored vectors, name another space
+// than fromModel's: every registered model beside it, unless a _global row's
+// equivalence proof says it is fromModel under another name (provenLabels). An
+// unregistered label stays — an alias of the column's model on a row the
+// equivalence probe proved (lonius-style rows), which the migration re-embeds
+// like every other block. It is the one definition of what the create refuses
+// and the abort clears (ClearUncheckedVectors): a label one of them took for
+// another space alone would be cleared without need, or stand in the way of
+// every later create.
+func judgeLabels(ctx context.Context, q Querier, fromModel string, keys []string) (spaceLabels, error) {
+	l := spaceLabels{registered: map[string]bool{}}
+	rows, err := q.Query(ctx, `SELECT model_key FROM context_embed_models WHERE model_key = ANY($1)`, keys)
+	if err != nil {
+		return l, fmt.Errorf("embedmigration: read the register: %w", err)
+	}
+	var key string
+	if _, err := pgx.ForEachRow(rows, []any{&key}, func() error { l.registered[key] = true; return nil }); err != nil {
+		return l, fmt.Errorf("embedmigration: read the register: %w", err)
+	}
+	for _, k := range keys {
+		if k != fromModel && l.registered[k] {
+			l.foreign = append(l.foreign, k)
+		}
+	}
+	if len(l.foreign) == 0 {
+		return l, nil
+	}
+	if l.rows, err = readEmbedRows(ctx, q); err != nil {
+		return l, err
+	}
+	if l.proven, err = provenLabels(ctx, q, l.rows, fromModel); err != nil {
+		return l, err
+	}
+	l.foreign = slices.DeleteFunc(l.foreign, func(k string) bool { return l.proven[backends.GlobalScope][k] })
+	return l, nil
 }

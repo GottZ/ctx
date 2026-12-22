@@ -22,6 +22,7 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -42,7 +43,10 @@ import (
 // pool (F3-P1). The sealbox is constructed per call so a master-key rotation
 // (§3.6 sweep) needs no resolver rebuild; errors stay name- and value-free
 // by the store.ResolveSecret contract. Backends with unresolvable refs stay
-// keyless in the snapshot (401 → ClassAuth → reload self-heal).
+// keyless in the snapshot until a reload resolves them: the one a write
+// starts, or the one the row's next refusal starts (backends.ReloadForKey).
+// An error that answers that there is no key wraps backends.ErrNoKey; a read
+// the database refused does not.
 //
 // Resolution is bound to the ROW's scope and host (store.BackendSecretScopes):
 // a _global row reads _global; a tenant row reads its own tenant scope and —
@@ -60,29 +64,28 @@ import (
 func BackendSecretResolver(pool *pgxpool.Pool) backends.SecretResolver {
 	return func(ctx context.Context, name, scope, host string) (string, error) {
 		if strings.TrimSpace(os.Getenv(sealbox.EnvKey)) == "" {
-			return "", fmt.Errorf("secrets master key not configured")
+			return "", fmt.Errorf("%w: secrets master key not configured", backends.ErrNoKey)
 		}
 		box, err := sealbox.FromEnv()
 		if err != nil {
-			return "", fmt.Errorf("secrets master key unusable")
+			return "", fmt.Errorf("%w: secrets master key unusable", backends.ErrNoKey)
 		}
 		scopes, err := store.BackendSecretScopes(ctx, pool, scope, name, host)
 		if err != nil {
 			return "", err
 		}
-		var last error
-		for i, s := range scopes {
-			plaintext, rerr := store.ResolveRefSecret(ctx, pool, box, name, s)
-			if rerr == nil {
-				if i > 0 {
-					slog.Info("backends: tenant row fell back to shared _global secret",
-						"scope", scope, "api_key_ref", name)
-				}
-				return string(plaintext), nil
-			}
-			last = rerr
+		plaintext, from, err := store.ResolveBackendSecret(ctx, pool, box, name, scopes)
+		switch {
+		case errors.Is(err, store.ErrSecretNotRead):
+			return "", err // no answer
+		case err != nil:
+			return "", fmt.Errorf("%w: %w", backends.ErrNoKey, err)
 		}
-		return "", last
+		if from != scopes[0] {
+			slog.Info("backends: tenant row fell back to shared _global secret",
+				"scope", scope, "api_key_ref", name)
+		}
+		return string(plaintext), nil
 	}
 }
 
@@ -349,8 +352,11 @@ func tenantSecretResolver(ctx context.Context, pool *pgxpool.Pool, tenant string
 		if err == nil {
 			return string(plaintext), nil
 		}
-		if !allowSharedFallback {
-			return "", err // strict isolation: no silent inheritance of operator credentials
+		if !allowSharedFallback || !errors.Is(err, store.ErrNoSuchSecret) {
+			// Strict isolation: no silent inheritance of operator credentials;
+			// with the opt-in none in place of an own secret that is not read
+			// or does not open either.
+			return "", err
 		}
 		shared, gerr := store.ResolveRefSecret(ctx, pool, box, name, store.GlobalScope)
 		if gerr != nil {
