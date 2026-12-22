@@ -129,6 +129,16 @@ func runStageWriteGates(
 		return nil, scopeRej
 	}
 
+	// The block's bounds (issue #569), on the metadata the write stores — the
+	// detector's key included.
+	if err := store.CheckUpsertBounds(ctx, pool, req.Category, req.Title, writeScope, req.Tags, metadata); err != nil {
+		if rej := sizeCapReject(err); rej != nil {
+			return nil, rej
+		}
+		logRequestError(ctx, "stage gates: block bounds check error", "error", err, "request_id", reqID)
+		return nil, classInternal.reject("Internal server error")
+	}
+
 	// Write rate limit (0 = disabled). Staging COUNTS as write intent: an LLM
 	// stage-storm is exactly the abuse the limit exists for.
 	rateLimitWrite, err := requestWriteLimit(ctx, pool, budget, ar)
@@ -509,14 +519,14 @@ func retypeBoundReject(err error) *writeReject {
 // update surface (REST manage update, the MCP update tool, the confirm of a
 // staged update): the I7/S3 sentinel, an identity collision (#227), a
 // re-type of a comment or an issue (#280), a sensitivity downgrade without
-// its confirm decided under the row lock (#547), a tag over the cap the store
-// refused (#569, tagCapReject) or a write conflict (#547, through
+// its confirm decided under the row lock (#547), a size the store
+// refused (#569, sizeCapReject) or a write conflict (#547, through
 // provenanceRejectOr). nil = an unexpected fault.
 func updateFailureReject(err error) *writeReject {
 	if rej := retypeBoundReject(err); rej != nil {
 		return rej
 	}
-	if rej := tagCapReject(err); rej != nil {
+	if rej := sizeCapReject(err); rej != nil {
 		return rej
 	}
 	var downgrade *store.SensitivityDowngradeError

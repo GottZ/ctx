@@ -9,7 +9,9 @@
 //     number is the identity, §3.5) and TRUNCATES an over-cap body + flags
 //     metadata.truncated (issue bodies are attacker-controlled markdown, §5.5 —
 //     GitHub allows 65 536 chars, the ctx cap is 50 KB; the pull must not fail
-//     the whole run on one huge body).
+//     the whole run on one huge body). What it writes into the metadata is cut
+//     the same way, at the operator's bound on a block's metadata
+//     (CapForgeMeta).
 //
 // The canonical hash projection (§3.6) reads title (prefix-stripped), body,
 // state, labels, assignees, milestone; the forge path stores state as
@@ -26,6 +28,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -53,10 +57,105 @@ func CapForgeBody(s string) (string, bool) {
 	return cut, true
 }
 
+// ForgeTruncatedFields is the metadata key of a pulled issue that names the
+// fields CapForgeMeta cut, absent when it cut none. The push never sends such
+// a field (forge.cutFieldDiverged): the forge's list would lose what ctx cut.
+const ForgeTruncatedFields = "truncated_fields"
+
+// forgeMetadataKeys are the metadata keys the pull of an issue writes, sorted
+// (forgeIssueMeta).
+var forgeMetadataKeys = slices.Sorted(maps.Keys(forgeIssueMeta(ForgeIssueContent{TruncatedFields: []string{""}})))
+
+// CapForgeMeta cuts the values a pull takes from the forge into the metadata
+// of an issue's block, and its title, which no other cap holds, and names what
+// it cut in c.TruncatedFields. The forge is the tenant's choice
+// (forge.api_base), and one answer carries up to 32 MiB: without the cut a
+// tenant wrote past the bound the operator set (issue #569, review of PR
+// #804), and a refusal would hold up the pull of the whole project instead.
+//
+// most is writes.block_metadata_max_bytes, 0 for no bound: the keys the pull
+// writes take no more than that, counted as the bound counts (jsonbTextBytes).
+// The state, the milestone, the assignees and the labels are given room in
+// this order; a list keeps what comes before the first name that does not fit.
+// The empty document and a state of GitHub's stay whatever the bound is, about
+// 200 bytes: the status of the block hangs on the state. What local writes
+// keep in the same block is held to the bound by itself (BlockBounds.check).
+//
+// A title is cut at MaxTagBytes, the most an index entry of it takes: above,
+// the unique index refused the block and the pull stood still. GitHub's titles
+// end at 256 characters.
+//
+// Like CapForgeBody it runs before the hash projection (§3.6), so the block,
+// the base and the next fetch of the same version agree.
+func CapForgeMeta(c *ForgeIssueContent, most int) {
+	c.TruncatedFields = nil
+	if len(c.Title) > MaxTagBytes {
+		c.Title = cutAtRune(c.Title, MaxTagBytes)
+		c.TruncatedFields = append(c.TruncatedFields, "title")
+	}
+	if most <= 0 || jsonbTextBytes(forgeIssueMeta(*c)) <= most {
+		return
+	}
+	empty := ForgeIssueContent{Number: c.Number, TruncatedFields: []string{"title", "state", "milestone", "assignees", "labels"}}
+	room := most - jsonbTextBytes(forgeIssueMeta(empty))
+	cutText := func(field string, s *string, least int) {
+		whole := *s
+		if *s = cutJSON(whole, max(room, least)); *s != whole {
+			c.TruncatedFields = append(c.TruncatedFields, field)
+		}
+		room -= jsonbTextBytes(*s) - len(`""`)
+	}
+	cutList := func(field string, names *[]string) {
+		for i, name := range *names {
+			n := jsonbTextBytes(name) + len(", ")
+			if n > room {
+				*names = (*names)[:i:i]
+				c.TruncatedFields = append(c.TruncatedFields, field)
+				return
+			}
+			room -= n
+		}
+	}
+	cutText("state", &c.ForgeState, len("closed"))
+	cutText("milestone", &c.Milestone, 0)
+	cutList("assignees", &c.Assignees)
+	cutList("labels", &c.Labels)
+}
+
+// cutAtRune is s cut to at most n bytes, on a rune boundary: PostgreSQL's text
+// is valid UTF-8.
+func cutAtRune(s string, n int) string {
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// cutJSON is the longest start of s whose JSON text takes at most room bytes
+// between its quotes.
+func cutJSON(s string, room int) string {
+	for i, r := range s {
+		switch {
+		case r == '"' || r == '\\' || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
+			room -= 2
+		case r < ' ':
+			room -= 6
+		default:
+			room -= utf8.RuneLen(r)
+		}
+		if room < 0 {
+			return s[:i]
+		}
+	}
+	return s
+}
+
 // ForgeIssueContent is the resolved shape of one fetched issue, ready to persist.
 // Title is the PREFIX-FREE forge title; the primitive derives the "#<nr>" block
 // title. Body is ALREADY capped by the caller (CapForgeBody) so the stored body
-// and the base_hash agree. WorkflowStatus "" ⇒ NULL (the §4.5.4 fallback).
+// and the base_hash agree; so are the title and the values of the metadata
+// (CapForgeMeta, which fills TruncatedFields). WorkflowStatus "" ⇒ NULL (the
+// §4.5.4 fallback).
 //
 // KeepWorkflowStatus makes PullUpdateIssueBlock leave workflow_status as the
 // row holds it instead of writing WorkflowStatus (issue #486): the caller sets
@@ -67,6 +166,7 @@ type ForgeIssueContent struct {
 	Title              string
 	Body               string
 	Truncated          bool
+	TruncatedFields    []string
 	ForgeState         string
 	Labels             []string
 	Assignees          []string
@@ -91,7 +191,7 @@ func forgeIssueMeta(c ForgeIssueContent) map[string]any {
 	if assignees == nil {
 		assignees = []string{}
 	}
-	return map[string]any{
+	meta := map[string]any{
 		"forge":       map[string]any{"number": c.Number},
 		"forge_state": c.ForgeState,
 		"labels":      labels,
@@ -99,6 +199,10 @@ func forgeIssueMeta(c ForgeIssueContent) map[string]any {
 		"milestone":   c.Milestone,
 		"truncated":   c.Truncated,
 	}
+	if len(c.TruncatedFields) > 0 {
+		meta[ForgeTruncatedFields] = c.TruncatedFields
+	}
+	return meta
 }
 
 // PullCreateIssueBlock inserts a forge-pulled issue as a new block (§4.5.2
@@ -194,8 +298,8 @@ func PullUpdateIssueBlock(ctx context.Context, tx pgx.Tx, blockID string, c Forg
 		UPDATE context_blocks
 		   SET title = $2, content = $3,
 		       metadata = CASE WHEN title IS DISTINCT FROM $2 OR content IS DISTINCT FROM $3
-		                       THEN (metadata || $4::jsonb) - 'guard_checked_at'
-		                       ELSE metadata || $4::jsonb END,
+		                       THEN (metadata - '`+ForgeTruncatedFields+`' || $4::jsonb) - 'guard_checked_at'
+		                       ELSE metadata - '`+ForgeTruncatedFields+`' || $4::jsonb END,
 		       workflow_status = CASE WHEN $6 THEN workflow_status ELSE $5 END, updated_at = now()
 		 WHERE id = $1::uuid
 		RETURNING `+issueScanCols+`, `+textChangedCol,

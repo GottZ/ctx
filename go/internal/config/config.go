@@ -1422,6 +1422,32 @@ type WritesConfig struct {
 	// WritesBatchMaxItemsCeiling (V67, issue #483): the batch's afterwork
 	// runs under one follow-up bound.
 	BatchMaxItems int `key:"writes.batch_max_items" env:"CTX_WRITES_BATCH_MAX_ITEMS" default:"100" mut:"hot" parse:"strict" tenancy:"global-only"`
+	// BlockTagsMaxBytes and BlockMetadataMaxBytes bound what one block may
+	// hold in its tags and its metadata (issue #569, store.BlockBounds), in
+	// bytes of the JSON text PostgreSQL stores for them; a request's write that
+	// would leave a block with more, and with more than it held, is refused
+	// (size_cap), and the forge's pull cuts what it takes from the forge at the
+	// metadata's (store.CapForgeMeta). 0 = no bound.
+	// global-only: every reader of the block pays for it, in the database and
+	// in the answer, whoever wrote it.
+	//
+	// The defaults are what the rest of ctx carries, not a taste of how much
+	// is enough:
+	//
+	//   - metadata: 1 MiB, the body cap of the JSON write routes
+	//     (DefaultMaxBodySize, cmd/ctxd). What merges pile up beyond it is a
+	//     document no request to them could send back whole (get, edit,
+	//     update).
+	//   - tags: 32 KiB. Every compact search row carries its tags whole, and the
+	//     ctx CLI reads an answer up to 10 MiB (internal/cli maxResponseSize)
+	//     and cuts the rest: 32 KiB is the largest binary size at which a page
+	//     of store.SearchMaxLimit compact rows still fits when every byte of
+	//     them takes the six of a JSON escape.
+	//
+	// Both derivations are tests: TestBlockMetadataDefaultIsTheRequestCap
+	// and TestBlockBoundDefaultsFitTheCLI (cmd/ctxd).
+	BlockTagsMaxBytes     int `key:"writes.block_tags_max_bytes" env:"CTX_WRITES_BLOCK_TAGS_MAX_BYTES" default:"32768" mut:"hot" parse:"strict" tenancy:"global-only"`
+	BlockMetadataMaxBytes int `key:"writes.block_metadata_max_bytes" env:"CTX_WRITES_BLOCK_METADATA_MAX_BYTES" default:"1048576" mut:"hot" parse:"strict" tenancy:"global-only"`
 }
 
 // ScopeFloor maps a scope to its minimum effective sensitivity (F3 §2.3d).

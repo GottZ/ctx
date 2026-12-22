@@ -100,7 +100,7 @@ func TestTenantPruneAtScale(t *testing.T) {
 			start := time.Now()
 			var werr error
 			if check {
-				werr = store.CheckUpsertBlocks(ctx, f.pool, item, "", f.set)
+				werr = store.CheckUpsertBlocks(ctx, f.pool, item, "", f.set, nil)
 			} else {
 				_, werr = store.UpsertBlocks(ctx, f.pool, item, "", f.set, nil)
 			}

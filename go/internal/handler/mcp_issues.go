@@ -226,6 +226,10 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 	if rej := cmp.Or(writeConflictReject(err), issueMilestoneReject(err)); rej != nil {
 		return errResultReject(rej)
 	}
+	var bound *store.BlockBoundError
+	if errors.As(err, &bound) { // tags or metadata over the block's bound (issue #569)
+		return classSizeCap.errResult(bound.Error())
+	}
 	switch {
 	case errors.Is(err, errIssueRegistryUnavailable):
 		// Pre-store class from the core (issues_core.go): no policy data wired.
@@ -240,6 +244,8 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 		return errResult("comment requires an issue_id")
 	case errors.Is(err, store.ErrIssueBody):
 		return errResult("body exceeds 50 KB cap")
+	case errors.Is(err, store.ErrIssueTitle):
+		return errResult(issueTitleCapMsg)
 	case errors.Is(err, store.ErrTagOverCap):
 		return errResult(tagOverCapMsg)
 	case errors.Is(err, store.ErrReservedMetadata):

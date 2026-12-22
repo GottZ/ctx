@@ -127,8 +127,8 @@ func (p *storeBatchPlan) upserts() []store.BatchUpsert {
 // runStoreBatch is the shared core of the direct path: the gates, then the one
 // transaction — every item locked, the no-op items decided on their locked
 // rows, the budget checked and booked for the items that write — then the
-// afterwork of each written block. A non-nil reject means nothing was written
-// and nothing was booked.
+// afterwork of each written block. A non-nil reject means nothing was written;
+// booked are then at most the writes it rolled back (store.BookRefusedWrites).
 func runStoreBatch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, ar *auth.AuthResult,
 	items []storeBatchEntry, lim storeBatchLimits, reqID string,
 ) ([]storeBatchItem, *writeReject) {
@@ -219,7 +219,7 @@ func storeBatchFailureReject(ctx context.Context, err error, reqID string) *writ
 // an issue (constraint), the supersedes classes, an update's identity
 // collision and edit mismatch, an update target that is gone (unknown_block),
 // a parent it cannot hang under (unknown_parent), two items on one block
-// (constraint), a tag over the cap the store refused (size_cap, through
+// (constraint), a size the store refused (size_cap, through
 // updateFailureReject) — named by its position in the caller's list. nil when
 // err is no such refusal (a fault).
 func storeBatchRefusal(err error) *writeReject {
