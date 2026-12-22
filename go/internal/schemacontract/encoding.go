@@ -23,8 +23,10 @@ const encodingProbe = "ä"
 // generated content_hash is not the one the store computes for the content it
 // sent (store.contentHashHex): the guard of every write of a block's dates
 // then finds "another content", so a block with a letter outside ASCII never
-// gets a row in context_temporal, without an error anywhere. The expression is
-// the column's.
+// gets a row in context_temporal, without an error anywhere. The probe hashes
+// the bytes as the server holds them, as the column's digest(content,
+// 'sha256') does, with the server's own sha256: a database without pgcrypto
+// keeps its finding for that instead of a check that could not run.
 //
 // A letter the server's encoding does not have is a finding as well (22P05,
 // untranslatable character): a write of a block that holds it fails.
@@ -36,7 +38,7 @@ func checkTextEncoding(ctx context.Context, q Querier) ([]Drift, error) {
 	sum := sha256.Sum256([]byte(encodingProbe))
 	want := hex.EncodeToString(sum[:])
 	var got string
-	err := q.QueryRow(ctx, `SELECT encode(digest($1::text, 'sha256'), 'hex')`, encodingProbe).Scan(&got)
+	err := q.QueryRow(ctx, `SELECT encode(sha256($1::text::bytea), 'hex')`, encodingProbe).Scan(&got)
 	var pgErr *pgconn.PgError
 	untranslatable := errors.As(err, &pgErr) && pgErr.Code == "22P05"
 	if err != nil && !untranslatable {

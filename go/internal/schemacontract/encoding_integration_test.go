@@ -44,15 +44,13 @@ func TestCheck_TextEncoding(t *testing.T) {
 		t.Cleanup(p.Close)
 		return p
 	}
+	// Without an extension: the probe needs none.
 	for _, enc := range []string{"LATIN1", "WIN1251"} {
 		name := "ctx_enc_" + strings.ToLower(enc)
 		if _, err := admin.Exec(ctx, `CREATE DATABASE `+name+` ENCODING '`+enc+`' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0`); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _, _ = admin.Exec(ctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`) })
-		if _, err := open(t, name, "").Exec(ctx, `CREATE EXTENSION pgcrypto`); err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	for _, tc := range []struct {
@@ -77,6 +75,12 @@ func TestCheck_TextEncoding(t *testing.T) {
 				t.Errorf("findings %+v, want one %s/%s that names %q", drifts, ClassTextEncoding, SeverityParam, tc.want)
 			}
 		})
+	}
+
+	// The probe's hash is the column's.
+	var column, probe string
+	if err := admin.QueryRow(ctx, `SELECT encode(digest($1::text, 'sha256'), 'hex'), encode(sha256($1::text::bytea), 'hex')`, encodingProbe).Scan(&column, &probe); err != nil || column != probe {
+		t.Errorf("content_hash's expression gives %s, the probe's %s (%v)", column, probe, err)
 	}
 
 	// What the finding is about, through the store: the dates of a block with
