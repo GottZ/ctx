@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -78,6 +79,7 @@ const (
 	quotaMessage         = "The tenant's request quota is exhausted."
 	modelKindMessage     = "The model does not support chat completions."
 	shutdownMessage      = "The server is shutting down; retry."
+	bodyTimeoutMessage   = "The request body did not arrive in time; retry."
 	internalErrorMessage = "The server could not complete the request."
 )
 
@@ -450,14 +452,27 @@ func (c *chatCall) readBody() ([]byte, bool) {
 		refuseOverloaded(c.rec, c.w)
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
+	case c.d.lateBody(c.client, err):
+		c.refuse(CodeRequestTimeout, bodyTimeoutMessage, true)
 	case c.client.Err() != nil:
-		// The client went away while sending — or the daemon stopped, and a
-		// recording's read with it (cutRead): then the client is still there.
+		// The client went away while sending — or its key was revoked, or the
+		// daemon stopped, and a recording's read with it (cutRead): then the
+		// client is still there.
 		c.verdict()
 	default:
 		c.refuse(CodeInvalidJSON, "The request body could not be read.", false)
 	}
 	return nil, false
+}
+
+// lateBody reports a body read that failed at the connection's read deadline
+// (http.Server.ReadTimeout) while the request is still served: its client is
+// there and gets a refusal, although net/http ends the request's context for
+// such a read as for a client that left. Not when the daemon stopped (cutRead
+// sets that deadline) or the key was revoked before: verdict answers those.
+func (d Deps) lateBody(client context.Context, err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) && (d.Lifecycle == nil || d.Lifecycle.Err() == nil) &&
+		!errors.Is(context.Cause(client), auth.ErrCredentialRevoked)
 }
 
 // readRequestBody reads the body with what it costs on the heap: a declared
@@ -1018,7 +1033,7 @@ func (c *chatCall) walk(chain []backends.Backend, spec llm.UpstreamSpec) {
 		}
 		return
 	}
-	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, c.target, c.verdict, c.w, c.r) {
+	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, c.target, c.verdict, c.rec, c.w, c.r) {
 		c.endLimit(func(l LimitReservation) { l.Abort() })
 		return
 	}
@@ -1398,9 +1413,15 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 // verdict answers a run the watcher, the shutdown or the client ended:
 // ended reports one of them, code is what was written ("" when the client
 // is gone and nothing could be).
+//
+// What ended the request's own context (left) is read there, not at the run:
+// the run hears of it a moment later, and one that ended before — at its
+// deadline — keeps its first cause. A revoked key taken for a client that left
+// would be an empty 200. The run is read first, so that what it has heard is
+// in left as well.
 func (c *chatCall) verdict() (ended bool, code string) {
 	c.syncLifecycle()
-	cause := context.Cause(c.ctx)
+	cause, left := context.Cause(c.ctx), context.Cause(c.client)
 	switch {
 	case errors.Is(cause, errGatewayOff):
 		c.rec.Reason = CodeNotFound
@@ -1412,13 +1433,6 @@ func (c *chatCall) verdict() (ended bool, code string) {
 	case errors.Is(cause, errShutdown):
 		c.refuse(CodeInternalError, shutdownMessage, true)
 		return true, CodeInternalError
-	case errors.Is(cause, auth.ErrCredentialRevoked):
-		// The door's in-flight registry ended the request: its key stopped
-		// authenticating (W01-8, K22). Before the client check — the
-		// request's context is the one the registry canceled.
-		c.rec.Reason = CodeInvalidAPIKey
-		c.reply(WriteInvalidAPIKey)
-		return true, CodeInvalidAPIKey
 	case errors.Is(cause, errRelayOverflow):
 		// The client fell behind by more than the relay buffer (A03-W10):
 		// it still reads — the stream ends with its error frame.
@@ -1433,7 +1447,13 @@ func (c *chatCall) verdict() (ended bool, code string) {
 		// A write to the client failed (it stopped reading): nothing more
 		// can reach it (D4).
 		return true, ""
-	case c.client.Err() != nil:
+	case errors.Is(left, auth.ErrCredentialRevoked):
+		// The door's in-flight registry ended the request: its key stopped
+		// authenticating (W01-8, K22).
+		c.rec.Reason = CodeInvalidAPIKey
+		c.reply(WriteInvalidAPIKey)
+		return true, CodeInvalidAPIKey
+	case left != nil:
 		// The client is gone: nothing reaches it (design/02 §4.10.2 "Client
 		// weg"); the row says aborted.
 		return true, ""
@@ -1457,7 +1477,10 @@ func (c *chatCall) success(plan Plan, st *walkState) chatOutcome {
 	switch err := c.d.stillServes(c.ctx, c.target); {
 	case errors.Is(err, errGatewayOff), errors.Is(err, errModelGone):
 		c.cancel(err)
-		_, code := c.verdict()
+		ended, code := c.verdict()
+		if !ended { // the run had passed its deadline, and keeps that cause
+			code = refuseHeld(err, c.rec, c.w, c.r)
+		}
 		return chatOutcome{finish: llmlog.FinishAborted, redacted: &llmlog.RedactedErr{Class: backends.ClassCanceled.String(), Code: code}}
 	case err != nil:
 		if ended, code := c.verdict(); ended {

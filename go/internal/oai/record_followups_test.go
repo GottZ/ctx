@@ -525,7 +525,7 @@ func TestRecordingKeepsABodyNobodyRead(t *testing.T) {
 	t.Run("waits_for_its_turn", func(t *testing.T) {
 		store := newRecStore(nil)
 		ca := knownConsumer(t, maxBody)
-		release := oai.FillUnreadTurns(ca.ConsumerID, unreadTurns(maxBody))
+		release := oai.FillUnreadOf(ca.ConsumerID, unreadTurns(maxBody))
 		w := httptest.NewRecorder()
 		done := make(chan struct{})
 		go func() {
@@ -608,7 +608,7 @@ func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 	const maxBody, n = 2 << 20, 12
 	store := newRecStore(nil)
 	ca := knownConsumer(t, maxBody)
-	defer oai.FillUnreadTurns(ca.ConsumerID, unreadTurns(maxBody)-maxBody)()
+	defer oai.FillUnreadOf(ca.ConsumerID, unreadTurns(maxBody)-maxBody)()
 	srv := serveHTTP(t, unreadStage(store, ca, maxBody, time.Minute))
 	body := strings.Repeat("x", maxBody+1)
 	held := oai.RecordingHeld()
@@ -916,27 +916,34 @@ func TestRecordingCutReadEndsNoOtherRequest(t *testing.T) {
 	}
 }
 
-// revokedBody revokes the running requests at its first read, which fails.
-type revokedBody struct{ rv *revoker }
+// revokedBody revokes the running requests at its first read, which fails
+// with err.
+type revokedBody struct {
+	rv  *revoker
+	err error
+}
 
 func (b revokedBody) Read([]byte) (int, error) {
 	b.rv.revoke()
-	return 0, io.ErrUnexpectedEOF
+	return 0, b.err
 }
 
 // TestBodyReadThatFailsAfterARevocation: a key revoked while its client still
-// sends the body gets its 401 when that read fails, recorded or not — not an
-// answer nobody wrote, which net/http sends as an empty 200.
+// sends the body gets its 401 when that read fails — the client gone, the
+// time for reading the request over —, recorded or not: not an answer nobody
+// wrote, which net/http sends as an empty 200, and not the 408 of a key that
+// still serves.
 func TestBodyReadThatFailsAfterARevocation(t *testing.T) {
 	for _, rt := range recRoutes {
-		for _, on := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/recorded_%v", rt.name, on), func(t *testing.T) {
+		for i, fails := range []error{io.ErrUnexpectedEOF, io.ErrUnexpectedEOF, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded} {
+			on := i%2 == 1
+			t.Run(fmt.Sprintf("%s/recorded_%v/%v", rt.name, on, fails), func(t *testing.T) {
 				store := newRecStore(nil)
 				rig := rt.rig(t, store)
 				rig.ca.Store(recordingConsumer(on))
 				rv := newRevoker()
 				w := httptest.NewRecorder()
-				rv.wrap(rig.router).ServeHTTP(w, httptest.NewRequest(http.MethodPost, rt.path, revokedBody{rv}))
+				rv.wrap(rig.router).ServeHTTP(w, httptest.NewRequest(http.MethodPost, rt.path, revokedBody{rv, fails}))
 				if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), oai.CodeInvalidAPIKey) {
 					t.Errorf("client %d %q — want 401 %s", w.Code, w.Body, oai.CodeInvalidAPIKey)
 				}

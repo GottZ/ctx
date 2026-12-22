@@ -133,7 +133,7 @@ func TestCodesVocabulary(t *testing.T) {
 	}
 	for _, want := range []string{
 		"not_found", "method_not_allowed", "invalid_api_key", "permission_denied", "rate_limit_exceeded", "server_busy",
-		"concurrency_limit_exceeded", "insufficient_quota", "internal_error", "request_too_large", "server_overloaded",
+		"concurrency_limit_exceeded", "insufficient_quota", "internal_error", "request_too_large", "request_timeout", "server_overloaded",
 		"service_unavailable", "invalid_json", "missing_required_parameter", "invalid_type", "unsupported_parameter",
 		"unsupported_value", "model_not_found", "model_not_supported", "model_unavailable", "no_eligible_backend",
 		"upstream_unavailable", "upstream_rejected", "context_length_exceeded", "upstream_error", "upstream_timeout",
