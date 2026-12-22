@@ -197,17 +197,19 @@ func TestGuardVerdictKeep_AReviewWritesTheOtherPairsLinks(t *testing.T) {
 // archive changes nothing any more, so the second order is not asked for. A
 // block nobody kept is archived at the first such candidate, as before.
 func TestGuardVerdictKeep_JudgesTheLessSimilarCandidatesToo(t *testing.T) {
-	const same, update = "A", "C"
+	const same, update, text = "A", "C", "Dieselbe Schwelle, dieselbe Messung."
 	for name, c := range map[string]struct {
-		keep  bool
-		third string // the verdict on the less similar candidate
-		calls int
-		audit string // its audit row: decision and not_archived
-		links int
+		keep           bool
+		title, content string // the less similar candidate
+		third          string // the model's verdict on it
+		calls          int
+		audit          string // its audit row: decision and not_archived
+		links          int
 	}{
-		"an update behind it":      {true, update, 3, "verdict_update ", 1},
-		"another same behind it":   {true, same, 3, "verdict_unsure kept", 0},
-		"a block that is archived": {false, update, 2, "", 0},
+		"an update behind it":      {true, "Messung Dritte", "DRITTER Inhalt.", update, 3, "verdict_update ", 1},
+		"another same behind it":   {true, "Messung Dritte", "DRITTER Inhalt.", same, 3, "verdict_unsure kept", 0},
+		"an equal text behind it":  {true, "Messung  Guard neu", text, "", 2, "verdict_same kept", 0},
+		"a block that is archived": {false, "Messung Dritte", "DRITTER Inhalt.", update, 2, "", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pool := testdb.SetupTestDB(t)
@@ -215,13 +217,13 @@ func TestGuardVerdictKeep_JudgesTheLessSimilarCandidatesToo(t *testing.T) {
 			gvSeed(t, pool)
 			third := gvVec(0)
 			third[1] = 0.2 // cosine 0.98 to N, behind C's 1
-			gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+			gvInsert(t, pool, gvOther, "private", c.title, c.content, third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
 			gvR2Batch(t, pool)
 			gvKeep(t, pool, gvOther)
 			if c.keep {
 				gvKeep(t, pool, gvNew)
 			}
-			gvKeepWrite(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+			gvKeepWrite(t, pool, text)
 			calls := gvR2Seam(t, func(_ int, user string) (*llm.ChatResponse, error) {
 				if strings.Contains(user, "DRITTER Inhalt.") {
 					return gvLetter(c.third), nil
