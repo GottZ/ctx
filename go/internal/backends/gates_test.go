@@ -35,10 +35,10 @@ func TestParseModelMapGates(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, gates, want string }{
 		{"unknown key", `{"dream.link_floor_confidence":0.5}`, `"dream.link_floor_confidence" is no write gate`},
-		{"null", `{"dream.min_confidence_causal":null}`, "gates.dream.min_confidence_causal: null is no number"},
+		{"null", `{"dream.min_confidence_causal":null}`, "gates.dream.min_confidence_causal must be a number"},
 		{"above one", `{"dream.min_confidence_causal":1.01}`, "gates.dream.min_confidence_causal: 1.01 must be a confidence within [0,1]"},
 		{"negative", `{"dream.min_confidence_causal":-0.1}`, "within [0,1]"},
-		{"a string", `{"dream.min_confidence_causal":"0.5"}`, "no object of write gate to number"},
+		{"a string", `{"dream.min_confidence_causal":"0.5"}`, "gates.dream.min_confidence_causal must be a number"},
 		{"a list", `[0.5]`, "no object of write gate to number"},
 		{"a number", `0.5`, "no object of write gate to number"},
 	} {

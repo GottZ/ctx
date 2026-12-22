@@ -28,19 +28,20 @@ type WriteGateOverrides map[string]float64
 
 // UnmarshalJSON implements json.Unmarshaler.
 func (g *WriteGateOverrides) UnmarshalJSON(raw []byte) error {
-	var in map[string]*float64
+	var in map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return &WriteGateError{"gates: no object of write gate to number"}
 	}
 	out := make(WriteGateOverrides, len(in))
 	for _, key := range slices.Sorted(maps.Keys(in)) {
-		v := in[key]
-		switch {
-		case !slices.Contains(WriteGateKeys, key):
+		if !slices.Contains(WriteGateKeys, key) {
 			return &WriteGateError{fmt.Sprintf("gates: %q is no write gate a row can set (%s)", key, strings.Join(WriteGateKeys, ", "))}
-		case v == nil:
-			return &WriteGateError{fmt.Sprintf("gates.%s: null is no number — leave the key out for the setting's value", key)}
-		case !(*v >= 0 && *v <= 1):
+		}
+		var v *float64
+		if err := json.Unmarshal(in[key], &v); err != nil || v == nil {
+			return &WriteGateError{fmt.Sprintf("gates.%s must be a number — leave the key out for the setting's value", key)}
+		}
+		if !(*v >= 0 && *v <= 1) {
 			return &WriteGateError{fmt.Sprintf("gates.%s: %v must be a confidence within [0,1]", key, *v)}
 		}
 		out[key] = *v
