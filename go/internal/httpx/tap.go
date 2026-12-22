@@ -59,10 +59,11 @@ type TapAttempt interface {
 	// caller reads from the body are copied into, as the caller reads them;
 	// nil copies nothing. A write must not block.
 	Response(status int, headers [][2]string) io.Writer
-	// Done: the caller closed the body after reading read bytes; complete
-	// reports that it read the whole answer: the end of the body, the
-	// announced length, or the end its reader found in the answer itself
-	// (StreamEnded, AnswerRead).
+	// Done: the caller read read bytes and reads no more. complete reports
+	// that it read the whole answer: the end of the body, the announced
+	// length, or the end its reader found in the answer itself (StreamEnded,
+	// AnswerRead); it comes at that end. Without one it comes with the close
+	// of the body, and complete is false. Called once.
 	Done(read int64, complete bool)
 	// Sent: the requests the attempt wrote, in order (SentRequest) — one,
 	// or one per hop of a followed redirect and per write the transport
@@ -146,7 +147,8 @@ func safeTap(f func()) {
 }
 
 // tapBody copies what the caller reads into the tap's writer and reports the
-// close. It reads nothing the caller does not read.
+// end: where the caller had read the whole answer, or the close before that.
+// It reads nothing the caller does not read.
 //
 // Close may come from another goroutine than Read (a caller that ends a
 // stream by closing its body). The close is where the caller stopped
@@ -162,11 +164,20 @@ type tapBody struct {
 	at   TapAttempt
 	want int64
 
-	mu     sync.Mutex
-	read   int64
-	eof    bool
-	ended  bool // the caller read the answer to its end (StreamEnded, AnswerRead)
-	closed bool
+	mu   sync.Mutex
+	read int64
+	done bool // reported (Done): nothing after it is counted or copied
+}
+
+// report tells the tap that the caller has read what it reads of the answer,
+// once: whole, or the bytes the server announced. Under b.mu.
+func (b *tapBody) report(whole bool) {
+	if b.done {
+		return
+	}
+	b.done = true
+	read, complete := b.read, whole || b.read == b.want
+	safeTap(func() { b.at.Done(read, complete) })
 }
 
 // tapReadHook is a test seam between a read of the body and its copy (none
@@ -180,7 +191,7 @@ func (b *tapBody) Read(p []byte) (int, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if b.done {
 		return n, err
 	}
 	if n > 0 {
@@ -190,8 +201,8 @@ func (b *tapBody) Read(p []byte) (int, error) {
 			safeTap(func() { _, _ = w.Write(p[:n]) })
 		}
 	}
-	if errors.Is(err, io.EOF) {
-		b.eof = true
+	if errors.Is(err, io.EOF) || b.read == b.want {
+		b.report(true)
 	}
 	return n, err
 }
@@ -200,12 +211,7 @@ func (b *tapBody) Close() error {
 	err := b.rc.Close()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.closed {
-		b.closed = true
-		read := b.read
-		complete := b.eof || b.ended || (b.want >= 0 && read == b.want)
-		safeTap(func() { b.at.Done(read, complete) })
-	}
+	b.report(false)
 	return err
 }
 
@@ -232,9 +238,7 @@ func AnswerRead(body io.Reader) { answerEnded(body) }
 func answerEnded(body io.Reader) {
 	if b, ok := body.(*tapBody); ok {
 		b.mu.Lock()
-		if !b.closed {
-			b.ended = true
-		}
+		b.report(true)
 		b.mu.Unlock()
 	}
 }

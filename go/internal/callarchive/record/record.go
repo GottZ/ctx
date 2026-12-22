@@ -57,6 +57,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -498,10 +499,12 @@ type tapAttempt struct {
 	r   *Recorder
 	row *row
 	// held is row.respCap for makeRoom, which reads it without the lock.
-	held   atomic.Int64
-	mu     sync.Mutex
-	teeOff bool
-	done   bool
+	held atomic.Int64
+	mu   sync.Mutex
+	// announced is the answer's Content-Length, 0 without one (makeRoom).
+	announced int64
+	teeOff    bool
+	done      bool
 	// lost: the headers found no room on the memory account; the row is
 	// not written.
 	lost bool
@@ -525,6 +528,11 @@ func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.row.status = status
+	for _, h := range headers {
+		if h[0] == "Content-Length" {
+			a.announced, _ = strconv.ParseInt(h[1], 10, 64) // net/http read it as a length
+		}
+	}
 	if a.bookHeaders(pairBytes(headers)) {
 		a.row.headers = headers
 	}
@@ -606,9 +614,10 @@ func pairBytes(h [][2]string) int64 {
 // The chunks of a response copy: the first holds minChunk bytes, each next
 // one as many as the copy holds already (the copy's room at most doubles, as
 // a doubling buffer's would), between minChunk and maxChunk — and more than
-// that only for a write that needs it, up to maxChunk. The unused room of a
-// copy is less than its last chunk: under maxChunk, and under what the copy
-// holds. A chunk is allocated once and never copied: a copy grows without a
+// that only for a write that needs it, up to maxChunk. The last chunk of an
+// answer that announced its length ends with it, so such a copy books that
+// length and no more. The unused room of a copy is less than its last chunk:
+// under maxChunk, and under what the copy holds. A chunk is allocated once and never copied: a copy grows without a
 // second buffer beside it and without moving what it holds.
 const (
 	minChunk = 4 << 10
@@ -638,6 +647,9 @@ func (a *tapAttempt) Write(p []byte) (int, error) {
 			}
 		}
 		size := min(max(a.row.respCap, len(rest), minChunk), maxChunk)
+		if left := a.announced - int64(a.row.respCap); left > 0 {
+			size = int(min(int64(size), left))
+		}
 		if h := a.r.hooks.beforeChunk; h != nil {
 			h()
 		}
@@ -711,8 +723,8 @@ func (c *copies) sub(pipeline string, n int64) {
 }
 
 // bookCopy books n bytes for a chunk of a's response copy. A full account
-// makes room once a pipeline holds more than its share of it (makeRoom);
-// false: there is no room, and the copy stops.
+// makes room when a pipeline holds more than its share of it (makeRoom);
+// false: there is no room, and the copy stops. Under a.mu.
 func (r *Recorder) bookCopy(a *tapAttempt, n int64) bool {
 	for !r.account.take(n) {
 		if !r.makeRoom(a, n) {
@@ -723,46 +735,81 @@ func (r *Recorder) bookCopy(a *tapAttempt, n int64) bool {
 	return true
 }
 
-// makeRoom stops one response copy for a's next n bytes and reports whether
-// it did. The account is one for every pipeline, and one pipeline's long
-// streams can hold it for minutes; a pipeline that stays within
+// makeRoom stops response copies until a's next n bytes find room and reports
+// whether they do. The account is one for every pipeline, and one pipeline's
+// long streams can hold it for minutes; a pipeline that stays within
 // archive.pipeline_share of it (the share it has of the byte budget) takes
-// its room back from one that is over (#741 point 3): the longest copy there
-// ends, as it would have at its own next chunk. While nobody else needs the
-// room a pipeline uses all of it. Nothing here waits: a copy that is being
-// written this moment is passed over for the next one.
+// its room back from one that is over (#741 point 3): the longest copies there
+// end, as they would have at their own next chunk, until there is room or the
+// pipeline is back at its share. While nobody else needs the room a pipeline
+// uses all of it.
+//
+// It stops nothing unless that makes the room, for all that is still to come
+// of an answer that announced its length: a pipeline's bytes can be in rows
+// that wait for the writer, which nothing stops, and then its small live
+// copies would go for a copy that is lost anyway. An answer without a length
+// is asked for its next chunk alone. Nothing here waits: a copy that is being
+// written this moment is passed over for the next one. Under a.mu.
 func (r *Recorder) makeRoom(a *tapAttempt, n int64) bool {
 	s := r.policy().PipelineShare
 	if s <= 0 || s >= 1 {
 		return false
 	}
-	limit := int64(float64(r.account.limit) * s)
+	share := int64(float64(r.account.limit) * s)
 	mine := a.row.call.Pipeline
-	var over []*tapAttempt
+	whole := max(n, a.announced-int64(a.row.respCap))
+	var live []*tapAttempt
+	over := map[string]int64{} // what each pipeline holds above its share
 	r.copies.mu.Lock()
-	if r.copies.held[mine]+n <= limit {
-		for v := range r.copies.live {
-			if p := v.row.call.Pipeline; p != mine && r.copies.held[p] > limit {
-				over = append(over, v)
-			}
+	within := whole <= share-r.copies.held[mine] // a length can be any int64
+	for v := range r.copies.live {
+		p := v.row.call.Pipeline
+		if above := r.copies.held[p] - share; p != mine && above > 0 {
+			live, over[p] = append(live, v), above
 		}
 	}
 	r.copies.mu.Unlock()
-	slices.SortFunc(over, func(x, y *tapAttempt) int { return cmp.Compare(y.held.Load(), x.held.Load()) })
-	return slices.ContainsFunc(over, (*tapAttempt).yield)
-}
-
-// yield stops a's copy for another pipeline's; false when a's lock is taken
-// or a holds no copy (any more).
-func (a *tapAttempt) yield() bool {
-	if !a.mu.TryLock() {
+	used := r.account.used.Load()
+	if used+n <= r.account.limit {
+		return true // a copy or a row gave its room back meanwhile
+	}
+	if !within {
 		return false
 	}
-	defer a.mu.Unlock()
-	if a.teeOff || a.done || a.row.respCap == 0 {
+	slices.SortFunc(live, func(x, y *tapAttempt) int { return cmp.Compare(y.held.Load(), x.held.Load()) })
+	var stop []*tapAttempt // locked, so that what they give is what was counted
+	defer func() {
+		for _, v := range stop {
+			v.mu.Unlock()
+		}
+	}()
+	var room int64
+	for _, v := range live {
+		if used+whole-room <= r.account.limit {
+			break
+		}
+		p := v.row.call.Pipeline
+		if over[p] <= 0 || !v.mu.TryLock() {
+			continue
+		}
+		if v.teeOff || v.done || v.row.respCap == 0 {
+			v.mu.Unlock()
+			continue
+		}
+		stop = append(stop, v)
+		room += int64(v.row.respCap)
+		over[p] -= int64(v.row.respCap)
+	}
+	if used+whole-room > r.account.limit {
 		return false
 	}
-	a.stopCopy()
+	for _, v := range stop {
+		if used+n <= r.account.limit {
+			break
+		}
+		used -= int64(v.row.respCap)
+		v.stopCopy()
+	}
 	return true
 }
 

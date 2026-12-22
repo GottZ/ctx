@@ -4,7 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,6 +93,220 @@ func TestAFullAccountMakesRoomForAnotherPipeline(t *testing.T) {
 	}
 	if used, rows, held := r.account.used.Load(), r.account.rows.Load(), len(r.copies.held); used != 0 || rows != 0 || held != 0 {
 		t.Errorf("after the rows: %d B on the account, %d B of rows, %d pipelines with copies; want none", used, rows, held)
+	}
+}
+
+// TestNoCopyStopsForRoomThatDoesNotCome: a guard verdict's answer needs room
+// on a full account, and a web chat over its share holds it. The copies that
+// can stop do so only when together they make the room; when they do not (the
+// bulk is in a row that waits for the writer, a copy is being written this
+// moment, the pipeline would be back at its share first) all of them go on,
+// and the verdict alone loses its copy.
+func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
+	const kib = 1 << 10
+	for _, c := range []struct {
+		name            string
+		limit           int64
+		queued          int // the answer of a row in the queue
+		live            []int
+		written         int   // the copy of live that is being written (-1: none)
+		stopped, wanted []int // of live, those whose copy stops
+		verdict         bool  // its copy stops
+		announced       int64 // the verdict's Content-Length, then read 4 KiB at a time
+	}{
+		{name: "the_bulk_waits_for_the_writer", limit: 1258291, queued: 800 * kib,
+			live: []int{4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib}, written: -1, verdict: true},
+		{name: "as_many_as_it_takes_longest_first", limit: 1024 * kib, queued: 512 * kib,
+			live: []int{64 * kib, 128 * kib, 128 * kib, 64 * kib, 64 * kib}, written: -1, wanted: []int{1, 2}},
+		{name: "the_long_copy_is_being_written", limit: 1024 * kib, queued: 256 * kib,
+			live: []int{16 * kib, 512 * kib, 16 * kib, 128 * kib}, written: 1, verdict: true},
+		{name: "its_share_comes_first", limit: 600 * kib, queued: 256 * kib,
+			live: []int{64 * kib, 64 * kib, 64 * kib}, written: -1, verdict: true},
+		{name: "an_announced_answer_is_asked_for_whole", limit: 1258291, queued: 800 * kib,
+			live: []int{4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib}, written: -1, verdict: true, announced: 300 * kib},
+		{name: "an_announced_answer_that_fits", limit: 1024 * kib, queued: 512 * kib,
+			live: []int{64 * kib, 128 * kib, 128 * kib, 64 * kib, 64 * kib}, written: -1, wanted: []int{1, 2}, announced: 300 * kib},
+		{name: "a_length_past_every_account", limit: 1258291, queued: 800 * kib,
+			live: []int{4 * kib, 4 * kib}, written: -1, verdict: true, announced: math.MaxInt64},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pol := testPolicy()
+			pol.Pipelines["web-chat"] = true
+			pol.PipelineShare = 0.6
+			r := New(Options{Policy: func() Policy { return pol }, AccountBytes: c.limit, MaxQueue: 16, Slots: 1})
+			r.running = 1 // the rows stay in the queue
+			if c.queued > 0 {
+				q := stream(t, r, callOf("web-chat"), c.queued)
+				if q.teeOff {
+					t.Fatal("setup: the queued row's copy found no room")
+				}
+				q.Done(int64(c.queued), true)
+			}
+			var live []*tapAttempt
+			for i, n := range c.live {
+				a := stream(t, r, callOf("web-chat"), n)
+				if a.teeOff {
+					t.Fatalf("setup: copy %d found no room", i)
+				}
+				live = append(live, a)
+			}
+			if c.written >= 0 {
+				live[c.written].mu.Lock()
+			}
+			v := stream(t, r, callOf("guard-verdict"), 0)
+			if c.announced > 0 {
+				v.Response(200, [][2]string{{"Content-Length", strconv.FormatInt(c.announced, 10)}})
+				for range 300 / 4 {
+					_, _ = v.Write(make([]byte, 4*kib))
+				}
+				if !c.verdict && v.row.respCap != 300*kib {
+					t.Errorf("the copy of an answer of %d B books %d B", 300*kib, v.row.respCap)
+				}
+			} else {
+				_, _ = v.Write(make([]byte, 300*kib))
+			}
+			if c.written >= 0 {
+				live[c.written].mu.Unlock()
+			}
+			for i, a := range live {
+				if a.teeOff {
+					c.stopped = append(c.stopped, i)
+				}
+			}
+			if !slices.Equal(c.stopped, c.wanted) || v.teeOff != c.verdict {
+				t.Errorf("copies %v stopped, the verdict's %v; want %v and %v", c.stopped, v.teeOff, c.wanted, c.verdict)
+			}
+			if n := r.Stats().TeeOffMemory; n != int64(len(c.stopped))+int64(btoi(v.teeOff)) {
+				t.Errorf("tee_off_memory %d, want one per copy that stopped", n)
+			}
+			for _, a := range append(live, v) {
+				a.Done(int64(a.row.respLen), true)
+			}
+			for _, rw := range r.queue {
+				r.release(rw)
+			}
+			if used, held := r.account.used.Load(), len(r.copies.held); used != 0 || held != 0 || len(r.copies.live) != 0 {
+				t.Errorf("after the rows: %d B on the account, %d pipelines and %d attempts with copies; want none", used, held, len(r.copies.live))
+			}
+		})
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// TestAnAnswerReadToItsEndIsNotStopped: an answer that was read to its end
+// is whole from that moment on, also before its caller closes the body: a
+// full account no longer takes its copy for another pipeline's. Three ends:
+// the end of the body, the announced length, the end event the reader names
+// while the server holds the body open.
+func TestAnAnswerReadToItsEndIsNotStopped(t *testing.T) {
+	const size = 700 << 10
+	answer := bytes.Repeat([]byte("s"), size)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path == "/length" {
+			w.Header().Set("Content-Length", strconv.Itoa(size))
+		}
+		_, _ = w.Write(answer)
+		if q.URL.Path == "/held" {
+			w.(http.Flusher).Flush()
+			<-release
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	for _, end := range []string{"/eof", "/length", "/held"} {
+		pol := testPolicy()
+		pol.Pipelines["web-chat"] = true
+		pol.PipelineShare = 0.6
+		r := New(Options{Policy: func() Policy { return pol }, AccountBytes: 1 << 20, MaxQueue: 4, Slots: 1})
+		r.running = 1 // the rows stay in the queue
+		httpx.SetTap(r)
+		defer httpx.SetTap(nil)
+		ctx := callarchive.WithCall(context.Background(), callOf("web-chat"))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+end, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := httpx.DoRetryOnce(srv.Client(), req, []byte("{}"), httpx.WireOpenAIChatStream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(resp.Body, make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		switch end {
+		case "/eof":
+			if n, err := resp.Body.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Fatalf("the end of the body: %d B, %v", n, err)
+			}
+		case "/held":
+			httpx.StreamEnded(resp.Body)
+		}
+		v := stream(t, r, callOf("guard-verdict"), 0)
+		_, _ = v.Write(make([]byte, 400<<10))
+		_ = resp.Body.Close()
+		v.Done(400<<10, true)
+		if len(r.queue) != 2 {
+			t.Fatalf("%s: %d rows, want two", end, len(r.queue))
+		}
+		if rw := r.queue[0]; rw.call.Pipeline != "web-chat" || !rw.complete || rw.teeOff || rw.respLen != size {
+			t.Errorf("%s: the answer read to its end: pipeline %s complete %v copy stopped %v, %d B; want it whole", end, rw.call.Pipeline, rw.complete, rw.teeOff, rw.respLen)
+		}
+	}
+}
+
+// TestRoomIsMadeWhileCopiesRun: copies of three pipelines grow, end and take
+// room from each other on a small account, all at once. Nobody waits for
+// anybody for good, every attempt leaves its one row, a row says it is whole
+// exactly when its copy did not stop, and everything is given back.
+func TestRoomIsMadeWhileCopiesRun(t *testing.T) {
+	const attempts, account = 240, 256 << 10
+	pol := testPolicy()
+	pol.Pipelines["web-chat"], pol.Pipelines["gateway-chat"] = true, true
+	pol.PipelineShare = 0.4
+	r := New(Options{Policy: func() Policy { return pol }, AccountBytes: account, MaxQueue: attempts, Slots: 1})
+	r.running = 1 // the rows stay in the queue
+	var wg sync.WaitGroup
+	for i := range attempts {
+		pipeline := []string{"web-chat", "gateway-chat", "guard-verdict"}[i%3]
+		wg.Go(func() {
+			at := r.Begin(callarchive.WithCall(context.Background(), callOf(pipeline)), httpx.WireOpenAIChatStream, "/", []byte("{}"))
+			if at == nil {
+				t.Error("not admitted")
+				return
+			}
+			var length [][2]string
+			writes := 1 + i%16
+			if i%2 == 0 {
+				length = [][2]string{{"Content-Length", strconv.Itoa(writes * 4096)}}
+			}
+			at.Response(200, length)
+			for range writes {
+				_, _ = at.(*tapAttempt).Write(make([]byte, 4096))
+				runtime.Gosched()
+			}
+			at.Done(int64(writes*4096), true)
+		})
+	}
+	wg.Wait()
+	if len(r.queue) != attempts {
+		t.Errorf("%d rows of %d attempts", len(r.queue), attempts)
+	}
+	for _, rw := range r.queue {
+		if rw.complete == rw.teeOff {
+			t.Errorf("%s: complete %v, copy stopped %v", rw.call.Pipeline, rw.complete, rw.teeOff)
+		}
+		r.release(rw)
+	}
+	if used, rows := r.account.used.Load(), r.account.rows.Load(); used != 0 || rows != 0 || len(r.copies.held) != 0 || len(r.copies.live) != 0 {
+		t.Errorf("after the rows: %d B on the account, %d B of rows, %d pipelines and %d attempts with copies; want none",
+			used, rows, len(r.copies.held), len(r.copies.live))
 	}
 }
 
