@@ -340,10 +340,10 @@ Wer ist am Montag gegangen?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.4
 Wer ist am Montag gekündigt?	["Montag|2026-11-23..|future"] linear=0.60,weekday=0.40
 Wer ist am Montag beigetreten?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
 Wer ist am Montag ausgetreten?	["Montag|2026-11-16..|past"] linear=0.60,weekday=0.40
-Welche Releases sind im März erschienen?	nil
-Was ist im März schiefgelaufen?	nil
-Was fehlte im März?	nil
-Was änderte sich im März?	nil
+Welche Releases sind im März erschienen?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was ist im März schiefgelaufen?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was fehlte im März?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
+Was änderte sich im März?	nil	fixed	["im märz|2026-03-01..2026-03-31|range"] linear=0.50,month=0.50	a bare month: the window of the month the tense of its clause means (#487)
 Was fehlte von Montag bis Mittwoch?	["von montag bis mittwoch?|2026-11-16..2026-11-18|range"] linear=0.60,weekday=0.40
 Was fehlte zwischen Montag und Mittwoch?	["Montag|2026-11-16..|past","Mittwoch|2026-11-18..|past"] linear=0.60,weekday=0.40
 Was fehlte Monday through Wednesday?	["monday through wednesday|2026-11-16..2026-11-18|range"] linear=0.60,weekday=0.40

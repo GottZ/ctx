@@ -1,0 +1,23 @@
+# Holdout of the bare month (issue #487), b-de-ahead: a German clause ahead or in the present; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+b-001	2026-11-22	F	Was wird im Februar abgeschaltet?	W:2027-02-01..2027-02-28	NIL
+b-002	2026-11-22	F	Was steht im März an?	W:2027-03-01..2027-03-31	NIL
+b-003	2026-11-22	F	Was ist im Januar geplant?	W:2027-01-01..2027-01-31	NIL
+b-004	2026-11-22	F	Wann treffen wir uns im Dezember?	W:2026-12-01..2026-12-31	NIL
+b-005	2026-11-22	F	Müssen wir im Februar das Zertifikat erneuern?	W:2027-02-01..2027-02-28	NIL
+b-006	2026-11-22	F	Sollen wir im Januar den Proxy tauschen?	W:2027-01-01..2027-01-31	NIL
+b-007	2026-11-22	F	Was machen wir im Dezember?	W:2026-12-01..2026-12-31	NIL
+b-008	2026-11-22	F	Was ändert sich im Juni?	W:2027-06-01..2027-06-30	NIL
+b-009	2026-11-22	F	Was ist im Juni?	W:2027-06-01..2027-06-30	NIL
+b-010	2026-11-22	F	Wer ist im Dezember im Urlaub?	W:2026-12-01..2026-12-31	NIL
+b-011	2026-03-20	F	Was kommt im Mai auf uns zu?	W:2026-05-01..2026-05-31	NIL
+b-012	2026-03-20	F	Welche Lizenzen laufen im April aus?	W:2026-04-01..2026-04-30	NIL
+b-013	2026-11-22	F	Können wir im Januar umziehen?	W:2027-01-01..2027-01-31	NIL
+b-014	2026-11-22	F	Wird im März neu gewählt?	W:2027-03-01..2027-03-31	NIL
+b-015	2026-11-22	F	Findet im Mai die Konferenz statt?	W:2027-05-01..2027-05-31	NIL
+b-016	2026-12-22	F	Was erwartet uns im Januar?	W:2027-01-01..2027-01-31	NIL
+b-017	2026-11-22	F	Ich will im Februar den Server umziehen, was muss ich beachten?	W:2027-02-01..2027-02-28	NIL
+b-018	2026-11-22	F	Wir wollen im April umsteigen, was fehlt noch?	W:2027-04-01..2027-04-30	NIL
+b-019	2026-11-22	F	Wann ist im Januar das Audit?	W:2027-01-01..2027-01-31	NIL
+b-020	2026-11-22	F	Was gilt im März?	W:2027-03-01..2027-03-31	NIL
