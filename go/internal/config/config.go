@@ -1639,9 +1639,12 @@ type PoolConfig struct {
 	BlobScanMaxBytes int `key:"pool.blob_scan_max_bytes" env:"-" default:"16777216" mut:"hot" parse:"strict" tenancy:"tenant-overridable"`
 	// ExternalNumCtxFallback is the operator-declared context window, in
 	// TOKENS, for chain members whose row declares none (context_backends
-	// .num_ctx IS NULL — H12 / decision E10). It is the ONLY way a prompt
-	// carrying foreign text may be built for such a chain; without it the
-	// budget pass refuses (promptguard.ErrUndeclaredWindow).
+	// .num_ctx IS NULL — H12 / decision E10). It is the ONLY way a synthesis
+	// prompt may be built for such a chain; without it the budget pass
+	// refuses (promptguard.ErrUndeclaredWindow). For every other pipeline it
+	// is the window such a row counts with (promptguard.WindowBudget, #745);
+	// without it nothing says what the row cannot hold, and the pipeline's
+	// ceiling stands.
 	//
 	// Default 0 = UNSET = no fallback = refuse. Conservative on purpose: the
 	// alternative — a compiled-in rate value — is not a conservative guess but

@@ -776,7 +776,9 @@ func mcpQueryHandler(cfg MCPConfig) mcp.ToolHandlerFor[queryInput, any] {
 			return errResult("failed to parse query response"), nil, err
 		}
 		if qr.Error != "" {
-			return errResult(qr.Error), nil, nil
+			// With its code where the answer has one (a question over the
+			// synthesis window, #745); without, the plain error as before.
+			return errResultCoded(qr.ErrorCode, qr.Error), nil, nil
 		}
 		// A refusal that carries only error_code (the tenant quota gate's
 		// quota_exceeded, no_eligible_backend) must not read as an empty

@@ -69,7 +69,7 @@ func TestAuditAttemptFollowsTheText_Integration(t *testing.T) {
 			}
 			asked := 0
 			s.classify = func(context.Context, *pgxpool.Pool, *backends.Pool,
-				string, string, string, string, string, llm.Admission) (bool, error) {
+				string, string, string, string, string, int, llm.Admission) (bool, error) {
 				if asked++; asked == 1 {
 					write(tc.during)
 				}

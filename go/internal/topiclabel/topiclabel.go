@@ -137,6 +137,9 @@ type Deps struct {
 	// = no floor configured. The scheduler sets the floor of the tick's tenant,
 	// its rows at every one of its scopes folded in (issue #750).
 	Floor func(backends.Sensitivity, string) backends.Sensitivity
+	// WindowFallback is pool.external_num_ctx_fallback: the window a row
+	// that declares none counts with in the prompt's budget (llm.PromptRows).
+	WindowFallback int
 	// Chat is the dispatch seam. Production is chainCall; tests substitute a
 	// fake backend with a call counter, which is the only way the gates can
 	// assert "exactly N calls" instead of "a label appeared".
@@ -531,21 +534,32 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	}
 
 	nonce := promptguard.NewNonce() // fresh PER PROMPT — not per run, not per process
-	system, user, prompted, budget := labelPrompt(d.Cfg.Language, nonce, core)
+	budget := llm.PromptRows{Pool: d.Backends, Role: backends.RoleDigest, Required: required,
+		WindowFallback: d.WindowFallback}.Budget(promptguard.BudgetClusterLabel)
+	system, user, prompted, rep := labelPrompt(d.Cfg.Language, nonce, core, budget)
 	if user == "" {
-		// Not one title fits the budget beside the rest of the prompt (#733):
+		slog.Warn("topiclabel: label prompt over its budget, no call",
+			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", rep.Dropped,
+			"budget", budget, "error", rep.Err)
+		if _, atCeiling, _, _ := labelPrompt(d.Cfg.Language, nonce, core, promptguard.BudgetClusterLabel); atCeiling != "" {
+			// The core has a prompt at the pipeline's ceiling: the windows of the
+			// rows are the reason, not the core (#745). A failed attempt, as the
+			// call a row refused was: it takes the topic out after maxAttempts
+			// until its core drifts, not at once.
+			st.Failed++
+			d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+			return 0
+		}
+		// Not one title fits the ceiling beside the rest of the prompt (#733):
 		// the same core builds the same prompt, so the topic is quiesced like
 		// an empty core instead of being re-selected every interval.
-		slog.Warn("topiclabel: label prompt over its budget, no call",
-			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", budget.Dropped,
-			"budget", promptguard.BudgetClusterLabel, "error", budget.Err)
 		d.quiesce(ctx, c, st)
 		return 0
 	}
-	if budget.Cut() {
+	if rep.Cut() {
 		slog.Warn("topiclabel: label prompt cut to its budget",
 			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "shown", len(prompted.Titles),
-			"truncated", budget.Truncated, "dropped", budget.Dropped, "budget", promptguard.BudgetClusterLabel)
+			"truncated", rep.Truncated, "dropped", rep.Dropped, "budget", budget)
 	}
 	// The echo gate indexes every sensitive title read, the ones the budget
 	// left out of the prompt included (review of #743): the prompt's top
@@ -573,7 +587,7 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 
 	callCtx, cancel := context.WithTimeout(ctx, callTimeoutOf(d.Cfg))
 	wire := time.Now()
-	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch, budget)
+	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch, rep)
 	took := time.Since(wire)
 	cancel()
 	if err != nil {
@@ -783,9 +797,10 @@ func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, syste
 		BlockIDs:   blockIDs,
 		// Provenance: label_model has to name the model that ANSWERED, not the
 		// one the pool would have picked.
-		OnServed: func(_, model string) { served = model },
-		Archive:  arch,
-		Budget:   budget,
+		OnServed:       func(_, model string) { served = model },
+		Archive:        arch,
+		Budget:         budget,
+		WindowFallback: d.WindowFallback,
 	}.Do(ctx, d.Pool, d.Adm)
 	if err != nil {
 		return "", "", err

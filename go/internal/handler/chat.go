@@ -344,6 +344,7 @@ func (h *ChatHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		HistoryBudgetChars: wc.HistoryBudgetChars,
 		LLMTimeout:         wc.LLMTimeout,
 		Timezone:           tzName(cfg.Query.Timezone),
+		WindowFallback:     cfg.Pool.ExternalNumCtxFallback,
 	}
 	exec := h.turnExecutor(r.Context(), cfg)
 	engine := chat.NewEngine(h.pool, h.provider, exec, engineCfg, h.admitter)

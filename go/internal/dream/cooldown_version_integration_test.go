@@ -116,6 +116,39 @@ func TestDreamCooldownKeepsTheQueueOrder(t *testing.T) {
 	}
 }
 
+// TestDreamCooldownWithoutAWindowCountsNoEvaluation (#745): where no window of
+// the dream rows holds the eval prompt and the pipeline's ceiling does, no
+// evaluation took place and none is counted: the block waits the first step
+// of the back-off curve, is not marked inert, and is evaluated once a row
+// holds it. Booked inert, each such cycle pushed it a step up the curve, and
+// it waited for weeks after the row was there.
+func TestDreamCooldownWithoutAWindowCountsNoEvaluation(t *testing.T) {
+	rig := newLVRig(t)
+	rig.evalSays()
+	window := func(tokens int) {
+		rows := rig.router.Pool.Snapshot()
+		for i := range rows {
+			rows[i].NumCtx = tokens
+		}
+		rig.router.Pool.SeedSnapshotForTest(rows)
+	}
+	window(1024)
+	if c := rig.start().wait(t); !errors.Is(c.err, dream.ErrEvalNoWindow) {
+		t.Fatalf("cycle on 1 024 tokens: %v, want ErrEvalNoWindow", c.err)
+	}
+	if b := rig.booking(t); b.evalCount != 0 || b.inert || b.cooldown < time.Hour || b.cooldown > 24*time.Hour {
+		t.Errorf("the source is booked %+v, want no evaluation, no inert mark, the first step of the curve", b)
+	}
+	rig.exec(t, `UPDATE context_blocks SET dream_cooldown_until = NULL WHERE id = $1`, rig.source)
+	window(393216)
+	if c := rig.start().wait(t); c.err != nil {
+		t.Fatalf("cycle on a large row: %v", c.err)
+	}
+	if b := rig.booking(t); b.evalCount != 1 {
+		t.Errorf("the source is booked %+v, want its first evaluation", b)
+	}
+}
+
 // TestDreamCooldownOfAReplacedTextIsNotBooked: the source's text is replaced
 // while the eval runs. However the cycle ends, its cooldown is about the text
 // it picked: the new text is due at once, without a completed eval to its

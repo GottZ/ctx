@@ -125,7 +125,7 @@ func TestDistillDenseShortChunkIsCutNotDropped(t *testing.T) {
 	m1 := utf8.RuneCountInString(promptguard.Wrap(dvNonce, distillWrapKind, "", attrs(1)...))
 	rule := utf8.RuneCountInString(distillSystemPrompt + promptguard.CanonicalRule())
 	items[0].Text = dvItems(1, promptguard.BudgetDistill-space-rule-2*len("\n\n")-m0-m1)[0].Text
-	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func dcRunOneCall(t *testing.T, items []distillsource.Item) string {
 	s := &Scheduler{backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
 	res := &distillExtractResult{rejects: map[string]int{}, g3: map[string]int{}}
 	tick := distillTick{opts: distillCallOpts{numPredict: 1536, timeout: 5 * time.Second, breakerFailures: 3, breakerCooldown: time.Minute}}
-	s.distillOneCall(context.Background(), tick, items, res, &distillRuneMeter{})
+	s.distillOneCall(context.Background(), tick, items, promptguard.BudgetDistill, res, &distillRuneMeter{})
 	if res.calls != 1 {
 		t.Fatalf("calls = %d, want 1", res.calls)
 	}
@@ -183,7 +183,7 @@ func TestDistillWholeChunkBelowTheFloorIsCountedApart(t *testing.T) {
 	} {
 		items := dvItems(2, 1000)
 		items[1].Text = c.text
-		_, _, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+		_, _, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -230,7 +230,7 @@ func TestDistillChunkBelowTheFloorTakesNoBudget(t *testing.T) {
 	m1 := utf8.RuneCountInString(promptguard.Wrap(dvNonce, distillWrapKind, "", attrs(1)...))
 	rule := utf8.RuneCountInString(distillSystemPrompt + promptguard.CanonicalRule())
 	items[0].Text = dvItems(1, promptguard.BudgetDistill+5-rule-2*len("\n\n")-m0-m1-20)[0].Text
-	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestDistillChunkBelowTheFloorTakesNoBudget(t *testing.T) {
 	drCheckRendered(t, "group over the budget by its short chunk", items, system, user, shown, rep)
 	// The variant's longer system prompt makes the budget bind on the first
 	// chunk; the short one is still counted below the floor, not dropped.
-	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	if vb, ok := builds["source-language"]; !ok || vb.rep.Dropped != 0 || vb.shown.belowFloor != 1 {
 		t.Errorf("variant (built %v): %d dropped %v, %d below the floor; want 0, 1",
 			ok, vb.rep.Dropped, vb.rep.DroppedRefs, vb.shown.belowFloor)
@@ -255,7 +255,7 @@ func TestDistillChunkBelowTheFloorTakesNoBudget(t *testing.T) {
 	for _, space := range []int{20, 40} {
 		items = dvItems(2, 1000)
 		items[0].Text = dvItems(1, promptguard.BudgetDistill-space-rule-2*len("\n\n")-m0-m1)[0].Text
-		_, _, shown, rep, err = distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+		_, _, shown, rep, err = distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,7 +274,7 @@ func TestDistillChunkBelowTheFloorTakesNoBudget(t *testing.T) {
 // instead of blaming the budget, which cut nothing.
 func TestDistillNoChunkLeftNamesWhatLeftThemOut(t *testing.T) {
 	items := dvItems(2, 20)
-	_, _, _, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	_, _, _, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err == nil {
 		t.Fatal("a group of chunks shorter than one quote built a prompt")
 	}

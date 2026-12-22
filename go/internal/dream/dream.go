@@ -480,8 +480,9 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 			// abandoned: it re-dreams later on the curve, and after the cap,
 			// the factor or the budget is raised the next cycle links it
 			// normally.
-			logInertEval(err, block.ID, opts, r)
-			_ = SetDreamCooldown(ctx, pool, block, true /* inert: cap hit twice, or no room */, backoff)
+			// One exception: a prompt only the windows of the rows have no room
+			// for is no statement about the block (ErrEvalNoWindow).
+			bookEvalWithoutAnswer(ctx, pool, block, err, opts, r, backoff)
 			return 0, err
 		} else {
 			slog.Warn("dream: evaluation failed", "block_id", block.ID, "error", err)
@@ -616,9 +617,28 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 // five minutes could change: its answer was cut at the output cap twice
 // (ErrOutputCapHit), or its prompt has no room for a candidate and no call
 // was made (ErrEvalNoRoom, #745). RunDreamCycle books both as a
-// completed-but-inert eval instead of the transient cooldown.
+// completed-but-inert eval instead of the transient cooldown, except where the
+// room is missing in the rows' windows alone (bookEvalWithoutAnswer).
 func evalEndsInert(err error) bool {
 	return errors.Is(err, ErrOutputCapHit) || errors.Is(err, ErrEvalNoRoom)
+}
+
+// bookEvalWithoutAnswer books an evaluation evalEndsInert reports: as a
+// completed-but-inert one, or, where no window of the rows holds its prompt
+// (ErrEvalNoWindow, #745), as none. That block waits the first step of the
+// back-off curve, without a count and without its inert mark, and is
+// evaluated once a row holds it: a missing row must not push a block up the
+// curve, and five minutes would ask about the same prompt all day.
+func bookEvalWithoutAnswer(ctx context.Context, pool *pgxpool.Pool, block *BlockInfo, err error, opts llm.Options, r *Router, bc BackoffConfig) {
+	if !errors.Is(err, ErrEvalNoWindow) {
+		logInertEval(err, block.ID, opts, r)
+		_ = SetDreamCooldown(ctx, pool, block, true /* inert: cap hit twice, or no room */, bc)
+		return
+	}
+	wait := bc.effectiveCooldownHours(0, false)
+	slog.Warn("dream: no dream row's window holds the eval prompt, the block waits and no evaluation is counted",
+		"block_id", block.ID, "wait_hours", wait)
+	_ = SetDreamCooldownMinutes(ctx, pool, block, int(math.Ceil(wait*60)))
 }
 
 // logInertEval is the WARN line of an evaluation evalEndsInert books.

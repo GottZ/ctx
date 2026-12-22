@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // The rerank judge's builder became a pure function for the call archive
@@ -46,7 +48,7 @@ func TestJudgeBuilderIsByteEqualToTheBuilderBeforeTheNonceParameter(t *testing.T
 		t.Fatal(err)
 	}
 	for name, c := range archiveGoldenJudgeCases() {
-		system, user := buildRerankJudgePromptWith(archiveGoldenNonce, c.query, c.docs)
+		system, user := buildRerankJudgePromptWith(archiveGoldenNonce, c.query, c.docs, promptguard.BudgetRerankJudge)
 		for part, got := range map[string]string{"system": system, "user": user} {
 			want, ok := golden["judge-"+name+"."+part]
 			if !ok {

@@ -53,15 +53,15 @@ const GuardStatusArchivedVerdict = "archived_verdict"
 // check it was given on (review B3: after a re-check against another block
 // the old verdict still named its candidate, which the redaction, keyed on
 // the new guard_matched_id, did not judge).
-const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_waits,guard_verdict_window_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
 
 // GuardVerdictWaitKeysSQL are the keys of the wait for the LLM verdict — the
 // counted attempts, the uncounted waits, the pause and its reason — as a
 // text[] literal: a written verdict and guard-resolve retry drop them.
-const GuardVerdictWaitKeysSQL = `'{guard_verdict_attempts,guard_verdict_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+const GuardVerdictWaitKeysSQL = `'{guard_verdict_attempts,guard_verdict_waits,guard_verdict_window_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
 
 // guardVerdictTextKeys is GuardVerdictTextKeysSQL as a list.
-var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_waits", "guard_verdict_retry_at", "guard_verdict_deferred"}
+var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_waits", "guard_verdict_window_waits", "guard_verdict_retry_at", "guard_verdict_deferred"}
 
 // GuardVerdictDeferCodes are the values metadata.guard_verdict_deferred may
 // hold (guard.VerdictDeferReason): why a block still waits for the guard's
@@ -112,6 +112,14 @@ func GuardVerdictAttemptsSQL(m string) string {
 func GuardVerdictWaitsSQL(m string) string {
 	return `(CASE WHEN pg_input_is_valid(` + m + `->>'guard_verdict_waits', 'integer')
 	              THEN (` + m + `->>'guard_verdict_waits')::int ELSE 0 END)`
+}
+
+// GuardVerdictWindowWaitsSQL is how many of the waits of the metadata
+// expression m were for a row whose window holds a pair
+// (guard.AwaitVerdictWindow); 0 for a missing or unreadable value.
+func GuardVerdictWindowWaitsSQL(m string) string {
+	return `(CASE WHEN pg_input_is_valid(` + m + `->>'guard_verdict_window_waits', 'integer')
+	              THEN (` + m + `->>'guard_verdict_window_waits')::int ELSE 0 END)`
 }
 
 // GuardVerdictExhaustedSQL is true when the metadata expression m has used
