@@ -136,16 +136,15 @@ func seedOwnerExclPickCost(t *testing.T, pool *pgxpool.Pool, from, n int) {
 			t.Fatalf("seed S: %v", err)
 		}
 	}
+	var inserts []testdb.Statement
 	for _, sign := range []int{-1, +1} {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO context_blocks (category, title, content, type_name, scope, sensitivity, created_at, updated_at)
+		inserts = append(inserts, testdb.Statement{SQL: `INSERT INTO context_blocks (category, title, content, type_name, scope, sensitivity, created_at, updated_at)
 			 SELECT 'oxq-cost', 'oxq x ' || $1::int || ' ' || i, 'never embedded ' || i, 'oxq-x', 'oxq-a', 'public',
 			        timestamptz '2026-01-01' + $1::int * make_interval(secs => i / 1000.0), now()
 			   FROM generate_series($2::int + 1, $3::int) i`,
-			sign, from/2, n/2); err != nil {
-			t.Fatalf("seed rows (%+d): %v", sign, err)
-		}
+			Args: []any{sign, from / 2, n / 2}})
 	}
+	testdb.ExecSideBySide(t, pool, inserts)
 	if _, err := pool.Exec(ctx, `ANALYZE context_blocks`); err != nil {
 		t.Fatalf("analyze: %v", err)
 	}
