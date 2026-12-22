@@ -45,7 +45,9 @@ func stubEquivProbe(t *testing.T, base, cand []float32) {
 func equivRequest(t *testing.T, bp *backends.Pool, body map[string]any) map[string]any {
 	t.Helper()
 	h := NewManageHandler(nil, nil, nil, bp, nil, nil, nil, nil)
-	h.SetAdmitter(dispatch.New(nil, dispatch.DefaultSettings()))
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close) // its goroutine logs, into whatever a later test captures
+	h.SetAdmitter(d)
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
