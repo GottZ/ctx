@@ -277,8 +277,9 @@ func forgeSeenJSON(seen *ForgeSeen) (any, error) {
 // snapshots: the way out of a forge stamp that went back behind the recorded
 // one (docs/architecture.md, forge sync), whose fetches every pull skipped
 // as older. found=false: blockID names no such mapping (an archived block, a
-// block out of the project's scope — the 404 a resolution gives there;
-// nothing written). Only rows with a stamp or a snapshot to drop are
+// block out of the project's scope, one of a repository the project synced
+// before (setSyncMapsAside) — the 404 a resolution gives there; nothing
+// written). Only rows with a stamp or a snapshot to drop are
 // written — a repeated reset of 100 000 mappings rewrote every row (WAL,
 // dead tuples) to change nothing; n counts the rows it changed. kinds are
 // the entity kinds of the mappings the reset covers, written or not: the
@@ -294,6 +295,7 @@ func ResetForgeStamps(ctx context.Context, tx pgx.Tx, projectID, scope, blockID 
 			SELECT m.entity_kind FROM context_project_sync_map m
 			  JOIN context_blocks b ON b.id = m.block_id
 			 WHERE m.project_id = $1::uuid AND m.block_id = $2::uuid AND b.scope = $3 AND NOT b.is_archived
+			   AND m.entity_kind IN ('issue', 'comment')
 			   FOR NO KEY UPDATE OF m`, projectID, blockID, scope).Scan(&kind)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, 0, nil, nil
@@ -323,6 +325,7 @@ func ResetForgeStamps(ctx context.Context, tx pgx.Tx, projectID, scope, blockID 
 		UPDATE context_project_sync_map
 		   SET forge_updated_at = NULL, metadata = metadata - 'forge_seen'
 		 WHERE project_id = $1::uuid AND ($2::uuid IS NULL OR block_id = $2::uuid)
+		   AND entity_kind IN ('issue', 'comment')
 		   AND (forge_updated_at IS NOT NULL OR metadata ? 'forge_seen')`, projectID, block)
 	if err != nil {
 		return false, 0, nil, fmt.Errorf("store: reset forge stamps: %w", err)

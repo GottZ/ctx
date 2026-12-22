@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -223,6 +225,19 @@ func TestForgeHistoryOfAnotherRepositoryStopsUntilItIsDecided(t *testing.T) {
 		if b := getBlock(t, e.pool, e.proj.Scope, id); b == nil || b.Content != body {
 			t.Errorf("a block of the old repository after the switch: %+v, want it with %q", b, body)
 		}
+	}
+	reset := func(id string) (found bool) {
+		t.Helper()
+		if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) (err error) {
+			found, _, _, err = store.ResetForgeStamps(ctx, tx, e.proj.ID, e.proj.Scope, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if reset(five) || !reset(bOne) {
+		t.Errorf("a stamp reset finds the mapping of the old repository's issue, or not the new one's")
 	}
 	proj := enablePush(e.row(t))
 	push := func(gh *fakeGitHub) {
