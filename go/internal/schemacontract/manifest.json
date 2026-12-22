@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 208,
-    "migration_count": 96,
-    "migration_chain_sha256": "f8007a2ff1f429b7ac03931d46468be575b1fa66b95692af59598d9f64cfc7c6",
+    "migration_max": 209,
+    "migration_count": 97,
+    "migration_chain_sha256": "b9784ec1c76e2b8d266d04e6697eed36c51518e4c292fcc57018c2eeee6481fa",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -298,6 +298,12 @@
           "name": "scope_narrowing",
           "type": "text",
           "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "client_ref",
+          "type": "character varying(64)",
+          "not_null": false,
           "storage": "x"
         }
       ],
@@ -5900,6 +5906,9 @@
     },
     "idx_api_keys_tenant": {
       "def_hash": "e5a7b4183c2749cb398dc25f201a28b633e51d3bcb60d7c6f9f18eac0b252c74"
+    },
+    "idx_api_keys_tenant_label": {
+      "def_hash": "1c6bd6a65a04acdd77a6586ece1bbf60b369865e22850cc8384e47d0576df07f"
     },
     "idx_archived": {
       "def_hash": "e5107da92a083e4725c0737455134ee5dc892089b0e7d5e45053d3c63dbb4d35"
