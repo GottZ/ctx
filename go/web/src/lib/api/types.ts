@@ -2166,6 +2166,8 @@ export interface GatewayRecording {
   process_id: string
   since: string
   held_bytes: number
+  /** Rows and outcomes that wait now, for memory of the recording or for a statement slot (issue #574). */
+  waiting_statements: number
   consumers: GatewayRecordingConsumer[]
 }
 

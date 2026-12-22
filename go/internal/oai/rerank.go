@@ -140,7 +140,7 @@ func Rerank(d Deps, dialect RerankDialect) http.Handler {
 			defer c.close()
 			c.serve()
 		}()
-		rr.endInRoute(w) // a refused request's row inside its in-flight reservation (record.go)
+		rr.endInRoute(w, r) // a refused request's row inside its in-flight reservation (record.go)
 	})
 }
 
@@ -351,7 +351,9 @@ func (c *rerankCall) readBody() ([]byte, bool) {
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
 	case c.client.Err() != nil:
-		// the client went away while sending
+		// The client went away while sending — or the daemon stopped, and a
+		// recording's read with it (cutRead): then the client is still there.
+		c.verdict()
 	default:
 		c.refuse(CodeInvalidJSON, "The request body could not be read.", false)
 	}
@@ -615,14 +617,23 @@ func (c *rerankCall) walk(chain []backends.Backend) {
 		c.refuseParam(unsupportedValue("documents", fmt.Sprintf("at most %d documents per request", c.lim.subBatch)))
 		return
 	}
+	target := newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
 	// A recording consumer's request is held before its first attempt and
 	// before any queue wait (record.go); one that cannot be is not served.
 	if !c.recording.open(c.ctx) {
 		c.endLimit(func(l LimitReservation) { l.Abort() })
-		refuseRecording(c.rec, c.w)
+		// A run that ended while it waited (a revoked key, the shutdown, a
+		// client that left) gets that answer.
+		if ended, _ := c.verdict(); !ended {
+			refuseRecording(c.rec, c.w)
+		}
 		return
 	}
-	stop := c.d.watch(c.ctx, c.cancel, newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin))
+	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, target, c.verdict, c.w, c.r) {
+		c.endLimit(func(l LimitReservation) { l.Abort() })
+		return
+	}
+	stop := c.d.watch(c.ctx, c.cancel, target)
 	defer stop()
 
 	c.logits = make([]float64, n) // booked with the answer (rerankResultBytes)
@@ -1190,7 +1201,7 @@ func (c *rerankCall) record(plan Plan, served *backends.Backend, attempts []llm.
 		usage = llmlog.UsageBackend
 	}
 	request := ""
-	if c.s.BodyLogging == llmlog.BodyLoggingFull || (c.s.BodyLogging == llmlog.BodyLoggingErrors && out.redacted != nil) {
+	if c.recording.logsBodies(c.s.BodyLogging, out.redacted != nil) {
 		// The row's text of the query and the documents is sized, then
 		// booked, then written (the embeddings route's rule).
 		if n := rerankLogSize(c.req); c.ledger.cover(int64(n)) {
