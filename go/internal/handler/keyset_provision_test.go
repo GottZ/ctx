@@ -1,8 +1,8 @@
 package handler
 
 // Achse 02 C-3: the parts of keyset-provision that need no database — the
-// shape of a set (size bounds, one label per key) and the resolution of
-// its scope names to the tenant's full scope names.
+// shape of a set (size bounds, one label per key, the form of replace_ids and
+// client_ref) and the resolution of its scope names to the tenant's full scope names.
 //
 //	go test -short -run 'TestKeyset' ./internal/handler/
 
@@ -33,11 +33,25 @@ func TestKeysetShapeBoundsAndLabels(t *testing.T) {
 		}
 		return out
 	}
+	const id = "0195b0a0-0000-7000-8000-000000000601"
+	one := func(k keysetKeySpec) keysetProvisionSpec {
+		k.Label = "x"
+		return keysetProvisionSpec{Keys: []keysetKeySpec{k}}
+	}
 	for _, tc := range []struct {
 		what string
 		spec keysetProvisionSpec
 		want string // substring of the refusal; "" = accepted
 	}{
+		{"replace_ids", one(keysetKeySpec{ReplaceIDs: []string{id, strings.ToUpper(id)}}), ""},
+		{"replace_ids beside replace_label", one(keysetKeySpec{ReplaceIDs: []string{id}, ReplaceLabel: true}), "not both"},
+		{"an empty list beside replace_label", one(keysetKeySpec{ReplaceIDs: []string{}, ReplaceLabel: true}), ""},
+		{"no id", one(keysetKeySpec{ReplaceIDs: []string{id, "x"}}), "keys[0]: replace_ids[1] is not a key id"},
+		{"an id in another notation", one(keysetKeySpec{ReplaceIDs: []string{"{" + id + "}"}}), "replace_ids[0]"},
+		{"label of 100 characters", keysetProvisionSpec{Keys: []keysetKeySpec{ksSpecKey(strings.Repeat("ü", 100), "a", nil, nil)}}, ""},
+		{"label of 100 characters and a blank", keysetProvisionSpec{Keys: []keysetKeySpec{ksSpecKey(strings.Repeat("x", 100)+" ", "a", nil, nil)}}, "keys[0]: label is longer than 100 characters"},
+		{"client_ref of 64 characters", one(keysetKeySpec{ClientRef: strings.Repeat("ü", 64)}), ""},
+		{"client_ref of 65 characters", one(keysetKeySpec{ClientRef: strings.Repeat("ü", 65)}), "longer than 64 characters"},
 		{"64 keys", keysetProvisionSpec{Keys: keys(64)}, ""},
 		{"65 keys", keysetProvisionSpec{Keys: keys(65)}, "at most 64 keys"},
 		{"64 scopes", keysetProvisionSpec{Scopes: names(64)}, ""},
@@ -58,7 +72,8 @@ func TestKeysetNamesResolveToTheTenantsScopes(t *testing.T) {
 		Scopes: []string{"k", "members"},
 		Keys: []keysetKeySpec{
 			ksSpecKey("m", "members", []string{"k", "acme:main"}, []string{"k"}),
-			{Label: "o", HomeScope: "acme:mods", AllowedScopes: []string{"other:x"}, ScopeNarrowing: auth.ScopeNarrowingRequired, ReplaceLabel: true},
+			{Label: "o", HomeScope: "acme:mods", AllowedScopes: []string{"other:x"}, ScopeNarrowing: auth.ScopeNarrowingRequired, ReplaceLabel: true, ClientRef: "ref"},
+			{Label: "r", HomeScope: "mods", ReplaceIDs: []string{"id-1"}},
 		},
 	}
 	scopes, keys, msg := resolveKeysetNames("acme", spec)
@@ -69,8 +84,9 @@ func TestKeysetNamesResolveToTheTenantsScopes(t *testing.T) {
 		t.Errorf("scopes %s", got)
 	}
 	got := fmt.Sprintf("%+v", keys)
-	want := "[{Label:m HomeScope:acme:members AllowedScopes:[acme:k acme:main] WriteScopes:[acme:k] ScopeNarrowing:required ReplaceLabel:false} " +
-		"{Label:o HomeScope:acme:mods AllowedScopes:[other:x] WriteScopes:[] ScopeNarrowing:required ReplaceLabel:true}]"
+	want := "[{Label:m HomeScope:acme:members AllowedScopes:[acme:k acme:main] WriteScopes:[acme:k] ScopeNarrowing:required ReplaceLabel:false ReplaceIDs:[] ClientRef:} " +
+		"{Label:o HomeScope:acme:mods AllowedScopes:[other:x] WriteScopes:[] ScopeNarrowing:required ReplaceLabel:true ReplaceIDs:[] ClientRef:ref} " +
+		"{Label:r HomeScope:acme:mods AllowedScopes:[] WriteScopes:[] ScopeNarrowing:required ReplaceLabel:false ReplaceIDs:[id-1] ClientRef:}]"
 	if got != want {
 		t.Errorf("keys\n got %s\nwant %s", got, want)
 	}
