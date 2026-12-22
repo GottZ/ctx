@@ -15,6 +15,10 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     plugin writes, the plugin's hooks on real Hermes, the install scan, a Hermes configuration key the
     member-profile allowlist does not classify), ``comfort`` (a failed test of
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
+    A skipped contract test is a finding because it checked nothing on that ref: a skip cannot say whether the ref
+    lacks the case or Hermes renamed what the test looks for. So a contract test does not skip on a ref this run
+    tests where the property it holds can be stated there; it asserts what that Hermes does instead. The contract
+    job of a pull request counts the same way (``hermes-ctx-discord-policy.yml``).
 
 ``issues report.json --repo OWNER/NAME [--run-url URL] [--label L] [--title-prefix T] [--dry-run]``
     One issue per category with a fixed title (``--title-prefix`` in front of it; ``--label`` on every issue
