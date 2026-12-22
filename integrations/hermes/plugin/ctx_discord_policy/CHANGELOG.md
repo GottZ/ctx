@@ -2,6 +2,81 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.9
+
+What was left of #738, the list of points the checks of 4.2.5 to 4.2.8 did not settle. A member of a server reaches none of
+them: each takes someone who can write the member profile's files on the host. Run against Hermes 0.23.2, 1.0.6 to 1.0.8
+and main (HERMES_MAIN_SHA).
+
+### Security
+
+- **Whatever the plugin has Hermes read of a profile's home is looked at first.** Hermes opens its files without looking at
+  what they are, and one that is no regular file keeps the reader waiting. The look of the member-profile check lists
+  `.managed` now (Hermes reads it when it first loads a home's configuration, and whenever it writes it: an apply waited
+  there with the plugin's configuration lock held), and the plugin refuses such a file wherever it has Hermes read or
+  write a profile's configuration without that look: an operators' profile, and the profiles `release` gives back. A
+  contract test records every file Hermes opens for the check, an apply and a release, those it only asks about too.
+- **State Hermes keeps for itself is looked at by its kind.** An entry directly in a member profile's home, or in its
+  `cache/`, `bot-desktop/`, `runtime/` and `state/`, that is a FIFO, a device or a link into `/proc`, `/sys` or `/dev` is a
+  finding, whatever its name, and so is a JSON file there of more than 32 MiB. The plugin opens none of them. What Hermes
+  reads elsewhere is not looked at (README, "What does not work").
+- **What of a YAML document costs its readers more than its length is a finding.** Hermes' loader, its reading of `${...}`
+  references and the check itself took time that grew with the square of some documents. Now they take time in proportion
+  to the length of every document the look passes. Named are a number of more than 64 characters (YAML 1.1 also reads
+  `1:20:30` as one), more than 64 whole numbers of 2^61 - 1 or more in one document, a list or a mapping as a key, a text
+  with more than 64 `${` that nothing closes, and more than 4 MiB of text once the aliases are written out. Measured over
+  about SEARCHED forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
+  number, and a Discord id is far below 2^61. The bot's own `config.yaml` is read as before.
+- A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
+
+### Fixes
+
+- **The choice of a member profile, `plan` and the preview of `/policy` judge a profile as the apply will.** Two cases
+  passed there and were then kept out by the apply. A feature that left Hermes' core and that the profile's Discord row
+  names (`spotify`) counted as repaired by the apply, also where Hermes counts the profile as using it for another reason,
+  such as a login; Hermes is now asked about the home as the apply will leave it. And the choice prepared the file without
+  the plugin's record of what it wrote there before; both prepare it from that record now. While the record
+  (`managed.json`) cannot be read no profile can be chosen, as no apply runs then.
+- **After the member profiles are written, a run says what it did.** An apply writes them before it decides anything else
+  (since 4.2.5). Whatever stops it after that now names the profiles written before; `/policy` → Activate no longer says
+  that the routes are written where a member profile could not be and its routes were left out; Apply configuration names
+  what the run did not do; and a change that was not written is not counted as one.
+- **An error of Hermes' writer is no longer taken as proof that nothing was written.** Where a file cannot be replaced by a
+  rename, Hermes copies the new content over it and can fail after that. The plugin's record gives up what it claims in a
+  file only where the file is byte for byte the one from before, and a server counts as let in where a failed write left
+  the default profile's file changed.
+- `release` gives back every profile it can, names the one it cannot and keeps the record of that one. Such a profile
+  ended the release before, and what had been given back by then was not recorded.
+- **Findings say what is wrong and what helps.** Two keys of one mapping that read as one (`1` and `'1'`) are named as
+  that, without the guess that the plugin is not enabled. A name of the `.env` or `.op.env` that may be allowed comes with
+  its entry (`env:<NAME>` in `member_profile_keys`). Of the copies Hermes keeps of `config.yaml` only the one it can load,
+  the newest good one, is looked at, and the remedy for it is to remove it: an older or broken copy no longer fails a
+  profile, nor counts toward the 4 MiB of YAML, which several applies to a large `config.yaml` could pass (4.2.7).
+- A `${...}` reference's finding no longer hides the finding of another key whose path reads the same (one that holds a
+  quotation mark, and one that holds a dot).
+
+### Correction to 4.2.5
+
+Two of the plugin's own readers of a member profile's file take one with two keys that read as one, as they do for the
+bot's own file: the one that decides whether the profile's answers may stream, and the one that decides whether the history
+tool is registered on Hermes 0.23. The first would open the stream if it read nothing. The check refuses such a profile
+either way.
+
+### Tests
+
+- The search for text a reader takes too long over (`tests/fakes/text_cost.py`, 4.2.8) also uses texts in which every piece
+  is another one: a list in the place of a table in the check for references passed before.
+- `tests/unit/test_look_costs.py` and `tests/contract/test_look_costs.py`: the costly documents, ordinary ones beside them,
+  and with Hermes' own readers that the look leaves none. `test_waiting_reads.py` in both suites; `test_after_first_writes.py`
+  and `test_findings_texts.py` in the unit suite.
+
+### For operators: what you see after the update
+
+As after every update: before the restart, check each member profile with the installed version (`hermes ctx-discord-policy
+check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the gateway, then apply
+once. "Upgrading from 4.2.8" in the README lists what a profile that passed before can fail on; an ordinary profile has
+none of it.
+
 ## 4.2.8
 
 What the plugin does with a text a member or the model wrote takes time that grows with the length of the text and not
@@ -14,19 +89,16 @@ that minute, and a turn runs without the refusal of `pre_llm_call`.
 
 ### Security
 
-- **The answer filter goes over an answer once** (`dsp/turn/answer.py`). It went over the same parts again and again, and
-  the time for some answers grew with the square of their length: up to 43 seconds of CPU for 32 000 characters. Hermes
-  then withheld the answer (nothing left unfiltered) and those of the profile's other members for a minute, and in one
-  of the two cases the whole gateway stood still meanwhile. The same answers take 0.04 to 0.07 seconds now, a million
-  characters up to 1.5. What the filter rewrites is unchanged, byte for byte: 8.9 million generated texts, 6.1 million
-  of them every combination of the parts its patterns look for up to a given length, gave the same answer in 4.2.7 and
-  now, and a test holds the filter to its rule written down plainly.
-- **The check for `@` references no longer hands Hermes' parser a whole text first** (`dsp/policy/hooks.py`). The parser
-  takes more than linear time for some texts, an inlined attachment included; that kept a worker thread of the gateway
-  busy, and in `pre_llm_call` it could outlast Hermes' time limit. The parser is asked about each start of a reference
-  by itself now, and about the whole text only where it finds none that way, so a form of reference only a newer Hermes
-  knows is found as before; where it fails, what looks like a reference counts as one, as before. A little more is held
-  back: a reference kind a plugin registered, inside the value of an `@name:` that none registered.
+- **The answer filter goes over an answer once** (`dsp/turn/answer.py`). It went over the same parts again and again, so
+  a single answer could outlast Hermes' time limit; Hermes then withheld it (nothing left unfiltered) and those of the
+  profile's other members for a minute. What the filter rewrites is unchanged, byte for byte: 8.9 million generated texts,
+  6.1 million of them every combination of the parts its patterns look for up to a given length, gave the same answer in
+  4.2.7 and now, and a test holds the filter to its rule written down plainly.
+- **The check for `@` references asks Hermes' parser about each start of a reference by itself** (`dsp/policy/hooks.py`),
+  and about the whole text only where it finds none that way, so what the check costs no longer depends on what the text
+  consists of. A form of reference only a newer Hermes knows is found as before; where the parser fails, what looks like a
+  reference counts as one, as before. A little more is held back: a reference kind a plugin registered, inside the value
+  of an `@name:` that none registered.
 
 ### Fixes
 

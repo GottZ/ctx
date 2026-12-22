@@ -12,6 +12,7 @@ tab; ``tests/contract/test_reader_parity.py`` repeats each case against Hermes' 
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 
@@ -489,13 +490,24 @@ def test_names_the_op_env_layer_sets_are_checked_like_those_of_env(world):
     assert not restricted.check("members", world.root).ok
 
 
-@pytest.mark.parametrize("where", ["backups/config/config.yaml.good.20261219-101742", "config.yaml.bak"])
-def test_copies_of_config_yaml_hermes_may_load_are_bounded(world, where):
-    """Hermes keeps copies of config.yaml under ``backups/config/`` (older ones beside the file) and loads the newest
-    good one with its YAML loader when the file breaks (``config_backups.load_newest_good_backup``): YAML whatever the
-    suffix, bounded like config.yaml. Red on 4.2.4: no finding."""
+def test_the_copy_of_config_yaml_hermes_can_load_is_bounded_and_no_other_fails_the_profile(world):
+    """Hermes keeps copies of config.yaml under ``backups/config/`` and loads one of them, the newest good one, with its
+    YAML loader when the file breaks (``config_backups.load_newest_good_backup``): bounded like config.yaml, whatever its
+    suffix (red on 4.2.4: no finding). An older good copy, one made for another reason or beside the file it never loads,
+    so none of them fails the profile, and none counts toward what the home may hold (#738, point 4; red on 4.2.8: each
+    was a finding, with a remedy for a file somebody edits)."""
     home = world.home("members")
-    path = home / where
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_BOMB, encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_MANY_VALUES)]
+    copies = home / "backups" / "config"
+    copies.mkdir(parents=True)
+    for path in (copies / "config.yaml.good.20261219-101742", copies / "config.yaml.corrupt.20261231-000000",
+                 copies / "config.yaml.pre-setup.20270101-000000", home / "config.yaml.bak",
+                 home / "config.yaml.good.20270101-000000"):
+        path.write_text(_BOMB, encoding="utf-8")
+    os.mkfifo(copies / "config.yaml.good.20270102-000000")                    # Hermes takes regular files only
+    newest = copies / "config.yaml.good.20261220-101742"
+    newest.write_text("model: {default: m}\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [] and restricted.check("members", world.root).ok
+    newest.write_text(_BOMB, encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(newest, hermes_api.TOO_MANY_VALUES)]
+    text, = restricted.check("members", world.root).problems
+    assert text.endswith("remove it (a copy Hermes keeps of config.yaml and falls back to when that breaks)"), text

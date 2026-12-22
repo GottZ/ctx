@@ -1198,13 +1198,21 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
             if not hermes_api.profile_exists(profile, root):
                 work["files"].pop(profile, None)
                 continue
-            doc = hermes_api.read_config_raw(home)
+            recorded = copy.deepcopy(ledger_mod.file_entry(work, profile))
             entry = ledger_mod.file_entry(work, profile)
-            changes = reconcile(doc, entry, FileWish(profile))
+            try:
+                doc = hermes_api.read_config_raw(home)
+                changes = reconcile(doc, entry, FileWish(profile))
+                if changes and not dry_run:
+                    hermes_api.write_config_raw(home, doc)
+                    report.written.append(profile)
+            except (hermes_api.ConfigNotWritable, ValueError) as exc:      # docpath.Conflict is a ValueError
+                # one profile that cannot be read or written keeps its record, for the next release; the others go on
+                work["files"][profile] = recorded
+                report.problems.append(f"profile {profile!r}: {hermes_api.shown(exc)}; what the plugin wrote there stays, "
+                                       "run release again once that is fixed")
+                continue
             report.changes += changes
-            if changes and not dry_run:
-                hermes_api.write_config_raw(home, doc)
-                report.written.append(profile)
             # the working directory goes after the file that names it
             record = entry.get("workspace")
             if record:

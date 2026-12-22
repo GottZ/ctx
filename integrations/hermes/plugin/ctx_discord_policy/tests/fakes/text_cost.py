@@ -23,8 +23,21 @@ PIECES = ("a", "1", " ", "\n", ".", ":", "/", "\\", "~", "@", "-", ",", "\"", "`
 FRAMES = (("", ""), ("@file:", ""), ("@a:@file:", ""), ("@file:\"", "x"), ("media:", ".a"), ("/", "/"))
 
 
+def numbered(piece: str, *, inside: bool = False) -> Callable[[int], str]:
+    """Texts in which every ``piece`` is another one: its number follows it, or stands before its last character (so
+    ``@a:`` is ``@a0:``, ``@a1:``, ...). What a reader keeps of each piece it finds then grows with the text, and a list it
+    looks each up in costs the square of it."""
+    def shape(length: int) -> str:
+        parts = (f"{piece[:-1]}{n}{piece[-1:]}" if inside else f"{piece}{n}" for n in range(length // len(piece) + 1))
+        return "".join(parts)[:length]
+    return shape
+
+
 def shapes(piece: str) -> Iterator[Callable[[int], str]]:
-    """Texts of a wanted length: ``piece`` repeated, by itself and between what a pattern starts or ends at."""
+    """Texts of a wanted length: ``piece`` repeated, by itself and between what a pattern starts or ends at, and numbered
+    (:func:`numbered`)."""
+    yield numbered(piece)
+    yield numbered(piece, inside=True)
     for before, after in FRAMES:
         def shape(length: int, before=before, after=after) -> str:
             return before + (piece * (length // len(piece) + 1))[:length] + after

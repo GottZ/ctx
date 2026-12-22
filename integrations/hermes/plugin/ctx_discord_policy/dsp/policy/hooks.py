@@ -224,18 +224,18 @@ def check_inputs(name: str, root: Any) -> Any:
 def member_profile_ok(name: str, root: Any) -> bool:
     """A member profile (the policy names it, or the running gateway still routes members there until it
     restarts: ``manage.serves_members``) whose check passes now, with the operator's ``member_profile_keys``.
-    The result is reused while :func:`check_inputs` is unchanged, for at most :data:`CHECK_TTL` seconds: a change of
-    the profile is seen by the next message."""
-    now = time.monotonic()
+    The result is reused while :func:`check_inputs` is unchanged, for at most :data:`CHECK_TTL` seconds from when the check
+    was done: a change of the profile is seen by the next message, one made while the check ran too (the inputs are
+    signed before it), and a check that takes longer than that is reused all the same, not run anew for every message."""
     inputs = check_inputs(name, root)
     cached = _CHECKS.get(name)
-    if cached is not None and now - cached[0] < CHECK_TTL and cached[1] == inputs:
+    if cached is not None and time.monotonic() - cached[0] < CHECK_TTL and cached[1] == inputs:
         return cached[2]
     ok = manage.serves_members(name, root) and manage.check_member_profile(name, root).ok
     if not ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
                        name)
-    _CHECKS[name] = (now, inputs, ok)
+    _CHECKS[name] = (time.monotonic(), inputs, ok)
     return ok
 
 

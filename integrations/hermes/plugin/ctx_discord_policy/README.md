@@ -155,7 +155,7 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
   `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
 - **every file of its home that the check has Hermes read is a regular file, and the home is one Hermes reads in
-  bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `auth.json`, `auth.lock`, `gateway.json`,
+  bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `.managed`, `auth.json`, `auth.lock`, `gateway.json`,
   `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under `skills/`): Hermes opens them without looking at what they
   are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
   walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
@@ -166,12 +166,17 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `skills/`, a file Hermes reads whole that is larger than 1 MiB, a link from one into `/proc`, `/sys` or `/dev`, such
   files over 32 MiB together, and YAML
   (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter, and the YAML Hermes reads in every routed turn:
-  each YAML file at the top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, and Hermes' copies
-  of `config.yaml` under `backups/config/`) nested more than 100 deep or whose aliases
-  expand to more than 100 000 values are findings too (a real profile holds a few hundred entries and values), as
+  each YAML file at the top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, and the one copy of
+  `config.yaml` under `backups/config/` Hermes can fall back to, the newest good one) nested more than 100 deep or whose
+  aliases expand to more than 100 000 values or 4 MiB of text are findings too (a real profile holds a few hundred entries
+  and values), and so is what would cost a reader of the document more than its length: a number of more than 64
+  characters (text in quotes is none), more than 64 whole numbers of 2^61 - 1 or more, a list or a mapping as a key, a
+  text with more than 64 `${` that nothing closes; each as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
-  mark (Hermes' readers drop different numbers of them and read it two ways). The
+  mark (Hermes' readers drop different numbers of them and read it two ways). State Hermes keeps for itself directly in the
+  home, in `cache/`, `bot-desktop/`, `runtime/` and `state/` is looked at by its kind only: a FIFO, a device, a link into
+  `/proc`, `/sys` or `/dev` there is a finding whatever its name, and a JSON file of more than 32 MiB. The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. An Apply, `plan` and the choice of a
   profile look at `config.yaml` as it would be written, the plugin's own entries in it: a file they would push over one
@@ -577,8 +582,10 @@ these turns on every Hermes, for the releases before.
   text) counts as checked for up to 10 seconds at run time (`CHECK_TTL`, "When it runs").
 - **`pre_llm_call` has a time limit in Hermes** (read on Hermes 0.23.2 and main): Hermes waits at most
   `plugins.hook_callback_timeout` (30 seconds by default) for a callback of that hook, runs the turn without its
-  answer when it takes longer, and then skips that callback for 60 seconds, so a refusal there falls away. The
-  plugin's checks in that hook take far less than a second; keep that setting well above one.
+  answer when it takes longer, and then skips that callback for 60 seconds, so a refusal there falls away. What the
+  plugin does in that hook grows with the length of the text and stays below a second but for texts near a million
+  characters (up to 1.3 seconds of CPU there), beside a check of the member profile where one is due ("When it runs");
+  keep that setting well above it.
 
 ## Before you start
 
@@ -704,6 +711,26 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.8
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. An ordinary member profile that passed under 4.2.8 passes; one fails only where
+
+1. one of its YAML files (`config.yaml`, a manifest under `plugins/`, a skill's frontmatter, a file at the top of its home
+   or in `status_phrases/`, `locales/`, `skins/` or `proxy/`, the newest good copy under `backups/config/`) holds a number of
+   more than 64 characters (put it in quotes if it is text), more than 64 whole numbers of 2^61 - 1 or more, a list or a
+   mapping as a key, a text with more than 64 `${` that nothing closes, or aliases that make more than 4 MiB of text;
+2. its `.managed`, or an entry directly in its home, in `cache/`, `bot-desktop/`, `runtime/` or `state/`, is a FIFO, a
+   device or a link into `/proc`, `/sys` or `/dev`, or a JSON file there holds more than 32 MiB: remove it (Hermes writes
+   its caches again).
+
+The choice of a profile and `plan` also name a feature that left Hermes' core where the profile uses it for another reason
+than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for an old or
+broken copy under `backups/config/` passes now.
+
 ## Upgrading from 4.2.6
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
@@ -738,11 +765,9 @@ after every update. A member profile that passed under 4.2.6 fails only where
    files together with the rest of its home): make the file smaller.
 
 The last one is about the file itself. The good copy an apply has Hermes make of the file after the write
-(`backups/config/` of that profile) is not counted before it, but it is part of the home's 4 MiB of YAML (since 4.2.5).
-With a `config.yaml` of about 700 KB or more (less where the home holds other copies or much other YAML), several
-applies that change it can take the profile over that bound, and the next check then refuses the profile. Remove older
-copies there in that case (keep the newest `config.yaml.good.*`: Hermes falls back to it when the file breaks), run
-`check-profile` again, and apply.
+(`backups/config/` of that profile) is part of the home's 4 MiB of YAML, once: from 4.2.9 on only the newest one counts,
+which is as large as the file. Under 4.2.7 and 4.2.8 every copy there counted, and several applies that changed a
+`config.yaml` of about 700 KB or more could take the profile over that bound.
 
 ## Upgrading from 4.2.5
 
@@ -1111,7 +1136,9 @@ the plugin").
   `gateway.json`, the entries of its `hooks/`, `plugins/` and `skill-bundles/` folders (bundle names) and of its
   working directory, Hermes' install records in its `plugins/` folder and the plugin's own copy there (its
   `plugin.yaml`), its skills (Hermes' skill finder), and the YAML Hermes reads in a member's turn (the files at the top
-  of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, parsed for their shape only, never kept); Hermes' shipped plugin catalog (`plugin-catalog/<name>.yaml`
+  of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, parsed for their shape only, never kept), and
+  what kind of entry, and for JSON what size, Hermes' own state is directly in its home, `cache/`, `bot-desktop/`, `runtime/`
+  and `state/` (listed, never opened); Hermes' shipped plugin catalog (`plugin-catalog/<name>.yaml`
   of the running Hermes, as files) for the default platform plugins; the toolsets Hermes knows (below); Hermes' own
   classification of keys and `.env` names
   (`DEFAULT_CONFIG`, `OPTIONAL_ENV_VARS`, `TERMINAL_CONFIG_ENV_MAP`, the platform names), Hermes' parser of `@`
@@ -1178,6 +1205,8 @@ the plugin").
   schema migration a copy `policy.json.bak-<schema>-<time>`; while an apply, or the
   choice of a profile, looks at a `config.yaml` of more than about 130 KB as it would be written, a copy of that file in a
   folder `as-written-…`, readable by you alone and removed right after (one a killed process leaves goes with the next);
+  such a folder too, with that file and links to the other entries of the profile's home, while Hermes is asked whether the
+  profile would still use a feature that left its core once the plugin's Discord row stands in it;
   a file that cannot be used is kept as
   `policy.json.corrupt-<hash>`) and its lock file `policy.json.lock`, `managed.json` (what the plugin wrote into
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
@@ -1235,6 +1264,14 @@ the plugin").
   cannot be written does not hold a pause or removal up.
 - **`plugins.isolation: host`**: no `/policy`, no CLI, and no check that takes members out when a member profile
   loses the plugin ("Before you start").
+- **What only Hermes reads of a member profile's home.** The check looks at every file it has Hermes read, and at Hermes'
+  own state by its kind ("The member-profile check"). What Hermes reads elsewhere there (its sessions and logs), a lock
+  another process keeps, what a `.env` grows to when Hermes fills in its references, and what Hermes reads of a served
+  profile while the gateway starts, before it asks any plugin (`SOUL.md` among it), can still keep that profile's turns, or
+  the gateway, waiting. It takes someone who can write that home, who can change the plugin's copy there as well; a member
+  cannot. Where a gateway does not come up, `hermes ctx-discord-policy check-profile <profile>` names what the check would
+  find in a member profile. A `SOUL.md` that is a link to a regular file elsewhere is read as Hermes reads it, on purpose:
+  its text is part of members' system prompt.
 - **The settings page** shows servers, member profiles and what is pending, edits the plugin's settings and
   each server's plain settings, and records the choice of profiles in the policy store (an operator applies it);
   activation, Finish, pause, member role and channels are in `/policy` and on the CLI.

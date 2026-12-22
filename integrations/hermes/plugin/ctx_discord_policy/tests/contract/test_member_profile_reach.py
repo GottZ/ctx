@@ -983,13 +983,52 @@ def test_red_an_apply_repairs_a_left_core_toolset_in_the_discord_row_and_asks_he
     from dsp.managed import restricted
 
     finding = restricted.left_core_problems(home)
-    assert len(finding) == 1 and finding[0].endswith(
+    assert len(finding) == 1, finding
+    admitted, why = _apply_members(root)
+    assert admitted and not why, why                       # what #730 is about: 4.2.4 refuses here, before any wording
+    assert finding[0].endswith(
         "its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there first and "
         "asks Hermes again before it lets members in"), finding
-    admitted, why = _apply_members(root)
-    assert admitted and not why, why
     assert "spotify" not in (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"]  # written
     assert _hermes_installs(home, tmp_path, monkeypatch) == set()
+
+
+@pytest.mark.parametrize("login", [False, True], ids=["the row alone", "and a login"])
+def test_red_the_choice_of_a_member_profile_judges_the_discord_row_as_the_apply_will(hermes, tmp_path, monkeypatch, login):
+    """#738, point 3: Hermes counts a profile as using Spotify for the toolset in its Discord row, which an apply
+    replaces, and for a login in its ``auth.json``, which stays. The choice of the profile asks Hermes about the home as
+    the apply will write it, so it passes with the row alone and fails with the login, as the apply does. Red on 4.2.8:
+    the profile with the login passed, and the apply kept its server out."""
+    from contract.test_member_profile import _provision, _root
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from dsp.managed import restricted
+
+    if "spotify" not in _rows():
+        pytest.skip("Spotify has not left this Hermes' core")
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        doc.setdefault("platform_toolsets", {}).update(discord=["spotify"])
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+    if login:
+        (home / "auth.json").write_text(json.dumps({"providers": {"spotify": {"access_token": "t"}}}), encoding="utf-8")
+    before = (home / "config.yaml").read_bytes()
+    chosen = restricted.check("fresh", root, prepared=True)
+    assert (home / "config.yaml").read_bytes() == before
+    admitted, why = _apply_members(root)
+    assert bool(admitted) is not login, why
+    assert chosen.ok is not login, chosen.problems
+    if login:
+        assert len(chosen.problems) == 1 and "'spotify' plugin" in chosen.problems[0], chosen.problems
 
 
 WHOLE_CHECK_STALLS = [".env", "auth.json", "skills/notes/SKILL.md"]
@@ -1050,15 +1089,25 @@ def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_i
         _forget_plugin_modules()
 
 
-def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(hermes, tmp_path, monkeypatch):
+def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_at_first(hermes, tmp_path, monkeypatch):
     """Every file of the member profile's home opened with a blocking open while the check runs, as it is and as it
-    would be prepared (recorded by an audit hook, in a home that has each file Hermes reads, a skill among them), is
+    would be prepared, and while an apply writes the profile and a release gives it back (recorded by an audit hook, in a
+    home that has each file Hermes reads, a skill among them), is
     one the check looks at first (``hermes_api.home_paths``); the plugin's own reads that cannot wait
-    (``read_small``: ``O_NONBLOCK``) are left out. A file a later Hermes opens in addition fails this."""
+    (``read_small``: ``O_NONBLOCK``) are left out. Hermes asks about some files before it opens them (``exists()``), so a
+    candidate is put at every place asked about where nothing is, and everything runs once more. A file a later Hermes
+    opens in addition fails this. Red on 4.2.8: ``.managed``."""
     import sys
+    from contextlib import suppress
+    from pathlib import PurePosixPath
 
+    from contract.test_without_plugin import GUILD, MEMBER_ROLE, OP
     from dsp import hermes_api
-    from dsp.managed import restricted
+    from dsp.capabilities import Capabilities
+    from dsp.managed import restricted, withdraw
+    from dsp.managed.apply import Refused, apply, release_profiles
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
 
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
@@ -1074,6 +1123,7 @@ def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(
         (home / name).parent.mkdir(parents=True, exist_ok=True)
         (home / name).write_text(text, encoding="utf-8")
     opened: list[str] = []
+    asked: set[str] = set()
     recording = [False]
 
     def hook(event, args):
@@ -1082,18 +1132,48 @@ def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(
             if not flags & getattr(os, "O_NONBLOCK", 0):
                 opened.append(os.fsdecode(args[0]))
     sys.addaudithook(hook)
-    recording[0] = True
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):                 # what ``Path.exists`` and ``os.path.exists`` ask
+        if recording[0] and isinstance(path, (str, os.PathLike)) and Path(path).is_relative_to(home):
+            asked.add(str(Path(path).relative_to(home)))
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(os, "stat", stat)
+    server = Server(GUILD, "active", "members", member_roles=(MEMBER_ROLE,), conversation_channels=())
+    wanted = Desired(operators=(OP,), general_profile="members", caps=Capabilities(), servers=(server,))
+    nothing = Desired(operators=(OP,), general_profile=None, caps=Capabilities())
     try:
-        restricted.check("members", w.root)
-        restricted.check("members", w.root, prepared=True)
+        for number in range(2):
+            _edit_member_config(w, lambda doc: doc.setdefault("memory", {}).update(memory_enabled=True))
+            # three gateways, each started well after the write before it
+            starts = [GatewayStart(3 * number + nth, time.time() + 3600 * (3 * number + nth), ("default", "members"))
+                      for nth in (1, 2, 3)]
+            recording[0] = True
+            restricted.check("members", w.root)
+            restricted.check("members", w.root, prepared=True)
+            withdraw.lost_second_line("members", w.root)
+            with suppress(Refused):          # this home fails its check; the member profile is written before that
+                apply(wanted, root=w.root, start=starts[0])
+            assert hermes_api.read_config_plain(home)["memory"]["memory_enabled"] is False
+            apply(nothing, root=w.root, start=starts[1])
+            assert release_profiles(root=w.root, start=starts[2]).written == ["members"]
+            recording[0] = False
+            folders = {str(above) for where in asked for above in PurePosixPath(where).parents}
+            for where in sorted(asked - folders):
+                if PurePosixPath(where).parts[0] in ("plugins", "skills", "hooks", "skill-bundles", "ctx_discord_policy",
+                                                     "backups") or os.path.lexists(home / where):
+                    continue                 # folders the check lists, or whose content fails it whatever it is
+                (home / where).parent.mkdir(parents=True, exist_ok=True)
+                (home / where).write_text("{}", encoding="utf-8")
     finally:
         recording[0] = False
         _forget_plugin_modules()
     # Hermes 0.23.2 writes a good copy of config.yaml as it parses it (backups/config/config.yaml.good.<second>): a new
     # file named by the second it is made, not one of the home's files the check could look at first
     inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)
-                     and not Path(p).relative_to(home).parts[0] == "backups"})
+                     and Path(p).relative_to(home).parts[0] not in ("backups", "plugins", "ctx_discord_policy")
+                     and not (Path(p).parent == home and Path(p).name.endswith(".tmp"))})      # a new file of a write
     looked_at = {str(p.relative_to(home)) for p in hermes_api.home_paths(home)}
     hermes.write_report("whole-check-opened", {"opened": inside, "looked_at": sorted(looked_at)})
-    assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
+    assert {".env", "auth.json", ".managed", "skills/notes/SKILL.md"} <= set(inside), inside   # the hook saw Hermes read
     assert set(inside) <= looked_at, sorted(set(inside) - looked_at)

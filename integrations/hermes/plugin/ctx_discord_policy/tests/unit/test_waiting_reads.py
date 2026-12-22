@@ -1,0 +1,137 @@
+"""What the plugin reads of a profile's home, or has Hermes read, is looked at before anything opens it (#738, point 1).
+
+Hermes opens its files without looking at what they are: a FIFO without a writer holds the caller, a device is read
+without end. The look at a member profile's home names such a file at the places the check has Hermes open; what the plugin
+reads outside that look (an operators' profile, the profiles ``release`` gives back) is refused where it is read; and what
+only Hermes reads, state of its own, is named by its kind.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+
+import pytest
+from unit.test_manage import BOT, GUILD, OP, ROLE, roles, world  # noqa: F401  (fixture)
+from unit.test_member_home_bounds import _in_time
+
+from dsp import hermes_api, manage
+from dsp.managed import ledger, restricted
+
+# Hermes' own state in a profile's home: what the independent check of #737 found a turn waiting on, what Hermes reads as
+# it dispatches a message, and a name no release has.
+STATE = ["models_dev_cache.json", "cache/prompt_cache_routes.json", "cache/local_endpoint_probes.json",
+         "cache/image_token_costs.json", "cache/tool_discovery_cache.json", "bot-desktop/lease.json",
+         "runtime/active_sessions.json", "state/rich_sent_index.json", "cache/something-new", "something-new"]
+
+
+def _spoil(path, how):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if how == "a FIFO":
+        os.mkfifo(path)
+    else:
+        path.symlink_to({"a character device": "/dev/zero", hermes_api.VIRTUAL: "/proc/self/status"}[how])
+
+
+@pytest.mark.parametrize("how", ["a FIFO", "a character device", "a link into /proc, /sys or /dev"])
+@pytest.mark.parametrize("name", [*STATE, ".managed", "SOUL.md"])
+def test_a_file_hermes_would_wait_on_fails_the_member_profile_at_once(world, name, how):
+    """Red on 4.2.8 but for ``SOUL.md``: the check passed, and the member's turn waited."""
+    path = world.home("members") / name
+    _spoil(path, how)
+    result = _in_time(lambda: restricted.check("members", world.root), 30)
+    assert len(result.problems) == 1 and result.problems[0].startswith(f"{path} is {how}"), result.problems
+
+
+@pytest.mark.parametrize("name", STATE)
+def test_state_of_hermes_as_it_really_is_fails_nothing(world, name):
+    """A file, also a large one, a link to one, a folder, a socket Hermes listens on, and many entries: no finding."""
+    home = world.home("members")
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as out:
+        out.truncate(20 << 20)                                                  # the plugin catalog has 7 MB
+    assert hermes_api.home_unreadable(home) == []
+    path.rename(home.parent / "elsewhere")
+    path.symlink_to(home.parent / "elsewhere")
+    assert hermes_api.home_unreadable(home) == []
+    path.unlink()
+    path.mkdir()
+    (path.parent / "gone").symlink_to("nowhere")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_socket_and_a_busy_state_folder_are_no_finding(world, monkeypatch):
+    home = world.home("members")
+    monkeypatch.chdir(home)                                                     # a socket's path is short
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind("gateway.sock")
+        assert hermes_api.home_unreadable(home) == []
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 200)
+    (home / "cache").mkdir()
+    for n in range(300):
+        (home / "cache" / f"f{n}").touch()
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_json_hermes_could_not_hold_is_named_and_other_large_files_are_not(world):
+    home = world.home("members")
+    for name in ("state.db", "cache/thumbs.bin", "cache/routes.json"):
+        (home / name).parent.mkdir(exist_ok=True)
+        with open(home / name, "wb") as out:                                    # sparse: no disk
+            out.truncate(hermes_api.HOME_READ_BYTES + 1)
+    assert hermes_api.home_unreadable(home) == [(home / "cache" / "routes.json", hermes_api.TOO_MUCH)]
+
+
+@pytest.mark.parametrize("name", ["config.yaml", ".managed"])
+def test_a_configuration_hermes_would_wait_on_is_refused_where_it_is_read_and_written(tmp_path, name):
+    """The one reader and the one writer of a profile's configuration, for every caller. Without Hermes here: refused
+    before Hermes is needed; the contract suite shows Hermes waiting. Red on 4.2.8: no refusal."""
+    for how in ("a FIFO", "a character device", hermes_api.VIRTUAL):
+        home = tmp_path / how.replace(" ", "-").replace("/", "")
+        _spoil(home / name, how)
+        with pytest.raises(hermes_api.ConfigNotWritable, match="Hermes would wait on it"):
+            _in_time(lambda home=home: hermes_api.read_config_raw(home), 30)
+    hermes_api._refuse_what_waits(tmp_path / "nothing-there")
+
+
+def test_an_operators_profile_that_cannot_be_read_keeps_its_servers_out_and_the_run_goes_on(world, monkeypatch):
+    """The look is for member profiles; an operators' profile is refused by the reader, and the apply names it."""
+    manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+    world.make_profile("owner", {"model": {"default": "m"}})
+    real = hermes_api.read_config_raw
+
+    def read(home):
+        hermes_api._refuse_what_waits(home)                # the fake world has its own reader; this is Hermes' door
+        return real(home)
+    monkeypatch.setattr(hermes_api, "read_config_raw", read)
+    (world.home("owner") / "config.yaml").unlink()
+    os.mkfifo(world.home("owner") / "config.yaml")
+    report = _in_time(lambda: manage.set_profiles(BOT, GUILD, by=OP, operators="owner", root=world.root), 30)
+    assert any("profile 'owner'" in p and "is a FIFO" in p for p in report.problems), report.problems
+
+
+def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_others(world, monkeypatch):
+    """One profile whose file cannot be read ended the release, and what it had given back before was not recorded. Red on
+    4.2.8: the error ended it."""
+    manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+    from fakes.managed_world import member_profile_config
+    world.make_profile("another", member_profile_config())
+    manage.set_general_profile(BOT, "another", by=OP, root=world.root)
+    world.restart()
+    manage.uninstall(BOT, by=OP, root=world.root, force=True)
+    world.restart()
+    real = hermes_api.read_config_raw
+
+    def read(home):
+        if home == world.home("another"):
+            raise hermes_api.ConfigNotWritable(f"{home}/config.yaml is a FIFO, not a regular file")
+        return real(home)
+    monkeypatch.setattr(hermes_api, "read_config_raw", read)
+    report = manage.release(root=world.root)
+    assert report.written == ["members"], report.lines()
+    assert len(report.problems) == 1 and "profile 'another'" in report.problems[0] and "is a FIFO" in report.problems[0]
+    files = ledger.load(hermes_api.plugin_data_dir(world.root))["files"]
+    assert "another" in files and "members" not in files, files
+    monkeypatch.setattr(hermes_api, "read_config_raw", real)
+    assert manage.release(root=world.root).written == ["another"]

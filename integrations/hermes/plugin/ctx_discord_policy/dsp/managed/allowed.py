@@ -1345,7 +1345,7 @@ def env_finding(name: str, value: str, context: EnvContext, unlocked: Iterable[s
     if any(str(e).strip() == path for e in unlocked):
         return None
     return Finding(path, UNCLASSIFIED, f"its .env sets {name}, which is not on the list of names a member "
-                                       "profile's .env may carry")
+                                       f"profile's .env may carry; you may allow it (member_profile_keys: {path})")
 
 
 def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(),

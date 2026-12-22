@@ -375,12 +375,22 @@ def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[
         return ProfileCheck(name, ("the default profile is where unrouted messages and the operators run; it "
                                    "cannot be a member profile",))
     if config is None:
-        return ProfileCheck(name, ("its config.yaml is missing or cannot be read: Hermes would run members' turns "
-                                   "with the platform's default tools",))
+        return ProfileCheck(name, (_unread_text(home),))
     off = toolsets_to_disable(home, config) if toolsets_off is _COMPUTE else toolsets_off
     found = tuple(allowed.findings(config, context=context(home, platform_plugins, toolsets_off=off),
                                    unlocked=unlocked))
     return ProfileCheck(name, tuple(f.text for f in found), found)
+
+
+def _unread_text(home: Optional[Path]) -> str:
+    """The finding for a member profile whose ``config.yaml`` the check has no plain data of, with the cause where the
+    file is there (``hermes_api.config_read_problem``)."""
+    why = hermes_api.config_read_problem(home) if home is not None else None
+    if why in (None, hermes_api.MISSING_CONFIG):
+        return ("its config.yaml is missing or cannot be read: Hermes would run members' turns with the platform's "
+                "default tools")
+    return (f"its config.yaml cannot be read as the check reads it ({why}), so what members' turns would get cannot be "
+            "known: where Hermes cannot read it either, it runs them with the platform's default tools")
 
 
 def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (),
@@ -456,6 +466,13 @@ def prepared_blocked(home: Path, document: dict[str, Any]) -> list[str]:
             for path, what in hermes_api.prepared_unreadable(home, document)]
 
 
+def _remedy(path: Path, remedy: str) -> str:
+    """``remedy``, or for the copy of ``config.yaml`` Hermes keeps (``hermes_api.CONFIG_COPIES``), which nobody edits, to
+    remove it."""
+    copy_of_hermes = path.name.startswith(hermes_api.GOOD_COPY) and path.parent.parts[-2:] == ("backups", "config")
+    return "remove it (a copy Hermes keeps of config.yaml and falls back to when that breaks)" if copy_of_hermes else remedy
+
+
 def _blocked_text(path: Path, what: str, reading: str) -> str:
     """The finding for what keeps the check from asking Hermes about the home (``hermes_api.home_unreadable``: a file
     Hermes would open that is no regular file or too large, a home beyond what the check walks, a config.yaml that
@@ -483,11 +500,12 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
                 "checked; remove the link")
     if what == hermes_api.TOO_LARGE:
         return (f"{shown} is larger than {hermes_api.SMALL_FILE_LIMIT} bytes: Hermes reads it whole when it reads the "
-                f"profile's home{reading}, so the profile cannot be checked; make it smaller or remove it")
+                f"profile's home{reading}, so the profile cannot be checked; "
+                + _remedy(path, "make it smaller or remove it"))
     if what == hermes_api.VIRTUAL:
         return (f"{shown} is {what}: what looks like a regular file there can be read without end or wait for a "
                 f"writer, and Hermes reads it whole when it reads the profile's home{reading}, so the profile cannot be "
-                "checked; make it a regular file or remove it")
+                "checked; " + _remedy(path, "make it a regular file or remove it"))
     if what == hermes_api.TOO_MUCH:
         return (f"{shown} is where the files Hermes reads whole pass {hermes_api.HOME_READ_BYTES} bytes together, or "
                 f"their YAML {hermes_api.HOME_YAML_BYTES} bytes: Hermes reads them when it reads the profile's "
@@ -495,17 +513,37 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
     if what == hermes_api.TOO_NESTED:
         return (f"{shown} holds YAML nested more than {hermes_api.HOME_YAML_DEPTH} deep: Hermes' YAML loader, written "
                 f"in C, ends the whole process on such a document on Python 3.11 to 3.13 when it reads the profile's "
-                f"home{reading}, so the profile cannot be checked; write it flatter")
+                f"home{reading}, so the profile cannot be checked; " + _remedy(path, "write it flatter"))
     if what == hermes_api.TOO_MANY_VALUES:
         return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
                 f"alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
-                "profile cannot be checked; write it without such aliases")
+                "profile cannot be checked; " + _remedy(path, "write it without such aliases"))
+    if what == hermes_api.TOO_MUCH_TEXT:
+        return (f"{shown} holds more than {hermes_api.HOME_TEXT} characters of text once its YAML aliases are expanded: "
+                f"Hermes writes each one out when it reads the file{reading}, so the profile cannot be checked; "
+                + _remedy(path, "write it without such aliases"))
+    if what in _COSTLY_TEXT:
+        return (f"{shown} holds {_COSTLY_TEXT[what][0]}: reading it takes Hermes, and the check, time that grows with the "
+                f"square of its length{reading}, so the profile cannot be checked; "
+                + _remedy(path, _COSTLY_TEXT[what][1]))
     if what == hermes_api.TWO_WAYS:
         return (f"{shown} starts with more than one byte order mark: Hermes' readers drop one, two or none of them and "
                 f"read the file two ways when they read the profile's home{reading}, so the profile cannot be checked; "
-                "save it as UTF-8 with one byte order mark at most")
+                + _remedy(path, "save it as UTF-8 with one byte order mark at most"))
     return (f"{shown} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
             "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
+
+
+# What of a YAML document costs its readers more than its length, and the remedy (``hermes_api._costly``).
+_COSTLY_TEXT = {
+    hermes_api.LONG_NUMBER: (f"a number of more than {hermes_api.HOME_NUMBER} characters (YAML also reads 1:20:30 as one)",
+                             "put it in quotes if it is text, else write it shorter"),
+    hermes_api.BIG_NUMBERS: (f"more than {hermes_api.HOME_BIG_NUMBERS} whole numbers of {hermes_api._SAME_HASH} or more",
+                             "put them in quotes if they are ids, else take them out"),
+    hermes_api.KEY_NOT_ONE_VALUE: ("a mapping with a list or a mapping as a key", "write each key as one text"),
+    hermes_api.OPEN_REFS: (f"a text with more than {hermes_api.HOME_OPEN_REFS} '${{' that no '}}' closes",
+                           "close them, or write the text without them"),
+}
 
 
 LOADED_NOTE = (" (in the configuration as Hermes loads it: the administrator's managed overlay or an expanded ${...} "
@@ -605,8 +643,8 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     ``config`` is the file as it is about to be written, and Hermes' resolver is asked about it (in memory) instead
     of the file on disk, which still holds the old one: the configuration manager lets members in, and writes routes,
     only into a profile Hermes resolves narrowly as it will be written; ``workspace_pending``: a missing working
-    directory is about to be created; ``row_replaced``: whether the profile can be chosen at all (``check(prepared=
-    True)``), where its Discord row on disk is about to be replaced by the plugin's (:func:`left_core_problems`)."""
+    directory is about to be created; ``row_replaced``: ``config`` is a file an apply writes, which takes the place of the
+    Discord row on disk (:func:`left_core_problems`)."""
     problems = _folder_problems(home, config) + _cron_problems(home) + _gateway_json_problems(home)
     state, why = workspace.inspect(home)
     if state == workspace.BAD:
@@ -618,7 +656,8 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
         problems += _skill_problems(home, config)
     if name != "default":
         found, unknown = _left_core_installs(home)
-        problems += second_line_problems(home, config) + (unknown or _left_core_texts(home, found, row_replaced))
+        problems += second_line_problems(home, config) \
+            + (unknown or _left_core_texts(home, found, config if row_replaced else None))
         problems += model_provider_problems(home, config, installs={plugin for plugin, _label in found})
     written = pending and config is not None
     try:
@@ -648,7 +687,7 @@ LEFT_CORE_HINTS = {
 }
 
 
-def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
+def left_core_problems(home: Path, *, as_written: Optional[dict[str, Any]] = None) -> list[str]:
     """A feature that left Hermes' core whose catalog plugin Hermes would install into the member profile by itself
     (:func:`hermes_api.left_core_installs`): Hermes counts the profile as using it (its own reading of the home's
     config.yaml, .env, auth.json and files), and its records in the home's config.yaml do not rule the install out (the
@@ -665,10 +704,13 @@ def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
 
     A feature the profile's own ``platform_toolsets.discord`` names (:func:`_discord_row_left_core`) is one an apply
     takes out: it writes the plugin's list there before it decides anything, then asks Hermes again about the home as
-    written, and only that check lets members in (#730). With ``row_replaced`` (whether the profile can be chosen for
-    members at all) such a feature is no finding; every other check, ``plan`` included, names it."""
+    written, and only that check lets members in (#730). ``as_written``: the file an apply is about to write (plain data;
+    the choice of a member profile, ``plan``, the preview of ``/policy``): such a feature is a finding exactly where
+    Hermes would still name it then (``hermes_api.left_core_installs_as_written``), for another reason than the row. It
+    was none at all there before, so the choice and the plan passed a profile the apply then kept out (#738). Where Hermes
+    cannot be asked that way, the finding stays."""
     found, unknown = _left_core_installs(home)
-    return unknown or _left_core_texts(home, found, row_replaced)
+    return unknown or _left_core_texts(home, found, as_written)
 
 
 def _left_core_installs(home: Path) -> tuple[list[tuple[str, str]], list[str]]:
@@ -691,17 +733,23 @@ def _left_core_installs(home: Path) -> tuple[list[tuple[str, str]], list[str]]:
                     "turn would run cannot be known"]
 
 
-def _left_core_texts(home: Path, found: list[tuple[str, str]], row_replaced: bool) -> list[str]:
+def _left_core_texts(home: Path, found: list[tuple[str, str]], as_written: Optional[dict[str, Any]]) -> list[str]:
     in_row = _discord_row_left_core(home) if found else {}
-    if row_replaced:
-        found = [(plugin, label) for plugin, label in found if plugin not in in_row]
+    after = "apply writes the plugin's own list there first and asks Hermes again before it lets members in"
+    if as_written is not None and any(plugin in in_row for plugin, _label in found):
+        try:
+            left = {plugin for plugin, _label in hermes_api.left_core_installs_as_written(home, as_written)}
+            found = [(plugin, label) for plugin, label in found if plugin not in in_row or plugin in left]
+            after = "apply writes the plugin's own list there, and Hermes counts the profile as using it even then"
+        except Exception:  # noqa: BLE001 -- not asked: the finding stays (fail closed)
+            logger.warning("ctx_discord_policy: Hermes cannot be asked about %s as an apply would write it", home,
+                           exc_info=True)
     return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
             f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
             f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
             + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
-            + (f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}: apply writes the "
-               "plugin's own list there first and asks Hermes again before it lets members in" if plugin in in_row
-               else "")
+            + (f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}: {after}"
+               if plugin in in_row else "")
             for plugin, label in found]
 
 
@@ -913,7 +961,9 @@ def second_line_problems(home: Path, config: Optional[dict[str, Any]]) -> list[s
         remedy = (f"point the link at a copy of the plugin, or remove it and install: {install}" if linked
                   else f"remove it, or install over it: {install} --force" if present else f"install it: {install}")
         problems.append(f"the plugin is not installed in its home ({folder} {why}): {_NO_SECOND_LINE}; {remedy}")
-    why = _enable_problem(config, "")
+    # a file that is there and that the check has no data of says nothing about its lists; its own finding names it
+    unread = config is None and hermes_api.config_read_problem(home) not in (None, hermes_api.MISSING_CONFIG)
+    why = _enable_problem(config, "") if not unread else None
     if why:
         problems.append(f"{why}: {_NO_SECOND_LINE}; hermes -p {profile} plugins enable {PLUGIN}")
     elif config is not None and hermes_api.hermes_available():
