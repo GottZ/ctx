@@ -90,6 +90,7 @@ def test_a_finding_shows_a_path_shortened_and_no_entry_is_offered_for_it():
              if f.kind == allowed.UNCLASSIFIED]
     assert len(found) == 201 and len({f.keys for f in found}) == 201
     assert max(len(f.text) for f in found) < 2_000 and not any(f.unlockable for f in found), found[0].text
+    assert not [f for f in allowed.findings({key: {"s1": 1}}, unlocked=[f"{key}.s1"]) if f.kind == allowed.UNCLASSIFIED]
     assert allowed.dotted((key, "s1")).startswith("kkkk") and allowed.dotted((key, "s1")).endswith("....s1")
     assert allowed.dotted(("agent", "personalities", "p" * 80)) == "agent.personalities." + "p" * 80
     deep = allowed.dotted(["top"] + ["m" * 80] * 98 + ["last"])

@@ -25,7 +25,7 @@ and main (0f69cbb382cc).
 - **What was found to cost the readers of a YAML document more than its length is a finding.** Hermes' loader, its reading
   of `${...}` references, its reader and writer that keep comments, and the check itself took time that grew with the
   square of some documents. Named are a number of more than 64 characters (YAML 1.1 also reads `1:20:30` as one), more than
-  1 000 keys that are no text, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
+  1 000 keys that are numbers, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
   merge keys, a block with the tag of one value, a text with more than 64 `${` that nothing closes, and more than 4 MiB of
   text once the aliases are written out. Searched for over about 5 900 forms of scalars, keys and documents, each at two
   lengths, and by an independent reader; 4.2.8 passed all of these. Text in quotes is no number. The bot's own

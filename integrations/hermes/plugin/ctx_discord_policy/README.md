@@ -172,7 +172,7 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   which Hermes compares the file with, counts by kind and size) nested more than 100 deep or whose
   aliases expand to more than 100 000 values or 4 MiB of text are findings too (a real profile holds a few hundred entries
   and values), and so is what was found to cost a reader of the document more than its length: a number of more than 64
-  characters (text in quotes is none), more than 1 000 keys that are no text (put ids in quotes), a list as a key, more
+  characters (text in quotes is none), more than 1 000 keys that are numbers (put ids in quotes), a list as a key, more
   than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64 merge keys (`<<`), a block with the tag of one value,
   a text with more than 64 `${` that nothing closes; each as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
@@ -726,13 +726,13 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
 
 1. one of its YAML files (`config.yaml`, a manifest under `plugins/`, a skill's frontmatter, a file at the top of its home
    or in `status_phrases/`, `locales/`, `skins/` or `proxy/`, the newest good copy under `backups/config/`) holds a number of
-   more than 64 characters (put it in quotes if it is text), more than 1 000 keys that are no text (put ids in quotes), a
+   more than 64 characters (put it in quotes if it is text), more than 1 000 keys that are numbers (put ids in quotes), a
    list as a key, more than 64 values with a tag (`!!str`: put the texts in quotes) or numbers `.nan`, more than 64 merge
    keys (`<<`), a block with the tag of one value, a text with more than 64 `${` that nothing closes, or aliases that make
    more than 4 MiB of text;
 2. its `.managed`, or an entry directly in its home, in `cache/`, `bot-desktop/`, `runtime/` or `state/`, is a FIFO, a
-   device or a link into `/proc`, `/sys` or `/dev`, or a JSON file there holds more than 32 MiB: remove it (Hermes writes
-   its caches again).
+   device or a link into `/proc`, `/sys` or `/dev` (a link to `/dev/null` passes), or a JSON file there holds more than 32
+   MiB: remove it (Hermes writes its caches again).
 
 The choice of a profile and `plan` also name a feature that left Hermes' core where the profile uses it for another reason
 than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for what an old or

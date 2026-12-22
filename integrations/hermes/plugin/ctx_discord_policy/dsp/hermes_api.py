@@ -238,7 +238,8 @@ MANAGED_MARKER = ".managed"
 
 def _refuse_what_waits(home: os.PathLike | str) -> None:
     """Raise ``ConfigNotWritable`` where a file Hermes is about to open for :func:`read_config_raw` or
-    :func:`write_config_raw` is there and no regular file, leads into :data:`_VIRTUAL_ROOTS` from a home outside, or is
+    :func:`write_config_raw` is a FIFO or a device, leads into :data:`_VIRTUAL_ROOTS` from a home outside (``/dev/shm`` holds
+    files as any other folder does; a folder or a socket in its place fails Hermes' open at once), or is
     larger than all Hermes may read whole of a member profile's home (:data:`HOME_READ_BYTES`): Hermes opens it as it is
     and reads it whole, and that would wait, not end or not fit, with the plugin's configuration lock held. The
     member-profile check looks at its home before that, more closely (:func:`home_unreadable`); an operators' profile, the
@@ -251,7 +252,11 @@ def _refuse_what_waits(home: os.PathLike | str) -> None:
             info = os.stat(path)
         except OSError:
             continue                      # not there, or nothing that opens: Hermes' own error says so
-        what = _kind(info.st_mode) or (VIRTUAL if not inside and _virtual(path) else None)
+        what = _kind(info.st_mode)
+        if what in ("a folder", "a socket"):
+            continue
+        if what is None and not inside and _virtual(path) and not os.path.realpath(path).startswith("/dev/shm/"):
+            what = VIRTUAL
         if what:
             raise ConfigNotWritable(f"{shown(path)} is {what}, not a regular file: Hermes would wait on it when it reads "
                                     "the profile's configuration; make it a regular file or remove it")
@@ -880,7 +885,7 @@ HOME_VALUES = 100_000      # values of one YAML document with its aliases expand
 # merge key is rare), and a few of each cost nothing.
 HOME_NUMBER = 64           # characters of one number: a base-60 number (YAML 1.1's ``1:20:30``) and the text of a long
                            # number cost the square of their length (524 313 bytes: 8.5 s a load)
-HOME_NUMBER_KEYS = 1_000   # keys of one document that are no text: Python's hash of a number is the number (modulo
+HOME_NUMBER_KEYS = 1_000   # keys of one document that are numbers, aliases expanded: Python's hash of a number is the number (modulo
                            # 2**61 - 1), so numbers can be chosen to meet in one place of a mapping, which then costs the
                            # square of their count; the hash of a text cannot (it is salted)
 HOME_TAGGED = 64           # values of one document written with a tag, or ``.nan``, aliases expanded: Hermes' writer takes
@@ -907,7 +912,7 @@ TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOM
 VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that a link takes there
 TWO_WAYS = "read two ways"                      # a YAML file that starts with more than one byte order mark
 LONG_NUMBER = "a number too long"
-NUMBER_KEYS = "too many keys that are no text"
+NUMBER_KEYS = "too many keys that are numbers"
 LIST_AS_KEY = "a list as a key"
 TAGGED = "too many tagged values"
 TAGGED_BLOCK = "a block tagged as one value"
@@ -918,7 +923,7 @@ TOO_MUCH_TEXT = "too much text"
 COSTLY = {
     LONG_NUMBER: (f"a number of more than {HOME_NUMBER} characters (YAML also reads 1:20:30 as one)",
                   "put it in quotes if it is text, else write it shorter"),
-    NUMBER_KEYS: (f"more than {HOME_NUMBER_KEYS} keys that are numbers or other values, not text",
+    NUMBER_KEYS: (f"more than {HOME_NUMBER_KEYS} keys that are numbers, not text",
                   "put them in quotes if they are ids, else take them out"),
     LIST_AS_KEY: ("a mapping with a list as a key", "write each key as one text"),
     TAGGED: (f"more than {HOME_TAGGED} values with a tag (!!str) or numbers .nan",
@@ -1566,42 +1571,43 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
                 return OPEN_REFS
             if len(value) > HOME_NUMBER and (tag in _NUMBER_TAGS or plain and _NUMBER.fullmatch(value)):
                 return LONG_NUMBER
-            node = _Node(getattr(event, "anchor", None), "value", values=1, text=len(value),
+            what = "merge" if value == "<<" or tag == _MERGE_TAG else \
+                "number" if plain and _NUMBER.fullmatch(value) else "value"         # one with a tag counts among those
+            node = _Node(getattr(event, "anchor", None), what, values=1, text=len(value),
                          tagged=tag is not None or plain and value in _NOT_A_NUMBER)
-            if above.key_next():
-                document.odd_keys += plain and value[:1] in _NUMBER_STARTS      # one with a tag counts among those
-                document.merges += value == "<<" or tag == _MERGE_TAG
         elif kind == "AliasEvent":
             name = getattr(event, "anchor", None)
             if any(open_.anchor is not None and open_.anchor == name for open_ in stack):
                 return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
             node = anchors.get(name) or _Node(None, "value", values=1)
-            if above.key_next():
-                if node.kind == "list":
-                    return LIST_AS_KEY
-                document.odd_keys += 1       # what it names is not looked up: any key can be a number
+            if node.kind == "list" and above.key_next():
+                return LIST_AS_KEY
         else:
             if kind == "DocumentEndEvent":
                 document = _Node(None, "document")
             continue
         if kind != "AliasEvent" and node.anchor is not None:
             anchors[node.anchor] = node
+        key = above.key_next()
         above.nodes += 1
         above.values += node.values
         above.text += node.text
         above.tagged += node.tagged
+        above.odd_keys += node.odd_keys + (key and node.kind == "number")
+        above.merges += node.merges + (key and node.kind == "merge")
         for count, bound, what in ((above.values, HOME_VALUES, TOO_MANY_VALUES), (above.text, HOME_TEXT, TOO_MUCH_TEXT),
-                                   (above.tagged, HOME_TAGGED, TAGGED), (document.odd_keys, HOME_NUMBER_KEYS, NUMBER_KEYS),
-                                   (document.merges, HOME_MERGES, MERGES)):
+                                   (above.tagged, HOME_TAGGED, TAGGED), (above.odd_keys, HOME_NUMBER_KEYS, NUMBER_KEYS),
+                                   (above.merges, HOME_MERGES, MERGES)):
             if count > bound:
                 return what
     return None
 
 
 class _Node:
-    """A node of a YAML document while its events are counted (:func:`_shape_of`): what it holds, aliases expanded
-    (``values``, characters of ``text``, ``tagged`` values), how many ``nodes`` stand directly in it so far, and, of the
-    document as a whole, its keys that are no text (``odd_keys``) and its merge keys (``merges``)."""
+    """A node of a YAML document while its events are counted (:func:`_shape_of`): what it is (``kind``: a ``mapping``, a
+    ``list``, a plain ``number``, a ``merge`` key's ``<<``, any other ``value``), what it holds, aliases expanded
+    (``values``, characters of ``text``, ``tagged`` values, keys that are numbers, ``odd_keys``, and ``merges``), and how
+    many ``nodes`` stand directly in it so far."""
     __slots__ = ("anchor", "kind", "values", "text", "tagged", "nodes", "odd_keys", "merges")
 
     def __init__(self, anchor: Any, kind: str, *, values: int = 0, text: int = 0, tagged: int = 0) -> None:
@@ -1624,9 +1630,8 @@ _YAML_TAG = "tag:yaml.org,2002:"
 _MERGE_TAG = _YAML_TAG + "merge"
 _NUMBER_TAGS = frozenset({_YAML_TAG + "int", _YAML_TAG + "float"})
 _VALUE_TAGS = _NUMBER_TAGS | {_YAML_TAG + name for name in ("str", "bool", "null", "binary", "timestamp", "merge", "value")}
-# A plain scalar can be a number only where it starts like one, and one of these forms is every number of YAML 1.1 and 1.2 in
-# ruamel and PyYAML (whole numbers in each base, base 60 among them, and floats; what only this takes is text to them).
-_NUMBER_STARTS = tuple("+-.0123456789")
+# The form of every number of YAML 1.1 and 1.2 in ruamel and PyYAML: whole numbers in each base, base 60 among them, and
+# floats, each starting like one (what only this takes is text to them).
 _NUMBER = re.compile(r"(?=[-+.0-9])[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0o[0-7_]+|[0-9_]+(?::[0-9_]+)*(?:\.[0-9_]*)?"
                      r"(?:[eE][-+]?[0-9]+)?|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)")
 _NOT_A_NUMBER = frozenset({".nan", ".NaN", ".NAN"})

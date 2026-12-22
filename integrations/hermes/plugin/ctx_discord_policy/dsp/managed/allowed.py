@@ -87,12 +87,11 @@ def _key_shown(key: str) -> str:
 
 def expressible(path: Iterable[str]) -> bool:
     """Whether an entry of ``member_profile_keys`` can name ``path``: an entry is split at its dots
-    (:func:`unlock_problem`), so a key that holds one, is empty or ``*``, or starts or ends with a space, has none; one
-    that starts with ``env:`` names a variable of the .env; and a path too long to be shown is offered by none."""
+    (:func:`unlock_problem`), so a key that holds one, is empty or ``*``, or starts or ends with a space, has none; and
+    one that starts with ``env:`` names a variable of the .env."""
     path = tuple(path)
     return not (path and path[0].startswith(ENV_PREFIX)) \
-        and all(key and key == key.strip() and key != "*" and "." not in key and len(key) <= KEY_SHOWN for key in path) \
-        and len(dotted(path)) <= PATH_SHOWN
+        and all(key and key == key.strip() and key != "*" and "." not in key for key in path)
 
 
 # ── context a few rules need ─────────────────────────────────────────────────────────────────────────
@@ -1431,9 +1430,10 @@ class Finding:
 
     @property
     def unlockable(self) -> bool:
-        """Whether an entry of ``member_profile_keys`` opens it: a path that is not classified, and that an entry can
-        name (:func:`expressible`)."""
-        return self.kind == UNCLASSIFIED and expressible(self.keys)
+        """Whether an entry of ``member_profile_keys`` can be offered that opens it: a path that is not classified, that an
+        entry can name (:func:`expressible`) and that is shown whole (:func:`dotted`), or a name of the .env (no keys)."""
+        return self.kind == UNCLASSIFIED and expressible(self.keys) \
+            and (not self.keys or self.path == ".".join(self.keys))
 
 
 def _shown(value: Any) -> str:
@@ -1574,7 +1574,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                                + (" (set to an empty value, which Hermes can put in place of the key's default)"
                                   if empty(value) else "")
                                + ("; no entry of member_profile_keys names it (a key in it holds a dot, is empty or *, "
-                                  "starts or ends with a space, is too long, or reads as a variable of the .env): remove it"
+                                  "starts or ends with a space, or reads as a variable of the .env): remove it"
                                   if not expressible(path) else "; you may allow it (member_profile_keys)" if reason
                                   else ""), path))
             return

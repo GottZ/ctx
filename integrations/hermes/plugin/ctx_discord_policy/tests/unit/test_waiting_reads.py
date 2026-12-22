@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import tempfile
+from pathlib import Path
 
 import pytest
 from unit.test_manage import BOT, GUILD, OP, ROLE, roles, world  # noqa: F401  (fixture)
@@ -108,6 +110,15 @@ def test_a_configuration_hermes_would_wait_on_is_refused_where_it_is_read_and_wr
         with pytest.raises(hermes_api.ConfigNotWritable, match="Hermes would wait on it"):
             _in_time(lambda home=home: hermes_api.read_config_raw(home), 30)
     hermes_api._refuse_what_waits(tmp_path / "nothing-there")
+    folder = tmp_path / "a-folder"
+    (folder / name).mkdir(parents=True)
+    hermes_api._refuse_what_waits(folder)                                       # nothing waits on it: Hermes' open fails
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):            # files as in any other folder
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as shared:
+            (Path(shared) / "real").write_text("{}", encoding="utf-8")
+            (tmp_path / "linked").mkdir()
+            (tmp_path / "linked" / name).symlink_to(Path(shared) / "real")
+            hermes_api._refuse_what_waits(tmp_path / "linked")
     home = tmp_path / "large"
     home.mkdir()
     with open(home / name, "wb") as out:                                        # sparse: no disk

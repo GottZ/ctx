@@ -47,6 +47,8 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
         f"    *n{i} : a\n" for i in range(1, max(n // 60, 1100))), "NUMBER_KEYS"),
     "ordered keys of one hash": (lambda n: "note: !!omap [" + ", ".join(
         f"{PRIME * i}: a" for i in range(1, max(n // 27, 1100))) + "]\n", "NUMBER_KEYS"),
+    "keys of one hash in a block an alias repeats": (lambda n: "note: &n {" + ", ".join(
+        f"{PRIME * i}: a" for i in range(1, 900)) + "}\nmore: [" + ", ".join(["*n"] * max(n // 1000, 5)) + "]\n", "NUMBER_KEYS"),
     "many small keys": (_keys(lambda i: str(i << 20), 16), "NUMBER_KEYS"),
     "lists as keys": (lambda n: "note:\n" + "".join(
         "  ? [" + ",".join("-1" if i >> bit & 1 else "-2" for bit in range(13)) + "]\n  : a\n" for i in range(n // 50)),
@@ -59,6 +61,7 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "numbers that are none": (_items(".nan"), "TAGGED"),
     "numbers that are none, by a tag": (_items("!!float 'nan'"), "TAGGED"),
     "merge keys": (lambda n: "block: &a {x: 1}\nnote: [a" + ", {<<: *a}" * (n // 11) + "]\n", "MERGES"),
+    "merge keys by an alias": (lambda n: "block: &a {x: 1}\nkey: &m <<\nnote: [a" + ", {*m : *a}" * (n // 11) + "]\n", "MERGES"),
     "open references": (lambda n: "note: '" + "${" * (n // 2) + "'\n", "OPEN_REFS"),
     "open references with names": (lambda n: "note: 'x ${A} " + "${A " * (n // 4) + "'\n", "OPEN_REFS"),
     "open references as a key": (lambda n: "note:\n  ? '" + "${" * (n // 2) + "'\n  : a\n", "OPEN_REFS"),
@@ -72,6 +75,8 @@ ORDINARY = {
     "times": "note:\n  - 1:20\n  - 23:59:59\n  - 1:20:30.5\n  - 12:30:45.678901234567890123456789012345678901234567890\n",
     "ids as numbers": "note:\n" + "".join(f"  {1_490_000_000_000_000_000 + i}: {PRIME + i}\n" for i in range(1000)),
     "ids as texts": "note:\n" + "".join(f"  '{1_490_000_000_000_000_000 + i}': a\n" for i in range(3000)),
+    "addresses and names as keys": "note:\n" + "".join(f"  10.0.{i // 250}.{i % 250}: a\n  {i}d-print: b\n" for i in range(1500)),
+    "one text as a key of many by an alias": "key: &k name\nnote: [a" + ", {*k : 1}" * 1500 + "]\n",
     "many texts as keys": "note:\n" + "".join(f"  k{i}: {i}\n" for i in range(5000)),
     "a number at the bound": "note: 0." + "1" * 62 + "\n",
     "a few tagged values": "note: [" + "!!int 1, " * 40 + ".nan, " * 24 + "'.nan', '!!str a', nan, .inf, ! a]\n",
