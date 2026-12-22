@@ -160,9 +160,13 @@ type Stats struct {
 	MinTopics    int
 
 	Selected int
-	Labeled  int
-	Failed   int
-	// Quiesced counts topics the credentials opt-in took out of the LLM path.
+	// Labeled counts the names that were written. A name whose topic got
+	// another core, was pinned or retired since the selection is not (writeSQL
+	// changes no row then); neither is one whose write failed.
+	Labeled int
+	Failed  int
+	// Quiesced counts topics the credentials opt-in took out of the LLM path;
+	// like Labeled, only where the write landed.
 	Quiesced      int
 	RejectedScan  int
 	RejectedEcho  int
@@ -307,11 +311,20 @@ UPDATE graph_cluster_topic
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
-// failSQL records one attempt. Same two guards, same reason.
+// failSQL records one attempt. Same guards, same reason, the core included ($2
+// = the core_hash the selection read, $3 = the topic's scope): the attempt is
+// one at the core the prompt was made of. A rebuild that persisted another
+// core has reset label_attempts for it (W5), and counted unbound a failure
+// over the old core would take one of the new core's three tries.
 const failSQL = `
+WITH core AS (
+  SELECT 1 FROM graph_cluster_node
+   WHERE scope = $3 AND topic_id = $1::uuid AND core_hash = $2
+     FOR SHARE)
 UPDATE graph_cluster_topic
    SET label_attempts = label_attempts + 1
- WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL`
+ WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
+   AND EXISTS (SELECT 1 FROM core)`
 
 // quiesceSQL takes a topic out of the selection WITHOUT naming it: the drift
 // anchor is acknowledged while the label and its source stay as they are.
@@ -498,14 +511,12 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 		// No readable core block left. MaxSensitivity of an empty list folds to
 		// credentials, so the chain would already refuse — quiesce instead of
 		// re-selecting this topic every interval.
-		st.Quiesced++
-		d.exec(ctx, quiesceSQL, c.topicID, c.coreHash, c.scope)
+		d.quiesce(ctx, c, st)
 		return 0
 	}
 	// A01-3 stage 3, opt-in: a core carrying credentials never reaches a model.
 	if d.Cfg.CredentialsFallbackOnly && required == backends.SensCredentials {
-		st.Quiesced++
-		d.exec(ctx, quiesceSQL, c.topicID, c.coreHash, c.scope)
+		d.quiesce(ctx, c, st)
 		return 0
 	}
 
@@ -515,11 +526,10 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 		// Not one title fits the budget beside the rest of the prompt (#733):
 		// the same core builds the same prompt, so the topic is quiesced like
 		// an empty core instead of being re-selected every interval.
-		st.Quiesced++
 		slog.Warn("topiclabel: label prompt over its budget, no call",
 			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", budget.Dropped,
 			"budget", promptguard.BudgetClusterLabel, "error", budget.Err)
-		d.exec(ctx, quiesceSQL, c.topicID, c.coreHash, c.scope)
+		d.quiesce(ctx, c, st)
 		return 0
 	}
 	if budget.Cut() {
@@ -571,7 +581,7 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 		}
 		st.Failed++
 		slog.Warn("topiclabel: label call failed", "error", err, "topic", c.topicID, "scope", c.scope)
-		d.exec(ctx, failSQL, c.topicID)
+		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
 		return took
 	}
 
@@ -596,31 +606,51 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	}
 	switch rej {
 	case rejectNone:
-		st.Labeled++
-		d.exec(ctx, writeSQL, c.topicID, label, c.coreHash, model, c.scope)
+		if d.exec(ctx, c, "label", writeSQL, c.topicID, label, c.coreHash, model, c.scope) {
+			st.Labeled++
+		}
 	case rejectScan:
 		st.RejectedScan++
 		st.Failed++
-		d.exec(ctx, failSQL, c.topicID)
+		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
 	case rejectEcho:
 		st.RejectedEcho++
 		st.Failed++
-		d.exec(ctx, failSQL, c.topicID)
+		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
 	default:
 		st.RejectedShape++
 		st.Failed++
-		d.exec(ctx, failSQL, c.topicID)
+		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
 	}
 	return took
 }
 
-// exec runs a one-row bookkeeping update. A failure here is logged and dropped:
-// the arm's job is naming, and a lost attempt counter costs one extra try next
-// interval — an error return would cost the rest of the batch.
-func (d Deps) exec(ctx context.Context, sql string, args ...any) {
-	if _, err := d.Pool.Exec(ctx, sql, args...); err != nil {
-		slog.Warn("topiclabel: bookkeeping write failed", "error", err)
+// quiesce takes the candidate out of the selection (quiesceSQL) and counts it
+// when that landed.
+func (d Deps) quiesce(ctx context.Context, c candidate, st *Stats) {
+	if d.exec(ctx, c, "quiesce", quiesceSQL, c.topicID, c.coreHash, c.scope) {
+		st.Quiesced++
 	}
+}
+
+// exec runs a one-row bookkeeping update of the candidate and reports whether
+// it changed the row; what names the write in the log. A failure here is logged
+// and dropped: the arm's job is naming, and a lost attempt counter costs one
+// extra try next interval — an error return would cost the rest of the batch.
+// So is a write that found its row gone from the selection's state (the
+// statements' guards): the next tick decides on what the topic holds then.
+func (d Deps) exec(ctx context.Context, c candidate, what, sql string, args ...any) (landed bool) {
+	tag, err := d.Pool.Exec(ctx, sql, args...)
+	if err != nil {
+		slog.Warn("topiclabel: bookkeeping write failed", "error", err)
+		return false
+	}
+	if tag.RowsAffected() == 0 {
+		slog.Info("topiclabel: result not written, the topic's core changed or the topic was pinned or retired since the selection",
+			"write", what, "topic", c.topicID, "scope", c.scope)
+		return false
+	}
+	return true
 }
 
 // loadCore reads the core blocks of one topic and folds their sensitivity;

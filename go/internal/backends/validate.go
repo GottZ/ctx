@@ -546,7 +546,8 @@ var anthropicForeignKeys = map[string]bool{
 // (stream on the non-stream path, the cached system blocks, the closing
 // call's tool_choice none — and forced tool_choice is a 400 on Claude Opus
 // 5.5). max_tokens is deliberately NOT here: a numeric extra_body.max_tokens
-// is the documented per-row cap override on every wire.
+// is the documented per-row cap override on the wires that send extra_body
+// (the web chat bounds it: llm.Options.OutputCeiling).
 var anthropicWireOwnedKeys = map[string]bool{
 	"model": true, "messages": true, "system": true, "stream": true, "tools": true, "tool_choice": true,
 }

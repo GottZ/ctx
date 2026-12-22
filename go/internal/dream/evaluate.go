@@ -16,7 +16,9 @@ import (
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/redact"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/util"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -144,6 +146,63 @@ type Link struct {
 	// dream.link_floor_confidence, never below the router's write gate of the
 	// type, before filtering.
 	Floored bool `json:"-"`
+	// Read is the pair of texts the verdict was given on (issue #452):
+	// WriteLinks writes the link only while both blocks hold them. The zero
+	// value binds nothing; every link of a dream cycle carries it.
+	Read LinkRead `json:"-"`
+}
+
+// LinkRead names the source's and the target's text a link's verdict was
+// given on.
+type LinkRead struct{ Source, Target store.TextVersion }
+
+// bindLinks names, on every link, the texts the evaluation read: the source as
+// the cycle picked it, the target as the candidate search returned it. A
+// target outside candidates (the answer filter leaves none) stays without a
+// text, which no block holds, so WriteLinks drops the link.
+func bindLinks(links []Link, source BlockInfo, candidates []BlockInfo) {
+	if len(links) == 0 {
+		return
+	}
+	read := make(map[string]store.TextVersion, len(candidates))
+	for _, c := range candidates {
+		read[c.ID] = c.textVersion()
+	}
+	src := source.textVersion()
+	for i := range links {
+		links[i].Read = LinkRead{Source: src, Target: read[links[i].TargetID]}
+	}
+}
+
+// rewrittenCandidates names the candidates that hold another title or content
+// than the cycle read. "No link" is a verdict on the text the model saw as
+// well: for such a candidate the cycle has none on the text it holds now, so
+// the write keeps its existing link like an unevaluated candidate's instead
+// of sweeping it (issue #452). A read that fails names none and is logged:
+// the sweep then runs as for unchanged candidates.
+func rewrittenCandidates(ctx context.Context, pool *pgxpool.Pool, candidates []BlockInfo) []string {
+	read := make(map[string]store.TextVersion, len(candidates))
+	ids := make([]string, len(candidates))
+	for i, c := range candidates {
+		ids[i], read[c.ID] = c.ID, c.textVersion()
+	}
+	var rewritten []string
+	var id string
+	var holds store.TextVersion
+	rows, err := pool.Query(ctx, `SELECT id::text, title, content_hash FROM context_blocks WHERE id = ANY($1::uuid[])`, ids)
+	if err == nil {
+		_, err = pgx.ForEachRow(rows, []any{&id, &holds.Title, &holds.ContentHash}, func() error {
+			if holds != read[id] {
+				rewritten = append(rewritten, id)
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		slog.Warn("dream: candidate text lookup failed, their earlier links are swept as usual", "error", err)
+		return nil
+	}
+	return rewritten
 }
 
 // ErrOutputCapHit marks an evaluation whose answer was truncated at the
@@ -154,7 +213,7 @@ type Link struct {
 // re-picked in five minutes, because a prompt that overruns twice the cap will
 // overrun it again unchanged. A SINGLE cap hit never carries this sentinel —
 // neither with the retry off (the key is a kill switch) nor when the retry
-// cannot take effect (an extra_body.max_tokens row) — so nothing escalates on
+// cannot take effect (a row that pins its output cap) — so nothing escalates on
 // a path that has not actually been retried.
 var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 
@@ -191,11 +250,15 @@ type evalRequest struct {
 // error when it will not be retried (retry off, or a row the retry cannot
 // affect) and as ErrOutputCapHit only after the retry was actually spent.
 // Only the caller knows which of the two it is, so only the caller wraps.
+//
+// sentCap is the output cap the attempt was sent (llm.ChatResponse.OutputCap),
+// set with capHit; 0 where the row states none that can be read.
 type attemptResult struct {
-	links  []Link
-	served *backends.Backend
-	capHit bool
-	err    error
+	links   []Link
+	served  *backends.Backend
+	capHit  bool
+	sentCap int
+	err     error
 }
 
 // EvaluateRelationships asks the LLM to classify relationships between a source block
@@ -232,17 +295,20 @@ func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 //   - a cap hit with CapRetryFactor <= 1 returns the PLAIN parse error — the
 //     key is a kill switch, and with it off this function behaves exactly as
 //     it did before the retry existed;
-//   - a cap hit on a row whose extra_body pins a numeric max_tokens ALSO
-//     returns the plain parse error: that value outbids Options.NumPredict on
-//     the wire (applyOpenAIBodyExtras merges last-write-wins, which is why
-//     autowindow.resolveMaxOut ranks it higher too), so the retry would send
-//     the identical cap, hit it again and book the block inert for a row
-//     setting. Skipping keeps "no escalation on a retry that cannot work";
+//   - a cap hit on a row whose cap the scale cannot move ALSO returns the
+//     plain parse error: a max_tokens its extra_body pins, or a
+//     max_completion_tokens in its extra_body or params, holds on the openai
+//     wire (the former on the anthropic one too) whatever Options.NumPredict
+//     says (llm.OutputCapFor), so the retry would send the identical cap, hit
+//     it again and book the block inert for a row setting. Skipping keeps "no
+//     escalation on a retry that cannot work";
 //   - otherwise ONE retry at NumPredictScale = CapRetryFactor. The scaling is
 //     applied inside the chain walk, on the cap that attempt RESOLVES to
 //     (llm.applyModelParams), so a model_map num_predict override is scaled
 //     rather than bypassed;
-//   - a cap hit on that retry — and only then — returns ErrOutputCapHit.
+//   - a cap hit on that retry — and only then — returns ErrOutputCapHit,
+//     unless the row that answered it was sent no larger cap than the first
+//     attempt (a failover): the plain parse error again.
 func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, []string, error) {
 	if len(candidates) == 0 {
 		return nil, nil, nil
@@ -274,22 +340,27 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 		return res.links, req.omitted(), res.err
 	}
 
+	retryOpts := opts
+	retryOpts.NumPredictScale = r.CapRetryFactor
 	switch {
 	case r.CapRetryFactor <= 1 || opts.NumPredict <= 0:
 		// Retry disabled (or an uncapped call site, which cannot be scaled):
 		// today's behaviour, plain parse error, transient cooldown.
 		return nil, nil, res.err
-	case rowPinsMaxTokens(res.served):
-		slog.Warn("dream: output cap hit on a backend row that pins extra_body.max_tokens — retry skipped, it would send the same cap",
+	case res.sentCap > 0 && llm.OutputCapFor(res.served, backends.RoleDream, retryOpts) <= res.sentCap:
+		slog.Warn("dream: output cap hit on a backend row that pins its output cap — retry skipped, it would send the same cap",
 			"block_id", source.ID, "backend", backendName(res.served),
-			"num_predict", opts.NumPredict, "factor", r.CapRetryFactor)
+			"output_cap", res.sentCap, "factor", r.CapRetryFactor)
 		return nil, nil, res.err
 	}
 
-	retryOpts := opts
-	retryOpts.NumPredictScale = r.CapRetryFactor
 	retry := evalAttempt(ctx, pool, r, req, retryOpts, true)
 	if retry.capHit {
+		if retry.sentCap > 0 && retry.sentCap <= res.sentCap {
+			// Another row answered the retry (a failover), at a cap no larger
+			// than the one that was hit: no larger cap has been tried.
+			return nil, nil, retry.err
+		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrOutputCapHit, retry.err)
 	}
 	return retry.links, req.omitted(), retry.err
@@ -455,7 +526,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 
 	links, format, err := parseLinks(resp.Message.Content)
-	if err == nil && strings.TrimSpace(resp.Message.Content) == "" && capHit(entry, resp, opts) {
+	if err == nil && strings.TrimSpace(resp.Message.Content) == "" && capHit(entry, resp) {
 		// An empty answer cut at the output cap is no "no candidate relates"
 		// verdict, on any row: a call that thinks (a row's thinking.callers)
 		// ran out in its trace, which never becomes the content, and a call
@@ -472,16 +543,16 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 	if err != nil {
 		entry.Err = fmt.Errorf("parse: %w", err)
-		hit := capHit(entry, resp, opts)
+		hit := capHit(entry, resp)
 		if hit {
 			slog.Warn("dream: response hit the output cap — truncated JSON",
-				"num_predict", effectiveCap(opts), "completion_tokens", resp.EvalCount,
+				"output_cap", resp.OutputCap, "completion_tokens", resp.EvalCount,
 				"finish_reason", resp.FinishReason, "cap_retry", retry,
 				"error", err, "raw", resp.Message.Content)
 		} else {
 			slog.Warn("dream: failed to parse LLM response", "error", err, "raw", resp.Message.Content)
 		}
-		return attemptResult{served: served, capHit: hit, err: fmt.Errorf("dream: parse links: %w", err)}
+		return attemptResult{served: served, capHit: hit, sentCap: resp.OutputCap, err: fmt.Errorf("dream: parse links: %w", err)}
 	}
 	// Zero-link verdicts are a real answer ("no candidate relates"), not a
 	// failure, and until now they were indistinguishable in context_llm_log
@@ -528,49 +599,6 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 
 	return attemptResult{links: valid, served: served}
-}
-
-// effectiveCap is the output cap the attempt carrying opts actually SENDS —
-// the base cap times the scale, matching what applyModelParams computes inside
-// the chain walk. The distinction is load-bearing on the retry: opts.NumPredict
-// there is still the BASE cap (the scaling happens on a chain-local copy, which
-// this package never sees), so a token heuristic against it would classify any
-// retry answer whose length lands between the two caps as a second cap hit —
-// and book the block inert for what is an ordinary parse failure.
-//
-// Still only an approximation of the wire cap on a row that overrides
-// num_predict in its model_map: that value is scaled by the same factor, so the
-// ratio holds while the absolute number does not. Which is precisely why the
-// token heuristic below runs ONLY where the provider reports no stop reason.
-func effectiveCap(opts llm.Options) int {
-	if opts.NumPredictScale <= 1 {
-		return opts.NumPredict
-	}
-	return int(float64(opts.NumPredict) * opts.NumPredictScale)
-}
-
-// rowPinsMaxTokens reports whether the serving backend row carries a positive
-// numeric extra_body.max_tokens — the one configuration a scaled NumPredict
-// cannot outbid, because ExtraBody is merged over the marshalled body last
-// (llm.applyOpenAIBodyExtras) and therefore wins on the wire.
-//
-// The two accepted shapes mirror llm's numericValue: a settings/JSONB round
-// trip yields float64, a Go-built row int. Anything else (a string "4096", a
-// nested object) is not a cap this check can reason about, so it does not
-// suppress the retry — the retry is the conservative branch, the skip is the
-// exception.
-func rowPinsMaxTokens(b *backends.Backend) bool {
-	if b == nil {
-		return false
-	}
-	switch n := b.ExtraBody["max_tokens"].(type) {
-	case float64:
-		return n > 0
-	case int:
-		return n > 0
-	default:
-		return false
-	}
 }
 
 // backendName is the log-safe name of the row that answered; served is nil on
@@ -657,16 +685,21 @@ func noteDroppedInvalid(entry *llmlog.Entry, parsed, valid int) bool {
 //
 // The heuristic is gated on an EMPTY stop reason rather than merely ranked
 // below it: a provider that says "stop" has answered the question, and letting
-// the token count overrule that would misclassify exactly the case the retry
-// makes expensive — a malformed answer on the RETRY attempt, whose length
-// naturally lands between the base and the scaled cap, would be read as a
-// second cap hit and book the block inert (see effectiveCap).
+// the token count overrule that would book a malformed answer of the cap's
+// length as a cut.
 //
-// NumPredict <= 0 means uncapped — nothing for the heuristic to compare
-// against, and unreachable from config: 0 on dream.num_predict is the
-// package-default sentinel, so the options this sees always carry a positive
-// cap. A stated "length" is honoured even then; the provider knows its own cap.
-func capHit(entry *llmlog.Entry, resp *llm.ChatResponse, opts llm.Options) bool {
+// The cap it compares against is the one THIS attempt was sent
+// (ChatResponse.OutputCap, issue #631): the serving row's params and pins and
+// the retry's scale are in it. Against the caller's cap a row's lower one was
+// never reached, so its cut answers skipped the retry, a row's higher one made
+// a cut of an answer that merely ran past the caller's, and on the retry an
+// answer between the base and the scaled cap would book the block inert for
+// an ordinary parse failure.
+//
+// OutputCap 0 means no cap the request states as a number — nothing for the
+// heuristic to compare against. A stated "length" is honoured even then; the
+// provider knows its own cap.
+func capHit(entry *llmlog.Entry, resp *llm.ChatResponse) bool {
 	if entry == nil || resp == nil {
 		return false
 	}
@@ -674,7 +707,7 @@ func capHit(entry *llmlog.Entry, resp *llm.ChatResponse, opts llm.Options) bool 
 	switch {
 	case strings.EqualFold(resp.FinishReason, "length"):
 		source = "finish_reason"
-	case resp.FinishReason == "" && opts.NumPredict > 0 && resp.EvalCount >= effectiveCap(opts):
+	case resp.FinishReason == "" && resp.OutputCap > 0 && resp.EvalCount >= resp.OutputCap:
 		source = "tokens"
 	default:
 		return false
