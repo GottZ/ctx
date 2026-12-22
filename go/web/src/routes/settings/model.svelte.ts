@@ -112,6 +112,7 @@ export class SettingsModel {
       s.source = res.source
       delete s.tenant_rows
       this.drafts[key] = draftFor(s)
+      if (res.warnings) this.warnings[key] = res.warnings
       this.#applyInstructions(res.instructions)
     } catch (err) {
       this.errors[key] = toApiError(err).message

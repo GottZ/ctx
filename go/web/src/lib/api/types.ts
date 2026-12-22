@@ -167,6 +167,8 @@ export interface SettingDeleteResponse {
   key: string
   value: unknown
   source: SettingSource
+  /** On a guarded sensitivity key: what the value fell to, rows that cannot be read. */
+  warnings?: string[]
   /** DELETE of mcp.instructions or mcp.instructions_enabled: the comparison after the write. */
   instructions?: McpInstructionsView
 }

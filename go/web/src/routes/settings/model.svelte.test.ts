@@ -160,6 +160,15 @@ describe('SettingsModel', () => {
     expect(s?.source).toBe('env')
   })
 
+  it('surfaces DELETE warnings on the field', async () => {
+    const warnings = ['pool.llm_audit_min_sensitivity: the row at acme:side does not take effect']
+    const key = 'rerank.blend_weight'
+    const m = new SettingsModel(stubApi({ [key]: { success: true, key, value: 0.5, source: 'default', warnings } }))
+    m.load(catalog())
+    await m.reset(key)
+    expect(m.warnings[key]).toEqual(warnings)
+  })
+
   // #597: the rows of the tenant were loaded before the write; the answer does
   // not carry them, so they must not stay on the page.
   it('drops the tenant rows of a key it wrote', async () => {
