@@ -74,6 +74,8 @@ type wgAnswers struct {
 	recur string
 	// decideRecur is the partner's distribution over A..C.
 	decideRecur map[string]float64
+	// duringEval runs while the generating link evaluation is answered.
+	duringEval func(pool *pgxpool.Pool)
 }
 
 // wgVec is the one vector of every fixture block and of the cached keyword:
@@ -186,7 +188,7 @@ func wgChoice(content string, probs map[string]float64) string {
 }
 
 // wgFake is the OpenAI-compatible stand-in for the dream model.
-func wgFake(t *testing.T, a wgAnswers) *httptest.Server {
+func wgFake(t *testing.T, pool *pgxpool.Pool, a wgAnswers) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -229,6 +231,9 @@ func wgFake(t *testing.T, a wgAnswers) *httptest.Server {
 			}
 			fmt.Fprint(w, wgChoice(verdict, nil))
 		case strings.Contains(system, wgMarkGenEval):
+			if a.duringEval != nil {
+				a.duringEval(pool)
+			}
 			eval := a.eval
 			if eval == "" {
 				eval = "[]"
@@ -268,15 +273,26 @@ type wgLink struct {
 // rows and returns the links the source ended up with, by target.
 func wgCycle(t *testing.T, overrides []config.Override, a wgAnswers) (map[string]wgLink, *pgxpool.Pool) {
 	t.Helper()
+	return wgCycleOn(t, `{"default":{"model":"m-wgates-it"}}`, nil, overrides, a)
+}
+
+// wgCycleOn is wgCycle with the model_map of the one backend row, as the
+// table holds it, and its extra_body.
+func wgCycleOn(t *testing.T, modelMap string, extraBody map[string]any, overrides []config.Override, a wgAnswers) (map[string]wgLink, *pgxpool.Pool) {
+	t.Helper()
+	mm, err := backends.ReadModelMap("wgates-it", []byte(modelMap))
+	if err != nil {
+		t.Fatalf("model_map: %v", err)
+	}
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 
-	srv := wgFake(t, a)
+	srv := wgFake(t, pool, a)
 	row := backends.Backend{
 		ID: "wgates-it", Name: "wgates-it", Host: srv.URL, Protocol: backends.ProtocolOpenAI,
 		Trust: backends.TrustFull, Locality: "lan",
 		Roles:    []string{backends.RoleDream, backends.RoleEmbed},
-		ModelMap: map[string]backends.ModelSpec{"default": {Model: "m-wgates-it"}},
+		ModelMap: mm, ExtraBody: extraBody,
 		Priority: 100, Enabled: true,
 	}
 	wgSeed(t, pool, row.ModelFor(backends.RoleEmbed).Model)
@@ -450,13 +466,12 @@ func TestDreamWriteGateSettingsSwitchTheWrite(t *testing.T) {
 	}
 }
 
-// TestDreamWriteGateSettingBoundsTheLinkFloor is the dream.link_floor_confidence
-// interplay through the same production path: a link the model named WITHOUT
-// a strength signal is written at the link floor (0.9) on the defaults, and at
-// the raised topical gate (0.95) once that gate sits above the floor — never
-// below the gate of its type, so a raised gate does not silently drop every
-// type-only answer.
-func TestDreamWriteGateSettingBoundsTheLinkFloor(t *testing.T) {
+// TestDreamTypeOnlyLinkMeetsItsGateAtTheFloor is the dream.link_floor_confidence
+// interplay through the same production path (issue #625): a link the model
+// named WITHOUT a strength signal has the link floor (0.9) as its confidence,
+// and a gate above the floor drops it like an explicit 0.9. Before, it was
+// written at the raised gate.
+func TestDreamTypeOnlyLinkMeetsItsGateAtTheFloor(t *testing.T) {
 	answers := wgAnswers{eval: `[{"target_id":"` + wgTopID + `","type":"topical"}]`}
 	defLinks, _ := wgCycle(t, nil, answers)
 	setLinks, _ := wgCycle(t, []config.Override{{Key: "dream.min_confidence_topical", Value: "0.95"}}, answers)
@@ -464,7 +479,135 @@ func TestDreamWriteGateSettingBoundsTheLinkFloor(t *testing.T) {
 	if l, ok := defLinks[wgTopID]; !ok || l.rel != "topical" || math.Abs(l.raw-0.9) > 1e-6 {
 		t.Fatalf("on the defaults the type-only link must be written at the link floor 0.9: %+v", defLinks)
 	}
-	if l, ok := setLinks[wgTopID]; !ok || l.rel != "topical" || math.Abs(l.raw-0.95) > 1e-6 {
-		t.Fatalf("with dream.min_confidence_topical=0.95 the type-only link must be written at the gate 0.95: %+v", setLinks)
+	if l, ok := setLinks[wgTopID]; ok {
+		t.Fatalf("with dream.min_confidence_topical=0.95 the type-only link at the floor 0.9 must not be written: %+v", l)
+	}
+}
+
+// TestDreamTypeOnlySupersedesRetiresNothingAboveTheFloor: at a supersedes
+// gate of 1 a type-only supersedes was written at 1 and retired its target.
+func TestDreamTypeOnlySupersedesRetiresNothingAboveTheFloor(t *testing.T) {
+	answers := wgAnswers{eval: `[{"target_id":"` + wgSupID + `","type":"supersedes"}]`}
+	defLinks, defPool := wgCycle(t, nil, answers)
+	if l := defLinks[wgSupID]; l.rel != "supersedes" || !wgRetired(t, defPool, wgSupID) {
+		t.Fatalf("premise: on the defaults a type-only supersedes retires its target, links %+v", defLinks)
+	}
+	setLinks, setPool := wgCycle(t, []config.Override{{Key: "dream.min_confidence_supersedes", Value: "1"}}, answers)
+	if l, ok := setLinks[wgSupID]; ok || wgRetired(t, setPool, wgSupID) {
+		t.Fatalf("at a supersedes gate of 1 the type-only answer was written (%+v) or retired its target", l)
+	}
+}
+
+// TestDreamLinkIsGatedAsWritten: a factual link between two blocks of one
+// category is written as topical, so the topical gate decides over it,
+// whichever of the two gates is the higher one (issue #625).
+func TestDreamLinkIsGatedAsWritten(t *testing.T) {
+	answer := func(conf string) wgAnswers {
+		return wgAnswers{eval: `[{"target_id":"` + wgTopID + `","type":"factual","confidence":` + conf + `}]`}
+	}
+	below, _ := wgCycle(t, []config.Override{{Key: "dream.min_confidence_factual", Value: "0.5"}}, answer("0.6"))
+	if l, ok := below[wgTopID]; ok {
+		t.Errorf("factual gate 0.5, topical 0.7: the link at 0.6 was written as %s %v, below the topical gate", l.rel, l.raw)
+	}
+	above, _ := wgCycle(t, []config.Override{{Key: "dream.min_confidence_factual", Value: "0.9"}}, answer("0.8"))
+	if l, ok := above[wgTopID]; !ok || l.rel != "topical" || math.Abs(l.raw-0.8) > 1e-6 {
+		t.Errorf("factual gate 0.9, topical 0.7: the link at 0.8 is topical above its gate, written %+v", above)
+	}
+}
+
+// TestDreamLinkIsGatedAtTheCategoryItIsWrittenWith: the candidate moves into
+// the source's category while the model answers. The evaluation gated the link
+// as factual, the write turns it into a topical one: it meets the topical
+// gate there.
+func TestDreamLinkIsGatedAtTheCategoryItIsWrittenWith(t *testing.T) {
+	move := func(pool *pgxpool.Pool) {
+		if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET category = 'decisions' WHERE id = $1::uuid`, wgFactID); err != nil {
+			t.Errorf("move the candidate: %v", err)
+		}
+	}
+	setting := []config.Override{{Key: "dream.min_confidence_factual", Value: "0.5"}}
+	for conf, want := range map[string]string{"0.6": "", "0.8": "topical"} {
+		links, _ := wgCycle(t, setting, wgAnswers{duringEval: move,
+			eval: `[{"target_id":"` + wgFactID + `","type":"factual","confidence":` + conf + `}]`})
+		if l := links[wgFactID]; l.rel != want {
+			t.Errorf("a factual link at %s to a block that became the source's sibling: %+v, want %q", conf, l, want)
+		}
+	}
+}
+
+// TestDreamRecurrenceVerdictAboveOneIsDropped: a model that answers the
+// recurrence confirm in percent handed WriteLinks a link of confidence 95. The
+// table's CHECK refused it, and with it the whole batch: the links of the
+// evaluation were lost too. The verdict alone is dropped now.
+func TestDreamRecurrenceVerdictAboveOneIsDropped(t *testing.T) {
+	links, _ := wgCycle(t, nil, wgAnswers{
+		eval:  `[{"target_id":"` + wgTopID + `","type":"topical","confidence":0.9}]`,
+		recur: `{"verdict":"recurrent","pattern":"parallel","confidence":95}`,
+	})
+	if l, ok := links[wgRecurID]; ok {
+		t.Errorf("a recurrent verdict at 95 was written: %+v", l)
+	}
+	if l := links[wgTopID]; l.rel != "topical" || math.Abs(l.raw-0.9) > 1e-6 {
+		t.Errorf("the evaluation's link next to it: %+v, want topical 0.9", links)
+	}
+}
+
+// TestDreamGatesOfTheAnsweringRow: the gates in the row's model_map decide
+// over its answers, over the settings; a gate the row does not name stays the
+// setting's, and a gates object the row should not hold (null, written past
+// the API) leaves every answer at the settings.
+func TestDreamGatesOfTheAnsweringRow(t *testing.T) {
+	answers := wgAnswers{
+		eval: `[{"target_id":"` + wgTopID + `","type":"topical","confidence":0.6},` +
+			`{"target_id":"` + wgCausalID + `","type":"causal","confidence":0.6}]`,
+		recur: `{"verdict":"recurrent","pattern":"parallel","confidence":0.6}`,
+	}
+	settings := []config.Override{{Key: "dream.min_confidence_topical", Value: "0.95"}}
+	row, _ := wgCycleOn(t, `{"default":{"model":"m-wgates-it","gates":{"dream.min_confidence_topical":0.55,"dream.min_confidence_recurrent":0.5}}}`, nil, settings, answers)
+	if l := row[wgTopID]; l.rel != "topical" || math.Abs(l.raw-0.6) > 1e-6 {
+		t.Errorf("topical at the row's 0.55: %+v", row)
+	}
+	if l := row[wgRecurID]; l.rel != "recurrent" || math.Abs(l.raw-0.6) > 1e-6 {
+		t.Errorf("recurrent at the row's 0.5: %+v", row)
+	}
+	if l, ok := row[wgCausalID]; ok {
+		t.Errorf("causal meets the setting's 0.7, the row names none: written %+v", l)
+	}
+	bad, _ := wgCycleOn(t, `{"default":{"model":"m-wgates-it","gates":{"dream.min_confidence_topical":null}}}`, nil, nil, answers)
+	if len(bad) != 0 {
+		t.Errorf("a null gate let answers through: %+v", bad)
+	}
+}
+
+// TestDreamLinkFloorSettingReachesTheCycle: the setting is the confidence of
+// a type-only link, above its gate and below it, 0 included.
+func TestDreamLinkFloorSettingReachesTheCycle(t *testing.T) {
+	answers := wgAnswers{eval: `[{"target_id":"` + wgTopID + `","type":"topical"}]`}
+	for floor, want := range map[string]float64{"0.75": 0.75, "0.6": 0, "0": 0} {
+		links, _ := wgCycle(t, []config.Override{{Key: "dream.link_floor_confidence", Value: floor}}, answers)
+		if l := links[wgTopID]; math.Abs(l.raw-want) > 1e-6 {
+			t.Errorf("floor %s at the default gate 0.7: link %+v, want raw %v (0 = none)", floor, l, want)
+		}
+	}
+}
+
+// TestDreamRowNamesTheModelTheRequestCarried (#708): the dream's log rows of
+// a row whose extra_body sets model name that model.
+func TestDreamRowNamesTheModelTheRequestCarried(t *testing.T) {
+	_, pool := wgCycleOn(t, `{"default":{"model":"m-wgates-it"}}`, map[string]any{"model": "sent"}, nil, wgAnswers{})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var model string
+		err := pool.QueryRow(context.Background(), `SELECT model FROM context_llm_log WHERE pipeline = 'dream-eval'`).Scan(&model)
+		if err == nil {
+			if model != "sent" {
+				t.Errorf("the dream-eval row names %q, the request asked for sent", model)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no dream-eval row: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

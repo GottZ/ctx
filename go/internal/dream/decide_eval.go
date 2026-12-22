@@ -373,7 +373,7 @@ func evaluateRelationshipsDecide(ctx context.Context, pool *pgxpool.Pool, r *Rou
 		}
 	}
 	loadCandidateCreatedAt(ctx, pool, candidates)
-	return finishDecideLinks(source, candidates, links, r.DecideTieOdds, r.writeGates().decided), nil
+	return finishDecideLinks(source, candidates, links, r.DecideTieOdds), nil
 }
 
 // loadCandidateCreatedAt fills candidates[].CreatedAt, which the candidate
@@ -477,6 +477,7 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 	stampDecision(entry, d, decideLinkNames)
 	entry.Metadata["parse_format"] = "decide"
 	link, ok := decisionToLink(cand.ID, d)
+	link.gate = r.writeGates().forRow(served).decided
 	if ok {
 		entry.Metadata["links_parsed"] = 1
 	} else {
@@ -500,21 +501,19 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 // topical) run BEFORE the tie distance: an anchor that a write-time direction
 // gate would reject must not decide which other links count as ties.
 //
-// gate is the decide write gate of a type (WriteGates.decided of the router:
-// dream.decide_min_confidence_link for topical/factual/causal,
-// dream.decide_min_confidence_supersedes for supersedes). tieOdds is config
+// Each link carries its decide write gate per type (Link.gate, the row's that
+// answered its pair: dream.decide_min_confidence_link for topical, factual
+// and causal, dream.decide_min_confidence_supersedes for supersedes). A
+// factual link WriteLinks writes as topical meets the same number, so the
+// type as written needs no look at the categories here. tieOdds is config
 // dream.decide_tie_odds: after the gate, only the anchor and its near-ties
 // survive (applyTieDistance); links_untied counts the rest. The hard cap
 // stays behind it as the resource bound.
-func finishDecideLinks(source BlockInfo, candidates []BlockInfo, links []Link, tieOdds float64, gate func(rel string) float64) []Link {
-	candidateIDs := make(map[string]bool, len(candidates))
-	for _, c := range candidates {
-		candidateIDs[c.ID] = true
-	}
+func finishDecideLinks(source BlockInfo, candidates []BlockInfo, links []Link, tieOdds float64) []Link {
 	decided := len(links)
 	links, downgraded := enforceSupersedesDirection(links, source.CreatedAt, candidates)
 	links, causalDowngraded := enforceCausalDirection(links, source.CreatedAt, candidates)
-	valid := filterValidCandidates(links, candidateIDs, gate)
+	valid := filterValidCandidates(links, blockIDSet(candidates), func(l Link) float64 { return l.gate(l.Relationship) })
 	tied, untiedN := applyTieDistance(valid, tieOdds)
 	capped, cappedN := applyHardCap(tied, MaxLinksPerCycle)
 	if decided > 0 {

@@ -84,9 +84,10 @@ type EnvStamp struct {
 	// Samples (KW4): k je Request; omitempty ⇒ k=1-Läufe byte-stabil. throughput
 	// eines k>1-Laufs zählt alle Samples — daran erkennbar.
 	Samples int `json:"samples,omitempty"`
-	// WriteGates stempelt die Decide-Gates eines -write-gates-Laufs unter
-	// ihren Einstellungs-Namen; omitempty ⇒ Läufe bei den Registry-Defaults
-	// bleiben byte-stabil. Nur zwischen Läufen mit gleichen Gates vergleichbar.
+	// WriteGates stempelt die Schreib-Gates eines -write-gates-Laufs unter
+	// ihren Einstellungs-Schlüsseln (alle, auch die auf dem Default);
+	// omitempty ⇒ Läufe bei den Registry-Defaults bleiben byte-stabil. Nur
+	// zwischen Läufen mit gleichen Gates vergleichbar.
 	WriteGates map[string]float64 `json:"write_gates,omitempty"`
 	// PromptVariants stempelt die Fassungen eines -prompts-Laufs je Body-ID
 	// (Name und Version); omitempty ⇒ Läufe mit den Bodies bleiben
