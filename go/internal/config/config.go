@@ -310,12 +310,12 @@ type DreamConfig struct {
 	// default 0.75), so a type-only answer still yields retrieval-live
 	// edges. Set 0.7 for the conservative PR-#12 semantics — links persist
 	// and show in the ego graph but stay out of RRF expansion until a later
-	// dream cycle re-classifies them — or any other [0,1] float. Values
-	// below a type's write gate (dream.min_confidence_<type>, WriteGates
-	// below) are lifted to that gate per type (a floored link that cannot
-	// clear the write gate would be a silent no-op). Out-of-range values are
-	// fatal at boot (V15).
-	LinkFloorConfidence float64 `key:"dream.link_floor_confidence" env:"CTX_DREAM_LINK_FLOOR_CONFIDENCE" default:"0.9" mut:"hot" tenancy:"global-only"`
+	// dream cycle re-classifies them — or any other [0,1] float. The link
+	// meets the write gate of its type (dream.min_confidence_<type>,
+	// WriteGates below, or the row's own) with this value: a gate above the
+	// floor drops type-only answers of that type (issue #625). Out-of-range
+	// values are fatal at boot (V15), as is a value that is no number.
+	LinkFloorConfidence float64 `key:"dream.link_floor_confidence" env:"CTX_DREAM_LINK_FLOOR_CONFIDENCE" default:"0.9" parse:"strict" mut:"hot" tenancy:"global-only"`
 	// WriteGates are the strength gates below which the dream does not write
 	// a link or a recurrence verdict (dream.WriteGates, handed to the router
 	// per cycle — so the keys are hot).
@@ -426,11 +426,10 @@ type DreamConfig struct {
 // config test), measured on qwen3.6; they are a property of the model that
 // serves role dream, not of the code — a model that reports its confidence
 // lower (or reads its logprobs differently) needs other values, measured
-// against the goldbench gold sets of the axes links and recurrence: on the
-// generating path from the confidences a -dump-outputs run records (those
-// two axes score the parsed answer, ungated), on the decide path by the
-// axes links-decide and recurrence-decide, which score at the gates
-// (ctx-goldbench -write-gates names other values for them).
+// against the goldbench gold sets of the axes links and recurrence at chosen
+// gates (ctx-goldbench -write-gates): on the generating path by the …_gated
+// values of those two axes, on the decide path by links-decide and
+// recurrence-decide.
 //
 // Two paths, two sets of keys, because they gate different numbers: the
 // generating prompts' SELF-REPORTED confidence (dream.min_confidence_<type>,
@@ -458,25 +457,29 @@ type DreamConfig struct {
 // Global-only like their neighbours (dream.link_floor_confidence,
 // dream.decide_tie_odds): they belong to whoever operates the serving model.
 // Each must lie in [0,1]; anything else, NaN included, is fatal at boot /
-// 422 on the settings write (V74).
+// 422 on the settings write (V74). A value that is no number stops the boot
+// too (parse strict): it ran at the default before, with a log line.
+//
+// They are the installation's: a row of role dream that serves another model
+// sets its own for it (backends.WriteGateOverrides in its model_map entry).
 type DreamWriteGatesConfig struct {
 	// Generating path: the model's self-reported confidence of a link from
 	// the link evaluation, or of a verdict from the recurrence confirm
 	// (recurrent, supersedes).
-	Topical    float64 `key:"dream.min_confidence_topical" env:"CTX_DREAM_MIN_CONFIDENCE_TOPICAL" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Factual    float64 `key:"dream.min_confidence_factual" env:"CTX_DREAM_MIN_CONFIDENCE_FACTUAL" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Causal     float64 `key:"dream.min_confidence_causal" env:"CTX_DREAM_MIN_CONFIDENCE_CAUSAL" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Supersedes float64 `key:"dream.min_confidence_supersedes" env:"CTX_DREAM_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" mut:"hot" tenancy:"global-only"`
-	Recurrent  float64 `key:"dream.min_confidence_recurrent" env:"CTX_DREAM_MIN_CONFIDENCE_RECURRENT" default:"0.8" mut:"hot" tenancy:"global-only"`
+	Topical    float64 `key:"dream.min_confidence_topical" env:"CTX_DREAM_MIN_CONFIDENCE_TOPICAL" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Factual    float64 `key:"dream.min_confidence_factual" env:"CTX_DREAM_MIN_CONFIDENCE_FACTUAL" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Causal     float64 `key:"dream.min_confidence_causal" env:"CTX_DREAM_MIN_CONFIDENCE_CAUSAL" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Supersedes float64 `key:"dream.min_confidence_supersedes" env:"CTX_DREAM_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	Recurrent  float64 `key:"dream.min_confidence_recurrent" env:"CTX_DREAM_MIN_CONFIDENCE_RECURRENT" default:"0.8" parse:"strict" mut:"hot" tenancy:"global-only"`
 	// Decide path (dream.decide_mode eval|all). A decided link exists only
 	// while none is not the argmax, so its 1 − P(none) is above 0.5, and a
 	// decided recurrent verdict likewise: below 0.5 DecideLink and
 	// DecideRecurrent cannot bind. The built-in DecideRecurrent 0.5 replaced
 	// the generating 0.8 on this path (goldbench recurrence, 96 cases: gated
 	// accuracy 0.823 at 0.8 vs 0.885 at 0.5, none-FP 0.0 at every threshold).
-	DecideLink       float64 `key:"dream.decide_min_confidence_link" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_LINK" default:"0.7" mut:"hot" tenancy:"global-only"`
-	DecideSupersedes float64 `key:"dream.decide_min_confidence_supersedes" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" mut:"hot" tenancy:"global-only"`
-	DecideRecurrent  float64 `key:"dream.decide_min_confidence_recurrent" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_RECURRENT" default:"0.5" mut:"hot" tenancy:"global-only"`
+	DecideLink       float64 `key:"dream.decide_min_confidence_link" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_LINK" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	DecideSupersedes float64 `key:"dream.decide_min_confidence_supersedes" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" parse:"strict" mut:"hot" tenancy:"global-only"`
+	DecideRecurrent  float64 `key:"dream.decide_min_confidence_recurrent" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_RECURRENT" default:"0.5" parse:"strict" mut:"hot" tenancy:"global-only"`
 }
 
 // BackoffConfig is the re-dream back-off policy (curve by eval count).

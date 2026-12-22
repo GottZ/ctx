@@ -80,6 +80,18 @@ func TestRegistryStrictSet(t *testing.T) {
 		// the search at the depth the operator was raising.
 		"query.ef_search": true,
 
+		// #625: a mistyped gate, or the confidence it is held against, ran at
+		// the default and wrote links the operator meant to keep out.
+		"dream.link_floor_confidence":            true,
+		"dream.min_confidence_topical":           true,
+		"dream.min_confidence_factual":           true,
+		"dream.min_confidence_causal":            true,
+		"dream.min_confidence_supersedes":        true,
+		"dream.min_confidence_recurrent":         true,
+		"dream.decide_min_confidence_link":       true,
+		"dream.decide_min_confidence_supersedes": true,
+		"dream.decide_min_confidence_recurrent":  true,
+
 		"scheduler.llmlog_retention_days": true,
 		// F4-W6 (G33) read cap: a malformed limit is an operator typo worth
 		// surfacing loudly, same as its telemetry sibling above.

@@ -374,6 +374,15 @@ func WriteLinks(ctx context.Context, pool interface {
 				link.Relationship = newRel
 			}
 
+			// The write gate of the type as written (issue #625). The evaluation
+			// gated the link on the categories the cycle read; where one changed
+			// since, the coerce above gives another type than it gated.
+			if link.gate != nil && !meetsGate(link.Confidence, link.gate(link.Relationship)) {
+				slog.Debug("dream: link rejected", "src", sourceID, "tgt", link.TargetID,
+					"reason", "below the write gate of the type as written", "class", link.Relationship, "confidence", link.Confidence)
+				continue
+			}
+
 			// WF T8 link-class gate (post-coerce: the class as persisted): the
 			// source type's dream.link_classes must carry the relationship.
 			if allowedClasses != nil && !allowedClasses[link.Relationship] {

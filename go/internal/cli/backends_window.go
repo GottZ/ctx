@@ -34,6 +34,21 @@ type windowAnswer struct {
 	Limit        int      `json:"limit"`
 	Fallback     int      `json:"fallback"`
 	ServedModels []string `json:"served_models"`
+	// Auto is the window an openrouter-class row without num_ctx gets per
+	// request; absent for every other row, and from a server before it.
+	Auto *struct {
+		Tokens int    `json:"tokens"`
+		Reason string `json:"reason"`
+	} `json:"auto"`
+}
+
+// settled is windowSettled of a probed row: an openrouter-class row has a
+// window per request only where its providers name one (#708).
+func (w windowAnswer) settled(providerClass string) bool {
+	if w.Auto != nil {
+		return w.Declared > 0 || w.Fallback > 0 || w.Auto.Tokens > 0
+	}
+	return windowSettled(w.Declared, providerClass, w.Fallback)
 }
 
 // windowProbeAnswer is the whole answer of probe "window".
