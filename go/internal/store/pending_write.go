@@ -169,16 +169,17 @@ func StagePendingWriteTx(ctx context.Context, tx pgx.Tx, apiKeyID, scope, op, or
 // consumes nothing, and a consume and the tenant prune are ordered. Cost: one
 // primary-key read and one row lock of the key per confirm.
 //
-// scope is the stage's, as the caller read it (LookupPendingWrite). The
-// request key's gate comes first (holdRequestKey, issue #593): the prune's
-// sweep of the stages other keys left in its scopes deletes nothing when it
-// waited for a consume of the row (pendingWriteKeySQL), so a consume of such
-// a key must end before the key step or not begin. ErrRequestKeyGone then:
-// the stage is not consumed, and the prune takes it.
-func ConsumePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, scope, payloadHash string) (*PendingWrite, error) {
+// scopes are those the card writes into, as the caller read them: its row's
+// and, of a staged batch, its items' (none: a key that lost any scope is
+// refused). The request key's gate comes first (holdRequestKey, issue #593):
+// the prune's sweep of the stages other keys left for its scopes deletes
+// nothing when it waited for a consume of the row (pendingWriteKeySQL), so a
+// consume of such a key must end before the key step or not begin.
+// ErrRequestKeyGone then: the stage is not consumed, and the prune takes it.
+func ConsumePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, payloadHash string, scopes ...string) (*PendingWrite, error) {
 	var pw *PendingWrite
 	if err := pgxdb.Write(ctx, pool, pgxdb.At("pending write: consume"), func(tx pgx.Tx) error {
-		if err := holdRequestKey(ctx, tx, scope); err != nil {
+		if err := holdRequestKey(ctx, tx, scopes...); err != nil {
 			return fmt.Errorf("pending write: consume: %w", err)
 		}
 		var err error

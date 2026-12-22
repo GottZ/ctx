@@ -613,6 +613,15 @@ func (b WriteBudget) book(ctx context.Context, tx pgx.Tx, blockIDs []string, int
 	return nil
 }
 
+// CheckWriteIntents refuses n write intents that do not fit the window, by a
+// count without the budget lock: the early refusal of a stage, before its
+// card is written — a card refused after its insert has cost its pages and
+// its WAL by then, and a refused stage books nothing. ReserveWriteIntents
+// decides after it.
+func CheckWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) error {
+	return b.check(ctx, tx, n)
+}
+
 // ReserveWriteIntents spends n writes of the budget as write INTENTS (block_id
 // NULL) in the caller's transaction: the stage of an MCP batch for a
 // confirm_writes key, which stages its card in the same transaction, so the

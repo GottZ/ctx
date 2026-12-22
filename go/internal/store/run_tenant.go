@@ -199,9 +199,14 @@ func holdProjectTenant(ctx context.Context, tx pgx.Tx, projectID string) error {
 // row; what already holds a gate is waited for after it: run writes by
 // awaitRunTenantWrites, a request that authenticated before it by the key
 // step (holdRequestKey).
+//
+// For the row it waits whatever its status is: a tenant that is offboarding
+// already (an earlier delete stopped, an operator set it) may be on its way
+// back to active in a transaction that has not committed (UpdateTenant), and
+// an UPDATE that leaves the row out by its old status waits for nobody.
 func markTenantOffboarding(ctx context.Context, pool *pgxpool.Pool, tenantID string) error {
 	if _, err := pool.Exec(ctx,
-		`UPDATE context_tenants SET status = 'offboarding', updated_at = now() WHERE id = $1::uuid AND status <> 'offboarding'`,
+		`UPDATE context_tenants SET status = 'offboarding', updated_at = now() WHERE id = $1::uuid`,
 		tenantID); err != nil {
 		return fmt.Errorf("store: prune tenant: mark offboarding: %w", err)
 	}

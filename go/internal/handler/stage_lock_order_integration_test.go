@@ -5,6 +5,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -70,5 +71,37 @@ func TestAStageWaitsForItsGateWithoutTheBudgetLock(t *testing.T) {
 	}
 	if cards != 1 || intents != 2 {
 		t.Errorf("%d card(s) and %d booked intent(s), want 1 and 2", cards, intents)
+	}
+}
+
+// TestAStageOverTheBudgetSendsNoCard (issue #593): a stage whose window is
+// used up is refused before its card is written. The card's payload is the
+// whole write; inserted and rolled back, each refused stage cost its pages
+// and its WAL, and nothing was booked for it.
+func TestAStageOverTheBudgetSendsNoCard(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	key, _, err := store.CreateApiKey(ctx, pool, "stage over", "private", nil, store.DefaultTenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := &store.WriteBudget{APIKeyID: key.ID, Limit: 1}
+	sent := 0
+	stage := func(hash string) error {
+		_, err := stageWithIntent(ctx, pool, budget, 1, func(tx pgx.Tx) (*store.PendingWrite, error) {
+			sent++
+			return store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", json.RawMessage(`{"op":"store"}`), hash, time.Hour)
+		})
+		return err
+	}
+	if err := stage("fits"); err != nil {
+		t.Fatal(err)
+	}
+	var over *store.WriteBudgetError
+	if err := stage("over"); !errors.As(err, &over) || over.Used != 1 {
+		t.Errorf("a stage over the window: %v, want the refusal naming 1 used", err)
+	}
+	if sent != 1 {
+		t.Errorf("%d cards sent, want the one that fits", sent)
 	}
 }

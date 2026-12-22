@@ -72,7 +72,7 @@ func TestPendingWriteStageConsume(t *testing.T) {
 			t.Fatalf("expires_at not ~now+ttl: %v", pw.ExpiresAt)
 		}
 
-		got, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "hash-once")
+		got, err := store.ConsumePendingWrite(ctx, pool, key.ID, "hash-once")
 		if err != nil {
 			t.Fatalf("consume: %v", err)
 		}
@@ -95,7 +95,7 @@ func TestPendingWriteStageConsume(t *testing.T) {
 		}
 
 		// Replay (single-use): the second consume must reject.
-		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "hash-once"); !errors.Is(err, store.ErrPendingWriteNotFound) {
+		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "hash-once"); !errors.Is(err, store.ErrPendingWriteNotFound) {
 			t.Fatalf("replay consume: want ErrPendingWriteNotFound, got %v", err)
 		}
 	})
@@ -110,7 +110,7 @@ func TestPendingWriteStageConsume(t *testing.T) {
 			  WHERE payload_hash = 'hash-expired'`); err != nil {
 			t.Fatalf("force expiry: %v", err)
 		}
-		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "hash-expired"); !errors.Is(err, store.ErrPendingWriteNotFound) {
+		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "hash-expired"); !errors.Is(err, store.ErrPendingWriteNotFound) {
 			t.Fatalf("expired consume: want ErrPendingWriteNotFound, got %v", err)
 		}
 	})
@@ -119,11 +119,11 @@ func TestPendingWriteStageConsume(t *testing.T) {
 		if _, err := store.StagePendingWrite(ctx, pool, key.ID, "private", "store", "mcp", payload, "hash-principal", 10*time.Minute); err != nil {
 			t.Fatalf("stage: %v", err)
 		}
-		if _, err := store.ConsumePendingWrite(ctx, pool, foreign.ID, "private", "hash-principal"); !errors.Is(err, store.ErrPendingWriteNotFound) {
+		if _, err := store.ConsumePendingWrite(ctx, pool, foreign.ID, "hash-principal"); !errors.Is(err, store.ErrPendingWriteNotFound) {
 			t.Fatalf("foreign consume: want ErrPendingWriteNotFound, got %v", err)
 		}
 		// The rightful principal still can.
-		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "hash-principal"); err != nil {
+		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "hash-principal"); err != nil {
 			t.Fatalf("rightful consume after foreign miss: %v", err)
 		}
 	})
@@ -139,7 +139,7 @@ func TestPendingWriteStageConsume(t *testing.T) {
 		if pw.ExpiresAt != nil {
 			t.Fatalf("ttl=0 must store NULL expiry (coupled semantics detected): %v", *pw.ExpiresAt)
 		}
-		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "hash-ttl0"); err != nil {
+		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "hash-ttl0"); err != nil {
 			t.Fatalf("ttl=0 consume must succeed, got %v", err)
 		}
 	})
@@ -181,7 +181,7 @@ func TestPendingWriteStageConsume(t *testing.T) {
 		if got.ConsumedAt != nil {
 			t.Fatal("lookup must not consume")
 		}
-		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "private", "hash-lookup"); err != nil {
+		if _, err := store.ConsumePendingWrite(ctx, pool, key.ID, "hash-lookup"); err != nil {
 			t.Fatalf("consume after lookup: %v", err)
 		}
 	})

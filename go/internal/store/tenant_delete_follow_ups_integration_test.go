@@ -228,7 +228,9 @@ func TestBatchRefusalCountsTheWindowAgain(t *testing.T) {
 // a write in a request that authenticated before the delete, after the
 // delete. A stage that names the lost scope is refused — a batch that only
 // names it beside the scope its row binds included —, and so is the confirm
-// of a card in it; stages and confirms in the scope the key kept go on.
+// of a card in it; stages and confirms in the scope the key kept go on, and
+// a card that was open before the delete goes with it when it names the lost
+// scope, as its row's or as one of its items'.
 // Before, the late stage left one row naming the scope of the deleted
 // tenant, with the staged content in it.
 func TestNoStageOfALostScopeOutlivesTheDelete(t *testing.T) {
@@ -242,7 +244,26 @@ func TestNoStageOfALostScopeOutlivesTheDelete(t *testing.T) {
 		_, err := store.StagePendingWrite(rctx, f.pool, ar.ApiKeyID, scope, "store", "mcp", payload, hash, time.Hour)
 		return err
 	}
-	if err := errors.Join(stage(s, "stg open"), stage("private", "stg own")); err != nil {
+	batch := func(hash string, items ...string) error {
+		tx, err := f.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		card := store.CanonicalWrite{Op: store.OpStoreBatch, Scope: "private"}
+		for _, scope := range items {
+			card.Items = append(card.Items, store.CanonicalWrite{Op: "store", Scope: scope, Category: "learnings", Title: "stg item", Content: "staged for " + scope})
+		}
+		_, canonical, err := card.PayloadHash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StagePendingWriteTx(rctx, tx, ar.ApiKeyID, "private", store.OpStoreBatch, "mcp", canonical, hash, time.Hour, items...); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if err := errors.Join(stage(s, "stg open"), stage("private", "stg own"), batch("stg open batch", "private", s), batch("stg own batch", "private")); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{}); err != nil {
@@ -252,31 +273,22 @@ func TestNoStageOfALostScopeOutlivesTheDelete(t *testing.T) {
 	if err := stage(s, "stg late"); !errors.Is(err, store.ErrRequestKeyGone) {
 		t.Errorf("a stage into the lost scope after the delete: %v, want ErrRequestKeyGone", err)
 	}
-	batch := func(also ...string) error {
-		tx, err := f.pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		if _, err := store.StagePendingWriteTx(rctx, tx, ar.ApiKeyID, "private", store.OpStoreBatch, "mcp", payload, "stg batch", time.Hour, also...); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
-	}
-	if err := batch("private", s); !errors.Is(err, store.ErrRequestKeyGone) {
+	if err := batch("stg late batch", "private", s); !errors.Is(err, store.ErrRequestKeyGone) {
 		t.Errorf("a staged batch with an item in the lost scope: %v, want ErrRequestKeyGone", err)
 	}
-	if _, err := store.ConsumePendingWrite(rctx, f.pool, ar.ApiKeyID, s, "stg open"); !errors.Is(err, store.ErrRequestKeyGone) {
+	if _, err := store.ConsumePendingWrite(rctx, f.pool, ar.ApiKeyID, "stg open", s); !errors.Is(err, store.ErrRequestKeyGone) {
 		t.Errorf("a confirm in the lost scope after the delete: %v, want ErrRequestKeyGone", err)
 	}
-	if n := countRows(t, f.pool, `SELECT count(*)::int FROM context_pending_writes WHERE scope = $1`, s); n != 0 {
+	if n := countRows(t, f.pool, `SELECT count(*)::int FROM context_pending_writes WHERE scope = $1 OR payload::text LIKE '%' || $1 || '%'`, s); n != 0 {
 		t.Errorf("%d stage(s) name %s, a scope no tenant owns after the delete", n, s)
 	}
-	if err := errors.Join(batch("private"), stage("private", "stg own later")); err != nil {
+	if err := errors.Join(batch("stg own later batch", "private"), stage("private", "stg own later")); err != nil {
 		t.Errorf("stages into the kept scope: %v", err)
 	}
-	if _, err := store.ConsumePendingWrite(rctx, f.pool, ar.ApiKeyID, "private", "stg own"); err != nil {
-		t.Errorf("a confirm in the kept scope: %v", err)
+	for _, hash := range []string{"stg own", "stg own batch"} {
+		if _, err := store.ConsumePendingWrite(rctx, f.pool, ar.ApiKeyID, hash, "private"); err != nil {
+			t.Errorf("a confirm of %q in the kept scope: %v", hash, err)
+		}
 	}
 }
 
@@ -332,7 +344,7 @@ func TestConsumeHoldsTheRequestKeysGate(t *testing.T) {
 	}
 	held, hold := testdb.HoldCommitPool(t, f.dsn, func(sql string) bool { return strings.Contains(sql, "SET consumed_at = now()") })
 	keyStepWaitsFor(t, f, tenantID, hold, func() error {
-		_, err := store.ConsumePendingWrite(rctx, held, ar.ApiKeyID, scopes[0], "cns")
+		_, err := store.ConsumePendingWrite(rctx, held, ar.ApiKeyID, "cns", scopes[0])
 		return err
 	})
 	if n := countRows(t, f.pool, `SELECT count(*)::int FROM context_pending_writes WHERE scope = $1`, scopes[0]); n != 0 {
@@ -536,6 +548,16 @@ func TestTenantDeleteClosesTheDoorBesideALongRun(t *testing.T) {
 	long := make(chan error, 1)
 	go func() { long <- upsert(run, held, "door long run") }()
 	hold.Wait(t)
+	// A run of another tenant writes over the whole test: not the delete's.
+	neighbour, _, _ := pruneWritersTenant(t, f, "door-other", 1)
+	theirs, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = theirs.Rollback(ctx) }()
+	if err := store.HoldRunTenant(ctx, theirs, neighbour); err != nil {
+		t.Fatal(err)
+	}
 
 	pool, log := loggedPool(t, f.dsn)
 	pruned := make(chan error, 1)
@@ -673,36 +695,45 @@ func TestTenantStatusStaysWhileItsDeleteRuns(t *testing.T) {
 // UPDATE when the delete begins. It holds the tenant's row since before that
 // read, so the delete's own mark waits for it and comes after it: the tenant
 // is offboarding, and the delete ends. Without the row held over the read,
-// the change landed on a tenant whose delete had begun.
+// or with a mark that leaves out a tenant that is offboarding already (a
+// repeated delete), the change landed on a tenant whose delete had begun.
 func TestTenantStatusChangeBeforeTheDeletesMark(t *testing.T) {
 	f := newP547Fixture(t)
 	ctx := context.Background()
-	tenantID, scopes, _ := pruneWritersTenant(t, f, "begin", 1)
-	f.block(t, scopes[0], "begin seed")
-	h := newPruneHold(func(sql string) bool { return strings.Contains(sql, "NULLIF($2,'')") })
-	set := make(chan error, 1)
-	go func() {
-		_, err := store.UpdateTenant(ctx, pruneHoldPool(t, f.dsn, h), tenantID, "active", "")
-		set <- err
-	}()
-	waitPruneHeld(t, h, set)
-	pruned := make(chan error, 1)
-	go func() { pruned <- store.PruneTenant(ctx, f.pool, tenantID, store.AuditStamp{}) }()
-	marked := false
-	eventually(t, "the delete's mark waits for the tenant row, or is written", pruned, func() bool {
-		marked = countRows(t, f.pool, `SELECT count(*)::int FROM context_tenants WHERE id = $1::uuid AND status = 'offboarding'`, tenantID) == 1
-		return marked || countRows(t, f.pool, `SELECT count(*)::int FROM pg_stat_activity
-			WHERE query LIKE 'UPDATE context_tenants SET status = ''offboarding''%' AND wait_event_type = 'Lock' AND cardinality(pg_blocking_pids(pid)) > 0`) == 1
-	})
-	if marked {
-		t.Error("the delete marked the tenant while a status change stood between its check and its UPDATE")
-	}
-	close(h.release)
-	if err := ends(t, "the status change", set); err != nil {
-		t.Errorf("the status change that came before the delete's mark: %v", err)
-	}
-	if err := ends(t, "the delete", pruned); err != nil {
-		t.Errorf("the delete that began beside a status change: %v", err)
+	for _, from := range []string{"active", "offboarding"} {
+		t.Run("from "+from, func(t *testing.T) {
+			tenantID, scopes, _ := pruneWritersTenant(t, f, "begin-"+from, 1)
+			f.block(t, scopes[0], "begin seed")
+			if _, err := store.UpdateTenant(ctx, f.pool, tenantID, from, ""); err != nil {
+				t.Fatal(err)
+			}
+			h := newPruneHold(func(sql string) bool { return strings.Contains(sql, "NULLIF($2,'')") })
+			set := make(chan error, 1)
+			go func() {
+				_, err := store.UpdateTenant(ctx, pruneHoldPool(t, f.dsn, h), tenantID, "active", "")
+				set <- err
+			}()
+			waitPruneHeld(t, h, set)
+			pool, log := loggedPool(t, f.dsn)
+			pruned := make(chan error, 1)
+			go func() { pruned <- store.PruneTenant(ctx, pool, tenantID, store.AuditStamp{}) }()
+			past := false
+			eventually(t, "the delete's mark waits for the tenant row, or the delete is past it", pruned, func() bool {
+				past = len(log.at("ctx:run-tenant")) > 0
+				return past || countRows(t, f.pool, `SELECT count(*)::int FROM pg_stat_activity
+					WHERE query LIKE 'UPDATE context_tenants SET status = ''offboarding''%' AND wait_event_type = 'Lock' AND cardinality(pg_blocking_pids(pid)) > 0`) == 1
+			})
+			if past {
+				t.Error("the delete went past its mark while a status change stood between its check and its UPDATE")
+			}
+			close(h.release)
+			if err := ends(t, "the status change", set); err != nil {
+				t.Errorf("the status change that came before the delete's mark: %v", err)
+			}
+			if err := ends(t, "the delete", pruned); err != nil {
+				t.Errorf("the delete that began beside a status change: %v", err)
+			}
+		})
 	}
 }
 

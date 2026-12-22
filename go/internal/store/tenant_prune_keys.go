@@ -49,9 +49,10 @@ const pruneKeysDeleteSQL = `DELETE FROM context_api_keys WHERE tenant_id = $2::u
 // principals $1 of deleted keys (issue #593, point 7): a key's principal is
 // created with it and carries its label, and the row stays — the access log,
 // which outlives the tenant (TENANT-DECISION(prune-audit-tables)), names its
-// writer by it. The label is in the key's 'delete' audit row, the record of
-// the offboarding, and nowhere else then. Not a principal that still is
-// somebody: one another key belongs to, or one with an external login.
+// writer by it. The label stays in the audit of the key and of what it did
+// (context_settings_audit), the record the delete keeps. Not a principal that
+// still is somebody: one another key belongs to, or one with an external
+// login.
 const prunePrincipalsSQL = `UPDATE context_principals p SET display_name = NULL, primary_email = NULL
  WHERE p.id = ANY($1::uuid[]) AND (p.display_name IS NOT NULL OR p.primary_email IS NOT NULL)
    AND NOT EXISTS (SELECT 1 FROM context_api_keys k WHERE k.principal_id = p.id)

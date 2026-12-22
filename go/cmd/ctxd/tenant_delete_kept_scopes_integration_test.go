@@ -94,7 +94,9 @@ func TestARequestOfAnotherTenantsKeyBesideATenantDelete(t *testing.T) {
 		}, true, mcpUnauthorized, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tenantID, lost, _ := f.tenant(t, fmt.Sprintf("keptgone%02d", i))
+			// A staged batch's row binds the first of its items' scopes by
+			// name: the lost one comes after the home here.
+			tenantID, lost, _ := f.tenant(t, fmt.Sprintf("lostgone%02d", i))
 			_, home, _ := f.tenant(t, fmt.Sprintf("kepthome%02d", i))
 			key := listingRouterKey(t, f, home, lost, c.confirm)
 			a := besideADelete(t, f, tenantID, key, http.MethodPost, c.path, c.body(lost), c.mcp, nil, fmt.Sprintf("0593-%02x", i))
@@ -121,18 +123,26 @@ func TestARequestOfAnotherTenantsKeyBesideATenantDelete(t *testing.T) {
 func TestAConfirmInALostScopeBesideATenantDelete(t *testing.T) {
 	f := newInflightFixture(t)
 	for i, c := range []struct {
-		name string
-		mcp  bool
-		want func(inflightAnswer) bool
+		name  string
+		mcp   bool
+		batch bool // a staged batch: its row names the key's home, an item the lost scope
+		want  func(inflightAnswer) bool
 	}{
-		{"REST confirm", false, restUnauthorized},
-		{"MCP confirm", true, mcpUnauthorized},
+		{"REST confirm", false, false, restUnauthorized},
+		{"MCP confirm", true, false, mcpUnauthorized},
+		{"REST confirm of a batch", false, true, restUnauthorized},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tenantID, lost, _ := f.tenant(t, fmt.Sprintf("cnfgone%02d", i))
+			// The lost scope comes after the home by name, as above.
+			tenantID, lost, _ := f.tenant(t, fmt.Sprintf("cnflost%02d", i))
 			_, home, _ := f.tenant(t, fmt.Sprintf("cnfhome%02d", i))
 			key := listingRouterKey(t, f, home, lost, true)
-			card := f.send(t, key, http.MethodPost, "/mcp", nulSweepMCP("store", map[string]any{"category": "learnings", "title": "card", "content": "staged", "scope": lost}), true, nil, fmt.Sprintf("0593-c%x-a", i))
+			item := map[string]any{"category": "learnings", "title": "card", "content": "staged", "scope": lost}
+			tool, args := "store", item
+			if c.batch {
+				tool, args = "store_batch", map[string]any{"items": []any{item, map[string]any{"category": "learnings", "title": "own card", "content": "staged"}}}
+			}
+			card := f.send(t, key, http.MethodPost, "/mcp", nulSweepMCP(tool, args), true, nil, fmt.Sprintf("0593-c%x-a", i))
 			_, rest, found := strings.Cut(card.text, "payload_hash: ")
 			if !found {
 				t.Fatalf("no card: %q", card.text)
@@ -149,8 +159,11 @@ func TestAConfirmInALostScopeBesideATenantDelete(t *testing.T) {
 				t.Errorf("answer %d isError=%v code=%q text=%.200q body=%.300q, want the refusal of a key that lost the scope", a.status, a.isError, a.code, a.text, a.body)
 			}
 			var cards int
-			if err := f.pool.QueryRow(context.Background(), `SELECT count(*)::int FROM context_pending_writes WHERE scope = $1`, lost).Scan(&cards); err != nil {
+			if err := f.pool.QueryRow(context.Background(), `SELECT count(*)::int FROM context_pending_writes WHERE scope = $1 OR payload::text LIKE '%' || $1 || '%'`, lost).Scan(&cards); err != nil {
 				t.Fatal(err)
+			}
+			if n := rowsIn(t, f.pool, home)["context_blocks"]; n != 0 {
+				t.Errorf("%d block(s) written into the key's home by a refused confirm", n)
 			}
 			if left := rowsIn(t, f.pool, lost); len(left) != 0 || cards != 0 {
 				t.Errorf("left in the deleted tenant's scope: %v, %d staged write(s)", left, cards)

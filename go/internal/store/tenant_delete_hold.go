@@ -21,7 +21,9 @@ import (
 // tenant run side by side, and UpdateTenant reads who holds it instead of
 // asking for it. It ends with its session, so a delete whose instance dies
 // leaves nothing held once the database notices (what stands then is
-// 'offboarding', as after any delete that stopped).
+// 'offboarding', as after any delete that stopped). A delete whose session
+// breaks goes on without the mark: a status set back then is what the last
+// round's check is for (ErrTenantStatusSetBack).
 //
 // The delete's work goes on over the pool, one short transaction after the
 // other; the lock lives on a connection of its own, outside the pool: the

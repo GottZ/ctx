@@ -300,7 +300,7 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 
 	// Atomic consume (exactly once) — a racing double-confirm loses here and
 	// gets the generic miss.
-	if out := confirmConsume(ctx, pool, ar, pw, cw.Op); out != nil {
+	if out := confirmConsume(ctx, pool, ar, pw, cw); out != nil {
 		return *out
 	}
 
@@ -358,8 +358,12 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 
 // confirmConsume consumes the looked-up card and answers what ends the
 // confirm when it could not, nil when it did.
-func confirmConsume(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, pw *store.PendingWrite, op string) *confirmOutcome {
-	_, err := store.ConsumePendingWrite(ctx, pool, ar.ApiKeyID, pw.Scope, pw.PayloadHash)
+func confirmConsume(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, pw *store.PendingWrite, cw store.CanonicalWrite) *confirmOutcome {
+	scopes := []string{pw.Scope}
+	for _, it := range cw.Items {
+		scopes = append(scopes, it.Scope)
+	}
+	_, err := store.ConsumePendingWrite(ctx, pool, ar.ApiKeyID, pw.PayloadHash, scopes...)
 	switch {
 	case err == nil:
 		return nil
@@ -367,11 +371,11 @@ func confirmConsume(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult
 		return &confirmOutcome{Kind: confirmMiss}
 	}
 	if rej := requestKeyGoneReject(err); rej != nil {
-		// The key was deleted, or lost the card's scope, while the confirm ran
+		// The key was deleted, or lost a scope of the card, while the confirm ran
 		// (issue #593): nothing was consumed.
-		return &confirmOutcome{Kind: confirmClaimRejected, Op: op, Reject: rej}
+		return &confirmOutcome{Kind: confirmClaimRejected, Op: cw.Op, Reject: rej}
 	}
-	return &confirmOutcome{Kind: confirmInfraErr, Op: op, Err: err}
+	return &confirmOutcome{Kind: confirmInfraErr, Op: cw.Op, Err: err}
 }
 
 // executeConfirmedStore runs op 'store' AFTER the consume. Split out of
