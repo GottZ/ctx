@@ -371,7 +371,7 @@ def apply(desired: Desired, *, dry_run: bool = False, **options: Any) -> Report:
             exc.problems[-1:] = [exc.problems[-1] + _written_note(report.written)]
             exc.args = ("; ".join(exc.problems),)
         raise
-    except hermes_api.ConfigNotWritable as exc:
+    except (hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable, ledger_mod.LedgerError) as exc:
         if report.written:
             exc.args = (str(exc) + _written_note(report.written),)
         raise

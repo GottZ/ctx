@@ -113,3 +113,30 @@ def test_red_no_entry_of_the_plugin_waits_on_a_profiles_configuration(hermes, tm
         assert profile not in report.written and report.written, report.written        # the other one is given back
     finally:
         _forget_plugin_modules()
+
+
+def test_red_the_marker_of_the_bots_home_is_looked_at_before_hermes_reads_it(hermes, tmp_path, monkeypatch):
+    """Whether a package manager owns this Hermes the plugin asks Hermes before it writes anything, and Hermes reads the
+    ``.managed`` of the home the process runs in for it: a FIFO there held an apply before it had said anything, and a
+    write with the configuration lock (the review of this version). Hermes itself waits (the gap)."""
+    from hermes_constants import get_managed_system
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    from dsp import hermes_api
+
+    marker = w.root / ".managed"
+    try:
+        assert hermes_api.managed_system() is None
+        os.mkfifo(marker)
+        gap, _ = _held(get_managed_system, marker, 3)
+        assert gap, "Hermes did not wait on the FIFO: this case shows nothing"
+        for ask in (hermes_api.managed_system, lambda: hermes_api.write_config_raw(w.root, {"model": {"default": "m"}})):
+            held, answer = _held(ask, marker, 30)
+            assert not held, "the plugin waited"
+            assert isinstance(answer, hermes_api.ConfigNotWritable) and f"{marker} is a FIFO" in str(answer), answer
+        marker.unlink()
+        marker.write_text("nixos", encoding="utf-8")
+        assert hermes_api.managed_system() == "nixos"
+    finally:
+        _forget_plugin_modules()

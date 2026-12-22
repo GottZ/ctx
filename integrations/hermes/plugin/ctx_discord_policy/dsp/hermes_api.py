@@ -68,7 +68,8 @@ class HermesUnavailable(RuntimeError):
 
 
 class ConfigNotWritable(RuntimeError):
-    """The Hermes configuration may not or could not be written; nothing was changed."""
+    """The Hermes configuration may not or could not be read or written. Hermes' writer can raise once it has replaced the
+    file: whether anything was changed the file itself says (``apply._as_it_was``)."""
 
 
 # ── homes and profiles ───────────────────────────────────────────────────────────────────────────────
@@ -173,11 +174,14 @@ def config_path(home: os.PathLike | str) -> Path:
 
 
 def managed_system() -> Optional[str]:
-    """Name of the package manager that owns this Hermes, or None (configuration writable)."""
+    """Name of the package manager that owns this Hermes, or None (configuration writable). Hermes reads the marker of this
+    process's home for it (:data:`MANAGED_MARKER`), which is looked at first (:func:`_refuse_what_waits`)."""
     try:
         from hermes_cli import config as hc
     except ImportError as exc:
         raise HermesUnavailable(f"hermes_cli.config: {exc}") from exc
+    home = current_home()
+    _refuse_what_waits(home, [home / MANAGED_MARKER])
     if not hc.is_managed():
         return None
     with contextlib.suppress(Exception):
@@ -236,9 +240,9 @@ def write_config_raw(home: os.PathLike | str, document: dict[str, Any]) -> None:
 MANAGED_MARKER = ".managed"
 
 
-def _refuse_what_waits(home: os.PathLike | str) -> None:
+def _refuse_what_waits(home: os.PathLike | str, paths: Optional[list[Path]] = None) -> None:
     """Raise ``ConfigNotWritable`` where a file Hermes is about to open for :func:`read_config_raw` or
-    :func:`write_config_raw` is a FIFO or a device, leads into :data:`_VIRTUAL_ROOTS` from a home outside (``/dev/shm`` holds
+    :func:`write_config_raw` (or one of ``paths`` of ``home``) is a FIFO or a device, leads into :data:`_VIRTUAL_ROOTS` from a home outside (``/dev/shm`` holds
     files as any other folder does; a folder or a socket in its place fails Hermes' open at once), or is
     larger than all Hermes may read whole of a member profile's home (:data:`HOME_READ_BYTES`): Hermes opens it as it is
     and reads it whole, and that would wait, not end or not fit, with the plugin's configuration lock held. The
@@ -246,8 +250,10 @@ def _refuse_what_waits(home: os.PathLike | str) -> None:
     profiles a ``release`` gives back, the withdrawal's timer and the default profile's file have no other look."""
     home = Path(home)
     inside = _virtual(home)
-    # any number of entries: this is no look at the home, and the default profile's has what it has
-    for path in (config_path(home), home / MANAGED_MARKER, *_copies_read(home, _Budget(sys.maxsize))):
+    if paths is None:
+        # any number of entries: this is no look at the home, and the default profile's has what it has
+        paths = [config_path(home), home / MANAGED_MARKER, *_copies_read(home, _Budget(sys.maxsize))]
+    for path in paths:
         try:
             info = os.stat(path)
         except OSError:

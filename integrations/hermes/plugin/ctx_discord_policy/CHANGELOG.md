@@ -15,7 +15,8 @@ and main (0f69cbb382cc).
   lists `.managed` now (Hermes reads it when it first loads a home's configuration, and whenever it writes it: an apply
   waited there with the plugin's configuration lock held), and the plugin refuses such a file, and one far too large,
   wherever it has Hermes read or write a profile's configuration without that look: an operators' profile, the profiles
-  `release` gives back, the timer that takes members out. A contract test records every file Hermes opens for the check,
+  `release` gives back, the timer that takes members out, and the `.managed` of the bot's own home, by which Hermes says
+  whether a package manager owns it. A contract test records every file Hermes opens for the check,
   an apply and a release, those it only asks about too, also with a `config.yaml` that does not parse.
 - **State Hermes keeps for itself is looked at by its kind.** An entry directly in a member profile's home, or in its
   `cache/`, `bot-desktop/`, `runtime/` and `state/`, that is a FIFO, a device or a link into `/proc`, `/sys` or `/dev` is a

@@ -72,13 +72,29 @@ def _default_write_fails(world, monkeypatch):
     return "simulated failure"
 
 
-@pytest.mark.parametrize("case", [_two_places, _opening, _default_write_fails], ids=lambda c: c.__name__.strip("_"))
+def _record_fails(world, monkeypatch):
+    """The record claims what the run is about to write in the member profiles, and cannot be saved after that."""
+    real, saved = ledger.save, []
+
+    def save(folder, data):
+        if saved:
+            raise ledger.LedgerError("simulated failure")
+        saved.append(real(folder, data))
+    monkeypatch.setattr(ledger, "save", save)
+    config = world.read("default")
+    config["discord"]["group_allow_admin_from"] = []
+    world.write("default", config)
+    return "simulated failure"
+
+
+@pytest.mark.parametrize("case", [_two_places, _opening, _default_write_fails, _record_fails],
+                         ids=lambda c: c.__name__.strip("_"))
 def test_what_ends_a_run_after_the_member_profiles_are_written_names_them(world, monkeypatch, case):
     """Red on 4.2.8 in each case: the refusal, or the error, reads as if the run had written nothing."""
     _let_in(world)
     _new_skill(monkeypatch)
     words = case(world, monkeypatch)
-    with pytest.raises((Refused, hermes_api.ConfigNotWritable)) as ended:
+    with pytest.raises((Refused, hermes_api.ConfigNotWritable, ledger.LedgerError)) as ended:
         manage.reconcile(BOT, root=world.root)
     assert _disabled(world) == ["fresh-skill"]                                          # written in step 1b
     texts = [str(ended.value)] + (["; ".join(ended.value.problems)] if isinstance(ended.value, Refused) else [])
