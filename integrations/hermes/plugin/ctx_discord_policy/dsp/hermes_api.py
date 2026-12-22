@@ -867,7 +867,7 @@ HOME_YAML_BYTES = 4 << 20      # YAML the look parses, together: config.yaml and
 HOME_YAML_DEPTH = 100          # nesting of the collections of one YAML document
 HOME_VALUES = 100_000      # values of one YAML document with its aliases expanded (:func:`to_plain` counts the same way)
 # What makes one scalar, or the keys of one mapping, cost the readers of a document more than time that grows with its
-# length (#738, point 2, measured with Hermes' loader, its writer and the check's own steps over about 6 000 forms of
+# length (#738, point 2, measured with Hermes' loader, its writer and the check's own steps over about 5 700 forms of
 # scalars, keys and documents, each at two lengths: everything the look passes takes time in proportion to its length).
 # None of them is in a real profile: a time (``1:20:30``) has 8 characters, a Discord id is below 2**61, and no setting of
 # Hermes has a list for a key.

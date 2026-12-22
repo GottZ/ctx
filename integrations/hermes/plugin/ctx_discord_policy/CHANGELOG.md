@@ -6,7 +6,7 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 What was left of #738, the list of points the checks of 4.2.5 to 4.2.8 did not settle. A member of a server reaches none of
 them: each takes someone who can write the member profile's files on the host. Run against Hermes 0.23.2, 1.0.6 to 1.0.8
-and main (HERMES_MAIN_SHA).
+and main (0f69cbb382cc).
 
 ### Security
 
@@ -26,7 +26,7 @@ and main (HERMES_MAIN_SHA).
   reads `1:20:30` as one), more than 64 whole numbers of 2^61 - 1 or more in one document, more than 64 texts tagged
   `!!str` or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${` that nothing closes, and more than
   4 MiB of text once the aliases are written out. Measured over
-  about SEARCHED forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
+  about 5 700 forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
   number, and a Discord id is far below 2^61. The bot's own `config.yaml` is read as before.
 - A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
 
