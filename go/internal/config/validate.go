@@ -1283,9 +1283,8 @@ func validateDream(c *Config) []Issue {
 	// pipeline) or claim impossible certainty. Same fatal class as the other
 	// out-of-range knobs (e.g. _BLEND_WEIGHT outside [0,1]).
 	// NaN-safe like V74: NaN fails both comparisons of "f < 0 || f > 1" and
-	// passed, and a NaN floor loses to every write gate in applyLinkFloor, so
-	// a type-only link would be written at its type's gate instead of being
-	// dropped as the NaN confidence it had before the gates were settings.
+	// passed, and a NaN floor meets no write gate, so every type-only link
+	// would be dropped under a floor that reads as configured.
 	if f := c.Dream.LinkFloorConfidence; !(f >= 0 && f <= 1) {
 		issues = append(issues, Issue{Field: "dream.link_floor_confidence", Severity: SeverityError,
 			Msg: fmt.Sprintf("link floor confidence %g must be within [0,1]", f)})

@@ -42,7 +42,7 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `-seed` | `20260812` | Case-Sampling + OpenAI-`seed`-Feld |
 | `-timeout` | `120` | HTTP-Timeout pro Call (Sekunden) |
 | `-verbose` | `false` | per-Case-Ergebnisse in den JSON-Report |
-| `-write-gates` | — | JSON-Objekt aus Einstellungs-Schlüssel → Wert in [0,1] (`dream.decide_min_confidence_link`, `_supersedes`, `_recurrent`): die Schreib-Gates, bei denen `links-decide` und `recurrence-decide` werten; nicht genannte bleiben auf den Registry-Defaults, gestempelt als `write_gates` im Report-Env. Die generierenden Gates (`dream.min_confidence_<typ>`) lehnt das Flag ab — `links` und `recurrence` werten die geparste Antwort ohne Gate; ihre Konfidenzen stehen im `-dump-outputs`-Dump |
+| `-write-gates` | — | JSON-Objekt aus Einstellungs-Schlüssel → Wert in [0,1] (`dream.min_confidence_{topical,factual,causal,supersedes,recurrent}`, `dream.decide_min_confidence_{link,supersedes,recurrent}`): die Schreib-Gates, bei denen `links-decide` und `recurrence-decide` werten und `links` und `recurrence` ihre `…_gated`-Werte bilden; nicht genannte bleiben auf den Registry-Defaults, gestempelt als `write_gates` im Report-Env. Die Primärmetrik von `links` und `recurrence` liest kein Gate |
 | `-prompts` | — | JSON-Objekt Body-ID → Fassung, dasselbe Objekt wie `prompts` eines `model_map`-Eintrags (`dream.decideEvalSystemPrompt`, `llm.translationSystemPrompt`, `llm.systemPromptV52` — die Bodies, die eine Achse sendet): `links-decide`, `translate` und `synthesis` senden die Fassung exakt wie die Produktion an eine Zeile mit diesem Objekt; gestempelt als `prompt_variants` (Name, Version) im Report-Env. Ein Body ohne Achse oder eine unbekannte Fassung bricht ab |
 
 ## Achsen
@@ -54,8 +54,8 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `keywords` | dream-keywords (`internal/dream/keywords.go`) | Recall der Gold-Keywords (Substring beidseitig) |
 | `tagging` | **prospective pipeline** (kein ctx-Pendant) | wie keywords, gegen `gold.tags` |
 | `title` | **prospective pipeline** (kein ctx-Pendant) | Token-F1, Constraint ≤120 Zeichen |
-| `links` | dream-eval (`internal/dream/evaluate.go` + `parse.go`) | 1.0 exakt (target,type) / 0.5 target / 0; + Typ-Konfusionsmatrix |
-| `recurrence` | dream-recurrence (`internal/dream/recurrence.go`) | 3-Klassen-Accuracy; + FP-Rate auf none |
+| `links` | dream-eval (`internal/dream/evaluate.go` + `parse.go`) | 1.0 exakt (target,type) / 0.5 target / 0; + Typ-Konfusionsmatrix; daneben `link_score_gated`, `link_precision(_gated)`, `link_recall(_gated)`: was bei den Schreib-Gates geschrieben würde |
+| `recurrence` | dream-recurrence (`internal/dream/recurrence.go`) | 3-Klassen-Accuracy; + FP-Rate auf none; `accuracy_gated`: der Verdict bei den Schreib-Gates |
 | `sensitivity` | sensitivity-audit (`internal/llm/classify.go`, 2 Calls/Fall) | Accuracy beider Fragen; kritisch: FN-Rate auf Positiven |
 | `cluster-label` | topiclabel (`internal/topiclabel/`) | Constraint-Pass (parseLabel); informativ Token-F1 |
 | `rerank` | query-rerank-judge (`internal/rrf/rerank.go`) | nDCG@15 (binäre Relevanz); + Score-Separation |

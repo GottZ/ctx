@@ -864,6 +864,15 @@ func TestDecideTieOddsDefaultMirrorsDream(t *testing.T) {
 	}
 }
 
+// TestLinkFloorDefaultMirrorsDream: the same for dream.link_floor_confidence
+// and dream.LinkFloorDefault, the floor of an unwired router and of the
+// goldbench axis links.
+func TestLinkFloorDefaultMirrorsDream(t *testing.T) {
+	if got := Defaults().Dream.LinkFloorConfidence; got != dream.LinkFloorDefault {
+		t.Fatalf("registry default %v != dream.LinkFloorDefault %v", got, dream.LinkFloorDefault)
+	}
+}
+
 // TestValidateStatusForeignLoad pins V37 (W06-8): the floors of the
 // foreign-load detector's timeout and hysteresis and the [0,1] range of its
 // hourly ratio. The registry defaults pass; each broken value is exactly one

@@ -1107,7 +1107,7 @@ func openRouterDetails(ctx context.Context, b *backends.Backend) map[string]any 
 			}
 		}
 	}
-	model := sentChatModel(b, b.ModelFor(backends.RoleSynthesis).Model)
+	model := b.SentChatModel(b.ModelFor(backends.RoleSynthesis))
 	if model == "" {
 		return details
 	}
@@ -1316,7 +1316,7 @@ func probeChat(ctx context.Context, adm dispatch.Admitter, b *backends.Backend, 
 		checks["chat"] = "error: no model in model_map"
 		return
 	}
-	model := sentChatModel(b, spec.Model)
+	model := b.SentStreamModel(spec)
 	checks["model_"+model] = chatCheck(ctx, adm, b, model)
 }
 

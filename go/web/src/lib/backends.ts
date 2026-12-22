@@ -73,14 +73,17 @@ export function testFindings(t: BackendTestResult, providerClass: string): TestF
 }
 
 // A chat row without a window answers no question (promptguard, E10); an
-// openrouter row resolves its own per request, and the pool's fallback plans
-// every row without one.
+// openrouter row takes its best provider's per request where one is named
+// (auto; a server before it leaves the field out), and the pool's fallback
+// plans every row without one.
 function windowFinding(w: BackendWindowReport, providerClass: string): TestFinding {
   const reported = w.tokens > 0 ? `, its server runs ${w.tokens}` : ''
   if (w.declared > 0) return { text: `window: ${w.declared}${reported}`, bad: false }
-  if (providerClass === 'openrouter') return { text: 'window: per request', bad: false }
+  if (w.auto ? w.auto.tokens > 0 : providerClass === 'openrouter')
+    return { text: `window: per request${w.auto ? `, ${w.auto.tokens} at its best provider` : ''}`, bad: false }
   if (w.fallback > 0) return { text: `window: ${w.fallback} (pool fallback)${reported}`, bad: false }
-  return { text: `window: none declared${reported} — every question ends in "synthesis failed"`, bad: true }
+  const none = { off: ', pool.openrouter_window_ttl is 0', no_provider_window: ', no provider window found' }[w.auto?.reason ?? ''] ?? ''
+  return { text: `window: none declared${none}${reported} — every question ends in "synthesis failed"`, bad: true }
 }
 
 // Trust levels, most→least trusted, with the user's semantics (design §3.5).
