@@ -144,3 +144,24 @@ func TestGuardVerdictLongPairWithoutAChainWaits(t *testing.T) {
 		}
 	}
 }
+
+// TestGuardVerdictCallCountsTheWholePrompt: what the window has to hold is
+// the system prompt and the pair, by the byte: a window that is one byte
+// short of both beside the answer gets the pair cut.
+func TestGuardVerdictCallCountsTheWholePrompt(t *testing.T) {
+	n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
+	system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, true)
+	window := len(system) + len(user) + guardVerdictMaxTokens
+	for _, tc := range []struct {
+		window int
+		whole  bool
+	}{{window, true}, {window - 1, false}} {
+		p := backends.NewPool(nil, nil)
+		p.SeedSnapshotForTest([]backends.Backend{{ID: "b", Name: "b", Trust: backends.TrustFull, Roles: []string{backends.RoleDream},
+			NumCtx: tc.window, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}, Enabled: true}})
+		call, _, err := (&Router{Pool: p}).verdictCallOf(n, c, true, false, backends.SensInternal, budgetNonce)
+		if err != nil || call.whole != tc.whole {
+			t.Errorf("a window of %d for a prompt of %d bytes: whole %v (%v), want %v", tc.window, len(system)+len(user), call.whole, err, tc.whole)
+		}
+	}
+}
