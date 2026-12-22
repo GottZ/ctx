@@ -12,6 +12,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // snDo sends a settings request as who that has to answer want, and decodes
@@ -133,6 +134,46 @@ func TestSettingsFloorIsNoOracle(t *testing.T) {
 			a, _ := json.Marshal(silent[i])
 			b, _ := json.Marshal(holds[i])
 			t.Errorf("answer %d tells what the operator holds:\n%s\nbeside a row that does not name the scopes:\n%s", i, b, a)
+		}
+	}
+}
+
+// TestSettingsRowBesideAnUnreadableOperatorRow: while the row at _global cannot
+// be read nothing is sent on the floor. The answers say so of that row alone:
+// the tenant's rows are read and listed, a scope of others that the own row
+// names stays in its value, so writing the value back does not drop it, and no
+// answer calls a row of the tenant one that cannot be read.
+func TestSettingsRowBesideAnUnreadableOperatorRow(t *testing.T) {
+	const key = "/" + settings.ScopeFloorKey
+	f := lbSetup(t)
+	first := f.key(t, "sn-first-admin", tfrFirst, nil, f.tenant, auth.RoleAdmin)
+	row := `{"` + snFree + `":"internal","` + tfrHome + `":"personal"}`
+	snDo(t, f, operatorAR(), http.MethodPut, key, `{"`+tfrFloored+`":"internal"}`, http.StatusOK)
+	snDo(t, f, first, http.MethodPut, key, `{"`+tfrFirst+`":"personal"}`, http.StatusOK)
+	snDo(t, f, f.admin, http.MethodPut, key, row, http.StatusOK)
+	lbBreakRow(t, f, settings.ScopeFloorKey, store.GlobalScope, `"{\"`+tfrOther+`\":\"classified\"}"`)
+	if err := settings.Reload(t.Context(), f.pool, f.api.cfg); err != nil {
+		t.Fatal(err)
+	}
+	var want any
+	if err := json.Unmarshal([]byte(row), &want); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got := snDo(t, f, f.admin, http.MethodGet, key, nil, http.StatusOK)["setting"].(map[string]any)
+		rows, _ := got["tenant_rows"].([]any)
+		refused, _ := got["refused"].(map[string]any)
+		if !reflect.DeepEqual(got["value"], want) || len(rows) != 2 || !reflect.DeepEqual(refused["scopes"], []any{store.GlobalScope}) {
+			t.Errorf("GET: %v, rows %v, refused %v; want %v, both rows and _global alone", got["value"], rows, refused, want)
+		}
+		back, _ := json.Marshal(got["value"])
+		resp := snDo(t, f, f.admin, http.MethodPut, key, string(back), http.StatusOK)
+		warnings, _ := resp["warnings"].([]any)
+		if len(warnings) != 1 || !strings.Contains(warnings[0].(string), "the row at "+store.GlobalScope+" does not take effect") {
+			t.Errorf("PUT of what was read warns %v, want the row at _global alone", warnings)
+		}
+		if previous := resp["previous"].(map[string]any)["value"]; !reflect.DeepEqual(previous, want) || !reflect.DeepEqual(resp["value"], want) {
+			t.Errorf("PUT of what was read: %v after %v, want %v", resp["value"], previous, want)
 		}
 	}
 }

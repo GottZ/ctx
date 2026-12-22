@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -53,8 +54,8 @@ type settingReader struct {
 	owned func() ([]string, error)
 	// foreign reads whether another tenant owns scope (only as the home scope:
 	// a server-admin alone mints such a key, and a named scope is of the
-	// caller's tenant), once and only for a row at it: the row there is the
-	// other tenant's.
+	// caller's tenant), once and only for a value, a row or a history that can
+	// be of the row at it: the row there is the other tenant's.
 	foreign func() (bool, error)
 }
 
@@ -153,10 +154,13 @@ func (s *settingReader) value(view settings.TenantView, info config.KeyInfo, ove
 }
 
 // floor is the effective floor f without the scopes the caller does not know.
-// One that its own row names keeps the level of that row: that the operator
-// holds a higher one there would tell that the scope exists.
+// One that its own row names is there with the level of that row: that the
+// operator holds a higher one there would tell that the scope exists. Whether f
+// has it is not asked: f can be the generation from before the row was written,
+// and then only the operator's floor has it there.
 func (s *settingReader) floor(f, own config.ScopeFloor) (any, error) {
 	out := config.ScopeFloor{}
+	maps.Copy(out, own)
 	for scope, level := range f {
 		ok, err := s.knows(scope)
 		if err != nil {
@@ -164,8 +168,6 @@ func (s *settingReader) floor(f, own config.ScopeFloor) (any, error) {
 		}
 		if ok {
 			out[scope] = level
-		} else if mine, named := own[scope]; named {
-			out[scope] = mine
 		}
 	}
 	return out, nil

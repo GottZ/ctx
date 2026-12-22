@@ -53,6 +53,11 @@ type settingsLevel struct {
 	// confirmed: a DELETE with ?confirm_sensitivity_downgrade=true
 	// (removalGuard).
 	confirmed bool
+	// guarded: whether the write needs the confirm was decided on seen, the
+	// rows at read (downgradeGuard, removalGuard), so they have to be the same
+	// still when the row is written (hold).
+	guarded bool
+	seen    []store.SettingOverride
 }
 
 // scopeRefusedText is the 403 of a named scope the caller does not administer
@@ -138,12 +143,18 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 // hold is the first step of a write at lv in its transaction: the scope is
 // held with the tenant level found it in (store.HoldScopeTenant), so a scope
 // that is given to another tenant meanwhile takes no row the caller may not
-// write there.
-func (lv settingsLevel) hold(ctx context.Context, tx pgx.Tx) error {
-	if lv.owner == "" {
+// write there. A guarded write holds key's rows as well: a level somebody
+// raised after the guard read them is not lowered without a confirm.
+func (lv settingsLevel) hold(ctx context.Context, tx pgx.Tx, key string) error {
+	if lv.owner != "" {
+		if err := store.HoldScopeTenant(ctx, tx, lv.owner, lv.write); err != nil {
+			return err
+		}
+	}
+	if !lv.guarded {
 		return nil
 	}
-	return store.HoldScopeTenant(ctx, tx, lv.owner, lv.write)
+	return store.HoldSettingRows(ctx, tx, key, lv.read, lv.seen)
 }
 
 // stillNamed reports whether the tenant level found the named scope in owns it
@@ -274,8 +285,8 @@ func maskServerAdmins(ar *auth.AuthResult, audit []store.SettingAudit) []store.S
 type tenantRowView struct {
 	Scope string `json:"scope"`
 	Value any    `json:"value"`
-	// InEffect: Value is the value in effect at the scope the answer shows,
-	// on the scope floor the level of at least one scope, and one of the rows
+	// InEffect: Value is the value the answer shows as the one in effect, on
+	// the scope floor the level of at least one scope, and one of the rows
 	// shown set it.
 	InEffect bool `json:"in_effect"`
 }

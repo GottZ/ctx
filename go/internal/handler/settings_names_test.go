@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 )
@@ -90,5 +91,25 @@ func TestSettingReaderByLayer(t *testing.T) {
 	}
 	if v, err := reader(admin, nil, errors.New("down")).value(view(), info, nil); err == nil || v != nil {
 		t.Errorf("scopes that cannot be read: %v, %v; want an error and no value", v, err)
+	}
+}
+
+// TestSettingReaderFloorBesideAnOlderGeneration: the generation an answer is
+// built from can be from before the tenant's row was written (another instance,
+// or this one before its reload). A scope the caller does not know is in the
+// answer with the level of the row, whether the operator's floor in that
+// generation has it or not.
+func TestSettingReaderFloorBesideAnOlderGeneration(t *testing.T) {
+	r := &settingReader{ar: &auth.AuthResult{IsValid: true, ReadScopes: []string{"a:main"}, TenantID: "t", TenantRole: auth.RoleAdmin},
+		owned: func() ([]string, error) { return []string{"a:main", "a:side"}, nil }}
+	own := config.ScopeFloor{"a:main": backends.SensPersonal, "b:main": backends.SensPublic}
+	want := config.ScopeFloor{"a:main": backends.SensInternal, "a:side": backends.SensPersonal, "b:main": backends.SensPublic}
+	for name, older := range map[string]config.ScopeFloor{
+		"it floors the scope": {"a:main": backends.SensInternal, "a:side": backends.SensPersonal, "b:main": backends.SensCredentials, "b:more": backends.SensInternal},
+		"it does not":         {"a:main": backends.SensInternal, "a:side": backends.SensPersonal},
+	} {
+		if got, err := r.floor(older, own); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %v (%v), want %v", name, got, err, want)
+		}
 	}
 }

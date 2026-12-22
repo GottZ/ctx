@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -512,6 +513,47 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 		return nil, fmt.Errorf("settings: upsert %s: %w", key, err)
 	}
 	return prior, nil
+}
+
+// ErrSettingChanged: a row a write was decided on is not the one the decision
+// saw any more (HoldSettingRows). Nothing was written.
+var ErrSettingChanged = errors.New("settings: the setting changed while the request ran; nothing was written")
+
+// settingLockSQL is taken by every write of a setting that is decided on its
+// rows (HoldSettingRows): a row that is not there yet has no lock of its own.
+const settingLockSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), hashtext($1::text))`
+
+// HoldSettingRows is the first step of a write of key that was decided on seen,
+// the rows it held at scopes: until tx ends no other write that takes this step
+// changes them, and ErrSettingChanged says that one did since they were read.
+func HoldSettingRows(ctx context.Context, tx pgx.Tx, key string, scopes []string, seen []SettingOverride) error {
+	// The request's key first, as in every write that names a scope
+	// (holdRequestKey, issue #555).
+	if err := holdRequestKey(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, settingLockSQL, key); err != nil {
+		return fmt.Errorf("settings: hold %s: %w", key, err)
+	}
+	rows, err := tx.Query(ctx, `SELECT scope, value::text FROM context_settings WHERE key = $1 AND scope = ANY($2::text[])`, key, scopes)
+	if err != nil {
+		return fmt.Errorf("settings: read %s again: %w", key, err)
+	}
+	now := map[string]string{}
+	var scope, value string
+	if _, err := pgx.ForEachRow(rows, []any{&scope, &value}, func() error { now[scope] = value; return nil }); err != nil {
+		return fmt.Errorf("settings: read %s again: %w", key, err)
+	}
+	was := map[string]string{}
+	for _, row := range seen {
+		if row.Key == key {
+			was[row.Scope] = string(row.Value)
+		}
+	}
+	if !maps.Equal(was, now) {
+		return ErrSettingChanged
+	}
+	return nil
 }
 
 // DeleteSetting removes one override row (revert to env/default). Returns

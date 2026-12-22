@@ -119,17 +119,17 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	if key == OptOutKey {
 		return optOutView(v, rows), nil
 	}
+	base, _ := gens.SnapshotForTenantResolved(ctx, store.GlobalScope)
 	for _, row := range rows {
 		if row.Scope == store.GlobalScope {
 			continue
 		}
-		if value, ok := tenantRowValue(ctx, gens, key, row); ok {
+		if value, ok := tenantRowValue(ctx, gens, base, key, row); ok {
 			v.Rows = append(v.Rows, TenantRow{Scope: row.Scope, Value: value})
 		} else {
 			v.Unread = append(v.Unread, row.Scope)
 		}
 	}
-	base, _ := gens.SnapshotForTenantResolved(ctx, store.GlobalScope)
 	if tenantID == "" || len(v.Unread) > 0 || base.RowRefused(key) {
 		return v, nil
 	}
@@ -153,12 +153,14 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 
 // tenantRowValue is the value of a row on one of the two floors; ok is false
 // when the folds send nothing on it: the generation of its scope, which they
-// read, refused the row, or the value is none. A generation that does not
-// build is the folds' error.
-func tenantRowValue(ctx context.Context, gens Generations, key string, row store.SettingOverride) (value any, ok bool) {
+// read, refused the row, or the value is none. Every generation refuses the key
+// while the row at _global cannot be read (base, the _global one): that is not
+// about this row, and its value alone decides. A generation that does not build
+// is the folds' error.
+func tenantRowValue(ctx context.Context, gens Generations, base *config.Config, key string, row store.SettingOverride) (value any, ok bool) {
 	g, _ := gens.SnapshotForTenantResolved(ctx, row.Scope)
 	raw, err := ScalarValue(row.Value)
-	if err != nil || g.RowRefused(key) {
+	if err != nil || g.RowRefused(key) && !base.RowRefused(key) {
 		return nil, false
 	}
 	if value, err = config.ParseValue(key, raw); err != nil {

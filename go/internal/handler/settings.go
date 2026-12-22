@@ -599,6 +599,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lv.guarded, lv.seen = info.Guard == guardSensitivityDowngrade, baseRows
 	displaced, err := h.writeSetting(r, key, normalized, lv)
 	if err != nil {
 		writeSettingError(w, r, "settings: persist failed", err)
@@ -697,10 +698,14 @@ func downgradeGuard(r *http.Request, info config.KeyInfo, raw string, own *confi
 		key, curSens, newSens)
 }
 
+// guardSensitivityDowngrade is the registry's guard of a key whose value is not
+// lowered without a confirm.
+const guardSensitivityDowngrade = "sensitivity-downgrade"
+
 // lowersSensitivity reports whether raw, written on a
 // guard:"sensitivity-downgrade" key, is below the value own holds.
 func lowersSensitivity(info config.KeyInfo, raw string, own *config.Config) (from, to backends.Sensitivity, lowers bool) {
-	if info.Guard != "sensitivity-downgrade" {
+	if info.Guard != guardSensitivityDowngrade {
 		return "", "", false
 	}
 	cur, _ := config.RenderValue(own, info.Key)
@@ -709,11 +714,11 @@ func lowersSensitivity(info config.KeyInfo, raw string, own *config.Config) (fro
 }
 
 // removal is what a DELETE at a level changes there: the configurations built
-// from the level's rows with and without the one it removes, as a PUT's
+// from rows, the level's, with and without the one it removes, as a PUT's
 // candidate is, and rest, the rows that stay. found is false without a row.
 type removal struct {
 	before, after *config.Config
-	rest          []store.SettingOverride
+	rows, rest    []store.SettingOverride
 	found         bool
 }
 
@@ -722,7 +727,7 @@ func (h *SettingsHandler) removalOf(r *http.Request, key string, lv settingsLeve
 	if err != nil {
 		return removal{}, err
 	}
-	rm := removal{rest: slices.DeleteFunc(slices.Clone(rows), func(row store.SettingOverride) bool { return row.Key == key && row.Scope == lv.write })}
+	rm := removal{rows: rows, rest: slices.DeleteFunc(slices.Clone(rows), func(row store.SettingOverride) bool { return row.Key == key && row.Scope == lv.write })}
 	rm.found = len(rm.rest) < len(rows)
 	rm.before, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rows, lv.read, lv.write, false)
 	rm.after, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rm.rest, lv.read, lv.write, false)
@@ -1005,14 +1010,15 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	guarded := info.Guard == "sensitivity-downgrade"
+	lv.guarded = info.Guard == guardSensitivityDowngrade
 	var rm removal
-	if guarded {
+	if lv.guarded {
 		var err error
 		if rm, err = h.removalOf(r, key, lv); err != nil {
 			internalError(w, r.Context(), "settings: load overrides failed", err)
 			return
 		}
+		lv.seen = rm.rows
 		if refusal := removalGuard(r, info, lv, rm); refusal != "" {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
 			return
@@ -1046,7 +1052,7 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		"value":   value,
 		"source":  apiSource(c.Source(key)),
 	}
-	if guarded {
+	if lv.guarded {
 		if warnings := h.removalWarnings(r, info, lv, rm, v); len(warnings) > 0 {
 			resp["warnings"] = warnings
 		}
@@ -1101,7 +1107,7 @@ func (h *SettingsHandler) checkSecretRef(r *http.Request, key, raw string, ar *a
 func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, lv settingsLevel) (*store.DisplacedSetting, error) {
 	scope := lv.write
 	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (*store.DisplacedSetting, error) {
-		if err := lv.hold(r.Context(), tx); err != nil {
+		if err := lv.hold(r.Context(), tx, key); err != nil {
 			return nil, err
 		}
 		if key == mcpInstructionsKey {
@@ -1125,7 +1131,7 @@ func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.R
 // of the tenant as well, neither _global.
 func (h *SettingsHandler) deleteSetting(r *http.Request, key string, lv settingsLevel) (bool, error) {
 	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (bool, error) {
-		if err := lv.hold(r.Context(), tx); err != nil {
+		if err := lv.hold(r.Context(), tx, key); err != nil {
 			return false, err
 		}
 		return store.DeleteSetting(r.Context(), tx, key, lv.write, actorID(r))
@@ -1136,11 +1142,18 @@ func (h *SettingsHandler) deleteSetting(r *http.Request, key string, lv settings
 // to its tenant while the request ran (store.ErrScopeLeftTenant).
 const scopeLeftTenantMsg = "the scope was given to another tenant, or taken from its tenant, while the request ran; nothing was written"
 
+// settingChangedMsg is the 409 of a guarded write beside another one
+// (store.ErrSettingChanged).
+const settingChangedMsg = "the setting changed while the request ran; nothing was written — read it and repeat the request"
+
 // writeSettingError answers a failed writeSetting or deleteSetting: 409 for a
-// row of a tenant whose delete has begun and for one at a scope that left its
-// tenant meanwhile (settingsLevel.hold), else a fault.
+// row of a tenant whose delete has begun, for one at a scope that left its
+// tenant meanwhile and for one whose guard read rows that changed since
+// (settingsLevel.hold), else a fault.
 func writeSettingError(w http.ResponseWriter, r *http.Request, msg string, err error) {
 	switch {
+	case errors.Is(err, store.ErrSettingChanged):
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": settingChangedMsg})
 	case errors.Is(err, store.ErrScopeLeftTenant):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": scopeLeftTenantMsg})
 	case !refuseTenantOffboarding(w, err):
