@@ -100,6 +100,37 @@ func TestDecodeAnswerMarksTheCopyWhole(t *testing.T) {
 			t.Error("a cut answer is recorded whole")
 		}
 	})
+	// The end of the body is an end, whatever came before it: an answer with
+	// neither a length nor chunks that is cut off in its value ends as a whole
+	// one does, with the close of its connection, and an answer that is no
+	// JSON was read whole when the read that showed it brought its end along.
+	for name, answer := range map[string]string{
+		"cut, ended by the close": "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"n\":",
+		"no JSON, with a length":  "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			tap := &fakeTap{}
+			withTap(t, tap)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.WriteString(conn, answer)
+				_ = conn.Close()
+			}))
+			defer srv.Close()
+			resp := streamCall(t, srv.URL)
+			if err := DecodeAnswer(resp.Body, 1<<10, new(any)); err == nil {
+				t.Fatal("the answer decoded")
+			}
+			_ = resp.Body.Close()
+			if a := tap.attempts[0]; !a.complete {
+				t.Error("the body was read to its end and is not recorded whole")
+			}
+		})
+	}
 	// A body the archive does not copy is left as it is.
 	AnswerRead(io.NopCloser(strings.NewReader("x")))
 }
