@@ -31,6 +31,7 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "base 60 in a block text": (lambda n: "note: !!int |-\n  1" + ":00" * (n // 3) + "\n", "LONG_NUMBER"),
     "a long binary number": (lambda n: "note: 0b" + "1" * n + "\n", "LONG_NUMBER"),
     "keys of one hash": (_keys(lambda i: str(PRIME * i), 28), "BIG_NUMBERS"),
+    "keys of one hash, negative": (_keys(lambda i: str(-PRIME * i), 29), "BIG_NUMBERS"),
     "keys of one hash, in hex": (_keys(lambda i: hex(PRIME * i), 28), "BIG_NUMBERS"),
     "keys of one hash, in base 60": (_keys(lambda i: f"{PRIME * i // 60}:{PRIME * i % 60}", 28), "BIG_NUMBERS"),
     "keys of one hash, by anchors": (lambda n: "note:\n  list: [" + ", ".join(
