@@ -175,6 +175,12 @@ type BlockInfo struct {
 	TemporalDue bool
 }
 
+// textVersion names the text b carries: what the cycle's model calls read of
+// the block (issue #452).
+func (b *BlockInfo) textVersion() store.TextVersion {
+	return store.TextVersionOf(b.Title, b.Content)
+}
+
 // CycleTimeout is the maximum duration for a single dream cycle.
 // Prevents cascading Ollama timeouts from blocking the scheduler.
 // Must exceed DreamTimeout (evaluate call) + keyword-embed + RRF overhead.
@@ -479,6 +485,10 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 		return 0, err
 	}
 
+	// The verdicts are about the texts this cycle read, and the write holds
+	// them to that (issue #452); the recurrence's links below carry their own.
+	bindLinks(links, *block, candidates)
+
 	// Step 5 (Welle 38b, v5): detect recurrent pairs via temporal+title overlap and confirm
 	// per-pair via LLM. Non-fatal on error: the eval links are written alone and the
 	// dream cycle continues.
@@ -519,10 +529,13 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	// link is swept like that of any block the search did not return this
 	// cycle, the replace semantics the cycle has always had.
 	written, err := WriteLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links, unevaluated...)
-	if errors.Is(err, ErrSourceLeftScope) {
+	if errors.Is(err, ErrSourceLeftScope) || errors.Is(err, store.ErrTextChanged) {
 		// Moved or archived during the cycle: no verdict about the block was
 		// recorded, so no back-off step either — a moved block comes back in
-		// its new scope after the transient cooldown (issue #284).
+		// its new scope after the transient cooldown (issue #284). The same
+		// when the links' verdicts are about texts the source or their targets
+		// no longer hold (issue #452): the next cycle reads the current ones.
+		slog.Info("dream: no links written, the transient cooldown applies", "block_id", block.ID, "reason", err)
 		_ = SetDreamCooldownMinutes(ctx, pool, block.ID, CooldownTransientMinutes)
 		return 0, nil
 	}

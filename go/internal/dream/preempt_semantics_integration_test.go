@@ -409,7 +409,7 @@ func TestDreamRecurrencePreempted_PairLostLoopContinuesLinkWritten_DB(t *testing
 		err   error
 	}
 	res := make(chan recResult, 1)
-	src := dream.BlockInfo{ID: ipRecSrcID, Title: "Recurring Weekly Sync Session", Content: "src", Scope: "private", Sensitivity: backends.SensInternal, CreatedAt: tRef, UpdatedAt: tRef}
+	src := dream.BlockInfo{ID: ipRecSrcID, Title: "Recurring Weekly Sync Session", Content: "test content for Recurring Weekly Sync Session", Scope: "private", Sensitivity: backends.SensInternal, CreatedAt: tRef, UpdatedAt: tRef}
 	go func() {
 		links, err := dream.DetectRecurrence(context.Background(), pool, r, llm.Options{}, src)
 		res <- recResult{links, err}

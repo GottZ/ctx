@@ -16,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/redact"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/util"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -144,6 +145,32 @@ type Link struct {
 	// dream.link_floor_confidence, never below the router's write gate of the
 	// type, before filtering.
 	Floored bool `json:"-"`
+	// Read is the pair of texts the verdict was given on (issue #452):
+	// WriteLinks writes the link only while both blocks hold them. The zero
+	// value binds nothing; every link of a dream cycle carries it.
+	Read LinkRead `json:"-"`
+}
+
+// LinkRead names the source's and the target's text a link's verdict was
+// given on.
+type LinkRead struct{ Source, Target store.TextVersion }
+
+// bindLinks names, on every link, the texts the evaluation read: the source as
+// the cycle picked it, the target as the candidate search returned it. A
+// target outside candidates (the answer filter leaves none) stays without a
+// text, which no block holds, so WriteLinks drops the link.
+func bindLinks(links []Link, source BlockInfo, candidates []BlockInfo) {
+	if len(links) == 0 {
+		return
+	}
+	read := make(map[string]store.TextVersion, len(candidates))
+	for _, c := range candidates {
+		read[c.ID] = c.textVersion()
+	}
+	src := source.textVersion()
+	for i := range links {
+		links[i].Read = LinkRead{Source: src, Target: read[links[i].TargetID]}
+	}
 }
 
 // ErrOutputCapHit marks an evaluation whose answer was truncated at the
