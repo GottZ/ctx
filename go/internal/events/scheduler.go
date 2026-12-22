@@ -2564,7 +2564,7 @@ func (s *Scheduler) runDreamLoop(ctx context.Context) {
 		// when no backend serves the dream role for this tenant (a new
 		// installation before `ctx backends seed`, a disable profile, disabled
 		// rows) — the notice logs the change of state (issue #495).
-		if s.dreamGated(bt, cfg.Scheduler.ReadScopes, readWindow, router) {
+		if s.dreamGated(ctx, bt, cfg.Scheduler.ReadScopes, readWindow, router) {
 			waitDreamIdle(ctx, cfg) // a cancel ends the wait; the loop head returns
 			continue
 		}
@@ -2640,12 +2640,13 @@ func (s *Scheduler) dreamWindowClosed(bt backgroundTenant, readScopes, window []
 }
 
 // dreamGated reports whether the dream loop skips the iterated tenant's cycle
-// before it starts: its clamped read window is empty (dreamWindowClosed), or
-// no backend serves the dream role for it (dream.BackendNotice, issue #495).
-// The window gate is asked first — a tenant that may read nothing is not
-// reported as missing a backend.
-func (s *Scheduler) dreamGated(bt backgroundTenant, readScopes, window []string, router *dream.Router) bool {
-	return s.dreamWindowClosed(bt, readScopes, window) || s.dreamBackend.Skip(router)
+// before it starts: its clamped read window is empty (dreamWindowClosed), no
+// backend serves the dream role for it (dream.BackendNotice, issue #495), or
+// the stop came since the loop's head — a cycle runs on a context of its own,
+// and Wait would wait for it. The window gate is asked first — a tenant that
+// may read nothing is not reported as missing a backend.
+func (s *Scheduler) dreamGated(ctx context.Context, bt backgroundTenant, readScopes, window []string, router *dream.Router) bool {
+	return s.dreamWindowClosed(bt, readScopes, window) || s.dreamBackend.Skip(router) || ctx.Err() != nil
 }
 
 // waitDreamIdle sleeps the iteration's dream idle wait (dream.idle_wait, else

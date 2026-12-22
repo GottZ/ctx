@@ -7,6 +7,14 @@ import (
 	"go/token"
 	"slices"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // TestArmGroupWait: wait joins the group, and at the end of its context names
@@ -67,5 +75,41 @@ func TestRunStartsItsArmsInAGroup(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("scheduler.go declares no Run, nothing is checked")
+	}
+}
+
+// TestDreamLoopStartsNoCycleAfterTheStop: the loop asked for the stop at its
+// head alone, and a stop that came later in the turn, in the inline backfill,
+// was followed by a cycle on a context of its own — one Run no longer waits
+// for, and Wait would, to the end of its time.
+func TestDreamLoopStartsNoCycleAfterTheStop(t *testing.T) {
+	cfg := captureTestConfig(t, 12)
+	bpool := backends.NewPool(nil, nil)
+	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow("http://127.0.0.1:1", "dream-model")})
+	s := NewScheduler(deadPool(t), config.NewStore(cfg), bpool, StartupConfig{})
+	s.backgroundTenantsFn = func(context.Context) []backgroundTenant { return []backgroundTenant{{scope: store.GlobalScope}} }
+
+	turn := func(stopInTheTurn bool) (cycles int) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		s.tenantFloorFn = func(ctx context.Context, cfg *config.Config, bt backgroundTenant) (config.ScopeFloor, error) {
+			if stopInTheTurn {
+				stop()
+			}
+			return configFloorOnly(ctx, cfg, bt)
+		}
+		s.runCycle = func(context.Context, *pgxpool.Pool, *dream.Router, llm.Options, dream.BackoffConfig, []string, dream.Throttle) (int, error) {
+			cycles++
+			stop()
+			return 1, nil
+		}
+		s.runDreamLoop(ctx)
+		return cycles
+	}
+	if n := turn(false); n != 1 {
+		t.Fatalf("%d cycles in a turn without a stop, want 1: nothing is measured", n)
+	}
+	if n := turn(true); n != 0 {
+		t.Errorf("%d cycles after the stop, want none", n)
 	}
 }
