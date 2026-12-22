@@ -166,6 +166,18 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 		{"not_listed", ProtocolOpenAI, "Qwen4-35B-A3B-Spark",
 			map[string]string{"GET /v1/models": llamaRouterModels},
 			WindowDiscovery{Reason: "not_listed"}},
+		// #708: http_status_404 means that BOTH paths are missing. A list that
+		// was read and is empty names no model, and a /props that answers
+		// something else than 404 is a path that is there.
+		{"both_paths_missing", ProtocolOpenAI, "m",
+			map[string]string{},
+			WindowDiscovery{Reason: ReasonNoEndpoint}},
+		{"empty_list_and_no_props", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"object":"list","data":null}`},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"no_list_and_a_broken_props", ProtocolOpenAI, "m",
+			map[string]string{"GET /props?model=m": `<html>`},
+			WindowDiscovery{Reason: "bad_body"}},
 		{"ollama_modelfile_serving_context_length", ProtocolOllama, "all-minilm",
 			map[string]string{"POST /api/show": ollamaShowMinilm},
 			WindowDiscovery{Tokens: 256, Source: WindowSourceOllamaRun, Limit: 512}},
@@ -185,8 +197,48 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 			map[string]string{"POST /api/show": ollamaShowSmollm, "GET /api/ps": `{"models":[]}`},
 			WindowDiscovery{Reason: "not_loaded", Limit: 2048}},
 		{"ollama_model_not_pulled", ProtocolOllama, "no-such-model",
-			map[string]string{"POST /api/show": "404:" + ollamaShow404},
+			map[string]string{"POST /api/show": "404:" + ollamaShow404, "GET /api/tags": `{"models":[]}`},
 			WindowDiscovery{Reason: "not_served"}},
+		// #708: a server without Ollama's paths, or a base_url with a wrong
+		// path, answers /api/show with a 404 too; its /api/tags tells it from
+		// an Ollama that lacks the model.
+		{"ollama_paths_missing", ProtocolOllama, "qwen3",
+			map[string]string{"POST /api/show": "404:not found"},
+			WindowDiscovery{Reason: ReasonNoEndpoint}},
+		// #708: a list entry's aliases name its model. A llama.cpp router
+		// starts the model under its id, so its /props answers
+		// model_alias=<id> to a row that names an alias (server-models.cpp
+		// get_meta, update_args); a single server names its first --alias as
+		// the id and lists the others (server-context.cpp
+		// get_res_model_info).
+		{"llamacpp_router_alias", ProtocolOpenAI, "embedder",
+			map[string]string{
+				"GET /v1/models":           `{"data":[{"id":"harrier-oss-v1-0.6b","aliases":["embedder"]},{"id":"qwen3","aliases":[]}]}`,
+				"GET /props?model=embedder": llamaRouterPropsHarrier,
+			},
+			WindowDiscovery{Tokens: 24576, Source: WindowSourceLlamaCpp}},
+		{"llamacpp_router_alias_not_loaded", ProtocolOpenAI, "embedder",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"harrier-oss-v1-0.6b","aliases":["embedder"]},{"id":"qwen3","aliases":[]}]}`},
+			WindowDiscovery{Reason: "no_field"}},
+		{"llamacpp_single_server_second_alias", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `{"data":[{"id":"big","aliases":["big","qwen3"]}]}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":8192},"total_slots":4,"model_alias":"big"}`,
+			},
+			WindowDiscovery{Tokens: 8192, Source: WindowSourceLlamaCpp}},
+		{"alias_but_props_names_another_model", ProtocolOpenAI, "embedder",
+			map[string]string{
+				"GET /v1/models":           `{"data":[{"id":"harrier-oss-v1-0.6b","aliases":["embedder"]},{"id":"qwen3","aliases":["chat"]}]}`,
+				"GET /props?model=embedder": `{"default_generation_settings":{"n_ctx":8192},"total_slots":1,"model_alias":"qwen3"}`,
+			},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"alias_with_max_model_len", ProtocolOpenAI, "fast",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"a","aliases":["slow"],"max_model_len":1024},{"id":"b","aliases":["fast"],"max_model_len":32768}]}`},
+			WindowDiscovery{Tokens: 32768, Source: WindowSourceModelList}},
+		// An "aliases" of another shape is no alias and costs nothing else.
+		{"aliases_of_another_shape", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"m","aliases":{"x":1},"max_model_len":32768},{"id":"n","aliases":"m"}]}`},
+			WindowDiscovery{Tokens: 32768, Source: WindowSourceModelList}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := newWindowStandIn(t, c.routes)
@@ -257,6 +309,13 @@ func TestServedModelsListsTheServersModels(t *testing.T) {
 	got, reason = ServedModels(context.Background(), &Backend{Host: s.srv.URL, Protocol: ProtocolOllama})
 	if reason != "" || !slices.Equal(got, []string{"all-minilm:latest", "smollm:135m"}) {
 		t.Errorf("ollama: %v %q", got, reason)
+	}
+	aliased := newWindowStandIn(t, map[string]string{
+		"GET /v1/models": `{"data":[{"id":"big","aliases":["big","qwen3"]},{"id":"harrier-oss-v1-0.6b","aliases":["embedder"]}]}`,
+	})
+	got, reason = ServedModels(context.Background(), &Backend{Host: aliased.srv.URL, Protocol: ProtocolOpenAI})
+	if reason != "" || !slices.Equal(got, []string{"big", "qwen3", "harrier-oss-v1-0.6b", "embedder"}) {
+		t.Errorf("aliases: %v %q, want every name the server answers to, each once", got, reason)
 	}
 	if _, reason := ServedModels(context.Background(), &Backend{Host: s.srv.URL, Protocol: ProtocolAnthropic}); reason != "no_discovery" {
 		t.Errorf("anthropic: reason %q, want no_discovery", reason)
