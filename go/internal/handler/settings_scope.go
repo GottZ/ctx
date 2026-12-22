@@ -45,6 +45,10 @@ type settingsLevel struct {
 	read []string
 	// tenant is the tenant that owns the named scope; "" without ?scope=.
 	tenant string
+	// owner is the tenant that has to own write still when the row is written
+	// (hold): the named scope's, and on settings.WriteBudgetKey the home
+	// scope's, whose row holds for the whole tenant. "" holds nothing.
+	owner string
 }
 
 // scopeRefusedText is the 403 of a named scope the caller does not administer
@@ -86,7 +90,7 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	}
 	named, given := query["scope"]
 	if !given {
-		return lv, h.ownBudgetRow(w, r, key, lv)
+		return h.ownBudgetRow(w, r, key, lv)
 	}
 	if len(named) != 1 || named[0] == "" || !utf8.ValidString(named[0]) {
 		return refuse(http.StatusBadRequest, "scope must name one scope")
@@ -94,7 +98,7 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	scope := named[0]
 	switch {
 	case scope == lv.write:
-		return lv, h.ownBudgetRow(w, r, key, lv)
+		return h.ownBudgetRow(w, r, key, lv)
 	case key != settings.WriteBudgetKey:
 		return refuse(http.StatusUnprocessableEntity, fmt.Sprintf(
 			"validation: %s: scope is taken on %s only", key, settings.WriteBudgetKey))
@@ -109,38 +113,60 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	if !ar.IsTenantAdminOf(tenant) {
 		return refuse(http.StatusForbidden, scopeRefusedText)
 	}
-	return settingsLevel{write: scope, read: []string{store.GlobalScope, scope}, tenant: tenant}, true
+	return settingsLevel{write: scope, read: []string{store.GlobalScope, scope}, tenant: tenant, owner: tenant}, true
 }
 
-// hold is the first step of a write at lv in its transaction: a named scope is
-// held with the tenant level found it in (store.HoldScopeTenant).
+// hold is the first step of a write at lv in its transaction: the scope is
+// held with the tenant level found it in (store.HoldScopeTenant), so a scope
+// that is given to another tenant meanwhile takes no row the caller may not
+// write there.
 func (lv settingsLevel) hold(ctx context.Context, tx pgx.Tx) error {
-	if lv.tenant == "" {
+	if lv.owner == "" {
 		return nil
 	}
-	return store.HoldScopeTenant(ctx, tx, lv.tenant, lv.write)
+	return store.HoldScopeTenant(ctx, tx, lv.owner, lv.write)
 }
 
-// ownBudgetRow reports whether the request may go on at its own level lv: any
-// read, any other key, and a write of the budget at _global or at a scope
-// that no other tenant owns. A key homed in a scope of another tenant (only a
-// server-admin mints one) would set or lift the limit of every key of that
-// tenant (settings.ReadWriteBudget). false means the refusal has been
-// written.
-func (h *SettingsHandler) ownBudgetRow(w http.ResponseWriter, r *http.Request, key string, lv settingsLevel) bool {
-	if key != settings.WriteBudgetKey || r.Method == http.MethodGet || lv.write == store.GlobalScope {
+// stillNamed reports whether the tenant level found the named scope in owns it
+// after the scope's row and history were read: what was read is then that
+// tenant's. false means the refusal has been written.
+func (h *SettingsHandler) stillNamed(w http.ResponseWriter, r *http.Request, lv settingsLevel) bool {
+	if lv.tenant == "" {
 		return true
+	}
+	owner, _, _, err := store.TenantOfScope(r.Context(), h.pool, lv.write)
+	if err != nil {
+		internalError(w, r.Context(), "settings: tenant of the named scope failed", err)
+		return false
+	}
+	if owner != lv.tenant {
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": scopeRefusedText})
+		return false
+	}
+	return true
+}
+
+// ownBudgetRow is the request's own level lv, unless it may not go on there:
+// it may for any read, for any other key, and for a write of the budget at
+// _global or at a scope that no other tenant owns. A key homed in a scope of
+// another tenant (only a server-admin mints one) would set or lift the limit
+// of every key of that tenant (settings.ReadWriteBudget). ok=false means the
+// refusal has been written.
+func (h *SettingsHandler) ownBudgetRow(w http.ResponseWriter, r *http.Request, key string, lv settingsLevel) (_ settingsLevel, ok bool) {
+	if key != settings.WriteBudgetKey || r.Method == http.MethodGet || lv.write == store.GlobalScope {
+		return lv, true
 	}
 	owner, _, owned, err := store.TenantOfScope(r.Context(), h.pool, lv.write)
 	if err != nil {
 		internalError(w, r.Context(), "settings: tenant of the home scope failed", err)
-		return false
+		return settingsLevel{}, false
 	}
 	if owned && !AuthResultFromContext(r.Context()).IsTenantAdminOf(owner) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": foreignHomeText})
-		return false
+		return settingsLevel{}, false
 	}
-	return true
+	lv.owner = owner
+	return lv, true
 }
 
 // key is the tenant and the home scope of the key an answer at lv shows the

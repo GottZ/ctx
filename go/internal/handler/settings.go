@@ -410,6 +410,9 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r.Context(), "settings: read the write budget failed", err)
 		return
 	}
+	if !h.stillNamed(w, r, lv) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"setting": settingView{

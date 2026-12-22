@@ -509,3 +509,123 @@ func TestWriteBudgetOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 		t.Errorf("another key at the home scope: %d %s, want 200", code, body)
 	}
 }
+
+// TestWriteBudgetRowOfAScopeThatMoves: a write of the budget at a scope that
+// is being given to another tenant waits for the move and then writes
+// nothing: the row holds for every key of the tenant that owns the scope now
+// (review of PR #794). The move is the UPDATE an operator makes in SQL, and it
+// is open when the request finds the owner. The caller names the scope (the
+// owner, a server-admin) or is homed there (an admin).
+func TestWriteBudgetRowOfAScopeThatMoves(t *testing.T) {
+	a, base := newSSAPI(t)
+	ctx := context.Background()
+	other := a.tenant("ssb")
+	for i, c := range []struct{ who, method string }{
+		{"owner", http.MethodPut}, {"owner", http.MethodDelete},
+		{"operator", http.MethodPut}, {"operator", http.MethodDelete},
+		{"admin", http.MethodPut}, {"admin", http.MethodDelete},
+	} {
+		tn := a.tenant(fmt.Sprintf("ssm%d", i))
+		a.budgetOK(tn.admin, http.MethodPut, "", 5)
+		key, query := map[string]string{"owner": tn.owner, "operator": ssOperatorKey, "admin": tn.admin}[c.who], "?scope="+tn.side
+		if c.who == "admin" {
+			query = ""
+		}
+		tx, err := base.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE context_tenant_scopes SET tenant_id = $2::uuid WHERE scope = $1`, tn.side, other.id); err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			code int
+			body string
+		}
+		done := make(chan answer, 1)
+		go func() {
+			code, body := a.do(key, c.method, ssBudgetPath+query, map[string]any{"value": 7})
+			done <- answer{code, body}
+		}()
+		// Until the write waits for the move, or answered without it.
+		var got *answer
+		for deadline := time.Now().Add(20 * time.Second); got == nil; time.Sleep(5 * time.Millisecond) {
+			var waiting int
+			if err := base.pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting > 0 {
+				break
+			}
+			select {
+			case g := <-done:
+				got = &g
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s %s neither waits nor answers", c.who, c.method)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			g := <-done
+			got = &g
+		}
+		if got.code != http.StatusConflict {
+			t.Errorf("%s %s into a scope that moved: %d %s, want 409", c.who, c.method, got.code, got.body)
+		}
+		if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, tn.side); v != "5" {
+			t.Errorf("%s %s into a scope that moved: the row is %q, want the 5 it held", c.who, c.method, v)
+		}
+	}
+}
+
+// wbBeforeAudit is a query tracer that runs then once, right before the
+// history of a setting is read.
+type wbBeforeAudit struct {
+	then func()
+	ran  atomic.Bool
+}
+
+func (h *wbBeforeAudit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "FROM context_settings_audit a") && h.ran.CompareAndSwap(false, true) {
+		h.then()
+	}
+	return ctx
+}
+
+func (h *wbBeforeAudit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A GET of a named scope answers with what the tenant wrote that owned the
+// scope when the caller was checked: one that moves before its history is
+// read is refused, and nothing its new owner wrote is shown.
+func TestWriteBudgetHistoryOfAScopeThatMoves(t *testing.T) {
+	a, base := newSSAPI(t)
+	ctx := context.Background()
+	tn, other := a.tenant("ssa"), a.tenant("ssb")
+	a.budgetOK(tn.admin, http.MethodPut, "", 5)
+	moved := &wbBeforeAudit{then: func() {
+		if _, err := base.pool.Exec(ctx, `UPDATE context_tenant_scopes SET tenant_id = $2::uuid WHERE scope = $1`, tn.side, other.id); err != nil {
+			t.Error(err)
+		}
+		a.budgetOK(other.owner, http.MethodPut, "?scope="+tn.side, 7777)
+	}}
+	pcfg := base.pool.Config().Copy()
+	pcfg.ConnConfig.Tracer = moved
+	pool, err := pgxpool.NewWithConfig(ctx, pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	inst, _, _ := wbInstance(t, a, base.pool, pool)
+	code, body := inst.do(tn.owner, http.MethodGet, ssBudgetPath+"?scope="+tn.side, nil)
+	if !moved.ran.Load() {
+		t.Fatal("fixture: the scope did not move before the history was read")
+	}
+	if code != http.StatusForbidden || strings.Contains(body, "7777") || !strings.Contains(body, scopeRefusedText) {
+		t.Errorf("GET of a scope that moved: %d %s, want the one 403", code, body)
+	}
+}

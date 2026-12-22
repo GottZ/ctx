@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -209,16 +210,18 @@ func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, sco
 	return out, nil
 }
 
-// HoldScopeTenant is the first step of a request's write into a scope of
-// tenantID that is not its key's home scope: the request's key
+// HoldScopeTenant is the first step of a request's write into a scope the
+// caller may write because tenantID owns it: the request's key
 // (holdRequestKey), then the tenant's gate (runTenantLockSQL, shared), in the
 // order holdProjectTenant's callers take the two, and then that the tenant
 // still owns scope. The key's gate alone does not hold a server-admin's write
 // against the tenant's delete, whose key step does not wait for that key: the
 // delete's first step and each of its closing rounds take the tenant's gate
 // exclusively, so they wait for this write, and one after them writes
-// nothing (issue #555). ErrTenantOffboarding when the delete has begun or the
-// tenant does not own scope any more.
+// nothing (issue #555). The scope's ownership row is share-locked, so a move of
+// the scope to another tenant (an UPDATE in SQL) waits for this write, and a
+// write after it writes nothing. ErrTenantOffboarding when the delete has
+// begun or the tenant does not own scope any more.
 func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) error {
 	if err := holdRequestKey(ctx, tx); err != nil {
 		return err
@@ -227,14 +230,16 @@ func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) err
 		return fmt.Errorf("store: scope tenant gate: %w", err)
 	}
 	var open bool
-	if err := tx.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM context_tenant_scopes ts JOIN context_tenants t ON t.id = ts.tenant_id
-		                 WHERE ts.scope = $1 AND t.id = $2::uuid AND t.status <> $3)`,
-		scope, tenantID, tenantStatusOffboarding).Scan(&open); err != nil {
-		return fmt.Errorf("store: scope tenant gate: %w", err)
-	}
-	if !open {
+	err := tx.QueryRow(ctx,
+		`SELECT true FROM context_tenant_scopes ts JOIN context_tenants t ON t.id = ts.tenant_id
+		  WHERE ts.scope = $1 AND ts.tenant_id = $2::uuid AND t.status <> $3
+		    FOR SHARE OF ts`,
+		scope, tenantID, tenantStatusOffboarding).Scan(&open)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrTenantOffboarding
+	}
+	if err != nil {
+		return fmt.Errorf("store: scope tenant gate: %w", err)
 	}
 	return nil
 }
