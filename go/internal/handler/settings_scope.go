@@ -283,15 +283,31 @@ type tenantRowView struct {
 // tenantRows is settingView.TenantRows: the rows of v (inEffect), nil when
 // there are none. They are the rows of the tenant the caller administers and
 // the one at the shown scope, its home scope or the named one, so no row names
-// a scope the caller could not see otherwise.
-func tenantRows(key string, v settings.TenantView) []tenantRowView {
-	effective, _ := config.RenderValue(v.Config, key)
+// a scope the caller could not see otherwise. At a home scope of another tenant
+// the row's value is without the names the caller does not know, as the value
+// is. InEffect compares with value, what the answer shows the caller
+// (settingReader.value) and not with v's: a level of the row that is not in
+// effect because the operator holds a higher one, at a scope the caller does
+// not know, would tell so.
+func (s *settingReader) tenantRows(key string, v settings.TenantView, value any) ([]tenantRowView, error) {
 	var out []tenantRowView
 	for _, row := range v.Rows {
-		out = append(out, tenantRowView{Scope: row.Scope, Value: row.Value,
-			InEffect: v.Config.Source(key) == config.SourceTenant && setsValue(row.Value, effective)})
+		shown := row.Value
+		if floor, ok := shown.(config.ScopeFloor); ok && !s.ar.IsServerAdmin() {
+			foreign, err := s.foreign()
+			if err != nil {
+				return nil, err
+			}
+			if foreign {
+				if shown, err = s.floor(floor, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		out = append(out, tenantRowView{Scope: row.Scope, Value: shown,
+			InEffect: v.Config.Source(key) == config.SourceTenant && setsValue(shown, value)})
 	}
-	return out
+	return out, nil
 }
 
 // setsValue reports whether a row's value is the one in effect, for a floor

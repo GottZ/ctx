@@ -588,7 +588,7 @@ func TestCallArchiveRecordsTheRequestHeaders(t *testing.T) {
 		t.Fatalf("the backend got %d calls, want 2", len(got))
 	}
 	rows, err := pool.Query(ctx, `SELECT request_headers, header_level, credential_headers, stored_bytes,
-	    octet_length(request_z) + octet_length(response_z) + coalesce(octet_length(inputs_z), 0), headers
+	    octet_length(request_z) + octet_length(response_z) + coalesce(octet_length(inputs_z), 0) + 16 * cardinality(block_ids), headers
 	  FROM context_call_archive ORDER BY created_at, id`)
 	if err != nil {
 		t.Fatal(err)
@@ -642,10 +642,10 @@ func TestCallArchiveRecordsTheRequestHeaders(t *testing.T) {
 		var respM map[string]*[]string
 		_ = json.Unmarshal(respRaw, &respM)
 		respJSON, _ := json.Marshal(respM)
-		t.Logf("row %d: request headers %d fields, %d B as JSON; response headers %d B; stored_bytes %d (compressed columns %d)",
+		t.Logf("row %d: request headers %d fields, %d B as JSON; response headers %d B; stored_bytes %d (bodies and block ids %d)",
 			i, len(reqs[0].Headers), len(reqJSON), len(respJSON), stored, compressed)
 		if stored != compressed+int64(len(reqJSON)+len(respJSON)) {
-			t.Errorf("row %d: stored_bytes %d, want %d + %d + %d", i, stored, compressed, len(reqJSON), len(respJSON))
+			t.Errorf("row %d: stored_bytes %d, want %d for the bodies and the block ids + %d + %d", i, stored, compressed, len(reqJSON), len(respJSON))
 		}
 		i++
 	}

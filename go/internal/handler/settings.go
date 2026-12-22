@@ -305,6 +305,15 @@ func addScopes(scopes, more []string) []string {
 	return scopes
 }
 
+// allowsShared is the opt-in of the tenant of the write scope ws to the
+// shared secrets; at _global there is none to read.
+func (h *SettingsHandler) allowsShared(r *http.Request, ws string) (bool, error) {
+	if ws == store.GlobalScope {
+		return false, nil
+	}
+	return store.TenantAllowsSharedSecrets(r.Context(), h.pool, ws)
+}
+
 // refusedScopes lists the scopes of the rows on key (but skip) that do not
 // take effect when built by themselves (the reload's path, settings.
 // BuildFromRowsScoped, at the write scope ws): their value is one the binary
@@ -359,6 +368,7 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := h.cfg.SnapshotForRequest(r.Context()) // effective tenant>global view (03-W5 §4.5)
+	reader := h.reader(r, settingsLevel{})
 
 	infos := config.Keys()
 	views := make([]settingView, 0, len(infos))
@@ -368,9 +378,14 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			internalError(w, r.Context(), "settings: read instructions base failed", err)
 			return
 		}
-		v, err := h.inEffect(r, c, info.Key, settingsLevel{})
+		v, value, err := h.shown(r, reader, c, info, settingsLevel{}, overrides)
 		if err != nil {
-			internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
+			internalError(w, r.Context(), "settings: read a value for the list failed", err)
+			return
+		}
+		shownRows, err := reader.tenantRows(info.Key, v, value)
+		if err != nil {
+			internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
 			return
 		}
 		views = append(views, settingView{
@@ -378,14 +393,14 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			EnvVar:       info.EnvVar,
 			Type:         info.Type,
 			Mutability:   info.Mutability,
-			Value:        renderEffective(v.Config, info, overrides),
+			Value:        value,
 			Source:       apiSource(v.Config.Source(info.Key)),
 			Default:      info.Default,
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar), v.Unread),
-			TenantRows:   tenantRows(info.Key, v),
+			TenantRows:   shownRows,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "settings": views})
@@ -421,9 +436,19 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r.Context(), "settings: read instructions base failed", err)
 		return
 	}
-	v, err := h.inEffect(r, c, info.Key, lv)
+	reader := h.reader(r, lv)
+	v, value, err := h.shown(r, reader, c, info, lv, overrides)
 	if err != nil {
-		internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
+		internalError(w, r.Context(), "settings: read the value failed", err)
+		return
+	}
+	shownRows, err := reader.tenantRows(key, v, value)
+	if err != nil {
+		internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
+		return
+	}
+	if audit, err = reader.history(key, audit); err != nil {
+		internalError(w, r.Context(), "settings: read the tenant of the home scope failed", err)
 		return
 	}
 	if !h.stillNamed(w, r, lv) {
@@ -436,16 +461,16 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 			EnvVar:       info.EnvVar,
 			Type:         info.Type,
 			Mutability:   info.Mutability,
-			Value:        renderEffective(v.Config, info, overrides),
+			Value:        value,
 			Source:       apiSource(v.Config.Source(info.Key)),
 			Default:      info.Default,
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, lv.read, lv.write, v.Unread),
-			TenantRows:   tenantRows(info.Key, v),
+			TenantRows:   shownRows,
 		},
-		"audit": maskServerAdmins(AuthResultFromContext(r.Context()), audit),
+		"audit": audit,
 	})
 }
 
@@ -512,14 +537,10 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, code, map[string]any{"success": false, "error": msg})
 		return
 	}
-	allowShared := false
-	if ws != store.GlobalScope {
-		var serr error
-		allowShared, serr = store.TenantAllowsSharedSecrets(r.Context(), h.pool, ws)
-		if serr != nil {
-			internalError(w, r.Context(), "settings: shared-secrets opt-in check failed", serr)
-			return
-		}
+	allowShared, err := h.allowsShared(r, ws)
+	if err != nil {
+		internalError(w, r.Context(), "settings: shared-secrets opt-in check failed", err)
+		return
 	}
 
 	if info.Sensitive {
@@ -552,20 +573,21 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
-	warnings := append([]string{}, newWarnings(candIssues, baseIssues)...)
+	reader := h.reader(r, lv)
+	warnings := append([]string{}, newWarnings(reader.issues(candIssues), baseIssues)...)
 	warnings = append(warnings, shippedCopyWarning(key, raw)...)
 
 	// Previous effective value + source, masked, BEFORE the swap. The override
 	// map is precedence-aware so a tenant's own ref name shows, not _global's.
 	prevOverrides := overrideMapByPrecedence(baseRows, rs)
 	own := h.generation(r, lv) // pre-swap effective tenant>global view (03-W5 §4.5)
-	prev, err := h.inEffect(r, own, key, lv)
+	prev, prevValue, err := h.shown(r, reader, own, info, lv, prevOverrides)
 	if err != nil {
-		internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
+		internalError(w, r.Context(), "settings: read the previous value failed", err)
 		return
 	}
 	previous := map[string]any{
-		"value":  renderEffective(prev.Config, info, prevOverrides),
+		"value":  prevValue,
 		"source": apiSource(prev.Config.Source(key)),
 	}
 	warnings = append(warnings, h.refusedRowWarning(r, candidate, key, baseRows, rs, ws, prev.Unread)...)
@@ -591,20 +613,25 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 
 	// reload Replaced the _global base and wiped the tenant cache, so this
 	// read rebuilds the shown generation with the fresh row.
-	v, err := h.inEffect(r, h.generation(r, lv), key, lv)
+	nowOverrides := prevOverrides
+	nowOverrides[key] = normalized
+	v, value, err := h.shown(r, reader, h.generation(r, lv), info, lv, nowOverrides)
 	if err != nil {
 		// As for a failed reload: the value in effect is not known.
 		internalError(w, r.Context(), "settings: persisted but the value in effect could not be read", err)
 		return
 	}
 	now := v.Config
-	warnings = append(warnings, h.effectWarnings(r, info, raw, lv, own, candidate, v)...)
-	nowOverrides := prevOverrides
-	nowOverrides[key] = normalized
+	effect, err := h.effectWarnings(r, reader, info, raw, lv, own, candidate, v)
+	if err != nil {
+		internalError(w, r.Context(), "settings: persisted but the scopes of the caller's tenant could not be read", err)
+		return
+	}
+	warnings = append(warnings, effect...)
 	resp := map[string]any{
 		"success":  true,
 		"key":      key,
-		"value":    renderEffective(now, info, nowOverrides),
+		"value":    value,
 		"source":   apiSource(now.Source(key)),
 		"previous": previous,
 		"warnings": warnings,
@@ -764,11 +791,15 @@ func downgradeWarning(info config.KeyInfo, raw string, own, took *config.Config)
 
 // effectWarnings names what a write of raw at lv changed in effect, and what
 // keeps it from holding: own is the level's generation before the write, cand
-// the candidate, v what holds after it (inEffect).
-func (h *SettingsHandler) effectWarnings(r *http.Request, info config.KeyInfo, raw string, lv settingsLevel, own, cand *config.Config, v settings.TenantView) []string {
-	out := loweredInEffect(info, raw, lv, own, cand, v)
-	out = append(out, heldByGlobalFloor(info.Key, raw, lv.write, cand, tookEffect(info.Key, lv, cand, v))...)
-	return append(out, h.heldByTenantRows(r, info.Key, raw, lv, v)...)
+// the candidate, v what holds after it (inEffect). An error means that the
+// scopes the caller knows (settingReader.knows) could not be read.
+func (h *SettingsHandler) effectWarnings(r *http.Request, s *settingReader, info config.KeyInfo, raw string, lv settingsLevel, own, cand *config.Config, v settings.TenantView) ([]string, error) {
+	held, err := s.heldByGlobalFloor(info.Key, raw, lv.write, cand, tookEffect(info.Key, lv, cand, v))
+	if err != nil {
+		return nil, err
+	}
+	out := append(loweredInEffect(info, raw, lv, own, cand, v), held...)
+	return append(out, h.heldByTenantRows(r, info.Key, raw, lv, v)...), nil
 }
 
 // loweredInEffect is downgradeWarning for what a write at lv changed in effect
@@ -814,17 +845,19 @@ func shippedCopyWarning(key, raw string) []string {
 // counts, so the candidate's source can be the _global row while the written
 // one is refused (issue #758: a level or a form the binary cannot read). The
 // written row is then built alone through the same path, and refused unless
-// it takes effect by itself.
+// it takes effect by itself. The reason is that build's: the candidate's can
+// be about the operator's row, and quote a scope of another tenant from it.
 func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config, candIssues []config.Issue,
 	key string, value json.RawMessage, rs []string, ws string, allowShared bool) (string, bool) {
-	if !appliedFromDB(candidate.Source(key)) {
-		return issueFor(candIssues, key), true
-	}
+	applied := appliedFromDB(candidate.Source(key))
 	if !config.MergesByMax(key) {
+		if !applied {
+			return issueFor(candIssues, key), true
+		}
 		return "", false
 	}
 	alone, aloneIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, upsertRow(nil, key, value, ws), rs, ws, allowShared)
-	if alone.RowRefused(key) || !appliedFromDB(alone.Source(key)) {
+	if !applied || alone.RowRefused(key) || !appliedFromDB(alone.Source(key)) {
 		return issueFor(aloneIssues, key), true
 	}
 	return "", false
@@ -841,12 +874,14 @@ func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config
 // as written where the operator lowers its value later. The levels named are
 // what GET /api/settings shows the same caller as the effective value: a level
 // that is higher in took, what took effect, is one a row of the tenant at
-// another scope holds, and heldByTenantRows names that.
-func heldByGlobalFloor(key, raw, writeScope string, cand, took *config.Config) []string {
+// another scope holds, and heldByTenantRows names that; a scope the caller does
+// not know (knows) is not named, as no answer says that the operator floors
+// it. An error means that the caller's scopes could not be read.
+func (s *settingReader) heldByGlobalFloor(key, raw, writeScope string, cand, took *config.Config) ([]string, error) {
 	if !config.MergesByMax(key) || writeScope == store.GlobalScope || cand.RowRefused(key) {
 		// A refused row leaves the value unknown (a scalar holds credentials
 		// for it): refusedRowWarning says so, this would call it _global's.
-		return nil
+		return nil, nil
 	}
 	v, _ := config.RenderValue(cand, key)
 	t, _ := config.RenderValue(took, key)
@@ -854,29 +889,35 @@ func heldByGlobalFloor(key, raw, writeScope string, cand, took *config.Config) [
 	if !isFloor {
 		level := backends.Sensitivity(fmt.Sprint(v))
 		if level.Rank() <= backends.Sensitivity(raw).Rank() || backends.Sensitivity(fmt.Sprint(t)).Rank() > level.Rank() {
-			return nil
+			return nil, nil
 		}
 		return []string{fmt.Sprintf(
 			"%s: the _global value (the operator's row, else the default) is a lower bound, a tenant's value only raises it: stays %s",
-			key, level)}
+			key, level)}, nil
 	}
 	var written map[string]string
-	if json.Unmarshal([]byte(raw), &written) != nil {
-		return nil // the candidate build accepted it, so this does not happen
-	}
+	_ = json.Unmarshal([]byte(raw), &written) // the candidate build accepted it
 	var held []string
 	for scope, level := range written {
-		if e, ok := effective[scope]; ok && e.Rank() > backends.Sensitivity(level).Rank() && t.(config.ScopeFloor)[scope] == e {
+		e, ok := effective[scope]
+		if !ok || e.Rank() <= backends.Sensitivity(level).Rank() || t.(config.ScopeFloor)[scope] != e {
+			continue
+		}
+		known, err := s.knows(scope)
+		if err != nil {
+			return nil, err
+		}
+		if known {
 			held = append(held, fmt.Sprintf("%s stays %s", scope, e))
 		}
 	}
 	if len(held) == 0 {
-		return nil
+		return nil, nil
 	}
 	slices.Sort(held)
 	return []string{fmt.Sprintf(
 		"%s: the floor the operator set at _global is a lower bound, a tenant's floor only raises it: %s",
-		key, strings.Join(held, ", "))}
+		key, strings.Join(held, ", "))}, nil
 }
 
 // refusedRowWarning: the written row takes effect (writeRefused passed),
@@ -993,7 +1034,7 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	v, err := h.inEffect(r, h.generation(r, lv), key, lv) // post-revert effective view (03-W5 §4.5)
+	v, value, err := h.shown(r, h.reader(r, lv), h.generation(r, lv), info, lv, nil) // post-revert effective view (03-W5 §4.5): the next layer's value
 	if err != nil {
 		internalError(w, r.Context(), "settings: deleted but the value in effect could not be read", err)
 		return
@@ -1002,7 +1043,7 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"success": true,
 		"key":     key,
-		"value":   renderEffective(c, info, nil), // post-revert: source is env/default
+		"value":   value,
 		"source":  apiSource(c.Source(key)),
 	}
 	if guarded {

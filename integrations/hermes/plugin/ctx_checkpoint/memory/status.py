@@ -487,12 +487,13 @@ def read_state(hermes_home: str) -> dict[str, Any]:
     """``last_checkpoint`` and ``last_failure`` of the outcome file, ``heads`` (:func:`_head_key`) and
     ``prompt_heads`` of :data:`HEADS_FILE` together with those an older version keeps in the outcome file:
     of two for the same root and binding the one ctx took later, of two prompts of a root the one built
-    later."""
+    later. A head whose scope is known stays: an older version records none, so its head may be the one of a
+    scope the key had before or has since (one that is the same block is the same head anyway)."""
     state, own = _read_object(status_path(hermes_home)), _read_object(heads_path(hermes_home))
     heads, prompts = _entries(own.get("heads")), _entries(own.get("prompt_heads"))
     for root, entry in _entries(state.get("heads")).items():
         slot = _head_key(root, str(entry.get("binding") or ""))
-        if slot not in heads or _published_before(entry, heads[slot]):
+        if slot not in heads or (not heads[slot].get("scope") and _published_before(entry, heads[slot])):
             heads[slot] = entry
     for root, entry in _entries(state.get("prompt_heads")).items():
         if root not in prompts or prompts[root]["at"] < entry["at"]:
@@ -661,17 +662,43 @@ def _latest(entries: dict[str, Any]) -> dict[str, Any]:
     return {key: entries[key] for key in keep}
 
 
-def known_head(hermes_home: str, root: str, *, binding: str = "", scope: str = "") -> str:
+def known_head(hermes_home: str, root: str, *, binding: str = "", scope: str = "", placed: bool = False) -> str:
     """The checkpoint head id recorded for ``root`` through ``binding``; ``""`` when none, when it is not a
     block id, or when it was written into another scope than ``scope`` (both known): the profile's key was
-    moved to another scope or tenant since, where that id does not resolve."""
+    moved to another scope or tenant since, where that id does not resolve. ``placed``: also when the record
+    names no scope (0.21.0 or older; :func:`unplaced_head`)."""
     if not (hermes_home and root):
         return ""
     entry = read_state(hermes_home)["heads"].get(_head_key(root, binding))
-    if entry is None or (scope and entry.get("scope") and entry["scope"] != scope):
+    if entry is None or (scope and (entry.get("scope") or ("" if placed else scope)) != scope):
         return ""
     head = str(entry.get("head_id") or "")
     return head if _BLOCK_ID_RE.fullmatch(head) else ""
+
+
+def unplaced_head(hermes_home: str, root: str, *, binding: str = "") -> str:
+    """The head id recorded for ``root`` through ``binding`` whose record names no scope; ``""``: none."""
+    if not (hermes_home and root):
+        return ""
+    entry = read_state(hermes_home)["heads"].get(_head_key(root, binding)) or {}
+    head = str(entry.get("head_id") or "")
+    return head if not entry.get("scope") and _BLOCK_ID_RE.fullmatch(head) else ""
+
+
+def place_head(hermes_home: str, root: str, head_id: str, scope: str, *, binding: str = "") -> None:
+    """Add the ``scope`` ctx named for the head ``head_id`` to its record (:func:`unplaced_head`), unless the
+    record changed meanwhile or another writer keeps the lock. Never raises."""
+    path = heads_path(hermes_home)
+    try:
+        with _state_lock(path.parent) as serialized:
+            if not serialized or unplaced_head(hermes_home, root, binding=binding) != head_id:
+                return
+            state = read_state(hermes_home)
+            slot = _head_key(root, binding)
+            heads = {**state["heads"], slot: {**state["heads"][slot], "scope": scope}}
+            _write_state(path, {"heads": heads, "prompt_heads": state["prompt_heads"]})
+    except Exception:
+        logger.debug("ctx_checkpoint: scope of head %s not written: %s", head_id, path, exc_info=True)
 
 
 def record_prompt_head(hermes_home: str, root: str, head_id: str, *, binding: str = "") -> None:

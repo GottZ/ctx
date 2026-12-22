@@ -91,6 +91,11 @@ func run(args []string, stderr io.Writer) int {
 			opts.Pipelines = append(opts.Pipelines, p)
 		}
 	}
+	// Ein Wert ohne einen Eintrag („,“) wäre kein Filter: der Export läse jede
+	// Pipeline, wo einzelne verlangt sind (wie ctx-callarchive, #698 Punkt 14).
+	if *pipelines != "" && len(opts.Pipelines) == 0 {
+		return fail("-pipeline", fmt.Errorf("%q nennt keinen Eintrag", *pipelines))
+	}
 
 	// Perimeter ZUERST — vor jeder DB-Verbindung (fail-closed); die Datei
 	// selbst entsteht erst nach erfolgreichem Verbindungsaufbau, damit ein

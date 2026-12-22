@@ -406,12 +406,10 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 	}
 
 	res, err := parseSSEStream(resp.Body, onEvent, opts.traceIsNoAnswer())
+	archiveStreamEnd(resp.Body, err)
 	if err != nil {
 		return nil, err
 	}
-	// The stream was read to its end ([DONE], or its end of file after a
-	// finish reason): the call archive's copy holds it whole (#680).
-	httpx.StreamEnded(resp.Body)
 	// Provider provenance is an openrouter-class contract, exactly as on the
 	// non-streaming wire (chatOpenAI): local /v1 servers echo an id and a
 	// model string too, but only OpenRouter's model may legitimately differ
@@ -424,6 +422,21 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 		res.ProviderRequestID = ""
 	}
 	return res, nil
+}
+
+// archiveStreamEnd tells the call archive's copy of body that its reader,
+// which returned err, read the stream to its end (#680): to [DONE] or
+// message_stop, to its end of file after the stop reason (err nil), or to
+// the provider's error (StreamError: an error object, or the finish reason
+// "error"), behind which no reader reads.
+// Without the word such a row says response_complete by whether the end of
+// the body came with the last read. Any other error is no end: a stream
+// that broke off, a frame ctx could not read, a caller that stopped it.
+func archiveStreamEnd(body io.Reader, err error) {
+	var ended *StreamError
+	if err == nil || errors.As(err, &ended) {
+		httpx.StreamEnded(body)
+	}
 }
 
 // --- SSE parsing ---.

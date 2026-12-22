@@ -208,13 +208,18 @@ func TestTenantWideRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 				t.Errorf("after the refused deletes %s holds, want %s", now, c.strictV)
 			}
 			// It reads its level as before: no other row of that tenant, and not
-			// what one of them raises the value to.
+			// what one of them raises the value to; of a floor without the scopes
+			// it does not know (settingReader).
+			seen := c.lxV
+			if c.key == settings.ScopeFloorKey {
+				seen = "{}"
+			}
 			a.setting(homed, http.MethodDelete, c.key, "?"+twConfirmed, nil)
 			a.setting(homed, http.MethodPut, c.key, "", c.lax)
 			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
 			for _, got := range []twView{a.setting(keys["owner"], http.MethodGet, c.key, "", nil).Setting, a.listed(keys["owner"], c.key)} {
-				if string(got.Value) != c.lxV || string(got.TenantRows) != fmt.Sprintf(`[{"scope":"%s","value":%s,"in_effect":true}]`, home, c.lxV) {
-					t.Errorf("a key of another tenant reads %s and the rows %s, want its level's %s alone", got.Value, got.TenantRows, c.lxV)
+				if string(got.Value) != seen || string(got.TenantRows) != fmt.Sprintf(`[{"scope":"%s","value":%s,"in_effect":%t}]`, home, seen, seen != "{}") {
+					t.Errorf("a key of another tenant reads %s and the rows %s, want its level's %s alone", got.Value, got.TenantRows, seen)
 				}
 			}
 			if got := a.setting(homed, http.MethodGet, c.key, "", nil).Setting; string(got.Value) != c.strictV {

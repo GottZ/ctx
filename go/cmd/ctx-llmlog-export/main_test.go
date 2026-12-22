@@ -88,6 +88,15 @@ func TestRunPerimeterExit(t *testing.T) {
 			t.Fatalf("exit=%d, want 1; stderr=%s", code, stderr.String())
 		}
 	})
+	t.Run("-pipeline without an entry", func(t *testing.T) {
+		if err := os.Chmod(base, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if code := run([]string{"-out", filepath.Join(base, "z.jsonl"), "-pipeline", " , "}, &stderr); code != 1 || !strings.Contains(stderr.String(), "-pipeline") {
+			t.Fatalf("exit=%d, want 1 naming the flag: an empty list reads every pipeline; stderr=%s", code, stderr.String())
+		}
+	})
 	t.Run("missing -out", func(t *testing.T) {
 		var stderr bytes.Buffer
 		if code := run(nil, &stderr); code != 1 {

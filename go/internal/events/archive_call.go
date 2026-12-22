@@ -7,6 +7,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/distillsource"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/llm"
 )
 
 // archiveGroup opens a group in the call archive (#680) for the calls made
@@ -27,16 +28,22 @@ type distillInputs struct {
 	Items []distillsource.Item `json:"items"`
 }
 
-// distillItemBlocks are the ctx blocks the items came from ("" for an item
-// of a source without blocks is left out).
-func distillItemBlocks(items []distillsource.Item) []string {
-	out := make([]string, 0, len(items))
-	for _, it := range items {
-		if it.Origin.BlockID != "" {
-			out = append(out, it.Origin.BlockID)
+// distillArchive is the call archive's part of a distill call over the items
+// of scope: the items themselves and every ctx block they came from, which
+// anchors the row. nil, and no row, when an item came from no block (a
+// source outside ctx; none exists today): the row would hold the item's text
+// under the tenants of the blocks beside it, and no delete of theirs would
+// be about that text (#698 point N). Such a source gives its items an anchor
+// of their own first.
+func distillArchive(items []distillsource.Item, scope, nonce string) *llm.Archive {
+	ids := make([]string, len(items))
+	for i, it := range items {
+		if it.Origin.BlockID == "" {
+			return nil
 		}
+		ids[i] = it.Origin.BlockID
 	}
-	return out
+	return &llm.Archive{Inputs: distillInputs{Items: items}, Nonces: []string{nonce}, Scopes: []string{scope}, BlockIDs: ids}
 }
 
 // documentEmbedSite is the call archive's part of an embed call over blocks

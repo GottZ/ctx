@@ -1,16 +1,17 @@
 """``access provision`` against runs that interleave (PR review of the plugin layer). The interleavings
 are made with event barriers around the manage call that changes ctx, never by guessing with sleeps.
 
-A first run never deactivates a key: only ``--replace`` sends ``replace_label``. ctx refuses a set
-without ``replace_label`` whose label an active key of the tenant carries (409 with ``labels``, under the
-tenant lock, nothing made; a deactivated key does not count — go:internal/store/keyset.go
-``keysetLabelsTakenTx``), so of two machines that provision one label at once, one gets the key and the
-other the refusal. A run that stopped between ctx and its ``.env`` line is repeated without a switch:
-the profile home noted that it sent the set, with the X-Request-ID it sent it with (and the key's id
-once ctx answered), and the repeat deactivates by id the key the note explains — the noted id, or
-without one the key whose create row in ctx's audit trail carries the noted request id — then sends
-without ``replace_label``; any other key of the label is another machine's and refused without
-``--replace``.
+A first run never deactivates a key: only ``--replace`` names keys to replace (``replace_ids``; at an older
+ctx ``replace_label``). ctx refuses a set while the label has an active key the set does not replace (409
+with ``labels``, under the tenant lock, nothing made; a deactivated key does not count —
+go:internal/store/keyset.go ``keysetLabelsTakenTx``), so of two machines that provision one label at once,
+one gets the key and the other the refusal. A run that stopped between ctx and its ``.env`` line is
+repeated without a switch: the profile home noted that it sent the set, with the X-Request-ID it sent it
+with (and the key's id once ctx answered), and the repeat deactivates by id the key the note explains — the
+noted id, or without one the key that carries the noted request id as its ``client_ref`` or in its create
+row in ctx's audit trail — then sends a set that replaces none; any other key of the label is another
+machine's and refused without ``--replace``. Every test runs against a ctx that takes ``replace_ids`` and
+an older one.
 
 In one profile home, runs take turns under a lock that fails closed, held from the key check through
 the requests that change ctx to the ``.env`` line: a second run sees what the first committed, and the
@@ -33,8 +34,9 @@ LABEL = "hermes:discord:111:members"
 WAIT_S = 10.0  # the most a barrier waits: a run that never reaches it fails the test, it does not hang
 
 
-@pytest.fixture
-def ctx(fake_ctx, monkeypatch, tmp_path):
+@pytest.fixture(params=[False, True], ids=["ctx", "older ctx"])
+def ctx(fake_ctx, monkeypatch, tmp_path, request):
+    fake_ctx.without_replace_ids = request.param  # before 5.103.57: the run then sends what 0.21.1 sent
     fake_ctx.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
     ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
     monkeypatch.setenv("CTX_ADMIN", ADMIN_KEY)
@@ -62,7 +64,8 @@ def _env(home):
 
 
 def _sent(fake, action):
-    return [r.body for r in fake.requests("/api/manage") if r.action == action]
+    """What ctx decoded; an older ctx refuses the set that names ``replace_ids`` first (400), nothing done."""
+    return [r.body for r in fake.requests("/api/manage") if r.action == action and r.status != 400]
 
 
 class _Gate:
@@ -118,12 +121,20 @@ def _stop_before_the_env_line(monkeypatch, home, group="members"):
 # -- finding 4815624939: a first run deactivates no key -------------------------------------------
 
 
-def test_a_first_run_sends_no_replace_label_and_replace_sends_it(ctx, tmp_path):
+def _replaces(call):
+    """What a set replaces: the ids it names, or (at an older ctx) every active key of the label."""
+    (key,) = call["data"]["keys"]
+    assert ("replace_ids" in key) is not ("replace_label" in key)
+    return key["replace_ids"] if "replace_ids" in key else key["replace_label"]
+
+
+def test_a_first_run_replaces_no_key_and_replace_does(ctx, tmp_path):
     home = _home(tmp_path)
     assert _provision(home, "members") == 0
+    (first,) = _labelled(ctx)
     assert _provision(home, "members", "--replace") == 0
-    sent = [call["data"]["keys"][0]["replace_label"] for call in _sent(ctx, "keyset-provision")]
-    assert sent == [False, True]
+    sent = [_replaces(call) for call in _sent(ctx, "keyset-provision")]
+    assert sent == ([False, True] if ctx.without_replace_ids else [[], [first.id]])
 
 
 def test_two_first_runs_on_two_machines_end_with_one_key_and_ctx_s_refusal(ctx, tmp_path, monkeypatch, capsys):
@@ -170,7 +181,7 @@ def test_a_stopped_run_is_repeated_without_a_switch_and_retires_only_its_own_key
     assert stopped.active and not (home / ".env").exists()
     assert _provision(home, "members") == 0
     first, second = _sent(ctx, "keyset-provision")
-    assert first["data"]["keys"][0]["replace_label"] is False and second["data"]["keys"][0]["replace_label"] is False
+    assert not _replaces(first) and not _replaces(second)
     assert _sent(ctx, "api-key-update") == [{"action": "api-key-update", "data": {"id": stopped.id, "active": False}}]
     (active,) = [key for key in _labelled(ctx) if key.active]
     assert not stopped.active and active is not stopped
@@ -563,8 +574,8 @@ def test_a_rotation_s_repeat_does_not_deactivate_the_key_another_machine_made_si
 
 def test_two_rotations_of_a_label_no_key_carries_are_decided_by_ctx(ctx, tmp_path, monkeypatch, capsys):
     """Two machines rotate a label whose key is gone (no active key, nothing to prove). Rotation A passed
-    its check and is about to send; rotation B runs whole meanwhile. A found no key to replace, so it sends
-    no ``replace_label``: ctx refuses it (the label is taken now) instead of deactivating B's key."""
+    its check and is about to send; rotation B runs whole meanwhile. A found no key to replace, so its set
+    replaces none: ctx refuses it (the label is taken now) instead of deactivating B's key."""
     host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
     gate = _Gate(monkeypatch, "before")
     result = gate.start(lambda: _provision(host_a, "members", "--replace"))
@@ -576,4 +587,5 @@ def test_two_rotations_of_a_label_no_key_carries_are_decided_by_ctx(ctx, tmp_pat
     assert "nothing was created" in out and LABEL in out and "made after this run's check" in out, out
     (b_key,) = [key for key in _labelled(ctx) if key.active]
     assert _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n" and not (host_a / ".env").exists()
-    assert [call["data"]["keys"][0]["replace_label"] for call in _sent(ctx, "keyset-provision")] == [False, False]
+    # B's set and, refused after it, A's
+    assert not any(_replaces(call) for call in _sent(ctx, "keyset-provision"))

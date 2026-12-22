@@ -423,6 +423,8 @@ class McpClient:
         # refused the argument itself. A search naming none of them sends its types first.
         self._refused_types: set[str] = set()
         self._search_types_lock = threading.Lock()
+        # The server refused ``fields`` of ``get`` (before v5.71.0): blocks are read whole.
+        self._whole_blocks = False
 
     @property
     def server_name(self) -> str:
@@ -830,8 +832,21 @@ class McpClient:
             return {"success": True, "action": "noop", "existing_id": block_id, "reason": "identical content"}
         return {"success": True, "block": {"id": block_id, "title": title, "category": category}}
 
-    def get_block(self, block_id: str, timeout: float | None = None) -> dict[str, Any]:
-        payload, body = self._call("get", {"id": block_id}, timeout)
+    def get_block(
+        self, block_id: str, timeout: float | None = None, fields: Iterable[str] | None = None
+    ) -> dict[str, Any]:
+        """The block; with ``fields`` only these keys of it (and its id), where the server takes them (v5.71.0
+        on; an older one refuses the argument once per client, and the block is read whole)."""
+        started, args = time.monotonic(), {"id": block_id}
+        asked = list(fields or ()) if not self._whole_blocks else []
+        try:
+            payload, body = self._call("get", {**args, "fields": asked} if asked else args, timeout)
+        except CtxApiError as exc:
+            if not asked or _UNKNOWN_ARGS_MARKER not in str(exc):
+                raise
+            self._whole_blocks = True
+            left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+            payload, body = self._call("get", args, left)
         block = self._as_json(body)
         if not isinstance(block, dict) and isinstance(payload, dict) and "result" not in payload:
             block = payload

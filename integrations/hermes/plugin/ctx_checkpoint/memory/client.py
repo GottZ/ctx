@@ -737,13 +737,18 @@ class CtxClient:
             payload["metadata"] = dict(metadata)
         return self._request("POST", "/api/store", payload, timeout=timeout)
 
-    def get_block(self, block_id: str, timeout: float | None = None) -> dict[str, Any]:
+    def get_block(
+        self, block_id: str, timeout: float | None = None, fields: Sequence[str] | None = None
+    ) -> dict[str, Any]:
+        """The block; with ``fields`` only these keys of it (and its id; a ctx before v5.71.0 answers it whole)."""
         # Live-verified v4.x contract (2026-08-13): /api/manage expects "id" at
         # top level; the nested data.id form is rejected with
         # "Missing required field: id". Fall back for older server versions — within the one bound
         # of the call (#566): the second form gets what the first left.
         end = _monotonic() + (timeout if timeout is not None else self._timeout)
         payload: dict[str, Any] = {"action": "get", "id": block_id}
+        if fields:
+            payload["fields"] = list(fields)
         try:
             return self._request("POST", "/api/manage", payload, timeout=timeout)
         except CtxApiError as exc:

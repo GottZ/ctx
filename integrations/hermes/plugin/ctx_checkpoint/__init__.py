@@ -978,6 +978,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         self._initialized = True
         _warn_if_hygiene_preempts()
         super().initialize(session_id, **kwargs)
+        self._place_recorded_head()
         warnings = _st.setting_warnings(
             self._config, self._section, self._hermes_home, _st.checkpoint_required(_effective_config())
         )
@@ -1085,6 +1086,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         super().on_session_switch(
             new_session_id, parent_session_id=parent_session_id, reset=reset, rewound=rewound, **kwargs
         )
+        self._place_recorded_head()  # another root (/resume): its head may be one of an older version
 
     def _record_outcome(self, required: bool, error: Exception | None, call: Any = None) -> None:
         """Outcome file + user notice. Never raises: it must not turn a checkpoint into a failure,
@@ -1258,10 +1260,35 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     def _pointer_head(self) -> str:
         """The checkpoint head the pointer block names for the session root, ``""`` while none is
         known. It comes from the heads every checkpoint records (``memory/status.py``), so
-        every process of the profile names it; no network call."""
+        every process of the profile names it; no network call. On the profile's connection a head whose
+        record names no scope is not named (:meth:`_place_recorded_head`); a group's binding is its own
+        already (:meth:`_pointer_binding`)."""
         return _st.known_head(
-            self._hermes_home, self._checkpoint_root(), binding=self._pointer_binding(), scope=self._home_scope
+            self._hermes_home,
+            self._checkpoint_root(),
+            binding=self._pointer_binding(),
+            scope=self._home_scope,
+            placed=self._group is None,
         )
+
+    def _place_recorded_head(self) -> None:
+        """Learn the scope of a head an older version (up to 0.21.0) recorded without one: the profile's key may
+        have been moved to another scope since. One read by its id, only on the profile's REST connection
+        (which knows its own scope) and only while such a record is the latest of the session root; ctx' answer
+        goes into the record. A head ctx does not show this key gets no scope and is not named."""
+        try:
+            client = self._client
+            if self._group is not None or not (self._active and client and self._home_scope):
+                return
+            root, binding = self._checkpoint_root(), self._pointer_binding()
+            head = _st.unplaced_head(self._hermes_home, root, binding=binding)
+            if head:
+                block = (client.get_block(head, fields=["scope"]) or {}).get("block")
+                scope = block.get("scope") if isinstance(block, dict) else None
+                if isinstance(scope, str) and scope:
+                    _st.place_head(self._hermes_home, root, head, scope, binding=binding)
+        except Exception as exc:
+            logger.info("ctx_checkpoint: scope of the recorded checkpoint head not read: %s", self._error_text(exc))
 
     def _pointer_block(self, head: str) -> str:
         """The pointer block for the session root and ``head``."""

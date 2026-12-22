@@ -80,6 +80,9 @@ type recurrenceCandidate struct {
 	TargetID    string
 	TargetTitle string
 	TargetText  string
+	// TargetWhole is the target's whole content where TargetText is cut, read
+	// for the call archive alone ("" otherwise): no prompt is built from it.
+	TargetWhole string
 	TitleSim    float64
 	TargetSens  backends.Sensitivity
 	// Read is the target's text phase 1 read (TargetText is cut).
@@ -188,7 +191,8 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 func pickRecurrenceCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, sourceID, sourceTitle, sourceScope string) ([]recurrenceCandidate, error) {
 	rows, err := pool.Query(ctx,
 		`SELECT DISTINCT b.id::text, b.title, LEFT(b.content, $4),
-		        similarity(b.title, $2) AS title_sim, b.sensitivity, b.scope, b.content_hash
+		        similarity(b.title, $2) AS title_sim, b.sensitivity, b.scope, b.content_hash,
+		        CASE WHEN $7::bool AND char_length(b.content) > $4 THEN b.content ELSE '' END
 		 FROM context_temporal a
 		 JOIN context_temporal b_t
 		   ON a.dimension = b_t.dimension AND a.value = b_t.value AND a.block_id <> b_t.block_id
@@ -200,7 +204,7 @@ func pickRecurrenceCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router
 		 ORDER BY title_sim DESC
 		 LIMIT $6`,
 		sourceID, sourceTitle, sourceScope, MaxContentLen,
-		recurrenceTitleSimThreshold, MaxRecurrenceCandidates,
+		recurrenceTitleSimThreshold, MaxRecurrenceCandidates, callarchive.Enabled(),
 	)
 	if err != nil {
 		return nil, err
@@ -211,7 +215,7 @@ func pickRecurrenceCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router
 	for rows.Next() {
 		var c recurrenceCandidate
 		var sens, scope string
-		if err := rows.Scan(&c.TargetID, &c.TargetTitle, &c.TargetText, &c.TitleSim, &sens, &scope, &c.Read.ContentHash); err != nil {
+		if err := rows.Scan(&c.TargetID, &c.TargetTitle, &c.TargetText, &c.TitleSim, &sens, &scope, &c.Read.ContentHash, &c.TargetWhole); err != nil {
 			return nil, err
 		}
 		c.Read.Title = c.TargetTitle
@@ -237,9 +241,7 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 	// The call archive (#680): the candidates of phase 1 lie in the source's
 	// scope (pickRecurrenceCandidates).
 	if callarchive.Enabled() { // the inputs only while the archive records
-		ctx = archiveCall(ctx, "dream-recurrence", promptRecurrence,
-			decideRecurrenceInputs{Source: decideInput(source), TargetID: c.TargetID,
-				TargetTitle: c.TargetTitle, TargetText: c.TargetText, TitleSim: c.TitleSim},
+		ctx = archiveCall(ctx, "dream-recurrence", promptRecurrence, recurrenceInputs(source, c),
 			nonce, archiveScopes(source.Scope), []string{source.ID, c.TargetID}, required, entry)
 	}
 

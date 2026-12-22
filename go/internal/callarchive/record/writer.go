@@ -13,8 +13,10 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -43,10 +45,26 @@ type row struct {
 	teeOff   bool
 	complete bool
 	errClass string
-	start    time.Time // this process's clock (Recorder.now); the writer moves it onto the database's (dbClock)
+	start    time.Time     // this process's clock (Recorder.now); the writer moves it onto the database's (dbClock)
+	lead     time.Duration // how long before start the call began (callarchive.Call.Age)
 	dur      time.Duration
-	booked   int64 // the row's own bytes on the memory account (request body, inputs, headers); its copy's are respCap
+	booked   int64 // the row's own bytes on the memory account (request body, inputs, headers; compressed ones while it is parked); its copy's are respCap
+	// packed is the row compressed, from its first try on.
+	packed *packed
+	// probes is the key of the parked rows this row is tried for ("" for
+	// none, probe).
+	probes string
 }
+
+// packed is what a row's INSERT takes besides the row: the three compressed
+// columns, the request key and the sizes before the compression.
+type packed struct {
+	reqKey, reqZ, respZ, inZ []byte
+	reqBytes, respBytes      int
+}
+
+// size is the bytes p holds.
+func (p *packed) size() int64 { return int64(len(p.reqZ) + len(p.respZ) + len(p.inZ)) }
 
 // enqueue hands a finished attempt to the writer; a full queue drops it
 // (counted). Never blocks.
@@ -54,66 +72,225 @@ func (r *Recorder) enqueue(rw *row) {
 	r.mu.Lock()
 	if len(r.queue) >= r.opts.MaxQueue {
 		r.mu.Unlock()
-		r.account.giveRow(rw.booked)
-		r.account.give(int64(rw.respCap))
-		r.cnt.droppedQueue.Add(1)
-		r.warnLoss("call archive: queue full, attempt not recorded", rw.call.Pipeline)
+		r.drop(rw, "call archive: queue full, attempt not recorded")
 		return
 	}
 	r.pending.Add(1)
 	r.queue = append(r.queue, rw)
-	spawn := r.running < r.opts.Slots
-	if spawn {
-		r.running++
-	}
+	spawn := r.takeSlot()
 	r.mu.Unlock()
 	if spawn {
 		go r.drain()
 	}
 }
 
-// drain writes queued rows until the queue is empty (the llmlog writer's
-// form: an idle recorder holds no goroutine).
+// drop counts a row that found no place to wait and gives back what it
+// holds.
+func (r *Recorder) drop(rw *row, msg string) {
+	r.release(rw)
+	r.cnt.droppedQueue.Add(1)
+	r.warnLoss(msg, rw.call.Pipeline)
+}
+
+// takeSlot takes a free writer slot, whose drain the caller starts. Under
+// r.mu.
+func (r *Recorder) takeSlot() bool {
+	if r.running >= r.opts.Slots {
+		return false
+	}
+	r.running++
+	return true
+}
+
+// drain writes queued rows until nothing is left to write (the llmlog
+// writer's form: an idle recorder holds no goroutine). A row that has to
+// wait for a lock steps aside and stays pending (park).
 func (r *Recorder) drain() {
 	for {
 		r.mu.Lock()
-		if len(r.queue) == 0 {
+		rw := r.next()
+		if rw == nil {
 			r.running--
-			r.queue = nil
 			r.mu.Unlock()
 			return
 		}
-		rw := r.queue[0]
-		r.queue[0] = nil
-		r.queue = r.queue[1:]
 		r.mu.Unlock()
-		r.processSafe(rw)
+		held := r.processSafe(rw)
+		if held != "" && r.park(rw, held) {
+			continue
+		}
+		r.probed(rw)
 		r.pending.Add(-1)
 	}
 }
 
+// next takes the next row to write, nil for none: the queue and the rows
+// that stepped aside before (parking.ready) in turns, so that neither keeps
+// the other waiting. Under r.mu.
+func (r *Recorder) next() *row {
+	from := &r.queue
+	if n := len(r.parking.ready); n > 0 && (len(r.queue) == 0 || r.parking.turn) {
+		from = &r.parking.ready
+		r.parking.rows--
+		r.parking.bytes -= r.parking.ready[0].booked
+	}
+	r.parking.turn = !r.parking.turn
+	if len(*from) == 0 {
+		*from = nil
+		return nil
+	}
+	rw := (*from)[0]
+	(*from)[0] = nil
+	*from = (*from)[1:]
+	return rw
+}
+
+// The rows that stepped aside (#698 point K). An insert needs locks that
+// another transaction can hold for long: the run gate of each tenant of the
+// row, which the tenant's delete takes exclusively and waits for behind every
+// running write of the tenant, and a key-share lock on each block the row
+// shows, which a purge's or a delete's batch holds off. A writer slot that
+// waited for one of them stopped the queue for every tenant (two slots, two
+// rows of the deleted tenant), and the rows behind it were dropped; a wait
+// past the insert timeout lost the waiting row too. So the insert only asks
+// for these locks: a row that finds one held steps aside under the lock's
+// name (errHeld.key), compressed and booked as such, and its slot takes the
+// next row. The rows of one name are tried again through one of them (probe),
+// after a pause that doubles from parkFirst to parkLast, each try another
+// row: rows that show different blocks share a name, and the block of one can
+// stay held while another's is free. Once a tried row ends, written or not,
+// all of them go back to the writer. They are at
+// most as many as the queue may hold, taking none of its room, and hold at
+// most half of the memory account, so that the rows still coming in keep the
+// other half; a row over either is dropped (dropped_queue).
+type parking struct {
+	groups map[string]*parkedGroup
+	// ready are the rows to try again; turn alternates them with the queue.
+	ready []*row
+	turn  bool
+	// rows is how many rows the groups and ready hold, bytes what those hold
+	// on the memory account.
+	rows  int
+	bytes int64
+}
+
+type parkedGroup struct {
+	rows  []*row
+	pause time.Duration
+}
+
+// The pause between two tries of a parked group: short at first, since a
+// batch's locks are gone after milliseconds, and never so long that a freed
+// lock leaves its rows lying about.
+const (
+	parkFirst = 20 * time.Millisecond
+	parkLast  = time.Second
+)
+
+// park puts a row aside under key, the lock it found held; false when it
+// found no place there and was dropped.
+func (r *Recorder) park(rw *row, key string) bool {
+	again := rw.probes == key
+	if !again {
+		r.probed(rw) // it got past the lock it was tried for
+	}
+	r.mu.Lock()
+	if rw.booked == 0 {
+		// Aside for a while, what the row holds is booked as it was before
+		// it was compressed.
+		n := rw.packed.size() + rw.headerBytes() + int64(len(rw.call.Inputs))
+		if r.parking.rows >= r.opts.MaxQueue || r.parking.bytes+n > r.account.limit/2 || !r.account.takeRow(n) {
+			r.mu.Unlock()
+			r.drop(rw, "call archive: too many rows wait for a lock, attempt not recorded")
+			return false
+		}
+		rw.booked = n
+	}
+	g := r.parking.groups[key]
+	switch {
+	case g == nil:
+		g = &parkedGroup{rows: []*row{rw}, pause: parkFirst}
+		r.parking.groups[key] = g
+		time.AfterFunc(g.pause, func() { r.probe(key) })
+	case again:
+		rw.probes = ""
+		g.rows = append(g.rows, rw) // behind the others: the next try is another row's
+		g.pause = min(2*g.pause, parkLast)
+		time.AfterFunc(g.pause, func() { r.probe(key) })
+	default:
+		g.rows = append(g.rows, rw)
+	}
+	r.parking.rows++
+	r.parking.bytes += rw.booked
+	r.mu.Unlock()
+	return true
+}
+
+// probe hands one parked row of key to the writer again.
+func (r *Recorder) probe(key string) {
+	r.mu.Lock()
+	g := r.parking.groups[key]
+	rw := g.rows[0]
+	g.rows = g.rows[1:]
+	rw.probes = key
+	r.parking.ready = append(r.parking.ready, rw)
+	spawn := r.takeSlot()
+	r.mu.Unlock()
+	if spawn {
+		go r.drain()
+	}
+}
+
+// probed ends the wait of the rows rw was tried for: the lock let it pass,
+// and all of them go to the writer.
+func (r *Recorder) probed(rw *row) {
+	if rw.probes == "" {
+		return
+	}
+	r.mu.Lock()
+	g := r.parking.groups[rw.probes]
+	delete(r.parking.groups, rw.probes)
+	rw.probes = ""
+	r.parking.ready = append(r.parking.ready, g.rows...)
+	r.mu.Unlock() // the caller is a drain: it takes them
+}
+
+// errHeld: a lock the row's insert needs is held by a transaction that may
+// hold it for long; nothing was written and the row steps aside (park). key
+// names the lock: rows with one key wait for one thing.
+type errHeld struct{ key string }
+
+func (e errHeld) Error() string { return "call archive: " + e.key + " is held" }
+
 // processSafe is process with a recover: a panic in the writer loses the
 // row (counted as failed) and never the process — recording must not take
-// ctxd down with it.
-func (r *Recorder) processSafe(rw *row) {
+// ctxd down with it. It returns the lock the row has to wait for, "" once
+// the row is done with.
+func (r *Recorder) processSafe(rw *row) (held string) {
 	defer func() {
 		if p := recover(); p != nil {
+			held = ""
 			r.cnt.failed.Add(1)
 			slog.Error("call archive: writer panicked; the row is lost", "pipeline", rw.call.Pipeline, "panic", p)
 		}
 	}()
-	r.process(rw)
+	return r.process(rw)
 }
 
-// Settle waits until every accepted row has been written or given up, or
-// ctx ends (the shutdown's ordering point, as llmlog.Settle).
+// Settle waits until every attempt that has begun ended and every accepted
+// row has been written or given up, or ctx ends (the shutdown's ordering
+// point, as llmlog.Settle). The attempts come first: one that ends hands its
+// row over before it stops counting. At the shutdown their calls' contexts
+// are canceled, so an open attempt ends as canceled, and its row, without an
+// answer, is still written (#698 point 9).
 func (r *Recorder) Settle(ctx context.Context) error {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
-	for r.pending.Load() > 0 {
+	for r.open.Load() > 0 || r.pending.Load() > 0 {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("call archive: settle with %d row(s) pending: %w", r.pending.Load(), ctx.Err())
+			return fmt.Errorf("call archive: settle with %d attempt(s) open and %d row(s) pending: %w",
+				r.open.Load(), r.pending.Load(), ctx.Err())
 		case <-tick.C:
 		}
 	}
@@ -124,70 +301,117 @@ func (r *Recorder) Settle(ctx context.Context) error {
 // records — the row is not written.
 var errSkipTenant = errors.New("call archive: a scope's tenant does not record")
 
-// process compresses, books the budget and inserts one row. The bodies, the
-// path and the inputs are stored as they were sent and read, byte for byte;
-// the request and response headers as archive.headers, read here for this
-// row, says (rowHeaders) — all of them by default.
-func (r *Recorder) process(rw *row) {
-	pol := r.policy()
-	hdr := rowHeaders(pol.Headers, rw.sent, rw.headers)
-	req := rw.req
-	reqKey := requestKey(rw.wire, rw.path, req, rw.call.Nonces)
-	reqZ := r.enc.EncodeAll(req, nil)
-	var respZ, inZ []byte
-	if rw.status != 0 && !rw.teeOff {
-		// A copy the stream encoder could not compress is stored as one
-		// whose copy stopped: no response, not whole.
-		if respZ = r.encodeResponse(rw.resp, rw.respLen); respZ == nil {
-			rw.complete = false
+// process compresses, books the budget and inserts one row; it returns the
+// lock the row has to wait for (errHeld), "" when the row is done with. The
+// bodies, the path and the inputs are stored as they were sent and read, byte
+// for byte; the request and response headers as archive.headers, read here
+// for this row, says (rowHeaders) — all of them by default. What the row holds
+// on the memory account and the budget goes back on every way out, a panic's
+// included: a row that steps aside keeps its bytes on the account.
+func (r *Recorder) process(rw *row) (held string) {
+	defer func() {
+		if held == "" {
+			r.release(rw)
 		}
+	}()
+	if rw.packed == nil {
+		p := r.pack(rw)
+		r.release(rw)
+		rw.packed = p
 	}
-	if len(rw.call.Inputs) > 0 {
-		inZ = r.enc.EncodeAll(rw.call.Inputs, nil)
-	}
-	reqBytes, respBytes := len(rw.req), rw.respLen
-	r.account.giveRow(rw.booked)
-	r.account.give(int64(rw.respCap))
-	rw.req, rw.resp, rw.headers, rw.sent = nil, nil, nil, nil
-
-	// The budget counts what the row holds: the three compressed columns
-	// and the JSON text of the two header columns.
-	stored := int64(len(reqZ)+len(respZ)+len(inZ)) + int64(len(hdr.request)+len(hdr.response))
-	if !pol.Record {
-		// Switched off while the attempt ran: nothing more is written.
+	pol := r.policy()
+	// The settings again, as they are now: what an administrator switched
+	// off while the attempt ran writes nothing more (#741 point 7).
+	switch {
+	case !pol.Record:
 		r.cnt.skippedOff.Add(1)
-		return
+		return ""
+	case !pol.Pipelines[rw.call.Pipeline]:
+		r.cnt.skippedPipeline.Add(1)
+		return ""
+	case aboveCeiling(rw.call.Sensitivity, pol):
+		r.cnt.skippedSensitivity.Add(1)
+		return ""
 	}
+	hdr := rowHeaders(pol.Headers, rw.sent, rw.headers)
+	// The budget counts what the row holds: the three compressed columns,
+	// the JSON text of the two header columns, and the ids of the blocks it
+	// shows (#741 point 1: a long chat session's rows name hundreds).
+	stored := rw.packed.size() + int64(len(hdr.request)+len(hdr.response)) + uuidBytes*int64(len(rw.call.BlockIDs))
+	r.ensureMeasured(pol)
 	if !r.budget.admit(rw.call.Pipeline, stored, pol) {
 		r.cnt.skippedBudget.Add(1)
-		return
+		return ""
 	}
-	xid, err := r.insert(rw, pol, hdr, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+	booked := true
+	refund := func() {
+		if booked {
+			booked = false
+			r.budget.refund(rw.call.Pipeline, stored)
+		}
+	}
+	defer refund()
+	xid, err := r.insert(rw, pol, hdr, stored)
 	if err != nil && pgxdb.FailedAtCommit(err) && r.committed(xid) {
 		// The COMMIT went out and its answer did not come back: the
 		// database stored the row, so it is recorded and its bytes stay
 		// booked, whatever the deadline said (#775).
 		err = nil
 	}
+	var wait errHeld
 	switch {
 	case err == nil:
+		booked = false
 		r.budget.commit(rw.call.Pipeline, stored)
 		r.cnt.recorded.Add(1)
+	case errors.As(err, &wait):
+		return wait.key
 	case errors.Is(err, errSkipTenant):
-		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.skippedTenant.Add(1)
 	case errors.Is(err, errSkipGone):
-		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.skippedGone.Add(1)
 	case errors.Is(err, errSkipConsumer):
-		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.skippedConsumer.Add(1)
 	default:
-		r.budget.refund(rw.call.Pipeline, stored)
-		r.cnt.failed.Add(1)
-		slog.Debug("call archive: insert failed", "pipeline", rw.call.Pipeline, "at_commit", pgxdb.FailedAtCommit(err), "error", err)
-		r.warnLoss("call archive: insert failed, attempt not recorded", rw.call.Pipeline)
+		r.fail(rw, err)
 	}
+	return ""
+}
+
+// uuidBytes is what one id takes in a uuid array.
+const uuidBytes = 16
+
+// fail counts a row the writer could not write.
+func (r *Recorder) fail(rw *row, err error) {
+	r.cnt.failed.Add(1)
+	slog.Debug("call archive: insert failed", "pipeline", rw.call.Pipeline, "at_commit", pgxdb.FailedAtCommit(err), "error", err)
+	r.warnLoss("call archive: insert failed, attempt not recorded", rw.call.Pipeline)
+}
+
+// pack compresses rw's bodies and inputs.
+func (r *Recorder) pack(rw *row) *packed {
+	p := &packed{reqKey: requestKey(rw.wire, rw.path, rw.req, rw.call.Nonces), reqZ: r.enc.EncodeAll(rw.req, nil),
+		reqBytes: len(rw.req), respBytes: rw.respLen}
+	if rw.status != 0 && !rw.teeOff {
+		// A copy the stream encoder could not compress is stored as one
+		// whose copy stopped: no response, not whole.
+		if p.respZ = r.encodeResponse(rw.resp, rw.respLen); p.respZ == nil {
+			rw.complete = false
+		}
+	}
+	if len(rw.call.Inputs) > 0 {
+		p.inZ = r.enc.EncodeAll(rw.call.Inputs, nil)
+	}
+	return p
+}
+
+// headerBytes is what the row's headers book (tapAttempt.Sent, Response).
+func (rw *row) headerBytes() int64 {
+	n := pairBytes(rw.headers)
+	for _, rq := range rw.sent {
+		n += sentBytes(rq)
+	}
+	return n
 }
 
 // streamWindow is the window of the encoders that compress a response copy
@@ -311,12 +535,19 @@ const stillOwnedSQL = `SELECT count(*)::int FROM context_tenant_scopes ts
  WHERE ts.scope = ANY($1::text[]) AND ts.tenant_id = ANY($2::uuid[])`
 
 // blocksHeldSQL takes a key-share lock on every block the row names, in id
-// order, and returns them: a hard DELETE of one of them (a scope purge, a
-// tenant delete) waits for this insert to commit and then takes the row in
-// its own transaction (store.deleteArchiveOfBlocks), and a block it already
-// deleted is missing here (the row is not written). Fewer rows than ids: a
-// block of the prompt is gone.
-const blocksHeldSQL = `SELECT b.id FROM context_blocks b WHERE b.id = ANY($1::uuid[]) ORDER BY b.id FOR KEY SHARE`
+// order, and returns the scope each one is in now: a hard DELETE of one of
+// them (a scope purge, a tenant delete) waits for this insert to commit and
+// then takes the row in its own transaction (store.deleteArchiveOfBlocks),
+// and a block it already deleted is missing here (the row is not written).
+// Fewer rows than ids: a block of the prompt is gone. A block another
+// transaction holds against it (a delete's batch) is refused at once
+// (55P03), and the row steps aside.
+const blocksHeldSQL = `SELECT b.scope::text FROM context_blocks b WHERE b.id = ANY($1::uuid[]) ORDER BY b.id FOR KEY SHARE NOWAIT`
+
+// foreignScopesSQL counts the scopes of $1 that belong to none of the
+// tenants $2.
+const foreignScopesSQL = `SELECT count(*)::int FROM unnest($1::text[]) AS s(scope)
+ WHERE NOT EXISTS (SELECT 1 FROM context_tenant_scopes ts WHERE ts.scope = s.scope AND ts.tenant_id = ANY($2::uuid[]))`
 
 // optedOutSQL: archive.opt_out = true at _global (the server admin's value
 // for every tenant) or in a scope of one of the tenants.
@@ -344,13 +575,15 @@ const insertSQL = `INSERT INTO context_call_archive
 // block ids its scopes' archive gates (shared, sorted —
 // store.HoldArchiveScopes, which an unfiltered scope purge takes
 // exclusively before its archive pass; errSkipGone after such a purge), each
-// tenant's run gate (shared, sorted — store.HoldRunTenant, which a tenant's
-// delete takes exclusively before it drains the archive), each tenant's
+// tenant's run gate (shared, sorted — store.TryRunTenant, which a tenant's
+// delete takes exclusively before it drains the archive; errHeld while it
+// does), each tenant's
 // archive gate (shared — tenantsStillRecord, whose holders a clear waits
 // for before its batches) with the scopes still theirs and nobody
-// opted out, the blocks it shows, then the insert. Any other "no" is
+// opted out, the blocks it shows (holdBlocks; errHeld while a delete holds
+// one), then the insert. Any other "no" is
 // errSkipTenant. xid is the transaction's id once the row is inserted.
-func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) (xid string, err error) {
+func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, stored int64) (xid string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
 	defer cancel()
 	scopes := slices.Clone(rw.call.Scopes)
@@ -407,9 +640,11 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		// holds its scopes' archive gates instead, and an unfiltered purge
 		// of one of them that counted after the call began (the row
 		// predates its cutoff, and the purge's pass is done or waits for
-		// this insert) means no row (#716).
+		// this insert) means no row (#716) — the call, not the attempt: a
+		// fallback that started after the purge sends what the call read
+		// before it (#698 point G).
 		if len(rw.call.BlockIDs) == 0 {
-			if err := store.HoldArchiveScopes(ctx, tx, scopes, start); err != nil {
+			if err := store.HoldArchiveScopes(ctx, tx, scopes, start.Add(-rw.lead)); err != nil {
 				if errors.Is(err, store.ErrArchiveScopePurged) {
 					return errSkipGone
 				}
@@ -417,10 +652,12 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 			}
 		}
 		for _, t := range tenants {
-			if err := store.HoldRunTenant(ctx, tx, t); err != nil {
-				if errors.Is(err, store.ErrRunTenantGone) {
-					return errSkipTenant
-				}
+			switch err := store.TryRunTenant(ctx, tx, t); {
+			case errors.Is(err, store.ErrRunTenantHeld):
+				return errHeld{key: "the run gate of tenant " + t}
+			case errors.Is(err, store.ErrRunTenantGone):
+				return errSkipTenant
+			case err != nil:
 				return err
 			}
 		}
@@ -431,11 +668,14 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		if owned != len(scopes) || out {
 			return errSkipTenant
 		}
-		if err := r.holdBlocks(ctx, tx, rw.call.BlockIDs); err != nil {
+		if err := r.holdBlocks(ctx, tx, rw.call.BlockIDs, scopes, tenants); err != nil {
 			return err
 		}
+		if h := r.hooks.beforeInsert; h != nil {
+			h()
+		}
 		var ierr error
-		xid, ierr = r.insertRow(ctx, tx, rw, start, hdr, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+		xid, ierr = r.insertRow(ctx, tx, rw, start, hdr, scopes, stored)
 		return ierr
 	})
 	return xid, err
@@ -449,9 +689,20 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 // database then rolls it back and frees its locks instead of keeping it open
 // until TCP gives up, and committed, which waits for the transaction's end,
 // gets its answer.
+//
+// The transaction also keeps its parameters out of the server log: a
+// database that logs slow or all statements, or failed ones, with their
+// parameters would write the row's bodies there, the prompts and answers of
+// every tenant, under the log's readers and retention instead of the
+// archive's (#698 point 19). The statement and its duration are logged as
+// before. Only a role that may set the two parameters can do it (a superuser,
+// or GRANT SET ON PARAMETER); under another role they stay as the server has
+// them, and nothing fails.
 func insertTxOptions(timeout time.Duration) pgx.TxOptions {
 	return pgx.TxOptions{BeginQuery: fmt.Sprintf(
-		"BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL idle_in_transaction_session_timeout = %d", max(timeout.Milliseconds(), 1))}
+		"BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL idle_in_transaction_session_timeout = %d; "+
+			"SELECT set_config(p, '0', true) FROM unnest(ARRAY['log_parameter_max_length', 'log_parameter_max_length_on_error']) p "+
+			"WHERE has_parameter_privilege(p, 'SET')", max(timeout.Milliseconds(), 1))}
 }
 
 // xactStatusSQL is what became of a transaction: committed, aborted, in
@@ -502,9 +753,10 @@ func (r *Recorder) committed(xid string) bool {
 // for before its first batch) and then reads, in statements of their own,
 // how many of scopes still belong to tenants and whether one of tenants
 // opted out: one round trip (stillRecordBatch). A clear that follows an
-// opt-out so waits for this insert, which may still wait for a block's lock
-// after this read, and deletes its row; an insert that takes the gate after
-// the clear looked reads the opt-out (#751 point 2).
+// opt-out so waits for this insert, which has its INSERT and its COMMIT still
+// before it, and deletes its row; an insert that takes the gate after
+// the clear looked reads the opt-out (#751 point 2), and so does a row that
+// stepped aside: it gave the gate back and reads the switch again.
 func (r *Recorder) tenantsStillRecord(ctx context.Context, tx pgx.Tx, scopes, tenants []string) (owned int, out bool, err error) {
 	br := tx.SendBatch(ctx, stillRecordBatch(scopes, tenants))
 	var lockErr error
@@ -547,8 +799,13 @@ func stillRecordBatch(scopes, tenants []string) *pgx.Batch {
 var errSkipGone = errors.New("call archive: a block of the prompt is gone")
 
 // holdBlocks locks the row's blocks against a purge's delete until the
-// insert commits; errSkipGone when one of them is already gone.
-func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids []string) error {
+// insert commits: errSkipGone when one of them is already gone, errHeld when
+// a delete holds one now. scopes are the row's, tenants theirs. A block that
+// is in another scope by now (moved since the call read it) keeps the row
+// only while that scope belongs to one of the row's tenants, else
+// errSkipTenant: the row's tenants no longer answer for its text, and after
+// their delete the scope's next owner would (#698 point B, #741 point 6).
+func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids, scopes, tenants []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -557,18 +814,39 @@ func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids []string) erro
 		return err
 	}
 	n := 0
-	for rows.Next() {
+	var scope string
+	var moved []string
+	if _, err := pgx.ForEachRow(rows, []any{&scope}, func() error {
 		n++
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		if !slices.Contains(scopes, scope) && !slices.Contains(moved, scope) {
+			moved = append(moved, scope)
+		}
+		return nil
+	}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == lockNotAvailable {
+			return errHeld{key: "a block of " + strings.Join(scopes, ", ")}
+		}
 		return err
 	}
 	if n != len(ids) {
 		return errSkipGone
 	}
+	if len(moved) == 0 {
+		return nil
+	}
+	var foreign int
+	if err := tx.QueryRow(ctx, foreignScopesSQL, moved, tenants).Scan(&foreign); err != nil {
+		return err
+	}
+	if foreign > 0 {
+		return errSkipTenant
+	}
 	return nil
 }
+
+// lockNotAvailable is the SQLSTATE of a lock a NOWAIT did not get.
+const lockNotAvailable = "55P03"
 
 // tenantsOf is the sorted tenants of scopes and the tenant of each scope,
 // and the reading of the database's clock the statement made; errSkipTenant
@@ -645,8 +923,8 @@ var errSkipConsumer = errors.New("call archive: the consumer does not record its
 
 // insertRow writes the row and returns its transaction's id, which
 // committed asks about when the COMMIT's answer does not come back.
-func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time.Time, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) (string, error) {
-	c := rw.call
+func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time.Time, hdr headerCols, scopes []string, stored int64) (string, error) {
+	c, p := rw.call, rw.packed
 	var attempt *int16
 	var backend, model *string
 	var decode map[string]any
@@ -665,12 +943,17 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time
 			decode = withKey(decode, "provider_class", a.ProviderClass)
 		}
 	}
+	if len(c.BlockIDs) == 0 {
+		// The purge of the scope compares its cutoff with the call's start
+		// (store.ArchiveCallStartKey); created_at is the attempt's.
+		decode = withKey(decode, store.ArchiveCallStartKey, start.Add(-rw.lead).UTC().Format(time.RFC3339Nano))
+	}
 	var status *int16
 	var respSize *int32
 	if rw.status != 0 {
 		s := int16(min(rw.status, 32767)) //nolint:gosec // G115: clamped
 		status = &s
-		n := int32(min(respBytes, 1<<31-1)) //nolint:gosec // G115: clamped
+		n := int32(min(p.respBytes, 1<<31-1)) //nolint:gosec // G115: clamped
 		respSize = &n
 	}
 	dur := int32(min(rw.dur.Milliseconds(), 1<<31-1)) //nolint:gosec // G115: clamped
@@ -679,8 +962,8 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time
 		nullStr(c.ID), nullStr(c.Group), attempt, rw.retry, c.Pipeline,
 		nullStr(promptID), nullStr(promptVersion), nullStr(promptVariant),
 		nullStr(rw.wire), nullStr(rw.path), backend, model, scopes, nullStr(c.Sensitivity),
-		reqKey, reqZ, int32(min(reqBytes, 1<<31-1)), status, respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
-		jsonOrNull(hdr.response), nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),
+		p.reqKey, p.reqZ, int32(min(p.reqBytes, 1<<31-1)), status, p.respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
+		jsonOrNull(hdr.response), nullStr(rw.errClass), dur, decode, p.inZ, c.Nonces, nullStr(r.opts.Version),
 		int32(min(stored, 1<<31-1)), start.UTC(), nullIDs(c.BlockIDs), //nolint:gosec // G115: clamped
 		jsonOrNull(hdr.request), hdr.level, nullIDs(hdr.credential), nullIDs(hdr.withheld)).Scan(&xid)
 	return xid, err
@@ -698,18 +981,42 @@ type headerCols struct {
 	credential, withheld []string
 }
 
-// sentJSON is one request of request_headers.
+// sentJSON is one request of request_headers. head_cut is set when the head
+// was not written in full (httpx.SentRequest.HeadCut); answer is the redirect
+// a hop was answered with (httpx.HopAnswer). Both are left out otherwise.
 type sentJSON struct {
-	Method  string   `json:"method"`
-	Target  string   `json:"target"`
-	Headers [][2]any `json:"headers"`
+	Method  string      `json:"method"`
+	Target  string      `json:"target"`
+	Headers [][2]any    `json:"headers"`
+	HeadCut bool        `json:"head_cut,omitempty"`
+	Answer  *answerJSON `json:"answer,omitempty"`
+}
+
+// answerJSON is the answer of a redirecting hop: its status, and its headers
+// in the form of the headers column.
+type answerJSON struct {
+	Status  int            `json:"status"`
+	Headers map[string]any `json:"headers"`
+}
+
+// headerText is a header value as the row's JSON holds it: the text, or
+// {"base64": "…"} for one JSON text cannot carry as it is — bytes that are
+// no UTF-8 (encoding/json would put U+FFFD in their place) or a NUL (which
+// jsonb refuses, and with it the row). Either way the row says which bytes
+// went on the wire (#698 point 21).
+func headerText(v string) any {
+	if utf8.ValidString(v) && !strings.Contains(v, "\x00") {
+		return v
+	}
+	return map[string][]byte{"base64": []byte(v)}
 }
 
 // rowHeaders applies the level of archive.headers to the request headers
 // the attempt wrote and to the response headers: all keeps every header
 // with its value, no-credentials keeps every header and puts null in place
 // of the value of each credential-carrying one (credentialHeader) and names
-// it, none keeps no header. An empty or unknown level reads as all.
+// it, none keeps no header. An empty or unknown level reads as all. The
+// answer of a redirecting hop is held to the same level.
 func rowHeaders(level string, sent []httpx.SentRequest, resp [][2]string) headerCols {
 	if !callarchive.ValidHeaderLevel(level) {
 		level = callarchive.HeadersAll
@@ -721,7 +1028,7 @@ func rowHeaders(level string, sent []httpx.SentRequest, resp [][2]string) header
 	var credential, withheld []string
 	value := func(name, v string) any {
 		if !credentialHeader(name) {
-			return v
+			return headerText(v)
 		}
 		// The two name lists hold canonical names, whatever the wire wrote
 		// (HTTP/2 writes them in lower case): a query finds Authorization
@@ -731,33 +1038,39 @@ func rowHeaders(level string, sent []httpx.SentRequest, resp [][2]string) header
 			return nil
 		}
 		credential = append(credential, textproto.CanonicalMIMEHeaderKey(name))
-		return v
+		return headerText(v)
+	}
+	// The response side keeps its form of 204: canonical name -> all its
+	// values in their order; a left-out header is name -> null.
+	byName := func(h [][2]string) map[string]any {
+		m := make(map[string]any, len(h))
+		for _, p := range h {
+			v := value(p[0], p[1])
+			if v == nil {
+				m[p[0]] = nil
+				continue
+			}
+			vs, _ := m[p[0]].([]any)
+			m[p[0]] = append(vs, v)
+		}
+		return m
 	}
 	if len(sent) > 0 {
 		reqs := make([]sentJSON, 0, len(sent))
 		for _, rq := range sent {
-			s := sentJSON{Method: rq.Method, Target: rq.Target, Headers: make([][2]any, 0, len(rq.Header))}
+			s := sentJSON{Method: rq.Method, Target: rq.Target, Headers: make([][2]any, 0, len(rq.Header)), HeadCut: rq.HeadCut}
 			for _, h := range rq.Header {
 				s.Headers = append(s.Headers, [2]any{h[0], value(h[0], h[1])})
+			}
+			if a := rq.Answer; a != nil {
+				s.Answer = &answerJSON{Status: a.Status, Headers: byName(a.Header)}
 			}
 			reqs = append(reqs, s)
 		}
 		out.request = marshalJSON(reqs)
 	}
 	if len(resp) > 0 {
-		// The response side keeps its form of 204: canonical name -> all its
-		// values in their order; a left-out header is name -> null.
-		m := make(map[string]any, len(resp))
-		for _, h := range resp {
-			v := value(h[0], h[1])
-			if v == nil {
-				m[h[0]] = nil
-				continue
-			}
-			vs, _ := m[h[0]].([]string)
-			m[h[0]] = append(vs, h[1])
-		}
-		out.response = marshalJSON(m)
+		out.response = marshalJSON(byName(resp))
 	}
 	out.credential = sortedNames(credential)
 	out.withheld = sortedNames(withheld)

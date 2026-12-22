@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -774,7 +775,7 @@ func TestArchivePipelineRecurrence(t *testing.T) {
 	setup := func(t *testing.T, ctx context.Context, pool *pgxpool.Pool, r *Router, scope string) (BlockInfo, map[string]backends.Sensitivity) {
 		src := aplBlock(t, ctx, pool, r, scope, "Wochenbericht Plattform KW 49", "Stand 2026-12-01: <Router> & Embedding umgestellt.\nNächste Woche: Messung.", backends.SensInternal)
 		t1 := aplBlock(t, ctx, pool, r, scope, "Wochenbericht Plattform KW 48", "Stand 2026-12-01: Guard-Batch \"neu\" gemessen.", backends.SensInternal)
-		t2 := aplBlock(t, ctx, pool, r, scope, "Wochenbericht Plattform KW 47", "Stand 2026-12-01: Sparks umgebaut.", backends.SensPersonal)
+		t2 := aplBlock(t, ctx, pool, r, scope, "Wochenbericht Plattform KW 47", "Stand 2026-12-01: Sparks umgebaut."+strings.Repeat(" Ein Absatz über die Lüfter.", 60), backends.SensPersonal)
 		return src, map[string]backends.Sensitivity{t1.ID: backends.SensInternal, t2.ID: backends.SensPersonal}
 	}
 
@@ -819,6 +820,15 @@ func TestArchivePipelineRecurrence(t *testing.T) {
 			seen[in.TargetID] = true
 			aplCheckRow(t, ctx, pool, i, row, aplWant{pipeline: "dream-recurrence", prompt: promptRecurrence,
 				scopes: []string{aplScopeA1}, blockIDs: []string{src.ID, in.TargetID}, sensitivity: sens}, sent[i], got[i])
+			// The inputs hold the target whole, also past the cut of phase 1's
+			// read, which the prompt is built from (#698 point 17).
+			var whole string
+			if err := pool.QueryRow(ctx, `SELECT content FROM context_blocks WHERE id = $1::uuid`, in.TargetID).Scan(&whole); err != nil {
+				t.Fatal(err)
+			}
+			if cut := utf8.RuneCountInString(whole) > MaxContentLen; cut != (in.TargetContent != "") || (cut && in.TargetContent != whole) || (!cut && in.TargetText != whole) {
+				t.Errorf("row %d: target_text %d B, target_content %d B of the target's %d B: want it whole", i, len(in.TargetText), len(in.TargetContent), len(whole))
+			}
 			wantSys, wantUsr := buildRecurrencePromptWith(row.nonces[0], aplBlockOf(in.Source),
 				recurrenceCandidate{TargetID: in.TargetID, TargetTitle: in.TargetTitle, TargetText: in.TargetText, TitleSim: in.TitleSim})
 			sys, usr := aplMessages(t, sent[i])
