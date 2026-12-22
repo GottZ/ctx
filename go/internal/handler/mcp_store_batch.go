@@ -6,6 +6,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -176,8 +177,12 @@ func renderStoreBatch(results []storeBatchItem) string {
 // an update item on one block, a chain of renames, an edit that no longer
 // matches (review of #211) — which a check of one item at a time does not see.
 // nil = admissible; otherwise the tool's answer.
+//
+// That run writes before it rolls back, so a key without budget left for the
+// batch is refused ahead of it, and a refusal after its first write is booked
+// (store.BookRefusedWrites).
 func stageBatchSupersedesCheck(ctx context.Context, cfg MCPConfig, set *blocktype.Set, ar *auth.AuthResult,
-	plan *storeBatchPlan, reqID string,
+	plan *storeBatchPlan, budget *store.WriteBudget, reqID string,
 ) *mcp.CallToolResult {
 	declares := slices.ContainsFunc(plan.items, func(e storeBatchEntry) bool { return e.Store != nil && e.Store.Supersedes != "" })
 	updates := slices.ContainsFunc(plan.items, func(e storeBatchEntry) bool { return e.Update != nil })
@@ -196,8 +201,8 @@ func stageBatchSupersedesCheck(ctx context.Context, cfg MCPConfig, set *blocktyp
 			return errResultReject(rej.prefixed(batchItemPrefix(0))) // as the batch names its item (issue #547)
 		}
 	default:
-		err = store.CheckUpsertBlocks(ctx, cfg.Pool, plan.upserts(), ar.ApiKeyID, set)
-		if rej := storeBatchRefusal(err); rej != nil {
+		err = store.CheckUpsertBlocks(ctx, cfg.Pool, plan.upserts(), ar.ApiKeyID, set, budget)
+		if rej := cmp.Or(storeBatchBudgetReject(err), storeBatchRefusal(err)); rej != nil {
 			return errResultReject(rej)
 		}
 		if rej := writeConflictReject(err); rej != nil {
@@ -382,7 +387,12 @@ func mcpStageStoreBatch(ctx context.Context, cfg MCPConfig, set *blocktype.Set, 
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{textContent(renderStoreBatch(out))}}, nil, nil
 	}
-	if res := stageBatchSupersedesCheck(ctx, cfg, set, ar, plan, reqID); res != nil {
+	limit, err := requestWriteLimit(ctx, cfg.Pool, lim.Budget, ar)
+	if err != nil {
+		return errResultReject(writeLimitReject(ctx, err, reqID)), nil, nil
+	}
+	budget := store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}
+	if res := stageBatchSupersedesCheck(ctx, cfg, set, ar, plan, &budget, reqID); res != nil {
 		return res, nil, nil
 	}
 
@@ -400,13 +410,8 @@ func mcpStageStoreBatch(ctx context.Context, cfg MCPConfig, set *blocktype.Set, 
 	}
 	// The card and its charge commit together, under the key's budget lock:
 	// one write intent per staged item, refused whole when they do not fit.
-	limit, err := requestWriteLimit(ctx, cfg.Pool, lim.Budget, ar)
-	if err != nil {
-		return errResultReject(writeLimitReject(ctx, err, reqID)), nil, nil
-	}
 	var pw *store.PendingWrite
 	err = pgxdb.Write(ctx, cfg.Pool, pgxdb.At("mcp: stage block batch"), func(tx pgx.Tx) error {
-		budget := store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}
 		if err := store.ReserveWriteIntents(ctx, tx, budget, len(cardItems)); err != nil {
 			return err
 		}

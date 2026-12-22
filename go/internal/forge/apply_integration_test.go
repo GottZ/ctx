@@ -25,7 +25,7 @@ import (
 // workflow (backlog/in-progress/done, forge open→backlog closed→done).
 func applierWithRegistry(pool *pgxpool.Pool) *Applier {
 	reg := blocktype.NewRegistry().Snapshot()
-	return NewApplier(pool, func(context.Context, string) *blocktype.Set { return reg })
+	return NewApplier(pool, func(context.Context, string) *blocktype.Set { return reg }, unbounded)
 }
 
 func readMapping(t *testing.T, pool *pgxpool.Pool, projectID, kind string, forgeID int64) (base string, conflict bool, blockID string, conflictAt *time.Time) {
@@ -370,7 +370,7 @@ func TestApply_FallbackNoRegistry(t *testing.T) {
 	}
 	pool := testdb.SetupTestDB(t)
 	proj := seedIFProject(t, pool, "igfallback")
-	a := NewApplier(pool, func(context.Context, string) *blocktype.Set { return nil }) // registry unresolvable
+	a := NewApplier(pool, func(context.Context, string) *blocktype.Set { return nil }, unbounded) // registry unresolvable
 	iss := IssueRemote{Number: 9, Title: "T", Body: "B", State: "closed", UpdatedAt: time.Now().UTC()}
 	if _, err := a.ApplyIssues(context.Background(), proj, []IssueRemote{iss}); err != nil {
 		t.Fatalf("apply: %v", err)

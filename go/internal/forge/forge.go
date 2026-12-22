@@ -65,6 +65,9 @@ type IssueRemote struct {
 	Labels    []string
 	Assignees []string
 	Milestone string
+	// Cut names the fields ctx shortened before it took the issue in
+	// (capIssue, store.CapForgeMeta); the forge does not send it.
+	Cut       []string
 	UpdatedAt time.Time
 }
 
