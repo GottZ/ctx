@@ -42,4 +42,10 @@ func TestVerdictValuesMissing(t *testing.T) {
 	if got := VerdictValuesMissing(&VerdictBlock{Title: "Lauf 7", Content: "Lauf 7"}, &VerdictBlock{Title: "Lauf", Content: "Lauf 7"}); got != 0 {
 		t.Errorf("a value in N's title and text, once in C: %d missing, want 0", got)
 	}
+	// A value both titles name says nothing about the texts (a rollback to
+	// v5.103.5 is not one to v5.103.6).
+	if got := VerdictValuesMissing(&VerdictBlock{Title: "Release v5.103.6", Content: "Rollback auf v5.103.6"},
+		&VerdictBlock{Title: "Release v5.103.6", Content: "Rollback auf v5.103.5"}); got != 1 {
+		t.Errorf("a changed value that both titles name: %d missing, want 1", got)
+	}
 }

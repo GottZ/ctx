@@ -88,9 +88,10 @@ type VerdictBlock struct {
 	// (ApplyVerdict reads it again under its lock). The prompt does not show
 	// it, so it is not among the builder's inputs the call archive keeps.
 	Kept bool `json:"-"`
-	// Attempts is how many counted attempts at a verdict the block has had
-	// (DeferVerdict). Not shown and not archived, like Kept.
-	Attempts int `json:"-"`
+	// Tries is how often a verdict on the block has been put off, counted
+	// attempts and uncounted waits together (DeferVerdict), as the pick orders
+	// by them. Not shown and not archived, like Kept.
+	Tries int `json:"-"`
 }
 
 // VerdictOrigin is the provenance part of a block's metadata.
@@ -248,7 +249,7 @@ var verdictBlocksSQL = `SELECT b.id::text, b.scope, b.type_name, b.category, b.t
 	       COALESCE(b.metadata->>'source', ''), COALESCE(b.metadata->>'source_kind', ''), COALESCE(b.metadata->>'platform', ''),
 	       COALESCE(b.metadata->>'evidence_date', ''), COALESCE(b.metadata->>'root_session_id', ''),
 	       COALESCE(b.metadata->>'part', ''), COALESCE(b.metadata->>'parts', ''),
-	       b.metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep', ` + store.GuardVerdictAttemptsSQL("b.metadata") + `,
+	       b.metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep', ` + store.GuardVerdictAttemptsSQL("b.metadata") + ` + ` + store.GuardVerdictWaitsSQL("b.metadata") + `,
 	       COALESCE((SELECT json_agg(l ORDER BY l.at DESC) FROM (
 	           SELECT dl.source_block_id = b.id AS out, dl.relationship AS rel,
 	                  CASE WHEN dl.source_block_id = b.id THEN dl.target_block_id ELSE dl.source_block_id END::text AS other,
@@ -288,7 +289,7 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 		if err := rows.Scan(&b.ID, &b.Scope, &b.TypeName, &b.Category, &b.Title, &b.Content, &b.ContentHash,
 			&b.Sensitivity, &b.Tags, &b.CreatedAt, &b.UpdatedAt, &b.SupersededBy,
 			&b.Origin.Source, &b.Origin.Kind, &b.Origin.Platform, &b.Origin.EvidenceDate, &b.Origin.Session,
-			&b.Origin.Part, &b.Origin.Parts, &b.Kept, &b.Attempts, &links); err != nil {
+			&b.Origin.Part, &b.Origin.Parts, &b.Kept, &b.Tries, &links); err != nil {
 			return nil, fmt.Errorf("guard: verdict blocks scan: %w", err)
 		}
 		var raw []struct {

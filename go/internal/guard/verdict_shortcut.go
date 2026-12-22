@@ -45,9 +45,10 @@ func foldSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 // as it is written: a sign, a unit or a comparison written onto it belongs to
 // it ("-5" is not "5", ">5" not "5"), one that stands beside it does not
 // ("30 s" and "30 min" carry the same "30"). C carries a value of N's content
-// when it holds that word at least as often — a changed number in a long text
-// often occurs elsewhere in it — and one of N's title when it holds it at
-// all; never where it stands inside another word: "10" occurs in "100"
+// when its content holds that word at least as often — a changed number in a
+// long text often occurs elsewhere in it — where C's title counts for a value
+// N's title does not name too, and one of N's title when it holds it at all;
+// never where it stands inside another word: "10" occurs in "100"
 // (review B1 of #635).
 //
 // It answers one side only. A value C lacks says that N holds something of
@@ -59,15 +60,19 @@ func foldSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 // that must not be archived, and in all five that may be. What it lets
 // through is a copy, a shortened copy and a reformatted one.
 func VerdictValuesMissing(n, c *VerdictBlock) int {
-	have := verdictValues(c.Title, c.Content)
+	have, title := verdictValues(c.Content), verdictValues(c.Title)
+	named := verdictValues(n.Title)
 	missing := map[string]bool{}
 	for v, times := range verdictValues(n.Content) {
+		if named[v] == 0 {
+			times -= title[v]
+		}
 		if have[v] < times {
 			missing[v] = true
 		}
 	}
-	for v := range verdictValues(n.Title) {
-		if have[v] == 0 {
+	for v := range named {
+		if have[v] == 0 && title[v] == 0 {
 			missing[v] = true
 		}
 	}
@@ -78,14 +83,12 @@ func VerdictValuesMissing(n, c *VerdictBlock) int {
 // it is compared: quotes, brackets, markup and sentence marks.
 const verdictValueMarks = "\"'`„“”‚‘’«»()[]{}*_,;:.!?…|"
 
-// verdictValues counts the values in texts.
-func verdictValues(texts ...string) map[string]int {
+// verdictValues counts the values in text.
+func verdictValues(text string) map[string]int {
 	out := map[string]int{}
-	for _, text := range texts {
-		for w := range strings.FieldsSeq(text) {
-			if w = strings.Trim(w, verdictValueMarks); strings.ContainsFunc(w, unicode.IsNumber) {
-				out[w]++
-			}
+	for w := range strings.FieldsSeq(text) {
+		if w = strings.Trim(w, verdictValueMarks); strings.ContainsFunc(w, unicode.IsNumber) {
+			out[w]++
 		}
 	}
 	return out

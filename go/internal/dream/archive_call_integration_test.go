@@ -131,9 +131,18 @@ func unz(t *testing.T, b []byte) []byte {
 }
 
 func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
+	t.Run("short", func(t *testing.T) { callArchiveRecordsTheGuardVerdict(t, false) })
+	t.Run("long, shown whole", func(t *testing.T) { callArchiveRecordsTheGuardVerdict(t, true) })
+}
+
+func callArchiveRecordsTheGuardVerdict(t *testing.T, long bool) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
-	gvSeed(t, pool)
+	if long {
+		gvLongSeed(t, pool, gvLongText(60, "Absatz"), gvLongText(60, "Abschnitt"))
+	} else {
+		gvSeed(t, pool)
+	}
 
 	const key = "sk-archive-test-0123456789"
 	answer := sglangVerdict("A")
@@ -155,6 +164,7 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 
 	row := thinkingDreamRow(srv.URL, map[string]string{GuardVerdictPipeline: "low"})
 	row.APIKey = key
+	row.NumCtx = 131072
 	p := backends.NewPool(nil, nil)
 	p.SeedSnapshotForTest([]backends.Backend{row})
 	r := &Router{Pool: p, Admit: testAdmit()}
@@ -265,6 +275,9 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 		msgs, _ := wire["messages"].([]any)
 		if len(msgs) != 2 || msgs[0].(map[string]any)["content"] != sys || msgs[1].(map[string]any)["content"] != usr {
 			t.Errorf("row %d: the archived inputs do not render the archived prompt", i)
+		}
+		if in.Whole != long {
+			t.Errorf("row %d: whole %v, want %v", i, in.Whole, long)
 		}
 		if in.NFirst != (i == 0) {
 			t.Errorf("row %d: n_first %v", i, in.NFirst)

@@ -107,7 +107,8 @@ const (
 	// the values check as well (verdictCallOf, judgePair).
 	guardVerdictContentCap = 6000
 	// guardVerdictMaxTokens bounds the thinking and the letter (measured
-	// maximum 4 955 tokens; it does not grow with the pair's length).
+	// maximum 4 955 tokens; up to 6 000 runes a side it does not grow with
+	// the pair's length).
 	guardVerdictMaxTokens = 6000
 	// guardVerdictNeighbours is how many near blocks per side the prompt shows.
 	guardVerdictNeighbours = 3
@@ -121,6 +122,11 @@ const (
 	guardVerdictStalePause = 2 * time.Minute
 	// guardVerdictTimeout bounds one call.
 	guardVerdictTimeout = 5 * time.Minute
+	// guardVerdictWholeTries is after how many tries of its block, counted
+	// attempts and waits together, a long pair is no longer held for the rows
+	// that can show it whole: half of what a block gets, about three days
+	// with the doubling pause.
+	guardVerdictWholeTries = guard.VerdictAttemptsMax / 2
 	// guardVerdictPreemptPause is the fixed pause after a call the
 	// dispatcher preempted for interactive work (guard.PreemptVerdict, issue
 	// #673): two passes, so a block that keeps being preempted lets the
@@ -196,7 +202,9 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		st.Picked++
 		var asked verdictAsked
 		err := judgeWaitingBlock(ctx, pool, r, bound, id, opts, &asked)
-		counted := bool(asked) // only an attempt that asked a model counts (review C3, round 3)
+		// Only an attempt that asked a model counts (review C3, round 3), and
+		// waiting for a parked row is none, whatever an earlier candidate asked.
+		counted := bool(asked) && !errors.Is(err, errVerdictParked)
 		switch {
 		case err == nil:
 			st.Kept++
@@ -325,12 +333,14 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 				return err
 			}
 			p, err := judgePair(ctx, pool, r, n, cb, linked, plan.Archive < 0, asked)
-			if err != nil && plan.Archive >= 0 && ctx.Err() == nil {
+			if err != nil && plan.Archive >= 0 && ctx.Err() == nil && !errors.Is(err, errVerdictPreempted) {
 				// N is one a person kept, and what it is put up for stands
 				// already: this candidate could only have added a link.
-				slog.Warn("dream: guard verdict: a kept block goes to its person without the rest of its candidates",
+				slog.Warn("dream: guard verdict: a kept block goes to its person without a verdict on this candidate",
 					"block_id", id, "candidate_id", c.ID, "error", err)
-				break
+				p.Verdict, p.Action, p.Detail["failed"] = guard.VerdictUnsure, guard.VerdictActionNone, string(verdictDeferReason(err))
+				plan.Pairs = append(plan.Pairs, p)
+				continue
 			}
 			if err != nil {
 				// The caller pauses the block with the reason
@@ -613,20 +623,30 @@ type verdictAnswer struct {
 	logprobs       bool // read from logprobs, not parsed from the text
 	nWhole         bool // the prompt showed N's content and title whole (guardVerdictPrompt)
 	whole          bool // the call was one of the whole form (verdictCallOf); set beside an error too
+	reached        bool // a model may have got the call, or its backend refused it; set beside an error only
 	model, backend string
 }
 
-// failedWhole reports whether a call that showed a long pair whole failed in
-// a way its length explains: the backend refused the request (its engine
-// holds less than the row declares), the answer ran into the token cap, or,
-// where the block has failed before, into the time limit. judgePair then asks
-// the pair cut, as it is asked where no row holds it: it can still be linked
-// or kept, and it does not use up the block's attempts on a prompt that will
-// not do better.
+// failedWhole reports whether a long pair is asked cut after a call that
+// showed it whole failed, as it is asked where no row holds it: it can still
+// be linked or kept, and it does not use up the block's attempts on a prompt
+// that will not do better. The first failure of a block is one like any
+// other. From the second on the length may be the reason where the backend
+// had the prompt: it refused the request (its engine holds less than the row
+// declares), the answer ran into the token cap or the time limit, the server
+// failed on it or answered without a letter. A row that cannot be reached,
+// and an admission that refused the call, say nothing about the length; the
+// pair is held for its row up to guardVerdictWholeTries.
 func failedWhole(a verdictAnswer, err error, n *guard.VerdictBlock) bool {
-	return a.whole && err != nil && (errors.Is(err, errVerdictRejected) || errors.Is(err, errVerdictCut) ||
-		(n.Attempts > 0 && backends.Classify(err, "") == backends.ClassTimeout))
+	if !a.whole || err == nil || errors.Is(err, errVerdictPreempted) {
+		return false
+	}
+	return n.Tries >= guardVerdictWholeTries || (n.Tries > 0 && a.reached)
 }
+
+// errVerdictParked: the row whose window holds the pair is in an active
+// disable profile. A wait of the block, never an attempt.
+var errVerdictParked = errors.New("dream: guard verdict: the row whose window holds the pair is in an active disable profile")
 
 // wantsArchive: the answer puts the majority on same or contained.
 func wantsArchive(a verdictAnswer) bool {
@@ -688,7 +708,9 @@ type verdictCall struct {
 // and a cut N is never archived, so their verdict would settle for good what
 // the larger row can still decide. While that row does not answer the block
 // waits, like after any failed call, and so it does while the row is in an
-// active disable profile (wholeRowParked). Where no row holds the pair, and
+// active disable profile (wholeRowParked), both up to guardVerdictWholeTries
+// tries: a row that never comes back holds no block for good. Where no row
+// holds the pair, and
 // when cut asks for it (failedWhole), every row gets it cut to the verdict's
 // ceiling, as an N within the cap is asked about.
 func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, required backends.Sensitivity, nonce string) (verdictCall, promptguard.Report, error) {
@@ -701,8 +723,8 @@ func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, requi
 		_, _, _, size := guardVerdictPrompt(n, c, nFirst, nonce, true)
 		if holding := verdictWholeRows(rows, size.Runes); len(holding) > 0 {
 			call.rows, call.whole = holding, true
-		} else if r.wholeRowParked(required, size.Runes) {
-			return call, promptguard.Report{}, errors.New("dream: guard verdict: the row whose window holds the pair is in an active disable profile")
+		} else if n.Tries < guardVerdictWholeTries && r.wholeRowParked(required, size.Runes) {
+			return call, promptguard.Report{}, errVerdictParked
 		}
 	}
 	var budget promptguard.Report
@@ -761,7 +783,8 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	resp, served, attempts, err := r.chatSealed(ctx, call.rows, backends.RoleDream, call.system, call.user, opts, guardVerdictTimeout)
 	sent = err == nil || chainSent(attempts)
 	rejected := blockRejected(err)
-	if err == nil || modelAsked(attempts) || rejected {
+	none.reached = err == nil || modelAsked(attempts) || rejected
+	if none.reached {
 		*asked = true
 	}
 	entry.Duration = time.Since(start)

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	pgvec "github.com/pgvector/pgvector-go"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -296,24 +297,31 @@ func TestGuardVerdictLong_WaitsForAParkedRow(t *testing.T) {
 	}
 }
 
-// A row that fails on the whole pair in a way its length explains is asked
-// the pair cut: a refused request and an answer cut at its cap at once, a
-// timeout when it comes a second time. The block gets the verdict it got
-// before, instead of using up its sixteen attempts on a prompt that fails
-// each time.
+// A long pair whose whole form failed is asked cut when the row had the
+// prompt and the block has failed before: a refused request, an answer cut at
+// its cap, a timeout, a server fault, an answer without a letter. The block
+// gets the verdict it got before, instead of using up its sixteen attempts on
+// a prompt that fails each time. Where the second order fails, the first
+// stands and nothing confirms it.
 func TestGuardVerdictLong_AWholePairThatFailsIsAskedCut(t *testing.T) {
-	fail := map[string]func() (*llm.ChatResponse, error){
-		"rejected": func() (*llm.ChatResponse, error) { return nil, &httpx.StatusError{Code: http.StatusBadRequest} },
-		"cut": func() (*llm.ChatResponse, error) {
+	for name, tc := range map[string]struct {
+		reason string
+		failed func() (*llm.ChatResponse, error)
+	}{
+		"refused": {"rejected", func() (*llm.ChatResponse, error) { return nil, &httpx.StatusError{Code: http.StatusBadRequest} }},
+		"cut at the cap": {"cut", func() (*llm.ChatResponse, error) {
 			r := gvLetter("A")
 			r.FinishReason = "length"
 			return r, nil
-		},
-		"backend": func() (*llm.ChatResponse, error) { return nil, context.DeadlineExceeded },
-	}
-	for reason, failed := range fail {
+		}},
+		"timeout":      {"backend", func() (*llm.ChatResponse, error) { return nil, context.DeadlineExceeded }},
+		"server fault": {"backend", func() (*llm.ChatResponse, error) { return nil, gvDown() }},
+		"no letter": {"no_letter", func() (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{Message: llm.Message{Content: "Ich denke, die Blöcke"}, Thought: true}, nil
+		}},
+	} {
 		for _, order := range []string{"first", "second"} {
-			t.Run(reason+", "+order+" order", func(t *testing.T) {
+			t.Run(name+", "+order+" order", func(t *testing.T) {
 				pool := testdb.SetupTestDB(t)
 				gvLongSeed(t, pool, gvLongText(190, "Absatz"), gvLongText(190, "Abschnitt"))
 				var forms []string
@@ -325,22 +333,20 @@ func TestGuardVerdictLong_AWholePairThatFailsIsAskedCut(t *testing.T) {
 						return gvLetter("D"), nil
 					case nFirst == (order == "first"):
 						forms = append(forms, "whole failed")
-						return failed()
+						return tc.failed()
 					}
 					forms = append(forms, "whole")
 					return gvLetter("A"), nil
 				})
 				router := gvLongRouter(gvLongRow{"large", 131072})
-				if reason == "backend" { // the first timeout is a failed attempt like any other
-					if st := gvLongRun(t, pool, router); st.Deferred != 1 {
-						t.Fatalf("the first timeout: %+v, want the block deferred", st)
-					}
-					gvR2Due(t, pool, gvNew)
-					forms = nil
+				if st := gvLongRun(t, pool, router); st.Deferred != 1 || slices.Contains(forms, "cut") {
+					t.Fatalf("the first failure: %+v, asked %v; want the block deferred like after any failure", st, forms)
 				}
+				gvR2Due(t, pool, gvNew)
+				forms = nil
 				gvLongRun(t, pool, router)
 				want, verdict, why := []string{"whole failed", "cut"}, guard.VerdictOverlap, ""
-				if order == "second" { // the first order stands, nothing confirms it
+				if order == "second" {
 					want, verdict, why = []string{"whole", "whole failed"}, guard.VerdictUnsure, "no second order"
 				}
 				if !slices.Equal(forms, want) {
@@ -354,11 +360,80 @@ func TestGuardVerdictLong_AWholePairThatFailsIsAskedCut(t *testing.T) {
 					WHERE block_id = $1::uuid AND starts_with(decision, 'verdict_')`, gvNew).Scan(&audit); err != nil {
 					t.Fatal(err)
 				}
-				if _, got, _ := gvLongAudit(t, pool); audit != reason || got != why {
-					t.Errorf("audit: whole_failed %q, not_archived %q; want %q, %q", audit, got, reason, why)
+				if _, got, _ := gvLongAudit(t, pool); audit != tc.reason || got != why {
+					t.Errorf("audit: whole_failed %q, not_archived %q; want %q, %q", audit, got, tc.reason, why)
 				}
 			})
 		}
+	}
+}
+
+// A row that cannot be reached, or stays parked, does not hold a block for
+// good: from half of a block's tries on the pair is asked cut when the row
+// still does not take it. A row that is back by then gets the pair whole.
+func TestGuardVerdictLong_ARowThatStaysAwayHoldsNoBlock(t *testing.T) {
+	tries := func(t *testing.T, pool *pgxpool.Pool, n int) {
+		t.Helper()
+		if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET metadata = metadata || jsonb_build_object('guard_verdict_waits', $2::int) - 'guard_verdict_retry_at'
+			WHERE id = $1::uuid`, gvNew, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		waits  int
+		parked bool
+		back   bool
+		status string
+		hosts  []string
+	}{
+		"not reached, before":  {guardVerdictWholeTries - 1, false, false, "needs_review", []string{"large"}},
+		"not reached, then":    {guardVerdictWholeTries, false, false, "clean", []string{"large", "small"}},
+		"parked, before":       {guardVerdictWholeTries - 1, true, false, "needs_review", nil},
+		"parked, then":         {guardVerdictWholeTries, true, false, "clean", []string{"small"}},
+		"back after long time": {guardVerdictWholeTries + 3, false, true, "archived_verdict", []string{"large", "large"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			gvLongSeed(t, pool, gvLongText(190, "Absatz"), gvLongText(190, "Abschnitt"))
+			router := gvLongRouter(gvLongRow{"small", 16384}, gvLongRow{"large", 131072})
+			if tc.parked {
+				router.Pool.SeedSnapshotDisabledByForTest(slices.Clone(router.Pool.Snapshot()), map[string]string{"large-id": "eject"})
+			}
+			tries(t, pool, tc.waits)
+			calls := gvLongSeam(t, func(host string) (*llm.ChatResponse, error) {
+				if host == "large" && !tc.back {
+					return nil, &httpx.StatusError{Code: http.StatusBadGateway}
+				}
+				return gvLetter("A"), nil
+			})
+			gvLongRun(t, pool, router)
+			if got := gvLongHosts(*calls); !slices.Equal(got, tc.hosts) {
+				t.Errorf("rows asked: %v, want %v", got, tc.hosts)
+			}
+			if s := gvRead(t, pool, gvNew); s.status != tc.status {
+				t.Errorf("N: %+v, want %s", s, tc.status)
+			}
+		})
+	}
+}
+
+// Waiting for a parked row is never an attempt, also when an earlier
+// candidate of the block was asked in the same pass.
+func TestGuardVerdictLong_AParkedRowCostsNoAttempt(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvLongSeed(t, pool, gvLongText(40, "Absatz"), gvLongText(190, "Abschnitt"))
+	near := gvVec(0)
+	near[1] = 0.05 // C is nearer, the short candidate comes second; both above the threshold
+	gvInsert(t, pool, gvOther, "private", "Kurze Notiz", "KURZE Notiz.", gvVec(0), time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET embedding = $2 WHERE id = $1::uuid`, gvOld, pgvec.NewVector(near)); err != nil {
+		t.Fatal(err)
+	}
+	router := gvLongRouter(gvLongRow{"small", 32768}, gvLongRow{"large", 131072})
+	router.Pool.SeedSnapshotDisabledByForTest(slices.Clone(router.Pool.Snapshot()), map[string]string{"large-id": "eject"})
+	calls := gvLongSeam(t, gvSays("F"))
+	gvLongRun(t, pool, router)
+	if w := gvR2Waiting(t, pool, gvNew); len(*calls) != 1 || w.attempts != 0 || w.deferred != string(guard.VerdictDeferNoBackend) {
+		t.Errorf("%d calls, N %+v; want the short candidate asked and the block waiting uncounted", len(*calls), w)
 	}
 }
 

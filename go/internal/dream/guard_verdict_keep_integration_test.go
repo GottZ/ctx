@@ -257,29 +257,47 @@ func TestGuardVerdictKeep_JudgesTheLessSimilarCandidatesToo(t *testing.T) {
 }
 
 // What a kept block is put up for stands with the first candidate whose
-// verdict would archive it: a later candidate that fails costs its link, not
-// the review. A block nobody kept, whose first candidate failed, waits.
+// verdict would archive it: a later candidate that fails costs its own link,
+// not the review and not the candidates after it. Its audit row says why.
 func TestGuardVerdictKeep_ALaterCandidateThatFailsLeavesTheReview(t *testing.T) {
+	const fourth = "019f0000-0000-7000-8000-0000000000a4"
 	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
 	gvSeed(t, pool)
-	third := gvVec(0)
-	third[1] = 0.2 // cosine 0.98 to N, behind C's 1
-	gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+	third, last := gvVec(0), gvVec(0)
+	third[1], last[1] = 0.2, 0.25 // cosine 0.98 and 0.97 to N, behind C's 1
+	t0 := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+	gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, t0)
+	gvInsert(t, pool, fourth, "private", "Messung Vierte", "VIERTER Inhalt.", last, t0)
 	gvR2Batch(t, pool)
-	gvKeep(t, pool, gvNew, gvOther)
+	gvKeep(t, pool, gvNew, gvOther, fourth)
 	gvKeepWrite(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
 	calls := gvR2Seam(t, func(_ int, user string) (*llm.ChatResponse, error) {
-		if strings.Contains(user, "DRITTER Inhalt.") {
+		switch {
+		case strings.Contains(user, "DRITTER Inhalt."):
 			return nil, gvDown()
+		case strings.Contains(user, "VIERTER Inhalt."):
+			return gvLetter("C"), nil
 		}
 		return gvLetter("A"), nil
 	})
 	st := gvRun(t, pool)
-	if n := gvRead(t, pool, gvNew); *calls != 3 || st.Deferred != 0 || n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame {
+	if n := gvRead(t, pool, gvNew); *calls != 4 || st.Deferred != 0 || n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame {
 		t.Errorf("%d calls, %+v, N %+v; want the review of the first candidate written", *calls, st, n)
 	}
 	if matched, why := gvReview(t, pool); matched != gvOld || why != "kept" {
 		t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, gvOld)
+	}
+	var failed string
+	var links int
+	if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT metadata->>'failed' FROM context_write_log
+			WHERE block_id = $1::uuid AND matched_block_id = $2::uuid AND decision = 'verdict_unsure'), ''),
+		(SELECT count(*)::int FROM context_dream_links WHERE source_block_id = $1::uuid AND target_block_id = $3::uuid AND pinned)`,
+		gvNew, gvOther, fourth).Scan(&failed, &links); err != nil {
+		t.Fatal(err)
+	}
+	if failed != string(guard.VerdictDeferBackend) || links != 1 {
+		t.Errorf("the failed candidate's audit says %q, %d links to the one after it; want backend and 1", failed, links)
 	}
 }
 
