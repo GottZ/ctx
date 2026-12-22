@@ -296,6 +296,23 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 	})
 
+	// A row an active disable-profile takes out of the chain gets no request of
+	// the check either, and its answer pauses nothing.
+	t.Run("a_row_taken_out_by_a_profile_is_not_asked", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		id := start(2)
+		out := newSpaceServer(t, 7)
+		bp := backends.NewPool(nil, nil)
+		off := embedNextPoolRow("embed-off", out.url, 200)
+		bp.SeedSnapshotDisabledByForTest([]backends.Backend{embedNextPoolRow("embed-a", newSpaceServer(t, 1).url, 100), off}, map[string]string{off.ID: "eject"})
+		cycle(newSched(), backfillRouter(bp, d), 2)
+		stored("by the other row", 2)
+		running(id)
+		if got := out.calls.Load(); got != 0 {
+			t.Errorf("calls of the row the profile takes out = %d, want 0", got)
+		}
+	})
+
 	// The first vectors came from to_backend alone, and the other rows waited
 	// for them: one that was down paused the migration though another row
 	// served.

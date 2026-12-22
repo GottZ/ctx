@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -51,6 +52,53 @@ func probeRowsSecondRow(t *testing.T, pool *pgxpool.Pool, name, host string) {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Issue #650 point 1: the space reference comes from the row the probe tested.
+// The pool is reloaded between the two, onto a row the database does not hold
+// (a write that was taken back): the comparison under the insert's lock sees
+// the database and the probe agree, and the reference would be another
+// endpoint's.
+func TestEmbedMigrationCreateTakesTheReferenceFromTheProbedRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	emcSeedBackendAt(t, pool, spaceEndpoint(t, 2))
+	create := map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}
+	other := spaceEndpoint(t, 5)
+	defer func() { createBeforeLockHook = nil }()
+	createBeforeLockHook = func() {
+		rows := h.backendPool.Snapshot()
+		for i := range rows {
+			rows[i].Host = other
+		}
+		h.backendPool.SeedSnapshotForTest(rows)
+	}
+	if rec := manageAdmin(t, h, create); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "changed since the endpoint probe") {
+		t.Fatalf("create with the pool moved after the probe = %d %s, want 400 naming the change", rec.Code, rec.Body.String())
+	}
+	createBeforeLockHook = nil
+	mustSuccess(t, manageAdmin(t, h, create))
+	var id string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM context_embed_migrations`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := embedmigration.ReadReference(ctx, pool, id)
+	if err != nil || ref.Text != embedmigration.ReferenceText {
+		t.Fatalf("reference = %+v, %v; want the text of this release", ref, err)
+	}
+	want := make([]float32, 1024) // spaceEndpoint's vector for emcToModel
+	for i := range want {
+		want[i] = float32((i*2*7919)%13) - 6
+	}
+	if c := ref.Cosine(want); !embedmigration.SameSpace(c) {
+		t.Errorf("cosine of the reference against to_backend's vector = %.5f, want one space", c)
 	}
 }
 
