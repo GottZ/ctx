@@ -204,3 +204,36 @@ def test_the_apply_button_of_policy_says_restart_then_apply_when_another_version
 
     asyncio.run(panels._cfg_apply(Ctx()))
     assert len(shown) == 1 and shown[0].endswith("\n⚠️ " + note), shown
+
+
+def test_log_message_and_status_say_that_an_apply_brings_the_members_back(world, monkeypatch, caplog):
+    """#731, point 3: a member profile's ``config.yaml`` that passes a bound of the look (here: too large) counts as
+    lost, the timer takes the members out, and repairing the file alone changes nothing: the check only takes out. The
+    log line named the reason only, and ``status`` said an apply lets them in "once the profile passes its check"; each
+    now names the bound and says that an apply is needed after the repair. Red on 4.2.6."""
+    import logging
+
+    from dsp import hermes_api
+
+    _let_in(world)
+    said: list[str] = []
+    withdraw.set_messenger(world.root, said.append)
+    caplog.set_level(logging.WARNING, logger="ctx_discord_policy")
+    path = world.home("members") / "config.yaml"
+    sound = path.read_text(encoding="utf-8")
+    path.write_text("# " + "x" * hermes_api.SMALL_FILE_LIMIT + "\n" + sound, encoding="utf-8")
+    try:
+        withdraw._check(world.root)
+    finally:
+        withdraw.set_messenger(world.root, None)
+    logged = [r.getMessage() for r in caplog.records if "took the members of server" in r.getMessage()]
+    status = [line for line in cli._withdrawal_lines(world.root) if "taken out" in line]
+    assert len(logged) == len(said) == len(status) == 1, (logged, said, status)
+    for text in (logged[0], said[0], status[0]):
+        assert f"larger than {hermes_api.SMALL_FILE_LIMIT} bytes" in text, text
+        assert "does not let them in again by itself" in text and "then apply" in text, text
+    path.write_text(sound, encoding="utf-8")                             # repaired: still out ...
+    withdraw._check(world.root)
+    assert ROLE not in roles(world)
+    manage.reconcile(BOT, root=world.root)                                 # ... until an apply
+    assert ROLE in roles(world)

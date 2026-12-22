@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 207,
-    "migration_count": 95,
-    "migration_chain_sha256": "9152be8b70cdcc71b3a5245c3c8b82c0704c68b6672747d7e15b6d27b67c804b",
+    "migration_max": 208,
+    "migration_count": 96,
+    "migration_chain_sha256": "f8007a2ff1f429b7ac03931d46468be575b1fa66b95692af59598d9f64cfc7c6",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -5956,6 +5956,12 @@
     "idx_blocks_embed_excluded": {
       "def_hash": "928f8b4ee5bec68fb51d5e7b6747d0ce772c542c03507a12163b45b29420fcf5"
     },
+    "idx_blocks_guard_keys": {
+      "def_hash": "43d06c8b3d1448753ba6b168c1f363d7e01d38b4cf9a507fbb6638e005ab40a1",
+      "rel_options": {
+        "fastupdate": "off"
+      }
+    },
     "idx_blocks_scope_category_sensitivity_updated": {
       "def_hash": "c85f6d8f2921579775f1fe768142e42b2b3c4da1ae81ab3f65b33c33210da8d4"
     },
@@ -6639,6 +6645,9 @@
     },
     "ctx_guard_check(p_block_id uuid, p_threshold_duplicate real, p_threshold_review real, p_candidate_types text[], p_same_scope_only boolean, p_embed_models text[])": {
       "src_hash": "e0d01e94da62a8c539aaaea1c0c30e9fa3b196fc0033c967928e6f60e1c26ed4"
+    },
+    "ctx_guard_keys(p_title text, p_content_hash text)": {
+      "src_hash": "2acd3c456d43c1c56eeba7d707e473e2c0ec11d04288c5a093b7bc2d0a918e99"
     },
     "ctx_migration_rows(p_rel regclass, p_threshold bigint)": {
       "src_hash": "4029c6b45395dcdc3f8fd2886d8feff0a5b51d82b4a78358278a34f397c1add0"
