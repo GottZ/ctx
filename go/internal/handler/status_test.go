@@ -313,7 +313,7 @@ func TestStatusGoldenKeys(t *testing.T) {
 	}
 	assertKeys(t, "foreign_load.row", fls[0], []string{
 		"target", "probe", "backends", "running", "active", "held", "held_weight", "delta", "suspected", "since",
-		"suspected_hourly", "hourly", "probe_error", "probed_at",
+		"suspected_hourly", "hourly", "hourly_current", "probe_error", "probed_at",
 	})
 	var fl map[string]json.RawMessage
 	if err := json.Unmarshal(fls[0], &fl); err != nil {
