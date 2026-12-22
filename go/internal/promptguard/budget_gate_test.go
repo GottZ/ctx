@@ -90,7 +90,7 @@ type censusUse struct {
 // test of those.
 var censusUses = []censusUse{
 	{fn: "internal/dream.Router.promptBudget", name: windowRows},
-	{fn: "internal/events.distillPromptBudget", name: "distillRows"},
+	{fn: "internal/events.distillPromptBudget", name: ".Budget"},
 	{fn: "internal/events.distillRows", name: windowRows},
 	{fn: "internal/chat.Engine.fitRow", name: ".windowBudget"},
 	{fn: "internal/llm.ChainCall.Do", name: "HoldingRows"},

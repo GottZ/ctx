@@ -81,21 +81,18 @@ func (r PromptRows) Budget(ceiling int) int {
 	return promptguard.WindowBudget(windows, r.WindowFallback, ceiling)
 }
 
-// Variants are the variants of the prompt id picked by the rows that hold a
-// prompt of budget runes, for a pipeline that has to know what every rendering
-// it sends shows. A smaller row does not get a prompt built for that budget
-// unless it is shorter, and then it shows everything.
-func (r PromptRows) Variants(id string, budget int) []string {
+// Sent are the renderings of a prompt the rows of the call would be sent, by
+// the variant's name ("" for system and user themselves): each row's own, and
+// none of a row whose window does not hold it (HoldingRows). For a pipeline
+// that has to know what every rendering it sends shows.
+func (r PromptRows) Sent(system, user string, variants *PromptVariants) []string {
 	if r.Pool == nil {
-		return nil
+		return []string{""}
 	}
 	var names []string
 	for _, b := range r.rows() {
-		w := b.NumCtx
-		if w <= 0 {
-			w = r.WindowFallback
-		}
-		if name := b.ModelFor(r.Role).Prompts[id]; name != "" && (w <= 0 || promptguard.RuneBudget(w) >= budget) {
+		if _, _, holds := rowHolds(&b, r.Role, r.WindowFallback, system, user, variants); holds {
+			_, _, name := variants.pick(b.ModelFor(r.Role), system, user)
 			names = append(names, name)
 		}
 	}
@@ -126,22 +123,28 @@ func HoldingRows(chain []backends.Backend, role string, fallback int, system, us
 	kept := chain[:0:0]
 	largest := 0
 	for i := range chain {
-		b := &chain[i]
-		w := b.NumCtx
-		if w <= 0 {
-			w = fallback
-		}
-		sys, usr, _ := variants.pick(b.ModelFor(role), system, user)
-		if n := utf8.RuneCountInString(sys) + utf8.RuneCountInString(usr); w > 0 && n > promptguard.RuneBudget(w) {
+		w, n, holds := rowHolds(&chain[i], role, fallback, system, user, variants)
+		if !holds {
 			slog.Info("llm: the prompt does not fit a row's window, the row is left out of this call",
-				"role", role, "backend", b.Name, "window", w, "prompt_runes", n)
+				"role", role, "backend", chain[i].Name, "window", w, "prompt_runes", n)
 			largest = max(largest, w)
 			continue
 		}
-		kept = append(kept, *b)
+		kept = append(kept, chain[i])
 	}
 	if len(kept) == 0 && len(chain) > 0 {
 		return nil, &WindowError{Window: largest, Err: ErrPromptOverWindow}
 	}
 	return kept, nil
+}
+
+// rowHolds reports whether the window w that b counts with holds the n runes
+// of the prompt it would be sent (HoldingRows).
+func rowHolds(b *backends.Backend, role string, fallback int, system, user string, variants *PromptVariants) (w, n int, holds bool) {
+	if w = b.NumCtx; w <= 0 {
+		w = fallback
+	}
+	system, user, _ = variants.pick(b.ModelFor(role), system, user)
+	n = utf8.RuneCountInString(system) + utf8.RuneCountInString(user)
+	return w, n, w <= 0 || n <= promptguard.RuneBudget(w)
 }

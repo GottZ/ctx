@@ -2,14 +2,19 @@ package events
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
 )
 
@@ -50,52 +55,206 @@ func TestDistillPromptBudgetReadsTheRowsOfTheCall(t *testing.T) {
 		{"no window, fallback", distillWindowPool(0), 8192, promptguard.RuneBudget(8192)},
 		{"external row beside a small one", distillWindowPool(-393216, 8192), 0, promptguard.RuneBudget(8192)},
 	} {
-		if got := distillPromptBudget(tc.pool, tc.fallback); got != tc.want {
+		if got := distillPromptBudget(distillRows(tc.pool, tc.fallback)); got != tc.want {
 			t.Errorf("%s: budget %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }
 
 // TestDistillGroupIsWhatThePromptHoldsWhole: a group is the longest prefix
-// that no rendering of the call cuts, never less than one item; at the
+// that no rendering a row is sent cuts, never less than one item; at the
 // ceiling the default group of prose is taken whole.
 func TestDistillGroupIsWhatThePromptHoldsWhole(t *testing.T) {
 	items := dvItems(5, 1500)
-	bodies := []string{distillSystemPrompt, distillVariants["source-language"]}
-	if n := distillGroupSize(dvItems(5, 4000), bodies, promptguard.BudgetDistill); n != 5 {
+	if n := distillGroupSize(dvItems(5, 4000), distillRows(distillWindowPool(393216), 0), promptguard.BudgetDistill); n != 5 {
 		t.Errorf("the default group of prose at the ceiling: %d items, want 5", n)
 	}
-	for _, window := range []int{16384, 8192, 4096, 2048} {
-		budget := promptguard.RuneBudget(window)
-		n := distillGroupSize(items, bodies, budget)
-		if n < 1 || n > len(items) {
-			t.Fatalf("window %d: group of %d", window, n)
+	for _, picks := range []map[string]string{nil, {promptDistill.ID: "source-language"}} {
+		body := distillSystemPrompt
+		if picks != nil {
+			body = distillVariants["source-language"]
 		}
-		cut := func(k int) bool {
-			for _, body := range bodies {
-				system, user, _, rep, err := distillBuildPromptWith(items[:k], body, dvNonce, budget)
-				if err != nil || rep.Cut() {
-					return true
-				}
-				if got := utf8.RuneCountInString(system) + utf8.RuneCountInString(user); got > budget {
-					t.Errorf("window %d, %d items: %d runes over the budget of %d", window, k, got, budget)
+		for _, window := range []int{16384, 8192, 4096, 2048} {
+			row := dvRow("row", "http://unused", 1, picks)
+			row.NumCtx = window
+			pool := backends.NewPool(nil, nil)
+			pool.SeedSnapshotForTest([]backends.Backend{row})
+			budget := promptguard.RuneBudget(window)
+			n := distillGroupSize(items, distillRows(pool, 0), budget)
+			if n < 1 || n > len(items) {
+				t.Fatalf("window %d: group of %d", window, n)
+			}
+			if n > 1 && distillCuts(items[:n], body, budget) {
+				t.Errorf("window %d, picks %v: a group of %d is cut", window, picks, n)
+			}
+			if n < len(items) && !distillCuts(items[:n+1], body, budget) {
+				t.Errorf("window %d, picks %v: a group of %d, and %d items are held whole too", window, picks, n, n+1)
+			}
+		}
+	}
+}
+
+// TestDistillBooksWhatItsPromptsShowed (#745): whatever the windows of the
+// rows and the prompt variants they pick, a chunk is booked as processed only
+// after it stood whole in a prompt that was sent, and what is not booked ends
+// the tick to wait. Every width of a band around the window of the row that
+// sizes the prompt, for a smaller and a larger row beside it, before it and
+// behind it, with and without the longer variant; and the same around a window
+// that is short of a chunk. Booked by the size of the group alone, the second
+// chunk was lost where the small row's rendering left it out and was short
+// enough for its window.
+func TestDistillBooksWhatItsPromptsShowed(t *testing.T) {
+	var mu sync.Mutex
+	var sent strings.Builder
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		for _, m := range body.Messages {
+			sent.WriteString(m.Content)
+		}
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"insights\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	items := append(dvItems(1, 3000), dxItem("019f5b5f-e51c-7a94-a374-91c104490099", 7, strings.Repeat("the second chunk names the pump ", 7)[:200]))
+	pick := map[string]string{promptDistill.ID: "source-language"}
+	booked, waited := 0, 0
+	// The first window holds the long chunk beside either body, the second
+	// beside none.
+	for _, window := range []int{3063, 2500} {
+		for _, picks := range [][2]map[string]string{{nil, nil}, {pick, nil}, {nil, pick}, {pick, pick}} {
+			for _, otherFirst := range []bool{true, false} {
+				for other := window - 200; other <= window+200; other++ {
+					a, b := dvRow("other", srv.URL, 2, picks[0]), dvRow("sizing", srv.URL, 1, picks[1])
+					a.NumCtx, b.NumCtx = other, window
+					if !otherFirst {
+						b.Priority = 3
+					}
+					bpool := backends.NewPool(nil, nil)
+					bpool.SeedSnapshotForTest([]backends.Backend{a, b})
+					s := &Scheduler{backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
+					tick := distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, rowsPerCall: 5, breakerFailures: 3, breakerCooldown: time.Minute}}
+					mu.Lock()
+					sent.Reset()
+					mu.Unlock()
+					res := s.distillExtract(context.Background(), tick, items)
+					mu.Lock()
+					wire := sent.String()
+					mu.Unlock()
+					for i := range items[:res.processed] {
+						if !strings.Contains(wire, items[i].Text) {
+							t.Fatalf("other row of %d (first %v, picks %v): chunk %d is booked and stood whole in no prompt (%d calls)", other, otherFirst, picks, i, res.calls)
+						}
+					}
+					if res.processed < len(items) && res.stop != distillSkipBudget {
+						t.Fatalf("other row of %d (first %v, picks %v): %d of %d chunks booked and the tick goes on (stop %q)", other, otherFirst, picks, res.processed, len(items), res.stop)
+					}
+					if res.processed == len(items) {
+						booked++
+					} else {
+						waited++
+					}
 				}
 			}
-			return false
 		}
-		if n > 1 && cut(n) {
-			t.Errorf("window %d: a group of %d is cut", window, n)
+	}
+	if booked == 0 || waited == 0 {
+		t.Errorf("%d cases booked every chunk, %d wait: the bands measure one side alone", booked, waited)
+	}
+	t.Logf("%d cases booked every chunk, %d wait", booked, waited)
+}
+
+// TestDistillCallBooksWhatItSent (#745): what a call books is read off the
+// rendering it sent, whatever group it was handed (the rows can change after
+// the group is sized): the answering row's, and where the call failed and
+// nobody says which one went out, the least of those a row could be sent.
+func TestDistillCallBooksWhatItSent(t *testing.T) {
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	items := dvItems(3, 600)
+	variant := distillVariants["source-language"]
+	// The budget that holds two chunks beside the body and one beside the
+	// longer variant.
+	budget := promptguard.BudgetDistill
+	for !distillCuts(items[:2], distillSystemPrompt, budget-1) {
+		budget--
+	}
+	if !distillCuts(items[:2], variant, budget) || distillCuts(items[:1], variant, budget) {
+		t.Fatal("premise: the variant shows one chunk whole")
+	}
+	for name, tc := range map[string]struct {
+		picks  map[string]string // of the answering row; the other picks none
+		status int
+		want   int
+	}{
+		"the body":                 {nil, http.StatusOK, 2},
+		"the variant":              {map[string]string{promptDistill.ID: "source-language"}, http.StatusOK, 1},
+		"a failed call, one picks": {map[string]string{promptDistill.ID: "source-language"}, http.StatusInternalServerError, 1},
+		"a failed call, none does": {nil, http.StatusInternalServerError, 2},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"insights\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+		}))
+		t.Cleanup(srv.Close)
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest([]backends.Backend{dvRow("first", srv.URL, 2, tc.picks), dvRow("second", srv.URL, 1, nil)})
+		s := &Scheduler{backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
+		tick := distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, rowsPerCall: 5, breakerFailures: 3, breakerCooldown: time.Minute}}
+		var res distillExtractResult
+		res.rejects, res.g3 = map[string]int{}, map[string]int{}
+		if s.distillOneCall(context.Background(), tick, items, budget, &res, &distillRuneMeter{}); res.books != tc.want {
+			t.Errorf("%s: %d of 3 chunks booked, want %d", name, res.books, tc.want)
 		}
-		if n < len(items) && !cut(n+1) {
-			t.Errorf("window %d: a group of %d, and %d items are held whole too", window, n, n+1)
+	}
+}
+
+// TestDistillBooksAChunkTheCeilingCutsBesideTheVariant (#745): a chunk the
+// ceiling holds beside the body and not beside the longer variant of the only
+// row has no larger prompt to wait for. It is asked cut and booked, as at the
+// ceiling of the body; read as the window's fault, the range would pay a call
+// a tick and never move.
+func TestDistillBooksAChunkTheCeilingCutsBesideTheVariant(t *testing.T) {
+	n := promptguard.BudgetDistill
+	for distillCuts(dvItems(1, n), distillSystemPrompt, promptguard.BudgetDistill) {
+		n--
+	}
+	items := dvItems(1, n)
+	if !distillCuts(items, distillVariants["source-language"], promptguard.BudgetDistill) {
+		t.Fatal("premise: the variant holds the chunk whole as well")
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"insights\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	for _, window := range []int{393216, promptguard.TokenEstimate(promptguard.BudgetDistill) - 1} {
+		row := dvRow("row", srv.URL, 1, map[string]string{promptDistill.ID: "source-language"})
+		row.NumCtx = window
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest([]backends.Backend{row})
+		s := &Scheduler{backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
+		calls = 0
+		res := s.distillExtract(context.Background(), distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, rowsPerCall: 5,
+			breakerFailures: 3, breakerCooldown: time.Minute}}, items)
+		if res.processed != 1 || calls != 1 || res.stop != "" {
+			t.Errorf("window %d: %d booked with %d calls, stop %q; want the chunk booked cut with one call", window, res.processed, calls, res.stop)
 		}
 	}
 }
 
 // TestDistillWaitsForTheVariantItsRowsPick (#745): a chunk the body shows
 // whole and the longer variant of the row does not lacks a window like one no
-// rendering holds; where no row picks the variant it does not count, and at
-// the ceiling nothing waits.
+// rendering holds; where no row that is sent it picks the variant it does not
+// count, and at the ceiling nothing waits.
 func TestDistillWaitsForTheVariantItsRowsPick(t *testing.T) {
 	const window = 2700
 	budget := promptguard.RuneBudget(window)
@@ -109,31 +268,30 @@ func TestDistillWaitsForTheVariantItsRowsPick(t *testing.T) {
 		n--
 	}
 	group := dvItems(1, n)
-	pool := func(picks map[string]string) *backends.Pool {
-		b := dvRow("row", "http://unused", 1, picks)
-		b.NumCtx = window
+	rows := func(small bool, picks map[string]string) llm.PromptRows {
+		large := dvRow("large", "http://unused", 1, picks)
+		large.NumCtx = window
+		list := []backends.Backend{large}
+		if small {
+			b := dvRow("small", "http://unused", 2, map[string]string{promptDistill.ID: "source-language"})
+			b.NumCtx = window / 2
+			list = append(list, b)
+		}
 		p := backends.NewPool(nil, nil)
-		p.SeedSnapshotForTest([]backends.Backend{b})
-		return p
+		p.SeedSnapshotForTest(list)
+		return distillRows(p, 0)
 	}
-	picked := distillBodies(pool(map[string]string{promptDistill.ID: "source-language"}), 0, budget)
-	if len(picked) != 2 || !distillLacksWindow(group, picked, budget) {
-		t.Errorf("%d bodies, the row that picks the variant: lacks a window %v; want it to wait", len(picked), distillLacksWindow(group, picked, budget))
+	pick := map[string]string{promptDistill.ID: "source-language"}
+	if !distillLacksWindow(group, rows(false, pick), budget) {
+		t.Error("the row that picks the variant gets the chunk cut, want it to wait")
 	}
-	plain := distillBodies(pool(nil), 0, budget)
-	if len(plain) != 1 || distillLacksWindow(group, plain, budget) {
-		t.Errorf("%d bodies, the row without the variant: lacks a window %v; want the call", len(plain), distillLacksWindow(group, plain, budget))
+	if distillLacksWindow(group, rows(false, nil), budget) {
+		t.Error("the row without the variant waits, want the call")
 	}
-	// The variant of a smaller row beside the one that sized the prompt is
-	// never sent a prompt it does not show whole.
-	small, large := dvRow("small", "http://unused", 2, map[string]string{promptDistill.ID: "source-language"}), dvRow("large", "http://unused", 1, nil)
-	small.NumCtx, large.NumCtx = window/2, window
-	both := backends.NewPool(nil, nil)
-	both.SeedSnapshotForTest([]backends.Backend{small, large})
-	if bodies := distillBodies(both, 0, budget); len(bodies) != 1 {
-		t.Errorf("%d bodies beside a small row with a variant, want the body alone", len(bodies))
+	if distillLacksWindow(group, rows(true, nil), budget) {
+		t.Error("the variant of a small row that is never sent the prompt makes the chunk wait")
 	}
-	if distillLacksWindow(group, picked, promptguard.BudgetDistill) {
+	if distillLacksWindow(group, rows(false, pick), promptguard.BudgetDistill) {
 		t.Error("the ceiling holds the group, and it waits")
 	}
 }
