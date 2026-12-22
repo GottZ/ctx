@@ -110,8 +110,12 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
     on the same server answering as a server before #342, as one after the later step, and as one that is updated
     from the first to the second while the client runs. ``CTX_E2E_SERVER=before-342`` says the endpoint itself is
     a server before #342: then the first lookup must be refused and fall back."""
-    from hermes_cli.plugins_context import PluginContext
-    from tools.mcp_tool_handlers import _make_tool_handler
+    from hermes_cli.plugins import PluginContext
+
+    try:  # since Hermes 1.0.0 (GottZ/ctx#579)
+        from tools.mcp.handlers import _make_tool_handler
+    except ImportError:
+        from tools.mcp_tool_handlers import _make_tool_handler
 
     ctxrecords = _load_handover_records()
     real_before_342 = os.environ.get("CTX_E2E_SERVER", "") == "before-342"
@@ -122,11 +126,13 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
         def dispatch(name, args):
             return server.answer(name.rsplit("__", 1)[-1], args, lambda a: registry.dispatch(name, a))
 
-        from ctx_plugin.checkpoint import _ChainRun
+        from ctx_plugin.checkpoint import _ChainRun, window_writes
 
         client = client or McpClient(dispatch, "ctx")
         writer = ChainWriter(client=client, chunk_chars=1_000)
-        run = _ChainRun(deadline=writer.monotonic() + 60.0, budget_s=60.0, window_writes=writer._window_writes())
+        run = _ChainRun(
+            deadline=writer.monotonic() + 60.0, budget_s=60.0, window_writes=window_writes(writer.max_parts)
+        )
         manifest_id, _hashes, _checkpoint_id = writer.load_previous_head(_head_title(), run)
         if manifest_id != first.manifest_id:
             _fail(f"{label}: ctx_checkpoint's head lookup answered manifest {manifest_id!r}, want {first.manifest_id}")
@@ -262,9 +268,14 @@ def main() -> int:
     sys.path.insert(0, hermes)
     _load_engine()
 
-    from tools.mcp_tool_discovery import register_mcp_servers
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
     from tools.registry import registry
+
+    try:  # since Hermes 1.0.0 (GottZ/ctx#579)
+        from tools.mcp.manager import register_mcp_servers
+        from tools.mcp.runtime import shutdown_mcp_servers
+    except ImportError:
+        from tools.mcp_tool_discovery import register_mcp_servers
+        from tools.mcp_tool_lifecycle import shutdown_mcp_servers
 
     from ctx_plugin.checkpoint import ChainWriter
     from ctx_plugin.mcp_client import McpClient

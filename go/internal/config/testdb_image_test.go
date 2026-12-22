@@ -26,6 +26,7 @@ func TestTestDatabaseImageIsPinnedEverywhere(t *testing.T) {
 		"go/internal/handler/write_outcome_fatal_integration_test.go",
 		"go/internal/schemacontract/generate_test.go",
 		"go/web/e2e/live/docker-compose.e2e.yml",
+		"integrations/hermes/plugin/ctx_checkpoint/tests/run_real_ctxd.sh",
 	} {
 		raw, err := os.ReadFile(root + file)
 		if err != nil {

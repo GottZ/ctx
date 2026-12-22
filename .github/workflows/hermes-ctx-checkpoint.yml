@@ -1,8 +1,10 @@
 # ctx_checkpoint (hermes-agent memory provider plugin) — its own suites.
 #
 # The plugin under integrations/hermes/plugin/ctx_checkpoint is Python; none of the Go/web jobs of ci.yml touch it.
-# This workflow runs when the plugin, its installer, this file or the ctx MCP handlers change (the plugin parses the
-# answers of the MCP store/search/get/query tools): ruff, `hermes plugins validate`, the umbrella suite (tests/:
+# This workflow runs when the plugin, its installer, this file, the ctx MCP handlers (the plugin parses the
+# answers of the MCP store/search/get/query tools) or the server files an access-group binding goes through over REST
+# change (keys, per-request narrowing, whoami, keyset-provision, store, manage, audit; the list below): ruff, `hermes
+# plugins validate`, the umbrella suite (tests/:
 # checkpoint contract, setup surfaces, status, MCP transport, loader and installer) and the engine suite (memory/tests/:
 # recall, tools, mirror, facts, digests, chain, MCP answer contract, CLI, security sweep). Both suites use fakes for
 # ctx; no network. The store answers of the MCP doubles come from memory/tests/mcp_answers.json, which the Go test
@@ -10,10 +12,11 @@
 # handlers' answers. The runner account is not root, so the unreadable-folder tests run here (a root run skips them).
 #
 # The suites import Hermes itself (agent.memory_provider, hermes_cli.config, the memory-provider dashboard routes,
-# the Plugins-hub settings writer): hermes-agent is checked out at a pinned commit (HERMES_AGENT_SHA, upstream main
+# the Plugins-hub settings writer): hermes-agent is checked out at two pinned commits (HERMES_AGENT_SHA, upstream main
 # that the Hermes build of the reference deployment is based on; it contains v0.23.1, the plugin's requires_hermes
-# floor) and installed from its own uv.lock (`uv sync --locked`, dev group). Bump the pin deliberately, together
-# with a local run.
+# floor; and HERMES_AGENT_RELEASE_SHA, a 1.0 release: its MCP client, storage and trust gate are laid out otherwise,
+# GottZ/ctx#579) and installed from its own uv.lock (`uv sync --locked`, dev group). Bump a pin deliberately, together
+# with a local run. What Hermes changes after them shows in the daily hermes-ctx-checkpoint-upstream.yml.
 #
 # Not a required check (the ruleset is unchanged); a red run here is information for the PR.
 
@@ -27,6 +30,15 @@ on:
       - "integrations/hermes/scripts/install.sh"
       - ".github/workflows/hermes-ctx-checkpoint.yml"
       - "go/internal/handler/mcp*.go"
+      - "go/internal/handler/narrowing*.go"
+      - "go/internal/handler/middleware.go"
+      - "go/internal/handler/keyset_provision*.go"
+      - "go/internal/handler/whoami*.go"
+      - "go/internal/handler/context_store.go"
+      - "go/internal/handler/context_manage.go"
+      - "go/internal/handler/audit.go"
+      - "go/internal/store/keyset*.go"
+      - "go/internal/auth/**"
   pull_request:
     branches: [root]
     paths:
@@ -34,6 +46,19 @@ on:
       - "integrations/hermes/scripts/install.sh"
       - ".github/workflows/hermes-ctx-checkpoint.yml"
       - "go/internal/handler/mcp*.go"
+      - "go/internal/handler/narrowing*.go"
+      - "go/internal/handler/middleware.go"
+      - "go/internal/handler/keyset_provision*.go"
+      - "go/internal/handler/whoami*.go"
+      - "go/internal/handler/context_store.go"
+      - "go/internal/handler/context_manage.go"
+      - "go/internal/handler/audit.go"
+      - "go/internal/store/keyset*.go"
+      - "go/internal/auth/**"
+  schedule:
+    # The job real-ctxd alone, on root: a change of ctx outside the files above (the guard, the search) that breaks the
+    # binding shows within a day.
+    - cron: "27 5 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -46,6 +71,7 @@ env:
   PLUGIN_DIR: integrations/hermes/plugin/ctx_checkpoint
   HERMES_AGENT_REPO: NousResearch/hermes-agent
   HERMES_AGENT_SHA: 26cd2e6d83494c22a8b5e961f20e293285c48d0a
+  HERMES_AGENT_RELEASE_SHA: a6a705983d77be85fa50121eb5f7768f4f6c321d # v1.0.8
   PYTHON_VERSION: "3.14"
   UV_PIN: "uv==0.13.5"
   GO_VERSION: "1.27"
@@ -55,6 +81,7 @@ env:
 jobs:
   lint:
     name: ctx_checkpoint · ruff
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -78,31 +105,27 @@ jobs:
         run: ruff format --check .
 
   suites:
-    name: ctx_checkpoint · ${{ matrix.suite }}
+    name: ctx_checkpoint · ${{ matrix.suite }} · hermes ${{ matrix.hermes }}
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.timeout }}
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - suite: validate
-            timeout: 15
-          - suite: umbrella
-            timeout: 30
-          - suite: engine
-            timeout: 30
+        suite: [validate, umbrella, engine]
+        hermes: [pin, release]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Checkout hermes-agent (pinned)
+      - name: Checkout hermes-agent (${{ matrix.hermes }})
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.HERMES_AGENT_REPO }}
-          ref: ${{ env.HERMES_AGENT_SHA }}
+          ref: ${{ matrix.hermes == 'release' && env.HERMES_AGENT_RELEASE_SHA || env.HERMES_AGENT_SHA }}
           path: hermes-agent
           persist-credentials: false
       - name: Set up Python
@@ -149,11 +172,16 @@ jobs:
   # client: go/internal/handler/mcp_checkpoint_e2e_integration_test.go runs tests/e2e_real_ctx.py against it. No fake
   # between the plugin's McpClient and ctx's handlers. The ci.yml shards skip this test (no Hermes there).
   e2e:
-    name: ctx_checkpoint · against the ctx MCP endpoint
+    name: ctx_checkpoint · against the ctx MCP endpoint · hermes ${{ matrix.hermes }}
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [pin, release]
     env:
       TESTCONTAINERS_RYUK_DISABLED: "false"
       TESTCONTAINERS_PULL_POLICY: "default"
@@ -162,11 +190,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Checkout hermes-agent (pinned)
+      - name: Checkout hermes-agent (${{ matrix.hermes }})
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.HERMES_AGENT_REPO }}
-          ref: ${{ env.HERMES_AGENT_SHA }}
+          ref: ${{ matrix.hermes == 'release' && env.HERMES_AGENT_RELEASE_SHA || env.HERMES_AGENT_SHA }}
           path: hermes-agent
           persist-credentials: false
       - name: Set up Python
@@ -205,3 +233,49 @@ jobs:
         run: >-
           go test -tags=integration -p 1 -count=1 -v -timeout 10m
           -run '^TestCheckpointPluginChainAgainstMCPEndpoint$' ./internal/handler/
+
+  # The access-group binding against a real ctxd of this checkout (GottZ/ctx#599): tests/run_real_ctxd.sh builds ctxd,
+  # starts it in front of a throwaway TimescaleDB container and runs tests/test_s3_real_ctxd.py — provision end to end,
+  # the strict proof on the server's own whoami, reads and writes of a narrowed key, the base-block hook, ctx's refusals
+  # and the guard verdict of a narrowed write (which waits up to a minute for the guard to run). Hermes' access-group
+  # surface is the suite's stand-in; the pinned Hermes brings the rest.
+  real-ctxd:
+    name: ctx_checkpoint · against a real ctxd
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout hermes-agent (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.HERMES_AGENT_REPO }}
+          ref: ${{ env.HERMES_AGENT_SHA }}
+          path: hermes-agent
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install hermes-agent from its lock file (dev group = pytest)
+        working-directory: hermes-agent
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv
+        run: |
+          python -m pip install --disable-pip-version-check ${{ env.UV_PIN }}
+          uv sync --locked --python "$(command -v python)" --group dev
+      - name: Set up Go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go/go.sum
+      - name: pytest (tests/test_s3_real_ctxd.py against ctxd)
+        env:
+          HERMES_REPO: ${{ github.workspace }}/hermes-agent
+          CTX_S3_WORK: ${{ runner.temp }}/real-ctxd
+        run: bash "$PLUGIN_DIR/tests/run_real_ctxd.sh" "$RUNNER_TEMP/venv/bin/python"

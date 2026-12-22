@@ -42,6 +42,13 @@ def _home(root, profile="members"):
     return home
 
 
+def _note(home):
+    """The one note of a run of *home* that sent its set and wrote no ``.env`` line."""
+    (note,) = cli._stopped_runs(str(home)).values()
+    assert note["label"] == LABEL
+    return note
+
+
 def _provision(home, *extra):
     argv = ["provision", "--server", "discord:111", "--profile", "members", "--group", "members"]
     return cli.run_access([*argv, "--admin-key-env", "CTX_ADMIN", *extra], hermes_home=str(home))
@@ -142,9 +149,9 @@ def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ct
     rc = _provision(home)
     monkeypatch.setattr(cli, "_manage_once", real)
     out = capsys.readouterr().out
-    assert rc == 1 and VAR in out and "keep one" in out and "again" in out, out
+    assert rc == 1 and VAR in out and f"remove every line that sets {VAR}" in out and "again" in out, out
     (made,) = _active(ctx)
-    assert cli._stopped_runs(str(home))[LABEL].get("id") == made.id
+    assert _note(home).get("id") == made.id
     assert _provision(home) == 1 and "nothing was sent" in capsys.readouterr().out
     assert made.active and len([key for key in ctx.keys.values() if key.label == LABEL]) == 1
     (home / ".env").write_text("KEEP=1\n", encoding="utf-8")
@@ -180,4 +187,4 @@ def test_an_error_of_hermes_writer_of_its_own_counts_as_a_stopped_run(ctx, tmp_p
     out = capsys.readouterr().out
     assert "RuntimeError" in out and "again" in out, out
     (made,) = _active(ctx)
-    assert cli._stopped_runs(str(home))[LABEL].get("id") == made.id
+    assert _note(home).get("id") == made.id
