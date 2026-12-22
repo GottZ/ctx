@@ -528,6 +528,29 @@ func TestContractRollbackAnchorColumnAddedAgain(t *testing.T) {
 	}
 }
 
+// TestContractRollbackAnchorIsCleanedUpOnce: after its cleanup a migration has
+// no anchor, whatever stands under the names. A second cleanup drops nothing
+// of it, and a rollback puts nothing of it into service.
+func TestContractRollbackAnchorIsCleanedUpOnce(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	left := blockIndexes(t, pool, isAnchorIndex)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}))
+
+	execAll(t, pool, `ALTER TABLE context_blocks ADD COLUMN embedding_old vector(1024), ADD COLUMN embed_model_old text`)
+	for _, def := range left {
+		execAll(t, pool, def)
+	}
+	if rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "already cleaned up") {
+		t.Errorf("second cleanup: %d %s; want the refusal", rec.Code, rec.Body.String())
+	}
+	if got := blockIndexes(t, pool, isAnchorIndex); !maps.Equal(got, left) {
+		t.Errorf("indexes of the names after the refused cleanup: %q, want them as built %q", got, left)
+	}
+	wantRollbackRefused(t, "after the cleanup", pool, h, id, "embedding_old", "embed_model_old")
+}
+
 // TestContractRollbackAnchorKeepsTheWayBack: a finding of the contract that is
 // no reason to refuse the way back. The storage of a column changes nothing
 // the rollback restores; an optional index that is gone was optional before;

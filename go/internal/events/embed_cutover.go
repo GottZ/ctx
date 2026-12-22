@@ -1559,8 +1559,8 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 // path — after this, RollbackEmbedMigration refuses via its _old preflight
 // and the only way back is a NEW migration in the opposite direction,
 // §4.10). It stamps the confirm's record of the anchor in the same
-// transaction (endRollbackAnchor); with the anchor gone already it only does
-// that. Storage returns via vacuum. The fresh embedding_next pair the
+// transaction (endRollbackAnchor), and drops nothing when there is no record
+// left to stamp; with the anchor gone already it only stamps. Storage returns via vacuum. The fresh embedding_next pair the
 // confirm re-added stays — it IS the §3.2b permanent dual pair for the
 // next migration.
 func CleanupEmbedMigration(ctx context.Context, db *pgxpool.Pool, migrationID string) error {
@@ -1616,7 +1616,14 @@ func CleanupEmbedMigration(ctx context.Context, db *pgxpool.Pool, migrationID st
 			`ALTER TABLE context_blocks DROP COLUMN embedding_old, DROP COLUMN embed_model_old`); err != nil {
 			return fmt.Errorf("embed-cutover: drop _old columns: %w", err)
 		}
-		_, err := endRollbackAnchor(ctx, tx, migrationID)
+		// No record to stamp: the migration was cleaned up before, maybe by
+		// another operator while this call waited, and what the drops found
+		// under the names is not its anchor. The transaction puts it back.
+		ended, err := endRollbackAnchor(ctx, tx, migrationID)
+		if err == nil && !ended {
+			return fmt.Errorf("%w: the anchor of migration %s was cleaned up before, what stands under its names now is not its own and was left",
+				ErrCleanupOldResourcesMissing, migrationID)
+		}
 		return err
 	}); err != nil {
 		return err

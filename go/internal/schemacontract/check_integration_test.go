@@ -55,6 +55,24 @@ func TestCheck_BeforeTheEmbedMigrationsTable(t *testing.T) {
 	}
 }
 
+// TestCheck_WithoutTheVerifyReport: a column the read of the confirmed
+// migration names is missing. That is a finding of the check and does not
+// keep it from running.
+func TestCheck_WithoutTheVerifyReport(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_embed_migrations DROP COLUMN verify_report`); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Check(ctx, pool)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if d := findDrift(report.Drifts, "table:context_embed_migrations.verify_report"); report.Status != StatusDrift || d == nil || d.Class != ClassMissingObject {
+		t.Errorf("status %s, finding %+v; want drift with the missing column", report.Status, d)
+	}
+}
+
 // TestCheck_DefinitionDrift_FunctionBodyPatch: a psql-Exec CREATE OR REPLACE
 // of a declared contract function (design/03 §7 W03-2 Gate 2, bullet 1)
 // must surface as definition_drift/param — a MODIFIED body is not the same

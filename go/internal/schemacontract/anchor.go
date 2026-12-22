@@ -78,13 +78,15 @@ func (c *confirmedMigration) same(o *confirmedMigration) bool {
 	return c.id == o.id && c.record == o.record
 }
 
-// The two answers of readConfirmedMigration's statement that say there is no
+// The answers of readConfirmedMigration's statement that say there is no
 // migration to expect an anchor of: a database before migration 114 has no
-// context_embed_migrations, and a role that checks the catalog may not read
-// the table. Nothing is hidden by either: without an anchor its objects are
+// context_embed_migrations, one that lost a column of it has a missing_object
+// that the check is to find, and a role that checks the catalog may not read
+// the table. Nothing is hidden by them: without an anchor its objects are
 // unknown_object, as before issue #693.
 const (
 	sqlstateUndefinedTable        = "42P01"
+	sqlstateUndefinedColumn       = "42703"
 	sqlstateInsufficientPrivilege = "42501"
 )
 
@@ -100,7 +102,7 @@ func readConfirmedMigration(ctx context.Context, q Querier) (*confirmedMigration
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows),
-		errors.As(err, &pgErr) && (pgErr.Code == sqlstateUndefinedTable || pgErr.Code == sqlstateInsufficientPrivilege):
+		errors.As(err, &pgErr) && slices.Contains([]string{sqlstateUndefinedTable, sqlstateUndefinedColumn, sqlstateInsufficientPrivilege}, pgErr.Code):
 		return nil, nil
 	case err != nil:
 		return nil, err
