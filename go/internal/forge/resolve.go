@@ -56,14 +56,14 @@ var (
 	ErrFlagChanged = errors.New("forge: the flag changed since it was listed")
 	// ErrResolveDirection: the direction is neither local nor remote — 400.
 	ErrResolveDirection = errors.New("forge: direction must be local or remote")
-	// ErrLocalTruncated: the local version of an issue whose body was
-	// truncated at the cap differs in its body from the version the push
+	// ErrLocalTruncated: the local version of an issue or a comment whose body
+	// was truncated at the cap differs in its body from the version the push
 	// would diff it against (or there is none to diff against) — 409; so does
 	// one that differs in a title or a list the pull cut (cutFieldDiverged).
 	// The push never sends a truncated body: it would flag the mapping again
 	// (the data-loss guard), or, against an unknown base, send every field
 	// but the body and leave the forge's body different without a flag.
-	ErrLocalTruncated = errors.New("forge: a field of the issue is truncated at its cap and differs from the forge's; the push never sends a truncated field — take the remote version")
+	ErrLocalTruncated = errors.New("forge: a field of the issue or comment is truncated at its cap and differs from the forge's; the push never sends a truncated field — take the remote version")
 )
 
 // Resolver serves the resolve surface. It holds the pool and the registry
@@ -177,18 +177,23 @@ func legOf(kind string) string {
 // with the row's base snapshot.
 func projectSide(pol issueTypePolicy, kind string, b *store.Block, baseFields json.RawMessage) ([]byte, string) {
 	if kind == entityKindComment {
-		return CtxCommentBase(b)
+		return ctxCommentBase(b, baseFields)
 	}
 	return pol.ctxIssueBase(b, baseFields)
 }
 
 // localTruncated answers ErrLocalTruncated's question for the block with the
 // metadata meta and the projection ctx: does it differ from basis (no snapshot
-// counts as different) in its truncated body or in another field held cut.
-func localTruncated(meta map[string]any, basis, ctx json.RawMessage) bool {
+// counts as different) in its truncated body or in another field held cut. The
+// body is cut where the one of basis is, or where the block still holds the text
+// its base has cut. The note in meta can be of a version the forge has replaced
+// since: where basis is the version it holds, as far as the database knows
+// (seen), it does not count.
+func localTruncated(meta map[string]any, basis, ctx json.RawMessage, seen bool) bool {
 	b, ok := parseIssueProjection(basis)
 	c, _ := parseIssueProjection(ctx)
-	return metaBool(meta, "truncated") && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
+	cut := bodyIsCut(b) || bodyIsCut(c) || !seen && metaBool(meta, store.ForgeTruncated)
+	return cut && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
 }
 
 // cellName names the matrix cell of block, base and forge.
@@ -292,7 +297,7 @@ func (r *Resolver) list(ctx context.Context, project store.ProjectRow, after str
 //     flags it again — now with a snapshot, which a second local resolution
 //     diffs against; where it came before, it recorded a newer forge
 //     version as the flag's forge side already, and the base is unknown
-//     here only when the forge's version carries the row's stamp. Refused for an issue whose truncated body differs from the
+//     here only when the forge's version carries the row's stamp. Refused where a truncated body differs from the
 //     basis (ErrLocalTruncated).
 //   - remote: the base becomes the block's own projection, the fetch leg
 //     of the entity is held at the row's forge stamp (store.HoldFetchCursor;
@@ -400,7 +405,7 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 	switch direction {
 	case ResolveLocal:
 		w, res.Basis = localBasis(m)
-		if m.EntityKind == entityKindIssue && localTruncated(cur.Metadata, w.BaseFields, ctxFields) {
+		if localTruncated(cur.Metadata, w.BaseFields, ctxFields, m.SeenValid()) {
 			return ErrLocalTruncated
 		}
 		// A hold a push advance marked as pending (its hold write failed,
@@ -430,6 +435,15 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 		return err
 	}
 	res.Changed = true
+	if m.SeenValid() {
+		// The flag goes, and with it the version it recorded. Whether that one's
+		// body is cut stays on the block: the push asks for it, and so does a
+		// local resolution behind the gate of a remote one (openGate).
+		seen, _ := parseIssueProjection(m.Seen.Fields)
+		if err := store.StampForgeTruncated(ctx, tx, blockID, bodyIsCut(seen)); err != nil {
+			return err
+		}
+	}
 	return store.WriteForgeSyncAudit(ctx, tx, stamp, project.TenantID, project.Scope, blockID, "resolve-"+direction,
 		map[string]any{"project_id": project.ID, "entity_kind": m.EntityKind, "forge_id": m.ForgeID,
 			"base_hash": m.BaseHash, "conflict_at": m.ConflictAt, "forge_updated_at": m.ForgeUpdatedAt, "block_hash": ctxH},
@@ -451,7 +465,7 @@ func localBasis(m store.FlaggedSyncMap) (store.SyncMapResolution, string) {
 // openGate is the local resolution of a gated row (ResolveConflict).
 func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.ProjectRow, cur *store.Block, m store.FlaggedSyncMap,
 	ctxFields json.RawMessage, ctxH string, stamp store.AuditStamp, res *ResolveResult) error {
-	if m.EntityKind == entityKindIssue && localTruncated(cur.Metadata, m.BaseFields, ctxFields) {
+	if localTruncated(cur.Metadata, m.BaseFields, ctxFields, false) {
 		return ErrLocalTruncated
 	}
 	opened, err := store.OpenPullGate(ctx, tx, m.BlockID)

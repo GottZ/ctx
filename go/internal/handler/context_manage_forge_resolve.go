@@ -185,7 +185,7 @@ func writeForgeResolveError(w http.ResponseWriter, r *http.Request, projectID st
 			"flag":  res.Flag})
 	case errors.Is(err, forge.ErrLocalTruncated):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
-			"error": "local cannot be kept here: the issue's body, or its title, labels or assignees, are truncated in ctx and differ from the version the push would diff them against, and the push never sends a truncated field — resolve with direction remote"})
+			"error": "local cannot be kept here: the body of the issue or comment, or the issue's title, labels or assignees, are truncated in ctx and differ from the version the push would diff them against, and the push never sends a truncated field — resolve with direction remote"})
 	default:
 		logRequestError(r.Context(), "forge: conflict resolve failed", "project", projectID, "error", err, "request_id", RequestIDFromContext(r.Context()))
 		writeInternal(w)
