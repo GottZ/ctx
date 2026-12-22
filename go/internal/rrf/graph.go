@@ -649,8 +649,8 @@ type accumulator struct {
 //   - Neighbor NEW: synthScore = topScore * NewPlacementFrac * min(accum,1) —
 //     with a fraction below 1 under the native top hit, so a graph-only
 //     neighbor cannot outrank it before the reranker. At the defaults a single
-//     topical link from the top hit gives 0.30 * topScore, too low for a full
-//     answer without a reranker (issue #499, docs/architecture.md). Appended as
+//     topical link from the top hit gives 0.30 * topScore, without a reranker
+//     usually behind the answer's cut (issue #499, docs/architecture.md). Appended as
 //     a fresh result with ViaGraph=true, RRFScoreOriginal=nil, and
 //     GraphSeedID/GraphRelationship provenance from its strongest edge. The
 //     number of NEW appends is globally capped at MaxInjected (highest

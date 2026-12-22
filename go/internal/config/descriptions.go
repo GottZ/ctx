@@ -57,7 +57,7 @@ var keyDescriptions = map[string]string{ //nolint:gosec // G101-Fehlalarm: Schl√
 	"graph.min_confidence_recurrent":                 "Minimum raw_confidence for recurrent edges, gated separately and higher since recurrent links sit near 0.96 in practice",
 	"graph.boost_weight":                             "Strength of the score boost for hits the search already found, and the per-hop decay beyond the first hop; the place of a new neighbor is graph.new_placement_frac's",
 	"graph.hub_damping":                              "When true a neighbor's injection is divided by sqrt of its inbound degree so high-degree hub blocks cannot dominate the boost",
-	"graph.weight_topical":                           "Per-edge boost weight for topical links; kept lowest by default because topical is the most common type and its confidence gate barely thins it; at the default, without a reranker, a single topical link brings no new block into a full answer",
+	"graph.weight_topical":                           "Per-edge boost weight for topical links; kept lowest by default because topical is the most common type and its confidence gate barely thins it; at the default, without a reranker, a new block that a single topical link brings in is usually behind the answer's cut",
 	"graph.weight_factual":                           "Per-edge boost weight for factual links during expansion; higher values let factual neighbors score stronger",
 	"graph.weight_causal":                            "Per-edge boost weight for causal links during expansion; higher values let causal neighbors score stronger",
 	"graph.weight_recurrent":                         "Per-edge boost weight for recurrent links during expansion; the strongest type at the default 1.0",
