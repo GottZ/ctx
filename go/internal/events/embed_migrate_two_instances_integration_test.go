@@ -51,11 +51,13 @@ const (
 	tiFromModel = "ti-embed"
 	tiToModel   = "ti-embed-next"
 	tiBackend   = "ti-target"
-	tiTitle     = "ti block" // the title every block of the test begins with
+	tiPrefix    = "ti document: " // tiToModel's own document prefix
+	tiTitle     = "ti block"      // the title every block of the test begins with
 )
 
 // tiSpace is an endpoint that routes by name: tiFromModel answers one vector,
-// tiToModel the vector of the space seed, any other name 404.
+// tiToModel the vector of the space seed — another one for a text without its
+// document prefix, as an instruction-tuned model does —, any other name 404.
 type tiSpace struct {
 	url string
 	// hold, when set, is called for a request that carries a block's text,
@@ -84,15 +86,18 @@ func newTiSpace(t *testing.T, seed int) *tiSpace {
 		if hold != nil && strings.Contains(fmt.Sprint(req.Input), tiTitle) {
 			hold()
 		}
-		n := 1
-		if list, ok := req.Input.([]any); ok {
-			n = len(list)
+		texts, ok := req.Input.([]any)
+		if !ok {
+			texts = []any{req.Input}
+		}
+		if first, _ := texts[0].(string); req.Model == tiToModel && !strings.HasPrefix(first, tiPrefix) {
+			s += 20
 		}
 		vec := make([]float64, 1024)
 		for i := range vec {
 			vec[i] = float64((i*s*7919)%13) - 6
 		}
-		out := make([][]float64, n)
+		out := make([][]float64, len(texts))
 		for i := range out {
 			out[i] = vec
 		}
@@ -167,9 +172,8 @@ func TestEmbedMigrateTwoInstancesStartInOneSpace(t *testing.T) {
 			t.Fatalf("%s: %d %s", action, code, body)
 		}
 	}
-	for _, m := range []string{tiFromModel, tiToModel} {
-		must("register", map[string]any{"model_key": m, "family": "ti", "native_dims": 1024, "stored_dims": 1024})
-	}
+	must("register", map[string]any{"model_key": tiFromModel, "family": "ti", "native_dims": 1024, "stored_dims": 1024})
+	must("register", map[string]any{"model_key": tiToModel, "family": "ti", "native_dims": 1024, "stored_dims": 1024, "document_prefix": tiPrefix})
 	must("calibrate", map[string]any{"model_key": tiToModel, "calibration": map[string]any{
 		"guard": map[string]any{"threshold_duplicate": 0.995, "threshold_review": 0.935}, "source": "test fixture"}})
 
