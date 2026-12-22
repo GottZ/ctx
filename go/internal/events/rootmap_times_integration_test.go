@@ -61,11 +61,22 @@ func TestRootMapLeftAloneWhenOnlyItsTimesMove(t *testing.T) {
 			first.updatedAt, second.updatedAt, first.content, second.content)
 	}
 
+	// A type set by hand is not the map's to change: its text stands.
+	retype := func(source string) (at time.Time) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `UPDATE context_blocks SET type_name = 'knowledge', type_source = $2 WHERE id = $1::uuid RETURNING updated_at`, second.id, source).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	retyped := retype("manual")
+	s.renderRootMap(ctx, bt)
+	if m := read("after the retyping by hand"); !m.updatedAt.Equal(retyped) || m.typeName != "knowledge" {
+		t.Errorf("a map retyped by hand was written (updated_at %v → %v, type %q)", retyped, m.updatedAt, m.typeName)
+	}
 	// A map whose classification failed is written again although its text would
 	// stand: the hook that takes it out of retrieval runs on a write only.
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET type_name = 'knowledge', type_source = 'auto' WHERE id = $1::uuid`, second.id); err != nil {
-		t.Fatal(err)
-	}
+	retype("auto")
 	s.renderRootMap(ctx, bt)
 	if m := read("after the retyping"); m.typeName != "system-meta" {
 		t.Errorf("the map stays of type %q, want it written and classified again", m.typeName)

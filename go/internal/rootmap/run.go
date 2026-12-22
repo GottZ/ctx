@@ -185,16 +185,18 @@ func Run(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, cfg Config
 	// times of the partition aside (sameButTimes) — generated_at lives in
 	// metadata, where a no-op write never happens to begin with. A map whose
 	// classification failed is written all the same: the hook below is what
-	// takes it out of retrieval, and it runs on a write only.
+	// takes it out of retrieval, and it runs on a write only. A type set by hand
+	// stands, the hook would not touch it.
 	md := metadataFor(in, rendered, cfg, homeScope)
-	old, typeName, found, err := store.MapBlockContent(ctx, pool, BlockCategory, title, homeScope)
+	old, found, err := store.MapBlockContent(ctx, pool, BlockCategory, title, homeScope)
 	if err != nil {
 		return Result{Title: title}, err
 	}
 	want, matched := set.Classify(title, md)
-	if found && (!matched || typeName == want) && sameButTimes(in, old) {
+	unclassified := matched && old.TypeSource == "auto" && old.TypeName != want
+	if found && !unclassified && sameButTimes(in, old.Content) {
 		return Result{Skipped: true, Reason: "unchanged", Title: title,
-			Length: len(old), Text: old}, nil
+			Length: len(old.Content), Text: old.Content}, nil
 	}
 
 	// SensitivityWrite without Manual/Detector: the INSERT stamps `internal`

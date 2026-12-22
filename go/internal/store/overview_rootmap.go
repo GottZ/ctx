@@ -418,27 +418,32 @@ func MapBlockLength(ctx context.Context, pool *pgxpool.Pool, category, title, sc
 	return n, nil
 }
 
+// MapBlock is a stored map as MapBlockContent reads it: its text, its type and
+// who set the type (type_source).
+type MapBlock struct{ Content, TypeName, TypeSource string }
+
 // MapBlockContent reads the current text of a map block and its type — the
 // input of the content-idempotency check (design/02 §4.2 step 6). A cycle that
-// renders the same map must NOT write: every content-changing upsert invalidates the
-// embedding and rewrites the TOAST pages, and at the target scale that is a
-// recurring cost for no information.
+// renders the same map must NOT write: every content-changing upsert
+// invalidates the embedding and rewrites the TOAST pages, and at the target
+// scale that is a recurring cost for no information.
 //
 // Scoped by the WRITE scope (the block's own), not by a read window: this asks
 // about one specific artefact the caller owns, and the (category, title, scope)
-// triple is exactly the upsert conflict key. Missing block ⇒ ("", "", false, nil).
-func MapBlockContent(ctx context.Context, pool *pgxpool.Pool, category, title, scope string) (content, typeName string, found bool, err error) {
-	err = pool.QueryRow(ctx,
-		`SELECT content, type_name FROM context_blocks
+// triple is exactly the upsert conflict key. Missing block ⇒ (MapBlock{}, false, nil).
+func MapBlockContent(ctx context.Context, pool *pgxpool.Pool, category, title, scope string) (MapBlock, bool, error) {
+	var m MapBlock
+	err := pool.QueryRow(ctx,
+		`SELECT content, type_name, type_source FROM context_blocks
 		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
-		  LIMIT 1`, category, title, scope).Scan(&content, &typeName)
+		  LIMIT 1`, category, title, scope).Scan(&m.Content, &m.TypeName, &m.TypeSource)
 	switch {
 	case err == nil:
-		return content, typeName, true, nil
+		return m, true, nil
 	case errors.Is(err, pgx.ErrNoRows):
-		return "", "", false, nil
+		return MapBlock{}, false, nil
 	default:
-		return "", "", false, fmt.Errorf("store: map block content: %w", err)
+		return MapBlock{}, false, fmt.Errorf("store: map block content: %w", err)
 	}
 }
 

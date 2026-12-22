@@ -289,11 +289,11 @@ func writeStub(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, home
 	title := mapTitlePrefix + homeScope
 	text := stubText(homeScope, language)
 
-	old, _, found, err := store.MapBlockContent(ctx, pool, mapCategoryName, title, homeScope)
+	old, found, err := store.MapBlockContent(ctx, pool, mapCategoryName, title, homeScope)
 	if err != nil {
 		return "", fmt.Errorf("digest: read topic map: %w", err)
 	}
-	if found && old == text {
+	if found && old.Content == text {
 		slog.Debug("digest: stub unchanged", "scope", homeScope)
 		return "", nil
 	}
