@@ -70,7 +70,9 @@ def split(path: str) -> Path_:
 
 def dotted(path: Iterable[str]) -> str:
     """``path`` as text, for a reader: a key that holds a dot stands in quotes (``approvals."a.b"``), so that it does not
-    read as the nested path ``approvals.a.b`` (the review bot on PR #787)."""
+    read as the nested path ``approvals.a.b`` (the review bot on PR #787). For a reader only: two paths can have the same
+    text (a key ``a.b``, and the keys ``"a`` and ``b"`` one in the other), so what compares findings compares their keys
+    (:attr:`Finding.keys`), never this text."""
     return ".".join(f'"{key}"' if "." in key else key for key in path)
 
 
@@ -1412,7 +1414,7 @@ class Finding:
     path: str
     kind: str              # locked | required | unclassified
     text: str = field(compare=False)
-    keys: Path_ = field(default=(), compare=False)     # the path's keys, of a finding in config.yaml
+    keys: Path_ = field(default=(), compare=False)     # the path's keys, of every finding in config.yaml
 
     @property
     def unlockable(self) -> bool:
@@ -1468,17 +1470,17 @@ def _at_least(path: Path_, value: Any, spec: Required, context: Context, present
     wanted = context.toolsets_off if spec.value is TOOLSETS_OFF else spec.value
     if wanted is None:
         return Finding(name, REQUIRED, f"{name} cannot be checked: which toolsets Hermes could give a member's "
-                                       "Discord turn cannot be known")
+                                       "Discord turn cannot be known", path)
     if present and value is not None and not isinstance(value, list):
         return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: the plugin adds its entries to a "
-                                       "YAML list only; write it as a list in config.yaml, then apply")
+                                       "YAML list only; write it as a list in config.yaml, then apply", path)
     have = {str(v).strip() for v in value} if isinstance(value, list) else set()
     missing = sorted(set(wanted) - have)
     if not missing:
         return None
     state = "lacks" if present else "is not set; it needs"
     return Finding(name, REQUIRED, f"{name} {state} {_names(missing)}: {spec.why}; apply adds "
-                                   f"{'it' if len(missing) == 1 else 'them'}")
+                                   f"{'it' if len(missing) == 1 else 'them'}", path)
 
 
 def _same(value: Any, wanted: Any, as_set: bool) -> bool:
@@ -1526,7 +1528,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             if wanted is None or not _same(value, wanted, spec.as_set):
                 out.append(Finding(dotted(path), REQUIRED,
-                                   f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}"))
+                                   f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}", path))
             return
         rule = rules.best(path)
         if rule is None and rules.may_be_a_platform_block(path, value):
@@ -1581,12 +1583,13 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     for key, item in config.items():
         visit((str(key),), item)
     # A ${...} reference is locked; where the path is not classified as well, the locked reason is the one that
-    # counts (an entry for the path would not open it), so that is the finding.
+    # counts (an entry for the path would not open it), so that is the finding. One key of the file is one path of keys:
+    # the text of another can be the same (:func:`dotted`).
     refs = env_ref_findings(config)
-    referenced = {f.path for f in refs}
-    out = [f for f in out if not (f.kind == UNCLASSIFIED and f.path in referenced)]
-    seen = {f.path for f in out}
-    out += [f for f in refs if f.path not in seen]
+    referenced = {f.keys for f in refs}
+    out = [f for f in out if not (f.kind == UNCLASSIFIED and f.keys in referenced)]
+    seen = {f.keys for f in out}
+    out += [f for f in refs if f.keys not in seen]
     for path, spec in REQUIRED_VALUES.items():
         if path not in seen_required and spec.at_least:
             found = _at_least(path, None, spec, context, False)
@@ -1595,5 +1598,5 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         elif path not in seen_required:
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             out.append(Finding(dotted(path), REQUIRED,
-                               f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}"))
+                               f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}", path))
     return sorted(out)

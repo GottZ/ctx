@@ -402,7 +402,7 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
     config = hermes_api.read_config_plain(home)
     changed = False
     if prepared and name != "default":
-        config, changed, why = _as_prepared(name, home)
+        config, changed, why = _as_prepared(name, home, root)
         if why:
             return ProfileCheck(name, (why,))
     state = workspace.inspect(home)[0]
@@ -516,8 +516,8 @@ def effective_findings(config: Optional[dict[str, Any]], home: Optional[Path], r
                        unlocked: Iterable[str] = (), *, platform_plugins: Optional[Iterable[str]] = None,
                        toolsets_off: Optional[frozenset[str]] = frozenset()) -> tuple[allowed.Finding, ...]:
     """The allowlist's findings for ``config`` (plain data, as written) the way Hermes loads it for a routed turn
-    (:func:`hermes_api.effective_config`) that the file as written (``raw``) does not have, by path; the reason only,
-    never a value. ``unlocked``: the same operator's entries as for the file as written; ``toolsets_off``: what
+    (:func:`hermes_api.effective_config`) that the file as written (``raw``) does not have, by the path's keys; the reason
+    only, never a value. ``unlocked``: the same operator's entries as for the file as written; ``toolsets_off``: what
     ``agent.disabled_toolsets`` must name (:func:`toolsets_to_disable`; an administrator's overlay can replace the
     list). Nothing without Hermes (the plugin's own unit tests); a finding where Hermes is there and cannot
     answer."""
@@ -528,10 +528,10 @@ def effective_findings(config: Optional[dict[str, Any]], home: Optional[Path], r
         return (allowed.Finding("", allowed.LOCKED, "Hermes cannot say how it loads the profile's config.yaml (its "
                                 "managed overlay, its ${...} references): what a member's turn gets cannot be known"),)
     ctx = context(home, platform_plugins, toolsets_off=toolsets_off)
-    seen = {f.path for f in raw}
+    seen = {f.keys for f in raw}
     return tuple(allowed.Finding(f.path, f.kind, allowed.why(f.path, f.kind, keys=f.keys, platforms=ctx.platforms)
                                  + LOADED_NOTE, f.keys)
-                 for f in allowed.findings(loaded, context=ctx, unlocked=unlocked) if f.path not in seen)
+                 for f in allowed.findings(loaded, context=ctx, unlocked=unlocked) if f.keys not in seen)
 
 
 def env_categories(home: Optional[Path] = None) -> tuple[dict[str, str], dict[str, str]]:
@@ -580,26 +580,21 @@ def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding
     return tuple(sorted(found))
 
 
-def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
-    """``(plain config, whether preparing changes it, why it cannot be prepared)``, in memory only."""
-    from .desired import member_wish
-    from .reconcile import reconcile
+def _as_prepared(name: str, home: Path, root: Optional[Path]) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+    """``(plain config, whether preparing changes it, why it cannot be prepared)``, in memory only, as an apply prepares
+    the profile (:func:`dsp.managed.prepare.member`): from the plugin's saved record of it too, so the choice of a
+    profile and the apply decide about one document (#738)."""
+    from . import ledger, prepare
 
     try:
-        doc = hermes_api.read_config_raw(home)
-        plain = hermes_api.to_plain(doc)
-        problem = toolsets_off_form_problem(plain)
-        if problem:
-            raise ValueError(problem)
-        wish = member_wish(name, home, hermes_api.skill_names(home) or (), toolsets_to_disable(home, plain) or (),
-                           defaults_to_turn_off(home))
-        changes = reconcile(doc, {"lists": {}, "scalars": {}}, wish)
-        beyond = prepared_blocked(home, doc) if changes else []
-        if beyond:
-            raise ValueError("; ".join(beyond))
+        record = ledger.file_entry(ledger.load(hermes_api.plugin_data_dir(root)), name)
+        ready = prepare.member(name, home, record)
+    except ledger.LedgerError as exc:
+        return None, False, f"the plugin's record of what it wrote ({ledger.FILENAME}) {exc.reason}: no profile can be " \
+                            "prepared until it is restored"
     except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
         return None, False, f"config.yaml cannot be prepared: {exc}"
-    return hermes_api.to_plain(doc), bool(changes), None
+    return hermes_api.to_plain(ready.doc), bool(ready.changes), None
 
 
 def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False,

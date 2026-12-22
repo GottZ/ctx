@@ -218,18 +218,18 @@ def test_an_error_while_one_profile_is_prepared_fails_that_profile_and_the_run_g
     as Hermes' readers raise on a nested file) leaves that profile unprepared, and the run goes on to the default
     profile's removals. Red before: only ConfigNotWritable, ValueError and OSError were caught while preparing, and
     nothing around the look at the working directory: the run ended."""
-    from dsp.managed import apply as apply_mod
+    from dsp.managed import prepare
 
     _three_servers(world)
     home = world.home("members")
     if where == "prepare":
-        real = apply_mod._member_wish
+        real = prepare.member
 
-        def wish(profile, home_, doc, entry):
+        def member(profile, home_, record):
             if profile == "members":
                 raise RecursionError("maximum recursion depth exceeded")
-            return real(profile, home_, doc, entry)
-        monkeypatch.setattr(apply_mod, "_member_wish", wish)
+            return real(profile, home_, record)
+        monkeypatch.setattr(prepare, "member", member)
         words = "config.yaml cannot be prepared (RecursionError"
     else:
         real = workspace.inspect

@@ -49,14 +49,13 @@ from .. import __version__, hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
-from . import workspace
-from .desired import (PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, Desired, FileWish, Server, default_wish, is_own_route,
-                      member_wish, members_route_name, owner_wish, route_name, routes, scheme_parts)
+from . import prepare, workspace
+from .desired import (Desired, FileWish, Server, default_wish, is_own_route, members_route_name, owner_wish, route_name,
+                      routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
-                         defaults_to_turn_off, home_blocked, prepared_blocked, toolsets_off_form_problem,
-                         toolsets_to_disable)
+                         home_blocked)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -291,37 +290,6 @@ def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCh
     return problems
 
 
-def _member_wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
-    """The member profile's wish (``member_wish``) for its file as read (``doc``): its skills, and the toolsets
-    Hermes could give a member's Discord turn but the plugin's (``restricted.toolsets_to_disable``). Where Hermes
-    cannot say which those are, the entries the plugin wrote before stay (``entry``, the profile's ledger record), and
-    the check reports it. Raises ``ValueError`` for an ``agent.disabled_toolsets`` the plugin cannot add to."""
-    plain = hermes_api.to_plain(doc)
-    problem = toolsets_off_form_problem(plain)
-    if problem:
-        raise ValueError(problem)
-    off = toolsets_to_disable(home, plain)
-    if off is None:
-        off = frozenset(((entry.get("lists") or {}).get(TOOLSETS_OFF_KEY) or {}).get("added") or ())
-    return member_wish(profile, home, hermes_api.skill_names(home) or (), off, plugins_off(home, entry))
-
-
-def plugins_off(home: Path, entry: dict) -> frozenset[str]:
-    """The plugins the member profile's ``plugins.disabled`` gets (``member_wish``): those Hermes' default installer
-    put there that are no quiet platform plugin (``restricted.defaults_to_turn_off``), and those the plugin named there
-    before whose folder is still in the profile's plugins folder (a later Hermes catalog that no longer makes one a
-    default does not turn it on again here; turning a plugin off is never wrong in a member profile)."""
-    before = ((entry.get("lists") or {}).get(PLUGINS_OFF_KEY) or {}).get("added") or ()
-    kept = set()
-    for name in before:
-        try:
-            if isinstance(name, str) and (Path(home) / "plugins" / name).exists():
-                kept.add(name)
-        except (OSError, ValueError):
-            kept.add(name)           # cannot be looked at: stays turned off
-    return defaults_to_turn_off(home) | frozenset(kept)
-
-
 def configuration_lock(root: Optional[Path] = None):
     """The plugin's configuration lock (threads and processes): held by every run that writes Hermes'
     configuration or the ledger, and by the settings writer. Not reentrant."""
@@ -461,16 +429,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 continue
             try:
                 path_exists = hermes_api.config_path(home).is_file()
-                doc = hermes_api.read_config_raw(home)
-                entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
-                wish = _member_wish(profile, home, doc, entry) if is_member else owner_wishes[profile]
-                changes = reconcile(doc, entry, wish)
-                if is_member and changes:
-                    # the look the checks take of the home, on the file as it would be written: what the plugin adds must
-                    # not push it over a bound of that look, or the profile fails every check from then on
-                    beyond = prepared_blocked(home, doc)
-                    if beyond:
-                        raise ValueError("; ".join(beyond))
+                if is_member:
+                    ready = prepare.member(profile, home, ledger_mod.file_entry(work, profile))
+                    doc, entry, wish, changes = ready.doc, ready.entry, ready.wish, ready.changes
+                else:
+                    doc = hermes_api.read_config_raw(home)
+                    entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
+                    wish = owner_wishes[profile]
+                    changes = reconcile(doc, entry, wish)
             except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
                 # docpath.Conflict is a ValueError; anything else (a failure of Hermes' reader or resolver) is named
                 why = (f"config.yaml cannot be prepared: {hermes_api.shown(exc)}"

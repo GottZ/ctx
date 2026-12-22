@@ -1277,6 +1277,28 @@ def test_a_key_that_holds_a_dot_has_a_path_of_its_own_and_is_not_offered_as_the_
     assert len({f.path for f in both}) == 2, both
 
 
+def test_a_reference_hides_no_finding_of_another_key_whose_path_reads_alike():
+    """A key that holds a quotation mark can get the text of one that holds a dot (the review of #793): ``'"a'`` with
+    ``'b"'`` in it and ``a.b`` are both ``approvals."a.b"``. The rule that a ``${...}`` reference's locked finding stands
+    for the unclassified one of the same key compared that text, and the other key's finding was not shown until the
+    reference was gone. Red on 4.2.8: one finding."""
+    config = base(approvals={"a.b": 1, '"a': {'b"': "${X}"}})
+    found = [f for f in findings(config, context=CTX) if f.path == 'approvals."a.b"']
+    assert sorted((f.kind, f.keys) for f in found) == [(LOCKED, ("approvals", '"a', 'b"')),
+                                                       (UNCLASSIFIED, ("approvals", "a.b"))], found
+
+
+def test_every_finding_of_a_configuration_carries_its_keys():
+    """What compares findings compares their keys: each finding has them, also one for a value the plugin writes that is
+    missing or another, and their text is the finding's path."""
+    config = base(terminal={"cwd": "/elsewhere"}, cron={"x": 1}, hooks={"a": "b"}, approvals={"a.b": "${X}"},
+                  agent={"disabled_toolsets": "text"}, stt="", gateway={"x": {"y": 1}})
+    config["memory"].pop("memory_enabled")
+    found = findings(config, context=Context(workspace=WS, toolsets_off=frozenset({"terminal"})))
+    assert {f.kind for f in found} == {LOCKED, REQUIRED, UNCLASSIFIED} and len(found) >= 8, found
+    assert [f for f in found if not f.keys or allowed.dotted(f.keys) != f.path] == []
+
+
 @pytest.mark.parametrize("key", ["", "*", " x", "x "], ids=repr)
 def test_no_entry_can_name_a_blank_starred_or_padded_key_either(key):
     found = findings(base(approvals={key: 1}), context=CTX)
