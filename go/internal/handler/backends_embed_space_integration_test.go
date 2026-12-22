@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -90,8 +91,8 @@ func TestBackendEmbedSpace(t *testing.T) {
 	qp, dp := "Q> ", ""
 	reproved := map[string]any{"embed_equivalence_verified": true, "embed_equivalence_proof": map[string]any{
 		"ref_model": emcToModel, "model": "alias-of-new", "min_cosine": 0.999, "reference": "x", "samples": 6, "checked_at": "2026-12-16T00:00:00Z",
-		"ref_prefixes": prefixDigest(backends.EmbedProfile{QueryPrefix: &qp, DocumentPrefix: &dp}),
-		"prefixes":     prefixDigest(backends.EmbedProfile{})}}
+		"ref_prefixes": embedmigration.PrefixDigest(backends.EmbedProfile{QueryPrefix: &qp, DocumentPrefix: &dp}),
+		"prefixes":     embedmigration.PrefixDigest(backends.EmbedProfile{})}}
 	code, m := createRow("unregistered-alias", "alias-of-new", map[string]any{"metadata": reproved})
 	warns, _ := m["warnings"].([]any)
 	if code != http.StatusOK || len(warns) == 0 || !strings.Contains(toJSON(warns), "built-in prefixes") {

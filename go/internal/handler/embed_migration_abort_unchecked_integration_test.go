@@ -180,7 +180,7 @@ func TestAbortClearsTheVectorOfAWriteBesideTheFirstCreate(t *testing.T) {
 		}
 	}
 	exec(`UPDATE context_backends SET model_map = '[]' WHERE name = 'tenant-embed'`)
-	if m := again(); m["status"] != "aborted" || m["unchecked_cleared"] != nil || !strings.Contains(toJSON(m["warnings"]), "abort the same migration again") || label(tenant) != tenantModel {
+	if m := again(); m["status"] != "aborted" || m["unchecked_cleared"] != nil || !strings.Contains(toJSON(m["warnings"]), "failed at its first look") || !strings.Contains(toJSON(m["warnings"]), "abort the same migration again") || label(tenant) != tenantModel {
 		t.Errorf("a look that fails: %v, want aborted with a warning that names the way", m)
 	}
 	// Once the tenant's embed row is switched off, its model is another one's

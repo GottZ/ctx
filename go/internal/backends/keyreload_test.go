@@ -30,6 +30,7 @@ import (
 type keyRows struct {
 	names []string
 	host  map[string]string // of a row that moved; "http://<name>" for the others
+	ref   map[string]string // of a row that names another secret now
 	reads atomic.Int64
 	hold  func(ctx context.Context) error
 }
@@ -53,6 +54,9 @@ func (q *keyRows) Query(ctx context.Context, sql string, _ ...any) (pgx.Rows, er
 			host := "http://" + n
 			if h, ok := q.host[n]; ok {
 				host = h
+			}
+			if r, ok := q.ref[n]; ok {
+				ref = &r
 			}
 			rows.AddRow(n, n, host, "openai", ProviderGeneric, ref, string(TrustFull), LocalityLAN,
 				[]string{RoleChat}, []byte(`{"chat":"m"}`), []byte(`{}`), nil, 100-i, true, []byte(`{}`), []byte(`{}`), []byte(`{}`), []byte(`{}`), GlobalScope)
@@ -313,7 +317,7 @@ func TestALossAfterTheKeyReloadIsNotBookedOnIt(t *testing.T) {
 func TestAKeyReloadTakesNoOtherRowsKey(t *testing.T) {
 	const absent = "absent"
 	noAnswer, noKey := map[string]bool{}, map[string]bool{absent: true}
-	q := &keyRows{names: []string{"mine", "theirs", "moved", absent}}
+	q := &keyRows{names: []string{"mine", "theirs", "moved", "renamed", absent}}
 	p := NewPool(q, func(_ context.Context, name, _, _ string) (string, error) {
 		switch {
 		case noKey[name]:
@@ -334,8 +338,11 @@ func TestAKeyReloadTakesNoOtherRowsKey(t *testing.T) {
 		return m
 	}
 	mine := byName()["mine"]
-	noAnswer["theirs"], noAnswer["moved"], noAnswer[absent], noKey[absent] = true, true, true, false
-	q.host = map[string]string{"moved": "http://elsewhere"}
+	for _, n := range []string{"theirs", "moved", "another secret", absent} {
+		noAnswer[n] = true
+	}
+	noKey[absent] = false
+	q.host, q.ref = map[string]string{"moved": "http://elsewhere"}, map[string]string{"renamed": "another secret"}
 	refuse(p, &mine)
 	keyReloadsDone(t, p)
 
@@ -346,8 +353,10 @@ func TestAKeyReloadTakesNoOtherRowsKey(t *testing.T) {
 	if b := rows[absent]; !b.KeyAbsent {
 		t.Error("a row known to have no key reads as one whose lookup got no answer")
 	}
-	if b := rows["moved"]; b.APIKey != "" || b.KeyAbsent {
-		t.Errorf("a row on another host: key %t, absent %t — want none: the key was looked up for the host before", b.APIKey != "", b.KeyAbsent)
+	for _, n := range []string{"moved", "renamed"} {
+		if b := rows[n]; b.APIKey != "" || b.KeyAbsent {
+			t.Errorf("the %s row: key %t, absent %t — want none: the key it had was looked up for another host or ref", n, b.APIKey != "", b.KeyAbsent)
+		}
 	}
 	if st := statusOf(t, p, "theirs"); st.EffectiveState != "active" || len(st.Hints) != 0 || st.KeyReloads != 0 {
 		t.Errorf("status of the other row %+v, want it untouched", st)
@@ -388,6 +397,66 @@ func TestAWritesReloadKeepsNoUnconfirmedKey(t *testing.T) {
 	keyReloadsDone(t, p)
 	if got := q.reads.Load() - n; got != 1 || p.Snapshot()[0].KeyUnresolved() {
 		t.Errorf("%d reloads after the refusal, key missing %t — want one that brings it", got, p.Snapshot()[0].KeyUnresolved())
+	}
+}
+
+// A write's reload that gets no answer for a row ends the pause the row's
+// reloads in vain left: the write may be the one that brought its secret. The
+// answer that there is none keeps it.
+func TestAWritesReloadWithoutAnAnswerEndsThePause(t *testing.T) {
+	p, q, _ := keyPool(t, []string{"cloud"}, "cloud")
+	refuse(p, &chainOf(t, p)[0])
+	keyReloadsDone(t, p) // in vain
+	if !chainOf(t, p)[0].Route.Cooled {
+		t.Fatal("fixture: the row does not wait after a reload in vain")
+	}
+	if err := p.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	n := q.reads.Load()
+	b := chainOf(t, p)[0]
+	if b.Route.Cooled {
+		t.Error("the row still waits after a write's reload that got no answer")
+	}
+	refuse(p, &b)
+	keyReloadsDone(t, p)
+	if got := q.reads.Load() - n; got != 1 {
+		t.Errorf("%d reloads for the first refusal after the write, want 1", got)
+	}
+
+	p.secrets = func(context.Context, string, string, string) (string, error) { return "", ErrNoKey }
+	if err := p.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !chainOf(t, p)[0].Route.Cooled {
+		t.Error("the answer that there is no key ended the row's pause")
+	}
+}
+
+// A key reload that fails books nothing where another reload published
+// meanwhile: that one looked for the keys, and what it could not find is not
+// a reload in vain of this one.
+func TestAFailedKeyReloadBooksNoRowsOfAnother(t *testing.T) {
+	p, q, s := keyPool(t, []string{"cloud", "later"}, "cloud")
+	q.hold = func(ctx context.Context) error {
+		q.hold = nil
+		s.set("later", true)
+		snap := *p.snap.Load()
+		snap.backends = slices.Clone(snap.backends)
+		snap.backends[1].APIKey = ""
+		p.publish(&snap, false)
+		return errors.New("the database refuses")
+	}
+	p.runKeyReload("cloud", "cloud", time.Minute)
+	n := q.reads.Load()
+	for _, b := range chainOf(t, p) {
+		if b.Name == "later" {
+			refuse(p, &b)
+		}
+	}
+	keyReloadsDone(t, p)
+	if got := q.reads.Load() - n; got != 1 {
+		t.Errorf("%d reloads for the first refusal of the row the other reload lost, want 1", got)
 	}
 }
 

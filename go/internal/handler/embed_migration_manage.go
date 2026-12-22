@@ -29,6 +29,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/events"
 	"github.com/jackc/pgx/v5"
@@ -628,14 +630,20 @@ func (h *ManageHandler) loadMigrationStatus(w http.ResponseWriter, r *http.Reque
 // CURRENT status (allowed from pending/running/paused/verifying). abort_reason is
 // mandatory (WithAbortReason → ErrReasonRequired when empty, surfaced verbatim).
 // After the abort of the store's first migration it clears the vectors of
-// another registered model that a write beside the create left in the serving
-// column (embedmigration.ClearUncheckedVectors); the answer counts them as
-// unchecked_cleared, and a failure of that step is a warning: the migration
-// is aborted either way. An aborted migration named by its id repeats the
-// step alone — the reason is not written again —: the way to it after a
-// failure, after a client that gave up (the step ends with the request, as
-// the same scan of the create does), or after a write that was still open the
-// first time.
+// another space than from_model's that a write beside the create left in the
+// serving column (embedmigration.ClearUncheckedVectors); the answer counts
+// them as unchecked_cleared, per model in unchecked_cleared_models, and those
+// it did not get to as unchecked_left with a warning, as a failure of the step
+// is one: the migration is aborted either way. An aborted migration named by
+// its id repeats the step alone — the reason is not written again — and goes
+// on where the last one stopped.
+//
+// The step runs to its end whatever the client does, as a confirmed purge
+// does, and its answer goes out through the keepalive (query_keepalive.go):
+// http.Server's WriteTimeout (120 s) is fixed when the request was read, a
+// reverse proxy gives up on a silent answer sooner, and a column with vectors
+// of two models at the target scale takes minutes. The keepalive bytes commit
+// a 200 after its first interval, which is this answer's status from here on.
 func (h *ManageHandler) handleEmbedMigrationAbort(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
 	d := parseEmbedMigrationData(req)
@@ -659,18 +667,50 @@ func (h *ManageHandler) handleEmbedMigrationAbort(w http.ResponseWriter, r *http
 			return
 		}
 	}
+	ka := armQueryKeepalive(ctx, w, true)
+	defer ka.close()
 	resp := map[string]any{"success": true, "id": id, "status": string(embedmigration.StatusAborted)}
-	cleared, err := embedmigration.ClearUncheckedVectors(ctx, h.pool, id)
-	if err != nil {
-		logRequestError(ctx, "manage: embed-migration-abort: the vectors a write beside the create may have left were not looked for", "migration_id", id, "error", err)
-		resp["warnings"] = []string{"the migration is aborted; the look for vectors of another model that a write beside its create may have left in the serving column failed (the server log has the error) — " +
-			"repeat it: abort the same migration again by its id (" + id + ")"}
+	u, err := embedmigration.ClearUncheckedVectors(context.WithoutCancel(ctx), h.pool, id, h.abortSlice(ctx))
+	if n := u.Total(); n > 0 {
+		slog.Warn("manage: embed-migration-abort: vectors of another model than from_model cleared, their blocks are embedded again",
+			"migration_id", id, "count", n, "models", u.Cleared, "left", u.Left)
+		resp["unchecked_cleared"], resp["unchecked_cleared_models"] = n, u.Cleared
 	}
-	if cleared > 0 {
-		slog.Warn("manage: embed-migration-abort: vectors of another model than from_model cleared, their blocks are embedded again", "migration_id", id, "count", cleared)
-		resp["unchecked_cleared"] = cleared
+	if u.Left > 0 {
+		resp["unchecked_left"] = u.Left
 	}
-	writeJSON(w, http.StatusOK, resp)
+	repeat := " — repeat it: abort the same migration again by its id (" + id + ")"
+	switch {
+	case err != nil:
+		how := "failed at its first look"
+		if u.Found > 0 {
+			how = fmt.Sprintf("failed after %d of %d", u.Total(), u.Found)
+		}
+		logRequestError(ctx, "manage: embed-migration-abort: the vectors a write beside the create may have left were not all looked for", "migration_id", id,
+			"cleared", u.Total(), "found", u.Found, "error", err)
+		resp["warnings"] = []string{"the migration is aborted; the step after it, which clears vectors of another model than from_model from the serving column, " +
+			how + " (the server log has the error)" + repeat}
+	case u.Left > 0:
+		resp["warnings"] = []string{fmt.Sprintf("the migration is aborted; %d vector(s) of another model than from_model are still in the serving column: another write held their blocks, or wrote them meanwhile", u.Left) + repeat}
+	}
+	writeJSON(ka, http.StatusOK, resp)
+}
+
+// abortSlice is the number of blocks one transaction of the abort's clearing
+// takes: the default of the migration's own bound for the blocks of one step
+// (embed_migration.batch_per_cycle), or the setting where it is lower. A
+// higher setting lets the embed calls of one cycle go on for longer; here it
+// would only hold the backend writes back for longer, and the create, the swap
+// and the register give up on that lock after 5 s: a cleared block costs a
+// millisecond or more, as every index of the table takes the new row version.
+func (h *ManageHandler) abortSlice(ctx context.Context) int {
+	n := config.Defaults().EmbedMigration.BatchPerCycle
+	if h.cfg != nil {
+		if set := h.cfg.SnapshotForTenant(ctx, backends.GlobalScope).EmbedMigration.BatchPerCycle; set > 0 {
+			n = min(n, set)
+		}
+	}
+	return n
 }
 
 // handleEmbedMigrationConfirm runs the cutover (events.ConfirmEmbedMigration) and

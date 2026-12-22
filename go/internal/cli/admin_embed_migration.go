@@ -12,8 +12,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -723,11 +725,14 @@ func renderConfirmTable(resp []byte) error {
 }
 
 // renderAbort is the terminal view of embed-migration-abort: what the abort of
-// the store's first migration cleared (issue #653), and its warnings.
+// the store's first migration cleared (issue #653), per model, what it did
+// not get to, and its warnings.
 func renderAbort(resp []byte) error {
 	var r struct {
-		UncheckedCleared int64    `json:"unchecked_cleared"`
-		Warnings         []string `json:"warnings"`
+		UncheckedCleared int64            `json:"unchecked_cleared"`
+		ClearedModels    map[string]int64 `json:"unchecked_cleared_models"`
+		UncheckedLeft    int64            `json:"unchecked_left"`
+		Warnings         []string         `json:"warnings"`
 	}
 	if err := json.Unmarshal(resp, &r); err != nil {
 		PrintJSON(resp)
@@ -736,6 +741,12 @@ func renderAbort(resp []byte) error {
 	fmt.Println("abort: ok")
 	if r.UncheckedCleared > 0 {
 		fmt.Printf("unchecked_cleared: %d (vectors of another model than from_model; the backfill embeds their blocks again)\n", r.UncheckedCleared)
+		for _, model := range slices.Sorted(maps.Keys(r.ClearedModels)) {
+			fmt.Printf("  %s: %d\n", sanitizeTerminal(model), r.ClearedModels[model])
+		}
+	}
+	if r.UncheckedLeft > 0 {
+		fmt.Printf("unchecked_left: %d\n", r.UncheckedLeft)
 	}
 	for _, warning := range r.Warnings {
 		fmt.Printf("warning: %s\n", sanitizeTerminal(warning))
@@ -762,6 +773,11 @@ func embedMigrationReasonCmd(getClient func() (*Client, error), action, short st
 			}
 			if id != "" {
 				body["id"] = id
+			}
+			if action == "abort" {
+				// The abort of a store's first migration may clear vectors
+				// for minutes, and runs to its end without its client.
+				c = c.withTimeout(purgeCallBudget)
 			}
 			resp, _, err := c.Do(http.MethodPost, "/api/manage", body)
 			if err != nil {

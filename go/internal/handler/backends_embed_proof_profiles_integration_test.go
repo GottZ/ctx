@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -67,10 +68,10 @@ func TestEmbedProofRecordsPrefixDigests(t *testing.T) {
 	q, d := "Query: ", ""
 	reg := backends.EmbedProfiles{"m-cand": {QueryPrefix: &q, DocumentPrefix: &d}}
 	cand := backends.Backend{Model: "m-cand", EmbedProfiles: reg}
-	if got, want := prefixDigestOf(&ref, ref.Model), prefixDigest(backends.EmbedProfile{}); got != want {
+	if got, want := prefixDigestOf(&ref, ref.Model), embedmigration.PrefixDigest(backends.EmbedProfile{}); got != want {
 		t.Errorf("unregistered reference digest = %s, want the built-in pair's %s", got, want)
 	}
-	if prefixDigestOf(&cand, cand.Model) == prefixDigest(backends.EmbedProfile{}) {
+	if prefixDigestOf(&cand, cand.Model) == embedmigration.PrefixDigest(backends.EmbedProfile{}) {
 		t.Error("a model with prefixes of its own has the built-in pair's digest")
 	}
 }

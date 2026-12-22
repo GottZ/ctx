@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -37,11 +38,12 @@ const (
 // plaintextModelKey reports whether row b, stored in rowScope, would carry a
 // ctx model key without TLS: base_url scheme http and api_key_ref resolving —
 // in the scopes the pool resolver uses for the row (store.BackendSecretScopes,
-// first scope that resolves wins) — to a value modelkey.HasPrefix accepts
+// store.ResolveBackendSecret) — to a value modelkey.HasPrefix accepts
 // (the prefix after invisible characters, well-formed or not). A ref that
 // resolves nowhere, or no loaded sealbox, is no plaintext key: the pool could
 // not send it either, and checkBackendSecretRef stays the truth for
-// existence. Only a failed scope lookup is an error.
+// existence. A scope lookup or a read of the secret that the database refused
+// is an error.
 func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backend, rowScope string) (bool, error) {
 	if strings.TrimSpace(b.APIKeyRef) == "" {
 		return false, nil
@@ -58,7 +60,10 @@ func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backe
 		return false, err
 	}
 	plaintext, _, err := store.ResolveBackendSecret(ctx, h.pool, box, b.APIKeyRef, scopes)
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrSecretNotRead):
+		return false, err // no answer: the pool may read the key later, and send it
+	case err != nil:
 		return false, nil //nolint:nilerr // no key the pool could send
 	}
 	isKey := plaintextModelKeyValue(b.Host, plaintext)

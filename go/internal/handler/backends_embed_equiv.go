@@ -14,6 +14,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -137,7 +138,7 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 				"reference": ref.Name,
 				"ref_model": ref.Model,
 				"model":     cand.Model,
-				// The prefixes both sides were probed under (provenEquivalentTo).
+				// The prefixes both sides were probed under (embedmigration.ProvenEquivalentTo).
 				"ref_prefixes": prefixDigestOf(ref, ref.Model),
 				"prefixes":     prefixDigestOf(cand, cand.Model),
 				"min_cosine":   minCos,
@@ -285,10 +286,10 @@ func embedModelOf(b *backends.Backend) string {
 	return embedModelFor(b, backends.RoleEmbed)
 }
 
-// prefixDigestOf is prefixDigest of model's register row in b's snapshot.
+// prefixDigestOf is embedmigration.PrefixDigest of model's register row in b's snapshot.
 func prefixDigestOf(b *backends.Backend, model string) string {
 	prof, _ := b.EmbedProfile(model)
-	return prefixDigest(prof)
+	return embedmigration.PrefixDigest(prof)
 }
 
 // embedModelFor resolves the model a call under one embed role would use on b

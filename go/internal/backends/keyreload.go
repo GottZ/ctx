@@ -36,7 +36,8 @@ const HintKeyUnresolved = "key_unresolved"
 // WithoutKeyState is s for a caller that may see the row but not write it (a
 // tenant at a _global row): the refusal reads auth, as that of a key the
 // backend refuses, and neither the hint nor the count says that the row's
-// api_key_ref did not resolve. That is its owner's to know.
+// api_key_ref did not resolve. That is its owner's to know. The cooldown stays
+// the real one, which is shorter than that of auth.
 func (s BackendStatus) WithoutKeyState() BackendStatus {
 	if s.LastErrorClass == ClassKeyUnresolved.String() {
 		s.LastErrorClass = ClassAuth.String()
@@ -98,6 +99,7 @@ func (p *Pool) startKeyReload(b *Backend) {
 // too — is booked (bookMissingKeys) in the step that publishes the snapshot:
 // what another reload publishes after it is not in its books.
 func (p *Pool) runKeyReload(id, name string, bound time.Duration) {
+	started := p.snap.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	err := p.reload(ctx, true)
 	cancel()
@@ -105,19 +107,22 @@ func (p *Pool) runKeyReload(id, name string, bound time.Duration) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	p.keyReloading = false
-	if err != nil {
-		p.bookMissingKeys(p.snap.Load().backends) // nothing published: the rows as they stand
+	if err != nil && p.snap.Load() == started {
+		// Nothing published. Where another reload did meanwhile, that one
+		// looked for the keys, and its rows are not this one's to book.
+		p.bookMissingKeys(started.backends)
 	}
 	b, ok := p.rowByID(id)
+	window := max(0, time.Until(p.healthOf(id).keyRetryAt)).Round(time.Second)
 	switch {
 	case !ok || !b.KeyUnresolved():
 		slog.Info("backends: the pool reload for a missing key ended, the row no longer lacks it", "backend", name)
 	case err != nil:
 		slog.Warn("backends: the pool reload for a missing key failed — the previous snapshot stays, a refusal after the window starts the next one",
-			"backend", name, "window", sitOutFor(p.healthOf(id).keyTries), "error", err)
+			"backend", name, "window", window, "error", err)
 	default:
 		slog.Warn("backends: the pool reload for a missing key did not bring it — a refusal after the window starts the next one",
-			"backend", name, "window", sitOutFor(p.healthOf(id).keyTries))
+			"backend", name, "window", window)
 	}
 }
 
@@ -159,7 +164,9 @@ func keyCooldown(h *healthState, now time.Time) time.Time {
 // that has its key now (or names none) starts over — no attempts in vain on
 // its books, and a cooldown it got for the missing key (keyCooled) ends with
 // its streak: they were about the key, not about the row. forKey is reload's:
-// the rows without their key are booked.
+// the rows without their key are booked. After any other reload a row whose
+// lookup got no answer starts over too, and is asked again at once: something
+// was written, maybe its secret, and only this lookup did not see it.
 func (p *Pool) publish(s *snapshot, forKey bool) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
@@ -170,7 +177,7 @@ func (p *Pool) publish(s *snapshot, forKey bool) {
 	rows := s.backends
 	for i := range rows {
 		h, ok := p.health[rows[i].ID]
-		if !ok || rows[i].KeyUnresolved() {
+		if !ok || (rows[i].KeyUnresolved() && (forKey || rows[i].KeyAbsent)) {
 			continue
 		}
 		h.keyTries, h.keyRetryAt = 0, time.Time{}
