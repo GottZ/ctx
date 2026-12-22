@@ -59,6 +59,10 @@ type pendingBlock struct {
 	// exact is set by prepareChecks: the block's candidate circle is small
 	// enough to be checked exactly (candidateCircle.exact, issue #381).
 	exact bool
+	// secondBudget is set by prepareChecks: the budget of the second
+	// candidate source of a check through the index (secondsource.go, issue
+	// #783), 0 for none. A block checked exactly does not read it.
+	secondBudget int
 	// llmVerdict is set by prepareChecks from Search.LLMVerdict: the check
 	// runs with no duplicate threshold (verdictNoArchive), so a match at or
 	// above the review threshold is needs_review and waits for the verdict
@@ -731,6 +735,9 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	sameScopeOnly := set.GuardSameScopeOnly(block.typeName)
 	mode := set.GuardMode(block.typeName)
 	result, err := checkBlockOf(ctx, tx, blockID, dup, review, set.GuardCandidateTypes(), sameScopeOnly, block.exact, set.GuardServingLabels())
+	if err == nil && !block.exact {
+		result, err = checkSecondSource(ctx, tx, result, set.GuardCandidateTypes(), sameScopeOnly, set.GuardServingLabels(), block.secondBudget)
+	}
 	if err != nil {
 		slog.Error("guard: check block failed", "block_id", blockID, "error", err)
 		rollbackToSavepoint(ctx, tx, sp)
@@ -1044,30 +1051,6 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 // guardCheckSourceExactModel exactly. nil runs the five parameter statements
 // of before.
 func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool, labels []string) (*GuardResult, error) {
-	var (
-		decision      string
-		topSimilarity float64
-		matchedID     *string
-		matchedTitle  *string
-		matchedScope  *string
-		isCrossScope  bool
-	)
-
-	// supersedesPair rides on the same statement (issue #197): a match that is
-	// the other end of a PINNED supersedes link with the checked block — a
-	// writer's declaration, or a dream guess an operator confirmed — is not a
-	// duplicate finding. A correction and its predecessor are near-identical
-	// by construction, and the guard alone cannot tell which of the two
-	// stands: it archived the NEWER statement against the older one. The link
-	// tells it. Both directions, two primary-key probes; a dream guess
-	// (unpinned) changes nothing here. The check stays top-1: the pair is
-	// recorded clean, and a second, unrelated near-duplicate behind the
-	// predecessor is not looked for. Since migration 201 a block another
-	// block supersedes is no candidate, except for the block that supersedes
-	// it (guardNotSupersededSQL): the checked block still meets its own
-	// predecessor here, and the pair rule still decides it — through a pinned
-	// link also when another block supersedes the predecessor as well.
-	var supersedesPair bool
 	stmt := guardCheckExactSQL
 	if labels != nil {
 		stmt = guardCheckExactModelSQL
@@ -1085,8 +1068,7 @@ func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDupli
 	if labels != nil {
 		args = append(args, labels)
 	}
-	err := tx.QueryRow(ctx, stmt, args...).
-		Scan(&decision, &topSimilarity, &matchedID, &matchedTitle, &matchedScope, &isCrossScope, &supersedesPair)
+	result, err := scanCheck(tx.QueryRow(ctx, stmt, args...), blockID, thresholdDuplicate, thresholdReview)
 	if err != nil {
 		return nil, fmt.Errorf("guard: ctx_guard_check: %w", err)
 	}
@@ -1095,21 +1077,35 @@ func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDupli
 			return nil, fmt.Errorf("guard: index plan end: %w", err)
 		}
 	}
-	if supersedesPair {
-		decision = "clean"
-	}
+	return result, nil
+}
 
-	return &GuardResult{
-		BlockID:            blockID,
-		Decision:           decision,
-		Similarity:         topSimilarity,
-		MatchedID:          matchedID,
-		MatchedTitle:       matchedTitle,
-		IsCrossScope:       isCrossScope,
-		ThresholdDuplicate: thresholdDuplicate,
-		ThresholdReview:    thresholdReview,
-		SupersedesPair:     supersedesPair,
-	}, nil
+// scanCheck reads the answer of a guardCheckSQL statement about blockID.
+//
+// supersedesPair rides on the same statement (issue #197): a match that is
+// the other end of a PINNED supersedes link with the checked block — a
+// writer's declaration, or a dream guess an operator confirmed — is not a
+// duplicate finding. A correction and its predecessor are near-identical
+// by construction, and the guard alone cannot tell which of the two
+// stands: it archived the NEWER statement against the older one. The link
+// tells it. Both directions, two primary-key probes; a dream guess
+// (unpinned) changes nothing here. The check stays top-1: the pair is
+// recorded clean, and a second, unrelated near-duplicate behind the
+// predecessor is not looked for. Since migration 201 a block another
+// block supersedes is no candidate, except for the block that supersedes
+// it (guardNotSupersededSQL): the checked block still meets its own
+// predecessor here, and the pair rule still decides it — through a pinned
+// link also when another block supersedes the predecessor as well.
+func scanCheck(row pgx.Row, blockID string, thresholdDuplicate, thresholdReview float64) (*GuardResult, error) {
+	r := &GuardResult{BlockID: blockID, ThresholdDuplicate: thresholdDuplicate, ThresholdReview: thresholdReview}
+	var matchedScope *string
+	if err := row.Scan(&r.Decision, &r.Similarity, &r.MatchedID, &r.MatchedTitle, &matchedScope, &r.IsCrossScope, &r.SupersedesPair); err != nil {
+		return nil, err
+	}
+	if r.SupersedesPair {
+		r.Decision = "clean"
+	}
+	return r, nil
 }
 
 // FlaggedSQL returns the derived table every reader of the review queue's age

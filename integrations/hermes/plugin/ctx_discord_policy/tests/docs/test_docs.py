@@ -191,14 +191,18 @@ def test_readme_names_the_reads_outside_the_published_api():
                    "`hermes_cli.left_core_migration.feature_in_use`",
                "from hermes_cli.left_core_migration import retired_platform_keys":
                    "`hermes_cli.left_core_migration.retired_platform_keys`",
-               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`"}
+               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`",
+               "from hermes_cli.fallback_config import get_fallback_chain":
+                   "`hermes_cli.fallback_config.get_fallback_chain`",
+               "from hermes_cli.runtime_provider_custom import named_custom_provider_config_path":
+                   "`hermes_cli.runtime_provider_custom.named_custom_provider_config_path`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
     assert "`hermes_cli.config_backups.list_config_backups`" in section
     assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
-    # the count the README gives is the number of names (the install contract test pins the same eighteen)
-    assert "Eighteen names outside Hermes' published plugin API" in section
+    # the count the README gives is the number of names (the install contract test pins the same twenty)
+    assert "Twenty names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -265,9 +269,11 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     texts = {
         "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.6": _readme_section("Upgrading from 4.2.6"),
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.7": changelog[changelog.index("## 4.2.7"):changelog.index("\n## ", changelog.index("## 4.2.7"))],
         "CHANGELOG 4.2.6": changelog[changelog.index("## 4.2.6"):changelog.index("\n## ", changelog.index("## 4.2.6"))],
         "CHANGELOG 4.2.5": changelog[changelog.index("## 4.2.5"):changelog.index("\n## ", changelog.index("## 4.2.5"))],
         "CHANGELOG 4.2.4": changelog[changelog.index("## 4.2.4"):changelog.index("\n## ", changelog.index("## 4.2.4"))],

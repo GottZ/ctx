@@ -79,7 +79,9 @@ def test_an_update_the_gateway_reloads_wires_the_new_platform_handler_from_1_0_4
     says."""
     home = tmp_path / "rewire-home"
     home.mkdir()
-    env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": str(hermes.src)}
+    # no bytecode cache: version 2 is a file of the same size written within the same timestamp, which a cached version 1
+    # would answer for (Python compares size and time)
+    env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": str(hermes.src), "PYTHONDONTWRITEBYTECODE": "1"}
     done = subprocess.run([sys.executable, "-c", _PROBE], env=env, capture_output=True, text=True, timeout=300,
                           check=False)
     assert done.returncode == 0, done.stderr[-2000:]
