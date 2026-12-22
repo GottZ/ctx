@@ -1010,6 +1010,74 @@ jobs:
           path: go/coverage-integration.out
           retention-days: 7
 
+  # ─── Nightly: miss rate of the guard's vector search (#783, not required) ────
+  # A graph search misses a neighbour now and then, and the graph is random:
+  # the claim "it finds the duplicate" failed pull requests that had nothing
+  # to do with it (9 of 520 runs of TestIJRecallFilteredANN). It is a rate
+  # here: TestGuardIndexMissRate grows CTX_GUARD_MISS_RATE_GRAPHS fresh graphs
+  # and fails when more of them miss the duplicate than the baseline in the
+  # test explains (docs/development.md). Schedule and dispatch only: a nightly
+  # job is never a required check; a red one reaches the maintainers through
+  # nightly-report below.
+  # Budget: 240 graphs took 670 s and 852 s on this runner with four side by
+  # side (runs 50940602379 and 50948266927, 2026-12-22). The package budget is
+  # twice the slower one, the job cap above it.
+  guard-index-miss-rate:
+    name: Guard index miss rate (nightly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "false"
+      TESTCONTAINERS_PULL_POLICY: "default"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go/go.sum
+
+      # The image of integration-tests, from the same cache entry.
+      - name: Cache testcontainers Docker image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/docker-images
+          key: docker-testcontainers-${{ runner.os }}-${{ env.TESTDB_IMAGE_DIGEST }}
+
+      - name: Load or pull testcontainers Docker image
+        run: |
+          tar=~/.cache/docker-images/testdb.tar
+          if [ -f "$tar" ]; then
+            docker load -i "$tar"
+          else
+            pinned="${TESTDB_IMAGE%%:*}@$TESTDB_IMAGE_DIGEST"
+            docker pull "$pinned"
+            docker tag "$pinned" "$TESTDB_IMAGE"
+            mkdir -p ~/.cache/docker-images
+            docker save "$TESTDB_IMAGE" -o "$tar"
+          fi
+
+      - name: Grow the graphs and compare the rate
+        working-directory: go
+        env:
+          CTX_GUARD_MISS_RATE_GRAPHS: "240"
+          CTX_GUARD_MISS_RATE_WORKERS: "4"
+        run: |
+          set -o pipefail
+          go test -tags=integration -count=1 -v -timeout=30m -run '^TestGuardIndexMissRate$' ./internal/guard/ 2>&1 | tee "$RUNNER_TEMP/miss-rate.log"
+
+      - name: The rate in the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          rate=$(grep -ho 'guard index miss rate at window .*' "$RUNNER_TEMP/miss-rate.log" || true)
+          echo "${rate:-no rate measured}" >> "$GITHUB_STEP_SUMMARY"
+
   # ─── Nightly: Integration tests on the production image (#514, not required) ─
   # integration-tests runs every suite on the CI image,
   # TESTDB_IMAGE; a deployment runs pgvector-timescaledb:pg18,
@@ -1202,6 +1270,7 @@ jobs:
       - cross-compile
       - windows-unit-tests
       - integration-tests
+      - guard-index-miss-rate
       - integration-production-image-shards
       - integration-production-image
       - build

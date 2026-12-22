@@ -179,27 +179,51 @@ def test_red_two_keys_hermes_keeps_apart_fail_the_copy_the_check_compares(api, t
     assert api.read_config_plain(home) is None
 
 
-def test_red_a_name_only_one_of_hermes_env_readers_reads_is_a_finding(api, tmp_path, monkeypatch):
-    """A profile's ``.env`` as the secret scope reads it and as the loader of a process's environment reads it: two
-    tokenizers on 0.23.2 (executed: ``'DISCORD_BOT_TOKEN'=x`` is the name ``'DISCORD_BOT_TOKEN'`` to the first and
-    ``DISCORD_BOT_TOKEN`` to the second), one from 1.0.4 on. The check takes the findings of both. Red on 4.2.4 where
-    they differ: an operator's entry for the odd name passed the platform's credential."""
-    from agent.secret_scope import load_env_file
-    from hermes_cli.env_loader import _parse_dotenv_file
+# A member profile's .env that names the platform's credential in ways Hermes' readers of the file may take apart: on
+# 0.23.2 the secret scope splits lines itself and the loader of a process's environment is python-dotenv, so each of
+# these but the first is the credential to one of them only (executed); from 1.0.4 on both go through
+# ``hermes_cli.dotenv_parser`` (``env_loader._parse_dotenv_file``, ``profile_env.load_env_file``) and read them alike.
+ENV_DOCUMENTS = {
+    "as Hermes writes it": "DISCORD_BOT_TOKEN=x\n",
+    "a quoted name": "'DISCORD_BOT_TOKEN'=x\n",
+    "a tab after export": "export\tDISCORD_BOT_TOKEN=x\n",
+    "two byte order marks": "\ufeff\ufeffDISCORD_BOT_TOKEN=x\n",
+    "a line inside another name's value": 'NOTE="a\nDISCORD_BOT_TOKEN=x\n"\n',
+}
 
-    from dsp.managed import restricted
 
-    home = tmp_path / "members"
-    home.mkdir()
+def test_red_a_credential_hermes_takes_from_a_members_env_is_a_finding_however_it_reads_the_file(
+        api, hermes, tmp_path, monkeypatch):
+    """What Hermes makes of the profile's ``.env``, asked where it uses the file, not how it splits it: the secret
+    scope of a routed member's turn (``build_profile_secret_scope``) and the environment of a process that runs in the
+    profile (``resolve_home_dotenv``, what ``load_hermes_dotenv`` publishes). A platform's credential in either is a
+    locked finding with every name of the file allowed by the operator, and one Hermes takes from neither is none.
+    So this holds, and is checked, on a Hermes whose two readers part (0.23.2) and on one with a single tokenizer (from
+    1.0.4 on), and also for a later Hermes that parts them again; through 4.2.6 it skipped where they read alike, which
+    the daily run counts as a protection not checked (#765). Red on 4.2.4 where they part: the check read the file as
+    the secret scope does."""
+    from agent.secret_scope import build_profile_secret_scope
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    from dsp.managed import allowed, restricted
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "root"))
-    (home / ".env").write_text("'DISCORD_BOT_TOKEN'=x\n", encoding="utf-8")
-    scope = set(load_env_file(home / ".env"))
-    process = {name for name, value in _parse_dotenv_file(home / ".env") if value is not None}
-    found = {f.path for f in restricted.env_check(home, unlocked=("env:'DISCORD_BOT_TOKEN'",))}
-    if scope == process:
-        assert found == {f"env:{name}" for name in scope} - {"env:'DISCORD_BOT_TOKEN'"}, found
-        pytest.skip(f"this Hermes reads the .env with one tokenizer ({sorted(scope)})")
-    assert "env:DISCORD_BOT_TOKEN" in found, (scope, process, found)
+    monkeypatch.delenv("HERMES_MANAGED_DIR", raising=False)
+    credential = "DISCORD_BOT_TOKEN"
+    seen, wrong = {}, {}
+    for number, (name, text) in enumerate(ENV_DOCUMENTS.items()):
+        home = tmp_path / f"members-{number}"
+        home.mkdir()
+        (home / ".env").write_text(text, encoding="utf-8")
+        turn, process = set(build_profile_secret_scope(home)), set(resolve_home_dotenv(home))
+        entries = tuple(f"env:{n}" for n in sorted(turn | process | {credential}))
+        found = {(f.path, f.kind) for f in restricted.env_check(home, unlocked=entries)}
+        seen[name] = {"turn": credential in turn, "process": credential in process}
+        if found != ({(f"env:{credential}", allowed.LOCKED)} if credential in turn | process else set()):
+            wrong[name] = (sorted(turn), sorted(process), sorted(found))
+    hermes.write_report("env-readers", {"credential_read_by": seen})
+    assert seen["as Hermes writes it"] == {"turn": True, "process": True}, seen      # the case shows something
+    assert not wrong, wrong
 
 
 # Constructs both read alike: the look and the check see what Hermes' reader sees (no finding where Hermes loads the

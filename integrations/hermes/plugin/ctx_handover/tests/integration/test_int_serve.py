@@ -135,3 +135,35 @@ def test_int_identity_visible_to_serve_process(homes):
         assert peer.pubkey == pubkey and peer.url == serve.url
     finally:
         serve.stop()
+
+
+def test_int_inbound_on_answers_with_a_key_an_export_created(homes):
+    """GottZ/ctx#582: with ``inbound: on`` a running ``hermes serve`` answers like a missing plugin until the profile
+    has a handover key. ``hermes handover export``, run beside it on a profile that never paired, creates that key, and
+    the next ``hello`` without a signature gets the instance id and this public key — with no device paired and no
+    pairing line open. The dashboard sign-in stays in front of it."""
+    server, _laptop = homes
+    serve = ServeListener(server, settings={"inbound": "on"})
+    try:
+        status, body = serve.get("hello")
+        assert status == 404 and json.loads(body) == {"detail": "Plugin not found"}, (status, body)  # no key yet
+
+        proj = server.home / "proj"
+        proj.mkdir()
+        (proj / "notes.txt").write_text("first line\n", encoding="utf-8")
+        sid = _session(server, proj, "Export with inbound on")
+        out = server.root / "inbound-on.ctxh.tar"
+        res = hermes_cli(server, "handover", "export", str(out), "--session", sid, "--yes", "--json")
+        assert res.returncode == 0 and out.is_file(), (res.stdout[-2000:], res.stderr[-2000:])
+        pubkey = server.ledger().meta_get("identity_pubkey")
+        assert pubkey, "the export did not create this profile's key"
+        assert server.ledger().peers(include_revoked=True) == []
+
+        status, body = serve.get("hello")
+        assert status == 200, (status, body, serve.log_tail())
+        hello = json.loads(body)
+        assert hello["listener_pubkey"] == pubkey and hello["instance_id"]
+        assert hello["pairing_open"] is False
+        assert serve.get("hello", token="")[0] == 401  # no dashboard sign-in, no answer of the plugin
+    finally:
+        serve.stop()

@@ -39,6 +39,29 @@ func TestRunPerimeterExit(t *testing.T) {
 			t.Fatalf("no file may be created on perimeter failure (stat err=%v)", err)
 		}
 	})
+	t.Run("group bits behind a symlink and ..", func(t *testing.T) {
+		from := filepath.Join(base, "from")
+		sub := filepath.Join(base, "open", "sub")
+		for _, d := range []string{from, sub} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(filepath.Dir(sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sub, filepath.Join(from, "link")); err != nil {
+			t.Fatal(err)
+		}
+		out := from + "/link/../x.json" // lands in open, not in from
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"-out", out}, &stdout, &stderr); code != 1 {
+			t.Fatalf("exit=%d, want 1; stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "perimeter") {
+			t.Fatalf("stderr must name the perimeter: %s", stderr.String())
+		}
+	})
 	t.Run("/tmp", func(t *testing.T) {
 		d, err := os.MkdirTemp("/tmp", "armcost-perimeter-*")
 		if err != nil {

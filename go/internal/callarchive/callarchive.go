@@ -216,7 +216,7 @@ type Consumer struct {
 // the llmlog row's metadata.call_id; off, or for a ForCaller call without an
 // owner, ctx as it is and "". A call for a /v1 consumer that does not record
 // (Site.Consumer) gets its refusal (RefusedConsumer) in place of a context.
-// Off it costs one atomic load. The pipeline is
+// Off it costs Enabled's check. The pipeline is
 // a parameter and no field of Site: a keyed pipeline literal is a prompt
 // site to promptguard's call-site census, and these calls build no prompt.
 //
