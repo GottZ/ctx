@@ -430,6 +430,8 @@ func TestTenantWriteBudgetRowHistoryMasksAGoneServerAdmin(t *testing.T) {
 		{"ss-admin-demoted", []string{demoted}},
 		{"ss-admin-demoted-deleted", []string{demoted, gone}},
 		{"ss-admin-no-history", []string{gone, `DELETE FROM context_settings_audit WHERE entity_type = 'api_key' AND entity_key = $1::uuid::text`}},
+		{"ss-admin-cut-history", []string{gone, `DELETE FROM context_settings_audit WHERE entity_type = 'api_key' AND entity_key = $1::uuid::text AND new_value->>'is_admin' = 'true'`}},
+		{"ss-admin-cut-delete", []string{gone, `DELETE FROM context_settings_audit WHERE entity_type = 'api_key' AND entity_key = $1::uuid::text AND old_value->>'is_admin' = 'true'`}},
 	} {
 		value++
 		k := a.manage(ssOperatorKey, "api-key-create", map[string]any{"label": c.label, "home_scope": "private"})

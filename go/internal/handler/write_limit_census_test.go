@@ -18,7 +18,7 @@ func TestWriteLimitHasOneReader(t *testing.T) {
 	field := regexp.MustCompile(`\.Query\.RateLimitWrite\b`)
 	want := map[string]int{
 		"config/config.go":          1, // WithWriteLimit
-		"settings/write_budget.go":  1, // ReadWriteBudget, the value below every row
+		"settings/write_budget.go":  2, // ReadWriteBudget, the values below every row
 		"handler/settings_scope.go": 3, // tenantRows and heldByTenantWriteBudget, of a configuration withBudget made
 	}
 	got := map[string]int{}

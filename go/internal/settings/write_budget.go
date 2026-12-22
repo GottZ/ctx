@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"sync"
 
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/pgxdb"
@@ -34,13 +35,19 @@ type WriteBudgetRow struct {
 	Limit int
 }
 
+// budgetRowsUnread are the rows whose value was no limit and was said so, by
+// scope and value. Only an edit in SQL writes one (the settings API refuses
+// it), and the budget is read on every write.
+var budgetRowsUnread sync.Map
+
 // ReadWriteBudget reads the write budget of a key bound to tenantID with the
 // home scope homeScope (issue #597, the owner's decision of 2026-12-21:
 // settable per tenant, the stricter value wins). It is the strictest of
 //
 //   - the value of the key's configuration, as for every other setting: the
-//     row at homeScope, else the row at _global, else base's value (the
-//     environment's or the default);
+//     row at homeScope, else the row at _global, else the environment's value
+//     or the default (base's, unless base still holds a row at _global that is
+//     gone: a reload has yet to follow);
 //   - every row at a scope of tenantID.
 //
 // So the value an owner sets at its home scope holds for the tenant's keys
@@ -63,8 +70,8 @@ type WriteBudgetRow struct {
 //
 // A failed read is an error and no limit: the caller refuses what the budget
 // admits (handler.requestWriteLimit) and shows no value. A row whose value
-// is no limit is a WARN and does not count, as in the generation of its own
-// scope. With the override layer switched off (EnvDisable) it is base's value
+// is no limit does not count, as in the generation of its own scope, and is a
+// WARN once per process. With the override layer switched off (EnvDisable) it is base's value
 // and nothing is read.
 func ReadWriteBudget(ctx context.Context, db pgxdb.Querier, base *config.Config, tenantID, homeScope string) (WriteBudget, error) {
 	b := WriteBudget{Limit: base.Query.RateLimitWrite, Source: base.Source(WriteBudgetKey)}
@@ -79,7 +86,9 @@ func ReadWriteBudget(ctx context.Context, db pgxdb.Querier, base *config.Config,
 	for _, row := range rows {
 		n, err := writeLimitOf(row)
 		if err != nil {
-			slog.Warn("settings: a write budget row is not read", "key", WriteBudgetKey, "scope", row.Scope, "error", err)
+			if _, said := budgetRowsUnread.LoadOrStore(row.Scope+"="+string(row.Value), true); !said {
+				slog.Warn("settings: a write budget row is not read", "key", WriteBudgetKey, "scope", row.Scope, "error", err)
+			}
 			continue
 		}
 		if row.Scope == store.GlobalScope {
@@ -96,6 +105,9 @@ func ReadWriteBudget(ctx context.Context, db pgxdb.Querier, base *config.Config,
 		b.Limit, b.Source = home, config.SourceTenant
 	case global >= 0:
 		b.Limit, b.Source = global, config.SourceSettings
+	case b.Source == config.SourceSettings:
+		env, _ := config.FromEnv()
+		b.Limit, b.Source = env.Query.RateLimitWrite, env.Source(WriteBudgetKey)
 	}
 	for _, row := range b.Rows {
 		if n := config.StricterWriteLimit(b.Limit, row.Limit); n != b.Limit {

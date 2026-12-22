@@ -114,4 +114,17 @@ func TestReadWriteBudget(t *testing.T) {
 	if base.Query.RateLimitWrite != 100 {
 		t.Errorf("the base generation changed: %d", base.Query.RateLimitWrite)
 	}
+
+	// The base of an instance that has not reloaded since the row at _global
+	// went holds its value still; the rows decide.
+	stale, _ := BuildFromRows(ctx, pool, []store.SettingOverride{{Key: WriteBudgetKey, Scope: global, Value: []byte(`0`)}}, []string{global})
+	if stale.Query.RateLimitWrite != 0 || stale.Source(WriteBudgetKey) != config.SourceSettings {
+		t.Fatalf("fixture: base %d from %q, want the row's 0", stale.Query.RateLimitWrite, stale.Source(WriteBudgetKey))
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM context_settings`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadWriteBudget(ctx, pool, stale, b, other); err != nil || got.Limit != 100 || got.Source != "default" {
+		t.Errorf("without a row, over a base that still holds one: %+v %v, want the default 100", got, err)
+	}
 }

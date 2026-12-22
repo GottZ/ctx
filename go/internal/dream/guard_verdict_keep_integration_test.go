@@ -370,7 +370,8 @@ func TestGuardVerdictMatchIsOfTheOwnScope(t *testing.T) {
 // that text (review of PR #794). It is needs_review already from the text
 // before, so a pass that ran first took it: the verdict left it needs_review,
 // the batch then checked it and dropped the verdict, and the next pass asked
-// the model about the same text again.
+// the model about the same text again. A block the batch does not check any
+// more, here a canonical one, is not held back for a check that never comes.
 func TestGuardVerdictKeep_TheBatchChecksTheTextFirst(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -392,8 +393,8 @@ func TestGuardVerdictKeep_TheBatchChecksTheTextFirst(t *testing.T) {
 	if st := gvRun(t, pool); st.Picked != 0 || len(*calls) != perText {
 		t.Errorf("the pass before the batch picked %d blocks and asked %d times, want neither", st.Picked, len(*calls)-perText)
 	}
-	if stats, err := store.GetGuardStats(ctx, pool, []string{"private"}); err != nil || stats.VerdictWaiting != 0 || stats.NeedsReview != 1 {
-		t.Errorf("guard-stats before the batch: %+v %v, want the block in review and none waiting for a verdict", stats, err)
+	if stats, err := store.GetGuardStats(ctx, pool, []string{"private"}); err != nil || stats.VerdictWaiting != 1 || stats.NeedsReview != 1 {
+		t.Errorf("guard-stats before the batch: %+v %v, want the block in review and waiting for its verdict", stats, err)
 	}
 	gvR2Batch(t, pool)
 	if st := gvRun(t, pool); st.Picked != 1 {
@@ -403,6 +404,24 @@ func TestGuardVerdictKeep_TheBatchChecksTheTextFirst(t *testing.T) {
 	gvRun(t, pool)
 	if n := gvRead(t, pool, gvNew); len(*calls) != 2*perText || n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame {
 		t.Errorf("N: %+v after %d calls for its new text, want needs_review with the verdict after %d", n, len(*calls)-perText, perText)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET lifecycle_state = 'canonical' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	content = "Dieselbe Schwelle, zum dritten Mal gemessen."
+	if _, changed, err := store.UpdateBlock(ctx, pool, gvNew, store.UpdateBlockData{Content: &content}, []string{"private"}); err != nil || !changed {
+		t.Fatalf("update: changed %v err %v", changed, err)
+	}
+	if err := store.StoreEmbedding(ctx, pool, gvNew, "test-embed", gvVec(0)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		gvR2Batch(t, pool)
+		gvRun(t, pool)
+	}
+	if n := gvRead(t, pool, gvNew); len(*calls) != 3*perText || n.status != "needs_review" || n.verdict != guard.VerdictSame {
+		t.Errorf("N as a canonical block: %+v after %d calls for its text, want the verdict after %d", n, len(*calls)-2*perText, perText)
 	}
 }
 

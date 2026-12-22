@@ -115,7 +115,11 @@ const verdictLinksShown = 8
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
 // checked types, $3 limit): flagged by the batch, not archived, a current
 // vector, not left to a person (store.GuardVerdictPersonSQL), not inside a
-// retry pause, and below VerdictAttemptsMax attempts.
+// retry pause, and below VerdictAttemptsMax attempts. A block a person kept is
+// picked after the batch when the batch has yet to check its text
+// (guardPendingIndexWhere; it is flagged already from the text before): the
+// verdict can leave it needs_review, and the batch's check would then drop
+// that verdict and put the same text up for a second one.
 //
 // They are two groups. The fresh ones no pass has tried yet, oldest flag
 // first; and the deferred ones, whose pause has ended, fewest tries first —
@@ -184,6 +188,7 @@ func verdictPendingQuery(cond string) string {
 		            AND scope = ANY($1::text[])
 		            AND type_name = ANY($2::text[])
 		            AND NOT ` + store.GuardVerdictPersonSQL("metadata") + `
+		            AND NOT (metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep' AND ` + guardPendingIndexWhere + `)
 		            AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 		                      THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
 		            AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
