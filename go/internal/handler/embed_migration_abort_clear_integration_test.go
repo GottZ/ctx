@@ -182,6 +182,21 @@ func (s *abortStore) row(name, scope, model string, metadata map[string]any) *ba
 	return b
 }
 
+// A tenant's embed row embeds the blocks of every scope its tenant owns, not
+// of the scope it is homed in alone (events.backfillStep): the abort leaves
+// its vectors in all of them, and clears one under the same label elsewhere.
+func TestAbortClearKeepsATenantsVectorsInAllItsScopes(t *testing.T) {
+	s := newAbortStore(t)
+	s.exec(`WITH t AS (INSERT INTO context_tenants (slug, display_name) VALUES ('acme', 'acme') RETURNING id)
+		INSERT INTO context_tenant_scopes (scope, tenant_id) SELECT v, t.id FROM t, unnest(ARRAY['acme', 'acme:notes']) AS v`)
+	s.row("tenant-own", "acme", abortTenant, map[string]any{"embed_equivalence_verified": true})
+	home, notes, foreign := s.left("acme", abortTenant), s.left("acme:notes", abortTenant), s.left("shared", abortTenant)
+	m := s.abort()
+	if m["unchecked_cleared"] != float64(1) || s.label(home) != abortTenant || s.label(notes) != abortTenant || s.label(foreign) != "" {
+		t.Errorf("abort: %v, labels %q, %q and %q — want only the vector outside the tenant's scopes cleared", m, s.label(home), s.label(notes), s.label(foreign))
+	}
+}
+
 // A registered alias of from_model whose row carries the equivalence proof
 // writes into the column by right (store.checkServingSpace). Its vectors are
 // right ones: the abort leaves them, with the row on or off, and the next

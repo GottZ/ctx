@@ -154,7 +154,7 @@ func readForeign(ctx context.Context, q Querier, fromModel string, keys []string
 		return foreignVectors{}, err
 	}
 	f := foreignVectors{labels: l.foreign}
-	f.scopes, f.own, err = l.tenantLabels()
+	f.scopes, f.own, err = l.tenantLabels(ctx, q)
 	return f, err
 }
 
@@ -255,10 +255,12 @@ func clearSlice(ctx context.Context, db pgxdb.Beginner, id string, labels []stri
 
 // tenantLabels is the (scope, label) pairs of the vectors the tenants keep, as
 // two parallel lists: the models the enabled embed rows of a tenant write its
-// scope's vectors under — such rows are never held to the column's model —,
+// blocks' vectors under — such rows are never held to the column's model —,
 // and the labels a proof on one of its rows, enabled or not, measured to be
-// from_model.
-func (l spaceLabels) tenantLabels() (scopes, labels []string, err error) {
+// from_model. A tenant's row embeds the blocks of every scope its tenant owns
+// (the backfill's pick is bounded by them, events.backfillStep), so each label
+// counts for all of them, not for the row's scope alone.
+func (l spaceLabels) tenantLabels(ctx context.Context, q Querier) (scopes, labels []string, err error) {
 	own := l.proven
 	for i := range l.rows {
 		r := &l.rows[i]
@@ -266,7 +268,7 @@ func (l spaceLabels) tenantLabels() (scopes, labels []string, err error) {
 			continue
 		}
 		if r.ModelMap, err = backends.ReadModelMap(r.Name, r.modelMap); err != nil {
-			return nil, nil, fmt.Errorf("embedmigration: abort: model_map of the tenant row %q: %w", r.Name, err)
+			return nil, nil, fmt.Errorf("embedmigration: model_map of the tenant row %q: %w", r.Name, err)
 		}
 		for _, role := range []string{backends.RoleEmbed, backends.RoleDreamEmbed} {
 			if r.HasRole(role) {
@@ -278,12 +280,40 @@ func (l spaceLabels) tenantLabels() (scopes, labels []string, err error) {
 		}
 	}
 	scopes, labels = []string{}, []string{}
+	delete(own, backends.GlobalScope)
+	if len(own) == 0 {
+		return scopes, labels, nil
+	}
+	siblings, err := tenantScopesOf(ctx, q, slices.Collect(maps.Keys(own)))
+	if err != nil {
+		return nil, nil, err
+	}
 	for scope, set := range own {
 		for label := range set {
-			if scope != backends.GlobalScope {
-				scopes, labels = append(scopes, scope), append(labels, label)
+			for _, sib := range siblings[scope] {
+				scopes, labels = append(scopes, sib), append(labels, label)
 			}
 		}
 	}
 	return scopes, labels, nil
+}
+
+// tenantScopesOf is, for each of scopes, every scope its tenant owns; a scope
+// no tenant owns stands for itself.
+func tenantScopesOf(ctx context.Context, q Querier, scopes []string) (map[string][]string, error) {
+	rows, err := q.Query(ctx, `SELECT s.scope, COALESCE(array_agg(b.scope::text) FILTER (WHERE b.scope IS NOT NULL), ARRAY[s.scope])
+		  FROM unnest($1::text[]) AS s(scope)
+		  LEFT JOIN context_tenant_scopes a ON a.scope = s.scope
+		  LEFT JOIN context_tenant_scopes b ON b.tenant_id = a.tenant_id
+		 GROUP BY s.scope`, scopes)
+	if err != nil {
+		return nil, fmt.Errorf("embedmigration: read the scopes of the tenants: %w", err)
+	}
+	out := map[string][]string{}
+	var scope string
+	var owned []string
+	if _, err := pgx.ForEachRow(rows, []any{&scope, &owned}, func() error { out[scope] = slices.Clone(owned); return nil }); err != nil {
+		return nil, fmt.Errorf("embedmigration: read the scopes of the tenants: %w", err)
+	}
+	return out, nil
 }
