@@ -5149,29 +5149,16 @@ func matchWeekday(query string, tokens []string, now time.Time) *TemporalResult 
 	// If a weekday precedes "morgen", it's morning, not tomorrow.
 	// "Mittwoch Morgen" — morgen is morning; no action needed here.
 
-	tense := tenseAt(query, c.offs[wdIdx])
-	// "vom Montag" names where something comes from — the Monday that has
-	// been ("das Protokoll vom Montag", "der Test vom Freitag"), unless a
-	// word of the question points forward (issue #487).
-	backward := tense == "past" || wdIdx > 0 && tokens[wdIdx-1] == "vom" && tense != "future"
-	// neutral = forward (bare weekday default)
-	d := resolveWeekdayDate(wd, backward, now)
-	dir := "future"
-	if backward {
-		dir = "past"
-	}
-
 	ref := weekdayNameDE[wd]
 	if _, ok := weekdayMapEN[tokens[wdIdx]]; ok {
 		ref = weekdayNameEN[wd]
 	}
-	r := singleResult(ref, fmtDate(d), dir)
-	// A part of the day that belongs to the weekday gives the hour: the day
-	// is the weekday's, the hour the part's (issue #517).
-	if h, ok := c.dayPartAt(wdIdx); ok {
-		r.Dates[0].Hour = &h
-	}
-	return r
+	// As among several dates (weekdayDate): by its own direction, else by the
+	// tense of its clause — neutral is forward, the bare weekday's default —,
+	// "vom Montag" as the Monday that has been ("das Protokoll vom Montag")
+	// unless a word of the question points forward (issue #487), and with the
+	// hour of a part of the day that belongs to it (issue #517).
+	return multiResult([]TemporalDate{c.weekdayDate(newTenseReader(query), wd, wdIdx, ref, now)})
 }
 
 // dayBeforeOrAfter returns the day keyword the English phrase ending at

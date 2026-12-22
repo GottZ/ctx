@@ -42,6 +42,7 @@ func TestRules_FollowUpsOfTheDayKeywordRules(t *testing.T) {
 		"Yesterday was Saturday, what happened?":                  "2026-11-21/past",
 		"Was ist gestern, am Samstag, passiert?":                  "2026-11-21/past",
 		"Letzten Montag lief alles, nächsten Montag auch?":        "2026-11-16/past 2026-11-23/future",
+		"Was haben wir für nächsten Dienstag beschlossen?":        "2026-11-24/future",
 		// Behind an article the direction counts among others: the keyword's day
 		// stays one day, and a story goes on in the past.
 		"Ist heute der letzte Sonntag im Monat?":                  "2026-11-22/today",
