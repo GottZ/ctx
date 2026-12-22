@@ -150,7 +150,7 @@ func TestSampling(t *testing.T) {
 		}
 
 		before := snapshot()
-		vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, embed.PrefixQuery.Builtin(), 10)
+		vecs, _, err := recall.SampleLogQueries(ctx, pool, sampleModel, embed.PrefixQuery.Builtin(), 10)
 		if err != nil {
 			t.Fatalf("SampleLogQueries: %v", err)
 		}
@@ -181,7 +181,7 @@ func TestSampling(t *testing.T) {
 		t.Logf("sampled %d vectors, %d cache entries untouched", len(vecs), len(before))
 
 		// No model string ⇒ no cache join possible ⇒ empty, never a wire call.
-		none, err := recall.SampleLogQueries(ctx, pool, "", "", 10)
+		none, _, err := recall.SampleLogQueries(ctx, pool, "", "", 10)
 		if err != nil || none != nil {
 			t.Errorf("empty model: got %v/%v, want nil/nil", none, err)
 		}
@@ -303,7 +303,7 @@ func TestSamplingArmsweepExclusion(t *testing.T) {
 		seedCacheEntry(t, pool, f.text, f.seed)
 	}
 
-	vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, embed.PrefixQuery.Builtin(), 10)
+	vecs, _, err := recall.SampleLogQueries(ctx, pool, sampleModel, embed.PrefixQuery.Builtin(), 10)
 	if err != nil {
 		t.Fatalf("SampleLogQueries: %v", err)
 	}
@@ -357,12 +357,92 @@ func TestSamplingJoinsUnderTheModelsQueryPrefix(t *testing.T) {
 			t.Fatalf("seed cache entry: %v", err)
 		}
 	}
-	vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, card, 10)
+	vecs, _, err := recall.SampleLogQueries(ctx, pool, sampleModel, card, 10)
 	if err != nil {
 		t.Fatalf("SampleLogQueries: %v", err)
 	}
 	if len(vecs) != 1 || !vecMatches(vecs[0], seededVec(31)) {
 		t.Errorf("sampled %d vectors (first matches the card entry: %v), want exactly the entry made under the card prefix",
 			len(vecs), len(vecs) > 0 && vecMatches(vecs[0], seededVec(31)))
+	}
+}
+
+// TestSampleQueriesFillsFromTheCache (issue #694): the logged questions come
+// first, cached query vectors the log does not name fill the sample, newest
+// use first, and a question that is in both is taken once. A run over a sample
+// of query vectors only says so in query_source.
+func TestSampleQueriesFillsFromTheCache(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	prefix := embed.PrefixQuery.Builtin()
+	touched := func(text string, seed int64, age time.Duration) {
+		seedCacheEntry(t, pool, text, seed)
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_cache SET last_access = now() - make_interval(secs => $2) WHERE text_preview = $1`,
+			text, age.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLogRow(t, pool, "query", "logged and cached", time.Hour)
+	seedLogRow(t, pool, "query", "wie geht das (asked in German)", time.Minute)
+	touched("logged and cached", 31, 5*time.Hour)
+	touched("how does it work", 32, 2*time.Hour)
+	touched("a dream keyword", 33, 3*time.Hour)
+	touched("oldest", 34, 4*time.Hour)
+	if _, err := pool.Exec(ctx, `INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview)
+		SELECT text_hash, 'another-model', embedding, 'foreign' FROM context_embed_cache WHERE text_preview = 'oldest'`); err != nil {
+		t.Fatal(err)
+	}
+	// Made under another query prefix of the same model: not what a question
+	// asks today.
+	if _, err := pool.Exec(ctx, `INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview) VALUES ($1, $2, $3, 'prefixed')`,
+		embedcache.HashKey(embed.PrefixQuery, "Another instruction: ", "prefixed"), sampleModel, pgvec.NewVector(seededVec(36))); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		limit int
+		want  []int64
+	}{
+		{1, []int64{31}},
+		{3, []int64{31, 32, 33}},
+		{10, []int64{31, 32, 33, 34}},
+	} {
+		vecs, err := recall.SampleQueries(ctx, pool, sampleModel, prefix, tc.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vecs) != len(tc.want) {
+			t.Fatalf("limit %d: %d vectors, want %d", tc.limit, len(vecs), len(tc.want))
+		}
+		for i, seed := range tc.want {
+			if !vecMatches(vecs[i], seededVec(seed)) {
+				t.Errorf("limit %d: vector %d is not fixture %d", tc.limit, i, seed)
+			}
+		}
+	}
+	if vecs, err := recall.SampleQueries(ctx, pool, "", "", 10); err != nil || vecs != nil {
+		t.Errorf("no model: %v/%v, want nil/nil", vecs, err)
+	}
+
+	seedScope(t, pool, "sq-scope", 12, 700)
+	run := func(n int) recall.Run {
+		t.Helper()
+		res, err := recall.RunOnceWithHooks(ctx, pool,
+			recall.Config{KList: "10", QueriesPerStratum: n, StrataBounds: "4096,65536", LegTimeoutMS: 60000},
+			blocktype.NewRegistry(), recall.Hooks{EmbedModel: sampleModel, EmbedQueryPrefix: prefix})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Rows[0]
+	}
+	if r := run(8); r.QuerySource != "mixed" || r.NQueries != 8 {
+		t.Errorf("8 queries over 4 query vectors: %q over %d, want mixed over 8", r.QuerySource, r.NQueries)
+	}
+	seedCacheEntry(t, pool, "a fifth query", 35)
+	if r := run(5); r.QuerySource != "log" || r.NQueries != 5 {
+		t.Errorf("5 queries over 5 query vectors: %q over %d, want log over 5", r.QuerySource, r.NQueries)
 	}
 }

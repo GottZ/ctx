@@ -11,11 +11,13 @@ plugins of the profile a message is routed to: :class:`_Ingress`), Hermes' ``pre
 from __future__ import annotations
 
 import asyncio
+import random
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fakes import text_cost
 from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
 
 from contract.test_without_plugin import GUILD, MEMBER, OP, _enable, build_world, event_for, message
@@ -644,10 +646,9 @@ MENTIONS_AND_REFERENCES = [
 ]
 
 
-@pytest.mark.parametrize("text", MENTIONS_AND_REFERENCES)
-def test_the_gateway_drops_exactly_what_hermes_reads_as_a_reference(loaded, monkeypatch, text):
-    """Against Hermes' own parser (``agent.context_references.parse_context_references``), with a plugin's own
-    reference kind registered: what Hermes reads as a reference is dropped; a Discord mention is not."""
+@pytest.fixture
+def ticket_references(hermes):
+    """A plugin's own reference kind (``@ticket:``), registered with Hermes."""
     from agent import context_references as refs
 
     class Tickets(refs.ContextReferenceProvider):
@@ -660,16 +661,55 @@ def test_the_gateway_drops_exactly_what_hermes_reads_as_a_reference(loaded, monk
         async def expand(self, target):
             return None
 
+    assert refs.register_context_reference_provider(Tickets(), owner="contract-test") is not False
+    yield refs
+    refs._context_reference_providers.pop("ticket", None)
+
+
+@pytest.mark.parametrize("text", MENTIONS_AND_REFERENCES)
+def test_the_gateway_drops_exactly_what_hermes_reads_as_a_reference(loaded, ticket_references, monkeypatch, text):
+    """Against Hermes' own parser (``agent.context_references.parse_context_references``), with a plugin's own
+    reference kind registered: what Hermes reads as a reference is dropped; a Discord mention is not."""
     _store_activate(loaded)
-    registered = refs.register_context_reference_provider(Tickets(), owner="contract-test")
-    try:
-        expected = bool(refs.parse_context_references(text))
-        member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 220, text))
-        result, _sent = _dispatch_and_replies(loaded, member, monkeypatch)
-    finally:
-        refs._context_reference_providers.pop("ticket", None)
-    assert registered is not False
+    expected = bool(ticket_references.parse_context_references(text))
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 220, text))
+    result, _sent = _dispatch_and_replies(loaded, member, monkeypatch)
     assert (result is None) is expected, (text, expected)
+
+
+REFERENCE_PARTS = ("@", "@file:", "@folder:", "@git:", "@url:", "@diff", "@staged", "@ticket:", "@other:", "@a_b-c:",
+                   "file:", "a", "1", ":", ":1-2", "/", " ", "\n", "\t", "`", "\"", "'", ")", "]", "}", "(", ",", ".",
+                   "_", "-", "\u00a0", "\u200b", "\u00e4", "\x00")
+
+
+def test_asked_start_by_start_hermes_parser_misses_no_reference_it_finds_in_the_text(ticket_references):
+    """The hook asks Hermes' parser about each start of a reference by itself (``hooks._kinds``): every kind the parser
+    names for the whole text is named. One difference, on the closed side: a plugin's reference inside the value of an
+    ``@name:`` no plugin registered counts, which the parser reads as part of that value."""
+    from dsp.policy import hooks
+
+    rng = random.Random(738)
+    seen = {True: 0, False: 0}
+    for _ in range(20000):
+        parts = rng.sample(REFERENCE_PARTS, rng.randint(2, 8))
+        text = "".join(rng.choices(parts, k=rng.randint(1, 12)))
+        whole = {ref.kind for ref in ticket_references.parse_context_references(text)}
+        found = set(hooks._kinds(text))
+        assert whole <= found, (text, whole, found)
+        assert whole or found <= {"ticket"}, (text, found)
+        seen[bool(whole)] += 1
+    assert min(seen.values()) > 1000, seen
+
+
+@pytest.mark.parametrize("piece", (*text_cost.PIECES, "@ticket:1 "), ids=ascii)
+def test_hermes_parser_costs_the_hook_time_that_grows_with_the_length_of_a_message(ticket_references, piece):
+    """With Hermes' own parser behind it, and a plugin's reference kind registered."""
+    from dsp.policy import hooks
+
+    def read(text):
+        return hooks.host_content(SimpleNamespace(text=text, source=SimpleNamespace(user_name="member")), None)
+
+    assert text_cost.linear(read, piece)
 
 
 # ── H1: every way a member's text reaches Hermes' expansion or its command reading ──────────────────

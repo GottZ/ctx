@@ -1580,7 +1580,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// variance. The label is the one the synthesis gives the same sources
 	// (llm.ClassifySources on the final scores, issue #528).
 	if req.Synthesize != nil && !*req.Synthesize {
-		go h.logAccess(ar, results, query, selectorDec, accessSourceFor(armRanks))
+		go h.logAccess(ar, results, query, embedQuery, selectorDec, accessSourceFor(armRanks))
 		slog.Info("query pipeline complete (retrieval-only)",
 			"source_count", len(sources),
 			"translated", translated,
@@ -1646,7 +1646,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			"source_count", len(results),
 			"request_id", requestID,
 		)
-		go h.logAccess(ar, results, query, selectorDec, accessSourceAgent)
+		go h.logAccess(ar, results, query, embedQuery, selectorDec, accessSourceAgent)
 		writeJSON(w, http.StatusOK, queryResponse{
 			Success:             true,
 			Answer:              llm.NoRelevantReplacement,
@@ -1720,7 +1720,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 9: Access log (async, non-blocking).
-	go h.logAccess(ar, results, query, selectorDec, accessSourceAgent)
+	go h.logAccess(ar, results, query, embedQuery, selectorDec, accessSourceAgent)
 
 	// Step 10: Build response.
 	respSources := withTitleFloorScore(buildSourceResponses(synthResult.Sources, supersedesMap, 0), results)
@@ -1903,7 +1903,13 @@ func selectorInstrumented(dec rrf.SelectorDecision) bool {
 // the live corpus is exactly what an access log is for — but they are
 // LABELLED, so a later G-REAL selection over real traffic can exclude the
 // sweep instead of silently mixing synthetic reads into its statistics.
-func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult, queryText string, dec rrf.SelectorDecision, source string) {
+//
+// embeddedText is the text the query embed was called with. Where it is not
+// the question as it was asked (a translated question), the row names it as
+// metadata.embedded_text: the embed cache keeps the question's vector under
+// that text, and the recall check finds it there (recall.SampleLogQueries,
+// issue #694).
+func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult, queryText, embeddedText string, dec rrf.SelectorDecision, source string) {
 	if ar == nil || ar.ApiKeyID == "" || len(results) == 0 {
 		return
 	}
@@ -1923,6 +1929,9 @@ func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult
 		if r.RerankRelevance != nil {
 			// The value the confidence label read (llm.ClassifySources).
 			metadata["rerank_relevance"] = math.Round(*r.RerankRelevance*10000) / 10000
+		}
+		if embeddedText != queryText {
+			metadata["embedded_text"] = embeddedText
 		}
 		if withSelector {
 			metadata["sel_mode"] = dec.Mode
