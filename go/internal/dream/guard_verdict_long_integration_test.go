@@ -77,13 +77,25 @@ func gvLongRouter(rows ...gvLongRow) *Router {
 
 type gvLongCall struct{ host, system, user string }
 
+// gvUsage is a's answer with the prompt tokens an engine that read the whole
+// prompt reports: one per three bytes, unless a names its own.
+func gvUsage(a *llm.ChatResponse, sys, usr string) *llm.ChatResponse {
+	if a == nil || a.PromptTokens != 0 {
+		return a
+	}
+	out := *a
+	out.PromptTokens = (len(sys) + len(usr)) / 3
+	return &out
+}
+
 // gvLongSeam answers every call with answer(host) and records the calls.
 func gvLongSeam(t *testing.T, answer func(host string) (*llm.ChatResponse, error)) *[]gvLongCall {
 	t.Helper()
 	calls := &[]gvLongCall{}
 	mockChatJSON(t, func(_ context.Context, host, _, _ string, _ *bool, sys, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
 		*calls = append(*calls, gvLongCall{host, sys, usr})
-		return answer(host)
+		a, err := answer(host)
+		return gvUsage(a, sys, usr), err
 	})
 	return calls
 }
@@ -325,7 +337,7 @@ func TestGuardVerdictLong_AWholePairThatFailsIsAskedCut(t *testing.T) {
 				pool := testdb.SetupTestDB(t)
 				gvLongSeed(t, pool, gvLongText(190, "Absatz"), gvLongText(190, "Abschnitt"))
 				var forms []string
-				mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, _, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
+				mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, sys, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
 					nFirst := strings.Index(usr, "NEUER BLOCK (N)") < strings.Index(usr, "KANDIDAT (C)")
 					switch {
 					case gvCutPrompt(usr):
@@ -336,7 +348,7 @@ func TestGuardVerdictLong_AWholePairThatFailsIsAskedCut(t *testing.T) {
 						return tc.failed()
 					}
 					forms = append(forms, "whole")
-					return gvLetter("A"), nil
+					return gvUsage(gvLetter("A"), sys, usr), nil
 				})
 				router := gvLongRouter(gvLongRow{"large", 131072})
 				if st := gvLongRun(t, pool, router); st.Deferred != 1 || slices.Contains(forms, "cut") {
@@ -434,6 +446,30 @@ func TestGuardVerdictLong_AParkedRowCostsNoAttempt(t *testing.T) {
 	gvLongRun(t, pool, router)
 	if w := gvR2Waiting(t, pool, gvNew); len(*calls) != 1 || w.attempts != 0 || w.deferred != string(guard.VerdictDeferNoBackend) {
 		t.Errorf("%d calls, N %+v; want the short candidate asked and the block waiting uncounted", len(*calls), w)
+	}
+}
+
+// Where the usage of the second order's answer does not bear out that it was
+// read whole, the first is not confirmed: N is kept and the audit says why.
+func TestGuardVerdictLong_ASecondOrderNotReadWholeConfirmsNothing(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvLongSeed(t, pool, gvLongText(190, "Absatz"), gvLongText(190, "Abschnitt"))
+	n := 0
+	calls := gvLongSeam(t, func(string) (*llm.ChatResponse, error) {
+		a := gvLetter("A")
+		if n++; n == 2 {
+			a.PromptTokens = 2000
+		}
+		return a, nil
+	})
+	gvLongRun(t, pool, gvLongRouter(gvLongRow{"large", 131072}))
+	if s := gvRead(t, pool, gvNew); len(*calls) != 2 || s.archived || s.verdict != guard.VerdictUnsure {
+		t.Errorf("%d calls, N %+v; want two and N kept", len(*calls), s)
+	}
+	var doubt string
+	if err := pool.QueryRow(context.Background(), `SELECT COALESCE(metadata->>'whole_unproven', '') FROM context_write_log
+		WHERE block_id = $1::uuid AND decision = 'verdict_unsure'`, gvNew).Scan(&doubt); err != nil || doubt != "too_few_tokens" {
+		t.Errorf("whole_unproven %q (%v), want too_few_tokens", doubt, err)
 	}
 }
 

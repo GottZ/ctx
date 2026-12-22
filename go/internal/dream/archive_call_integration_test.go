@@ -138,14 +138,15 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 func callArchiveRecordsTheGuardVerdict(t *testing.T, long bool) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
+	answer := sglangVerdict("A")
 	if long {
 		gvLongSeed(t, pool, gvLongText(60, "Absatz"), gvLongText(60, "Abschnitt"))
+		answer = bytes.Replace(answer, []byte(`"prompt_tokens":1200`), []byte(`"prompt_tokens":12000`), 1) // what reading it whole takes
 	} else {
 		gvSeed(t, pool)
 	}
 
 	const key = "sk-archive-test-0123456789"
-	answer := sglangVerdict("A")
 	var mu sync.Mutex
 	var received [][]byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

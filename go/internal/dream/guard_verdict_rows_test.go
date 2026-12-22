@@ -6,13 +6,14 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // TestGuardVerdictWholeRows: a long pair goes whole to the rows whose own
-// num_ctx holds it beside the answer (issue #674), whatever its length: a
-// small declared window is asked too where the pair is below the verdict's
-// ceiling, and a row that declares none never counts.
+// num_ctx holds it beside the answer at one token per byte (issue #674,
+// review of PR #824), whatever its length: a row that declares none never
+// counts.
 func TestGuardVerdictWholeRows(t *testing.T) {
 	row := func(name string, window int) backends.Backend {
 		return backends.Backend{Name: name, NumCtx: window, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}
@@ -20,29 +21,51 @@ func TestGuardVerdictWholeRows(t *testing.T) {
 	noModel := row("no-model", 1<<20)
 	noModel.ModelMap = nil
 	chain := []backends.Backend{row("none", 0), row("small", 16384), noModel, row("large", 131072), row("huge", 1<<20)}
-	holds := func(window int) int { return promptguard.RuneBudget(window - guardVerdictMaxTokens) }
-	if holds(16384) >= promptguard.BudgetGuardVerdict {
-		t.Fatalf("premise: the small window holds %d runes, want fewer than the ceiling of %d", holds(16384), promptguard.BudgetGuardVerdict)
-	}
 	for _, tc := range []struct {
-		name  string
-		runes int
-		rows  string
+		name string
+		size int
+		rows string
 	}{
-		{"what the small window holds", holds(16384), "small,large,huge"},
-		{"one rune more", holds(16384) + 1, "large,huge"},
-		{"at the ceiling", promptguard.BudgetGuardVerdict, "large,huge"},
-		{"what the large one holds", holds(131072), "large,huge"},
-		{"one rune more than that", holds(131072) + 1, "huge"},
-		{"no row holds it", holds(1<<20) + 1, ""},
+		{"what the small window holds", 16384 - 6000, "small,large,huge"},
+		{"one byte more", 16384 - 6000 + 1, "large,huge"},
+		{"what the large one holds", 131072 - 6000, "large,huge"},
+		{"one byte more than that", 131072 - 6000 + 1, "huge"},
+		{"no row holds it", 1 << 20, ""},
 	} {
 		var names []string
-		for _, b := range verdictWholeRows(chain, tc.runes) {
+		for _, b := range verdictWholeRows(chain, tc.size) {
 			names = append(names, b.Name)
 		}
 		if got := strings.Join(names, ","); got != tc.rows {
-			t.Errorf("%s (%d runes): rows %q, want %q", tc.name, tc.runes, got, tc.rows)
+			t.Errorf("%s (%d bytes): rows %q, want %q", tc.name, tc.size, got, tc.rows)
 		}
+	}
+}
+
+// TestGuardVerdictWholeUnproven: what of an answer's usage speaks against a
+// prompt of the whole form having been read whole.
+func TestGuardVerdictWholeUnproven(t *testing.T) {
+	call := verdictCall{system: "eins zwei", user: "drei vier\nfünf", whole: true} // five words
+	row := &backends.Backend{NumCtx: 20000}
+	for _, tc := range []struct {
+		name           string
+		prompt, answer int
+		want           string
+	}{
+		{"one token a word", 5, 300, ""},
+		{"fewer", 4, 300, "too_few_tokens"},
+		{"none reported", 0, 300, "no_prompt_tokens"},
+		{"up to the answer's room", 20000 - guardVerdictMaxTokens, 300, ""},
+		{"one more", 20000 - guardVerdictMaxTokens + 1, 300, "over_window"},
+		{"an answer longer than its room", 10000, 10001, "over_window"},
+	} {
+		if got := wholeUnproven(call, &llm.ChatResponse{PromptTokens: tc.prompt, EvalCount: tc.answer}, row); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	call.whole = false
+	if got := wholeUnproven(call, &llm.ChatResponse{}, row); got != "" {
+		t.Errorf("a call of the measured form: %q, want nothing asked of its usage", got)
 	}
 }
 
@@ -50,7 +73,7 @@ func TestGuardVerdictWholeRows(t *testing.T) {
 // out of the chain is waited for: one the tenant can reach, trusted with the
 // pair, on the role, switched on and with the window.
 func TestGuardVerdictWholeRowParked(t *testing.T) {
-	const runes = 100000
+	const size = 100000 // bytes
 	row := func(change func(*backends.Backend)) []backends.Backend {
 		b := backends.Backend{ID: "large", Name: "large", Trust: backends.TrustFull, Roles: []string{backends.RoleDream},
 			NumCtx: 131072, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}, Enabled: true}
@@ -77,7 +100,7 @@ func TestGuardVerdictWholeRowParked(t *testing.T) {
 	} {
 		p := backends.NewPool(nil, nil)
 		p.SeedSnapshotDisabledByForTest(row(tc.change), tc.parked)
-		if got := (&Router{Pool: p, Tenant: "mine"}).wholeRowParked(backends.SensInternal, runes); got != tc.want {
+		if got := (&Router{Pool: p, Tenant: "mine"}).wholeRowParked(backends.SensInternal, size); got != tc.want {
 			t.Errorf("a row %s: parked %v, want %v", name, got, tc.want)
 		}
 	}

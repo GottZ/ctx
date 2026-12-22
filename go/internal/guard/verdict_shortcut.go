@@ -51,14 +51,18 @@ func foldSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 // never where it stands inside another word: "10" occurs in "100"
 // (review B1 of #635).
 //
+// It is a check of the values and of nothing else. What carries no digit goes
+// by the model alone: a sentence N adds, a "not", a name, an id of letters, a
+// number written as a word; and so do two values that changed places, and
+// brackets that make a number negative ("(5123)").
+//
 // It answers one side only. A value C lacks says that N holds something of
 // its own, or writes it differently ("1.000" for "1000"), and N is kept: the
-// error is a duplicate that stays. No value missing says nothing about the
-// words, nor about two values that changed places; those are the model's to
-// read. Counted over the 934 pairs of the measurement (GUARD-LLM.md): of the
-// 227 with an N over 6 000 characters it finds a missing value in all 222
-// that must not be archived, and in all five that may be. What it lets
-// through is a copy, a shortened copy and a reformatted one.
+// error is a duplicate that stays. Counted over the 934 pairs of the
+// measurement (GUARD-LLM.md): of the 227 with an N over 6 000 characters it
+// finds a missing value in all 222 that must not be archived, and in all five
+// that may be. What it lets through is a copy, a shortened copy and a
+// reformatted one.
 func VerdictValuesMissing(n, c *VerdictBlock) int {
 	have, title := verdictValues(c.Content), verdictValues(c.Title)
 	named := verdictValues(n.Title)
@@ -83,11 +87,22 @@ func VerdictValuesMissing(n, c *VerdictBlock) int {
 // it is compared: quotes, brackets, markup and sentence marks.
 const verdictValueMarks = "\"'`„“”‚‘’«»()[]{}*_,;:.!?…|"
 
+// trimValue takes the marks off both ends of a word, but not the point a
+// number begins with: ".5123" is not "5123" (review of PR #824).
+func trimValue(w string) string {
+	w = strings.TrimRight(w, verdictValueMarks)
+	v := strings.TrimLeft(w, verdictValueMarks)
+	if i := len(w) - len(v); i > 0 && (w[i-1] == '.' || w[i-1] == ',') && v != "" && v[0] >= '0' && v[0] <= '9' {
+		return w[i-1:]
+	}
+	return v
+}
+
 // verdictValues counts the values in text.
 func verdictValues(text string) map[string]int {
 	out := map[string]int{}
 	for w := range strings.FieldsSeq(text) {
-		if w = strings.Trim(w, verdictValueMarks); strings.ContainsFunc(w, unicode.IsNumber) {
+		if w = trimValue(w); strings.ContainsFunc(w, unicode.IsNumber) {
 			out[w]++
 		}
 	}

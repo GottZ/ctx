@@ -562,6 +562,9 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 	if !first.nWhole {
 		p.Detail["n_cut"] = true // N's content or title was cut: this verdict could not archive (eligible)
 	}
+	if first.unproven != "" {
+		p.Detail["whole_unproven"] = first.unproven // nor could this one
+	}
 	if wantsArchive(first) {
 		// keep both, and say why in the audit
 		barred := func(why string) (guard.PairVerdict, error) {
@@ -574,7 +577,8 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 		}
 		if !eligible(first) {
 			// The model would archive, but not in the form it was measured in
-			// (thinking, logprobs, N shown whole): keep both (review M3).
+			// (thinking, logprobs, N shown and read whole): keep both (review
+			// M3).
 			return barred("answer not in the measured form")
 		}
 		if utf8.RuneCountInString(n.Content) > guardVerdictContentCap {
@@ -593,6 +597,10 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 		}
 		p.Detail["probs_cn"] = second.d.Probs
 		p.Detail["thought"] = first.thought && second.thought
+		if second.unproven != "" {
+			p.Detail["whole_unproven"] = second.unproven
+			return barred("answer not in the measured form")
+		}
 		if archiveDecision(first, second) {
 			p.Verdict, p.Action = guardVerdictCodes[archiveLetter(first.d)], guard.VerdictActionArchive
 			p.Detail["p"] = first.d.Probs["A"] + first.d.Probs["B"]
@@ -620,10 +628,11 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 type verdictAnswer struct {
 	d              llm.Decision
 	thought        bool
-	logprobs       bool // read from logprobs, not parsed from the text
-	nWhole         bool // the prompt showed N's content and title whole (guardVerdictPrompt)
-	whole          bool // the call was one of the whole form (verdictCallOf); set beside an error too
-	reached        bool // a model may have got the call, or its backend refused it; set beside an error only
+	logprobs       bool   // read from logprobs, not parsed from the text
+	nWhole         bool   // the prompt showed N's content and title whole (guardVerdictPrompt)
+	whole          bool   // the call was one of the whole form (verdictCallOf); set beside an error too
+	unproven       string // why the usage does not bear out that a whole prompt was read whole (wholeUnproven)
+	reached        bool   // a model may have got the call, or its backend refused it; set beside an error only
 	model, backend string
 }
 
@@ -657,12 +666,42 @@ func wantsArchive(a verdictAnswer) bool {
 // thinking, read from logprobs (not a letter parsed from text), on an N shown
 // whole (review M3: a letter without logprobs counted as certainty, and a row
 // without thinking was measured at half the hits). Whole means that neither
-// the cap nor the budget cut its content in this prompt (nWhole, #733), not
-// that it is short: judgePair asks more of a long one (#674). Nor is an N
+// the cap nor the budget cut its content in this prompt (nWhole, #733), and
+// for a long N that the answer's usage bears out that the engine read it all
+// (wholeUnproven); not that it is short: judgePair asks more of a long one
+// (#674). Nor is an N
 // whole whose title the prompt cut at promptTitleRunes (review of #743): every
 // essential statement of N must stand in C, and the title is one of them.
 func eligible(a verdictAnswer) bool {
-	return a.thought && a.logprobs && a.nWhole
+	return a.thought && a.logprobs && a.nWhole && a.unproven == ""
+}
+
+// wholeUnproven says why the usage of an answer does not bear out that the
+// engine read a prompt of the whole form whole, "" when nothing speaks
+// against it (review of PR #824). An engine can cut a prompt over its window
+// at the front without a word, and N would be archived on a text the model
+// did not see. The row's window holds the prompt by the bytes
+// (holdsVerdict), so a cut takes a window that is smaller than the row
+// declares; the count the engine reports is what ctx can hold against it:
+//   - none: nothing shows what was read;
+//   - together with the answer over the declared window: the engine cut
+//     either, or shifted the prompt out while it answered;
+//   - fewer tokens than the prompt has words between whitespace: a tokenizer
+//     gives each of them at least one, so a part is missing. A cut that leaves
+//     more than that is not seen: how many tokens a text takes only its
+//     tokenizer knows.
+func wholeUnproven(call verdictCall, resp *llm.ChatResponse, served *backends.Backend) string {
+	switch {
+	case !call.whole:
+		return ""
+	case resp.PromptTokens <= 0:
+		return "no_prompt_tokens"
+	case served == nil || resp.PromptTokens+max(resp.EvalCount, guardVerdictMaxTokens) > served.NumCtx:
+		return "over_window"
+	case resp.PromptTokens < len(strings.Fields(call.system))+len(strings.Fields(call.user)):
+		return "too_few_tokens"
+	}
+	return ""
 }
 
 // archiveDecision: both orders want the archive, both are eligible, and both
@@ -720,10 +759,11 @@ func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, requi
 	rows, chainErr := r.Pool.Chain(backends.RoleDream, required, r.Tenant) // iterated tenant, see available()
 	call.rows = rows
 	if utf8.RuneCountInString(n.Content) > guardVerdictContentCap && !cut && chainErr == nil {
-		_, _, _, size := guardVerdictPrompt(n, c, nFirst, nonce, true)
-		if holding := verdictWholeRows(rows, size.Runes); len(holding) > 0 {
+		system, user, _, _ := guardVerdictPrompt(n, c, nFirst, nonce, true)
+		size := len(system) + len(user)
+		if holding := verdictWholeRows(rows, size); len(holding) > 0 {
 			call.rows, call.whole = holding, true
-		} else if n.Tries < guardVerdictWholeTries && r.wholeRowParked(required, size.Runes) {
+		} else if n.Tries < guardVerdictWholeTries && r.wholeRowParked(required, size) {
 			return call, promptguard.Report{}, errVerdictParked
 		}
 	}
@@ -829,7 +869,8 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	// answered with. Backend.Model is empty on a row whose model comes from
 	// model_map, and the archive condition compared nothing then (#674).
 	return verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, nWhole: call.nWhole, whole: call.whole,
-		backend: backendName(served), model: entry.Model}, nil
+		unproven: wholeUnproven(call, resp, served),
+		backend:  backendName(served), model: entry.Model}, nil
 }
 
 // letterDecision reads the answer from the text, for a wire without logprobs
@@ -890,37 +931,46 @@ var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehre
 	"factual": "faktisch", "supersedes": "ersetzt", "references": "verweist"}
 
 // verdictWholeRows are the rows of a resolved chain whose window holds a
-// prompt of runes beside the verdict's answer (guardVerdictMaxTokens), at the
-// ratio every prompt budget converts with. Only the window the row itself
-// declares counts (num_ctx): a row without one says nothing about what it
-// holds, and an engine that is sent more can cut the prompt without a word —
-// N would be archived on a text the model did not see. The floor
-// pool.external_num_ctx_fallback is none either: a tenant may set it, and it
-// would lengthen the prompts on the operator's rows. A row without a model
-// for the role is one the walk passes over.
-func verdictWholeRows(chain []backends.Backend, runes int) []backends.Backend {
+// prompt of size bytes beside the verdict's answer (holdsVerdict).
+func verdictWholeRows(chain []backends.Backend, size int) []backends.Backend {
 	var rows []backends.Backend
 	for i := range chain {
-		if holdsVerdict(&chain[i], runes) {
+		if holdsVerdict(&chain[i], size) {
 			rows = append(rows, chain[i])
 		}
 	}
 	return rows
 }
 
-func holdsVerdict(b *backends.Backend, runes int) bool {
-	return b.NumCtx >= promptguard.TokenEstimate(runes)+guardVerdictMaxTokens && b.ModelFor(backends.RoleDream).Model != ""
+// holdsVerdict reports whether the window b declares holds a prompt of size
+// bytes beside the verdict's answer (guardVerdictMaxTokens), at one token per
+// byte: what no text exceeds on a tokenizer that falls back to bytes, as
+// those of the model families served today do. The ratio of the prompt
+// budgets (promptguard.TokenEstimate, 1.8 runes per token) is a measure of
+// prose and no bound: measured on the Qwen3 tokenizer, series of numbers take
+// a token per character and ids, hashes and logs nearly so (review of PR
+// #824). A budget that is off there costs a cut; here N would be archived on
+// a text the model did not see. The price is a window up to four times what
+// prose takes.
+//
+// Only the window the row itself declares counts (num_ctx): a row without one
+// says nothing about what it holds. The floor pool.external_num_ctx_fallback
+// is none either: a tenant may set it, and it would lengthen the prompts on
+// the operator's rows. A row without a model for the role is one the walk
+// passes over.
+func holdsVerdict(b *backends.Backend, size int) bool {
+	return b.NumCtx >= size+guardVerdictMaxTokens && b.ModelFor(backends.RoleDream).Model != ""
 }
 
-// wholeRowParked reports whether a row that holds a prompt of runes would be
+// wholeRowParked reports whether a row that holds a prompt of size bytes would be
 // in the chain but for an active disable profile: it is away for a while (the
 // eject switch), and the pair waits for it like for a row that is down. A row
 // switched off (enabled = false) is gone; the pair is asked cut then.
-func (r *Router) wholeRowParked(required backends.Sensitivity, runes int) bool {
+func (r *Router) wholeRowParked(required backends.Sensitivity, size int) bool {
 	parked := r.Pool.DisabledBy()
 	for _, b := range r.Pool.Snapshot() {
 		if parked[b.ID] != "" && b.Enabled && b.HasRole(backends.RoleDream) && backends.VisibleTo(b.Scope, r.Tenant) &&
-			b.Trust.Allows(required) && holdsVerdict(&b, runes) {
+			b.Trust.Allows(required) && holdsVerdict(&b, size) {
 			return true
 		}
 	}
@@ -937,8 +987,7 @@ func (r *Router) wholeRowParked(required backends.Sensitivity, runes int) bool {
 // call archive keeps them, and the same pair renders the same prompt.
 //
 // whole shows both contents whole and holds the prompt to nothing: the caller
-// has found the rows whose window holds it, by the runes the report counts
-// (verdictCallOf, #674). The rest of this comment is about the other form, the
+// has found the rows whose window holds it (verdictCallOf, #674). The rest of this comment is about the other form, the
 // measured one, with each content up to guardVerdictContentCap.
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
