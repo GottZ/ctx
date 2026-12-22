@@ -75,6 +75,12 @@ type contractReportBody struct {
 	ModeSource             string             `json:"mode_source"`
 	ExcludedSnapshotTables int                `json:"excluded_snapshot_tables"`
 	Drifts                 []contractDriftRow `json:"drifts"`
+	// RollbackAnchor: the objects a confirmed re-embed migration keeps until
+	// its cleanup, expected and no drift; nil without one (issue #693).
+	RollbackAnchor *struct {
+		Detail  string   `json:"detail"`
+		Objects []string `json:"objects"`
+	} `json:"rollback_anchor"`
 }
 
 func contractCmd(getClient func() (*Client, error)) *cobra.Command {
@@ -138,12 +144,21 @@ func contractCmd(getClient func() (*Client, error)) *cobra.Command {
 
 // renderContract writes the tabular rendering design/03 §4.6 asks for:
 // status line (status/mode/mode_source), then the drift table
-// (Class/Severity/Object/Detail), then excluded_snapshot_tables.
+// (Class/Severity/Object/Detail), then excluded_snapshot_tables. The rollback
+// anchor of a confirmed re-embed migration stands before the drifts, with its
+// objects (issue #693).
 func renderContract(cmd *cobra.Command, r contractReportBody) {
 	out := cmd.OutOrStdout()
 	_, _ = fmt.Fprintf(out, "Schema Contract: %s  (mode=%s source=%s)\n", r.Status, r.Mode, r.ModeSource)
 	_, _ = fmt.Fprintf(out, "  checked_at=%s manifest_max=%d live_max=%d excluded_snapshot_tables=%d\n",
 		r.CheckedAt, r.ManifestMax, r.LiveMax, r.ExcludedSnapshotTables)
+
+	if a := r.RollbackAnchor; a != nil {
+		_, _ = fmt.Fprintf(out, "  %s\n", a.Detail)
+		for _, o := range a.Objects {
+			_, _ = fmt.Fprintf(out, "    %s\n", o)
+		}
+	}
 
 	if len(r.Drifts) == 0 {
 		_, _ = fmt.Fprintln(out, "  no drift findings")

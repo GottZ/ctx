@@ -72,6 +72,13 @@ const (
 	// breaking like a missing trigger. A not-null constraint that is NOT
 	// VALID: param like a not-null difference.
 	ClassInactiveObject DriftClass = "inactive_object"
+	// ClassRollbackAnchor: an object the confirm of a re-embed migration left
+	// for its rollback is gone, INVALID or another one before the cleanup
+	// (issue #693, anchor.go). Param: nothing that serves reads the anchor, so
+	// a boot in mode enforce starts — a refused start would add an outage to a
+	// way back that is lost already —, and /health says attention, since the
+	// operator counts on that way back until the cleanup.
+	ClassRollbackAnchor DriftClass = "rollback_anchor"
 )
 
 // Drift is a single finding of the bidirectional diff.
@@ -112,6 +119,11 @@ type Report struct {
 	ModeSource             string    `json:"mode_source"`
 	ExcludedSnapshotTables int       `json:"excluded_snapshot_tables"`
 	Drifts                 []Drift   `json:"drifts"`
+	// RollbackAnchor names the objects a confirmed re-embed migration keeps
+	// for its rollback until its cleanup (issue #693). They are expected: no
+	// entry of Drifts, and Status can be ok with them. nil when no confirmed
+	// migration waits for its cleanup, and when the check could not run.
+	RollbackAnchor *AnchorReport `json:"rollback_anchor"`
 }
 
 // GeneratedAgainst records the provenance of a generated Manifest
@@ -263,6 +275,10 @@ type LiveSnapshot struct {
 	// Policies are fully qualified "table.polname" identifiers of every
 	// pg_policy row on a public table. Always unknown_active_object.
 	Policies []string
+	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes:
+	// the text their DefHash is taken from, which the comparison of a rollback
+	// anchor needs (anchor.go).
+	IndexDefs map[string]string
 	// PGMajor is the live server's major version (server_version_num / 10000).
 	PGMajor int
 

@@ -70,6 +70,15 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 	drifts, excluded := diffDetailed(m, live)
 	report.ExcludedSnapshotTables = excluded
 
+	// The objects a confirmed re-embed migration keeps for its rollback are
+	// expected until its cleanup (issue #693).
+	confirmed, err := readConfirmedMigration(ctx, pool)
+	if err != nil {
+		report.Status = StatusUnchecked
+		return report, fmt.Errorf("confirmed embed migration: %w", err)
+	}
+	drifts, anchor := foldRollbackAnchor(m, live, confirmed, drifts)
+
 	miDrifts, liveMax, err := checkMigrationIntegrity(ctx, pool)
 	if err != nil {
 		report.Status = StatusUnchecked
@@ -87,6 +96,7 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 
 	sortDrifts(drifts)
 	report.Drifts = drifts
+	report.RollbackAnchor = anchor
 
 	if len(drifts) == 0 {
 		report.Status = StatusOK

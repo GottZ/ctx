@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -63,6 +64,29 @@ func TestContractCLI_OK_Exit0(t *testing.T) {
 	code := contractExitCode(t, newContractRoot(srv), "contract")
 	if code != 0 {
 		t.Errorf("exit code = %d, want 0", code)
+	}
+}
+
+// TestContractCLI_RollbackAnchor (issue #693): the rollback anchor of a
+// confirmed re-embed migration is printed with its objects beside "no drift
+// findings", and the exit code stays 0.
+func TestContractCLI_RollbackAnchor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"status":"ok","mode":"warn","mode_source":"default","drifts":null,` +
+			`"rollback_anchor":{"migration_id":"m-1","detail":"rollback anchor of migration m-1: not drift","objects":["index:idx_embedding_hnsw_old","table:context_blocks.embedding_old"]}}`))
+	}))
+	defer srv.Close()
+
+	root := newContractRoot(srv)
+	var out strings.Builder
+	root.SetOut(&out)
+	if code := contractExitCode(t, root, "contract"); code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	for _, want := range []string{"rollback anchor of migration m-1: not drift", "index:idx_embedding_hnsw_old", "table:context_blocks.embedding_old", "no drift findings"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output without %q:\n%s", want, out.String())
+		}
 	}
 }
 
