@@ -141,9 +141,10 @@ func ctxIssueBaseWithState(b *store.Block, state string) (fields []byte, hash st
 }
 
 // withCutOf is b with the fields its base records as cut noted on it as well. A
-// local write that replaces the metadata drops the note, and the list ctx holds
-// is no more complete for it. Only a pull ends it, which writes the block and
-// the base anew.
+// block can have lost the note to a local write that replaced the metadata,
+// before the key was ctx's (docs/api.md), and the list ctx holds is no more
+// complete for it. Only a pull ends it, which writes the block and the base
+// anew.
 func withCutOf(b *store.Block, baseFields json.RawMessage) *store.Block {
 	if !bytes.Contains(baseFields, []byte(`"`+store.ForgeTruncatedFields+`"`)) {
 		return b

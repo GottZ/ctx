@@ -82,7 +82,7 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 		"tags = EXCLUDED.tags",
 		"title = EXCLUDED.title",
 		"content = EXCLUDED.content",
-		"metadata = " + keptGuardKeysSQL("context_blocks.metadata", "EXCLUDED.metadata"),
+		"metadata = " + keptIssueKeysSQL(keptGuardKeysSQL("context_blocks.metadata", "EXCLUDED.metadata"), ""),
 		"updated_at = now()",
 	}
 	if sens.Detector {

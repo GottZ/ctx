@@ -316,6 +316,9 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 //
 // The merge (issue #406) reads the column of the row the statement locked:
 // (stored || set) - removed. A NULL metadata merges as {}.
+//
+// Neither reaches ctx's keys of an issue or a comment, and an update that makes
+// a block one takes them off it (keptIssueKeysSQL).
 func updateMetadataExpr(data UpdateBlockData, args []any) (string, []any, int) {
 	metaExpr := ""
 	switch {
@@ -326,6 +329,16 @@ func updateMetadataExpr(data UpdateBlockData, args []any) (string, []any, int) {
 		set, drop := splitMetadataMerge(stripGuardKeys(data.MetadataMerge))
 		metaExpr = fmt.Sprintf("(COALESCE(metadata, '{}'::jsonb) || $%d::jsonb) - $%d::text[]", len(args)+1, len(args)+2)
 		args = append(args, set, drop)
+	}
+	typeName := ""
+	if data.Type != nil {
+		typeName = *data.Type
+	}
+	if metaExpr == "" && isIssueDomain(typeName) {
+		metaExpr = "metadata"
+	}
+	if metaExpr != "" {
+		metaExpr = keptIssueKeysSQL(metaExpr, typeName)
 	}
 	if data.Sensitivity == nil {
 		return metaExpr, args, -1

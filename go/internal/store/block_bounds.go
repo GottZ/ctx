@@ -196,7 +196,7 @@ var ownMetadataKeys = []struct {
 	{"sensitivity_detector", map[string]any{"kind": "secret-assignment", "reason": "high-entropy secret assignment"}},
 	{"sensitivity_audit", map[string]any{"by": "00000000-0000-0000-0000-000000000000", "at": "2026-12-22T09:00:00Z",
 		"from": "credentials", "to": "credentials"}},
-	{"local_seq", int64(math.MaxInt64)},
+	{localSeqKey, int64(math.MaxInt64)},
 	{"author", commentAuthorDefault},
 }
 
@@ -308,14 +308,15 @@ func numericTextBytes(num string) int {
 // for the gates of every store surface: a card must not promise what the
 // confirm would refuse. It reads the stored block only when what the write
 // sends is over a bound by itself. What a merge into the metadata of identical
-// content adds up to is decided by the write alone.
+// content adds up to, or the keys of ctx an issue keeps (keptIssueKeysSQL), is
+// decided by the write alone.
 func CheckUpsertBounds(ctx context.Context, q pgxdb.Rower, category, title, scope string, tags []string, metadata map[string]any) error {
 	b := blockBoundsOf(ctx)
 	sent := b.check(blockSizes{}, sizesOf(tags, metadata))
 	if sent == nil {
 		return nil
 	}
-	err := b.refusal(ctx, q, boundedWrite{tags: "$4::text[]", metadata: "$5::jsonb"},
+	err := b.refusal(ctx, q, boundedWrite{tags: "$4::text[]", metadata: keptIssueKeysSQL("$5::jsonb", "")},
 		`category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`, category, title, scope, tags, metadata)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sent
@@ -339,7 +340,7 @@ func CheckUpdateBounds(ctx context.Context, block *Block, d UpdateBlockData) err
 	}
 	switch {
 	case d.Metadata != nil:
-		after.metadata = jsonbTextBytes(countedMetadata(d.Metadata))
+		after.metadata = jsonbTextBytes(countedMetadata(keptIssueKeys(block, d.Metadata)))
 	case d.MetadataMerge != nil:
 		set, drop := splitMetadataMerge(stripGuardKeys(d.MetadataMerge))
 		merged := make(map[string]any, len(block.Metadata)+len(set))
@@ -348,7 +349,7 @@ func CheckUpdateBounds(ctx context.Context, block *Block, d UpdateBlockData) err
 		for _, k := range drop {
 			delete(merged, k)
 		}
-		after.metadata = jsonbTextBytes(countedMetadata(merged))
+		after.metadata = jsonbTextBytes(countedMetadata(keptIssueKeys(block, merged)))
 	}
 	return blockBoundsOf(ctx).check(stored, after)
 }

@@ -586,8 +586,9 @@ func (m IdenticalContent) Changed() []string {
 // UpsertBlock would WRITE for them on this row, not against the raw request:
 //
 //   - tags as given (nil = empty; the array order is part of the stored value);
-//   - metadata after the credentials detector, through identicalMetadataSQL —
-//     the very expression UpsertBlock assigns on identical content;
+//   - metadata after the credentials detector, through identicalMetadataSQL
+//     and keptIssueKeysSQL — the very expression UpsertBlock assigns on
+//     identical content;
 //   - sensitivity through sensConflict: equal unless the conflict clause would
 //     fire AND produce another value or source (a downgrade is not applied, so
 //     it changes nothing);
@@ -653,7 +654,7 @@ func identicalContentCompare(content, scope, category, title string,
 			`(type_name IS NOT DISTINCT FROM $%d::text AND type_source IS NOT DISTINCT FROM 'manual')`, len(args))
 	}
 	return `COALESCE(tags, '{}') = $5::text[],
-		        COALESCE(metadata, '{}'::jsonb) = ` + identicalMetadataSQL("metadata", "$6::jsonb") + `,
+		        COALESCE(metadata, '{}'::jsonb) = ` + keptIssueKeysSQL(identicalMetadataSQL("metadata", "$6::jsonb"), typeName) + `,
 		        ` + sensEqual + `,
 		        ` + typeEqual, args
 }
@@ -959,6 +960,7 @@ type upsertStatement struct {
 	writer                 provenanceIdentity
 	badged                 bool
 	category, title, scope string
+	typeName               string // the type the write names, "" for none
 	// bounds is the request's (issue #569), which the statement holds a
 	// write over a row to; sent is their refusal of a new row, nil for one
 	// that fits.
@@ -1019,6 +1021,9 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// on every client write, but guard_checked_at: the next guard batch
 	// re-checks the new vector, and its verdict replaces the keys it writes.
 	metadata = stripGuardKeys(metadata)
+	if isIssueDomain(typeName) {
+		metadata = stripIssueKeys(metadata) // over a row the statement does it (keptIssueKeysSQL)
+	}
 	insertCols := "category, tags, title, content, metadata, scope"
 	insertVals := "$1, $2, $3, $4, $5::jsonb, $6"
 	args := []any{category, tags, title, content, metadata, scope}
@@ -1026,7 +1031,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	setClauses := []string{
 		"content = EXCLUDED.content",
 		"tags = EXCLUDED.tags",
-		"metadata = " + upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata"),
+		"metadata = " + upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata", typeName),
 		"updated_at = now()",
 	}
 	if scopeExplicit {
@@ -1082,7 +1087,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// they refuse is a row the statement leaves as it is (fitsSQL).
 	writer, badged := provenanceWriter(sens, metadata)
 	gate, args := provenanceGateSQL(writer, badged, args)
-	gate += bounds.fitsSQL(boundedWrite{tags: "EXCLUDED.tags", metadata: upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata")})
+	gate += bounds.fitsSQL(boundedWrite{tags: "EXCLUDED.tags", metadata: upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata", typeName)})
 
 	// The first RETURNING column after the block's is the statement's own
 	// answer to "did this write replace the content of an existing row" (issue
@@ -1100,7 +1105,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, milestoneChangedCol)
 	return upsertStatement{
 		query: query, args: args, writer: writer, badged: badged,
-		category: category, title: title, scope: scope,
+		category: category, title: title, scope: scope, typeName: typeName,
 		bounds: bounds, sent: bounds.check(blockSizes{}, sizesOf(tags, metadata)),
 		written: writtenDates{content: content, times: contentTimes},
 	}, nil
@@ -1108,11 +1113,12 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 
 // upsertMetadataSQL is the metadata an upsert writes over a row: merged into the
 // stored document when the content is the stored one, in its place otherwise
-// (prepareUpsert says why). content and metadata are what the write sends.
-func upsertMetadataSQL(content, metadata string) string {
-	return "CASE WHEN context_blocks.content = " + content + " THEN " +
-		identicalMetadataSQL("context_blocks.metadata", metadata) +
-		" ELSE " + keptGuardKeysSQL("context_blocks.metadata", metadata) + " - 'guard_checked_at' END"
+// (prepareUpsert says why), with ctx's keys of an issue as the row holds them.
+// content, metadata and typeName are what the write sends.
+func upsertMetadataSQL(content, metadata, typeName string) string {
+	return keptIssueKeysSQL("CASE WHEN context_blocks.content = "+content+" THEN "+
+		identicalMetadataSQL("context_blocks.metadata", metadata)+
+		" ELSE "+keptGuardKeysSQL("context_blocks.metadata", metadata)+" - 'guard_checked_at' END", typeName)
 }
 
 // refused is the reason the statement left the row it met as it is: the
@@ -1123,7 +1129,7 @@ func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
 		return ErrProvenanceProtected
 	}
 	gate, args := provenanceGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
-	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb")},
+	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb", u.typeName)},
 		`category = $1 AND title = $3 AND scope = $6 AND NOT is_archived AND `+gate, args...)
 	var bound *BlockBoundError
 	switch {
