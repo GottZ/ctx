@@ -5,6 +5,8 @@ package dream
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +187,101 @@ func TestGuardVerdictKeep_AReviewWritesTheOtherPairsLinks(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_dream_links WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND pinned`,
 		gvNew, gvOld).Scan(&links); err != nil || links != 1 {
 		t.Errorf("%d links to the block N updates (%v), want 1", links, err)
+	}
+}
+
+// The candidate of the verdict comes from the second source alone (issue
+// #783): N's scope is past the exact limit and C has no element in the graph.
+// Both the batch and the pass find C by its title or its content, and the
+// verdict same, the model's or the shortcut's, leaves a kept N to the person.
+// Without the keep the same verdict archives N.
+func TestGuardVerdictKeep_TheSecondSourcesCandidateBecomesAReview(t *testing.T) {
+	ctx := context.Background()
+	scopes := []string{"private"}
+	set := blocktype.NewRegistry().Snapshot()
+	search := guard.Search{EfSearch: 800, ExactMaxCandidates: 30, LLMVerdict: true}
+	const title, content = "Messung Guard", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember."
+	for name, c := range map[string]struct {
+		title, content string // N's after the change
+		shortcut       bool
+	}{
+		"the model":    {"MESSUNG GUARD", "Dieselbe Schwelle, dieselbe Messung.", false},
+		"the shortcut": {"Messung  Guard", content, true},
+	} {
+		for _, keep := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, kept=%v", name, keep), func(t *testing.T) {
+				pool := testdb.SetupTestDB(t)
+				batch := func(want int) {
+					t.Helper()
+					if n, err := guard.RunGuardBatch(ctx, pool, set, 100, search); err != nil || n != want {
+						t.Fatalf("guard batch: %d blocks, %v; want %d", n, err, want)
+					}
+				}
+				graphTakes := func(takes bool) {
+					t.Helper()
+					if _, err := pool.Exec(ctx, `UPDATE pg_index SET indisready = $1 WHERE indexrelid = 'idx_embedding_hnsw'::regclass`, takes); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+				far := search.ExactMaxCandidates + 10
+				for i := range far {
+					gvInsert(t, pool, fmt.Sprintf("019f0000-0000-7000-8000-%012d", i), "private", fmt.Sprintf("Füller %d", i), fmt.Sprintf("Füller %d", i), gvVec(100+i), t0)
+				}
+				batch(far)
+				graphTakes(false)
+				gvInsert(t, pool, gvOld, "private", title, content, gvVec(0), t0)
+				batch(1)
+				graphTakes(true)
+				gvInsert(t, pool, gvNew, "private", "MESSUNG GUARD", "Neu: harrier braucht 0,995.", gvVec(0), t0.Add(24*time.Hour))
+				batch(1)
+				if n := gvRead(t, pool, gvNew); n.status != "needs_review" {
+					t.Fatalf("fixture: %+v, want needs_review", n)
+				}
+				if keep {
+					gvKeep(t, pool, gvNew)
+				}
+				if _, changed, err := store.UpdateBlock(ctx, pool, gvNew, store.UpdateBlockData{Title: &c.title, Content: &c.content}, scopes); err != nil || !changed {
+					t.Fatalf("update: changed %v err %v", changed, err)
+				}
+				if err := store.StoreEmbedding(ctx, pool, gvNew, "test-embed", gvVec(0)); err != nil {
+					t.Fatal(err)
+				}
+				batch(1)
+				_, review := set.GuardThresholds("knowledge")
+				for exactMax, want := range map[int]bool{0: false, search.ExactMaxCandidates: true} {
+					found, err := guard.VerdictCandidates(ctx, pool, set, gvNew, 3, search.EfSearch, exactMax, review, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if has := slices.ContainsFunc(found, func(n guard.VerdictNeighbour) bool { return n.ID == gvOld }); has != want {
+						t.Fatalf("fixture: C among the candidates %v with a budget of %d, want %v", has, exactMax, want)
+					}
+				}
+
+				calls, _ := gvSeam(t, gvLetter("A"))
+				if _, err := RunGuardVerdicts(ctx, pool, newTestRouter(), set, scopes, GuardVerdictOptions{
+					Batch: 10, Candidates: 3, EfSearch: search.EfSearch, ExactMaxCandidates: search.ExactMaxCandidates}); err != nil {
+					t.Fatal(err)
+				}
+				if (len(*calls) == 0) != c.shortcut {
+					t.Errorf("%d model calls, the shortcut wanted: %v", len(*calls), c.shortcut)
+				}
+				n := gvRead(t, pool, gvNew)
+				if !keep {
+					if !n.archived || n.status != "archived_verdict" || n.verdict != guard.VerdictSame {
+						t.Errorf("N without a keep: %+v, want archived by the verdict", n)
+					}
+					return
+				}
+				if n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame || n.action != guard.VerdictActionNone {
+					t.Errorf("N kept: %+v, want live and needs_review with the verdict on it", n)
+				}
+				if matched, why := gvReview(t, pool); matched != gvOld || why != "kept" {
+					t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, gvOld)
+				}
+			})
+		}
 	}
 }
 
