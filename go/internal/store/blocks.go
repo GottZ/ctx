@@ -1387,6 +1387,11 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     in the pick's order, so a block that is rewritten often does not go
 //     ahead of one that has waited longer. dream_eval_count stays as well: the
 //     cooldown after the new text's cycle is that of a block with its history.
+//   - The sensitivity audit's stamp of an attempt without a verdict
+//     (sensitivity_audited_at while sensitivity_source is 'default',
+//     MarkAuditAttempt; issue #452): the retry cooldown it starts is about the
+//     old text. On a classified block the column is the time of its verdict,
+//     which a text change leaves as it leaves the classification.
 //
 // This is the pgxdb.Execer-parameterized primitive (same pattern as
 // StoreEmbedding): it does NOT own a transaction, so a caller that needs the
@@ -1450,6 +1455,7 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		     embed_excluded = NOT embed_excluded,
 		     dream_keywords = NULL, dream_keywords_generated_at = NULL,
 		     dream_cooldown_until = NULL,
+		     sensitivity_audited_at = CASE WHEN sensitivity_source <> 'default' THEN sensitivity_audited_at END,
 		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
 		                     THEN metadata - 'guard_checked_at' - `+GuardVerdictTextKeysSQL+` ELSE metadata END
 		 FROM r
