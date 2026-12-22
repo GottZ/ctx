@@ -268,10 +268,9 @@ func TestV1RecordingFollowUps(t *testing.T) {
 		}
 	})
 
-	// The gateway hands the recording stage its in-flight budget: beside
-	// another recording consumer that stalls in one byte, two bodies of the full
-	// size stand at once and whole at their rows — neither is cut, neither waits
-	// for the other (the check of PR #813, B1).
+	// Beside another recording consumer that stalls in one byte, two bodies of
+	// the full size stand at once and whole at their rows — neither is cut,
+	// neither waits for the other (the check of PR #813, B1).
 	t.Run("two_bodies_beside_another_consumer", func(t *testing.T) {
 		var tenant string
 		if err := f.seed.QueryRow(ctx, `SELECT tenant_id::text FROM context_model_consumers WHERE id = $1::uuid`, w.recID).Scan(&tenant); err != nil {

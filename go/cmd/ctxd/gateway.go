@@ -261,7 +261,7 @@ func newModelGateway(pool *pgxpool.Pool, cfgStore *config.Store, meterClock ...f
 	events := usageevents.NewRecorder(pool, nil)
 	ring := handler.NewConsumerRing(nil)
 	access := handler.NewGatewayAccessLog(handler.GatewayAccessLogConfig{Settings: get, Ledger: ledger, Events: events, Ring: ring})
-	g := &modelGateway{
+	return &modelGateway{
 		events:     events,
 		ring:       ring,
 		meter:      meter,
@@ -284,8 +284,6 @@ func newModelGateway(pool *pgxpool.Pool, cfgStore *config.Store, meterClock ...f
 			return cfgStore.Snapshot().Dispatch.ExternalMaxWait //nolint:forbidigo // MT 06 BLIND: dispatch.external_max_wait is global-only (one dispatcher per process); the recording's wait for room is the wait budget of every consumer alike.
 		}),
 	}
-	g.recorder.SpillsInto(&g.budget)
-	return g
 }
 
 // group is the modelGroupDeps of one prefix over the shared parts: the gate

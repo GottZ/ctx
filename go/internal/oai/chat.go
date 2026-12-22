@@ -435,6 +435,10 @@ func reasoningOff(a modelalias.Alias) bool {
 func (c *chatCall) readBody() ([]byte, bool) {
 	body, spent, err := readBodyKeep(c.r.Body, c.r.ContentLength, c.recording != nil)
 	c.recording.setBody(body, err == nil)
+	if code, msg := c.d.lateBody(c.client, err); code != "" {
+		c.refuse(code, msg, true)
+		return nil, false
+	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case err == nil:
@@ -452,12 +456,8 @@ func (c *chatCall) readBody() ([]byte, bool) {
 		refuseOverloaded(c.rec, c.w)
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
-	case c.d.lateBody(c.client, err):
-		c.refuse(CodeRequestTimeout, bodyTimeoutMessage, true)
 	case c.client.Err() != nil:
-		// The client went away while sending — or its key was revoked, or the
-		// daemon stopped, and a recording's read with it (cutRead): then the
-		// client is still there.
+		// The client went away while sending, or its key was revoked.
 		c.verdict()
 	default:
 		c.refuse(CodeInvalidJSON, "The request body could not be read.", false)
@@ -465,14 +465,21 @@ func (c *chatCall) readBody() ([]byte, bool) {
 	return nil, false
 }
 
-// lateBody reports a body read that failed at the connection's read deadline
-// (http.Server.ReadTimeout) while the request is still served: its client is
-// there and gets a refusal, although net/http ends the request's context for
-// such a read as for a client that left. Not when the daemon stopped (cutRead
-// sets that deadline) or the key was revoked before: verdict answers those.
-func (d Deps) lateBody(client context.Context, err error) bool {
-	return errors.Is(err, os.ErrDeadlineExceeded) && (d.Lifecycle == nil || d.Lifecycle.Err() == nil) &&
-		!errors.Is(context.Cause(client), auth.ErrCredentialRevoked)
+// lateBody is the refusal of a body read that failed at the connection's read
+// deadline: 408 when the server's time for reading a request is over
+// (http.Server.ReadTimeout), 503 once the daemon stops (cutRead sets that
+// deadline for a recording's body). The client is there, although net/http ends
+// the request's context for such a read as for a client that left: verdict
+// would take it for gone. code "": another end of the read, or a key revoked
+// before it, which verdict answers.
+func (d Deps) lateBody(client context.Context, err error) (code, message string) {
+	switch {
+	case !errors.Is(err, os.ErrDeadlineExceeded), errors.Is(context.Cause(client), auth.ErrCredentialRevoked):
+		return "", ""
+	case d.Lifecycle != nil && d.Lifecycle.Err() != nil:
+		return CodeInternalError, shutdownMessage
+	}
+	return CodeRequestTimeout, bodyTimeoutMessage
 }
 
 // readRequestBody reads the body with what it costs on the heap: a declared
