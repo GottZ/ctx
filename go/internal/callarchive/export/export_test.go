@@ -229,6 +229,20 @@ func TestCheckTarget(t *testing.T) {
 			t.Fatalf("want ErrGitTree through the symlink, got %v", err)
 		}
 	})
+	t.Run("git tree behind a symlink and ..", func(t *testing.T) {
+		outside := t.TempDir()
+		inner := filepath.Join(sub, "inner")
+		if err := os.Mkdir(inner, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(inner, filepath.Join(outside, "link")); err != nil {
+			t.Fatal(err)
+		}
+		// outside/link/.. is sub, inside d's tree, and not outside.
+		if err := CheckTarget(outside+"/link/../x.ctxarc", false); !errors.Is(err, ErrGitTree) {
+			t.Fatalf("want ErrGitTree, got %v", err)
+		}
+	})
 	t.Run("perimeter: group bits", func(t *testing.T) {
 		open := filepath.Join(d, "open")
 		if err := os.Mkdir(open, 0o700); err != nil {
@@ -303,5 +317,58 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 	}
 	if string(got) != "first" {
 		t.Fatalf("the existing file was touched: %q", got)
+	}
+}
+
+// TestCreateFileChecksWhereTheFileLands is #698 point 13 at the .ctxarc
+// target: with a symlink before "..", the check and the create name the same
+// directory.
+func TestCreateFileChecksWhereTheFileLands(t *testing.T) {
+	d, err := filepath.EvalSymlinks(localDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := filepath.Join(d, "from")
+	other := filepath.Join(d, "other")
+	for _, p := range []string{from, filepath.Join(other, "sub")} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(other, "sub"), filepath.Join(from, "link")); err != nil {
+		t.Fatal(err)
+	}
+	path := from + "/link/../x.ctxarc" // no Join: it would cut the link away
+	target := filepath.Join(other, "x.ctxarc")
+
+	if err := os.Chmod(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckTarget(path, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		t.Errorf("CheckTarget with %s at 0755: want ErrExportPerimeter, got %v", other, err)
+	}
+	if f, err := CreateFile(path, true); !errors.Is(err, llmlogexport.ErrExportPerimeter) {
+		if err == nil {
+			_ = f.Close()
+		}
+		t.Errorf("CreateFile with %s at 0755: want ErrExportPerimeter, got %v", other, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("a refused target was created (lstat: %v)", err)
+	}
+
+	if err := os.Chmod(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := CreateFile(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if f.Name() != target {
+		t.Errorf("Name() = %s, want %s (cmd/ctx-callarchive removes a failed export by it)", f.Name(), target)
+	}
+	if _, err := os.Lstat(target); err != nil {
+		t.Error(err)
 	}
 }
