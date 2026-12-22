@@ -203,7 +203,7 @@ func TestBlockCounts_ReconcileRepairsDrift(t *testing.T) {
 		fmt.Sprintf(`DELETE FROM context_blocks WHERE id = '%s'::uuid`, e),
 		`ALTER TABLE context_blocks ENABLE TRIGGER trg_block_counts_del`)
 	res, err = store.ReconcileBlockCounts(ctx, pool, "")
-	wantEmpty := []store.BlockCountDrift{{Scope: empty, Category: "learnings", GuardStatus: &active, Counted: 1, Actual: 0}}
+	wantEmpty := []store.BlockCountDrift{{Scope: empty, Category: "learnings", Type: "knowledge", GuardStatus: &active, Counted: 1, Actual: 0}}
 	if err != nil || res.Scopes != 3 || !reflect.DeepEqual(res.Corrections, wantEmpty) {
 		t.Fatalf("all-scope reconcile = %+v (%v), %v; want 3 scopes and %+v", res, res.Corrections, err, wantEmpty)
 	}

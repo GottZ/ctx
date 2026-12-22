@@ -10,11 +10,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // upstreamMaps are merged maps of the shapes BuildUpstreamBody encodes: raw
@@ -92,18 +92,9 @@ func TestUpstreamBodyIsOneReservedCopy(t *testing.T) {
 	if len(body) > len(msgs)+256 {
 		t.Errorf("body %d bytes for messages of %d: more than the frame", len(body), len(msgs))
 	}
-	// The least of three runs: a run can catch a runtime allocation of its
-	// own. The slack is the row stages' maps and marshals (≈ 17 KiB measured).
+	// The slack is the row stages' maps and marshals (≈ 17 KiB measured).
 	measure := func(spec UpstreamSpec) uint64 {
-		best := ^uint64(0)
-		var a, z runtime.MemStats
-		for range 3 {
-			runtime.ReadMemStats(&a)
-			_, _ = BuildUpstreamBody(spec, &b)
-			runtime.ReadMemStats(&z)
-			best = min(best, z.TotalAlloc-a.TotalAlloc)
-		}
-		return best
+		return uint64(testalloc.Own(func() { _, _ = BuildUpstreamBody(spec, &b) }).Bytes)
 	}
 	const slack = 64 << 10
 	s.Reserve = nil

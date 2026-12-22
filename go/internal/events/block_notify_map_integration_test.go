@@ -8,8 +8,13 @@ package events
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
@@ -65,6 +70,7 @@ func TestBlockNotificationNamesMapWrites(t *testing.T) {
 		{"another type", exec(`UPDATE context_blocks SET type_name = 'reference' WHERE id = $1`), true},
 		{"archived", exec(`UPDATE context_blocks SET is_archived = true WHERE id = $1`), true},
 		{"restored", exec(`UPDATE context_blocks SET is_archived = false WHERE id = $1`), true},
+		{"deleted", exec(`DELETE FROM context_blocks WHERE id = $1`), true},
 	} {
 		step.do()
 		s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
@@ -118,4 +124,70 @@ func TestBlockNotificationNamesMapWrites(t *testing.T) {
 	if !digestPending(s) {
 		t.Error("a notification without the field does not count as a write")
 	}
+}
+
+// TestBlockTypeWriteStartsTheDigest: the policy of a type decides which blocks a
+// map lists, and its write is no write of a block.
+func TestBlockTypeWriteStartsTheDigest(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	h := NewSettingsWriteHandler(pool, config.NewStore(&config.Config{}), nil, nil)
+	calls := 0
+	h.typesChanged = func() { calls++ }
+	for _, step := range []struct {
+		payload string
+		want    int
+	}{
+		{`{"entity": "context_block_types", "scope": "_global"}`, 1},
+		{`{"entity": "context_block_types", "scope": "acme"}`, 2},
+		{`{"entity": "context_backends"}`, 2},
+	} {
+		if err := h.HandleNotification(context.Background(), &pgconn.Notification{Channel: "ctx_settings_write", Payload: step.payload}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if calls != step.want {
+			t.Errorf("%s: %d calls, want %d", step.payload, calls, step.want)
+		}
+	}
+}
+
+// TestRunStartsTheJanitorBesideTheTicks (issue #536): the six-hour bundle runs
+// on a goroutine of its own. As a case of Run's select it held guard, digest and
+// webhooks for the length of its longest sweep.
+func TestRunStartsTheJanitorBesideTheTicks(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "scheduler.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func(n ast.Node, name string) (found bool) {
+		ast.Inspect(n, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+	for _, d := range file.Decls {
+		run, ok := d.(*ast.FuncDecl)
+		if !ok || run.Name.Name != "Run" || run.Recv == nil {
+			continue
+		}
+		started := false
+		ast.Inspect(run.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.GoStmt:
+				started = started || calls(n, "runSixHourJanitorLoop")
+			case *ast.CommClause:
+				if calls(n, "runSixHourJanitor") {
+					t.Error("a case of Run's select runs the janitor bundle")
+				}
+			}
+			return true
+		})
+		if !started {
+			t.Error("Run does not start runSixHourJanitorLoop on a goroutine")
+		}
+		return
+	}
+	t.Fatal("scheduler.go has no method Run")
 }

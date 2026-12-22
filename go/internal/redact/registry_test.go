@@ -29,12 +29,14 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // ownPackage is the one directory whose marker literals are the register
@@ -68,12 +70,12 @@ func moduleRoot(t *testing.T) string {
 func walkGoFiles(t *testing.T, root string, fn func(rel string, file *ast.File, fset *token.FileSet)) {
 	t.Helper()
 	fset := token.NewFileSet()
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
-			base := info.Name()
+		if d.IsDir() {
+			base := d.Name()
 			if base != "." && (strings.HasPrefix(base, ".") || base == "vendor" || base == "node_modules" || base == "testdata") {
 				return filepath.SkipDir
 			}

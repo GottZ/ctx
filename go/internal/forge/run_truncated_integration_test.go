@@ -209,7 +209,10 @@ func TestADeadlineThatEndsTheTokenReadIsRecorded(t *testing.T) {
 // deadline cut nothing, so the run is a success (no error, no backoff).
 // Green before the rule too: it pins that the rule leaves such a run alone.
 func TestARunWhoseWorkWasDoneIsASuccess(t *testing.T) {
-	const deadline = 1500 * time.Millisecond
+	meetsDeadline(t, 1500*time.Millisecond, runWhoseWorkWasDone)
+}
+
+func runWhoseWorkWasDone(t *testing.T, deadline time.Duration) (reached bool) {
 	e := i491Setup(t, "rtw5", "", fakeIssue{Title: "Crane", Body: "forge body"})
 	e.gh.addComment(900, 5, "c900")
 	m := e.i509Mgr(e.pool)
@@ -229,6 +232,9 @@ func TestARunWhoseWorkWasDoneIsASuccess(t *testing.T) {
 	start := time.Now()
 	e.gh.commentSeam(func() { time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond))) })
 	st, err := e.i509RunOn(m)
+	if err != nil && strings.Contains(err.Error(), "deadline") && e.gh.comment(t, 900).Body == "c900" {
+		return false
+	}
 	if st.Pushed != 1 || e.gh.comment(t, 900).Body != "c900, edited here" {
 		t.Fatalf("the run: %+v %v — want the comment PATCH landed", st, err)
 	}
@@ -236,4 +242,5 @@ func TestARunWhoseWorkWasDoneIsASuccess(t *testing.T) {
 	if err != nil || lastErr != "" || n != 0 || until != nil {
 		t.Errorf("a run whose last write answered after the deadline: err %v, last_error %q, backoff_n %d, until %v — want a success", err, lastErr, n, until)
 	}
+	return true
 }

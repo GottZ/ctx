@@ -61,9 +61,10 @@ type WriteHandler struct {
 type blockNotifyPayload struct {
 	ID string `json:"id"`
 	Op string `json:"op"`
-	// Map: the write can change a line of a topic map: an insert, or an update
+	// Map: the write can change a line of a topic map: an insert, an update
 	// that gave the title, the category, the scope, the type or the archived
-	// flag another value. nil from a database before migration 210, whose
+	// flag another value, or a delete, which comes once per statement and
+	// without an id. nil from a database before migration 210, whose
 	// every write may.
 	Map *bool `json:"map"`
 }
@@ -154,6 +155,10 @@ type SettingsWriteHandler struct {
 	// (MW2 carrying the W1 construction leftover, design/01 §3.1 + N9). nil
 	// (tests, pre-wire) leaves both refreshes inert.
 	dispatcher *dispatch.Dispatcher
+	// typesChanged, when set, runs after a write of a block type: the digest
+	// reads from the type whether a map lists its blocks, and no block is
+	// written for it (issue #525).
+	typesChanged func()
 	// coupledPrev is the embed-cache-coupled set of the pool as of the last
 	// SUCCESSFUL flush — or, until the first one, of the snapshot this handler
 	// was constructed on (A04-W3, design/04 §4.2). It is only ever read and
@@ -360,6 +365,9 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 
 	var p settingsNotifyPayload
 	_ = json.Unmarshal([]byte(notification.Payload), &p)
+	if p.Entity == "context_block_types" && h.typesChanged != nil {
+		defer h.typesChanged()
+	}
 	if p.Entity == "context_backends" {
 		if h.backendPool == nil {
 			return nil
@@ -734,6 +742,7 @@ func NewPgxlistenListener(dsn string, reconnectDelay time.Duration, scheduler *S
 	// and flush the embed cache on the first backend write after every boot.
 	settingsHandler := NewSettingsWriteHandler(pool, cfg, backendPool, blocktypes)
 	settingsHandler.dispatcher = scheduler.dispatcher
+	settingsHandler.typesChanged = scheduler.NotifyWrite
 	// The model-alias registry comes from the owning scheduler as well
 	// (SetModelAliasRegistry, boot happens-before Run; nil = inert).
 	settingsHandler.modelAliases = scheduler.modelAliases

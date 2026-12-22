@@ -35,7 +35,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,6 +52,7 @@ import (
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/oai"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // reauthTenant is store.DefaultTenantID (internal/store/api_keys.go), the
@@ -449,15 +449,20 @@ func TestModelKeySurvivesLongStream(t *testing.T) {
 // the door on one key, each ending at random — read to [DONE], the client
 // gone after 0–80 ms, or the key's running requests ended in the registry
 // (CancelKey, no database write: the key stays valid for the next stream)
-// after 0–80 ms ⇒ the registry empty, every lease released, the in-flight
-// budget back to 0, every limiter reservation ended once, and the goroutine
-// count where it was once every connection is closed.
+// from 0–80 ms on, until one was running ⇒ the registry empty, every lease
+// released, the in-flight budget back to 0, every limiter reservation ended
+// once, and the test's own goroutines where they were once every connection
+// is closed. No stream reaches its end before the registry has ended one: on
+// a loaded host the 80 ms passed before the first request was admitted, and
+// the probe exercised nothing (issue #369).
 func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 	const n = 200
 	e := newReauthEnvWith(t, nil, 41, reauthProdAuth.InflightSweepInterval)
+	ended := make(chan struct{}) // the registry has ended a stream
+	var once sync.Once
 	e.up.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		steps := []sseStep{{data: sglangChunk("hello", "")}, {wait: time.Duration(rand.IntN(20)) * time.Millisecond, data: sglangChunk(" from", "")},
-			{wait: time.Duration(rand.IntN(20)) * time.Millisecond, data: sglangChunk(" the engine", "stop")}, {data: sglangUsage}, {data: "[DONE]"}}
+			{wait: time.Duration(rand.IntN(20)) * time.Millisecond, hold: ended, data: sglangChunk(" the engine", "stop")}, {data: sglangUsage}, {data: "[DONE]"}}
 		sseRespond(steps, nil, nil)(w, r)
 	})
 	// A request ended by the registry takes its hash out of the known-good
@@ -465,7 +470,7 @@ func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 	// is not this gate's subject.
 	e.rig.setSettings(func(s *oai.Settings) { s.Auth.ProbeRate = 1 << 20 })
 	srv := e.serve(t)
-	baseTotal := runtime.NumGoroutine()
+	base := testgoroutine.TakeSettled(3 * time.Second)
 	var outcomes [3]atomic.Int64
 	var statusMu sync.Mutex
 	statuses := map[int]int{}
@@ -476,14 +481,24 @@ func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 			outcomes[o].Add(1)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if o > 0 {
-				d := time.Duration(rand.IntN(80)) * time.Millisecond
-				act := cancel
-				if o == 2 {
-					act = func() { e.door.Inflight().CancelKey(e.keyID) }
-				}
-				tm := time.AfterFunc(d, act)
-				defer tm.Stop()
+			d := time.Duration(rand.IntN(80)) * time.Millisecond
+			switch o {
+			case 1:
+				defer time.AfterFunc(d, cancel).Stop()
+			case 2:
+				wg.Go(func() {
+					for ; ; d = time.Millisecond {
+						select {
+						case <-ctx.Done(): // its own request is over
+							return
+						case <-time.After(d):
+						}
+						if e.door.Inflight().CancelKey(e.keyID) > 0 {
+							once.Do(func() { close(ended) })
+							return
+						}
+					}
+				})
 			}
 			resp, err := openStream(ctx, srv, streamBody("chat"), e.bearer()...)
 			if err != nil {
@@ -498,8 +513,19 @@ func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 	}
 	wg.Wait()
 	srv.Client().CloseIdleConnections()
-	if !waitFor(2*time.Second, func() bool { return e.door.Stats().Inflight == 0 }) {
-		t.Errorf("registry holds %d requests after the streams, want 0", e.door.Stats().Inflight)
+	// The clients are done, the server is not: a request whose client has gone
+	// still runs through the door. Close comes back when the last handler has
+	// returned, and what is counted below is what they left, not what they had
+	// no time to put back yet (3 of 100 runs on two busy cores, issue #369).
+	served := make(chan struct{})
+	go func() { srv.Close(); close(served) }()
+	select {
+	case <-served:
+	case <-time.After(testdb.CommitHoldBound):
+		t.Fatalf("a request never came back: the registry holds %d", e.door.Stats().Inflight)
+	}
+	if got := e.door.Stats().Inflight; got != 0 {
+		t.Errorf("registry holds %d requests after the last handler returned, want 0", got)
 	}
 	if !waitHeld(e.rig.disp, e.up.srv.URL, 0, 2*time.Second) {
 		held, _ := heldOn(e.rig.disp, e.up.srv.URL)
@@ -515,18 +541,24 @@ func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 		t.Errorf("reservations: %d admitted, %d settled + %d kept + %d aborted + %d rejected", l.admits.Load(), l.settles.Load(), l.keeps.Load(),
 			l.aborts.Load(), l.rejects.Load())
 	}
+	// A connection opened in the last moment is not closed by the first call.
+	// The door's database connections go as well: when a write takes longer than
+	// 15 ms, pgx starts a reader beside it, which stands in its read for as long
+	// as the pool keeps the connection (5 of 300 runs on two busy cores, #369).
+	var left []testgoroutine.G
 	if !waitFor(3*time.Second, func() bool {
 		srv.CloseClientConnections()
 		e.up.srv.CloseClientConnections()
-		runtime.GC()
-		return runtime.NumGoroutine() <= baseTotal
+		e.pool.Reset()
+		left = base.New(testgoroutine.Dump())
+		return len(left) == 0
 	}) {
-		t.Errorf("goroutines %d after the streams and closed connections, %d before", runtime.NumGoroutine(), baseTotal)
+		t.Errorf("%d goroutines of the test outlive the streams and their closed connections, the first:\n%s", len(left), left[0].Stack)
 	}
 	s := e.door.Stats()
-	t.Logf("200 streams (to [DONE] %d, client gone %d, registry-ended %d), statuses %v: registry %d running, %d ended by it; %d admitted, %d settled, %d kept, %d aborted, %d rejected; goroutines %d → %d",
+	t.Logf("200 streams (to [DONE] %d, client gone %d, registry-ended %d), statuses %v: registry %d running, %d ended by it; %d admitted, %d settled, %d kept, %d aborted, %d rejected",
 		outcomes[0].Load(), outcomes[1].Load(), outcomes[2].Load(), statuses, s.Inflight, s.InflightCancelled, l.admits.Load(), l.settles.Load(),
-		l.keeps.Load(), l.aborts.Load(), l.rejects.Load(), baseTotal, runtime.NumGoroutine())
+		l.keeps.Load(), l.aborts.Load(), l.rejects.Load())
 	if s.InflightCancelled == 0 {
 		t.Error("no stream was ended by the registry — the probe did not exercise it")
 	}

@@ -3,7 +3,7 @@
   "generated_against": {
     "migration_max": 211,
     "migration_count": 99,
-    "migration_chain_sha256": "8d60b484d6c94199bfae69fa00c25688f9bdb8340986b40837271f51a060a466",
+    "migration_chain_sha256": "c4bf4339affeb39beb16d693c3dbb77d708183cf68bab64c18f5d10910ca3dd2",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -6656,7 +6656,7 @@
       "src_hash": "1512b52769433acb052993c39352e2df02da9be858cf4b7e27543980bf0cf9eb"
     },
     "context_block_counts_del()": {
-      "src_hash": "1eb1339cdf3e92c9433674854d60ecdae59da8d1ffea23c5e2ff41d9749d2066"
+      "src_hash": "b3d290d4b5080b058ca500e40b05ff9ef37a1d2fe8077f6ec99682d01bab6e8c"
     },
     "context_block_counts_ins()": {
       "src_hash": "5b66bd9c62ed260b3c487e9165095952ec2aa0e705cfdc4abee66baaa799ca0e"

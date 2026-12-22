@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // String lets the package's tests print a request with %q.
@@ -319,7 +321,7 @@ func TestTapSentGivesALateFieldToItsRequest(t *testing.T) {
 func TestAnswersAreDecodedThroughDecodeAnswer(t *testing.T) {
 	root := moduleRoot(t)
 	callers := 0
-	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
 		}

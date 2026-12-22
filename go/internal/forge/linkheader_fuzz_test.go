@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // linkSeeds: the reviewer's probes of #459, Link headers as GitHub, Gitea,
@@ -177,8 +178,8 @@ func TestMentionsNextIsLinear(t *testing.T) {
 	if mentionsNext(field) {
 		t.Fatal("no word next in the field")
 	}
-	if a := testing.AllocsPerRun(3, func() { mentionsNext(field) }); a > 2 {
-		t.Fatalf("mentionsNext allocated %.0f times over one field; want at most 2 (one lowered copy)", a)
+	if a := testalloc.Own(func() { mentionsNext(field) }).Objects; a > 2 {
+		t.Fatalf("mentionsNext allocated %d times over one field; want at most 2 (one lowered copy)", a)
 	}
 }
 

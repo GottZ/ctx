@@ -3,13 +3,13 @@ package record
 import (
 	"bytes"
 	"context"
-	"runtime"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // The response copy of a long stream (#680 layer 2): what it allocates, how
@@ -55,17 +55,14 @@ func TestResponseCopyAllocatesWhatItBooks(t *testing.T) {
 	const total = 8<<20 + 100
 	var sent bytes.Buffer
 	sent.Grow(total)
-	runtime.GC()
-	var m0, m1 runtime.MemStats
-	runtime.ReadMemStats(&m0)
-	for sent.Len() < total {
-		q := p[:min(len(p), total-sent.Len())]
-		_, _ = a.Write(q)
-		sent.Write(q)
-	}
-	runtime.ReadMemStats(&m1)
-	alloc := m1.TotalAlloc - m0.TotalAlloc
-	if limit := uint64(a.row.respCap) + 64<<10; alloc > limit {
+	alloc := testalloc.Own(func() {
+		for sent.Len() < total {
+			q := p[:min(len(p), total-sent.Len())]
+			_, _ = a.Write(q)
+			sent.Write(q)
+		}
+	}).Bytes
+	if limit := int64(a.row.respCap) + 64<<10; alloc > limit {
 		t.Errorf("the copy of %d B allocated %d B, its chunks book %d B", total, alloc, a.row.respCap)
 	}
 	if !bytes.Equal(joined(a.row.resp), sent.Bytes()) || a.row.respLen != total {

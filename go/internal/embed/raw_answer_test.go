@@ -17,13 +17,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // TestEmbedRawRefusesAnEntryWithoutIndex (E-2): with two inputs, an entry
@@ -215,20 +215,14 @@ func answerServer(t *testing.T, answer *atomic.Pointer[[]byte]) string {
 	return srv.URL
 }
 
-// rawAlloc is the smallest TotalAlloc of three EmbedRaw calls, with the
-// last call's result.
-func rawAlloc(row backends.Backend, n, dims int, limit int64) (alloc uint64, vecs [][]float32, err error) {
+// rawAlloc is what one EmbedRaw call allocates on its own goroutine, where
+// the answer is read and decoded, with its result; a call before it has the
+// connection up.
+func rawAlloc(row backends.Backend, n, dims int, limit int64) (alloc int64, vecs [][]float32, err error) {
 	inputs := answerInputs(n)
-	alloc = ^uint64(0)
-	for range 3 {
-		runtime.GC()
-		var a, b runtime.MemStats
-		runtime.ReadMemStats(&a)
-		vecs, _, err = EmbedRaw(context.Background(), row, "m", inputs, dims, limit)
-		runtime.ReadMemStats(&b)
-		alloc = min(alloc, b.TotalAlloc-a.TotalAlloc)
-	}
-	return alloc, vecs, err
+	call := func() { vecs, _, err = EmbedRaw(context.Background(), row, "m", inputs, dims, limit) }
+	call()
+	return testalloc.Own(call).Bytes, vecs, err
 }
 
 // TestEmbedRawDecodeStaysInTheDecodeShare (E-1 and the reserve formula):
@@ -267,8 +261,8 @@ func TestEmbedRawDecodeStaysInTheDecodeShare(t *testing.T) {
 			for _, v := range vecs {
 				held += int64(len(v)) * 4
 			}
-			transient := int64(alloc) - int64(baseline) - held
-			t.Logf("answer %d B, read cap %d B, decode share %d B: TotalAlloc %d B (baseline %d), vectors %d B, transient %d B (%.2f × the cap); err %v",
+			transient := alloc - baseline - held
+			t.Logf("answer %d B, read cap %d B, decode share %d B: allocated %d B (baseline %d), vectors %d B, transient %d B (%.2f × the cap); err %v",
 				len(f.answer), limit, share, alloc, baseline, held, transient, float64(transient)/float64(limit), err)
 			if f.accept != (err == nil) {
 				t.Errorf("err %v, want accepted %v", err, f.accept)

@@ -65,6 +65,7 @@ import (
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/oai"
 	"github.com/GottZ/ctx/internal/rerank"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 const (
@@ -374,6 +375,20 @@ func (h *wireHarness) measureOnce(name string, c *wireCase, warm bool) (uint64, 
 	return b.TotalAlloc - a.TotalAlloc, b.Mallocs - a.Mallocs, err
 }
 
+// scoreAlloc is what one rerank.Score call against the raw upstream allocates
+// with the pools cold: on its own goroutine and on its transport's. The pins
+// read it; measureOnce counts the whole process, for the ops whose server is
+// part of the measurement (issue #369).
+func (h *wireHarness) scoreAlloc(c *wireCase) (bytes uint64, err error) {
+	runtime.GC() // with the one Own begins with: the pools are empty
+	time.Sleep(wireSettle)
+	a := testalloc.Own(func() {
+		err = h.op("Traw", c)
+		time.Sleep(wireSettle)
+	}, testalloc.HTTPClientFrames...)
+	return uint64(a.Bytes), err
+}
+
 // run measures every op of c wireRuns times per mode, interleaved run by
 // run so host-load drift spreads over all ops alike.
 func (h *wireHarness) run(c *wireCase) [2]map[string]*wireStat {
@@ -559,7 +574,7 @@ func TestRerankWireCallReserveIsTheMeasuredOne(t *testing.T) {
 		h.rawUp.cur.Store(newWirePayload(c.resp))
 		var most uint64
 		for range 3 {
-			b, _, err := h.measureOnce("Traw", c, false)
+			b, err := h.scoreAlloc(c)
 			if err != nil {
 				t.Fatalf("%s: %v", cl.name, err)
 			}
