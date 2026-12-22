@@ -218,6 +218,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrRollbackNotDone),
 		errors.Is(err, events.ErrRollbackActiveMigration),
 		errors.Is(err, events.ErrRollbackOldResourcesMissing),
+		errors.Is(err, events.ErrRollbackAnchorChanged),
 		errors.Is(err, events.ErrRollbackNextDataPresent),
 		errors.Is(err, events.ErrCleanupNotDone),
 		errors.Is(err, events.ErrCleanupOldResourcesMissing),
