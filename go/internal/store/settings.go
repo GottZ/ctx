@@ -408,6 +408,12 @@ type DisplacedSetting struct {
 // old.*): the row the upsert met, also one another write inserted after this
 // one read the serving model (issue #660, point 4).
 func UpsertSettingStampedDisplacing(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) (*DisplacedSetting, error) {
+	// The request's key before the stamp gate, as in every write that names a
+	// scope (holdRequestKey): a write that waits for a key step then keeps no
+	// confirm waiting. upsertSetting's own call finds it held.
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
+		return nil, err
+	}
 	model, err := embedmigration.ServingModelForStamp(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
