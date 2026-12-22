@@ -86,7 +86,9 @@ const (
 	// lines (titles of 8 links and 3 neighbours each), held at run time by
 	// promptguard.Fit (#733). Prose at the caps with every title at the
 	// 500-rune title cap renders about 28 230 runes, and a cut N is never
-	// archived, so the ceiling holds that case whole. Tags have a cap per tag
+	// archived, so the ceiling holds that case whole. It is what every row of
+	// the dream role is sent: a longer pair goes whole to the rows alone whose
+	// window holds it (dream.Router.verdictRows, #674). Tags have a cap per tag
 	// and none on their number; a block with many long tags can leave a pair
 	// without room (it is recorded as not asked).
 	BudgetGuardVerdict = 30000

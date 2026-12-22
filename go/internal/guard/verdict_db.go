@@ -56,6 +56,10 @@ const (
 // nothing judged it (PairVerdict.NotAsked).
 const VerdictDetailNotAsked = "not_asked"
 
+// VerdictNotArchivedKept is the not_archived of a pair whose verdict would
+// archive a block a person kept (issue #481).
+const VerdictNotArchivedKept = "kept"
+
 // VerdictBlock is one side of a verdict pair: the block and the references the
 // verdict reads (GUARD-LLM.md §1: type, category, tags, time, origin, links,
 // neighbours — what a person would need to look up to tell the pair apart).
@@ -79,6 +83,11 @@ type VerdictBlock struct {
 	Neighbours []VerdictNeighbour
 	// Similarity is the cosine to the checked block (candidates only).
 	Similarity float64
+	// Kept says that a person kept the block (guard_resolution "keep"): it
+	// waits because its text was written since, and no verdict archives it
+	// (ApplyVerdict reads it again under its lock). The prompt does not show
+	// it, so it is not among the builder's inputs the call archive keeps.
+	Kept bool `json:"-"`
 }
 
 // VerdictOrigin is the provenance part of a block's metadata.
@@ -236,6 +245,7 @@ var verdictBlocksSQL = `SELECT b.id::text, b.scope, b.type_name, b.category, b.t
 	       COALESCE(b.metadata->>'source', ''), COALESCE(b.metadata->>'source_kind', ''), COALESCE(b.metadata->>'platform', ''),
 	       COALESCE(b.metadata->>'evidence_date', ''), COALESCE(b.metadata->>'root_session_id', ''),
 	       COALESCE(b.metadata->>'part', ''), COALESCE(b.metadata->>'parts', ''),
+	       b.metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep',
 	       COALESCE((SELECT json_agg(l ORDER BY l.at DESC) FROM (
 	           SELECT dl.source_block_id = b.id AS out, dl.relationship AS rel,
 	                  CASE WHEN dl.source_block_id = b.id THEN dl.target_block_id ELSE dl.source_block_id END::text AS other,
@@ -275,7 +285,7 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 		if err := rows.Scan(&b.ID, &b.Scope, &b.TypeName, &b.Category, &b.Title, &b.Content, &b.ContentHash,
 			&b.Sensitivity, &b.Tags, &b.CreatedAt, &b.UpdatedAt, &b.SupersededBy,
 			&b.Origin.Source, &b.Origin.Kind, &b.Origin.Platform, &b.Origin.EvidenceDate, &b.Origin.Session,
-			&b.Origin.Part, &b.Origin.Parts, &links); err != nil {
+			&b.Origin.Part, &b.Origin.Parts, &b.Kept, &links); err != nil {
 			return nil, fmt.Errorf("guard: verdict blocks scan: %w", err)
 		}
 		var raw []struct {
@@ -803,7 +813,7 @@ func writeVerdict(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan Verdi
 	}
 	review := -1 // the pair whose archive a person's keep bars
 	if plan.Archive >= 0 && kept {
-		review, plan = plan.Archive, keepInstead(plan, "kept")
+		review, plan = plan.Archive, keepInstead(plan, VerdictNotArchivedKept)
 	}
 	if plan.Archive >= 0 {
 		if archived, err = applyVerdictArchive(ctx, tx, set, plan, typeName); err != nil {

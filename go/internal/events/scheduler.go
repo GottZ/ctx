@@ -837,6 +837,7 @@ func (s *Scheduler) newRouter(cfg *config.Config, tenant string) *dream.Router {
 		Pool:       s.backendPool,
 		Tenant:     tenant,
 		Floor:      cfg.Pool.ScopeSensitivityFloor.Apply,
+		WindowFallback: cfg.Pool.ExternalNumCtxFallback,
 		Report:     llm.PoolReporter(s.backendPool),
 		Admit:      s.backgroundAdmission(), // MW3: dream + 03:00 daily are background (N1/N8a)
 		Blocktypes:      s.blocktypes,
@@ -2206,6 +2207,7 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 		slog.Info("scheduler: guard verdict pass runs after skipped passes, interactive demand",
 			"skipped", skipped, "since", since)
 	}
+	s.announceVerdictPass(ctx)
 	set := s.blocktypes.Snapshot()
 	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch,
 		ExactMaxCandidates: base.Guard.ExactMaxCandidates}

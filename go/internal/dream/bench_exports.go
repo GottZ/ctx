@@ -192,6 +192,6 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 // Urteils festhält. Der User-Prompt ist "", wenn das Paar nicht ins Budget
 // passt (askVerdict fragt dann nicht).
 func BenchBuildGuardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string) {
-	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce)
+	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce, promptguard.BudgetGuardVerdict)
 	return system, user
 }

@@ -118,6 +118,29 @@ func TestEmbedMigrationServingTenantVectors(t *testing.T) {
 		// The tenant's row goes on writing its blocks with its model.
 		vector(t, pool, row, "after the naming", "acme", 53)
 	})
+	t.Run("the way the refusal names holds, and the other order does not", func(t *testing.T) {
+		pool, h := servOwnStore(t)
+		row := servTenantRow(t, pool, servOther, "acme")
+		vector(t, pool, row, "the tenant's", "acme", 58)
+		move := func(from, to string) {
+			t.Helper()
+			if tag, err := pool.Exec(ctx, `UPDATE context_backends SET model_map = replace(model_map::text, $2, $3)::jsonb WHERE name = $1`, row.Name, from, to); err != nil || tag.RowsAffected() != 1 {
+				t.Fatal(tag, err)
+			}
+		}
+		rec := servName(t, h, servModel)
+		refused(t, pool, rec, "name it with confirm_tenant_embed_rows if they may stay", "moved to the model only after that")
+
+		move(servOther, servModel) // before the naming: the vector is no row's any more
+		refused(t, pool, servNameWithTenants(t, h), "holds vectors of another model or without a model label")
+		move(servModel, servOther)
+
+		mustSuccess(t, servNameWithTenants(t, h))
+		move(servOther, servModel) // after it: the naming stands
+		if m := mustSuccess(t, servName(t, h, servModel)); m["changed"] != false || servPointer(t, pool) != servModel {
+			t.Errorf("the naming after the tenant's row moved: %v (pointer %q), want it to stand", m, servPointer(t, pool))
+		}
+	})
 	t.Run("a tenant's vectors alone", func(t *testing.T) {
 		pool, h := servSetup(t)
 		vector(t, pool, servTenantRow(t, pool, servOther, "acme"), "alone", "acme", 54)

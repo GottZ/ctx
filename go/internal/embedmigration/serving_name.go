@@ -96,10 +96,13 @@ var (
 	// tenant's own embed row wrote (tenantLabels), without the operator's
 	// statement that they may stay. They are the tenant's by right, before the naming and after it (store.checkServingSpace), but
 	// the guard stops checking their blocks once the model serves (issue
-	// #706).
+	// #706). The statement is the one way: a row that moves to the model
+	// first leaves its old vectors to no row, and those refuse the naming with
+	// the statement too (ErrNameServingVectorsOfAnother, review of #819).
 	ErrNameServingTenantVectors = errors.New("embedmigration: serving: tenants' own embed rows wrote vectors of another model into their tenant's scopes — " +
 		"once the model serves the guard compares only its vectors, and the tenant's blocks wait unchecked (guard-stats, pending_other_model) until a vector of the model replaces theirs; " +
-		"have the tenant's row moved to the model, or name it with confirm_tenant_embed_rows")
+		"name it with confirm_tenant_embed_rows if they may stay, and have the tenant's row moved to the model only after that — " +
+		"the statement covers a vector while an embed row of the tenant writes its label, so a row that has moved leaves vectors that refuse the naming with the statement too")
 	// ErrNameServingWritesHeld: a transaction that writes context_blocks or
 	// graph_cluster_centroid held its lock past the naming's lock_timeout
 	// (55P03); nothing was written. It wraps a LockWaitError, by which the

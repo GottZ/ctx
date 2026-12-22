@@ -190,6 +190,70 @@ func TestGuardVerdictKeep_AReviewWritesTheOtherPairsLinks(t *testing.T) {
 	}
 }
 
+// The pass judges every candidate of a kept block (issue #674, point 5): it
+// stopped at the first one whose verdict would archive the block, as it does
+// for a block that is archived then, and an update among the less similar
+// ones got no link. A later candidate costs one call: an answer that would
+// archive changes nothing any more, so the second order is not asked for. A
+// block nobody kept is archived at the first such candidate, as before.
+func TestGuardVerdictKeep_JudgesTheLessSimilarCandidatesToo(t *testing.T) {
+	const same, update = "A", "C"
+	for name, c := range map[string]struct {
+		keep  bool
+		third string // the verdict on the less similar candidate
+		calls int
+		audit string // its audit row: decision and not_archived
+		links int
+	}{
+		"an update behind it":      {true, update, 3, "verdict_update ", 1},
+		"another same behind it":   {true, same, 3, "verdict_unsure kept", 0},
+		"a block that is archived": {false, update, 2, "", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			ctx := context.Background()
+			gvSeed(t, pool)
+			third := gvVec(0)
+			third[1] = 0.2 // cosine 0.98 to N, behind C's 1
+			gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+			gvR2Batch(t, pool)
+			gvKeep(t, pool, gvOther)
+			if c.keep {
+				gvKeep(t, pool, gvNew)
+			}
+			gvKeepWrite(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+			calls := gvR2Seam(t, func(_ int, user string) (*llm.ChatResponse, error) {
+				if strings.Contains(user, "DRITTER Inhalt.") {
+					return gvLetter(c.third), nil
+				}
+				return gvLetter(same), nil // C, the nearest
+			})
+			gvRun(t, pool)
+			if *calls != c.calls {
+				t.Errorf("%d calls, want %d", *calls, c.calls)
+			}
+			n := gvRead(t, pool, gvNew)
+			if n.archived == c.keep || n.verdict != guard.VerdictSame || (c.keep && n.status != "needs_review") {
+				t.Errorf("N: %+v, want the verdict of C on it, archived %v", n, !c.keep)
+			}
+			if matched, _ := gvReview(t, pool); matched != gvOld {
+				t.Errorf("N names %q, want the nearest candidate %s", matched, gvOld)
+			}
+			var audit string
+			var links int
+			if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT decision || ' ' || COALESCE(metadata->>'not_archived', '') FROM context_write_log
+					WHERE block_id = $1::uuid AND matched_block_id = $2::uuid AND starts_with(decision, 'verdict_')), ''),
+				(SELECT count(*)::int FROM context_dream_links WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND pinned)`,
+				gvNew, gvOther).Scan(&audit, &links); err != nil {
+				t.Fatal(err)
+			}
+			if audit != c.audit || links != c.links {
+				t.Errorf("the less similar candidate: audit %q and %d links, want %q and %d", audit, links, c.audit, c.links)
+			}
+		})
+	}
+}
+
 // The candidate of the verdict comes from the second source alone (issue
 // #783): N's scope is past the exact limit and C has no element in the graph.
 // Both the batch and the pass find C by its title or its content, and the

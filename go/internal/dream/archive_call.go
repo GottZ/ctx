@@ -264,9 +264,15 @@ func dailyArchiveSensitivity(r *Router, scope string, blocks []dailyNewBlock) ba
 	return backends.MaxSensitivity(parts...)
 }
 
-// guardVerdictInputs are the inputs of BenchBuildGuardVerdictUser.
+// guardVerdictInputs are the inputs of guardVerdictPrompt
+// (BenchBuildGuardVerdictPrompt at the ceiling). Budget is the room the rows
+// of the call gave the prompt (Router.verdictRows, #674), without which the
+// same pair would render another one; a row from before it, without the key,
+// was rendered at the ceiling with each content cut at
+// guardVerdictContentCap.
 type guardVerdictInputs struct {
 	N      *guard.VerdictBlock `json:"n"`
 	C      *guard.VerdictBlock `json:"c"`
 	NFirst bool                `json:"n_first"`
+	Budget int                 `json:"budget"`
 }
