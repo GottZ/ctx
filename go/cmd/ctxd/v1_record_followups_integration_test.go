@@ -30,9 +30,11 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -265,6 +267,125 @@ func TestV1RecordingFollowUps(t *testing.T) {
 			t.Errorf("a request the door refused left %d rows", after-before)
 		}
 	})
+
+	// Beside another recording consumer that stalls in one byte, two bodies of
+	// the full size stand at once and whole at their rows — neither is cut,
+	// neither waits for the other (the check of PR #813, B1).
+	t.Run("two_bodies_beside_another_consumer", func(t *testing.T) {
+		var tenant string
+		if err := f.seed.QueryRow(ctx, `SELECT tenant_id::text FROM context_model_consumers WHERE id = $1::uuid`, w.recID).Scan(&tenant); err != nil {
+			t.Fatal(err)
+		}
+		status, answer, made := v1RecAPI(t, f, http.MethodPost, "/api/manage", w.adminKey, map[string]any{"action": "model-consumer-create", "data": map[string]any{
+			"label": "recview-stalls", "tenant_id": tenant, "all_models": true, "record_bodies": true, "confirm_record_bodies": true}})
+		stalls, _ := made["api_key"].(string)
+		if status != http.StatusOK || stalls == "" {
+			t.Fatalf("model-consumer-create: %d %s", status, answer)
+		}
+		srv := httptest.NewTLSServer(f.router)
+		defer srv.Close()
+		held := oai.RecordingHeld()
+		conn := v1StalledRequest(t, srv, stalls, "/v1/nowhere", 2, "s")
+		defer func() { _ = conn.Close() }()
+		v1Reached(t, "the stalled body did not take its room", func() bool { return oai.RecordingHeld() == held+2 })
+		tx, err := f.seed.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `LOCK TABLE context_llm_recordings IN SHARE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		const maxBody = 8 << 20
+		var sent sync.WaitGroup
+		for _, fill := range []string{"1", "2"} {
+			sent.Go(func() {
+				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/nowhere", strings.NewReader(strings.Repeat(fill, maxBody)))
+				req.Header.Set("Authorization", "Bearer "+w.recKey)
+				resp, err := srv.Client().Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusNotFound {
+					t.Errorf("a body sent to no route: %d, want 404", resp.StatusCode)
+				}
+			})
+		}
+		v1Reached(t, "the two bodies are not at their rows together", func() bool { return recordingLocks(t, f) == 2 })
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sent.Wait()
+		whole := 0
+		for _, r := range v1RecRows(t, f, w.recID) {
+			if len(r.body) == maxBody && (bytes.Count(r.body, []byte("1")) == maxBody || bytes.Count(r.body, []byte("2")) == maxBody) {
+				whole++
+			}
+		}
+		if whole != 2 {
+			t.Errorf("%d of 2 bodies are whole in their rows", whole)
+		}
+	})
+
+	// A body still arriving when the server's time for reading a request ends
+	// is 408 for its client and its row, over TLS as at the daemon's listener
+	// (the check of PR #813, N2).
+	t.Run("body_that_arrives_too_slowly", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(f.router)
+		srv.Config = newHTTPServer("", f.router)
+		srv.Config.ReadTimeout = 500 * time.Millisecond
+		srv.StartTLS()
+		defer srv.Close()
+		const part = `{"model":"part of a slow chat`
+		conn := v1StalledRequest(t, srv, w.recKey, "/v1/chat/completions", 4096, part)
+		defer func() { _ = conn.Close() }()
+		a := v1ReadAnswer(conn)
+		if a.status != http.StatusRequestTimeout || v1RecCode(a) != oai.CodeRequestTimeout {
+			t.Fatalf("client %d %.200s — want 408 %s", a.status, a.body, oai.CodeRequestTimeout)
+		}
+		v1Reached(t, "the request did not end", func() bool { return v1InFlight(w.recID) == 0 })
+		r := v1RecLast(t, f, w.recID)
+		if deref16(r.status) != a.status || derefS(r.code) != oai.CodeRequestTimeout || string(r.body) != part || !bytes.Equal(r.response, a.body) {
+			t.Errorf("row status %d code %q body %q, the client's answer %v — want the client's 408 and the part that came",
+				deref16(r.status), derefS(r.code), r.body, bytes.Equal(r.response, a.body))
+		}
+	})
+}
+
+// v1StalledRequest sends the head of a request with n declared bytes and part
+// of its body over TLS, and nothing more.
+func v1StalledRequest(t *testing.T, srv *httptest.Server, key, path string, n int, part string) net.Conn {
+	t.Helper()
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), srv.Client().Transport.(*http.Transport).TLSClientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n%s", path, key, n, part)
+	return conn
+}
+
+// v1ReadAnswer reads the answer to the one request sent on conn; a failure is
+// its body, without a status.
+func v1ReadAnswer(conn net.Conn) v1Answer {
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		return v1Answer{body: []byte(err.Error())}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return v1Answer{status: resp.StatusCode, header: resp.Header, body: b}
+}
+
+// v1Reached waits for ok, at most ten seconds; what says what did not happen.
+func v1Reached(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+	}
 }
 
 // TestV1RecordedRequestsAtShutdown: a recording consumer's requests that run
@@ -302,17 +423,9 @@ func TestV1RecordedRequestsAtShutdown(t *testing.T) {
 		}()
 		return done
 	}
-	reached := func(what string, ok func() bool) {
-		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal(what)
-			}
-		}
-	}
 	atBackend, atHold := string(recViewChat("at the backend")), string(recViewChat("at its hold"))
 	first := send(atBackend)
-	reached("the first request never reached the backend", func() bool { return w.e.v1Hits.Load() == 1 })
+	v1Reached(t, "the first request never reached the backend", func() bool { return w.e.v1Hits.Load() == 1 })
 	tx, err := f.seed.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -322,30 +435,17 @@ func TestV1RecordedRequestsAtShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := send(atHold)
-	reached("the second request's row does not wait", func() bool { return recordingLocks(t, f) > 0 })
+	v1Reached(t, "the second request's row does not wait", func() bool { return recordingLocks(t, f) > 0 })
 	onItsWay, nowhere := `{"model":"part of a chat`, `part of a body for nobody`
 	stalled := func(path, part string) <-chan v1Answer {
-		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), srv.Client().Transport.(*http.Transport).TLSClientConfig)
-		if err != nil {
-			t.Fatal(err)
-		}
+		conn := v1StalledRequest(t, srv, w.recKey, path, 4096, part)
 		t.Cleanup(func() { _ = conn.Close() })
-		_, _ = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer %s\r\nContent-Length: 4096\r\n\r\n%s", path, w.recKey, part)
 		done := make(chan v1Answer, 1)
-		go func() {
-			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			if err != nil {
-				done <- v1Answer{body: []byte(err.Error())}
-				return
-			}
-			defer func() { _ = resp.Body.Close() }()
-			b, _ := io.ReadAll(resp.Body)
-			done <- v1Answer{status: resp.StatusCode, header: resp.Header, body: b}
-		}()
+		go func() { done <- v1ReadAnswer(conn) }()
 		return done
 	}
 	third, fourth := stalled("/v1/chat/completions", onItsWay), stalled("/v1/nowhere", nowhere)
-	reached("the requests with a stalled body did not arrive", func() bool { return v1InFlight(w.recID) == 4 })
+	v1Reached(t, "the requests with a stalled body did not arrive", func() bool { return v1InFlight(w.recID) == 4 })
 
 	f.stop()
 	time.AfterFunc(300*time.Millisecond, func() { _ = tx.Commit(ctx) }) // the database answers again while the daemon drains
