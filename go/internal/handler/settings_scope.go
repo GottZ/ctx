@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -57,19 +60,25 @@ const scopeRefusedText = "scope: only the owner of the tenant the scope belongs 
 func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key string) (lv settingsLevel, ok bool) {
 	ar := AuthResultFromContext(r.Context())
 	lv = settingsLevel{write: mutationScope(ar), read: readScopes(ar)}
-	if !r.URL.Query().Has("scope") {
-		return lv, true
-	}
 	refuse := func(code int, text string) (settingsLevel, bool) {
 		writeJSON(w, code, map[string]any{"success": false, "error": text})
 		return settingsLevel{}, false
 	}
-	scope := r.URL.Query().Get("scope")
+	// A scope that did not arrive as one name must not address the caller's
+	// own row: an unset variable in a client's URL, a pair the parser drops.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return refuse(http.StatusBadRequest, "malformed query")
+	}
+	named, given := query["scope"]
+	if !given {
+		return lv, true
+	}
+	if len(named) != 1 || named[0] == "" || !utf8.ValidString(named[0]) {
+		return refuse(http.StatusBadRequest, "scope must name one scope")
+	}
+	scope := named[0]
 	switch {
-	case scope == "":
-		// An unset variable in a client's URL must not address the caller's
-		// own row.
-		return refuse(http.StatusBadRequest, "scope must not be empty")
 	case scope == lv.write:
 		return lv, true
 	case key != settings.WriteBudgetKey:
@@ -98,6 +107,15 @@ func (lv settingsLevel) hold(ctx context.Context, tx pgx.Tx) error {
 	return store.HoldScopeTenant(ctx, tx, lv.tenant, lv.write)
 }
 
+// shown is the scope whose configuration an answer at lv shows: the named one,
+// else the caller's home scope, a server-admin's too.
+func (lv settingsLevel) shown(ar *auth.AuthResult) string {
+	if lv.tenant != "" {
+		return lv.write
+	}
+	return ar.HomeScope
+}
+
 // generation is the configuration lv shows: the caller's own (03-W5 §4.5), or
 // the one of the named scope.
 func (h *SettingsHandler) generation(r *http.Request, lv settingsLevel) *config.Config {
@@ -105,6 +123,23 @@ func (h *SettingsHandler) generation(r *http.Request, lv settingsLevel) *config.
 		return h.cfg.SnapshotForTenant(r.Context(), lv.write)
 	}
 	return h.cfg.SnapshotForRequest(r.Context())
+}
+
+// maskServerAdmins puts auditRedactedActorLabel in place of the label of a
+// server-admin's key in a setting's history, for a reader below server-admin,
+// as GET /api/audit does (redactActor): with ?scope= a server-admin writes at
+// a tenant's scope, whose history the tenant reads.
+func maskServerAdmins(ar *auth.AuthResult, audit []store.SettingAudit) []store.SettingAudit {
+	if ar.IsServerAdmin() {
+		return audit
+	}
+	masked := auditRedactedActorLabel
+	for i := range audit {
+		if audit[i].ByServerAdmin {
+			audit[i].ActorLabel = &masked
+		}
+	}
+	return audit
 }
 
 // tenantRowView is one row a tenant keeps on settings.WriteBudgetKey.
@@ -127,10 +162,7 @@ func (h *SettingsHandler) tenantRows(r *http.Request, c *config.Config, key stri
 	if key != settings.WriteBudgetKey || ar == nil {
 		return nil, nil
 	}
-	shown := ar.HomeScope
-	if lv.tenant != "" {
-		shown = lv.write
-	}
+	shown := lv.shown(ar)
 	rows, err := settings.TenantWriteBudgetRows(r.Context(), h.pool, shown)
 	if err != nil || len(rows) == 0 {
 		return nil, err
@@ -153,13 +185,15 @@ func (h *SettingsHandler) tenantRows(r *http.Request, c *config.Config, key stri
 // heldByTenantWriteBudget names the write budget in effect when the written
 // value is not it: the tenant holds a stricter one at another of its scopes,
 // and the strictest counts for every key (settings.WriteBudgetKey, issue
-// #597). The stricter rows the caller may see (tenantRows) are named with
+// #597). In effect is the value at the scope the answer shows, which the text
+// names. The stricter rows the caller may see (tenantRows) are named with
 // their value, and how to remove one. A write at _global is a default the
 // tenants' rows go before: it is warned about only with a stricter row to
 // name. A failed read of the rows leaves the names out, the write succeeded.
 func (h *SettingsHandler) heldByTenantWriteBudget(r *http.Request, key, raw string, lv settingsLevel, now *config.Config) []string {
+	ar := AuthResultFromContext(r.Context())
 	written, err := strconv.Atoi(raw)
-	if key != settings.WriteBudgetKey || err != nil || written == now.Query.RateLimitWrite {
+	if key != settings.WriteBudgetKey || ar == nil || err != nil || written == now.Query.RateLimitWrite {
 		return nil
 	}
 	rows, err := h.tenantRows(r, now, key, lv)
@@ -177,8 +211,8 @@ func (h *SettingsHandler) heldByTenantWriteBudget(r *http.Request, key, raw stri
 		return nil
 	}
 	text := fmt.Sprintf(
-		"%s: %d is stored, %d is in effect: the strictest value this tenant sets at one of its scopes holds for every key of the tenant",
-		key, written, now.Query.RateLimitWrite)
+		"%s: %d is stored, %d is in effect at %s: the strictest value its tenant sets at one of its scopes holds for every key of the tenant",
+		key, written, now.Query.RateLimitWrite, lv.shown(ar))
 	if len(stricter) > 0 {
 		text += fmt.Sprintf("; stricter: %s (the tenant's owner or a server admin removes such a row with DELETE /api/settings/%s?scope=<its scope>)",
 			strings.Join(stricter, ", "), key)

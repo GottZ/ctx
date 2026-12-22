@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -169,7 +170,7 @@ func TestTenantWriteBudgetRowIsNamedAndLifted(t *testing.T) {
 	rowsOf(tn.owner, "", `[{"scope":"ssa:side","value":1,"in_effect":true}]`)
 	put := a.budgetOK(tn.owner, http.MethodPut, "", 100)
 	if len(put.Warnings) != 1 || fmt.Sprint(put.Value) != "1" ||
-		!strings.Contains(put.Warnings[0], "100 is stored, 1 is in effect") || !strings.Contains(put.Warnings[0], "stricter: ssa:side = 1 ") {
+		!strings.Contains(put.Warnings[0], "100 is stored, 1 is in effect at "+tn.home+":") || !strings.Contains(put.Warnings[0], "stricter: ssa:side = 1 ") {
 		t.Errorf("the owner's PUT of 100 answers %v %q, want the 1 in effect and the row at ssa:side", put.Value, put.Warnings)
 	}
 	both := fmt.Sprintf(`[{"scope":"%s","value":100,"in_effect":false},{"scope":"ssa:side","value":1,"in_effect":true}]`, tn.home)
@@ -209,6 +210,21 @@ func TestTenantWriteBudgetRowIsNamedAndLifted(t *testing.T) {
 	rowsOf(ssOperatorKey, "", "")
 	a.budgetOK(ssOperatorKey, http.MethodDelete, at, nil)
 	budgets("the server-admin removed the row", 100, 100)
+	// A default the server-admin's own tenant holds stricter is said to it.
+	a.budgetOK(ssOperatorKey, http.MethodPut, "?scope=private", 40)
+	if w := a.budgetOK(ssOperatorKey, http.MethodPut, "", 90).Warnings; len(w) != 1 || !strings.Contains(w[0], "90 is stored, 40 is in effect at private:") || !strings.Contains(w[0], "stricter: private = 40 ") {
+		t.Errorf("a _global value beside a stricter row at the server-admin's home scope warns %q", w)
+	}
+	if w := a.budgetOK(ssOperatorKey, http.MethodPut, "", 30).Warnings; len(w) != 0 {
+		t.Errorf("a _global value stricter than the row at the server-admin's home scope warns %q", w)
+	}
+	// The tenant reads that a server-admin did it, not which key.
+	for key, want := range map[string]string{tn.owner: auditRedactedActorLabel, tn.admin: auditRedactedActorLabel, ssOperatorKey: "ss-operator"} {
+		last := a.budgetOK(key, http.MethodGet, at, nil).Audit[0]
+		if last.Action != "unset" || last.ActorLabel == nil || *last.ActorLabel != want {
+			t.Errorf("the last entry at %s: %s by %v, want unset by %s", tn.side, last.Action, deref(last.ActorLabel), want)
+		}
+	}
 }
 
 func TestTenantWriteBudgetRowRefusals(t *testing.T) {
@@ -256,9 +272,14 @@ func TestTenantWriteBudgetRowRefusals(t *testing.T) {
 		if code, body := a.do(tn.owner, method, ssBudgetPath+"?scope="+tn.side, map[string]any{"value": 7}, HeaderReadScopes, tn.home); code != http.StatusForbidden {
 			t.Errorf("the owner narrowed, %s: %d %s, want 403", method, code, body)
 		}
-		// An empty name does not fall back to the caller's own row.
-		if code, body := a.do(tn.owner, method, ssBudgetPath+"?scope=", map[string]any{"value": 7}); code != http.StatusBadRequest {
-			t.Errorf("an empty scope, %s: %d %s, want 400", method, code, body)
+		// A scope that did not arrive as one name does not fall back to the
+		// caller's own row.
+		for _, query := range []string{"?scope=", "?scope=" + tn.side + "&scope=" + tn.home, "?scope=%ff", "?scope=" + tn.side + ";x", "?scope=%zz"} {
+			for who, key := range map[string]string{"the owner": tn.owner, "the server-admin": ssOperatorKey} {
+				if code, body := a.do(key, method, ssBudgetPath+query, map[string]any{"value": 7}); code != http.StatusBadRequest {
+					t.Errorf("%s, %s%s: %d %s, want 400", who, method, query, code, body)
+				}
+			}
 		}
 		if code, body := a.do(tn.owner, method, "/api/settings/rerank.blend_weight?scope="+tn.side, map[string]any{"value": 0.6}); code != http.StatusUnprocessableEntity {
 			t.Errorf("a key whose rows hold per scope, %s: %d %s, want 422", method, code, body)
@@ -285,18 +306,82 @@ func TestTenantWriteBudgetRowRefusals(t *testing.T) {
 			t.Errorf("a key of another tenant homed here, %s: %d %s, want the 1 in effect and no other scope", method, code, body)
 		}
 	}
+	if got := a.budgetOK(crossKey, http.MethodGet, "", nil); string(got.Setting.TenantRows) != `[{"scope":"ssa:memb","value":300,"in_effect":false}]` {
+		t.Errorf("a key of another tenant homed here reads the rows %s, want the one at the scope it reads", got.Setting.TenantRows)
+	}
 	if code, body := a.do(crossKey, http.MethodDelete, ssBudgetPath+"?scope="+tn.side, nil); code != http.StatusForbidden {
 		t.Errorf("a key of another tenant homed here removes the row at %s: %d %s", tn.side, code, body)
 	}
 	unchanged()
+}
 
-	// A tenant whose delete has begun takes no row any more, from a
-	// server-admin either.
-	if _, err := base.pool.Exec(ctx, `UPDATE context_tenants SET status = 'offboarding' WHERE id = $1::uuid`, tn.id); err != nil {
-		t.Fatal(err)
+// A server-admin's write at a tenant's scope waits for a delete of the tenant
+// that has begun (its gate, held exclusively), then writes nothing: a row
+// written beside the delete would stay for the next owner of the scope name
+// (issue #555). The same when the scope left the tenant while it waited.
+func TestTenantWriteBudgetRowOfATenantThatGoes(t *testing.T) {
+	a, base := newSSAPI(t)
+	ctx := context.Background()
+	other := a.tenant("ssb")
+	for i, change := range []string{
+		`UPDATE context_tenants SET status = 'offboarding' WHERE id = $1::uuid`,
+		`UPDATE context_tenant_scopes SET tenant_id = '` + other.id + `' WHERE tenant_id = $1::uuid AND scope LIKE '%:side'`,
+	} {
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
+			tn := a.tenant(fmt.Sprintf("ssg%d%s", i, strings.ToLower(method[:1])))
+			a.budgetOK(tn.admin, http.MethodPut, "", 5)
+			tx, err := base.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`, tn.id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, change, tn.id); err != nil {
+				t.Fatal(err)
+			}
+			type answer struct {
+				code int
+				body string
+			}
+			done := make(chan answer, 1)
+			go func() {
+				code, body := a.do(ssOperatorKey, method, ssBudgetPath+"?scope="+tn.side, map[string]any{"value": 7})
+				done <- answer{code, body}
+			}()
+			// Until the write waits for the gate, or answered without it.
+			var got *answer
+			for deadline := time.Now().Add(20 * time.Second); got == nil; time.Sleep(5 * time.Millisecond) {
+				var waiting int
+				if err := base.pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+					AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+				if waiting > 0 {
+					break
+				}
+				select {
+				case g := <-done:
+					got = &g
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s neither waits nor answers", method)
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got == nil {
+				g := <-done
+				got = &g
+			}
+			if got.code != http.StatusConflict {
+				t.Errorf("%s after %q: %d %s, want 409", method, change, got.code, got.body)
+			}
+			if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, tn.side); v != "5" {
+				t.Errorf("%s after %q: the row is %q, want the 5 it held", method, change, v)
+			}
+		}
 	}
-	if code, body := a.do(ssOperatorKey, http.MethodPut, ssBudgetPath+"?scope="+tn.side, map[string]any{"value": 7}); code != http.StatusConflict {
-		t.Errorf("a write into a tenant being deleted: %d %s, want 409", code, body)
-	}
-	unchanged()
 }

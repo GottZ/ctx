@@ -179,8 +179,8 @@ func LockPulledBlock(ctx context.Context, tx pgx.Tx, blockID string, scopes, tar
 //
 // The guard's check mark, which the invalidation drops for a changed title or
 // body (issue #452), is stripped in the metadata expression this statement
-// writes anyway, the way UpdateBlock strips it for a content write
-// (updateMetadataExpr): the invalidation then finds no mark and passes the
+// writes anyway, the way UpsertBlock strips it for a content change
+// (prepareUpsert): the invalidation then finds no mark and passes the
 // document through, so the row's metadata is written once, not twice (one
 // TOAST value instead of two for a large document). title and content in the
 // SET expression are the stored row's values.

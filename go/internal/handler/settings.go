@@ -426,7 +426,7 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, lv.read, lv.write),
 			TenantRows:   tenantRows,
 		},
-		"audit": audit,
+		"audit": maskServerAdmins(AuthResultFromContext(r.Context()), audit),
 	})
 }
 

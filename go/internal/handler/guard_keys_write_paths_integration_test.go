@@ -612,6 +612,18 @@ func TestGuardKeysWritePaths(t *testing.T) {
 		checkKept(t, fb[0], "mu-same", false)
 		mcpOK(t, k, "update", map[string]any{"id": fb[0].id, "metadata_merge": gkForged("mcpu-same"), "content": f.content(t, fb[0].id)})
 		checkKept(t, fb[0], "mcpu-same", false)
+		// The content alone, single and as a batch's item: nothing changes, so
+		// nothing is written and the key's budget is not spent.
+		before := f.counts(t, k)
+		manage(t, k, "update", fb[0].id, map[string]any{"content": f.content(t, fb[0].id)})
+		if status, resp := f.rest(t, k, sbItems(sbuUpdate(fb[0].id, "content", f.content(t, fb[0].id)))); status != http.StatusOK ||
+			resp["items"].([]any)[0].(map[string]any)["action"] != "noop" {
+			t.Errorf("a batch item with the block's own content: %d %v, want a noop", status, resp)
+		}
+		if after := f.counts(t, k); after != before {
+			t.Errorf("two updates that change nothing: counts %+v, were %+v", after, before)
+		}
+		checkKept(t, fb[0], "mcpu-same", false)
 		ids := restIngest(t, k, map[string]any{"category": "learnings", "title": titleOf(t, fb[1].id), "content": f.content(t, fb[1].id),
 			"metadata": gkForged("ingest-same")})
 		if ids[0] != fb[1].id {

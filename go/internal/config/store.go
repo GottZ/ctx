@@ -221,7 +221,9 @@ func (s *Store) SnapshotForRequest(ctx context.Context) *Config {
 // scope. It is for BACKGROUND iteration over the authoritative tenant list
 // (Achse 01) ONLY, never from request input — the background has no AuthResult,
 // so the scope is passed explicitly and the reserved-prefix guard is the last
-// defense. Request handlers must use SnapshotForRequest.
+// defense. Request handlers must use SnapshotForRequest. The one exception is
+// the settings API's ?scope=, once the caller is found to administer the
+// tenant that owns the scope (handler.SettingsHandler.level).
 func (s *Store) SnapshotForTenant(ctx context.Context, tenantScope string) *Config {
 	cfg, _ := s.snapshotForScope(ctx, tenantScope)
 	return cfg

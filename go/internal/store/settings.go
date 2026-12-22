@@ -271,6 +271,10 @@ type SettingAudit struct {
 	ActorLabel *string         `json:"actor_label,omitempty"`
 	Via        string          `json:"via,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	// ByServerAdmin: the acting key is a server-admin's (its bit today). Not
+	// on the wire: the handler masks its label for a reader below
+	// server-admin.
+	ByServerAdmin bool `json:"-"`
 }
 
 // ListSettingAudit returns the newest audit rows for one settings key.
@@ -279,10 +283,11 @@ func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string
 		limit = 10
 	}
 	rows, err := pool.Query(ctx,
-		`SELECT action, old_value, new_value, actor_label, COALESCE(metadata->>'via', ''), created_at
-		 FROM context_settings_audit
-		 WHERE entity_type = 'setting' AND entity_key = $1 AND scope = $2
-		 ORDER BY created_at DESC
+		`SELECT a.action, a.old_value, a.new_value, a.actor_label, COALESCE(a.metadata->>'via', ''), a.created_at,
+		        EXISTS (SELECT 1 FROM context_api_keys k WHERE k.id = a.api_key_id AND k.is_admin)
+		 FROM context_settings_audit a
+		 WHERE a.entity_type = 'setting' AND a.entity_key = $1 AND a.scope = $2
+		 ORDER BY a.created_at DESC
 		 LIMIT $3`,
 		key, scope, limit)
 	if err != nil {
@@ -293,7 +298,7 @@ func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string
 	var out []SettingAudit
 	for rows.Next() {
 		var a SettingAudit
-		if err := rows.Scan(&a.Action, &a.OldValue, &a.NewValue, &a.ActorLabel, &a.Via, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.Action, &a.OldValue, &a.NewValue, &a.ActorLabel, &a.Via, &a.CreatedAt, &a.ByServerAdmin); err != nil {
 			return nil, fmt.Errorf("settings: scan audit: %w", err)
 		}
 		out = append(out, a)
