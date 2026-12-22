@@ -10,11 +10,12 @@
 #   --system   additionally run test.sh and eval.sh against a ctxd and ctx
 #              built with -cover. Needs the compose stack (db + ctx containers,
 #              .env): the live database is cloned TimescaleDB-aware into a
-#              throwaway database, an instrumented ctxd serves the clone on
-#              127.0.0.1:$COV_PORT, the scripts run against it, and the clone,
-#              the container and every copied .env are removed on exit —
-#              including on failure. The live instance is never touched; the
-#              run checks that afterwards and fails if it finds test traces.
+#              throwaway database (without the rows of the call archive), an
+#              instrumented ctxd serves the clone on 127.0.0.1:$COV_PORT, the
+#              scripts run against it, and the clone, the container and every
+#              copied .env are removed on exit — including on failure. The
+#              live instance is never touched; the run checks that afterwards
+#              and fails if it finds test traces.
 #   --html     also write coverage.html (go tool cover -html).
 #
 # Reports statement coverage for the whole Go module and for the code that
@@ -40,7 +41,7 @@ for arg in "$@"; do
     --short) SHORT=true ;;
     --system) SYSTEM=true ;;
     --html) HTML=true ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $arg (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -86,6 +87,8 @@ if $SYSTEM; then
   # shellcheck source=scripts/lib/db-container.sh
   source "$SCRIPT_DIR/scripts/lib/db-container.sh"
   ctx_resolve_db_container "$SCRIPT_DIR/docker-compose.yml" || exit 2
+  # shellcheck source=scripts/lib/call-archive.sh
+  source "$SCRIPT_DIR/scripts/lib/call-archive.sh"
   CTX_CONTAINER="${COV_CTX_CONTAINER:-ctx}"
   CLONE="${COV_DB:-ctx_cov}"
   NAME="${COV_CONTAINER:-ctx-cov}"
@@ -134,6 +137,13 @@ if $SYSTEM; then
   # TimescaleDB-aware copy (pre/post restore, otherwise hypertables silently
   # de-convert — issue #43). No parallel maintenance workers: the HNSW index
   # build otherwise asks for more shared memory than the container's /dev/shm.
+  # The rows of the call archive stay out, as in backup.sh; set -e ends the run
+  # on a failed lookup, before the clone exists.
+  archive_out=$(psql_admin "$SOURCE_DB" "$CTX_CALL_ARCHIVE_EXCLUDE_SQL")
+  ARCHIVE_EXCLUDE=()
+  while IFS= read -r arg; do
+    if [[ -n "$arg" ]]; then ARCHIVE_EXCLUDE+=("$arg"); fi
+  done <<< "$archive_out"
   log "cloning $SOURCE_DB into $CLONE"
   psql_admin postgres "CREATE DATABASE $CLONE OWNER ${CONTEXT_DB_USER:-context_user}" >/dev/null
   CREATED_DB=true
@@ -141,7 +151,8 @@ if $SYSTEM; then
   psql_admin "$CLONE" "SELECT timescaledb_pre_restore()" >/dev/null
   docker exec -e PGOPTIONS='-c max_parallel_maintenance_workers=0 -c maintenance_work_mem=1GB' \
     -e SRC="$SOURCE_DB" -e DST="$CLONE" -e U="$DB_ADMIN" "$DB_CONTAINER" \
-    sh -c 'pg_dump -U "$U" -Fc "$SRC" 2>/dev/null | pg_restore -U "$U" -d "$DST" --exit-on-error'
+    sh -c 'pg_dump -U "$U" -Fc "$@" "$SRC" 2>/dev/null | pg_restore -U "$U" -d "$DST" --exit-on-error' \
+    sh "${ARCHIVE_EXCLUDE[@]}"
   psql_admin "$CLONE" "SELECT timescaledb_post_restore()" >/dev/null
   n_src=$(psql_admin "$SOURCE_DB" "SELECT count(*) FROM context_blocks")
   n_dst=$(psql_admin "$CLONE" "SELECT count(*) FROM context_blocks")

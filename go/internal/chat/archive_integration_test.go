@@ -443,6 +443,57 @@ func TestArchiveWebChatNamesTheBlocksOfEveryReadTool(t *testing.T) {
 	}
 }
 
+// updateStage stages an update without storing it; its card names the target
+// as the chat's stage runner does (handler.chatStageRunner): resolved by
+// store.ResolveBlockID, which returns a full id as the model wrote it.
+type updateStage struct {
+	pool  *pgxpool.Pool
+	scope string
+}
+
+func (s updateStage) StageWrite(context.Context, string, string, string, []string, map[string]any) (*chat.StagedWrite, string, error) {
+	return nil, "not part of this test", nil
+}
+
+func (s updateStage) StageUpdate(ctx context.Context, id string, _, title, _ *string, _ []string, _ map[string]any) (*chat.StagedWrite, string, error) {
+	resolved, _, err := store.ResolveBlockID(ctx, s.pool, id, []string{s.scope}, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	return &chat.StagedWrite{Op: "update", Scope: s.scope, Title: *title, TargetID: resolved, TargetSensitivity: string(backends.SensInternal)}, "", nil
+}
+
+// TestArchiveWebChatStagedUpdateInAnotherSpelling is #741 point 9: a model
+// that writes the id of a staged ctx_update in upper case costs neither the
+// turn's next call nor the session's later ones their rows. The rows name
+// the block and its scope.
+func TestArchiveWebChatStagedUpdateInAnotherSpelling(t *testing.T) {
+	f := newChatArch(t)
+	id := seedBlock(t, f.pool, "wc-a2", "Card", "the block the card changes", backends.SensInternal)
+	llmSrv := &fakeLLM{responses: []fakeResp{
+		{sse: sseToolCall("c1", "ctx_update", `{"id":"`+strings.ToUpper(id)+`","title":"New title"}`)},
+		{sse: sseContent("staged")},
+		{sse: sseContent("you are welcome")},
+	}}
+	srv := httptest.NewServer(llmSrv.handler())
+	t.Cleanup(srv.Close)
+	exec := chat.NewExecutor(f.pool, &fakeQuery{}, 8000).WithStage(updateStage{pool: f.pool, scope: "wc-a2"})
+	eng := chat.NewEngine(f.pool, trustProvider{chain: []backends.Backend{fullTrustBackend("wc", srv.URL)}}, exec, chat.Config{}, testAdmitter(t))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1", "wc-a2"})
+	runTurn(t, eng, sess, "rename the card")
+	runTurn(t, eng, sess, "thanks")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 || llmSrv.hitCount() != 3 {
+		t.Fatalf("%d rows of %d backend calls, want a row for each of three", len(rows), llmSrv.hitCount())
+	}
+	for i, r := range rows[1:] {
+		if !slices.Equal(r.blockIDs, []string{id}) || !slices.Equal(r.scopes, []string{"wc-a1", "wc-a2"}) {
+			t.Errorf("row %d after the staged update names %v over %v, want [%s] over [wc-a1 wc-a2]", i+1, r.blockIDs, r.scopes, id)
+		}
+	}
+}
+
 // TestArchiveWebChatFailoverRuns: a run that fails over before its first
 // byte is two calls of the session: the first row's attempt is the failed
 // backend's place in the walk with its status and the error body the reader
