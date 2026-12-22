@@ -175,8 +175,10 @@ func TestRunStartsTheJanitorBesideTheTicks(t *testing.T) {
 		started := false
 		ast.Inspect(run.Body, func(n ast.Node) bool {
 			switch n := n.(type) {
-			case *ast.GoStmt:
-				started = started || calls(n, "runSixHourJanitorLoop")
+			case *ast.CallExpr: // s.arms.start(name, func() { … }): a goroutine of the arm group
+				if fn, ok := n.Fun.(*ast.SelectorExpr); ok && fn.Sel.Name == "start" && calls(fn.X, "arms") {
+					started = started || calls(n, "runSixHourJanitorLoop")
+				}
 			case *ast.CommClause:
 				if calls(n, "runSixHourJanitor") {
 					t.Error("a case of Run's select runs the janitor bundle")
@@ -185,7 +187,7 @@ func TestRunStartsTheJanitorBesideTheTicks(t *testing.T) {
 			return true
 		})
 		if !started {
-			t.Error("Run does not start runSixHourJanitorLoop on a goroutine")
+			t.Error("Run does not start runSixHourJanitorLoop as an arm (s.arms.start)")
 		}
 		return
 	}
