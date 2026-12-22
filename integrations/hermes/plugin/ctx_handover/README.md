@@ -160,13 +160,20 @@ All commands and options: `/handover help`, and [Use](docs/usage.md).
 
 ### Disclosure
 
-- **Network:** HTTPS only to the machines you pair, and only while you pair, check, look at the status or hand over.
-  Plain HTTP only on loopback or for a device you mark `--allow-insecure`. No third-party services, no telemetry, no
-  update checks.
+- **Network:** HTTPS to the machines you pair, only while you pair, check, look at the status, hand over or take a
+  session back, or when an interrupted handover is resumed; plain HTTP only on loopback or for a device you mark
+  `--allow-insecure`. `/handover setup` also asks this machine's own address (`listen_url`, else the `public_url` of
+  `webapp` or `dashboard`) once which sign-in its dashboard uses. With `ctx_checkpoint` as memory provider and your
+  consent in `/handover setup`, this machine sends one redacted record for its side of a handover to your ctx server,
+  after a search there for the session's checkpoint. Apart from these and the model calls above: no third-party
+  services, no telemetry, no update checks.
 - **Sent to the other machine:** the session and its files, unredacted, and facts about this machine (system, host and
   user name, folders, versions, free disk space), never the values of environment variables.
-- **Inbound:** once a device is paired, signed routes under `/api/plugins/ctx_handover/v1/`, behind the dashboard
-  sign-in.
+- **Inbound:** signed routes under `/api/plugins/ctx_handover/v1/`, behind the dashboard sign-in, while a device that
+  connects to this machine is paired or a pairing line made here is still valid. With `inbound: on` they answer as soon
+  as this profile has a handover key, even when no device is paired; pairing, an export (since 0.1.5) or
+  `/handover identity rotate` creates that key. While they answer, a `hello` request without a signature gets this
+  machine's instance id and public key.
 - **Stored credentials:** the other machine's dashboard sign-in and the plugin's own identity key, in the profile's
   `.env` through Hermes' own reader and writer.
 - **Commands:** `git`, without a shell and without your provider keys in its environment; version checks of developer
