@@ -60,14 +60,17 @@ type TapAttempt interface {
 	// nil copies nothing. A write must not block.
 	Response(status int, headers [][2]string) io.Writer
 	// Done: the caller closed the body after reading read bytes; complete
-	// reports that it read the whole body (EOF, or the announced length).
+	// reports that it read the whole answer: the end of the body, the
+	// announced length, or the end its reader found in the answer itself
+	// (StreamEnded, AnswerRead).
 	Done(read int64, complete bool)
 	// Sent: the requests the attempt wrote, in order (SentRequest) — one,
 	// or one per hop of a followed redirect and per write the transport
 	// repeated on another connection; none when nothing was written (a
-	// dial that failed). Called once, right before Response or Failed:
-	// the client returned, every request of the attempt is written, and the
-	// tap holds the headers before the response copy starts.
+	// dial that failed). Called once, right before Response or Failed: the
+	// client returned, a request whose head was still being written then says
+	// so (SentRequest.HeadCut), and the tap holds the headers before the
+	// response copy starts.
 	Sent(requests []SentRequest)
 }
 
@@ -96,21 +99,22 @@ func currentTap() Tap {
 // doTapped is one physical attempt: c.Do with the tap around it. The tap
 // can neither fail nor delay the call beyond its own non-blocking work: a
 // panic in it is recovered and turns recording off for the attempt. An
-// admitted attempt goes out with a sentLog: a trace that collects every
-// header field net/http writes, and a client copy whose transport marks the
-// start of each request it is handed (a followed redirect's hop included).
+// admitted attempt goes out with a sentLog: a client copy whose transport
+// opens an entry for each request it is handed (a followed redirect's hop
+// included), with a trace that collects every header field net/http writes
+// for it.
 func doTapped(c *http.Client, req *http.Request, body []byte, wire Wire) (*http.Response, error) {
 	at := tapBegin(req.Context(), wire, req.URL.Path, body)
 	var sent *sentLog
 	if at != nil {
 		sent = &sentLog{}
-		c, req = sent.client(c), sent.request(req)
+		c = sent.client(c)
 	}
 	resp, err := c.Do(req) //nolint:gosec // G704: URL from the F3 backend pool (context_backends), admin-gated and validated at write time; tenant rows reach only public hosts and are dialed through ssrfguard (the caller passes Clients.For(b.EgressGuarded()), GHSA 2026-10-31 §3).
 	if at == nil {
 		return resp, err
 	}
-	reqs := sent.take()
+	reqs := sent.take(err == nil)
 	safeTap(func() { at.Sent(reqs) })
 	if err != nil {
 		safeTap(func() { at.Failed(errKind(err)) })
@@ -161,7 +165,7 @@ type tapBody struct {
 	mu     sync.Mutex
 	read   int64
 	eof    bool
-	ended  bool // the caller read the stream to its end event (StreamEnded)
+	ended  bool // the caller read the answer to its end (StreamEnded, AnswerRead)
 	closed bool
 }
 
@@ -215,7 +219,17 @@ func (b *tapBody) Close() error {
 // call such a row would say response_complete = false at random. The
 // bytes behind the end event that the caller did not read are not in the
 // copy. A body the archive does not copy is left as it is.
-func StreamEnded(body io.Reader) {
+func StreamEnded(body io.Reader) { answerEnded(body) }
+
+// AnswerRead is StreamEnded for an answer that is one JSON value: its caller
+// read the value to its end (DecodeAnswer, embed's raw answer) and stops
+// there. The copy holds the answer up to the end of the value, and the bytes
+// behind it only as far as the last read brought them along. body is the
+// response's body, not a reader around it (CapBody). A caller that reads to
+// the end of the body has nothing to say.
+func AnswerRead(body io.Reader) { answerEnded(body) }
+
+func answerEnded(body io.Reader) {
 	if b, ok := body.(*tapBody); ok {
 		b.mu.Lock()
 		if !b.closed {

@@ -23,7 +23,7 @@
 //     tenants of its scopes: by the blocks its prompt shows, or by the
 //     caller's home scope still belonging to the caller's tenant
 //     (callarchive.Call.Anchored). The writer decides this per row at
-//     the insert, under the tenant's run gate (store.HoldRunTenant) that a
+//     the insert, under the tenant's run gate (store.TryRunTenant) that a
 //     tenant's delete takes exclusively before it drains the archive — never
 //     from the settings of the run that made the call.
 //   - For a call made for a /v1 consumer (callarchive.Call.Consumer, #680
@@ -34,9 +34,16 @@
 //     to commit — and under the consumer's scopes as they stand then: its
 //     tenant scope, or every scope of its tenant for a consumer without one.
 //   - Within the budget: archive.max_bytes in all and
-//     archive.pipeline_share of it per pipeline, counted from the janitor's
-//     last measurement plus what was written since; at most
-//     archive.rows_per_minute rows per caller and minute.
+//     archive.pipeline_share of it per pipeline, counted from the last
+//     measurement of the table plus what was written since (after a start
+//     the first row waits for one, ensureMeasured); at most
+//     archive.rows_per_minute rows per caller and minute. At the limit new
+//     rows are refused and the old ones stay.
+//
+// A writer slot waits for no lock that a tenant's delete or a purge can hold
+// for long: a row that finds the run gate of a tenant or a block it shows
+// held steps aside and is tried again (park), and the rows of every other
+// tenant go on (#698 point K).
 //
 // Nothing is blanked: the bodies, the path, the response headers and the
 // inputs are stored byte for byte as they were sent and read.
@@ -45,9 +52,11 @@
 package record
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -172,10 +181,17 @@ type Recorder struct {
 	// an entry older than tenantCacheTTL is not used (a scope's next owner).
 	tenantOf sync.Map
 
+	// copies are the response copies on the account, per pipeline and per
+	// live attempt (bookCopy, makeRoom).
+	copies copies
+
 	mu      sync.Mutex
 	queue   []*row
+	parking parking // rows that stepped aside, under mu
 	running int
 	pending atomic.Int64
+	// open counts the attempts Begin admitted that have not ended (Settle).
+	open atomic.Int64
 
 	// now is the recorder's clock for an attempt's start and duration
 	// (time.Now; a test sets a clock off the database's), and dbClock maps
@@ -192,10 +208,16 @@ type Recorder struct {
 
 	jmu    sync.Mutex
 	jstats janitorStats
-	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
-	// sums of the chunks a run read (measure), under it.
+	// janitorRun serializes janitor runs. measureRun holds the measurement
+	// that runs, the janitor's or the writer's first (ensureMeasured), one at
+	// a time; chunkCache holds the per-pipeline sums of the chunks a run
+	// read, under it. measured: one measurement succeeded; unmeasured: the
+	// writer waited for one in vain and waits no more.
 	janitorRun sync.Mutex
+	measureRun chan struct{}
 	chunkCache map[string]chunkSums
+	measured   atomic.Bool
+	unmeasured atomic.Bool
 	lastWarn   atomic.Int64
 }
 
@@ -221,11 +243,14 @@ func New(opts Options) *Recorder {
 		// Only invalid options fail here; the options above are constant.
 		panic("record: zstd encoder: " + err.Error())
 	}
-	r := &Recorder{opts: opts, enc: enc, now: time.Now, encoders: make(chan *zstd.Encoder, opts.Slots)}
+	r := &Recorder{opts: opts, enc: enc, now: time.Now, encoders: make(chan *zstd.Encoder, opts.Slots), measureRun: make(chan struct{}, 1)}
 	r.account.limit = opts.AccountBytes
 	r.budget.base = map[string]int64{}
 	r.budget.since = map[string]int64{}
 	r.budget.inflight = map[string]int64{}
+	r.copies.held = map[string]int64{}
+	r.copies.live = map[*tapAttempt]struct{}{}
+	r.parking.groups = map[string]*parkedGroup{}
 	return r
 }
 
@@ -379,6 +404,15 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		r.countRefused(callarchive.RefusalFrom(ctx))
 		return nil
 	}
+	// The physical attempt counts before anything can refuse it: a retry
+	// whose first send found no room is still a retry (#698 point 7).
+	att := callarchive.AttemptFrom(ctx)
+	retry := false
+	if att != nil {
+		retry = att.Try()
+	} else {
+		retry = call.Try()
+	}
 	if !pol.Pipelines[call.Pipeline] {
 		r.cnt.skippedPipeline.Add(1)
 		return nil
@@ -411,16 +445,10 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		r.warnLoss("call archive: memory account full, attempt not recorded", call.Pipeline)
 		return nil
 	}
-	a := &tapAttempt{r: r, row: &row{
-		call: call, wire: string(wire), path: path, req: body, booked: n, start: r.now(),
+	r.open.Add(1)
+	return &tapAttempt{r: r, row: &row{
+		call: call, att: att, retry: retry, wire: string(wire), path: path, req: body, booked: n, start: r.now(), lead: call.Age(),
 	}}
-	if att := callarchive.AttemptFrom(ctx); att != nil {
-		a.row.att = att
-		a.row.retry = att.Try()
-	} else {
-		a.row.retry = call.Try()
-	}
-	return a
 }
 
 // tenantSeen is a scope's tenant as the writer read it, and when.
@@ -467,8 +495,10 @@ func callerKey(c *callarchive.Call) string {
 // and after Done the row belongs to the writer — a late Write copies
 // nothing.
 type tapAttempt struct {
-	r      *Recorder
-	row    *row
+	r   *Recorder
+	row *row
+	// held is row.respCap for makeRoom, which reads it without the lock.
+	held   atomic.Int64
 	mu     sync.Mutex
 	teeOff bool
 	done   bool
@@ -514,7 +544,7 @@ func (a *tapAttempt) Sent(reqs []httpx.SentRequest) {
 	}
 	var n int64
 	for _, rq := range reqs {
-		n += int64(len(rq.Method)+len(rq.Target)) + pairBytes(rq.Header)
+		n += sentBytes(rq)
 	}
 	if a.bookHeaders(n) {
 		a.row.sent = reqs
@@ -542,16 +572,26 @@ func (a *tapAttempt) bookHeaders(n int64) bool {
 // finish hands the row to the writer, or gives back what a lost row booked.
 // Under a.mu.
 func (a *tapAttempt) finish() {
+	defer a.r.open.Add(-1) // after enqueue: Settle sees the row, or its end
+	a.r.copies.end(a)
 	if a.lost {
-		a.r.account.giveRow(a.row.booked)
-		a.row.booked = 0
-		a.row.req, a.row.resp, a.row.headers, a.row.sent = nil, nil, nil, nil
-		a.row.respLen, a.row.respCap = 0, 0
+		a.r.release(a.row)
+		a.row.headers, a.row.sent = nil, nil
 		a.r.cnt.teeOffMemory.Add(1)
 		a.r.warnLoss("call archive: memory account full, attempt not recorded", a.row.call.Pipeline)
 		return
 	}
 	a.r.enqueue(a.row)
+}
+
+// sentBytes is the bytes of what a row holds of one request it wrote: the
+// request line, the header fields, and the answer of a redirecting hop.
+func sentBytes(rq httpx.SentRequest) int64 {
+	n := int64(len(rq.Method)+len(rq.Target)) + pairBytes(rq.Header)
+	if rq.Answer != nil {
+		n += pairBytes(rq.Answer.Header)
+	}
+	return n
 }
 
 // pairBytes is the bytes of the names and values of a header list.
@@ -601,11 +641,12 @@ func (a *tapAttempt) Write(p []byte) (int, error) {
 		if h := a.r.hooks.beforeChunk; h != nil {
 			h()
 		}
-		if !a.r.account.take(int64(size)) {
+		if !a.r.bookCopy(a, int64(size)) {
 			a.stopCopy()
 			return len(p), nil
 		}
 		a.row.respCap += size
+		a.held.Store(int64(a.row.respCap))
 		a.row.resp = append(a.row.resp, make([]byte, 0, size))
 	}
 	return len(p), nil
@@ -616,8 +657,9 @@ func (a *tapAttempt) Write(p []byte) (int, error) {
 // is not whole. Under a.mu.
 func (a *tapAttempt) stopCopy() {
 	a.teeOff = true
-	a.r.account.give(int64(a.row.respCap))
-	a.row.resp, a.row.respLen, a.row.respCap = nil, 0, 0
+	a.r.copies.end(a)
+	a.r.giveCopy(a.row)
+	a.held.Store(0)
 	a.row.teeOff = true
 	a.r.cnt.teeOffMemory.Add(1)
 	a.r.warnLoss("call archive: memory account full, response copy stopped", a.row.call.Pipeline)
@@ -633,6 +675,112 @@ func (a *tapAttempt) Done(read int64, complete bool) {
 	a.row.dur = a.r.now().Sub(a.row.start)
 	a.row.complete = complete && !a.teeOff && int64(a.row.respLen) == read
 	a.finish()
+}
+
+// copies is who holds the response copies on the memory account: the bytes
+// per pipeline (those of the rows in the queue included) and the attempts
+// that still copy, by which a full account makes room (makeRoom).
+type copies struct {
+	mu   sync.Mutex
+	held map[string]int64
+	live map[*tapAttempt]struct{}
+}
+
+// add counts n bytes the live attempt a booked.
+func (c *copies) add(a *tapAttempt, n int64) {
+	c.mu.Lock()
+	c.held[a.row.call.Pipeline] += n
+	c.live[a] = struct{}{}
+	c.mu.Unlock()
+}
+
+// end takes a from the attempts that still copy.
+func (c *copies) end(a *tapAttempt) {
+	c.mu.Lock()
+	delete(c.live, a)
+	c.mu.Unlock()
+}
+
+// sub counts n bytes of pipeline given back.
+func (c *copies) sub(pipeline string, n int64) {
+	c.mu.Lock()
+	if c.held[pipeline] -= n; c.held[pipeline] <= 0 {
+		delete(c.held, pipeline)
+	}
+	c.mu.Unlock()
+}
+
+// bookCopy books n bytes for a chunk of a's response copy. A full account
+// makes room once a pipeline holds more than its share of it (makeRoom);
+// false: there is no room, and the copy stops.
+func (r *Recorder) bookCopy(a *tapAttempt, n int64) bool {
+	for !r.account.take(n) {
+		if !r.makeRoom(a, n) {
+			return false
+		}
+	}
+	r.copies.add(a, n)
+	return true
+}
+
+// makeRoom stops one response copy for a's next n bytes and reports whether
+// it did. The account is one for every pipeline, and one pipeline's long
+// streams can hold it for minutes; a pipeline that stays within
+// archive.pipeline_share of it (the share it has of the byte budget) takes
+// its room back from one that is over (#741 point 3): the longest copy there
+// ends, as it would have at its own next chunk. While nobody else needs the
+// room a pipeline uses all of it. Nothing here waits: a copy that is being
+// written this moment is passed over for the next one.
+func (r *Recorder) makeRoom(a *tapAttempt, n int64) bool {
+	s := r.policy().PipelineShare
+	if s <= 0 || s >= 1 {
+		return false
+	}
+	limit := int64(float64(r.account.limit) * s)
+	mine := a.row.call.Pipeline
+	var over []*tapAttempt
+	r.copies.mu.Lock()
+	if r.copies.held[mine]+n <= limit {
+		for v := range r.copies.live {
+			if p := v.row.call.Pipeline; p != mine && r.copies.held[p] > limit {
+				over = append(over, v)
+			}
+		}
+	}
+	r.copies.mu.Unlock()
+	slices.SortFunc(over, func(x, y *tapAttempt) int { return cmp.Compare(y.held.Load(), x.held.Load()) })
+	return slices.ContainsFunc(over, (*tapAttempt).yield)
+}
+
+// yield stops a's copy for another pipeline's; false when a's lock is taken
+// or a holds no copy (any more).
+func (a *tapAttempt) yield() bool {
+	if !a.mu.TryLock() {
+		return false
+	}
+	defer a.mu.Unlock()
+	if a.teeOff || a.done || a.row.respCap == 0 {
+		return false
+	}
+	a.stopCopy()
+	return true
+}
+
+// giveCopy gives back the response copy rw holds, once.
+func (r *Recorder) giveCopy(rw *row) {
+	if n := int64(rw.respCap); n > 0 {
+		r.account.give(n)
+		r.copies.sub(rw.call.Pipeline, n)
+	}
+	rw.resp, rw.respLen, rw.respCap = nil, 0, 0
+}
+
+// release gives back everything rw holds on the memory account, once: its
+// own bytes and its copy.
+func (r *Recorder) release(rw *row) {
+	r.account.giveRow(rw.booked)
+	rw.booked, rw.req = 0, nil
+	r.giveCopy(rw)
 }
 
 // warnLoss logs a loss at WARN at most once per lossWarnInterval.
@@ -693,6 +841,10 @@ type hooks struct {
 	// beforeChunk runs in Write before a chunk of the response copy is
 	// booked, under the attempt's lock.
 	beforeChunk func()
+	// beforeInsert runs in a row's transaction once it holds every gate and
+	// block and has read the switches, before its INSERT: an insert in
+	// flight.
+	beforeInsert func()
 }
 
 func (a *account) give(n int64) {
@@ -752,7 +904,7 @@ func (l *callerLimit) allow(key string, perMinute int, now time.Time) bool {
 }
 
 // budget is the running sum of the archive's stored bytes per pipeline: the
-// janitor's last measurement (base), plus what the writer committed since
+// last measurement (base), plus what the writer committed since
 // (since), plus what it admitted and has not committed yet (inflight).
 type budget struct {
 	mu       sync.Mutex

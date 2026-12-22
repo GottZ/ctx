@@ -468,7 +468,7 @@ func Evict(ctx context.Context, pool *pgxpool.Pool, ttlDays int, maxRows int) (i
 			`DELETE FROM context_embed_cache
 			WHERE (text_hash, model) IN (
 				SELECT text_hash, model FROM context_embed_cache
-				ORDER BY last_access ASC
+				ORDER BY last_access DESC, text_hash, model
 				OFFSET $1
 			)`,
 			maxRows,

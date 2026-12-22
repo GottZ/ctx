@@ -455,7 +455,9 @@ func (ex *Executor) runGet(ctx context.Context, readScopes []string, apiKeyID st
 	}
 	return ToolOutcome{
 		Content:     mustJSON(result),
-		Sensitivity: ex.annotate(ctx, []string{resolvedID}),
+		// By the block's own id: resolvedID is a full id as the model wrote
+		// it, and in upper case it finds no level and reads as credentials.
+		Sensitivity: ex.annotate(ctx, []string{block.ID}),
 		OK:          true,
 		Truncated:   truncated,
 		Summary:     block.Title,

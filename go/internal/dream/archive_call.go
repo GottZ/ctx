@@ -23,7 +23,8 @@ import (
 // —, the group of ctx (a decide series, a verdict pair, a retry series),
 // the prompt identity, the prompt builder's inputs as the bench shims take
 // them, the build's nonce ("" for a builder without one), the scopes whose
-// content the prompt shows and the sensitivity of the call. Off, it returns
+// content the prompt shows and the sensitivity of the call. A call the
+// recorder would refuse gets its refusal in their place. Off, it returns
 // ctx as it is and costs callarchive.Enabled's check.
 func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, inputs any,
 	nonce string, scopes, blockIDs []string, required backends.Sensitivity, entry *llmlog.Entry,
@@ -34,7 +35,6 @@ func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, 
 	c := callarchive.NewCall(pipeline)
 	c.Group = callarchive.GroupFrom(ctx)
 	c.PromptID, c.PromptVersion, c.PromptVariant = prompt.ID, prompt.Version, prompt.Variant
-	c.Inputs = callarchive.MarshalInputs(inputs)
 	if nonce != "" {
 		c.Nonces = []string{nonce}
 	}
@@ -42,6 +42,13 @@ func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, 
 	c.BlockIDs = sortedSet(blockIDs...)
 	c.Sensitivity = string(required)
 	c.Own(ctx) // a request's caller, when a request makes the call (none today)
+	// The recorder's admission before the inputs are marshalled (#698 point
+	// F, as llm.archiveCall): a refused call copies nothing for a row nobody
+	// writes, and its llmlog row carries no call id.
+	if why := c.Refused(); why != 0 {
+		return callarchive.WithRefusal(ctx, why)
+	}
+	c.Inputs = callarchive.MarshalInputs(inputs)
 	if entry.Metadata == nil {
 		entry.Metadata = map[string]any{}
 	}
@@ -129,12 +136,22 @@ type decideEvalInputs struct {
 }
 
 // decideRecurrenceInputs are the inputs of BenchBuildDecideRecurrencePrompt.
+// TargetText is the text the builder takes, cut where phase 1 reads it;
+// TargetContent is the target whole where that cut took something (#698 point
+// 17), so that every shown block is in the inputs whole.
 type decideRecurrenceInputs struct {
-	Source      decideBlockInput `json:"source"`
-	TargetID    string           `json:"target_id"`
-	TargetTitle string           `json:"target_title"`
-	TargetText  string           `json:"target_text"`
-	TitleSim    float64          `json:"title_sim"`
+	Source        decideBlockInput `json:"source"`
+	TargetID      string           `json:"target_id"`
+	TargetTitle   string           `json:"target_title"`
+	TargetText    string           `json:"target_text"`
+	TargetContent string           `json:"target_content,omitempty"`
+	TitleSim      float64          `json:"title_sim"`
+}
+
+// recurrenceInputs are the inputs of a recurrence confirm of source and c.
+func recurrenceInputs(source BlockInfo, c recurrenceCandidate) decideRecurrenceInputs {
+	return decideRecurrenceInputs{Source: decideInput(source), TargetID: c.TargetID, TargetTitle: c.TargetTitle,
+		TargetText: c.TargetText, TargetContent: c.TargetWhole, TitleSim: c.TitleSim}
 }
 
 // evalInputs are the inputs of buildEvalPromptWith (BenchBuildEvalPrompt).

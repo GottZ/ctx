@@ -54,7 +54,8 @@ type Archive struct {
 // block ids (a's when it names them), the sensitivity the chain resolves at,
 // the caller, and the
 // request's owner (its home scope joins the scopes and anchors the call,
-// callarchive.Call.Own). Off, or without a, it returns ctx as it is and
+// callarchive.Call.Own). A call the recorder would refuse gets its refusal in
+// place of a call context, and no id. Off, or without a, it returns ctx as it is and
 // costs callarchive.Enabled's check; ChainCall.Do and Synthesize call it only while the
 // archive records, so a call site's cost when off is the small Archive value
 // a ChainCall literal builds (a few dozen bytes; the synthesis and the rerank
@@ -79,7 +80,6 @@ func archiveCall(ctx context.Context, a *Archive, pipeline string, prompt prompt
 	c := callarchive.NewCall(pipeline)
 	c.Group = callarchive.GroupFrom(ctx)
 	c.PromptID, c.PromptVersion, c.PromptVariant = prompt.ID, prompt.Version, prompt.Variant
-	c.Inputs = callarchive.MarshalInputs(a.Inputs)
 	c.Nonces = callarchive.SortedSet(a.Nonces...)
 	c.Scopes = callarchive.SortedSet(a.Scopes...)
 	if a.BlockIDs != nil {
@@ -93,6 +93,13 @@ func archiveCall(ctx context.Context, a *Archive, pipeline string, prompt prompt
 	} else {
 		c.Own(ctx)
 	}
+	// The recorder's admission before the inputs are marshalled: a call it
+	// refuses (a tenant that does not record, a level above the ceiling, a
+	// full budget) copies nothing and counts under its reason (#698 point F).
+	if why := c.Refused(); why != 0 {
+		return callarchive.WithRefusal(ctx, why), ""
+	}
+	c.Inputs = callarchive.MarshalInputs(a.Inputs)
 	return callarchive.WithCall(ctx, c), c.ID
 }
 

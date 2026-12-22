@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,69 +14,49 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
-// pruneCallArchiveSQL deletes up to $2 rows of the call archive (migration
-// 204, issue #677) that name a scope of $1 the tenant $3 still owns — the
-// pruneScopeDeletes form for a table whose rows name several scopes
-// (scopes text[], GIN idx_call_archive_scopes). Keyed by the primary key,
-// not by ctid: the table is a hypertable, and a ctid is unique only within
-// one chunk, so "ctid IN (…)" would also hit rows of other chunks — rows of
+// The passes over the call archive (migration 204, issue #677): the tenant
+// delete's, the scope purge's and the clear's. Each deletes the rows a
+// condition names, in batches, so that no lock and no WAL burst spans the
+// whole table.
+//
+// The condition is read once, for the whole pass (#698 point J): a cursor
+// WITH HOLD keeps the keys of its rows, on the pass's connection and past
+// the read's transaction, so no snapshot stays open while the batches run.
+// Before, every batch read the condition again from the first row on: a pass
+// over a scope of 200 000 rows, half of them to stay, took 70 to 104 s (3.2 s
+// since), and the time grew with the square of the rows. Rows that come in after that read
+// are not the pass's: the writer writes none that the purge or the tenant
+// delete would have to take (HoldArchiveScopes, TryRunTenant), the closing
+// rounds of a tenant delete run the pass again, and a clear does not end
+// recording.
+//
+// A batch locks its rows in the order of (created_at, id) before it deletes
+// them: two passes that meet on rows of several scopes (point C: the rows of
+// a /v1 consumer without a tenant scope name every scope of its tenant) wait
+// for each other instead of closing a cycle. It finds them by the primary
+// key within the batch's span of created_at, which keeps the statement on
+// the chunks of that span; not by ctid: a ctid is unique only within one
+// chunk, so "ctid IN (…)" would also hit rows of other chunks — rows of
 // other tenants.
-const pruneCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
+const (
+	archiveDrainHead = `DECLARE archive_pass NO SCROLL CURSOR WITH HOLD FOR
+ SELECT a.id::text, a.created_at FROM context_call_archive a WHERE `
+	archiveDrainTail = `
+  ORDER BY a.created_at, a.id`
+
+	archiveBatchSQL = `WITH d AS MATERIALIZED (
  SELECT a.id, a.created_at FROM context_call_archive a
-  WHERE a.scopes && $1::text[]
-    AND a.scopes && ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = $3::uuid AND ts.scope = ANY($1::text[]))
-  LIMIT $2)`
+   JOIN unnest($1::uuid[], $2::timestamptz[]) AS k(id, created_at) ON a.id = k.id AND a.created_at = k.created_at
+  WHERE a.created_at BETWEEN $3 AND $4
+  ORDER BY a.created_at, a.id FOR UPDATE OF a
+) DELETE FROM context_call_archive x USING d
+  WHERE x.id = d.id AND x.created_at = d.created_at AND x.created_at BETWEEN $3 AND $4`
+)
 
-// pruneCallArchive drains the call archive's rows that name one of the
-// tenant's scopes, in batches (the prune's pass, after the scope-carried
-// tables). A row of several tenants goes with the first of them deleted. A
-// schema before migration 204 has no archive. The recorder writes a row only
-// under the run gate of every tenant it names (callarchive/record), which the
-// prune's first step took exclusively, so nothing arrives after this pass;
-// the closing rounds sweep it once more anyway (pruneScopeSweeps).
-func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
-	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
-	if err != nil {
-		return err
-	}
-	if !have["context_call_archive"] {
-		return nil
-	}
-	if err := pruneDrain(ctx, pool, pruneCallArchiveSQL, scopes, tenantID); err != nil {
-		return fmt.Errorf("store: prune context_call_archive: %w", err)
-	}
-	return nil
-}
-
-// purgeCallArchiveSQL deletes up to $3 rows of the call archive that name the
-// scope $1 and show a block that no longer exists. The rows of the blocks a
-// purge deletes went with them in their batch (deleteArchiveOfBlocks); this
-// pass is for the rest. A row without block_ids that predates the purge ($2,
-// the database's now(); a row's created_at is its start on the same clock,
-// callarchive/record's dbClock) goes only when the purge takes the whole
-// scope ($4): such a row is a call whose prompt shows no block (a query's
-// translation or temporal check, a daily report of counts, #680), so a
-// filtered purge has deleted nothing it shows. The recorder writes a row only while every block of it exists,
-// under a key-share lock the purge's delete waits for (callarchive/record),
-// so a row committed after this pass names no deleted block.
-const purgeCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
- SELECT a.id, a.created_at FROM context_call_archive a
-  WHERE a.scopes @> ARRAY[$1::text]
-    AND CASE WHEN a.block_ids IS NULL THEN $4::bool AND a.created_at <= $2
-             ELSE EXISTS (SELECT 1 FROM unnest(a.block_ids) AS x(id)
-                           WHERE NOT EXISTS (SELECT 1 FROM context_blocks b WHERE b.id = x.id)) END
-  LIMIT $3)`
-
-// purgeCallArchive is the scope purge's pass over the call archive, after
-// its blocks: it removes, in batches, every row that showed a block the
-// purge deleted, and with unfiltered (the whole scope) the scope's rows that
-// show no block; it returns how many. A filtered purge leaves the rows of
-// the scope's other blocks and the rows that show none. A schema before
-// migration 204 has no archive. A row without block ids still on its way to
-// the writer when the pass runs is not written: the writer reads the
-// purge's audit row under the scope's gate (HoldArchiveScopes), which the
-// purge took exclusively before this pass (waitArchiveScope).
-func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
+// archivePass runs the pass sql (archiveDrainHead, a condition over args,
+// archiveDrainTail) to its end and returns how many rows it deleted; 0 on a
+// schema before migration 204, which has no archive.
+func archivePass(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (total int64, err error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
 		return 0, err
@@ -83,7 +64,116 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asO
 	if !have["context_call_archive"] {
 		return 0, nil
 	}
-	return drainBatched(ctx, pool, purgeCallArchiveSQL, scope, asOf, pruneBatchSize, unfiltered)
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
+	if err := pgxdb.Write(ctx, conn, pgxdb.At("store: call archive pass"), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, sql, args...)
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	defer func() {
+		// The cursor belongs to the session: a connection that cannot close
+		// it does not go back to the pool.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, cerr := conn.Exec(cctx, `CLOSE archive_pass`); cerr != nil {
+			_ = conn.Conn().Close(cctx)
+		}
+	}()
+	type key struct {
+		ID string
+		At time.Time
+	}
+	for {
+		rows, err := conn.Query(ctx, `FETCH `+strconv.Itoa(pruneBatchSize)+` FROM archive_pass`)
+		if err != nil {
+			return total, err
+		}
+		keys, err := pgx.CollectRows(rows, pgx.RowToStructByPos[key])
+		if err != nil || len(keys) == 0 {
+			return total, err
+		}
+		ids, ats := make([]string, len(keys)), make([]time.Time, len(keys))
+		for i, k := range keys {
+			ids[i], ats[i] = k.ID, k.At
+		}
+		// Planned for each batch: the bounds keep the plan on the chunks of
+		// the batch's span, and a plan kept for every value (PostgreSQL's
+		// after five runs of a prepared statement) reads all of them.
+		tag, err := conn.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
+		if err != nil {
+			return total, err
+		}
+		total += tag.RowsAffected()
+	}
+}
+
+// pruneCallArchiveSQL deletes the rows of the call archive that name a scope
+// of $1 the tenant $2 still owns — the pruneScopeDeletes form for a table
+// whose rows name several scopes (scopes text[], GIN idx_call_archive_scopes).
+const pruneCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
+    AND a.scopes && ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = $2::uuid AND ts.scope = ANY($1::text[]))` + archiveDrainTail
+
+// pruneCallArchive drains the call archive's rows that name one of the
+// tenant's scopes, in batches (the prune's pass, after the scope-carried
+// tables). A row of several tenants goes with the first of them deleted. The
+// recorder writes a row only under the run gate of every tenant it names
+// (callarchive/record), which the prune's first step took exclusively, so
+// nothing arrives after this pass; the closing rounds sweep it once more
+// anyway (pruneScopeSweeps).
+func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
+	if _, err := archivePass(ctx, pool, pruneCallArchiveSQL, scopes, tenantID); err != nil {
+		return fmt.Errorf("store: prune context_call_archive: %w", err)
+	}
+	return nil
+}
+
+// ArchiveCallStartKey is the key of a call archive row's decode under which
+// the writer puts the start of the row's call, on the database's clock, for
+// a row without block ids (callarchive/record). created_at is the attempt's
+// start: a fallback attempt that begins after a purge counted sends what its
+// call read before it, and the purge's cutoff has to compare the call's
+// start (#698 point G). A row written before the key existed carries none.
+const ArchiveCallStartKey = "call_started_at"
+
+// archiveCallStart is when the call of a row a without block ids began.
+const archiveCallStart = `coalesce((a.decode->>'` + ArchiveCallStartKey + `')::timestamptz, a.created_at)`
+
+// purgeCallArchiveSQL deletes the rows of the call archive that name the
+// scope $1 and show a block that no longer exists. The rows of the blocks a
+// purge deletes went with them in their batch (deleteArchiveOfBlocks); this
+// pass is for the rest. A row without block_ids whose call began before the
+// purge counted ($2, the database's now(); a row's times are on the same
+// clock, callarchive/record's dbClock) goes only when the purge takes the
+// whole scope ($3): such a row is a call whose prompt shows no block (a
+// query's translation or temporal check, a daily report of counts, #680), so
+// a filtered purge has deleted nothing it shows. The recorder writes a row
+// only while every block of it exists,
+// under a key-share lock the purge's delete waits for (callarchive/record),
+// so a row committed after this pass names no deleted block. The blocks of
+// the scope's rows that are gone are looked up once, as a set (as a rule it is
+// empty: the rows of a deleted block went with it), not per row.
+const purgeCallArchiveSQL = archiveDrainHead + `a.scopes @> ARRAY[$1::text]
+    AND CASE WHEN a.block_ids IS NULL THEN $3::bool AND ` + archiveCallStart + ` <= $2
+             ELSE a.block_ids && ARRAY(SELECT DISTINCT u.id FROM context_call_archive s CROSS JOIN LATERAL unnest(s.block_ids) AS u(id)
+                                        WHERE s.scopes @> ARRAY[$1::text]
+                                          AND NOT EXISTS (SELECT 1 FROM context_blocks b WHERE b.id = u.id)) END` + archiveDrainTail
+
+// purgeCallArchive is the scope purge's pass over the call archive, after
+// its blocks: it removes, in batches, every row that showed a block the
+// purge deleted, and with unfiltered (the whole scope) the scope's rows that
+// show no block; it returns how many. A filtered purge leaves the rows of
+// the scope's other blocks and the rows that show none. A row without block
+// ids still on its way to the writer when the pass runs is not written: the
+// writer reads the purge's audit row under the scope's gate
+// (HoldArchiveScopes), which the purge took exclusively before this pass
+// (waitArchiveScope).
+func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
+	return archivePass(ctx, pool, purgeCallArchiveSQL, scope, asOf, unfiltered)
 }
 
 // ClearCallArchive deletes every call archive row that names one of scopes
@@ -95,11 +185,13 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asO
 //
 // Before its batches it waits for the inserts that hold the archive gate of
 // a tenant owning one of scopes (waitArchiveTenants): a row that read the
-// opt-out before it was set and is still on its way into the table —
-// waiting for a lock on a block it shows — is committed before the first
-// batch reads, and the batches delete it; every insert that takes the gate
-// later reads an opt-out that committed before the clear began (#751 point
-// 2).
+// opt-out before it was set and is still on its way into the table is
+// committed before the first batch reads, and the batches delete it; every
+// insert that takes the gate later reads an opt-out that committed before the
+// clear began (#751 point 2). A row that waits aside for a held lock
+// (callarchive/record, park) holds no gate, and the clear does not wait for
+// it: it reads the opt-out when it is tried again, and without one it is
+// written after the clear like any later row.
 func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) (int64, error) {
 	if len(scopes) == 0 {
 		return 0, nil
@@ -114,7 +206,7 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 	if err := waitArchiveTenants(ctx, pool, scopes); err != nil {
 		return 0, err
 	}
-	return drainBatched(ctx, pool, clearCallArchiveSQL, scopes, pruneBatchSize)
+	return archivePass(ctx, pool, clearCallArchiveSQL, scopes)
 }
 
 // The archive gate of a tenant (#751 point 2): an advisory lock per tenant
@@ -123,14 +215,14 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 // contended: nothing takes it exclusively) for each tenant of a row
 // (QueueArchiveTenantGates) before it reads whether one of them opted out
 // (archive.opt_out), in a statement of its own after the gates, and holds it
-// to its commit; the insert may wait after that read for a lock on a block
-// the row shows. A clear reads which transactions hold the gate of a tenant
+// to its commit, or to its rollback when the row has to step aside. A clear
+// reads which transactions hold the gate of a tenant
 // of its scopes and waits until each of them has ended, before its first
 // batch (waitArchiveTenants): their rows are committed by then and the
 // batches see them, and an insert that took the gate after that read reads
 // every opt-out that committed before the clear. The clear queues no lock:
 // an exclusive request would hold every later insert of the tenant behind
-// an insert that waits for a block (up to its insert timeout), and with
+// one that is slow (up to its insert timeout), and with
 // them the writer's slots that every tenant shares. Only the writer's
 // inserts hold this gate — not the run gate (HoldRunTenant), whose holders
 // include runs that write for minutes. A hash collision of two tenants
@@ -202,9 +294,8 @@ func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string
 	return nil
 }
 
-// clearCallArchiveSQL deletes up to $2 rows that name one of the scopes $1.
-const clearCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
- SELECT a.id, a.created_at FROM context_call_archive a WHERE a.scopes && $1::text[] LIMIT $2)`
+// clearCallArchiveSQL deletes the rows that name one of the scopes $1.
+const clearCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]` + archiveDrainTail
 
 // archiveOfBlocksSQL deletes every call archive row that shows one of the
 // blocks $1 — whichever scopes the row names: a block recorded in one scope
@@ -240,10 +331,10 @@ func deleteArchiveOfBlocks(ctx context.Context, tx pgx.Tx, ids []string) (int64,
 }
 
 // countArchiveWithoutBlocksSQL counts the rows of the scope $1 without block
-// ids that predate $2: what an unfiltered purge's pass deletes beyond the
-// rows of its blocks (GIN idx_call_archive_scopes).
+// ids whose call began at or before $2: what an unfiltered purge's pass
+// deletes beyond the rows of its blocks (GIN idx_call_archive_scopes).
 const countArchiveWithoutBlocksSQL = `SELECT count(*) FROM context_call_archive a
- WHERE a.scopes @> ARRAY[$1::text] AND a.block_ids IS NULL AND a.created_at <= $2`
+ WHERE a.scopes @> ARRAY[$1::text] AND a.block_ids IS NULL AND ` + archiveCallStart + ` <= $2`
 
 // countCallArchiveWithoutBlocks is the dry run's count of the rows above
 // (PurgeCounts.CallArchive); 0 on a schema before migration 204.
