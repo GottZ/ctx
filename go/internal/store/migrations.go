@@ -70,7 +70,8 @@ func RunMigrationsUpTo(ctx context.Context, pool *pgxpool.Pool, maxVersion int) 
 	if err := runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait); err != nil {
 		return err
 	}
-	return dropRetired(ctx, pool, maxVersion)
+	_, err := dropRetired(ctx, pool, maxVersion, onlineLockTimeout)
+	return err
 }
 
 // The migration lock (issue #398). Several ctxd instances on one database

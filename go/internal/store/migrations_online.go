@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 
@@ -27,11 +28,12 @@ import (
 //     (behind a transaction that outlasts onlineLockTimeout, for one) costs the
 //     writers the wait they had before, and the file has one path at any size.
 //   - after the chain, dropRetired drops the indexes nothing reads any more,
-//     CONCURRENTLY. A drop that does not come about is tried again at the next
-//     start; until then the index costs its writes, as before.
+//     CONCURRENTLY. A drop that does not come about is tried again by the
+//     daemon once it is up (SettleIndexes); until then the index costs its
+//     writes, as before.
 //
 // Neither has a row threshold: there is no size from which on a start goes
-// another way. What the files before 210 left out at theirs, BuildLeftOutIndexes
+// another way. What the files before 210 left out at theirs, SettleIndexes
 // builds in the background of a daemon that is up.
 
 // onlineIndex is an index the runner or the daemon builds or drops outside a
@@ -72,8 +74,8 @@ var onlineBuilds = map[int][]onlineIndex{
 }
 
 // leftOutIndexes are the indexes a file before 210 leaves unbuilt at or above
-// its row threshold (171-208). BuildLeftOutIndexes builds what is missing of
-// them, one after the other in this order.
+// its row threshold (171-208). SettleIndexes builds what is missing of them, one
+// after the other in this order.
 var leftOutIndexes = []onlineIndex{
 	{name: "idx_embedding_pending_scope_sens", def: `CREATE INDEX idx_embedding_pending_scope_sens ON public.context_blocks USING btree (scope, sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`},
 	{name: "idx_embedding_pending_sens", def: `CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`},
@@ -132,12 +134,11 @@ var retiredIndexes = []retiredIndex{
 // onlineLockTimeout bounds each wait of a CONCURRENTLY statement: for its
 // table lock, and for the transactions that were open when it began. It is the
 // lock_timeout of the migration files: a boot waits for it.
-// leftOutLockTimeout is the bound of BuildLeftOutIndexes, for which nobody
-// waits: neither a reader nor a writer queues behind a CONCURRENTLY statement
+// settleLockTimeout is the bound of SettleIndexes, for which nobody waits: neither a reader nor a writer queues behind a CONCURRENTLY statement
 // that waits, only a vacuum and other DDL of the table do.
 const (
-	onlineLockTimeout  = 3 * time.Second
-	leftOutLockTimeout = 5 * time.Minute
+	onlineLockTimeout = 3 * time.Second
+	settleLockTimeout = 5 * time.Minute
 )
 
 // The lock of an online step. withOnlineLock gives all session locks of its
@@ -345,9 +346,9 @@ func ensureOnlineIndex(ctx context.Context, conn *pgx.Conn, x onlineIndex) (buil
 	return true, nil
 }
 
-// dropRetired drops the retired indexes that still stand. The steady state is
-// one catalog read.
-func dropRetired(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
+// dropRetired drops the retired indexes that still stand and returns how many.
+// The steady state is one catalog read.
+func dropRetired(ctx context.Context, pool *pgxpool.Pool, maxVersion int, lockTimeout time.Duration) (dropped int, err error) {
 	names := make([]string, 0, len(retiredIndexes))
 	for _, x := range retiredIndexes {
 		if x.since <= maxVersion {
@@ -357,12 +358,12 @@ func dropRetired(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error 
 	var standing int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])`, names).Scan(&standing); err != nil {
-		return fmt.Errorf("looking for retired indexes: %w", err)
+		return 0, fmt.Errorf("looking for retired indexes: %w", err)
 	}
 	if standing == 0 {
-		return nil
+		return 0, nil
 	}
-	err := withOnlineLock(ctx, pool, 0, onlineLockTimeout, func(conn *pgx.Conn) error {
+	err = withOnlineLock(ctx, pool, 0, lockTimeout, func(conn *pgx.Conn) error {
 		if err := takeRuntimeIndexLock(ctx, conn); err != nil {
 			return err
 		}
@@ -370,54 +371,69 @@ func dropRetired(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error 
 			if x.since > maxVersion {
 				continue
 			}
-			if err := dropRetiredIndex(ctx, conn, x); err != nil {
-				slog.Warn("retired index stays until the next start", "index", x.name, "error", err)
+			gone, err := dropRetiredIndex(ctx, conn, x)
+			if err != nil {
+				slog.Warn("retired index not dropped yet", "index", x.name, "error", err)
+			}
+			if gone {
+				dropped++
 			}
 		}
 		return nil
 	})
 	switch {
 	case errors.Is(err, errOnlineBusy): // that runner drops them
-		return nil
+		return dropped, nil
 	case errors.Is(err, errRuntimeIndexBusy):
-		slog.Warn("retired indexes stay until the next start", "error", err)
-		return nil
+		slog.Warn("retired indexes not dropped yet", "error", err)
+		return dropped, nil
 	}
-	return err
+	return dropped, err
 }
 
-func dropRetiredIndex(ctx context.Context, conn *pgx.Conn, x retiredIndex) error {
+func dropRetiredIndex(ctx context.Context, conn *pgx.Conn, x retiredIndex) (gone bool, err error) {
 	s, err := readIndexState(ctx, conn, x.name)
 	if err != nil || !s.exists {
-		return err
+		return false, err
 	}
 	if !x.is(s.def) {
-		return fmt.Errorf("the name is held by something else: %q", s.def)
+		return false, fmt.Errorf("the name is held by something else: %q", s.def)
 	}
 	if x.after != nil {
 		next, err := readIndexState(ctx, conn, x.after.name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !next.valid || !x.after.is(next.def) {
-			return fmt.Errorf("%s, which takes its place, does not stand", x.after.name)
+			return false, fmt.Errorf("%s, which takes its place, does not stand", x.after.name)
 		}
 	}
 	if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY public.`+x.name); err != nil {
-		return err
+		return false, err
 	}
 	slog.Info("retired index dropped", "index", x.name)
-	return nil
+	return true, nil
 }
 
-// BuildLeftOutIndexes builds the indexes a migration before 210 left out at its
-// row threshold (leftOutIndexes), CONCURRENTLY and one after the other, and
-// reports how many it built. Until one stands, the statements that read it are
-// sent in their form before it, at its cost. Readers and writers go on while it
-// builds; a build that does not come about (behind an open transaction, or a
-// re-embed migration's own) is left to the next start. A missing index is
-// built whoever took it away: contract.build_indexes off keeps it away.
-func BuildLeftOutIndexes(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+// SettleIndexes brings the indexes to what this release reads, beside the
+// running readers and writers, and reports how many it dropped and built: the
+// retired ones the start could not drop, and, unless build is false, those a
+// migration before 210 left out at its row threshold (leftOutIndexes),
+// CONCURRENTLY and one after the other. Until one of these stands, the
+// statements that read it are sent in their form before it, at its cost. What
+// does not come about (behind a transaction older than settleLockTimeout, or
+// beside a re-embed migration's own build) is left to the next start. A missing
+// index is built whoever took it away.
+func SettleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) (changed int, err error) {
+	if changed, err = dropRetired(ctx, pool, math.MaxInt, settleLockTimeout); err != nil || !build {
+		return changed, err
+	}
+	built, err := buildLeftOut(ctx, pool)
+	return changed + built, err
+}
+
+// buildLeftOut is the second half of SettleIndexes.
+func buildLeftOut(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	names := make([]string, len(leftOutIndexes))
 	for i, x := range leftOutIndexes {
 		names[i] = x.name
@@ -433,7 +449,7 @@ func BuildLeftOutIndexes(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 		return 0, nil
 	}
 	built := 0
-	err := withOnlineLock(ctx, pool, 0, leftOutLockTimeout, func(conn *pgx.Conn) error {
+	err := withOnlineLock(ctx, pool, 0, settleLockTimeout, func(conn *pgx.Conn) error {
 		var errs []error
 		if err := takeRuntimeIndexLock(ctx, conn); err != nil {
 			return err

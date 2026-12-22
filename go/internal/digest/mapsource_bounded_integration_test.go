@@ -128,6 +128,55 @@ func TestMapSourceDriftedCounters(t *testing.T) {
 	if got := build(); got != want {
 		t.Errorf("a counter seven too high changed the map of a scope read to its end:\n%s\nwant\n%s", firstLines(got.text), firstLines(want.text))
 	}
+	// Past what a map can list, too: the rows say that the pair ended before.
+	if _, err := pool.Exec(ctx, `UPDATE context_block_count_deltas SET n = 1000000 WHERE n = 7`); err != nil {
+		t.Fatal(err)
+	}
+	if got := build(); got.blocks != want.blocks || got.listed != want.listed {
+		t.Errorf("a counter a million too high: %d blocks, %d listed; want %d and %d", got.blocks, got.listed, want.blocks, want.listed)
+	}
+}
+
+// TestMapSourceOfShortestLines: titles of one letter make lines close to the
+// shortest a map can hold, where the lines read per category decide: every
+// budget of a sweep gives the map of the whole window.
+func TestMapSourceOfShortestLines(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope)
+		SELECT c, chr(33 + i), 'b', 'mb-a' FROM unnest(ARRAY['a', 'b', 'c']) c, generate_series(0, 60) i WHERE c <> 'c' OR i < 3`); err != nil {
+		t.Fatal(err)
+	}
+	var all []mapRow
+	rows, err := pool.Query(ctx, wholeWindowQuery, []string{"mb-a"}, boundedTypes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var r mapRow
+		if err := rows.Scan(&r.id, &r.title, &r.category, &r.scope); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for budget := 60; budget < 2200; budget += 3 {
+		whole, b := newMapBuilder("mb-a", budget), newMapBuilder("mb-a", budget)
+		for _, r := range all {
+			whole.add(r)
+		}
+		if err := scanMapRows(ctx, pool, []string{"mb-a"}, boundedTypes, b); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := b.render("d"), whole.render("d"); got != want {
+			t.Fatalf("budget %d: the map differs from the whole window's:\n%s\nwant\n%s", budget, got.text, want.text)
+		}
+	}
 }
 
 // TestMapSourceCostIsTheMaps: the source query reads the pages of a map's

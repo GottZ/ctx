@@ -45,21 +45,20 @@ const defaultContractRecheckPollWhileOff = 60 * time.Second
 // such exception — startContractRecheckTicker reads it from cfgStore.
 //
 // A missing index that a migration left out at its row threshold is the
-// daemon's to build (contract.build_indexes, issue #536): in the background,
-// since the statements that read it have a form without it, except in mode
-// enforce, which would refuse the start for it.
+// daemon's to build (contract.build_indexes, issue #536), and a retired one the
+// start could not drop is its to drop: in the background, since the statements
+// that read a missing one have a form without it, except in mode enforce, which
+// would refuse the start for it.
 func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store) {
 	report, err := schemacontract.RunCheckSingleFlight(ctx, pool)
 	build := cfgStore.Snapshot().Contract.BuildIndexes //nolint:forbidigo // MT 06 BLIND: the indexes are the database's, one schema for every tenant.
-	switch {
-	case !build || ctx.Err() != nil:
-	case report.Mode == schemacontract.ModeEnforce && len(breakingDrifts(report)) > 0:
-		if buildLeftOutIndexes(ctx, pool) {
+	if build && report.Mode == schemacontract.ModeEnforce && len(breakingDrifts(report)) > 0 {
+		if settleIndexes(ctx, pool, build) {
 			report, err = schemacontract.RunCheckSingleFlight(ctx, pool)
 		}
-	default:
+	} else {
 		go func() {
-			if buildLeftOutIndexes(ctx, pool) {
+			if settleIndexes(ctx, pool, build) {
 				if _, err := schemacontract.RunCheckSingleFlight(ctx, pool); err != nil {
 					slog.Error("contract: re-check after an index build failed", "error", err)
 				}
@@ -94,15 +93,14 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 	startContractRecheckTicker(ctx, pool, cfgStore)
 }
 
-// buildLeftOutIndexes runs store.BuildLeftOutIndexes and reports whether it
-// built any.
-func buildLeftOutIndexes(ctx context.Context, pool *pgxpool.Pool) bool {
-	built, err := store.BuildLeftOutIndexes(ctx, pool)
+// settleIndexes runs store.SettleIndexes and reports whether it changed any.
+func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) bool {
+	changed, err := store.SettleIndexes(ctx, pool, build)
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("indexes of the schema are missing; until they stand the statements that read them run in their form without them, at its cost. The next start tries again",
 			"error", err)
 	}
-	return built > 0
+	return changed > 0
 }
 
 // breakingDrifts filters report.Drifts down to SeverityBreaking entries —

@@ -185,8 +185,10 @@ func TestMigration210(t *testing.T) {
 		if _, err := other.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RunMigrations(ctx, pool); err != nil {
-			t.Fatalf("next start: %v", err)
+		// The daemon that came up with them drops them, whatever
+		// contract.build_indexes says.
+		if n, err := store.SettleIndexes(ctx, pool, false); n != len(m210Retired) || err != nil {
+			t.Fatalf("settled %d indexes, %v; want the %d retired ones dropped", n, err, len(m210Retired))
 		}
 		wantMigrated210(t, pool)
 	})
@@ -326,13 +328,16 @@ func TestLeftOutIndexes(t *testing.T) {
 			t.Fatalf("%s: the migrations build\n %s\nthe list has\n %s", x[0], r.def, x[1])
 		}
 	}
-	if n, err := store.BuildLeftOutIndexes(ctx, pool); n != 0 || err != nil {
+	if n, err := store.SettleIndexes(ctx, pool, true); n != 0 || err != nil {
 		t.Fatalf("nothing missing: built %d, %v", n, err)
 	}
 	for _, x := range left {
 		if _, err := pool.Exec(ctx, `DROP INDEX `+x[0]); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if n, err := store.SettleIndexes(ctx, pool, false); n != 0 || err != nil {
+		t.Fatalf("contract.build_indexes off: built %d, %v", n, err)
 	}
 	// One of them unfinished, one name taken.
 	if _, err := pool.Exec(ctx, left[0][1]); err != nil {
@@ -344,7 +349,7 @@ func TestLeftOutIndexes(t *testing.T) {
 	if _, err := pool.Exec(ctx, `CREATE INDEX `+left[1][0]+` ON context_blocks (sensitivity)`); err != nil {
 		t.Fatal(err)
 	}
-	n, err := store.BuildLeftOutIndexes(ctx, pool)
+	n, err := store.SettleIndexes(ctx, pool, true)
 	if n != len(left)-1 {
 		t.Errorf("built %d, want %d", n, len(left)-1)
 	}

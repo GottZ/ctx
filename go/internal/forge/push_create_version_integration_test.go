@@ -109,3 +109,31 @@ func TestPushCreateKeepsWhatItDidNotSend(t *testing.T) {
 		}
 	})
 }
+
+// TestPushListsNoGatedMapping: the gate of a remote resolution (synced_at
+// 'infinity') is no version, and the filter that asks for another version than
+// the recorded one does not list a block behind it.
+func TestPushListsNoGatedMapping(t *testing.T) {
+	ctx := context.Background()
+	e := i491Setup(t, "i452gate", "", fakeIssue{Title: "Crane", Body: "forge body"})
+	e.edit(t, store.IssueUpdate{Title: str("Crane, edited")})
+	listed := func() int {
+		t.Helper()
+		c, err := store.ListIssuePushCandidates(ctx, e.pool, e.proj.ID, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(c)
+	}
+	if n := listed(); n != 1 {
+		t.Fatalf("precondition: %d candidates, want the edited issue", n)
+	}
+	for at, want := range map[string]int{"infinity": 0, "-infinity": 1} {
+		if _, err := e.pool.Exec(ctx, `UPDATE context_project_sync_map SET synced_at = $2::timestamptz WHERE block_id = $1::uuid`, e.id(t), at); err != nil {
+			t.Fatal(err)
+		}
+		if n := listed(); n != want {
+			t.Errorf("synced_at %s: %d candidates, want %d", at, n, want)
+		}
+	}
+}

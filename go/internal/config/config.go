@@ -1981,7 +1981,7 @@ type ContractConfig struct {
 	RecheckInterval time.Duration `key:"contract.recheck_interval" env:"CTX_CONTRACT_RECHECK_INTERVAL" default:"60" mut:"hot" tenancy:"global-only"`
 	// BuildIndexes: a start builds the indexes that a migration left out at
 	// its row threshold, or that somebody dropped, CONCURRENTLY and in the
-	// background (store.BuildLeftOutIndexes); under contract.mode enforce
+	// background (store.SettleIndexes); under contract.mode enforce
 	// before the check that would refuse the start. Off keeps an index away
 	// that an operator dropped on purpose. Read once per start.
 	BuildIndexes bool `key:"contract.build_indexes" env:"CTX_CONTRACT_BUILD_INDEXES" default:"true" mut:"restart" tenancy:"global-only"`

@@ -6,7 +6,7 @@ import "testing"
 // definition.
 func OnlineBuildsForTest(version int) [][2]string { return namesAndDefs(onlineBuilds[version]) }
 
-// LeftOutIndexesForTest are the indexes BuildLeftOutIndexes builds.
+// LeftOutIndexesForTest are the indexes SettleIndexes builds.
 func LeftOutIndexesForTest() [][2]string { return namesAndDefs(leftOutIndexes) }
 
 func namesAndDefs(xs []onlineIndex) [][2]string {
