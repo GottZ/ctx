@@ -744,6 +744,22 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 		return blockFailed
 	}
 
+	// A block a person kept is not archived because its text changed: the
+	// keep was given on another text, so the new one is checked, and what
+	// would archive it (or flag it possible_duplicate) puts it up for review
+	// (issue #481). Read under the pick's row lock.
+	if result.Decision == "near_duplicate" {
+		var kept bool
+		if err := tx.QueryRow(ctx, keptByPersonSQL, blockID).Scan(&kept); err != nil {
+			slog.Error("guard: read the person's resolution failed", "block_id", blockID, "error", err)
+			rollbackToSavepoint(ctx, tx, sp)
+			return blockFailed
+		}
+		if kept {
+			result.Decision = "needs_review"
+		}
+	}
+
 	var supersedesTargets []string
 	if archives(result.Decision, mode) {
 		targets, ok, failed := claimArchive(ctx, tx, blockID, result)
@@ -796,6 +812,11 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	)
 	return blockProcessed
 }
+
+// keptByPersonSQL: a person resolved the block with guard-resolve keep, the
+// last resolution it got (the trace stays through every change of the block,
+// store.keptGuardKeysSQL).
+const keptByPersonSQL = `SELECT metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep' FROM context_blocks WHERE id = $1::uuid`
 
 // claimArchive takes what an archive verdict needs before applyDecision
 // archives blockID, none of it with a wait: the pair claim against the matched

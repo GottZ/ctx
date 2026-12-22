@@ -83,7 +83,9 @@ type relRow struct {
 // {index_bytes, bytes_per_row *float64, m, ef_construction,
 // ef_search_effective}). BytesPerRow is nil when the index's OWN
 // pg_class.reltuples is <=0 (unanalyzed/empty) — never a division by a
-// placeholder (Gate G4).
+// placeholder (Gate G4). EfSearchEffective is the depth a search runs at: the
+// connection's value (queryEfSearchEffective), or query.ef_search when that is
+// set (atQueryDepth).
 type hnswRow struct {
 	IndexBytes        int64    `json:"index_bytes"`
 	BytesPerRow       *float64 `json:"bytes_per_row"`
@@ -409,6 +411,21 @@ func queryHNSW(ctx context.Context, pool *pgxpool.Pool) hnswRow {
 	return row
 }
 
+// atQueryDepth is db with the depth query.ef_search sets for every search
+// (issue #694) in place of the connection's, which no search runs at then. The
+// marker names where the number comes from, like "(default)". Applied when the
+// section is served, not when it is built: the setting holds from the next
+// request on, the section is cached for events.db_stats_interval — and shared,
+// hence the copy.
+func atQueryDepth(db *dbStatus, efSearch int) *dbStatus {
+	if db == nil || efSearch <= 0 {
+		return db
+	}
+	out := *db
+	out.HNSW.EfSearchEffective = strconv.Itoa(efSearch) + " (query.ef_search)"
+	return &out
+}
+
 func parseIndexRelOptions(opts []string) map[string]string {
 	m := make(map[string]string, len(opts))
 	for _, o := range opts {
@@ -653,7 +670,10 @@ const (
 // No cache row for the current model ⇒ nil, no error, no wire call (Gate 3):
 // this function never holds an embed/LLM client, so it is STRUCTURALLY
 // incapable of making one — there is nothing to mock or count.
-func runChannelProbe(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string) *probeRow {
+//
+// efSearch is query.ef_search (issue #694): the depth a real query sets for its
+// transaction, 0 = none.
+func runChannelProbe(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string, efSearch int) *probeRow {
 	var raw pgvec.Vector
 	var text string
 	err := pool.QueryRow(ctx, `
@@ -685,7 +705,7 @@ func runChannelProbe(ctx context.Context, pool *pgxpool.Pool, embedModel string,
 	// has: the four channels are measured, never written.
 	var row *probeRow
 	if err := pgxdb.Probe(ctx, pool, "", func(tx pgx.Tx) error {
-		row = channelProbeSteps(ctx, tx, hv, text, scopes, visibleTypes)
+		row = channelProbeSteps(ctx, tx, hv, text, scopes, visibleTypes, efSearch)
 		return nil
 	}); err != nil {
 		slog.Warn("status: channel probe begin failed", "error", err)
@@ -699,10 +719,16 @@ func runChannelProbe(ctx context.Context, pool *pgxpool.Pool, embedModel string,
 // returns no error for the same reason efSearchProbeSteps does not: a failed
 // SET LOCAL reports itself and yields nil, the established best-effort posture
 // of this file.
-func channelProbeSteps(ctx context.Context, tx pgx.Tx, hv pgvec.HalfVector, text string, scopes, visibleTypes []string) *probeRow {
+func channelProbeSteps(ctx context.Context, tx pgx.Tx, hv pgvec.HalfVector, text string, scopes, visibleTypes []string, efSearch int) *probeRow {
 	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'relaxed_order'`); err != nil {
 		slog.Warn("status: channel probe SET LOCAL failed", "error", err)
 		return nil
+	}
+	if efSearch > 0 {
+		if _, err := tx.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, true)`, strconv.Itoa(efSearch)); err != nil {
+			slog.Warn("status: channel probe set hnsw.ef_search failed", "error", err)
+			return nil
+		}
 	}
 
 	row := &probeRow{MeasuredAt: time.Now().UTC()}

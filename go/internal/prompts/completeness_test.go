@@ -131,13 +131,13 @@ var bodyPins = map[string]struct {
 	"rrf.rerankSystemPrompt":             {decls: []string{"rerankSystemPrompt", "rerankHarden"}, sha: "704af02a4a835956"},
 	"events.distillSystemPrompt":         {decls: []string{"distillSystemPrompt"}, sha: "43baaac40914addd"},
 	"dream.temporalValidationPrompt":     {decls: []string{"temporalValidationPrompt"}, sha: "01760f56ce9bc305"},
-	"dream.recurrenceSystemPrompt":       {decls: []string{"recurrenceSystemPrompt"}, sha: "7554cbdc9272a364"},
+	"dream.recurrenceSystemPrompt":       {decls: []string{"recurrenceSystemPrompt"}, sha: "2cd1a853019a1eac"},
 	"dream.keywordSystemPrompt":          {decls: []string{"keywordSystemPrompt"}, sha: "1c1f51bcd2fc7333"},
 	"dream.dailySynthesisSystemPrompt":   {decls: []string{"dailySynthesisSystemPrompt"}, sha: "943ca266a09f0e83"},
 	"dream.dailySynthesisPromptIntl":     {decls: []string{"dailySynthesisPromptFor"}, sha: "800f50380c204724"},
-	"dream.dreamSystemPrompt":            {decls: []string{"dreamSystemPrompt"}, sha: "a3a0c9e4e6941edb"},
-	"dream.decideEvalSystemPrompt":       {decls: []string{"decideEvalSystemPrompt"}, sha: "84d14295d57bf9df"},
-	"dream.decideRecurrenceSystemPrompt": {decls: []string{"decideRecurrenceSystemPrompt"}, sha: "9262b8dca36bb537"},
+	"dream.dreamSystemPrompt":            {decls: []string{"dreamSystemPrompt"}, sha: "38ae2256a8c1973a"},
+	"dream.decideEvalSystemPrompt":       {decls: []string{"decideEvalSystemPrompt"}, sha: "c0f3ea9c8922125f"},
+	"dream.decideRecurrenceSystemPrompt": {decls: []string{"decideRecurrenceSystemPrompt"}, sha: "00db5b3831c7c6bb"},
 	"dream.guardVerdictSystemPrompt":     {decls: []string{"guardVerdictSystemPrompt"}, sha: "f7488f3ee0e21d99"},
 	"topiclabel.systemPromptFor":         {decls: []string{"systemPromptFor", "clusterHarden"}, sha: "8cdb18e4db04bb57"},
 }
@@ -168,7 +168,7 @@ var variantPins = map[string]struct {
 	decls []string
 	sha   string
 }{
-	"dream.decideEvalSystemPrompt#none-by-default": {decls: []string{"decideEvalSystemPromptNoneByDefault"}, sha: "ae1f0c78dc80f9fa"},
+	"dream.decideEvalSystemPrompt#none-by-default": {decls: []string{"decideEvalSystemPromptNoneByDefault"}, sha: "e3d0ba7bbcca9577"},
 	"dream.dailySynthesisSystemPrompt#plain-prose": {decls: []string{"dailySynthesisSystemPromptPlainProse"}, sha: "b3252cc9ea372b0a"},
 	"events.distillSystemPrompt#source-language":   {decls: []string{"distillSystemPromptSourceLanguage"}, sha: "31b3af87c37282e4"},
 	"llm.systemPromptV52#plain-text":               {decls: []string{"systemPromptV52PlainText", "plainTextFormat"}, sha: "d34f5dd5fb57b1cc"},

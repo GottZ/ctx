@@ -56,6 +56,10 @@ type Router struct {
 	// set. Set by scheduler.newRouter and the synthesize handler; nil in tests
 	// without classify/retrieval wiring.
 	Blocktypes *blocktype.Registry
+	// EfSearch is the hnsw.ef_search of the candidate search (query.ef_search,
+	// issue #694): its keyword vectors carry the query prefix like a question's
+	// and read the same index. 0 = the connection's value.
+	EfSearch int
 	// TemporalTimeout bounds the dream-temporal Phase-2 LLM review. 0 = the
 	// package ValidateTimeout default (legacy behavior). Set from
 	// config.Dream.TemporalTimeout by the scheduler (newRouter). It reaches

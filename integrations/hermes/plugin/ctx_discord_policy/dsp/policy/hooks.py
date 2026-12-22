@@ -63,8 +63,10 @@ TURN_REFUSED = ("This server's members are answered in their own profile, and th
 # Worded so that Hermes' parser finds no reference in it: a member who replies to it quotes it into the turn.
 HOST_CONTENT_REFUSED = ("This message was not passed on: references that start with @ (file, folder, diff, git, url) "
                         "and skill commands are not available here. Please write it without them.")
-# When Hermes' own parser cannot be asked: anything that looks like one of its references (fail closed).
-_REFERENCE_LIKE = re.compile(r"(?<![\w/])@(?:diff|staged)\b|(?<![\w/])@[A-Za-z][A-Za-z0-9_-]*:\S")
+# Anything that looks like the start of one of Hermes' references: what its parser is asked about first, and all there
+# is to go by when it cannot be asked (fail closed). The start is only looked at (``(?=...)``), so one that is the value
+# of another (``@note:@file:x``) is found as well.
+_REFERENCE_LIKE = re.compile(r"(?<![\w/])(?=(@[A-Za-z][A-Za-z0-9_-]*:\S|@(?:diff|staged)\b))")
 CHECK_TTL = 10.0          # seconds a member profile's check result is reused at most (sooner: check_inputs changed)
 DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
 DECLINE_KEEP = 1024       # replies remembered for that window, per process
@@ -245,12 +247,23 @@ def _slug(name: str) -> str:
 
 def _kinds(text: str) -> list[str]:
     """The reference kinds Hermes' own parser finds in ``text``; where it cannot be asked, anything that looks
-    like one (fail closed)."""
+    like one (fail closed). The parser takes more than linear time for some texts, so it is asked about each start of
+    a reference by itself (``@kind:`` and one character of its value: that makes it one), and about the whole text
+    only where none of the starts is a reference to it."""
     from .. import hermes_api
 
+    starts = dict.fromkeys(_REFERENCE_LIKE.findall(text))
+    found: dict[str, None] = {}
+    for start in starts:
+        kinds = hermes_api.reference_kinds(start)
+        if kinds is None:
+            return ["@"]
+        found.update(dict.fromkeys(kinds))
+    if found:
+        return list(found)
     kinds = hermes_api.reference_kinds(text)
     if kinds is None:
-        kinds = ["@"] if _REFERENCE_LIKE.search(text) else []
+        kinds = ["@"] if starts else []
     return list(kinds)
 
 

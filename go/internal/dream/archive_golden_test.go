@@ -16,7 +16,8 @@ import (
 // were rendered by the builders BEFORE that change (origin/root 8af22df1),
 // whose own random nonce was replaced by the fixed one below afterwards;
 // each case must render byte for byte the same with the fixed nonce handed
-// in.
+// in — but for the supersedes line of the two system prompts, which
+// 2026-12-21 turned round (turnedRound).
 
 const archiveGoldenNonce = "0123456789abcdef"
 
@@ -49,8 +50,12 @@ func TestDreamBuildersAreByteEqualToTheBuildersBeforeTheNonceParameter(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != string(want) {
-			t.Errorf("%s differs from the builder before the change:\n got %q\nwant %q", name, got, want)
+		text := string(want)
+		if strings.HasSuffix(name, ".system") {
+			text = turnedRound(t, text)
+		}
+		if got != text {
+			t.Errorf("%s differs from the builder before the change:\n got %q\nwant %q", name, got, text)
 		}
 	}
 }

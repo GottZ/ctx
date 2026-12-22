@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
@@ -274,7 +275,7 @@ func (h *IngestHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	// push maxIngestChunks writes per request without bound. Checked after the
 	// batch gates so a refused batch costs no budget; the bucket row is written
 	// synchronously so concurrent requests see it.
-	if h.ingestRateLimited(w, ctx, authResult.ApiKeyID) {
+	if h.ingestRateLimited(w, ctx, authResult) {
 		return
 	}
 
@@ -424,6 +425,9 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			if errors.Is(err, store.ErrTagOverCap) {
 				return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg} // issue #569, as in chunk mode
 			}
+			if rej := issueMilestoneReject(err); rej != nil {
+				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // issue #508
+			}
 			logRequestError(ctx, "ingest: upsert block error",
 				"error", err, "index", index, "request_id", reqID, "write_outcome", writeOutcome(err))
 			return IngestResult{Index: index, Status: "failed", Error: "upsert failed"}
@@ -494,11 +498,14 @@ func (h *IngestHandler) classifySet(ctx context.Context) *blocktype.Set {
 
 // ingestRateLimited applies the write budget to the request and books it in
 // the ingest bucket. It answers on w and reports whether it did.
-func (h *IngestHandler) ingestRateLimited(w http.ResponseWriter, ctx context.Context, apiKeyID string) bool {
-	if h.cfg == nil {
-		return false
+func (h *IngestHandler) ingestRateLimited(w http.ResponseWriter, ctx context.Context, ar *auth.AuthResult) bool {
+	apiKeyID := ar.ApiKeyID
+	limit, err := requestWriteLimit(ctx, h.pool, h.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "ingest: write budget read error", "error", err, "request_id", RequestIDFromContext(ctx))
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "Internal server error"})
+		return true
 	}
-	limit := h.cfg.SnapshotForRequest(ctx).Query.RateLimitWrite
 	if limit <= 0 {
 		return false
 	}

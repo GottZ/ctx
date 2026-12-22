@@ -15,9 +15,9 @@ import (
 )
 
 // decideRecurrenceSystemPrompt is the recurrence confirm as a letter
-// contract: the Welle-38b type definitions verbatim, the JSON output line
-// replaced. Phase 2 was already one call per pair, so the request count does
-// not change — only its answer shrinks to one token.
+// contract: the type definitions of recurrenceSystemPrompt verbatim, the JSON
+// output line replaced. Phase 2 was already one call per pair, so the request
+// count does not change — only its answer shrinks to one token.
 const decideRecurrenceSystemPrompt = `Classify whether two knowledge blocks form a recurring pattern.
 
 Block A and Block B share a temporal-dimension value AND a similar title shape.
@@ -29,15 +29,17 @@ Types:
     parallel — different concrete instances of one class (e.g. mautrix-signal vs mautrix-discord bridges)
     sequence — sequential phases or periodisations of one body of work (e.g. Phase 1 vs Phase 4 of a project)
     weekly / monthly / sessional — periodic reports/handovers of the same activity
-- supersedes: B explicitly replaces A. Use only when B is the newer authoritative version of the same fact AND A is wrong/obsolete (NOT just older). RARE.
+- supersedes: A explicitly replaces B. Use only when A is the newer authoritative version of the same fact AND B is wrong/obsolete (NOT just older). RARE.
 - none: A and B share temporal+title shape but treat different topics, OR they are merely topically related without a pattern.
 
 When in doubt: none.
 Answer with exactly one letter and nothing else: A = recurrent, B = supersedes, C = none.`
 
 // promptDecideRecurrence is the identity of the decide-mode recurrence confirm.
+// 2026-12-21 turned the supersedes line round to "A replaces B", like the
+// generating prompt's (promptRecurrence).
 var promptDecideRecurrence = prompts.Register(
-	"dream.decideRecurrenceSystemPrompt", "2026-09-20", "github.com/GottZ/ctx/internal/dream")
+	"dream.decideRecurrenceSystemPrompt", "2026-12-21", "github.com/GottZ/ctx/internal/dream")
 
 var (
 	decideRecurrenceLabels = []string{"A", "B", "C"}

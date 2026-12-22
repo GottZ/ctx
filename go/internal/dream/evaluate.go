@@ -52,6 +52,13 @@ const (
 	// caused over-hedging to 'none'. Marginal causal/factual/none gains (+1 each) did not
 	// compensate. V6 reverted in commit ce8e8f6 — V5 is production again. V7 prompt iteration
 	// must protect topical-recall while improving causal precision.
+	//
+	// 2026-12-21 (v5.1, issue #605): the supersedes line says "source replaces
+	// target", the direction the code enforces since Welle 46
+	// (enforceSupersedesDirection, acceptSupersedes: the source is the newer
+	// block, the target becomes the snapshot). V5 said the opposite, so an
+	// answer that followed it was downgraded to topical. The 62.3% above were
+	// measured on the V5 wording.
 	dreamSystemPrompt = `Classify relationships between a source block and candidate blocks.
 
 For each candidate, decide which type applies — or skip it.
@@ -59,7 +66,7 @@ For each candidate, decide which type applies — or skip it.
 Default: if a candidate shares meaningful content with source but doesn't clearly fit a stronger type, use "topical".
 
 Types:
-- supersedes: source contains a concrete specific fact that target explicitly corrects or replaces. VERY RARE — requires the source fact to be concretely wrong/obsolete AND target to state the authoritative replacement. Thematic update, newer timestamp, or general progress is NOT supersedes.
+- supersedes: source explicitly corrects or replaces a concrete specific fact that target contains. VERY RARE — requires source to be the newer block and to state the authoritative replacement AND the target fact to be concretely wrong/obsolete. Thematic update, newer timestamp, or general progress is NOT supersedes.
 - causal: source describes a concrete event, decision, or change whose occurrence enabled target to exist or take its current form. Source must meaningfully predate target. A decision followed by its implementation qualifies. Parallel activity or shared timeline alone does NOT.
 - factual: source SPECIFIES a concrete thing (parameter, rule, config, contract, spec) that target directly implements or uses. One-way SPEC→IMPL direction required. Peer-level blocks at the same abstraction are NOT factual — they are topical.
 - topical: both blocks treat the same specific topic substantively. This is the common case for genuinely related blocks that aren't in a spec→impl or cause→effect relationship.
@@ -68,11 +75,12 @@ Output a JSON array of {target_id, type, confidence}. Empty [] when no candidate
 )
 
 // promptEval is the identity of the relationship classifier (E04-5). Version
-// v5 is the body's OWN word: the comment above is a version log (V5 shipped,
-// V6 measured net-worse on stable gold, V6 reverted), so the row names the
-// generation that log talks about instead of a date nobody has written down.
+// v5.1 is the body's OWN word: the comment above is a version log (V5 shipped,
+// V6 measured net-worse on stable gold, V6 reverted, v5.1 turned the
+// supersedes line round), so the row names the generation that log talks
+// about.
 var promptEval = prompts.Register(
-	"dream.dreamSystemPrompt", "v5", "github.com/GottZ/ctx/internal/dream")
+	"dream.dreamSystemPrompt", "v5.1", "github.com/GottZ/ctx/internal/dream")
 
 // DefaultNumPredict is the PACKAGE default for the output cap of the dream
 // chat calls that share DreamOptions (link evaluation + recurrence confirm).
