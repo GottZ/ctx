@@ -409,9 +409,9 @@ func StampForgeState(ctx context.Context, tx pgx.Tx, blockID string, baseFields 
 	return nil
 }
 
-// StampForgeTruncated writes metadata.truncated where a pull records a base
-// without writing the block, as StampForgeState does the state: only when it
-// changes, and with updated_at as it stands.
+// StampForgeTruncated writes metadata.truncated where a pull or a resolution
+// records a base without writing the block, as StampForgeState does the state:
+// only when it changes, and with updated_at as it stands.
 func StampForgeTruncated(ctx context.Context, tx pgx.Tx, blockID string, truncated bool) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE context_blocks

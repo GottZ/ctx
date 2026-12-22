@@ -543,10 +543,14 @@ type pulled struct {
 // base is one an earlier release wrote, which notes nothing, or of a body that
 // filled the cap before it grew on the forge, or shrank to it. The block's note
 // is behind the base's where a push sent a text while a pull found the version
-// before it to be cut.
+// before it to be cut. Of two versions of one second, which no stamp orders, the
+// base keeps the cut one.
 func (p pulled) noteBody(m store.SyncMap, b *store.Block) (store.SyncMap, bool) {
 	base, ok := parseIssueProjection(m.BaseFields)
 	if !ok || base.Body != p.body {
+		return m, false
+	}
+	if base.BodyCut != nil && *base.BodyCut && !p.cut && orderFetch(m, p.fUpdated) == fetchSameStamp {
 		return m, false
 	}
 	note := bodyCut(p.body, p.cut)
@@ -710,9 +714,11 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 			res.Applied = 1
 			return store.UpdateSyncMapBase(ctx, tx, m.BlockID, p.forgeH, p.forgeFields, p.fUpdated, &b.UpdatedAt)
 		case decNoop, decConverge:
-			if d == decNoop && !locked.Conflict && !locked.PullGate {
-				return nil // in sync and unflagged: nothing to record
+			if d == decNoop && !noted && !waitsForPull(locked) {
+				return nil // in sync: nothing to record
 			}
+			// A new note comes with the fetch's stamp: a fetch from before the
+			// body grew is older then and does not take it back.
 			var heldAt *time.Time
 			if ctxH == p.forgeH {
 				heldAt = &cur.UpdatedAt
@@ -725,6 +731,10 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 	}
 	return res, nil
 }
+
+// waitsForPull says that m has something the next pull ends even where both sides
+// agree: a flag, or the push gate.
+func waitsForPull(m store.SyncMap) bool { return m.Conflict || m.PullGate }
 
 // recordAgreed records the version block and forge agree on without writing the
 // block's text: the base (heldAt as store.UpdateSyncMapBase takes it), whether
@@ -760,6 +770,8 @@ func (a *Applier) flagOrObserve(ctx context.Context, tx pgx.Tx, blockID string, 
 		return store.FlagSyncMapConflict(ctx, tx, blockID, a.clock(), p.seen())
 	case d == decConflict && newer:
 		return store.RecordForgeObservation(ctx, tx, blockID, p.fUpdated, p.seen())
+	case p.cutOfSameStamp(locked):
+		return store.RecordForgeObservation(ctx, tx, blockID, p.fUpdated, p.seen())
 	case d == decCtxAhead && (newer || locked.PullGate):
 		if locked.PullGate {
 			// The forge holds the base a remote resolution wrote: the
@@ -780,6 +792,14 @@ func (a *Applier) flagOrObserve(ctx context.Context, tx pgx.Tx, blockID string, 
 		return store.RecordForgeObservation(ctx, tx, blockID, p.fUpdated, seen)
 	}
 	return nil
+}
+
+// cutOfSameStamp says that the flag of m can stand for another version of the
+// fetch's second than the fetched one, whose body is cut. Which came last the
+// stamp does not tell. The flag keeps the cut one: over the other, a local
+// resolution would let the push send a text over one ctx holds only in part.
+func (p pulled) cutOfSameStamp(m store.SyncMap) bool {
+	return m.Conflict && p.cut && orderFetch(m, p.fUpdated) == fetchSameStamp
 }
 
 // seen is the fetched version as a flag keeps it (store.ForgeSeen, issue
@@ -820,6 +840,9 @@ func endsOnRead(ctx context.Context, read decision, m store.SyncMap, p pulled) (
 		// A remote resolution keeps the push away until a pull decides
 		// over the entity (issue #509): this fetch does, on the locked
 		// rows — a noop or ctx-ahead there ends the gate.
+		return res, false
+	}
+	if p.cutOfSameStamp(m) {
 		return res, false
 	}
 	switch {

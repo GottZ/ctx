@@ -503,8 +503,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 // next pull that takes them in ends without one.
 func (m *SyncManager) succeed(ctx context.Context, project store.ProjectRow, runID string) {
 	state := store.SyncStatePatch{SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true}
-	cur := decodeCursor(project.SyncCursor)
-	refused := m.refusedText(project.ID, !cur.UnwrittenIssues.IsZero() || !cur.UnwrittenComments.IsZero())
+	refused := m.refusedText(project.ID, decodeCursor(project.SyncCursor).passed())
 	if refused != "" {
 		state.SyncStatus, state.ClearError, state.LastError = strptr("error"), false, &refused
 	}
@@ -989,9 +988,8 @@ func (m *SyncManager) applyPage(ctx context.Context, project store.ProjectRow, d
 // gate, as an entity whose new version the database refuses does
 // (Applier.holdRefused): a local change would be pushed over a version nobody
 // has seen. An entry without a number can be any of them: the run does not push
-// (canPush), and the leg's cursor does not pass it, so the next run knows it as
-// well. An entry without a stamp stands where the listing was before its page, at
-// the start of all when it had none.
+// (canPush). An entry without a stamp stands where the listing was before its
+// page, at the start of all when it had none.
 func (m *SyncManager) addUnread(ctx context.Context, projectID, kind string, unread []refusedEntity, before time.Time, res *ApplyResult, err error) error {
 	if err != nil {
 		return err
@@ -1004,10 +1002,8 @@ func (m *SyncManager) addUnread(ctx context.Context, projectID, kind string, unr
 				unread[i].at = time.Unix(0, 0)
 			}
 		}
-		if r.id > 0 {
+		if r.id > 0 { // 0 is a local draft's
 			ids = append(ids, r.id)
-		} else {
-			res.Relist = relistAt(res.Relist, unread[i].at)
 		}
 	}
 	maps, err := store.GetSyncMapsByForge(ctx, m.pool, projectID, kind, ids)
@@ -1060,10 +1056,11 @@ func (m *SyncManager) addApplied(projectID string, res ApplyResult) {
 }
 
 // canPush says whether a run of project pushes: where that is wired and
-// switched on, and every entity the run could not take in is known, so that the
-// push leaves it alone (addUnread).
+// switched on, and every entity the pull could not take in is known, so that the
+// push leaves it alone (addUnread). What an earlier run of the same listing
+// passed is not (cursor.passed): the run after this one turns back to it.
 func (m *SyncManager) canPush(project store.ProjectRow) bool {
-	if m.push == nil || !project.PushEnabled {
+	if m.push == nil || !project.PushEnabled || decodeCursor(project.SyncCursor).passed() {
 		return false
 	}
 	m.mu.Lock()
@@ -1426,6 +1423,12 @@ type cursor struct {
 	// of a listing that still goes on (unwritten).
 	UnwrittenIssues   time.Time `json:"unwritten_issues,omitzero"`
 	UnwrittenComments time.Time `json:"unwritten_comments,omitzero"`
+}
+
+// passed says that an earlier run went past an entity it could not take in, in a
+// listing that still goes on (unwritten).
+func (c cursor) passed() bool {
+	return !c.UnwrittenIssues.IsZero() || !c.UnwrittenComments.IsZero()
 }
 
 // legCursorJSON is one leg's cursor: the ETag and since the next run asks

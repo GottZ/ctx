@@ -316,8 +316,8 @@ type PushProjection func(b *Block) string
 // forge.legCursor).
 //
 // What the row's base says of its body (body_cut) stays where the base this
-// writes has the same body: no body was sent then, and a pull can have found
-// since the section's check that the forge's grew behind it.
+// writes has the same body: a pull can have found since the section's check that
+// the forge's, unsent or sent and converged on, is longer than ctx holds it.
 //
 // The push gate (GateSyncMap) stays as well where a pull set it since the
 // section's check: it could not take in a version that landed after the PATCH,

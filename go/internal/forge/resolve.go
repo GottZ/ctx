@@ -405,7 +405,7 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 	switch direction {
 	case ResolveLocal:
 		w, res.Basis = localBasis(m)
-		if localTruncated(cur.Metadata, w.BaseFields, ctxFields, res.Basis == basisSeen) {
+		if localTruncated(cur.Metadata, w.BaseFields, ctxFields, m.SeenValid()) {
 			return ErrLocalTruncated
 		}
 		// A hold a push advance marked as pending (its hold write failed,
@@ -435,9 +435,11 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 		return err
 	}
 	res.Changed = true
-	if res.Basis == basisSeen {
-		// The push asks the block's note as well: it is of this base now.
-		seen, _ := parseIssueProjection(w.BaseFields)
+	if m.SeenValid() {
+		// The flag goes, and with it the version it recorded. Whether that one's
+		// body is cut stays on the block: the push asks for it, and so does a
+		// local resolution behind the gate of a remote one (openGate).
+		seen, _ := parseIssueProjection(m.Seen.Fields)
 		if err := store.StampForgeTruncated(ctx, tx, blockID, bodyIsCut(seen)); err != nil {
 			return err
 		}
@@ -448,16 +450,12 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 		map[string]any{"base_hash": w.BaseHash, "basis": res.Basis, "leg": res.Leg, "held_since": res.HeldSince})
 }
 
-// basisSeen is the basis of a local resolution against the forge version the
-// flag recorded (ResolveResult.Basis).
-const basisSeen = "forge_seen"
-
 // localBasis is what a local resolution of the flagged row m writes as the
 // base, and the basis it names (ResolveConflict).
 func localBasis(m store.FlaggedSyncMap) (store.SyncMapResolution, string) {
 	switch {
 	case m.SeenValid():
-		return store.SyncMapResolution{BaseHash: m.Seen.Hash, BaseFields: m.Seen.Fields}, basisSeen
+		return store.SyncMapResolution{BaseHash: m.Seen.Hash, BaseFields: m.Seen.Fields}, "forge_seen"
 	case m.BaseHash == store.UnknownBaseHash:
 		return store.SyncMapResolution{BaseHash: m.BaseHash}, "unknown"
 	}

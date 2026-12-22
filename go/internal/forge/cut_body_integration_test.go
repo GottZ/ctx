@@ -350,15 +350,21 @@ func TestCutBodyInAFlagIsNotOverwritten(t *testing.T) {
 	})
 }
 
-// Without a base to compare with (store.UnknownBaseHash) the block's own note
-// keeps the forge's text.
+// Without a base to compare with (store.UnknownBaseHash), or a forge version the
+// flag recorded, the block's own note keeps the forge's text.
 func TestCutBodyWithoutABaseIsNotPushed(t *testing.T) {
 	eachCutEntity(t, "cbo", longBody, func(t *testing.T, e cutEntity) {
 		b, _ := e.block(t)
-		if _, err := e.pool.Exec(context.Background(), `UPDATE context_project_sync_map SET base_hash = $2, metadata = '{}' WHERE block_id = $1::uuid`, b.ID, store.UnknownBaseHash); err != nil {
+		if _, err := e.pool.Exec(context.Background(), `UPDATE context_project_sync_map SET base_hash = $2, metadata = '{}', conflict = true WHERE block_id = $1::uuid`, b.ID, store.UnknownBaseHash); err != nil {
 			t.Fatal(err)
 		}
 		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		if err := e.resolveTo(ResolveLocal); !errors.Is(err, ErrLocalTruncated) {
+			t.Errorf("keeping the local text: %v, want ErrLocalTruncated", err)
+		}
+		if _, err := e.pool.Exec(context.Background(), `UPDATE context_project_sync_map SET conflict = false WHERE block_id = $1::uuid`, b.ID); err != nil {
+			t.Fatal(err)
+		}
 		e.pushOn(t, e.pool)
 		if got := e.onForge(t); got != longBody {
 			t.Errorf("the forge holds %d bytes after the push, want its own %d", len(got), len(longBody))
@@ -416,58 +422,22 @@ func TestCutBodyNoteGoesWhereBothSidesMeet(t *testing.T) {
 	})
 }
 
-// A pull can find a body to be cut after a push has listed the entity: the push
-// leaves it to the next run, which knows.
-func TestCutBodyFoundAfterThePushListedIt(t *testing.T) {
-	full := longBody[:store.MaxForgeBodyBytes]
-	for _, kind := range []string{entityKindIssue, entityKindComment} {
-		t.Run(kind, func(t *testing.T) {
-			if testing.Short() {
-				t.Skip("integration test")
-			}
-			e := cutEntity{i491Env: i491Setup(t, "cbl"+kind[:1], "", fakeIssue{Title: "Crane", Body: "b"}), kind: kind, n: 6}
-			e.gh.addIssue(fakeIssue{Number: 6, Updated: e.gh.issue(t, 5).Updated, Title: "Heron", Body: full})
-			e.gh.addComment(900, 5, "c")
-			e.gh.addComment(901, 5, full)
-			e.pullAll(t)
-			found := func() {
-				e.remoteEdit(t, longBody)
-				e.pullAll(t)
-			}
-			if kind == entityKindComment {
-				e.n = 901
-				e.i474mEditComment(t, 900, "a local text")
-				e.gh.commentSeam(found)
-			} else {
-				e.edit(t, store.IssueUpdate{Content: str("a local text")})
-				e.gh.seam(nil, found)
-			}
-			e.write(t, store.UpdateBlockData{Content: str("a local text")})
-			if r := e.pushOn(t, e.pool); r.Pushed != 1 || r.Skipped != 1 || e.onForge(t) != longBody {
-				t.Errorf("the push: %+v, the forge holds %d bytes, want its own %d", r, len(e.onForge(t)), len(longBody))
-			}
-			e.wantNotSent(t, longBody)
-		})
-	}
-}
-
 // A fetch older than what the mapping records is counted once, also where it
 // shows the body of the base to be cut.
 func TestCutBodyOfAnOlderFetchIsCounted(t *testing.T) {
-	eachCutEntity(t, "cbs", longBody, func(t *testing.T, e cutEntity) {
-		if e.kind == entityKindComment {
-			t.Skip("a comment is its body alone: an older fetch of the same one is the same version")
-		}
-		e.fromBefore(t)
-		if _, err := e.pool.Exec(context.Background(), `UPDATE context_project_sync_map SET conflict = true, conflict_at = now() WHERE forge_id = 5`); err != nil {
-			t.Fatal(err)
-		}
-		e.edit(t, store.IssueUpdate{Title: str("Heron")})
-		r, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, []IssueRemote{{Number: 5, Title: "Before", Body: longBody, State: "open", UpdatedAt: e.gh.issue(t, 5).Updated.Add(-time.Hour)}})
-		if err != nil || r.Skipped != 1 {
-			t.Errorf("the older fetch: %+v %v, want it counted", r, err)
-		}
-	})
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	e := cutEntity{i491Env: i491Setup(t, "cbs", "", fakeIssue{Title: "Crane", Body: longBody}), kind: entityKindIssue, n: 5}
+	e.fromBefore(t)
+	if _, err := e.pool.Exec(context.Background(), `UPDATE context_project_sync_map SET conflict = true, conflict_at = now() WHERE forge_id = 5`); err != nil {
+		t.Fatal(err)
+	}
+	e.edit(t, store.IssueUpdate{Title: str("Heron")})
+	r, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, []IssueRemote{{Number: 5, Title: "Before", Body: longBody, State: "open", UpdatedAt: e.gh.issue(t, 5).Updated.Add(-time.Hour)}})
+	if err != nil || r.Skipped != 1 {
+		t.Errorf("the older fetch: %+v %v, want it counted", r, err)
+	}
 }
 
 // growing is a body of n bytes that fills the cap, and what the forge holds once
@@ -677,5 +647,107 @@ func TestCutBodyIsNotKeptByLocal(t *testing.T) {
 		}
 		e.write(t, store.UpdateBlockData{Content: str("a local text")})
 		e.wantNotSent(t, longBody)
+	})
+}
+
+// Two versions of one second carry one stamp. A cut one is kept on the flag
+// whichever came first: local is not let through for the one that fits.
+func TestCutBodyOfTheSameSecondIsKeptOnTheFlag(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	for name, later := range map[string]string{"the text it had": longBody, "another long one": strings.Repeat("d", store.MaxForgeBodyBytes+5000)} {
+		t.Run(name, func(t *testing.T) {
+			e := cutEntity{i491Env: i491Setup(t, "cbz", "", fakeIssue{Title: "Crane", Body: longBody}), kind: entityKindIssue, n: 5}
+			e.write(t, store.UpdateBlockData{Content: str("a local text")})
+			e.remoteEdit(t, "a short one")
+			if r := e.pullAll(t); r.Conflicts != 1 {
+				t.Fatalf("the pull: %+v", r)
+			}
+			e.gh.editInSecond(t, 5, func(f *fakeIssue) { f.Body = later })
+			e.pullAll(t)
+			if err := e.resolveTo(ResolveLocal); !errors.Is(err, ErrLocalTruncated) {
+				t.Errorf("keeping the local text: %v, want ErrLocalTruncated", err)
+			}
+			e.pushOn(t, e.pool)
+			if got := e.onForge(t); got != later {
+				t.Errorf("the forge holds %d bytes, want its own %d", len(got), len(later))
+			}
+		})
+	}
+	t.Run("behind the same start", func(t *testing.T) {
+		whole, grown := growing(store.MaxForgeBodyBytes)
+		e := cutEntity{i491Env: i491Setup(t, "cbz", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
+		e.edit(t, store.IssueUpdate{Title: str("Heron")})
+		e.gh.edit(t, 5, func(f *fakeIssue) { f.Title = "Ibis" })
+		if r := e.pullAll(t); r.Conflicts != 1 {
+			t.Fatalf("the pull: %+v", r)
+		}
+		e.gh.editInSecond(t, 5, func(f *fakeIssue) { f.Body = grown })
+		e.pullAll(t)
+		if err := e.resolveTo(ResolveLocal); err != nil {
+			t.Fatalf("keeping the local title: %v", err)
+		}
+		if b, _ := e.block(t); b.Metadata["truncated"] != true || e.baseNote(t) != "true" {
+			t.Errorf("after it: truncated %v, body_cut %q of the base", b.Metadata["truncated"], e.baseNote(t))
+		}
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		e.pushOn(t, e.pool)
+		if got := e.onForge(t); got != grown {
+			t.Errorf("the forge holds %d bytes, want its own %d", len(got), len(grown))
+		}
+	})
+}
+
+// A pull that fetched before the body grew, and writes after another one noted
+// it, does not take the note back, also where it grew within the second.
+func TestCutBodyNoteOutlivesAnOlderFetch(t *testing.T) {
+	whole, grown := growing(store.MaxForgeBodyBytes)
+	outlives := func(t *testing.T, e cutEntity, grow func()) {
+		issues, comments := e.fetch(t), e.fetchComments(t)
+		grow()
+		e.pullAll(t)
+		if _, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, issues); err != nil {
+			t.Fatal(err)
+		}
+		e.pullComments(t, comments)
+		if b, _ := e.block(t); b.Metadata["truncated"] != true || e.baseNote(t) != "true" {
+			t.Errorf("after the older fetch: truncated %v, body_cut %q of the base", b.Metadata["truncated"], e.baseNote(t))
+		}
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		e.wantNotSent(t, grown)
+	}
+	eachCutEntity(t, "cbk", whole, func(t *testing.T, e cutEntity) {
+		outlives(t, e, func() { e.remoteEdit(t, grown) })
+	})
+	t.Run("within the second", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("integration test")
+		}
+		e := cutEntity{i491Env: i491Setup(t, "cbk", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
+		outlives(t, e, func() { e.gh.editInSecond(t, 5, func(f *fakeIssue) { f.Body = grown }) })
+	})
+}
+
+// Nor does local open the push gate of a remote resolution over a cut version no
+// pull has written yet.
+func TestCutBodyBehindTheGateIsNotOverwritten(t *testing.T) {
+	eachCutEntity(t, "cbq", "b", func(t *testing.T, e cutEntity) {
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		e.remoteEdit(t, longBody)
+		if r := e.pullAll(t); r.Conflicts != 1 {
+			t.Fatalf("the pull: %+v", r)
+		}
+		if err := e.resolveTo(ResolveRemote); err != nil {
+			t.Fatalf("taking the forge's: %v", err)
+		}
+		e.write(t, store.UpdateBlockData{Content: str("another local text")})
+		if err := e.resolveTo(ResolveLocal); !errors.Is(err, ErrLocalTruncated) {
+			t.Errorf("keeping the local text after all: %v, want ErrLocalTruncated", err)
+		}
+		e.pushOn(t, e.pool)
+		if got := e.onForge(t); got != longBody {
+			t.Errorf("the forge holds %d bytes, want its own %d", len(got), len(longBody))
+		}
 	})
 }
