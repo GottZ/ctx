@@ -898,6 +898,11 @@ type ChainCall struct {
 	// this" has to be the model that actually answered, not the one the pool
 	// would have picked.
 	OnServed func(backend, model string)
+	// OnWalk, when set, gets the attempts of the walk once it ended, whatever
+	// its outcome (ModelAsked reads them). A call that ends before the walk (no
+	// eligible backend, no window, the quota) does not reach it, and an
+	// admission that refused the call has none.
+	OnWalk func(attempts []ChainAttempt)
 	// Quota, when set, gates the resolved chain by the tenant quota of
 	// QuotaScope exactly like the synthesis path (T36; GHSA 2026-10-31 §4):
 	// *ErrQuotaExceeded or a degrade-emptied chain return before any wire
@@ -1001,6 +1006,9 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	}
 	resp, served, attempts, err := ChatChainVia(ctx, c.chatFunc(), chain, c.Role,
 		c.System, c.User, opts, c.DefTimeout, PoolReporter(c.Pool), adm)
+	if c.OnWalk != nil {
+		c.OnWalk(attempts)
+	}
 
 	if err != nil && len(attempts) == 0 && IsAdmissionError(err) {
 		// Never admitted, no wire contact: no regular llmlog row

@@ -74,6 +74,12 @@ import (
 // last of that vocabulary's entries this arm had not reached yet.
 const distillSkipBreaker = "breaker"
 
+// errDistillNotAsked: the call ended before a model had its prompt: no row the
+// arm may use, an admission that refused it, a refused connection, a wrong
+// key, a rate limit, a preempted lease (llm.ModelAsked). A request a backend
+// refused for what it holds is not one of these: it is the same on every retry.
+var errDistillNotAsked = errors.New("distill: no model was asked")
+
 // distillWrapKind is the `kind` attribute of every guarded block of this
 // pipeline. It is an ATTRIBUTE VALUE, not an element name: the element is
 // always promptguard.GuardTag, and only the five tokens of the marker table
@@ -1434,8 +1440,11 @@ func distillCoverage(claim, chunk string) float64 {
 //
 // arch is what the call archive keeps of the call beyond its wire (#680):
 // the items, the nonce and the arm's one scope.
+//
+// An error after which no model had the prompt is errDistillNotAsked.
 func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string, arch *llm.Archive) (answer, backend, model, variant string, err error) {
 	var served, servedModel string
+	asked := false
 	resp, err := llm.ChainCall{
 		Pool:     s.backendPool,
 		Role:     backends.RoleDigest,
@@ -1459,9 +1468,13 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 		// the same value on its own row (chain.go:700-701), so the block and
 		// the log row can be read against each other.
 		OnServed:       func(name, m string) { served, servedModel = name, m },
+		OnWalk:         func(attempts []llm.ChainAttempt) { asked = llm.ModelAsked(attempts) },
 		Archive:        arch,
 		WindowFallback: d.windowFallback,
 	}.Do(ctx, s.pool, s.backgroundAdmission())
+	if err != nil && !asked && !llm.RequestRefused(err) {
+		err = fmt.Errorf("%w: %w", errDistillNotAsked, err)
+	}
 	if err != nil {
 		return "", served, servedModel, "", err
 	}
@@ -1710,8 +1723,9 @@ func distillCuts(items []distillsource.Item, body string, budget int) bool {
 
 // distillBooks is how many leading chunks of items a prompt over body that
 // showed them as shown books as processed: the ones it showed whole. A first
-// chunk that the ceiling cuts beside body as well has no larger prompt to wait
-// for: it counts, cut, as it did before the windows were read (#745).
+// chunk that the ceiling cuts beside body as well is whole in no prompt, on a
+// window of any size: it counts with the part this prompt showed, as it did
+// before the windows were read (#745).
 func distillBooks(items []distillsource.Item, body string, shown distillShown) int {
 	if shown.whole == 0 && len(items) > 0 && distillCuts(items[:1], body, promptguard.BudgetDistill) {
 		return 1
@@ -1738,7 +1752,7 @@ func distillCallBooks(items []distillsource.Item, rows llm.PromptRows, system, u
 		}
 	}
 	if books < 0 {
-		return distillBooks(items, distillSystemPrompt, shown) // no row: the call says so itself
+		return distillBooks(items, distillSystemPrompt, shown) // no row: the call says so itself (errDistillNotAsked)
 	}
 	return books
 }
@@ -1874,7 +1888,14 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 		// Never the driver's text into anything durable (§5 BA12) — the class
 		// goes to the log, the journal keeps counters only in this wave.
 		slog.Error("scheduler: distiller call failed", "backend", backend, "error", err)
-		return s.distillFault(backend, t.opts)
+		stop := s.distillFault(backend, t.opts)
+		if errors.Is(err, errDistillNotAsked) {
+			// Nothing was shown, so nothing is booked, and the next call would
+			// find the same: the tick ends as under an open breaker and the
+			// range waits (#745).
+			res.books, stop = 0, distillSkipBreaker
+		}
+		return stop
 	}
 
 	// THE ANSWER PASSES THE SHARED FENCE TRIM OF T04-13 FIRST (T04-14, E04-2 = A).

@@ -316,3 +316,73 @@ func TestDistillBooksNothingWhereNoRowHoldsThePrompt(t *testing.T) {
 		t.Errorf("stop %q, %d calls, breaker open %v; want %q, none, closed", stop, res.calls, s.distillBreak.open(time.Now()), distillSkipBudget)
 	}
 }
+
+// TestDistillBooksNothingNoModelWasAsked (#745): a call that ends before a
+// model had its prompt showed nothing, so nothing is booked, the tick ends and
+// the range is asked whole once a row takes it. A call a model had, or a
+// request its backend refuses for what it holds, is the same on every retry
+// and is booked, as before. Until now every failed call booked its group.
+func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for name, tc := range map[string]struct {
+		status int
+		row    func(b *backends.Backend, p *backends.Pool)
+		booked bool
+	}{
+		"the row is in an active disable profile": {row: func(b *backends.Backend, p *backends.Pool) {
+			p.SeedSnapshotDisabledByForTest([]backends.Backend{*b}, map[string]string{b.ID: "eject"})
+		}},
+		"the only row is external": {row: func(b *backends.Backend, p *backends.Pool) {
+			b.Locality = backends.LocalityExternal
+			p.SeedSnapshotForTest([]backends.Backend{*b})
+		}},
+		"no row": {row: func(_ *backends.Backend, p *backends.Pool) { p.SeedSnapshotForTest(nil) }},
+		"nobody listens": {row: func(b *backends.Backend, p *backends.Pool) {
+			b.Host = gone.URL
+			p.SeedSnapshotForTest([]backends.Backend{*b})
+		}},
+		"a wrong key":         {status: http.StatusUnauthorized},
+		"a rate limit":        {status: http.StatusTooManyRequests},
+		"a gateway error":     {status: http.StatusBadGateway},
+		"a server fault":      {status: http.StatusInternalServerError, booked: true},
+		"the request refused": {status: http.StatusBadRequest, booked: true},
+	} {
+		status := tc.status
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"insights\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+		}))
+		t.Cleanup(srv.Close)
+		row := dvRow("row", srv.URL, 1, nil)
+		bpool := backends.NewPool(nil, nil)
+		if tc.row != nil {
+			b := row
+			tc.row(&b, bpool)
+		} else {
+			bpool.SeedSnapshotForTest([]backends.Backend{row})
+		}
+		s := &Scheduler{backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
+		tick := distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, rowsPerCall: 1, breakerFailures: 9, breakerCooldown: time.Minute}}
+		res := s.distillExtract(context.Background(), tick, dvItems(3, 600))
+		if want := map[bool]int{true: 3}[tc.booked]; res.processed != want || (res.stop == distillSkipBreaker) == tc.booked {
+			t.Errorf("%s: %d of 3 chunks booked, stop %q; want %d", name, res.processed, res.stop, want)
+		}
+		if tc.booked {
+			continue
+		}
+		if res.calls > 1 {
+			t.Errorf("%s: %d calls in the tick, want it to end with the first", name, res.calls)
+		}
+		status = 0
+		bpool.SeedSnapshotForTest([]backends.Backend{row})
+		if res := s.distillExtract(context.Background(), tick, dvItems(3, 600)); res.processed != 3 || res.stop != "" {
+			t.Errorf("%s, once the row is back: %d of 3 chunks booked, stop %q", name, res.processed, res.stop)
+		}
+	}
+}
