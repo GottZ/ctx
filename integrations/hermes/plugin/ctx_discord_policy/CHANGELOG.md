@@ -26,7 +26,7 @@ and main (0f69cbb382cc).
   reads `1:20:30` as one), more than 64 whole numbers of 2^61 - 1 or more in one document, more than 64 texts tagged
   `!!str` or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${` that nothing closes, and more than
   4 MiB of text once the aliases are written out. Measured over
-  about 5 700 forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
+  about 5 900 forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
   number, and a Discord id is far below 2^61. The bot's own `config.yaml` is read as before.
 - A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
 
