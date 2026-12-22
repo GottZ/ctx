@@ -35,7 +35,7 @@
 -- touched by any of this.
 --
 -- LOCKS AND DURATION. ACCESS EXCLUSIVE on context_embed_migrations until the
--- file commits, 2 to 6 ms; one row per migration ever created, and no row is
+-- file commits, under 10 ms; one row per migration ever created, and no row is
 -- rewritten (the default is a constant). No other table is locked. Behind a
 -- transaction that has read the table and lasts longer than 3 s (a round of the
 -- migration arm of another instance over its wire call, a pg_dump) the file
