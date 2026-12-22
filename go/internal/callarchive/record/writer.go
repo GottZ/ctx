@@ -147,8 +147,8 @@ func (r *Recorder) next() *row {
 
 // The rows that stepped aside (#698 point K). An insert needs locks that
 // another transaction can hold for long: the run gate of each tenant of the
-// row, which the tenant's delete takes exclusively and waits for behind every
-// running write of the tenant, and a key-share lock on each block the row
+// row, which each closing round of the tenant's delete takes exclusively, and
+// a key-share lock on each block the row
 // shows, which a purge's or a delete's batch holds off. A writer slot that
 // waited for one of them stopped the queue for every tenant (two slots, two
 // rows of the deleted tenant), and the rows behind it were dropped; a wait
@@ -575,9 +575,9 @@ const insertSQL = `INSERT INTO context_call_archive
 // block ids its scopes' archive gates (shared, sorted —
 // store.HoldArchiveScopes, which an unfiltered scope purge takes
 // exclusively before its archive pass; errSkipGone after such a purge), each
-// tenant's run gate (shared, sorted — store.TryRunTenant, which a tenant's
-// delete takes exclusively before it drains the archive; errHeld while it
-// does), each tenant's
+// tenant's run gate (shared, sorted — store.TryRunTenant, whose holders a
+// tenant's delete waits for before it drains the archive, and which its
+// closing rounds take exclusively; errHeld while one does), each tenant's
 // archive gate (shared — tenantsStillRecord, whose holders a clear waits
 // for before its batches) with the scopes still theirs and nobody
 // opted out, the blocks it shows (holdBlocks; errHeld while a delete holds

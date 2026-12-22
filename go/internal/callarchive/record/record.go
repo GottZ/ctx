@@ -23,9 +23,9 @@
 //     tenants of its scopes: by the blocks its prompt shows, or by the
 //     caller's home scope still belonging to the caller's tenant
 //     (callarchive.Call.Anchored). The writer decides this per row at
-//     the insert, under the tenant's run gate (store.TryRunTenant) that a
-//     tenant's delete takes exclusively before it drains the archive — never
-//     from the settings of the run that made the call.
+//     the insert, under the tenant's run gate (store.TryRunTenant), whose
+//     holders a tenant's delete waits for before it drains the archive —
+//     never from the settings of the run that made the call.
 //   - For a call made for a /v1 consumer (callarchive.Call.Consumer, #680
 //     layer 4): only while the consumer records its requests
 //     (record_bodies), read at the insert under the consumer's archive gate

@@ -122,8 +122,9 @@ const pruneCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
 // tenant's scopes, in batches (the prune's pass, after the scope-carried
 // tables). A row of several tenants goes with the first of them deleted. The
 // recorder writes a row only under the run gate of every tenant it names
-// (callarchive/record), which the prune's first step took exclusively, so
-// nothing arrives after this pass; the closing rounds sweep it once more
+// (callarchive/record), and the prune has marked the tenant and waited for
+// its holders by then (awaitRunTenantWrites), so nothing arrives after this
+// pass; the closing rounds sweep it once more
 // anyway (pruneScopeSweeps).
 func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
 	if _, err := archivePass(ctx, pool, pruneCallArchiveSQL, scopes, tenantID); err != nil {
@@ -239,59 +240,23 @@ func QueueArchiveTenantGates(b *pgx.Batch, tenants []string) {
 	}
 }
 
-// archiveTenantHoldersSQL is the transactions (pg_locks.virtualtransaction,
-// unique among the running ones) that hold the archive gate of one of the
-// tenants owning a scope of $1 — a two-key advisory lock shows its keys as
-// classid and objid, objsubid 2. With $2 (not NULL) only those of them.
-// pg_locks shows the advisory locks of every database of the cluster, and
-// only this database's are its archive's gates (#751 point 4): a holder of
-// the same keys in another database made a clear wait for it.
+// archiveTenantHoldersSQL is the transactions that hold the archive gate of
+// one of the tenants owning a scope of $1. With $2 (not NULL) only those of
+// them.
 const archiveTenantHoldersSQL = `SELECT DISTINCT l.virtualtransaction FROM pg_locks l
- WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
-   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+ WHERE ` + advisoryHeldSQL + `
    AND l.classid = hashtext('ctx:archive-tenant')::oid
    AND l.objid IN (SELECT hashtext(ts.tenant_id::text)::oid FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[]))
    AND ($2::text[] IS NULL OR l.virtualtransaction = ANY($2::text[]))`
 
-// archiveTenantPoll is the interval at which a clear looks whether the
-// inserts it waits for have ended; each ends within its insert timeout.
-const archiveTenantPoll = 20 * time.Millisecond
-
 // waitArchiveTenants waits until every transaction that holds the archive
 // gate of a tenant owning one of scopes when it looks has ended: every
 // insert of a row of those tenants that had taken its gate has committed
-// (or rolled back) when it returns. It takes no lock and holds no later
-// insert back. A scope of no tenant has no gate: the writer writes no row
-// for it.
+// (or rolled back) when it returns; each ends within its insert timeout. It
+// takes no lock and holds no later insert back (waitLockHolders). A scope of
+// no tenant has no gate: the writer writes no row for it.
 func waitArchiveTenants(ctx context.Context, pool *pgxpool.Pool, scopes []string) error {
-	holders := func(of []string) ([]string, error) {
-		rows, err := pool.Query(ctx, archiveTenantHoldersSQL, scopes, of)
-		if err != nil {
-			return nil, fmt.Errorf("store: clear archive gate: %w", err)
-		}
-		out, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return nil, fmt.Errorf("store: clear archive gate: %w", err)
-		}
-		return out, nil
-	}
-	waiting, err := holders(nil)
-	if err != nil {
-		return err
-	}
-	tick := time.NewTicker(archiveTenantPoll)
-	defer tick.Stop()
-	for len(waiting) > 0 {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("store: clear archive gate: %d insert(s) in flight: %w", len(waiting), ctx.Err())
-		case <-tick.C:
-		}
-		if waiting, err = holders(waiting); err != nil {
-			return err
-		}
-	}
-	return nil
+	return waitLockHolders(ctx, pool, "store: clear archive gate: inserts", archiveTenantHoldersSQL, scopes)
 }
 
 // clearCallArchiveSQL deletes the rows that name one of the scopes $1.

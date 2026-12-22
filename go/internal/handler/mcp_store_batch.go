@@ -410,19 +410,14 @@ func mcpStageStoreBatch(ctx context.Context, cfg MCPConfig, set *blocktype.Set, 
 	}
 	// The card and its charge commit together, under the key's budget lock:
 	// one write intent per staged item, refused whole when they do not fit.
-	var pw *store.PendingWrite
-	err = pgxdb.Write(ctx, cfg.Pool, pgxdb.At("mcp: stage block batch"), func(tx pgx.Tx) error {
-		if err := store.ReserveWriteIntents(ctx, tx, budget, len(cardItems)); err != nil {
-			return err
-		}
-		var err error
-		pw, err = store.StagePendingWrite(ctx, tx, ar.ApiKeyID, cw.Scope, store.OpStoreBatch, "mcp", canonical, hash, ttl)
-		return err
+	// The stage is held to every item's scope (issue #593).
+	pw, err := stageWithIntent(ctx, cfg.Pool, &budget, len(cardItems), func(tx pgx.Tx) (*store.PendingWrite, error) {
+		return store.StagePendingWriteTx(ctx, tx, ar.ApiKeyID, cw.Scope, store.OpStoreBatch, "mcp", canonical, hash, ttl, scopes...)
 	})
 	if rej := storeBatchBudgetReject(err); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
-	noteToolStaged(ctx, err, true)
+	noteToolStaged(ctx, err)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return errResultReject(rej), nil, nil // the key was deleted while the request ran (issue #555)
 	}
