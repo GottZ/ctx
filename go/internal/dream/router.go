@@ -106,12 +106,10 @@ type Router struct {
 	// without a strength signal (drift forms with absent confidence — PR
 	// #12), read from config Dream.LinkFloorConfidence by the caller that
 	// builds the router (scheduler: per-iteration, so the hot key is hot).
-	// Applied in EvaluateRelationships via applyLinkFloor; the generating
-	// write gate of the link's type (Gates) stays the lower bound. The zero
-	// value leaves floored links at that gate (the conservative PR-#12
-	// semantics) — routers built without config wiring (tests) change
-	// nothing.
-	LinkFloor float64
+	// Applied in EvaluateRelationships via applyLinkFloor; the link then meets
+	// the write gate of its type (Gates) like one with a confidence of its
+	// own. nil = LinkFloorDefault — routers built without config wiring.
+	LinkFloor *float64
 	// Gates are the write gates of both paths — config dream.min_confidence_*
 	// and dream.decide_min_confidence_*, read by the caller that builds the
 	// router (scheduler: per iteration, so the keys are hot). The link
@@ -182,6 +180,15 @@ func (r *Router) writeGates() WriteGates {
 		return DefaultWriteGates()
 	}
 	return *r.Gates
+}
+
+// linkFloor resolves the confidence of a type-only link: LinkFloor when the
+// caller wired it, the registry default otherwise.
+func (r *Router) linkFloor() float64 {
+	if r.LinkFloor == nil {
+		return LinkFloorDefault
+	}
+	return *r.LinkFloor
 }
 
 // FloorSens applies the scope floor; identity when none is configured.
@@ -391,7 +398,7 @@ func (r *Router) applyChainTelemetry(entry *llmlog.Entry, role string, required 
 		}
 		entry.Metadata["chain"] = attempts
 	}
-	llm.StampServed(entry, role, served)
+	llm.StampServedChat(entry, role, served)
 	// AFTER the pool's stamp, BEFORE the fold — the exact order ChainCall.Do
 	// walks. The provider's models-fallback pick must overwrite the model this
 	// pool resolved, not the other way round.

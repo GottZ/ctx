@@ -17,7 +17,10 @@ import (
 // path (probabilities read off the first token). The expected lines were
 // recorded on the code before the gates became settings and must not move
 // while they run on their defaults: a refactor that changes one gate, one
-// floor rule or the order of the post-parse steps changes a line here.
+// floor rule or the order of the post-parse steps changes a line here. One
+// rule changed since, on purpose (issue #625): a type-only answer meets its
+// gate at the link floor, so the lines of a floor below the gate write
+// nothing where they were lifted to it.
 //
 // The recurrence half of the matrix needs the Phase-1 SQL and lives in
 // writegates_parity_integration_test.go. Both halves drive the production
@@ -72,7 +75,7 @@ func parityGenerating(t *testing.T, floor float64, newer bool, body string) stri
 	t.Helper()
 	mockChatJSON(t, constResp(body))
 	r := newTestRouter()
-	r.LinkFloor = floor
+	r.LinkFloor = &floor
 	links, err := EvaluateRelationships(context.Background(), nil, r, DreamOptions(),
 		paritySource(newer), []BlockInfo{parityCand()})
 	return parityLinks(links, err)
@@ -112,8 +115,8 @@ func parityEvalMatrix(t *testing.T) []string {
 			add(fmt.Sprintf("generated %-10s conf=%-4s", g.rel, v), parityGenerating(t, 0.9, g.rel == "supersedes", body))
 		}
 	}
-	// Generating, no strength signal (PR #12): the parser floors the link and
-	// the operator floor lifts it, the type's write gate staying the bound.
+	// Generating, no strength signal (PR #12): the operator floor is the
+	// link's confidence, and the gate decides over it.
 	for _, g := range gates {
 		for _, floor := range []float64{0, 0.6, 0.75, 0.9} {
 			body := `[{"target_id":"` + uuidB + `","type":"` + g.rel + `"}]`
@@ -155,7 +158,7 @@ func parityEvalMatrix(t *testing.T) []string {
 }
 
 // parityEvalGolden is the matrix as the code before the gate settings
-// answered it.
+// answered it, but for the floors below a gate (issue #625).
 const parityEvalGolden = `generated topical    conf=0.69 -> -
 generated topical    conf=0.7  -> topical 0.7
 generated topical    conf=0.71 -> topical 0.71
@@ -171,25 +174,25 @@ generated supersedes conf=0.71 -> supersedes 0.71
 generated recurrent  conf=0.79 -> -
 generated recurrent  conf=0.8  -> recurrent 0.8
 generated recurrent  conf=0.81 -> recurrent 0.81
-floored   topical    floor=0    -> topical 0.7
-floored   topical    floor=0.6  -> topical 0.7
+floored   topical    floor=0    -> -
+floored   topical    floor=0.6  -> -
 floored   topical    floor=0.75 -> topical 0.75
 floored   topical    floor=0.9  -> topical 0.9
-floored   factual    floor=0    -> factual 0.7
-floored   factual    floor=0.6  -> factual 0.7
+floored   factual    floor=0    -> -
+floored   factual    floor=0.6  -> -
 floored   factual    floor=0.75 -> factual 0.75
 floored   factual    floor=0.9  -> factual 0.9
-floored   causal     floor=0    -> causal 0.7
-floored   causal     floor=0.6  -> causal 0.7
+floored   causal     floor=0    -> -
+floored   causal     floor=0.6  -> -
 floored   causal     floor=0.75 -> causal 0.75
 floored   causal     floor=0.9  -> causal 0.9
-floored   supersedes floor=0    -> supersedes 0.7
-floored   supersedes floor=0.6  -> supersedes 0.7
+floored   supersedes floor=0    -> -
+floored   supersedes floor=0.6  -> -
 floored   supersedes floor=0.75 -> supersedes 0.75
 floored   supersedes floor=0.9  -> supersedes 0.9
-floored   recurrent  floor=0    -> recurrent 0.8
-floored   recurrent  floor=0.6  -> recurrent 0.8
-floored   recurrent  floor=0.75 -> recurrent 0.8
+floored   recurrent  floor=0    -> -
+floored   recurrent  floor=0.6  -> -
+floored   recurrent  floor=0.75 -> -
 floored   recurrent  floor=0.9  -> recurrent 0.9
 generated supersedes-older-source conf=0.69 -> -
 generated supersedes-older-source conf=0.71 -> topical 0.71

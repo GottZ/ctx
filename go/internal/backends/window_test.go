@@ -239,6 +239,17 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 		{"aliases_of_another_shape", ProtocolOpenAI, "m",
 			map[string]string{"GET /v1/models": `{"data":[{"id":"m","aliases":{"x":1},"max_model_len":32768},{"id":"n","aliases":"m"}]}`},
 			WindowDiscovery{Tokens: 32768, Source: WindowSourceModelList}},
+		// A window written as a float is one (#708); a value that is no count
+		// is none and does not cost the list the model.
+		{"window_as_a_float", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":32768.0}]}`},
+			WindowDiscovery{Tokens: 32768, Source: WindowSourceModelList}},
+		{"window_that_is_no_count", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":"32k"},{"id":"n"}]}`},
+			WindowDiscovery{Reason: "no_field"}},
+		{"half_a_token_is_no_count", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":4096.5},{"id":"n"}]}`},
+			WindowDiscovery{Reason: "no_field"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := newWindowStandIn(t, c.routes)
@@ -316,6 +327,15 @@ func TestServedModelsListsTheServersModels(t *testing.T) {
 	got, reason = ServedModels(context.Background(), &Backend{Host: aliased.srv.URL, Protocol: ProtocolOpenAI})
 	if reason != "" || !slices.Equal(got, []string{"big", "qwen3", "harrier-oss-v1-0.6b", "embedder"}) {
 		t.Errorf("aliases: %v %q, want every name the server answers to, each once", got, reason)
+	}
+	for _, window := range []string{"32768.0", `"32k"`, "null", "[1]", "-1"} {
+		other := newWindowStandIn(t, map[string]string{
+			"GET /v1/models": `{"data":[{"id":"qwen3","max_model_len":` + window + `},{"id":"harrier-oss-v1-0.6b"}]}`,
+		})
+		got, reason = ServedModels(context.Background(), &Backend{Host: other.srv.URL, Protocol: ProtocolOpenAI})
+		if reason != "" || !slices.Equal(got, []string{"qwen3", "harrier-oss-v1-0.6b"}) {
+			t.Errorf("max_model_len %s: %v %q, want the list whatever the window reads", window, got, reason)
+		}
 	}
 	if _, reason := ServedModels(context.Background(), &Backend{Host: s.srv.URL, Protocol: ProtocolAnthropic}); reason != "no_discovery" {
 		t.Errorf("anthropic: reason %q, want no_discovery", reason)

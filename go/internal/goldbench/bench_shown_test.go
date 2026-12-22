@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/dream"
 )
 
 // TestLinksAxisCountsTheCandidatesTheBuilderShows: the links axis takes the
@@ -17,14 +19,14 @@ func TestLinksAxisCountsTheCandidatesTheBuilderShows(t *testing.T) {
 
 	none := linksBudgetInput("c", 0)
 	none.Source.ID = forged
-	if reqs, err := axisLinks().build(benchCase(t, none, linksBudgetGold(""))); err != nil || len(reqs) != 0 {
+	if reqs, err := axisLinks(dream.DefaultWriteGates()).build(benchCase(t, none, linksBudgetGold(""))); err != nil || len(reqs) != 0 {
 		t.Errorf("no candidate: %d requests, err %v; want none, production makes no call", len(reqs), err)
 	}
 
 	const n = 25
 	in := linksBudgetInput("c", n)
 	in.Source.ID = forged
-	probe, err := axisLinks().build(benchCase(t, in, linksBudgetGold("")))
+	probe, err := axisLinks(dream.DefaultWriteGates()).build(benchCase(t, in, linksBudgetGold("")))
 	if err != nil || len(probe) != 1 {
 		t.Fatalf("premise: %d requests, err %v; want one", len(probe), err)
 	}
@@ -34,12 +36,12 @@ func TestLinksAxisCountsTheCandidatesTheBuilderShows(t *testing.T) {
 	}
 	target := linksBudgetID(shown + 1) // the first candidate the budget left out
 	c := benchCase(t, in, linksBudgetGold(target))
-	reqs, err := axisLinks().build(c)
+	reqs, err := axisLinks(dream.DefaultWriteGates()).build(c)
 	if err != nil || len(reqs) != 1 {
 		t.Fatalf("%d requests, err %v; want one", len(reqs), err)
 	}
 	out := fmt.Sprintf(`[{"target_id": %q, "type": "topical", "confidence": 0.9}]`, target)
-	if _, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{out}}}); perCase[0].Score != 0 {
+	if _, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{out}}}, dream.DefaultWriteGates()); perCase[0].Score != 0 {
 		t.Errorf("a link to the left-out candidate %d scored %v; want 0, production's answer filter drops it", shown+1, perCase[0].Score)
 	}
 }

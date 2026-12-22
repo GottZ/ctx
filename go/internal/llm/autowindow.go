@@ -105,7 +105,8 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 		if spec.Model == "" {
 			continue
 		}
-		eps, ok := backends.DefaultEndpointCache().Endpoints(ctx, *b, spec.Model, ttl)
+		// The model the request asks the router for: its providers serve it.
+		eps, ok := backends.DefaultEndpointCache().Endpoints(ctx, *b, b.SentChatModel(spec), ttl)
 		if !ok || len(eps) == 0 {
 			continue
 		}
@@ -121,6 +122,14 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 		plan.auto[i] = m
 	}
 	return plan
+}
+
+// AutoWindow is the window a question plans an openrouter-class row with that
+// declares none: its best provider's less the completion reserve
+// (planAutoWindows, the resolution every question runs), 0 where discovery is
+// off (ttl 0) or names none. For backend-test, which shows it (#708).
+func AutoWindow(ctx context.Context, b *backends.Backend, role string, ttl time.Duration) int {
+	return planAutoWindows(ctx, []backends.Backend{*b}, role, SynthesisOptions(0), ttl).windows[0]
 }
 
 // constrain applies the per-request provider constraint to the chain: AUTO

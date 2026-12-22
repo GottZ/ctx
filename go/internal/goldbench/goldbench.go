@@ -121,8 +121,9 @@ type Config struct {
 	// verifiziert. nil = kein Stempel (v4-Protokoll-Lauf).
 	SpecConfig *SpecConfig
 	// WriteGates sind die Schreib-Gates, bei denen die Decide-Achsen werten
+	// und die Achsen links und recurrence ihre …_gated-Werte bilden
 	// (-write-gates, ParseWriteGates): eine Messung mit anderen Werten als den
-	// Registry-Defaults, ohne den Quelltext zu ändern. nil = die eingebauten
+	// Registry-Defaults, im Report-Env gestempelt. nil = die eingebauten
 	// Gates (dream.DefaultWriteGates), kein Stempel im Report.
 	WriteGates *dream.WriteGates
 	// PromptVariants sind die Prompt-Fassungen (-prompts, ParsePromptVariants):

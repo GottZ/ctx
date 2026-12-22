@@ -325,6 +325,8 @@ type initMock struct {
 	// "window" and "models" (#701): tokens/source/reason/limit. A row the mock
 	// holds unreachable answers reason unreachable.
 	window map[string]any
+	// windowOf is window for one row id.
+	windowOf map[string]map[string]any
 	// windowCheck, when set, is the outcome of the chat probe "window" sent
 	// along ("check"): the one a server without window endpoints is sent.
 	windowCheck string
@@ -424,7 +426,11 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 		row := m.rowByID(req.ID)
 		m.mu.Unlock()
 		window := map[string]any{"fallback": 0}
-		for k, v := range m.window {
+		answered := m.window
+		if of, given := m.windowOf[req.ID]; given {
+			answered = of
+		}
+		for k, v := range answered {
 			window[k] = v
 		}
 		if row != nil {
