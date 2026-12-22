@@ -132,13 +132,17 @@ func GuardVerdictExhaustedSQL(m string) string {
 // (guard_resolution), but for one a person kept and the guard flagged again:
 // keep makes the block active, so needs_review beside it means that its text
 // was written since and the guard checked it again (issue #481). Such a block
-// is judged once — a text change and every check of the guard batch drop
-// guard_verdict (GuardVerdictTextKeysSQL) — and never archived for it
-// (guard.ApplyVerdict). The pick and the write of the verdict pass,
+// is judged once per text — a text change and every check of the guard batch
+// drop guard_verdict (GuardVerdictTextKeysSQL) — and never archived for it
+// (guard.ApplyVerdict). Its turn comes after the batch's check of the text it
+// has (guard_checked_at, which a text change drops): judged before it, the
+// block stays needs_review, and the check then drops the verdict and puts the
+// same text up for a second one. The pick and the write of the verdict pass,
 // guard-resolve retry and guard-stats verdict_waiting read this one rule.
 func GuardVerdictPersonSQL(m string) string {
 	return `(COALESCE(` + m + `, '{}'::jsonb) ? 'guard_resolution'
-		AND (` + m + `->>'guard_resolution' IS DISTINCT FROM 'keep' OR ` + m + ` ? 'guard_verdict'))`
+		AND (` + m + `->>'guard_resolution' IS DISTINCT FROM 'keep' OR ` + m + ` ? 'guard_verdict'
+		     OR ` + m + `->>'guard_checked_at' IS NULL))`
 }
 
 // guardDeferLegacySQL is true when the metadata expression m carries a

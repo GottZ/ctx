@@ -285,6 +285,127 @@ func TestGuardVerdictKeep_TheSecondSourcesCandidateBecomesAReview(t *testing.T) 
 	}
 }
 
+// The guard batch compares a block with the blocks of every scope of its
+// tenant and can name one of another scope; a verdict's candidate is of the
+// block's own scope. Where the verdict writes its candidate as the matched
+// block, guard_is_cross_scope goes with it (review of PR #794): the block read
+// as matched across scopes while it named a block of its own.
+func TestGuardVerdictMatchIsOfTheOwnScope(t *testing.T) {
+	const same, update = "A", "C"
+	for name, c := range map[string]struct {
+		letter   string
+		keep     bool
+		typeName string
+		status   string
+	}{
+		"left to the person": {same, true, "knowledge", "needs_review"},
+		"archived":           {same, false, "knowledge", "archived_verdict"},
+		"flagged":            {same, false, "issue", "possible_duplicate"},
+		"clean with a link":  {update, false, "knowledge", "clean"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			ctx := context.Background()
+			gvSeed(t, pool)
+			// A twin of N in another scope of the tenant, nearer than C.
+			n := gvVec(0)
+			n[1] = 0.1
+			gvInsert(t, pool, gvOther, "work", "Messung Guard Arbeit", "Ein Block der Arbeit.", n, time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET type_name = $1, category = CASE WHEN $1 = 'issue' THEN 'issue' ELSE category END`, c.typeName); err != nil {
+				t.Fatal(err)
+			}
+			// The shipped issue type compares within its scope only; a registry
+			// row can widen it.
+			if _, err := pool.Exec(ctx, `UPDATE context_block_types SET config = jsonb_set(config, '{guard,candidates}', '"all"') WHERE name = 'issue'`); err != nil {
+				t.Fatal(err)
+			}
+			reg := blocktype.NewRegistry()
+			reg.Boot(ctx, pool)
+			set := reg.Snapshot()
+			batch := func() {
+				t.Helper()
+				if _, err := guard.RunGuardBatch(ctx, pool, set, 20, guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			batch()
+			if c.keep {
+				gvKeep(t, pool, gvNew)
+			}
+			content := "Dieselbe Schwelle, dieselbe Messung."
+			if _, changed, err := store.UpdateBlock(ctx, pool, gvNew, store.UpdateBlockData{Content: &content}, []string{"private"}); err != nil || !changed {
+				t.Fatalf("update: changed %v err %v", changed, err)
+			}
+			if err := store.StoreEmbedding(ctx, pool, gvNew, "test-embed", n); err != nil {
+				t.Fatal(err)
+			}
+			batch()
+			match := func() (id string, cross bool) {
+				t.Helper()
+				if err := pool.QueryRow(ctx, `SELECT metadata->>'guard_matched_id', (metadata->>'guard_is_cross_scope')::boolean
+					FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&id, &cross); err != nil {
+					t.Fatal(err)
+				}
+				return id, cross
+			}
+			if id, cross := match(); id != gvOther || !cross {
+				t.Fatalf("fixture: the batch matched %s, cross scope %v; want %s of the other scope", id, cross, gvOther)
+			}
+			gvSeam(t, gvLetter(c.letter))
+			if _, err := RunGuardVerdicts(ctx, pool, newTestRouter(), set, []string{"private"},
+				GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800}); err != nil {
+				t.Fatal(err)
+			}
+			if s := gvRead(t, pool, gvNew); s.status != c.status || s.verdict == "" {
+				t.Fatalf("N: %+v, want %s with a verdict", s, c.status)
+			}
+			if id, cross := match(); id != gvOld || cross {
+				t.Errorf("after the verdict N names %s, cross scope %v; want %s of its own scope", id, cross, gvOld)
+			}
+		})
+	}
+}
+
+// A kept block whose text changed is judged after the guard batch has checked
+// that text (review of PR #794). It is needs_review already from the text
+// before, so a pass that ran first took it: the verdict left it needs_review,
+// the batch then checked it and dropped the verdict, and the next pass asked
+// the model about the same text again.
+func TestGuardVerdictKeep_TheBatchChecksTheTextFirst(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvKeepChanged(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+	calls, _ := gvSeam(t, gvLetter("A"))
+	gvRun(t, pool)
+	perText := len(*calls)
+	if n := gvRead(t, pool, gvNew); perText == 0 || n.status != "needs_review" || n.verdict != guard.VerdictSame {
+		t.Fatalf("fixture: %+v after %d calls, want needs_review with the verdict", n, perText)
+	}
+	content := "Dieselbe Schwelle, noch einmal gemessen."
+	if _, changed, err := store.UpdateBlock(ctx, pool, gvNew, store.UpdateBlockData{Content: &content}, []string{"private"}); err != nil || !changed {
+		t.Fatalf("update: changed %v err %v", changed, err)
+	}
+	if err := store.StoreEmbedding(ctx, pool, gvNew, "test-embed", gvVec(0)); err != nil {
+		t.Fatal(err)
+	}
+
+	if st := gvRun(t, pool); st.Picked != 0 || len(*calls) != perText {
+		t.Errorf("the pass before the batch picked %d blocks and asked %d times, want neither", st.Picked, len(*calls)-perText)
+	}
+	if stats, err := store.GetGuardStats(ctx, pool, []string{"private"}); err != nil || stats.VerdictWaiting != 0 || stats.NeedsReview != 1 {
+		t.Errorf("guard-stats before the batch: %+v %v, want the block in review and none waiting for a verdict", stats, err)
+	}
+	gvR2Batch(t, pool)
+	if st := gvRun(t, pool); st.Picked != 1 {
+		t.Errorf("the pass after the batch picked %d blocks, want N", st.Picked)
+	}
+	gvR2Batch(t, pool)
+	gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); len(*calls) != 2*perText || n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame {
+		t.Errorf("N: %+v after %d calls for its new text, want needs_review with the verdict after %d", n, len(*calls)-perText, perText)
+	}
+}
+
 // A write that sends the text a person kept leaves the block as they left it
 // (finding L1 of the check of PR #794): the guard batch does not take it, so
 // it does not come up for review again, and no model is asked.

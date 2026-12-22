@@ -648,7 +648,10 @@ var verdictCandidateLockSQL = `SELECT ` + store.SupersededSQL("cb") + ` FROM con
 	FOR SHARE OF cb SKIP LOCKED`
 
 // verdictMetaSQL is the guard_verdict object a written verdict leaves on the
-// block ($1 verdict, $2 action, $3 candidate or ”, $4 source, $5 detail).
+// block ($1 verdict, $2 action, $3 candidate or ”, $4 source, $5 detail). A
+// write that names the candidate as guard_matched_id says guard_is_cross_scope
+// false with it: a candidate is of the block's own scope (ApplyVerdict locks
+// it there), and the batch's flag is about the match it replaces.
 const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::text, 'candidate', $5::text,
 	'source', $6::text, 'at', ` + flagStampSQL + `, 'pairs', $7::int) || $8::jsonb`
 
@@ -881,7 +884,7 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 		_, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'possible_duplicate',
 			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
 				'guard_status', 'possible_duplicate', 'guard_checked_at', `+flagStampSQL+`,
-				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
+				'guard_similarity', $2::float8, 'guard_matched_id', $9::text, 'guard_is_cross_scope', false,
 				'guard_verdict', `+verdictMetaSQL+`)
 			WHERE id = $1::uuid`,
 			plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail, p.CandidateID)
@@ -910,7 +913,7 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = '`+store.GuardStatusArchivedVerdict+`',
 			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
 				'guard_status', 'near_duplicate', 'guard_checked_at', `+flagStampSQL+`,
-				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
+				'guard_similarity', $2::float8, 'guard_matched_id', $9::text, 'guard_is_cross_scope', false,
 				'guard_verdict', `+verdictMetaSQL+`),
 			updated_at = now()
 		WHERE id = $1::uuid`,
@@ -942,7 +945,7 @@ func applyVerdictReview(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET
 			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
-				'guard_similarity', $2::float8, 'guard_matched_id', $5::text,
+				'guard_similarity', $2::float8, 'guard_matched_id', $5::text, 'guard_is_cross_scope', false,
 				'guard_verdict', `+verdictMetaSQL+`)
 		WHERE id = $1::uuid`,
 		plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail); err != nil {
@@ -1078,7 +1081,7 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
 				'guard_status', 'clean', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_verdict', `+verdictMetaSQL+`)
-				|| CASE WHEN $5::text <> '' THEN jsonb_build_object('guard_matched_id', $5::text) ELSE '{}'::jsonb END
+				|| CASE WHEN $5::text <> '' THEN jsonb_build_object('guard_matched_id', $5::text, 'guard_is_cross_scope', false) ELSE '{}'::jsonb END
 		WHERE id = $1::uuid`,
 		plan.BlockID, summary.Similarity, verdict, action, candidate, source, len(plan.Pairs), detail); err != nil {
 		return fmt.Errorf("guard: verdict keep: %w", err)
