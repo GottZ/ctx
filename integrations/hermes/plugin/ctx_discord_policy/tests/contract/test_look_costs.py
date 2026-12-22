@@ -91,7 +91,7 @@ def test_red_a_costly_document_costs_hermes_more_than_its_length_and_the_look_na
 
 def test_red_an_anchored_list_costs_hermes_writer_the_square_of_its_length(api, hermes, tmp_path):
     """Hermes' writer copies each anchored block before it merges it, and ruamel's copy of a list copies the marks of all its
-    entries once for each: 12 KB took more than 30 s, with the configuration lock held in an apply. Compared with the same
+    entries once for each: 12 KB took 26 s, with the configuration lock held in an apply. Compared with the same
     list without the anchor. Not on 0.23.2, whose writer copies nothing. Red on 4.2.8: the look passes it."""
     make, what = COSTLY["an anchored list"]
     if hermes.ref != "v0.23.2":
@@ -152,7 +152,7 @@ def test_no_form_the_look_passes_costs_hermes_more_than_its_length(api, tmp_path
     for name, work, length, asked in (("C parser", lambda text: sum(1 for _event in parse(text)), 16_000, outside),
                                       ("loader", _loaded, 3_000, True),
                                       ("writer", _written(api, tmp_path), 400, outside or blocks)):
-        if asked and text_cost.growth(tolerant(work), make, length=length) > text_cost.LINE:
+        if asked and text_cost.keeps_growing(tolerant(work), make, length=length):
             assert api._yaml_shape(make(length * text_cost.FACTOR)) is not None, name      # named by then: a bound is a number
 
 

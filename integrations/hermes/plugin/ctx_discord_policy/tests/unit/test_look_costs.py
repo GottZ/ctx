@@ -150,14 +150,14 @@ def test_no_form_the_look_passes_costs_it_or_a_loader_more_than_its_length(form)
     shows only over long documents (tag lines: 0.02 s at 16 KB, 1.7 s at 256 KB): it is measured there, the rest shorter.
     The contract suite asks Hermes' own loader and writer. Red on 4.2.8: ``%TAG lines``."""
     make = FORMS[form]
-    assert text_cost.growth(hermes_api._yaml_shape, make, length=2_000) <= text_cost.LINE
+    assert not text_cost.keeps_growing(hermes_api._yaml_shape, make, length=2_000)
     if hermes_api._yaml_shape(make(2_000 * text_cost.FACTOR)) is None:
         for name, parse in hermes_api._yaml_parsers():
             def read(text, parse=parse):
                 with suppress(Exception):
                     for _event in parse(text):
                         pass
-            if name == "C" and text_cost.growth(read, make, length=16_000) > text_cost.LINE:
+            if name == "C" and text_cost.keeps_growing(read, make, length=16_000):
                 assert hermes_api._yaml_shape(make(16_000 * text_cost.FACTOR)) is not None       # named by then
 
 

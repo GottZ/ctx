@@ -899,7 +899,7 @@ HOME_TAGGED = 64           # values of one document written with a tag (``!`` al
                            # its whole list
 HOME_COPIED = HOME_VALUES  # values Hermes' writer copies for the anchored blocks (``&name``) of one document: what each holds,
                            # so a value once for each anchored block around it, and a list in one as many times as it has
-                           # entries (12 KB of one anchored list: more than 30 s an apply, with the configuration lock held)
+                           # entries (12 KB of one anchored list: 26 s a write, with the configuration lock held)
 HOME_MERGES = 64           # merge keys (``<<``) of one document: the comment-preserving reader looks for each among all the
                            # others that merge the same block
 HOME_OPEN_REFS = 64        # ``${`` of one text after its last ``}``: Hermes' reference pattern (``\${([^}]+)}``) tries each to

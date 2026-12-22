@@ -66,6 +66,12 @@ def growth(work: Callable[[str], Any], shape: Callable[[int], str], length: int 
     return least
 
 
+def keeps_growing(work: Callable[[str], Any], shape: Callable[[int], str], length: int = SHORT) -> bool:
+    """Whether ``work`` grows beyond :data:`LINE` in each of three measurements: one of several hundred readers that does so once
+    is a busy host (four suites beside each other showed it), one that costs the square of its text does so each time."""
+    return all(growth(work, shape, length=length) > LINE for _ in range(3))
+
+
 def linear(work: Callable[[str], Any], piece: str) -> bool:
     """Whether ``work`` costs no more than linear time for every text made of ``piece``."""
     return all(growth(work, shape) <= LINE for shape in shapes(piece))
