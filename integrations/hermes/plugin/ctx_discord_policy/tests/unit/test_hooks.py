@@ -363,6 +363,40 @@ def test_hermes_parser_decides_where_it_can_be_asked(world, monkeypatch):
     assert gate(event=_message(MEMBER, "plugin @ticket:42")) is None                 # Hermes would not expand it
 
 
+def test_hermes_parser_is_asked_about_the_start_of_a_reference_first(monkeypatch):
+    """The parser takes more than linear time for some texts: it gets each start of a reference by itself, and the
+    whole text only where none of the starts is a reference."""
+    asked = []
+
+    def kinds(text):
+        asked.append(text)
+        return [kind for kind in ("file", "ticket") if f"@{kind}:" in text]
+
+    monkeypatch.setattr(hermes_api, "reference_kinds", kinds)
+    long = "see @file:" + "a" * 3000 + " and @x:@ticket:" + "b" * 3000
+    assert hooks.references([long]) == ["file", "ticket"]
+    assert asked == ["@file:a", "@x:@", "@ticket:b"]
+    del asked[:]
+    assert hooks.references(["mail @x:1 and @y:2"]) == []
+    assert asked == ["@x:1", "@y:2", "mail @x:1 and @y:2"]
+
+
+@pytest.mark.parametrize("fails_at", ["@x:1", "mail @x:1 now"])
+def test_a_parser_that_fails_counts_what_looks_like_a_reference(monkeypatch, fails_at):
+    """Closed, whichever of the two questions it fails at: the start of a reference, or the whole text."""
+    monkeypatch.setattr(hermes_api, "reference_kinds", lambda text: None if text == fails_at else [])
+    assert hooks.references(["mail @x:1 now"]) == ["@"]
+    monkeypatch.setattr(hermes_api, "reference_kinds", lambda text: None)
+    assert hooks.references(["5 @ 3", "a@b.example"]) == []
+
+
+def test_a_reference_only_hermes_parser_sees_is_found(monkeypatch):
+    """A form of reference the plugin's own pattern does not know (a newer Hermes): the parser reads the whole text."""
+    monkeypatch.setattr(hermes_api, "reference_kinds", lambda text: ["page"] if "@<page 3>" in text else [])
+    assert not hooks._REFERENCE_LIKE.search("see @<page 3>")
+    assert hooks.references(["see @<page 3>"]) == ["page"]
+
+
 def test_an_operator_may_use_references_and_skills(world, monkeypatch):
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
