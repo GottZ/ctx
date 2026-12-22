@@ -1,6 +1,7 @@
 package dream
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -99,6 +100,24 @@ func TestGuardVerdictPromptWhole(t *testing.T) {
 			if nWhole || !strings.Contains(user, "Inhalt (20000 Zeichen, hier gekürzt):") || !strings.Contains(user, "Inhalt (9000 Zeichen, hier gekürzt):") {
 				t.Errorf("%s, n first %v: N whole %v in the measured form, want both contents cut", kind, nFirst, nWhole)
 			}
+		}
+	}
+}
+
+// TestGuardVerdictLongPairWithoutAChainWaits: with no backend for the pair a
+// long N waits, also where its cut form has no room (tags over the ceiling):
+// a row that is away can hold the pair whole. A short N in that state has no
+// room on any row and is recorded as not asked, as before.
+func TestGuardVerdictLongPairWithoutAChainWaits(t *testing.T) {
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest(nil)
+	r := &Router{Pool: p}
+	for runes, noRoom := range map[int]bool{guardVerdictContentCap: true, guardVerdictContentCap + 1: false} {
+		n, c := budgetVerdictBlock("n", "x", 1), budgetVerdictBlock("c", "x", 1)
+		n.Content, n.Tags = budgetText("x", runes), []string{budgetText("x", promptguard.BudgetGuardVerdict)}
+		_, _, err := r.verdictCallOf(n, c, true, false, backends.SensInternal, budgetNonce)
+		if err == nil || errors.Is(err, errVerdictNoRoom) != noRoom {
+			t.Errorf("N of %d runes: %v, want no room %v", runes, err, noRoom)
 		}
 	}
 }
