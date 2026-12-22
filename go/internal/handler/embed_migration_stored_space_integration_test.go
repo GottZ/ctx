@@ -97,7 +97,7 @@ func TestEmbedMigrationConfirmHoldsTheStoredSpace(t *testing.T) {
 	if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1, referenced_count = 1,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestEmbedMigrationConfirmHoldsRowsToToBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2, referenced_count = 2,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestEmbedMigrationConfirmHoldsARowToToBackendOnTheFixedText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2, referenced_count = 2,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestEmbedMigrationConfirmHoldsARowThatSeesNoStoredBlock(t *testing.T) {
 	if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1,
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1, referenced_count = 1,
 		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
 		t.Fatal(err)
 	}

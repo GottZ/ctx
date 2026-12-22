@@ -86,6 +86,7 @@ func TestCreate_HappyPath_ThenSecondCreateHitsSingleActiveIndex(t *testing.T) {
 
 	id, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-a", ToBackend: "backend-a",
+		Reference: testReference(1),
 	}, abundantDisk)
 	if err != nil {
 		t.Fatalf("first Create: %v", err)
@@ -113,6 +114,7 @@ func TestCreate_HappyPath_ThenSecondCreateHitsSingleActiveIndex(t *testing.T) {
 
 	_, err = embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-b", ToBackend: "backend-b",
+		Reference: testReference(1),
 	}, abundantDisk)
 	if !errors.Is(err, embedmigration.ErrActiveMigrationExists) {
 		t.Fatalf("second Create error = %v, want ErrActiveMigrationExists", err)
@@ -175,6 +177,7 @@ func TestCreate_AcceptsLANLocalityToBackend(t *testing.T) {
 
 	id, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-lan", ToBackend: "backend-lan",
+		Reference: testReference(1),
 	}, abundantDisk)
 	if err != nil || id == "" {
 		t.Fatalf("Create on a lan target = (%q, %v), want a migration", id, err)
@@ -288,6 +291,7 @@ func TestCreate_DiskPreFlight_FailClosedOnInsufficientSpace(t *testing.T) {
 
 	_, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-disk", ToBackend: "backend-disk",
+		Reference: testReference(1),
 	}, starvedDisk)
 	var diskErr *embedmigration.DiskEstimate
 	if !errors.As(err, &diskErr) {
@@ -319,6 +323,7 @@ func TestCreate_DiskPreFlight_FailClosedWhenCheckerErrors(t *testing.T) {
 	// because the estimate happened to be trivially satisfiable.
 	_, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-diskerr", ToBackend: "backend-diskerr",
+		Reference: testReference(1),
 	}, brokenDisk)
 	if !errors.Is(err, embedmigration.ErrDiskCheckFailed) {
 		t.Fatalf("Create error = %v, want ErrDiskCheckFailed", err)

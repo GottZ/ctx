@@ -114,6 +114,10 @@ var (
 	ErrConfirmVerifyReportMissing = errors.New("embed-cutover: confirm: no verify_report stored — run the verify gate first (§4.7)")
 	ErrConfirmVerifyNotGreen      = errors.New("embed-cutover: confirm: verify_report result is not green")
 	ErrConfirmWatermarkMissing    = errors.New("embed-cutover: confirm: verify_started_at watermark missing")
+	// ErrConfirmUnreferenced: not every vector of the migration is known to
+	// have been held to one space reference (embedmigration.ReadReference,
+	// issue #650) — the swap could put a column of two spaces into service.
+	ErrConfirmUnreferenced = errors.New("embed-cutover: confirm: nothing shows that the migration's vectors are in one space")
 	// ErrConfirmNoFlipTarget: no RoleEmbed backend carries the embed_next
 	// model_map key — there is no intended target configuration to flip to
 	// (§4.8: "Confirm prüft die INTENDIERTE Ziel-Konfiguration").
@@ -801,6 +805,9 @@ func confirmPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string)
 	if row.watermark == nil {
 		return nil, nil, ErrConfirmWatermarkMissing
 	}
+	if err := confirmReferenced(ctx, db, migrationID); err != nil {
+		return nil, nil, err
+	}
 	if err := confirmPreflightBinding(ctx, db, row.toModel); err != nil {
 		return nil, nil, err
 	}
@@ -814,6 +821,27 @@ func confirmPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string)
 		return nil, nil, err
 	}
 	return row, targets, nil
+}
+
+// confirmReferenced refuses the confirm of a migration whose vectors were not
+// all held to its space reference: what an arm stores without one, no probe
+// of the confirm finds — each looks at one stored block.
+func confirmReferenced(ctx context.Context, q embedmigration.Querier, migrationID string) error {
+	_, err := embedmigration.ReadReference(ctx, q, migrationID)
+	if errors.Is(err, embedmigration.ErrNoReference) || errors.Is(err, embedmigration.ErrVectorsBesideReference) {
+		return fmt.Errorf("%w: %w%s", ErrConfirmUnreferenced, err, migrationReferenceWayOut)
+	}
+	return err
+}
+
+// confirmVectorsAndInstances asks again under the swap's locks what the
+// preflight asked and an instance of an older release changes meanwhile: that
+// none is connected, and that none has counted vectors beside the reference.
+func confirmVectorsAndInstances(ctx context.Context, tx pgx.Tx, migrationID string) error {
+	if err := confirmOtherInstances(ctx, tx); err != nil {
+		return err
+	}
+	return confirmReferenced(ctx, tx, migrationID)
 }
 
 // confirmEmbedRows is the confirm's check of the embed rows: the flip targets
@@ -905,7 +933,7 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if err := lockSwapTables(ctx, tx); err != nil {
 			return err
 		}
-		if err := confirmOtherInstances(ctx, tx); err != nil {
+		if err := confirmVectorsAndInstances(ctx, tx, migrationID); err != nil {
 			return err
 		}
 		again, err := confirmEmbedRows(ctx, tx, row.toModel)
