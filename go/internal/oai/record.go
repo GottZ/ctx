@@ -293,6 +293,13 @@ type RecordingStage struct {
 // with the process after the longer wait of a hold or of a client.
 func (s *RecordingStage) StopsWith(lifecycle context.Context) { s.lifecycle = lifecycle }
 
+// afterStop runs f recordStatementLimit after the end of lifecycle, or after
+// now when it has ended. stop takes that back while lifecycle runs.
+func afterStop(lifecycle context.Context, f func()) (stop func() bool) {
+	limit := recordStatementLimit // read here: a test restores it without waiting for the goroutine
+	return context.AfterFunc(lifecycle, func() { time.AfterFunc(limit, f) })
+}
+
 // NewRecordingStage builds the stage over store, the door's consumer
 // (handler.ConsumerAuthFromContext), the gateway settings and the
 // dispatcher's external wait budget (the longest a request waits for room
@@ -314,7 +321,7 @@ func (s *RecordingStage) Handler(next http.Handler) http.Handler {
 		rr := s.begin(ca, r)
 		rr.w, rr.entry = w, w.Header().Clone() // entry: what a replaced answer starts from (release)
 		if s.lifecycle != nil && r.ContentLength != 0 {
-			stop := context.AfterFunc(s.lifecycle, func() { time.AfterFunc(recordStatementLimit, rr.cutRead) })
+			stop := afterStop(s.lifecycle, rr.cutRead)
 			defer stop()
 		}
 		defer func() {
@@ -584,7 +591,7 @@ func (rr *requestRecording) waitContext(ctx context.Context, wait time.Duration)
 	if rr.stage.lifecycle == nil {
 		return wctx, cancel
 	}
-	stop := context.AfterFunc(rr.stage.lifecycle, func() { time.AfterFunc(recordStatementLimit, cancel) })
+	stop := afterStop(rr.stage.lifecycle, cancel)
 	return wctx, func() { stop(); cancel() }
 }
 
