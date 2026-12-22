@@ -52,6 +52,16 @@ func requestKey(ctx context.Context) (RequestKey, bool) {
 	return k, ok
 }
 
+// RequestActor is the id of the key ctx's request authenticated with, the
+// actor of what the request writes; nil for a context that carries none.
+func RequestActor(ctx context.Context) *string {
+	k, ok := requestKey(ctx)
+	if !ok {
+		return nil
+	}
+	return &k.ID
+}
+
 // requestKeyLockSQL takes the request key's gate: a SHARED transaction-level
 // advisory lock in the two-key space of request keys. The tenant-delete's key
 // step takes the same lock EXCLUSIVELY for every key it deletes or takes a
@@ -158,27 +168,42 @@ func (l lostScopes) refuse(scopes ...string) error {
 // gate waits for nothing but a key step, and the key step holds no scope lock
 // and no block row. A transaction takes at most one request-key gate (its
 // request's key), so no two of them are ever taken in two orders; a writer
-// of a project's forge token takes its project's tenant gate after it
-// (holdProjectTenant), always in that order.
+// of a project's secrets takes its project's tenant gate after it
+// (holdProjectWriter), always in that order.
 func gateRequestKey(ctx context.Context, tx pgx.Tx) (lostScopes, error) {
 	key, ok := requestKey(ctx)
 	if !ok {
 		return nil, holdRunTenant(ctx, tx)
 	}
 	b := &pgx.Batch{}
+	queueKeyGate(b, key)
+	br := tx.SendBatch(ctx, b)
+	lost, err := readKeyGate(br, key)
+	if closeErr := br.Close(); err == nil {
+		err = closeErr
+	}
+	return lost, err
+}
+
+// queueKeyGate queues, in b, the two statements of a request key's gate: the
+// lock and the read of the key's lists after it. readKeyGate reads their
+// answers, in that order.
+func queueKeyGate(b *pgx.Batch, key RequestKey) {
 	b.Queue(requestKeyLockSQL, key.ID)
 	b.Queue(requestKeyListsSQL, key.ID)
-	br := tx.SendBatch(ctx, b)
+}
+
+// readKeyGate reads the answers of queueKeyGate's statements from br.
+func readKeyGate(br pgx.BatchResults, key RequestKey) (lostScopes, error) {
 	_, lockErr := br.Exec()
 	var home string
 	var allowed, write []string
 	listsErr := br.QueryRow().Scan(&home, &allowed, &write)
-	closeErr := br.Close()
 	switch {
 	case lockErr != nil:
 		return nil, fmt.Errorf("store: request key gate: %w", lockErr)
 	case listsErr == nil:
-		return key.lost(home, allowed, write), closeErr
+		return key.lost(home, allowed, write), nil
 	case pgxdb.AbsentOrMalformed(listsErr):
 		return nil, ErrRequestKeyGone
 	default:
@@ -203,28 +228,6 @@ func holdRequestKey(ctx context.Context, tx pgx.Tx, scopes ...string) error {
 		scopes = lost
 	}
 	return lost.refuse(scopes...)
-}
-
-// holdProjectWriterKey is holdRequestKey for a writer that names its project
-// and not the scope: the project's scope never changes, so it is read without
-// a lock, and only for a key that lost one. A project that is gone is not
-// refused here: the caller's row lock finds no row either.
-func holdProjectWriterKey(ctx context.Context, tx pgx.Tx, projectID string) error {
-	lost, err := gateRequestKey(ctx, tx)
-	if err != nil || len(lost) == 0 {
-		return err
-	}
-	var scope string
-	err = tx.QueryRow(ctx, `SELECT scope::text FROM context_projects WHERE id = $1::uuid`, projectID).Scan(&scope)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return nil
-	case pgxdb.MalformedUUID(err):
-		return ErrRequestKeyGone // the failed cast ended the transaction; it names no project
-	case err != nil:
-		return fmt.Errorf("store: request key gate: project scope: %w", err)
-	}
-	return lost.refuse(scope)
 }
 
 // requestKeyForeignKeys are the foreign keys on context_api_keys a request's

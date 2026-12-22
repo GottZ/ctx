@@ -171,16 +171,20 @@ func EvictWebhookEvents(ctx context.Context, pool *pgxpool.Pool, retention time.
 	return int(tag.RowsAffected()), nil
 }
 
-// LockProjectForSecret takes the request's gate (holdRequestKey) and the
-// project row, and answers whether the project still exists. The webhook-secret
-// lifecycle calls it before it writes or deletes the secret: every writer of a
-// project's secret takes the gate, then the project row, then the secret row
-// (LockForgeTarget, dropsForgeToken, DeleteProject), so a project delete and a
-// secret write queue on the project row. Before, the lifecycle took the
-// secret row and then the project row, the opposite of DeleteProject — a
-// rotation and a delete of the same project ended in a deadlock.
+// LockProjectForSecret takes the request's gate and the project tenant's gate
+// (holdProjectWriter: a tenant whose delete has begun is ErrTenantOffboarding)
+// and then the project row, and answers whether the project still exists. The
+// webhook-secret lifecycle calls it before it writes or deletes the secret:
+// every writer of a project's secret takes the two gates, then the project
+// row, then the secret row (LockForgeTarget, dropsForgeToken, DeleteProject),
+// so a project delete and a secret write queue on the project row. Before,
+// the lifecycle took the secret row and then the project row, the opposite of
+// DeleteProject — a rotation and a delete of the same project ended in a
+// deadlock —, and until issue #619 it took no tenant gate: a server-admin's
+// rotation or deactivation met the key step of the tenant's delete in one
+// where the foreign keys of a deleted key fire for the secrets first.
 func LockProjectForSecret(ctx context.Context, tx pgx.Tx, projectID string) (bool, error) {
-	if err := holdProjectWriterKey(ctx, tx, projectID); err != nil {
+	if err := holdProjectWriter(ctx, tx, projectID); err != nil {
 		return false, err
 	}
 	var one int

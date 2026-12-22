@@ -160,15 +160,21 @@ func (h *WebhookSecretHandler) HandleDelete(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-// lockProject takes the request's gate and the project row before the secret
-// row (store.LockProjectForSecret) — the order of every writer of a project's
-// secret, so a project delete and this write queue on the project row. A
-// project deleted since ownedProject read it is the uniform 404; a key deleted
-// while the request ran is its refusal. false means a response was written.
+// lockProject takes the request's gate, the project tenant's gate and the
+// project row before the secret row (store.LockProjectForSecret) — the order
+// of every writer of a project's secret, so a project delete and this write
+// queue on the project row, and a tenant-delete waits for this write or this
+// write is refused. A project deleted since ownedProject read it is the
+// uniform 404; a key deleted while the request ran is its refusal; a tenant
+// whose delete has begun is the 409 of PATCH and DELETE /api/project/{id}.
+// false means a response was written.
 func (h *WebhookSecretHandler) lockProject(w http.ResponseWriter, r *http.Request, tx pgx.Tx, id string) bool {
 	ok, err := store.LockProjectForSecret(r.Context(), tx, id)
 	switch {
 	case err != nil:
+		if refuseTenantOffboarding(w, err) {
+			return false
+		}
 		if rej := requestKeyGoneReject(err); rej != nil {
 			writeJSONReject(w, rej) // the key was deleted while the request ran (issue #555)
 			return false

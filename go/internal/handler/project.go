@@ -393,8 +393,8 @@ func (h *ProjectHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 
 // refuseTenantOffboarding answers 409 for a write to a project whose tenant's
 // delete has begun (store.ErrTenantOffboarding: the project tenant's gate of
-// the forge PATCH, the delete and forge-token-set) and reports whether it
-// did. Nothing was written; the delete removes the project.
+// the forge PATCH, the delete, forge-token-set and the webhook-secret
+// lifecycle) and reports whether it did. Nothing was written; the delete removes the project.
 func refuseTenantOffboarding(w http.ResponseWriter, err error) bool {
 	if !errors.Is(err, store.ErrTenantOffboarding) {
 		return false

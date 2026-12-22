@@ -185,8 +185,9 @@ var ErrTenantSlugExists = errors.New("store: tenant slug already exists")
 // a project or the re-init of one (CreateProject, ProvisionProject), a key
 // (MintKeyWithQuota, ProvisionKeyset), a model consumer or its reactivation
 // (lockTenantRow) — or one of its projects was to be written by a writer of
-// the project's forge token (holdProjectTenant: a forge PATCH, a project
-// delete, a token set). Nothing was written.
+// the project's secrets (holdProjectWriter: a forge PATCH, a project delete,
+// a token set, a rotation or deactivation of the webhook secret). Nothing was
+// written.
 var ErrTenantOffboarding = errors.New("store: the tenant is being deleted; it takes nothing new")
 
 // tenantStatusOffboarding is the status the tenant-delete's first step sets

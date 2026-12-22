@@ -248,9 +248,13 @@ func (m *SyncManager) SetPush(fn PushFunc) { m.push = fn }
 // The token is for the forge target of project, the row the caller read: when
 // a PATCH changed the target since (store.UpdateProject drops a token then),
 // nothing is written and the answer is store.ErrForgeTargetChanged. The
-// transaction takes the request's gate and the project row
-// (store.LockForgeTarget) before the secret row, the order of every writer
-// of the token (store.dropsForgeToken, store.DeleteProject).
+// transaction takes its gates and the project row (store.LockForgeTarget)
+// before the secret row, the order of every writer of the token
+// (store.dropsForgeToken, store.DeleteProject). The secret and its audit row
+// name the key that set the token (store.RequestActor). Before issue #619
+// they named the key that had created the project: a set by another admin was
+// recorded as the creator's, and once a tenant-delete had removed the
+// creator's key the caller was refused as if its own were gone.
 func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, plaintext string) error {
 	if plaintext == "" {
 		return fmt.Errorf("token is required")
@@ -268,18 +272,11 @@ func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, pl
 		if err := store.LockForgeTarget(ctx, tx, project.ID, project.Forge); err != nil {
 			return err
 		}
-		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, nzp(project.CreatedBy)); err != nil {
+		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, store.RequestActor(ctx)); err != nil {
 			return fmt.Errorf("persist token: %w", err)
 		}
 		return store.SetProjectToken(ctx, tx, project.ID, name)
 	})
-}
-
-func nzp(s *string) *string {
-	if s == nil || *s == "" {
-		return nil
-	}
-	return s
 }
 
 // Status returns the in-memory run status for a project (copy). Missing = zero.
