@@ -452,7 +452,11 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 // with a parent is never a no-op: the link is part of its write.
 func lockBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, u *blockUpdate, held []string) (batchHold, error) {
 	if u != nil {
-		return lockBatchUpdate(ctx, tx, u, held)
+		h, err := lockBatchUpdate(ctx, tx, u, held)
+		if errors.Is(err, errBackInHeldScope) {
+			h, err = lockBatchUpdate(ctx, tx, u, held)
+		}
+		return h, err
 	}
 	var h batchHold
 	if it.Supersedes != "" {
