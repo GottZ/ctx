@@ -6,6 +6,9 @@
 // PUT    /api/settings/{key}  set a DB override (validated BEFORE persist)
 // DELETE /api/settings/{key}  remove the override (revert to env/default)
 //
+// The three single-key routes take ?scope= on query.rate_limit_write, whose
+// strictest row holds for the whole tenant (settings_scope.go).
+//
 // All routes are admin-gated (Auth → RequireAdmin, mounted in server.go; the
 // negative probe in settings_test.go was red against the ungated chain).
 //
@@ -90,7 +93,8 @@ const ingressMissingText = "the model API cannot be enabled before its federatio
 // MountSettings mounts the /api/settings routes behind RequireAdminOrTenantAdmin
 // (03-W5): a tenant-admin manages its OWN tenant scope, an operator manages
 // _global; a member or unauthenticated caller still gets 403. The gate only
-// ADMITS — the handler scopes every read/write to mutationScope/readScopes, so the
+// ADMITS — the handler scopes every read/write to mutationScope/readScopes (or
+// to the scope of its own tenant an owner names, SettingsHandler.level), so the
 // looser gate never leaks a foreign tenant's config (the §4.1a fail-closed
 // order). ONE function used by server.go and the gate tests, so the 403 probe
 // exercises exactly the chain production mounts.
@@ -126,6 +130,11 @@ type settingView struct {
 	// the audit floor nothing is sent on it, and a default sensitivity holds
 	// credentials and goes on sending at that level, until it is fixed.
 	Refused *refusedView `json:"refused,omitempty"`
+	// TenantRows is set on query.rate_limit_write alone, while the tenant of
+	// the shown scope holds rows on it: the row at each of its scopes, of
+	// which the strictest holds for the whole tenant (issue #597), so its
+	// owner sees which one that is (tenantRows).
+	TenantRows []tenantRowView `json:"tenant_rows,omitempty"`
 }
 
 // refusedView says which rows of the caller's view did not take effect, by
@@ -343,6 +352,11 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			internalError(w, r.Context(), "settings: read instructions base failed", err)
 			return
 		}
+		tenantRows, err := h.tenantRows(r, c, info.Key, settingsLevel{})
+		if err != nil {
+			internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
+			return
+		}
 		views = append(views, settingView{
 			Key:          info.Key,
 			EnvVar:       info.EnvVar,
@@ -355,6 +369,7 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			Desc:         info.Desc,
 			Instructions: instr,
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar)),
+			TenantRows:   tenantRows,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "settings": views})
@@ -368,24 +383,31 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		h.unknownKey(w, key)
 		return
 	}
-	ar := AuthResultFromContext(r.Context())
-	rs := readScopes(ar)
-	overrides, rows, err := h.loadOverrideMap(r, rs)
+	lv, ok := h.level(w, r, key)
+	if !ok {
+		return
+	}
+	overrides, rows, err := h.loadOverrideMap(r, lv.read)
 	if err != nil {
 		internalError(w, r.Context(), "settings: load overrides failed", err)
 		return
 	}
 	// Audit reads the history of the LEVEL one writes (mutationScope): a tenant-admin
 	// its own scope, an operator _global (§4.5). The trigger spiegelt the scope.
-	audit, err := store.ListSettingAudit(r.Context(), h.pool, key, mutationScope(ar), auditLimit)
+	audit, err := store.ListSettingAudit(r.Context(), h.pool, key, lv.write, auditLimit)
 	if err != nil {
 		internalError(w, r.Context(), "settings: load audit failed", err)
 		return
 	}
-	c := h.cfg.SnapshotForRequest(r.Context()) // effective tenant>global view (03-W5 §4.5)
+	c := h.generation(r, lv) // effective tenant>global view (03-W5 §4.5)
 	instr, err := h.instructionsView(r, c, info.Key)
 	if err != nil {
 		internalError(w, r.Context(), "settings: read instructions base failed", err)
+		return
+	}
+	tenantRows, err := h.tenantRows(r, c, info.Key, lv)
+	if err != nil {
+		internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -401,7 +423,8 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
-			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar)),
+			Refused:      h.refusedViewOf(r, c, info.Key, rows, lv.read, lv.write),
+			TenantRows:   tenantRows,
 		},
 		"audit": audit,
 	})
@@ -461,8 +484,11 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	// the tenant's gated _global fallback. allowShared is read at the tenant scope
 	// (operator never needs it — _global resolution ignores it).
 	ar := AuthResultFromContext(r.Context())
-	ws := mutationScope(ar)
-	rs := readScopes(ar)
+	lv, ok := h.level(w, r, key)
+	if !ok {
+		return
+	}
+	ws, rs := lv.write, lv.read
 	if code, msg := h.tenantWriteBlock(info, ws, raw); msg != "" {
 		writeJSON(w, code, map[string]any{"success": false, "error": msg})
 		return
@@ -514,7 +540,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	// Previous effective value + source, masked, BEFORE the swap. The override
 	// map is precedence-aware so a tenant's own ref name shows, not _global's.
 	prevOverrides := overrideMapByPrecedence(baseRows, rs)
-	prev := h.cfg.SnapshotForRequest(r.Context()) // pre-swap effective tenant>global view (03-W5 §4.5)
+	prev := h.generation(r, lv) // pre-swap effective tenant>global view (03-W5 §4.5)
 	previous := map[string]any{
 		"value":  renderEffective(prev, info, prevOverrides),
 		"source": apiSource(prev.Source(key)),
@@ -531,9 +557,9 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		warnings = append(warnings, lowered...)
 	}
 
-	displaced, err := h.writeSetting(r, key, normalized, ws)
+	displaced, err := h.writeSetting(r, key, normalized, lv)
 	if err != nil {
-		internalError(w, r.Context(), "settings: persist failed", err)
+		writeSettingError(w, r, "settings: persist failed", err)
 		return
 	}
 	if displaced != nil {
@@ -554,9 +580,9 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// reload Replaced the _global base and wiped the tenant cache, so this
-	// SnapshotForRequest rebuilds the caller's generation with the fresh row.
-	now := h.cfg.SnapshotForRequest(r.Context())
-	warnings = append(warnings, heldByTenantWriteBudget(key, raw, ws, now)...)
+	// read rebuilds the shown generation with the fresh row.
+	now := h.generation(r, lv)
+	warnings = append(warnings, h.heldByTenantWriteBudget(r, key, raw, lv, now)...)
 	nowOverrides := prevOverrides
 	nowOverrides[key] = normalized
 	if warnings == nil {
@@ -572,20 +598,6 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	h.addInstructionsAfterWrite(r, now, key, resp)
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// heldByTenantWriteBudget names the write budget in effect when a tenant
-// admin's value is not it: the tenant holds a stricter one at another of its
-// scopes, and the strictest counts for every key (settings.WriteBudgetKey,
-// issue #597).
-func heldByTenantWriteBudget(key, raw, writeScope string, now *config.Config) []string {
-	written, err := strconv.Atoi(raw)
-	if key != settings.WriteBudgetKey || writeScope == store.GlobalScope || err != nil || written == now.Query.RateLimitWrite {
-		return nil
-	}
-	return []string{fmt.Sprintf(
-		"%s: %d is stored, %d is in effect: the strictest value this tenant sets at one of its scopes holds for every key of the tenant",
-		key, written, now.Query.RateLimitWrite)}
 }
 
 // downgradeGuard is the guard of a guard:"sensitivity-downgrade" key (F3
@@ -788,12 +800,15 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws := mutationScope(AuthResultFromContext(r.Context()))
+	lv, ok := h.level(w, r, key)
+	if !ok {
+		return
+	}
 	// Removing the _global override falls back to the env/default value: for
 	// a guard:"federation-ingress" key that is "on" when CTX_GATEWAY_ENABLED
 	// says so, which is the same as a PUT true (F-W8). A tenant scope never
 	// holds a row of the global-only key, its delete changes nothing.
-	if info.Guard == config.GuardFederationIngress && ws == store.GlobalScope && !h.ingress.Registered() {
+	if info.Guard == config.GuardFederationIngress && lv.write == store.GlobalScope && !h.ingress.Registered() {
 		if base, _ := config.FromEnv(); base != nil {
 			if v, ok := config.RenderValue(base, key); ok && v == true {
 				writeJSON(w, http.StatusConflict, map[string]any{"success": false,
@@ -803,9 +818,9 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	found, err := h.deleteSetting(r, key, ws)
+	found, err := h.deleteSetting(r, key, lv)
 	if err != nil {
-		internalError(w, r.Context(), "settings: delete failed", err)
+		writeSettingError(w, r, "settings: delete failed", err)
 		return
 	}
 	if !found {
@@ -818,7 +833,7 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := h.cfg.SnapshotForRequest(r.Context()) // post-revert effective view (03-W5 §4.5)
+	c := h.generation(r, lv) // post-revert effective view (03-W5 §4.5)
 	resp := map[string]any{
 		"success": true,
 		"key":     key,
@@ -865,14 +880,19 @@ func (h *SettingsHandler) checkSecretRef(r *http.Request, key, raw string, ar *a
 }
 
 // writeSetting persists one override in an attributed transaction (the 051
-// triggers emit audit + NOTIFY atomically with the row). scope is mutationScope(ar)
-// — operator _global or the tenant's own scope, NEVER the request body.
+// triggers emit audit + NOTIFY atomically with the row) at lv.write — operator
+// _global or the tenant's own scope, or the scope of its tenant ?scope= names
+// (level), NEVER the request body.
 //
 // A write of mcp.instructions also records, in the row's metadata, which
 // shipped wording was current when the text was written (#315): the base the
 // settings view compares the newest shipped wording against after an update.
-func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, scope string) (*store.DisplacedSetting, error) {
+func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, lv settingsLevel) (*store.DisplacedSetting, error) {
+	scope := lv.write
 	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (*store.DisplacedSetting, error) {
+		if err := lv.hold(r.Context(), tx); err != nil {
+			return nil, err
+		}
 		if key == mcpInstructionsKey {
 			history := mcpInstructionsHistory()
 			meta, _ := json.Marshal(map[string]int{mcpInstructionsBaseField: history[len(history)-1].ID})
@@ -889,12 +909,24 @@ func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.R
 	})
 }
 
-// deleteSetting removes one override in an attributed transaction. scope is
-// mutationScope(ar) — a tenant-admin deletes only its own row, never _global.
-func (h *SettingsHandler) deleteSetting(r *http.Request, key, scope string) (bool, error) {
+// deleteSetting removes one override in an attributed transaction, the one at
+// lv.write — a tenant-admin deletes only its own row, its owner one at a scope
+// of the tenant as well, neither _global.
+func (h *SettingsHandler) deleteSetting(r *http.Request, key string, lv settingsLevel) (bool, error) {
 	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (bool, error) {
-		return store.DeleteSetting(r.Context(), tx, key, scope, actorID(r))
+		if err := lv.hold(r.Context(), tx); err != nil {
+			return false, err
+		}
+		return store.DeleteSetting(r.Context(), tx, key, lv.write, actorID(r))
 	})
+}
+
+// writeSettingError answers a failed writeSetting or deleteSetting: 409 for a
+// row of a tenant whose delete has begun (settingsLevel.hold), else a fault.
+func writeSettingError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	if !refuseTenantOffboarding(w, err) {
+		internalError(w, r.Context(), msg, err)
+	}
 }
 
 // actorID extracts the acting key id for audit attribution.

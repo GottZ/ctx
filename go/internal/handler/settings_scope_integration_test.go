@@ -1,0 +1,302 @@
+//go:build integration
+
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/GottZ/ctx/internal/settings"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// Finding M1 of the check of PR #794: an admin homed at another scope of the
+// tenant sets the write budget of the whole tenant, its owner included. The
+// owner sees which row holds, in GET and in the warning of a PUT, and lifts it
+// through the settings API. An admin does not reach another scope's row, and
+// no answer names a scope of a tenant to a caller that does not administer
+// it. Every key is minted through /api/manage and every request goes through
+// the Auth middleware.
+//
+//	go test -tags=integration ./internal/handler/ -run TestTenantWriteBudgetRow -count=1 -v
+
+// ssAPI is the settings, manage and whoami routes behind Auth over one store.
+type ssAPI struct {
+	t      *testing.T
+	router chi.Router
+}
+
+// ssOperatorKey is the plaintext of the server-admin key of an ssAPI.
+const ssOperatorKey = "0a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270794"
+
+// do sends one request with a key's plaintext.
+func (a *ssAPI) do(key, method, path string, body any, headers ...string) (int, string) {
+	a.t.Helper()
+	raw, _ := json.Marshal(body)
+	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+key)
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	rec := httptest.NewRecorder()
+	a.router.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+// manage runs a manage action that has to succeed and decodes its answer.
+func (a *ssAPI) manage(key, action string, data map[string]any) map[string]any {
+	a.t.Helper()
+	code, body := a.do(key, http.MethodPost, "/api/manage", map[string]any{"action": action, "data": data})
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(body), &resp); err != nil || code != http.StatusOK || resp["success"] != true {
+		a.t.Fatalf("manage %s: %d %s", action, code, body)
+	}
+	return resp
+}
+
+// budget is the write budget whoami reports to a key.
+func (a *ssAPI) budget(key string) int {
+	a.t.Helper()
+	_, body := a.do(key, http.MethodGet, "/api/whoami", nil)
+	var resp struct {
+		RateLimitWrite int `json:"rate_limit_write"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		a.t.Fatalf("whoami %s: %v", body, err)
+	}
+	return resp.RateLimitWrite
+}
+
+// ssAnswer is what the tests read of a settings answer: GET's setting, or the
+// top level of a PUT or a DELETE.
+type ssAnswer struct {
+	Setting struct {
+		Value      any             `json:"value"`
+		TenantRows json.RawMessage `json:"tenant_rows"`
+	} `json:"setting"`
+	Audit []struct {
+		Action     string  `json:"action"`
+		ActorLabel *string `json:"actor_label"`
+	} `json:"audit"`
+	Value    any      `json:"value"`
+	Warnings []string `json:"warnings"`
+}
+
+const ssBudgetPath = "/api/settings/" + settings.WriteBudgetKey
+
+// budgetOK sends a request on the write budget that has to succeed.
+func (a *ssAPI) budgetOK(key, method, query string, value any) ssAnswer {
+	a.t.Helper()
+	code, body := a.do(key, method, ssBudgetPath+query, map[string]any{"value": value})
+	var resp ssAnswer
+	if err := json.Unmarshal([]byte(body), &resp); err != nil || code != http.StatusOK {
+		a.t.Fatalf("%s %s%s: %d %s", method, ssBudgetPath, query, code, body)
+	}
+	return resp
+}
+
+func newSSAPI(t *testing.T) (*ssAPI, *tenantAPI) {
+	t.Helper()
+	resetRegistryEnv(t)
+	t.Setenv(settings.EnvDisable, "")
+	pool := testdb.SetupTestDB(t)
+	base := newTenantAPI(t, pool)
+	if created, _, err := store.BootstrapAdminKey(context.Background(), pool, ssOperatorKey, "ss-operator"); err != nil || !created {
+		t.Fatalf("bootstrap admin key: created=%v err=%v", created, err)
+	}
+	router := chi.NewRouter()
+	router.Use(Auth(pool))
+	MountSettings(router, NewSettingsHandler(pool, base.cfg))
+	router.Post("/api/manage", t43Handler(pool).HandleManage)
+	router.Get("/api/whoami", NewWhoamiHandler(pool, nil).WithConfig(base.cfg).HandleWhoami)
+	return &ssAPI{t: t, router: router}, base
+}
+
+// ssTenant is a tenant made by tenant-create: its owner's key and first scope,
+// an admin homed at <slug>:side and a member homed at <slug>:memb.
+type ssTenant struct {
+	id, home, side       string
+	owner, admin, member string
+}
+
+func (a *ssAPI) tenant(slug string) ssTenant {
+	a.t.Helper()
+	made := a.manage(ssOperatorKey, "tenant-create", map[string]any{"slug": slug, "display_name": slug})
+	tn := ssTenant{id: made["tenant"].(map[string]any)["id"].(string), home: made["scope"].(string),
+		side: slug + ":side", owner: made["owner_key"].(string)}
+	key := func(name string) (plain, id string) {
+		a.manage(tn.owner, "scope-create", map[string]any{"name": name})
+		k := a.manage(tn.owner, "api-key-create", map[string]any{"label": slug + "-" + name, "home_scope": slug + ":" + name})
+		return k["api_key"].(string), k["id"].(string)
+	}
+	var id string
+	tn.admin, id = key("side")
+	a.manage(tn.owner, "api-key-update", map[string]any{"id": id, "tenant_role": "admin"})
+	tn.member, _ = key("memb")
+	return tn
+}
+
+func TestTenantWriteBudgetRowIsNamedAndLifted(t *testing.T) {
+	a, _ := newSSAPI(t)
+	tn, other := a.tenant("ssa"), a.tenant("ssb")
+	budgets := func(when string, want, foreign int) {
+		t.Helper()
+		if o, s, m, f := a.budget(tn.owner), a.budget(tn.admin), a.budget(tn.member), a.budget(other.owner); o != want || s != want || m != want || f != foreign {
+			t.Errorf("%s: owner %d, admin %d, member %d, other tenant %d; want %d, %d, %d and %d", when, o, s, m, f, want, want, want, foreign)
+		}
+	}
+	rowsOf := func(key, query, want string) {
+		t.Helper()
+		got := a.budgetOK(key, http.MethodGet, query, nil)
+		if string(got.Setting.TenantRows) != want {
+			t.Errorf("GET%s: tenant_rows %s, want %s", query, got.Setting.TenantRows, want)
+		}
+	}
+
+	a.budgetOK(tn.admin, http.MethodPut, "", 1)
+	budgets("the admin of a side scope set 1", 1, 100)
+
+	// Named: GET, the list and the warning of the owner's own PUT.
+	rowsOf(tn.owner, "", `[{"scope":"ssa:side","value":1,"in_effect":true}]`)
+	put := a.budgetOK(tn.owner, http.MethodPut, "", 100)
+	if len(put.Warnings) != 1 || fmt.Sprint(put.Value) != "1" ||
+		!strings.Contains(put.Warnings[0], "100 is stored, 1 is in effect") || !strings.Contains(put.Warnings[0], "stricter: ssa:side = 1 ") {
+		t.Errorf("the owner's PUT of 100 answers %v %q, want the 1 in effect and the row at ssa:side", put.Value, put.Warnings)
+	}
+	both := fmt.Sprintf(`[{"scope":"%s","value":100,"in_effect":false},{"scope":"ssa:side","value":1,"in_effect":true}]`, tn.home)
+	if tn.home > "ssa:side" {
+		t.Fatalf("fixture: %s sorts behind ssa:side", tn.home)
+	}
+	rowsOf(tn.owner, "", both)
+	rowsOf(tn.admin, "", both)
+	if _, list := a.do(tn.owner, http.MethodGet, "/api/settings", nil); strings.Count(list, `"tenant_rows":`+both) != 1 {
+		t.Errorf("the list does not carry the two rows once")
+	}
+	budgets("the owner set 100 beside it", 1, 100)
+
+	// Lifted: the owner reads, overwrites and removes the row at the side
+	// scope with the key it has.
+	at := "?scope=" + tn.side
+	view := a.budgetOK(tn.owner, http.MethodGet, at, nil)
+	if len(view.Audit) != 1 || view.Audit[0].Action != "set" || view.Audit[0].ActorLabel == nil || *view.Audit[0].ActorLabel != "ssa-side" {
+		t.Errorf("the history at %s: %+v, want the admin's set", tn.side, view.Audit)
+	}
+	if up := a.budgetOK(tn.owner, http.MethodPut, at, 50); fmt.Sprint(up.Value) != "50" || len(up.Warnings) != 0 {
+		t.Errorf("the owner's PUT of 50 at %s answers %v %q", tn.side, up.Value, up.Warnings)
+	}
+	budgets("the owner set 50 at the side scope", 50, 100)
+	if del := a.budgetOK(tn.owner, http.MethodDelete, at, nil); fmt.Sprint(del.Value) != "100" {
+		t.Errorf("the DELETE at %s answers %v, want the 100 of the owner's own row", tn.side, del.Value)
+	}
+	budgets("the owner removed the row at the side scope", 100, 100)
+	if code, body := a.do(tn.owner, http.MethodDelete, ssBudgetPath+at, nil); code != http.StatusNotFound {
+		t.Errorf("a second DELETE: %d %s, want 404", code, body)
+	}
+	rowsOf(tn.owner, "", fmt.Sprintf(`[{"scope":"%s","value":100,"in_effect":true}]`, tn.home))
+
+	// A server-admin does the same from outside the tenant.
+	a.budgetOK(tn.admin, http.MethodPut, "", 3)
+	rowsOf(ssOperatorKey, "?scope="+tn.home, strings.ReplaceAll(both, `"value":1,`, `"value":3,`))
+	rowsOf(ssOperatorKey, "", "")
+	a.budgetOK(ssOperatorKey, http.MethodDelete, at, nil)
+	budgets("the server-admin removed the row", 100, 100)
+}
+
+func TestTenantWriteBudgetRowRefusals(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn, other := a.tenant("ssa"), a.tenant("ssb")
+	ctx := context.Background()
+	a.budgetOK(tn.owner, http.MethodPut, "", 100)
+	a.budgetOK(tn.admin, http.MethodPut, "", 1)
+	unchanged := func() {
+		t.Helper()
+		if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, tn.home); v != "100" {
+			t.Errorf("the owner's row is %q, want 100", v)
+		}
+		if v, _ := scopeRowValue(t, base.pool, settings.WriteBudgetKey, tn.side); v != "1" {
+			t.Errorf("the admin's row is %q, want 1", v)
+		}
+	}
+
+	// One answer for another tenant's scope, the caller's tenant's and none's:
+	// it says nothing about the scope.
+	for _, c := range []struct {
+		who, key string
+		scopes   []string
+	}{
+		{"the admin", tn.admin, []string{tn.home, "ssa:memb", other.home, "ss-none", "_global"}},
+		{"another tenant's owner", other.owner, []string{tn.home, tn.side, "ss-none", "_global"}},
+		{"the owner outside its tenant", tn.owner, []string{other.home, other.side, "ss-none", "private", "_global"}},
+		{"the server-admin at no tenant's scope", ssOperatorKey, []string{"ss-none"}},
+	} {
+		for _, scope := range c.scopes {
+			for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+				code, body := a.do(c.key, method, ssBudgetPath+"?scope="+scope, map[string]any{"value": 7})
+				if code != http.StatusForbidden || !strings.Contains(body, scopeRefusedText) || strings.Contains(body, scope) {
+					t.Errorf("%s, %s at %s: %d %s, want the one 403", c.who, method, scope, code, body)
+				}
+			}
+		}
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		for _, query := range []string{"", "?scope=" + tn.side} {
+			if code, body := a.do(tn.member, method, ssBudgetPath+query, map[string]any{"value": 7}); code != http.StatusForbidden || strings.Contains(body, "ssa:") {
+				t.Errorf("a member, %s%s: %d %s, want 403 without a scope", method, query, code, body)
+			}
+		}
+		if code, body := a.do(tn.owner, method, ssBudgetPath+"?scope="+tn.side, map[string]any{"value": 7}, HeaderReadScopes, tn.home); code != http.StatusForbidden {
+			t.Errorf("the owner narrowed, %s: %d %s, want 403", method, code, body)
+		}
+		// An empty name does not fall back to the caller's own row.
+		if code, body := a.do(tn.owner, method, ssBudgetPath+"?scope=", map[string]any{"value": 7}); code != http.StatusBadRequest {
+			t.Errorf("an empty scope, %s: %d %s, want 400", method, code, body)
+		}
+		if code, body := a.do(tn.owner, method, "/api/settings/rerank.blend_weight?scope="+tn.side, map[string]any{"value": 0.6}); code != http.StatusUnprocessableEntity {
+			t.Errorf("a key whose rows hold per scope, %s: %d %s, want 422", method, code, body)
+		}
+	}
+	unchanged()
+	if g := a.budgetOK(other.owner, http.MethodGet, "", nil); g.Setting.TenantRows != nil || fmt.Sprint(g.Setting.Value) != "100" {
+		t.Errorf("another tenant's owner sees %v and rows %s", g.Setting.Value, g.Setting.TenantRows)
+	}
+	// The admin naming its own scope is the write it makes without the name.
+	a.budgetOK(tn.admin, http.MethodPut, "?scope="+tn.side, 1)
+
+	// A key of the other tenant homed in a scope of this one (only a
+	// server-admin mints it) reads the budget in effect, and no name of a
+	// scope it does not read.
+	cross := a.manage(ssOperatorKey, "api-key-create", map[string]any{"label": "ss-cross", "home_scope": "ssa:memb"})
+	if _, err := base.pool.Exec(ctx, `UPDATE context_api_keys SET tenant_id = $2::uuid, tenant_role = 'owner' WHERE id = $1::uuid`, cross["id"], other.id); err != nil {
+		t.Fatal(err)
+	}
+	crossKey := cross["api_key"].(string)
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		code, body := a.do(crossKey, method, ssBudgetPath, map[string]any{"value": 300})
+		if code != http.StatusOK || !strings.Contains(body, `"value":1`) || strings.Contains(body, tn.side) || strings.Contains(body, tn.home) {
+			t.Errorf("a key of another tenant homed here, %s: %d %s, want the 1 in effect and no other scope", method, code, body)
+		}
+	}
+	if code, body := a.do(crossKey, http.MethodDelete, ssBudgetPath+"?scope="+tn.side, nil); code != http.StatusForbidden {
+		t.Errorf("a key of another tenant homed here removes the row at %s: %d %s", tn.side, code, body)
+	}
+	unchanged()
+
+	// A tenant whose delete has begun takes no row any more, from a
+	// server-admin either.
+	if _, err := base.pool.Exec(ctx, `UPDATE context_tenants SET status = 'offboarding' WHERE id = $1::uuid`, tn.id); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := a.do(ssOperatorKey, http.MethodPut, ssBudgetPath+"?scope="+tn.side, map[string]any{"value": 7}); code != http.StatusConflict {
+		t.Errorf("a write into a tenant being deleted: %d %s, want 409", code, body)
+	}
+	unchanged()
+}

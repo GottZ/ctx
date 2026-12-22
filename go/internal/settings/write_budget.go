@@ -24,7 +24,7 @@ const WriteBudgetKey = "query.rate_limit_write"
 // did not reach the tenant's keys with another home scope, those
 // keyset-provision creates among them. cfg, the generation built for
 // tenantScope, therefore takes the strictest of its own value and of every
-// row the tenant keeps on the key at one of its other scopes — the rule of
+// row the tenant keeps on the key at one of its scopes — the rule of
 // the two owner floors (tenant_floor.go). It lives in the generation, so every
 // reader of the budget gets it: the write surfaces, the blob budget's
 // fallback (config.Config.BlobWriteLimit), whoami.rate_limit_write.
@@ -44,26 +44,48 @@ const WriteBudgetKey = "query.rate_limit_write"
 // A write of the key at any scope drops every cached tenant generation
 // (events.SettingsWriteHandler), so the other scopes' generations follow it.
 func tenantWriteBudget(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, tenantScope string) (*config.Config, error) {
-	if Disabled() {
-		return cfg, nil
-	}
-	rows, err := store.TenantSettingRows(ctx, pool, WriteBudgetKey, tenantScope)
+	rows, err := TenantWriteBudgetRows(ctx, pool, tenantScope)
 	if err != nil {
 		return nil, err
 	}
 	limit := cfg.Query.RateLimitWrite
+	for _, row := range rows {
+		limit = config.StricterWriteLimit(limit, row.Limit)
+	}
+	if limit == cfg.Query.RateLimitWrite {
+		return cfg, nil
+	}
+	return cfg.WithWriteLimit(limit), nil
+}
+
+// WriteBudgetRow is a row on WriteBudgetKey: its scope and the limit it sets.
+type WriteBudgetRow struct {
+	Scope string
+	Limit int
+}
+
+// TenantWriteBudgetRows are the rows tenantWriteBudget counts for scope: those
+// on WriteBudgetKey at the scopes of the tenant that owns scope, the one at
+// scope included, in scope order. The settings API names them to the tenant's
+// owner and admins, who could not tell otherwise which one holds.
+func TenantWriteBudgetRows(ctx context.Context, pool *pgxpool.Pool, scope string) ([]WriteBudgetRow, error) {
+	if Disabled() {
+		return nil, nil
+	}
+	rows, err := store.TenantSettingRows(ctx, pool, WriteBudgetKey, scope)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WriteBudgetRow, 0, len(rows))
 	for _, row := range rows {
 		n, err := writeLimitOf(row)
 		if err != nil {
 			slog.Warn("settings: a tenant's write budget row is not read", "key", WriteBudgetKey, "scope", row.Scope, "error", err)
 			continue
 		}
-		limit = config.StricterWriteLimit(limit, n)
+		out = append(out, WriteBudgetRow{Scope: row.Scope, Limit: n})
 	}
-	if limit == cfg.Query.RateLimitWrite {
-		return cfg, nil
-	}
-	return cfg.WithWriteLimit(limit), nil
+	return out, nil
 }
 
 // writeLimitOf is the limit a row on WriteBudgetKey sets. The error names no
