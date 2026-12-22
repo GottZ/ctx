@@ -63,8 +63,11 @@ def _written(api, home):
 # :func:`test_red_an_anchored_list_costs_hermes_writer_the_square_of_its_length`)
 GAPS = [("tag lines", "loaded", 24_000), ("base 60", "loaded", 16_000), ("base 60 with the tag that is none", "loaded", 16_000),
         ("base 60 in a block with its tag", "loaded", 16_000), ("keys of one hash", "loaded", 32_000),
-        ("merge keys", "written", 1_500), ("folded lines", "written", 10_000), ("open references", "viewed", 500),
-        ("a text an alias repeats", "viewed", 24_000)]
+        ("merge keys", "written", 1_200), ("folded lines", "written", 10_000), ("open references", "viewed", 500),
+        ("a text an alias repeats", "viewed", 16_000)]
+# Twice what a reader takes whose time grows with the length: a gap is shown, not told from a linear reader on a busy host
+# (one can measure as much there). That the look's readers are linear is held to ``text_cost.LINE``.
+GAP = 2 * text_cost.FACTOR
 
 
 @pytest.mark.parametrize("form, reader, length", GAPS, ids=[gap[0] for gap in GAPS])
@@ -77,10 +80,10 @@ def test_red_a_costly_document_costs_hermes_more_than_its_length_and_the_look_na
     grew = 0.0
     for _ in range(3):                                 # ``growth`` keeps the least it measures: a busy host hides a gap
         grew = max(grew, text_cost.growth(read, make, length=length))
-        if grew > text_cost.LINE:
+        if grew > GAP:
             break
     hermes.write_report(f"yaml-cost-{form.replace(' ', '-')}", {"length": length, "factor": text_cost.FACTOR, "grew": grew})
-    assert grew > text_cost.LINE, f"{form} grew {grew:.0f} times over {text_cost.FACTOR} times the length: no gap here"
+    assert grew > GAP, f"{form} grew {grew:.0f} times over {text_cost.FACTOR} times the length: no gap here"
     named = api._yaml_shape(make(length * text_cost.FACTOR))
     assert named is not None
     assert named == getattr(api, what)
