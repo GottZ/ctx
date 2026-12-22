@@ -26,8 +26,7 @@ package handler
 //	    still sees foreign requests waiting in a saturated engine's queue,
 //	    where the scheduler gauge reads running = HeldWeight.
 //	(b) per hour: the engine's model-endpoint RESPONSE counter delta against
-//	    the LLM-usage rollup's duration_n of every backend row on that origin
-//	    (ctx's own logged calls) ⇒ suspected_hourly beyond
+//	    ctx's own logged calls to that origin ⇒ suspected_hourly beyond
 //	    max(status.foreign_load_hourly_min_abs, ratio × ctx requests). Both
 //	    sides count a call when it ENDS (ctx inserts its row after the call),
 //	    so calls in flight across the hour boundary land in the same hour on
@@ -54,7 +53,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +64,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -90,7 +89,7 @@ type foreignLoadProfile struct {
 	responses string
 	// endpointLabel names the endpoint label of active and responses; only
 	// modelEndpoints count — /health, /metrics (this probe's own GET) and the
-	// info routes never reach the model and are not in the rollup either.
+	// info routes never reach the model and are not in ctx's log either.
 	// Unknown endpoints are ignored, never counted. Empty: the families carry
 	// no endpoint dimension because they count model requests only, and
 	// every label set counts.
@@ -167,8 +166,7 @@ type foreignLoadRow struct {
 	// key for the same engine.
 	Target string `json:"target"`
 	Probe  string `json:"probe"`
-	// Backends names every backend row on this origin: the rows whose rollup
-	// lines form ctx's side of the hourly comparison.
+	// Backends names every backend row on this origin, any scope, any state.
 	Backends []string `json:"backends"`
 	// Running is the scheduler gauge, Active the in-flight HTTP requests on
 	// the model endpoints (null when the engine does not expose them); the
@@ -188,8 +186,12 @@ type foreignLoadRow struct {
 	Suspected bool       `json:"suspected"`
 	Since     *time.Time `json:"since"`
 	// SuspectedHourly is the verdict of the last evaluated hour (Hourly).
+	// HourlyCurrent says that this hour is the newest one that could have a
+	// verdict when the last round landed (foreignLoadState.hourlyCurrent);
+	// false: a newer hour has none, or no hour has one.
 	SuspectedHourly bool             `json:"suspected_hourly"`
 	Hourly          *foreignLoadHour `json:"hourly"`
+	HourlyCurrent   bool             `json:"hourly_current"`
 	// ProbeError is the failure class of the last round ("timeout",
 	// "unreachable", "http status 401", "metric family absent: …",
 	// "api_key_ref unresolved", "probe kinds differ on this origin", …) — a
@@ -212,12 +214,8 @@ type foreignLoadTarget struct {
 	origin string
 	kind   string
 	// names: every backend row name on this origin, any scope, any state.
-	names []string
-	// rollupKeys: the rollup backend_name values of those rows — the row name
-	// and, for rows a writer logged with backend_name NULL, the raw base_url
-	// (the rollup keys on COALESCE(backend_name, host)).
-	rollupKeys []string
-	bearer     string
+	names  []string
+	bearer string
 	// unresolvedRef: the marked row names an api_key_ref whose secret did not
 	// resolve at the last pool reload — probing without it would only earn a
 	// 401 that hides the real cause.
@@ -270,13 +268,11 @@ func foreignLoadTargets(rows []backends.Backend, disabledBy map[string]string) [
 		origin, err := dispatch.NormalizeOrigin(rows[i].Host)
 		if t := byOrigin[origin]; err == nil && t != nil {
 			t.names = append(t.names, rows[i].Name)
-			t.rollupKeys = append(t.rollupKeys, rows[i].Name, rows[i].Host)
 		}
 	}
 	out := make([]foreignLoadTarget, 0, len(byOrigin))
 	for _, t := range byOrigin {
 		t.names = sortedUnique(t.names)
-		t.rollupKeys = sortedUnique(t.rollupKeys)
 		out = append(out, *t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].origin < out[j].origin })
@@ -303,9 +299,9 @@ type foreignLoadSettings struct {
 	minRatio   float64
 	// grace is derived, not configured: how late the first sample of an hour
 	// may come and still stand for the hour boundary, and how long after the
-	// boundary the hourly rollup read waits. The wait is for llmlog inserts
-	// whose transaction began before the boundary (created_at = transaction
-	// start) and commits after it. The ticker wakes ON every boundary
+	// boundary the read of ctx's logged calls waits. The wait is for llmlog
+	// inserts whose transaction began before the boundary (created_at =
+	// transaction start) and commits after it. The ticker wakes ON every boundary
 	// (foreignLoadWait), so the boundary round normally lands within one GET
 	// of it; when that kick is a no-op because a round is still in flight,
 	// the next regular round starts within one interval and lands within one
@@ -392,33 +388,26 @@ type foreignLoadState struct {
 	pending         *foreignLoadHour // an hour whose engine delta is known, ctx side still to read
 	hourly          *foreignLoadHour
 	suspectedHourly bool
-	hourlyReadFail  bool // the last due rollup read failed (WARN once, not per round)
-	// gen is the state's history generation (#732): a fresh state takes a
-	// new one, and so does the state when a row leaves the origin
-	// (syncLocked; the hour stays, read with markKeys). A round takes the
-	// generation with its targets (the sync of its tick stamps them), a due
-	// rollup read from the state when the round starts (dueHours); either
-	// writes only into it (round): a sample or a read failure from before
-	// the history started over, or from before a row left, is not the
+	hourlyReadFail  bool // the last due read of ctx's calls failed (WARN once, not per round)
+	// grace is the foreignLoadSettings.grace of the round probedAt is from.
+	grace time.Duration
+	// gen is the state's history generation (#732): every fresh state takes a
+	// new one. A round takes the generation with its targets (the sync of its
+	// tick stamps them), a due read of ctx's calls from the state when the
+	// round starts (dueHours); either writes only into it (round): a sample
+	// or a read failure from before the history started over is not the
 	// state's.
 	gen uint64
-	// markKeys are the rollup keys of every row the origin had since the
-	// mark was taken: the target's keys then, and every key a later sync
-	// saw. A row that leaves within the hour keeps its keys here (#732).
-	markKeys []string
-	// pendingKeys are the keys the pending hour is read with: the markKeys
-	// of its hour, fixed when the next boundary sample made it pending.
-	pendingKeys []string
 }
 
 // foreignLoadDetector holds the per-origin state, the published rows and the
 // single-flight flag of the async probe round.
 type foreignLoadDetector struct {
 	dispatch DispatchSource
-	// hourlySum reads ctx's own logged calls of one hour from the rollup; nil
+	// hourlyCalls counts ctx's own logged calls of one hour per origin; nil
 	// (no pool) ⇒ the hourly comparison never runs.
-	hourlySum func(ctx context.Context, hour time.Time, rollupKeys []string) (int64, error)
-	now       func() time.Time
+	hourlyCalls func(ctx context.Context, hour time.Time) (map[string]int64, error)
+	now         func() time.Time
 	// after is the ticker's sleep (RunForeignLoad): time.After in production,
 	// a stepped channel in the ticker gates.
 	after  func(time.Duration) <-chan time.Time
@@ -435,8 +424,8 @@ type foreignLoadDetector struct {
 func newForeignLoadDetector(pool *pgxpool.Pool, src DispatchSource) *foreignLoadDetector {
 	d := &foreignLoadDetector{dispatch: src, now: time.Now, after: time.After, states: map[string]*foreignLoadState{}}
 	if pool != nil {
-		d.hourlySum = func(ctx context.Context, hour time.Time, keys []string) (int64, error) {
-			return queryForeignLoadHourly(ctx, pool, hour, keys)
+		d.hourlyCalls = func(ctx context.Context, hour time.Time) (map[string]int64, error) {
+			return queryCallsByOrigin(ctx, pool, hour)
 		}
 	}
 	return d
@@ -540,19 +529,8 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 			st = &foreignLoadState{target: *t, gen: d.newGenLocked()}
 			d.states[t.origin] = st
 		default:
-			if !coversKeys(t.rollupKeys, st.target.rollupKeys) {
-				// A row left the origin (renamed, moved, deleted). Its calls
-				// of the hour so far stay in the rollup under its keys, so the
-				// hour boundary sample and a pending hour stay: the hour is
-				// read with every key the origin had since its boundary sample
-				// (markKeys, pendingKeys; #732 point 8). A round in flight
-				// from before still belongs to the old generation and writes
-				// nothing: its sample may have been taken before the row's
-				// last calls, which would then count in an hour whose keys
-				// start without the row. A row that joins keeps it.
-				st.gen = d.newGenLocked()
-			}
-			st.markKeys = unionKeys(st.markKeys, t.rollupKeys)
+			// The same engine: rows that join or leave the origin change
+			// neither its counters nor what ctx logged for the origin.
 			st.target = *t
 		}
 		t.gen = st.gen
@@ -586,33 +564,24 @@ func (s *foreignLoadState) retire(kind string, log *slog.Logger) {
 	}
 }
 
-// unionKeys is the sorted union of two sorted key lists, a new slice.
-func unionKeys(a, b []string) []string {
-	return sortedUnique(append(slices.Clone(a), b...))
-}
-
-// coversKeys reports whether every key of old is in keys: no row left the
-// origin's rollup keys (rows that join only add keys — they had no calls on
-// the origin before).
-func coversKeys(keys, old []string) bool {
-	for _, k := range old {
-		if !slices.Contains(keys, k) {
-			return false
-		}
-	}
-	return true
-}
-
 // round is one probe pass over every target: the dispatcher's held view
 // before and after, and in between — all in parallel — the GETs and the
-// hourly rollup reads that are due; then one state update under the lock.
+// reads of ctx's logged calls that are due, one per hour for every target
+// that waits for it; then one state update under the lock.
 // A round whose ctx ended meanwhile (shutdown) records nothing: its GETs and
 // reads were cut off, not answered, and a stop is no engine failure to WARN
 // about or to break a hysteresis streak with.
 func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTarget, set foreignLoadSettings) {
 	now := d.now()
 	due := d.dueHours(now, set)
-	reads := make([]foreignLoadRead, len(due))
+	type hourRead struct {
+		calls map[string]int64
+		err   error
+	}
+	reads := map[time.Time]*hourRead{}
+	for _, r := range due {
+		reads[r.hour] = &hourRead{}
+	}
 
 	before, wired := d.heldView()
 	probes := make([]foreignLoadProbe, len(targets))
@@ -624,15 +593,12 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 			probes[i] = fetchForeignLoad(ctx, targets[i], set.timeout)
 		}(i)
 	}
-	for i := range due {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+	for hour, read := range reads {
+		wg.Go(func() {
 			qctx, cancel := context.WithTimeout(ctx, set.timeout)
 			defer cancel()
-			reads[i] = due[i]
-			reads[i].n, reads[i].err = d.hourlySum(qctx, due[i].hour, due[i].keys)
-		}(i)
+			read.calls, read.err = d.hourlyCalls(qctx, hour)
+		})
 	}
 	wg.Wait()
 	if ctx.Err() != nil {
@@ -643,25 +609,22 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	log := d.log()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, r := range reads {
+	for _, r := range due {
 		// A read of a state whose generation moved on while it ran is not
 		// the state's: after a kind change it is for an hour the fresh state
-		// does not hold, and its outcome, a failure too, would mark it. After
-		// a row left, the hour is still pending with the same keys, and the
-		// next round reads it again.
+		// does not hold, and its outcome, a failure too, would mark it.
 		if st := d.states[r.origin]; st != nil && st.gen == r.gen {
+			r.n, r.err = reads[r.hour].calls[r.origin], reads[r.hour].err
 			st.settleRead(r, set, log)
 		}
 	}
 	for i, t := range targets {
 		st := d.states[t.origin]
 		if st == nil || st.gen != t.gen {
-			// Unmarked while the round ran, marked with another kind (the
-			// body was read with the vocabulary the target no longer has),
-			// or a row left the origin (the sample may have been taken
-			// before the row's last calls, which would count in an hour whose
-			// keys start without the row): the state's generation moved on
-			// after the round took its targets.
+			// Unmarked while the round ran, or marked with another kind (the
+			// body was read with the vocabulary the target no longer has):
+			// the state's generation moved on after the round took its
+			// targets.
 			continue
 		}
 		held, weight, known := mergeHeld(before, after, wired, t.origin)
@@ -670,12 +633,12 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	d.publishLocked()
 }
 
-// foreignLoadRead is one due hourly rollup read and its outcome; gen is the
-// history generation of the state it was taken from.
+// foreignLoadRead is one target's due hour and the outcome of its read: n are
+// ctx's calls to the origin in it; gen is the history generation of the state
+// it was taken from.
 type foreignLoadRead struct {
 	origin string
 	hour   time.Time
-	keys   []string
 	gen    uint64
 	n      int64
 	err    error
@@ -686,7 +649,7 @@ type foreignLoadRead struct {
 // after this list is taken), so a read never happens in the round that
 // sampled the boundary.
 func (d *foreignLoadDetector) dueHours(now time.Time, set foreignLoadSettings) []foreignLoadRead {
-	if d.hourlySum == nil {
+	if d.hourlyCalls == nil {
 		return nil
 	}
 	d.mu.Lock()
@@ -694,26 +657,26 @@ func (d *foreignLoadDetector) dueHours(now time.Time, set foreignLoadSettings) [
 	var due []foreignLoadRead
 	for origin, st := range d.states {
 		if p := st.pending; p != nil && now.Sub(p.Hour.Add(time.Hour)) >= set.grace {
-			due = append(due, foreignLoadRead{origin: origin, hour: p.Hour, keys: st.pendingKeys, gen: st.gen})
+			due = append(due, foreignLoadRead{origin: origin, hour: p.Hour, gen: st.gen})
 		}
 	}
 	return due
 }
 
-// settleRead folds one hourly rollup read into the state: a failure keeps
+// settleRead folds one read of ctx's calls into the state: a failure keeps
 // the hour pending for the next round (the next boundary replaces it) and
 // WARNs on the state change only — a database that stays down must not log
 // once per round.
 func (s *foreignLoadState) settleRead(r foreignLoadRead, set foreignLoadSettings, log *slog.Logger) {
 	if r.err != nil {
 		if !s.hourlyReadFail {
-			log.Warn("status: foreign load hourly rollup read failed", "target", r.origin, "hour", r.hour, "error", r.err)
+			log.Warn("status: foreign load hourly read failed", "target", r.origin, "hour", r.hour, "error", r.err)
 		}
 		s.hourlyReadFail = true
 		return
 	}
 	if s.hourlyReadFail {
-		log.Info("status: foreign load hourly rollup read recovered", "target", r.origin)
+		log.Info("status: foreign load hourly read recovered", "target", r.origin)
 		s.hourlyReadFail = false
 	}
 	s.settleHour(r.hour, r.n, set, log)
@@ -759,7 +722,7 @@ func mergeHeld(before, after dispatch.Snapshot, wired bool, origin string) (held
 // observe folds one probe round into the state.
 func (s *foreignLoadState) observe(now time.Time, p foreignLoadProbe, held, heldWeight int, heldKnown bool, set foreignLoadSettings, log *slog.Logger) {
 	stamp := now
-	s.probedAt = &stamp
+	s.probedAt, s.grace = &stamp, set.grace
 	if p.errText != "" {
 		if s.probeErr == "" {
 			log.Warn("status: foreign load probe failed", "target", s.target.origin, "error", p.errText, "cause", p.cause)
@@ -839,11 +802,9 @@ func optionalGauge(p *int64) any {
 // observeHour records the response-counter sample that stands for the current hour's
 // start boundary: the first successful reading of the hour, if it came within
 // grace of the boundary. When the previous hour's start sample exists too,
-// that hour's engine delta is known and the hour is pending until the rollup
-// side is read (dueHours, settleRead) with the keys the origin had during it
-// (markKeys). A counter that went backwards is an engine restart: that hour
-// is not comparable and is skipped. The new hour's keys start with the
-// target's.
+// that hour's engine delta is known and the hour is pending until ctx's side
+// is read (dueHours, settleRead). A counter that went backwards is an engine
+// restart: that hour is not comparable and is skipped.
 func (s *foreignLoadState) observeHour(now time.Time, responses int64, set foreignLoadSettings) {
 	hour := now.UTC().Truncate(time.Hour)
 	if s.mark.ok && !s.mark.hour.Before(hour) {
@@ -854,26 +815,24 @@ func (s *foreignLoadState) observeHour(now time.Time, responses int64, set forei
 	}
 	if prev := hour.Add(-time.Hour); s.mark.ok && s.mark.hour.Equal(prev) && responses >= s.mark.responses {
 		s.pending = &foreignLoadHour{Hour: prev, EngineRequests: responses - s.mark.responses}
-		s.pendingKeys = s.markKeys
 	}
 	s.mark = foreignLoadMark{hour: hour, responses: responses, ok: true}
-	s.markKeys = slices.Clone(s.target.rollupKeys)
 }
 
-// settleHour is check (b) for the pending hour: ctxRequests is the rollup's
-// duration_n over the origin's rows, the engine side its response delta. It
-// settles only the hour the rollup read was for: when the pending hour moved
-// on meanwhile (a newer boundary replaced it), the read is discarded and the
-// newer hour stays pending for its own read — never one hour's engine delta
-// against another hour's rollup. Only an engine EXCESS counts — a deficit
-// means ctx logged attempts the engine never counted (refused before the
-// HTTP layer), not foreign load.
+// settleHour is check (b) for the pending hour: ctxRequests are ctx's logged
+// calls to the origin, the engine side its response delta. It settles only the
+// hour the read was for: when the pending hour moved on meanwhile (a newer
+// boundary replaced it), the read is discarded and the newer hour stays
+// pending for its own read — never one hour's engine delta against another
+// hour's calls. Only an engine EXCESS counts — a deficit means ctx logged
+// attempts the engine never counted (refused before the HTTP layer), not
+// foreign load.
 func (s *foreignLoadState) settleHour(hour time.Time, ctxRequests int64, set foreignLoadSettings, log *slog.Logger) {
 	p := s.pending
 	if p == nil || !p.Hour.Equal(hour) {
 		return
 	}
-	s.pending, s.pendingKeys = nil, nil
+	s.pending = nil
 	tolerance := math.Max(float64(set.minAbs), set.minRatio*float64(ctxRequests))
 	excess := p.EngineRequests - ctxRequests
 	suspected := float64(excess) > tolerance
@@ -887,6 +846,25 @@ func (s *foreignLoadState) settleHour(hour time.Time, ctxRequests int64, set for
 			"ctx_requests", ctxRequests, "tolerance", tolerance)
 	}
 	s.suspectedHourly = suspected
+}
+
+// hourlyCurrent reports whether the last evaluated hour is the newest one
+// that could have a verdict when the last round landed. That is the hour
+// before the round's own; up to one grace after the boundary, while the read
+// of ctx's side is not due (dueHours), it is the hour before that one. A
+// round later than that has read the hour before its own if there was
+// anything to compare. An older hour therefore says that the newer one has no
+// verdict: the read fails, or the hour could not be compared (observeHour).
+func (s *foreignLoadState) hourlyCurrent() bool {
+	if s.hourly == nil || s.probedAt == nil {
+		return false
+	}
+	boundary := s.probedAt.UTC().Truncate(time.Hour)
+	newest := boundary.Add(-time.Hour)
+	if s.probedAt.Sub(boundary) <= s.grace {
+		newest = newest.Add(-time.Hour)
+	}
+	return !s.hourly.Hour.Before(newest)
 }
 
 // publishLocked swaps in a fresh row slice; a published slice is never
@@ -904,7 +882,7 @@ func (d *foreignLoadDetector) publishLocked() {
 			Target: origin, Probe: st.target.kind, Backends: append([]string{}, st.target.names...),
 			Running: st.running, Active: st.active, Held: st.held, HeldWeight: st.heldWeight, Delta: st.delta,
 			Suspected: st.suspected, Since: st.since,
-			SuspectedHourly: st.suspectedHourly, ProbedAt: st.probedAt,
+			SuspectedHourly: st.suspectedHourly, HourlyCurrent: st.hourlyCurrent(), ProbedAt: st.probedAt,
 		}
 		if st.hourly != nil {
 			h := *st.hourly
@@ -1155,20 +1133,33 @@ func unquoteLabelValue(b []byte) (string, int, bool) {
 	return "", 0, false
 }
 
-// queryForeignLoadHourly is ctx's side of the hourly comparison: the rollup's
-// duration_n — one per wire call that reached a backend (K9 rejection rows
-// carry no duration and are excluded) — of one hour bucket over the origin's
-// backend_name values. The rollup stores those cut to 100 characters
-// (migration 159), so the keys are cut the same way IN SQL — one definition of
-// the cut, Postgres' own left(). One bucket over idx_llm_usage_bucket (or the
-// unique index, also bucket_start-led): a handful of rows per hour, not a scan.
-func queryForeignLoadHourly(ctx context.Context, pool *pgxpool.Pool, hour time.Time, rollupKeys []string) (int64, error) {
+// queryCallsByOrigin is ctx's side of the hourly comparison: the wire calls
+// ctx logged in one hour — a K9 rejection row carries no duration and is none
+// — per normalized origin of the base_url they went to (context_llm_log.host).
+// The log and not the hourly usage rollup, whose backend_name is a row's name:
+// names are unique per scope only, and a row keeps its name when it moves to
+// another base_url, so a name does not say which engine a call reached (#732).
+// It reads one hour of the log, by created_at, once for every probed origin
+// together.
+func queryCallsByOrigin(ctx context.Context, pool *pgxpool.Pool, hour time.Time) (map[string]int64, error) {
+	rows, err := pool.Query(ctx, `
+		SELECT host, count(*)
+		  FROM context_llm_log
+		 WHERE created_at >= $1 AND created_at < $2
+		   AND duration_ms IS NOT NULL
+		 GROUP BY host`, hour, hour.Add(time.Hour))
+	if err != nil {
+		return nil, err
+	}
+	calls := map[string]int64{}
+	var host string
 	var n int64
-	err := pool.QueryRow(ctx, `
-		SELECT COALESCE(sum(duration_n), 0)::bigint
-		  FROM context_llm_usage_hourly
-		 WHERE bucket_start = $1
-		   AND backend_name IN (SELECT left(k, 100) FROM unnest($2::text[]) AS k)`,
-		hour, rollupKeys).Scan(&n)
-	return n, err
+	_, err = pgx.ForEachRow(rows, []any{&host, &n}, func() error {
+		// A row without a backend (no attempt was served) names no host.
+		if origin, err := dispatch.NormalizeOrigin(host); err == nil {
+			calls[origin] += n
+		}
+		return nil
+	})
+	return calls, err
 }

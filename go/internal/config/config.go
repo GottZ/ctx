@@ -1952,7 +1952,7 @@ type StatusConfig struct {
 	// (V37), or no hour is ever read. The default is the events.tick_interval
 	// default, the cadence the 2-round hysteresis default was set for.
 	ForeignLoadInterval time.Duration `key:"status.foreign_load_interval" env:"CTX_STATUS_FOREIGN_LOAD_INTERVAL" default:"5" mut:"hot" tenancy:"global-only"`
-	// ForeignLoadTimeout bounds one /metrics GET (and the hourly rollup read).
+	// ForeignLoadTimeout bounds one /metrics GET (and the hourly read of the log).
 	// The pull runs off the status path, so the timeout bounds how long a hung
 	// engine keeps the probe round busy, never a status read. Must be >= 1 s
 	// (V37): 0 would fail every probe on the spot.

@@ -223,7 +223,7 @@ func classify(err error, providerClass string) ErrClass {
 	}
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
-		if providerClass == ProviderOpenRouter && isNoProvidersBody(se.Body) {
+		if providerClass == ProviderOpenRouter && isNoProvidersBody(se.ErrorText()) {
 			return ClassNoProviders
 		}
 		// A ctx peer's error code wins over the status, with the same
