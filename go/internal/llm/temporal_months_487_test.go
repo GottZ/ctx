@@ -36,6 +36,8 @@ func TestRules_ABareMonthByTheTenseOfItsClause(t *testing.T) {
 		"Was hat Frau Mai im Mai präsentiert?":            past("5"),
 		"Was haben wir im Dezember released?":             "2025-12-01..2025-12-31/range",
 		"What did we ship in August and September?":       "2026-08-01..2026-08-31/range 2026-09-01..2026-09-30/range",
+		"In January, what will we migrate?":               "2027-01-01..2027-01-31/range",
+		"Im Januar, was steht da an?":                     "2027-01-01..2027-01-31/range",
 		"What will we migrate in January?":                "2027-01-01..2027-01-31/range",
 		"Was steht im Oktober an?":                        "2027-10-01..2027-10-31/range",
 		"Was wird im Oktober fällig und was war im März?": "2027-10-01..2027-10-31/range " + past("3"),
@@ -54,6 +56,14 @@ func TestRules_ABareMonthByTheTenseOfItsClause(t *testing.T) {
 		"im März":                                past("3"),
 		"Zeig mir alle Releases vom November":    "2026-11-01..2026-11-30/range",
 		"Can you show me the incidents in June?": past("6"),
+		// a relative clause and an embedded question
+		"Ist der Fehler, der im Mai auftrat, behoben?": past("5"),
+		"Wo ist der Vertrag, der im März endet?":       "2027-03-01..2027-03-31/range",
+		"Can you tell me who broke the build in May?":  past("5"),
+		"Was habe ich im Mai bei Reichelt bestellt?":   past("5"),
+		"Wann fliege ich im Mai nach Rom?":             "2027-05-01..2027-05-31/range",
+		"What needs to be paid in January?":            "2027-01-01..2027-01-31/range",
+		"Notizen im Mai zu Postgres":                   past("5"),
 	})
 }
 
@@ -87,7 +97,15 @@ func TestRules_TheRunningMonthAndTheTurnOfTheYear(t *testing.T) {
 	// Asked in November: the two months of the year's end lie in two years,
 	// and what is arranged for December is as likely the one right ahead.
 	check517(t, now517, want517{
-		"Was haben wir im November und Dezember getan?":   "nil",
+		"Was haben wir im November und Dezember getan?":    "nil",
+		"Was haben wir im November und im Dezember getan?": "nil",
+		"Did I cancel my appointment in December?":         "nil",
+		// So is October, just over, for a present and a future that leave it
+		// open, and not for a plan.
+		"Welche Belege fehlen im Oktober noch?":           "nil",
+		"I need to find incidents in October":             "nil",
+		"Welche Server werden im Oktober erwähnt?":        "nil",
+		"Was ist im Oktober geplant?":                     "2027-10-01..2027-10-31/range",
 		"Who signed up for the party in December?":        "nil",
 		"Hat der Kunde den Termin im Dezember bestätigt?": "nil",
 		"What went wrong in December?":                    "2025-12-01..2025-12-31/range",
@@ -113,13 +131,15 @@ func TestRules_AMonthNamedAnotherWayIsLeftAlone(t *testing.T) {
 		"Which outages were not in March?", "Was passiert immer im Dezember?", "Was machen wir normalerweise im Dezember?",
 		"May I restart the daemon?", "The state the job is in may change, how do I lock it?", "soldiers in march formation",
 		"What is in April Jones's review?", "Wer war in April verliebt?", "Was sagt Frau März zum Vertrag?", "Was steht im Mai-Release?",
-		"Wo ist der Block „Ausfälle im Juni“?", "Which block is titled 'Incidents in June'?", "Who played in March of the Penguins?",
+		"Wer hat den Film Im August in Osage County gesehen?", "Wo ist der Block „Ausfälle im Juni“?", "Which block is titled 'Incidents in June'?", "Who played in March of the Penguins?",
 		// a month that may belong to a noun
 		"Wird der im März gemeldete Fehler behoben?", "Will the outage in March be investigated?", "Wo ist das Protokoll vom Meeting im März?",
-		"I need the notes from the meeting in April", "What can we learn from the outage in March?", "Was sagen Notizen im März über Postgres?",
+		"I need the notes from the meeting in April", "What can we learn from the outage in March?", "Was sagen Notizen im März über Postgres?", "Was kostet Strom im März?",
 		"Is the outage in March documented?",
 		// a direction the form does not tell
-		"Why is latency high in March?", "What's new in March?", "Welche Blöcke gibt es im Mai?", "What could have broken in March?",
+		"Why is latency high in March?", "Warum fällt im März ständig der Tunnel aus?", "Haben wir im August etwas zu Rerank?",
+		"Was sollte ich im Januar erledigen?", "What did Anna say she would do in January?", "Wer hat beschlossen, im Januar umzuziehen?",
+		"What's new in March?", "Welche Blöcke gibt es im Mai?", "What could have broken in March?",
 		"Schedule the upgrade in March", "Endet der Vertrag im März?", "Wer hat beschlossen, im Januar zu migrieren?",
 		"Who decided to migrate in March?", "Did Tom say he will come in February?", "Haben wir im März ein Release geplant?",
 		"Welcher Server starb im März?", "Who quit in March?", "Was strichen wir im März?", "Wie ist der Stand im Dezember?", "Termine im Januar",
@@ -174,7 +194,7 @@ func TestQuotedWords(t *testing.T) {
 
 // TestRules_AMonthInAQuestionLowercasingLengthens: the offsets of the words
 // are those of the lowercased question, also where lowercasing changes its
-// length.
+// length; the last two questions only must not panic.
 func TestRules_AMonthInAQuestionLowercasingLengthens(t *testing.T) {
 	for _, q := range []string{"İİİ Was war im März?", "ȺȺȺ „im Juni“ Was war im März", "İ im", "im März-İ"} {
 		r := NormalizeTemporalRules(q, now517)
@@ -187,8 +207,9 @@ func TestRules_AMonthInAQuestionLowercasingLengthens(t *testing.T) {
 // TestRules_HoldoutOfBareMonths is the gate of the holdout of the bare month
 // (testdata/temporal_months_487): questions written with their expectations
 // and hashed before the rule existed, every question of the earlier corpora
-// that names a month and that no rule answered, and the questions of a fresh
-// reviewer (r1-blind written before the change was read, r1-targeted after).
+// that names a month and that no rule answered, and the questions of two fresh
+// reviewers (r1-blind and r2-blind written before the change was read,
+// r1-targeted and r2-targeted after).
 // No question right at 8d9bbe5c may be wrong now, and each file keeps its
 // number of right ones. A question the rule does not read where it should is a
 // question left to the LLM fallback, as before; one it reads wrong moves the
@@ -198,6 +219,7 @@ func TestRules_HoldoutOfBareMonths(t *testing.T) {
 		"a-de-past": 27, "b-de-ahead": 20, "c-en-past": 22, "d-en-ahead": 15, "e-verbless": 21, "f-direction": 20,
 		"g-running-and-turn": 19, "h-two-months": 17, "i-no-month": 30, "j-not-bare": 27, "k-noun-in-the-present": 16,
 		"l-requests": 15, "m-other-prepositions": 13, "z-earlier-corpora": 283, "r1-blind": 342, "r1-targeted": 188,
+		"r2-blind": 321, "r2-targeted": 57,
 	})
 	files, err := filepath.Glob("testdata/temporal_months_487/*.tsv")
 	if err != nil {
@@ -230,9 +252,10 @@ func TestRules_CostIsLinearInTheBareMonths(t *testing.T) {
 	shapes := []costShape{}
 	for name, unit := range map[string]string{
 		"months": "im März und ", "clauses": "was war im März, ", "sentences": "Was war im März? ", "present": "was gilt im März, ",
-		"noun-phrases": "the outage in March of the server ", "homographs": "it may march in may on ", "compounds": "im Mai-Release ",
+		"future": "will the outage in June ", "future-there": "will there be the outage in June ", "wird": "wird der Umzug im Juni ",
+		"noun-phrases": "the outage in June about us ", "homographs": "Jobs in June may have ", "compounds": "im Mai-Release ",
 		"quotes": "„im März“ 'in June' ", "edges": "seit dem Umbau ", "infinitives": "beschlossen, im Januar zu migrieren, ",
-		"commas": "im Mai, Juni, Juli, ",
+		"commas": "im Mai, Juni, Juli, ", "relative": "der Fehler, der im Mai auftrat, ",
 	} {
 		shapes = append(shapes, costShape{name, func(n int) string { return wholeUnits(unit, n) + "im Mai" }})
 	}

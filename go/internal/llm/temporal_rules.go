@@ -554,7 +554,8 @@ func (c *clauseWords) embeddedClauses(s, e int) {
 		case englishRelativeOpeners[w]:
 			relative = i
 		case relative >= 0 && i >= relative+3 && englishMainAux[w] && !englishSubjects[c.words[i-1]] &&
-			(w != "be" || c.words[i-1] != "to" && !englishMainAux[c.words[i-1]] && !englishPerfectAux[c.words[i-1]]):
+			(w != "be" || c.words[i-1] != "to" && !englishMainAux[c.words[i-1]] && !englishPerfectAux[c.words[i-1]]) &&
+			(w != "may" || c.words[i-1] != "in"): // "who broke the build in May" (issue #487)
 			// The auxiliary of the main clause behind a relative clause
 			// without a comma ends it: "Which PRs that we merged on Monday
 			// will ship on Friday?" (issue #532).
@@ -5814,8 +5815,8 @@ var (
 	// monthEdges are the words behind which a phrase with a month names an
 	// edge ("seit dem Umbau im März"), until a verb ends the phrase ("Nach
 	// welchen Kriterien haben wir im März …"); those of monthEdgeClauses, and
-	// those of monthEdges before a subject, open a clause that is one ("bevor
-	// wir im März …", "the switch in June").
+	// those of monthEdges before a subject, open one no verb ends ("bevor wir im
+	// März …", "after the outage in June").
 	monthEdges       = toWordSet("seit", "bis", "ab", "vor", "nach")
 	monthEdgeClauses = toWordSet("since", "until", "till", "after", "before", "following", "prior", "bevor", "nachdem", "seitdem",
 		"infolge", "anschluss", "abgesehen")
@@ -5830,13 +5831,14 @@ var (
 	monthLeads = toWordSet("woche", "wochen", "tag", "tage", "tagen", "hälfte", "drittel", "week", "weeks", "day", "days",
 		"nicht", "außer", "not", "except")
 	// planPredicates say of the month that something is to come in it,
-	// beside planParticiples; planNouns name such a thing, and a month behind
-	// one may be the one it is in.
+	// beside planParticiples; planNouns name such a thing. plannedWords leave
+	// the direction of a Perfekt open ("Haben wir im März ein Release
+	// geplant?").
 	planPredicates = toWordSet("planen", "planst", "fällig", "planned", "planning", "scheduled", "due", "expiring")
 	planNouns      = toWordSet("plan", "pläne", "agenda", "roadmap", "vorhaben", "termin", "termine", "frist", "fristen",
 		"deadline", "deadlines", "urlaub", "plans", "schedule", "vacation")
-	bookedWords = toWordSet("planned", "scheduled", "booked", "confirmed", "announced", "reserved", "bestätigt", "vereinbart",
-		"zugesagt", "plan", "schedule", "book", "confirm", "announce", "reserve")
+	plannedWords = toWordSet("geplant", "eingeplant", "vorgesehen", "angesetzt", "terminiert", "vorgemerkt", "angedacht",
+		"planned", "scheduled", "plan", "schedule")
 	// lookupWords open a request for what the store holds; readerWords are
 	// the reader of the question it may turn to ("Can you show me …?").
 	lookupWords = toWordSet("zeig", "zeige", "zeigen", "such", "suche", "suchen", "finde", "finden", "find", "liste", "list",
@@ -5852,10 +5854,15 @@ var (
 	modalWords   = toWordSet("kann", "kannst", "können", "könnt", "könnte", "könnten", "könntest", "soll", "sollen", "sollten", "muss", "müssen",
 		"müssten", "darf", "dürfen", "möchte", "möchten", "wollen", "can", "could", "should", "shall", "must", "may", "might", "would")
 	aheadWords = toWordSet("will", "wird", "werden", "werde", "won't", "won\u2019t")
+	// openPasts are a past and a wish alike ("Was sollte ich im Januar
+	// erledigen?", "What did Anna say she would do in January?").
+	openPasts = toWordSet("sollte", "solltest", "wollte", "wolltest", "would")
 	// vagueWords leave a present without a direction: a reason, news or a
-	// count of a month, and what "es gibt" there, is as often of one that has
-	// been ("Why is latency high in March?", "What's new in March?").
-	vagueWords = toWordSet("warum", "wieso", "weshalb", "why", "neues", "new", "viele", "many", "gibt", "there", "gibt's", "drin")
+	// count of a month, what "es gibt" there and what is there about a thing
+	// is as often of one that has been ("Why is latency high in March?",
+	// "What's new in March?"), and so is what "haben" has "zu" or "on" it.
+	vagueWords = toWordSet("warum", "wieso", "weshalb", "why", "neues", "new", "viele", "many", "gibt", "there", "drin", "über",
+		"about", "regarding")
 	// habitWords ask for every such month, beside recurrenceKeywords.
 	habitWords = toWordSet("normalerweise", "üblicherweise", "usually", "typically", "generally", "jeweils", "alljährlich",
 		"traditionell", "traditionally", "annually")
@@ -5914,20 +5921,20 @@ func matchBareMonth(query string, c clauseWords, now time.Time) *TemporalResult 
 	}
 	var dates []TemporalDate
 	seen := map[string]bool{}
-	var ahead bool
+	var ahead, before bool // the direction of the month and of the one before it
 	var prev time.Time
 	for k, m := range months {
-		if !m.shares {
+		if before = ahead; !m.shares {
 			var ok bool
 			if ahead, ok = r.ahead(m); !ok {
 				return nil
 			}
 		}
 		first := resolveBareMonth(m, ahead, now)
-		// "im November und Dezember" asked in November, "im Dezember und
-		// Januar" in December: the running month parts two months that stand
-		// together, and which years they mean the question does not say.
-		if m.shares && first.Before(prev) && (m.month > months[k-1].month || m.month == months[k-1].month%12+1) {
+		// "im November und Dezember" asked in November, "im Dezember und im
+		// Januar" in December: the running month parts two months that follow
+		// one another, and which years they mean the question does not say.
+		if k > 0 && ahead == before && first.Before(prev) && (m.month > months[k-1].month || m.month == months[k-1].month%12+1) {
 			return nil
 		}
 		prev = first
@@ -6023,7 +6030,7 @@ func (c clauseWords) monthNamed(lower string, i int) (named, read bool) {
 }
 
 // seasons are times of the year a question may name beside a month.
-var seasons = toWordSet("sommer", "herbst", "frühling", "summer", "autumn")
+var seasons = toWordSet("sommer", "herbst", "winter", "frühling", "summer", "autumn")
 
 // otherPeriod reports whether w names a year, a quarter or a season ("Jahres",
 // "last year", "Q3", "Quartal").
@@ -6058,6 +6065,7 @@ func (p *monthPlace) read(c clauseWords, i int) {
 			p.edge = ""
 		}
 	case c.joinedNext[i] || i > 0 && c.joinedNext[i-1] || p.np == prepositionPhrase || w == "to" && intentWords[before]:
+	case relativePronouns[w] && before == "" && monthPrepositions[next]: // "…, der im März endet"
 	default:
 		p.np = max(p.np, phraseOpened(w, before))
 	}
@@ -6124,13 +6132,24 @@ func (c clauseWords) bareMonthAt(i int, before []bareMonth) (bareMonth, bool) {
 
 // takesMonth reports whether the word before the preposition at word i of c
 // takes the month behind it away from the question: an article that makes it an
-// attribute ("der im März gefundene Bug"), a part of it (monthLeads, a number,
-// "Anfang"), or a hyphen that makes the preposition a part of a word ("log-in
-// may").
+// attribute ("der im März gefundene Bug", not the pronoun of a relative clause:
+// "der Fehler, der im März auftrat"), a part of it (monthLeads, "Anfang", "am
+// 3."), a hyphen that makes the preposition a part of a word ("log-in may"),
+// or its capital inside a clause, a title's ("den Film Im August").
 func (c clauseWords) takesMonth(i int) bool {
 	lead := c.wordBeforeIn(i)
-	return titleArticles[lead] || monthPositionModifiers[lead] != "" || monthLeads[lead] || startsWithDigit(lead) ||
-		lead != "" && c.joinedNext[i-1]
+	switch {
+	case lead == "":
+		return false
+	case c.written[i] && !c.titled:
+		return true
+	case titleArticles[lead]:
+		return !c.starts[i-1] || c.sentence[i-1]
+	case startsWithDigit(lead):
+		day := c.wordBeforeIn(i - 1)
+		return titleArticles[day] || day == "am" || day == "vom" || day == "zum" || day == "on"
+	}
+	return monthPositionModifiers[lead] != "" || monthLeads[lead] || c.joinedNext[i-1]
 }
 
 // wordBeforeIn returns the word before word i of c in its clause, or "".
@@ -6278,12 +6297,14 @@ type monthClause struct {
 	when     bool // "wann", "when"
 	plan     bool // a word that says something is to come (planPredicates, planParticiples)
 	planNoun bool // a thing to come (planNouns)
-	booked   bool // the Perfekt or the "did" that arranged one
+	planned  bool // the Perfekt or the "did" of a plan (plannedWords)
 	already  bool // "schon", "noch", "already"
+	there    bool // "there"
+	sure     bool // a plan or a separable verb that says a thing is to come ("steht … an")
 	lookup   bool // a request for what the store holds
 	vague    bool // a present that is as often of what has been
 	perfect  bool // the perfect behind a modal ("could have broken")
-	both     bool // a word of the future, beside a past
+	both     bool // a word of the future, or of a past that is a wish as well
 	open     bool // an infinitive or a request that names what is still to do
 }
 
@@ -6303,28 +6324,40 @@ func (r *monthReader) ahead(m bareMonth) (ahead, ok bool) {
 	case prep == "für" || prep == "for":
 		return true, tense != "past" && planned
 	case tense == "past":
-		return false, !k.open && !k.both && !k.booked && r.backStands(m, k)
+		return false, !k.open && !k.both && !k.planned && r.backStands(m, k)
 	case tense == "future":
-		return true, !k.past && !k.open && !k.perfect && prep != "vom" && r.c.aheadStands(m, k)
+		return true, !k.past && !k.open && !k.perfect && prep != "vom" && r.near(m, k) && r.c.aheadStands(m, k)
 	case k.lookup || prep == "vom" || !k.verb && !k.open:
 		return false, !planned && r.backStands(m, k)
 	}
-	return true, !k.open && r.c.presentStands(m, k)
+	return true, !k.open && r.near(m, k) && r.c.presentStands(m, k)
 }
 
+// farther is the ratio of the months to the one reading of a month and to the
+// other from which a question that leaves the reading open means the nearer
+// one: ten months against two.
+const farther = 3
+
 // backStands reports whether the month m may be the last one: not on the
-// first day of the running month, when nothing of it has been, and not where
-// it may be the month of a thing arranged for one right ahead, nearer by far
-// than the last — behind a preposition ("Who signed up for the party in
-// December?" asked in November), or behind an article beside a word of a plan
-// or an "already" ("Hat der Kunde den Termin im Februar bestätigt?").
+// first day of the running month, when nothing of it has been, and, behind a
+// noun phrase or beside a plan, not where the next one is nearer by far
+// (farther): "Who signed up for the party in December?" and "Did I cancel my
+// appointment in December?", asked in November, are of a thing arranged for the
+// one to come.
 func (r *monthReader) backStands(m bareMonth, k monthClause) bool {
 	back := (int(r.now.Month()) - int(m.month) + 12) % 12
 	if back == 0 {
 		return r.now.Day() > 1
 	}
-	arranged := m.behind == prepositionPhrase || m.behind != noPhrase && (k.plan || k.planNoun || k.already)
-	return !arranged || back <= 3*(12-back)
+	return m.behind == noPhrase && !k.plan || back <= farther*(12-back)
+}
+
+// near is backStands for the next month: the last one is not nearer by far
+// ("Welche Belege fehlen im Oktober noch?" asked in November), unless the
+// question says itself that something is to come ("Was steht im Oktober an?").
+func (r *monthReader) near(m bareMonth, k monthClause) bool {
+	ahead := (int(m.month) - int(r.now.Month()) + 12) % 12
+	return k.sure || ahead <= farther*(12-ahead)
 }
 
 // aheadStands reports whether the month m of a clause in the future belongs
@@ -6332,20 +6365,24 @@ func (r *monthReader) backStands(m bareMonth, k monthClause) bool {
 // notes from the meeting in April" name one that has been, "Wird das Upgrade
 // im März eingespielt?" and "Will there be a release in January?" none. An
 // "already" or a "noch" speaks of a thing that is there ("Wird der Ausfall im
-// März noch untersucht?").
+// März noch untersucht?"), and without a word of the future proper a reason is
+// open ("Warum fällt im März der Dienst aus?").
 func (c clauseWords) aheadStands(m bareMonth, k monthClause) bool {
-	s, e := c.clauseOf(m.at)
-	if m.at+1 < e && (englishBeForms[c.words[m.at+1]] || c.words[m.at+1] == "have") {
+	if next := m.at + 1; next < len(c.words) && !c.starts[next] && (englishBeForms[c.words[next]] || c.words[next] == "have") {
 		return false
 	}
-	return m.behind == noPhrase || m.behind == subjectPhrase && !k.already || m.behind == articlePhrase && slices.Contains(c.words[s:e], "there")
+	if k.vague && !k.both {
+		return false
+	}
+	return m.behind == noPhrase || m.behind == subjectPhrase && !k.already || m.behind == articlePhrase && k.there
 }
 
 // presentStands is aheadStands for a clause without a tense: it has a word
-// of a plan, or a present that names a time, and the month belongs to it — not to a noun
-// phrase before it ("Wo ist das Protokoll vom Meeting im März?"), an article's
-// only where "wann" asks for the time ("When is the audit in May?"), nor to a
-// noun right before it ("Was sagen Notizen im März …?").
+// of a plan, or a present that names a time, and the month belongs to it. It
+// does not where a noun phrase stands before it ("Wo ist das Protokoll vom
+// Meeting im März?"), an article's only without a "wann" that asks for the time
+// ("When is the audit in May?"), or a noun its capital tells ("Was kostet Strom
+// im März?").
 func (c clauseWords) presentStands(m bareMonth, k monthClause) bool {
 	if k.plan && m.behind != prepositionPhrase {
 		return true
@@ -6366,8 +6403,16 @@ func (r *monthReader) clauseAt(i int) (monthClause, string) {
 		k = r.clause(s, e)
 		r.clauses[s] = k
 	}
-	if k.verb || k.open || s == 0 && e == len(r.c.words) {
+	if s == 0 && e == len(r.c.words) || !r.tr.offsets {
 		return k, r.tr.at(r.c.offs[i])
+	}
+	if k.verb || k.open {
+		// A verb the tense detection does not know is no past of another
+		// clause: "Wo war der Vertrag, der im März endet?".
+		if t := r.tr.clauseTense(s); t != "" {
+			return k, t
+		}
+		return k, "neutral"
 	}
 	if r.whole == nil {
 		w := r.clause(0, len(r.c.words))
@@ -6394,39 +6439,49 @@ func (r *monthReader) clause(s, e int) monthClause {
 			return slices.ContainsFunc(sets, func(set map[string]bool) bool { return set[w] })
 		})
 	}
-	tail := words[len(words)-1]
+	last := len(words) - 1
+	modal, have := has(modalWords), has(haveForms)
 	k := monthClause{
+		present:  modal && !has(readerWords) || pairOf(words, intentWords, "to") || has(presentVerbs),
 		when:     has(whenWords),
 		plan:     has(planParticiples, planPredicates),
 		planNoun: has(planNouns),
-		vague:    has(vagueWords),
-		booked:   has(haveForms, didWords) && has(planParticiples, bookedWords),
+		planned:  (have || has(didWords)) && has(plannedWords),
 		already:  has(alreadyWords),
+		there:    has(thereWord),
 		lookup:   lookupWords[words[0]] || has(readerWords) && has(lookupWords),
-		both:     has(aheadWords),
+		vague:    has(vagueWords) || have && has(topicWords) && words[last] != "zu",
+		perfect:  modal && modalPerfect(words),
+		both:     has(aheadWords, openPasts),
 		open:     pairOf(words, decidedWords, "to") || has(didWords) && pairOf(words, decideWords, "to"),
 		// The English "was" in a clause without a German word ("Was latency
 		// high in August?").
-		past: words[0] == "was" && c.lang == langMixed && !has(germanMarkers) && len(words) > 1 && !weakPastShape(words[1]),
+		past: words[0] == "was" && c.lang == langMixed && !has(germanMarkers) && last > 0 && !weakPastShape(words[1]),
 	}
-	modal := has(modalWords)
-	// "What could have broken in March?", "Was soll im März passiert sein?"
-	k.perfect = modal && (slices.Contains(words, "have") ||
-		len(words) > 1 && (tail == "sein" || tail == "haben") && participleEnding(words[len(words)-2]))
-	k.present = modal && !has(readerWords) || pairOf(words, intentWords, "to") || has(presentVerbs)
+	k.sure = k.plan || hasSeparableVerb(words) && !k.vague
 	k.readVerbs(c, words, s)
 	k.open = k.open || c.stillToDo(words, s, e, k.verb)
 	if c.languageOf(s, e) != langEnglish {
-		k.readGermanAux(words, c.written[s:e], has(seinAux), has(haveForms))
+		k.readGermanAux(words, c.written[s:e], has(seinAux), have)
 	}
 	k.readEnglishBe(words, modal, has(subjectWords))
 	return k
 }
 
+// modalPerfect reports whether words, which have a modal, have a perfect
+// behind it: "What could have broken in March?", "Was soll im März passiert
+// sein?".
+func modalPerfect(words []string) bool {
+	last := len(words) - 1
+	return slices.Contains(words, "have") ||
+		last > 0 && (words[last] == "sein" || words[last] == "haben") && participleEnding(words[last-1])
+}
+
 // readVerbs adds to k the verbs of words, the clause of c that starts at s:
-// the ones the rules know, the ones glued to another word, and a present right
-// before "wir".
+// the ones the rules know, the ones glued to another word, a German present
+// right before its subject, and the one a relative clause has, known or not.
 func (k *monthClause) readVerbs(c clauseWords, words []string, s int) {
+	k.verb = relativePronouns[words[0]] && !c.sentence[s]
 	for i, w := range words {
 		if w == "" {
 			continue
@@ -6434,15 +6489,16 @@ func (k *monthClause) readVerbs(c clauseWords, words []string, s int) {
 		verb, past := gluedVerb(words, i)
 		k.verb = k.verb || verb || clauseOpeners[w] || subjectWords[w] || c.finiteAt(s+i) || presentVerbs[w]
 		k.past = k.past || past
-		k.present = k.present || i+1 < len(words) && words[i+1] == "wir" && presentBeforeWir(w)
+		k.present = k.present || i+1 < len(words) && germanPresent(w, words[i+1])
 	}
 }
 
 // readGermanAux adds to k what a form of "sein" (sein) or "haben" (have) in
 // words says with the last one, written whether a word has its capital: a word
 // in lower case that ends like a participle makes a state or a Perfekt the
-// tense detection does not know ("Was haben wir im März deployt?"), any other
-// word, and the month itself, a present ("Wer hat im Dezember Bereitschaft?").
+// tense detection does not know ("Was haben wir im März deployt?") — in a
+// question without a capital it may be a noun —, any other word, and the month
+// itself, a present ("Wer hat im Dezember Bereitschaft?").
 func (k *monthClause) readGermanAux(words []string, written []bool, sein, have bool) {
 	last := len(words) - 1
 	tail := words[last]
@@ -6456,10 +6512,9 @@ func (k *monthClause) readGermanAux(words []string, written []bool, sein, have b
 		k.vague = true
 	case sein:
 		k.present = true
-	case !have:
-	case tail == "" || written[last] || haveParticles[tail]:
+	case have && !participle:
 		k.present = true
-	case participle && slices.Contains(written, true) && !slices.Contains(words, "zu"):
+	case have && slices.Contains(written, true) && !slices.Contains(words, "zu"):
 		k.past = true
 	}
 }
@@ -6478,7 +6533,7 @@ func (k *monthClause) readEnglishBe(words []string, modal, pronoun bool) {
 	for i, w := range words {
 		_, clitic, _ := strings.Cut(strings.ReplaceAll(w, "\u2019", "'"), "'")
 		switch {
-		case w == "" || w == "be" && modal:
+		case w == "" || w == "be" && (modal || i > 0 && words[i-1] == "to"):
 		case englishBeForms[w] || w == "am" && i > 0 && words[i-1] == "i" || clitic == "s" || clitic == "re":
 			be = true
 		case be && !noParticiples[w] && (englishPerfectParticiple(w) || englishIrregularPast[w] || plainPasts[w]):
@@ -6490,11 +6545,20 @@ func (k *monthClause) readEnglishBe(words []string, modal, pronoun bool) {
 	k.present = k.present || be
 }
 
-// presentBeforeWir reports whether w, right before "wir", is the present of a
-// verb ("Was deployen wir im Januar?"): a form on -en that is no simple past.
-func presentBeforeWir(w string) bool {
-	return strings.HasSuffix(w, "en") && !pastVerbSet[w] && !perfektAux[w] && !strongPastWord(w) && !strongPlurals[w] &&
-		(!strings.HasSuffix(w, "ten") || slices.Contains(presentTForms, w))
+// germanPresent reports whether w, right before next, is the present of a
+// verb before its subject: "Was deployen wir im Januar?", "Wann fliege ich im
+// Mai?" — a form on -en before "wir" or on -e before "ich" that is no simple
+// past.
+func germanPresent(w, next string) bool {
+	switch {
+	case pastVerbSet[w] || perfektAux[w] || modalSubjunctives[w]:
+		return false
+	case next == "ich":
+		return strings.HasSuffix(w, "e") && (!strings.HasSuffix(w, "te") || slices.Contains(presentTForms, w))
+	case next != "wir" || strongPastWord(w) || strongPlurals[w]:
+		return false
+	}
+	return strings.HasSuffix(w, "en") && (!strings.HasSuffix(w, "ten") || slices.Contains(presentTForms, w))
 }
 
 // pairOf reports whether a word of set stands right before next in words.
@@ -6530,8 +6594,13 @@ func (c clauseWords) stillToDo(words []string, s, e int, verb bool) bool {
 	if pairOf(words, titleArticles, "stand") && slices.Contains(words, "ist") || c.imperativeAt(s, e) {
 		return true
 	}
-	return !verb && len(words) > 1 && (slices.Contains(words[:len(words)-1], "zu") || c.verbFirst(s))
+	last := len(words) - 1
+	return !verb && last > 0 && (words[last-1] == "zu" && strings.HasSuffix(words[last], "n") || zuInfinitivePat.MatchString(words[last]) || c.verbFirst(s))
 }
+
+// zuInfinitivePat is the infinitive of a separable verb with its "zu"
+// ("umzuziehen").
+var zuInfinitivePat = regexp.MustCompile(`^(?:` + separablePrefixes + `)+zu.+n$`)
 
 // verbFirst reports whether the first word of the clause of c that starts at
 // s, which has no verb the rules know, may be one: of a request ("Schedule the
@@ -6553,8 +6622,10 @@ var (
 	whenWords    = toWordSet("wann", "when", "when's", "when\u2019s")
 	didWords     = toWordSet("did", "didn't", "didn\u2019t")
 	haveForms    = toWordSet("habe", "hab", "hast", "hat", "haben", "habt", "have", "has")
-	// haveParticles end a present of "haben" ("Was haben wir im Juni vor?").
-	haveParticles = toWordSet("vor", "frei", "an", "auf")
+	// topicWords beside "haben" ask what there is on a thing ("Haben wir im
+	// August etwas zu Rerank?"), and not "Was kommt auf uns zu?".
+	topicWords = toWordSet("zu", "on")
+	thereWord  = toWordSet("there")
 	// noParticiples end like a participle and are none.
 	noParticiples = toWordSet("nicht", "jetzt", "oft", "mit", "fest", "bereit", "leicht", "gut", "recht", "sonst", "zuletzt",
 		"when", "then", "often", "even", "seven", "ten", "open")
