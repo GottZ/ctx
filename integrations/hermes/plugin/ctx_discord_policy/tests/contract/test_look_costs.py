@@ -70,8 +70,12 @@ def test_red_a_costly_document_costs_hermes_more_than_its_length_and_the_look_na
     assert named == getattr(api, what)
 
 
-@pytest.mark.parametrize("piece", text_cost.PIECES + ("${", "${A", "${A}", "$", "%", "%a", "=", "a=", "*", "&", "!", "?", "|",
-                                                      "'", "[", "{a}", "0", "0:", "1_", "e1", "sk-", "Bearer ", "<<: "), ids=ascii)
+# What Hermes' readers of a configuration look for in its texts: references, credentials, YAML's own signs
+PIECES = ("${", "${A", "${A}", "$", "%", "{", "}", "a=", "://", "@", "*", "&", "!", "|", "'", "\"", "\\", "\n", "0:", "1_",
+          "sk-", "Bearer ", "<<: ")
+
+
+@pytest.mark.parametrize("piece", PIECES, ids=ascii)
 def test_a_text_the_look_passes_costs_hermes_time_that_grows_with_its_length(api, piece):
     """A text made of one piece, as a value and as a key, quoted: whatever the look passes. Red on 4.2.8: ``${``."""
     import json
