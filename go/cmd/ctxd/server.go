@@ -226,7 +226,9 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 	// mapping + references edges (design/02 §4.5.2/§4.5.7). The applier resolves
 	// the issue type config per scope for the workflow_status mapping (the
 	// metadata-only fallback when the registry is not resolvable, §4.5.4).
-	forgeApplier := forge.NewApplier(pool, blocktypeReg.SnapshotForTenant)
+	forgeApplier := forge.NewApplier(pool, blocktypeReg.SnapshotForTenant, func() int {
+		return cfgStore.Snapshot().Writes.BlockMetadataMaxBytes //nolint:forbidigo // MT 06 OWNER: a global-only key, the bound the operator set for every tenant (issue #569).
+	})
 	forgeSync.SetApplyIssues(forgeApplier.ApplyIssues)
 	forgeSync.SetApplyComments(forgeApplier.ApplyComments)
 	// I-H push: drains ctx-ahead entities back onto the forge (create/update as a
