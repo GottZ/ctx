@@ -808,8 +808,8 @@ func (a *Applier) pullCreateComment(ctx context.Context, project store.ProjectRo
 	// TestApply_CommentParentByConstruction (apply_comment_parent_integration_test.go).
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		b, err := store.InsertCommentBlock(ctx, tx, parentBlockID, store.CommentFields{
-			Content:  cappedBody,
-			Metadata: map[string]any{"forge_comment_id": c.ID},
+			Content:        cappedBody,
+			ForgeCommentID: c.ID,
 		}, writable)
 		if err != nil {
 			return err

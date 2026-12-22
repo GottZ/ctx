@@ -2,8 +2,10 @@ package oai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
@@ -171,6 +173,29 @@ func (d Deps) recheck(ctx context.Context, t watchTarget, gen uint64, force bool
 		return now, errModelGone
 	}
 	return now, nil
+}
+
+// servesAfterHold is the same check for a recorded request between the commit
+// of its row and its first attempt (issue #574): the hold can wait for room, a
+// slot and the database, and a grant withdrawn, an alias changed or the model
+// API switched off meanwhile must not reach a backend — the watcher, which
+// starts after the hold, looks one tick later, and reads the grant again only
+// when the alias registry moved. verdict is the route's (the shutdown, a
+// revoked key, a client that left); false: the request is answered.
+func (d Deps) servesAfterHold(ctx context.Context, cancel context.CancelCauseFunc, t watchTarget,
+	verdict func() (bool, string), w http.ResponseWriter, r *http.Request) bool {
+	err := d.stillServes(ctx, t)
+	if errors.Is(err, errGatewayOff) || errors.Is(err, errModelGone) {
+		cancel(err)
+	}
+	if ended, _ := verdict(); ended {
+		return false
+	}
+	if err != nil {
+		grantReadFailed(w, r, err)
+		return false
+	}
+	return true
 }
 
 // stillServes is the same check right before the answer is written (D8:
