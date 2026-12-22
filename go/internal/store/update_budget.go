@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // UpdateBlockBooked is UpdateBlock for a client's update: an update that
@@ -20,7 +25,8 @@ import (
 // rolls the write back) and one 'write' row naming the block booked with the
 // commit — no booking without the write, no write without the booking. An
 // update that changes nothing, or finds no row, costs nothing and never takes
-// the budget lock. The internal writers (guard, dream, digest, forge sync,
+// the budget lock; one refused after its statement wrote costs a write
+// (BookRefusedWrites). The internal writers (guard, dream, digest, forge sync,
 // backfill) do not update through this function.
 //
 // The budget lock is the last lock of the transaction, as in a batch
@@ -46,10 +52,7 @@ func (u blockUpdate) charge(ctx context.Context, tx pgx.Tx, budget *WriteBudget)
 	}
 	var changed bool
 	err := tx.QueryRow(ctx, fmt.Sprintf(
-		`SELECT %s FROM context_blocks
-		  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notDerivedSQL+`%s
-		  FOR NO KEY UPDATE`,
-		u.changedSQL(), u.idIdx, u.scopeIdx, u.pinSQL()), u.args...).Scan(&changed)
+		`SELECT %s FROM context_blocks WHERE %s FOR NO KEY UPDATE`, u.changedSQL(), u.rowSQL()), u.args...).Scan(&changed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil // the statement finds no row either
 	}
@@ -71,4 +74,56 @@ func (b WriteBudget) spend(ctx context.Context, tx pgx.Tx, ids []string) error {
 		return err
 	}
 	return b.book(ctx, tx, ids, 0)
+}
+
+// BookRefusedWrites books the writes that the refusal err rolled back on the
+// write budget of the key, as intents without a block (review of PR #804).
+// Most refusals fall before the statement and cost the key nothing. Some only
+// the written row can give, or an item of a batch after others were written,
+// and the versions written have cost their pages and their WAL by then: a key
+// repeated such a request past its budget (30 updates of 1 MB onto a taken
+// title: 32 MB of WAL, at a limit of 5). A fault of the server's books nothing.
+//
+// A read of the identity's holder before the statement would keep the taken
+// title free of charge, but it runs for every update that names a title, while
+// the row is held, and the planner serves it from idx_trgm_title_gist, whose
+// scan grows with the corpus (ProvenanceClaimed has the numbers).
+//
+// A failed booking is logged, never the caller's: the refusal stands.
+func BookRefusedWrites(ctx context.Context, pool *pgxpool.Pool, apiKeyID string, err error) {
+	n := refusedWrites(err)
+	if n == 0 || apiKeyID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second) // the bound of the booking of a store
+	defer cancel()
+	if err := pgxdb.Write(ctx, pool, pgxdb.At("store: book refused writes"), func(tx pgx.Tx) error {
+		return WriteBudget{APIKeyID: apiKeyID}.book(ctx, tx, nil, n)
+	}); err != nil && !errors.Is(err, ErrRequestKeyGone) {
+		slog.Error("store: the writes of a refused request are not booked", "error", err, "api_key_id", apiKeyID, "writes", n)
+	}
+}
+
+// refusedWrites is how many block writes the refusal err rolled back: for a
+// batch the items written before it (BatchItemError.wrote) and the refused
+// one, where its own statement had written.
+func refusedWrites(err error) int {
+	var fault *pgconn.PgError
+	if err == nil || errors.As(err, &fault) {
+		return 0
+	}
+	var item *BatchItemError
+	if errors.As(err, &item) {
+		return item.wrote + refusedWrites(item.Err)
+	}
+	// The unique index refuses a taken identity, the RETURNING an issue's
+	// milestone, the probe of a moved identity an archived derivative's
+	// (guardIdentityMove), the declaration's gates the state of its target.
+	var taken *BlockIdentityTakenError
+	var supersedes *SupersedesConflictError
+	if errors.As(err, &taken) || errors.Is(err, ErrIssueMilestone) || errors.Is(err, errMovedOntoDerivative) ||
+		errors.As(err, &supersedes) && supersedes.Kind != SupersedesNotAllowed {
+		return 1
+	}
+	return 0
 }

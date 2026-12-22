@@ -929,7 +929,7 @@ func guardInsertPath(ctx context.Context, tx pgx.Tx, writer provenanceIdentity, 
 // validates the name against the registry snapshot (422 on unknown) — this
 // layer trusts its caller like it does for sensitivity levels.
 func UpsertBlock(ctx context.Context, pool *pgxpool.Pool, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string) (*Block, error) {
-	u, err := prepareUpsert(category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
+	u, err := prepareUpsert(blockBoundsOf(ctx), category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
 	if err != nil {
 		return nil, err
 	}
@@ -959,6 +959,11 @@ type upsertStatement struct {
 	writer                 provenanceIdentity
 	badged                 bool
 	category, title, scope string
+	// bounds is the request's (issue #569), which the statement holds a
+	// write over a row to; sent is their refusal of a new row, nil for one
+	// that fits.
+	bounds BlockBounds
+	sent   error
 	// written is the content the statement stores and its content_times,
 	// handed to the afterwork with the block (issue #434).
 	written writtenDates
@@ -969,8 +974,9 @@ type upsertStatement struct {
 // before it opens the write's transaction: on a large content it takes
 // milliseconds, and inside the transaction it would extend the hold of the
 // rows it locked. A tag over MaxTagBytes refuses the write here
-// (ErrTagOverCap), for every caller.
-func prepareUpsert(category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
+// (ErrTagOverCap), for every caller; bounds are held by the statement and
+// by execHeld.
+func prepareUpsert(bounds BlockBounds, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
 	if TagOverCap(tags) {
 		return upsertStatement{}, ErrTagOverCap
 	}
@@ -1020,9 +1026,7 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	setClauses := []string{
 		"content = EXCLUDED.content",
 		"tags = EXCLUDED.tags",
-		"metadata = CASE WHEN context_blocks.content = EXCLUDED.content THEN " +
-			identicalMetadataSQL("context_blocks.metadata", "EXCLUDED.metadata") +
-			" ELSE " + keptGuardKeysSQL("context_blocks.metadata", "EXCLUDED.metadata") + " - 'guard_checked_at' END",
+		"metadata = " + upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata"),
 		"updated_at = now()",
 	}
 	if scopeExplicit {
@@ -1073,8 +1077,12 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	// locked it, so a row that is not admitted is neither written nor
 	// returned. The metadata it reads the writer's identity from is the one
 	// the statement writes (after the detector above).
+	//
+	// The request's bounds (issue #569) are the condition beside it: a write
+	// they refuse is a row the statement leaves as it is (fitsSQL).
 	writer, badged := provenanceWriter(sens, metadata)
 	gate, args := provenanceGateSQL(writer, badged, args)
+	gate += bounds.fitsSQL(boundedWrite{tags: "EXCLUDED.tags", metadata: upsertMetadataSQL("EXCLUDED.content", "EXCLUDED.metadata")})
 
 	// The first RETURNING column after the block's is the statement's own
 	// answer to "did this write replace the content of an existing row" (issue
@@ -1093,8 +1101,38 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	return upsertStatement{
 		query: query, args: args, writer: writer, badged: badged,
 		category: category, title: title, scope: scope,
+		bounds: bounds, sent: bounds.check(blockSizes{}, sizesOf(tags, metadata)),
 		written: writtenDates{content: content, times: contentTimes},
 	}, nil
+}
+
+// upsertMetadataSQL is the metadata an upsert writes over a row: merged into the
+// stored document when the content is the stored one, in its place otherwise
+// (prepareUpsert says why). content and metadata are what the write sends.
+func upsertMetadataSQL(content, metadata string) string {
+	return "CASE WHEN context_blocks.content = " + content + " THEN " +
+		identicalMetadataSQL("context_blocks.metadata", metadata) +
+		" ELSE " + keptGuardKeysSQL("context_blocks.metadata", metadata) + " - 'guard_checked_at' END"
+}
+
+// refused is the reason the statement left the row it met as it is: the
+// request's bounds, or the S3 gate, which goes first. The statement holds the
+// row either way.
+func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
+	if u.bounds == (BlockBounds{}) {
+		return ErrProvenanceProtected
+	}
+	gate, args := provenanceGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
+	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb")},
+		`category = $1 AND title = $3 AND scope = $6 AND NOT is_archived AND `+gate, args...)
+	var bound *BlockBoundError
+	switch {
+	case errors.As(err, &bound):
+		return err
+	case err != nil && !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("store: upsert block: %w", err)
+	}
+	return ErrProvenanceProtected
 }
 
 // exec is the in-transaction half of UpsertBlock: pre-read, the INSERT half of
@@ -1168,6 +1206,9 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		if err := guardInsertPath(ctx, tx, u.writer, u.badged, u.category, u.title, u.scope); err != nil {
 			return nil, err
 		}
+		if u.sent != nil {
+			return nil, u.sent
+		}
 	}
 
 	b := &Block{}
@@ -1177,12 +1218,12 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
 		&contentReplaced, &milestone,
 	); err != nil {
-		// No row: the conflict branch met a row the S3 gate does not admit
-		// (the WHERE of the DO UPDATE). It is the only way this statement
-		// returns none — an insert always returns its row, and no BEFORE
-		// trigger on context_blocks skips one.
+		// No row: the conflict branch met a row the S3 gate or the request's
+		// bounds do not admit (the WHERE of the DO UPDATE). It is the only way
+		// this statement returns none — an insert always returns its row, and
+		// no BEFORE trigger on context_blocks skips one.
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrProvenanceProtected
+			return nil, u.refused(ctx, tx)
 		}
 		// An explicit type on the conflict row of a comment or an issue
 		// (trg_block_retype, issue #280).
@@ -2041,16 +2082,22 @@ const identityMovedCol = `(old.category, old.title, old.scope) IS DISTINCT FROM 
 // The block's own row cannot answer the probe: UpdateBlock's WHERE excludes a
 // derivative, an issue verb writes only issues and comments, and a client
 // cannot write provenance (S3b: reservedMetadataReject, rejectReservedMetadata).
+//
+// The refusal falls on a written row, so it is told apart from the ones that
+// fall before a statement (errMovedOntoDerivative, refusedWrites).
 func guardIdentityMove(ctx context.Context, tx pgx.Tx, b *Block) error {
 	claimed, err := ProvenanceClaimed(ctx, tx, b.Category, b.Title, b.Scope)
 	if err != nil {
 		return fmt.Errorf("store: update block: %w", err)
 	}
 	if claimed {
-		return ErrProvenanceProtected
+		return errMovedOntoDerivative
 	}
 	return nil
 }
+
+// errMovedOntoDerivative is guardIdentityMove's ErrProvenanceProtected.
+var errMovedOntoDerivative = fmt.Errorf("%w (the identity it would move onto)", ErrProvenanceProtected)
 
 // UpdateBlock updates specific fields of a block. The block must live in one of
 // the caller's write-eligible scopes (home_scope ∪ shared-if-allowed).
@@ -2086,12 +2133,15 @@ func UpdateBlock(ctx context.Context, pool *pgxpool.Pool, id string, data Update
 // updateBlock is UpdateBlock with the key's write budget spent in the
 // update's transaction (UpdateBlockBooked, issue #519); nil books nothing.
 func updateBlock(ctx context.Context, pool *pgxpool.Pool, id string, data UpdateBlockData, writeScopes []string, budget *WriteBudget) (*Block, bool, error) {
-	u, err := prepareUpdate(id, data, writeScopes)
+	u, err := prepareUpdate(blockBoundsOf(ctx), id, data, writeScopes)
 	if err != nil {
 		return nil, false, err
 	}
 	b := &Block{}
 	found, needsReEmbed, err := runBlockUpdate(ctx, pool, b, u, budget)
+	if budget != nil {
+		BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
+	}
 	var taken *BlockIdentityTakenError
 	if errors.As(err, &taken) {
 		taken.ConflictID = blockIdentityHolder(ctx, pool, id, data, writeScopes, taken.refusedKey)
@@ -2143,6 +2193,11 @@ type blockUpdate struct {
 	// moveScopes is nil unless the update names a scope (a possible scope
 	// move); then it carries the caller's write scopes.
 	moveScopes []string
+	// bounds is the request's, held on the tags and the metadata the caller
+	// names (bounded; issue #569): the audit entry of a confirmed downgrade
+	// is ctx's, and an update of another field leaves both as they are.
+	bounds  BlockBounds
+	bounded boundedWrite
 	// idIdx, scopeIdx and pinIdx are the $n of the id, the write scopes and
 	// the ExpectUpdatedAt pin (0 = no pin) in args.
 	idIdx, scopeIdx, pinIdx int
@@ -2154,14 +2209,14 @@ type updateAssignment struct{ col, expr string }
 // prepareUpdate builds the statement of a by-id update: its SET list, its
 // WHERE (the id within the write scopes, live, not a derivative, and the
 // ExpectUpdatedAt pin) and its RETURNING. It writes nothing.
-func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (blockUpdate, error) {
+func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeScopes []string) (blockUpdate, error) {
 	if err := CheckUpdatePatch(data); err != nil {
 		return blockUpdate{}, fmt.Errorf("store: update block: %w", err)
 	}
 	if TagOverCap(data.Tags) {
 		return blockUpdate{}, ErrTagOverCap
 	}
-	u := blockUpdate{id: id, data: data, writeScopes: writeScopes}
+	u := blockUpdate{id: id, data: data, writeScopes: writeScopes, bounds: bounds}
 	args := []any{}
 	argIdx := 1
 
@@ -2202,6 +2257,7 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	}
 	if data.Tags != nil {
 		u.assign = append(u.assign, updateAssignment{"tags", fmt.Sprintf("$%d", argIdx)})
+		u.bounded.tags = fmt.Sprintf("$%d::text[]", argIdx)
 		args = append(args, data.Tags)
 		argIdx++
 	}
@@ -2212,6 +2268,9 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	argIdx += len(args) - before
 	if metaExpr != "" {
 		u.assign = append(u.assign, updateAssignment{"metadata", metaExpr})
+	}
+	if u.metadataSent = data.Metadata != nil || data.MetadataMerge != nil; u.metadataSent {
+		u.bounded.metadata = metaExpr
 	}
 	if data.Scope != nil {
 		u.assign = append(u.assign, updateAssignment{"scope", fmt.Sprintf("$%d", argIdx)})
@@ -2253,11 +2312,9 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	argIdx++
 	args = append(args, writeScopes)
 	u.scopeIdx = argIdx
-	pinSQL := ""
 	if data.ExpectUpdatedAt != nil {
 		args = append(args, *data.ExpectUpdatedAt)
 		u.pinIdx = len(args)
-		pinSQL = fmt.Sprintf(" AND updated_at = $%d", len(args))
 	}
 
 	// I7 / S3, second door (design D-01 §4.3.1): update-by-id reaches the same
@@ -2301,18 +2358,16 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	if u.identitySent {
 		movedCol = ",\n\t\t           " + identityMovedCol
 	}
-	u.metadataSent = data.Metadata != nil || data.MetadataMerge != nil
 	if u.metadataSent {
 		movedCol += ",\n\t\t           " + milestoneChangedCol
 	}
 	u.query = fmt.Sprintf(
 		`UPDATE context_blocks SET %s
-		 WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived
-		   AND `+notDerivedSQL+`%s
+		 WHERE %s%s
 		 RETURNING id, category, tags, title, content, %s, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
 		           `+untrustedOriginCol+`,
 		           (old.title IS DISTINCT FROM new.title OR old.content IS DISTINCT FROM new.content)%s`,
-		strings.Join(setClauses, ", "), u.idIdx, u.scopeIdx, pinSQL, guardRedactedMetadataSQL(fmt.Sprintf("$%d", u.scopeIdx)), movedCol,
+		strings.Join(setClauses, ", "), u.rowSQL(), bounds.fitsSQL(u.bounded), guardRedactedMetadataSQL(fmt.Sprintf("$%d", u.scopeIdx)), movedCol,
 	)
 	u.args = args
 	if data.Scope != nil {
@@ -2499,6 +2554,11 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 		dest = append(dest, &milestone)
 	}
 	err = tx.QueryRow(ctx, u.query, u.args...).Scan(dest...)
+	if errors.Is(err, pgx.ErrNoRows) && u.fits(ctx, tx, &err) {
+		// Another writer changed the row between the statement and the
+		// question; held now, it takes the update.
+		err = tx.QueryRow(ctx, u.query, u.args...).Scan(dest...)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, errUpdateMiss
 	}
@@ -2558,10 +2618,29 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 	return swept, needsReEmbed, nil
 }
 
+// fits asks, for a statement that found no row, whether the row is there and
+// over the request's bounds (issue #569): *err is then their refusal. It
+// answers true when the row, which it holds from here on, fits after all.
+// A row the update may not write — another scope's, archived, a derivative's,
+// one off its pin — is no row here either, and *err stays the miss.
+func (u blockUpdate) fits(ctx context.Context, tx pgx.Tx, err *error) bool {
+	if u.bounds.fitsSQL(u.bounded) == "" {
+		return false
+	}
+	// changedSQL names every argument of the statement, as PostgreSQL asks of
+	// the arguments it is given; it is never NULL.
+	*err = u.bounds.refusal(ctx, tx, u.bounded, u.rowSQL()+` AND (`+u.changedSQL()+`) IS NOT NULL FOR NO KEY UPDATE`, u.args...)
+	return *err == nil
+}
+
 // blockUpdateError is runBlockUpdate's answer to an error of its statement
 // other than a miss: a taken identity and a bound retype are the caller's
 // refusals, anything else a fault.
 func blockUpdateError(err error) error {
+	var bound *BlockBoundError
+	if errors.As(err, &bound) {
+		return err
+	}
 	if refusedKey, ok := blockIdentityViolation(err); ok {
 		return &BlockIdentityTakenError{refusedKey: refusedKey}
 	}

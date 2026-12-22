@@ -12,7 +12,7 @@ import (
 // pre-read runs, the interleaving UpsertBlock's own transaction cannot be
 // paused in. Production never calls it.
 func UpsertBlockTxForTest(ctx context.Context, tx pgx.Tx, category, title, content, scope string) (*Block, error) {
-	u, err := prepareUpsert(category, title, content, nil, nil, scope, false, SensitivityWrite{}, "", ExtractDates(content))
+	u, err := prepareUpsert(BlockBounds{}, category, title, content, nil, nil, scope, false, SensitivityWrite{}, "", ExtractDates(content))
 	if err != nil {
 		return nil, err
 	}
@@ -25,7 +25,7 @@ func UpsertBlockTxForTest(ctx context.Context, tx pgx.Tx, category, title, conte
 // written but not yet committed while a second writer runs. Production never
 // calls it.
 func UpsertDerivedTxForTest(ctx context.Context, tx pgx.Tx, category, title, content string, metadata map[string]any, scope string, sens SensitivityWrite, typeName string) (*Block, error) {
-	u, err := prepareUpsert(category, title, content, nil, metadata, scope, true, sens, typeName, ExtractDates(content))
+	u, err := prepareUpsert(BlockBounds{}, category, title, content, nil, metadata, scope, true, sens, typeName, ExtractDates(content))
 	if err != nil {
 		return nil, err
 	}

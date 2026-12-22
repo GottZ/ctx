@@ -99,6 +99,12 @@ func (u *blockUpdate) changedSQL() string {
 	return string(sb)
 }
 
+// rowSQL is the statement's condition on the row it may write: the id within
+// the write scopes, live, not a derivative, at the ExpectUpdatedAt pin.
+func (u *blockUpdate) rowSQL() string {
+	return fmt.Sprintf("id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived\n\t\t   AND ", u.idIdx, u.scopeIdx) + notDerivedSQL + u.pinSQL()
+}
+
 // pinSQL is the ExpectUpdatedAt condition of the statement, "" without a pin.
 func (u *blockUpdate) pinSQL() string {
 	if u.pinIdx == 0 {
