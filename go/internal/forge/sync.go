@@ -390,7 +390,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	if c, ok := m.setPendingHolds(ctx, project.ID); ok {
 		project.SyncCursor = c
 	}
-	etag, since, backoffN := readCursor(project.SyncCursor)
+	_, _, backoffN := readCursor(project.SyncCursor)
 	// failed ends the run on err; a run its deadline cut is no failure at
 	// the forge and ends as truncated.
 	failed := func(err error) {
@@ -420,6 +420,11 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		return
 	}
 	client := m.newForge(token)
+	if project.SyncCursor, err = m.checkRepository(ctx, project, client, repo, dryRun); err != nil {
+		failed(err)
+		return
+	}
+	etag, since, _ := readCursor(project.SyncCursor)
 
 	// Issue leg: fetch + 3-way apply per page, committing the etag/since cursor
 	// AFTER each successful page apply (I-G — I-F left the durable advance to us).
@@ -444,6 +449,8 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 			return
 		}
 	}
+
+	m.noteRepository(ctx, project, client, repo, dryRun)
 
 	// Comment leg (I-G): only when the hook is wired and this is not a dry run.
 	if m.applyComments != nil && !dryRun {
@@ -1434,6 +1441,9 @@ type cursor struct {
 	UnwrittenComments time.Time `json:"unwritten_comments,omitzero"`
 	UnnamedIssues     time.Time `json:"unnamed_issues,omitzero"`
 	UnnamedComments   time.Time `json:"unnamed_comments,omitzero"`
+	// Repository is what the legs and the mappings were built against
+	// (checkRepository, issue #619).
+	Repository *store.ForgeRepository `json:"repository,omitempty"`
 }
 
 // legCursorJSON is one leg's cursor: the ETag and since the next run asks

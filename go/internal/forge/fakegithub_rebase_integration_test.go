@@ -65,6 +65,14 @@ func (r rebasedForge) ListCommentsPage(ctx context.Context, pageURL string) (Com
 	return r.inner.ListCommentsPage(ctx, pageURL)
 }
 
+func (r rebasedForge) RepositoryID(ctx context.Context, repo RepoRef) (string, error) {
+	repo, err := r.at(repo)
+	if err != nil {
+		return "", err
+	}
+	return r.inner.RepositoryID(ctx, repo)
+}
+
 func (r rebasedForge) CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (int64, *time.Time, error) {
 	repo, err := r.at(repo)
 	if err != nil {

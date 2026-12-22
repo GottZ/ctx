@@ -71,6 +71,7 @@ type fakeGitHub struct {
 	auths       []string              // the Authorization header of every request, in order
 	moved       map[int64]string      // removed issues a PATCH is redirected for (301), by number
 	entry       func(map[string]any)  // changes an entry of a listing before it is served (setEntry)
+	repository  string                // the answer to GET /repos/o/r; "" is a 404 (setRepository)
 }
 
 // fakeStampAnswer is what a write's answer carries as updated_at.
@@ -391,6 +392,8 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	f.auths = append(f.auths, r.Header.Get("Authorization"))
 	f.mu.Unlock()
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
+		f.serveRepository(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/comments":
 		f.commentPages.Add(1)
 		f.serveCommentListing(w, r)
@@ -407,6 +410,24 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// setRepository makes the fake answer for its repository with body.
+func (f *fakeGitHub) setRepository(body string) {
+	f.mu.Lock()
+	f.repository = body
+	f.mu.Unlock()
+}
+
+func (f *fakeGitHub) serveRepository(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	body := f.repository
+	f.mu.Unlock()
+	if body == "" {
+		http.NotFound(w, r)
+		return
+	}
+	_, _ = w.Write([]byte(body))
 }
 
 // serveCommentListing lists the comments updated at or after since,

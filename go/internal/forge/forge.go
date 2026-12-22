@@ -151,6 +151,9 @@ type Forge interface {
 	ListIssuesPage(ctx context.Context, pageURL string) (IssuePage, error)
 	ListCommentsSince(ctx context.Context, repo RepoRef, since time.Time, etag string) (CommentPage, error)
 	ListCommentsPage(ctx context.Context, pageURL string) (CommentPage, error)
+	// RepositoryID is the repository's identity at the forge, the same after a
+	// rename or a transfer (issue #619).
+	RepositoryID(ctx context.Context, repo RepoRef) (string, error)
 
 	// CreateIssue POSTs a new issue and returns its forge number (§4.5.2 create).
 	CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (number int64, updatedAt *time.Time, err error)

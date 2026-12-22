@@ -63,7 +63,7 @@ func lockOrderProject(t *testing.T, pool *pgxpool.Pool, slug string) store.Proje
 	t.Helper()
 	ctx := context.Background()
 	p := seedIFProject(t, pool, slug)
-	if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderA)); err != nil {
+	if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderA), ""); err != nil {
 		t.Fatal(err)
 	}
 	row, err := store.GetProjectByID(ctx, pool, p.ID)
@@ -112,7 +112,7 @@ type patchResult struct {
 func patchToB(pool *pgxpool.Pool, id string) <-chan patchResult {
 	done := make(chan patchResult, 1)
 	go func() {
-		_, dropped, err := store.UpdateProject(context.Background(), pool, id, nil, lockOrderForge(lockOrderB))
+		_, dropped, err := store.UpdateProject(context.Background(), pool, id, nil, lockOrderForge(lockOrderB), "")
 		done <- patchResult{dropped, err}
 	}()
 	return done
@@ -245,7 +245,7 @@ func TestATenantDeleteWaitsForATenantAdminWriterOfItsProject(t *testing.T) {
 			return m.SetToken(ctx, p, "rotated-token-for-a")
 		},
 		"PATCH that drops the token": func(ctx context.Context, p store.ProjectRow) error {
-			_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB))
+			_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB), "")
 			return err
 		},
 		"project delete": func(ctx context.Context, p store.ProjectRow) error {

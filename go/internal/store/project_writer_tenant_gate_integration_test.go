@@ -67,7 +67,7 @@ func TestAProjectWriterOfAnOffboardingTenantIsRefusedAndOfASuspendedOneIsNot(t *
 		return nil
 	}
 	writers := func(p store.ProjectRow) map[string]error {
-		_, _, errPatch := store.UpdateProject(ctx, pool, p.ID, nil, forgeB)
+		_, _, errPatch := store.UpdateProject(ctx, pool, p.ID, nil, forgeB, "")
 		errLock, errSecret := lockForgeTarget(p), lockForSecret(p)
 		_, errDelete := store.DeleteProject(ctx, pool, p.ID)
 		return map[string]error{"forge PATCH": errPatch, "token set's lock": errLock, "webhook secret's lock": errSecret, "project delete": errDelete}

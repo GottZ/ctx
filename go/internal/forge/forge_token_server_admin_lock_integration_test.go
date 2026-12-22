@@ -127,7 +127,7 @@ func TestATenantDeleteAndAServerAdminWriterOfAProjectEndWithoutADeadlock(t *test
 					return m.SetToken(ctx, p, "rotated-by-the-server-admin")
 				}, 1, 1},
 				{"PATCH that drops the token", func(ctx context.Context, p store.ProjectRow) error {
-					_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB))
+					_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB), "")
 					return err
 				}, 1, 0},
 				{"project delete", func(ctx context.Context, p store.ProjectRow) error {

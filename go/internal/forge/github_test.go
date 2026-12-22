@@ -229,6 +229,40 @@ func TestCreateComment_PostsAndReturnsID(t *testing.T) {
 	}
 }
 
+// TestRepositoryID: the identity is the repository's id with its creation
+// time, whatever it is called now — GitHub answers a renamed one with a
+// redirect on its own origin, which the client follows — and an answer
+// without one of the two is an error, never an identity that would match
+// (issue #619).
+func TestRepositoryID(t *testing.T) {
+	for _, tc := range []struct{ name, answer, want string }{
+		{"id and created_at", `{"id":71,"created_at":"2020-01-02T03:04:05Z","full_name":"o/r"}`, "71 2020-01-02T03:04:05Z"},
+		{"no created_at", `{"id":71}`, ""},
+		{"no id", `{"created_at":"2020-01-02T03:04:05Z"}`, ""},
+		{"no JSON", `<html>`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/o/old":
+					http.Redirect(w, r, "/repositories/71", http.StatusMovedPermanently)
+				case "/repositories/71", "/repos/o/r":
+					_, _ = w.Write([]byte(tc.answer))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			for _, repo := range []string{"r", "old"} {
+				id, err := newTestClient(srv, "").RepositoryID(context.Background(), RepoRef{Owner: "o", Repo: repo, APIBase: srv.URL})
+				if id != tc.want || (err == nil) != (tc.want != "") {
+					t.Errorf("RepositoryID of o/%s = %q, %v; want %q", repo, id, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // TestPushWritesReadTheForgeStampOfTheAnswer (issue #509): every push write
 // returns the updated_at of GitHub's answer — the entity the write left —
 // and nil when the answer carries none, a null or one that does not parse;

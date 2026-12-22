@@ -278,7 +278,10 @@ func CreateProject(ctx context.Context, pool *pgxpool.Pool, p CreateProjectParam
 // admin had set sent to a host of their choice, or used on another
 // repository. A token is set only with forge-token-set (and a fresh
 // project-provision), so a write here never carries a new one.
-func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayName *string, forge json.RawMessage) (row *ProjectRow, tokenDropped bool, err error) {
+//
+// history, with a forge value only, decides over the project's sync state
+// (ForgeHistory): ErrProjectSyncRunning while a sync of the project runs.
+func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayName *string, forge json.RawMessage, history ForgeHistory) (row *ProjectRow, tokenDropped bool, err error) {
 	var forgeArg any
 	if len(forge) > 0 {
 		forgeArg = string(forge)
@@ -295,6 +298,11 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 				var err error
 				if drop, err = dropsForgeToken(ctx, tx, id, forge); err != nil {
 					return err
+				}
+				if history != ForgeHistoryUnsaid {
+					if err := decideForgeHistory(ctx, tx, id, forge, history); err != nil {
+						return err
+					}
 				}
 			}
 			var err error
