@@ -13,6 +13,7 @@ import (
 	"github.com/pashagolub/pgxmock/v5"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -69,12 +70,21 @@ func expectPendingFetch(mock pgxmock.PgxPoolIface, ids ...string) {
 }
 
 // expectBatchBind matches the batch's first statements (issue #651, point
-// 1): the lock on context_blocks, then the read of the serving model
-// (expectServingBind), both before the pick.
+// 1): the round lock (issue #706), the lock on context_blocks, then the read
+// of the serving model (expectServingBind), all before the pick.
 func expectBatchBind(mock pgxmock.PgxPoolIface) {
-	mock.ExpectExec(`^` + regexp.QuoteMeta(guardBindLockSQL) + `$`).
+	mock.ExpectQuery(`^` + regexp.QuoteMeta(embedmigration.RoundTrySQL) + `$`).
+		WillReturnRows(mock.NewRows([]string{"pg_try_advisory_xact_lock_shared"}).AddRow(true))
+	mock.ExpectExec(`^` + regexp.QuoteMeta(guardBindLockSQL+` NOWAIT`) + `$`).
 		WillReturnResult(pgxmock.NewResult("LOCK TABLE", 0))
 	expectServingBind(mock)
+}
+
+// expectNoSwapWaits matches the look for a waiting swap before every block of
+// a batch but its first (issue #706), answered no.
+func expectNoSwapWaits(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery(`FROM pg_locks\s+WHERE locktype = 'advisory' AND NOT granted`).
+		WillReturnRows(mock.NewRows([]string{"exists"}).AddRow(false))
 }
 
 // expectServingBind matches the batch's read of the serving model before its
@@ -294,7 +304,9 @@ func TestRunGuardBatch_HappyPath_ThreeBlocks(t *testing.T) {
 	expectBatchBind(mock)
 	expectPendingFetch(mock, blockA, blockB, blockC)
 	expectFullBlockSuccess(mock, blockA)
+	expectNoSwapWaits(mock)
 	expectFullBlockSuccess(mock, blockB)
+	expectNoSwapWaits(mock)
 	expectFullBlockSuccess(mock, blockC)
 	mock.ExpectCommit()
 	expectGuardStateUpdate(mock)
@@ -327,9 +339,11 @@ func TestRunGuardBatch_MiddleBlockFails_OthersProceed(t *testing.T) {
 
 	// Block B: checkBlock fails → savepoint rollback. Without W47-02 this
 	// would leave the tx in aborted state and block C would never run.
+	expectNoSwapWaits(mock)
 	expectBlockCheckFail(mock, blockB, errors.New("simulated 25P02 trigger"))
 
 	// Block C: succeeds, proving the tx is still usable after B's rollback.
+	expectNoSwapWaits(mock)
 	expectFullBlockSuccess(mock, blockC)
 
 	mock.ExpectCommit()
@@ -368,6 +382,7 @@ func TestRunGuardBatch_ApplyDecisionFails_RollsBack(t *testing.T) {
 	expectRollback(mock, blockA)
 
 	// Block B: succeeds.
+	expectNoSwapWaits(mock)
 	expectFullBlockSuccess(mock, blockB)
 
 	mock.ExpectCommit()
@@ -408,6 +423,7 @@ func TestRunGuardBatch_AuditLogFails_RollsBack(t *testing.T) {
 	expectRollback(mock, blockA)
 
 	// Block B: succeeds — proves tx is still usable.
+	expectNoSwapWaits(mock)
 	expectFullBlockSuccess(mock, blockB)
 
 	mock.ExpectCommit()
@@ -441,6 +457,7 @@ func TestRunGuardBatch_SavepointCreateFails_SkipsBlock(t *testing.T) {
 		WillReturnError(errors.New("savepoint syntax error"))
 
 	// Block B: succeeds.
+	expectNoSwapWaits(mock)
 	expectFullBlockSuccess(mock, blockB)
 
 	mock.ExpectCommit()
