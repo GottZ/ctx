@@ -2,8 +2,6 @@ package settings
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -98,14 +96,10 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 		if row.Scope == store.GlobalScope {
 			continue
 		}
-		value, err := tenantRowValue(ctx, gens, key, row)
-		switch {
-		case errors.Is(err, errRowUnread):
-			v.Unread = append(v.Unread, row.Scope)
-		case err != nil:
-			return v, err
-		default:
+		if value, ok := tenantRowValue(ctx, gens, key, row); ok {
 			v.Rows = append(v.Rows, TenantRow{Scope: row.Scope, Value: value})
+		} else {
+			v.Unread = append(v.Unread, row.Scope)
 		}
 	}
 	base, _ := gens.SnapshotForTenantResolved(ctx, store.GlobalScope)
@@ -130,29 +124,23 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	return v, err
 }
 
-// errRowUnread: a row that did not take effect (tenantRowValue).
-var errRowUnread = errors.New("settings: the row did not take effect")
-
-// tenantRowValue is the value of a row on one of the two floors, or
-// errRowUnread when the folds send nothing on it: the generation of its scope,
-// which they read, refused the row, or the value is none.
-func tenantRowValue(ctx context.Context, gens Generations, key string, row store.SettingOverride) (any, error) {
-	g, resolved := gens.SnapshotForTenantResolved(ctx, row.Scope)
-	if !resolved {
-		return nil, fmt.Errorf("%w (%s): it did not build", ErrOwnerConfigFallback, row.Scope)
-	}
+// tenantRowValue is the value of a row on one of the two floors; ok is false
+// when the folds send nothing on it: the generation of its scope, which they
+// read, refused the row, or the value is none. A generation that does not
+// build is the folds' error.
+func tenantRowValue(ctx context.Context, gens Generations, key string, row store.SettingOverride) (value any, ok bool) {
+	g, _ := gens.SnapshotForTenantResolved(ctx, row.Scope)
 	raw, err := ScalarValue(row.Value)
 	if err != nil || g.RowRefused(key) {
-		return nil, errRowUnread
+		return nil, false
 	}
-	value, err := config.ParseValue(key, raw)
-	if err != nil {
-		return nil, errRowUnread
+	if value, err = config.ParseValue(key, raw); err != nil {
+		return nil, false
 	}
-	if level, ok := value.(backends.Sensitivity); ok {
-		return string(level), nil
+	if level, is := value.(backends.Sensitivity); is {
+		return string(level), true
 	}
-	return value, nil
+	return value, true
 }
 
 // optOutView is ReadTenantView of OptOutKey over rows, by the rule of the
