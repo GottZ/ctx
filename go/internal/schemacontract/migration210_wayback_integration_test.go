@@ -1,0 +1,116 @@
+//go:build integration
+
+package schemacontract
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// wayBack210 is the way back of migration 210 as docs/operations.md has it.
+func wayBack210(t *testing.T) string {
+	t.Helper()
+	doc, err := os.ReadFile("../../../docs/operations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(doc), "\n### Migration 210")
+	if !ok {
+		t.Fatal("docs/operations.md has no section of migration 210")
+	}
+	section, _, _ = strings.Cut(section, "\n### ")
+	_, sql, ok := strings.Cut(section, "```sql\nBEGIN;\n")
+	sql, _, end := strings.Cut(sql, "\n```")
+	if !ok || !end || !strings.Contains(sql, "DELETE FROM _migrations WHERE version = 210;") {
+		t.Fatal("the section of migration 210 has no way back")
+	}
+	return "BEGIN;\n" + sql
+}
+
+// TestMigration210WayBack: the statements of docs/operations.md take a database
+// from 210 to the schema a database at 209 has, counters included, and the next
+// start of this release takes it to 210 again.
+func TestMigration210WayBack(t *testing.T) {
+	ctx := context.Background()
+	schema := func(pool *pgxpool.Pool) string {
+		t.Helper()
+		live, err := Introspect(ctx, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// What the contract does not read: constraints, the statistics of the
+		// title and the comments.
+		var rest string
+		if err := pool.QueryRow(ctx, `SELECT
+			(SELECT string_agg(conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid), E'\n' ORDER BY conrelid::regclass::text, conname) FROM pg_constraint WHERE connamespace = 'public'::regnamespace)
+			|| (SELECT COALESCE(attstattarget::text, 'default') FROM pg_attribute WHERE attrelid = 'context_blocks'::regclass AND attname = 'title')
+			|| obj_description('context_block_counts'::regclass)
+			|| (SELECT max(version) FROM _migrations)`).Scan(&rest); err != nil {
+			t.Fatal(err)
+		}
+		out, err := json.MarshalIndent(live, "", " ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out) + rest
+	}
+	want := schema(testdb.SetupTestDBUpTo(t, 209))
+
+	pool := testdb.SetupTestDBUpTo(t, 209)
+	write := func(from, to int) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope, type_name, is_archived)
+			SELECT 'c-' || i % 3, 't ' || i, 'b', 's-' || i % 2, (ARRAY['knowledge', 'reference'])[i % 2 + 1], i % 5 = 0 FROM generate_series($1::int, $2::int) i`, from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1, 100)
+	if err := store.RunMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	write(101, 150)
+	if _, err := store.FoldBlockCountDeltas(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	write(151, 170)
+	if _, err := pool.Exec(ctx, wayBack210(t)); err != nil {
+		t.Fatalf("way back: %v", err)
+	}
+	if got := schema(pool); got != want {
+		g, w := strings.Split(got, "\n"), strings.Split(want, "\n")
+		for i := range min(len(g), len(w)) {
+			if g[i] != w[i] {
+				t.Fatalf("the schema after the way back differs from 209's at line %d:\n %s\nwant\n %s", i, g[i], w[i])
+			}
+		}
+		t.Fatalf("the schema after the way back has %d lines, 209's %d", len(g), len(w))
+	}
+	write(171, 180) // the triggers of 209 count on
+	var drift int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM (
+		SELECT scope, category, is_archived, guard_status, sum(n) AS n FROM (SELECT * FROM context_block_counts UNION ALL SELECT * FROM context_block_count_deltas) k GROUP BY 1, 2, 3, 4) k
+		FULL JOIN (SELECT scope::text, category::text, is_archived, guard_status::text, count(*) AS n FROM context_blocks GROUP BY 1, 2, 3, 4) b
+		  ON (k.scope, k.category, k.is_archived) = (b.scope, b.category, b.is_archived) AND k.guard_status IS NOT DISTINCT FROM b.guard_status
+		WHERE k.n IS DISTINCT FROM b.n`).Scan(&drift); err != nil || drift != 0 {
+		t.Errorf("%d counters differ from the blocks after the way back (%v)", drift, err)
+	}
+
+	if err := store.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("210 again: %v", err)
+	}
+	if err := store.BackfillChecksums(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Check(ctx, pool)
+	if err != nil || report.Status != StatusOK {
+		t.Errorf("210 again: %s, %+v, %v", report.Status, report.Drifts, err)
+	}
+}

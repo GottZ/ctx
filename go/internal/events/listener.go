@@ -54,14 +54,18 @@ type WriteHandler struct {
 	scheduler *Scheduler
 }
 
-// blockNotifyPayload mirrors notify_block_write() (113_baseline.sql:684-690).
-// The trigger publishes IDENTITY ONLY — no type, no category, no scope — which
+// blockNotifyPayload mirrors notify_block_write() (migration 210).
+// The trigger publishes no type, no category and no scope, which
 // is why the distiller's wake filter is a query on the arm's goroutine rather
-// than a branch here (C6-B; widening the payload would be a migration, and the
-// id is enough).
+// than a branch here (C6-B; the id is enough).
 type blockNotifyPayload struct {
 	ID string `json:"id"`
 	Op string `json:"op"`
+	// Map: the write can change a line of a topic map: an insert, or an update
+	// that gave the title, the category, the scope, the type or the archived
+	// flag another value. nil from a database before migration 210, whose
+	// every write may.
+	Map *bool `json:"map"`
 }
 
 // HandleNotification is called by pgxlisten for each NOTIFY on ctx_block_write.
@@ -87,7 +91,11 @@ func (h *WriteHandler) HandleNotification(ctx context.Context, notification *pgc
 		slog.Warn("listener: unparsable ctx_block_write payload — distiller not armed", "error", err)
 		return nil
 	}
-	h.scheduler.NotifyBlockWrite(p.ID)
+	if p.Map != nil && !*p.Map {
+		h.scheduler.NotifyBlockTouched(p.ID)
+	} else {
+		h.scheduler.NotifyBlockWrite(p.ID)
+	}
 	if p.Op == "INSERT" {
 		h.scheduler.NotifyBlockInsert(p.ID)
 	}

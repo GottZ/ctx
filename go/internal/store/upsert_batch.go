@@ -495,7 +495,7 @@ func lockBatchMatch(ctx context.Context, tx pgx.Tx, it BatchUpsert) (batchHold, 
 	err := tx.QueryRow(ctx,
 		`SELECT id::text, content_hash = encode(digest($1, 'sha256'), 'hex'), `+cols+`
 		   FROM context_blocks
-		  WHERE category = $3 AND title = $4 AND scope = $2 AND NOT is_archived
+		  WHERE `+LiveIdentitySQL("$3", "$4", "$2")+`
 		  FOR NO KEY UPDATE`,
 		args...,
 	).Scan(&id, &sameContent, &m.TagsEqual, &m.MetadataEqual, &m.SensitivityEqual, &m.TypeEqual)

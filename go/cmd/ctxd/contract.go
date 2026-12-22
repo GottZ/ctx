@@ -10,6 +10,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // defaultContractRecheckPollWhileOff is the polling cadence
@@ -42,8 +43,29 @@ const defaultContractRecheckPollWhileOff = 60 * time.Second
 // schemacontract.RunCheckSingleFlight resolves the real, env-dominant
 // effective mode itself, independent of cfgStore. RecheckInterval has no
 // such exception — startContractRecheckTicker reads it from cfgStore.
+//
+// A missing index that a migration left out at its row threshold is the
+// daemon's to build (contract.build_indexes, issue #536): in the background,
+// since the statements that read it have a form without it, except in mode
+// enforce, which would refuse the start for it.
 func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store) {
 	report, err := schemacontract.RunCheckSingleFlight(ctx, pool)
+	build := cfgStore.Snapshot().Contract.BuildIndexes //nolint:forbidigo // MT 06 BLIND: the indexes are the database's, one schema for every tenant.
+	switch {
+	case !build || ctx.Err() != nil:
+	case report.Mode == schemacontract.ModeEnforce && len(breakingDrifts(report)) > 0:
+		if buildLeftOutIndexes(ctx, pool) {
+			report, err = schemacontract.RunCheckSingleFlight(ctx, pool)
+		}
+	default:
+		go func() {
+			if buildLeftOutIndexes(ctx, pool) {
+				if _, err := schemacontract.RunCheckSingleFlight(ctx, pool); err != nil {
+					slog.Error("contract: re-check after an index build failed", "error", err)
+				}
+			}
+		}()
+	}
 	if err != nil {
 		slog.Error("contract: check failed on boot", "error", err)
 	}
@@ -70,6 +92,17 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 	}
 
 	startContractRecheckTicker(ctx, pool, cfgStore)
+}
+
+// buildLeftOutIndexes runs store.BuildLeftOutIndexes and reports whether it
+// built any.
+func buildLeftOutIndexes(ctx context.Context, pool *pgxpool.Pool) bool {
+	built, err := store.BuildLeftOutIndexes(ctx, pool)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("indexes of the schema are missing; until they stand the statements that read them run in their form without them, at its cost. The next start tries again",
+			"error", err)
+	}
+	return built > 0
 }
 
 // breakingDrifts filters report.Drifts down to SeverityBreaking entries —

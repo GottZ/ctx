@@ -176,8 +176,8 @@ func TestBlockCounts_ReconcileRepairsDrift(t *testing.T) {
 	}
 	active := "active"
 	want := []store.BlockCountDrift{
-		{Scope: s, Category: "learnings", IsArchived: false, GuardStatus: &active, Counted: 4, Actual: 6},
-		{Scope: s, Category: "solo", IsArchived: false, GuardStatus: &active, Counted: 1, Actual: 0},
+		{Scope: s, Category: "learnings", Type: "knowledge", IsArchived: false, GuardStatus: &active, Counted: 4, Actual: 6},
+		{Scope: s, Category: "solo", Type: "knowledge", IsArchived: false, GuardStatus: &active, Counted: 1, Actual: 0},
 	}
 	if res.Scopes != 1 || !reflect.DeepEqual(res.Corrections, want) || res.Pruned != 1 || len(res.Failed) != 0 {
 		t.Fatalf("reconcile = %+v (corrections %+v), want 1 scope, corrections %+v, 1 pruned", *res, res.Corrections, want)

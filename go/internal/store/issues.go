@@ -260,7 +260,7 @@ func nextLocalSeq(ctx context.Context, tx pgx.Tx, n numbering) (seq int, title s
 			title := n.title(seq)
 			var taken bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks
-				WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived)`, n.category, title, n.scope).Scan(&taken); err != nil {
+				WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`)`, n.category, title, n.scope).Scan(&taken); err != nil {
 				return 0, "", fmt.Errorf("issue seq: title: %w", err)
 			}
 			if !taken {
@@ -696,15 +696,18 @@ func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curT
 		}
 		set2.bind("workflow_status = %s", *u.Status)
 	}
+	var textChanged []string
 	if u.Title != nil {
 		prefix := ""
 		if m := issueTitlePrefixRe.FindStringSubmatch(curTitle); m != nil {
 			prefix = m[1] + " "
 		}
 		set2.bind("title = %s", prefix+*u.Title)
+		textChanged = append(textChanged, fmt.Sprintf("title IS DISTINCT FROM $%d", len(set2.args)))
 	}
 	if u.Content != nil {
 		set2.bind("content = %s", *u.Content)
+		textChanged = append(textChanged, fmt.Sprintf("content IS DISTINCT FROM $%d", len(set2.args)))
 		set2.bind("content_times = %s::timestamptz[]", times)
 	}
 	set2.bounded, set2.args = u.bounded(set2.args)
@@ -712,7 +715,7 @@ func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curT
 		set2.addLiteral("tags = " + set2.bounded.tags)
 	}
 	if u.Metadata != nil {
-		set2.addLiteral("metadata = " + set2.bounded.metadata)
+		set2.addLiteral("metadata = " + endedTextMarksSQL(set2.bounded.metadata, textChanged))
 	}
 	if len(set2.clauses) == 0 {
 		return set2, fmt.Errorf("store: update issue: no fields to update")

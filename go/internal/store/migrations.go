@@ -67,7 +67,10 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 // was never visible against. No production caller needs this — main.go's
 // boot path and every other test keep calling RunMigrations.
 func RunMigrationsUpTo(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
-	return runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait)
+	if err := runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait); err != nil {
+		return err
+	}
+	return dropRetired(ctx, pool, maxVersion)
 }
 
 // The migration lock (issue #398). Several ctxd instances on one database
@@ -253,7 +256,13 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, maxVersi
 			return fmt.Errorf("reading migration %s: %w", m.filename, err)
 		}
 
-		err = applyMigration(ctx, pool, m.version, m.filename, sql, fresh, lockWait)
+		apply := func() error { return applyMigration(ctx, pool, m.version, m.filename, sql, fresh, lockWait) }
+		// A new database has no writer a build could keep out and no row to read.
+		if builds := onlineBuilds[m.version]; len(builds) > 0 && !fresh {
+			err = applyOnline(ctx, pool, m.version, builds, lockWait, apply)
+		} else {
+			err = apply()
+		}
 		if errors.Is(err, errAppliedMeanwhile) {
 			slog.Info("migration applied by another instance", "version", m.version, "file", m.filename)
 			continue

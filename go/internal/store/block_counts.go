@@ -12,15 +12,16 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
-// The block counters (migration 170, issue #266): the number of blocks per
-// (scope, category, is_archived, guard_status) is the folded row in
+// The block counters (migrations 170 and 210, issues #266 and #525): the number
+// of blocks per (scope, category, type_name, is_archived, guard_status) is the
+// folded row in
 // context_block_counts plus the delta rows of the key in
 // context_block_count_deltas. Statement-level triggers on context_blocks
 // append one delta row per key and statement in the writer's transaction —
 // no shared row is updated or locked by a writer. The scheduler folds the
 // delta rows into the counter rows (FoldBlockCountDeltas); GetStats,
-// GetGuardStats, ListCategories, ActiveBlockCount and ActiveCategoryCount sum
-// both tables for their read scopes. The reconcile below compares the sum with
+// GetGuardStats, ListCategories, ActiveBlockCount, ActiveCategoryCount,
+// CategoryCounts and HasLiveBlockOfTypes sum both tables for their read scopes. The reconcile below compares the sum with
 // a real count per scope and corrects drift — the repair for writes the
 // triggers cannot see (TRUNCATE is covered; ALTER TABLE … DISABLE TRIGGER and
 // session_replication_role = replica are not).
@@ -29,13 +30,57 @@ import (
 // the pending deltas, one row stream. A reader's WHERE on scope reaches both
 // branches (scope leads the unique key of the one and idx_block_count_deltas_scope
 // of the other).
-const blockCountRowsSQL = `(SELECT scope, category, is_archived, guard_status, n FROM context_block_counts
+const blockCountRowsSQL = `(SELECT scope, category, type_name, is_archived, guard_status, n FROM context_block_counts
 		  UNION ALL
-		  SELECT scope, category, is_archived, guard_status, n FROM context_block_count_deltas)`
+		  SELECT scope, category, type_name, is_archived, guard_status, n FROM context_block_count_deltas)`
 
 // BlockCountRowsSQL is blockCountRowsSQL for readers outside this package:
 // the guard batch sizes its candidate circles from it (guard, issue #381).
 const BlockCountRowsSQL = blockCountRowsSQL
+
+// ScopeCategoryCount is the number of live blocks of one category in one scope.
+type ScopeCategoryCount struct {
+	Scope, Category string
+	N               int
+}
+
+// CategoryCounts returns, per category and scope of readScopes, how many live
+// blocks of types it holds, ordered by the bytes of the category and then of the
+// scope. It reads the counters, so its cost is the scopes' categories and
+// types, whatever the corpus holds (issue #525).
+func CategoryCounts(ctx context.Context, q pgxdb.Querier, readScopes, types []string) ([]ScopeCategoryCount, error) {
+	rows, err := q.Query(ctx, `SELECT scope, category, sum(n)::bigint
+		  FROM `+blockCountRowsSQL+` k
+		 WHERE scope = ANY($1::text[]) AND type_name = ANY($2::text[]) AND NOT is_archived
+		 GROUP BY 1, 2 HAVING sum(n) > 0
+		 ORDER BY category COLLATE "C", scope COLLATE "C"`, readScopes, types)
+	if err != nil {
+		return nil, fmt.Errorf("store: category counts: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ScopeCategoryCount, error) {
+		var c ScopeCategoryCount
+		return c, r.Scan(&c.Scope, &c.Category, &c.N)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: category counts: %w", err)
+	}
+	return out, nil
+}
+
+// HasLiveBlockOfTypes reports whether readScopes hold a live block of one of
+// types, from the counters: the cost is the scopes' counter rows, whether the
+// answer is yes or no (issue #536). Asked of context_blocks, a no read every
+// block of the type or of the scope, and the planner chose the whole table
+// where another tenant holds many of the type.
+func HasLiveBlockOfTypes(ctx context.Context, q pgxdb.Rower, readScopes, types []string) (bool, error) {
+	var has bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+blockCountRowsSQL+` k
+		 WHERE scope = ANY($1::text[]) AND type_name = ANY($2::text[]) AND NOT is_archived
+		 GROUP BY scope, type_name HAVING sum(n) > 0)`, readScopes, types).Scan(&has); err != nil {
+		return false, fmt.Errorf("store: live block of a type: %w", err)
+	}
+	return has, nil
+}
 
 // blockCountFoldSQL moves every delta row the statement's snapshot sees into
 // the counter rows, in one statement: the deleted rows and the added sums
@@ -46,14 +91,14 @@ const BlockCountRowsSQL = blockCountRowsSQL
 // are deleted and not applied.
 const blockCountFoldSQL = `WITH d AS (
 	    DELETE FROM context_block_count_deltas
-	    RETURNING scope, category, is_archived, guard_status, n
+	    RETURNING scope, category, type_name, is_archived, guard_status, n
 	), a AS (
-	    SELECT scope, category, is_archived, guard_status, sum(n)::bigint AS n
-	      FROM d GROUP BY 1, 2, 3, 4 HAVING sum(n) <> 0
+	    SELECT scope, category, type_name, is_archived, guard_status, sum(n)::bigint AS n
+	      FROM d GROUP BY 1, 2, 3, 4, 5 HAVING sum(n) <> 0
 	), up AS (
-	    INSERT INTO context_block_counts AS c (scope, category, is_archived, guard_status, n)
-	    SELECT scope, category, is_archived, guard_status, n FROM a ORDER BY 1, 2, 3, 4
-	    ON CONFLICT (scope, category, is_archived, guard_status) DO UPDATE SET n = c.n + EXCLUDED.n
+	    INSERT INTO context_block_counts AS c (scope, category, type_name, is_archived, guard_status, n)
+	    SELECT scope, category, type_name, is_archived, guard_status, n FROM a ORDER BY 1, 2, 3, 4, 5
+	    ON CONFLICT (scope, category, type_name, is_archived, guard_status) DO UPDATE SET n = c.n + EXCLUDED.n
 	    RETURNING 1
 	)
 	SELECT (SELECT count(*) FROM d)::int`
@@ -99,6 +144,7 @@ func FoldBlockCountDeltas(ctx context.Context, pool *pgxpool.Pool) (int, error) 
 type BlockCountDrift struct {
 	Scope       string  `json:"scope"`
 	Category    string  `json:"category"`
+	Type        string  `json:"type"`
 	IsArchived  bool    `json:"is_archived"`
 	GuardStatus *string `json:"guard_status"`
 	Counted     int64   `json:"counted"` // the counters before the correction
@@ -138,17 +184,17 @@ const reconcileScopesSQL = `WITH RECURSIVE s AS (
 // deltas) with a real count of its blocks in ONE statement, i.e. one snapshot.
 // A key whose sums differ is drift; a key with counter rows but neither a
 // count nor blocks may hold a folded zero row to prune.
-const reconcileDriftSQL = `SELECT category, is_archived, guard_status,
+const reconcileDriftSQL = `SELECT category, type_name, is_archived, guard_status,
 	       sum(counted)::bigint, sum(actual)::bigint
-	  FROM (SELECT category, is_archived, guard_status, n AS counted, 0::bigint AS actual
+	  FROM (SELECT category, type_name, is_archived, guard_status, n AS counted, 0::bigint AS actual
 	          FROM ` + blockCountRowsSQL + ` k WHERE scope = $1
 	        UNION ALL
-	        SELECT category::text, is_archived, guard_status::text, 0::bigint, count(*)
+	        SELECT category::text, type_name, is_archived, guard_status::text, 0::bigint, count(*)
 	          FROM context_blocks WHERE scope = $1
-	         GROUP BY 1, 2, 3) x
-	 GROUP BY 1, 2, 3
+	         GROUP BY 1, 2, 3, 4) x
+	 GROUP BY 1, 2, 3, 4
 	HAVING sum(counted) <> sum(actual) OR sum(actual) = 0
-	 ORDER BY 1, 2, 3`
+	 ORDER BY 1, 2, 3, 4`
 
 // ReconcileBlockCounts compares the block counters with a real count of
 // context_blocks, scope by scope, and corrects every difference. scope ""
@@ -199,7 +245,7 @@ func ReconcileBlockCounts(ctx context.Context, pool *pgxpool.Pool, scope string)
 		res.Pruned += pruned
 		for _, d := range drift {
 			slog.Warn("stats: block counter drift corrected",
-				"scope", d.Scope, "category", d.Category, "is_archived", d.IsArchived,
+				"scope", d.Scope, "category", d.Category, "type", d.Type, "is_archived", d.IsArchived,
 				"guard_status", d.GuardStatus, "counted", d.Counted, "actual", d.Actual)
 		}
 		res.Corrections = append(res.Corrections, drift...)
@@ -215,7 +261,7 @@ func scopeDrift(ctx context.Context, q pgxdb.Querier, scope string) ([]BlockCoun
 	}
 	found, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (BlockCountDrift, error) {
 		d := BlockCountDrift{Scope: scope}
-		return d, r.Scan(&d.Category, &d.IsArchived, &d.GuardStatus, &d.Counted, &d.Actual)
+		return d, r.Scan(&d.Category, &d.Type, &d.IsArchived, &d.GuardStatus, &d.Counted, &d.Actual)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store: block count drift: %w", err)
@@ -260,9 +306,9 @@ func correctScopeCounts(ctx context.Context, tx pgx.Tx, scope string, found []Bl
 			continue
 		}
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO context_block_count_deltas (scope, category, is_archived, guard_status, n)
-			 VALUES ($1, $2, $3, $4::text, $5)`,
-			scope, d.Category, d.IsArchived, d.GuardStatus, d.Actual-d.Counted); err != nil {
+			`INSERT INTO context_block_count_deltas (scope, category, type_name, is_archived, guard_status, n)
+			 VALUES ($1, $2, $3, $4, $5::text, $6)`,
+			scope, d.Category, d.Type, d.IsArchived, d.GuardStatus, d.Actual-d.Counted); err != nil {
 			return nil, 0, fmt.Errorf("store: block count correct: %w", err)
 		}
 		drift = append(drift, d)

@@ -149,7 +149,7 @@ func relNoWait(t *testing.T, reader func(*testing.T, context.Context, *pgxpool.P
 
 // TestBackfillReleaseHoldWithoutACapStaysInRange: with
 // embed_backfill.backoff_cap = 0 (no cap) the hold of a tenant reader's
-// repeat is the doubling alone. A memo of many attempts under a long
+// repeat is the doubling alone. A memo of many releases under a long
 // release_hold must count as held, not fail the statement: Hold * 2^30
 // seconds is past what make_interval takes (22008).
 func TestBackfillReleaseHoldWithoutACapStaysInRange(t *testing.T) {
@@ -181,8 +181,8 @@ func TestBackfillReleaseHoldWithoutACapStaysInRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A block that failed on the wire many times before it was parked keeps
-	// its attempts on the memo row.
-	if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET attempts = 40 WHERE block_id = $1::uuid`, id); err != nil {
+	// its releases on the memo row.
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_failures SET releases = 40 WHERE block_id = $1::uuid`, id); err != nil {
 		t.Fatal(err)
 	}
 	for _, rel := range []store.BackfillRelease{
