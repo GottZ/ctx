@@ -232,6 +232,29 @@ check_week nok "English: mayors is no month"                         "$MAY" "7 m
 check_week nok "German: mail is no month"                            "$MAY" "die 7. mail wurde gesendet."
 check_week nok "English: marchers is no month (week of 7 March)"     "2026-03-13T12:00:00Z" "5 marchers were counted."
 
+# A question of two words forces no more than its own words: a keyword of I05
+# that the question does not hold is a fact of the corpus of one day, and the
+# case then turns with the notes stored since (#764). The row is read out of
+# eval.sh, whose case table stands below the sourcing guard.
+check_i05() {
+  local row query keywords kw ok=0
+  row=$(grep -E '^I05\|' "${TEST_DIR}/eval.sh")
+  IFS='|' read -r _ _ query _ keywords _ <<< "$row"
+  [[ -n "$keywords" ]] || ok=1
+  IFS=',' read -ra kws <<< "$keywords"
+  for kw in "${kws[@]}"; do
+    [[ "${query,,}" == *"${kw,,}"* ]] || ok=1
+  done
+  if (( ok == 0 )); then
+    T_PASS=$(( T_PASS + 1 ))
+    printf '[OK]   %-58s\n' "I05 checks only words of its question"
+  else
+    T_FAIL=$(( T_FAIL + 1 ))
+    printf '[FAIL] %-58s row=%s\n' "I05 checks only words of its question" "$row"
+  fi
+}
+check_i05
+
 echo ""
 echo "-----------------------------------------------------------------"
 printf '  %d passed, %d failed (%d cases)\n' "$T_PASS" "$T_FAIL" "$(( T_PASS + T_FAIL ))"
