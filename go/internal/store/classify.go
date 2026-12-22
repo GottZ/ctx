@@ -167,11 +167,11 @@ func ClassifyWrittenBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktyp
 	var origin string
 	name, err := classifyBlock(ctx, pool, set, b.ID, b.Title, b.Metadata, &origin)
 	if name != "" {
-		b.TypeName = name
-		b.UntrustedOrigin = origin
-		if isIssueDomain(name) {
+		if isIssueDomain(name) && !isIssueDomain(b.TypeName) {
 			b.Metadata = stripIssueKeys(b.Metadata)
 		}
+		b.TypeName = name
+		b.UntrustedOrigin = origin
 	}
 	return err
 }
@@ -181,9 +181,10 @@ func ClassifyWrittenBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktyp
 const classifyUpdateSQL = `UPDATE context_blocks SET type_name = $1` + classifyWhereSQL
 
 // classifyIssueUpdateSQL is classifyUpdateSQL for a verdict of the issue
-// domain, which a registry whose rows classify into it can give: the block
-// brings none of ctx's keys along, its caller wrote them (issueCtxKeys).
-var classifyIssueUpdateSQL = `UPDATE context_blocks SET type_name = $1, metadata = metadata - ` + issueCtxKeysSQL + classifyWhereSQL
+// domain, which a registry whose rows classify into it can give: a block that
+// becomes one brings none of ctx's keys along, its caller wrote them, and one
+// that is one already keeps its own (keptIssueKeysSQL).
+var classifyIssueUpdateSQL = `UPDATE context_blocks SET type_name = $1, metadata = ` + keptIssueKeysSQL("metadata", IssueTypeName) + classifyWhereSQL
 
 const classifyWhereSQL = `
 	  WHERE id = $2::uuid AND type_source = 'auto'

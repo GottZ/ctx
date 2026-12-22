@@ -51,12 +51,16 @@ func stripIssueKeys(m map[string]any) map[string]any {
 }
 
 // keptIssueKeys is keptIssueKeysSQL in Go, for a check ahead of the statement.
-func keptIssueKeys(stored *Block, doc map[string]any) map[string]any {
-	if !isIssueDomain(stored.TypeName) {
+func keptIssueKeys(stored *Block, doc map[string]any, typeName string) map[string]any {
+	is := isIssueDomain(stored.TypeName)
+	if !is && !isIssueDomain(typeName) {
 		return doc
 	}
 	out := maps.Clone(stripIssueKeys(doc))
 	for _, k := range issueCtxKeys {
+		if !is {
+			break
+		}
 		if v, ok := stored.Metadata[k]; ok {
 			out[k] = v
 		}

@@ -121,7 +121,7 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 			return err
 		}
 		if sent != nil {
-			err := bounds.refusal(ctx, tx, boundedWrite{tags: "$1::text[]", metadata: "$2::jsonb"},
+			err := bounds.refusal(ctx, tx, boundedWrite{tags: "$1::text[]", metadata: keptIssueKeysSQL("$2::jsonb", "")},
 				`source_id = $3::uuid AND chunk_index = $4 AND scope = $5 AND NOT is_archived AND lifecycle_state = 'chunk' FOR NO KEY UPDATE`,
 				tags, metadata, sourceID, chunkIndex, scope)
 			if pgxdb.AbsentOrMalformed(err) {

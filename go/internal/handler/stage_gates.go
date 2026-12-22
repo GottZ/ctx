@@ -131,7 +131,7 @@ func runStageWriteGates(
 
 	// The block's bounds (issue #569), on the metadata the write stores — the
 	// detector's key included.
-	if err := store.CheckUpsertBounds(ctx, pool, req.Category, req.Title, writeScope, req.Tags, metadata); err != nil {
+	if err := store.CheckUpsertBounds(ctx, pool, req.Category, req.Title, writeScope, req.Type, req.Tags, metadata); err != nil {
 		if rej := sizeCapReject(err); rej != nil {
 			return nil, rej
 		}

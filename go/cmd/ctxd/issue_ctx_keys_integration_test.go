@@ -88,7 +88,7 @@ func TestIssueKeysAreCtxs(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	f := blockBoundsFixture{updateBudgetFixture{nulSweepRouter(t, map[string]string{"CTX_RATE_LIMIT_WRITE": "0"}), t}}
+	f := newBlockBoundsFixture(t)
 	ctx := context.Background()
 	a, b, staged := f.key("ik-a", false), f.key("ik-b", false), f.key("ik-staged", true)
 	projectIssues := f.project(t)
@@ -291,16 +291,20 @@ func TestIssueKeysAreCtxs(t *testing.T) {
 	if err := f.pool.QueryRow(ctx, `INSERT INTO context_sources (file_path, file_hash, scope) VALUES ('ik.md', 'ik', 'private') RETURNING id::text`).Scan(&src); err != nil {
 		t.Fatal(err)
 	}
-	ingest := func(content string) nulSweepResult {
+	ingest := func(content string, extra ...any) nulSweepResult {
+		md := ikForged("ik chunk")
+		for i := 0; i+1 < len(extra); i += 2 {
+			md[extra[i].(string)] = extra[i+1]
+		}
 		return f.post(a, "/api/ingest", map[string]any{"chunks": []any{map[string]any{"category": "comment", "title": "ik chunk", "content": content,
-			"metadata": ikForged("ik chunk"), "source_id": src, "chunk_index": 0}}})
+			"metadata": md, "source_id": src, "chunk_index": 0}}})
 	}
 	for step, w := range []func() nulSweepResult{
 		func() nulSweepResult { return ingest("x") },
 		func() nulSweepResult {
 			return f.post(a, "/api/store", map[string]any{"category": "comment", "title": "ik chunk", "content": "x", "type": "comment", "parent_id": issueID})
 		},
-		func() nulSweepResult { return ingest("y") },
+		func() nulSweepResult { return ingest("y", "forge_state", bbPad(bbMetaMax)) },
 	} {
 		if r := w(); !bbOK(r) || strings.Contains(r.answer, `"status":"failed"`) {
 			t.Fatalf("chunk, step %d: %d %s", step, r.status, r.answer)
@@ -328,8 +332,9 @@ func TestABlockThatBecomesAnIssueBringsNoKeys(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	f := blockBoundsFixture{updateBudgetFixture{nulSweepRouter(t, map[string]string{"CTX_RATE_LIMIT_WRITE": "0"}), t}}
-	k := f.key("bi", false)
+	f := newBlockBoundsFixture(t)
+	ctx := context.Background()
+	k, staged := f.key("bi", false), f.key("bi-staged", true)
 	configure := func(typeName, config string) {
 		t.Helper()
 		if r := f.do(t, nulSweepCase{method: http.MethodPut, url: "/api/types/" + typeName, cred: "admin", body: `{"config":` + config + `}`}, false); r.status != http.StatusOK {
@@ -342,7 +347,7 @@ func TestABlockThatBecomesAnIssueBringsNoKeys(t *testing.T) {
 	becomes := func(typeName, title, answer string) {
 		t.Helper()
 		var is string
-		if err := f.pool.QueryRow(context.Background(), `SELECT type_name FROM context_blocks WHERE title = $1`, title).Scan(&is); err != nil || is != typeName {
+		if err := f.pool.QueryRow(ctx, `SELECT type_name FROM context_blocks WHERE title = $1`, title).Scan(&is); err != nil || is != typeName {
 			t.Fatalf("%q is of type %q (%v), want %s", title, is, err, typeName)
 		}
 		if _, _, md := f.block(t, title); ikOwn(md) != "{}" || md["topic"] != "bi" {
@@ -371,6 +376,41 @@ func TestABlockThatBecomesAnIssueBringsNoKeys(t *testing.T) {
 	}
 	if title, _, _ := f.row(t, f.issue(t, k, "bi next")); title != "#L1 bi next" {
 		t.Errorf("the next issue is %q, want number 1", title)
+	}
+
+	// The verdict comes again with every write of the block: an issue already,
+	// it keeps the keys ctx gave it since, in the row and in the answer.
+	id, _, _ := f.block(t, "[bi] classified")
+	if _, err := f.pool.Exec(ctx, `UPDATE context_blocks SET metadata = '{"local_seq": 7, "truncated": true}' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.restUpdate(k, id, map[string]any{"metadata_merge": map[string]any{"topic": "again"}}); !bbOK(r) || !strings.Contains(r.answer, `"local_seq":7`) {
+		t.Errorf("an update of a classified issue: %d %s, want its number in the answer", r.status, bbShort(r.answer))
+	}
+	if _, _, md := f.row(t, id); ikOwn(md) != `{"local_seq":7,"truncated":true}` || md["topic"] != "again" {
+		t.Errorf("a classified issue holds %v after an update, want its keys and the topic", md)
+	}
+
+	// A block without metadata takes the audit entry of a downgrade beside its
+	// new type.
+	id = f.seed("bi downgrade")
+	if _, err := f.pool.Exec(ctx, `UPDATE context_blocks SET metadata = NULL, sensitivity = 'credentials' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.restUpdate(k, id, map[string]any{"type": "comment", "sensitivity": "public", "confirm_sensitivity_downgrade": true}); !bbOK(r) {
+		t.Fatalf("downgrade: %d %s", r.status, r.answer)
+	}
+	if _, _, md := f.row(t, id); md["sensitivity_audit"] == nil {
+		t.Errorf("the downgrade left %v, want its audit entry", md)
+	}
+
+	// What only a dropped key takes over the bound is no refusal, at the
+	// stage of an update that names the type as at the write.
+	long := map[string]any{"topic": "bi", "forge_state": bbPad(bbMetaMax)}
+	for _, key := range []string{k, staged} {
+		if r := f.mcpUpdate(key, f.seed("bi long "+key), map[string]any{"type": "comment", "metadata": long}); r.isError && !bbHash.MatchString(r.answer) { // a card is no refusal
+			t.Errorf("%s: an update whose dropped key is over the bound: %s", key, bbShort(r.answer))
+		}
 	}
 }
 
@@ -401,6 +441,10 @@ func TestStagedIssueUpdateCountsCtxsKeys(t *testing.T) {
 	long := map[string]any{"milestone": "v1", "topic": "t", "forge_state": bbPad(bbMetaMax)}
 	if r := f.post(f.key("sk-long", false), "/api/store", map[string]any{"category": "issue", "title": title, "content": "another", "metadata": long}); !bbOK(r) {
 		t.Errorf("a store whose dropped key is over the bound: %d %s", r.status, bbShort(r.answer))
+	}
+	comment := map[string]any{"category": "comment", "title": "sk new comment", "content": "x", "type": "comment", "parent_id": issue.ID, "metadata": long}
+	if r := f.post(f.key("sk-comment", false), "/api/store", comment); !bbOK(r) {
+		t.Errorf("a new comment whose dropped key is over the bound: %d %s", r.status, bbShort(r.answer))
 	}
 	doc["a"] = "x"
 	if r := f.mcpUpdate(f.key("sk-small", true), issue.ID, map[string]any{"metadata": doc}); !bbHash.MatchString(r.answer) {
