@@ -4,6 +4,7 @@ package settings
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/config"
@@ -11,15 +12,16 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// TestTenantWriteBudget (issue #597): query.rate_limit_write is a budget of
-// the tenant. A row at any scope of the tenant reaches the generation of each
-// of its scopes, the strictest counts, and 0 (no limit) is the laxest. A row
-// only tightens another scope: a laxer one leaves that scope at its own row or
-// the _global value. Another tenant's scopes and a scope no tenant owns are
-// not touched, and no other key of a neighbour's row comes along.
+// TestReadWriteBudget (issue #597): query.rate_limit_write is a budget of the
+// tenant a key is bound to. A row at any scope of the tenant counts for a key
+// with any home scope, the strictest holds, and 0 (no limit) is the laxest. A
+// row only tightens another scope: a laxer one leaves a key homed elsewhere at
+// its own row or the _global value. A key homed in a scope of another tenant
+// takes the row at that scope as its configuration does, no other row of that
+// tenant, and every row of its own.
 //
-//	go test -tags=integration ./internal/settings/ -run TestTenantWriteBudget -count=1 -v
-func TestTenantWriteBudget(t *testing.T) {
+//	go test -tags=integration ./internal/settings/ -run TestReadWriteBudget -count=1 -v
+func TestReadWriteBudget(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	resetEnv(t)
@@ -31,72 +33,85 @@ func TestTenantWriteBudget(t *testing.T) {
 		t.Fatalf("fixture: base budget %d, want the default 100", base.Query.RateLimitWrite)
 	}
 	const main, g1, g2, other, unowned = "wb-a:main", "wb-a:c1", "wb-a:z9", "wb-b:main", "wb-none"
-	for slug, scopes := range map[string][]string{"wb-a": {main, g1, g2}, "wb-b": {other}} {
-		tn, err := store.CreateTenant(ctx, pool, slug, slug)
+	var a, b string
+	for _, tn := range []struct {
+		id     *string
+		slug   string
+		scopes []string
+	}{{&a, "wb-a", []string{main, g1, g2}}, {&b, "wb-b", []string{other}}} {
+		made, err := store.CreateTenant(ctx, pool, tn.slug, tn.slug)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, s := range scopes {
-			if _, err := pool.Exec(ctx, `INSERT INTO context_tenant_scopes (scope, tenant_id) VALUES ($1, $2::uuid) ON CONFLICT DO NOTHING`, s, tn.ID); err != nil {
+		*tn.id = made.ID
+		for _, s := range tn.scopes {
+			if _, err := pool.Exec(ctx, `INSERT INTO context_tenant_scopes (scope, tenant_id) VALUES ($1, $2::uuid) ON CONFLICT DO NOTHING`, s, made.ID); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
+	type key struct{ tenant, home string }
+	mainKey, g1Key, g2Key, otherKey := key{a, main}, key{a, g1}, key{a, g2}, key{b, other}
+	// The keys of one tenant homed in a scope of the other, of none, and a
+	// key bound to no tenant.
+	aInB, bInA, looseKey, noTenant := key{a, other}, key{b, g1}, key{a, unowned}, key{"", g1}
 
+	const global = store.GlobalScope
 	for _, tc := range []struct {
 		name string
 		rows map[string]string // scope → value of query.rate_limit_write
-		want map[string]int
+		want map[key]int
 	}{
-		{"no row", nil, map[string]int{main: 100, g1: 100, g2: 100, other: 100, unowned: 100}},
-		{"the owner lowers it", map[string]string{main: `40`}, map[string]int{main: 40, g1: 40, g2: 40, other: 100, unowned: 100}},
-		{"a group's own stricter row", map[string]string{main: `40`, g1: `10`}, map[string]int{main: 10, g1: 10, g2: 10, other: 100}},
-		{"a group's own laxer row", map[string]string{main: `40`, g1: `60`}, map[string]int{main: 40, g1: 40, g2: 40, other: 100}},
-		{"a laxer row raises no other scope", map[string]string{main: `500`}, map[string]int{main: 500, g1: 100, g2: 100, other: 100}},
-		{"no limit is the laxest", map[string]string{main: `0`, g1: `70`}, map[string]int{main: 70, g1: 70, g2: 70, other: 100}},
-		{"no limit at the _global value", map[string]string{store.GlobalScope: `0`, main: `40`}, map[string]int{main: 40, g1: 40, g2: 40, other: 0}},
-		{"a row that is no limit does not count", map[string]string{main: `"many"`, g1: `-5`, g2: `90`}, map[string]int{main: 90, g1: 90, g2: 90, other: 100}},
+		{"no row", nil, map[key]int{mainKey: 100, g1Key: 100, g2Key: 100, otherKey: 100, looseKey: 100, noTenant: 100}},
+		{"the owner lowers it", map[string]string{main: `40`}, map[key]int{mainKey: 40, g1Key: 40, g2Key: 40, otherKey: 100, looseKey: 40, noTenant: 100}},
+		{"a group's own stricter row", map[string]string{main: `40`, g1: `10`}, map[key]int{mainKey: 10, g1Key: 10, g2Key: 10, otherKey: 100, noTenant: 10}},
+		{"a group's own laxer row", map[string]string{main: `40`, g1: `60`}, map[key]int{mainKey: 40, g1Key: 40, g2Key: 40, otherKey: 100}},
+		{"a laxer row raises no other scope", map[string]string{main: `500`}, map[key]int{mainKey: 500, g1Key: 100, g2Key: 100, otherKey: 100}},
+		{"no limit is the laxest", map[string]string{main: `0`, g1: `70`}, map[key]int{mainKey: 70, g1Key: 70, g2Key: 70, otherKey: 100}},
+		{"no limit at the _global value", map[string]string{global: `0`, main: `40`}, map[key]int{mainKey: 40, g1Key: 40, g2Key: 40, otherKey: 0}},
+		{"no limit at all", map[string]string{main: `0`, g1: `0`}, map[key]int{mainKey: 0, g1Key: 0, g2Key: 100, otherKey: 100}},
+		{"a row that is no limit does not count", map[string]string{main: `"many"`, g1: `-5`, g2: `90`}, map[key]int{mainKey: 90, g1Key: 90, g2Key: 90, otherKey: 100}},
+		{"the _global value is no limit", map[string]string{global: `[]`}, map[key]int{mainKey: 100, otherKey: 100}},
+		{"a key homed in another tenant's scope", map[string]string{main: `3`, g1: `20`, other: `30`}, map[key]int{aInB: 3, bInA: 20, otherKey: 30, g1Key: 3}},
+		{"no other row of the tenant it is homed in", map[string]string{main: `3`}, map[key]int{bInA: 100, aInB: 3, otherKey: 100}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := pool.Exec(ctx, `DELETE FROM context_settings`); err != nil {
 				t.Fatal(err)
 			}
-			// The blob budget falls back to the write budget; a neighbour's other
-			// key stays the neighbour's.
-			upsertScopeIT(t, pool, "pool.blob_rate_limit_write", store.GlobalScope, `0`)
-			upsertScopeIT(t, pool, "rerank.blend_weight", main, `0.6`)
 			for scope, v := range tc.rows {
 				upsertScopeIT(t, pool, WriteBudgetKey, scope, v)
 			}
-			st := config.NewStore(base)
-			st.SetOverlay(TenantOverlay(pool))
-			if err := Reload(ctx, pool, st); err != nil {
-				t.Fatal(err)
+			for k, want := range tc.want {
+				got, err := ReadWriteBudget(ctx, pool, base, k.tenant, k.home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Limit != want {
+					t.Errorf("a key of %q homed at %s: budget %d, want %d", k.tenant, k.home, got.Limit, want)
+				}
+				source := config.SourceTenant
+				if _, own := tc.rows[k.home]; !own && want == 100 {
+					source = "default"
+				} else if !own && want == 0 {
+					source = config.SourceSettings
+				}
+				if tc.name != "a row that is no limit does not count" && got.Source != source {
+					t.Errorf("a key of %q homed at %s: %d from %q, want from %q", k.tenant, k.home, got.Limit, got.Source, source)
+				}
+				for _, row := range got.Rows {
+					if fmt.Sprint(row.Limit) != tc.rows[row.Scope] || row.Scope == global {
+						t.Errorf("a key of %q homed at %s: row %+v, want the rows %v but the _global one", k.tenant, k.home, row, tc.rows)
+					}
+				}
 			}
-			global := st.Snapshot()
-			before := global.Query.RateLimitWrite
-			for scope, want := range tc.want {
-				cfg := st.SnapshotForTenant(ctx, scope)
-				if got := cfg.Query.RateLimitWrite; got != want {
-					t.Errorf("%s: write budget %d, want %d", scope, got, want)
-				}
-				if got := cfg.BlobWriteLimit(); got != want {
-					t.Errorf("%s: blob budget %d, want the write budget %d", scope, got, want)
-				}
-				if tighter := cfg.Query.RateLimitWrite != before; tighter && cfg.Source(WriteBudgetKey) != config.SourceTenant {
-					t.Errorf("%s: source %q, want tenant", scope, cfg.Source(WriteBudgetKey))
-				}
-				if scope != main && cfg.Rerank.BlendWeight != global.Rerank.BlendWeight {
-					t.Errorf("%s: blend weight %v came along from %s", scope, cfg.Rerank.BlendWeight, main)
-				}
-			}
-			t.Setenv(EnvDisable, "1") // the override layer off: no other scope's row is read
-			if cfg, err := TenantOverlay(pool)(ctx, base, g2); err != nil || (tc.rows[g2] == "" && cfg != base) {
-				t.Errorf("with %s: %v %v, want the base", EnvDisable, cfg.Query.RateLimitWrite, err)
-			}
-			if st.Snapshot() != global || global.Query.RateLimitWrite != before {
-				t.Errorf("the base generation changed: %d, was %d", global.Query.RateLimitWrite, before)
+			t.Setenv(EnvDisable, "1") // the override layer off: no row is read
+			if got, err := ReadWriteBudget(ctx, nil, base, a, main); err != nil || got.Limit != 100 || got.Rows != nil {
+				t.Errorf("with %s: %+v %v, want base's 100", EnvDisable, got, err)
 			}
 		})
+	}
+	if base.Query.RateLimitWrite != 100 {
+		t.Errorf("the base generation changed: %d", base.Query.RateLimitWrite)
 	}
 }

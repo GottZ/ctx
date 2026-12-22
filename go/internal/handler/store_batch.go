@@ -31,13 +31,14 @@ import (
 	"github.com/GottZ/ctx/internal/store"
 )
 
-// storeBatchLimits is what one batch reads from the request's config
-// snapshot: the per-item sensitivity default, the per-key write budget and the
-// batch cap (writes.batch_max_items).
+// storeBatchLimits is what one batch is held to: the per-item sensitivity
+// default and the batch cap (writes.batch_max_items) of the request's config
+// snapshot, and where the key's write budget is read from when the batch
+// spends it (requestWriteLimit; nil = no limit).
 type storeBatchLimits struct {
-	DefaultSens    backends.Sensitivity
-	RateLimitWrite int
-	MaxItems       int
+	DefaultSens backends.Sensitivity
+	Budget      ConfigStore
+	MaxItems    int
 }
 
 // storeBatchEntry is one item of a batch as its surface decoded it: a store
@@ -135,8 +136,12 @@ func runStoreBatch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	if rej != nil {
 		return nil, rej
 	}
+	limit, err := requestWriteLimit(ctx, pool, lim.Budget, ar)
+	if err != nil {
+		return nil, writeLimitReject(ctx, err, reqID)
+	}
 	results, err := store.UpsertBlocks(ctx, pool, plan.upserts(), ar.ApiKeyID, set,
-		&store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: lim.RateLimitWrite})
+		&store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit})
 	if err != nil {
 		return nil, storeBatchFailureReject(ctx, err, reqID)
 	}
@@ -336,8 +341,8 @@ func gateStoreItem(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 		req.ParentID = batchItemPrefix(*e.ParentItem)
 	}
 	// The rate limit is checked once for the whole batch, in its
-	// transaction: rateLimitWrite 0 here skips the chain's per-call check.
-	return runStageWriteGates(ctx, pool, set, ar, req, lim.DefaultSens, 0, reqID)
+	// transaction: no budget here skips the chain's per-call check.
+	return runStageWriteGates(ctx, pool, set, ar, req, lim.DefaultSens, nil, reqID)
 }
 
 // gateUpdateItem is the gate chain of a single update over one update item,
@@ -793,9 +798,9 @@ func (h *StoreHandler) HandleStoreBatch(w http.ResponseWriter, r *http.Request) 
 
 	snap := h.cfg.SnapshotForRequest(ctx)
 	results, rej := runStoreBatch(ctx, h.pool, h.classifySet(ctx), ar, items, storeBatchLimits{
-		DefaultSens:    snap.Pool.DefaultBlockSensitivity,
-		RateLimitWrite: snap.Query.RateLimitWrite,
-		MaxItems:       snap.Writes.BatchMaxItems,
+		DefaultSens: snap.Pool.DefaultBlockSensitivity,
+		Budget:      h.cfg,
+		MaxItems:    snap.Writes.BatchMaxItems,
 	}, reqID)
 	if rej != nil {
 		h.rejectLog.record(ctx, ar.ApiKeyID, "", "", rej)

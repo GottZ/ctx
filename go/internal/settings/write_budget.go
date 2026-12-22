@@ -6,9 +6,8 @@ import (
 	"log/slog"
 	"strconv"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -16,46 +15,17 @@ import (
 // (pinned by TestTenantFloorKeysAreTheRegistryKeys).
 const WriteBudgetKey = "query.rate_limit_write"
 
-// tenantWriteBudget is the write budget of a tenant (issue #597, the owner's
-// decision of 2026-12-21: settable per tenant, the stricter value wins).
-//
-// A tenant admin's setting is a row at its key's home scope, and a request
-// reads the generation of its own key's home scope: a limit the owner lowered
-// did not reach the tenant's keys with another home scope, those
-// keyset-provision creates among them. cfg, the generation built for
-// tenantScope, therefore takes the strictest of its own value and of every
-// row the tenant keeps on the key at one of its scopes — the rule of
-// the two owner floors (tenant_floor.go). It lives in the generation, so every
-// reader of the budget gets it: the write surfaces, the blob budget's
-// fallback (config.Config.BlobWriteLimit), whoami.rate_limit_write.
-//
-// Another scope's row only tightens. cfg's own value is what it was: the row
-// at tenantScope, else the _global value; a laxer row elsewhere raises
-// neither. 0 is no limit, the laxest value (config.StricterWriteLimit).
-//
-// cfg is returned as it is when no row is stricter. A row whose value cannot
-// be read is a WARN and does not count, as in the generation of its own
-// scope. A failed read is an error: the overlay's contract, the store answers
-// with the base and tries again on the next access.
-//
-// With the override layer switched off (EnvDisable) no other scope's row is
-// read.
-//
-// A write of the key at any scope drops every cached tenant generation
-// (events.SettingsWriteHandler), so the other scopes' generations follow it.
-func tenantWriteBudget(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, tenantScope string) (*config.Config, error) {
-	rows, err := TenantWriteBudgetRows(ctx, pool, tenantScope)
-	if err != nil {
-		return nil, err
-	}
-	limit := cfg.Query.RateLimitWrite
-	for _, row := range rows {
-		limit = config.StricterWriteLimit(limit, row.Limit)
-	}
-	if limit == cfg.Query.RateLimitWrite {
-		return cfg, nil
-	}
-	return cfg.WithWriteLimit(limit), nil
+// WriteBudget is the write budget of a key: query.rate_limit_write after the
+// rule of ReadWriteBudget.
+type WriteBudget struct {
+	// Limit is the value in effect, 0 = no limit.
+	Limit int
+	// Source is where Limit comes from: config.SourceTenant for a row at a
+	// scope of the tenant or at the key's home scope, config.SourceSettings
+	// for the row at _global, else the source of the base generation's value.
+	Source string
+	// Rows are the rows counted beside the _global one, in scope order.
+	Rows []WriteBudgetRow
 }
 
 // WriteBudgetRow is a row on WriteBudgetKey: its scope and the limit it sets.
@@ -64,28 +34,75 @@ type WriteBudgetRow struct {
 	Limit int
 }
 
-// TenantWriteBudgetRows are the rows tenantWriteBudget counts for scope: those
-// on WriteBudgetKey at the scopes of the tenant that owns scope, the one at
-// scope included, in scope order. The settings API names them to the tenant's
-// owner and admins, who could not tell otherwise which one holds.
-func TenantWriteBudgetRows(ctx context.Context, pool *pgxpool.Pool, scope string) ([]WriteBudgetRow, error) {
+// ReadWriteBudget reads the write budget of a key bound to tenantID with the
+// home scope homeScope (issue #597, the owner's decision of 2026-12-21:
+// settable per tenant, the stricter value wins). It is the strictest of
+//
+//   - the value of the key's configuration, as for every other setting: the
+//     row at homeScope, else the row at _global, else base's value (the
+//     environment's or the default);
+//   - every row at a scope of tenantID.
+//
+// So the value an owner sets at its home scope holds for the tenant's keys
+// with another home scope, those keyset-provision creates among them. A row
+// at another scope only tightens, and 0 is no limit, the laxest value
+// (config.StricterWriteLimit). The tenant is the one the key is bound to, not
+// the owner of its home scope: of the rows of another tenant, in one of
+// whose scopes a key is homed, the one at that scope alone counts for it, as
+// for its other settings.
+//
+// The rows are read here, on every call, and are not part of the tenant's
+// cached generation (config.Store). What a budget depends on is wider than
+// the scope a generation is kept for: the rows at every scope of the tenant
+// and the tenant's list of scopes. A scope that gets an owner sends no
+// notification, one that changes its owner sends none to the configuration
+// cache, and a row renamed or moved to another scope names only what it is
+// now (notify_settings_write). A cached budget outlived each of them on every
+// instance. Its readers are writes, which read the database for their count
+// anyway.
+//
+// A failed read is an error and no limit: the caller refuses what the budget
+// admits (handler.requestWriteLimit) and shows no value. A row whose value
+// is no limit is a WARN and does not count, as in the generation of its own
+// scope. With the override layer switched off (EnvDisable) it is base's value
+// and nothing is read.
+func ReadWriteBudget(ctx context.Context, db pgxdb.Querier, base *config.Config, tenantID, homeScope string) (WriteBudget, error) {
+	b := WriteBudget{Limit: base.Query.RateLimitWrite, Source: base.Source(WriteBudgetKey)}
 	if Disabled() {
-		return nil, nil
+		return b, nil
 	}
-	rows, err := store.TenantSettingRows(ctx, pool, WriteBudgetKey, scope)
+	rows, err := store.TenantSettingRows(ctx, db, WriteBudgetKey, tenantID, homeScope)
 	if err != nil {
-		return nil, err
+		return WriteBudget{}, err
 	}
-	out := make([]WriteBudgetRow, 0, len(rows))
+	global, home := -1, -1
 	for _, row := range rows {
 		n, err := writeLimitOf(row)
 		if err != nil {
-			slog.Warn("settings: a tenant's write budget row is not read", "key", WriteBudgetKey, "scope", row.Scope, "error", err)
+			slog.Warn("settings: a write budget row is not read", "key", WriteBudgetKey, "scope", row.Scope, "error", err)
 			continue
 		}
-		out = append(out, WriteBudgetRow{Scope: row.Scope, Limit: n})
+		if row.Scope == store.GlobalScope {
+			global = n
+			continue
+		}
+		if row.Scope == homeScope {
+			home = n
+		}
+		b.Rows = append(b.Rows, WriteBudgetRow{Scope: row.Scope, Limit: n})
 	}
-	return out, nil
+	switch {
+	case home >= 0:
+		b.Limit, b.Source = home, config.SourceTenant
+	case global >= 0:
+		b.Limit, b.Source = global, config.SourceSettings
+	}
+	for _, row := range b.Rows {
+		if n := config.StricterWriteLimit(b.Limit, row.Limit); n != b.Limit {
+			b.Limit, b.Source = n, config.SourceTenant
+		}
+	}
+	return b, nil
 }
 
 // writeLimitOf is the limit a row on WriteBudgetKey sets. The error names no

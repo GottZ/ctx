@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
@@ -173,21 +174,27 @@ func TenantScopesOf(ctx context.Context, db pgxdb.Querier, scopes []string) (map
 }
 
 // tenantSettingRowsSQL is TenantSettingRows' statement: $1 the key, $2 the
-// scope. The owner's scopes are one array search on the unique index of
-// context_settings (key, scope), as in scopeOwnerConfigsSQL.
+// tenant (NULL for none), $3 the scope, $4 the _global scope. The scopes are
+// one array search on the unique index of context_settings (key, scope), as in
+// scopeOwnerConfigsSQL.
 const tenantSettingRowsSQL = `SELECT r.key, r.scope, r.value
 	   FROM context_settings r
 	  WHERE r.key = $1
 	    AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o
-	                              WHERE o.tenant_id = (SELECT ts.tenant_id FROM context_tenant_scopes ts WHERE ts.scope = $2)))
+	                              WHERE o.tenant_id = $2::uuid
+	                             UNION ALL VALUES ($3::varchar), ($4::varchar)))
 	  ORDER BY r.scope`
 
-// TenantSettingRows returns the context_settings rows on key at the scopes of
-// the tenant that owns scope, in scope order: the row at scope and what that
-// tenant's admins with another home scope set. A scope no tenant owns has
-// none, its own row included. Key, scope and value are filled.
-func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, scope string) ([]SettingOverride, error) {
-	rows, err := db.Query(ctx, tenantSettingRowsSQL, key, scope)
+// TenantSettingRows returns the context_settings rows on key at the scopes
+// tenant tenantID owns, at scope (whoever owns it) and at _global, each once,
+// in scope order. A tenantID that is none ("" for a key bound to no tenant)
+// adds no scope. Key, scope and value are filled.
+func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, scope string) ([]SettingOverride, error) {
+	var tenant *string
+	if uuid.Validate(tenantID) == nil {
+		tenant = &tenantID
+	}
+	rows, err := db.Query(ctx, tenantSettingRowsSQL, key, tenant, scope, GlobalScope)
 	if err != nil {
 		return nil, fmt.Errorf("store: tenant setting rows: %w", err)
 	}

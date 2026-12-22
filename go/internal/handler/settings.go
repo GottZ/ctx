@@ -352,9 +352,9 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			internalError(w, r.Context(), "settings: read instructions base failed", err)
 			return
 		}
-		tenantRows, err := h.tenantRows(r, c, info.Key, settingsLevel{})
+		cc, budgetRows, err := h.withBudget(r, c, info.Key, settingsLevel{})
 		if err != nil {
-			internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
+			internalError(w, r.Context(), "settings: read the write budget failed", err)
 			return
 		}
 		views = append(views, settingView{
@@ -362,14 +362,14 @@ func (h *SettingsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 			EnvVar:       info.EnvVar,
 			Type:         info.Type,
 			Mutability:   info.Mutability,
-			Value:        renderEffective(c, info, overrides),
-			Source:       apiSource(c.Source(info.Key)),
+			Value:        renderEffective(cc, info, overrides),
+			Source:       apiSource(cc.Source(info.Key)),
 			Default:      info.Default,
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, rs, mutationScope(ar)),
-			TenantRows:   tenantRows,
+			TenantRows:   tenantRows(cc, budgetRows),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "settings": views})
@@ -405,9 +405,9 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r.Context(), "settings: read instructions base failed", err)
 		return
 	}
-	tenantRows, err := h.tenantRows(r, c, info.Key, lv)
+	cc, budgetRows, err := h.withBudget(r, c, info.Key, lv)
 	if err != nil {
-		internalError(w, r.Context(), "settings: read the tenant's rows failed", err)
+		internalError(w, r.Context(), "settings: read the write budget failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -417,14 +417,14 @@ func (h *SettingsHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 			EnvVar:       info.EnvVar,
 			Type:         info.Type,
 			Mutability:   info.Mutability,
-			Value:        renderEffective(c, info, overrides),
-			Source:       apiSource(c.Source(info.Key)),
+			Value:        renderEffective(cc, info, overrides),
+			Source:       apiSource(cc.Source(info.Key)),
 			Default:      info.Default,
 			Sensitive:    info.Sensitive,
 			Desc:         info.Desc,
 			Instructions: instr,
 			Refused:      h.refusedViewOf(r, c, info.Key, rows, lv.read, lv.write),
-			TenantRows:   tenantRows,
+			TenantRows:   tenantRows(cc, budgetRows),
 		},
 		"audit": maskServerAdmins(AuthResultFromContext(r.Context()), audit),
 	})
@@ -533,14 +533,19 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
-	warnings := append(newWarnings(candIssues, baseIssues), shippedCopyWarning(key, raw)...)
+	warnings := append([]string{}, newWarnings(candIssues, baseIssues)...)
+	warnings = append(warnings, shippedCopyWarning(key, raw)...)
 	warnings = append(warnings, heldByGlobalFloor(key, raw, ws, candidate)...)
 	warnings = append(warnings, h.refusedRowWarning(r, candidate, key, baseRows, rs, ws)...)
 
 	// Previous effective value + source, masked, BEFORE the swap. The override
 	// map is precedence-aware so a tenant's own ref name shows, not _global's.
 	prevOverrides := overrideMapByPrecedence(baseRows, rs)
-	prev := h.generation(r, lv) // pre-swap effective tenant>global view (03-W5 §4.5)
+	prev, _, err := h.withBudget(r, h.generation(r, lv), key, lv) // pre-swap effective tenant>global view (03-W5 §4.5)
+	if err != nil {
+		internalError(w, r.Context(), "settings: read the write budget failed", err)
+		return
+	}
 	previous := map[string]any{
 		"value":  renderEffective(prev, info, prevOverrides),
 		"source": apiSource(prev.Source(key)),
@@ -562,17 +567,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		writeSettingError(w, r, "settings: persist failed", err)
 		return
 	}
-	if displaced != nil {
-		// A cosine of another model's space left the row (issue #651,
-		// point 2): named, since the row holds one value per scope. After a
-		// rollback the key falls back as for any row of another model — to
-		// the next scope's row written under that model, else to the
-		// environment value or the default — not to the default alone
-		// (issue #660, point 7).
-		warnings = append(warnings, fmt.Sprintf(
-			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves; after a rollback to it this scope has no value for it, and the key falls back to the next scope's value written under that model, else to the environment value or the default — write it again then",
-			key, string(displaced.Value), displaced.Model))
-	}
+	warnings = append(warnings, displacedWarning(key, displaced)...)
 	if err := h.reload(r); err != nil {
 		// Persisted but not live — never report that as plain success.
 		internalError(w, r.Context(), "settings: persisted but reload failed", err)
@@ -581,13 +576,15 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 
 	// reload Replaced the _global base and wiped the tenant cache, so this
 	// read rebuilds the shown generation with the fresh row.
-	now := h.generation(r, lv)
-	warnings = append(warnings, h.heldByTenantWriteBudget(r, key, raw, lv, now)...)
+	now, budgetRows, err := h.withBudget(r, h.generation(r, lv), key, lv)
+	if err != nil {
+		// As for a failed reload: the value in effect is not known.
+		internalError(w, r.Context(), "settings: persisted but the write budget in effect could not be read", err)
+		return
+	}
+	warnings = append(warnings, h.heldByTenantWriteBudget(r, key, raw, lv, now, budgetRows)...)
 	nowOverrides := prevOverrides
 	nowOverrides[key] = normalized
-	if warnings == nil {
-		warnings = []string{}
-	}
 	resp := map[string]any{
 		"success":  true,
 		"key":      key,
@@ -598,6 +595,20 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	h.addInstructionsAfterWrite(r, now, key, resp)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// displacedWarning: a cosine of another model's space left the row (issue
+// #651, point 2): named, since the row holds one value per scope. After a
+// rollback the key falls back as for any row of another model — to the next
+// scope's row written under that model, else to the environment value or the
+// default — not to the default alone (issue #660, point 7).
+func displacedWarning(key string, displaced *store.DisplacedSetting) []string {
+	if displaced == nil {
+		return nil
+	}
+	return []string{fmt.Sprintf(
+		"replaced %s = %s, written under the embedding model %s: it counted only while that model serves; after a rollback to it this scope has no value for it, and the key falls back to the next scope's value written under that model, else to the environment value or the default — write it again then",
+		key, string(displaced.Value), displaced.Model)}
 }
 
 // downgradeGuard is the guard of a guard:"sensitivity-downgrade" key (F3
@@ -833,7 +844,11 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := h.generation(r, lv) // post-revert effective view (03-W5 §4.5)
+	c, _, err := h.withBudget(r, h.generation(r, lv), key, lv) // post-revert effective view (03-W5 §4.5)
+	if err != nil {
+		internalError(w, r.Context(), "settings: deleted but the write budget in effect could not be read", err)
+		return
+	}
 	resp := map[string]any{
 		"success": true,
 		"key":     key,

@@ -108,9 +108,9 @@ func mcpStoreBatchHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeBatchInput, any
 		if cfg.Cfg != nil {
 			snap := cfg.Cfg.SnapshotForRequest(ctx)
 			lim = storeBatchLimits{
-				DefaultSens:    snap.Pool.DefaultBlockSensitivity,
-				RateLimitWrite: snap.Query.RateLimitWrite,
-				MaxItems:       snap.Writes.BatchMaxItems,
+				DefaultSens: snap.Pool.DefaultBlockSensitivity,
+				Budget:      cfg.Cfg,
+				MaxItems:    snap.Writes.BatchMaxItems,
 			}
 			ttl = snap.Writes.ConfirmTTL
 		}
@@ -400,9 +400,13 @@ func mcpStageStoreBatch(ctx context.Context, cfg MCPConfig, set *blocktype.Set, 
 	}
 	// The card and its charge commit together, under the key's budget lock:
 	// one write intent per staged item, refused whole when they do not fit.
+	limit, err := requestWriteLimit(ctx, cfg.Pool, lim.Budget, ar)
+	if err != nil {
+		return errResultReject(writeLimitReject(ctx, err, reqID)), nil, nil
+	}
 	var pw *store.PendingWrite
 	err = pgxdb.Write(ctx, cfg.Pool, pgxdb.At("mcp: stage block batch"), func(tx pgx.Tx) error {
-		budget := store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: lim.RateLimitWrite}
+		budget := store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}
 		if err := store.ReserveWriteIntents(ctx, tx, budget, len(cardItems)); err != nil {
 			return err
 		}

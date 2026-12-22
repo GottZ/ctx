@@ -419,17 +419,6 @@ func (s *Store) InvalidateTenant(tenantScope string) {
 	}
 }
 
-// InvalidateTenants drops every tenant generation, as Replace does, over the
-// same base: the next access of each scope rebuilds its own. For a settings
-// write at one scope that other scopes' generations hold as well
-// (settings.WriteBudgetKey). The steps and their order are Replace's: a build
-// that read the rows before the write carries a baseGen that is no longer
-// current and is not published.
-func (s *Store) InvalidateTenants() {
-	s.baseGen.Add(1)
-	s.tenants.Store(&sync.Map{})
-}
-
 // Replace validates and atomically publishes a new base generation. Any
 // SeverityError rejects the swap and returns the findings as the error;
 // warnings pass. On success it bumps baseGen and wipes the tenant cache: every

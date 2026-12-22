@@ -293,21 +293,19 @@ func TestTenantWriteBudgetRowRefusals(t *testing.T) {
 	a.budgetOK(tn.admin, http.MethodPut, "?scope="+tn.side, 1)
 
 	// A key of the other tenant homed in a scope of this one (only a
-	// server-admin mints it) reads the budget in effect, and no name of a
-	// scope it does not read.
+	// server-admin mints it) has its own tenant's budget
+	// (TestWriteBudgetOfAKeyHomedInAnotherTenantsScope), and gets no name of a
+	// scope of this one it does not read.
 	cross := a.manage(ssOperatorKey, "api-key-create", map[string]any{"label": "ss-cross", "home_scope": "ssa:memb"})
 	if _, err := base.pool.Exec(ctx, `UPDATE context_api_keys SET tenant_id = $2::uuid, tenant_role = 'owner' WHERE id = $1::uuid`, cross["id"], other.id); err != nil {
 		t.Fatal(err)
 	}
 	crossKey := cross["api_key"].(string)
-	for _, method := range []string{http.MethodGet, http.MethodPut} {
-		code, body := a.do(crossKey, method, ssBudgetPath, map[string]any{"value": 300})
-		if code != http.StatusOK || !strings.Contains(body, `"value":1`) || strings.Contains(body, tn.side) || strings.Contains(body, tn.home) {
-			t.Errorf("a key of another tenant homed here, %s: %d %s, want the 1 in effect and no other scope", method, code, body)
-		}
+	if got := a.budgetOK(crossKey, http.MethodGet, "", nil); got.Setting.TenantRows != nil || fmt.Sprint(got.Setting.Value) != "100" {
+		t.Errorf("a key of another tenant homed here reads %v and the rows %s, want its own tenant's 100 and none", got.Setting.Value, got.Setting.TenantRows)
 	}
-	if got := a.budgetOK(crossKey, http.MethodGet, "", nil); string(got.Setting.TenantRows) != `[{"scope":"ssa:memb","value":300,"in_effect":false}]` {
-		t.Errorf("a key of another tenant homed here reads the rows %s, want the one at the scope it reads", got.Setting.TenantRows)
+	if code, body := a.do(crossKey, http.MethodPut, ssBudgetPath, map[string]any{"value": 300}); code != http.StatusForbidden || strings.Contains(body, "ssa:") || strings.Contains(body, tn.home) {
+		t.Errorf("a key of another tenant homed here writes this one's limit: %d %s, want 403 without a scope", code, body)
 	}
 	if code, body := a.do(crossKey, http.MethodDelete, ssBudgetPath+"?scope="+tn.side, nil); code != http.StatusForbidden {
 		t.Errorf("a key of another tenant homed here removes the row at %s: %d %s", tn.side, code, body)

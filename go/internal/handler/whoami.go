@@ -84,10 +84,11 @@ type whoamiResponse struct {
 	// member — a client binding a group reads both answers, narrowed and not.
 	Narrowed *whoamiNarrowed `json:"narrowed"`
 	// RateLimitWrite is the write budget per key and 60 s that applies to
-	// this key: query.rate_limit_write after the settings overlay of the
-	// key's home scope, in which a stricter value the tenant set at another of
-	// its scopes counts (issue #597); 0 = unlimited. A client that paces its
-	// writes reads it here instead of planning with the default.
+	// this key: the strictest query.rate_limit_write of the key's own
+	// configuration and of the key's tenant at its scopes (requestWriteLimit,
+	// issue #597); 0 = unlimited. A client that paces its writes reads it here
+	// instead of planning with the default, so a value that could not be read
+	// is no answer: the route fails, as on a failed identity lookup.
 	RateLimitWrite int `json:"rate_limit_write"`
 	// ScopeNarrowing is the key's scope_narrowing (Achse 02 C-2, migration
 	// 198): "optional" or "required". A required key answers nothing
@@ -157,9 +158,9 @@ type WhoamiHandler struct {
 	// request (the gateway.* keys are hot). cmd/ctxd builds it from the
 	// _global snapshot; nil leaves the bag at its zero value.
 	modelAPI func() WhoamiModelAPI
-	// cfg is the source of rate_limit_write (the request's tenant-resolved
-	// snapshot). cmd/ctxd wires it (WithConfig); nil answers 0 — test wiring
-	// only.
+	// cfg is the configuration rate_limit_write is read over
+	// (requestWriteLimit). cmd/ctxd wires it (WithConfig); nil answers 0 — test
+	// wiring only.
 	cfg ConfigStore
 }
 
@@ -172,20 +173,10 @@ func NewWhoamiHandler(pool *pgxpool.Pool, modelAPI func() WhoamiModelAPI) *Whoam
 }
 
 // WithConfig attaches the runtime config store rate_limit_write is read
-// from and returns the handler for chaining.
+// over and returns the handler for chaining.
 func (h *WhoamiHandler) WithConfig(cfg ConfigStore) *WhoamiHandler {
 	h.cfg = cfg
 	return h
-}
-
-// rateLimitWrite is query.rate_limit_write of the request's tenant-resolved
-// snapshot (handler.RequestTenantScope: the key's home scope, which a
-// narrowing never rewrites), or 0 without a config store.
-func (h *WhoamiHandler) rateLimitWrite(r *http.Request) int {
-	if h.cfg == nil {
-		return 0
-	}
-	return h.cfg.SnapshotForRequest(r.Context()).Query.RateLimitWrite
 }
 
 // whoamiNarrowing is the narrowed field for ar: nil when the request is not
@@ -271,6 +262,18 @@ func (h *WhoamiHandler) HandleWhoami(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	limit, err := requestWriteLimit(r.Context(), h.pool, h.cfg, ar)
+	if err != nil {
+		logRequestError(r.Context(), "whoami: write budget read failed",
+			"error", err,
+			"request_id", RequestIDFromContext(r.Context()),
+		)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false, "error": "internal error",
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, whoamiResponse{
 		Success:           true,
 		Label:             id.label,
@@ -288,7 +291,7 @@ func (h *WhoamiHandler) HandleWhoami(w http.ResponseWriter, r *http.Request) {
 		WriteScopes:       writableBlockScopes(ar),
 		ConfirmWrites:     ar.ConfirmWrites,
 		Narrowed:          whoamiNarrowing(ar),
-		RateLimitWrite:    h.rateLimitWrite(r),
+		RateLimitWrite:    limit,
 		ScopeNarrowing:    whoamiScopeNarrowing(ar),
 	})
 }
