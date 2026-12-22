@@ -503,7 +503,8 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 // next pull that takes them in ends without one.
 func (m *SyncManager) succeed(ctx context.Context, project store.ProjectRow, runID string) {
 	state := store.SyncStatePatch{SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true}
-	refused := m.refusedText(project.ID, decodeCursor(project.SyncCursor).passed())
+	cur := decodeCursor(project.SyncCursor)
+	refused := m.refusedText(project.ID, !cur.UnwrittenIssues.IsZero() || !cur.UnwrittenComments.IsZero())
 	if refused != "" {
 		state.SyncStatus, state.ClearError, state.LastError = strptr("error"), false, &refused
 	}
@@ -576,7 +577,8 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 	}
 	firstETag := page.ETag
 	hold := readHold(project.SyncCursor, "issues")
-	un := unwritten{key: "unwritten_issues", at: decodeCursor(project.SyncCursor).UnwrittenIssues}
+	cur := decodeCursor(project.SyncCursor)
+	un := unwritten{leg: "issues", at: cur.UnwrittenIssues, unnamed: cur.UnnamedIssues}
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
@@ -630,7 +632,7 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 	hold := readHold(project.SyncCursor, "comments")
 	cur := decodeCursor(project.SyncCursor)
 	orphans := orphanHolds{until: cur.OrphansUntil, maxIssue: -1, issuesDone: issuesDone}
-	un := unwritten{key: "unwritten_comments", at: cur.UnwrittenComments}
+	un := unwritten{leg: "comments", at: cur.UnwrittenComments, unnamed: cur.UnnamedComments}
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
@@ -816,18 +818,21 @@ func orphansUntil(maxSeen time.Time, more bool) map[string]time.Time {
 // unwritten is a leg's account of the entities the pull could not take in: at,
 // the earliest forge stamp among them, zero for none. The next listing of the
 // leg starts there, so they are tried again until they are written — once this
-// one is read to its end. Before that at stands in the cursor under key, beside
-// the legs, and since goes on: held at the entity from its page on, a listing
-// longer than one run reads (maxPagesPerLeg, the run's deadline) would start
-// there in every run and never end.
+// one is read to its end. Before that at stands in the cursor beside the legs,
+// and since goes on: held at the entity from its page on, a listing longer than
+// one run reads (maxPagesPerLeg, the run's deadline) would start there in every
+// run and never end. unnamed is at of those without a number or id alone: the
+// runs that read the rest of the listing do not push either (canPush).
 type unwritten struct {
-	key string
-	at  time.Time
+	leg         string
+	at, unnamed time.Time
 }
 
 func (u *unwritten) note(refused []refusedEntity) {
 	for _, r := range refused {
-		u.at = relistAt(u.at, r.at)
+		if u.at = relistAt(u.at, r.at); r.id <= 0 {
+			u.unnamed = relistAt(u.unnamed, r.at)
+		}
 	}
 }
 
@@ -859,15 +864,18 @@ func (u *unwritten) hold(relist time.Time, next string) time.Time {
 	return relist
 }
 
-// cursor is top with at under key while the listing goes on, and with none after
-// its last page: since holds it then.
+// cursor is top with at and unnamed while the listing goes on, and with neither
+// after its last page: since holds at then.
 func (u *unwritten) cursor(top map[string]time.Time, next string) json.RawMessage {
-	if !u.at.IsZero() {
+	for key, at := range map[string]time.Time{"unwritten_" + u.leg: u.at, "unnamed_" + u.leg: u.unnamed} {
+		if at.IsZero() {
+			continue
+		}
 		if top == nil {
 			top = map[string]time.Time{}
 		}
-		if top[u.key] = u.at.UTC(); next == "" {
-			top[u.key] = time.Time{}
+		if top[key] = at.UTC(); next == "" {
+			top[key] = time.Time{}
 		}
 	}
 	if top == nil {
@@ -1056,11 +1064,12 @@ func (m *SyncManager) addApplied(projectID string, res ApplyResult) {
 }
 
 // canPush says whether a run of project pushes: where that is wired and
-// switched on, and every entity the pull could not take in is known, so that the
-// push leaves it alone (addUnread). What an earlier run of the same listing
-// passed is not (cursor.passed): the run after this one turns back to it.
+// switched on, and every entity the pull could not take in is known, in this run
+// and in the earlier ones of a listing it goes on with (unwritten.unnamed), so
+// that the push leaves it alone (addUnread).
 func (m *SyncManager) canPush(project store.ProjectRow) bool {
-	if m.push == nil || !project.PushEnabled || decodeCursor(project.SyncCursor).passed() {
+	cur := decodeCursor(project.SyncCursor)
+	if m.push == nil || !project.PushEnabled || !cur.UnnamedIssues.IsZero() || !cur.UnnamedComments.IsZero() {
 		return false
 	}
 	m.mu.Lock()
@@ -1420,15 +1429,12 @@ type cursor struct {
 	Holds        map[string]*holdJSON `json:"holds,omitempty"`
 	OrphansUntil time.Time            `json:"orphans_until,omitzero"`
 	// UnwrittenIssues and UnwrittenComments are what each leg could not take in
-	// of a listing that still goes on (unwritten).
+	// of a listing that still goes on, and the Unnamed ones what of it had no
+	// number (unwritten).
 	UnwrittenIssues   time.Time `json:"unwritten_issues,omitzero"`
 	UnwrittenComments time.Time `json:"unwritten_comments,omitzero"`
-}
-
-// passed says that an earlier run went past an entity it could not take in, in a
-// listing that still goes on (unwritten).
-func (c cursor) passed() bool {
-	return !c.UnwrittenIssues.IsZero() || !c.UnwrittenComments.IsZero()
+	UnnamedIssues     time.Time `json:"unnamed_issues,omitzero"`
+	UnnamedComments   time.Time `json:"unnamed_comments,omitzero"`
 }
 
 // legCursorJSON is one leg's cursor: the ETag and since the next run asks

@@ -562,43 +562,57 @@ func TestAnUnreadableEntryWithoutANumberHoldsThePush(t *testing.T) {
 	}
 }
 
-// Nor does it hold a listing longer than one run reads, whose last run has not
-// met it itself.
-func TestAnUnreadableEntryWithoutANumberDoesNotHoldALongListing(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test")
-	}
-	e, box := i474mSetup(t, "uwl", 1)
-	run := func() (SyncStatus, error) {
-		m := e.i474mMgr(e.pool, box)
-		m.pageBound = 3
-		return e.i509RunOn(m)
-	}
-	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "a new version" })
-	for n := int64(6); n <= 9; n++ {
-		e.gh.edit(t, n, func(f *fakeIssue) { f.Body = "edited" })
-	}
-	e.gh.addIssue(fakeIssue{Number: 12, Updated: e.gh.issue(t, 9).Updated.Add(time.Second), Title: "The last", Body: "b"})
-	e.i474mEditIssue(t, 5, "a local text")
-	e.gh.setEntry(func(item map[string]any) {
-		if item["body"] == "a new version" {
-			item["number"] = "five"
-		}
-	})
-	for n := 0; !e.mapped(t, "issue", 12); n++ {
-		if n == 12 {
-			t.Fatal("the listing never came to its end")
-		}
-		if st, err := run(); err == nil || st.Pushed != 0 {
-			t.Errorf("run %d: %+v %v", n, st, err)
-		}
-	}
-	if st, err := run(); err == nil || st.Pushed != 0 || e.gh.issue(t, 5).Body != "a new version" {
-		t.Errorf("the run after the last page: %+v %v, the forge holds %q", st, err, e.gh.issue(t, 5).Body)
-	}
-	e.gh.setEntry(nil)
-	untilWhole(t, run)
-	if _, flagged, _ := e.i474mBlock(t, "issue", 5); !flagged || e.gh.issue(t, 5).Body != "a new version" {
-		t.Errorf("once it can be read: flagged %v, the forge holds %q", flagged, e.gh.issue(t, 5).Body)
+// A listing longer than one run reads ends with a run that has not met the entry
+// itself: it knows whether one without a number was among those the listing
+// passed, and pushes where none was.
+func TestAnUnreadableEntryDoesNotHoldALongListing(t *testing.T) {
+	for name, c := range map[string]struct {
+		field string
+		value any
+		sent  int
+	}{"without a number": {"number", "five", 0}, "with its number": {"body", 6, 1}} {
+		t.Run(name, func(t *testing.T) {
+			if testing.Short() {
+				t.Skip("integration test")
+			}
+			e, box := i474mSetup(t, "uwl", 1)
+			run := func() (SyncStatus, error) {
+				m := e.i474mMgr(e.pool, box)
+				m.pageBound = 3
+				return e.i509RunOn(m)
+			}
+			for n, body := range map[int64]string{5: "a new version", 6: "edited", 8: "edited", 9: "edited"} {
+				e.gh.edit(t, n, func(f *fakeIssue) { f.Body = body })
+			}
+			for n := int64(10); n <= 12; n++ {
+				e.gh.addIssue(fakeIssue{Number: n, Updated: e.gh.issue(t, 5).Updated.Add(time.Duration(n) * time.Second), Title: "New", Body: "b"})
+			}
+			e.i474mEditIssue(t, 5, "a local text")
+			e.i474mEditIssue(t, 7, "another local text")
+			e.gh.setEntry(func(item map[string]any) {
+				if item["body"] == "a new version" {
+					item[c.field] = c.value
+				}
+			})
+			sent := 0
+			for n := 0; !e.mapped(t, "issue", 12) || n < 5; n++ {
+				if n == 12 {
+					t.Fatal("the listing never came to its end")
+				}
+				st, err := run()
+				if err == nil {
+					t.Errorf("run %d: %+v without an error", n, st)
+				}
+				sent += st.Pushed
+			}
+			if sent != c.sent || e.gh.issue(t, 5).Body != "a new version" {
+				t.Errorf("%d pushes, want %d; the forge holds %q", sent, c.sent, e.gh.issue(t, 5).Body)
+			}
+			e.gh.setEntry(nil)
+			untilWhole(t, run)
+			if _, flagged, _ := e.i474mBlock(t, "issue", 5); !flagged || e.gh.issue(t, 5).Body != "a new version" || e.gh.issue(t, 7).Body != "another local text" {
+				t.Errorf("once it can be read: flagged %v, the forge holds %q and %q", flagged, e.gh.issue(t, 5).Body, e.gh.issue(t, 7).Body)
+			}
+		})
 	}
 }
