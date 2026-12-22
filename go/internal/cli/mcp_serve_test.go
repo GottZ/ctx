@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,22 +18,12 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // mcpServeFixtureKey is a key no answer, log line or frame may ever carry.
 const mcpServeFixtureKey = "c0ffee409c0ffee409c0ffee409c0ffee409c0ffee409c0ffee409c0ffee409"
-
-// closedAddr is a loopback address nothing listens on.
-func closedAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr
-}
 
 // TestMCPServeStdoutCarriesProtocolFramesOnly runs `ctx mcp serve` through the
 // cobra tree on real stdin/stdout pipes against a server that cannot be
@@ -42,7 +31,7 @@ func closedAddr(t *testing.T) string {
 // their cause, the process keeps serving after a failed call, and it ends
 // cleanly when stdin closes. The key is in no frame and no stderr line.
 func TestMCPServeStdoutCarriesProtocolFramesOnly(t *testing.T) {
-	addr := closedAddr(t)
+	addr := testrefused.Addr(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))

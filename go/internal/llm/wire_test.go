@@ -13,6 +13,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // wireRecorder is a dual-protocol chat stub. It records the request path +
@@ -195,7 +196,7 @@ func TestChatJSONWirePath(t *testing.T) {
 func TestChatChainWirePathFollowsEachLinksProtocol(t *testing.T) {
 	rec := newWireRecorder(t, "rescued")
 	chain := []backends.Backend{
-		{ID: "p", Name: "primary", Host: deadURL(t), Protocol: backends.ProtocolOllama,
+		{ID: "p", Name: "primary", Host: testrefused.URL(t), Protocol: backends.ProtocolOllama,
 			Model: "m", Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleSynthesis}},
 		{ID: "f", Name: "fallback", Host: rec.srv.URL, Protocol: backends.ProtocolOpenAI,
 			Model: "m", Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleSynthesis}},

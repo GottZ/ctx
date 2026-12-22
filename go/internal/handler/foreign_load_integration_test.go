@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,6 +32,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // flMetrics is a fake SGLang /metrics endpoint. Every field is read per
@@ -475,13 +475,7 @@ func TestForeignLoadProbeErrors(t *testing.T) {
 	m.status = http.StatusUnauthorized
 	m.mu.Unlock()
 
-	// A port that was listening a moment ago and is closed now: connection refused.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadURL := "http://" + ln.Addr().String()
-	ln.Close()
+	deadURL := testrefused.URL(t)
 	deadOrigin, _ := dispatch.NormalizeOrigin(deadURL)
 
 	disp := &flDispatch{origin: m.origin(t), slots: 4}

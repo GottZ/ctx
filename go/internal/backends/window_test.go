@@ -9,6 +9,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // The answer bodies below are the shapes the engines gave on 2026-12-17,
@@ -234,9 +236,7 @@ func TestDiscoverWindowWithoutAnAnswer(t *testing.T) {
 	if got := DiscoverWindow(context.Background(), &Backend{Host: s.srv.URL, Protocol: ProtocolOpenAI}, " "); got.Reason != "no_model" {
 		t.Errorf("empty model: %+v", got)
 	}
-	dead := httptest.NewServer(http.NotFoundHandler())
-	deadURL := dead.URL
-	dead.Close()
+	deadURL := testrefused.URL(t)
 	for _, p := range []Protocol{ProtocolOpenAI, ProtocolOllama} {
 		got := DiscoverWindow(context.Background(), &Backend{Host: deadURL, Protocol: p}, "m")
 		if got.Tokens != 0 || got.Reason != "unreachable" {

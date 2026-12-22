@@ -14,6 +14,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 func TestNoColor(t *testing.T) {
@@ -915,10 +916,7 @@ func TestRunInitDreamLineFollowsTheServer(t *testing.T) {
 	})
 
 	t.Run("no_server", func(t *testing.T) {
-		ln := httptest.NewServer(http.NotFoundHandler())
-		dead := ln.URL
-		ln.Close() // the port answers nothing any more
-		t.Setenv("CTX_BASE_URL", dead)
+		t.Setenv("CTX_BASE_URL", testrefused.URL(t))
 		out := captureStdout(t, func() {
 			if err := runInit(true); err != nil {
 				t.Errorf("runInit: %v", err)
@@ -1249,9 +1247,7 @@ func TestConfigStepRefusesRejectedKey(t *testing.T) {
 // config is written anyway and the line says the key is unverified.
 func TestConfigStepSavesUnverifiedWhenUnreachable(t *testing.T) {
 	cfgPath := isolatedConfigHome(t)
-	dead := httptest.NewServer(http.NotFoundHandler())
-	deadURL := dead.URL
-	dead.Close()
+	deadURL := testrefused.URL(t)
 
 	var ok bool
 	out := captureStdout(t, func() {
