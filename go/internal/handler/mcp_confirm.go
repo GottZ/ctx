@@ -45,12 +45,10 @@ func mcpStageStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inpu
 		set = cfg.Blocktypes.SnapshotForRequest(ctx)
 	}
 	var defaultSens backends.Sensitivity
-	var rateLimit int
 	var ttl time.Duration
 	if cfg.Cfg != nil {
 		snap := cfg.Cfg.SnapshotForRequest(ctx)
 		defaultSens = snap.Pool.DefaultBlockSensitivity
-		rateLimit = snap.Query.RateLimitWrite
 		ttl = snap.Writes.ConfirmTTL
 	}
 
@@ -70,7 +68,7 @@ func mcpStageStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inpu
 		Sensitivity: input.Sensitivity,
 		Type:        input.Type,
 		Scope:       input.Scope,
-	}, defaultSens, rateLimit, reqID)
+	}, defaultSens, cfg.Cfg, reqID)
 	if rej != nil {
 		return errResultReject(rej), nil, nil
 	}

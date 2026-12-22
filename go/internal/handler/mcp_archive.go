@@ -80,11 +80,13 @@ func mcpArchiveHandler(cfg MCPConfig) mcp.ToolHandlerFor[archiveInput, any] {
 func mcpStageArchive(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, input archiveInput) (*mcp.CallToolResult, any, error) {
 	reqID := RequestIDFromContext(ctx)
 	var ttl time.Duration
-	rateLimit := 0
 	if cfg.Cfg != nil {
-		snap := cfg.Cfg.SnapshotForRequest(ctx)
-		ttl = snap.Writes.ConfirmTTL
-		rateLimit = snap.Query.RateLimitWrite
+		ttl = cfg.Cfg.SnapshotForRequest(ctx).Writes.ConfirmTTL
+	}
+	rateLimit, err := requestWriteLimit(ctx, cfg.Pool, cfg.Cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "mcp: stage archive write budget read error", "error", err, "request_id", reqID)
+		return classInternal.errResult("stage failed: internal error"), nil, nil
 	}
 	if rateLimit > 0 {
 		writeCount, err := store.CheckRateLimit(ctx, cfg.Pool, ar.ApiKeyID)

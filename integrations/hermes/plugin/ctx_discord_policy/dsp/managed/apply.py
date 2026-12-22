@@ -129,9 +129,9 @@ def installed_version() -> Optional[str]:
 def version_note(running: str, installed: str) -> str:
     """What an apply in a process that runs version ``running`` says while ``installed`` is on disk."""
     return (f"this process runs plugin version {running}, {installed} is installed: an apply here runs {running}'s "
-            f"code, and after the restart {installed} takes no member out when their profile loses the plugin until it "
-            "has applied. Fix what `hermes ctx-discord-policy check-profile` finds, then restart the gateway, then "
-            "apply")
+            f"code. After the restart {installed} takes no member out when a profile loses the plugin until it has "
+            "applied. Run `hermes ctx-discord-policy check-profile`, fix until it passes, then restart the gateway, "
+            "then apply")
 
 
 def _merge(wishes: list[FileWish]) -> dict[str, FileWish]:

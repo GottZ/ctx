@@ -28,7 +28,7 @@ func gateReq() storeRequest {
 // limit 0 (the only DB-touching gate stays off), nil blocktype set.
 func run(t *testing.T, req storeRequest, set *blocktype.Set) (*stageWriteGateResult, *writeReject) {
 	t.Helper()
-	return runStageWriteGates(context.Background(), nil, set, gateAuth(), req, backends.SensInternal, 0, "test-req")
+	return runStageWriteGates(context.Background(), nil, set, gateAuth(), req, backends.SensInternal, nil, "test-req")
 }
 
 func TestStageGatesHappyPath(t *testing.T) {

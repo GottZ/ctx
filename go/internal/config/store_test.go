@@ -504,3 +504,22 @@ func TestStoreSnapshotForTenantResolved(t *testing.T) {
 		}
 	})
 }
+
+// TestStricterWriteLimit: the lower limit, 0 being none, and the copy that
+// carries it leaves its generation alone.
+func TestStricterWriteLimit(t *testing.T) {
+	for _, tc := range [][3]int{{100, 40, 40}, {40, 100, 40}, {0, 40, 40}, {40, 0, 40}, {0, 0, 0}, {7, 7, 7}} {
+		if got := StricterWriteLimit(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("StricterWriteLimit(%d, %d) = %d, want %d", tc[0], tc[1], got, tc[2])
+		}
+	}
+	c := generation(t, "g")
+	before, source := c.Query.RateLimitWrite, c.Source("query.rate_limit_write")
+	next := c.WithWriteLimit(3, SourceTenant)
+	if next.Query.RateLimitWrite != 3 || next.Source("query.rate_limit_write") != SourceTenant {
+		t.Errorf("copy: %d from %q, want 3 from tenant", next.Query.RateLimitWrite, next.Source("query.rate_limit_write"))
+	}
+	if c.Query.RateLimitWrite != before || c.Source("query.rate_limit_write") != source {
+		t.Error("WithWriteLimit changed the generation it copied")
+	}
+}

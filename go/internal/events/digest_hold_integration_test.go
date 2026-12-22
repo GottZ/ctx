@@ -19,11 +19,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/digest"
+	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -333,5 +336,73 @@ func TestBackgroundDigestForgetsATenantThatLeft(t *testing.T) {
 	s.runDigest(ctx)
 	if got, errs := attempts(), logs.count("level=ERROR", "cannot store"); got != 2 || errs != 2 {
 		t.Errorf("back in the register: %d attempts, %d ERROR lines; want 2, 2", got, errs)
+	}
+}
+
+// TestBackgroundDigestStaysHeldThroughAnotherTenantsBudget: on an instance
+// that did not write it, another tenant's query.rate_limit_write is no change
+// of a held tenant's configuration, so it gives the held digest no further
+// run; a setting of the held tenant does. The listener gets the notifications
+// the rows' trigger sent (review of PR #794, on which a budget row dropped
+// every tenant's generation).
+func TestBackgroundDigestStaysHeldThroughAnotherTenantsBudget(t *testing.T) {
+	s, pool, _, _ := holdFixture(t, "22021")
+	ctx := context.Background()
+	const held = "dh:main"
+	runs := 0
+	s.runDigestFn = func(context.Context, *pgxpool.Pool, *blocktype.Registry, string, string, string, string, []string) (digest.Result, error) {
+		runs++
+		return digest.Result{}, &pgconn.PgError{Code: "22021"}
+	}
+	s.backgroundTenantsFn = func(context.Context) []backgroundTenant {
+		return []backgroundTenant{{scope: held, owned: []string{held}}}
+	}
+	s.cfg.SetOverlay(settings.TenantOverlay(pool))
+	lc, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lc.Release()
+	if _, err := lc.Exec(ctx, "LISTEN "+channelSettingsWrite); err != nil {
+		t.Fatal(err)
+	}
+	listener := NewSettingsWriteHandler(pool, s.cfg, nil, nil)
+	write := func(key, scope, value string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO context_settings (key, scope, value) VALUES ($1, $2, $3::jsonb)
+			ON CONFLICT (key, scope) DO UPDATE SET value = EXCLUDED.value`, key, scope, value); err != nil {
+			t.Fatal(err)
+		}
+		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		n, err := lc.Conn().WaitForNotification(wctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := listener.HandleNotification(ctx, n, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("query.score_threshold", held, `0.002`) // a generation of its own
+	s.NotifyWrite()
+	s.mu.Lock()
+	s.lastWriteAt = time.Now().Add(-2 * digestDebounce)
+	s.mu.Unlock()
+	s.digestTick(ctx)
+	s.digestTick(ctx)
+	if runs != 1 {
+		t.Fatalf("fixture: two ticks ran the digest %d times, want 1", runs)
+	}
+
+	write(settings.WriteBudgetKey, "dh-other:main", `40`)
+	s.digestTick(ctx)
+	if runs != 1 {
+		t.Errorf("another tenant's budget gave the held digest %d more runs, want none", runs-1)
+	}
+	was := runs
+	write("query.score_threshold", held, `0.003`)
+	s.digestTick(ctx)
+	if runs != was+1 {
+		t.Errorf("a setting of the held tenant gave its digest %d more runs, want 1", runs-was)
 	}
 }
