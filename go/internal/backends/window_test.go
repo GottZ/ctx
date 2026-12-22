@@ -245,7 +245,10 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":32768.0}]}`},
 			WindowDiscovery{Tokens: 32768, Source: WindowSourceModelList}},
 		{"window_that_is_no_count", ProtocolOpenAI, "m",
-			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":"32k"},{"id":"n","max_model_len":0.5}]}`},
+			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":"32k"},{"id":"n"}]}`},
+			WindowDiscovery{Reason: "no_field"}},
+		{"half_a_token_is_no_count", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"data":[{"id":"m","max_model_len":4096.5},{"id":"n"}]}`},
 			WindowDiscovery{Reason: "no_field"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {

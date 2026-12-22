@@ -268,12 +268,12 @@ type wgLink struct {
 // rows and returns the links the source ended up with, by target.
 func wgCycle(t *testing.T, overrides []config.Override, a wgAnswers) (map[string]wgLink, *pgxpool.Pool) {
 	t.Helper()
-	return wgCycleOn(t, `{"default":{"model":"m-wgates-it"}}`, overrides, a)
+	return wgCycleOn(t, `{"default":{"model":"m-wgates-it"}}`, nil, overrides, a)
 }
 
 // wgCycleOn is wgCycle with the model_map of the one backend row, as the
-// table holds it.
-func wgCycleOn(t *testing.T, modelMap string, overrides []config.Override, a wgAnswers) (map[string]wgLink, *pgxpool.Pool) {
+// table holds it, and its extra_body.
+func wgCycleOn(t *testing.T, modelMap string, extraBody map[string]any, overrides []config.Override, a wgAnswers) (map[string]wgLink, *pgxpool.Pool) {
 	t.Helper()
 	mm, err := backends.ReadModelMap("wgates-it", []byte(modelMap))
 	if err != nil {
@@ -287,7 +287,7 @@ func wgCycleOn(t *testing.T, modelMap string, overrides []config.Override, a wgA
 		ID: "wgates-it", Name: "wgates-it", Host: srv.URL, Protocol: backends.ProtocolOpenAI,
 		Trust: backends.TrustFull, Locality: "lan",
 		Roles:    []string{backends.RoleDream, backends.RoleEmbed},
-		ModelMap: mm,
+		ModelMap: mm, ExtraBody: extraBody,
 		Priority: 100, Enabled: true,
 	}
 	wgSeed(t, pool, row.ModelFor(backends.RoleEmbed).Model)
@@ -538,7 +538,7 @@ func TestDreamGatesOfTheAnsweringRow(t *testing.T) {
 		recur: `{"verdict":"recurrent","pattern":"parallel","confidence":0.6}`,
 	}
 	settings := []config.Override{{Key: "dream.min_confidence_topical", Value: "0.95"}}
-	row, _ := wgCycleOn(t, `{"default":{"model":"m-wgates-it","gates":{"dream.min_confidence_topical":0.55,"dream.min_confidence_recurrent":0.5}}}`, settings, answers)
+	row, _ := wgCycleOn(t, `{"default":{"model":"m-wgates-it","gates":{"dream.min_confidence_topical":0.55,"dream.min_confidence_recurrent":0.5}}}`, nil, settings, answers)
 	if l := row[wgTopID]; l.rel != "topical" || math.Abs(l.raw-0.6) > 1e-6 {
 		t.Errorf("topical at the row's 0.55: %+v", row)
 	}
@@ -548,8 +548,41 @@ func TestDreamGatesOfTheAnsweringRow(t *testing.T) {
 	if l, ok := row[wgCausalID]; ok {
 		t.Errorf("causal meets the setting's 0.7, the row names none: written %+v", l)
 	}
-	bad, _ := wgCycleOn(t, `{"default":{"model":"m-wgates-it","gates":{"dream.min_confidence_topical":null}}}`, nil, answers)
+	bad, _ := wgCycleOn(t, `{"default":{"model":"m-wgates-it","gates":{"dream.min_confidence_topical":null}}}`, nil, nil, answers)
 	if len(bad) != 0 {
 		t.Errorf("a null gate let answers through: %+v", bad)
+	}
+}
+
+// TestDreamLinkFloorSettingReachesTheCycle: the setting is the confidence of
+// a type-only link, above its gate and below it, 0 included.
+func TestDreamLinkFloorSettingReachesTheCycle(t *testing.T) {
+	answers := wgAnswers{eval: `[{"target_id":"` + wgTopID + `","type":"topical"}]`}
+	for floor, want := range map[string]float64{"0.75": 0.75, "0.6": 0, "0": 0} {
+		links, _ := wgCycle(t, []config.Override{{Key: "dream.link_floor_confidence", Value: floor}}, answers)
+		if l := links[wgTopID]; math.Abs(l.raw-want) > 1e-6 {
+			t.Errorf("floor %s at the default gate 0.7: link %+v, want raw %v (0 = none)", floor, l, want)
+		}
+	}
+}
+
+// TestDreamRowNamesTheModelTheRequestCarried (#708): the dream's log rows of
+// a row whose extra_body sets model name that model.
+func TestDreamRowNamesTheModelTheRequestCarried(t *testing.T) {
+	_, pool := wgCycleOn(t, `{"default":{"model":"m-wgates-it"}}`, map[string]any{"model": "sent"}, nil, wgAnswers{})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var model string
+		err := pool.QueryRow(context.Background(), `SELECT model FROM context_llm_log WHERE pipeline = 'dream-eval'`).Scan(&model)
+		if err == nil {
+			if model != "sent" {
+				t.Errorf("the dream-eval row names %q, the request asked for sent", model)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no dream-eval row: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -614,6 +616,59 @@ func TestWriteLinks_GatesTheTypeItWrites(t *testing.T) {
 			n, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0,
 				[]Link{{TargetID: targetID, Relationship: "factual", Confidence: 0.6, gate: tc.gate}})
 			if err != nil || n != tc.written {
+				t.Fatalf("written %d, err %v; want %d", n, err, tc.written)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// TestWriteLinks_HoldsAnEvaluatedLinkToItsGates: the links an evaluation
+// hands on, generated and decided, carry the gates they met, the answering
+// row's included. A candidate whose category changed before the write turns a
+// factual link of 0.6 into a topical one below the topical gate.
+func TestWriteLinks_HoldsAnEvaluatedLinkToItsGates(t *testing.T) {
+	overrides := backends.WriteGateOverrides{"dream.min_confidence_factual": 0.5, "dream.decide_min_confidence_link": 0.55}
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		resp    *llm.ChatResponse
+		written int
+	}{
+		{"generated", DecideModeOff, &llm.ChatResponse{Message: llm.Message{Role: "assistant",
+			Content: `[{"target_id":"` + uuidB + `","type":"factual","confidence":0.6}]`}}, 0},
+		// One number gates a decided factual and a decided topical link.
+		{"decided", DecideModeAll, decideResp(map[string]float64{"C": 0.6, "E": 0.4}), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDecideIncapable()
+			answeredBy(t, "second", tc.resp)
+			r := gatesRouter("default", overrides)
+			r.DecideMode = tc.mode
+			cand := parityCand()
+			cand.Category = "projects"
+			links, err := EvaluateRelationships(context.Background(), nil, r, DreamOptions(), paritySource(false), []BlockInfo{cand})
+			if err != nil || len(links) != 1 || links[0].Relationship != "factual" || links[0].gate == nil {
+				t.Fatalf("evaluation: %+v, %v; want one factual link with its gates", links, err)
+			}
+			links[0].TargetID = targetID
+			mock := newPool(t)
+			defer mock.Close()
+			mock.ExpectBeginTx(pgxdb.WriteTxOptions)
+			expectScopeLock(mock)
+			expectSourceFetch(mock, sourceID, "decisions", tEarly, tEarly, "T")
+			expectTargetFetch(mock, targetID, "private", false, 1.0, "decisions", tLate, tLate, "T")
+			if tc.written > 0 {
+				expectInsertLink(mock)
+				expectDeleteStaleNonEmpty(mock)
+			}
+			mock.ExpectCommit()
+			if tc.written > 0 {
+				expectAuditLog(mock)
+			}
+			if n, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0, links); err != nil || n != tc.written {
 				t.Fatalf("written %d, err %v; want %d", n, err, tc.written)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
