@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -202,8 +204,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		st.Picked++
 		var asked verdictAsked
 		err := judgeWaitingBlock(ctx, pool, r, bound, id, opts, &asked)
-		// Only an attempt that asked a model counts (review C3, round 3;
-		// llm.ModelAsked), and
+		// Only an attempt that asked a model counts (review C3, round 3), and
 		// waiting for a row that can show a pair is none, whatever an earlier
 		// candidate asked.
 		counted := bool(asked) && !errors.Is(err, errVerdictAwaitsRow)
@@ -488,6 +489,38 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 // round 3).
 type verdictAsked bool
 
+// modelAsked reports whether a model may have got the call: an attempt
+// that ended in an answer (ok), a timeout, a server fault (the server ran
+// the request, the failover doctrine's own reading of a 500), or a lease the
+// reaper ended past the call's own timeout and grace (reaped: the model had
+// the call for longer than any answer may take, a timeout by another
+// hand). A call the dispatcher preempted for interactive work is no attempt
+// (issue #673, errVerdictPreempted): the block is not at fault — on an
+// instance that answers queries all the time it would be used up by load
+// alone. A refused connection, an answer 401,
+// 403, 404 or 400, a rate limit, a gateway error or a busy backend reached
+// no model (review F2 of the C1–C6 wave: they counted, and nine days of a
+// wrong key used a block up); nor did a row skipped for want of a model, a
+// chain that came up empty (no backend the sensitivity admits) or an
+// admission that refused the call — those record no attempt at all.
+func modelAsked(attempts []llm.ChainAttempt) bool {
+	for _, a := range attempts {
+		if verdictAskedClasses[a.Class] {
+			return true
+		}
+	}
+	return false
+}
+
+// verdictAskedClasses are the attempt classes after which a model may have
+// got the call (modelAsked).
+var verdictAskedClasses = map[string]bool{
+	backends.ClassOK.String():          true,
+	backends.ClassTimeout.String():     true,
+	backends.ClassServerFault.String(): true,
+	llmlog.AbortReaped:                 true,
+}
+
 // errVerdictPreempted: the dispatcher took the call's unit for interactive
 // work while the model answered (the walk's last attempt is preempted).
 var errVerdictPreempted = errors.New("dream: guard verdict: the call was preempted for interactive work")
@@ -527,11 +560,28 @@ func verdictDeferReason(err error) guard.VerdictDeferReason {
 	}
 }
 
-// errVerdictRejected: the backend refused the request itself
-// (llm.RequestRefused). Such an attempt counts, and the block is given up
-// visibly after guard.VerdictAttemptsMax; a refusal of the backend's own only
-// waits (review of #642's comparison).
+// errVerdictRejected: the backend refused the request itself (blockRejected).
 var errVerdictRejected = errors.New("dream: guard verdict: the backend refused the request")
+
+// blockRejected reports whether the call failed because of what it sent: an
+// HTTP 400, 413 or 422 — a malformed or too long request, the same on every
+// retry of this pair. The failover class does not tell it apart from a
+// misconfigured backend (bad_request covers 404 as well), so the status
+// decides; the sealed error keeps it (llm.SealedChatFunc). Such an attempt
+// counts — the block is given up visibly after guard.VerdictAttemptsMax —
+// while a refusal of the backend's own (401, 403, 404, a refused
+// connection, 429) only waits (review of #642's comparison).
+func blockRejected(err error) bool {
+	var se *httpx.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
 
 // errVerdictCut: the answer stopped at the token cap — no verdict.
 var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token cap")
@@ -911,8 +961,8 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	start := time.Now()
 	resp, served, attempts, err := r.chatSealed(ctx, call.rows, backends.RoleDream, call.system, call.user, opts, guardVerdictTimeout)
 	sent = err == nil || chainSent(attempts)
-	rejected := llm.RequestRefused(err)
-	none.reached = err == nil || llm.ModelAsked(attempts) || rejected
+	rejected := blockRejected(err)
+	none.reached = err == nil || modelAsked(attempts) || rejected
 	if none.reached {
 		*asked = true
 	}

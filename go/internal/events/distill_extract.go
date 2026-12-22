@@ -49,6 +49,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +63,9 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/distillsource"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/redact"
@@ -74,11 +78,45 @@ import (
 // last of that vocabulary's entries this arm had not reached yet.
 const distillSkipBreaker = "breaker"
 
-// errDistillNotAsked: the call ended before a model had its prompt: no row the
-// arm may use, an admission that refused it, a refused connection, a wrong
-// key, a rate limit, a preempted lease (llm.ModelAsked). A request a backend
-// refused for what it holds is not one of these: it is the same on every retry.
+// errDistillNotAsked: the call ended before a model had its prompt
+// (distillTurnedAway, or no request left at all).
 var errDistillNotAsked = errors.New("distill: no model was asked")
+
+// distillTurnedAwayClasses are the attempt classes of a call a server, or the
+// dispatcher, turned away for a reason that is not in its prompt: a key, a
+// limit, a budget, a circle, interactive work, a shutdown.
+var distillTurnedAwayClasses = map[string]bool{
+	backends.ClassAuth.String():           true,
+	backends.ClassKeyUnresolved.String():  true,
+	backends.ClassRateLimit.String():      true,
+	backends.ClassBilling.String():        true,
+	backends.ClassQuotaExhausted.String(): true,
+	backends.ClassNoProviders.String():    true,
+	backends.ClassBusy.String():           true,
+	backends.ClassLoop.String():           true,
+	backends.ClassCanceled.String():       true,
+	llmlog.AbortPreempted:                 true,
+	"no_model":                            true,
+}
+
+// distillTurnedAway reports whether a failed call was turned away on every row
+// it was sent to, so that asking again can end otherwise. A 404 (no such model)
+// and a 503 (the engine is loading or full) are such answers too, read off the
+// error, which is the last attempt's. Any other failure can come from the
+// prompt itself: a timeout, a server fault, a request refused for what it
+// holds, a connection that broke or a proxy that gave up while the model ran.
+// Such a call would end the same on every retry and is booked, or its range
+// would be asked for ever.
+func distillTurnedAway(attempts []llm.ChainAttempt, err error) bool {
+	for i, a := range attempts {
+		var se *httpx.StatusError
+		if !distillTurnedAwayClasses[a.Class] && (i < len(attempts)-1 || !errors.As(err, &se) ||
+			(se.Code != http.StatusNotFound && se.Code != http.StatusServiceUnavailable)) {
+			return false
+		}
+	}
+	return true
+}
 
 // distillWrapKind is the `kind` attribute of every guarded block of this
 // pipeline. It is an ATTRIBUTE VALUE, not an element name: the element is
@@ -1444,7 +1482,16 @@ func distillCoverage(claim, chunk string) float64 {
 // An error after which no model had the prompt is errDistillNotAsked.
 func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string, arch *llm.Archive) (answer, backend, model, variant string, err error) {
 	var served, servedModel string
-	asked := false
+	// Whether a request of the call was written to a server at all: not with no
+	// row in the chain, a refused admission, a host that does not answer or a
+	// certificate the client does not take, whatever class such an end gets.
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(w httptrace.WroteRequestInfo) {
+		if w.Err == nil {
+			sent.Store(true)
+		}
+	}})
+	var walked []llm.ChainAttempt
 	resp, err := llm.ChainCall{
 		Pool:     s.backendPool,
 		Role:     backends.RoleDigest,
@@ -1468,11 +1515,11 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 		// the same value on its own row (chain.go:700-701), so the block and
 		// the log row can be read against each other.
 		OnServed:       func(name, m string) { served, servedModel = name, m },
-		OnWalk:         func(attempts []llm.ChainAttempt) { asked = llm.ModelAsked(attempts) },
+		OnWalk:         func(attempts []llm.ChainAttempt) { walked = attempts },
 		Archive:        arch,
 		WindowFallback: d.windowFallback,
 	}.Do(ctx, s.pool, s.backgroundAdmission())
-	if err != nil && !asked && !llm.RequestRefused(err) {
+	if err != nil && (!sent.Load() || distillTurnedAway(walked, err)) {
 		err = fmt.Errorf("%w: %w", errDistillNotAsked, err)
 	}
 	if err != nil {

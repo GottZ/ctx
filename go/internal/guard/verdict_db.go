@@ -814,6 +814,12 @@ func writeVerdict(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan Verdi
 	// the only current statement of it. The pass judges no such
 	// candidate; this covers a C replaced while the model was asked.
 	if plan.Archive >= 0 && superseded[plan.Archive] {
+		if kept && slices.ContainsFunc(plan.Pairs, PairVerdict.NotAsked) {
+			// The review this C stood for left another candidate unasked
+			// (dream.judgeCandidates). Without the review N would be clean
+			// beside it: read N again.
+			return false, ErrVerdictStale
+		}
 		plan = keepInstead(plan, "candidate_superseded")
 	}
 	review := -1 // the pair whose archive a person's keep bars

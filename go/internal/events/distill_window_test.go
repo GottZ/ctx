@@ -317,11 +317,15 @@ func TestDistillBooksNothingWhereNoRowHoldsThePrompt(t *testing.T) {
 	}
 }
 
+// distillTestHangUp stands for a server that takes the request and closes the
+// connection without an answer.
+const distillTestHangUp = -1
+
 // TestDistillBooksNothingNoModelWasAsked (#745): a call that ends before a
 // model had its prompt showed nothing, so nothing is booked, the tick ends and
-// the range is asked whole once a row takes it. A call a model had, or a
-// request its backend refuses for what it holds, is the same on every retry
-// and is booked, as before. Until now every failed call booked its group.
+// the range is asked whole once a row takes it. A failure that can come from
+// the prompt itself is booked, as before: it can be the same on every retry,
+// and the range would never move. Until now every failed call booked its group.
 func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close)
@@ -344,14 +348,25 @@ func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
 			b.Host = gone.URL
 			p.SeedSnapshotForTest([]backends.Backend{*b})
 		}},
-		"a wrong key":         {status: http.StatusUnauthorized},
-		"a rate limit":        {status: http.StatusTooManyRequests},
-		"a gateway error":     {status: http.StatusBadGateway},
-		"a server fault":      {status: http.StatusInternalServerError, booked: true},
-		"the request refused": {status: http.StatusBadRequest, booked: true},
+		"https to a port that speaks http": {row: func(b *backends.Backend, p *backends.Pool) {
+			b.Host = strings.Replace(b.Host, "http://", "https://", 1)
+			p.SeedSnapshotForTest([]backends.Backend{*b})
+		}},
+		"a wrong key":                {status: http.StatusUnauthorized},
+		"no such model":              {status: http.StatusNotFound},
+		"a rate limit":               {status: http.StatusTooManyRequests},
+		"the engine is loading":      {status: http.StatusServiceUnavailable},
+		"a proxy that lost its peer": {status: http.StatusBadGateway, booked: true},
+		"a proxy that gave up":       {status: http.StatusGatewayTimeout, booked: true},
+		"the connection breaks":      {status: distillTestHangUp, booked: true},
+		"a server fault":             {status: http.StatusInternalServerError, booked: true},
+		"the request itself refused": {status: http.StatusBadRequest, booked: true},
 	} {
 		status := tc.status
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if status == distillTestHangUp {
+				panic(http.ErrAbortHandler)
+			}
 			if status != 0 {
 				w.WriteHeader(status)
 				return

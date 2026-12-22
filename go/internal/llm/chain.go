@@ -899,7 +899,7 @@ type ChainCall struct {
 	// would have picked.
 	OnServed func(backend, model string)
 	// OnWalk, when set, gets the attempts of the walk once it ended, whatever
-	// its outcome (ModelAsked reads them). A call that ends before the walk (no
+	// its outcome. A call that ends before the walk (no
 	// eligible backend, no window, the quota) does not reach it, and an
 	// admission that refused the call has none.
 	OnWalk func(attempts []ChainAttempt)
