@@ -499,7 +499,8 @@ def test_the_copy_of_config_yaml_hermes_can_load_is_bounded_and_no_other_fails_t
     home = world.home("members")
     copies = home / "backups" / "config"
     copies.mkdir(parents=True)
-    for path in (*(copies / f"config.yaml.good.202612{day:02}-101742" for day in range(1, 20)), copies / "config.yaml.corrupt.20261231-000000",
+    days = (*range(1, 10), 19, *range(10, 19))                                  # the newest neither first nor last in the folder
+    for path in (*(copies / f"config.yaml.good.202612{day:02}-101742" for day in days), copies / "config.yaml.corrupt.20261231-000000",
                  copies / "config.yaml.pre-setup.20270101-000000", home / "config.yaml.bak",
                  home / "config.yaml.good.20270101-000000"):
         path.write_text(_BOMB, encoding="utf-8")
