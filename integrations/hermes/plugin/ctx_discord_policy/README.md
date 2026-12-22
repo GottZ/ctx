@@ -734,6 +734,13 @@ after every update. A member profile that passed under 4.2.6 fails only where
 7. an apply would push its `config.yaml` over a bound of the check (1 MiB, 100 000 values, 4 MiB of YAML or 32 MiB of
    files together with the rest of its home): make the file smaller.
 
+The last one is about the file itself. The good copy an apply has Hermes make of the file after the write
+(`backups/config/` of that profile) is not counted before it, but it is part of the home's 4 MiB of YAML (since 4.2.5).
+With a `config.yaml` of about 700 KB or more (less where the home holds other copies or much other YAML), several
+applies that change it can take the profile over that bound, and the next check then refuses the profile. Remove older
+copies there in that case (keep the newest `config.yaml.good.*`: Hermes falls back to it when the file breaks), run
+`check-profile` again, and apply.
+
 ## Upgrading from 4.2.5
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
@@ -1236,7 +1243,7 @@ the plugin").
 |---|---|---|
 | `main` | daily, and on every change (reported there, it does not block) | the daily run reports drift as an issue in [GottZ/ctx](https://github.com/GottZ/ctx/issues?q=label%3Actx_discord_policy) with the label `ctx_discord_policy` |
 | latest three releases | daily | a security or infrastructure finding turns the run red |
-| v1.0.6 | on every change | the latest release |
+| v1.0.6 | on every change | a release pinned in the workflow; the newest ones are in the daily run |
 | v0.23.2 | on every change | oldest supported version |
 
 ## License

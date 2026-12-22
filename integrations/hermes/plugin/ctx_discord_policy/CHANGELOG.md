@@ -45,7 +45,10 @@ The blocks of Hermes' own speech providers are read key by key, and what 4.2.6 m
   read the file on disk and the check the prepared data, so a file just under 1 MiB (or under 100 000 values, or, with
   the other files of the home, under 4 MiB of YAML or 32 MiB) was written beyond the bound with the plugin's own entries, and the profile
   then failed every check until someone cut the file down. The choice of a profile, `plan` and the apply now look at the
-  file as Hermes' writer would leave it; nothing is written there, and the finding says why.
+  file as Hermes' writer would leave it; nothing is written there, and the finding says why. The good copy an apply has
+  Hermes make of the file after the write (`backups/config/`) is not counted before it, but it is part of the home's
+  4 MiB of YAML (since 4.2.5): with a `config.yaml` of about 700 KB or more, several applies that change it can still
+  take the profile over that bound. The next check then refuses the profile until older copies there are removed.
 - **The withdrawal says that an apply brings the members back** (#731, point 3). When a member profile loses its
   `config.yaml` (one beyond a bound of the look counts as lost), the timer takes the members out, and repairing the file
   alone lets nobody in. The log line named only the reason, and `status` did not say that the repair is not enough; the

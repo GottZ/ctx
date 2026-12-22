@@ -11,7 +11,7 @@
 #     request's title and body. It needs the repository secret DSP_PRIVATE_SCAN_KEY; without it (forks) the
 #     job fails closed;
 #   - contract tests against real Hermes source: the oldest supported release (requires_hermes in plugin.yaml),
-#     the latest release and upstream main (main is reported, it does not block). They run Hermes' own
+#     a newer one pinned below and upstream main (main is reported, it does not block). They run Hermes' own
 #     admission, routing, authorization, toolsets, media, command and approval rules on the configuration the
 #     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded;
 #   - the settings page: the committed desktop/plugin.js is what tools/assemble_ui.py builds from ui/, and

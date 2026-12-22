@@ -131,6 +131,16 @@ def test_the_contract_job_counts_findings_as_the_daily_run_does():
     assert job["steps"].index(tests) < job["steps"].index(count)
 
 
+def test_the_compatibility_table_names_the_refs_of_every_change_and_calls_no_pinned_one_the_latest():
+    """The contract job's refs are pinned in the workflow; which releases are the latest changes without it (v1.0.6
+    stood there as the latest release when v1.0.8 was out)."""
+    table = _readme().split("## Compatibility", 1)[1].split("\n## ", 1)[0]
+    rows = [[cell.strip(" `") for cell in line.split("|")[1:-1]] for line in table.splitlines() if line.startswith("| ")]
+    notes = {ref: note for ref, tested, note in rows if "on every change" in tested}
+    assert set(notes) == set(_workflow()["jobs"]["contract"]["strategy"]["matrix"]["ref"]), notes
+    assert not [ref for ref, note in notes.items() if "latest" in note], notes
+
+
 def test_platforms_without_a_test_run_are_named_in_the_readme():
     """The manifest lists macOS and Windows; every job of the plugin's workflows runs on Linux."""
     repo = _repo()
