@@ -11,9 +11,11 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/digest"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 // period is one debounce of the ticker: the digest runs if it is pending, and
@@ -58,7 +60,10 @@ func TestDigestMapMovedByHandIsAnOrdinaryBlock(t *testing.T) {
 
 	other := "t525"
 	update(moved, store.UpdateBlockData{Scope: &other})
-	f.period(t) // finds the block to be no map; the debounce runs from the move
+	f.period(t) // finds the block to be no map
+	if got := f.runs(); got != 1 {
+		t.Errorf("the digest ran in the tick that found the move (%d runs), not a debounce after it", got)
+	}
 	f.period(t)
 	if again := f.mapID(t, f.scope); again == moved {
 		t.Fatal("fixture: the block did not move")
@@ -78,6 +83,52 @@ func TestDigestMapMovedByHandIsAnOrdinaryBlock(t *testing.T) {
 	}
 	if got := f.runs(); got != 3 {
 		t.Errorf("%d runs for a write, a move and an edit, want 3", got)
+	}
+}
+
+// TestDigestMapNotifiedAgainWhileItIsReadStaysOpen: a notification that names
+// a map while the tick reads the block is not settled by that read, which can
+// have seen the block before the write the notification is of.
+func TestDigestMapNotifiedAgainWhileItIsReadStaysOpen(t *testing.T) {
+	f := newSelfFixture(t)
+	ctx := context.Background()
+	f.write(t, f.scope, "a source block")
+	f.flush(t)
+	f.period(t)
+	id := f.mapID(t, f.scope)
+	open := func() bool {
+		f.s.mu.Lock()
+		defer f.s.mu.Unlock()
+		return !f.s.digestMaps[id].notified.IsZero()
+	}
+	f.s.settleDigestMaps(ctx)
+	if open() {
+		t.Fatal("fixture: the notification of the map's own write is not settled")
+	}
+
+	f.s.NotifyBlockWrite(id)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.s.settleDigestMaps(ctx)
+	}()
+	testdb.WaitBlockedBy(t, f.pool, tx.Conn().PgConn().PID(), done, "the read of the map", "")
+	time.Sleep(time.Millisecond) // a later time than the first notification's
+	f.s.NotifyBlockWrite(id)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if !open() {
+		t.Error("the second notification was settled by a read that began before it")
 	}
 }
 

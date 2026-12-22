@@ -442,8 +442,10 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	}
 
 	// The date rows of the report, as after every content write (issue #451): a
-	// report of a day written again kept the rows of its first text.
-	store.FinishBlockTemporal(ctx, pool, block)
+	// report of a day written again kept the rows of its first text. Last, on
+	// every way out: a client that leaves meanwhile must not cost the report its
+	// lifecycle and type, which end with ctx.
+	defer store.FinishBlockTemporal(ctx, pool, block)
 
 	// lifecycle_state is not handled by the Welle-44 hook (which only sets
 	// type_name). Set it explicitly so /api/query consumers can

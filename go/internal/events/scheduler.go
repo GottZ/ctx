@@ -636,13 +636,14 @@ type backgroundTenant struct {
 	// its delete writes nothing after the delete's first step. "" in the
 	// tenant-less fallback, which holds nothing.
 	id string
-	// gap marks every entry of a list that may miss an active tenant, because
-	// the register or a tenant's scopes could not be read (listGap).
+	// gap marks every entry of a list that may miss an active tenant, or names
+	// the default one without its scopes, because the register or a tenant's
+	// scopes could not be read (listGap).
 	gap bool
 }
 
-// listGap reports whether tenants may miss an active tenant (backgroundTenants).
-// Who is absent from such a list has not left the register.
+// listGap reports whether tenants is a list a failed read left incomplete
+// (backgroundTenants). Who is absent from such a list has not left the register.
 func listGap(tenants []backgroundTenant) bool {
 	return slices.ContainsFunc(tenants, func(bt backgroundTenant) bool { return bt.gap })
 }
@@ -669,9 +670,9 @@ func (bt backgroundTenant) runCtx(ctx context.Context) context.Context {
 // does not exist, or a transient DB error) OR no active tenant -> exactly one
 // entry {scope:_global, owned:nil} — the tenant-less single pass with an
 // UNBOUNDED read window (raw read_scopes). The background never aborts and never
-// returns an empty list. A list that misses a tenant because of a failed read,
-// this fallback on an error or a tenant whose scopes could not be read, says so
-// on its entries (backgroundTenant.gap).
+// returns an empty list. A list a failed read left incomplete, this fallback on
+// an error or one in which a tenant's scopes could not be read, says so on its
+// entries (backgroundTenant.gap).
 //
 // SCOPE WINDOW (T38 §4.4 + AMENDMENT #3, design Z.342-348): the read window is
 // read_scopes ∩ owned, NOT the DISTINCT home_scope set. owned (the Tenant->scopes
@@ -690,8 +691,8 @@ func (s *Scheduler) backgroundTenants(ctx context.Context) []backgroundTenant {
 			continue // test-tenant-bg-exclude: suspended / offboarding
 		}
 		bt, ok := s.backgroundTenantFor(ctx, t)
+		gap = gap || bt.gap
 		if !ok {
-			gap = gap || bt.gap
 			continue // non-default tenant owning no scope has no background work
 		}
 		out = append(out, bt)
@@ -723,7 +724,7 @@ func (s *Scheduler) backgroundTenantFor(ctx context.Context, t store.Tenant) (ba
 		if err != nil {
 			// Default tenant, entitlement lookup failed (pre-MT schema): fall back
 			// to the unbounded legacy pass so the read window is raw read_scopes.
-			return backgroundTenant{scope: store.GlobalScope, owned: nil}, true
+			return backgroundTenant{scope: store.GlobalScope, owned: nil, gap: true}, true
 		}
 		// owned may be nil (no rows yet) -> unbounded fallback; or
 		// {private,shared,work} -> clamps to the byte-identical legacy set.
@@ -932,6 +933,9 @@ type digestRunNotes struct {
 	limit   int                 // the maps the run can write: one per tenant
 	ids     map[string]struct{} // noted ids, decided at the run's end
 	foreign bool                // more ids came than the run writes maps
+	// reported are the maps other digests wrote meanwhile that are no known
+	// map (DigestMapWritten): one per digest request served during the run.
+	reported []reportedMap
 	closed  bool                // decided (endDigestRun)
 }
 
@@ -1007,16 +1011,28 @@ func (s *Scheduler) settleDigestMaps(ctx context.Context) {
 // digest writes its own map again after the debounce. One over the same window
 // is the same map. A map this process's background digest never wrote needs no
 // call: its notification is a write already (issue #525).
+//
+// While a background run is under way, the map can be one that run wrote and
+// has not reported yet, whose notification the run's end takes for its own: the
+// report is kept with the run's notes and decided there (endDigestRun).
 func (s *Scheduler) DigestMapWritten(id string, window []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, own := s.digestMaps[id]
-	if !own || sameScopes(m.window, window) {
-		return
+	switch {
+	case own && !sameScopes(m.window, window):
+		s.lastWriteAt = time.Now()
+		s.digestPending = true
+		s.writeGen++
+	case !own && s.digestRun != nil:
+		s.digestRun.reported = append(s.digestRun.reported, reportedMap{id: id, window: window})
 	}
-	s.lastWriteAt = time.Now()
-	s.digestPending = true
-	s.writeGen++
+}
+
+// reportedMap is a DigestMapWritten that arrived during a background run.
+type reportedMap struct {
+	id     string
+	window []string
 }
 
 // sameScopes reports whether a and b name the same scopes, in any order.
@@ -1050,6 +1066,15 @@ func (s *Scheduler) endDigestRun(r *digestRunNotes, maps map[string][]string) {
 	}
 	for id := range r.ids {
 		if _, own := s.digestMaps[id]; !own {
+			s.digestPending = true
+			s.writeGen++
+			return
+		}
+	}
+	// Another digest wrote a map this run wrote as well, over other scopes, and
+	// which of the two stands is not known here: written again, it is this one's.
+	for _, w := range r.reported {
+		if m, own := s.digestMaps[w.id]; own && !sameScopes(m.window, w.window) {
 			s.digestPending = true
 			s.writeGen++
 			return
@@ -2723,9 +2748,6 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 		return
 	}
 
-	// Stamp the actual-run marker PAST the demand defer (MW12/§4.5).
-	s.lastDigestNs.Store(time.Now().UnixNano())
-
 	// One snapshot per tenant per run (§2.3 / 06-C6 / T38): digest reads its
 	// corpus over the ENTITLEMENT-CLAMPED window (read_scopes ∩ owned) and writes
 	// the topic-map index under the entitlement-clamped home scope — never a raw
@@ -2747,6 +2769,12 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 	}
 	ok := true
 	tenants := s.backgroundTenantsFn(ctx)
+	gap := listGap(tenants)
+	// Stamp the actual-run marker PAST the demand defer (MW12/§4.5). A tick
+	// that has nobody to run while the register cannot be read is no run.
+	if !gap || slices.ContainsFunc(tenants, func(bt backgroundTenant) bool { return !s.digestHold.settledAt(bt, gen) }) {
+		s.lastDigestNs.Store(time.Now().UnixNano())
+	}
 	// The run's own map writes notify as well; the notes tell them from the
 	// writes of others (NotifyBlockWrite, issue #525). The deferred close
 	// settles them when a tenant's run panics.
@@ -2754,7 +2782,7 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 	defer s.endDigestRun(notes, nil)
 	maps := map[string][]string{}
 	for _, bt := range tenants {
-		if s.digestHold.settledAt(bt.scope, gen) {
+		if s.digestHold.settledAt(bt, gen) {
 			slog.Debug("scheduler: digest settled — no block was written since the tenant's last run, and no setting "+
 				"changed if that failed", "tenant", bt.scope)
 			continue
@@ -2771,18 +2799,18 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 		if res.MapID != "" {
 			maps[res.MapID] = window
 		}
-		if !s.digestHold.settle(bt.scope, homeScope, gen, cfg, err) {
+		if !s.digestHold.settle(bt, homeScope, gen, cfg, err) {
 			ok = false // one tenant's failure must not skip the others
 		}
 	}
 	s.digestHold.retain(tenants)
 	s.endDigestRun(notes, maps)
 
-	// A tenant the list misses did not run: the digest stays pending for it,
-	// and those that ran are settled (issue #525). Before, a write whose
-	// digest met a failed read of the register reached that tenant's map only
-	// with the next write.
-	gap := listGap(tenants)
+	// A tenant the list misses did not run, and the tenant-less fallback read
+	// the raw read_scopes: the digest stays pending for them, and those that
+	// ran as themselves are settled (issue #525). Before, a write whose digest
+	// met a failed read of the register reached the maps of the missing tenants
+	// with the next write, and the fallback's map stood as long.
 	s.digestHold.missed(gap)
 	ok = ok && !gap
 

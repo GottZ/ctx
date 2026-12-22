@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,11 +26,15 @@ import (
 )
 
 // digestRuns replaces the digest by a count per tenant: the runs of scope fail
-// with the SQLSTATE fail names for it, the others succeed.
-func digestRuns(s *Scheduler, fail map[string]string) map[string]int {
+// with the SQLSTATE fail names for it, the others succeed. windows, when not
+// nil, takes the read window of each tenant's last run.
+func digestRuns(s *Scheduler, fail map[string]string, windows map[string][]string) map[string]int {
 	runs := map[string]int{}
-	s.runDigestFn = func(_ context.Context, _ *pgxpool.Pool, _ *blocktype.Registry, _, _, scope, _ string, _ []string) (digest.Result, error) {
+	s.runDigestFn = func(_ context.Context, _ *pgxpool.Pool, _ *blocktype.Registry, _, _, scope, _ string, window []string) (digest.Result, error) {
 		runs[scope]++
+		if windows != nil {
+			windows[scope] = window
+		}
 		if code := fail[scope]; code != "" {
 			return digest.Result{}, &pgconn.PgError{Code: code}
 		}
@@ -61,6 +66,10 @@ func wantRuns(t *testing.T, when string, got, want map[string]int) {
 // reported before, is not reported again. RED before: the run over the default
 // tenant alone cleared the digest, so the others' maps missed the block until
 // the next write, and the held tenant was forgotten, so its ERROR came again.
+// The default tenant runs without its scopes meanwhile, over the raw
+// read_scopes, which can name another tenant's: that run is not the tenant's,
+// and the first list that has them runs it again over its own window. (Before,
+// that map stood until the next write as well.)
 func TestDigestTenantsAFailedRegisterReadForgetsNobody(t *testing.T) {
 	const held, sound = "dtheld:main", "dtsound:main"
 	for _, table := range []string{"context_tenants", "context_tenant_scopes"} {
@@ -77,7 +86,13 @@ func TestDigestTenantsAFailedRegisterReadForgetsNobody(t *testing.T) {
 				}
 			}
 			s.backgroundTenantsFn = s.backgroundTenants // the register itself
-			runs := digestRuns(s, map[string]string{held: "22021"})
+			next := *s.cfg.Snapshot()
+			next.Scheduler.ReadScopes = []string{"private", sound}
+			if err := s.cfg.Replace(&next); err != nil {
+				t.Fatal(err)
+			}
+			windows := map[string][]string{}
+			runs := digestRuns(s, map[string]string{held: "22021"}, windows)
 
 			s.NotifyWrite()
 			tickAfterDebounce(ctx, s)
@@ -92,14 +107,24 @@ func TestDigestTenantsAFailedRegisterReadForgetsNobody(t *testing.T) {
 			rename(table, table+"_away")
 			s.NotifyWrite()
 			tickAfterDebounce(ctx, s)
+			_, stamped, _ := s.LastArmRuns()
 			tickAfterDebounce(ctx, s)
+			if _, again, _ := s.LastArmRuns(); !again.Equal(stamped) {
+				t.Error("a tick that ran nobody counts as a digest run")
+			}
 			wantRuns(t, "a write while "+table+" cannot be read", runs, map[string]int{store.GlobalScope: 2, held: 1, sound: 1})
 			if !digestPending(s) {
 				t.Error("the digest is no longer pending, and two tenants have not read the write")
 			}
+			if n := logs.count("level=WARN", "digest ran without every tenant's scopes"); n != 1 {
+				t.Errorf("two ticks over a register that cannot be read logged it %d times, want 1", n)
+			}
 			rename(table+"_away", table)
 			tickAfterDebounce(ctx, s)
-			wantRuns(t, "the tick after it can be read again", runs, map[string]int{store.GlobalScope: 2, held: 2, sound: 2})
+			wantRuns(t, "the tick after it can be read again", runs, map[string]int{store.GlobalScope: 3, held: 2, sound: 2})
+			if w := windows[store.GlobalScope]; !slices.Equal(w, []string{"private"}) {
+				t.Errorf("the default tenant's map is over %q in the end, want its own scope of the read scopes", w)
+			}
 			if digestPending(s) {
 				t.Error("still pending after every tenant ran")
 			}
@@ -126,7 +151,7 @@ func TestDigestTenantsRunsOnlyWhoNeedsIt(t *testing.T) {
 		return &own, nil
 	})
 	fail := map[string]string{held: "22021"}
-	runs := digestRuns(s, fail)
+	runs := digestRuns(s, fail, nil)
 
 	s.NotifyWrite()
 	tickAfterDebounce(ctx, s)
@@ -173,7 +198,7 @@ func TestDigestTenantsAFailingBuildIsNotRepeatedOnEveryTick(t *testing.T) {
 		own := *base
 		return &own, nil
 	})
-	runs := digestRuns(s, map[string]string{held: "22021"})
+	runs := digestRuns(s, map[string]string{held: "22021"}, nil)
 	s.NotifyWrite()
 	tickAfterDebounce(ctx, s)
 

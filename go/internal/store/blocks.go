@@ -800,8 +800,9 @@ func foreignProvenanceClaim(ctx context.Context, q pgxdb.Rower, category, title,
 // layer's server-path badge opens the gate. The gate has two halves, and each
 // decides on the rows the write actually meets:
 //
-//   - the CONFLICT half is the WHERE of the upsert's own DO UPDATE
-//     (provenanceGateSQL). PostgreSQL evaluates it on the conflicting row
+//   - the CONFLICT half is the WHERE of the upsert's own DO UPDATE, and of
+//     the UPDATE that takes its place over a row the pre-read holds (execHeld;
+//     provenanceGateSQL). PostgreSQL evaluates it on the conflicting row
 //     after locking it, in its latest committed version — also on a row
 //     another transaction created while this statement waited for it on the
 //     unique index, a row no read before the statement can see. A false WHERE
@@ -877,13 +878,13 @@ func provenanceWriter(sens SensitivityWrite, metadata map[string]any) (provenanc
 	return writer, true
 }
 
-// conflictRowDerivedSQL is the provenance test on the row an upsert's DO UPDATE
-// meets: qualified, because EXCLUDED is in scope there as well, and COALESCEd
+// conflictRowDerivedSQL is the provenance test on the row an upsert writes
+// over: qualified, because EXCLUDED is in scope in a DO UPDATE as well, and COALESCEd
 // for the reason notDerivedSQL is — a NULL metadata holds no provenance key.
 const conflictRowDerivedSQL = `COALESCE(context_blocks.metadata ? '` + derived.MetadataKey + `', false)`
 
 // provenanceGateSQL is the CONFLICT half of the gate (see provenanceWriter):
-// the WHERE of the upsert's DO UPDATE, with the writer's identity appended to
+// the WHERE of an upsert over a row, in both forms, with the writer's identity appended to
 // args. A write that may replace no derivative updates only a row without
 // provenance; a badged writer also its own (arm, stratum), read as TEXT for the
 // reason provenanceIdentity gives.
@@ -1060,8 +1061,8 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	insertVals += fmt.Sprintf(", $%d::timestamptz[]", len(args)+1)
 	args = append(args, contentTimes)
 
-	// The WHERE of the DO UPDATE is the conflict half of the S3 gate (see
-	// provenanceWriter): it decides on the conflicting row as the statement
+	// The WHERE over the row, here and in overHeld below, is the conflict half
+	// of the S3 gate (see provenanceWriter): it decides on the row as the statement
 	// locked it, so a row that is not admitted is neither written nor
 	// returned. The metadata it reads the writer's identity from is the one
 	// the statement writes (after the detector above).
@@ -1202,8 +1203,8 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// das Clear gehören in EINE Tx" (design §7).
 	//
 	// Whether the content changed and whether the S3 gate admits the conflict
-	// row are the upsert statement's own answers (its last RETURNING column
-	// and the WHERE of its DO UPDATE, see prepareUpsert), not the pre-read's
+	// row are the upsert statement's own answers (a RETURNING column of
+	// upsertReturning and its WHERE, see prepareUpsert), not the pre-read's
 	// (issue #281 for the first). A row the pre-read does not see takes no
 	// lock: another writer's first create of the identity that commits after
 	// this SELECT sends the upsert down the conflict branch on a row this read
@@ -1216,10 +1217,11 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	// predicate of the ON CONFLICT target. Two things hang on it: a row it
 	// sees stays the row the upsert conflicts with (nobody can archive, move,
 	// rename or delete it meanwhile), so the gate's INSERT half — the probe
-	// for an archived claim — is skipped only when the upsert cannot insert;
-	// and the block row is locked before the statement's BEFORE INSERT
-	// triggers take theirs (trg_block_embed_excluded's advisory locks), the
-	// order every conflicting write has always had.
+	// for an archived claim — is skipped only when the upsert cannot insert,
+	// and the write goes to that row by its id (execHeld);
+	// and the block row is locked before the statement's BEFORE triggers take
+	// theirs (trg_block_embed_excluded's advisory locks), the order every
+	// conflicting write has always had.
 	//
 	// FOR NO KEY UPDATE, the lock the upsert's own UPDATE takes (it changes no
 	// key column): it holds off every UPDATE and DELETE as FOR UPDATE did, and

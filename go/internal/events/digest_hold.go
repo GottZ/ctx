@@ -42,6 +42,7 @@ type digestHold struct {
 // digestState is what a tenant's last run left.
 type digestState struct {
 	settled  bool           // done with: no run until gen or, for a held one, cfg moves
+	id       string         // the tenant it ran as, "" for the tenant-less fallback
 	gen      uint64         // the write generation the run started from
 	reported bool           // the runs since the last success failed on a value (the ERROR stands)
 	cfg      *config.Config // the configuration generation the run used
@@ -63,36 +64,39 @@ func cannotHeal(err error) string {
 	return ""
 }
 
-// settledAt reports whether tenant's last run is done with and started from the
-// write generation gen: nothing was written since that it has not read.
-func (h *digestHold) settledAt(tenant string, gen uint64) bool {
+// settledAt reports whether bt's last run is done with and started from the
+// write generation gen: nothing was written since that it has not read. A run
+// of the tenant-less fallback does not settle the default tenant: it read the
+// raw read_scopes, not the ones the tenant owns, so the first list that names
+// the tenant again runs it over its own window.
+func (h *digestHold) settledAt(bt backgroundTenant, gen uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	e := h.tenants[tenant]
-	return e.settled && e.gen == gen
+	e := h.tenants[bt.scope]
+	return e.settled && e.gen == gen && e.id == bt.id
 }
 
-// settle records the outcome of tenant's run, started at write generation gen
+// settle records the outcome of bt's run, started at write generation gen
 // over configuration cfg, logs a change of state, and reports whether the run
 // is done with: true for a success and for a failure that cannot heal, false
 // for a failure the next tick retries.
-func (h *digestHold) settle(tenant, homeScope string, gen uint64, cfg *config.Config, err error) bool {
+func (h *digestHold) settle(bt backgroundTenant, homeScope string, gen uint64, cfg *config.Config, err error) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.tenants == nil {
 		h.tenants = make(map[string]digestState)
 	}
-	e := h.tenants[tenant]
+	e := h.tenants[bt.scope]
 	reported := e.reported
 	code := cannotHeal(err)
 	switch {
 	case err == nil:
-		e = digestState{settled: true, gen: gen}
+		e = digestState{settled: true, id: bt.id, gen: gen}
 		if reported {
 			slog.Info("scheduler: digest writes the topic map again", "scope", homeScope)
 		}
 	case code != "":
-		e = digestState{settled: true, gen: gen, reported: true, cfg: cfg}
+		e = digestState{settled: true, id: bt.id, gen: gen, reported: true, cfg: cfg}
 		if reported {
 			slog.Debug("scheduler: digest failed again on a value the database cannot store", "scope", homeScope,
 				"sqlstate", code, "error", err)
@@ -105,7 +109,7 @@ func (h *digestHold) settle(tenant, homeScope string, gen uint64, cfg *config.Co
 		e.settled = false // retried; the report of an earlier failure stands until a success
 		slog.Error("scheduler: digest error", "error", err)
 	}
-	h.tenants[tenant] = e
+	h.tenants[bt.scope] = e
 	return e.settled
 }
 
@@ -137,8 +141,8 @@ func (h *digestHold) missed(gap bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if gap && !h.gap {
-		slog.Warn("scheduler: digest ran without every tenant — the tenant register could not be read; it stays pending " +
-			"for the rest, and this line repeats only after a whole read in between")
+		slog.Warn("scheduler: digest ran without every tenant's scopes — the tenant register could not be read; it stays " +
+			"pending for the rest, and this line repeats only after a whole read in between")
 	}
 	h.gap = gap
 }

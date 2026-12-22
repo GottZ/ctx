@@ -41,7 +41,7 @@ type DatesStatus struct {
 	StaleRows  int           `json:"stale_rows"` // of these, the ones whose date rows differ
 	Written    int           `json:"written"`
 	Changed    int           `json:"changed"` // replaced or gone since the pass read them
-	Failed     int           `json:"failed"`  // the write failed (each logged)
+	Failed     int           `json:"failed"`  // the write failed; last_error is the last one's
 	Aborted    bool          `json:"aborted"`
 	LastError  string        `json:"last_error,omitempty"`
 	Samples    []DatesSample `json:"samples,omitempty"` // the first classifySampleCap
@@ -101,6 +101,10 @@ func (s *Scheduler) runBlockDates(ctx context.Context, dryRun bool, limit int) {
 			return
 		}
 		for _, b := range blocks {
+			if ctx.Err() != nil {
+				s.blockDates.update(func(st *DatesStatus) { st.Aborted, st.LastError = true, "shutdown" })
+				return
+			}
 			s.redate(ctx, b, dryRun)
 		}
 		scanned += len(blocks)
@@ -115,8 +119,8 @@ func (s *Scheduler) runBlockDates(ctx context.Context, dryRun bool, limit int) {
 		"stale_rows", st.StaleRows, "written", st.Written, "changed", st.Changed, "failed", st.Failed)
 }
 
-// redate is the pass over one block. A write that fails is counted and logged,
-// and the pass goes on: the next run finds the block again.
+// redate is the pass over one block. A write that fails is counted, the first of
+// a run logged, and the pass goes on: the next run finds the block again.
 func (s *Scheduler) redate(ctx context.Context, b store.DatedBlock, dryRun bool) {
 	times, rows := b.Stale()
 	if !times && !rows {
@@ -134,14 +138,14 @@ func (s *Scheduler) redate(ctx context.Context, b store.DatedBlock, dryRun bool)
 	if dryRun {
 		return
 	}
-	applied, err := b.Redate(ctx, s.pool, rows)
-	if err != nil {
-		slog.Warn("scheduler: date pass: write failed", "block_id", b.ID, "error", err)
-	}
+	applied, err := b.Redate(ctx, s.pool, times, rows)
 	s.blockDates.update(func(st *DatesStatus) {
 		switch {
 		case err != nil:
-			st.Failed++
+			if st.Failed++; st.Failed == 1 {
+				slog.Warn("scheduler: date pass: a write failed, further ones are only counted", "block_id", b.ID, "error", err)
+			}
+			st.LastError = err.Error()
 		case applied:
 			st.Written++
 		default:

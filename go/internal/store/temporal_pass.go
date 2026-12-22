@@ -124,21 +124,25 @@ const blockTimesSQL = `UPDATE context_blocks
 	 WHERE id = $1 RETURNING ` + contentVersionCol
 
 // Redate brings the block's date stores to the extraction in force, by what
-// Stale said of them. Rows are written as the startup backfill writes them,
-// with content_times: a review's go, and the block is due for the next. Where
-// only content_times is stale it alone is written, and a review stands. Neither
-// changes updated_at. applied is false when the block no longer holds the
-// content it was read with, or is gone: the write that replaced it left its own
-// dates.
-func (b DatedBlock) Redate(ctx context.Context, pool *pgxpool.Pool, rows bool) (applied bool, err error) {
+// Stale said of them. Rows are written by the afterwork of a content write
+// (refreshTemporal): a review of another extraction goes, and the block is due
+// for the next; one that covers the extraction by now, written since the block
+// was read, stands. content_times is written on its own. Neither changes
+// updated_at. applied is false when the block no longer holds the content it
+// was read with, or is gone: the write that replaced it left its own dates.
+func (b DatedBlock) Redate(ctx context.Context, pool *pgxpool.Pool, times, rows bool) (applied bool, err error) {
+	extracted := temporalExtraction(b.content)
 	if rows {
-		return backfillTemporalBlock(ctx, pool, b.ID, b.content, b.createdAt)
+		if applied, err = refreshTemporal(ctx, pool, b.ID, b.content, extracted, b.createdAt); err != nil || !applied || !times {
+			return applied, err
+		}
 	}
-	res, err := pool.Query(ctx, blockTimesSQL, b.ID, contentHashHex(b.content), temporalExtraction(b.content))
+	res, err := pool.Query(ctx, blockTimesSQL, b.ID, contentHashHex(b.content), extracted)
 	if err != nil {
 		return false, fmt.Errorf("store: date pass: write content_times: %w", err)
 	}
 	defer res.Close()
+	applied = false
 	for res.Next() { // no row: the block is gone
 		if err := res.Scan(&applied); err != nil {
 			return false, fmt.Errorf("store: date pass: write content_times: %w", err)

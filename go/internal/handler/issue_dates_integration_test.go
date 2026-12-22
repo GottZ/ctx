@@ -53,6 +53,36 @@ func TestIssueWritesKeepTheDatesOfTheirBody(t *testing.T) {
 	testdb.WantBlockDates(t, pool, comment.ID, "the comment's edited body", nil)
 }
 
+// TestIssueDatesOutliveTheClient (#451, #453): the afterwork of an issue write
+// runs on when the client leaves after the commit.
+func TestIssueDatesOutliveTheClient(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	bg := context.Background()
+	set := blocktype.NewRegistry().Snapshot()
+	env := issueWriteEnv{Scope: "private", WritableScopes: []string{"private"}}
+	issue, err := issueCreateCore(bg, pool, set, env, store.IssueFields{Title: "deadline", Content: "due on 2031-02-03"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The turn of the block's temporal writers, which the afterwork takes first.
+	release := lockedTx(t, pool, `SELECT pg_advisory_xact_lock(hashtext('ctx:temporal'), hashtext($1::text))`, issue.ID)
+	ctx, leave := context.WithCancel(bg)
+	defer leave()
+	done := make(chan error, 1)
+	go func() {
+		body := "moved to 2032-05-04"
+		_, err := issueUpdateCore(ctx, pool, set, env, issue.ID, store.IssueUpdate{Content: &body})
+		done <- err
+	}()
+	waitLockWaiters(t, pool, 1)
+	leave()
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("the committed update answers %v", err)
+	}
+	testdb.WantBlockDates(t, pool, issue.ID, "its client gone after the commit", []string{"2032-05-04"})
+}
+
 // TestGeneratedMapsHoldTheirCreationTimeAlone (#451): the date rows of
 // the topic map and of the root map are those of their creation time, however
 // often they are written and whatever dates the titles they list name. Rows a
@@ -81,6 +111,14 @@ func TestGeneratedMapsHoldTheirCreationTimeAlone(t *testing.T) {
 		}
 		return id, days
 	}
+	// A cluster for the root map to name, with a date in its title.
+	if _, err := pool.Exec(ctx, `INSERT INTO graph_cluster_node (cluster_id, scope, size, category_counts, repr_block_id, repr_title, repr_quality)
+		VALUES (gen_random_uuid(), 'private', 5, '{"learnings": 5}', gen_random_uuid(), 'the move of 2033-06-07', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO graph_overview_meta (scope, cluster_n, node_n, edge_n, modularity, computed_at) VALUES ('private', 1, 5, 0, 0.5, now())`); err != nil {
+		t.Fatal(err)
+	}
 	write("minutes of 2031-02-03")
 	topic, days := block("topic-map-private")
 	if !slices.Contains(days, "2031-02-03") {
@@ -88,6 +126,9 @@ func TestGeneratedMapsHoldTheirCreationTimeAlone(t *testing.T) {
 	}
 	testdb.WantBlockDates(t, pool, topic, "the first topic map", days, nil)
 	root, days := block("root-map-private")
+	if !slices.Contains(days, "2033-06-07") {
+		t.Fatalf("fixture: the root map names %q, not the date of its cluster", days)
+	}
 	testdb.WantBlockDates(t, pool, root, "the first root map", days, nil)
 
 	// What a start of ctxd before this change left.
@@ -102,4 +143,6 @@ func TestGeneratedMapsHoldTheirCreationTimeAlone(t *testing.T) {
 	write("minutes of 2032-05-04")
 	_, days = block("topic-map-private")
 	testdb.WantBlockDates(t, pool, topic, "the topic map written again", days, nil)
+	_, days = block("root-map-private")
+	testdb.WantBlockDates(t, pool, root, "the root map written again", days, nil)
 }

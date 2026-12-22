@@ -13,6 +13,40 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
+// TestBlockDatesPassEndsWithTheScheduler: a shutdown in the middle of a live
+// run ends it at the block it is at, and says so, instead of failing on every
+// block left.
+func TestBlockDatesPassEndsWithTheScheduler(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	bg := context.Background()
+	if _, err := pool.Exec(bg, `INSERT INTO context_blocks (category, title, content, scope)
+		SELECT 'c', 'block ' || i, 'on 2031-02-03', 'private' FROM generate_series(1, 20) i`); err != nil {
+		t.Fatal(err)
+	}
+	s := NewScheduler(pool, config.NewStore(captureTestConfig(t, 12)), backends.NewPool(nil, nil), StartupConfig{})
+	tx, err := pool.Begin(bg) // the first write waits for its block
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	if _, err := tx.Exec(bg, `SELECT 1 FROM context_blocks FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runBlockDates(ctx, false, 0)
+	}()
+	testdb.WaitBlockedBy(t, pool, tx.Conn().PgConn().PID(), done, "the pass's first write", "")
+	cancel()
+	<-done
+	if st := s.BlockDatesStatus(); !st.Aborted || st.LastError != "shutdown" || st.Failed != 1 || st.Stale != 1 {
+		t.Errorf("after a shutdown at the first of 20 blocks: %+v", st)
+	}
+}
+
 // TestBlockDatesPassReadsEveryBlock (#451): the pass goes over more
 // blocks than one batch holds, a dry run writes nothing, a limit stops it, a
 // live run writes every block that needs it, and the next one finds none.
