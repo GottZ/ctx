@@ -39,7 +39,7 @@ func TestInsertApiKeyTx_ValidationOwnedByPrimitive(t *testing.T) {
 			{"reserved allowed_scope", "lbl", "tenant-a", []string{"shared", "_x"}, "reserved"},
 		}
 		for _, c := range cases {
-			_, _, err := insertApiKeyTx(ctx, nil, c.label, c.homeScope, c.allowed, nil, "", role, auth.ScopeNarrowingOptional)
+			_, _, err := insertApiKeyTx(ctx, nil, c.label, c.homeScope, c.allowed, nil, "", role, auth.ScopeNarrowingOptional, "")
 			if err == nil {
 				t.Errorf("role=%s %s: expected error, got nil", role, c.name)
 				continue
@@ -57,7 +57,7 @@ func TestInsertApiKeyTx_ValidationOwnedByPrimitive(t *testing.T) {
 // line before the row, behind the handler's own 400.
 func TestInsertApiKeyTx_ScopeNarrowingValue(t *testing.T) {
 	for _, v := range []string{"", "sometimes", "Required", "required "} {
-		_, _, err := insertApiKeyTx(context.Background(), nil, "lbl", "private", nil, nil, "", "member", v)
+		_, _, err := insertApiKeyTx(context.Background(), nil, "lbl", "private", nil, nil, "", "member", v, "")
 		if !errors.Is(err, ErrScopeNarrowingInvalid) {
 			t.Errorf("scope_narrowing %q: err = %v, want ErrScopeNarrowingInvalid", v, err)
 		}
