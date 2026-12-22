@@ -339,15 +339,7 @@ func decodeConsumerPayload(raw json.RawMessage, v any) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		raw = json.RawMessage("{}")
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil {
-		return err
-	}
-	if d.More() {
-		return errors.New("trailing data after the payload")
-	}
-	return nil
+	return decodeExact(raw, v)
 }
 
 // consumerSensitivities is the prompt_sensitivity vocabulary (161 CHECK).

@@ -67,7 +67,14 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 // was never visible against. No production caller needs this — main.go's
 // boot path and every other test keep calling RunMigrations.
 func RunMigrationsUpTo(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
-	return runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait)
+	if err := runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait); err != nil {
+		return err
+	}
+	// An index too many costs its writes, not the start; the daemon tries again.
+	if _, err := dropRetired(ctx, pool, maxVersion); err != nil {
+		slog.Warn("not dropped by this start", "error", err)
+	}
+	return nil
 }
 
 // The migration lock (issue #398). Several ctxd instances on one database

@@ -603,9 +603,7 @@ func (h *ManageHandler) handleListMeta(w http.ResponseWriter, r *http.Request, a
 	var after *store.ListMetaCursor
 	if len(req.After) > 0 && string(req.After) != "null" {
 		after = &store.ListMetaCursor{}
-		dec := json.NewDecoder(strings.NewReader(string(req.After)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(after); err != nil {
+		if err := decodeExact(req.After, after); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"success": false, "error": "after must be the next_after of a previous list-meta answer",
 			})

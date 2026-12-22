@@ -320,7 +320,7 @@ func CheckUpsertBounds(ctx context.Context, q pgxdb.Rower, category, title, scop
 		return nil
 	}
 	err := b.refusal(ctx, q, boundedWrite{tags: "$4::text[]", metadata: keptIssueKeysSQL("$5::jsonb", typeName)},
-		`category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`, category, title, scope, tags, metadata)
+		LiveIdentitySQL("$1", "$2", "$3"), category, title, scope, tags, metadata)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sent
 	}

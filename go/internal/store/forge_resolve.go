@@ -163,7 +163,7 @@ func LockSyncMapOfProject(ctx context.Context, tx pgx.Tx, projectID, blockID str
 // base (hash and snapshot; a nil snapshot drops base_fields) and synced_at
 // (nil: -infinity, the row is a push candidate whatever its block's
 // updated_at). PullGate sets synced_at to 'infinity' instead: the candidate
-// filter (b.updated_at > m.synced_at) is false for every local write, so the
+// filter (aheadOfBaseSQL) is false for every local write, so the
 // push — of this version and of one before it alike — leaves the mapping
 // alone until a pull decided over the entity and wrote synced_at (a pull, a
 // convergence, a flag, or OpenPullGate where the forge holds the base).

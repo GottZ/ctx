@@ -15,7 +15,6 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -375,16 +374,14 @@ func reloadBlockTypes(ctx context.Context, reg *blocktype.Registry, pool *pgxpoo
 	}
 }
 
-// decodeStrict decodes a manage payload with DisallowUnknownFields (§5.2
-// typo class). Empty msg = ok; otherwise the 400 message with the offending
+// decodeStrict decodes a manage payload and refuses a field the action does not
+// know (decodeExact; §5.2 typo class). Empty msg = ok; otherwise the 400 message with the offending
 // key in the decoder error.
 func decodeStrict(data json.RawMessage, into any) string {
 	if len(data) == 0 {
 		return "Missing required field: data"
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
+	if err := decodeExact(data, into); err != nil {
 		return fmt.Sprintf("Invalid data format: %v", err)
 	}
 	return ""

@@ -410,7 +410,7 @@ func MapBlockLength(ctx context.Context, pool *pgxpool.Pool, category, title, sc
 	var n int
 	err := pool.QueryRow(ctx,
 		`SELECT COALESCE((SELECT length(content)::int FROM context_blocks
-		    WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived LIMIT 1), 0)`,
+		    WHERE `+LiveIdentitySQL("$1", "$2", "$3")+` LIMIT 1), 0)`,
 		category, title, scope).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: map block length: %w", err)
@@ -431,7 +431,7 @@ func MapBlockContent(ctx context.Context, pool *pgxpool.Pool, category, title, s
 	var content string
 	err := pool.QueryRow(ctx,
 		`SELECT content FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
+		  WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`
 		  LIMIT 1`, category, title, scope).Scan(&content)
 	switch {
 	case err == nil:

@@ -160,10 +160,17 @@ var fallbackLabelExpr = `btrim(left(COALESCE(
 // and the attempt-counter reset ride along for free (design/01 §6.3 counts it
 // as a single pass). Why the drift comparison lives HERE: core_hash is freshly
 // written one statement earlier, and the comparison
-// (label_core_hash IS DISTINCT FROM core_hash) spans two tables and is
+// (label_core_hash IS DISTINCT FROM core_hash, and the titles) spans tables and is
 // therefore not index-addressable — materializing it into label_stale is what
 // makes the W6 selection an index scan over idx_gct_label_pending instead of a
 // sequential scan over a table full of tombstones.
+//
+// Drift is either half of the name's input: another core, or another title of a
+// block whose title the model saw when it named the topic (issue #452). The
+// second is read off label_title_blocks and label_title_hash, which the name's
+// write leaves (migration 210): at most a prompt's titles per named topic, by
+// their primary key. A name from before 210 has neither and drifts with its
+// core alone.
 //
 // Why the attempt reset: a drifted core is a NEW input and therefore a
 // legitimate reason for a new attempt. Without it a topic that failed three
@@ -176,12 +183,20 @@ UPDATE graph_cluster_topic t
    SET label          = CASE WHEN t.label_source IN ('none','fallback') THEN f.fallback_label ELSE t.label END,
        label_source   = CASE WHEN t.label_source IN ('none','fallback') THEN 'fallback' ELSE t.label_source END,
        label_built_at = CASE WHEN t.label_source IN ('none','fallback') THEN now() ELSE t.label_built_at END,
-       label_stale    = (t.label_core_hash IS DISTINCT FROM f.core_hash),
-       label_attempts = CASE WHEN t.label_core_hash IS DISTINCT FROM f.core_hash THEN 0 ELSE t.label_attempts END
+       label_stale    = f.drifted,
+       label_attempts = CASE WHEN f.drifted THEN 0 ELSE t.label_attempts END
   FROM (
-    SELECT n.topic_id, n.core_hash,
+    SELECT n.topic_id,
+           o.label_core_hash IS DISTINCT FROM n.core_hash
+             OR o.label_title_hash IS NOT NULL AND o.label_title_hash IS DISTINCT FROM seen.titles AS drifted,
            ` + fallbackLabelExpr + ` AS fallback_label
       FROM graph_cluster_node n
+      JOIN graph_cluster_topic o ON o.topic_id = n.topic_id
+      LEFT JOIN LATERAL (
+        SELECT md5(string_agg(md5(b.title), '' ORDER BY b.id)) AS titles
+          FROM context_blocks b
+         WHERE b.id = ANY(o.label_title_blocks)
+      ) seen ON o.label_title_hash IS NOT NULL
      WHERE n.topic_id IS NOT NULL%s
   ) f
  WHERE f.topic_id = t.topic_id`

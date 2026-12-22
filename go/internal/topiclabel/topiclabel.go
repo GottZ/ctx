@@ -303,6 +303,12 @@ var coreTitlesSQL = fmt.Sprintf(coreTitlesTemplate, visibility.TypeVisible("b", 
 // re-selection next tick, for the current core — also when the rebuild in
 // flight rewrote the same core (its new node row is not in this statement's
 // snapshot). Same order as the rebuild: node rows before the topic row.
+//
+// $6 and $7 are the blocks whose titles the prompt was made of and those titles:
+// W5 compares their hash with that of the titles as they are, by the same
+// expression, and flips label_stale on when one changed (issue #452). A title that changed
+// while the model ran is found the same way, since the hash is that of the
+// titles read.
 const writeSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
@@ -310,7 +316,9 @@ WITH core AS (
      FOR SHARE)
 UPDATE graph_cluster_topic
    SET label = $2, label_source = 'llm', label_built_at = now(),
-       label_core_hash = $3, label_model = $4, label_attempts = 0, label_stale = false
+       label_core_hash = $3, label_model = $4, label_attempts = 0, label_stale = false,
+       label_title_blocks = $6::uuid[],
+       label_title_hash = (SELECT md5(string_agg(md5(u.title), '' ORDER BY u.id)) FROM unnest($6::uuid[], $7::text[]) AS u(id, title))
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
@@ -359,14 +367,16 @@ UPDATE graph_cluster_topic
 // documented in docs/operations.md next to the knob.
 //
 // It acknowledges the anchor the selection read, so it is bound to it the way
-// writeSQL is ($2 = that core_hash, $3 = the topic's scope).
+// writeSQL is ($2 = that core_hash, $3 = the topic's scope). The titles of an
+// earlier name go with it: a change of one would bring the topic back every
+// rebuild for another quiesce.
 const quiesceSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
    WHERE scope = $3 AND topic_id = $1::uuid AND core_hash = $2
      FOR SHARE)
 UPDATE graph_cluster_topic
-   SET label_core_hash = $2, label_stale = false
+   SET label_core_hash = $2, label_stale = false, label_title_blocks = NULL, label_title_hash = NULL
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
@@ -620,7 +630,7 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	}
 	switch rej {
 	case rejectNone:
-		if d.exec(ctx, c, "label", writeSQL, c.topicID, label, c.coreHash, model, c.scope) {
+		if d.exec(ctx, c, "label", writeSQL, c.topicID, label, c.coreHash, model, c.scope, shown, core.Titles) {
 			st.Labeled++
 		}
 	case rejectScan:

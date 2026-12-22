@@ -1,8 +1,6 @@
 package handler
 
 import (
-	"bytes"
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -40,9 +38,7 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var spec callArchiveClearSpec
-	dec := json.NewDecoder(bytes.NewReader(req.Data))
-	dec.DisallowUnknownFields()
-	if len(req.Data) == 0 || dec.Decode(&spec) != nil || dec.More() || (spec.TenantID == "") == (spec.Scope == "") {
+	if len(req.Data) == 0 || decodeExact(req.Data, &spec) != nil || (spec.TenantID == "") == (spec.Scope == "") {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": callArchiveClearHelp})
 		return
 	}
