@@ -379,8 +379,9 @@ type Scheduler struct {
 	runDigestFn func(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Registry,
 		mode, language, tenantScope, homeScope string, readScopes []string) (digest.Result, error)
 
-	// digestHold keeps a digest whose run failed for good from running again
-	// until a block is written or a setting changes (issue #518).
+	// digestHold is what the digest remembers of each tenant's last run: who
+	// is done with at which write generation, and who failed for good until a
+	// block is written or a setting of it changes (issue #518).
 	digestHold digestHold
 
 	// Graceful shutdown: tracks running dream cycles and scheduler lifecycle.
@@ -626,6 +627,15 @@ type backgroundTenant struct {
 	// its delete writes nothing after the delete's first step. "" in the
 	// tenant-less fallback, which holds nothing.
 	id string
+	// gap marks every entry of a list that may miss an active tenant, because
+	// the register or a tenant's scopes could not be read (listGap).
+	gap bool
+}
+
+// listGap reports whether tenants may miss an active tenant (backgroundTenants).
+// Who is absent from such a list has not left the register.
+func listGap(tenants []backgroundTenant) bool {
+	return slices.ContainsFunc(tenants, func(bt backgroundTenant) bool { return bt.gap })
 }
 
 // runCtx is ctx carrying bt's tenant for the run's writes (store.WithRunTenant).
@@ -650,7 +660,9 @@ func (bt backgroundTenant) runCtx(ctx context.Context) context.Context {
 // does not exist, or a transient DB error) OR no active tenant -> exactly one
 // entry {scope:_global, owned:nil} — the tenant-less single pass with an
 // UNBOUNDED read window (raw read_scopes). The background never aborts and never
-// returns an empty list.
+// returns an empty list. A list that misses a tenant because of a failed read,
+// this fallback on an error or a tenant whose scopes could not be read, says so
+// on its entries (backgroundTenant.gap).
 //
 // SCOPE WINDOW (T38 §4.4 + AMENDMENT #3, design Z.342-348): the read window is
 // read_scopes ∩ owned, NOT the DISTINCT home_scope set. owned (the Tenant->scopes
@@ -660,8 +672,9 @@ func (bt backgroundTenant) runCtx(ctx context.Context) context.Context {
 func (s *Scheduler) backgroundTenants(ctx context.Context) []backgroundTenant {
 	tenants, err := store.ListTenants(ctx, s.pool)
 	if err != nil {
-		return []backgroundTenant{{scope: store.GlobalScope, owned: nil}}
+		return []backgroundTenant{{scope: store.GlobalScope, owned: nil, gap: true}}
 	}
+	gap := false
 	out := make([]backgroundTenant, 0, len(tenants))
 	for _, t := range tenants {
 		if t.Status != "active" {
@@ -669,12 +682,16 @@ func (s *Scheduler) backgroundTenants(ctx context.Context) []backgroundTenant {
 		}
 		bt, ok := s.backgroundTenantFor(ctx, t)
 		if !ok {
+			gap = gap || bt.gap
 			continue // non-default tenant owning no scope has no background work
 		}
 		out = append(out, bt)
 	}
 	if len(out) == 0 {
-		return []backgroundTenant{{scope: store.GlobalScope, owned: nil}}
+		out = append(out, backgroundTenant{scope: store.GlobalScope, owned: nil})
+	}
+	for i := range out {
+		out[i].gap = gap
 	}
 	return out
 }
@@ -689,7 +706,7 @@ func (s *Scheduler) backgroundTenants(ctx context.Context) []backgroundTenant {
 // tenant -> its first owned scope (identity stand-in) + its owned set. A
 // TenantScopes error keeps the DEFAULT tenant as the unbounded legacy pass
 // (owned=nil, byte-identical pre-MT) but drops a non-default tenant fail-closed
-// (no entitlements resolved -> no background read). Umentscheidbar once Achse 01
+// (no entitlements resolved -> no background read), with gap set. Umentscheidbar once Achse 01
 // pins a tenant home_scope column.
 func (s *Scheduler) backgroundTenantFor(ctx context.Context, t store.Tenant) (backgroundTenant, bool) {
 	owned, err := store.TenantScopes(ctx, s.pool, t.ID)
@@ -704,7 +721,7 @@ func (s *Scheduler) backgroundTenantFor(ctx context.Context, t store.Tenant) (ba
 		return backgroundTenant{scope: store.GlobalScope, owned: owned, id: t.ID}, true
 	}
 	if err != nil || len(owned) == 0 {
-		return backgroundTenant{}, false
+		return backgroundTenant{gap: err != nil}, false
 	}
 	return backgroundTenant{scope: owned[0], owned: owned, id: t.ID}, true
 }
@@ -2559,22 +2576,21 @@ func (s *Scheduler) runDreamCycle(cfg *config.Config, router *dream.Router, read
 
 // digestTick is the digest ticker's step: run the digest when it is pending
 // and the debounce after the last write has passed. A held tenant whose
-// configuration generation moved makes it pending (digestHold): a setting
-// changed since its run failed, and it gets one more run.
+// configuration generation moved makes it pending (digestHold.release): a
+// setting of it changed since its run failed, and it gets one more run.
 func (s *Scheduler) digestTick(ctx context.Context) {
+	released := s.digestHold.release(ctx, s.cfg, time.Now())
+
 	s.mu.Lock()
+	if released {
+		// Pending for real, not only for this tick: a failure of the other
+		// kind in that run keeps it pending and is retried.
+		s.digestPending = true
+	}
 	pending := s.digestPending
 	lastWrite := s.lastWriteAt
 	s.mu.Unlock()
 
-	if !pending && s.digestHold.configChanged(ctx, s.cfg) {
-		// Pending for real, not only for this tick: a failure of the other
-		// kind in that run keeps it pending and is retried.
-		s.mu.Lock()
-		s.digestPending = true
-		s.mu.Unlock()
-		pending = true
-	}
 	if pending && !lastWrite.IsZero() && time.Since(lastWrite) >= digestDebounce {
 		s.runDigest(ctx)
 	}
@@ -2600,9 +2616,11 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 	// would land under a foreign scope. Single-tenant: a 1-element loop over
 	// _global, window = raw read_scopes, home = "private" == the pre-T13 pass.
 	//
-	// A tenant whose last run failed on a value the database cannot store is
-	// held until a block is written or its configuration changes (digestHold,
-	// issue #518): its run is skipped and does not keep digestPending set.
+	// A tenant whose last run is done with and read what is written is not run
+	// again (digestHold): the digest is pending for another one then, whose run
+	// failed or whose setting changed. One whose run failed on a value the
+	// database cannot store counts as done with until a block is written or
+	// its configuration changes (issue #518).
 	s.mu.Lock()
 	gen := s.writeGen
 	s.mu.Unlock()
@@ -2619,13 +2637,13 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 	defer s.endDigestRun(notes, nil)
 	var maps []string
 	for _, bt := range tenants {
-		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
-		homeScope := effectiveHomeScope(cfg.Scheduler.HomeScope, bt.owned)
-		if s.digestHold.holds(bt.scope, gen, cfg) {
-			slog.Debug("scheduler: digest held — its last run failed on a value the database cannot store, and no block "+
-				"was written and no setting changed since", "scope", homeScope)
+		if s.digestHold.settledAt(bt.scope, gen) {
+			slog.Debug("scheduler: digest settled — no block was written since the tenant's last run, and no setting "+
+				"changed if that failed", "tenant", bt.scope)
 			continue
 		}
+		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
+		homeScope := effectiveHomeScope(cfg.Scheduler.HomeScope, bt.owned)
 		window := store.IntersectWindow(cfg.Scheduler.ReadScopes, bt.owned)
 		slog.Info("scheduler: running digest", "scope", homeScope)
 		res, err := run(bt.runCtx(ctx), s.pool, s.blocktypes, cfg.Digest.Mode, cfg.Dream.Language, bt.scope, homeScope, window)
@@ -2642,6 +2660,14 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 	}
 	s.digestHold.retain(tenants)
 	s.endDigestRun(notes, maps)
+
+	// A tenant the list misses did not run: the digest stays pending for it,
+	// and those that ran are settled (issue #525). Before, a write whose
+	// digest met a failed read of the register reached that tenant's map only
+	// with the next write.
+	gap := listGap(tenants)
+	s.digestHold.missed(gap)
+	ok = ok && !gap
 
 	// A write since gen — a block written while the run was under way, after
 	// its scan read the corpus — keeps the digest pending: the map this run
