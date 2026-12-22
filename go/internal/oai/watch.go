@@ -183,7 +183,7 @@ func (d Deps) recheck(ctx context.Context, t watchTarget, gen uint64, force bool
 // when the alias registry moved. verdict is the route's (the shutdown, a
 // revoked key, a client that left); false: the request is answered.
 func (d Deps) servesAfterHold(ctx context.Context, cancel context.CancelCauseFunc, t watchTarget,
-	verdict func() (bool, string), w http.ResponseWriter, r *http.Request) bool {
+	verdict func() (bool, string), rec *AccessRecord, w http.ResponseWriter, r *http.Request) bool {
 	err := d.stillServes(ctx, t)
 	if errors.Is(err, errGatewayOff) || errors.Is(err, errModelGone) {
 		cancel(err)
@@ -191,7 +191,11 @@ func (d Deps) servesAfterHold(ctx context.Context, cancel context.CancelCauseFun
 	if ended, _ := verdict(); ended {
 		return false
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, errGatewayOff), errors.Is(err, errModelGone):
+		refuseHeld(err, rec, w, r) // the run had passed its deadline, and keeps that cause
+		return false
+	case err != nil:
 		grantReadFailed(w, r, err)
 		return false
 	}
