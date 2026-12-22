@@ -952,7 +952,8 @@ func (h *ManageHandler) handleBackendList(w http.ResponseWriter, r *http.Request
 		// tenant-admin can see (§B). Rows the caller may write keep the field —
 		// the edit dialog round-trips it; the web table shows the others as
 		// managed at server scope.
-		if !backendWritableByCaller(ar, snap[i].Scope) {
+		writable := backendWritableByCaller(ar, snap[i].Scope)
+		if !writable {
 			delete(v, "api_key_ref")
 		}
 		// disable_profiles = full membership (incl. inactive profiles, U01-W4) so
@@ -960,6 +961,9 @@ func (h *ManageHandler) handleBackendList(w http.ResponseWriter, r *http.Request
 		// to — distinct from disabled_by_profiles below (the ACTIVE subset).
 		h.attachDisableProfiles(v, snap[i].ID)
 		if s, ok := statusByID[snap[i].ID]; ok {
+			if !writable {
+				s = s.WithoutKeyState()
+			}
 			v["effective_state"] = s.EffectiveState
 			v["cooldown_remaining_s"] = s.CooldownRemaining
 			v["consecutive_fails"] = s.ConsecutiveFails

@@ -29,6 +29,7 @@ import (
 // hold, when set, is asked for before the read of the rows returns.
 type keyRows struct {
 	names []string
+	host  map[string]string // of a row that moved; "http://<name>" for the others
 	reads atomic.Int64
 	hold  func(ctx context.Context) error
 }
@@ -49,7 +50,11 @@ func (q *keyRows) Query(ctx context.Context, sql string, _ ...any) (pgx.Rows, er
 			if strings.HasPrefix(n, "open") {
 				ref = nil
 			}
-			rows.AddRow(n, n, "http://"+n, "openai", ProviderGeneric, ref, string(TrustFull), LocalityLAN,
+			host := "http://" + n
+			if h, ok := q.host[n]; ok {
+				host = h
+			}
+			rows.AddRow(n, n, host, "openai", ProviderGeneric, ref, string(TrustFull), LocalityLAN,
 				[]string{RoleChat}, []byte(`{"chat":"m"}`), []byte(`{}`), nil, 100-i, true, []byte(`{}`), []byte(`{}`), []byte(`{}`), []byte(`{}`), GlobalScope)
 		}
 		return rows.Kind(), nil
@@ -263,34 +268,126 @@ func TestKeyAbsentIsAnAnswerOfTheLookup(t *testing.T) {
 	}
 }
 
-// A reload that brought the key does not book a loss another reload published
-// right after it: the first refusal then reloads at once.
+// What other reloads publish right after the key reload is not in its books: a
+// row that lost its key there, whether the key reload brought it or one after
+// it did, reloads at once at its first refusal.
 func TestALossAfterTheKeyReloadIsNotBookedOnIt(t *testing.T) {
-	p, q, s := keyPool(t, []string{"cloud"}, "cloud")
-	s.set("cloud", false)
-	// The hook runs between the key reload's publish and its books: what
-	// another reload publishes there, the row without its key.
-	lost := false
-	p.OnChange(func() {
-		if lost {
-			return
+	for _, broughtIt := range []bool{true, false} {
+		p, q, s := keyPool(t, []string{"cloud"}, "cloud")
+		s.set("cloud", !broughtIt)
+		put := func(key string) {
+			snap := *p.snap.Load()
+			snap.backends = slices.Clone(snap.backends)
+			snap.backends[0].APIKey = key
+			p.publish(&snap, false)
 		}
-		lost = true
-		if p.Snapshot()[0].KeyUnresolved() {
-			t.Error("fixture: the key reload did not bring the key")
+		// The hook runs right after the key reload's publish.
+		ran := false
+		p.OnChange(func() {
+			if ran {
+				return
+			}
+			ran = true
+			if p.Snapshot()[0].KeyUnresolved() == broughtIt {
+				t.Errorf("fixture: brought %t, want %t", !broughtIt, broughtIt)
+			}
+			s.set("cloud", true)
+			put("key of cloud")
+			put("")
+		})
+		p.runKeyReload("cloud", "cloud", time.Minute)
+		n := q.reads.Load()
+		refuse(p, &chainOf(t, p)[0])
+		keyReloadsDone(t, p)
+		if got := q.reads.Load() - n; got != 1 {
+			t.Errorf("the key reload brought the key %t: %d reloads for the first refusal after the loss, want 1", broughtIt, got)
 		}
-		s.set("cloud", true)
-		snap := *p.snap.Load()
-		snap.backends = slices.Clone(snap.backends)
-		snap.backends[0].APIKey = ""
-		p.publish(&snap)
+	}
+}
+
+// A reload one row's missing key started changes nothing for a row whose
+// lookup gets no answer at that moment: neither its key, nor what is known of
+// it, nor its cooldown and its books. Before, one tenant's refusal took the
+// key of another row, and that row's own next refusal started no reload for
+// the window it had been booked with.
+func TestAKeyReloadTakesNoOtherRowsKey(t *testing.T) {
+	const absent = "absent"
+	noAnswer, noKey := map[string]bool{}, map[string]bool{absent: true}
+	q := &keyRows{names: []string{"mine", "theirs", "moved", absent}}
+	p := NewPool(q, func(_ context.Context, name, _, _ string) (string, error) {
+		switch {
+		case noKey[name]:
+			return "", fmt.Errorf("%w: secrets: no such secret", ErrNoKey)
+		case name == "mine" || noAnswer[name]:
+			return "", errors.New("secrets: load sealed row: a passing error")
+		}
+		return "key of " + name, nil
 	})
-	p.runKeyReload("cloud", "cloud", time.Minute)
+	if err := p.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	byName := func() map[string]Backend {
+		m := map[string]Backend{}
+		for _, b := range p.Snapshot() {
+			m[b.Name] = b
+		}
+		return m
+	}
+	mine := byName()["mine"]
+	noAnswer["theirs"], noAnswer["moved"], noAnswer[absent], noKey[absent] = true, true, true, false
+	q.host = map[string]string{"moved": "http://elsewhere"}
+	refuse(p, &mine)
+	keyReloadsDone(t, p)
+
+	rows := byName()
+	if b := rows["theirs"]; b.APIKey != "key of theirs" || b.KeyUnresolved() {
+		t.Errorf("the other row has key %t after the reload, want the key it had", b.APIKey != "")
+	}
+	if b := rows[absent]; !b.KeyAbsent {
+		t.Error("a row known to have no key reads as one whose lookup got no answer")
+	}
+	if b := rows["moved"]; b.APIKey != "" || b.KeyAbsent {
+		t.Errorf("a row on another host: key %t, absent %t — want none: the key was looked up for the host before", b.APIKey != "", b.KeyAbsent)
+	}
+	if st := statusOf(t, p, "theirs"); st.EffectiveState != "active" || len(st.Hints) != 0 || st.KeyReloads != 0 {
+		t.Errorf("status of the other row %+v, want it untouched", st)
+	}
+	p.healthM.Lock()
+	h := p.health["theirs"]
+	p.healthM.Unlock()
+	if h != nil {
+		t.Errorf("the other row's health %+v, want none: nothing happened to it", h)
+	}
+
+	// An answer takes the key: there is none any more.
+	noAnswer["theirs"], noKey["theirs"] = false, true
+	p.healthM.Lock()
+	p.health["mine"].keyRetryAt = time.Now()
+	p.healthM.Unlock()
+	refuse(p, &mine)
+	keyReloadsDone(t, p)
+	if b := byName()["theirs"]; !b.KeyUnresolved() || !b.KeyAbsent {
+		t.Errorf("after the answer that there is no key: unresolved %t, absent %t, want both", b.KeyUnresolved(), b.KeyAbsent)
+	}
+}
+
+// A reload after a write keeps no key a lookup did not confirm: the write may
+// be the one that revoked it. The row's first refusal looks again at once.
+func TestAWritesReloadKeepsNoUnconfirmedKey(t *testing.T) {
+	p, q, s := keyPool(t, []string{"cloud"})
+	s.set("cloud", true)
+	if err := p.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b := p.Snapshot()[0]; !b.KeyUnresolved() {
+		t.Fatal("the row kept a key the reload after a write could not confirm")
+	}
+	s.set("cloud", false)
 	n := q.reads.Load()
 	refuse(p, &chainOf(t, p)[0])
 	keyReloadsDone(t, p)
-	if got := q.reads.Load() - n; got != 1 {
-		t.Errorf("%d reloads for the first refusal after the loss, want 1", got)
+	if got := q.reads.Load() - n; got != 1 || p.Snapshot()[0].KeyUnresolved() {
+		t.Errorf("%d reloads after the refusal, key missing %t — want one that brings it", got, p.Snapshot()[0].KeyUnresolved())
 	}
 }
 

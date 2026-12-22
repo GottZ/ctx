@@ -3,6 +3,7 @@ package backends
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"time"
 )
 
@@ -31,6 +32,19 @@ func (b *Backend) Classify(err error) ErrClass {
 // snapshot without the key its api_key_ref names (KeyUnresolved). A machine
 // code, as the other hints.
 const HintKeyUnresolved = "key_unresolved"
+
+// WithoutKeyState is s for a caller that may see the row but not write it (a
+// tenant at a _global row): the refusal reads auth, as that of a key the
+// backend refuses, and neither the hint nor the count says that the row's
+// api_key_ref did not resolve. That is its owner's to know.
+func (s BackendStatus) WithoutKeyState() BackendStatus {
+	if s.LastErrorClass == ClassKeyUnresolved.String() {
+		s.LastErrorClass = ClassAuth.String()
+	}
+	s.Hints = slices.DeleteFunc(slices.Clone(s.Hints), func(h string) bool { return h == HintKeyUnresolved })
+	s.KeyReloads = 0
+	return s
+}
 
 // ReloadForKey starts a reload of the pool in the background for the row
 // backendID, whose attempt was refused for want of its key
@@ -79,62 +93,53 @@ func (p *Pool) startKeyReload(b *Backend) {
 	go p.runKeyReload(b.ID, b.Name, bound)
 }
 
-// runKeyReload is the reload startKeyReload starts, and its books: every row
-// it left without its key — also one that was not asked, the reload looked
-// for its key too — gets the window until a refusal may start the next one.
-// The window is a failed row's sit-out window (sitOutFor: 30 s, doubled per
-// reload in vain, at most 10 minutes), counted from the end of this reload;
-// refusals within it do not move it. The row's cooldown ends with it, so the
-// row is asked again when an answer can start the next reload, also beside
-// rows that serve.
+// runKeyReload is the reload startKeyReload starts. Every row it leaves
+// without its key — also one that was not asked, the reload looked for its key
+// too — is booked (bookMissingKeys) in the step that publishes the snapshot:
+// what another reload publishes after it is not in its books.
 func (p *Pool) runKeyReload(id, name string, bound time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
-	looked, err := p.reload(ctx)
+	err := p.reload(ctx, true)
 	cancel()
 
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	p.keyReloading = false
-	now := time.Now()
-	cur := p.snap.Load()
-	if looked == nil {
-		looked = cur // it failed: the rows as they stand
+	if err != nil {
+		p.bookMissingKeys(p.snap.Load().backends) // nothing published: the rows as they stand
 	}
-	// Another reload may have published after this one: a row it brought the
-	// key of is no reload in vain, and neither is one that this reload found
-	// with its key and the other lost.
-	unresolved := make(map[string]bool)
-	for i := range cur.backends {
-		if cur.backends[i].KeyUnresolved() {
-			unresolved[cur.backends[i].ID] = true
-		}
-	}
-	missing, retryIn := false, time.Duration(0)
-	for i := range looked.backends {
-		b := &looked.backends[i]
-		if !b.KeyUnresolved() || !unresolved[b.ID] {
-			continue
-		}
-		h := p.healthOf(b.ID)
-		h.keyTries++
-		window := sitOutFor(h.keyTries)
-		h.keyRetryAt = now.Add(window)
-		if h.keyCooled {
-			h.cooldownUntil = h.keyRetryAt
-		}
-		if b.ID == id {
-			missing, retryIn = true, window
-		}
-	}
+	b, ok := p.rowByID(id)
 	switch {
-	case !missing:
+	case !ok || !b.KeyUnresolved():
 		slog.Info("backends: the pool reload for a missing key ended, the row no longer lacks it", "backend", name)
 	case err != nil:
 		slog.Warn("backends: the pool reload for a missing key failed — the previous snapshot stays, a refusal after the window starts the next one",
-			"backend", name, "window", retryIn, "error", err)
+			"backend", name, "window", sitOutFor(p.healthOf(id).keyTries), "error", err)
 	default:
 		slog.Warn("backends: the pool reload for a missing key did not bring it — a refusal after the window starts the next one",
-			"backend", name, "window", retryIn)
+			"backend", name, "window", sitOutFor(p.healthOf(id).keyTries))
+	}
+}
+
+// bookMissingKeys books a reload for a missing key that ended on those of
+// rows that stand without theirs: each gets the window until a refusal may
+// start the next one. The window is a failed row's sit-out window (sitOutFor:
+// 30 s, doubled per reload in vain, at most 10 minutes), counted from the end
+// of this reload; refusals within it do not move it. The row's cooldown ends
+// with it, so the row is asked again when an answer can start the next
+// reload, also beside rows that serve. healthM is held.
+func (p *Pool) bookMissingKeys(rows []Backend) {
+	now := time.Now()
+	for i := range rows {
+		if !rows[i].KeyUnresolved() {
+			continue
+		}
+		h := p.healthOf(rows[i].ID)
+		h.keyTries++
+		h.keyRetryAt = now.Add(sitOutFor(h.keyTries))
+		if h.keyCooled {
+			h.cooldownUntil = h.keyRetryAt
+		}
 	}
 }
 
@@ -153,11 +158,15 @@ func keyCooldown(h *healthState, now time.Time) time.Time {
 // step for whoever reads the health after the snapshot (Chain, Status): a row
 // that has its key now (or names none) starts over — no attempts in vain on
 // its books, and a cooldown it got for the missing key (keyCooled) ends with
-// its streak: they were about the key, not about the row.
-func (p *Pool) publish(s *snapshot) {
+// its streak: they were about the key, not about the row. forKey is reload's:
+// the rows without their key are booked.
+func (p *Pool) publish(s *snapshot, forKey bool) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	p.snap.Store(s)
+	if forKey {
+		p.bookMissingKeys(s.backends)
+	}
 	rows := s.backends
 	for i := range rows {
 		h, ok := p.health[rows[i].ID]

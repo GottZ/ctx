@@ -229,19 +229,31 @@ var reloadAfterRowsHook func()
 // its key (ReloadForKey). A failed reload keeps the previous snapshot active
 // (settings.Reload doctrine); a failed secret resolution keeps the BACKEND
 // (keyless, KeyUnresolved): its next refusal at call time starts a reload.
-func (p *Pool) Reload(ctx context.Context) error {
-	_, err := p.reload(ctx)
-	return err
-}
+func (p *Pool) Reload(ctx context.Context) error { return p.reload(ctx, false) }
 
-// reload is Reload, returning the snapshot it published (nil on an error).
-func (p *Pool) reload(ctx context.Context) (*snapshot, error) {
+// reload is Reload. forKey marks the one a row's missing key started
+// (runKeyReload): it books the rows it leaves without theirs (publish), and
+// for the other rows a lookup without an answer changes nothing — a row keeps
+// the key, or the answer that there is none, it had for the same ref, scope
+// and host. One tenant's refusal would otherwise take the key of another's
+// row when that row's lookup fails in passing at this moment. A reload after
+// a write leaves such a row without its key, as before: the write may be the
+// one that revoked it, and the row's next refusal looks again.
+func (p *Pool) reload(ctx context.Context, forKey bool) error {
 	select {
 	case p.reloadSlot <- struct{}{}:
 	case <-ctx.Done():
-		return nil, fmt.Errorf("backends: reload: waiting for the reload before it: %w", ctx.Err())
+		return fmt.Errorf("backends: reload: waiting for the reload before it: %w", ctx.Err())
 	}
 	defer func() { <-p.reloadSlot }()
+	var before map[string]*Backend
+	if forKey {
+		cur := p.snap.Load().backends
+		before = make(map[string]*Backend, len(cur))
+		for i := range cur {
+			before[cur[i].ID] = &cur[i]
+		}
+	}
 
 	// The rows, the disable profiles and the embedding model register come
 	// from one database snapshot (PR #638 review): read one after the other,
@@ -289,7 +301,7 @@ func (p *Pool) reload(ctx context.Context) (*snapshot, error) {
 		err = read(p.q)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for i := range loaded {
 		b := &loaded[i]
@@ -308,13 +320,21 @@ func (p *Pool) reload(ctx context.Context) (*snapshot, error) {
 					// on #657: the drain of ReloadAfterSpaceMoved runs each
 					// attempt under a deadline, and a keyless snapshot with a
 					// nil error ended it as a success).
-					return nil, fmt.Errorf("backends: reload: secret of %s: %w", b.Name, cerr)
+					return fmt.Errorf("backends: reload: secret of %s: %w", b.Name, cerr)
 				}
 				// Error is value-free by the resolver contract. Keep the
 				// backend: a refusal at call time starts a reload (ReloadForKey).
 				b.KeyAbsent = errors.Is(err, ErrNoKey)
-				slog.Error("backends: secret resolution failed — backend stays keyless",
-					"backend", b.Name, "api_key_ref", b.APIKeyRef, "error", err)
+				if prev := before[b.ID]; prev != nil && !b.KeyAbsent && prev.APIKeyRef == b.APIKeyRef && prev.Scope == b.Scope && prev.Host == b.Host {
+					b.APIKey, b.KeyAbsent = prev.APIKey, prev.KeyAbsent
+				}
+				if b.APIKey != "" {
+					slog.Warn("backends: secret lookup got no answer — backend keeps the key it had",
+						"backend", b.Name, "api_key_ref", b.APIKeyRef, "error", err)
+				} else {
+					slog.Error("backends: secret resolution failed — backend stays keyless",
+						"backend", b.Name, "api_key_ref", b.APIKeyRef, "error", err)
+				}
 			} else {
 				b.APIKey = key
 			}
@@ -333,12 +353,12 @@ func (p *Pool) reload(ctx context.Context) (*snapshot, error) {
 		version:       v,
 		loadedAt:      time.Now(),
 	}
-	p.publish(snap)
+	p.publish(snap, forKey)
 	slog.Info("backends: snapshot reloaded", "version", v,
 		"backends", len(loaded), "profiles", len(profiles), "embed_models", len(embedProfiles))
 	p.retainLoops(loaded)
 	p.afterReload(loaded)
-	return snap, nil
+	return nil
 }
 
 // loadBackends reads the rows of context_backends (one Reload's first read).
