@@ -98,10 +98,10 @@ const (
 // The probe is planned with its types and scopes on every execution
 // (store.CustomPlanMode, issue #536): the generic plan pgx's statement cache
 // ran from its sixth execution on a connection knows neither, expects the
-// first row to match and scanned the whole table where nothing does. A custom
-// plan still scans where aggregating blocks are common in the instance and
-// absent from a large part of it the caller reads: no index carries both
-// columns.
+// first row to match and scanned the whole table where nothing does. Where
+// aggregating blocks are common in the instance and absent from a large part
+// of it the caller reads, the custom plan expects an early match too and
+// still scans.
 func (h *QueryHandler) aggregateOverFetchLimit(ctx context.Context, base int, aggTypes, readScopes []string) int {
 	if len(aggTypes) == 0 || len(readScopes) == 0 {
 		return base
