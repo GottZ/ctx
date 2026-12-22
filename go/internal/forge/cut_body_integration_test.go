@@ -730,6 +730,30 @@ func TestCutBodyNoteOutlivesAnOlderFetch(t *testing.T) {
 	})
 }
 
+// Nor does it where a flag goes with it: the block holds the text again both sides
+// had, and the fetch is from the same second as the longer one.
+func TestCutBodyNoteOutlivesAnOlderFetchUnderAFlag(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	whole, grown := growing(store.MaxForgeBodyBytes)
+	e := cutEntity{i491Env: i491Setup(t, "cbj", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
+	older := e.fetch(t)
+	e.gh.editInSecond(t, 5, func(f *fakeIssue) { f.Body = grown })
+	e.pullAll(t)
+	e.write(t, store.UpdateBlockData{Content: str("a local text")})
+	e.wantNotSent(t, grown)
+	e.write(t, store.UpdateBlockData{Content: &whole})
+	if _, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, older); err != nil {
+		t.Fatal(err)
+	}
+	if b, flagged := e.block(t); flagged || b.Metadata["truncated"] != true || e.baseNote(t) != "true" {
+		t.Errorf("after the older fetch: flagged %v, truncated %v, body_cut %q of the base", flagged, b.Metadata["truncated"], e.baseNote(t))
+	}
+	e.write(t, store.UpdateBlockData{Content: str("a local text")})
+	e.wantNotSent(t, grown)
+}
+
 // What a push takes for cut because an earlier release did not say is no note: the
 // pull of that very version corrects it.
 func TestCutBodyTakenForCutIsCorrected(t *testing.T) {

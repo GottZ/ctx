@@ -630,3 +630,59 @@ func TestAnUnreadableEntryDoesNotHoldALongListing(t *testing.T) {
 		})
 	}
 }
+
+// A pull that fetched before the version another one could not take in does not
+// open the gate that one shut.
+func TestAnOlderFetchLeavesTheGateOfARefusal(t *testing.T) {
+	for _, kind := range []string{entityKindIssue, entityKindComment} {
+		t.Run(kind, func(t *testing.T) {
+			if testing.Short() {
+				t.Skip("integration test")
+			}
+			ctx := context.Background()
+			e, _ := i474mSetup(t, "ofg"+kind[:1], 100)
+			ent := cutEntity{i491Env: e, kind: kind, n: map[string]int64{entityKindIssue: 5, entityKindComment: 900}[kind]}
+			issues, comments := e.fetch(t), e.fetchComments(t)
+			accept := e.refuse(t, "refuse-me")
+			ent.remoteEdit(t, "refuse-me")
+			e.pullAll(t)
+			ent.write(t, store.UpdateBlockData{Content: str("a local text")})
+			if _, err := e.applier(e.pool).ApplyIssues(ctx, e.proj, issues); err != nil {
+				t.Fatal(err)
+			}
+			e.pullComments(t, comments)
+			if r := e.pushOn(t, e.pool); e.gated(t) != 1 || r.Pushed != 0 || ent.onForge(t) != "refuse-me" {
+				t.Errorf("%d gated, the push %+v, the forge holds %q", e.gated(t), r, ent.onForge(t))
+			}
+			accept()
+			if r := e.pullAll(t); r.Conflicts != 1 {
+				t.Errorf("once it can be written: %+v, want the flag", r)
+			}
+		})
+	}
+}
+
+// Whether the forge moved past the base is asked of the row as it is when the
+// version is refused: another instance can have moved it since the page was read.
+func TestARefusalIsHeldAgainstTheBaseAsItIs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	e := i491Setup(t, "rab", "", fakeIssue{Title: "Crane", Body: "refuse-me"})
+	read, err := store.GetSyncMapsByForge(ctx, e.pool, e.proj.ID, entityKindIssue, []int64{5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "another version" })
+	e.pullAll(t)
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "refuse-me" })
+	defer e.refuse(t, "refuse-me")()
+	if _, err := e.applier(e.pool).applyIssue(ctx, e.proj, resolveIssuePolicy(e.set()), []string{e.proj.Scope}, e.fetch(t)[0], read[5], true); !entityRefused(err) {
+		t.Fatalf("the pull over the mapping as it was: %v, want the refusal", err)
+	}
+	e.edit(t, store.IssueUpdate{Content: str("a local text")})
+	if r := e.pushOn(t, e.pool); r.Pushed != 0 || e.gh.issue(t, 5).Body != "refuse-me" {
+		t.Errorf("the push: %+v, the forge holds %q", r, e.gh.issue(t, 5).Body)
+	}
+}

@@ -351,8 +351,8 @@ func (a *Applier) applyIssue(ctx context.Context, project store.ProjectRow, pol 
 		// The workflow status is written only where the forge state changed
 		// or the block has none of the resolved workflow (keepsStatus, issue
 		// #486), decided on the block the transaction locked.
-		write: func(tx pgx.Tx, cur *store.Block, targets []string) (*store.Block, error) {
-			content.KeepWorkflowStatus = pol.keepsStatus(cur, iss.State)
+		write: func(tx pgx.Tx, cur *store.Block, targets []string, cut bool) (*store.Block, error) {
+			content.KeepWorkflowStatus, content.Truncated = pol.keepsStatus(cur, iss.State), cut
 			b, err := store.PullUpdateIssueBlock(ctx, tx, m.BlockID, content)
 			if err != nil {
 				return nil, err
@@ -533,7 +533,7 @@ type pulled struct {
 	fUpdated    *time.Time
 	project     func(b *store.Block, baseFields json.RawMessage) string
 	targets     func(ctx context.Context) ([]string, error)
-	write       func(tx pgx.Tx, cur *store.Block, targets []string) (*store.Block, error)
+	write       func(tx pgx.Tx, cur *store.Block, targets []string, cut bool) (*store.Block, error)
 }
 
 // noteBody is m with its base saying of its body what the fetch shows, that it
@@ -543,28 +543,45 @@ type pulled struct {
 // base is one an earlier release wrote, which notes nothing, or of a body that
 // filled the cap before it grew on the forge, or shrank to it. The block's note
 // is behind the base's where a push sent a text while a pull found the version
-// before it to be cut. Of two versions of one second, which no stamp orders, the
-// base keeps the cut one, where a pull has seen it: that is on the block as well,
-// which a push that takes a body for cut (bodyIsCut) does not write.
+// before it to be cut.
 func (p pulled) noteBody(m store.SyncMap, b *store.Block) (store.SyncMap, bool) {
 	base, ok := parseIssueProjection(m.BaseFields)
 	if !ok || base.Body != p.body {
-		return m, false
-	}
-	if bodyIsCut(base) && metaBool(b.Metadata, store.ForgeTruncated) && !p.cut && orderFetch(m, p.fUpdated) == fetchSameStamp {
 		return m, false
 	}
 	note := bodyCut(p.body, p.cut)
 	if note == nil || base.BodyCut != nil && *base.BodyCut == *note {
 		return m, metaBool(b.Metadata, store.ForgeTruncated) != p.cut
 	}
-	base.BodyCut = note
-	if m.EntityKind == entityKindComment {
-		m.BaseFields, _ = commentProjectionJSON(commentProjection{Body: base.Body, BodyCut: note})
-	} else {
-		m.BaseFields, _ = issueProjectionJSON(base)
-	}
+	m.BaseFields = notedFields(m.EntityKind, base, note)
 	return m, true
+}
+
+// notedFields is the snapshot of an entity of kind with note for its BodyCut.
+func notedFields(kind string, fields issueProjection, note *bool) (raw json.RawMessage) {
+	fields.BodyCut = note
+	if kind == entityKindComment {
+		raw, _ = commentProjectionJSON(commentProjection{Body: fields.Body, BodyCut: note})
+	} else {
+		raw, _ = issueProjectionJSON(fields)
+	}
+	return raw
+}
+
+// heldCut is p with its body as cut, where the fetch shows it whole but m, with
+// the same text and stamp, knows it cut: of two versions of one second, which no
+// stamp orders, the cut one counts. A pull has to have seen that one. It is on
+// the block b then as well, which a push that takes a body for cut (bodyIsCut)
+// does not write.
+func (p pulled) heldCut(m store.SyncMap, b *store.Block) pulled {
+	base, ok := parseIssueProjection(m.BaseFields)
+	if !ok || base.Body != p.body || !bodyIsCut(base) || !metaBool(b.Metadata, store.ForgeTruncated) || orderFetch(m, p.fUpdated) != fetchSameStamp {
+		return p
+	}
+	fetched, _ := parseIssueProjection(p.forgeFields)
+	p.cut = true
+	p.forgeFields = notedFields(m.EntityKind, fetched, bodyCut(p.body, true))
+	return p
 }
 
 // writeBodyNote records what noteBody gave for the locked rows of m where it is
@@ -581,16 +598,16 @@ func (p pulled) writeBodyNote(ctx context.Context, tx pgx.Tx, m store.SyncMap, n
 }
 
 // holdRefused hands err on, the error that ended the apply of p. Where that is
-// about the entity (entityRefused) and the forge moved past the base, the
-// mapping goes behind the push gate first (store.GateSyncMap): the block stands
+// about the entity (entityRefused) and the forge is not at the base the mapping
+// holds now, it goes behind the push gate first (store.GateSyncMap): the block stands
 // behind the forge, and a local change made before a later pull writes the
 // version would be pushed over it unseen. That pull decides, and opens the gate.
 // An entity whose mapping could not be gated either ends the page.
 func (a *Applier) holdRefused(ctx context.Context, m store.SyncMap, p pulled, err error) error {
-	if !entityRefused(err) || p.forgeH == m.BaseHash {
+	if !entityRefused(err) {
 		return err
 	}
-	if gerr := store.GateSyncMap(ctx, a.pool, m.BlockID); gerr != nil {
+	if gerr := store.GateSyncMap(ctx, a.pool, m.BlockID, p.forgeH, p.fUpdated); gerr != nil {
 		return fmt.Errorf("forge: hold the push of a version the pull could not write (%s): %s", err.Error(), gerr.Error())
 	}
 	return err
@@ -657,7 +674,7 @@ func (a *Applier) holdRefused(ctx context.Context, m store.SyncMap, p pulled, er
 // at all (olderOrUnordered). A version the database refuses holds the push back
 // (holdRefused), and the error comes back.
 func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.SyncMap, block *store.Block, p pulled) (ApplyResult, error) {
-	m, noted := p.noteBody(m, block)
+	m, noted := p.heldCut(m, block).noteBody(m, block)
 	read := decide(m.BaseHash, p.project(block, m.BaseFields), p.forgeH)
 	if !noted {
 		if res, done := endsOnRead(ctx, read, m, p); done {
@@ -685,6 +702,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		if err != nil || !ok {
 			return err
 		}
+		p := p.heldCut(locked, cur)
 		locked, noted := p.noteBody(locked, cur)
 		if handled, conflict, stale := olderOrUnordered(locked, m, p.forgeH, p.fUpdated); handled {
 			if stale {
@@ -708,7 +726,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		}
 		switch d {
 		case decPull:
-			b, err := p.write(tx, cur, targets)
+			b, err := p.write(tx, cur, targets, p.cut)
 			if err != nil {
 				return err
 			}
@@ -991,8 +1009,8 @@ func (a *Applier) applyComment(ctx context.Context, project store.ProjectRow, wr
 	}
 	return a.applyLocked(ctx, writable, m, block, pulled{
 		forgeH: forgeH, forgeFields: forgeFields, body: cappedBody, cut: truncated, fUpdated: &fUpdated, project: projectBlock,
-		write: func(tx pgx.Tx, _ *store.Block, _ []string) (*store.Block, error) {
-			return store.PullUpdateCommentBlock(ctx, tx, m.BlockID, cappedBody, truncated)
+		write: func(tx pgx.Tx, _ *store.Block, _ []string, cut bool) (*store.Block, error) {
+			return store.PullUpdateCommentBlock(ctx, tx, m.BlockID, cappedBody, cut)
 		},
 	})
 }

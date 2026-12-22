@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +44,7 @@ func TestUnreadableEntriesOfAListing(t *testing.T) {
 	entries := `{"%[1]s":1,"body":1},{"%[1]s":2,"body":"b",` + at + `},{"%[1]s":3,"body":1,"updated_at":"2026-01-03T00:00:00Z"},{"%[1]s":4,"updated_at":"soon"},5`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/repos/o/r/issues" {
-			_, _ = fmt.Fprintf(w, `[`+entries+`,{"number":6,"body":1,"pull_request":{}},{"number":7,"body":1,"pull_request":null}]`, "number")
+			_, _ = fmt.Fprintf(w, `[`+entries+`,{"number":6,"body":1,"pull_request":{}},{"number":7,"body":1,"pull_request":null},{"number":8,"body":1,"pull_request":"yes"}]`, "number")
 			return
 		}
 		_, _ = fmt.Fprintf(w, `[`+entries+`]`, "id")
@@ -59,7 +60,7 @@ func TestUnreadableEntriesOfAListing(t *testing.T) {
 			t.Fatalf("%s: %v, want %d", kind, got, len(want))
 		}
 		for i, w := range want {
-			if g := got[i]; g.kind != kind || g.id != w.id || !g.at.Equal(w.at) || g.err == nil {
+			if g := got[i]; g.kind != kind || g.id != w.id || !g.at.Equal(w.at) || g.err == nil || strings.Contains(g.err.Error(), "soon") {
 				t.Errorf("%s: entry %d is %+v, want id %d at %v", kind, i, g, w.id, w.at)
 			}
 		}
@@ -68,7 +69,7 @@ func TestUnreadableEntriesOfAListing(t *testing.T) {
 	if err != nil || len(issues.Issues) != 1 || issues.Issues[0].Number != 2 || issues.PRsSkipped != 1 {
 		t.Errorf("the issues: %+v %v", issues, err)
 	}
-	check(entityKindIssue, issues.Unread, refusedEntity{id: 7, at: stamp})
+	check(entityKindIssue, issues.Unread, refusedEntity{id: 7, at: stamp}, refusedEntity{id: 8, at: stamp})
 	comments, err := c.ListCommentsSince(context.Background(), repo, time.Time{}, "")
 	if err != nil || len(comments.Comments) != 1 || comments.Comments[0].ID != 2 {
 		t.Errorf("the comments: %+v %v", comments, err)

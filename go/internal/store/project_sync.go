@@ -277,11 +277,17 @@ func LockForgeEntity(ctx context.Context, tx pgx.Tx, projectID, kind string, for
 }
 
 // GateSyncMap puts the mapping of blockID behind the push gate
-// (SyncMapResolution.PullGate): the push leaves it alone until a pull decided
-// over its entity, which opens the gate whatever it decides. A flagged one is
-// left as it is, the push does that already.
-func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID string) error {
-	if _, err := db.Exec(ctx, `UPDATE context_project_sync_map SET synced_at = 'infinity'::timestamptz WHERE block_id = $1::uuid AND NOT conflict`, blockID); err != nil {
+// (SyncMapResolution.PullGate) over a forge version of hash forgeH ("" for one
+// nobody could read) and stamp at that a pull saw and could not take in: the push
+// leaves it alone until a pull decided over its entity, which opens the gate
+// whatever it decides. The stamp is recorded, so a fetch from before that version
+// is an older one and decides nothing. A mapping whose base is that version is
+// left as it is, and so is a flagged one, which the push leaves alone already.
+func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID, forgeH string, at *time.Time) error {
+	if _, err := db.Exec(ctx, `
+		UPDATE context_project_sync_map
+		   SET synced_at = 'infinity'::timestamptz, forge_updated_at = GREATEST(forge_updated_at, $3::timestamptz)
+		 WHERE block_id = $1::uuid AND NOT conflict AND base_hash <> $2`, blockID, forgeH, at); err != nil {
 		return fmt.Errorf("store: gate sync map: %w", err)
 	}
 	return nil

@@ -462,9 +462,15 @@ func (c *githubClient) fetchIssues(ctx context.Context, url, etag string) (Issue
 // for err: its number or id under key, and its stamp — or, without one it can
 // read, the newest listed before it on the page, zero for none: the listing is
 // ascending, so the next one that begins there carries the entry again. pr says
-// that it is a pull request, which the listing would drop.
+// that it is a pull request, which the listing would drop: the field that marks
+// one holds an object. The error, which goes to the log, names the field and
+// nothing of what it holds.
 func unreadEntry(item json.RawMessage, kind, key string, before time.Time, err error) (r refusedEntity, pr bool) {
-	r = refusedEntity{kind: kind, at: before, err: fmt.Errorf("forge: unreadable entry of the listing: %w", err)}
+	r = refusedEntity{kind: kind, at: before, err: fmt.Errorf("forge: unreadable entry of the listing: %T", err)}
+	var form *json.UnmarshalTypeError
+	if errors.As(err, &form) {
+		r.err = fmt.Errorf("forge: unreadable entry of the listing: %q is no %s", form.Field, form.Type)
+	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(item, &fields)
 	_ = json.Unmarshal(fields[key], &r.id)
@@ -472,8 +478,7 @@ func unreadEntry(item json.RawMessage, kind, key string, before time.Time, err e
 	if json.Unmarshal(fields["updated_at"], &at) == nil && !at.IsZero() {
 		r.at = at
 	}
-	request, listed := fields["pull_request"]
-	return r, listed && string(request) != "null"
+	return r, strings.HasPrefix(string(fields["pull_request"]), "{")
 }
 
 func projectIssue(it ghIssue) IssueRemote {

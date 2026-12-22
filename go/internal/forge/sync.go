@@ -1018,9 +1018,11 @@ func (m *SyncManager) addUnread(ctx context.Context, projectID, kind string, unr
 	if err != nil {
 		return err
 	}
-	for _, sm := range maps {
-		if err := store.GateSyncMap(ctx, m.pool, sm.BlockID); err != nil {
-			return err
+	for _, r := range unread {
+		if sm, mapped := maps[r.id]; mapped {
+			if err := store.GateSyncMap(ctx, m.pool, sm.BlockID, "", &r.at); err != nil {
+				return err
+			}
 		}
 	}
 	res.refused = append(res.refused, unread...)
