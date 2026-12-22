@@ -23,6 +23,10 @@ var errOtherRepository = &configError{"forge: forge names another repository tha
 	"set forge again with PATCH /api/project/{id} and forge_history \"new\" (another repository: start at its first issue, the blocks synced so far stay as they are) " +
 	"or \"keep\" (the same issues under the same numbers, after an import)"}
 
+// errDecidedOver ends a run whose project a PATCH decided over since it began
+// (SyncManager.decidedOver).
+var errDecidedOver = &configError{errRunTargetChanged}
+
 // RepositoryID is the identity GitHub gives a repository: its number and the
 // time it was created, which a rename, a transfer and a move of the whole
 // server to another host leave as they are. The number alone is not enough
@@ -111,4 +115,23 @@ func (m *SyncManager) checkRepository(ctx context.Context, project store.Project
 		return nil, err
 	}
 	return store.ProjectSyncCursor(ctx, m.pool, project.ID)
+}
+
+// decidedOver ends a run whose project a PATCH with forge_history decided over
+// since it began: the cursor and the mappings are another repository's now.
+// The PATCH is refused while the run's row says that it runs, but another ctxd
+// process that boots beside this one closes that row
+// (store.NormalizeInterruptedSyncs). Asked after a page is applied and before
+// its cursor is saved: such a run writes no more than the page it was at, and
+// never its since over the new start.
+func (m *SyncManager) decidedOver(ctx context.Context, project store.ProjectRow) error {
+	cursor, err := store.ProjectSyncCursor(context.WithoutCancel(ctx), m.pool, project.ID)
+	if err != nil {
+		return err
+	}
+	began, now := decodeCursor(project.SyncCursor).Repository, decodeCursor(cursor).Repository
+	if began == nil || now == nil || *began == *now {
+		return nil
+	}
+	return errDecidedOver
 }

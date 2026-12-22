@@ -602,6 +602,9 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 			}
 			relist = relistAt(relist, res.Relist)
 			un.note(res.refused)
+			if err := m.decidedOver(ctx, project); err != nil {
+				return err
+			}
 			if at := un.listed(maxSeen, since); !at.IsZero() {
 				etag, at := legCursor(firstETag, n, page.NextURL, at, un.hold(relist, page.NextURL))
 				m.commitFetchCursor(ctx, project.ID, "issues", etag, at, hold, page.NextURL == "", un.cursor(nil, page.NextURL))
@@ -654,6 +657,9 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 			return err
 		}
 		relist = relistAt(relistAt(relist, res.Relist), at)
+		if err := m.decidedOver(ctx, project); err != nil {
+			return err
+		}
 		if at := un.listed(maxSeen, since); !at.IsZero() {
 			var top map[string]time.Time
 			if !maxSeen.IsZero() {

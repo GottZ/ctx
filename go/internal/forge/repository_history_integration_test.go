@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,6 +54,15 @@ func (f repoRoutes) ListIssuesSince(ctx context.Context, repo RepoRef, since tim
 		return IssuePage{}, err
 	}
 	return c.ListIssuesSince(ctx, r, since, etag)
+}
+
+func (f repoRoutes) ListIssuesPage(ctx context.Context, pageURL string) (IssuePage, error) {
+	for _, gh := range f.routes {
+		if strings.HasPrefix(pageURL, gh.srv.URL) {
+			return gh.client().ListIssuesPage(ctx, pageURL)
+		}
+	}
+	return IssuePage{}, fmt.Errorf("repository fake: nothing answers for %s", pageURL)
 }
 
 func (f repoRoutes) ListCommentsSince(ctx context.Context, repo RepoRef, since time.Time, etag string) (CommentPage, error) {
@@ -369,6 +379,41 @@ func TestForgeHistoryIsRecordedBeforeTheFirstPage(t *testing.T) {
 	}
 	e.patch(t, "o", "other", "")
 	e.stops(t)
+}
+
+// A ctxd that boots beside this one closes the row of a run that goes on, and a
+// PATCH can decide over the project then. The run ends at its page and does
+// not save its since over the new start.
+func TestForgeHistoryDecidedOverARunningSync(t *testing.T) {
+	e := newHistoryEnv(t, "histlive")
+	ctx := context.Background()
+	at := func(day int) time.Time { return time.Date(2026, 5, day, 0, 0, 0, 0, time.UTC) }
+	e.a.mu.Lock()
+	e.a.pageSize = 1
+	e.a.issues = append(e.a.issues, fakeIssue{Number: 6, Title: "Six", Updated: at(1)}, fakeIssue{Number: 7, Title: "Seven", Updated: at(2)}, fakeIssue{Number: 8, Title: "Eight", Updated: at(3)})
+	e.a.mu.Unlock()
+	held := make(chan struct{})
+	e.a.holdPage(2, held)
+	if _, err := e.m.StartSync(ctx, e.row(t), false); err != nil {
+		t.Fatal(err)
+	}
+	served := e.a.pagesServed.Load()
+	for deadline := time.Now().Add(10 * time.Second); e.a.pagesServed.Load() < served+2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the run did not ask for its second page")
+		}
+	}
+	if _, _, err := store.NormalizeInterruptedSyncs(ctx, e.pool); err != nil {
+		t.Fatal(err)
+	}
+	e.patch(t, "o", "other", store.ForgeHistoryNew)
+	close(held)
+	if st := waitDone(t, e.m, e.proj.ID); st.LastError != errRunTargetChanged {
+		t.Errorf("the run the PATCH decided over: %q, want %q", st.LastError, errRunTargetChanged)
+	}
+	if c := decodeCursor(e.row(t).SyncCursor); !c.Issues.Since.IsZero() {
+		t.Errorf("the run saved its since %s over the new start", c.Issues.Since)
+	}
 }
 
 // Nothing is asked where nothing is at stake: a project that has listed a
