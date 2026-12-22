@@ -28,7 +28,7 @@ func folgeRMost(t *testing.T, h *wireHarness, c *wireCase) uint64 {
 	h.rawUp.cur.Store(newWirePayload(c.resp))
 	var most uint64
 	for range 3 {
-		b, _, err := h.measureOnce("Traw", c, false)
+		b, err := h.scoreAlloc(c)
 		if err != nil && !c.hostile {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -174,7 +174,7 @@ func TestFolgeRFoldedAnswerIsBooked(t *testing.T) {
 	h.rawUp.cur.Store(folgeRChunkedPayload(c.resp))
 	var most uint64
 	for range 3 {
-		b, _, err := h.measureOnce("Traw", c, false)
+		b, err := h.scoreAlloc(c)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}

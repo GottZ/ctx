@@ -5,6 +5,7 @@ package testrefused
 import (
 	"errors"
 	"net"
+	"runtime"
 	"syscall"
 	"testing"
 )
@@ -44,4 +45,40 @@ func TestAddrIsFreeAfterTheTest(t *testing.T) {
 		errs = append(errs, err)
 	}
 	t.Errorf("no port could be listened on after the test that held it: %v", errors.Join(errs...))
+}
+
+// TestReservedPortStaysBetweenListeners: a port of Reserve serves while a
+// listener is on it, and before, between and after listeners it refuses
+// connections and nobody else is given it.
+func TestReservedPortStaysBetweenListeners(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reserve_other.go: nothing holds the port between two listeners")
+	}
+	p := Reserve(t)
+	free := func(when string) {
+		t.Helper()
+		if c, err := net.Dial("tcp", p.Addr()); !errors.Is(err, syscall.ECONNREFUSED) {
+			if err == nil {
+				_ = c.Close()
+			}
+			t.Errorf("%s: dial %s: %v, want the connection refused", when, p.Addr(), err)
+		}
+		if l, err := net.Listen("tcp", p.Addr()); !errors.Is(err, syscall.EADDRINUSE) {
+			if err == nil {
+				_ = l.Close()
+			}
+			t.Errorf("%s: another listener on %s: %v, want the address in use", when, p.Addr(), err)
+		}
+	}
+	free("before the first listener")
+	for range 2 {
+		l := p.Listen(t)
+		c, err := net.Dial("tcp", p.Addr())
+		if err != nil {
+			t.Fatalf("dial the listener: %v", err)
+		}
+		_ = c.Close()
+		_ = l.Close()
+		free("after the listener closed")
+	}
 }

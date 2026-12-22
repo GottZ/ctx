@@ -26,6 +26,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const benchSeamModulePath = "github.com/GottZ/ctx"
@@ -115,7 +117,7 @@ func scanBenchRefs(t *testing.T, skip func(rel string) bool) ([]benchRef, int) {
 		// The callback parameter is NOT called path: the package of that name
 		// resolves the owner comparison above, and shadowing it here would
 		// make a later filepath/path mix-up invisible.
-		walkErr := filepath.WalkDir(filepath.Join(root, sub), func(abs string, d fs.DirEntry, err error) error {
+		walkErr := testtree.WalkDir(filepath.Join(root, sub), func(abs string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}

@@ -33,7 +33,11 @@ import (
 func budgetedUpdates(rd ublRound, who string, budget *store.WriteBudget, ids ...string) ublParty {
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
 		for _, id := range ids {
-			if _, _, err := store.UpdateBlockBooked(ctx, pool, id, store.UpdateBlockData{Content: ubuPtr(fmt.Sprintf("%s by %s in round %d", id, who, rd.r))}, rd.ws, budget); err != nil {
+			b, _, err := store.UpdateBlockBooked(ctx, pool, id, store.UpdateBlockData{Content: ubuPtr(fmt.Sprintf("%s by %s in round %d", id, who, rd.r))}, rd.ws, budget)
+			if err == nil && b == nil {
+				err = store.ErrBlockNotFound // as ublSingle
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -179,6 +183,9 @@ func TestBudgetedWritersDeadlockCount(t *testing.T) {
 			t.Log(row)
 			if deadlocks > 0 || other > 0 {
 				t.Errorf("%s: %d × 40P01, %d other errors (%s)", pair.name, deadlocks, other, first)
+			}
+			if refused > 0 && len(pair.parties) == 2 { // no archive that could take a block first
+				t.Errorf("%s: %d writes answered that their block is not there, and nobody archives one", pair.name, refused)
 			}
 		})
 	}

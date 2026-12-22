@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/testtree"
 	"github.com/GottZ/ctx/internal/topiclabel"
 )
 
@@ -109,19 +110,7 @@ func TestCheckArmExitKontrakt(t *testing.T) {
 // Datei, und der Abbruch passiert vor jeder DB-Berührung (der Lauf hat keine
 // erreichbare Datenbank — er kommt gar nicht so weit).
 func TestRunFremderArmExit2(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := os.MkdirTemp(cwd, ".arm-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
-	if err := os.Chmod(base, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(base, "x.json")
+	out := filepath.Join(testtree.Scratch(t), "x.json")
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"-out", out, "-arm", "dream-eval", "-per-topic"}, &stdout, &stderr)
 	if code != 2 {
