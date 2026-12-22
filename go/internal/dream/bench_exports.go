@@ -5,7 +5,8 @@
 // Prompts, Builder und Parser dieses Pakets, damit der Benchmark-Harness
 // (internal/goldbench, cmd/ctx-goldbench) die echten ctx-Prompts byte-identisch
 // abspielen und die echten Parser nutzen kann. Kein Verhaltens-Diff, keine
-// Signaturänderung an Bestehendem.
+// Signaturänderung an Bestehendem. Gebaut wird an der Decke der Pipeline: das
+// Prompt einer Zeile, deren Fenster sie fasst (Router.promptBudget, #745).
 //
 // Source: https://github.com/GottZ/ctx
 package dream
@@ -71,7 +72,7 @@ func BenchBuildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, use
 // (ErrEvalNoRoom), und eine Antwort zu einem nicht gezeigten Kandidaten
 // verwirft ihr Antwortfilter (buildEvalRequest, candidateIDs).
 func BenchEvalShown(source BlockInfo, candidates []BlockInfo) int {
-	_, _, shown, _ := evalPrompt(promptguard.NewNonce(), source, candidates)
+	_, _, shown, _ := evalPrompt(promptguard.NewNonce(), source, candidates, promptguard.BudgetDreamEval)
 	return shown
 }
 
@@ -154,7 +155,7 @@ func BenchRecurrenceGated(verdict string, confidence float64, gates WriteGates) 
 // der Decide-Serie: alle Kandidaten eines Quellblocks teilen sie, wie in
 // evaluateRelationshipsDecide.
 func BenchBuildDecideEvalPromptVariant(source, cand BlockInfo, variant, nonce string) (system, user string, ok bool) {
-	system, user, v := buildDecideEvalPrompt(source, cand, nonce)
+	system, user, v, _ := buildDecideEvalPrompt(source, cand, nonce, promptguard.BudgetDreamEval)
 	if variant == "" {
 		return system, user, true
 	}
@@ -203,9 +204,10 @@ func BenchDecideLinkArgmax(d llm.Decision) string {
 //
 // nonce ist die Nonce der Decide-Serie des Quellblocks (confirmRecurrences).
 func BenchBuildDecideRecurrencePrompt(source BlockInfo, targetID, targetTitle, targetText string, titleSim float64, nonce string) (system, user string) {
-	return buildDecideRecurrencePrompt(source, recurrenceCandidate{
+	system, user, _ = buildDecideRecurrencePrompt(source, recurrenceCandidate{
 		TargetID: targetID, TargetTitle: targetTitle, TargetText: targetText, TitleSim: titleSim,
-	}, nonce)
+	}, nonce, promptguard.BudgetDreamEval)
+	return system, user
 }
 
 // BenchDecideRecurrenceLabels liefert das Antwort-Vokabular (A..C).
@@ -237,6 +239,6 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 // guardVerdictContentCap, #674). Der User-Prompt ist "", wenn das Paar nicht ins Budget
 // passt (askVerdict fragt dann nicht).
 func BenchBuildGuardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string) {
-	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce, false)
+	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce, false, promptguard.BudgetGuardVerdict)
 	return system, user
 }

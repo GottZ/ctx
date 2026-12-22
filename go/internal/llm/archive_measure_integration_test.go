@@ -130,11 +130,11 @@ func TestMeasureArchivePipelines(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	cases := []pipelineCase{
 		{name: "query-translate", answer: 96, call: func(ctx context.Context, p *backends.Pool) error {
-			_, err := llm.TranslateQuery(ctx, f.pool, p, nil, "al-a1", backends.SensInternal, text(160), "", adm)
+			_, err := llm.TranslateQuery(ctx, f.pool, p, nil, "al-a1", backends.SensInternal, text(160), "", 0, adm)
 			return err
 		}},
 		{name: "query-temporal", answer: 224, call: func(ctx context.Context, p *backends.Pool) error {
-			_, err := llm.NormalizeTemporal(ctx, f.pool, p, nil, "al-a1", backends.SensInternal, text(160), now, "", adm)
+			_, err := llm.NormalizeTemporal(ctx, f.pool, p, nil, "al-a1", backends.SensInternal, text(160), now, "", 0, adm)
 			return err
 		}},
 		{name: "query-synthesize", answer: 312, call: func(ctx context.Context, p *backends.Pool) error {

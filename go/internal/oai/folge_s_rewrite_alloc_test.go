@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 func TestRewriteChunkIntoReusesItsBuffer(t *testing.T) {
@@ -21,20 +23,17 @@ func TestRewriteChunkIntoReusesItsBuffer(t *testing.T) {
 		empty := `{"id":"ID-sg","object":"chat.completion.chunk","created":1700000000,"model":"MODEL","choices":[{"index":0,"delta":{"role":null,"content":"","reasoning_content":null,"tool_calls":null},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}`
 		chunk := []byte(strings.Replace(empty, `"content":""`, `"content":"`+strings.Repeat("a", size-len(empty))+`"`, 1))
 		roles := &roleCarry{}
-		runtime.GC()
-		runtime.GC()
-		var a, b runtime.MemStats
-		runtime.ReadMemStats(&a)
-		var dst []byte
-		for range k {
-			sc, err := rewriteChunkInto(dst, chunk, "chatcmpl-x", 1700000000, "chat", "", reasoningVerbatim, true, roles)
-			if err != nil || sc.skip {
-				t.Fatalf("rewrite: %v skip=%v", err, sc.skip)
+		runtime.GC() // with the one Own begins with: the pools are empty
+		got := uint64(testalloc.Own(func() {
+			var dst []byte
+			for range k {
+				sc, err := rewriteChunkInto(dst, chunk, "chatcmpl-x", 1700000000, "chat", "", reasoningVerbatim, true, roles)
+				if err != nil || sc.skip {
+					t.Fatalf("rewrite: %v skip=%v", err, sc.skip)
+				}
+				dst = sc.out
 			}
-			dst = sc.out
-		}
-		runtime.ReadMemStats(&b)
-		got := b.TotalAlloc - a.TotalAlloc
+		}).Bytes)
 		bound := uint64(2*len(chunk)) + 64<<10
 		t.Logf("FOLGE-S rewrite: %d chunks of %d B allocated %d B (%.2f × per chunk), bound %d B", k, len(chunk), got, float64(got)/float64(k*len(chunk)), bound)
 		if got > bound {

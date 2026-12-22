@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // The generating eval and recurrence builders became pure functions for the
@@ -43,8 +44,8 @@ func archiveGoldenRecurrence() recurrenceCandidate {
 }
 
 func TestDreamBuildersAreByteEqualToTheBuildersBeforeTheNonceParameter(t *testing.T) {
-	es, eu := buildEvalPromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenCandidates())
-	rs, ru := buildRecurrencePromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenRecurrence())
+	es, eu := buildEvalPromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenCandidates(), promptguard.BudgetDreamEval)
+	rs, ru, _ := buildRecurrencePromptWith(archiveGoldenNonce, archiveGoldenSource(), archiveGoldenRecurrence(), promptguard.BudgetDreamEval)
 	for name, got := range map[string]string{"eval.system": es, "eval.user": eu, "recurrence.system": rs, "recurrence.user": ru} {
 		want, err := os.ReadFile(filepath.Join("testdata", "archive-golden", name+".txt"))
 		if err != nil {

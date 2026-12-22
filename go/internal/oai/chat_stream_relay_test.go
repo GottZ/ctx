@@ -28,6 +28,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // withRelay sets the three relay keys of the rig's settings.
@@ -543,7 +544,7 @@ func TestRelayLeakProbe(t *testing.T) {
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
-	baseTotal, baseRoute := runtime.NumGoroutine(), routeGoroutines()
+	own, baseRoute := testgoroutine.TakeSettled(3*time.Second), routeGoroutines()
 	var peak atomic.Uint64
 	stopSample := make(chan struct{})
 	sampled := make(chan struct{})
@@ -620,21 +621,16 @@ func TestRelayLeakProbe(t *testing.T) {
 	if !waitFor(3*time.Second, func() bool { return routeGoroutines() <= baseRoute }) {
 		t.Errorf("route goroutines %d after the streams, %d before", routeGoroutines(), baseRoute)
 	}
-	if !waitFor(3*time.Second, func() bool {
-		srv.CloseClientConnections()
-		u.srv.CloseClientConnections()
-		runtime.GC()
-		return runtime.NumGoroutine() <= baseTotal
-	}) {
-		t.Errorf("goroutines %d after the streams and closed connections, %d before", runtime.NumGoroutine(), baseTotal)
+	if left := own.Left(3*time.Second, srv.CloseClientConnections, u.srv.CloseClientConnections); len(left) != 0 {
+		t.Errorf("%d goroutines outlive the streams and their closed connections, the first:\n%s", len(left), left[0].Stack)
 	}
 	const base = 96 << 20
 	if grow := int64(peak.Load()) - int64(before.HeapInuse); grow > wave*(32<<10)+base {
 		t.Errorf("heap peak grew %d B, want <= %d streams × 32 KiB buffer + %d B base", grow, wave, base)
 	}
-	t.Logf("%d streams: %d settled, %d kept, %d aborted, %d rejected; heap peak +%d B; route goroutines %d → %d, all %d → %d",
+	t.Logf("%d streams: %d settled, %d kept, %d aborted, %d rejected; heap peak +%d B; route goroutines %d → %d",
 		n, l.settles.Load(), l.keeps.Load(), l.aborts.Load(), l.rejects.Load(), int64(peak.Load())-int64(before.HeapInuse),
-		baseRoute, routeGoroutines(), baseTotal, runtime.NumGoroutine())
+		baseRoute, routeGoroutines())
 }
 
 // TestRelayOversizeChunkReachesAFastClient (Fremd-Review 1 F1): one upstream

@@ -139,7 +139,10 @@ func (h *pruneHold) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trac
 	if h.match(d.SQL) {
 		h.once.Do(func() {
 			close(h.held)
-			<-h.release
+			select {
+			case <-h.release:
+			case <-ctx.Done(): // the test has ended or stands still (testdb.HangGuard)
+			}
 		})
 	}
 	return ctx
@@ -179,7 +182,7 @@ func waitPruneHeld(t *testing.T, h *pruneHold, done <-chan error) {
 // write into one of its scopes.
 func TestTenantPruneRefusesTheTenantsKeysFromItsStart(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, key := pruneWritersTenant(t, f, "pw-door", 2)
 	f.block(t, scopes[0], "pw door block")
 	if ar, err := auth.Authenticate(ctx, f.pool, key); err != nil || !ar.IsValid {
@@ -212,9 +215,9 @@ func TestTenantPruneRefusesTheTenantsKeysFromItsStart(t *testing.T) {
 // scope lock).
 func TestTenantPruneClosingPassTakesAnInFlightWrite(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
 	for _, kind := range []string{"single", "batch"} {
 		t.Run(kind, func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
 			tenantID, scopes, key := pruneWritersTenant(t, f, "pw-late-"+kind, 3)
 			for i, s := range scopes {
 				f.block(t, s, fmt.Sprintf("pw late %s %d", kind, i))
@@ -340,10 +343,10 @@ SELECT concat_ws(' ', w.locktype, w.mode, w.relation::regclass::text, w.classid:
 // millisecond, pruneHeldAgainstSQL).
 func TestTenantPruneBesideAuthenticatedWriters(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
 	tenantID, scopes, key := pruneWritersTenant(t, f, "pw-load", 8)
 	f.tenant(t, "pw-other", "pw-other-s", "")
 	pruneWritersSeed(t, f, scopes, pruneLoadBlocks())
+	ctx := testdb.HangGuard(t) // the seed's size is the caller's (CTX_P547_LOAD_BLOCKS), its time too
 
 	var stats pruneWriterStats
 	var pruning atomic.Bool

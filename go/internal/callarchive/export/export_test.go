@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/llmlogexport"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 func TestEscapeTerminal(t *testing.T) {
@@ -165,27 +166,8 @@ func TestGitTreeRoot(t *testing.T) {
 	}
 }
 
-// localDir is a 0700 directory under the working directory: outside the
-// shared temp roots, so the perimeter of llmlogexport lets it through.
-func localDir(t *testing.T) string {
-	t.Helper()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := os.MkdirTemp(cwd, ".ctxarc-test-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(d) })
-	if err := os.Chmod(d, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
-
 func TestCheckTarget(t *testing.T) {
-	d := localDir(t)
+	d := testtree.Scratch(t)
 	// The test's own git tree: a .git in d, the target one level below. It
 	// does not depend on the checkout this test runs in.
 	if err := os.Mkdir(filepath.Join(d, ".git"), 0o700); err != nil {
@@ -273,7 +255,7 @@ func TestCheckTarget(t *testing.T) {
 }
 
 func TestCreateFileModeAndExcl(t *testing.T) {
-	d := localDir(t)
+	d := testtree.Scratch(t)
 	if err := os.Mkdir(filepath.Join(d, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +306,7 @@ func TestCreateFileModeAndExcl(t *testing.T) {
 // target: with a symlink before "..", the check and the create name the same
 // directory.
 func TestCreateFileChecksWhereTheFileLands(t *testing.T) {
-	d, err := filepath.EvalSymlinks(localDir(t))
+	d, err := filepath.EvalSymlinks(testtree.Scratch(t))
 	if err != nil {
 		t.Fatal(err)
 	}

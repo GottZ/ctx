@@ -86,6 +86,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const (
@@ -356,7 +357,7 @@ func importGraph(t *testing.T, root string) map[string][]string {
 	t.Helper()
 	fset := token.NewFileSet()
 	graph := map[string][]string{}
-	err := filepath.WalkDir(root, func(abs string, entry fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(abs string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

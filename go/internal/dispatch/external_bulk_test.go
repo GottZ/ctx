@@ -16,12 +16,13 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // xbReq is an external bulk request of weight 1 on the test origin.
@@ -808,7 +809,7 @@ func TestExternalBulkPredictionPerClass(t *testing.T) {
 func TestExternalBulkMixedFloodBookkeeping(t *testing.T) {
 	for _, order := range []string{ExternalOrderO1, ExternalOrderO2} {
 		t.Run(order, func(t *testing.T) {
-			before := runtime.NumGoroutine()
+			base := testgoroutine.TakeSettled(time.Second)
 			s := DefaultSettings()
 			s.RankOrder = mustRankOrder(t, order)
 			d, _ := newTestDispatcher(t, s, partitionPolicy(6, 2))
@@ -870,7 +871,9 @@ func TestExternalBulkMixedFloodBookkeeping(t *testing.T) {
 				t.Fatalf("end state held %d heldExt %d waiting weight XU %d XB %d, want all 0", held, heldExt, ext, bulk)
 			}
 			d.Close()
-			waitFor(t, "goroutines back", func() bool { return runtime.NumGoroutine() <= before })
+			if left := base.Left(3 * time.Second); len(left) != 0 {
+				t.Errorf("%d goroutines outlive Close, the first:\n%s", len(left), left[0].Stack)
+			}
 		})
 	}
 }

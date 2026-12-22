@@ -89,7 +89,7 @@ func TestArchiveJudgeNamesTheDocumentsItsBudgetLeavesOut(t *testing.T) {
 	adm := llm.Admission{Admitter: d, Class: dispatch.ClassBackground}
 	caller := callarchive.WithOwner(ctx, callarchive.Owner{Tenant: tn.ID, HomeScope: "rr-c1"})
 
-	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-c1", backends.SensInternal, "Was steht in den Zitaten?", docs, "", adm); err != nil {
+	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-c1", backends.SensInternal, "Was steht in den Zitaten?", docs, "", 0, adm); err != nil {
 		t.Fatalf("Rerank: %v", err)
 	}
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)

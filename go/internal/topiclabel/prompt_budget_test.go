@@ -67,7 +67,7 @@ func TestClusterLabelPromptStaysInItsBudget(t *testing.T) {
 			for _, titleRunes := range []int{60, 500} {
 				for _, lang := range []string{"", "en", "pt-BR"} {
 					core := labelCore(unit, count, titleRunes)
-					system, user, shown, rep := labelPrompt(lang, labelNonce, core)
+					system, user, shown, rep := labelPrompt(lang, labelNonce, core, promptguard.BudgetClusterLabel)
 					name := fmt.Sprintf("%s, %d titles of %d runes, language %q", kind, count, titleRunes, lang)
 					if user == "" || len(shown.Titles) == 0 {
 						t.Errorf("%s: no prompt (%+v)", name, rep)
@@ -106,7 +106,7 @@ func TestClusterLabelBudgetSizesProse(t *testing.T) {
 		for i := range core.Tags {
 			core.Tags[i] = labelText(unit, store.MaxTagBytes)
 		}
-		system, user, shown, rep := labelPrompt("pt-BR", labelNonce, core)
+		system, user, shown, rep := labelPrompt("pt-BR", labelNonce, core, promptguard.BudgetClusterLabel)
 		if rep.Cut() || len(shown.Titles) != 24 {
 			t.Errorf("prose %q at the caps: %d titles shown, report %+v; want all, nothing cut within %d",
 				unit[:4], len(shown.Titles), rep, promptguard.BudgetClusterLabel)
@@ -144,7 +144,7 @@ func TestClusterLabelTitleLinesAddUpToTheRendering(t *testing.T) {
 func TestClusterLabelWithoutRoomSendsNothing(t *testing.T) {
 	core := labelCore(labelKinds["prose"], 24, 500)
 	core.Tags = []string{labelText(labelKinds["openers"], promptguard.BudgetClusterLabel)}
-	if _, user, _, rep := labelPrompt("", labelNonce, core); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
+	if _, user, _, rep := labelPrompt("", labelNonce, core, promptguard.BudgetClusterLabel); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
 		t.Errorf("tags over the budget: prompt of %d runes, err %v; want none", labelRunes(user), rep.Err)
 	}
 	core = labelCore(labelKinds["prose"], 24, 500)
@@ -155,7 +155,7 @@ func TestClusterLabelWithoutRoomSendsNothing(t *testing.T) {
 			break
 		}
 	}
-	if _, user, shown, rep := labelPrompt("", labelNonce, core); user != "" || len(shown.Titles) != 0 || rep.Dropped != 24 {
+	if _, user, shown, rep := labelPrompt("", labelNonce, core, promptguard.BudgetClusterLabel); user != "" || len(shown.Titles) != 0 || rep.Dropped != 24 {
 		t.Errorf("no room for a title: prompt of %d runes, %d titles, report %+v; want none, all 24 counted", labelRunes(user), len(shown.Titles), rep)
 	}
 }

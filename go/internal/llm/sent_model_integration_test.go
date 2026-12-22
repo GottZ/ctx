@@ -53,7 +53,7 @@ func TestTheLogNamesTheModelTheRequestCarried(t *testing.T) {
 			ModelMap: map[string]backends.ModelSpec{"default": {Model: "mapped"}}, ExtraBody: tc.extra,
 		}})
 		if _, err := llm.ClassifyBlockBool(context.Background(), pool, bpool, llm.QuestionCredentials, "title", "content",
-			"00000000-0000-7000-8000-000000000708", "private", integrationAdmission(t)); err != nil {
+			"00000000-0000-7000-8000-000000000708", "private", 0, integrationAdmission(t)); err != nil {
 			t.Fatalf("%s: classify: %v", tc.name, err)
 		}
 		res, err := llm.Synthesize(context.Background(), pool, bpool, nil, llm.SynthesisSettings{ScoreThreshold: 0}, backends.SensPublic,

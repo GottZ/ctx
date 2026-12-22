@@ -898,6 +898,11 @@ type ChainCall struct {
 	// this" has to be the model that actually answered, not the one the pool
 	// would have picked.
 	OnServed func(backend, model string)
+	// OnWalk, when set, gets the attempts of the walk once it ended, whatever
+	// its outcome. A call that ends before the walk (no
+	// eligible backend, no window, the quota) does not reach it, and an
+	// admission that refused the call has none.
+	OnWalk func(attempts []ChainAttempt)
 	// Quota, when set, gates the resolved chain by the tenant quota of
 	// QuotaScope exactly like the synthesis path (T36; GHSA 2026-10-31 §4):
 	// *ErrQuotaExceeded or a degrade-emptied chain return before any wire
@@ -918,6 +923,11 @@ type ChainCall struct {
 	// metadata.promptguard_dropped when it cut or left out anything; the
 	// zero value stamps nothing.
 	Budget promptguard.Report
+	// WindowFallback is pool.external_num_ctx_fallback of the caller's
+	// configuration, the window a row counts with that declares none: Do
+	// leaves the rows out of the walk whose window does not hold the prompt
+	// (HoldingRows, #745).
+	WindowFallback int
 }
 
 // GateQuota applies the tenant quota of scope to a resolved chain (T36; GHSA
@@ -946,7 +956,9 @@ func GateQuota(quota *backends.QuotaAccountant, scope string, chain []backends.B
 // Do resolves the chain (the trust gate: an excluded backend does not exist
 // for this call), walks it via ChatChain and records the slim llmlog row.
 // An empty chain returns *backends.ErrNoEligibleBackend — the call site
-// decides its role's fail-open/fail-hard semantics (design 03 §2.4).
+// decides its role's fail-open/fail-hard semantics (design 03 §2.4). A row
+// whose window does not hold the prompt is left out, and with none left there
+// is no call: a WindowError over ErrPromptOverWindow (HoldingRows, #745).
 // adm is the caller-bound dispatch admission (MW3): a walk that ends by
 // acquire failure WITHOUT any wire contact writes no regular llmlog row
 // (doctrine §4.3) — only the K9 rejection line where it applies (MW10).
@@ -978,6 +990,9 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 			return nil, err
 		}
 	}
+	if chain, err = HoldingRows(chain, c.Role, c.WindowFallback, c.System, c.User, c.Opts.Variants); err != nil {
+		return nil, err
+	}
 
 	opts := c.Opts
 	opts.Caller = c.Pipeline // the identity a row's thinking.callers keys on
@@ -991,6 +1006,9 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	}
 	resp, served, attempts, err := ChatChainVia(ctx, c.chatFunc(), chain, c.Role,
 		c.System, c.User, opts, c.DefTimeout, PoolReporter(c.Pool), adm)
+	if c.OnWalk != nil {
+		c.OnWalk(attempts)
+	}
 
 	if err != nil && len(attempts) == 0 && IsAdmissionError(err) {
 		// Never admitted, no wire contact: no regular llmlog row

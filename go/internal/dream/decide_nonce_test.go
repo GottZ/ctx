@@ -187,12 +187,12 @@ func TestDecideSeriesNoncesStayWithTheirBlock(t *testing.T) {
 // promptguard's nonce_scope_test.go).
 func TestDecideBuildersTakeTheSeriesNonce(t *testing.T) {
 	n := promptguard.NewNonce()
-	s1, u1, _ := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB), n)
-	s2, u2, _ := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidC), n)
+	s1, u1, _, _ := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB), n, promptguard.BudgetDreamEval)
+	s2, u2, _, _ := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidC), n, promptguard.BudgetDreamEval)
 	if nonceOf(t, s1, u1) != n || nonceOf(t, s2, u2) != n {
 		t.Error("the link pair builder does not render the nonce it was handed")
 	}
-	rs, ru := buildDecideRecurrencePrompt(srcBlock(uuidA), recCand(uuidB), n)
+	rs, ru, _ := buildDecideRecurrencePrompt(srcBlock(uuidA), recCand(uuidB), n, promptguard.BudgetDreamEval)
 	if nonceOf(t, rs, ru) != n {
 		t.Error("the recurrence pair builder does not render the nonce it was handed")
 	}

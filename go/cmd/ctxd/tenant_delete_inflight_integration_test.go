@@ -62,7 +62,10 @@ func (inflightTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Tr
 	if h, ok := ctx.Value(inflightMark{}).(*inflightHold); ok && !strings.Contains(d.SQL, "ctx_auth") && (h.match == nil || h.match(d.SQL)) {
 		h.once.Do(func() {
 			close(h.held)
-			<-h.release
+			select {
+			case <-h.release:
+			case <-ctx.Done(): // the test has ended or stands still (testdb.HangGuard)
+			}
 		})
 	}
 	return ctx
@@ -138,7 +141,7 @@ type inflightAnswer struct {
 // inflightTracer says.
 func (f *inflightFixture) send(t *testing.T, key, method, path, body string, mcp bool, hold *inflightHold, reqID string) inflightAnswer {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	if hold != nil {
 		ctx = context.WithValue(ctx, inflightMark{}, hold)
 	}
@@ -267,9 +270,9 @@ func inflightCases() []inflightCase {
 // the house's refusal (401 unauthorized) with no ERROR line.
 func TestTenantDeleteBesideAWriteInFlight(t *testing.T) {
 	f := newInflightFixture(t)
-	ctx := context.Background()
 	for i, c := range inflightCases() {
 		t.Run(c.name, func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
 			slug := fmt.Sprintf("inflight%02d", i)
 			tenantID, scope, key := f.tenant(t, slug)
 			if a := f.send(t, key, http.MethodPost, "/api/store", nulSweepJSON(map[string]any{"category": "learnings", "title": "seed", "content": "the tenant's block"}), false, nil, fmt.Sprintf("0555-%02x-a", i)); a.status != http.StatusOK {
@@ -336,7 +339,6 @@ func TestTenantDeleteBesideAWriteInFlight(t *testing.T) {
 // delete answers success and nothing is left, whatever the write answered.
 func TestTenantDeleteBesideAWriteAtItsStatement(t *testing.T) {
 	f := newInflightFixture(t)
-	ctx := context.Background()
 	blockInsert := func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_blocks") }
 	blobInsert := func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_blobs") }
 	cases := []struct {
@@ -352,6 +354,7 @@ func TestTenantDeleteBesideAWriteAtItsStatement(t *testing.T) {
 	}
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
 			slug := fmt.Sprintf("atstmt%02d", i)
 			tenantID, scope, key := f.tenant(t, slug)
 			if a := f.send(t, key, http.MethodPost, "/api/store", nulSweepJSON(map[string]any{"category": "learnings", "title": "seed", "content": "the tenant's block"}), false, nil, fmt.Sprintf("0555-1%02x-a", i)); a.status != http.StatusOK {
@@ -417,7 +420,6 @@ func TestTenantDeleteBesideAWriteAtItsStatement(t *testing.T) {
 // is refused at once, 401 unauthorized, no ERROR line, nothing written.
 func TestTenantDeleteBesideABatchBehindItsLastRound(t *testing.T) {
 	f := newInflightFixture(t)
-	ctx := context.Background()
 	for i, c := range []struct {
 		name, path, body string
 		mcp              bool
@@ -429,6 +431,7 @@ func TestTenantDeleteBesideABatchBehindItsLastRound(t *testing.T) {
 			map[string]any{"category": "learnings", "title": "late mcp batch", "content": "behind the last round"}}}), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
 			slug := fmt.Sprintf("lastround%02d", i)
 			tenantID, scope, key := f.tenant(t, slug)
 			if a := f.send(t, key, http.MethodPost, "/api/store", nulSweepJSON(map[string]any{"category": "learnings", "title": "seed", "content": "the tenant's block"}), false, nil, fmt.Sprintf("0555-2%02x-a", i)); a.status != http.StatusOK {
@@ -499,7 +502,10 @@ func (p *prunePause) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Tra
 	if p.match(d.SQL) {
 		p.once.Do(func() {
 			close(p.held)
-			<-p.release
+			select {
+			case <-p.release:
+			case <-ctx.Done():
+			}
 		})
 	}
 	return ctx
