@@ -154,6 +154,64 @@ func TestRules_AMonthNamedAnotherWayIsLeftAlone(t *testing.T) {
 	})
 }
 
+// TestRules_InMayLeavesTheWeekdayAlone: the "may" behind the particle of a verb
+// ("checked in") opens the main clause, and the weekday behind it keeps the
+// day it had before the bare month was read. A question no other rule reads has
+// the month.
+func TestRules_InMayLeavesTheWeekdayAlone(t *testing.T) {
+	check517(t, now517, want517{
+		"The guests that we checked in may leave on Monday.": "2026-11-23/future",
+		"The users who logged in may see it on Friday.":      "2026-11-27/future",
+		"The guests that we checked in may leave.":           "nil",
+		"Can you tell me who broke the build in May?":        "2026-05-01..2026-05-31/range",
+		"which host is the one that broke in may":            "2026-05-01..2026-05-31/range",
+		"What did we check in? May I see it?":                "nil",
+	})
+}
+
+// TestRules_APartOfTheMonthIsNotTheMonth: a day or a week of the month, before
+// it or behind it, and a season beside it.
+func TestRules_APartOfTheMonthIsNotTheMonth(t *testing.T) {
+	want := want517{}
+	for _, q := range []string{
+		"Was war im März am 15.?", "Was war im März, am 15.?", "Was war im März den 15.?", "Was war im März vom 3. bis 5.?",
+		"What happened in March on the 15th?", "What happened in March, on the 15th?", "Was war am 15. im März?",
+		"Was war im März am dritten Tag?", "What happened in March in the second week?", "Was war im März gegen Ende?",
+		"What happened in March, at the beginning?", "spring in March", "What broke in fall and in March?",
+	} {
+		want[q] = "nil"
+	}
+	check517(t, now517, want)
+	// A number that is no day, and a German "Fall".
+	const march = "2026-03-01..2026-03-31/range"
+	check517(t, now517, want517{
+		"Was war im März mit Postgres 15?":    march,
+		"Was war im März um 15 Uhr los?":      march,
+		"What caused the 3 outages in March?": march,
+		"Welcher Fall war im März offen?":     march,
+		"Spring Boot Upgrade im März":         march,
+	})
+}
+
+// TestRules_AStatementIsNoSearchWithoutAVerb: the present of a verb no list
+// holds, told by its place, is not read; a search looks back.
+func TestRules_AStatementIsNoSearchWithoutAVerb(t *testing.T) {
+	want := want517{}
+	for _, q := range []string{
+		"The release ships in April", "Our contract runs out in April", "Contract runs out in April", "The servers move in April",
+		"Das Zertifikat verlängert sich im April", "zertifikat verlängert sich im april", "Der Mietvertrag erlischt im April",
+	} {
+		want[q] = "nil"
+	}
+	for _, q := range []string{
+		"Release notes in April", "Backup failures in April", "deploy failures in april", "kubernetes upgrade in april",
+		"the postgres upgrade in april", "Fehler beim Backup im April", "Kosten gesamt im April", "Ausfälle mit Docker im April",
+	} {
+		want[q] = "2026-04-01..2026-04-30/range"
+	}
+	check517(t, now517, want)
+}
+
 // TestRules_ABareMonthWeighsLinearAndMonth: the weights of "letzten Monat".
 func TestRules_ABareMonthWeighsLinearAndMonth(t *testing.T) {
 	r := NormalizeTemporalRules("was war im März", now517)
@@ -256,6 +314,7 @@ func TestRules_CostIsLinearInTheBareMonths(t *testing.T) {
 		"noun-phrases": "the outage in June about us ", "homographs": "Jobs in June may have ", "compounds": "im Mai-Release ",
 		"quotes": "„im März“ 'in June' ", "edges": "seit dem Umbau ", "infinitives": "beschlossen, im Januar zu migrieren, ",
 		"commas": "im Mai, Juni, Juli, ", "relative": "der Fehler, der im Mai auftrat, ",
+		"statements": "the release ships in April and ", "may-joined": "who broke the build in May ",
 	} {
 		shapes = append(shapes, costShape{name, func(n int) string { return wholeUnits(unit, n) + "im Mai" }})
 	}
