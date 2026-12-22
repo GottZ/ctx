@@ -57,16 +57,16 @@ const (
 	DecideModeAll = "all"
 )
 
-// decideEvalSystemPrompt carries the V5 relationship vocabulary verbatim (the
-// type definitions are the benchmarked ones) and replaces the JSON output
-// contract with a letter contract. One candidate per request: the pairwise
-// framing is what makes the answer a single token.
+// decideEvalSystemPrompt carries the relationship vocabulary of
+// dreamSystemPrompt verbatim and replaces the JSON output contract with a
+// letter contract. One candidate per request: the pairwise framing is what
+// makes the answer a single token.
 const decideEvalSystemPrompt = `Classify the relationship between a source block and ONE candidate block.
 
 Default: if the candidate shares meaningful content with source but doesn't clearly fit a stronger type, use topical.
 
 Types:
-- supersedes: source contains a concrete specific fact that target explicitly corrects or replaces. VERY RARE — requires the source fact to be concretely wrong/obsolete AND target to state the authoritative replacement. Thematic update, newer timestamp, or general progress is NOT supersedes.
+- supersedes: source explicitly corrects or replaces a concrete specific fact that target contains. VERY RARE — requires source to be the newer block and to state the authoritative replacement AND the target fact to be concretely wrong/obsolete. Thematic update, newer timestamp, or general progress is NOT supersedes.
 - causal: source describes a concrete event, decision, or change whose occurrence enabled target to exist or take its current form. Source must meaningfully predate target. A decision followed by its implementation qualifies. Parallel activity or shared timeline alone does NOT.
 - factual: source SPECIFIES a concrete thing (parameter, rule, config, contract, spec) that target directly implements or uses. One-way SPEC→IMPL direction required. Peer-level blocks at the same abstraction are NOT factual — they are topical.
 - topical: both blocks treat the same specific topic substantively. This is the common case for genuinely related blocks that aren't in a spec→impl or cause→effect relationship.
@@ -75,8 +75,10 @@ Types:
 Answer with exactly one letter and nothing else: A = supersedes, B = causal, C = factual, D = topical, E = none.`
 
 // promptDecideEval is the identity of the decide-mode link classifier.
+// 2026-12-21 turned the supersedes line round to "source replaces target"
+// (promptEval, issue #605); the other lines are the body of 2026-09-20.
 var promptDecideEval = prompts.Register(
-	"dream.decideEvalSystemPrompt", "2026-09-20", "github.com/GottZ/ctx/internal/dream")
+	"dream.decideEvalSystemPrompt", "2026-12-21", "github.com/GottZ/ctx/internal/dream")
 
 // decideEvalSystemPromptNoneByDefault is the variant "none-by-default" of
 // decideEvalSystemPrompt (prompts.RegisterVariant; a backend row picks it in
@@ -89,13 +91,14 @@ var promptDecideEval = prompts.Register(
 // from 0.51–0.54 to 0.75–0.77 at recall 0.87 (F1 0.64–0.68 -> 0.80–0.82); on a
 // model that already answered none in 271 of 380 slots it cut recall from
 // 0.87 to 0.54 (F1 0.80 -> 0.64). So it is a variant a row opts into, not a
-// new generation of the body.
+// new generation of the body. The numbers are those of the text of 2026-12-14;
+// 2026-12-21 turned its supersedes line round with the body's (issue #605).
 const decideEvalSystemPromptNoneByDefault = `Classify the relationship between a source block and ONE candidate block.
 
 Default: if you are not sure that both blocks treat the same specific topic, use none.
 
 Types:
-- supersedes: source contains a concrete specific fact that target explicitly corrects or replaces. VERY RARE — requires the source fact to be concretely wrong/obsolete AND target to state the authoritative replacement. Thematic update, newer timestamp, or general progress is NOT supersedes.
+- supersedes: source explicitly corrects or replaces a concrete specific fact that target contains. VERY RARE — requires source to be the newer block and to state the authoritative replacement AND the target fact to be concretely wrong/obsolete. Thematic update, newer timestamp, or general progress is NOT supersedes.
 - causal: source describes a concrete event, decision, or change whose occurrence enabled target to exist or take its current form. Source must meaningfully predate target. A decision followed by its implementation qualifies. Parallel activity or shared timeline alone does NOT.
 - factual: source SPECIFIES a concrete thing (parameter, rule, config, contract, spec) that target directly implements or uses. One-way SPEC→IMPL direction required. Peer-level blocks at the same abstraction are NOT factual — they are topical.
 - topical: both blocks treat the same specific topic substantively, and none of supersedes, causal or factual applies.
@@ -105,7 +108,7 @@ Answer with exactly one letter and nothing else: A = supersedes, B = causal, C =
 
 // promptDecideEvalNoneByDefault is the identity of the variant above.
 var promptDecideEvalNoneByDefault = prompts.RegisterVariant(
-	"dream.decideEvalSystemPrompt", "none-by-default", "2026-12-14", "github.com/GottZ/ctx/internal/dream")
+	"dream.decideEvalSystemPrompt", "none-by-default", "2026-12-21", "github.com/GottZ/ctx/internal/dream")
 
 // decideEvalVariants are the variant bodies of decideEvalSystemPrompt by
 // name — what buildDecideEvalPrompt renders next to the body.

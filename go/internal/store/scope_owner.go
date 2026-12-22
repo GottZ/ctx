@@ -2,7 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
@@ -168,6 +172,76 @@ func TenantScopesOf(ctx context.Context, db pgxdb.Querier, scopes []string) (map
 		return nil, fmt.Errorf("store: tenant scopes of rows: %w", err)
 	}
 	return out, nil
+}
+
+// tenantSettingRowsSQL is TenantSettingRows' statement: $1 the key, $2 the
+// tenant (NULL for none), $3 the scope, $4 the _global scope. The scopes are
+// one array search on the unique index of context_settings (key, scope), as in
+// scopeOwnerConfigsSQL.
+const tenantSettingRowsSQL = `SELECT r.key, r.scope, r.value
+	   FROM context_settings r
+	  WHERE r.key = $1
+	    AND r.scope = ANY (ARRAY(SELECT o.scope FROM context_tenant_scopes o
+	                              WHERE o.tenant_id = $2::uuid
+	                             UNION ALL VALUES ($3::varchar), ($4::varchar)))
+	  ORDER BY r.scope`
+
+// TenantSettingRows returns the context_settings rows on key at the scopes
+// tenant tenantID owns, at scope (whoever owns it) and at _global, each once,
+// in scope order. A tenantID that is none ("" for a key bound to no tenant)
+// adds no scope. Key, scope and value are filled.
+func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, scope string) ([]SettingOverride, error) {
+	var tenant *string
+	if uuid.Validate(tenantID) == nil {
+		tenant = &tenantID
+	}
+	rows, err := db.Query(ctx, tenantSettingRowsSQL, key, tenant, scope, GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("store: tenant setting rows: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (SettingOverride, error) {
+		var o SettingOverride
+		err := r.Scan(&o.Key, &o.Scope, &o.Value)
+		return o, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: tenant setting rows: %w", err)
+	}
+	return out, nil
+}
+
+// HoldScopeTenant is the first step of a request's write into a scope the
+// caller may write because tenantID owns it: the request's key
+// (holdRequestKey), then the tenant's gate (runTenantLockSQL, shared), in the
+// order holdProjectTenant's callers take the two, and then that the tenant
+// still owns scope. The key's gate alone does not hold a server-admin's write
+// against the tenant's delete, whose key step does not wait for that key: the
+// delete's first step and each of its closing rounds take the tenant's gate
+// exclusively, so they wait for this write, and one after them writes
+// nothing (issue #555). The scope's ownership row is share-locked, so a move of
+// the scope to another tenant (an UPDATE in SQL) waits for this write, and a
+// write after it writes nothing. ErrTenantOffboarding when the delete has
+// begun or the tenant does not own scope any more.
+func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) error {
+	if err := holdRequestKey(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, runTenantLockSQL, tenantID); err != nil {
+		return fmt.Errorf("store: scope tenant gate: %w", err)
+	}
+	var open bool
+	err := tx.QueryRow(ctx,
+		`SELECT true FROM context_tenant_scopes ts JOIN context_tenants t ON t.id = ts.tenant_id
+		  WHERE ts.scope = $1 AND ts.tenant_id = $2::uuid AND t.status <> $3
+		    FOR SHARE OF ts`,
+		scope, tenantID, tenantStatusOffboarding).Scan(&open)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrTenantOffboarding
+	}
+	if err != nil {
+		return fmt.Errorf("store: scope tenant gate: %w", err)
+	}
+	return nil
 }
 
 // SettingScopesWithRow reports which of scopes hold a context_settings row

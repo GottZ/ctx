@@ -127,6 +127,8 @@ func Validate(c *Config) []Issue {
 	issues = append(issues, validateQuerySynthesisCuts(c)...)
 	// V65 (#210): query.translate is auto or off.
 	issues = append(issues, validateQueryTranslate(c)...)
+	// V80 (#694): query.ef_search is 0 or a depth pgvector takes.
+	issues = append(issues, validateQueryEfSearch(c)...)
 	// V66 (#381): guard.ef_search in [guard.EfSearchMin, guard.EfSearchMax].
 	issues = append(issues, validateGuardEfSearch(c)...)
 	// V77 (F-W10): federation.busy_failover is ctx, local or any.
@@ -1106,6 +1108,21 @@ func validateQueryTranslate(c *Config) []Issue {
 	}
 
 	return issues
+}
+
+// validateQueryEfSearch is V80 (#694): query.ef_search is 0 (nothing set, the
+// connection's value applies) or at most guard.EfSearchMax, the largest
+// hnsw.ef_search pgvector takes; its smallest is 1, so every positive value
+// up to there is a depth. Fatal: pgvector refuses a larger one, and the search
+// that sets it fails. A negative value is V35's report alone.
+func validateQueryEfSearch(c *Config) []Issue {
+	ef := c.Query.EfSearch
+	if ef <= guard.EfSearchMax {
+		return nil
+	}
+	return []Issue{{Field: "query.ef_search", Severity: SeverityError,
+		Msg: fmt.Sprintf("query.ef_search (%d) must be 0 (not set: the database's hnsw.ef_search applies) or between 1 and %d (pgvector's range; it refuses a larger value and the search fails)",
+			ef, guard.EfSearchMax)}}
 }
 
 func validateRerankGraph(c *Config) []Issue {

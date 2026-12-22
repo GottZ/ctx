@@ -413,6 +413,10 @@ type recallStatus struct {
 // class shifted between runs, so this reading measures a DIFFERENT object than
 // the prior one in the same (stratum,k) series — surfaced as its own flag so a
 // trend reader never treats a scope hop as a recall regression (§4.2.1).
+// query_source says which vectors were asked (recall.Run.QuerySource, issue
+// #694): "log" query vectors only, "loo" stored vectors only, "mixed" both —
+// a reading of stored vectors says nothing about how query vectors fare. On
+// an invalid row nothing was asked and it says nothing.
 type recallStratumRow struct {
 	Stratum      string   `json:"stratum"`
 	Scope        *string  `json:"scope"`
@@ -420,6 +424,7 @@ type recallStratumRow struct {
 	RecallAvg    *float64 `json:"recall_avg"`
 	RecallMin    *float64 `json:"recall_min"`
 	NQueries     int      `json:"n_queries"`
+	QuerySource  string   `json:"query_source"`
 	Valid        bool     `json:"valid"`
 	AgeMs        int64    `json:"age_ms"`
 	ScopeChanged bool     `json:"scope_changed"`
@@ -764,7 +769,7 @@ type StatusCollector struct {
 	// injection point dbStatsBuild/queueDepth already are.
 	channelProbeAt  atomic.Int64
 	channelProbe    atomic.Pointer[probeRow]
-	channelProbeRun func(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string) *probeRow
+	channelProbeRun func(ctx context.Context, pool *pgxpool.Pool, embedModel string, scopes, visibleTypes []string, efSearch int) *probeRow
 
 	// Per-tenant 24h rollup cache (T37c, 04-W4/§4.6): the global cheapSnapshot
 	// can't carry N per-tenant-filtered rollups, so a tenant-admin's view comes
@@ -870,7 +875,7 @@ func (c *StatusCollector) Snapshot(ctx context.Context) statusResponse {
 		c.scanDBStatsAsync(cfg, dbInterval)
 	}
 
-	return c.assemble(cur, c.qs.Load(), c.dbStats.Load())
+	return c.assemble(cur, c.qs.Load(), atQueryDepth(c.dbStats.Load(), cfg.Query.EfSearch))
 }
 
 // cheapNow returns the current cheap snapshot, cold-starting it or triggering a
@@ -984,7 +989,7 @@ func (c *StatusCollector) refreshForBroadcast(ctx context.Context) statusRespons
 	if stale(c.dbStatsAt.Load(), dbInterval) {
 		c.scanDBStatsAsync(cfg, dbInterval)
 	}
-	return c.assemble(snap, c.qs.Load(), c.dbStats.Load())
+	return c.assemble(snap, c.qs.Load(), atQueryDepth(c.dbStats.Load(), cfg.Query.EfSearch))
 }
 
 // coldStart builds the first cheap snapshot under a mutex so concurrent
@@ -1157,7 +1162,7 @@ func (c *StatusCollector) channelProbeIfDue(ctx context.Context, cfg *config.Con
 		c.channelProbe.Store(row)
 		return row
 	}
-	row := c.channelProbeRun(ctx, c.pool, model, cfg.Scheduler.ReadScopes, visible)
+	row := c.channelProbeRun(ctx, c.pool, model, cfg.Scheduler.ReadScopes, visible, cfg.Query.EfSearch)
 	c.channelProbe.Store(row)
 	c.channelProbeAt.Store(time.Now().UnixNano())
 	return row
@@ -1405,6 +1410,7 @@ func (c *StatusCollector) buildRecallStatus(ctx context.Context, lastRun time.Ti
 				RecallAvg:    r.RecallAvg,
 				RecallMin:    r.RecallMin,
 				NQueries:     int(r.NQueries),
+				QuerySource:  r.QuerySource,
 				Valid:        r.Valid,
 				ScopeChanged: metaBool(r.Meta, "scope_changed"),
 			}
