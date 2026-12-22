@@ -66,15 +66,17 @@ func (f blockBoundsFixture) block(t *testing.T, title string) (id string, tags [
 	return id, tags, metadata
 }
 
-// bbSize is the size the bounds count: the JSON text without HTML escapes
-// (the test's values carry none of the three characters).
-func bbSize(t *testing.T, v any) int {
+// size is what the bounds count: the JSON text PostgreSQL stores.
+func (f blockBoundsFixture) size(t *testing.T, v any) (n int) {
 	t.Helper()
 	raw, err := json.Marshal(v)
 	if err != nil {
 		t.Fatalf("size: %v", err)
 	}
-	return len(raw)
+	if err := f.pool.QueryRow(context.Background(), `SELECT octet_length($1::jsonb::text)`, string(raw)).Scan(&n); err != nil {
+		t.Fatalf("size: %v", err)
+	}
+	return n
 }
 
 func bbItem(title string, extra ...any) map[string]any {
@@ -303,7 +305,7 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 				}
 			}
 			_, _, md := f.block(t, title)
-			if n := bbSize(t, md); len(md) != 4 || n > bbMetaMax {
+			if n := f.size(t, md); len(md) != 4 || n > bbMetaMax {
 				t.Errorf("%s: the block holds %d keys, %d bytes of metadata — want the 4 keys that fit %d", name, len(md), n, bbMetaMax)
 			}
 			// What the bound refuses is a larger document, not the write.
@@ -331,7 +333,7 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 				t.Errorf("ingest, merge %d: %d %s %v", i, r.status, bbShort(r.answer), r.lines)
 			}
 		}
-		// The issue verbs merge as well; the issue holds its local_seq beside.
+		// The issue verbs merge as well.
 		if r := f.manage(k, "issue-create", "", map[string]any{"title": "bb merged issue", "content": "x"}); !bbOK(r) {
 			t.Fatalf("seed issue: %d %s", r.status, r.answer)
 		}
@@ -345,9 +347,9 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 	})
 
 	t.Run("at the bound", func(t *testing.T) {
-		tags, md := []string{bbPad(bbTagsMax - 4)}, map[string]any{"a": bbPad(bbMetaMax - 8)}
-		if bbSize(t, tags) != bbTagsMax || bbSize(t, md) != bbMetaMax {
-			t.Fatalf("fixture: %d bytes of tags, %d of metadata", bbSize(t, tags), bbSize(t, md))
+		tags, md := []string{bbPad(bbTagsMax - 4)}, map[string]any{"a": bbPad(bbMetaMax - 9)}
+		if f.size(t, tags) != bbTagsMax || f.size(t, md) != bbMetaMax {
+			t.Fatalf("fixture: %d bytes of tags, %d of metadata", f.size(t, tags), f.size(t, md))
 		}
 		if r := f.post(k, "/api/store", bbItem("bb at the bound", "tags", tags, "metadata", md)); !bbOK(r) {
 			t.Errorf("tags and metadata at their bounds: %d %s", r.status, bbShort(r.answer))
@@ -355,24 +357,37 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 		if r := f.post(k, "/api/store", bbItem("bb over by one", "tags", []string{bbPad(bbTagsMax - 3)})); bbNotRefused(r, tagsKey) != "" {
 			t.Errorf("tags one byte over: %d %s", r.status, bbShort(r.answer))
 		}
-		if r := f.post(k, "/api/store", bbItem("bb over by one", "metadata", map[string]any{"a": bbPad(bbMetaMax - 7)})); bbNotRefused(r, metaKey) != "" {
+		if r := f.post(k, "/api/store", bbItem("bb over by one", "metadata", map[string]any{"a": bbPad(bbMetaMax - 8)})); bbNotRefused(r, metaKey) != "" {
 			t.Errorf("metadata one byte over: %d %s", r.status, bbShort(r.answer))
 		}
-		// The credentials detector adds its key to what the chunk sends: the
-		// bound holds for the metadata that would be stored.
+		// The keys ctx adds itself do not count: the credentials detector's on
+		// a write whose metadata stands at the bound, an issue's number, a
+		// comment's number and default author.
 		var src string
 		if err := f.pool.QueryRow(context.Background(),
 			`INSERT INTO context_sources (file_path, file_hash, scope) VALUES ('bb2.md', 'bb2', 'private') RETURNING id::text`).Scan(&src); err != nil {
 			t.Fatalf("source: %v", err)
 		}
-		chunk := map[string]any{"category": "learnings", "title": "bb detector", "content": "key AKIAIOSFODNN7EXAMPLE", "metadata": md}
-		for _, mode := range []string{"block", "chunk"} {
-			if mode == "chunk" {
-				chunk["source_id"], chunk["chunk_index"] = src, 0
+		secret := "key AKIA" + strings.Repeat("Z", 16)
+		block := map[string]any{"category": "learnings", "title": "bb detector", "content": secret, "metadata": md}
+		chunk := map[string]any{"category": "learnings", "title": "bb detector chunk", "content": secret, "metadata": md, "source_id": src, "chunk_index": 0}
+		for what, r := range map[string]nulSweepResult{
+			"store":               f.post(k, "/api/store", block),
+			"ingest, block mode":  f.post(k, "/api/ingest", map[string]any{"chunks": []any{block}}),
+			"ingest, chunk mode":  f.post(k, "/api/ingest", map[string]any{"chunks": []any{chunk}}),
+			"manage issue-create": f.manage(k, "issue-create", "", map[string]any{"title": "bb full issue", "content": "x", "metadata": md}),
+		} {
+			if !bbOK(r) || strings.Contains(r.answer, `"status":"failed"`) {
+				t.Errorf("%s with the metadata at the bound: %d %s", what, r.status, bbShort(r.answer))
 			}
-			r := f.post(k, "/api/ingest", map[string]any{"chunks": []any{chunk}})
-			if why := bbNotRefused(r, metaKey); why != "" {
-				t.Errorf("ingest, %s mode, the detector's key over the bound: %s — %d %s", mode, why, r.status, bbShort(r.answer))
+		}
+		issueID, _, _ := f.block(t, "bb full issue")
+		if r := f.manage(k, "issue-comment-create", "", map[string]any{"parent_id": issueID, "content": "bb full comment", "metadata": md}); !bbOK(r) {
+			t.Errorf("a comment with the metadata at the bound: %d %s", r.status, bbShort(r.answer))
+		}
+		for title, key := range map[string]string{"bb detector": "sensitivity_detector", "bb detector chunk": "sensitivity_detector", "bb full issue": "local_seq"} {
+			if _, _, md := f.block(t, title); md[key] == nil {
+				t.Errorf("%s holds no %s: the case proves nothing", title, key)
 			}
 		}
 	})
@@ -442,8 +457,21 @@ func TestBlockStoredOverItsBounds(t *testing.T) {
 		}
 	}
 	ok("a tag shorter, still over", f.restUpdate(k, b.ID, map[string]any{"tags": []string{bbPad(900), bbPad(900)}}))
+	ok("tags beside a confirmed downgrade", f.restUpdate(k, b.ID, map[string]any{"tags": []string{bbPad(900), bbPad(899)}, "sensitivity": "personal", "confirm_sensitivity_downgrade": true}))
+	ok("a merge that takes its audit entry off", f.restUpdate(k, b.ID, map[string]any{"metadata_merge": map[string]any{"sensitivity_audit": nil}}))
 	ok("a confirmed downgrade adds its audit entry", f.restUpdate(k, b.ID, map[string]any{"sensitivity": "internal", "confirm_sensitivity_downgrade": true}))
+	ok("metadata of the same size beside a confirmed downgrade", func() nulSweepResult {
+		f.restUpdate(k, b.ID, map[string]any{"sensitivity": "credentials"})
+		return f.restUpdate(k, b.ID, map[string]any{"metadata_merge": map[string]any{"k0": bbPad(1000)}, "sensitivity": "internal", "confirm_sensitivity_downgrade": true})
+	}())
 	ok("a merge that takes it off", f.restUpdate(k, b.ID, map[string]any{"metadata_merge": map[string]any{"sensitivity_audit": nil}}))
+	withSecret := bbItem(title, "tags", big[:1], "metadata", md)
+	withSecret["content"] = "key AKIA" + strings.Repeat("Z", 16)
+	ok("the same metadata with a content the detector marks", f.post(k, "/api/store", withSecret))
+	if _, _, md := f.block(t, title); md["sensitivity_detector"] == nil {
+		t.Errorf("the detector left no key: %d keys", len(md))
+	}
+	ok("the detector's key off", f.restUpdate(k, b.ID, map[string]any{"metadata_merge": map[string]any{"sensitivity_detector": nil}}))
 	ok("a new content", f.restUpdate(k, b.ID, map[string]any{"content": "body of " + title + "."}))
 	ok("the content back", f.restUpdate(k, b.ID, map[string]any{"content": "body of " + title}))
 	ok("a store that names no metadata", f.post(k, "/api/store", bbItem(title, "tags", []string{"small"})))

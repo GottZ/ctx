@@ -3,39 +3,79 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
-// TestBlockBoundsCount: what the bounds count (issue #569) — the JSON text of
-// the caller's document, a character an answer escapes at its own length, the
-// guard's keys not at all.
+// TestBlockBoundsCount: what the bounds count (issue #569) — the JSON text
+// PostgreSQL stores, without the keys ctx writes itself. That the two sides
+// count the same, Go before a statement and PostgreSQL in it, is
+// TestBlockBoundsCountAsPostgreSQL.
 func TestBlockBoundsCount(t *testing.T) {
+	const at = 10 // {"a": "b"}
+	bounds := BlockBounds{MetadataBytes: at}
 	for _, c := range []struct {
-		name string
-		got  int
-		want int
+		name  string
+		doc   map[string]any
+		bytes int
 	}{
-		{"no tags", blockJSONBytes([]string(nil)), 0},
-		{"no metadata", blockJSONBytes(map[string]any{}), 0},
-		{"tags", blockJSONBytes([]string{"ab", "ä"}), len(`["ab","ä"]`)},
-		{"escaped in an answer", blockJSONBytes(map[string]any{"a": "<>&"}), len(`{"a":"<>&"}`)},
-		{"nested", blockJSONBytes(map[string]any{"a": []any{1.5, nil, map[string]any{"b": true}}}), len(`{"a":[1.5,null,{"b":true}]}`)},
+		{"none", nil, 0},
+		{"empty", map[string]any{}, 0},
+		{"at the bound", map[string]any{"a": "b"}, at},
+		{"beside the guard's keys", map[string]any{"a": "b", "guard_status": "clean", "guard_verdict": map[string]any{"x": strings.Repeat("y", 1000)}}, at},
+		{"beside the detector's", map[string]any{"a": "b", "sensitivity_detector": map[string]any{"kind": "aws-key", "reason": "AWS access key id pattern"}}, at},
+		{"beside the audit entry", map[string]any{"a": "b", "sensitivity_audit": map[string]any{
+			"by": "01a29c1c-bab1-77ad-ba05-601b1536c418", "at": "2026-12-22T09:00:00Z", "from": "credentials", "to": "internal"}}, at},
+		{"beside a comment's number and default author", map[string]any{"a": "b", "local_seq": 12, "author": commentAuthorDefault}, at},
+		// A value longer than any ctx writes there is a caller's, and counts.
+		{"a caller's text under the detector's key", map[string]any{"sensitivity_detector": strings.Repeat("x", 100)}, len(`{"sensitivity_detector": ""}`) + 100},
+		{"a caller's text under the audit's key", map[string]any{"sensitivity_audit": strings.Repeat("x", 200)}, len(`{"sensitivity_audit": ""}`) + 200},
+		{"an author", map[string]any{"author": "somebody"}, len(`{"author": "somebody"}`)},
 	} {
-		if c.got != c.want {
-			t.Errorf("%s: %d bytes, want %d", c.name, c.got, c.want)
+		if got := sizesOf(nil, c.doc).metadata; got != c.bytes {
+			t.Errorf("%s: %d bytes, want %d", c.name, got, c.bytes)
+		}
+		if err := bounds.check(blockSizes{}, sizesOf(nil, c.doc)); (err != nil) != (c.bytes > at) {
+			t.Errorf("%s: refused %v, want %v", c.name, err, c.bytes > at)
 		}
 	}
-	guard := map[string]any{"guard_status": "clean", "a": "b"}
-	if err := (BlockBounds{MetadataBytes: len(`{"a":"b"}`)}).check(blockHolds{}, blockHolds{nil, guard}); err != nil {
-		t.Errorf("a document at the bound beside a guard key: %v", err)
+}
+
+// TestDetectorVerdictsDoNotCount: ownMetadataKeys holds the longest value of
+// each key, so every verdict the credentials detector gives stays uncounted.
+func TestDetectorVerdictsDoNotCount(t *testing.T) {
+	kinds := map[string]bool{}
+	const random = "aB3xK9mP2qR7vT5wZ1nL8jH4gF6dS0cVeY2uI4oP"
+	for _, content := range []string{ // assembled, so no scanner reads a secret in this file
+		"key AKIA" + strings.Repeat("Z", 16),
+		"-----BEGIN RSA " + "PRIVATE KEY-----",
+		"eyJ" + strings.Repeat("a", 12) + ".eyJ" + strings.Repeat("b", 14) + "." + strings.Repeat("c", 20),
+		"ghp_" + strings.Repeat("a", 36),
+		"DB_PASSWORD=" + random,
+		"blob " + random,
+		"raw " + strings.Repeat("0123456789abcdef", 4),
+	} {
+		_, md, m := ApplyWriteDetector(content, SensitivityWrite{}, nil)
+		if m == nil {
+			t.Errorf("no verdict on %q", content)
+			continue
+		}
+		kinds[m.Kind] = true
+		if n := sizesOf(nil, md).metadata; n != 0 {
+			t.Errorf("the verdict %s counts %d bytes", m.Kind, n)
+		}
+	}
+	if len(kinds) != 7 {
+		t.Errorf("%d kinds of verdict seen, want the detector's 7: %v", len(kinds), kinds)
 	}
 }
 
 // TestCheckUpdateBounds: the stage's check of an update is the one the write
 // makes — on what the update would leave, refusing only growth.
 func TestCheckUpdateBounds(t *testing.T) {
-	stored := &Block{Tags: []string{"12345", "1234"}, Metadata: map[string]any{"a": "12345", "b": "12345"}} // 16 and 25 bytes
+	stored := &Block{Tags: []string{"12345", "1234"}, Metadata: map[string]any{"a": "12345", "b": "12345"}} // 17 and 28 bytes
 	ctx := WithBlockBounds(context.Background(), BlockBounds{TagsBytes: 10, MetadataBytes: 20})
+	audit := map[string]any{"by": "k", "at": "now", "from": "credentials", "to": "internal"}
 	for _, c := range []struct {
 		name string
 		ctx  context.Context
@@ -51,8 +91,9 @@ func TestCheckUpdateBounds(t *testing.T) {
 		{"fewer tags, still over", ctx, UpdateBlockData{Tags: []string{"1234567"}}, ""},
 		{"larger tags", ctx, UpdateBlockData{Tags: []string{"12345", "12345"}}, "tags"},
 		{"a smaller document, still over", ctx, UpdateBlockData{Metadata: map[string]any{"a": "123456789012345"}}, ""},
-		{"a larger document", ctx, UpdateBlockData{Metadata: map[string]any{"a": "1234567890123456789"}}, "metadata"},
+		{"a larger document", ctx, UpdateBlockData{Metadata: map[string]any{"a": "12345678901234567890"}}, "metadata"},
 		{"neither named", ctx, UpdateBlockData{Title: new(string)}, ""},
+		{"tags beside a downgrade's audit entry", ctx, UpdateBlockData{Tags: []string{"1"}, SensitivityAudit: audit}, ""},
 		{"no bounds", context.Background(), UpdateBlockData{MetadataMerge: map[string]any{"c": "1"}, Tags: []string{"12345", "12345"}}, ""},
 	} {
 		var bound *BlockBoundError

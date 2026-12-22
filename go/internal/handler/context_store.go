@@ -213,6 +213,7 @@ func (h *StoreHandler) HandleStore(w http.ResponseWriter, r *http.Request) {
 	} else {
 		block, err = upsertStoreBlockWithParent(ctx, h.pool, classifySet, authResult.ApiKeyID, req, res)
 	}
+	store.BookRefusedWrites(ctx, h.pool, authResult.ApiKeyID, err)
 	if errors.Is(err, store.ErrLinkScopeViolation) {
 		h.reject(w, ctx, authResult, req, classUnknownParent.reject(parentNotLinkableMsg))
 		return

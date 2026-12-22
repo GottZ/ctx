@@ -9,16 +9,245 @@ package store_test
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
+
+// TestBlockBoundsCountAsPostgreSQL: Go counts a document before a statement
+// (a new block, a card), PostgreSQL inside it (a write over a row). Both count
+// the text jsonb prints, less the keys ctx writes itself — a number with a
+// large exponent takes its digits, which made 4 KB of JSON 180 KB of text
+// (review of PR #804).
+func TestBlockBoundsCountAsPostgreSQL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	var number func() float64
+	rnd := rand.New(rand.NewPCG(804, 569)) //nolint:gosec // a fixed sequence of test documents
+	number = func() float64 {
+		switch v := math.Float64frombits(rnd.Uint64()); {
+		case math.IsNaN(v) || math.IsInf(v, 0):
+			return number()
+		case rnd.IntN(2) == 0:
+			return math.Round(v)
+		default:
+			return v
+		}
+	}
+	docs := []map[string]any{
+		nil, {}, {"": nil}, {"a": map[string]any{}, "b": []any{}},
+		{"a": 1e308, "b": -1e308, "c": 1e-300, "d": 5e-324, "e": 1.5e21, "f": -2.5e-7},
+		{"a": 0.0, "b": math.Copysign(0, -1), "c": 0.05, "d": -0.1, "e": 120.0, "f": 12.5, "g": 1e20, "h": 1e21},
+		{"a": "<>&\"\\/ \b\f\n\r\t\x01\x1f\x7f ä€😀 \u2028\u2029 \ufffd \\u2028", "ü": "1e308", "x,y:z": []any{true, false, nil, "a,b:c"}},
+		{"a": int64(math.MaxInt64), "b": int64(math.MinInt64), "c": map[string]any{"d": []any{map[string]any{"e": []any{1.0, 2.0}}}}},
+		{"guard_status": "clean", "guard_verdict": map[string]any{"a": 1.0}, "a": "b"},
+		{"sensitivity_detector": map[string]any{"kind": "jwt", "reason": "r"}, "sensitivity_audit": map[string]any{"by": ""}, "local_seq": 7.0, "author": "anon"},
+		{"sensitivity_detector": strings.Repeat("x", 400), "sensitivity_audit": strings.Repeat("x", 400), "local_seq": 1e30, "author": "anne"},
+	}
+	for range 200 {
+		doc := map[string]any{}
+		for i := range 1 + rnd.IntN(6) {
+			doc[fmt.Sprint("k", i)] = []any{number(), fmt.Sprint(number()), string(rune(rnd.IntN(0xd7ff) + 1))}
+		}
+		docs = append(docs, doc)
+	}
+	for _, doc := range docs {
+		tags := []string{}
+		for k := range doc {
+			tags = append(tags, k)
+		}
+		var gotTags, gotMeta int
+		if err := pool.QueryRow(context.Background(), store.BlockSizesSQL("$1::text[]", "$2::jsonb"), tags, doc).Scan(&gotTags, &gotMeta); err != nil {
+			t.Fatalf("%v: %v", doc, err)
+		}
+		if tagBytes, metaBytes := store.BlockSizesOf(tags, doc); tagBytes != gotTags || metaBytes != gotMeta {
+			t.Errorf("Go counts %d bytes of tags and %d of metadata, PostgreSQL %d and %d: %v", tagBytes, metaBytes, gotTags, gotMeta, doc)
+		}
+	}
+}
+
+// TestRefusedOverABoundWritesNothing: a write over a bound is refused before
+// a row version is written, on every statement that can meet one — decided
+// after the write and rolled back, 30 refusals of 1 MB had cost 67 MB of WAL
+// and 62 MB of table, booked on no budget (review of PR #804). The relation
+// is measured, whose pages a rolled back version keeps.
+func TestRefusedOverABoundWritesNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	noise := func(n int) string { // does not compress: what TOAST stores is what the value takes
+		raw := make([]byte, n/2)
+		_, _ = crand.Read(raw)
+		return hex.EncodeToString(raw)
+	}
+	const half = 200_000
+	bounded := store.WithBlockBounds(ctx, store.BlockBounds{TagsBytes: 1000, MetadataBytes: 2*half - 1000})
+	seed := func(title, content string) *store.Block {
+		b, err := store.UpsertBlock(ctx, pool, "learnings", title, content, nil, map[string]any{"a": noise(half)}, "private", false, store.SensitivityWrite{}, "")
+		if err != nil {
+			t.Fatalf("seed %s: %v", title, err)
+		}
+		return b
+	}
+	block := seed("refused block", "the same content")
+	var src, chunkID string
+	if err := pool.QueryRow(ctx, `INSERT INTO context_sources (file_path, file_hash, scope) VALUES ('r.md', 'r', 'private') RETURNING id::text`).Scan(&src); err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	chunk := func(ctx context.Context, md map[string]any) error {
+		b, err := store.InsertChunk(ctx, pool, src, 0, "learnings", "refused chunk", "chunk", nil, md, "private")
+		if err == nil {
+			chunkID = b.ID
+		}
+		return err
+	}
+	if err := chunk(ctx, map[string]any{"a": noise(half)}); err != nil {
+		t.Fatalf("seed chunk: %v", err)
+	}
+	inTx := func(fn func(tx pgx.Tx) error) error { return pgx.BeginFunc(ctx, pool, fn) }
+	var issue *store.Block
+	if err := inTx(func(tx pgx.Tx) (err error) {
+		issue, err = store.InsertIssueBlock(ctx, tx, store.IssueFields{Title: "refused issue", Content: "x", Scope: "private", Metadata: map[string]any{"a": noise(half)}}, []string{"private"})
+		return err
+	}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+	private := []string{"private"}
+	writes := map[string]func(md map[string]any) error{
+		"upsert, merged": func(md map[string]any) error {
+			_, err := store.UpsertBlock(bounded, pool, "learnings", block.Title, block.Content, nil, md, "private", false, store.SensitivityWrite{}, "")
+			return err
+		},
+		"upsert declaring a supersedes": func(md map[string]any) error {
+			_, err := store.UpsertBlockSupersedes(bounded, pool, "learnings", block.Title, block.Content, nil, md, "private", false, store.SensitivityWrite{}, "",
+				store.SupersedesDeclaration{TargetID: seedTarget(t, pool), Types: rsRegistry(t, pool)})
+			return err
+		},
+		"batch, both forms": func(md map[string]any) error {
+			_, err := store.UpsertBlocks(bounded, pool, []store.BatchUpsert{{Update: &store.BatchUpdate{ID: block.ID, WriteScopes: private,
+				Data: store.UpdateBlockData{MetadataMerge: md}}}}, "", nil, nil)
+			if err == nil {
+				return nil
+			}
+			_, err = store.UpsertBlocks(bounded, pool, []store.BatchUpsert{{Category: "learnings", Title: block.Title, Content: block.Content, Scope: "private", Metadata: md}}, "", nil, nil)
+			return err
+		},
+		"update, merged": func(md map[string]any) error {
+			_, _, err := store.UpdateBlock(bounded, pool, block.ID, store.UpdateBlockData{MetadataMerge: md}, private)
+			return err
+		},
+		"issue update": func(md map[string]any) error {
+			return inTx(func(tx pgx.Tx) error {
+				_, err := store.UpdateIssueBlock(bounded, tx, issue.ID, store.IssueUpdate{Metadata: md}, nil, private)
+				return err
+			})
+		},
+		"chunk": func(md map[string]any) error {
+			return chunk(bounded, map[string]any{"b": md["b"], "c": noise(half)})
+		},
+	}
+	size := func() (n int64) {
+		if err := pool.QueryRow(ctx, `SELECT pg_total_relation_size('context_blocks')`).Scan(&n); err != nil {
+			t.Fatalf("size: %v", err)
+		}
+		return n
+	}
+	for name, write := range writes {
+		before := size()
+		for range 5 {
+			var bound *store.BlockBoundError
+			if err := write(map[string]any{"b": noise(half)}); !errors.As(err, &bound) || bound.Field != "metadata" || bound.Bytes < 2*half {
+				t.Fatalf("%s: %v, want the refusal of the metadata", name, err)
+			}
+		}
+		if grown := size() - before; grown > half {
+			t.Errorf("%s: 5 refused writes of %d bytes grew the relation by %d", name, half, grown)
+		}
+	}
+	// What the refusals left: every row as it was, and a write that fits passes.
+	for id, keys := range map[string]int{block.ID: 1, issue.ID: 2, chunkID: 1} {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_blocks, jsonb_object_keys(metadata) WHERE id = $1`, id).Scan(&n); err != nil || n != keys {
+			t.Errorf("block %s holds %d keys (%v), want %d", id, n, err, keys)
+		}
+	}
+	for name, write := range writes {
+		if err := write(map[string]any{"b": "small"}); name != "chunk" && err != nil {
+			t.Errorf("%s of a small value: %v", name, err)
+		}
+	}
+	// A row the caller may not write is a miss, whatever its size.
+	if _, _, err := store.UpdateBlock(bounded, pool, block.ID, store.UpdateBlockData{MetadataMerge: map[string]any{"z": noise(2 * half)}}, []string{"elsewhere"}); err != nil {
+		t.Errorf("an update outside the write scopes: %v, want the miss (nil, nil)", err)
+	}
+}
+
+// TestTakenTitleIsRefusedBeforeTheWrite: a client's update onto the title of
+// another live block is refused on the read that locks its row, not by the
+// unique index once the new version is written (review of PR #804: 30 of 1 MB,
+// 32 MB of WAL, no booking).
+func TestTakenTitleIsRefusedBeforeTheWrite(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	raw := make([]byte, 100_000)
+	_, _ = crand.Read(raw)
+	upsert := func(title string, md map[string]any) *store.Block {
+		b, err := store.UpsertBlock(ctx, pool, "learnings", title, "x", nil, md, "private", false, store.SensitivityWrite{}, "")
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		return b
+	}
+	block, holder := upsert("taken a", nil), upsert("taken b", nil)
+	taken := "taken b"
+	size := func() (n int64) {
+		if err := pool.QueryRow(ctx, `SELECT pg_total_relation_size('context_blocks')`).Scan(&n); err != nil {
+			t.Fatalf("size: %v", err)
+		}
+		return n
+	}
+	before := size()
+	for range 5 {
+		_, _, err := store.UpdateBlockBooked(ctx, pool, block.ID, store.UpdateBlockData{Title: &taken, Metadata: map[string]any{"a": hex.EncodeToString(raw)}},
+			[]string{"private"}, &store.WriteBudget{APIKeyID: "00000000-0000-0000-0000-000000000000"})
+		var refused *store.BlockIdentityTakenError
+		if !errors.As(err, &refused) || refused.ConflictID != holder.ID {
+			t.Fatalf("%v, want the refusal that names %s", err, holder.ID)
+		}
+	}
+	if grown := size() - before; grown > 200_000 {
+		t.Errorf("5 refused updates of 200 KB grew the relation by %d", grown)
+	}
+}
+
+func seedTarget(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	b, err := store.UpsertBlock(context.Background(), pool, "learnings", "refused target", "superseded", nil, nil, "private", false, store.SensitivityWrite{}, "")
+	if err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	return b.ID
+}
 
 func TestBlockMetadataBoundHoldsBesideOtherWriters(t *testing.T) {
 	if testing.Short() {

@@ -101,6 +101,7 @@ func (e *BatchSameBlockError) Error() string {
 type BatchItemError struct {
 	Index int
 	Err   error
+	wrote int // the items written before it, rolled back with it (refusedWrites)
 }
 
 func (e *BatchItemError) Error() string {
@@ -160,7 +161,8 @@ type BatchResult struct {
 // budget is the key's write budget, spent inside this transaction after the
 // writes (WriteBudget.spend): the items that wrote are counted (a batch whose
 // writes do not fit is refused with *WriteBudgetError and its writes roll
-// back; a batch that writes nothing is neither counted nor refused) and
+// back; a batch that writes nothing is neither counted nor refused; one that an
+// item refuses costs the writes made until then, BookRefusedWrites) and
 // booked, one 'write' row per written block, with the commit — so a batch is
 // never written without its booking, and never booked without being written.
 // nil books nothing: the confirm of a staged batch, which paid
@@ -251,6 +253,9 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 		return budget.spend(ctx, tx, ids)
 	})
 	if err != nil {
+		if budget != nil {
+			BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
+		}
 		batchIdentityHolder(ctx, pool, items, err)
 		return nil, err
 	}
@@ -262,26 +267,30 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 	return results, nil
 }
 
-// CheckUpsertBlocks runs UpsertBlocks' transaction without its budget and
-// rolls it back: every refusal the batch would meet on the rows as they are
+// CheckUpsertBlocks runs UpsertBlocks' transaction and rolls it back: every refusal the batch would meet on the rows as they are
 // now — the supersedes declarations against each other included (two items
 // naming one target, two blocks declaring each other), which a check of one
 // item at a time cannot see. The staged MCP batch runs it, so a card never
 // promises a batch its confirm would refuse on today's rows; the confirm
-// decides again.
-func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set) error {
+// decides again. It spends nothing of budget: a batch that no longer fits is
+// refused before its first write (refuseSpentBudget), and a refusal after it is
+// booked as UpsertBlocks books one (BookRefusedWrites). nil: neither.
+func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) error {
 	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return err
 	}
 	err = writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: check block batch"), func(tx pgx.Tx, extra []string) error {
-		if _, err := upsertBlocksTx(ctx, tx, items, prep, apiKeyID, types, extra, nil); err != nil {
+		if _, err := upsertBlocksTx(ctx, tx, items, prep, apiKeyID, types, extra, budget); err != nil {
 			return err
 		}
 		return pgxdb.ErrRollback
 	})
 	if errors.Is(err, pgxdb.ErrRollback) {
 		return nil
+	}
+	if budget != nil {
+		BookRefusedWrites(ctx, pool, budget.APIKeyID, err)
 	}
 	batchIdentityHolder(ctx, pool, items, err)
 	return err
@@ -386,6 +395,7 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 		return nil, err
 	}
 	results := make([]BatchResult, len(items))
+	wrote := 0
 	for _, i := range order {
 		results[i].Match = holds[i].match
 		if holds[i].match.Unchanged() {
@@ -399,11 +409,16 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 			b, err = writeBatchItem(ctx, tx, items[i], prep.times[i], holds[i], apiKeyID, types)
 		}
 		if err != nil {
-			return nil, &BatchItemError{Index: i, Err: err}
+			return nil, &BatchItemError{Index: i, Err: err, wrote: wrote}
 		}
 		results[i].Block = b
+		wrote++
 	}
 	if err := linkBatchParents(ctx, tx, items, results, held); err != nil {
+		var item *BatchItemError
+		if errors.As(err, &item) {
+			item.wrote = wrote
+		}
 		return nil, err
 	}
 	return results, nil

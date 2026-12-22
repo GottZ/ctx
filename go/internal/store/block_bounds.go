@@ -15,6 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
+	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -22,8 +25,9 @@ import (
 )
 
 // BlockBounds is the most bytes the tags and the metadata of a block may take,
-// counted as the JSON text ctx answers them with, without the escapes its
-// answers add to <, > and & (blockJSONBytes). 0 is no bound.
+// counted on the JSON text PostgreSQL stores (jsonb::text): what every reader
+// of the block fetches. The keys ctx writes itself do not count
+// (uncountedKey). 0 is no bound.
 type BlockBounds struct {
 	TagsBytes     int // writes.block_tags_max_bytes
 	MetadataBytes int // writes.block_metadata_max_bytes
@@ -42,7 +46,9 @@ func WithBlockBounds(ctx context.Context, b BlockBounds) context.Context {
 // WithoutBlockBounds is ctx for a run of ctx's own that a request started (the
 // digest, the daily synthesis, a forge sync), which holds no bound, as the
 // scheduler's runs hold none: ctx builds those documents itself and writes
-// them whole, and a refusal would only stop the run.
+// them whole, and a refusal would only stop the run. What a forge sync takes
+// from the forge is not ctx's own: the pull cuts it at the same setting
+// (CapForgeMeta).
 func WithoutBlockBounds(ctx context.Context) context.Context {
 	return WithBlockBounds(ctx, BlockBounds{})
 }
@@ -50,15 +56,6 @@ func WithoutBlockBounds(ctx context.Context) context.Context {
 // blockBoundsOf is what WithBlockBounds put into ctx, no bound without it.
 func blockBoundsOf(ctx context.Context) BlockBounds {
 	b, _ := ctx.Value(blockBoundsCtx{}).(BlockBounds)
-	return b
-}
-
-// ofUpdate is b for an update that names the tags or the metadata, no bound
-// for one that does not: the audit entry a confirmed downgrade adds is ctx's.
-func (b BlockBounds) ofUpdate(d UpdateBlockData) BlockBounds {
-	if d.Tags == nil && d.Metadata == nil && d.MetadataMerge == nil {
-		return BlockBounds{}
-	}
 	return b
 }
 
@@ -75,64 +72,208 @@ func (e *BlockBoundError) Error() string {
 	return fmt.Sprintf("%s: the block would hold %d bytes, at most %d are allowed (%s)", e.Field, e.Bytes, e.Max, e.Setting)
 }
 
-// blockHolds is what a block holds of what the bounds count.
-type blockHolds struct {
-	tags     []string
-	metadata map[string]any
+// blockSizes is what the tags and the metadata of a block take of its bounds.
+type blockSizes struct{ tags, metadata int }
+
+func sizesOf(tags []string, metadata map[string]any) blockSizes {
+	return blockSizes{tags: jsonbTextBytes(tags), metadata: jsonbTextBytes(countedMetadata(metadata))}
 }
 
 // check refuses a write that leaves a block (after) with tags or metadata over
-// their bound, unless they take no more than they did before it (stored, empty
+// their bound, unless they take no more than they did before it (stored, zero
 // for a new block): a block over a bound — stored before it existed, or before
 // it was lowered — can be stored again as it is and made smaller step by step.
-// The guard's keys are no caller's and do not count.
-func (b BlockBounds) check(stored, after blockHolds) error {
-	if err := checkBound("tags", "writes.block_tags_max_bytes", b.TagsBytes, stored.tags, after.tags); err != nil {
-		return err
+func (b BlockBounds) check(stored, after blockSizes) error {
+	if over(b.TagsBytes, stored.tags, after.tags) {
+		return &BlockBoundError{Field: "tags", Setting: "writes.block_tags_max_bytes", Bytes: after.tags, Max: b.TagsBytes}
 	}
-	return checkBound("metadata", "writes.block_metadata_max_bytes", b.MetadataBytes,
-		stripGuardKeys(stored.metadata), stripGuardKeys(after.metadata))
+	if over(b.MetadataBytes, stored.metadata, after.metadata) {
+		return &BlockBoundError{Field: "metadata", Setting: "writes.block_metadata_max_bytes", Bytes: after.metadata, Max: b.MetadataBytes}
+	}
+	return nil
 }
 
-func checkBound[T []string | map[string]any](field, setting string, most int, stored, after T) error {
-	if most <= 0 {
-		return nil
+func over(most, stored, after int) bool { return most > 0 && after > most && after > stored }
+
+// boundedWrite is what a statement writes into a block's tags and its
+// metadata, as the SQL expressions of its SET list over the row it writes;
+// "" for a column it does not write.
+type boundedWrite struct{ tags, metadata string }
+
+// fitsSQL is check as a condition for the WHERE of a statement that writes w
+// over a row of context_blocks, "" when it bounds nothing. The refusal falls
+// there and not on what the statement wrote: a write rolled back has cost its
+// WAL and its pages, for nothing and past the key's write budget (review of
+// PR #804). PostgreSQL evaluates the condition on the row as it locked it, in
+// its latest version, so two writers of one block are decided one after the
+// other, each on what the one before it left.
+func (b BlockBounds) fitsSQL(w boundedWrite) string {
+	fits := func(most int, after, stored string) string {
+		return fmt.Sprintf("\n\t\t  AND (%s <= %d OR %s <= %s)", after, most, after, stored)
 	}
-	n := blockJSONBytes(after)
-	if n <= most || n <= blockJSONBytes(stored) {
-		return nil
+	sql := ""
+	if b.TagsBytes > 0 && w.tags != "" {
+		sql += fits(b.TagsBytes, tagsBytesSQL(w.tags), tagsBytesSQL("context_blocks.tags"))
 	}
-	return &BlockBoundError{Field: field, Setting: setting, Bytes: n, Max: most}
+	if b.MetadataBytes > 0 && w.metadata != "" {
+		sql += fits(b.MetadataBytes, metadataBytesSQL(w.metadata), metadataBytesSQL("context_blocks.metadata"))
+	}
+	return sql
 }
 
-// blockJSONBytes is the length of v's JSON text; an empty list or object takes
-// nothing. The text is the one ctx answers with, less the HTML escapes: a <
-// counts one byte here and six in an answer, so an answer carries at most six
-// times this.
-func blockJSONBytes[T []string | map[string]any](v T) int {
-	if len(v) == 0 {
-		return 0
+// refusal reads what fitsSQL compared, on the row where names (the rest of the
+// SELECT, its lock included): the *BlockBoundError of a write that does not
+// fit it, nil for one that does, pgx.ErrNoRows without such a row.
+func (b BlockBounds) refusal(ctx context.Context, q pgxdb.Rower, w boundedWrite, where string, args ...any) error {
+	var stored, after blockSizes
+	tags, metadata := "0", "0"
+	if w.tags != "" {
+		tags = tagsBytesSQL(w.tags)
 	}
+	if w.metadata != "" {
+		metadata = metadataBytesSQL(w.metadata)
+	}
+	if err := q.QueryRow(ctx, `SELECT `+tagsBytesSQL("context_blocks.tags")+`, `+metadataBytesSQL("context_blocks.metadata")+`,
+		       `+tags+`, `+metadata+`
+		  FROM context_blocks WHERE `+where, args...).Scan(&stored.tags, &stored.metadata, &after.tags, &after.metadata); err != nil {
+		return err //nolint:wrapcheck // the callers test it for pgx.ErrNoRows and label it
+	}
+	return b.check(stored, after)
+}
+
+// tagsBytesSQL and metadataBytesSQL are blockSizes in SQL: the bytes of the
+// JSON text of the tags expression or the metadata document, an empty list or
+// object ("[]", "{}") as nothing.
+func tagsBytesSQL(tags string) string {
+	return `COALESCE(NULLIF(octet_length(to_jsonb(` + tags + `)::text), 2), 0)`
+}
+
+func metadataBytesSQL(doc string) string {
+	return `COALESCE((SELECT NULLIF(octet_length((d.m - ARRAY(SELECT k FROM jsonb_object_keys(d.m) AS k WHERE ` + uncountedKeySQL + `))::text), 2)
+		FROM (SELECT ` + doc + ` AS m OFFSET 0) AS d WHERE jsonb_typeof(d.m) = 'object'), 0)`
+}
+
+// ownMetadataKeys are the keys ctx itself writes into the metadata of a
+// caller's block, beside the guard's: the credentials detector's
+// (ApplyWriteDetector, ApplyPatternVerdict), the audit entry of a confirmed
+// downgrade (updateMetadataExpr), the number of an issue or a comment
+// (nextLocalSeq) and the author of a comment that names none. Each stands
+// with the longest value ctx writes there. Such a key does not count while its
+// value is no longer than that: the caller did not send it. A longer one is a
+// caller's, who may write these keys too, and counts.
+//
+// The forge pull's keys are not here: what it writes counts for the local
+// writes after it, and is bounded where it comes from (CapForgeMeta).
+var ownMetadataKeys = []struct {
+	key     string
+	longest any
+}{
+	{"sensitivity_detector", map[string]any{"kind": "secret-assignment", "reason": "high-entropy secret assignment"}},
+	{"sensitivity_audit", map[string]any{"by": "00000000-0000-0000-0000-000000000000", "at": "2026-12-22T09:00:00Z",
+		"from": "credentials", "to": "credentials"}},
+	{"local_seq", int64(math.MaxInt64)},
+	{"author", commentAuthorDefault},
+}
+
+// uncountedKeySQL is uncountedKey over the key k of the document d.m.
+var uncountedKeySQL = func() string {
+	sql := `starts_with(k, '` + guardKeyPrefix + `')`
+	for _, o := range ownMetadataKeys {
+		sql += fmt.Sprintf(` OR (k = '%s' AND octet_length((d.m->k)::text) <= %d)`, o.key, jsonbTextBytes(o.longest))
+	}
+	return sql
+}()
+
+// uncountedKey says whether the key k of a metadata document, with the value
+// v, is ctx's own and does not count: a key of the guard, which no caller can
+// write (stripGuardKeys), or one of ownMetadataKeys.
+func uncountedKey(k string, v any) bool {
+	for _, o := range ownMetadataKeys {
+		if k == o.key {
+			return jsonbTextBytes(v) <= jsonbTextBytes(o.longest)
+		}
+	}
+	return strings.HasPrefix(k, guardKeyPrefix)
+}
+
+func countedMetadata(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if !uncountedKey(k, v) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// jsonbTextBytes is octet_length(v::jsonb::text), 0 for an empty list or
+// object: the size of a document no statement has met yet. PostgreSQL writes
+// a space after each comma and colon, a character Go escapes by its own bytes,
+// and a number in full — 1e308 takes 309.
+func jsonbTextBytes(v any) int {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return 0 // no JSON document: the statement refuses it
 	}
-	return buf.Len() - 1 // Encode ends the text with a newline
+	text := strings.TrimSuffix(buf.String(), "\n")
+	if text == "null" || text == "[]" || text == "{}" {
+		return 0
+	}
+	n := 0
+	for i := 0; i < len(text); {
+		size, stored := 1, 1 // of the token at i: in Go's text, in PostgreSQL's
+		switch c := text[i]; {
+		case c == '"':
+			size, stored = jsonStringBytes(text[i:])
+		case c == ',' || c == ':':
+			stored = 2
+		case c == '-' || c >= '0' && c <= '9':
+			for i+size < len(text) && strings.IndexByte("+-.eE0123456789", text[i+size]) >= 0 {
+				size++
+			}
+			stored = numericTextBytes(text[i : i+size])
+		}
+		i, n = i+size, n+stored
+	}
+	return n
 }
 
-// storedCols are the last two RETURNING columns of a statement that writes tags
-// or metadata over a row: both as the statement found them (old.*, PostgreSQL
-// 18; NULL for a new row), scanned into a blockHolds and compared with what it
-// wrote (check). The statement holds the row, so two writers of one block are
-// decided one after the other, each on what the one before it left. NULL
-// without a bound, and for stored metadata that is no object.
-func (b BlockBounds) storedCols() string {
-	if b == (BlockBounds{}) {
-		return "NULL::text[], NULL::jsonb"
+// jsonStringBytes measures the JSON string s begins with: its length in s, and
+// in PostgreSQL's text, which escapes what JSON must escape and nothing else.
+func jsonStringBytes(s string) (size, stored int) {
+	for size = 1; s[size] != '"'; {
+		switch {
+		case s[size] != '\\':
+			size, stored = size+1, stored+1
+		case s[size+1] != 'u':
+			size, stored = size+2, stored+2
+		case s[size+2:size+4] == "00": // a control character
+			size, stored = size+6, stored+6
+		default: // U+2028, U+2029, U+FFFD
+			size, stored = size+6, stored+3
+		}
 	}
-	return "old.tags, CASE WHEN jsonb_typeof(old.metadata) = 'object' THEN old.metadata END"
+	return size + 1, stored + 2
+}
+
+// numericTextBytes is the length of the JSON number num as a PostgreSQL
+// numeric prints: no exponent, every digit written out.
+func numericTextBytes(num string) int {
+	unsigned := strings.TrimPrefix(num, "-")
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(unsigned), "e")
+	exp, _ := strconv.Atoi(exponent)
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	n := max(len(digits)-len(fraction)+exp, 1)
+	if scale := len(fraction) - exp; scale > 0 {
+		n += 1 + scale
+	}
+	if digits != "" {
+		n += len(num) - len(unsigned)
+	}
+	return n
 }
 
 // CheckUpsertBounds is the request's bound check of a store ahead of its write,
@@ -141,23 +282,21 @@ func (b BlockBounds) storedCols() string {
 // sends is over a bound by itself. What a merge into the metadata of identical
 // content adds up to is decided by the write alone.
 func CheckUpsertBounds(ctx context.Context, q pgxdb.Rower, category, title, scope string, tags []string, metadata map[string]any) error {
-	b, sent := blockBoundsOf(ctx), blockHolds{tags, metadata}
-	over := b.check(blockHolds{}, sent)
-	if over == nil {
+	b := blockBoundsOf(ctx)
+	sent := b.check(blockSizes{}, sizesOf(tags, metadata))
+	if sent == nil {
 		return nil
 	}
-	var stored blockHolds
-	err := q.QueryRow(ctx,
-		`SELECT tags, CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata END FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
-		category, title, scope).Scan(&stored.tags, &stored.metadata)
+	err := b.refusal(ctx, q, boundedWrite{tags: "$4::text[]", metadata: "$5::jsonb"},
+		`category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`, category, title, scope, tags, metadata)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return over
+		return sent
 	}
-	if err != nil {
+	var bound *BlockBoundError
+	if err != nil && !errors.As(err, &bound) {
 		return fmt.Errorf("store: block bounds: %w", err)
 	}
-	return b.check(stored, sent)
+	return err
 }
 
 // CheckUpdateBounds is the same check of an update of block, as a stage read
@@ -165,22 +304,23 @@ func CheckUpsertBounds(ctx context.Context, q pgxdb.Rower, category, title, scop
 // applied as the statement applies it ((stored || set) - removed,
 // updateMetadataExpr).
 func CheckUpdateBounds(ctx context.Context, block *Block, d UpdateBlockData) error {
-	stored := blockHolds{block.Tags, block.Metadata}
+	stored := sizesOf(block.Tags, block.Metadata)
 	after := stored
 	if d.Tags != nil {
-		after.tags = d.Tags
+		after.tags = jsonbTextBytes(d.Tags)
 	}
 	switch {
 	case d.Metadata != nil:
-		after.metadata = d.Metadata
+		after.metadata = jsonbTextBytes(countedMetadata(d.Metadata))
 	case d.MetadataMerge != nil:
 		set, drop := splitMetadataMerge(stripGuardKeys(d.MetadataMerge))
-		after.metadata = make(map[string]any, len(stored.metadata)+len(set))
-		maps.Copy(after.metadata, stored.metadata)
-		maps.Copy(after.metadata, set)
+		merged := make(map[string]any, len(block.Metadata)+len(set))
+		maps.Copy(merged, block.Metadata)
+		maps.Copy(merged, set)
 		for _, k := range drop {
-			delete(after.metadata, k)
+			delete(merged, k)
 		}
+		after.metadata = jsonbTextBytes(countedMetadata(merged))
 	}
-	return blockBoundsOf(ctx).ofUpdate(d).check(stored, after)
+	return blockBoundsOf(ctx).check(stored, after)
 }

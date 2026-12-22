@@ -53,8 +53,10 @@ var ErrChunkNotWritable = errors.New("store: chunk source not found")
 // comes before the memo row, the order every content writer takes them in.
 //
 // A tag over MaxTagBytes refuses the chunk before its statement
-// (ErrTagOverCap), as on every store write of tags; the request's bounds are
-// held to the tags and the metadata the statement wrote (*BlockBoundError).
+// (ErrTagOverCap), as on every store write of tags. So do tags or metadata
+// over the request's bounds (*BlockBoundError), unless the chunk that holds
+// the slot takes as much: both are replaced, never merged, so what is sent
+// decides.
 func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunkIndex int, category, title, content string, tags []string, metadata map[string]any, scope string) (*Block, error) {
 	if TagOverCap(tags) {
 		return nil, ErrTagOverCap
@@ -70,6 +72,7 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 	// rewrite of the chunk keeps the stored ones (keptGuardKeysSQL).
 	metadata = stripGuardKeys(metadata)
 	bounds := blockBoundsOf(ctx)
+	sent := bounds.check(blockSizes{}, sizesOf(tags, metadata))
 
 	insertCols := "category, tags, title, content, metadata, scope, source_id, chunk_index, lifecycle_state"
 	selectVals := "$1::text, $2::text[], $3::text, $4::text, $5::jsonb, $6::text, $7::uuid, $8::int, 'chunk'"
@@ -109,20 +112,30 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 			%s
 		  WHERE context_blocks.scope = EXCLUDED.scope
 		 RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, created_at, updated_at,
-		           %s, %s`,
-		insertCols, selectVals, strings.Join(setClauses, ",\n\t\t\t"), chunkTextChangedCol, bounds.storedCols())
+		           %s`,
+		insertCols, selectVals, strings.Join(setClauses, ",\n\t\t\t"), chunkTextChangedCol)
 
 	var b *Block
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: insert chunk"), func(tx pgx.Tx) error {
 		if err := holdRequestKey(ctx, tx); err != nil { // issue #555
 			return err
 		}
+		if sent != nil {
+			err := bounds.refusal(ctx, tx, boundedWrite{tags: "$1::text[]", metadata: "$2::jsonb"},
+				`source_id = $3::uuid AND chunk_index = $4 AND scope = $5 AND NOT is_archived AND lifecycle_state = 'chunk' FOR NO KEY UPDATE`,
+				tags, metadata, sourceID, chunkIndex, scope)
+			if pgxdb.AbsentOrMalformed(err) {
+				return sent
+			}
+			if err != nil {
+				return fmt.Errorf("store: insert chunk: %w", err)
+			}
+		}
 		b = &Block{}
 		var textChanged bool
-		var stored blockHolds
 		if err := tx.QueryRow(ctx, query, args...).Scan(
 			&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
-			&b.Sensitivity, &b.SensitivitySource, &b.CreatedAt, &b.UpdatedAt, &textChanged, &stored.tags, &stored.metadata,
+			&b.Sensitivity, &b.SensitivitySource, &b.CreatedAt, &b.UpdatedAt, &textChanged,
 		); err != nil {
 			if pgxdb.AbsentOrMalformed(err) {
 				return ErrChunkNotWritable
@@ -132,9 +145,6 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 			// identity index (issue #275): the caller's input, typed like
 			// UpdateBlock's.
 			return fmt.Errorf("store: insert chunk: %w", blockIdentityTaken(err))
-		}
-		if err := bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
-			return err
 		}
 		if !textChanged {
 			return nil

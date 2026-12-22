@@ -928,6 +928,7 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		block, err := upsertStoreBlock(ctx, cfg.Pool, set, ar.ApiKeyID, input.Category, input.Title, input.Content,
 			input.Tags, res.Metadata, res.WriteScope, res.ScopeExplicit, res.Sens, input.Type, input.Supersedes)
 		if err != nil {
+			store.BookRefusedWrites(ctx, cfg.Pool, ar.ApiKeyID, err)
 			// I7/S3 and a refused supersedes declaration: same class as REST —
 			// the store decided it, this arm only renders it.
 			if rej := supersedesReject(err); rej != nil {

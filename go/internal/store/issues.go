@@ -26,6 +26,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -151,6 +152,25 @@ type IssueUpdate struct {
 	Status   *string
 }
 
+// bounded is what the update writes into the tags and the metadata of its row,
+// over arguments it appends to args. The metadata is merged, without the
+// guard's keys (issue #238).
+func (u IssueUpdate) bounded(args []any) (boundedWrite, []any) {
+	var w boundedWrite
+	if u.Tags != nil {
+		args = append(args, u.Tags)
+		w.tags = fmt.Sprintf("$%d::text[]", len(args))
+	}
+	if u.Metadata != nil {
+		args = append(args, stripGuardKeys(u.Metadata))
+		w.metadata = fmt.Sprintf("context_blocks.metadata || $%d::jsonb", len(args))
+	}
+	return w, args
+}
+
+// commentAuthorDefault is the author of a comment that names none.
+const commentAuthorDefault = "anon"
+
 // CommentFields carries the fields of a comment create. There is deliberately
 // NO scope field: the comment ALWAYS inherits the parent issue's scope (§5.2).
 type CommentFields struct {
@@ -271,7 +291,7 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if tags == nil {
 		tags = []string{}
 	}
-	if err := blockBoundsOf(ctx).check(blockHolds{}, blockHolds{tags, meta}); err != nil {
+	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(tags, meta)); err != nil {
 		return nil, err
 	}
 	title := fmt.Sprintf("#L%d %s", seq, f.Title)
@@ -337,7 +357,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	}
 	author := strings.TrimSpace(f.Author)
 	if author == "" {
-		author = "anon"
+		author = commentAuthorDefault
 	}
 	prefix := parentTitle
 	if m := issuePrefixRe.FindStringSubmatch(parentTitle); m != nil {
@@ -351,7 +371,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author
 	}
-	if err := blockBoundsOf(ctx).check(blockHolds{}, blockHolds{nil, meta}); err != nil {
+	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(nil, meta)); err != nil {
 		return nil, err
 	}
 	title := fmt.Sprintf("%s.cL%d %s", prefix, seq, author)
@@ -544,17 +564,17 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		extra = append(extra, &moved)
 	}
 	bounds := blockBoundsOf(ctx) // issue #569
-	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d RETURNING %s, %s, %s, %s%s`,
-		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, bounds.storedCols(), milestoneChangedCol, movedCol)
+	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d%s RETURNING %s, %s, %s%s`,
+		strings.Join(set2.clauses, ", "), idIdx, bounds.fitsSQL(set2.bounded), issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, milestoneChangedCol, movedCol)
 	set2.args = append(set2.args, id, writableScopes)
 	var textChanged, milestone bool
-	var stored blockHolds
-	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &stored.tags, &stored.metadata, &milestone}, extra...)...)
+	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &milestone}, extra...)...)
+	if errors.Is(err, pgx.ErrNoRows) { // the lookup holds the row: only the bounds are left to refuse it
+		w, args := u.bounded([]any{id})
+		err = cmp.Or(bounds.refusal(ctx, tx, w, `id = $1`, args...), err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("store: update issue: %w", blockIdentityTaken(err))
-	}
-	if err := bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
-		return nil, err
 	}
 	if milestone {
 		return nil, ErrIssueMilestone
@@ -596,11 +616,12 @@ func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curT
 	if u.Content != nil {
 		set2.bind("content = %s", *u.Content)
 	}
+	set2.bounded, set2.args = u.bounded(set2.args)
 	if u.Tags != nil {
-		set2.bind("tags = %s", u.Tags)
+		set2.addLiteral("tags = " + set2.bounded.tags)
 	}
 	if u.Metadata != nil {
-		set2.bind("metadata = metadata || %s::jsonb", stripGuardKeys(u.Metadata)) // issue #238
+		set2.addLiteral("metadata = " + set2.bounded.metadata)
 	}
 	if len(set2.clauses) == 0 {
 		return set2, fmt.Errorf("store: update issue: no fields to update")
@@ -615,6 +636,7 @@ func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curT
 type setClauseBuilder struct {
 	clauses []string
 	args    []any
+	bounded boundedWrite // what the clauses write into the tags and the metadata
 }
 
 func (b *setClauseBuilder) bind(tmpl string, arg any) {
