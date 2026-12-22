@@ -30,6 +30,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // servTenantRow writes an enabled embed row of model for a new tenant that
@@ -98,7 +99,7 @@ func TestEmbedMigrationServingTenantVectors(t *testing.T) {
 		if _, err := store.DeleteBlock(ctx, pool, vector(t, pool, row, "archived", "acme:notes", 52), []string{"acme:notes"}); err != nil {
 			t.Fatal(err)
 		}
-		refused(t, pool, servName(t, h, servModel), "enabled tenant embed rows wrote vectors of another model", "confirm_tenant_embed_rows",
+		refused(t, pool, servName(t, h, servModel), "tenants' own embed rows wrote vectors of another model", "confirm_tenant_embed_rows",
 			`1 vector(s) of \"serv-other\" in acme, written by the tenant's own row, 2 vector(s) of \"serv-other\" in acme:notes, written by the tenant's own row, 1 vector(s) of \"serv-harrier\"`)
 
 		m := mustSuccess(t, servNameWithTenants(t, h))
@@ -163,6 +164,9 @@ func TestEmbedMigrationServingSeesTheOtherInstances(t *testing.T) {
 		}
 		return conn
 	}
+	// A row on the model whose endpoint is gone: the other instance is the
+	// reason, before any wire call.
+	servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 	for _, c := range []struct{ app, last, want string }{
 		{"ctxd AAAA1111 v209 env=SEMANTIC_FLOOR", `SELECT 1`, "CTX_SEMANTIC_FLOOR in the environment of ctxd AAAA1111 (pid "},
 		{"", `listen "ctx_block_write"`, "a ctxd of an older release (pid "},
@@ -176,7 +180,10 @@ func TestEmbedMigrationServingSeesTheOtherInstances(t *testing.T) {
 		_ = conn.Close(ctx)
 		servAwaitGone(t, pool, pid)
 	}
-	session("ctxd BBBB2222 v209", `listen "ctx_block_write"`)
+	session("ctxd BBBB2222 v209 env=", `listen "ctx_block_write"`)
+	if _, err := pool.Exec(ctx, `UPDATE context_backends SET enabled = false WHERE name = 'row-gone'`); err != nil {
+		t.Fatal(err)
+	}
 
 	// One that connects while the naming waits for a round is seen under the
 	// locks.

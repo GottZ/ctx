@@ -16,9 +16,10 @@ func TestSessionName(t *testing.T) {
 		operator string
 		want     string
 	}{
-		{"a plain instance", nil, "", "ctxd ABCD2345 v209"},
+		{"a plain instance", nil, "", "ctxd ABCD2345 v209 env="},
 		{"one that sets cosines", both, "", "ctxd ABCD2345 v209 env=SEMANTIC_FLOOR,RECALL_CHECK_EPSILON"},
-		{"the operator's name stays", nil, "ctx of the lab", "ctxd ABCD2345 v209 ctx of the lab"},
+		{"the operator's name stays", nil, "ctx of the lab", "ctxd ABCD2345 v209 env= ctx of the lab"},
+		{"and never reads as a variable", nil, "env=prod", "ctxd ABCD2345 v209 env= env=prod"},
 		{"as far as it fits", both[:1], strings.Repeat("ä", 20), "ctxd ABCD2345 v209 env=SEMANTIC_FLOOR " + strings.Repeat("ä", 12)},
 	} {
 		got := sessionName("ABCD2345", 209, c.env, c.operator)
@@ -34,7 +35,7 @@ func TestSessionName(t *testing.T) {
 	if _, env, ok := parse(long); len(long) != maxName || !ok || len(env) != 3 {
 		t.Errorf("a list that does not fit: %q reads back %v", long, env)
 	}
-	for _, name := range []string{"", "psql", "ctxd", "ctxd ABCD2345", "ctxd short v209", "ctxd ABCD2345 209", "ctx-goldset"} {
+	for _, name := range []string{"", "psql", "ctxd", "ctxd ABCD2345", "ctxd short v209 env=", "ctxd ABCD2345 209 env=", "ctxd ABCD2345 v209", "ctxd ABCD2345 v209 lab", "ctx-goldset"} {
 		if id, _, ok := parse(name); ok {
 			t.Errorf("%q reads as the instance %q", name, id)
 		}

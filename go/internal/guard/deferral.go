@@ -88,13 +88,14 @@ func neighbourKeyShare(ctx context.Context, tx pgx.Tx, matchedID string) error {
 
 // checkBlocks runs processBlock over blocks in the run's transaction and
 // counts the blocks with a verdict and the deferred ones; done is what the
-// run processed before (for the interruption line). Between two blocks it
-// looks whether a swap or a naming waits for the run's end
+// run processed before (for the interruption line). Before every block but
+// the run's first — again says that blocks are not the run's first — it looks
+// whether a swap or a naming waits for the run's end
 // (embedmigration.RoundWaitedFor, issue #706) and stops there: left is the
 // number of blocks it did not get to, 0 for a run that saw them all. The look
 // reads the lock table, a small part of what a check costs
 // (docs/operations.md, "A new installation names its serving model").
-func checkBlocks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *blocktype.Set, done int) (processed int, deferred, left int64, err error) {
+func checkBlocks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *blocktype.Set, done int, again bool) (processed int, deferred, left int64, err error) {
 	for i, block := range blocks {
 		// Check for context cancellation (demand interruption).
 		select {
@@ -103,7 +104,7 @@ func checkBlocks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *blo
 			return processed, deferred, 0, ctx.Err()
 		default:
 		}
-		if i > 0 {
+		if i > 0 || again {
 			waited, err := embedmigration.RoundWaitedFor(ctx, tx)
 			if err != nil {
 				return processed, deferred, 0, fmt.Errorf("guard: %w", err)

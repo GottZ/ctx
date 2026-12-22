@@ -92,6 +92,24 @@ func TestGuardBatchBesideASwap(t *testing.T) {
 	if err := swap.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The table alone, as a migration's index build holds it: the batch does
+	// not wait for it with the round lock in hand.
+	index, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = index.Rollback(ctx) }()
+	if _, err := index.Exec(ctx, `LOCK TABLE context_blocks IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	bctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	if n, deferred, err := guard.RunGuardBatchDeferring(bctx, pool, set, 100, guard.SearchDefaultForTest); !errors.Is(err, guard.ErrHeldBack) || n != 0 || deferred != 0 {
+		t.Errorf("a batch beside an index build = %d processed, %d deferred, %v; want ErrHeldBack at once", n, deferred, err)
+	}
+	cancel()
+	if err := index.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if n := undecided(); n != 4 {
 		t.Fatalf("%d blocks undecided after a batch that was held back, want all 4", n)
 	}
@@ -116,16 +134,7 @@ func TestGuardBatchBesideASwap(t *testing.T) {
 			_, err := wait.Exec(ctx, embedmigration.RoundHoldSQL)
 			got <- err
 		}()
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			waited, err := embedmigration.RoundWaitedFor(ctx, pool)
-			if err != nil || time.Now().After(deadline) {
-				t.Errorf("the swap does not wait for the round lock (%v)", err)
-				return
-			}
-			if waited {
-				return
-			}
-		}
+		awaitRoundWaiter(t, pool)
 	}
 	pp.before = arm
 	before, _ := guard.DeferredVerdicts()
@@ -147,5 +156,67 @@ func TestGuardBatchBesideASwap(t *testing.T) {
 	}
 	if n, deferred, err := guard.RunGuardBatchDeferring(ctx, pool, set, 100, guard.SearchDefaultForTest); err != nil || n != 2 || deferred != 0 {
 		t.Errorf("the batch after the swap = %d processed, %d deferred, %v; want the 2 left", n, deferred, err)
+	}
+}
+
+// A run that deferred blocks for a lock picks as many again (pickPast). A swap
+// that began to wait during the first pick ends the run before a block of the
+// second one.
+func TestGuardBatchBesideASwapEndsBeforeItsSecondPick(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	set := blocktype.NewRegistry().Snapshot()
+	at := time.Now().Add(-time.Hour)
+	vec := func(axis int, off float32) []float32 {
+		v := make([]float32, 1024)
+		v[axis], v[axis+500] = 1, off
+		return v
+	}
+	id := func(i int) string { return fmt.Sprintf("00000000-0000-4000-8000-0000007061%02d", i) }
+	emInsert(t, pool, id(0), "m", vec(0, 0), at, true)         // the neighbour of 1
+	emInsert(t, pool, id(1), "m", vec(0, 0.3), at, false)      // flagged against 0, which is held: deferred
+	emInsert(t, pool, id(2), "m", vec(2, 0), at.Add(1), false) // the second pick
+	hold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold.Rollback(ctx) }()
+	if _, err := hold.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = $1 FOR UPDATE`, id(0)); err != nil {
+		t.Fatal(err)
+	}
+	swap, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	pp := &heldBackPool{Pool: pool, at: `SAVEPOINT block_`, before: func() {
+		go func() {
+			_, err := swap.Exec(ctx, embedmigration.RoundHoldSQL)
+			got <- err
+		}()
+		awaitRoundWaiter(t, pool)
+	}}
+	n, deferred, err := guard.RunGuardBatchDeferring(ctx, pp, set, 1, guard.SearchDefaultForTest)
+	if err != nil || n != 0 || deferred != 2 {
+		t.Errorf("a run whose one block was deferred, beside a swap that waits = %d processed, %d deferred, %v; want 0 and 2: the deferred one and the one of the second pick", n, deferred, err)
+	}
+	if err := <-got; err != nil {
+		t.Errorf("the swap's wait = %v", err)
+	}
+	_ = swap.Rollback(ctx)
+}
+
+// awaitRoundWaiter waits until a swap waits for the round lock.
+func awaitRoundWaiter(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		waited, err := embedmigration.RoundWaitedFor(context.Background(), pool)
+		if err != nil || time.Now().After(deadline) {
+			t.Errorf("no swap waits for the round lock (%v)", err)
+			return
+		}
+		if waited {
+			return
+		}
 	}
 }

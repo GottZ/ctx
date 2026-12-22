@@ -24,9 +24,10 @@ import (
 // It sees LOCK TABLE, CREATE INDEX, ALTER, DROP and TRUNCATE TABLE, CREATE and
 // DROP of a trigger, a policy or a rule, and the REFERENCES of a foreign key,
 // as statements and as strings EXECUTE runs. A table the file creates is
-// nobody else's and counts for nothing. A string that names such a statement
-// on context_blocks without running it there (a constant a later EXECUTE runs)
-// counts as the lock, but not as the one that comes first.
+// nobody else's and counts for nothing. A statement on context_blocks that may
+// not run where it stands counts as the lock, but not as the one that comes
+// first: one inside an IF or a loop, and a string that only names it (a
+// constant a later EXECUTE runs).
 //
 // Named limits: DROP INDEX, ALTER INDEX and REINDEX name no table, and a
 // statement built from a variable names nothing at all; both pass.
@@ -36,13 +37,15 @@ import (
 const lockOrderSince = 117
 
 // A table in the text joinTokens builds: a schema, then the name.
-const sqlTable = `(?:only )?(?:_?public \. )?_?([a-z_][a-z0-9_$]*)`
+const (
+	sqlTable  = `(?:only )?(?:_?public \. )?_?([a-z_][a-z0-9_$]*)`
+	sqlTables = `((?:only )?(?:_?public \. )?[a-z_][a-z0-9_$]*(?: \* )?(?: , (?:only )?(?:_?public \. )?[a-z_][a-z0-9_$]*(?: \* )?)*)`
+)
 
 var (
 	// strongLocks take the table they capture in SHARE mode or a stronger one.
 	strongLocks = []*regexp.Regexp{
-		regexp.MustCompile(`lock (?:table )?` + sqlTable + ` (?:, .* )?in (?:share|share row exclusive|exclusive|access exclusive) mode`),
-		regexp.MustCompile(`lock (?:table )?` + sqlTable + ` ?(?:$|,)`),
+		regexp.MustCompile(`lock (?:table )?` + sqlTables + `(?: in (?:share|share row exclusive|exclusive|access exclusive) mode| nowait| '|$)`),
 		regexp.MustCompile(`create (?:unique )?index [^;]*?on ` + sqlTable),
 		regexp.MustCompile(`alter table (?:if exists )?` + sqlTable),
 		regexp.MustCompile(`drop table (?:if exists )?` + sqlTable),
@@ -52,11 +55,19 @@ var (
 		regexp.MustCompile(`drop (?:trigger|policy|rule) (?:if exists )?_?[a-z_][a-z0-9_$]* on ` + sqlTable),
 		regexp.MustCompile(`references ` + sqlTable),
 	}
+	oneTable     = regexp.MustCompile(`(?:^|, )` + sqlTable)
 	createdTable = regexp.MustCompile(`create (?:temp |temporary |unlogged )*table (?:if not exists )?` + sqlTable)
 	// runsHere is what stands before a statement that runs where it is
 	// written: the start of the file's or a body's statement, a branch or a
 	// loop of a body, or EXECUTE, also of a format().
 	runsHere = regexp.MustCompile(`(?:^|begin |then |else |loop |execute (?:format \( )?)(?:' )*$`)
+)
+
+// blockOpens and blockEnds count the IF and LOOP blocks a statement opens and
+// closes.
+var (
+	blockOpens = regexp.MustCompile(`(?:^|begin |then |else |loop |' )if |(?:^|[^d] )loop(?: |$)`)
+	blockEnds  = regexp.MustCompile(`(?:^|' )end (?:if|loop)`)
 )
 
 // tableLock is a table a statement takes in SHARE mode or a stronger one, at
@@ -71,8 +82,11 @@ func tableLocks(stmt string) []tableLock {
 	var locks []tableLock
 	for _, re := range strongLocks {
 		for _, m := range re.FindAllStringSubmatchIndex(stmt, -1) {
-			locks = append(locks, tableLock{at: m[2], table: stmt[m[2]:m[3]],
-				here: runsHere.MatchString(stmt[:m[0]]) || strings.HasPrefix(stmt[m[0]:], "references")})
+			here := runsHere.MatchString(stmt[:m[0]]) || strings.HasPrefix(stmt[m[0]:], "references")
+			// LOCK names a list, the others one table.
+			for i, t := range oneTable.FindAllStringSubmatch(stmt[m[2]:m[3]], -1) {
+				locks = append(locks, tableLock{at: m[2] + i, table: t[1], here: here})
+			}
 		}
 	}
 	slices.SortFunc(locks, func(a, b tableLock) int { return a.at - b.at })
@@ -88,8 +102,10 @@ func checkLockOrder(src string) error {
 	flattenStatements(lexSQL(src), 0, false, &flat)
 	var created []string
 	first, takesBlocks, blocksFirst := "", false, false
+	depth := 0 // of IF and LOOP blocks: what stands in one may not run
 	for _, s := range splitStatements(flat) {
 		stmt := strings.TrimSpace(joinTokens(s))
+		depth = max(0, depth+len(blockOpens.FindAllString(stmt, -1))-len(blockEnds.FindAllString(stmt, -1)))
 		for _, m := range createdTable.FindAllStringSubmatch(stmt, -1) {
 			created = append(created, m[1])
 		}
@@ -97,7 +113,7 @@ func checkLockOrder(src string) error {
 			switch {
 			case l.table == blocksTable:
 				takesBlocks = true
-				blocksFirst = blocksFirst || l.here && first == ""
+				blocksFirst = blocksFirst || l.here && depth == 0 && first == ""
 			case l.here && first == "" && !slices.Contains(created, l.table):
 				first = l.table
 			}
@@ -155,9 +171,17 @@ func TestLockOrderCheckDecidesTheForms(t *testing.T) {
 		{"the index in a constant a later EXECUTE runs", `DO $$ DECLARE c_ddl CONSTANT TEXT := 'CREATE INDEX i ON context_blocks (id)';
 			BEGIN TRUNCATE context_embed_models; EXECUTE c_ddl; END $$;`, "context_embed_models"},
 		{"a foreign key onto the blocks", `ALTER TABLE context_dream_links ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES context_blocks(id);`, "context_dream_links"},
+		{"two tables in one LOCK, the blocks last", `LOCK TABLE context_embed_models, context_blocks IN ACCESS EXCLUSIVE MODE;`, "context_embed_models"},
+		{"the blocks in a branch that may not run", `DO $$ BEGIN IF small THEN PERFORM 1; CREATE INDEX i ON context_blocks (id); END IF;
+			ALTER TABLE context_embed_models ADD COLUMN x int; ALTER TABLE context_blocks ADD COLUMN x int; END $$;`, "context_embed_models"},
+		{"the blocks in a loop that may not run", `DO $$ BEGIN FOR r IN SELECT 1 LOOP EXECUTE 'CREATE INDEX i ON context_blocks (id)'; END LOOP;
+			ALTER TABLE context_embed_models ADD COLUMN x int; END $$; ` + index, "context_embed_models"},
 		{"a trigger dropped elsewhere first", `DROP TRIGGER IF EXISTS t ON context_backends; ` + index, "context_backends"},
 
 		{"the blocks first", `LOCK TABLE context_blocks IN SHARE MODE; ALTER TABLE context_embed_models ADD COLUMN x int; ` + index, ""},
+		{"two tables in one LOCK, the blocks first", `LOCK TABLE ONLY context_blocks, context_embed_models IN SHARE MODE; ` + index, ""},
+		{"the blocks first, after a branch", `DO $$ BEGIN IF small THEN PERFORM 1; END IF; LOCK TABLE context_blocks IN SHARE MODE;
+			ALTER TABLE context_embed_models ADD COLUMN x int; END $$; ` + index, ""},
 		{"the blocks first, by the index itself", index + ` ALTER TABLE context_embed_models ADD COLUMN x int;`, ""},
 		{"another table alone", `ALTER TABLE context_embed_models ADD COLUMN x int;`, ""},
 		{"a weak lock on another table", `LOCK TABLE context_backends IN ROW EXCLUSIVE MODE; ` + index, ""},

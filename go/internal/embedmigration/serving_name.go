@@ -92,13 +92,12 @@ var (
 	// anchor of a confirmed one before its cleanup.
 	ErrNameServingMigrationColumns = errors.New("embedmigration: serving: the columns of a re-embed migration hold vectors — " +
 		"a model is named this way only while embedding_next and embedding_old hold none")
-	// ErrNameServingTenantVectors refuses vectors of another model that an
-	// enabled embed row of a tenant wrote into its tenant's scopes, without
-	// the operator's statement that they may stay. They are the tenant's by
-	// right, before the naming and after it (store.checkServingSpace), but
+	// ErrNameServingTenantVectors refuses vectors of another label that a
+	// tenant's own embed row wrote (tenantLabels), without the operator's
+	// statement that they may stay. They are the tenant's by right, before the naming and after it (store.checkServingSpace), but
 	// the guard stops checking their blocks once the model serves (issue
 	// #706).
-	ErrNameServingTenantVectors = errors.New("embedmigration: serving: enabled tenant embed rows wrote vectors of another model into their tenant's scopes — " +
+	ErrNameServingTenantVectors = errors.New("embedmigration: serving: tenants' own embed rows wrote vectors of another model into their tenant's scopes — " +
 		"once the model serves the guard compares only its vectors, and the tenant's blocks wait unchecked (guard-stats, pending_other_model) until a vector of the model replaces theirs; " +
 		"have the tenant's row moved to the model, or name it with confirm_tenant_embed_rows")
 	// ErrNameServingWritesHeld: a transaction that writes context_blocks or
@@ -312,7 +311,7 @@ func noMigrationNamesAnother(ctx context.Context, q Querier, model string) error
 type storedSpace struct {
 	// own counts the vectors in the serving column labelled with the model;
 	// tenants those of another label that an embed row of the block's own
-	// tenant writes (tenantLabels), per scope and label in order; other the
+	// tenant writes there (tenantLabels), per scope and label in order; other the
 	// vectors of each other label; unlabelled the vectors without one.
 	own        int64
 	tenants    []TenantVectors
@@ -496,7 +495,7 @@ func (s storedSpace) wayOfAnother(model string) string {
 				"(ctx admin embed-migration create --from %s --to %s --backend <row>), whose confirm names %q (docs/operations.md, migration 202)", other, model, other, model, model)
 		}
 	}
-	return "no command names a serving model over vectors of more than one label (but those an enabled embed row of the block's own tenant writes), " +
+	return "no command names a serving model over vectors of more than one label (but those a tenant's own embed row writes), " +
 		"or over a vector whose model is not recorded, and a re-embed migration " +
 		"refuses a column whose live blocks hold vectors of two registered models; a live block is embedded again by the embed rows when its title or " +
 		"content changes, an archived one keeps its vector until a purge removes the block (docs/operations.md, \"A new installation names its serving model\")"

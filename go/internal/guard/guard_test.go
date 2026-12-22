@@ -75,7 +75,7 @@ func expectPendingFetch(mock pgxmock.PgxPoolIface, ids ...string) {
 func expectBatchBind(mock pgxmock.PgxPoolIface) {
 	mock.ExpectQuery(`^` + regexp.QuoteMeta(embedmigration.RoundTrySQL) + `$`).
 		WillReturnRows(mock.NewRows([]string{"pg_try_advisory_xact_lock_shared"}).AddRow(true))
-	mock.ExpectExec(`^` + regexp.QuoteMeta(guardBindLockSQL) + `$`).
+	mock.ExpectExec(`^` + regexp.QuoteMeta(guardBindLockSQL+` NOWAIT`) + `$`).
 		WillReturnResult(pgxmock.NewResult("LOCK TABLE", 0))
 	expectServingBind(mock)
 }

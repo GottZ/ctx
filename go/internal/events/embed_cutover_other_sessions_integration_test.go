@@ -7,13 +7,16 @@
 //     checks its blocks; a confirm and a rollback waited for it on the table
 //     and ended at their 5 s lock timeout. They wait on the round lock now,
 //     and the batch ends with the block in hand (#706, point 1);
+//
 //   - the answer to a lock timeout names who holds the lock (#706, point 2);
+//
 //   - a settings or type write that read "no model" and commits after the
 //     first confirm left a row bound to no model (#651, point 10);
+//
 //   - a cosine in the environment of another instance, and an instance of an
 //     older release, went unseen (#651, points 5 and 7).
 //
-//	go test -tags=integration ./internal/events/ -run 'TestSwapBesideAGuardBatch|TestSwapNames|TestFirstConfirmStamps|TestStampingWrites|TestSwapSees' -count=1 -v
+//     go test -tags=integration ./internal/events/ -run 'TestSwapBesideAGuardBatch|TestSwapNames|TestFirstConfirmStamps|TestStampingWrites|TestSwapSees' -count=1 -v
 package events
 
 import (
@@ -241,9 +244,10 @@ func TestSwapNamesTheHolderOfALock(t *testing.T) {
 	}
 }
 
-// A settings write and a type write that read "no model" before the first
-// confirm: the confirm waits for them and stamps their rows with the model it
-// leaves, so they count for it again after a rollback.
+// A settings write that read "no model" before the first confirm: the confirm
+// waits for it and stamps its row with the model it leaves, so the row counts
+// for it again after a rollback. The type writes hold the same gate
+// (TestStampingWritesWaitForTheSwap).
 func TestFirstConfirmStampsAWriteInFlight(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -411,9 +415,16 @@ func TestSwapSeesTheOtherInstances(t *testing.T) {
 	envA()
 	envB()
 
-	// An older release names no session; its listener gives it away.
+	// An older release names no session; its listener gives it away. The
+	// confirm refuses before it asks an endpoint anything.
 	old := otherSession(t, pool, "", listens)
 	refused(ErrConfirmOlderInstance, "a ctxd of an older release (pid ", ", connected since ")
+	if _, err := ConfirmEmbedMigration(ctx, pool, bpool(), migID, WithEndpointProbes(func(context.Context) ([]*embedmigration.EndpointProbe, error) {
+		t.Error("the confirm probed the endpoints beside an older ctxd, want the refusal first")
+		return nil, nil
+	})); !errors.Is(err, ErrConfirmOlderInstance) {
+		t.Errorf("confirm with probes = %v, want %v", err, ErrConfirmOlderInstance)
+	}
 	old()
 
 	// One that connects between the preflight and the swap is seen as well.
@@ -425,7 +436,7 @@ func TestSwapSeesTheOtherInstances(t *testing.T) {
 
 	// Another instance of this release without such a value, and a client that
 	// listens by hand, are no reason.
-	otherSession(t, pool, "ctxd BBBB2222 v209", listens)
+	otherSession(t, pool, "ctxd BBBB2222 v209 env=", listens)
 	otherSession(t, pool, "psql", `LISTEN ctx_block_write`)
 	if _, err := ConfirmEmbedMigration(ctx, pool, bpool(), migID); err != nil {
 		t.Fatalf("confirm beside an instance of this release: %v", err)

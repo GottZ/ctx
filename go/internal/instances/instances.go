@@ -57,19 +57,17 @@ func NameSessions(schema int, cosineEnv []string) {
 // idLen is the length of the id in a name.
 const idLen = 8
 
-// sessionName is "ctxd <id> v<schema>", with "env=" and the variables of
-// cosineEnv without their CTX_ prefix when there are any, then what the
-// operator named the sessions, as far as it fits. A list of variables that is
-// cut short still says that there are some.
+// sessionName is "ctxd <id> v<schema> env=<variables>": those of cosineEnv
+// without their CTX_ prefix, nothing after the "=" when there are none. Then
+// comes what the operator named the sessions, as far as it fits: behind the
+// "env=" that is always there, no text of the operator's reads as one. A list
+// of variables that is cut short still says that there are some.
 func sessionName(id string, schema int, cosineEnv []string, operator string) string {
-	name := fmt.Sprintf("ctxd %s v%d", id, schema)
-	if len(cosineEnv) > 0 {
-		short := make([]string, len(cosineEnv))
-		for i, v := range cosineEnv {
-			short[i] = strings.TrimPrefix(v, "CTX_")
-		}
-		name += " env=" + strings.Join(short, ",")
+	short := make([]string, len(cosineEnv))
+	for i, v := range cosineEnv {
+		short[i] = strings.TrimPrefix(v, "CTX_")
 	}
+	name := fmt.Sprintf("ctxd %s v%d env=%s", id, schema, strings.Join(short, ","))
 	if operator != "" {
 		name += " " + operator
 	}
@@ -145,15 +143,14 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 // false for any other name.
 func parse(name string) (id string, env []string, ok bool) {
 	f := strings.Split(name, " ")
-	if len(f) < 3 || f[0] != "ctxd" || len(f[1]) != idLen || !strings.HasPrefix(f[2], "v") {
+	if len(f) < 4 || f[0] != "ctxd" || len(f[1]) != idLen || !strings.HasPrefix(f[2], "v") {
 		return "", nil, false
 	}
-	if len(f) > 3 {
-		if list, has := strings.CutPrefix(f[3], "env="); has {
-			for _, v := range strings.Split(list, ",") {
-				env = append(env, "CTX_"+v)
-			}
+	list, ok := strings.CutPrefix(f[3], "env=")
+	if ok && list != "" {
+		for _, v := range strings.Split(list, ",") {
+			env = append(env, "CTX_"+v)
 		}
 	}
-	return f[1], env, true
+	return f[1], env, ok
 }

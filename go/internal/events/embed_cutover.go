@@ -74,7 +74,7 @@ func holdEmbedArmRounds(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, embedmigration.RoundHoldSQL); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == sqlstateLockNotAvailable {
-			return fmt.Errorf("%w (waited %s)", ErrCutoverArmsBusy, cutoverArmsWait)
+			return fmt.Errorf("%w (waited %s): %w", ErrCutoverArmsBusy, cutoverArmsWait, embedmigration.RoundLockWait(err))
 		}
 		return fmt.Errorf("embed-cutover: hold the embed arms' rounds: %w", err)
 	}

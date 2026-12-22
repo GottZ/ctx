@@ -1484,8 +1484,9 @@ block types and writes its audit rows, so a file that alters one of those tables
 index on `context_blocks` afterwards deadlocks with it (40P01, run with `context_embed_models`: the
 batch was the one ended). `LOCK TABLE context_blocks IN SHARE MODE` as the file's first statement is
 enough. `TestMigrationsTakeContextBlocksFirst` (`go/migrations/lock_order_test.go`) refuses a file
-from 117 on that breaks the rule; it does not see `DROP INDEX`, `ALTER INDEX` and `REINDEX`, which
-name no table, nor a statement built from a variable. Decide the size with
+from 117 on that breaks the rule. A lock on `context_blocks` inside an `IF` or a loop does not count
+as the first one, since it may not be taken. The test does not see `DROP INDEX`, `ALTER INDEX` and
+`REINDEX`, which name no table, nor a statement built from a variable. Decide the size with
 `ctx_migration_rows(<table>::regclass, <threshold>)` (migration 191), not with
 `pg_class.reltuples`, the live-row counter or the file size: each can trail the table — the
 estimate of the last `ANALYZE` a table that grew since, a `VACUUM`'s extrapolation all three

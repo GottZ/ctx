@@ -347,6 +347,10 @@ type Scheduler struct {
 	// the stretch is logged once, when the batch runs (runGuard).
 	guardDemandTurns int64
 	guardDemandSince time.Time
+	// guardHeldSince is when the first of the guard's turns in a row was held
+	// back (guard.ErrHeldBack), zero after a batch that ran. Only the loop
+	// that runs the guard reads and writes it.
+	guardHeldSince time.Time
 	// verdictInterval overrides guardVerdictInterval for the gate suite
 	// (verdictEvery); 0 in production.
 	verdictInterval time.Duration
@@ -2054,10 +2058,12 @@ func (s *Scheduler) guardTick(ctx context.Context) time.Duration {
 	return guardInterval
 }
 
-// runGuard executes a guard batch unless interactive demand stands or a swap
-// or a naming of the serving model holds the batches back (guard.ErrHeldBack);
-// it reports false when it was turned away (guardTick looks again soon).
-// A stretch of such turns is logged once, at info, when the batch runs.
+// runGuard executes a guard batch unless interactive demand stands or a swap,
+// a naming of the serving model or an index build on context_blocks holds the
+// batches back (guard.ErrHeldBack); it reports false when it was turned away
+// (guardTick looks again soon). A stretch of turns away by demand is logged
+// once, at info, when the batch runs; one of turns held back at its start and
+// at its end.
 func (s *Scheduler) runGuard(ctx context.Context) (ran bool) {
 	defer guardPanic("guard")
 
@@ -2084,7 +2090,10 @@ func (s *Scheduler) runGuard(ctx context.Context) (ran bool) {
 	// Stamp the actual-run marker PAST the demand defer (MW12/§4.5): a deferred
 	// tick does NOT advance it, so the status surface shows the real gap.
 	before := s.lastGuardNs.Swap(time.Now().UnixNano())
-	slog.Info("scheduler: running guard batch")
+	heldSince := s.guardHeldSince
+	if heldSince.IsZero() {
+		slog.Info("scheduler: running guard batch")
+	}
 
 	// WF T7: the batch consumes the BASE registry snapshot (the guard is ONE
 	// global run today — the per-tenant loop with SnapshotForTenant is T12,
@@ -2097,12 +2106,19 @@ func (s *Scheduler) runGuard(ctx context.Context) (ran bool) {
 	search := s.cfg.Snapshot().GuardSearch() //nolint:forbidigo // MT 06 background: the guard batch is ONE process-wide run over every tenant's blocks; how it searches is global-only (#381).
 	processed, deferred, err := guard.RunGuardBatchDeferring(ctx, s.pool, s.blocktypes.Snapshot(), guardBatchLimit, search)
 	if errors.Is(err, guard.ErrHeldBack) {
-		// A swap or a naming runs, for seconds (issue #706): the guard stays
-		// pending and looks again as after interactive demand, and like that
-		// turn it leaves the marker where it was.
+		// Issue #706: the guard stays pending and looks again as after
+		// interactive demand, and like that turn it leaves the marker where
+		// it was.
 		s.lastGuardNs.Store(before)
-		slog.Info("scheduler: guard batch held back by a swap of a re-embed migration or a naming of the serving model")
+		if heldSince.IsZero() {
+			s.guardHeldSince = time.Now()
+			slog.Info("scheduler: guard batch held back, tried again soon", "reason", err, "every", guardYieldWait)
+		}
 		return false
+	}
+	if !heldSince.IsZero() {
+		s.guardHeldSince = time.Time{}
+		slog.Info("scheduler: guard batch runs again after it was held back", "since", heldSince)
 	}
 	if err != nil {
 		if ctx.Err() != nil {

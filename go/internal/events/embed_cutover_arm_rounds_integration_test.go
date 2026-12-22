@@ -17,6 +17,7 @@ package events
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,6 +204,42 @@ func TestSwapWaitsForTheEmbedArmRounds(t *testing.T) {
 		}
 		if columnExistsT(t, pool, "embedding_old") {
 			t.Error("embedding_old exists after the refusal: the swap wrote something")
+		}
+		// The refusal names the round's session, and whom it waits for itself
+		// (issue #706).
+		edit, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = edit.Rollback(ctx) }()
+		if _, err := edit.Exec(ctx, `SET LOCAL application_name = 'an open edit'; UPDATE context_blocks SET tags = tags WHERE title = 'held'`); err != nil {
+			t.Fatal(err)
+		}
+		stuck, held := make(chan struct{}), make(chan func(), 1)
+		go func() { // the round takes its lock and then waits for the edit's row
+			defer close(stuck)
+			round, err := pool.Begin(ctx)
+			if err != nil {
+				held <- func() {}
+				return
+			}
+			_, _ = round.Exec(ctx, testArmRoundShared)
+			held <- func() { _ = round.Rollback(ctx) }
+			_, _ = round.Exec(ctx, `SELECT 1 FROM context_blocks WHERE title = 'held' FOR UPDATE`)
+		}()
+		endRound := <-held
+		waitForStatementWaiting(t, pool, "SELECT 1 FROM context_blocks WHERE title = %")
+		_, err = ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+		_ = edit.Rollback(ctx)
+		<-stuck
+		endRound()
+		if !errors.Is(err, ErrCutoverArmsBusy) {
+			t.Fatalf("confirm behind a round that waits itself: %v; want ErrCutoverArmsBusy", err)
+		}
+		for _, want := range []string{"the round lock is held by pid ", " with ShareLock", ", itself waiting for pid ", `("an open edit")`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusal %v lacks %q", err, want)
+			}
 		}
 		// The round gone, the same confirm goes through.
 		if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); err != nil {

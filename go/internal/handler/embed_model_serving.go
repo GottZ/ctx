@@ -202,8 +202,6 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 		switch {
 		case errors.Is(err, embedmigration.ErrServingModelNotRegistered):
 			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": err.Error()})
-		case errors.Is(err, events.ErrCutoverArmsBusy):
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": errNameServingArmsBusy.Error()})
 		case errors.Is(err, embedmigration.ErrNameServingNotCalibrated),
 			errors.Is(err, embedmigration.ErrNameServingOtherNamed),
 			errors.Is(err, embedmigration.ErrNameServingMigrationActive),
@@ -211,6 +209,7 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 			errors.Is(err, embedmigration.ErrNameServingVectorsOfAnother),
 			errors.Is(err, embedmigration.ErrNameServingMigrationColumns),
 			errors.Is(err, embedmigration.ErrNameServingTenantVectors),
+			errors.Is(err, errNameServingArmsBusy),
 			errors.Is(err, errNameServingCosineEnv),
 			errors.Is(err, errNameServingOlderInstance),
 			errors.Is(err, errNameServingRowsOff),
@@ -251,7 +250,7 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 // wait leave time for one to start.
 func holdForNaming(ctx context.Context, tx pgx.Tx) error {
 	if err := events.HoldEmbedArmRounds(ctx, tx); err != nil {
-		return err
+		return namingArmsBusy(err)
 	}
 	if err := embedmigration.HoldStamps(ctx, tx); err != nil {
 		return err
@@ -260,6 +259,16 @@ func holdForNaming(ctx context.Context, tx pgx.Tx) error {
 		return fmt.Errorf("embed serving: lock context_backends: %w", embedmigration.LockWait("context_backends", embedmigration.ModeShareRowExclusive, err))
 	}
 	return servingInstancesFit(ctx, tx)
+}
+
+// namingArmsBusy puts events.ErrCutoverArmsBusy into the naming's words and
+// keeps the lock wait in it, by which the answer names the holder.
+func namingArmsBusy(err error) error {
+	var wait *embedmigration.LockWaitError
+	if errors.Is(err, events.ErrCutoverArmsBusy) && errors.As(err, &wait) {
+		return fmt.Errorf("%w: %w", errNameServingArmsBusy, wait)
+	}
+	return err
 }
 
 // servingInstancesFit refuses a naming while a value of a cosine-scale key

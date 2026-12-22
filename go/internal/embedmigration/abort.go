@@ -257,9 +257,8 @@ func clearSlice(ctx context.Context, db pgxdb.Beginner, id string, labels []stri
 // two parallel lists: the models the enabled embed rows of a tenant write its
 // blocks' vectors under — such rows are never held to the column's model —,
 // and the labels a proof on one of its rows, enabled or not, measured to be
-// from_model. A tenant's row embeds the blocks of every scope its tenant owns
-// (the backfill's pick is bounded by them, events.backfillStep), so each label
-// counts for all of them, not for the row's scope alone.
+// from_model; each in every scope whose blocks a row at that place writes
+// (ScopesWrittenFrom).
 func (l spaceLabels) tenantLabels(ctx context.Context, q Querier) (scopes, labels []string, err error) {
 	own := l.proven
 	for i := range l.rows {
@@ -284,35 +283,47 @@ func (l spaceLabels) tenantLabels(ctx context.Context, q Querier) (scopes, label
 	if len(own) == 0 {
 		return scopes, labels, nil
 	}
-	siblings, err := tenantScopesOf(ctx, q, slices.Collect(maps.Keys(own)))
+	written, err := ScopesWrittenFrom(ctx, q, slices.Collect(maps.Keys(own)))
 	if err != nil {
 		return nil, nil, err
 	}
 	for scope, set := range own {
 		for label := range set {
-			for _, sib := range siblings[scope] {
-				scopes, labels = append(scopes, sib), append(labels, label)
+			for _, s := range written[scope] {
+				scopes, labels = append(scopes, s), append(labels, label)
 			}
 		}
 	}
 	return scopes, labels, nil
 }
 
-// tenantScopesOf is, for each of scopes, every scope its tenant owns; a scope
-// no tenant owns stands for itself.
-func tenantScopesOf(ctx context.Context, q Querier, scopes []string) (map[string][]string, error) {
-	rows, err := q.Query(ctx, `SELECT s.scope, COALESCE(array_agg(b.scope::text) FILTER (WHERE b.scope IS NOT NULL), ARRAY[s.scope])
+// defaultTenantID is store.DefaultTenantID, which this package cannot import;
+// events.TestBackgroundTenantRuleIsTheScopeOwnerRule holds the rule below
+// against the scheduler, the default tenant's case included.
+const defaultTenantID = "00000000-0000-0000-0000-0000000d3fa0"
+
+// ScopesWrittenFrom is, for each of scopes, the scopes whose blocks an embed
+// row homed there writes the vectors of. The backfill of a request picks the
+// chain by the block's own scope (handler.backfillPending), so a row writes
+// the blocks of its scope. The background arms run once per tenant and pick
+// the chain by one scope of it, its first in scope order, for the blocks of
+// every scope it owns (events.backgroundTenantFor): a row homed there writes
+// them all. The default tenant's background runs under _global and reaches no
+// row of a tenant scope.
+func ScopesWrittenFrom(ctx context.Context, q Querier, scopes []string) (map[string][]string, error) {
+	rows, err := q.Query(ctx, `SELECT s.scope, COALESCE(array_agg(o.scope::text ORDER BY o.scope) FILTER (WHERE o.scope IS NOT NULL), ARRAY[s.scope])
 		  FROM unnest($1::text[]) AS s(scope)
-		  LEFT JOIN context_tenant_scopes a ON a.scope = s.scope
-		  LEFT JOIN context_tenant_scopes b ON b.tenant_id = a.tenant_id
-		 GROUP BY s.scope`, scopes)
+		  LEFT JOIN context_tenant_scopes a ON a.scope = s.scope AND a.tenant_id <> $2::uuid
+		       AND a.scope = (SELECT min(f.scope) FROM context_tenant_scopes f WHERE f.tenant_id = a.tenant_id)
+		  LEFT JOIN context_tenant_scopes o ON o.tenant_id = a.tenant_id
+		 GROUP BY s.scope`, scopes, defaultTenantID)
 	if err != nil {
 		return nil, fmt.Errorf("embedmigration: read the scopes of the tenants: %w", err)
 	}
 	out := map[string][]string{}
 	var scope string
-	var owned []string
-	if _, err := pgx.ForEachRow(rows, []any{&scope, &owned}, func() error { out[scope] = slices.Clone(owned); return nil }); err != nil {
+	var written []string
+	if _, err := pgx.ForEachRow(rows, []any{&scope, &written}, func() error { out[scope] = slices.Clone(written); return nil }); err != nil {
 		return nil, fmt.Errorf("embedmigration: read the scopes of the tenants: %w", err)
 	}
 	return out, nil

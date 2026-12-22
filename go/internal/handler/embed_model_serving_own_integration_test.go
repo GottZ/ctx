@@ -696,26 +696,6 @@ func TestEmbedMigrationServingOwnVectorsHoldAgainstConcurrentWrites(t *testing.T
 		}
 	})
 
-	t.Run("a naming waits for a guard batch past its lock timeout", func(t *testing.T) {
-		pool, h, _ := servNearStore(t)
-		pp := servPause(t, pool, "SAVEPOINT ")
-		batch := servBatchAsync(t, pool, pp)
-		servAwaitPaused(t, pp, batch)
-		res := servAsync(t, h, servModel)
-		select {
-		case rec := <-res:
-			t.Fatalf("naming beside a guard batch that holds its locks for 6 s = %d %s, want it to wait", rec.Code, rec.Body.String())
-		case <-time.After(6 * time.Second): // past the 5 s of the table locks
-		}
-		pp.resume()
-		if err := <-batch; err != nil {
-			t.Fatalf("the batch = %v", err)
-		}
-		if rec := <-res; rec.Code != http.StatusOK || servPointer(t, pool) != servModel {
-			t.Errorf("naming after the batch = %d %s, want 200", rec.Code, rec.Body.String())
-		}
-	})
-
 	t.Run("a guard batch that starts during the naming is held back, and the next one decides with the model's calibration", func(t *testing.T) {
 		pool, h, near := servNearStore(t)
 		held, release := servHold(t)
@@ -742,10 +722,11 @@ func TestEmbedMigrationServingOwnVectorsHoldAgainstConcurrentWrites(t *testing.T
 		}
 	})
 
-	t.Run("a guard batch waits for a pointer moved under SHARE without the round lock", func(t *testing.T) {
-		// The bind lock by itself (guard.guardBindLockSQL): whoever moves the
-		// pointer and holds the writes of context_blocks, but not the round
-		// lock, is waited for before the batch reads the pointer.
+	t.Run("a guard batch starts beside nobody who holds the writes without the round lock", func(t *testing.T) {
+		// The bind lock by itself (guard.guardBindLockSQL): beside somebody
+		// who moves the pointer and holds the writes of context_blocks, but
+		// not the round lock, a batch neither decides with the pointer of
+		// before nor stands in line with the round lock in hand.
 		pool, _, near := servNearStore(t)
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -758,65 +739,24 @@ func TestEmbedMigrationServingOwnVectorsHoldAgainstConcurrentWrites(t *testing.T
 		if err := embedmigration.SwitchServing(ctx, tx, servModel); err != nil {
 			t.Fatal(err)
 		}
-		batch := servBatchAsync(t, pool, pool)
-		servAwaitLockWait(t, pool, "RowExclusiveLock")
+		select {
+		case err := <-servBatchAsync(t, pool, pool):
+			if !errors.Is(err, guard.ErrHeldBack) {
+				t.Errorf("a guard batch beside a holder of the writes = %v, want ErrHeldBack", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("a guard batch waits beside a holder of the writes, want ErrHeldBack at once")
+		}
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-batch; err != nil {
-			t.Fatalf("the batch that waited = %v", err)
-		}
+		servGuardRun(t, pool)
 		for _, id := range near {
 			if s := servGuardOf(t, pool, id); s.archived || s.duplicate != 0.995 {
-				t.Errorf("a block at 0.99 decided by the batch that waited = %+v, want needs_review under the model's 0.995", s)
+				t.Errorf("a block at 0.99 decided after the pointer moved = %+v, want needs_review under the model's 0.995", s)
 			}
 		}
 	})
-
-	// The answer to a lock timeout names who holds the lock, read from the
-	// server after the naming's transaction ended (issue #706).
-	for _, c := range []struct{ name, table, sql, mode string }{
-		{"a writer of a block", "context_blocks", `UPDATE context_blocks SET tags = tags WHERE title = 'own'`, "RowExclusiveLock"},
-		{"a writer of a centroid", "graph_cluster_centroid", `DELETE FROM graph_cluster_centroid`, "RowExclusiveLock"},
-		{"an index build on the centroids", "graph_cluster_centroid", `LOCK TABLE graph_cluster_centroid IN SHARE MODE`, "ShareLock"},
-		{"a backend write", "context_backends", `LOCK TABLE context_backends IN ROW EXCLUSIVE MODE`, "RowExclusiveLock"},
-	} {
-		t.Run(c.name+" that outlasts the lock timeout is named in the answer", func(t *testing.T) {
-			pool, h := servOwnStore(t)
-			cfg := pool.Config().ConnConfig.Copy()
-			cfg.RuntimeParams["application_name"] = "holder of " + c.table
-			conn, err := pgx.ConnectConfig(ctx, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = conn.Close(ctx) }()
-			tx, err := conn.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Exec(ctx, c.sql); err != nil {
-				t.Fatal(err)
-			}
-			rec := servName(t, h, servModel)
-			body := rec.Body.String()
-			if rec.Code != http.StatusInternalServerError || servPointer(t, pool) != "" {
-				t.Fatalf("naming beside %s = %d %s (pointer %q), want 500 and no pointer", c.name, rec.Code, body, servPointer(t, pool))
-			}
-			want := []string{"55P03", c.table + " is held by pid ", strconv.Itoa(int(conn.PgConn().PID())), "holder of " + c.table, "idle in transaction", c.mode, "its transaction "}
-			if c.table != "context_backends" {
-				want = append(want, "the writes were not free within the lock timeout, nothing was written ("+c.table+")")
-			}
-			for _, w := range want {
-				if !strings.Contains(body, w) {
-					t.Errorf("answer %s lacks %q", body, w)
-				}
-			}
-			if err := tx.Rollback(ctx); err != nil {
-				t.Fatal(err)
-			}
-			mustSuccess(t, servName(t, h, servModel))
-		})
-	}
 
 	t.Run("a verdict planned before the naming and written during it writes nothing", func(t *testing.T) {
 		pool, h := servSetup(t)
@@ -864,4 +804,113 @@ func TestEmbedMigrationServingOwnVectorsHoldAgainstConcurrentWrites(t *testing.T
 			t.Errorf("n after the stale verdict = %+v, want needs_review as before", s)
 		}
 	})
+}
+
+// The waits of 5 s and more run side by side, each with a database of its own.
+func TestEmbedMigrationServingLockWaits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+
+	t.Run("a naming waits for a guard batch past its lock timeout", func(t *testing.T) {
+		t.Parallel()
+		pool, h, _ := servNearStore(t)
+		pp := servPause(t, pool, "SAVEPOINT ")
+		batch := servBatchAsync(t, pool, pp)
+		servAwaitPaused(t, pp, batch)
+		res := servAsync(t, h, servModel)
+		select {
+		case rec := <-res:
+			t.Fatalf("naming beside a guard batch that holds its locks for 6 s = %d %s, want it to wait", rec.Code, rec.Body.String())
+		case <-time.After(6 * time.Second): // past the 5 s of the table locks
+		}
+		pp.resume()
+		if err := <-batch; err != nil {
+			t.Fatalf("the batch = %v", err)
+		}
+		if rec := <-res; rec.Code != http.StatusOK || servPointer(t, pool) != servModel {
+			t.Errorf("naming after the batch = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("a request that waits before the naming is named with whom it waits for", func(t *testing.T) {
+		t.Parallel()
+		// A reader does not keep the naming out; a request for the whole table
+		// behind it does, and nobody holds the table in a mode that would.
+		pool, h := servOwnStore(t)
+		reader, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Rollback(ctx) }()
+		if _, err := reader.Exec(ctx, `SET LOCAL application_name = 'a long report'; SELECT count(*) FROM context_blocks`); err != nil {
+			t.Fatal(err)
+		}
+		alter, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = alter.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`)
+		}()
+		servAwaitLockWait(t, pool, "AccessExclusiveLock")
+		rec := servName(t, h, servModel)
+		for _, w := range []string{" — in the queue for context_blocks: pid ", "with AccessExclusiveLock", "itself waiting for pid ", "a long report"} {
+			if !strings.Contains(rec.Body.String(), w) {
+				t.Errorf("answer %s lacks %q", rec.Body.String(), w)
+			}
+		}
+		_ = reader.Rollback(ctx)
+		<-done
+		_ = alter.Rollback(ctx)
+	})
+
+	// The answer to a lock timeout names who holds the lock, read from the
+	// server after the naming's transaction ended (issue #706).
+	for _, c := range []struct{ name, table, sql, mode string }{
+		{"a writer of a block", "context_blocks", `UPDATE context_blocks SET tags = tags WHERE title = 'own'`, "RowExclusiveLock"},
+		{"a writer of a centroid", "graph_cluster_centroid", `DELETE FROM graph_cluster_centroid`, "RowExclusiveLock"},
+		{"an index build on the centroids", "graph_cluster_centroid", `LOCK TABLE graph_cluster_centroid IN SHARE MODE`, "ShareLock"},
+		{"a backend write", "context_backends", `LOCK TABLE context_backends IN ROW EXCLUSIVE MODE`, "RowExclusiveLock"},
+	} {
+		t.Run(c.name+" that outlasts the lock timeout is named in the answer", func(t *testing.T) {
+			t.Parallel()
+			pool, h := servOwnStore(t)
+			cfg := pool.Config().ConnConfig.Copy()
+			cfg.RuntimeParams["application_name"] = "holder of " + c.table
+			conn, err := pgx.ConnectConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close(ctx) }()
+			tx, err := conn.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, c.sql); err != nil {
+				t.Fatal(err)
+			}
+			rec := servName(t, h, servModel)
+			body := rec.Body.String()
+			if rec.Code != http.StatusInternalServerError || servPointer(t, pool) != "" {
+				t.Fatalf("naming beside %s = %d %s (pointer %q), want 500 and no pointer", c.name, rec.Code, body, servPointer(t, pool))
+			}
+			want := []string{"55P03", c.table + " is held by pid ", strconv.Itoa(int(conn.PgConn().PID())), "holder of " + c.table, "idle in transaction", c.mode, "its transaction "}
+			if c.table != "context_backends" {
+				want = append(want, "the writes were not free within the lock timeout, nothing was written ("+c.table+")")
+			}
+			for _, w := range want {
+				if !strings.Contains(body, w) {
+					t.Errorf("answer %s lacks %q", body, w)
+				}
+			}
+			if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			mustSuccess(t, servName(t, h, servModel))
+		})
+	}
 }

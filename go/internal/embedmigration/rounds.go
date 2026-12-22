@@ -22,7 +22,9 @@ import (
 // request that waits makes every later try fail, so new rounds do not starve
 // it, and none starts until it commits or rolls back. A guard batch in flight
 // also looks for a waiting request between two blocks (RoundWaitedFor) and
-// commits early, so it is waited for no longer than one check takes.
+// commits early, so it is waited for no longer than one check takes; and it
+// asks for the table without waiting, so it never holds this lock while it
+// stands behind somebody else (guard.bindBatch).
 //
 // An advisory lock is database-wide: the rounds and batches of every instance
 // are held back. The guard batches of an older release do not take it; a
@@ -96,7 +98,8 @@ func ServingModelForStamp(ctx context.Context, tx pgx.Tx) (string, error) {
 // meanwhile.
 func HoldStamps(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, stampHoldSQL); err != nil {
-		return fmt.Errorf("embedmigration: stamp gate: hold the writes that stamp a type or a setting with the serving model: %w", err)
+		return fmt.Errorf("embedmigration: hold the writes that stamp a type or a setting with the serving model: %w",
+			lockWait(err, "the stamp gate", advisoryLock("ctx:serving_stamp", "context_embed_models"), []string{ModeShare, "ExclusiveLock"}))
 	}
 	return nil
 }
