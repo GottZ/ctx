@@ -604,6 +604,7 @@ chainLoop:
 			return streamOutcome{backend: b, model: model, err: errEmptyAnswer, spent: spent}
 		}
 		opts := e.chatOptions(b, limit)
+		opts.OutputCeiling = e.outputCeiling(budgetLeft, spent)
 		opts.ToolChoiceNone = choiceNone
 
 		// At most two runs on this row: the step, and — when it thought by the
@@ -691,6 +692,7 @@ chainLoop:
 					return streamOutcome{backend: b, model: model, durationMs: dur, err: errEmptyAnswer, spent: spent}
 				}
 				opts.NumPredict = limit
+				opts.OutputCeiling = e.outputCeiling(budgetLeft, spent)
 				opts.ThinkingOff(b.ModelFor("chat"))
 				// Of the cut run the client saw white space at most, and a
 				// tool_call_start the SPA ignores (noAnswer): the rerun may
@@ -984,6 +986,21 @@ func (e *Engine) budgetFor(b backends.Backend, budgetLeft, spent int) (int, bool
 		return 0, false
 	}
 	return e.tokenClamp(b, budgetLeft-spent), true
+}
+
+// outputCeiling is the bound over an output cap the row pins in its
+// extra_body, which replaces budgetFor's limit on the wire (issue #631,
+// llm.Options.OutputCeiling): what the turn's budget has left once a part of
+// it is spent, by the iterations before or by a run cut in the thinking. 0,
+// no bound: nothing of the budget is spent yet, or the call has none (the
+// closing call) — the row's pin then goes out as written, also above
+// cfg.MaxTokens.
+func (e *Engine) outputCeiling(budgetLeft, spent int) int {
+	left := budgetLeft - spent
+	if budgetLeft <= 0 || left >= e.cfg.CompletionBudget {
+		return 0
+	}
+	return left
 }
 
 func (e *Engine) tokenClamp(b backends.Backend, budgetLeft int) int {

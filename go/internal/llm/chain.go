@@ -389,6 +389,7 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
 			if resp != nil {
 				resp.PromptVariant = variant
+				resp.OutputCap = outputCap(opts, &resolved)
 			}
 			if report != nil {
 				report(b.ID, backends.ClassOK, 0)
