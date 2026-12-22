@@ -102,6 +102,7 @@ func seedStepCost(t *testing.T, pool *pgxpool.Pool, from, n int) {
 	// rows per class they cannot return. They carry no vector (a vector per
 	// row would cost 4 kB each), which puts them in the unembedded set as
 	// well; the unembedded branches read no row of these classes either.
+	var inserts []testdb.Statement
 	for g, grp := range []struct {
 		scope, sens string
 		stale       bool
@@ -113,15 +114,13 @@ func seedStepCost(t *testing.T, pool *pgxpool.Pool, from, n int) {
 		{stepCostForeign, "public", true},
 		{stepCostLifted, "public", true},
 	} {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding_stale, created_at, updated_at)
+		inserts = append(inserts, testdb.Statement{SQL: `INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding_stale, created_at, updated_at)
 			 SELECT 'learnings', 'bsc ' || $1 || ' ' || $6::text || i, 'pending row ' || i, $1, $2, $7,
 			        timestamptz '2026-01-01' + make_interval(days => $3::int, secs => i / 1000.0), now()
 			   FROM generate_series($4::int + 1, $5::int) i`,
-			grp.scope, grp.sens, g, from, n, map[bool]string{true: "stale ", false: ""}[grp.stale], grp.stale); err != nil {
-			t.Fatalf("seed %s: %v", grp.scope, err)
-		}
+			Args: []any{grp.scope, grp.sens, g, from, n, map[bool]string{true: "stale ", false: ""}[grp.stale], grp.stale}})
 	}
+	testdb.ExecSideBySide(t, pool, inserts)
 	if _, err := pool.Exec(ctx, `ANALYZE context_blocks`); err != nil {
 		t.Fatalf("analyze: %v", err)
 	}
