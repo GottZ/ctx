@@ -579,6 +579,12 @@ jobs:
 
       - name: Run unit tests
         working-directory: go
+        env:
+          # The per-binary limits of the two forms of this job. go/gates.sh
+          # reads them here by these names to warn about a package that takes
+          # longer under -race than CI allows (race_ci_limits).
+          PKG_TIMEOUT_PUSH: 12m
+          PKG_TIMEOUT_NIGHTLY: 18m
         run: |
           # Coverage + -v only on nightly/dispatch (2026-08-20): atomic
           # coverage instruments every memory access (~10-30% overhead under
@@ -586,10 +592,10 @@ jobs:
           # keeps the observability. Failure output stays visible without -v
           # (go test prints failing tests' logs regardless).
           EXTRA_FLAGS=""
-          PKG_TIMEOUT=12m
+          PKG_TIMEOUT="$PKG_TIMEOUT_PUSH"
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             EXTRA_FLAGS="-v -coverprofile=coverage.out -covermode=atomic"
-            PKG_TIMEOUT=18m
+            PKG_TIMEOUT="$PKG_TIMEOUT_NIGHTLY"
           fi
           go test \
             $EXTRA_FLAGS \
