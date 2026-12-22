@@ -56,14 +56,14 @@ var (
 	ErrFlagChanged = errors.New("forge: the flag changed since it was listed")
 	// ErrResolveDirection: the direction is neither local nor remote — 400.
 	ErrResolveDirection = errors.New("forge: direction must be local or remote")
-	// ErrLocalTruncated: the local version of an issue whose body was
-	// truncated at the cap differs in its body from the version the push
+	// ErrLocalTruncated: the local version of an issue or a comment whose body
+	// was truncated at the cap differs in its body from the version the push
 	// would diff it against (or there is none to diff against) — 409; so does
 	// one that differs in a title or a list the pull cut (cutFieldDiverged).
 	// The push never sends a truncated body: it would flag the mapping again
 	// (the data-loss guard), or, against an unknown base, send every field
 	// but the body and leave the forge's body different without a flag.
-	ErrLocalTruncated = errors.New("forge: a field of the issue is truncated at its cap and differs from the forge's; the push never sends a truncated field — take the remote version")
+	ErrLocalTruncated = errors.New("forge: a field of the issue or comment is truncated at its cap and differs from the forge's; the push never sends a truncated field — take the remote version")
 )
 
 // Resolver serves the resolve surface. It holds the pool and the registry
@@ -177,7 +177,7 @@ func legOf(kind string) string {
 // with the row's base snapshot.
 func projectSide(pol issueTypePolicy, kind string, b *store.Block, baseFields json.RawMessage) ([]byte, string) {
 	if kind == entityKindComment {
-		return CtxCommentBase(b)
+		return ctxCommentBase(b, baseFields)
 	}
 	return pol.ctxIssueBase(b, baseFields)
 }
@@ -188,7 +188,8 @@ func projectSide(pol issueTypePolicy, kind string, b *store.Block, baseFields js
 func localTruncated(meta map[string]any, basis, ctx json.RawMessage) bool {
 	b, ok := parseIssueProjection(basis)
 	c, _ := parseIssueProjection(ctx)
-	return metaBool(meta, "truncated") && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
+	cut := metaBool(meta, store.ForgeTruncated) || bodyIsCut(b)
+	return cut && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
 }
 
 // cellName names the matrix cell of block, base and forge.
@@ -292,7 +293,7 @@ func (r *Resolver) list(ctx context.Context, project store.ProjectRow, after str
 //     flags it again — now with a snapshot, which a second local resolution
 //     diffs against; where it came before, it recorded a newer forge
 //     version as the flag's forge side already, and the base is unknown
-//     here only when the forge's version carries the row's stamp. Refused for an issue whose truncated body differs from the
+//     here only when the forge's version carries the row's stamp. Refused where a truncated body differs from the
 //     basis (ErrLocalTruncated).
 //   - remote: the base becomes the block's own projection, the fetch leg
 //     of the entity is held at the row's forge stamp (store.HoldFetchCursor;
@@ -400,7 +401,7 @@ func (r *Resolver) resolveLocked(ctx context.Context, tx pgx.Tx, project store.P
 	switch direction {
 	case ResolveLocal:
 		w, res.Basis = localBasis(m)
-		if m.EntityKind == entityKindIssue && localTruncated(cur.Metadata, w.BaseFields, ctxFields) {
+		if localTruncated(cur.Metadata, w.BaseFields, ctxFields) {
 			return ErrLocalTruncated
 		}
 		// A hold a push advance marked as pending (its hold write failed,
@@ -451,7 +452,7 @@ func localBasis(m store.FlaggedSyncMap) (store.SyncMapResolution, string) {
 // openGate is the local resolution of a gated row (ResolveConflict).
 func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.ProjectRow, cur *store.Block, m store.FlaggedSyncMap,
 	ctxFields json.RawMessage, ctxH string, stamp store.AuditStamp, res *ResolveResult) error {
-	if m.EntityKind == entityKindIssue && localTruncated(cur.Metadata, m.BaseFields, ctxFields) {
+	if localTruncated(cur.Metadata, m.BaseFields, ctxFields) {
 		return ErrLocalTruncated
 	}
 	opened, err := store.OpenPullGate(ctx, tx, m.BlockID)

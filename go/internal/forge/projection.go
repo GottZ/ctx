@@ -63,13 +63,31 @@ type issueProjection struct {
 	// very names the block holds would otherwise change nothing and leave no
 	// note, and the next local label would be pushed over the forge's list.
 	Cut []string `json:"truncated_fields,omitempty"`
+	// BodyCut says of a body that fills the cap whether it is the start of a
+	// longer one; a shorter one is whole, and there it is absent (bodyCut). It
+	// stands in the snapshots, not in the hash: a release before it computes
+	// none, and took a base with it for a local change of a comment, which it
+	// pushed — the cut text over the whole one. That release writes the
+	// snapshots of what it pulls without it, so none stands beside another body
+	// than the one it was said of; that a body grew behind the same start such a
+	// release does not see.
+	BodyCut *bool `json:"body_cut,omitempty"`
 }
 
-// commentProjection is the ordered canonical shape hashed for a comment ({body}).
-// A struct (mirroring issueProjection) so the base-field snapshot the push diff
-// stores (§4.5.2) round-trips byte-identically through json.Unmarshal.
+// bodyCut is issueProjection.BodyCut of body, which is cut or not.
+func bodyCut(body string, cut bool) *bool {
+	if !store.FillsForgeBodyCap(body) {
+		return nil
+	}
+	return &cut
+}
+
+// commentProjection is the ordered canonical shape hashed for a comment: its
+// body, and issueProjection.BodyCut under the same name, so
+// parseIssueProjection reads the snapshot of either.
 type commentProjection struct {
-	Body string `json:"body"`
+	Body    string `json:"body"`
+	BodyCut *bool  `json:"body_cut,omitempty"`
 }
 
 // issueProjectionJSON returns BOTH the canonical bytes and their sha256. The push
@@ -84,13 +102,20 @@ func issueProjectionJSON(p issueProjection) (json.RawMessage, string) {
 		p.Cut = sortedNonNil(p.Cut)
 	}
 	raw, _ := json.Marshal(p)
-	sum := sha256.Sum256(raw)
+	hashed := raw
+	if p.BodyCut != nil {
+		p.BodyCut = nil
+		hashed, _ = json.Marshal(p)
+	}
+	sum := sha256.Sum256(hashed)
 	return raw, hex.EncodeToString(sum[:])
 }
 
-func commentProjectionJSON(body string) (json.RawMessage, string) {
-	raw, _ := json.Marshal(commentProjection{Body: body})
-	sum := sha256.Sum256(raw)
+func commentProjectionJSON(p commentProjection) (json.RawMessage, string) {
+	raw, _ := json.Marshal(p)
+	p.BodyCut = nil
+	hashed, _ := json.Marshal(p)
+	sum := sha256.Sum256(hashed)
 	return raw, hex.EncodeToString(sum[:])
 }
 
@@ -101,7 +126,7 @@ func commentProjectionJSON(body string) (json.RawMessage, string) {
 // base write also persists the canonical projection JSON on the mapping row
 // (context_project_sync_map.metadata.base_fields). These *Base helpers return
 // (fields JSON, hash) together so the writer stores a snapshot whose hash is the
-// base_hash by construction. issueBase/commentBase parse a stored snapshot back.
+// base_hash by construction, the note of a cut body aside (issueProjection.BodyCut). issueBase/commentBase parse a stored snapshot back.
 
 // ForgeIssueBase returns the forge issue's canonical field snapshot + hash (base
 // after a pull) alongside the capped body (+truncated flag), so the caller stores
@@ -111,7 +136,7 @@ func ForgeIssueBase(iss IssueRemote) (fields []byte, hash, cappedBody string, tr
 	cappedBody, truncated = store.CapForgeBody(iss.Body)
 	raw, h := issueProjectionJSON(issueProjection{
 		Title: iss.Title, Body: cappedBody, State: iss.State,
-		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone, Cut: iss.Cut,
+		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone, Cut: iss.Cut, BodyCut: bodyCut(cappedBody, truncated),
 	})
 	return raw, h, cappedBody, truncated
 }
@@ -137,20 +162,23 @@ func ctxIssueBaseWithState(b *store.Block, state string) (fields []byte, hash st
 		Assignees: metaStrings(b.Metadata, "assignees"),
 		Milestone: metaString(b.Metadata, "milestone"),
 		Cut:       metaStrings(b.Metadata, store.ForgeTruncatedFields),
+		BodyCut:   bodyCut(body, metaBool(b.Metadata, store.ForgeTruncated)),
 	})
 }
 
-// withCutOf is b with the fields its base records as cut noted on it as well. A
-// block can have lost the note to a local write that replaced the metadata,
-// before the key was ctx's (docs/api.md), and the list ctx holds is no more
-// complete for it. Only a pull ends it, which writes the block and the base
-// anew.
+// withCutOf is b as its base knows it cut. A block can have lost the note of a
+// cut field to a local write that replaced the metadata, before the key was
+// ctx's (docs/api.md), and the list ctx holds is no more complete for it: the
+// fields the base names count as cut in the block as well. Its body is cut while
+// it holds the base's text and that is a cut one; a text written here is whole.
+// Only a pull ends a cut, which writes the block and the base anew. Without a
+// base the block's own notes count.
 func withCutOf(b *store.Block, baseFields json.RawMessage) *store.Block {
-	if !bytes.Contains(baseFields, []byte(`"`+store.ForgeTruncatedFields+`"`)) {
+	if !store.FillsForgeBodyCap(b.Content) && !bytes.Contains(baseFields, []byte(`"`+store.ForgeTruncatedFields+`"`)) {
 		return b
 	}
 	base, ok := parseIssueProjection(baseFields)
-	if !ok || len(base.Cut) == 0 {
+	if !ok {
 		return b
 	}
 	noted := *b
@@ -158,21 +186,40 @@ func withCutOf(b *store.Block, baseFields json.RawMessage) *store.Block {
 	if noted.Metadata == nil {
 		noted.Metadata = map[string]any{}
 	}
+	body, _ := store.CapForgeBody(b.Content)
+	noted.Metadata[store.ForgeTruncated] = body == base.Body && bodyIsCut(base)
 	noted.Metadata[store.ForgeTruncatedFields] = slices.Compact(slices.Sorted(slices.Values(
 		slices.Concat(base.Cut, metaStrings(b.Metadata, store.ForgeTruncatedFields)))))
 	return &noted
 }
 
-// ForgeCommentBase / CtxCommentBase are the comment ({body}) snapshots.
+// bodyIsCut says whether the body of base, the version the forge held last, is
+// the start of a longer one. Where an earlier release wrote the snapshot it does
+// not say so, and a body that fills the cap is taken for cut.
+func bodyIsCut(base issueProjection) bool {
+	if base.BodyCut != nil {
+		return *base.BodyCut
+	}
+	return store.FillsForgeBodyCap(base.Body)
+}
+
+// ForgeCommentBase / CtxCommentBase are the comment snapshots, as
+// ForgeIssueBase and CtxIssueBase are the issue's.
 func ForgeCommentBase(body string) (fields []byte, hash, cappedBody string, truncated bool) {
 	cappedBody, truncated = store.CapForgeBody(body)
-	raw, h := commentProjectionJSON(cappedBody)
+	raw, h := commentProjectionJSON(commentProjection{Body: cappedBody, BodyCut: bodyCut(cappedBody, truncated)})
 	return raw, h, cappedBody, truncated
 }
 
 func CtxCommentBase(b *store.Block) (fields []byte, hash string) {
 	body, _ := store.CapForgeBody(b.Content)
-	return commentProjectionJSON(body)
+	return commentProjectionJSON(commentProjection{Body: body, BodyCut: bodyCut(body, metaBool(b.Metadata, store.ForgeTruncated))})
+}
+
+// ctxCommentBase is the comment's projection as the pull and the push compare
+// it with baseFields (issueTypePolicy.ctxIssueBase for an issue).
+func ctxCommentBase(b *store.Block, baseFields json.RawMessage) (fields []byte, hash string) {
+	return CtxCommentBase(withCutOf(b, baseFields))
 }
 
 // parseIssueProjection decodes a stored base-field

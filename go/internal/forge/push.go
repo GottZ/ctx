@@ -16,6 +16,7 @@
 //     flip never carries the body). A truncated body is HARD-excluded — if the
 //     (truncated) body is what diverged, the entity is flagged conflict, never
 //     written (data-loss guard: the 50 KB cap would overwrite a 64 KB forge body).
+//     The same holds for a comment.
 //   - comments push AFTER their issue (CreateComment needs the forge number).
 //
 // GATES (§5.6, §6.1): push_enabled=false ⇒ 0 wire writes; conflict ⇒ 0 wire
@@ -133,13 +134,13 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 		return true, err
 	}
 	ctxProj, _ := parseIssueProjection(ctxFields)
-	truncated := metaBool(c.Block.Metadata, "truncated")
 
 	if c.ForgeID == 0 {
 		return p.createIssue(ctx, project, client, repo, allow, c, ctxProj, ctxH, ctxFields, res)
 	}
 
 	base, baseOK := parseIssueProjection(c.BaseFields)
+	truncated := metaBool(c.Block.Metadata, store.ForgeTruncated) || bodyIsCut(base)
 	patch, conflict := diffIssue(base, baseOK, ctxProj, truncated)
 	if conflict || cutFieldDiverged(base, baseOK, ctxProj) {
 		if err := store.FlagPushConflict(ctx, p.pool, c.Block.ID, p.clock()); err != nil {
@@ -377,10 +378,10 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge, repo RepoRef,
 	allow func() bool, c *store.CommentPushCandidate, res *PushResult) (bool, error) {
 
-	block := &store.Block{Content: c.Content}
-	ctxFields, ctxH := CtxCommentBase(block)
+	block := &store.Block{Content: c.Content, Metadata: c.Metadata}
+	ctxFields, ctxH := ctxCommentBase(block, c.BaseFields)
 	projected := func(b *store.Block) string {
-		_, h := CtxCommentBase(b)
+		_, h := ctxCommentBase(b, c.BaseFields)
 		return h
 	}
 	rec := pushRecord{blockID: c.BlockID, listed: c.BaseHash, ctxH: ctxH, ctxFields: ctxFields, projected: projected,
@@ -418,10 +419,11 @@ func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge
 		return true, nil
 	}
 
-	// forge_id>0: the comment projection is {body}, so ctxH != base ⇒ the body
-	// diverged. A truncated body can not be safely pushed ⇒ conflict (data-loss
-	// guard, mirror of the issue rule).
-	if truncated {
+	// forge_id>0: the comment projection is its body, so ctxH != base ⇒ the body
+	// diverged. A truncated body can not be safely pushed, and none over a body
+	// the pull holds cut ⇒ conflict (data-loss guard, mirror of the issue rule).
+	base, _ := parseIssueProjection(c.BaseFields)
+	if truncated || metaBool(c.Metadata, store.ForgeTruncated) || bodyIsCut(base) {
 		if err := store.FlagPushConflict(ctx, p.pool, c.BlockID, p.clock()); err != nil {
 			return false, err
 		}

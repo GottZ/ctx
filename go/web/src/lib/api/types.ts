@@ -1472,6 +1472,7 @@ export interface SyncRunStatus {
   pushed: number
   push_skipped: number
   pull_skipped: number
+  pull_failed: number
   conflicts: number
   aborted: boolean
   backoff_set: boolean

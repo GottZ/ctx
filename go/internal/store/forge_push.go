@@ -315,6 +315,10 @@ type PushProjection func(b *Block) string
 // entity's stamp and no ETag, so that pull lists the entity again —
 // forge.legCursor).
 //
+// The push gate (GateSyncMap) stays as well where a pull set it since the
+// section's check: it could not take in a version that landed after the PATCH,
+// and the next push would send a local change over it.
+//
 // Locks: the block row (FOR NO KEY UPDATE, the lock StampForgeState's UPDATE
 // takes — no lock upgrade), then the mapping row — the order of the pull's
 // writes. The mapping row's base is compared in the UPDATE itself, on
@@ -442,7 +446,8 @@ func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHas
 	err = tx.QueryRow(ctx, `
 		UPDATE context_project_sync_map
 		   SET base_hash = CASE WHEN base_hash IN ($6, $2) THEN $2 ELSE $7 END,
-		       synced_at = CASE WHEN $4 THEN $5::timestamptz ELSE '-infinity'::timestamptz END,
+		       synced_at = CASE WHEN synced_at = 'infinity'::timestamptz THEN 'infinity'::timestamptz
+		                        WHEN $4 THEN $5::timestamptz ELSE '-infinity'::timestamptz END,
 		       metadata = CASE WHEN `+reverted+`
 		                       THEN (metadata || $3::jsonb) || jsonb_build_object('forge_seen', jsonb_build_object(
 		                              'fields', metadata->'base_fields', 'hash', base_hash, 'at', `+utcJSON(`forge_updated_at`)+`))

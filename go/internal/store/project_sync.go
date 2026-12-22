@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -235,12 +236,12 @@ type SyncMap struct {
 // (§6, 10k+ issues/repo). forge_id 0 (local-only, I-H push) is never a fetch id,
 // so ctx-only mappings are naturally untouched by a pull. A forge id with no
 // mapping is simply absent from the result (⇒ the pull-create case, §4.5.2).
-func GetSyncMapsByForge(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, forgeIDs []int64) (map[int64]SyncMap, error) {
+func GetSyncMapsByForge(ctx context.Context, q pgxdb.Querier, projectID, kind string, forgeIDs []int64) (map[int64]SyncMap, error) {
 	out := make(map[int64]SyncMap, len(forgeIDs))
 	if len(forgeIDs) == 0 {
 		return out, nil
 	}
-	rows, err := pool.Query(ctx,
+	rows, err := q.Query(ctx,
 		`SELECT entity_kind, forge_id, block_id::text, base_hash, conflict, forge_updated_at,
 		        metadata->'base_fields', synced_at = 'infinity'::timestamptz
 		   FROM context_project_sync_map
@@ -258,6 +259,56 @@ func GetSyncMapsByForge(ctx context.Context, pool *pgxpool.Pool, projectID, kind
 		out[m.ForgeID] = m
 	}
 	return out, rows.Err()
+}
+
+// LockForgeEntity keeps every other pull from creating the block of one forge
+// entity until the caller's transaction ends, and answers the entity's mapping
+// if it has one by now: two ctxd instances list a new one at once, and each
+// made a block of a comment. A transaction creates one entity, so it holds one of
+// these locks, taken first.
+func LockForgeEntity(ctx context.Context, tx pgx.Tx, projectID, kind string, forgeID int64) (m SyncMap, mapped bool, err error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:forge-entity'), hashtext($1))`,
+		fmt.Sprintf("%s:%s:%d", projectID, kind, forgeID)); err != nil {
+		return SyncMap{}, false, fmt.Errorf("store: lock forge entity: %w", err)
+	}
+	maps, err := GetSyncMapsByForge(ctx, tx, projectID, kind, []int64{forgeID})
+	m, mapped = maps[forgeID]
+	return m, mapped, err
+}
+
+// MapLeftBlock maps m's entity to blockID, a block a deleted project's pull
+// left (LeftBlockError). What the forge held when that pull last ran is not
+// known, so the base is UnknownBaseHash and the row stands behind the push gate
+// (SyncMapResolution.PullGate) until the pull has decided over it: in sync where
+// block and forge agree, a conflict where they do not.
+func MapLeftBlock(ctx context.Context, tx pgx.Tx, m SyncMap, blockID string) (SyncMap, error) {
+	m.BlockID, m.BaseHash, m.BaseFields, m.ForgeUpdatedAt, m.PullGate = blockID, UnknownBaseHash, nil, nil, true
+	if err := InsertSyncMap(ctx, tx, m); err != nil {
+		return m, err
+	}
+	return m, GateSyncMap(ctx, tx, blockID)
+}
+
+// GateSyncMap puts the mapping of blockID behind the push gate
+// (SyncMapResolution.PullGate): the push leaves it alone until a pull decided
+// over its entity, which opens the gate whatever it decides. A flagged one is
+// left as it is, the push does that already.
+func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID string) error {
+	if _, err := db.Exec(ctx, `UPDATE context_project_sync_map SET synced_at = 'infinity'::timestamptz WHERE block_id = $1::uuid AND NOT conflict`, blockID); err != nil {
+		return fmt.Errorf("store: gate sync map: %w", err)
+	}
+	return nil
+}
+
+// NoteSyncMapBody writes the snapshot of the base of blockID's mapping anew
+// where it differs in the note of a cut body alone: base_hash, synced_at, the
+// flag and the forge stamp stay.
+func NoteSyncMapBody(ctx context.Context, tx pgx.Tx, blockID string, baseFields json.RawMessage) error {
+	if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map SET metadata = metadata || $2::jsonb WHERE block_id = $1::uuid`,
+		blockID, baseFieldsMeta(baseFields)); err != nil {
+		return fmt.Errorf("store: note sync map body: %w", err)
+	}
+	return nil
 }
 
 // InsertSyncMap writes the mapping row of a pull-create (§4.5.2 creation case):

@@ -209,14 +209,14 @@ func TestBlockTextWritersMarkTheVector(t *testing.T) {
 		cm := newComment(t, b.ID, "dana")
 		i236Embed(t, pool, cm.ID)
 		if err := i236Tx(t, pool, func(tx pgx.Tx) error {
-			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body")
+			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body", false)
 			return err
 		}); err != nil {
 			t.Fatalf("pull update comment (same): %v", err)
 		}
 		wantKept(t, "comment pull update with the same body", i236Read(t, pool, cm.ID))
 		if err := i236Tx(t, pool, func(tx pgx.Tx) error {
-			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body, edited")
+			_, err := store.PullUpdateCommentBlock(ctx, tx, cm.ID, "comment body, edited", false)
 			return err
 		}); err != nil {
 			t.Fatalf("pull update comment (edited): %v", err)
