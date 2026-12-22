@@ -115,9 +115,10 @@ def test_an_operators_profile_that_cannot_be_read_keeps_its_servers_out_and_the_
     assert any("profile 'owner'" in p and "is a FIFO" in p for p in report.problems), report.problems
 
 
-def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_others(world, monkeypatch):
-    """One profile whose file cannot be read ended the release, and what it had given back before was not recorded. Red on
-    4.2.8: the error ended it."""
+@pytest.mark.parametrize("fails", ["read", "write"])
+def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_others(world, monkeypatch, fails):
+    """One profile whose file cannot be read or written ended the release, and what it had given back before was not
+    recorded. Red on 4.2.8: the error ended it."""
     manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
     from fakes.managed_world import member_profile_config
     world.make_profile("another", member_profile_config())
@@ -128,14 +129,19 @@ def test_release_gives_back_every_profile_it_can_and_keeps_the_record_of_the_oth
     real = hermes_api.read_config_raw
 
     def read(home):
-        if home == world.home("another"):
+        if home == world.home("another") and fails == "read":
             raise hermes_api.ConfigNotWritable(f"{home}/config.yaml is a FIFO, not a regular file")
         return real(home)
     monkeypatch.setattr(hermes_api, "read_config_raw", read)
+    world.fail_write = {"another"} if fails == "write" else set()
+    record = ledger.load(hermes_api.plugin_data_dir(world.root))["files"]["another"]
     report = manage.release(root=world.root)
     assert report.written == ["members"], report.lines()
-    assert len(report.problems) == 1 and "profile 'another'" in report.problems[0] and "is a FIFO" in report.problems[0]
+    assert not any(c.profile == "another" for c in report.changes), report.lines()
+    assert len(report.problems) == 1 and "profile 'another'" in report.problems[0], report.problems
+    assert ("is a FIFO" if fails == "read" else "simulated failure") in report.problems[0], report.problems
     files = ledger.load(hermes_api.plugin_data_dir(world.root))["files"]
-    assert "another" in files and "members" not in files, files
+    assert files["another"] == record and "members" not in files, files
     monkeypatch.setattr(hermes_api, "read_config_raw", real)
+    world.fail_write = set()
     assert manage.release(root=world.root).written == ["another"]
