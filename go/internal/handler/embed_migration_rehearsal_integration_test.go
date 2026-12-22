@@ -139,8 +139,9 @@ func TestEmbedMigrationRehearsalRegisterCorrectsQuantization(t *testing.T) {
 		}
 		return q, notes
 	}
-	if q, _ := row(); q == nil || *q != "Q4_K_M" {
-		t.Fatalf("seed row of migration 114: quantization %v, want Q4_K_M", q)
+	q, before := row()
+	if q == nil || *q != "Q4_K_M" || before == nil || *before == "" {
+		t.Fatalf("seed row of migration 114: quantization %v, notes %v; want Q4_K_M and a note", q, before)
 	}
 	identity := map[string]any{"model_key": "qwen3-embedding-8b", "family": "qwen3-embedding", "native_dims": 4096, "stored_dims": 1024, "matryoshka": true}
 	with := func(extra map[string]any) map[string]any {
@@ -159,7 +160,7 @@ func TestEmbedMigrationRehearsalRegisterCorrectsQuantization(t *testing.T) {
 		t.Fatalf("register of the registered row with its identity and Q8_0: %d %v; want 200 corrected", code, m)
 	}
 	q, notes := row()
-	if q == nil || *q != "Q8_0" || notes == nil || !strings.Contains(*notes, "M109") {
+	if q == nil || *q != "Q8_0" || notes == nil || *notes != *before {
 		t.Errorf("row after the correction: quantization %v, notes %v; want Q8_0 and the notes kept", q, notes)
 	}
 
