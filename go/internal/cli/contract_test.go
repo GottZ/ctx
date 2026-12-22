@@ -90,6 +90,29 @@ func TestContractCLI_RollbackAnchor(t *testing.T) {
 	}
 }
 
+// TestContractCLI_RollbackAnchorAfterTheDrifts: state.sh and test.sh show the
+// first five lines of a drift; the ten objects of an anchor must not push the
+// drift out of them.
+func TestContractCLI_RollbackAnchorAfterTheDrifts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"status":"drift","mode":"warn","mode_source":"default",` +
+			`"drifts":[{"class":"missing_object","severity":"breaking","object":"index:idx_gone","detail":"index missing"}],` +
+			`"rollback_anchor":{"migration_id":"m-1","detail":"rollback anchor of migration m-1: not drift","objects":["index:idx_embedding_hnsw_old"]}}`))
+	}))
+	defer srv.Close()
+
+	root := newContractRoot(srv)
+	var out strings.Builder
+	root.SetOut(&out)
+	if code := contractExitCode(t, root, "contract"); code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+	drift, anchor := strings.Index(out.String(), "index:idx_gone"), strings.Index(out.String(), "index:idx_embedding_hnsw_old")
+	if drift < 0 || anchor < drift {
+		t.Errorf("drift at %d, anchor at %d; want both, the drift first:\n%s", drift, anchor, out.String())
+	}
+}
+
 func TestContractCLI_Drift_Exit1(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

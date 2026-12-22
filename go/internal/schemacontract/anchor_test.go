@@ -103,6 +103,12 @@ func TestFoldRollbackAnchor(t *testing.T) {
 			},
 			drifts:   []string{"rollback_anchor index:idx_pending_old"},
 			expected: whole[1:], detail: "INVALID"},
+		{name: "being built again",
+			change: func(_ *Manifest, live *LiveSnapshot, _ *confirmedMigration) {
+				live.InvalidIndexes = map[string]InvalidIndex{"idx_pending_old": {Def: anchorDefLeft, Building: true, Build: "CREATE INDEX CONCURRENTLY, phase building index"}}
+			},
+			drifts:   []string{"rollback_anchor index:idx_pending_old"},
+			expected: whole[1:], detail: "nothing to do but let it finish"},
 		{name: "a column of another type",
 			change: func(_ *Manifest, live *LiveSnapshot, _ *confirmedMigration) {
 				live.Tables["context_blocks"].Columns[3].Type = "character varying(8)"

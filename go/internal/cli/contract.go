@@ -145,13 +145,24 @@ func contractCmd(getClient func() (*Client, error)) *cobra.Command {
 // renderContract writes the tabular rendering design/03 §4.6 asks for:
 // status line (status/mode/mode_source), then the drift table
 // (Class/Severity/Object/Detail), then excluded_snapshot_tables. The rollback
-// anchor of a confirmed re-embed migration stands before the drifts, with its
-// objects (issue #693).
+// anchor of a confirmed re-embed migration comes last, with its objects (issue
+// #693): state.sh and test.sh show the first lines of a drift.
 func renderContract(cmd *cobra.Command, r contractReportBody) {
 	out := cmd.OutOrStdout()
 	_, _ = fmt.Fprintf(out, "Schema Contract: %s  (mode=%s source=%s)\n", r.Status, r.Mode, r.ModeSource)
 	_, _ = fmt.Fprintf(out, "  checked_at=%s manifest_max=%d live_max=%d excluded_snapshot_tables=%d\n",
 		r.CheckedAt, r.ManifestMax, r.LiveMax, r.ExcludedSnapshotTables)
+
+	if len(r.Drifts) == 0 {
+		_, _ = fmt.Fprintln(out, "  no drift findings")
+	} else {
+		w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+		_, _ = fmt.Fprintln(w, "  CLASS\tSEVERITY\tOBJECT\tDETAIL")
+		for _, d := range r.Drifts {
+			_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", d.Class, d.Severity, d.Object, d.Detail)
+		}
+		_ = w.Flush()
+	}
 
 	if a := r.RollbackAnchor; a != nil {
 		_, _ = fmt.Fprintf(out, "  %s\n", a.Detail)
@@ -159,15 +170,4 @@ func renderContract(cmd *cobra.Command, r contractReportBody) {
 			_, _ = fmt.Fprintf(out, "    %s\n", o)
 		}
 	}
-
-	if len(r.Drifts) == 0 {
-		_, _ = fmt.Fprintln(out, "  no drift findings")
-		return
-	}
-	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "  CLASS\tSEVERITY\tOBJECT\tDETAIL")
-	for _, d := range r.Drifts {
-		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", d.Class, d.Severity, d.Object, d.Detail)
-	}
-	_ = w.Flush()
 }

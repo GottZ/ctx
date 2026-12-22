@@ -61,8 +61,22 @@ type AnchorReport struct {
 // when its confirm recorded none: a release before issue #693.
 type confirmedMigration struct {
 	id     string
+	record string // the record as stored
 	anchor *RollbackAnchor
 }
+
+// same reports whether two reads saw one state: no confirm, rollback or
+// cleanup committed between them (a cleanup of a release before issue #693
+// writes no row and is not seen).
+func (c *confirmedMigration) same(o *confirmedMigration) bool {
+	if c == nil || o == nil {
+		return c == o
+	}
+	return c.id == o.id && c.record == o.record
+}
+
+// errAnchorMoved ends a check that read two states (Check starts it again).
+var errAnchorMoved = errors.New("a step of an embed migration committed during the check")
 
 // sqlstateUndefinedTable: a database before migration 114 has no
 // context_embed_migrations, and so no anchor.
@@ -84,6 +98,7 @@ func readConfirmedMigration(ctx context.Context, q Querier) (*confirmedMigration
 	if err != nil {
 		return nil, err
 	}
+	c.record = string(raw)
 	// A record that does not read (written by hand) is no record.
 	var a RollbackAnchor
 	if len(raw) > 0 && json.Unmarshal(raw, &a) == nil {
@@ -181,7 +196,7 @@ func anchorIndexFinding(m Manifest, live LiveSnapshot, id string, a *RollbackAnc
 		return "part of the rollback anchor of migration " + id + ", and not the index it left: a rollback puts " + def + " back as " + ix.Of
 	}
 	if inv, invalid := live.InvalidIndexes[ix.Name]; invalid {
-		return "part of the rollback anchor of migration " + id + ": " + invalidState(inv) + ", and a rollback puts it back as " + ix.Of + ". " + rebuildAdvice(ix.Name, inv, false)
+		return "part of the rollback anchor of migration " + id + ", and a rollback puts it back as " + ix.Of + ": " + invalidIndexDrift(ix.Name, inv, false).Detail
 	}
 	return ""
 }
@@ -207,22 +222,26 @@ func namesAny(def string, names []string) bool {
 }
 
 // anchorFromCatalog is the anchor of a migration without a record, confirmed
-// by a release before issue #693: while embedding_old stands, the two _old
-// columns, which every confirm leaves, and each index that is a declared one
+// by a release before issue #693 and not cleaned up by this one: while
+// embedding_old stands, the two _old columns, which every confirm leaves, and each index that is a declared one
 // of context_blocks under its name with _old and on those columns. Another
 // index of such a name stays unknown, and an index that is gone cannot be
 // missed. nil when embedding_old is gone: that release's cleanup dropped the
 // anchor and wrote nothing.
 func anchorFromCatalog(m Manifest, live LiveSnapshot) *RollbackAnchor {
-	a := &RollbackAnchor{Columns: []AnchorObject{{Name: "embedding_old", Of: "embedding"}, {Name: "embed_model_old", Of: "embed_model"}}}
-	if _, stands := columnOf(live.Tables[anchorTable], a.Columns[0].Name); !stands {
+	columns := []string{"embedding_old", "embed_model_old"}
+	if _, stands := columnOf(live.Tables[anchorTable], columns[0]); !stands {
 		return nil
+	}
+	a := &RollbackAnchor{}
+	for _, name := range columns {
+		a.Columns = append(a.Columns, AnchorObject{Name: name, Of: strings.TrimSuffix(name, "_old")})
 	}
 	for name, def := range live.IndexDefs {
 		of, isOld := strings.CutSuffix(name, "_old")
 		spec, declared := m.Indexes[of]
 		ix := AnchorObject{Name: name, Of: of, Definition: def}
-		if isOld && declared && namesAny(def, []string{a.Columns[0].Name, a.Columns[1].Name}) && spec.definedAs(sha256Hex(a.asDeclared(ix, def))) {
+		if isOld && declared && namesAny(def, columns) && spec.definedAs(sha256Hex(a.asDeclared(ix, def))) {
 			a.Indexes = append(a.Indexes, ix)
 		}
 	}

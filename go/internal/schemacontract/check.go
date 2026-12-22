@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
@@ -30,7 +31,22 @@ import (
 // trustworthy. Expected, self-describing schema conditions (a pre-108
 // database missing the checksum column, a version gap, a failed GUC probe)
 // are never Go errors — they become Drift entries with Status=drift.
+//
+// The catalog and the migration that says which rollback anchor to expect
+// (anchor.go) are read by several statements. When a confirm, a rollback or a
+// cleanup committed between them, on this instance or another, the check
+// starts again: the report would miss an anchor that stands, or not know one.
+// Each repetition takes another such step of an operator.
 func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
+	for {
+		report, err := checkOnce(ctx, pool)
+		if !errors.Is(err, errAnchorMoved) {
+			return report, err
+		}
+	}
+}
+
+func checkOnce(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 	m := Embedded()
 
 	report := Report{
@@ -38,6 +54,12 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 		ManifestMax: m.GeneratedAgainst.MigrationMax,
 		Mode:        DefaultMode,
 		ModeSource:  DefaultModeSource,
+	}
+
+	confirmed, err := readConfirmedMigration(ctx, pool)
+	if err != nil {
+		report.Status = StatusUnchecked
+		return report, fmt.Errorf("confirmed embed migration: %w", err)
 	}
 
 	live, err := Introspect(ctx, pool)
@@ -72,10 +94,11 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 
 	// The objects a confirmed re-embed migration keeps for its rollback are
 	// expected until its cleanup (issue #693).
-	confirmed, err := readConfirmedMigration(ctx, pool)
-	if err != nil {
+	if after, err := readConfirmedMigration(ctx, pool); err != nil {
 		report.Status = StatusUnchecked
-		return report, fmt.Errorf("confirmed embed migration: %w", err)
+		return report, fmt.Errorf("confirmed embed migration, second read: %w", err)
+	} else if !after.same(confirmed) {
+		return report, errAnchorMoved
 	}
 	drifts, anchor := foldRollbackAnchor(m, live, confirmed, drifts)
 

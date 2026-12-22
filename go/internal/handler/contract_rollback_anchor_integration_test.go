@@ -15,11 +15,15 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/events"
 	"github.com/GottZ/ctx/internal/schemacontract"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -121,6 +125,10 @@ func anchorRig(t *testing.T) (*pgxpool.Pool, *ManageHandler, string) {
 	emcSeedModels(t, pool)
 	emcSeedBackend(t, pool)
 	emcNextIndexes(t, pool)
+	// The migration arm's own index, which stands while the row waits in
+	// verifying (events.migrationPendingIndexDDL).
+	execAll(t, pool, `CREATE INDEX idx_embedding_next_pending ON context_blocks (created_at)
+		WHERE embedding IS NOT NULL AND embedding_next IS NULL AND NOT is_archived`)
 	id := emcSeedVerifying(t, pool)
 	if _, err := schemacontract.RunCheckSingleFlight(context.Background(), pool); err != nil {
 		t.Fatalf("boot check: %v", err)
@@ -332,8 +340,142 @@ func TestContractRollbackAnchorOfAnOlderConfirm(t *testing.T) {
 	}
 	execAll(t, pool, `DROP INDEX idx_blocks_scope_updated_old`)
 
+	// A column gone is a finding here too, and its way out is the same.
+	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embed_model_old`)
+	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"rollback_anchor table:context_blocks.embed_model_old"}) {
+		t.Errorf("a column gone without a record: %q, want exactly its finding", a.driftObjects())
+	}
+	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old`)
+
 	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}))
 	if a := getContract(t, pool, false); a.Status != schemacontract.StatusOK || a.RollbackAnchor != nil {
 		t.Errorf("after the cleanup: contract %s with %q, anchor %+v; want ok and no anchor", a.Status, a.driftObjects(), a.RollbackAnchor)
+	}
+
+	// This release's cleanup ends the reading of the catalog: a column of the
+	// name is a foreign one now.
+	execAll(t, pool, `ALTER TABLE context_blocks ADD COLUMN embedding_old vector(1024)`, `ALTER TABLE context_blocks ALTER COLUMN embedding_old SET STORAGE EXTERNAL`)
+	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"unknown_object table:context_blocks.embedding_old"}) || a.RollbackAnchor != nil {
+		t.Errorf("embedding_old after the cleanup: %q, anchor %+v; want exactly it as unknown and no anchor", a.driftObjects(), a.RollbackAnchor)
+	}
+}
+
+// onStatement is a pgx tracer that runs do once, before the first statement
+// whose text holds needle is sent.
+type onStatement struct {
+	needle string
+	once   sync.Once
+	do     func()
+}
+
+func (o *onStatement) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, o.needle) {
+		o.once.Do(o.do)
+	}
+	return ctx
+}
+
+func (o *onStatement) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// poolOnStatement is another pool on pool's database, with tracer.
+func poolOnStatement(t *testing.T, pool *pgxpool.Pool, tracer *onStatement) *pgxpool.Pool {
+	t.Helper()
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = tracer
+	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
+// TestContractRollbackAnchorStepDuringACheck: a step that commits while
+// another ctxd checks the contract — it has read the tables and the indexes,
+// not yet everything — leaves that instance no report of two states: neither
+// "the way back is gone" after a confirm nor ten unknown objects after a
+// cleanup.
+func TestContractRollbackAnchorStepDuringACheck(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	for _, step := range []string{"embed-migration-confirm", "embed-migration-cleanup"} {
+		ran := false
+		other := poolOnStatement(t, pool, &onStatement{needle: "FROM pg_policy", do: func() {
+			ran = true
+			mustSuccess(t, manageAdmin(t, h, map[string]any{"action": step}))
+		}})
+		// Check, not RunCheckSingleFlight: the flight is per process, and this
+		// is the other one.
+		report, err := schemacontract.Check(context.Background(), other)
+		if err != nil || !ran {
+			t.Fatalf("%s during the check: ran=%v err=%v", step, ran, err)
+		}
+		if report.Status != schemacontract.StatusOK {
+			t.Errorf("%s during the check: contract %s with %+v, want ok", step, report.Status, report.Drifts)
+		}
+		if step == "embed-migration-confirm" && (report.RollbackAnchor == nil || report.RollbackAnchor.MigrationID != id) {
+			t.Errorf("%s during the check: anchor %+v, want migration %s", step, report.RollbackAnchor, id)
+		}
+	}
+}
+
+// TestContractRollbackAnchorStepBesideACheck: a check of the same process that
+// has read the schema and has not ended when the cleanup commits is not the
+// cleanup's fresh check: the report stored in the end is of one that began
+// after the commit.
+func TestContractRollbackAnchorStepBesideACheck(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	slow := poolOnStatement(t, pool, &onStatement{needle: "FROM _migrations", do: func() { close(entered); <-release }})
+	recheck, cleanup := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := schemacontract.RunCheckSingleFlight(context.Background(), slow)
+		recheck <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-recheck:
+		t.Fatalf("the check ended before it was held: %v", err)
+	}
+	go func() { cleanup <- events.CleanupEmbedMigration(context.Background(), pool, id) }()
+	// The cleanup has committed once the column is gone; then it stands at the
+	// check that is held.
+	stands := true
+	for deadline := time.Now().Add(30 * time.Second); stands && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if err := pool.QueryRow(context.Background(), `SELECT EXISTS (SELECT 1 FROM pg_attribute
+			WHERE attrelid = 'context_blocks'::regclass AND attname = 'embedding_old')`).Scan(&stands); err != nil {
+			break
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+	if err := <-recheck; err != nil {
+		t.Errorf("the held check: %v", err)
+	}
+	if err := <-cleanup; err != nil || stands {
+		t.Fatalf("the cleanup beside the check: %v (embedding_old stands: %v)", err, stands)
+	}
+	if a := getContract(t, pool, false); a.Status != schemacontract.StatusOK || a.RollbackAnchor != nil {
+		t.Errorf("stored after the cleanup: %s with %q, anchor %+v; want ok and no anchor", a.Status, a.driftObjects(), a.RollbackAnchor)
+	}
+}
+
+// TestContractRollbackAnchorCallerGone: the caller of a cleanup that goes away
+// once it has committed does not take the fresh check with it.
+func TestContractRollbackAnchorCallerGone(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gone := poolOnStatement(t, pool, &onStatement{needle: "FROM pg_extension", do: cancel})
+	if err := events.CleanupEmbedMigration(ctx, gone, id); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the caller did not go away at the check: not the case under test")
+	}
+	if a := getContract(t, pool, false); a.Status != schemacontract.StatusOK || a.RollbackAnchor != nil {
+		t.Errorf("stored after the cleanup: %s with %q, anchor %+v; want ok and no anchor", a.Status, a.driftObjects(), a.RollbackAnchor)
 	}
 }

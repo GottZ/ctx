@@ -964,6 +964,9 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if err != nil {
 			return err
 		}
+		if err := dropPendingIndexAtConfirm(ctx, tx); err != nil {
+			return err
+		}
 		// Fresh dual pair (documented deviation, see function comment).
 		if _, err := tx.Exec(ctx,
 			`ALTER TABLE context_blocks ADD COLUMN embedding_next vector(1024),

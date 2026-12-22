@@ -52,19 +52,43 @@ func recordRollbackAnchor(ctx context.Context, tx pgx.Tx, migrationID string, re
 	return nil
 }
 
+// dropPendingIndexAtConfirm drops the runtime pending index of the migration
+// (idx_embedding_next_pending) in the swap transaction, which holds the
+// runtime index lock and context_blocks exclusively. The migration picks
+// nothing any more, and the index would follow the renamed columns. The arm
+// dropped it in its first cycle after the confirm (dropMigrationPendingIndex,
+// which stays for an abort); until then it was an object the contract does not
+// know, and the check after the confirm would have found it.
+func dropPendingIndexAtConfirm(ctx context.Context, tx pgx.Tx) error {
+	st, err := readRuntimeIndex(ctx, tx, migrationPendingIndexName)
+	if err != nil {
+		return fmt.Errorf("embed-cutover: read %s: %w", migrationPendingIndexName, err)
+	}
+	if !st.exists {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `DROP INDEX `+st.qualifiedName(migrationPendingIndexName)); err != nil {
+		return fmt.Errorf("embed-cutover: drop %s: %w", migrationPendingIndexName, err)
+	}
+	return nil
+}
+
 // isAnchorName reports whether a rename target is a name of the anchor.
 func isAnchorName(name string) bool { return strings.HasSuffix(name, "_old") }
 
 // endRollbackAnchor stamps the record of a migration whose anchor is gone and
-// reports whether it did: the record stands, unstamped, and context_blocks has
+// reports whether it did: the record is not stamped yet and context_blocks has
 // no object of the anchor left. The last statement of the cleanup's
-// transaction. false for a migration confirmed before the record existed.
+// transaction. A migration confirmed by a release before issue #693 has no
+// record and gets one that holds the stamp alone, so that the contract stops
+// reading its anchor from the catalog.
 func endRollbackAnchor(ctx context.Context, db pgxdb.Execer, migrationID string) (bool, error) {
 	tag, err := db.Exec(ctx,
 		`UPDATE context_embed_migrations
-		    SET verify_report = jsonb_set(verify_report, '{rollback_anchor,cleaned_up_at}', to_jsonb(now()))
+		    SET verify_report = COALESCE(verify_report, '{}') || jsonb_build_object('rollback_anchor',
+		            COALESCE(verify_report->'rollback_anchor', '{}') || jsonb_build_object('cleaned_up_at', now()))
 		  WHERE id = $1::uuid AND status = 'done'
-		    AND verify_report ? 'rollback_anchor' AND NOT verify_report->'rollback_anchor' ? 'cleaned_up_at'
+		    AND NOT COALESCE(verify_report->'rollback_anchor' ? 'cleaned_up_at', false)
 		    AND NOT EXISTS (SELECT 1 FROM pg_attribute
 		                     WHERE attrelid = 'context_blocks'::regclass AND attname = ANY($2) AND NOT attisdropped)
 		    AND NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
@@ -79,7 +103,7 @@ func endRollbackAnchor(ctx context.Context, db pgxdb.Execer, migrationID string)
 // endLostAnchor is the cleanup of an anchor that is gone already, dropped by
 // hand or by the cleanup of a release before issue #693: it only stamps the
 // record, without which the contract would miss the anchor for good. false
-// when a part of the anchor stands or no record is open.
+// when a part of the anchor stands or the record is stamped.
 func endLostAnchor(ctx context.Context, db *pgxpool.Pool, migrationID string) (bool, error) {
 	var ended bool
 	err := pgxdb.Write(ctx, db, pgxdb.Stages{
