@@ -642,6 +642,11 @@ func applyModelParams(base Options, params map[string]any, b *backends.Backend) 
 			// same role (dream eval 1200) must not inflate an extraction
 			// phase whose degenerate output then burns tokens to the cap and
 			// truncates its JSON (prod: BRADES block, 9× "too few (1)").
+			// A row that carries both names means max_tokens: the map's order
+			// is random, and the cap must not change from call to call.
+			if _, both := params["max_tokens"]; both && k == "num_predict" {
+				continue
+			}
 			if !base.CapLocked {
 				base.NumPredict = int(toFloat(v, float64(base.NumPredict)))
 			}

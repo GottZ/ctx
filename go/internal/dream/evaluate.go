@@ -247,7 +247,9 @@ func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 //     applied inside the chain walk, on the cap that attempt RESOLVES to
 //     (llm.applyModelParams), so a model_map num_predict override is scaled
 //     rather than bypassed;
-//   - a cap hit on that retry — and only then — returns ErrOutputCapHit.
+//   - a cap hit on that retry — and only then — returns ErrOutputCapHit,
+//     unless the row that answered it was sent no larger cap than the first
+//     attempt (a failover): the plain parse error again.
 func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, []string, error) {
 	if len(candidates) == 0 {
 		return nil, nil, nil
@@ -295,6 +297,11 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 
 	retry := evalAttempt(ctx, pool, r, req, retryOpts, true)
 	if retry.capHit {
+		if retry.sentCap > 0 && retry.sentCap <= res.sentCap {
+			// Another row answered the retry (a failover), at a cap no larger
+			// than the one that was hit: no larger cap has been tried.
+			return nil, nil, retry.err
+		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrOutputCapHit, retry.err)
 	}
 	return retry.links, req.omitted(), retry.err

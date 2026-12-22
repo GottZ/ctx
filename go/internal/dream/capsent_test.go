@@ -15,7 +15,7 @@ import (
 )
 
 // silentAnswer is what a provider answers that names no stop reason: a
-// content and its token count.
+// content and its token count; negative tokens are a 503 instead.
 type silentAnswer struct {
 	content string
 	tokens  int
@@ -49,6 +49,10 @@ func silentRow(t *testing.T, protocol backends.Protocol, answers ...silentAnswer
 		}
 		*caps = append(*caps, sent)
 		a := answers[min(len(*caps), len(answers))-1]
+		if a.tokens < 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		var out any
 		switch protocol {
 		case backends.ProtocolAnthropic:
@@ -145,6 +149,41 @@ func TestEvaluateRelationships_CutAtTheRowsCap(t *testing.T) {
 			}
 			if err != nil && errors.Is(err, ErrOutputCapHit) != (tc.errIs != nil) {
 				t.Errorf("err %v, want the second cap hit: %v", err, tc.errIs != nil)
+			}
+		})
+	}
+}
+
+// TestEvaluateRelationships_RetryOnARowWithoutMoreRoom: the retry fails over
+// to a row whose scaled cap is no larger than the one the first attempt hit.
+// No larger cap was tried, so its cut is the plain parse error — not the
+// second cap hit, which books the block inert.
+func TestEvaluateRelationships_RetryOnARowWithoutMoreRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		second, sent int // the second row's params.max_tokens, what the retry sends there
+		inert        bool
+	}{
+		{"half the room", 150, 300, false},
+		{"more room", 200, 400, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, capsA := silentRow(t, backends.ProtocolOpenAI, silentAnswer{truncatedObjectMap, 300}, silentAnswer{"", -1})
+			a.ModelMap = map[string]backends.ModelSpec{"default": {Model: "m", Params: map[string]any{"max_tokens": float64(300)}}}
+			b, capsB := silentRow(t, backends.ProtocolOpenAI, silentAnswer{truncatedObjectMap, tc.sent})
+			b.ID, b.Name, b.Priority = "second-row", "second-row", 50
+			b.ModelMap = map[string]backends.ModelSpec{"default": {Model: "m", Params: map[string]any{"max_tokens": float64(tc.second)}}}
+			r := retryRouter(2)
+			r.Pool = backends.NewPool(nil, nil)
+			r.Pool.SeedSnapshotForTest([]backends.Backend{a, b})
+
+			_, err := EvaluateRelationships(context.Background(), nil, r, llm.Options{NumPredict: 600},
+				srcBlock(uuidA), []BlockInfo{candBlock(uuidB)})
+			if !slices.Equal(*capsA, []int{300, 600}) || !slices.Equal(*capsB, []int{tc.sent}) {
+				t.Fatalf("caps sent: first row %v, second row %v, want [300 600] and [%d]", *capsA, *capsB, tc.sent)
+			}
+			if err == nil || errors.Is(err, ErrOutputCapHit) != tc.inert {
+				t.Errorf("err %v, want the second cap hit: %v", err, tc.inert)
 			}
 		})
 	}
