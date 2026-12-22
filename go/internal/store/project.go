@@ -299,10 +299,8 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 				if drop, err = dropsForgeToken(ctx, tx, id, forge); err != nil {
 					return err
 				}
-				if history != ForgeHistoryUnsaid {
-					if err := decideForgeHistory(ctx, tx, id, forge, history); err != nil {
-						return err
-					}
+				if err := decideForgeHistory(ctx, tx, id, forge, history); err != nil {
+					return err
 				}
 			}
 			var err error

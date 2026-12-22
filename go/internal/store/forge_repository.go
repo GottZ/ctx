@@ -38,10 +38,12 @@ import (
 
 // ForgeRepository is sync_cursor.repository: the forge target (ForgeTargetText)
 // the cursor and the mappings were built against and the repository's identity
-// there, "" while no sync has it from the forge.
+// there, "" while no sync has it from the forge. Was is the identity a PATCH
+// said the same issues had before ("keep"), until a sync has the new one.
 type ForgeRepository struct {
 	Target string `json:"target"`
 	ID     string `json:"id"`
+	Was    string `json:"was,omitempty"`
 }
 
 // ForgeHistory is what a PATCH that sets forge says about the issues the
@@ -112,14 +114,17 @@ func RecordForgeRepository(ctx context.Context, pool *pgxpool.Pool, projectID st
 		if err := setForgeRepository(ctx, tx, projectID, r, fresh); err != nil {
 			return err
 		}
-		keys := []string{asideKey(r.Target)}
-		if r.ID != "" {
-			keys = append(keys, asideKey(r.ID))
-		}
-		if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map SET entity_kind = split_part(entity_kind, '@', 1)
-			  WHERE project_id = $1::uuid AND entity_kind = ANY(SELECT k || a FROM unnest('{issue,comment}'::text[]) k, unnest($2::text[]) a)
-			    AND NOT `+syncedIssuesSQL, projectID, keys); err != nil {
-			return fmt.Errorf("store: take sync maps up: %w", err)
+		// By identity first; by target what was set aside before a sync had
+		// one, and only when the first took up nothing: one mapping a number.
+		for _, of := range []string{r.ID, r.Target} {
+			if of == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map SET entity_kind = split_part(entity_kind, '@', 1)
+				  WHERE project_id = $1::uuid AND entity_kind IN ('issue' || $2, 'comment' || $2)
+				    AND NOT `+syncedIssuesSQL, projectID, asideKey(of)); err != nil {
+				return fmt.Errorf("store: take sync maps up: %w", err)
+			}
 		}
 		return nil
 	})
@@ -142,33 +147,81 @@ func setForgeRepository(ctx context.Context, db pgxdb.Execer, projectID string, 
 // decideForgeHistory applies h to the project's sync state, for a write of
 // forge that holds the project row (dropsForgeToken) and has not written it
 // yet. Where no issue is mapped there is nothing to keep: both values start at
-// the target's first issue.
+// the target's first issue. Without a word, a write of another target records
+// the stored one for a project no sync has recorded yet, so the next sync
+// knows that it changed.
 func decideForgeHistory(ctx context.Context, tx pgx.Tx, projectID string, forge json.RawMessage, h ForgeHistory) error {
 	target, ok := ForgeTargetText(forge)
 	if !ok {
+		if h == ForgeHistoryUnsaid {
+			return nil
+		}
 		return fmt.Errorf("store: forge history: the forge config names no target")
 	}
 	// A run's row takes a key share of the project row, so none starts while
 	// this transaction holds it, and one that started before is seen here.
 	var running, synced bool
+	var stored json.RawMessage
 	var cursor struct{ Repository *ForgeRepository }
-	err := tx.QueryRow(ctx, `SELECT COALESCE(sync_cursor, '{}'::jsonb), `+syncedIssuesSQL+`,
+	err := tx.QueryRow(ctx, `SELECT forge, COALESCE(sync_cursor, '{}'::jsonb), `+syncedIssuesSQL+`,
 		    EXISTS (SELECT 1 FROM context_project_sync_runs r WHERE r.project_id = p.id AND r.status = 'running')
-		  FROM context_projects p WHERE id = $1::uuid`, projectID).Scan(&cursor, &synced, &running)
+		  FROM context_projects p WHERE id = $1::uuid`, projectID).Scan(&stored, &cursor, &synced, &running)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil // vanished: the UPDATE finds no row (404)
 	case err != nil:
 		return fmt.Errorf("store: forge history: %w", err)
-	case running:
+	}
+	built := cursor.Repository
+	if built == nil {
+		built = unrecordedRepository(stored)
+	}
+	if h == ForgeHistoryUnsaid {
+		if cursor.Repository != nil || built == nil || built.Target == target || !synced {
+			return nil
+		}
+		return setForgeRepository(ctx, tx, projectID, *built, false)
+	}
+	if running {
 		return ErrProjectSyncRunning
 	}
+	now := ForgeRepository{Target: target}
 	if h == ForgeHistoryNew {
-		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(cursor.Repository, target)); err != nil {
+		was, _ := ForgeTargetText(stored)
+		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(built, target, was)); err != nil {
 			return err
 		}
+	} else if synced && built != nil {
+		if now.Was = built.Identity(); built.Target == target {
+			now = *built
+		}
 	}
-	return setForgeRepository(ctx, tx, projectID, ForgeRepository{Target: target}, h == ForgeHistoryNew || !synced)
+	return setForgeRepository(ctx, tx, projectID, now, h == ForgeHistoryNew || !synced)
+}
+
+// unrecordedRepository is what the sync state of a project no sync has
+// recorded was built against, as far as its stored forge config tells: nil for
+// one no sync runs with (CheckForgeConfig, no owner or repo). What such a
+// project synced, it synced before that value was written.
+func unrecordedRepository(stored json.RawMessage) *ForgeRepository {
+	c, err := ReadForgeConfig(stored)
+	if err != nil || c.Owner == "" || c.Repo == "" || CheckForgeConfig(c) != nil {
+		return nil
+	}
+	target, ok := ForgeTargetText(stored)
+	if !ok {
+		return nil
+	}
+	return &ForgeRepository{Target: target}
+}
+
+// Identity is the identity r's mappings are known by: the forge's, or the one
+// a PATCH carried over.
+func (r *ForgeRepository) Identity() string {
+	if r.ID != "" {
+		return r.ID
+	}
+	return r.Was
 }
 
 // asideKey is what a mapping's entity_kind carries behind "issue" or
@@ -180,19 +233,25 @@ func asideKey(of string) string {
 }
 
 // asideFor is the key of the mappings built against built when a PATCH says
-// that target is another repository: a later sync of built takes them up
-// again. Without a record, or where nothing but the PATCH tells the two apart
-// (the same target, and the forge gives no identity), no sync could tell that
-// it is back, and none takes them up.
-func asideFor(built *ForgeRepository, target string) string {
+// "new" about target, where forge named stored before: a later sync of built
+// takes them up again, the next one when the PATCH only leads back to it.
+// Where nothing but the PATCH tells two repositories apart — it sets the forge
+// that stands, the mappings are of it, and no sync has its identity —, no sync
+// could tell that it is back, and none takes them up.
+func asideFor(built *ForgeRepository, target, stored string) string {
 	switch {
-	case built != nil && built.ID != "":
-		return asideKey(built.ID)
-	case built != nil && built.Target != target:
-		return asideKey(built.Target)
+	case built == nil:
+		return asideUnknown
+	case built.Identity() != "":
+		return asideKey(built.Identity())
+	case built.Target == target && stored == target:
+		return asideUnknown
 	}
-	return "@unknown"
+	return asideKey(built.Target)
 }
+
+// asideUnknown is the key no sync takes a mapping up by.
+const asideUnknown = "@unknown"
 
 // setSyncMapsAside takes the project's mappings out of its sync. A mapping set
 // aside keeps its block, its number and its base, under an entity_kind no pull
@@ -201,7 +260,9 @@ func asideFor(built *ForgeRepository, target string) string {
 // push gate go, they were questions about the other forge; the pull asks them
 // again when the mapping is taken up. A deleted mapping instead would have the
 // pull create each issue a second time when the project returns to that
-// repository.
+// repository. A number that is set aside under key already keeps that mapping,
+// and the second one goes under asideUnknown: a wrong "keep" had another
+// repository's blocks go on as key's issues.
 //
 // Drafts (forge_id 0) stay: they are the project's and are created at the
 // forge it syncs with — but a drafted comment goes aside with its issue.
@@ -212,13 +273,16 @@ func setSyncMapsAside(ctx context.Context, tx pgx.Tx, projectID, key string) err
 		return fmt.Errorf("store: set sync maps aside: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map m
-		    SET entity_kind = m.entity_kind || $2, conflict = false, conflict_at = NULL,
+		    SET entity_kind = m.entity_kind || CASE WHEN m.forge_id > 0 AND EXISTS (
+		            SELECT 1 FROM context_project_sync_map o WHERE o.project_id = m.project_id
+		               AND o.entity_kind = m.entity_kind || $2 AND o.forge_id = m.forge_id) THEN $3 ELSE $2 END,
+		        conflict = false, conflict_at = NULL,
 		        metadata = m.metadata - 'forge_seen' - 'hold_pending'
 		  WHERE m.project_id = $1::uuid AND m.entity_kind IN ('issue', 'comment')
 		    AND (m.forge_id > 0 OR m.entity_kind = 'comment' AND EXISTS (
 		           SELECT 1 FROM context_blocks b JOIN context_project_sync_map i ON i.block_id = b.parent_id
 		            WHERE b.id = m.block_id AND i.project_id = m.project_id AND i.entity_kind = 'issue' AND i.forge_id > 0))`,
-		projectID, key); err != nil {
+		projectID, key, asideUnknown); err != nil {
 		return fmt.Errorf("store: set sync maps aside: %w", err)
 	}
 	return nil

@@ -450,7 +450,6 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		}
 	}
 
-
 	// Comment leg (I-G): only when the hook is wired and this is not a dry run.
 	if m.applyComments != nil && !dryRun {
 		cEtag, cSince := readCommentCursor(project.SyncCursor)
@@ -467,31 +466,40 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		return
 	}
 
-	// Push leg (I-H): drain ctx-ahead entities back onto the forge (§4.5.3). Gated
-	// by push_enabled (§5.6, fail-closed) AND a resolved token (a write needs auth
-	// — no token ⇒ 0 wire writes). The throttle is keyed on the CREDENTIAL (forge
-	// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
-	// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
-	// pass (batch-wise, the rest drain next run).
 	if !dryRun && token != "" && m.canPush(project) {
-		key := pushThrottleKey(project.Forge, token)
-		pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
-		// The counts of a failed pass go into the run's status too: its
-		// writes happened (issue #509).
-		m.mu.Lock()
-		if st := m.runs[project.ID]; st != nil {
-			st.Pushed += pres.Pushed
-			st.PushSkipped += pres.Skipped
-			st.Conflicts += pres.Conflicts
-		}
-		m.mu.Unlock()
-		if err != nil {
+		if err := m.pushLeg(ctx, project, client, repo, token); err != nil {
 			failed(err)
 			return
 		}
 	}
 
 	m.succeed(base, project, runID)
+}
+
+// pushLeg is the run's push leg (I-H): it drains ctx-ahead entities back onto
+// the forge (§4.5.3). Its caller gates it by push_enabled (§5.6, fail-closed)
+// AND a resolved token (a write needs auth — no token ⇒ 0 wire writes). The
+// throttle is keyed on the CREDENTIAL (forge kind + PAT hash), so repos
+// sharing one PAT share the content-POST bucket (§6.1). A push wire error
+// backs off like a pull; a dry bucket just stops the pass (batch-wise, the
+// rest drain next run). A project decided over since the run began pushes
+// nothing: its mappings are another repository's (decidedOver).
+func (m *SyncManager) pushLeg(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, token string) error {
+	if err := m.decidedOver(ctx, project); err != nil {
+		return err
+	}
+	key := pushThrottleKey(project.Forge, token)
+	pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
+	// The counts of a failed pass go into the run's status too: its
+	// writes happened (issue #509).
+	m.mu.Lock()
+	if st := m.runs[project.ID]; st != nil {
+		st.Pushed += pres.Pushed
+		st.PushSkipped += pres.Skipped
+		st.Conflicts += pres.Conflicts
+	}
+	m.mu.Unlock()
+	return err
 }
 
 // succeed ends a run whose legs are done — also where the deadline passed while

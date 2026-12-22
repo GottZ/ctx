@@ -340,6 +340,74 @@ func TestForgeHistoryOnTheWayBackFromAnEmptyRepository(t *testing.T) {
 	}
 }
 
+// Whatever a PATCH said on the way, no issue number of the repository the
+// project syncs with has two mappings, and the way back to A with "new" ends at
+// A's own blocks: after a "keep" that was wrong, after one no sync followed,
+// and for a project that has no record yet.
+func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
+	const a, b, sync = "r", "other", "sync"
+	step := func(repo string, h store.ForgeHistory) [2]string { return [2]string{repo, string(h)} }
+	for _, tc := range []struct {
+		name     string
+		unrecord bool
+		steps    [][2]string
+	}{
+		{"a wrong keep on the way back", false, [][2]string{step(b, "new"), {sync}, step(a, "keep"), {sync}, step(a, "new"), {sync}}},
+		{"a keep no sync followed", false, [][2]string{step(b, "keep"), step(a, "new"), {sync}}},
+		{"a keep no sync followed, and back without a word", false, [][2]string{step(b, "keep"), step(a, ""), {sync}}},
+		{"keep at the same repository first", false, [][2]string{step(a, "keep"), step(b, "new"), {sync}, step(a, "new"), {sync}}},
+		{"no record yet", true, [][2]string{step(b, "new"), {sync}, step(a, "new"), {sync}}},
+		{"no record yet, asked first", true, [][2]string{step(b, ""), {"stops"}, step(b, "new"), {sync}, step(a, "new"), {sync}}},
+		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {sync}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHistoryEnv(t, "histways")
+			ctx := context.Background()
+			one, _, _ := e.blockOf(t, 1)
+			five, _, _ := e.blockOf(t, 5)
+			if tc.unrecord { // as a release before the record left it
+				if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = sync_cursor - 'repository' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, s := range tc.steps {
+				switch s[0] {
+				case sync:
+					e.syncs(t)
+				case "stops":
+					e.stops(t)
+				default:
+					e.patch(t, "o", s[0], store.ForgeHistory(s[1]))
+				}
+				var twice int
+				if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM context_project_sync_map
+					  WHERE project_id = $1::uuid AND entity_kind IN ('issue', 'comment') AND forge_id > 0
+					  GROUP BY entity_kind, forge_id HAVING count(*) > 1) d`, e.proj.ID).Scan(&twice); err != nil || twice != 0 {
+					t.Fatalf("after step %d %v: %d numbers with two mappings (%v)", i+1, s, twice, err)
+				}
+			}
+			e.wantBlock(t, 1, one, "#1 Crane", "a one")
+			e.wantBlock(t, 5, five, "#5 Quay", "a five")
+		})
+	}
+}
+
+// A forge that does not say what the repository is syncs as before while the
+// target stands, and asks once it changed.
+func TestForgeHistoryWithoutAnIdentity(t *testing.T) {
+	e := newHistoryEnv(t, "histnoid")
+	e.a.setRepository("<html>blocked</html>")
+	e.b.setRepository("")
+	if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET sync_cursor = sync_cursor - 'repository' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.syncs(t)
+	e.syncs(t)
+	e.patch(t, "o", "other", store.ForgeHistoryNew)
+	e.syncs(t)
+	e.wantBlock(t, 1, "", "#1 Lathe", "b one")
+}
+
 // A repository that was deleted and created again under its old name is the
 // same target and another repository: "new" keeps its issues off the old
 // one's blocks.

@@ -5,10 +5,8 @@ package forge
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"time"
 
@@ -20,7 +18,7 @@ import (
 // listing, as a wire error ends one. What the forge says does not decide it:
 // an import brings the same issues under a new identity.
 var errOtherRepository = &configError{"forge: forge names another repository than the one this project's issues were synced with; the sync does not run: " +
-	"set forge again with PATCH /api/project/{id} and forge_history \"new\" (another repository: start at its first issue, the blocks synced so far stay as they are) " +
+	"set forge again with PATCH /api/project/{id} and forge_history \"new\" (another repository, or one this project synced with before: start at its first issue, the blocks synced so far stay as they are) " +
 	"or \"keep\" (the same issues under the same numbers, after an import)"}
 
 // errDecidedOver ends a run whose project a PATCH decided over since it began
@@ -49,6 +47,19 @@ func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, 
 		return "", nil
 	}
 	return fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339)), nil
+}
+
+// repositoryID asks the forge for the identity of repo. With nothing to
+// compare it with, it is for a later change, and a failure leaves it "": a
+// forge that serves the issues only syncs without one, and one that is down or
+// limits the rate ends the run at its listing.
+func repositoryID(ctx context.Context, client Forge, repo RepoRef, projectID string, compare bool) (string, error) {
+	id, err := client.RepositoryID(ctx, repo)
+	if err == nil || compare || ctx.Err() != nil {
+		return id, err
+	}
+	slog.Warn("forge: the repository's identity is unknown; the next sync asks again", "project", projectID, "error", err)
+	return "", nil
 }
 
 // checkRepository compares the target of project's forge config with the one
@@ -84,23 +95,20 @@ func (m *SyncManager) checkRepository(ctx context.Context, project store.Project
 	if !ok || m.applyIssues == nil || !changed && (dryRun || built != nil && built.ID != "") {
 		return cursor, nil
 	}
-	now := store.ForgeRepository{Target: target}
-	now.ID, err = client.RepositoryID(ctx, repo)
-	// A 404 says nothing about the target the state is of: the listing of a
-	// repository that is gone fails by itself, and a forge that serves the
-	// issues only goes on without an identity.
-	if err != nil && (changed || !errors.Is(err, readStatusError(http.StatusNotFound))) {
+	synced, err := store.HasSyncedIssues(ctx, m.pool, project.ID)
+	if err != nil {
 		return nil, err
 	}
-	other := changed && (now.ID == "" || built.ID != now.ID)
-	if other {
-		synced, err := store.HasSyncedIssues(ctx, m.pool, project.ID)
-		if err != nil {
-			return nil, err
-		}
-		if synced {
-			return nil, errOtherRepository
-		}
+	now := store.ForgeRepository{Target: target}
+	if now.ID, err = repositoryID(ctx, client, repo, project.ID, changed && synced); err != nil {
+		return nil, err
+	}
+	other := changed && (now.ID == "" || built.Identity() != now.ID)
+	if other && synced {
+		return nil, errOtherRepository
+	}
+	if !changed && built != nil && now.ID == "" && synced {
+		return cursor, nil // still unknown, and no mapping to take up
 	}
 	switch {
 	case dryRun && other:
@@ -122,15 +130,18 @@ func (m *SyncManager) checkRepository(ctx context.Context, project store.Project
 // The PATCH is refused while the run's row says that it runs, but another ctxd
 // process that boots beside this one closes that row
 // (store.NormalizeInterruptedSyncs). Asked after a page is applied and before
-// its cursor is saved: such a run writes no more than the page it was at, and
-// never its since over the new start.
+// its cursor is saved, so such a run goes no further than the page it was at
+// and does not save its since over the new start, and asked before the push.
 func (m *SyncManager) decidedOver(ctx context.Context, project store.ProjectRow) error {
+	began := decodeCursor(project.SyncCursor).Repository
+	if began == nil {
+		return nil // a run without a record of its own (checkRepository) has none to compare
+	}
 	cursor, err := store.ProjectSyncCursor(context.WithoutCancel(ctx), m.pool, project.ID)
 	if err != nil {
 		return err
 	}
-	began, now := decodeCursor(project.SyncCursor).Repository, decodeCursor(cursor).Repository
-	if began == nil || now == nil || *began == *now {
+	if now := decodeCursor(cursor).Repository; now == nil || *now == *began {
 		return nil
 	}
 	return errDecidedOver
