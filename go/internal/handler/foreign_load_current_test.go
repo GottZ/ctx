@@ -68,7 +68,8 @@ func TestForeignLoadHourlyCurrent(t *testing.T) {
 			step("12:00:07", 1000, true, "11:00", "due and read")
 			fail = true
 			step("13:00:02", 1000, true, "11:00", "hour 12 is not due yet")
-			step("13:00:08", 1000, false, "11:00", "the read of hour 12 fails")
+			step("13:00:07", 1000, false, "11:00", "the read of hour 12 is due and fails")
+			step("13:00:08", 1000, false, "11:00", "it still fails")
 			step("13:45:00", 1000, false, "11:00", "it still fails")
 			fail = false
 			step("13:45:05", 1000, true, "12:00", "read at last")

@@ -850,10 +850,10 @@ func (s *foreignLoadState) settleHour(hour time.Time, ctxRequests int64, set for
 
 // hourlyCurrent reports whether the last evaluated hour is the newest one
 // that could have a verdict when the last round landed. That is the hour
-// before the round's own; up to one grace after the boundary, while the read
-// of ctx's side is not due (dueHours), it is the hour before that one. A
-// round later than that has read the hour before its own if there was
-// anything to compare. An older hour therefore says that the newer one has no
+// before the round's own; less than one grace after the boundary, while the
+// read of ctx's side is not due (dueHours), it is the hour before that one. A
+// round from then on has read the hour before its own if there was anything to
+// compare. An older hour therefore says that the newer one has no
 // verdict: the read fails, or the hour could not be compared (observeHour).
 func (s *foreignLoadState) hourlyCurrent() bool {
 	if s.hourly == nil || s.probedAt == nil {
@@ -861,7 +861,7 @@ func (s *foreignLoadState) hourlyCurrent() bool {
 	}
 	boundary := s.probedAt.UTC().Truncate(time.Hour)
 	newest := boundary.Add(-time.Hour)
-	if s.probedAt.Sub(boundary) <= s.grace {
+	if s.probedAt.Sub(boundary) < s.grace {
 		newest = newest.Add(-time.Hour)
 	}
 	return !s.hourly.Hour.Before(newest)
@@ -1139,10 +1139,10 @@ func unquoteLabelValue(b []byte) (string, int, bool) {
 // The log and not the hourly usage rollup, whose backend_name is a row's name:
 // names are unique per scope only, and a row keeps its name when it moves to
 // another base_url, so a name does not say which engine a call reached (#732).
-// A /v1 request that was split into sub-blocks is one row and as many calls as
-// it sent blocks (metadata.sub_batches_done of the embeddings and rerank
-// routes, and the block that failed on an error row): the engine answered each
-// of them. It reads one hour of the log, by created_at, once for every probed
+// A /v1 request that was split into sub-blocks is one row and the engine
+// answered once per block: it counts the blocks with a result
+// (metadata.sub_batches_done of the embeddings and rerank routes) and one more
+// on an error row, the block that failed. It reads one hour of the log, by created_at, once for every probed
 // origin together.
 func queryCallsByOrigin(ctx context.Context, pool *pgxpool.Pool, hour time.Time) (map[string]int64, error) {
 	rows, err := pool.Query(ctx, `
