@@ -2207,6 +2207,7 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 		slog.Info("scheduler: guard verdict pass runs after skipped passes, interactive demand",
 			"skipped", skipped, "since", since)
 	}
+	s.announceVerdictPass(ctx)
 	set := s.blocktypes.Snapshot()
 	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch,
 		ExactMaxCandidates: base.Guard.ExactMaxCandidates}

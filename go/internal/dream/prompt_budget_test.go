@@ -295,7 +295,7 @@ func TestGuardVerdictBudgetSizesProse(t *testing.T) {
 	n.Content = budgetText(budgetKinds["prose"], guardVerdictContentCap)
 	c.Content = budgetText(budgetKinds["prose"], guardVerdictContentCap)
 	for _, nFirst := range []bool{true, false} {
-		_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, promptguard.BudgetGuardVerdict)
+		_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		if user == "" || !nWhole || rep.Cut() {
 			t.Errorf("n first %v: N whole %v, report %+v; want both contents whole within %d runes",
 				nFirst, nWhole, rep, promptguard.BudgetGuardVerdict)
@@ -338,10 +338,10 @@ func TestGuardVerdictWithoutRoomMakesNoCall(t *testing.T) {
 	c.Content = budgetText(budgetKinds["prose"], 9000) // not N's: no shortcut
 	r := windowRouter(8192)
 	var asked verdictAsked
-	if _, err := askVerdict(context.Background(), nil, r, n, c, true, &asked); !errors.Is(err, errVerdictNoRoom) {
+	if _, err := askVerdict(context.Background(), nil, r, n, c, true, false, &asked); !errors.Is(err, errVerdictNoRoom) {
 		t.Errorf("err %v, want errVerdictNoRoom", err)
 	}
-	p, err := judgePair(context.Background(), nil, r, n, c, false, &asked)
+	p, err := judgePair(context.Background(), nil, r, n, c, false, true, &asked)
 	if err != nil {
 		t.Fatalf("judgePair: %v; want the pair recorded, the block going on", err)
 	}

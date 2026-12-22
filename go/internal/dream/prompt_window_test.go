@@ -81,8 +81,11 @@ func windowCalls() map[string]func(r *Router) error {
 		},
 		"guard verdict": func(r *Router) error {
 			n, c := budgetVerdictBlock("n", budgetKinds["quote"], 1), budgetVerdictBlock("c", budgetKinds["quote"], 1)
+			// The measured form, asked cut: a longer N goes whole to a row that
+			// holds it (#674), and before that many tries the pair would wait.
+			n.Content, n.Tries = budgetText(budgetKinds["quote"], guardVerdictContentCap), guardVerdictWholeTries
 			var asked verdictAsked
-			_, err := askVerdict(context.Background(), nil, r, n, c, true, &asked)
+			_, err := askVerdict(context.Background(), nil, r, n, c, true, false, &asked)
 			return err
 		},
 	}

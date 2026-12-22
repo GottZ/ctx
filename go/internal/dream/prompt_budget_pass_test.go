@@ -239,7 +239,7 @@ func TestGuardVerdictBudgetCutsCFirst(t *testing.T) {
 	n.Content = budgetText(budgetKinds["quote"], 1500) // 9 000 runes rendered
 	c := budgetVerdictBlock("c", budgetKinds["quote"], 1)
 	for _, nFirst := range []bool{true, false} {
-		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, promptguard.BudgetGuardVerdict)
+		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		if user == "" || !nWhole {
 			t.Fatalf("n first %v: prompt %d runes, N whole %v; want a prompt with N whole", nFirst, budgetRunes(user), nWhole)
 		}
@@ -264,7 +264,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 	n.Content = budgetText(budgetKinds["quote"], 5000)
 	var users []string
 	for _, nFirst := range []bool{true, false} {
-		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, promptguard.BudgetGuardVerdict)
+		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		if user == "" || nWhole {
 			t.Fatalf("n first %v: prompt %d runes, N whole %v; want a prompt with N cut", nFirst, budgetRunes(user), nWhole)
 		}
@@ -276,7 +276,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 		}
 		users = append(users, user)
 		a := verdictAnswer{d: llm.Decision{Best: "A", Probs: map[string]float64{"A": 1}}, thought: true, logprobs: true, nWhole: nWhole}
-		if eligible(a, n) {
+		if eligible(a) {
 			t.Errorf("n first %v: an answer on a budget-cut N is eligible to archive", nFirst)
 		}
 	}
@@ -290,7 +290,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 // without a prompt.
 func TestGuardVerdictNoRoomHasNoPrompt(t *testing.T) {
 	n, c := budgetVerdictBlock("n", budgetKinds["openers"], budgetTitleCap), budgetVerdictBlock("c", budgetKinds["openers"], budgetTitleCap)
-	if _, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, promptguard.RuneBudget(8192)); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
+	if _, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, false, promptguard.RuneBudget(8192)); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
 		t.Errorf("reference lines over the budget: prompt of %d runes, err %v; want none", budgetRunes(user), rep.Err)
 	}
 }
@@ -317,7 +317,7 @@ func TestGuardVerdictAsksAPairWithTagsOverTheCeiling(t *testing.T) {
 		n.Content, c.Content = budgetText(budgetKinds["prose"], 1200), budgetText(budgetKinds["prose"], 1300)
 		n.Tags, c.Tags = tc.nTags, tc.cTags
 		for _, nFirst := range []bool{true, false} {
-			system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, promptguard.BudgetGuardVerdict)
+			system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 			if user == "" || nWhole != tc.nWhole {
 				t.Fatalf("%s, n first %v: prompt of %d runes, N whole %v, report %+v; want a prompt, N whole %v", tc.name, nFirst, budgetRunes(user), nWhole, rep, tc.nWhole)
 			}
@@ -379,7 +379,7 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 	}
 	fixed := func() int {
 		n, c := pair("a", "b")
-		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, promptguard.BudgetGuardVerdict)
+		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, false, promptguard.BudgetGuardVerdict)
 		return budgetRunes(system, user) - budgetRunes(verdictItem("neu", n, budgetNonce).Render("a")) -
 			budgetRunes(verdictItem("kandidat", c, budgetNonce).Render("b"))
 	}()
@@ -394,7 +394,7 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 		// split holds both shortest cuts by itself.
 		for room := need - 5; room <= need+700; room += max(1, (room-need)/16) {
 			budget := fixed + room
-			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, budget)
+			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, false, budget)
 			if room < need {
 				if user != "" {
 					t.Errorf("%s, room %d below the shortest cuts' %d: a prompt of %d runes", tc.name, room, need, budgetRunes(system, user))

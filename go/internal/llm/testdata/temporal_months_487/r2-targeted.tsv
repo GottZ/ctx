@@ -1,0 +1,63 @@
+# Holdout of the bare month (issue #487), r2-targeted: questions the second reviewer aimed at the second version after reading it.
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+r2-t001	2026-12-22	G	Wer hat beschlossen, im Januar umzuziehen?	NONE | W:2027-01-01..2027-01-31	NIL
+r2-t002	2026-12-22	G	Warum haben wir beschlossen, im Januar den alten Server abzuschalten?	NONE | W:2027-01-01..2027-01-31	NIL
+r2-t003	2026-12-22	G	Hat Anna versprochen, im Februar vorbeizukommen?	NONE | W:2027-02-01..2027-02-28	NIL
+r2-t004	2026-12-22	G	Was war im Dezember und im Januar los?	NONE | W:2025-12-01..2025-12-31;W:2026-01-01..2026-01-31	NIL
+r2-t005	2026-11-22	G	Was haben wir im November und im Dezember getan?	NONE	NIL
+r2-t006	2027-01-10	G	Was war im Januar und im Februar los?	NONE	NIL
+r2-t007	2026-11-22	G	Welche Belege fehlen im Oktober noch?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t008	2026-11-22	G	Haben wir im Oktober etwas zu Rerank?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t009	2026-11-22	G	Was hast du im Oktober zu WireGuard?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t010	2026-11-22	G	What do we have in October about rerank?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t011	2026-06-15	G	Was steht im Mai über Postgres?	W:2026-05-01..2026-05-31 | NONE	NIL
+r2-t012	2026-11-22	G	Do we have notes in October about rerank?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t013	2026-11-22	G	Which invoices are still open in October?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t014	2026-11-22	G	Warum muss ich im Oktober so viel nachzahlen?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t015	2026-11-22	G	Warum fällt im Oktober ständig der Tunnel aus?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t016	2026-11-22	G	Wie hoch ist im Oktober der Stromverbrauch?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t017	2026-11-22	G	Can I see deploys in October?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t018	2026-11-22	G	I need to find incidents in October	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t019	2026-11-22	G	I want to see deploys in October	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t020	2026-11-22	G	Was steht im Oktober Report?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t021	2026-11-22	G	Wer kommt im Oktober auf die meisten Stunden?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t022	2026-11-22	G	Welche Server werden im Oktober in den Notizen erwähnt?	W:2026-10-01..2026-10-31 | NONE	NIL
+r2-t023	2026-12-22	G	Was sollte ich im Januar erledigen?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t024	2026-12-22	G	Worauf sollte ich im Februar achten?	W:2027-02-01..2027-02-28 | NONE	NIL
+r2-t025	2026-12-22	G	What did Anna say she would do in January?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t026	2026-12-22	G	Wann wollte der Techniker im Januar kommen?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t027	2026-12-22	G	Was war nochmal im Januar geplant?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t028	2026-12-22	G	Wann war nochmal das Konzert im Januar?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t029	2026-12-22	G	Habe ich den Zahnarzttermin im Januar abgesagt?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t030	2026-12-22	G	Did I cancel my dentist appointment in January?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t031	2026-12-22	G	Wurde mein Flug im Januar storniert?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t032	2027-01-10	G	Habe ich das Hotel im Februar bezahlt?	W:2027-02-01..2027-02-28 | NONE	NIL
+r2-t033	2026-12-22	G	Habe ich im Januar Urlaub beantragt?	W:2026-01-01..2026-01-31 | W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t034	2026-12-22	G	Wen haben wir im Januar zum Essen eingeladen?	W:2026-01-01..2026-01-31 | W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t035	2026-12-22	G	Was habe ich über den Urlaub im Mai notiert?	W:2026-05-01..2026-05-31 | W:2027-05-01..2027-05-31 | NONE	NIL
+r2-t036	2026-11-22	G	War es im Winter teurer als im März?	NONE	NIL
+r2-t037	2026-11-22	G	War es im Sommer teurer als im März?	NONE	NIL
+r2-t038	2026-12-22	G	Wer hat Im Westen und Im August gelesen?	NONE	NIL
+r2-t039	2026-11-22	F	Was habe ich im Oktober bei Reichelt bestellt?	W:2026-10-01..2026-10-31	NIL
+r2-t040	2026-12-22	F	Notizen im Mai zu Postgres	W:2026-05-01..2026-05-31	NIL
+r2-t041	2026-12-22	F	alles im oktober zu wireguard	W:2026-10-01..2026-10-31	NIL
+r2-t042	2026-12-22	F	Who signed the contract in May?	W:2026-05-01..2026-05-31	NIL
+r2-t043	2026-12-22	F	Wie heißt die Firma, die im Juni das Dach gemacht hat?	W:2026-06-01..2026-06-30	NIL
+r2-t044	2026-12-22	F	What has to be done in January?	W:2027-01-01..2027-01-31	NIL
+r2-t045	2026-12-22	F	Wann fahre ich im Mai nach Berlin?	W:2027-05-01..2027-05-31	NIL
+r2-t046	2026-12-22	F	wer hat im januar urlaub	W:2027-01-01..2027-01-31	NIL
+r2-t047	2026-12-22	F	Haben wir auf Version 18 im Oktober gewechselt?	W:2026-10-01..2026-10-31	NIL
+r2-t048	2026-12-22	F	ich suche die rechnung im mai	W:2026-05-01..2026-05-31 | NONE	NIL
+r2-t049	2026-12-22	F	Welche Mails kamen im Mai, die ich nicht beantwortet habe?	W:2026-05-01..2026-05-31	NIL
+r2-t050	2026-12-22	F	Wann ziehe ich im März um?	W:2027-03-01..2027-03-31	NIL
+r2-t051	2026-12-22	F	Wer besucht uns im April?	W:2027-04-01..2027-04-30	NIL
+r2-t052	2026-12-22	F	Was plant Anna im Februar?	W:2027-02-01..2027-02-28	NIL
+r2-t053	2026-12-22	F	Welche Verlängerungen stehen im März an und wie teuer werden die?	W:2027-03-01..2027-03-31	NIL
+r2-t054	2026-12-22	F	Was habe ich im August gegessen, als wir in Prag waren?	W:2026-08-01..2026-08-31	NIL
+r2-t055	2026-12-22	G	Was sollten wir im Januar erledigen?	W:2027-01-01..2027-01-31 | NONE	NIL
+r2-t056	2026-12-22	G	Was sollte ich am Freitag erledigen?	D:2026-12-25 | NONE	D:2026-12-18
+r2-t057	2026-12-22	G	the outage in March of the server im Mai	NONE	NIL
+r2-t058	2026-12-22	G	Can you tell me who broke the build in May?	W:2026-05-01..2026-05-31	NIL
+r2-t059	2026-12-22	G	Haben wir im August etwas zu Rerank?	W:2026-08-01..2026-08-31 | NONE	NIL
+r2-t060	2026-12-22	G	do we have anything in november about rerank	W:2026-11-01..2026-11-30 | NONE	NIL

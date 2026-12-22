@@ -29,7 +29,9 @@ const (
 // pipelineConst half of `budget = min(pipelineConst, tokenBudget(chain))`:
 // a ceiling the pipeline accepts regardless of how large a window the chain
 // happens to offer, so a 262 144-token provider does not silently turn a
-// 15-document judge prompt into a 400-document one. The other half is the
+// 15-document judge prompt into a 400-document one. (The guard verdict's is
+// the ceiling of its measured form: a long pair, two blocks and never more,
+// goes by the window alone, dream.verdictWholeRows.) The other half is the
 // window of the rows that serve the call: ChainRuneBudget for the synthesis,
 // WindowBudget for every other pipeline (#745).
 //
@@ -87,10 +89,12 @@ const (
 	// lines (titles of 8 links and 3 neighbours each), held at run time by
 	// promptguard.Fit (#733). Prose at the caps with every title at the
 	// 500-rune title cap renders about 28 230 runes, and a cut N is never
-	// archived, so the ceiling holds that case whole. A block's tags have a
-	// cap per tag and one on their total (writes.block_tags_max_bytes, 32 768
-	// bytes by default, a setting without an upper bound): the pass may cut
-	// them (#745).
+	// archived, so the ceiling holds that case whole. It holds the measured
+	// form of the prompt: a longer N is shown whole beyond it, on the rows
+	// alone whose declared window holds the pair (dream.verdictWholeRows,
+	// #674). A block's tags have a cap per tag and one on their total
+	// (writes.block_tags_max_bytes, 32 768 bytes by default, a setting without
+	// an upper bound): the pass may cut them in the measured form (#745).
 	BudgetGuardVerdict = 30000
 	// BudgetClassifyAudit is sensitivity-audit: exactly ONE block at
 	// llm.ClassifyContentLimit plus its title and the code-generated audit

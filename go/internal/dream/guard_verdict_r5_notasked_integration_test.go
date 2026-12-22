@@ -4,8 +4,11 @@ package dream
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -231,6 +234,101 @@ func TestGuardVerdictR5_ACandidateWithoutAWindowHoldsTheBlock(t *testing.T) {
 	}
 	if n := gvRead(t, pool, gvNew); n.status != "clean" || n.verdict != guard.VerdictDistinct {
 		t.Errorf("N judged distinct: %+v; want clean, distinct", n)
+	}
+}
+
+// TestGuardVerdictR5_ACandidateTheWindowCutsHoldsTheBlock (#745): the window
+// shows the candidate in part, and what it leaves out is the statement N
+// repeats. N waits without a call, and a row that shows the candidate whole
+// judges it. Asked about the part, the model says distinct, and N was clean
+// for good.
+func TestGuardVerdictR5_ACandidateTheWindowCutsHoldsTheBlock(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const said = "Der Grenzwert der Pumpe liegt bei 47 Grad."
+	c := strings.Repeat("Notiz zum Aufbau der Anlage, ohne Zahlen. ", 130) + said
+	if n := utf8.RuneCountInString(c); n > guardVerdictContentCap {
+		t.Fatalf("premise: C holds %d runes, within the measured length", n)
+	}
+	gvLongSeed(t, pool, said, c)
+	calls := gvLongSeam(t, gvSays("F"))
+	if st := gvLongRun(t, pool, windowRouter(4096)); st.Deferred != 1 || len(*calls) != 0 {
+		t.Errorf("a window that shows C in part: %+v, %d calls; want N deferred, no call", st, len(*calls))
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoBackend) || w.attempts != 0 {
+		t.Errorf("N's wait: %+v; want no_backend, no attempt", w)
+	}
+	gvR2Due(t, pool, gvNew)
+	if st := gvLongRun(t, pool, windowRouter(393216)); st.Kept != 1 || len(*calls) != 1 || strings.Count((*calls)[0].user, said) != 2 {
+		t.Errorf("a window that shows C whole: %+v, %d calls; want N judged on both blocks whole", st, len(*calls))
+	}
+}
+
+// TestGuardVerdictR5_WaitingForARowEnds (#674, #745): a block is put off for a
+// row that can show its pair, or more of it, for guardVerdictWholeTries tries
+// and no longer, each pass one wait and no attempt; then a pair the windows cut
+// is asked cut, and one they have no room for counts as one that cannot be
+// asked. The parked row of a long pair is waited for by the same rule
+// (TestGuardVerdictLong_ARowThatStaysAwayHoldsNoBlock).
+func TestGuardVerdictR5_WaitingForARowEnds(t *testing.T) {
+	long := budgetText(budgetKinds["code"], guardVerdictContentCap)
+	for name, tc := range map[string]struct {
+		seed   func(t *testing.T, pool *pgxpool.Pool)
+		parked bool
+		status string // of N in the end
+		calls  int    // of the pass that no longer waits
+	}{
+		"no window, one more candidate": {gvR5TwoCandidates, false, "clean", 1},
+		"no window, no other candidate": {func(t *testing.T, pool *pgxpool.Pool) {
+			gvSeed(t, pool)
+			if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET metadata = jsonb_set(metadata, '{source}', to_jsonb($2::text)) WHERE id = $1::uuid`,
+				gvOld, budgetText(budgetKinds["prose"], 12000)); err != nil {
+				t.Fatal(err)
+			}
+		}, false, "needs_review", 0},
+		"the window shows a part": {func(t *testing.T, pool *pgxpool.Pool) {
+			gvLongSeed(t, pool, long, long+"\nC sagt noch etwas.")
+		}, false, "clean", 1},
+		"the window shows a part, the large row parked": {func(t *testing.T, pool *pgxpool.Pool) {
+			gvLongSeed(t, pool, long, long+"\nC sagt noch etwas.")
+		}, true, "clean", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			tc.seed(t, pool)
+			r := windowRouter(8192)
+			if tc.parked {
+				r = windowRouter(393216, 8192)
+				r.Pool.SeedSnapshotDisabledByForTest(slices.Clone(r.Pool.Snapshot()), map[string]string{"row-0": "eject"})
+			}
+			calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+			pass := func() GuardVerdictStats {
+				t.Helper()
+				st, err := RunGuardVerdicts(context.Background(), pool, r, blocktype.NewRegistry().Snapshot(), []string{"private"},
+					GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st
+			}
+			for i := range guardVerdictWholeTries {
+				st := pass()
+				var waits int
+				if err := pool.QueryRow(context.Background(), `SELECT COALESCE((metadata->>'guard_verdict_waits')::int, 0) FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&waits); err != nil {
+					t.Fatal(err)
+				}
+				w := gvR2Waiting(t, pool, gvNew)
+				if st.Deferred != 1 || *calls != 0 || waits != i+1 || w.attempts != 0 || w.deferred != string(guard.VerdictDeferNoBackend) {
+					t.Fatalf("pass %d: %+v, %d calls, %d waits, %+v; want one wait more, no attempt, no call", i+1, st, *calls, waits, w)
+				}
+				gvR2Due(t, pool, gvNew)
+			}
+			if st := pass(); st.Kept != 1 || *calls != tc.calls {
+				t.Errorf("the pass after %d waits: %+v, %d calls; want N settled with %d", guardVerdictWholeTries, st, *calls, tc.calls)
+			}
+			if n := gvRead(t, pool, gvNew); n.archived || n.status != tc.status {
+				t.Errorf("N: %+v, want kept, %s", n, tc.status)
+			}
+		})
 	}
 }
 

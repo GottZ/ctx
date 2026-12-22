@@ -96,7 +96,10 @@ var censusUses = []censusUse{
 	{fn: "internal/llm.ChainCall.Do", name: "HoldingRows"},
 	{fn: "internal/dream.Router.chain", name: "llm.HoldingRows"},
 	{fn: "internal/dream.Router.chatMode", name: ".chain"},
-	{fn: "internal/dream.Router.chatSealed", name: ".chain"},
+	// The guard verdict walks the rows it chose itself, for both of its forms.
+	{fn: "internal/dream.Router.verdictCallOf", name: "llm.HoldingRows"},
+	{fn: "internal/dream.Router.verdictCallOf", name: "verdictWholeRows"},
+	{fn: "internal/dream.askVerdict", name: ".verdictCallOf"},
 
 	{fn: "internal/events.Scheduler.newRouter", name: fallbackKey},
 	{fn: "internal/events.Scheduler.labelTopicsOnce", name: fallbackKey},
@@ -166,8 +169,8 @@ var promptBuilders = []promptBuilder{
 	{pipeline: "dream-temporal", builder: "internal/dream.temporalReviewPrompt", sender: "internal/dream.ValidateTemporal",
 		call: "internal/dream.Router.temporalReview", budget: "BudgetDreamEval", pass: passFit, window: windowDream,
 		tests: []string{"dream:TestTemporalReviewPromptStaysInItsBudget", "dream:TestTemporalReviewAsksOnlyOnAWindowThatHoldsTheBlock"}},
-	{pipeline: "guard-verdict", builder: "internal/dream.guardVerdictPrompt", sender: "internal/dream.askVerdict",
-		budget: "BudgetGuardVerdict", pass: passFit, window: windowDream,
+	{pipeline: "guard-verdict", builder: "internal/dream.guardVerdictPrompt", sender: "internal/dream.Router.verdictCallOf",
+		call: "internal/dream.askVerdict", budget: "BudgetGuardVerdict", pass: passFit, window: windowDream,
 		tests: []string{"dream:TestGuardVerdictPromptStaysInItsBudget", "dream:TestGuardVerdictBudgetSizesProse", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-daily-synthesis", builder: "internal/dream.buildDailyPrompt", sender: "internal/dream.generateDailyReportWindow",
 		budget: "BudgetDailyReport", pass: passFit, window: windowDream,
