@@ -164,3 +164,41 @@ func TestClusterLabelWithoutRoomQuiescesTheTopic(t *testing.T) {
 		t.Errorf("calls %d, quiesced %d; want no call and the topic quiesced", chat.calls, st.Quiesced)
 	}
 }
+
+// TestClusterLabelPromptFitsTheSmallestWindow (#745): the label prompt is
+// held to the smallest window of the digest rows below the pipeline's
+// ceiling. Base: 24 titles of 500 runes went out at 13 700 runes to a row
+// that holds 7 372.
+func TestClusterLabelPromptFitsTheSmallestWindow(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const scope, window = "w745label", 4096
+	var core []string
+	for i := range 24 {
+		core = append(core, w6Block(t, pool, scope, fmt.Sprintf("T%02d ", i)+labelText(labelKinds["prose"], 496), "internal", 7450+i))
+	}
+	w6Topic(t, pool, scope, core)
+	row := func(id string, w int) backends.Backend {
+		return backends.Backend{ID: id, Name: id, Host: "http://unused", Trust: backends.TrustFull, Enabled: true, NumCtx: w,
+			Roles: []string{backends.RoleDigest}, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}
+	}
+	runes, calls := 0, 0
+	d := w6Deps(pool, &fakeChat{}, func(d *Deps) {
+		d.Backends = backends.NewPool(nil, nil)
+		d.Backends.SeedSnapshotForTest([]backends.Backend{row("big", 393216), row("small", window)})
+		d.Cfg.PromptMaxTitles = len(core)
+		d.Chat = func(_ context.Context, _ Deps, _ backends.Sensitivity, s, u string, _ []string, _ *llm.Archive, rep promptguard.Report) (string, string, error) {
+			calls++
+			runes = labelRunes(s, u)
+			if rep.Budget != promptguard.RuneBudget(window) || rep.Dropped == 0 {
+				t.Errorf("report %+v, want titles left out at the window's budget of %d", rep, promptguard.RuneBudget(window))
+			}
+			return `{"label":"Verbund Übersicht"}`, "fake-model", nil
+		}
+	})
+	if st := Run(context.Background(), d, []string{scope}); calls != 1 || st.Labeled != 1 {
+		t.Fatalf("calls %d, stats %+v; want one call and the topic labelled", calls, st)
+	}
+	if runes > promptguard.RuneBudget(window) {
+		t.Errorf("%d runes in the prompt, the smallest window holds %d", runes, promptguard.RuneBudget(window))
+	}
+}

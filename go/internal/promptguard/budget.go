@@ -29,7 +29,9 @@ const (
 // pipelineConst half of `budget = min(pipelineConst, tokenBudget(chain))`:
 // a ceiling the pipeline accepts regardless of how large a window the chain
 // happens to offer, so a 262 144-token provider does not silently turn a
-// 15-document judge prompt into a 400-document one.
+// 15-document judge prompt into a 400-document one. The other half is the
+// window of the rows that serve the call: ChainRuneBudget for the synthesis,
+// WindowBudget for every other pipeline (#745).
 //
 // Each value holds the pipeline's prose worst case at ALL its caps AS THE
 // PROMPT RENDERS IT: markup, system prompt and question included (#733), and
@@ -74,11 +76,10 @@ const (
 	// sized with one-rune titles (17 628, a
 	// ceiling of 20 000) the pass left the last candidates of a full cycle
 	// out from titles of about 40 runes on. The temporal review holds the
-	// same ceiling and cuts no block the store can hold, and the dream
-	// prompts without a pass of their own (link decide, recurrence,
-	// keywords) render below it at their input caps (the gates in
-	// internal/dream): a dream row whose window holds dream-eval holds every
-	// dream prompt, the guard verdict's included. The largest ceiling of the
+	// same ceiling and cuts no block the store can hold, and the prompts of
+	// one pair or one block (link decide, recurrence, keywords) render below
+	// it at their input caps (the gates in internal/dream), so their pass cuts
+	// only where a row's window is smaller (#745). The largest ceiling of the
 	// dream role.
 	BudgetDreamEval = 36000
 	// BudgetGuardVerdict is guard-verdict: two blocks at the verdict's
@@ -86,9 +87,10 @@ const (
 	// lines (titles of 8 links and 3 neighbours each), held at run time by
 	// promptguard.Fit (#733). Prose at the caps with every title at the
 	// 500-rune title cap renders about 28 230 runes, and a cut N is never
-	// archived, so the ceiling holds that case whole. Tags have a cap per tag
-	// and none on their number; a block with many long tags can leave a pair
-	// without room (it is recorded as not asked).
+	// archived, so the ceiling holds that case whole. A block's tags have a
+	// cap per tag and one on their total (writes.block_tags_max_bytes, 32 768
+	// bytes by default, a setting without an upper bound): the pass may cut
+	// them (#745).
 	BudgetGuardVerdict = 30000
 	// BudgetClassifyAudit is sensitivity-audit: exactly ONE block at
 	// llm.ClassifyContentLimit plus its title and the code-generated audit
@@ -105,11 +107,13 @@ const (
 	// setting has the pass leave the last titles out.
 	BudgetClusterLabel = 20000
 	// BudgetDailyReport is dream-daily-synthesis: ten new-block titles plus the
-	// aggregate sections. The section count is guarded separately — three of
-	// its sections carry no SQL LIMIT and are bounded only by their vocabulary
-	// (see TestDailyReportUnlimitedSectionCount); the structural link classes
-	// are that vocabulary for the shipped block types only, a tenant's own
-	// types extend it without a bound (review of #743).
+	// aggregate sections, held at run time by promptguard.Fit over the lines
+	// (#745). Three of its sections carry no SQL LIMIT; the vocabulary of two
+	// bounds them (TestDailyReportUnlimitedSectionCount), the structural link
+	// classes only for the shipped block types: a tenant's own types extend
+	// them without a bound, and the pass leaves the rarest classes out where
+	// they do not fit. With the shipped types the report renders below the
+	// ceiling (TestDailyReportPromptStaysInItsBudget).
 	BudgetDailyReport = 12000
 	// BudgetDistill is distill-insights: distill.rows_per_call rows at
 	// distill.max_row_runes each, plus the system prompt with its rule and
@@ -157,16 +161,6 @@ const (
 // they would leave the guard a permanently empty window over a busy arm, i.e.
 // fail OPEN, which is the one direction this guard must never take.
 const PipelineDistill = "distill-insights"
-
-// Reserve the budget gate charges for a non-item part of a prompt.
-const (
-	// QuestionReserve is what the gate charges for the caller's question. The
-	// query path does NOT cap the question text, so this is a policy number,
-	// not a derived one: a question longer than this is itself the drift the
-	// gate is meant to surface, and Assemble shortens it (PriorityQuestion)
-	// rather than the rule.
-	QuestionReserve = 4000
-)
 
 // ErrUndeclaredWindow is returned when a chain member carries no declared
 // context window and no fallback is configured. Fail-closed by decision E10.
@@ -263,4 +257,29 @@ func ChainRuneBudget(windows []int, fallbackTokens, pipelineCap int) (int, error
 		return 0, ErrUndeclaredWindow
 	}
 	return budget, nil
+}
+
+// WindowBudget is the prompt budget of a pipeline on the rows its call may
+// walk: the pipeline's ceiling, lowered to what the smallest declared window
+// among them holds. The rule is ChainRuneBudget's — a failover leg is walked
+// with the prompt that was already built, so the weakest member bounds it —
+// but for a row that declares no window: it counts with fallbackTokens, and
+// without one it says nothing about the budget instead of refusing the prompt.
+// The refusal is the synthesis' own decision (E10). The pipelines this one
+// serves ran on such rows before their budget knew a window (#745), and the
+// ceiling alone holds them there still.
+//
+// windows are tokens, as in ChainRuneBudget; no window at all leaves the
+// ceiling.
+func WindowBudget(windows []int, fallbackTokens, ceiling int) int {
+	budget := ceiling
+	for _, w := range windows {
+		if w <= 0 {
+			w = fallbackTokens
+		}
+		if w > 0 {
+			budget = min(budget, RuneBudget(w))
+		}
+	}
+	return budget
 }

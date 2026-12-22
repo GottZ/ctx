@@ -747,6 +747,7 @@ func (s *Scheduler) distillTickLocked(ctx context.Context, cfg *config.Config, d
 				// in-run ceiling and the between-tick ceiling are one number seen
 				// from two sides (distill_spend.go:222-239).
 				opts: distillCallOpts{
+					windowFallback:  cfg.Pool.ExternalNumCtxFallback,
 					numPredict:      d.NumPredict,
 					timeout:         d.CallTimeout,
 					rowsPerCall:     d.RowsPerCall,

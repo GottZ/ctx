@@ -46,7 +46,7 @@ func judgeWorstDocs(unit string, titleRunes int) []SearchResult {
 // TestRerankJudgePromptStaysInItsBudget: the judge prompt over 15 documents
 // at the content cap renders within BudgetRerankJudge for every kind of
 // text, with short titles and with titles at the write path's 500-byte cap,
-// a one-word query and one at QuestionReserve. Base (origin/root d5503f55,
+// a one-word query and one of 4 000 runes. Base (origin/root d5503f55,
 // one-word query, short titles): 8 567 runes of prose, 20 567 of ChatML
 // openers, 38 567 of quotes; 116 536 with long titles and a long query.
 //
@@ -54,8 +54,8 @@ func judgeWorstDocs(unit string, titleRunes int) []SearchResult {
 func TestRerankJudgePromptStaysInItsBudget(t *testing.T) {
 	for kind, unit := range judgeKinds {
 		for _, titleRunes := range []int{1, 500} {
-			for _, query := range []string{"q", judgeText(judgeKinds["prose"], promptguard.QuestionReserve)} {
-				system, user := buildRerankJudgePromptWith("0123456789abcdef", query, judgeWorstDocs(unit, titleRunes))
+			for _, query := range []string{"q", judgeText(judgeKinds["prose"], 4000)} {
+				system, user := buildRerankJudgePromptWith("0123456789abcdef", query, judgeWorstDocs(unit, titleRunes), promptguard.BudgetRerankJudge)
 				if n := utf8.RuneCountInString(system) + utf8.RuneCountInString(user); n > promptguard.BudgetRerankJudge {
 					t.Errorf("%s, titles of %d runes, query of %d runes: the judge prompt renders %d runes against a budget of %d",
 						kind, titleRunes, utf8.RuneCountInString(query), n, promptguard.BudgetRerankJudge)
@@ -71,14 +71,14 @@ func TestRerankJudgePromptStaysInItsBudget(t *testing.T) {
 // 100 characters, and the query at the query handler's 10 KiB
 // (handler/query.go refuses a longer one; it is the judge's only caller).
 // 27 776 runes, 29 511 at the escape density of the live corpus's 90th
-// percentile (promptguard/budget.go). Sized with one-rune titles and a query of QuestionReserve
+// percentile (promptguard/budget.go). Sized with one-rune titles and a query of 4 000
 // before (14 039; review of #743), where 500-rune titles left two documents
 // out beside a one-word query. It goes red the day a cap or the count grows
 // without the budget.
 func TestRerankJudgeBudgetSizesProse(t *testing.T) {
 	const queryCap = 10 * 1024
 	for _, unit := range []string{judgeKinds["prose"], "abcdefghij", strings.Repeat("a", 66) + `"`} {
-		system, user, shown, rep := rerankJudgePrompt("0123456789abcdef", judgeText(unit, queryCap), judgeWorstDocs(unit, 500))
+		system, user, shown, rep := rerankJudgePrompt("0123456789abcdef", judgeText(unit, queryCap), judgeWorstDocs(unit, 500), promptguard.BudgetRerankJudge)
 		if rep.Err != nil || rep.Cut() || shown != RerankMaxDocs {
 			t.Errorf("prose %q at the caps: %d documents shown, report %+v; want all %d, nothing cut within %d",
 				unit[:4], shown, rep, RerankMaxDocs, promptguard.BudgetRerankJudge)
@@ -140,7 +140,7 @@ func TestRerankJudgeScoresWhatItsBudgetShows(t *testing.T) {
 		ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}},
 	}})
 	results := judgeWorstDocs(judgeKinds["quote"], 1)
-	out, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", results, "", rerankTestAdmission(t))
+	out, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", results, "", 0, rerankTestAdmission(t))
 	if err != nil {
 		t.Fatalf("Rerank: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestRerankJudgeQueryOverItsBudgetMakesNoCall(t *testing.T) {
 		ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}},
 	}})
 	results := judgeWorstDocs(judgeKinds["prose"], 1)
-	out, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, strings.Repeat(`"`, 10*1024), results, "", rerankTestAdmission(t))
+	out, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, strings.Repeat(`"`, 10*1024), results, "", 0, rerankTestAdmission(t))
 	if err == nil {
 		t.Error("no error for a query over the judge's budget")
 	}
@@ -196,5 +196,32 @@ func TestRerankJudgeQueryOverItsBudgetMakesNoCall(t *testing.T) {
 		if r.ID != results[i].ID || r.RerankScore != nil {
 			t.Fatalf("result %d is %s (score %v), want the input order unscored", i, r.ID, r.RerankScore)
 		}
+	}
+}
+
+// TestRerankJudgePromptFitsTheSmallestWindow (#745): the judge prompt is held
+// to the smallest window of the synthesis rows below the pipeline's ceiling,
+// and the judge scores what is shown. Base: 15 documents of prose went out at
+// 8 567 runes to a row that holds 7 372.
+func TestRerankJudgePromptFitsTheSmallestWindow(t *testing.T) {
+	const window = 4096
+	j := newJudgeStub(t)
+	row := func(id string, prio, w int) backends.Backend {
+		return backends.Backend{ID: id, Name: id, Host: j.srv.URL, Protocol: backends.ProtocolOllama,
+			Trust: backends.TrustFull, Enabled: true, Priority: prio, NumCtx: w, Roles: []string{backends.RoleSynthesis},
+			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}
+	}
+	bpool := backends.NewPool(nil, nil)
+	bpool.SeedSnapshotForTest([]backends.Backend{row("big", 2, 393216), row("small", 1, window)})
+	if _, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", judgeWorstDocs(judgeKinds["prose"], 1), "", 0, rerankTestAdmission(t)); err != nil {
+		t.Fatalf("Rerank: %v", err)
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.runs > promptguard.RuneBudget(window) {
+		t.Errorf("%d runes on the wire, the smallest window holds %d", j.runs, promptguard.RuneBudget(window))
+	}
+	if j.docs == 0 || j.docs >= RerankMaxDocs {
+		t.Errorf("%d of %d documents shown, want some left out", j.docs, RerankMaxDocs)
 	}
 }

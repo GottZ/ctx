@@ -41,6 +41,11 @@ type Router struct {
 	// so that a block a tenant's row lifts does not hold the head of the
 	// pick. nil = the scopes of the configuration's own floor only.
 	FloorScopes []string
+	// WindowFallback is pool.external_num_ctx_fallback of the configuration
+	// the router is built from: the window a row that declares none counts
+	// with in a prompt's budget (promptBudget). 0 = such a row says nothing
+	// about the budget.
+	WindowFallback int
 	// Report feeds attempt outcomes into pool health (llm.PoolReporter).
 	Report llm.ReportFunc
 	// Admit is the dispatch binding of every chat this router walks (MW3,
@@ -214,6 +219,15 @@ func (r *Router) available(role string) bool {
 	// view, so a single-tenant run is byte-identical to the pre-T38
 	// hardcoded "".
 	return r.Pool.TrustCeilings(role).For(r.Tenant) >= backends.SensPublic.Rank()
+}
+
+// promptBudget is the rune budget of a prompt of role at required: the
+// pipeline's ceiling, lowered to what the smallest declared window of the
+// rows the call can walk holds (llm.PromptRows, #745). Every builder of this
+// package holds its prompt to it by a pass over the rendered parts.
+func (r *Router) promptBudget(role string, required backends.Sensitivity, ceiling int) int {
+	return llm.PromptRows{Pool: r.Pool, Role: role, Required: required, Tenant: r.Tenant,
+		WindowFallback: r.WindowFallback}.Budget(ceiling)
 }
 
 // asCaller is opts naming the dream stage's llmlog pipeline as its caller:

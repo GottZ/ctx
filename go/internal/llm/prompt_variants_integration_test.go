@@ -109,7 +109,7 @@ func TestPromptVariantRows(t *testing.T) {
 	} {
 		bpool := backends.NewPool(nil, nil)
 		bpool.SeedSnapshotForTest(rows)
-		if _, err := llm.TranslateQuery(context.Background(), pool, bpool, nil, "", backends.SensInternal, "Wie geht das", "", pvAdmission(t)); err != nil {
+		if _, err := llm.TranslateQuery(context.Background(), pool, bpool, nil, "", backends.SensInternal, "Wie geht das", "", 0, pvAdmission(t)); err != nil {
 			t.Fatal(err)
 		}
 	}

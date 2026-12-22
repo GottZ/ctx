@@ -36,7 +36,7 @@ func TestRerankJudgeQuotaGated(t *testing.T) {
 	acc.SeedForTest("t-over", backends.TenantQuota{DailyCalls: &zero, Enabled: true, OnExceed: backends.QuotaExceedExternalOff}, 0, 0)
 
 	results := []SearchResult{rc("A", 0.008, "a"), rc("B", 0.006, "b"), rc("C", 0.004, "c")}
-	out, err := Rerank(context.Background(), nil, bpool, acc, "t-over", backends.SensPublic, "q", results, "", rerankTestAdmission(t))
+	out, err := Rerank(context.Background(), nil, bpool, acc, "t-over", backends.SensPublic, "q", results, "", 0, rerankTestAdmission(t))
 	var quotaErr *backends.ErrQuotaExceeded
 	if !errors.As(err, &quotaErr) {
 		t.Fatalf("Rerank on a quota stop: err = %v, want the quota stop handed out", err)
@@ -50,7 +50,7 @@ func TestRerankJudgeQuotaGated(t *testing.T) {
 
 	// Control: the same accountant, a scope without a policy — the judge runs.
 	results = []SearchResult{rc("A", 0.008, "a"), rc("B", 0.006, "b"), rc("C", 0.004, "c")}
-	out, err = Rerank(context.Background(), nil, bpool, acc, "t-free", backends.SensPublic, "q", results, "", rerankTestAdmission(t))
+	out, err = Rerank(context.Background(), nil, bpool, acc, "t-free", backends.SensPublic, "q", results, "", 0, rerankTestAdmission(t))
 	if err != nil || hits.Load() != 1 || out[0].RerankScore == nil {
 		t.Fatalf("control: judge should run once and score (hits=%d err=%v)", hits.Load(), err)
 	}

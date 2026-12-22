@@ -94,6 +94,8 @@ func (s *Scheduler) labelTopicsOnce(ctx context.Context, bt backgroundTenant) {
 		Adm:      s.backgroundAdmission(),
 		Demand:   s.interactiveDemand,
 		Chat:     topiclabel.ChainCall,
+
+		WindowFallback: cfg.Pool.ExternalNumCtxFallback,
 		Cfg: topiclabel.Config{
 			Enabled:                 cfg.GraphOverview.Enabled && cfg.GraphOverview.LabelEnabled,
 			Batch:                   cfg.GraphOverview.LabelBatch,

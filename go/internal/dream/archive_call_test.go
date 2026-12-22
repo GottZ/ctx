@@ -72,8 +72,11 @@ func TestArchiveCallOfTheEvalDecide(t *testing.T) {
 	}
 	src2 := BlockInfo{ID: in.Source.ID, Title: in.Source.Title, Category: in.Source.Category, Content: in.Source.Content, UpdatedAt: in.Source.UpdatedAt}
 	cand2 := BlockInfo{ID: in.Candidate.ID, Title: in.Candidate.Title, Category: in.Candidate.Category, Content: in.Candidate.Content, UpdatedAt: in.Candidate.UpdatedAt}
-	s1, u1, _ := BenchBuildDecideEvalPromptVariant(src, c2, "", nonce)
-	s2, u2, _ := BenchBuildDecideEvalPromptVariant(src2, cand2, "", nonce)
+	if in.Budget != promptguard.BudgetDreamEval {
+		t.Errorf("archived budget %d, want the ceiling of a chain whose rows declare no window", in.Budget)
+	}
+	s1, u1, _, _ := buildDecideEvalPrompt(src, c2, nonce, promptguard.BudgetDreamEval)
+	s2, u2, _, _ := buildDecideEvalPrompt(src2, cand2, nonce, in.Budget)
 	if s1 != s2 || u1 != u2 {
 		t.Error("the archived inputs do not render the prompt of the call")
 	}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -906,6 +907,15 @@ type ChainCall struct {
 	// metadata.promptguard_dropped when it cut or left out anything; the
 	// zero value stamps nothing.
 	Budget promptguard.Report
+	// Whole says the prompt is sent whole or not at all: it has no part a
+	// budget pass may cut or leave out (a question translated or read for its
+	// dates in part is another question). Do then leaves the rows out of the
+	// walk whose window cannot hold it (rowsHolding), and with no row left
+	// makes no call: a WindowError over ErrPromptOverWindow (#745).
+	Whole bool
+	// WindowFallback is pool.external_num_ctx_fallback of the caller's
+	// configuration, the window Whole counts a row with that declares none.
+	WindowFallback int
 }
 
 // GateQuota applies the tenant quota of scope to a resolved chain (T36; GHSA
@@ -963,6 +973,14 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	}
 	if c.Quota != nil {
 		if chain, err = GateQuota(c.Quota, c.QuotaScope, chain, c.Role, c.Required); err != nil {
+			return nil, err
+		}
+	}
+	if c.Whole {
+		if chain, err = rowsHolding(chain, c.Role, c.WindowFallback, func(b *backends.Backend) int {
+			system, user, _ := c.Opts.Variants.pick(b.ModelFor(c.Role), c.System, c.User)
+			return utf8.RuneCountInString(system) + utf8.RuneCountInString(user)
+		}); err != nil {
 			return nil, err
 		}
 	}

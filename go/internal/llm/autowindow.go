@@ -123,6 +123,32 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 	return plan
 }
 
+// holding leaves out of chain the members whose planned window does not hold
+// fixed runes, the part of the prompt no budget pass can shorten (the system
+// prompt and the question, #745), with the plan of the members that stay.
+// fallback is the window of a member without one; the caller has refused a
+// member that has neither (promptguard.ChainRuneBudget). largest is the
+// largest window among the members left out.
+func (p autoPlan) holding(chain []backends.Backend, fallback, fixed int) (kept []backends.Backend, plan autoPlan, largest int) {
+	kept = chain[:0:0]
+	for i := range chain {
+		w := p.windows[i]
+		if w <= 0 {
+			w = fallback
+		}
+		if fixed > promptguard.RuneBudget(w) {
+			slog.Info("llm: the system prompt and the question do not fit a row's window, the row is left out of this request",
+				"backend", chain[i].Name, "window", w, "prompt_runes", fixed)
+			largest = max(largest, w)
+			continue
+		}
+		kept = append(kept, chain[i])
+		plan.windows = append(plan.windows, p.windows[i])
+		plan.auto = append(plan.auto, p.auto[i])
+	}
+	return kept, plan, largest
+}
+
 // constrain applies the per-request provider constraint to the chain: AUTO
 // members get provider.only (plus max_tokens where the wire would not carry
 // it), members without an eligible provider are dropped for this request.

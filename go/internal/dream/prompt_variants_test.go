@@ -33,7 +33,7 @@ func measured(t *testing.T, name string) string {
 // for this code, but for the supersedes line, turned round after the
 // measurement (turnedRound). The user prompt is one for both.
 func TestDecideVariantIsTheMeasuredText(t *testing.T) {
-	system, user, variants := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB), promptguard.NewNonce())
+	system, user, variants, _ := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB), promptguard.NewNonce(), promptguard.BudgetDreamEval)
 	m := userNonce.FindStringSubmatch(user)
 	if m == nil {
 		t.Fatal("no nonce in the user prompt")

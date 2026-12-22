@@ -149,6 +149,9 @@ func (h *SynthesizeHandler) dailyRouter(ctx context.Context) *dream.Router {
 		// report is scoped by its explicit scope argument), which is precisely
 		// why the flag must arrive resolved rather than be looked up from it.
 		Devmode: h.devmode(ctx),
+		// The operator's window for a row that declares none, from the same
+		// generation: it bounds the report's prompt (dream.Router.promptBudget).
+		WindowFallback: h.windowFallback(ctx),
 	}
 }
 
@@ -242,6 +245,15 @@ func (h *SynthesizeHandler) devmode(ctx context.Context) bool {
 		return false
 	}
 	return h.cfg.SnapshotForRequest(ctx).Tenant.Devmode
+}
+
+// windowFallback resolves pool.external_num_ctx_fallback for this request; 0
+// (a row without a window says nothing) without a config store.
+func (h *SynthesizeHandler) windowFallback(ctx context.Context) int {
+	if h.cfg == nil {
+		return 0
+	}
+	return h.cfg.SnapshotForRequest(ctx).Pool.ExternalNumCtxFallback
 }
 
 // HandleDaily triggers a single daily synthesis run for the caller's

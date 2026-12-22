@@ -11,13 +11,13 @@
 // by the builders themselves, in the tests of their packages (this package
 // may not import every pipeline it would have to render; the F1 layering
 // rule keeps internal/config out entirely). What stays here is the census
-// that makes those tests unavoidable: every production file that renders
-// foreign text into a prompt (a call of Wrap, GuardText, GuardLine or
-// Neutralize) is either a prompt builder with its pass and the tests that
-// render its worst case, or named below as no prompt builder with the reason.
-// A NEW builder is red here until it says which budget holds it, how, and
-// which test renders its worst case; a builder that drops its pass is red
-// too.
+// that makes those tests unavoidable (prompt_census_test.go): every
+// production function that renders foreign text into a prompt is a prompt
+// builder with its budget, its pass, the function that sends it, the way the
+// budget follows the window of the rows, and the tests that render its worst
+// case, or named below as none with the reason. A NEW builder is red here
+// until it says all of that; a builder that drops its pass, or a sender that
+// stops asking for the window, is red too.
 //
 // The daily report's section count is the one part still read from source:
 // three of its sections carry no SQL LIMIT at all, and that number is pinned
@@ -30,197 +30,160 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 )
 
-// promptPass is how a builder holds its prompt to its budget.
+// promptPass is how a builder holds its prompt to its budget: the name the
+// census looks for.
 type promptPass string
 
 const (
 	// passFit: a run-time budget pass over the rendered items
 	// (promptguard.Fit, #733).
-	passFit promptPass = "promptguard.Fit("
+	passFit promptPass = "promptguard.Fit"
 	// passAssemble: Assemble as the policy over parts that carry each item
 	// as it is rendered (distill, #729).
-	passAssemble promptPass = "promptguard.Assemble("
+	passAssemble promptPass = "promptguard.Assemble"
 	// passRefuse: the rendered prompt is measured against the chain's
 	// windows and refused, never cut (recording-translate).
-	passRefuse promptPass = "checkRecordingWindow("
-	// passCaps: no pass; its rendered worst case at its input caps stays
-	// under the ceiling of its role, which the role's largest pipeline holds
-	// at run time (the named tests render that worst case).
-	passCaps promptPass = ""
+	passRefuse promptPass = "checkRecordingWindow"
+	// passWhole: the prompt is sent whole or not at all; the rows whose
+	// window does not hold it are left out of the call (llm.ChainCall.Whole).
+	passWhole promptPass = "Whole:"
+	// passMessages: the messages of a chat run, cut to the window of the row
+	// that gets them (chat.fitWindow).
+	passMessages promptPass = "fitWindow"
 )
 
-// promptBuilder is one production file that renders foreign text into a
-// prompt.
+// bySender reports a pass that stands at the call and not in the builder.
+func (p promptPass) bySender() bool { return p == passRefuse || p == passWhole }
+
+// The ways a budget follows the window of the rows that serve the call.
+const (
+	windowRows   = "llm.PromptRows"              // read before the prompt is built
+	windowLocal  = "PromptRows"                  // the same, inside internal/llm
+	windowChain  = "promptguard.ChainRuneBudget" // of the resolved chain (synthesis)
+	windowOfCall = string(passWhole)             // row by row at the call
+	windowOfRow  = ".windowBudget"               // row by row in the walk (web chat)
+	windowRefuse = string(passRefuse)
+)
+
+// promptBuilder is one function that renders foreign text into a prompt.
 type promptBuilder struct {
 	pipeline string
-	budget   string     // the budget constant that holds it
-	pass     promptPass // how
+	builder  string     // the function that renders the prompt
+	sender   string     // the function that asks for the budget and makes the call
+	budget   string     // the constant that is its ceiling ("" for none)
+	pass     promptPass // how it holds the budget
+	window   string     // how the budget follows the window
 	// tests render its worst case through the builder ("<dir>:<TestName>",
-	// dir below internal/).
-	tests []string
+	// dir below internal/); tested is the function they have to reach where
+	// that is not the builder.
+	tests  []string
+	tested string
 }
 
-// promptBuilders is the closed list of prompt builders, by file below the
-// module root.
-var promptBuilders = map[string]promptBuilder{
-	"internal/llm/synthesize.go": {"query-synthesize", "BudgetSynthesis", passFit,
-		[]string{"llm:TestSynthesisBudgetChargesTheRenderedPrompt", "llm:TestSynthesisBudgetSizesProse"}},
-	"internal/llm/classify.go": {"sensitivity-audit", "BudgetClassifyAudit", passFit,
-		[]string{"llm:TestClassifyPromptStaysInItsBudget", "llm:TestClassifyBudgetKeepsTheCapForProse"}},
-	"internal/rrf/rerank.go": {"query-rerank-judge", "BudgetRerankJudge", passFit,
-		[]string{"rrf:TestRerankJudgePromptStaysInItsBudget", "rrf:TestRerankJudgeBudgetSizesProse"}},
-	"internal/dream/evaluate.go": {"dream-eval", "BudgetDreamEval", passFit,
-		[]string{"dream:TestDreamEvalPromptStaysInItsBudget"}},
-	"internal/dream/decide_eval.go": {"dream-eval", "BudgetDreamEval", passCaps,
-		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
-	"internal/dream/recurrence.go": {"dream-recurrence", "BudgetDreamEval", passCaps,
-		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
-	"internal/dream/decide_recurrence.go": {"dream-recurrence", "BudgetDreamEval", passCaps,
-		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
-	"internal/dream/keywords.go": {"dream-keywords", "BudgetDreamEval", passCaps,
-		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
-	"internal/dream/validate_temporal.go": {"dream-temporal", "BudgetDreamEval", passFit,
-		[]string{"dream:TestTemporalReviewPromptStaysInItsBudget"}},
-	"internal/dream/guard_verdict.go": {"guard-verdict", "BudgetGuardVerdict", passFit,
-		[]string{"dream:TestGuardVerdictPromptStaysInItsBudget", "dream:TestGuardVerdictBudgetSizesProse"}},
-	"internal/dream/synthesize_report.go": {"dream-daily-synthesis", "BudgetDailyReport", passCaps,
-		[]string{"dream:TestDailyReportPromptStaysInItsBudget"}},
-	"internal/topiclabel/prompt.go": {"cluster-label", "BudgetClusterLabel", passFit,
-		[]string{"topiclabel:TestClusterLabelPromptStaysInItsBudget"}},
-	"internal/events/distill_extract.go": {"distill-insights", "BudgetDistill", passAssemble,
-		[]string{"events:TestDistillBudgetChargesTheNeutralizedText"}},
-	"internal/llm/recording_translate.go": {"recording-translate", "", passRefuse,
-		[]string{"llm:TestRecordingWindow"}},
+// promptBuilders is the closed list of prompt builders.
+var promptBuilders = []promptBuilder{
+	{pipeline: "query-synthesize", builder: "internal/llm.fitSourcesToBudget", sender: "internal/llm.Synthesize",
+		budget: "BudgetSynthesis", pass: passFit, window: windowChain,
+		tests: []string{"llm:TestSynthesisBudgetChargesTheRenderedPrompt", "llm:TestSynthesisBudgetSizesProse"}},
+	{pipeline: "query-translate", builder: "internal/llm.translatePrompt", sender: "internal/llm.TranslateQuery",
+		pass: passWhole, window: windowOfCall,
+		tests: []string{"llm:TestQuestionPromptsLeaveARowOutThatCannotHoldThem", "llm:TestTranslateMeasuresTheVariantOfTheRow"}},
+	{pipeline: "query-temporal", builder: "internal/llm.temporalPrompt", sender: "internal/llm.NormalizeTemporal",
+		pass: passWhole, window: windowOfCall,
+		tests: []string{"llm:TestQuestionPromptsLeaveARowOutThatCannotHoldThem"}},
+	{pipeline: "sensitivity-audit", builder: "internal/llm.classifyPrompt", sender: "internal/llm.ClassifyBlockBool",
+		budget: "BudgetClassifyAudit", pass: passFit, window: windowLocal,
+		tests: []string{"llm:TestClassifyPromptStaysInItsBudget", "llm:TestClassifyBudgetKeepsTheCapForProse", "llm:TestClassifyPromptFitsTheSmallestWindow"}},
+	{pipeline: "recording-translate", builder: "internal/llm.recordingTranslatePrompt", sender: "internal/llm.TranslateRecordingBlock",
+		pass: passRefuse, window: windowRefuse,
+		tests: []string{"llm:TestRecordingWindow"}, tested: "internal/llm.checkRecordingWindow"},
+	{pipeline: "query-rerank-judge", builder: "internal/rrf.rerankJudgePrompt", sender: "internal/rrf.Rerank",
+		budget: "BudgetRerankJudge", pass: passFit, window: windowRows,
+		tests: []string{"rrf:TestRerankJudgePromptStaysInItsBudget", "rrf:TestRerankJudgeBudgetSizesProse", "rrf:TestRerankJudgePromptFitsTheSmallestWindow"}},
+	{pipeline: "dream-eval", builder: "internal/dream.evalPrompt", sender: "internal/dream.evaluateRelationships",
+		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestDreamEvalPromptStaysInItsBudget", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+	{pipeline: "dream-eval (decide)", builder: "internal/dream.buildDecideEvalPrompt", sender: "internal/dream.decideOnePair",
+		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+	{pipeline: "dream-recurrence", builder: "internal/dream.buildRecurrencePromptWith", sender: "internal/dream.confirmRecurrence",
+		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+	{pipeline: "dream-recurrence (decide)", builder: "internal/dream.buildDecideRecurrencePrompt", sender: "internal/dream.confirmRecurrenceDecide",
+		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+	{pipeline: "dream-keywords", builder: "internal/dream.keywordPrompt", sender: "internal/dream.GenerateKeywords",
+		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+	{pipeline: "dream-temporal", builder: "internal/dream.temporalReviewPrompt", sender: "internal/dream.ValidateTemporal",
+		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestTemporalReviewPromptStaysInItsBudget", "dream:TestTemporalReviewAsksOnlyOnAWindowThatHoldsTheBlock"}},
+	{pipeline: "guard-verdict", builder: "internal/dream.guardVerdictPrompt", sender: "internal/dream.askVerdict",
+		budget: "BudgetGuardVerdict", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestGuardVerdictPromptStaysInItsBudget", "dream:TestGuardVerdictBudgetSizesProse", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+	{pipeline: "dream-daily-synthesis", builder: "internal/dream.buildDailyPrompt", sender: "internal/dream.generateDailyReportWindow",
+		budget: "BudgetDailyReport", pass: passFit, window: windowRows,
+		tests: []string{"dream:TestDailyReportPromptStaysInItsBudget", "dream:TestDailyReportIsHeldToItsBudget"}},
+	{pipeline: "cluster-label", builder: "internal/topiclabel.labelPrompt", sender: "internal/topiclabel.labelOne",
+		budget: "BudgetClusterLabel", pass: passFit, window: windowRows,
+		tests: []string{"topiclabel:TestClusterLabelPromptStaysInItsBudget", "topiclabel:TestClusterLabelPromptFitsTheSmallestWindow"}},
+	{pipeline: "distill-insights", builder: "internal/events.distillBuildPromptWith", sender: "internal/events.Scheduler.distillExtract",
+		budget: "BudgetDistill", pass: passAssemble, window: windowRows,
+		tests: []string{"events:TestDistillBudgetChargesTheNeutralizedText", "events:TestDistillRunSizesItsCallsToTheWindow"}},
+	// The tool results of the web chat: the executor renders each, the walk
+	// cuts the messages of a run to the window of the row that gets them. No
+	// constant ceiling: webchat.tool_result_max_chars and
+	// webchat.history_budget_chars are settings.
+	{pipeline: "web-chat", builder: "internal/chat.Engine.RunTurn", sender: "internal/chat.Engine.RunTurn",
+		pass: passMessages, window: windowOfRow,
+		tests: []string{"chat:TestFitWindowKeepsWhatATurnNeeds", "chat:TestStreamFitsTheMessagesToEachRow"}, tested: "internal/chat.fitWindow"},
 }
 
-// notPromptBuilders is the closed list of files that call the guard without
-// building a prompt it would have to budget, with the reason.
+// notPromptBuilders is the closed list of functions that use the guard
+// without building a prompt a pipeline sends, with the reason.
 var notPromptBuilders = map[string]string{
-	// A check: a claim or quote that Neutralize would change is refused, the
-	// text is not rendered from here.
-	"internal/derived/citegate.go": "check, not a prompt",
-	// A label the model wrote is refused when Neutralize would change it.
-	"internal/topiclabel/guard.go": "check, not a prompt",
-	// Renders a derived block's stored content (safeLine), not a prompt.
-	"internal/derived/render.go": "block content, not a prompt",
-	// web-chat tool results: Neutralize inside the JSON of a tool message.
-	// The turn's history budget (chat/engine.go buildHistory) counts the
-	// tool message as it goes on the wire, after the guard and the JSON.
-	"internal/chat/tools.go": "tool results; the history budget counts the wire form",
 	// The goldbench renders gold items an operator chose against a model it
-	// measures; no pipeline of ctx, no budget.
-	"internal/goldbench/axis_keywords.go": "bench harness, no pipeline",
+	// measures, through the Bench shims at the pipelines' ceilings; no
+	// pipeline of ctx sends them.
+	"internal/goldbench.Run": "bench harness, no pipeline",
+	// The synthesis renders through functions its budget pass measures with
+	// (fitSourcesToBudget, the listed builder): buildPromptWith sends what the
+	// pass kept, the others only measure.
+	"internal/llm.buildPromptWith":      "renders what the listed pass kept, through the same functions",
+	"internal/llm.synthesisCeiling":     "measures, not a prompt",
+	"internal/llm.synthesisFixedRunes":  "measures, not a prompt",
+	"internal/llm.fitSourceCutToBudget": "measures, not a prompt",
+	// Checks: a claim, a quote or a label Neutralize would change is refused,
+	// the text is not rendered from here.
+	"internal/derived.CiteGate":        "check, not a prompt",
+	"internal/topiclabel.parseLabel":   "check, not a prompt",
+	"internal/events.distillBreaksOut": "check, not a prompt",
+	// Renders a derived block's stored content (safeLine), not a prompt.
+	"internal/derived.RenderBlock": "block content, not a prompt",
 }
 
-// promptBuilderCall is a call that renders foreign text into a prompt.
-var promptBuilderCall = regexp.MustCompile(`\bpromptguard\.(Wrap|GuardText|GuardLine|Neutralize)\(`)
-
-// TestPromptBudgetsCoverPipelineConstants is the census: every file that
-// renders foreign text into a prompt is a listed prompt builder whose pass is
-// still there and whose worst-case tests exist, or listed as none.
+// TestPromptBudgetsCoverPipelineConstants is the census over the module: see
+// censusPrompts for what it holds and the lists above for what it knows.
 //
-// Falsifying mutations: a new file calling promptguard.GuardText; the
-// promptguard.Fit call removed from rrf/rerank.go; a listed test renamed.
-// Each turns this test red; the worst cases themselves turn the named tests
-// red.
+// Falsifying mutations, each red here or in TestPromptCensusCatches: a second
+// builder in a file that has one, with promptguard.GuardText in it or through
+// a local helper; a builder whose pass is a comment; a sender without the
+// window; a listed test that calls something else.
 func TestPromptBudgetsCoverPipelineConstants(t *testing.T) {
-	root := moduleRoot(t)
-	found := map[string]bool{}
-	err := filepath.Walk(filepath.Join(root, "internal"), func(path string, info os.FileInfo, werr error) error {
-		if werr != nil {
-			return werr
-		}
-		if info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		src, rerr := os.ReadFile(path)
-		if rerr != nil {
-			return rerr
-		}
-		if promptBuilderCall.MatchString(stripLineComments(string(src))) {
-			rel, _ := filepath.Rel(root, path)
-			found[filepath.ToSlash(rel)] = true
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk: %v", err)
-	}
-	var bad []string
-	for file := range found {
-		_, builder := promptBuilders[file]
-		_, none := notPromptBuilders[file]
-		if !builder && !none {
-			bad = append(bad, file+": renders foreign text into a prompt and is in no list — name the budget that holds it, "+
-				"its pass and the test that renders its worst case (promptBuilders), or why it builds no prompt")
-		}
-	}
-	for file, b := range promptBuilders {
-		if !found[file] {
-			bad = append(bad, file+": listed as a prompt builder but renders no foreign text any more — a stale line")
-			continue
-		}
-		src, _ := os.ReadFile(filepath.Join(root, file))
-		if b.pass != passCaps && !strings.Contains(stripLineComments(string(src)), string(b.pass)) {
-			bad = append(bad, file+": its budget pass "+string(b.pass)+"…) is gone")
-		}
-		for _, test := range b.tests {
-			if !testExists(t, root, test) {
-				bad = append(bad, file+": the worst-case test "+test+" does not exist")
-			}
-		}
-	}
-	for file := range notPromptBuilders {
-		if !found[file] {
-			bad = append(bad, file+": listed as no prompt builder but calls the guard no more — a stale line")
-		}
-	}
-	slices.Sort(bad)
-	if len(bad) > 0 {
-		t.Errorf("prompt budget census:\n\t%s", strings.Join(bad, "\n\t"))
-	}
-	if len(found) < 15 {
-		t.Errorf("only %d files call the guard — the scan lost its anchor", len(found))
-	}
-}
-
-// testExists reports whether "<dir>:<Name>" names a test function in a
-// _test.go file of internal/<dir>.
-func testExists(t *testing.T, root, test string) bool {
-	t.Helper()
-	dir, name, ok := strings.Cut(test, ":")
-	if !ok {
-		t.Fatalf("malformed test reference %q", test)
-	}
-	files, err := filepath.Glob(filepath.Join(root, "internal", dir, "*_test.go"))
+	m, err := parseModule(moduleSources(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	decl := "func " + name + "(t *testing.T)"
-	for _, f := range files {
-		if src, rerr := os.ReadFile(f); rerr == nil && strings.Contains(string(src), decl) {
-			return true
-		}
+	if bad := censusPrompts(m, promptBuilders, notPromptBuilders); len(bad) > 0 {
+		t.Errorf("prompt budget census:\n\t%s", strings.Join(bad, "\n\t"))
 	}
-	return false
-}
-
-// stripLineComments drops whole-line comments, so a doc comment that merely
-// names a guard function is no call (the H11 call-site test does the same).
-func stripLineComments(src string) string {
-	lines := strings.Split(src, "\n")
-	out := lines[:0]
-	for _, l := range lines {
-		if !strings.HasPrefix(strings.TrimSpace(l), "//") {
-			out = append(out, l)
-		}
+	if len(m.prod) < 1000 {
+		t.Errorf("only %d functions parsed — the scan lost its anchor", len(m.prod))
 	}
-	return strings.Join(out, "\n")
 }
 
 // moduleRoot is the module root, verified by its go.mod.
@@ -320,8 +283,8 @@ var dailySQLLimit = regexp.MustCompile(`LIMIT (\d+)`)
 // real but SMALL bound, and it is the reason they are tolerated rather than
 // fixed. The third is small for the shipped block types only: a tenant's own
 // types add link classes of their own (up to 64 a type, no cap on the number
-// of types), so with them the section has no bound (review of #743;
-// dream:TestDailyReportPromptStaysInItsBudget renders the shipped ones).
+// of types). Its lines are held by the report's budget pass, which leaves the
+// rarest classes out (#745, dream:TestDailyReportLeavesTheRarestClassesOut).
 //
 // A FOURTH unlimited section is the drift this number exists to catch: the next
 // aggregation added here may well not be vocabulary-bounded, and nothing else

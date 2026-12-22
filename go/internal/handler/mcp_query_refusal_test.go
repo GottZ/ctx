@@ -65,6 +65,35 @@ func TestMCPQueryRefusalInCommittedBody(t *testing.T) {
 	}
 }
 
+// TestMCPQueryQuestionOverTheWindowIsToolError (#745): a question no
+// synthesis row holds is refused by the real query handler before any work
+// (the broken pool and the embed backend are never reached), and the tool
+// error carries the sentence and the code. Base: the tool had no code for it.
+func TestMCPQueryQuestionOverTheWindowIsToolError(t *testing.T) {
+	srv, hits := fakeEmbedServer(t)
+	bpool := embedPool(srv.URL)
+	bpool.SeedSnapshotForTest(append(bpool.Snapshot(), backends.Backend{ID: "s", Name: "s", Host: srv.URL,
+		Protocol: backends.ProtocolOllama, Model: "m", Trust: backends.TrustFull, Enabled: true, NumCtx: 8192,
+		Roles: []string{backends.RoleSynthesis}}))
+	st := &countingStore{}
+	st.cfg.Store(snapshotTestConfig())
+	h := NewQueryHandler(brokenPool(t), st, bpool, nil, blocktype.NewRegistry(), snapshotTestAdmitter(t))
+	res, _, err := mcpQueryHandler(MCPConfig{QueryHandler: http.HandlerFunc(h.HandleQuery)})(typeFilterCtx(), nil,
+		queryInput{Question: strings.Repeat(`"`, 2500)})
+	if err != nil {
+		t.Fatalf("query tool: transport error %v", err)
+	}
+	if !res.IsError || mcpTextOf(res) != "Query too long for synthesis" {
+		t.Errorf("query tool: IsError=%v text=%q; want the refusal's sentence", res.IsError, mcpTextOf(res))
+	}
+	if env, ok := res.StructuredContent.(mcpErrorEnvelope); !ok || env.Code != queryOverWindowCode {
+		t.Errorf("structured content = %#v; want the %s code", res.StructuredContent, queryOverWindowCode)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("embed hits = %d; want 0", n)
+	}
+}
+
 // statusQueryDelegate answers a fixed status with a body that names no error.
 type statusQueryDelegate struct{ status int }
 

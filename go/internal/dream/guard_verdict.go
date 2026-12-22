@@ -594,20 +594,21 @@ func keepLetter(d llm.Decision) string {
 // (promptguard.NewNonce: fresh per prompt build).
 func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst bool, asked *verdictAsked) (verdictAnswer, error) {
 	nonce := promptguard.NewNonce()
-	system, user, nWhole, budget := guardVerdictPrompt(n, c, nFirst, nonce)
+	required := verdictSensitivity(r, n, c)
+	system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, nonce,
+		r.promptBudget(backends.RoleDream, required, promptguard.BudgetGuardVerdict))
 	if user == "" {
 		slog.Warn("dream: guard verdict prompt over its budget, no call; the pair is recorded as not asked",
 			"block_id", n.ID, "candidate_id", c.ID, "n_runes", utf8.RuneCountInString(n.Content),
-			"c_runes", utf8.RuneCountInString(c.Content), "dropped", budget.Dropped,
-			"budget", promptguard.BudgetGuardVerdict, "error", budget.Err)
+			"c_runes", utf8.RuneCountInString(c.Content), "dropped", rep.Dropped,
+			"budget", rep.Budget, "error", rep.Err)
 		return verdictAnswer{}, errVerdictNoRoom
 	}
-	if budget.Cut() {
+	if rep.Cut() {
 		slog.Warn("dream: guard verdict prompt cut to its budget",
 			"block_id", n.ID, "candidate_id", c.ID, "n_whole", nWhole,
-			"truncated", budget.Truncated, "budget", promptguard.BudgetGuardVerdict)
+			"truncated", rep.Truncated, "dropped", rep.Dropped, "budget", rep.Budget)
 	}
-	required := verdictSensitivity(r, n, c)
 
 	entry := newDreamEntry(GuardVerdictPipeline, system, user, []string{n.ID, c.ID}, promptGuardVerdict)
 	if entry.Metadata == nil {
@@ -615,7 +616,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	entry.Metadata["decide"] = true
 	entry.Metadata["order"] = map[bool]string{true: "nc", false: "cn"}[nFirst]
-	llm.StampBudget(entry, budget)
+	llm.StampBudget(entry, rep)
 	sent := false
 	defer func() {
 		if sent {
@@ -623,7 +624,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		}
 	}()
 	ctx = archiveCall(ctx, GuardVerdictPipeline, promptGuardVerdict,
-		guardVerdictInputs{N: n, C: c, NFirst: nFirst}, nonce, verdictScopes(n, c), verdictBlockIDs(n, c), required, entry)
+		guardVerdictInputs{N: n, C: c, NFirst: nFirst, Budget: rep.Budget}, nonce, verdictScopes(n, c), verdictBlockIDs(n, c), required, entry)
 
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline
@@ -748,29 +749,34 @@ var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehre
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
 // is promptguard.BudgetGuardVerdict, below the dream role's largest
-// (promptguard.BudgetDreamEval). The system
-// prompt with its rule, both reference blocks and the frame are fixed; each
-// content counts as its head line and its block as rendered
-// (verdictContent), and promptguard.Fit holds the whole to the ceiling.
-// Without a pass two contents at guardVerdictContentCap rendered 27 710 runes
+// (promptguard.BudgetDreamEval); the smallest window of the call's rows
+// lowers it (promptBudget, #745). The system prompt with its rule, both
+// reference blocks without their tags and the frame are fixed; each content
+// counts as its head line and its block as rendered (verdictContent), each
+// tag list as its line position renders it, and promptguard.Fit holds the
+// whole to the budget. Without a pass two contents at guardVerdictContentCap rendered 27 710 runes
 // of code and 88 334 of quotes with titles at the write path's caps.
 //
-// The contents are fitted in the order N, C whatever order the prompt shows
-// them in: C is cut first, so N stays whole wherever the budget can hold it
-// beside some of C, and both orders of a pair show the same text. A C cut
-// keeps the archive possible — every essential statement of N must stand in
-// what the prompt shows of C, so it stands in C. Only where C cannot keep a
-// cut at all beside N whole is N cut too (splitVerdictRoom); such an answer
-// is not eligible (nWhole false), like one on an N over the cap, and so is
-// an answer on an N whose title promptTitle cut (verdictRefs). A cut, by
-// the cap or by the budget, ends in the German marker and its head says
-// "hier gekürzt". A pair whose fixed part outgrows the ceiling, or that
+// N and C are fitted in that order whatever order the prompt shows them in: C
+// is cut first (its tags, then its content), so N stays whole wherever the
+// budget can hold it beside some of C, and both orders of a pair show the
+// same text. A C cut keeps the archive possible — every essential statement of
+// N must stand in what the prompt shows of C, so it stands in C. Only where C
+// cannot keep a cut at all beside N whole is N cut too: its tags first
+// (#745: a block may hold more of them than the whole ceiling,
+// writes.block_tags_max_bytes, and while they stood in the fixed part such a
+// block left every pair of it without a prompt), then its content
+// (splitVerdictRoom); such an answer is not eligible (nWhole false), like one
+// on an N over the cap, and so is an answer on an N whose title promptTitle
+// cut (verdictRefs). A cut, by the cap or by the budget, ends in the German
+// marker, and a content's head says "hier gekürzt" (tags without any room
+// leave their line blank). A pair whose fixed part outgrows the budget, or that
 // cannot show both contents, renders "" (askVerdict: no call,
 // errVerdictNoRoom).
-func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string, nWhole bool, rep promptguard.Report) {
+func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string, budget int) (system, user string, nWhole bool, rep promptguard.Report) {
 	system = guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce)
-	rn := verdictRefs("NEUER BLOCK (N)", "neu", n, c.ID, nonce)
-	rc := verdictRefs("KANDIDAT (C)", "kandidat", c, n.ID, nonce)
+	refsN := func(tags string) string { return verdictRefs("NEUER BLOCK (N)", "neu", n, c.ID, tags, nonce) }
+	refsC := func(tags string) string { return verdictRefs("KANDIDAT (C)", "kandidat", c, n.ID, tags, nonce) }
 	tail := ""
 	if n.Origin.Session != "" && c.Origin.Session != "" {
 		same := "verschieden"
@@ -780,25 +786,83 @@ func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (sy
 		tail = "\nSitzung von N und C: " + same + "."
 	}
 	tail += "\n\nUrteil:"
-	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(rn) + utf8.RuneCountInString(rc) +
+	parts := map[string]promptguard.Item{"neu": verdictItem("neu", n, nonce), "kandidat": verdictItem("kandidat", c, nonce)}
+	noTagsN, noTagsC := addVerdictTags(parts, "neu-tags", n), addVerdictTags(parts, "kandidat-tags", c)
+	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(refsN(noTagsN)) + utf8.RuneCountInString(refsC(noTagsC)) +
 		len("\n\n") + utf8.RuneCountInString(tail)
 
-	in, ic := verdictItem("neu", n, nonce), verdictItem("kandidat", c, nonce)
-	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{in, ic}, promptguard.BudgetGuardVerdict)
-	fn, fc := fitted[0], fitted[1]
-	if rep.Err == nil && fc.Dropped {
-		// C cannot keep a cut beside N whole: the room is split.
-		fn, fc, rep = splitVerdictRoom(fixed, in, ic)
+	// C and its tags are cut before anything of N.
+	fitted, rep := fitVerdictParts(fixed, parts, budget, "neu", "neu-tags", "kandidat", "kandidat-tags")
+	if rep.Err == nil && fitted["kandidat"].Dropped {
+		// C cannot keep a cut beside N whole: N's tags are cut next.
+		fitted, rep = fitVerdictParts(fixed, parts, budget, "neu", "kandidat", "neu-tags", "kandidat-tags")
 	}
-	if rep.Err != nil || fn.Dropped || fc.Dropped {
+	if rep.Err == nil && fitted["kandidat"].Dropped {
+		// Nor beside N's content alone (no tag is left in the prompt then):
+		// the room is split.
+		dropped := rep.DroppedRefs
+		fitted["neu"], fitted["kandidat"], rep = splitVerdictRoom(fixed, parts["neu"], parts["kandidat"], budget)
+		for _, ref := range dropped {
+			if strings.HasSuffix(ref, "-tags") {
+				rep.Dropped++
+				rep.DroppedRefs = append(rep.DroppedRefs, ref)
+			}
+		}
+	}
+	if rep.Err != nil || fitted["neu"].Dropped || fitted["kandidat"].Dropped {
 		return system, "", false, rep
 	}
-	tn, tc := rn+in.Render(fn.Text), rc+ic.Render(fc.Text)
-	parts := []string{tn, tc}
-	if !nFirst {
-		parts = []string{tc, tn}
+	shown := func(ref, none string) string {
+		it, ok := parts[ref]
+		if !ok {
+			return none
+		}
+		if fitted[ref].Dropped {
+			return ""
+		}
+		return it.Render(fitted[ref].Text)
 	}
-	return system, strings.Join(parts, "\n\n") + tail, fn.Text == n.Content && promptTitle(n.Title) == n.Title, rep
+	tn := refsN(shown("neu-tags", noTagsN)) + shown("neu", "")
+	tc := refsC(shown("kandidat-tags", noTagsC)) + shown("kandidat", "")
+	pair := []string{tn, tc}
+	if !nFirst {
+		pair = []string{tc, tn}
+	}
+	tagsWhole := true
+	if it, ok := parts["neu-tags"]; ok {
+		tagsWhole = fitted["neu-tags"].Text == it.Shown
+	}
+	nWhole = fitted["neu"].Text == n.Content && promptTitle(n.Title) == n.Title && tagsWhole
+	return system, strings.Join(pair, "\n\n") + tail, nWhole, rep
+}
+
+// addVerdictTags adds a block's tag list to the parts of the verdict prompt
+// its budget pass may cut: the tags joined as their line shows them, cut from
+// the end with the German marker (alone the shortest cut). A block without
+// tags adds none and shows the returned dash, as the measured prompt did.
+func addVerdictTags(parts map[string]promptguard.Item, ref string, b *guard.VerdictBlock) (none string) {
+	if len(b.Tags) == 0 {
+		return "—"
+	}
+	parts[ref] = promptguard.Item{Ref: ref, Shown: strings.Join(b.Tags, ", "), Render: verdictLine, Marker: " [… gekürzt]"}
+	return ""
+}
+
+// fitVerdictParts runs promptguard.Fit over the parts of a verdict prompt in
+// the order given: the last one is cut first.
+func fitVerdictParts(fixed int, parts map[string]promptguard.Item, budget int, order ...string) (map[string]promptguard.Fitted, promptguard.Report) {
+	items := make([]promptguard.Item, 0, len(order))
+	for _, ref := range order {
+		if it, ok := parts[ref]; ok {
+			items = append(items, it)
+		}
+	}
+	fitted, rep := promptguard.Fit(fixed, items, budget)
+	out := make(map[string]promptguard.Fitted, len(items))
+	for i, it := range items {
+		out[it.Ref] = fitted[i]
+	}
+	return out, rep
 }
 
 // verdictLine guards a value of a line position outside the blocks (a title,
@@ -812,15 +876,12 @@ func verdictLine(s string) string {
 }
 
 // verdictRefs renders the head of one block of the verdict prompt: its name
-// line and its reference lines in their nonce block.
-func verdictRefs(name, kind string, b *guard.VerdictBlock, partnerID, nonce string) string {
+// line and its reference lines in their nonce block. tags is the block's tag
+// list as the prompt shows it (addVerdictTags, already through verdictLine).
+func verdictRefs(name, kind string, b *guard.VerdictBlock, partnerID, tags, nonce string) string {
 	gl := verdictLine
 	var z []string
 	z = append(z, "Titel: "+gl(promptTitle(b.Title)))
-	tags := "—"
-	if len(b.Tags) > 0 {
-		tags = gl(strings.Join(b.Tags, ", "))
-	}
 	z = append(z, "Typ: "+gl(b.TypeName)+" · Kategorie: "+gl(b.Category)+" · Tags: "+tags)
 	z = append(z, "Angelegt: "+b.CreatedAt.UTC().Format("2006-01-02 15:04")+" UTC")
 	z = append(z, "Herkunft: "+renderOrigin(b.Origin))
@@ -876,8 +937,8 @@ func verdictRefs(name, kind string, b *guard.VerdictBlock, partnerID, nonce stri
 // beside a plain C (or a plain N beside a dense C) was left out and the pair
 // recorded as not asked (review of #743). Where both fit their halves the
 // split is the half split it was.
-func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fitted, rep promptguard.Report) {
-	rep = promptguard.Report{Budget: promptguard.BudgetGuardVerdict}
+func splitVerdictRoom(fixed int, in, ic promptguard.Item, budget int) (fn, fc promptguard.Fitted, rep promptguard.Report) {
+	rep = promptguard.Report{Budget: budget}
 	size := func(it promptguard.Item, text string) int { return utf8.RuneCountInString(it.Render(text)) }
 	fit := func(it promptguard.Item, room int) promptguard.Fitted {
 		if size(it, it.Shown) <= room {
@@ -894,7 +955,7 @@ func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fi
 		}
 		return promptguard.Fitted{Text: text, Keep: keep}
 	}
-	room := promptguard.BudgetGuardVerdict - fixed
+	room := budget - fixed
 	share := room - min(size(ic, ic.Shown), room/2)
 	if least, leastC := shortestVerdictRendering(in), shortestVerdictRendering(ic); least+leastC <= room {
 		share = min(max(share, least), room-leastC)

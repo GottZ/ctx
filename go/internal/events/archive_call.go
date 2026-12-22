@@ -23,9 +23,11 @@ func archiveGroup(ctx context.Context) context.Context {
 // distillInputs are the inputs of distillBuildPromptWith that the call
 // archive keeps (#680): the items of the call, rendered over the body the
 // row's prompt identity names (or the variant an attempt's row picked) with
-// the call's nonce.
+// the call's nonce, and the rune budget of its pass (#745; a row from before
+// it, without the key, was rendered at promptguard.BudgetDistill).
 type distillInputs struct {
-	Items []distillsource.Item `json:"items"`
+	Items  []distillsource.Item `json:"items"`
+	Budget int                  `json:"budget"`
 }
 
 // distillArchive is the call archive's part of a distill call over the items
@@ -35,7 +37,7 @@ type distillInputs struct {
 // under the tenants of the blocks beside it, and no delete of theirs would
 // be about that text (#698 point N). Such a source gives its items an anchor
 // of their own first.
-func distillArchive(items []distillsource.Item, scope, nonce string) *llm.Archive {
+func distillArchive(items []distillsource.Item, scope, nonce string, budget int) *llm.Archive {
 	ids := make([]string, len(items))
 	for i, it := range items {
 		if it.Origin.BlockID == "" {
@@ -43,7 +45,7 @@ func distillArchive(items []distillsource.Item, scope, nonce string) *llm.Archiv
 		}
 		ids[i] = it.Origin.BlockID
 	}
-	return &llm.Archive{Inputs: distillInputs{Items: items}, Nonces: []string{nonce}, Scopes: []string{scope}, BlockIDs: ids}
+	return &llm.Archive{Inputs: distillInputs{Items: items, Budget: budget}, Nonces: []string{nonce}, Scopes: []string{scope}, BlockIDs: ids}
 }
 
 // documentEmbedSite is the call archive's part of an embed call over blocks
