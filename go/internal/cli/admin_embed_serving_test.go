@@ -21,7 +21,9 @@ func TestEmbedMigrationServingSendsTheModelAndShowsTheThresholds(t *testing.T) {
 		`"calibration":{"guard":{"threshold_duplicate":0.995,"threshold_review":0.935,"types":{"issue":{"threshold_duplicate":0.99,"threshold_review":0.925}}},"source":"measured"},` +
 		`"type_thresholds":[{"scope":"_global","name":"issue","threshold_duplicate":0.97,"threshold_review":0.9,"written_under":"","applies":false}],` +
 		`"cosine_settings":[{"key":"query.semantic_floor","scope":"_global","written_under":"","applies":false}],` +
-		`"probed_backends":[],"stored_vectors":11,"guard_decisions_kept":{"archived_dups":2,"flagged":4}}`
+		`"probed_backends":[],"stored_vectors":11,"tenant_vectors":[{"scope":"acme","model":"own-embed","vectors":3}],"centroids_cleared":2,` +
+		`"next_steps":["the naming emptied graph_cluster_centroid (2 centroid(s)): run ctx manage overview-rebuild-start"],` +
+		`"guard_decisions_kept":{"archived_dups":2,"flagged":4}}`
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -34,15 +36,15 @@ func TestEmbedMigrationServingSendsTheModelAndShowsTheThresholds(t *testing.T) {
 	}
 	root := &cobra.Command{Use: "ctx", SilenceUsage: true, SilenceErrors: true}
 	root.AddCommand(embedMigrationCmd(getClient))
-	root.SetArgs([]string{"embed-migration", "serving", "harrier-oss-v1-0.6b"})
+	root.SetArgs([]string{"embed-migration", "serving", "harrier-oss-v1-0.6b", "--confirm-tenant-embed-rows"})
 	piped := captureStdout(t, func() {
 		if err := root.Execute(); err != nil {
 			t.Errorf("serving: %v", err)
 		}
 	})
 	data, _ := got["data"].(map[string]any)
-	if got["action"] != "embed-migration-serving" || data["model_key"] != "harrier-oss-v1-0.6b" {
-		t.Errorf("request = %v, want action embed-migration-serving with model_key", got)
+	if got["action"] != "embed-migration-serving" || data["model_key"] != "harrier-oss-v1-0.6b" || data["confirm_tenant_embed_rows"] != true {
+		t.Errorf("request = %v, want action embed-migration-serving with model_key and the statement about the tenants' rows", got)
 	}
 	if !strings.Contains(piped, `"model": "harrier-oss-v1-0.6b"`) {
 		t.Errorf("piped output = %s, want the answer as JSON", piped)
@@ -60,7 +62,9 @@ func TestEmbedMigrationServingSendsTheModelAndShowsTheThresholds(t *testing.T) {
 		"_global/issue: duplicate 0.97, review 0.9 (written while no model was named)",
 		"query.semantic_floor@_global",
 		"probed: none",
-		"stored vectors: 11, every one of the model",
+		"stored vectors: 11 of the model",
+		"stored vectors of own-embed in acme: 3, written by the tenant's own row",
+		"next: the naming emptied graph_cluster_centroid (2 centroid(s))",
 		"kept as decided: 2 archived as duplicates, 4 flagged for review",
 	} {
 		if !strings.Contains(out, want) {
