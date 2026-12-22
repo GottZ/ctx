@@ -364,7 +364,7 @@ func TestW5FallbackLabel(t *testing.T) {
 
 		restore := fallbackLabelTemplate
 		fallbackLabelTemplate = strings.Replace(fallbackLabelTemplate,
-			"label_attempts = CASE WHEN t.label_core_hash IS DISTINCT FROM f.core_hash THEN 0 ELSE t.label_attempts END",
+			"label_attempts = CASE WHEN f.drifted THEN 0 ELSE t.label_attempts END",
 			"label_attempts = t.label_attempts", 1)
 		defer func() { fallbackLabelTemplate = restore }()
 		if fallbackLabelTemplate == restore {

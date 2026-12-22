@@ -1,8 +1,6 @@
 package handler
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
 
 	"github.com/GottZ/ctx/internal/store"
@@ -37,9 +35,7 @@ func (h *ManageHandler) handleStatsReconcile(w http.ResponseWriter, r *http.Requ
 	reqID := RequestIDFromContext(ctx)
 	var spec statsReconcileSpec
 	if len(req.Data) > 0 && string(req.Data) != "null" {
-		dec := json.NewDecoder(bytes.NewReader(req.Data))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&spec) != nil || dec.More() {
+		if decodeExact(req.Data, &spec) != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"success": false, "error": `data must be {} or {"scope": "<scope>"}`,
 			})

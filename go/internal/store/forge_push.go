@@ -7,10 +7,10 @@
 // calls themselves live in package forge; these are the DB primitives.
 //
 // Candidate filter (§6, 10k+ issues/repo): a mapping is a candidate only when
-// forge_id=0 (a local draft, always) OR the block's updated_at is NEWER than the
-// mapping's synced_at — an in-sync block (last touched by the pull/base write, same
-// transaction now()) can never satisfy that, so the enumeration is bounded to
-// genuinely ctx-ahead rows, not the whole corpus. A listed row that projects to
+// forge_id=0 (a local draft, always) OR the block is not at the version its base
+// was written for (aheadOfBaseSQL) — an in-sync block (last touched by the
+// pull/base write, same transaction now()) can never satisfy that, so the
+// enumeration is bounded to genuinely ctx-ahead rows, not the whole corpus. A listed row that projects to
 // its base (a write that left the projection alone, e.g. tags) gets 0 wire
 // writes and is advanced (AdvancePushBase), so it leaves the candidates.
 package store
@@ -26,6 +26,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// aheadOfBaseSQL is the condition under which the block b has been written since
+// the base of its mapping m: every writer of a base leaves the updated_at of the
+// version it is the base of in synced_at, and every later write of the block
+// gives the row another one. The two are compared for being the same, not for
+// which is later (issue #452): updated_at is the start of the writer's
+// transaction, so a local write that began before the pull that wrote the base
+// and took the row after it holds the earlier time, and a comparison by time
+// never listed it. A synced_at of 'infinity' is the gate of a remote
+// resolution, no version; '-infinity' is no version either and lists the row.
+const aheadOfBaseSQL = `(b.updated_at <> m.synced_at AND m.synced_at <> 'infinity')`
 
 // IssuePushCandidate is one ctx-ahead issue mapping + the block fields the push
 // field-diff needs. BaseFields is the last-synced canonical projection (nil on a
@@ -61,7 +72,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 		  JOIN context_blocks b ON b.id = m.block_id
 		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND NOT m.conflict
 		   AND NOT b.is_archived
-		   AND (m.forge_id = 0 OR b.updated_at > m.synced_at)
+		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
 		 ORDER BY m.forge_id ASC
 		 LIMIT $2`, projectID, limit)
 	if err != nil {
@@ -94,7 +105,7 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 		         ON pm.block_id = b.parent_id AND pm.project_id = m.project_id AND pm.entity_kind = 'issue'
 		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND NOT m.conflict
 		   AND NOT b.is_archived
-		   AND (m.forge_id = 0 OR b.updated_at > m.synced_at)
+		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
 		 ORDER BY m.forge_id ASC
 		 LIMIT $2`, projectID, limit)
 	if err != nil {
@@ -135,20 +146,31 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // forgeUpdatedAt is the forge's updated_at the create's answer carried (nil:
 // none it could read): the mapping's forge stamp, as a pull records it
 // (issue #509).
-func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time) error {
+//
+// The POST ran without a lock on the block. A block that no longer projects to
+// ctxHash (project) once it is locked here, since a write committed meanwhile
+// or since the create left a state behind that is still to be sent, stays a push
+// candidate (synced_at -infinity), as in AdvancePushBase (issue #452).
+func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
 	return pgxdb.Write(ctx, pool,
 		pgxdb.Stages{Begin: "store: finalize push create begin", Commit: "store: finalize push create commit"},
 		func(tx pgx.Tx) error {
+			// The rename below gives the row this transaction's now(), so its
+			// time here is of no account.
+			_, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
+			if err != nil {
+				return fmt.Errorf("store: finalize push create: %w", err)
+			}
 			// Mapping: forge_id 0→number, base := ctxH (+ snapshot). Keyed on block_id
 			// (the per-block unique index) so the PK forge_id change is a plain UPDATE.
 			if _, err := tx.Exec(ctx, `
 			UPDATE context_project_sync_map
-			   SET forge_id = $2, base_hash = $3, synced_at = now(),
+			   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN now() ELSE '-infinity' END,
 			       conflict = false, conflict_at = NULL,
 			       metadata = metadata || $4::jsonb,
 			       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
 			 WHERE block_id = $1::uuid AND entity_kind = 'issue'`,
-				blockID, number, ctxHash, baseFieldsMeta(ctxFields), forgeUpdatedAt); err != nil {
+				blockID, number, ctxHash, baseFieldsMeta(ctxFields), forgeUpdatedAt, holds); err != nil {
 				return fmt.Errorf("store: finalize push create mapping: %w", err)
 			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
@@ -212,20 +234,44 @@ func renamedBlockIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([
 // ctxH + snapshot, and the forge's updated_at of the create's answer as the
 // forge stamp (nil keeps the row's, issue #509). No title rename (the comment
 // title was already cascaded to "#<nr>.cL<n>" when its parent issue was
-// pushed). Keyed on block_id.
-func FinalizePushCreateComment(ctx context.Context, pool *pgxpool.Pool, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time) error {
-	_, err := pool.Exec(ctx, `
+// pushed). Keyed on block_id. The block as it is once locked decides whether the
+// comment stays a push candidate, as for an issue.
+func FinalizePushCreateComment(ctx context.Context, pool *pgxpool.Pool, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("store: finalize push create comment"), func(tx pgx.Tx) error {
+		at, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
+		if err != nil {
+			return fmt.Errorf("store: finalize push create comment: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
 		UPDATE context_project_sync_map
-		   SET forge_id = $2, base_hash = $3, synced_at = now(),
+		   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN $7::timestamptz ELSE '-infinity' END,
 		       conflict = false, conflict_at = NULL,
 		       metadata = metadata || $4::jsonb,
 		       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
 		 WHERE block_id = $1::uuid AND entity_kind = 'comment'`,
-		blockID, commentID, ctxHash, baseFieldsMeta(ctxFields), forgeUpdatedAt)
-	if err != nil {
-		return fmt.Errorf("store: finalize push create comment: %w", err)
+			blockID, commentID, ctxHash, baseFieldsMeta(ctxFields), forgeUpdatedAt, holds, at); err != nil {
+			return fmt.Errorf("store: finalize push create comment: %w", err)
+		}
+		return nil
+	})
+}
+
+// lockPushed locks the block of a mapping whose version of hash ctxHash the
+// forge now holds (FOR NO KEY UPDATE) and reports whether the block still
+// projects to it, with its updated_at. A block that is gone holds nothing.
+func lockPushed(ctx context.Context, tx pgx.Tx, blockID, ctxHash string, project PushProjection) (at time.Time, holds bool, err error) {
+	var b Block
+	err = tx.QueryRow(ctx, `
+		SELECT title, content, metadata, COALESCE(workflow_status, ''), updated_at
+		  FROM context_blocks WHERE id = $1::uuid
+		   FOR NO KEY UPDATE`, blockID).Scan(&b.Title, &b.Content, &b.Metadata, &b.WorkflowStatus, &at)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return at, false, nil
+	case err != nil:
+		return at, false, fmt.Errorf("lock block: %w", err)
 	}
-	return nil
+	return at, project(&b) == ctxHash, nil
 }
 
 // UnknownBaseHash is the base_hash of a mapping whose base an advance found
@@ -248,20 +294,16 @@ type PushProjection func(b *Block) string
 // its base already (in sync).
 //
 // synced_at decides whether the next run lists the row again (candidate filter
-// b.updated_at > m.synced_at), and the PATCH ran without a lock on the block,
+// aheadOfBaseSQL), and the PATCH ran without a lock on the block,
 // so a local write may have changed the block since the listing (issue #452). The
 // advance therefore locks the block FOR NO KEY UPDATE — it waits for a writer
 // still holding the row, and it may write the row's forge state below — and
 // projects it again:
 //
 //   - The block still projects to ctxHash: synced_at := the block's updated_at,
-//     the time of the version the forge now holds, not now(). A write whose
-//     transaction began before this advance but takes the row after it stores
-//     an updated_at that can lie below now() (updated_at is its transaction
-//     start); against the version's own time it is newer and stays a candidate
-//     — unless its transaction began even before the writer of that version
-//     began, which no timestamp can tell apart (it needs a version that
-//     advances in write order).
+//     the time of the version the forge now holds, not now(). A write that
+//     takes the row after this advance stores another updated_at, earlier or
+//     later (it is its transaction's start), and stays a candidate.
 //   - It does not (a write committed while the PATCH was on the wire, or it
 //     is gone): synced_at := -infinity, so the row stays a candidate whatever
 //     updated_at the write carried, and the next run diffs the block against
@@ -405,19 +447,9 @@ type PushProjection func(b *Block) string
 // between the two, leaves the mark, from which the next run of any instance
 // sets the hold (LockPendingHolds, issue #509). The hold write drops it.
 func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, sent bool, project PushProjection) (moved bool, hold *time.Time, err error) {
-	var b Block
-	var at time.Time
-	holds := false
-	err = tx.QueryRow(ctx, `
-		SELECT title, content, metadata, COALESCE(workflow_status, ''), updated_at
-		  FROM context_blocks WHERE id = $1::uuid
-		   FOR NO KEY UPDATE`, blockID).Scan(&b.Title, &b.Content, &b.Metadata, &b.WorkflowStatus, &at)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-	case err != nil:
-		return false, nil, fmt.Errorf("store: advance push base: lock block: %w", err)
-	default:
-		holds = project(&b) == ctxHash
+	at, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
+	if err != nil {
+		return false, nil, fmt.Errorf("store: advance push base: %w", err)
 	}
 	// In SET every column reference reads the row as it was before this
 	// UPDATE, so every expression tests the stored base: the listed one ($6)

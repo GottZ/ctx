@@ -138,7 +138,7 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 	ctxProj, _ := parseIssueProjection(ctxFields)
 
 	if c.ForgeID == 0 {
-		return p.createIssue(ctx, project, client, repo, allow, c, ctxProj, ctxH, ctxFields, res)
+		return p.createIssue(ctx, project, client, repo, allow, c, ctxProj, ctxH, ctxFields, projected, res)
 	}
 
 	truncated := metaBool(c.Block.Metadata, store.ForgeTruncated) || baseCut
@@ -322,7 +322,7 @@ func noteNoStamp(blockID, write string, stamp *time.Time) {
 // mapping/rename/cascade. A ctx state of "closed" is reconciled with a follow-up
 // PATCH so forge == ctx before the base is written (both content-POSTs throttled).
 func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef,
-	allow func() bool, c *store.IssuePushCandidate, ctxProj issueProjection, ctxH string, ctxFields []byte, res *PushResult) (bool, error) {
+	allow func() bool, c *store.IssuePushCandidate, ctxProj issueProjection, ctxH string, ctxFields []byte, projected store.PushProjection, res *PushResult) (bool, error) {
 
 	// A run whose deadline passed starts no create (issue #474): the check
 	// comes before the token is spent and the context detached, so a batch
@@ -352,7 +352,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 			// Rare: created open but bucket dry before the close. Finalise at the
 			// created (open) state — the next run's field-diff pushes the close.
 			openFields, openH := issueBaseWithState(ctxProj, "open")
-			if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, openH, openFields, stamp); err != nil {
+			if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, openH, openFields, stamp, projected); err != nil {
 				return false, err
 			}
 			res.Pushed++
@@ -369,7 +369,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 		}
 	}
 	noteNoStamp(c.Block.ID, "issue create", stamp)
-	if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, ctxH, ctxFields, stamp); err != nil {
+	if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, ctxH, ctxFields, stamp, projected); err != nil {
 		return false, err
 	}
 	res.Pushed++
@@ -416,7 +416,7 @@ func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge
 			return false, err
 		}
 		noteNoStamp(c.BlockID, "comment create", created)
-		if err := store.FinalizePushCreateComment(ctx, p.pool, c.BlockID, id, ctxH, ctxFields, created); err != nil {
+		if err := store.FinalizePushCreateComment(ctx, p.pool, c.BlockID, id, ctxH, ctxFields, created, projected); err != nil {
 			return false, err
 		}
 		res.Pushed++

@@ -10,6 +10,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // defaultContractRecheckPollWhileOff is the polling cadence
@@ -42,8 +43,22 @@ const defaultContractRecheckPollWhileOff = 60 * time.Second
 // schemacontract.RunCheckSingleFlight resolves the real, env-dominant
 // effective mode itself, independent of cfgStore. RecheckInterval has no
 // such exception — startContractRecheckTicker reads it from cfgStore.
+//
+// A missing index that a migration left out at its row threshold is the
+// daemon's to build (contract.build_indexes, issue #536), and a retired one the
+// start could not drop is its to drop: in the background, since the statements
+// that read a missing one have a form without it, except in mode enforce, which
+// would refuse the start for it.
 func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store) {
 	report, err := schemacontract.RunCheckSingleFlight(ctx, pool)
+	build := cfgStore.Snapshot().Contract.BuildIndexes //nolint:forbidigo // MT 06 BLIND: the indexes are the database's, one schema for every tenant.
+	if build && report.Mode == schemacontract.ModeEnforce && len(breakingDrifts(report)) > 0 {
+		if _, serr := store.SettleIndexes(ctx, pool, build, enforceSettleWait); serr != nil {
+			slog.Error("contract: the schema's indexes could not all be built", "error", serr)
+		}
+		report, err = schemacontract.RunCheckSingleFlight(ctx, pool)
+	}
+	go settleIndexes(ctx, pool, build)
 	if err != nil {
 		slog.Error("contract: check failed on boot", "error", err)
 	}
@@ -70,6 +85,45 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 	}
 
 	startContractRecheckTicker(ctx, pool, cfgStore)
+}
+
+// enforceSettleWait is how long a start in mode enforce waits for another
+// instance that builds the missing indexes. The bound of a wait for another
+// instance's migration (store.migrationLockWait) is the same.
+const enforceSettleWait = time.Hour
+
+// The pauses between two attempts at what store.SettleIndexes left to do: an
+// open transaction or another instance's build in the way is gone in minutes, a
+// name that something else holds stays until somebody renames it.
+const (
+	settleRetryFirst = time.Minute
+	settleRetryMax   = time.Hour
+)
+
+// settleIndexes runs store.SettleIndexes until nothing is left to do, and has
+// the contract checked again after each attempt that changed an index.
+func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
+	for pause := settleRetryFirst; ; pause = min(2*pause, settleRetryMax) {
+		changed, err := store.SettleIndexes(ctx, pool, build, 0)
+		if ctx.Err() != nil {
+			return
+		}
+		if changed > 0 {
+			if _, err := schemacontract.RunCheckSingleFlight(ctx, pool); err != nil {
+				slog.Error("contract: re-check after an index change failed", "error", err)
+			}
+		}
+		if err == nil {
+			return
+		}
+		slog.Warn("the schema's indexes are not all as this release reads them; a statement without its index runs in its form without it, at its cost",
+			"error", err, "retry_in", pause.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+	}
 }
 
 // breakingDrifts filters report.Drifts down to SeverityBreaking entries —

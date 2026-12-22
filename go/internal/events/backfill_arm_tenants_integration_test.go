@@ -17,13 +17,16 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,9 +267,9 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		}
 	})
 
-	// A shared backend row (no tenant scope) every tenant routes to is down:
-	// the wire memo makes the whole arm wait the interval, so the backend is
-	// probed once per interval and not once per tenant with pending blocks.
+	// A shared backend row (no tenant scope) every tenant routes to is down: the
+	// second tenant it fails makes the whole arm wait the interval (issue #536),
+	// so the backend is asked twice and not once per tenant with pending blocks.
 	t.Run("a_failing_shared_backend_holds_the_whole_arm", func(t *testing.T) {
 		defer clearBlocks(t, pool)
 		scopes := []string{"arm228-shared-a", "arm228-shared-b", "arm228-shared-c"}
@@ -291,8 +294,51 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		stop := startBackfillArm(t, ctx, s)
 		defer stop()
 		time.Sleep(1 * time.Second)
-		if got := hits.Load(); got != 1 {
-			t.Fatalf("shared backend saw %d embed calls in 1 s from three tenants with pending blocks (interval 1 h), want 1 (a shared backend suspect holds the whole arm)", got)
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("shared backend saw %d embed calls in 1 s from three tenants with pending blocks (interval 1 h), want 2 (the second tenant's failure holds the whole arm)", got)
+		}
+	})
+
+	// The same backend up, but failing what one tenant sends it: the others are
+	// embedded while that tenant waits its interval.
+	t.Run("a_shared_backend_that_fails_one_tenant_serves_the_others", func(t *testing.T) {
+		defer clearBlocks(t, pool)
+		scopes := []string{"arm228-one-a", "arm228-one-b", "arm228-one-c"}
+		for _, sc := range scopes {
+			for i := range 2 {
+				seedScopedPending(t, pool, sc, fmt.Sprintf("%s-%d", sc, i), time.Duration(5-i)*time.Hour)
+			}
+		}
+		up, _ := recordingEmbedServer(t, 0)
+		var refused atomic.Int64
+		picky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), scopes[0]) {
+				refused.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			up.Config.Handler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(picky.Close)
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest([]backends.Backend{embedPoolRow("embed-228-picky", picky.URL, 100)})
+		s := NewScheduler(pool, config.NewStore(armTenantsCfg(time.Hour)), bpool, StartupConfig{DreamEnabled: false})
+		s.SetDispatcher(d)
+		var reads atomic.Int64
+		s.backgroundTenantsFn = countedTenants(&reads, scopes...)
+		stop := startBackfillArm(t, ctx, s)
+		defer stop()
+		deadline := time.Now().Add(5 * time.Second)
+		for pendingInScope(t, pool, scopes[1])+pendingInScope(t, pool, scopes[2]) > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if b, c := pendingInScope(t, pool, scopes[1]), pendingInScope(t, pool, scopes[2]); b+c != 0 {
+			t.Errorf("%d and %d blocks of the other tenants still wait while the backend fails the first one's", b, c)
+		}
+		if got := refused.Load(); got != 1 {
+			t.Errorf("the first tenant's blocks were sent %d times within its interval, want once", got)
 		}
 	})
 

@@ -11,9 +11,9 @@
 // so. The convergence now locks the block, records the version both sides
 // held as the base, and sets synced_at to the time of that version while the
 // block still holds it, -infinity once a local write moved it. A write whose
-// transaction began even before the writer of that version began stays
-// hidden — a known limit, pinned by
-// TestPullConvergenceKnownLimitWriteBegunBeforeTheRecordedVersion.
+// transaction began even before the writer of that version began is listed as
+// well since issue #452:
+// TestPullConvergenceListsAWriteBegunBeforeTheRecordedVersion.
 //
 // Point 3. A pull that decided "forge-ahead" on its read compared the locked
 // block with the base of the page-wide read, not with the mapping row:
@@ -187,21 +187,15 @@ func TestPullConvergenceKeepsALocalEditMadeDuringIt(t *testing.T) {
 	})
 }
 
-// TestPullConvergenceKnownLimitWriteBegunBeforeTheRecordedVersion pins a
-// KNOWN LIMIT, an open point of issue #491: a local write whose transaction
-// began before the writer of the version a convergence records began, and
-// that writes once the convergence committed. updated_at is the writing
-// transaction's start, so it stores an updated_at below the synced_at the
-// convergence set (that version's updated_at): the mapping is no push
-// candidate, three runs send nothing, nothing is flagged, and the forge keeps
-// the old body while the block holds the local one — until the block is
-// written again. No timestamp tells such a write apart; closing it needs a
-// write counter that advances in the order writers take the row (a schema
-// change). The same holds for a pull-update and for the push advance. If
-// this test turns red because the edit now reaches the forge, the limit is
-// closed: turn the assertions around and update docs/architecture.md and the
-// comment of store.UpdateSyncMapBase.
-func TestPullConvergenceKnownLimitWriteBegunBeforeTheRecordedVersion(t *testing.T) {
+// TestPullConvergenceListsAWriteBegunBeforeTheRecordedVersion (issues #491,
+// #452): a local write whose transaction began before the writer of the version
+// a convergence records began, and that writes once the convergence committed.
+// updated_at is the writing transaction's start, so it stores an updated_at
+// below the synced_at the convergence set (that version's updated_at).
+// Compared by time the mapping was no push candidate, and the forge kept the old
+// body until the block was written again; compared for being the same version it
+// is one, and the next run sends the edit.
+func TestPullConvergenceListsAWriteBegunBeforeTheRecordedVersion(t *testing.T) {
 	e := i491Setup(t, "i491convlimit", "", fakeIssue{Title: "Crane", Body: "forge body"})
 	ctx := context.Background()
 	w := e.begun(t)
@@ -226,8 +220,8 @@ func TestPullConvergenceKnownLimitWriteBegunBeforeTheRecordedVersion(t *testing.
 	b := getBlock(t, e.pool, e.proj.Scope, e.id(t))
 	it := e.gh.issue(t, 5)
 	_, conflict := e.mapping(t)
-	if n != 0 || conflict || b.Content != body || it.Body != "forge body" {
-		t.Errorf("the pin expects the local edit unpushed and unflagged (the known limit): %d PATCH(es) in three runs, flagged %v, block %q, forge %q", n, conflict, b.Content, it.Body)
+	if n != 1 || conflict || b.Content != body || it.Body != body {
+		t.Errorf("the local edit is not sent once and for good: %d PATCH(es) in three runs, flagged %v, block %q, forge %q", n, conflict, b.Content, it.Body)
 	}
 }
 
