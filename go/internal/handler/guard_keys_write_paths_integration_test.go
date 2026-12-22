@@ -34,6 +34,7 @@
 //	ingest_block_mode                     POST /api/ingest               IdenticalContentMatch, UpsertBlock
 //	ingest_chunk_mode                     POST /api/ingest (source_id)   InsertChunk
 //	manage_update_*, mcp_update_*         manage update, MCP update      UpdateBlock (updateMetadataExpr)
+//	update_and_ingest_the_same_content    the same two and POST /api/ingest  UpdateBlock, UpsertBlock
 //	staged_update_confirmed_over_mcp      MCP update + MCP confirm       UpdateBlock
 //	staged_store_confirmed                MCP store + HTTP/MCP confirm   UpsertBlock
 //	chat_staged_confirmed_over_http       chat stage runner + /api/confirm  UpdateBlock, UpsertBlock
@@ -123,6 +124,7 @@ const (
 	gkManageMergeSet    = "gk-manage-merge-set"
 	gkManageMergeNull   = "gk-manage-merge-null"
 	gkManageMetaContent = "gk-manage-meta-content"
+	gkSameContent       = "gk-same-content"
 	gkMCPUpdateMeta     = "gk-mcp-update-meta"
 	gkMCPUpdateMerge    = "gk-mcp-update-merge"
 	gkStagedUpdate      = "gk-staged-update"
@@ -135,7 +137,7 @@ const (
 
 var gkPairScopes = []string{
 	gkRestSame, gkRestChanged, gkRestBatch, gkMCPStore, gkMCPBatch, gkIngestBlock,
-	gkManageMeta, gkManageMergeSet, gkManageMergeNull, gkManageMetaContent,
+	gkManageMeta, gkManageMergeSet, gkManageMergeNull, gkManageMetaContent, gkSameContent,
 	gkMCPUpdateMeta, gkMCPUpdateMerge, gkStagedUpdate, gkStagedStore, gkChatStaged,
 }
 
@@ -599,6 +601,23 @@ func TestGuardKeysWritePaths(t *testing.T) {
 		manage(t, k, "update", fb.id, map[string]any{"metadata": gkForged("mu-meta-content"),
 			"content": f.content(t, fb.id) + " (rewritten)"})
 		checkKept(t, fb, "mu-meta-content", true)
+	})
+
+	// A content sent with the text the block holds is no content change: the
+	// check mark stays (finding L1 of the check of PR #794).
+	t.Run("update_and_ingest_the_same_content", func(t *testing.T) {
+		fb := flagged[gkSameContent]
+		k := keyIn(t, gkSameContent, store.DefaultTenantID, false)
+		manage(t, k, "update", fb[0].id, map[string]any{"metadata": gkForged("mu-same"), "content": f.content(t, fb[0].id)})
+		checkKept(t, fb[0], "mu-same", false)
+		mcpOK(t, k, "update", map[string]any{"id": fb[0].id, "metadata_merge": gkForged("mcpu-same"), "content": f.content(t, fb[0].id)})
+		checkKept(t, fb[0], "mcpu-same", false)
+		ids := restIngest(t, k, map[string]any{"category": "learnings", "title": titleOf(t, fb[1].id), "content": f.content(t, fb[1].id),
+			"metadata": gkForged("ingest-same")})
+		if ids[0] != fb[1].id {
+			t.Fatalf("the ingest of the flagged block's identity wrote %s, want %s", ids[0], fb[1].id)
+		}
+		checkKept(t, fb[1], "ingest-same", false)
 	})
 
 	t.Run("mcp_update_metadata", func(t *testing.T) {

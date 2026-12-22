@@ -1382,9 +1382,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     no new TOAST value). A document that carries the mark is rebuilt without
 //     it — one more metadata value per change, a new TOAST value when the
 //     document is large. That happens where the write's own statement did not
-//     strip the mark already: a title-only UpdateBlock, an UpdateIssueBlock of
-//     the title or body, the push rename; UpdateBlock and UpsertBlock strip it
-//     for a content write, PullUpdateIssueBlock in its metadata expression.
+//     strip the mark already: an UpdateBlock, an UpdateIssueBlock of the title
+//     or body, the push rename; UpsertBlock strips it for a content change,
+//     PullUpdateIssueBlock in its metadata expression.
 //
 // This is the pgxdb.Execer-parameterized primitive (same pattern as
 // StoreEmbedding): it does NOT own a transaction, so a caller that needs the
@@ -2160,10 +2160,8 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 		args = append(args, *data.Title)
 		argIdx++
 	}
-	// contentSent is presence, not difference: it keys the guard_checked_at
-	// strip below, which this statement has to decide before it has seen the
-	// old row. Whether the embed input changed is read off the row instead
-	// (see the RETURNING clause).
+	// contentSent is presence, not difference. Whether the embed input changed
+	// is read off the row instead (see the RETURNING clause).
 	//
 	// Edits are a content write as well; their argument is the content they
 	// resolve to, which exists only once the row is held, so the slot is
@@ -2195,7 +2193,7 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	var metaExpr string
 	var auditArg int
 	before := len(args)
-	metaExpr, args, auditArg = updateMetadataExpr(data, u.contentSent, args)
+	metaExpr, args, auditArg = updateMetadataExpr(data, args)
 	argIdx += len(args) - before
 	if metaExpr != "" {
 		u.assign = append(u.assign, updateAssignment{"metadata", metaExpr})

@@ -4,6 +4,7 @@ package dream
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -184,5 +185,51 @@ func TestGuardVerdictKeep_AReviewWritesTheOtherPairsLinks(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_dream_links WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND pinned`,
 		gvNew, gvOld).Scan(&links); err != nil || links != 1 {
 		t.Errorf("%d links to the block N updates (%v), want 1", links, err)
+	}
+}
+
+// A write that sends the text a person kept leaves the block as they left it
+// (finding L1 of the check of PR #794): the guard batch does not take it, so
+// it does not come up for review again, and no model is asked.
+func TestGuardVerdictKeep_TheSameTextAsksNobody(t *testing.T) {
+	ctx := context.Background()
+	scopes := []string{"private"}
+	update := func(d store.UpdateBlockData) func(*pgxpool.Pool) error {
+		return func(pool *pgxpool.Pool) error {
+			_, changed, err := store.UpdateBlock(ctx, pool, gvNew, d, scopes)
+			if err == nil && changed {
+				err = errors.New("the update reports a changed text")
+			}
+			return err
+		}
+	}
+	same := "harrier"
+	title, content := "Messung Guard neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: harrier braucht 0,995."
+	for name, write := range map[string]func(*pgxpool.Pool) error{
+		"content":                 update(store.UpdateBlockData{Content: &content}),
+		"title and content":       update(store.UpdateBlockData{Title: &title, Content: &content}),
+		"content, metadata":       update(store.UpdateBlockData{Content: &content, Metadata: map[string]any{"a": 1}}),
+		"content, metadata merge": update(store.UpdateBlockData{Content: &content, MetadataMerge: map[string]any{"a": 1}}),
+		"an edit to itself":       update(store.UpdateBlockData{Edits: []store.ContentEdit{{Old: same, New: &same}}}),
+		"an upsert": func(pool *pgxpool.Pool) error {
+			_, err := store.UpsertBlock(ctx, pool, "learnings", title, content, []string{"a"}, map[string]any{"a": 1}, "private", true, store.SensitivityWrite{}, "")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			gvSeed(t, pool)
+			gvKeep(t, pool, gvNew)
+			before := gvRead(t, pool, gvNew)
+			if err := write(pool); err != nil {
+				t.Fatal(err)
+			}
+			gvR2Batch(t, pool)
+			calls, _ := gvSeam(t, gvLetter("A"))
+			st := gvRun(t, pool)
+			if n := gvRead(t, pool, gvNew); n != before || st.Picked != 0 || len(*calls) != 0 {
+				t.Errorf("N after the same text: %+v, %d picked, %d calls; want it as the person left it: %+v", n, st.Picked, len(*calls), before)
+			}
+		})
 	}
 }
