@@ -542,10 +542,14 @@ func TestRevokeLeakProbeOverTheStream(t *testing.T) {
 			l.aborts.Load(), l.rejects.Load())
 	}
 	// A connection opened in the last moment is not closed by the first call.
+	// The door's database connections go as well: when a write takes longer than
+	// 15 ms, pgx starts a reader beside it, which stands in its read for as long
+	// as the pool keeps the connection (5 of 300 runs on two busy cores, #369).
 	var left []testgoroutine.G
 	if !waitFor(3*time.Second, func() bool {
 		srv.CloseClientConnections()
 		e.up.srv.CloseClientConnections()
+		e.pool.Reset()
 		left = base.New(testgoroutine.Dump())
 		return len(left) == 0
 	}) {

@@ -866,7 +866,9 @@ func TestInflightLeakProbe(t *testing.T) {
 	close(jobs)
 	wg.Wait()
 	e.emptyAfter(t)
-	left := base.Left(5 * time.Second)
+	// The pools let go of their connections: pgx leaves a reader beside one that
+	// had a slow write (TestRevokeLeakProbeOverTheStream).
+	left := base.Left(5*time.Second, e.seed.Reset, e.pool.Reset)
 	s := e.door.Stats()
 	t.Logf("10⁴ requests (done %d, client gone %d, panic %d, revoked %d), %d reached the handler, recorder codes %v: registry %d running, %d keys, %d timers; max timers while running %d (keys 20); %d goroutines left; ended by the registry %d",
 		tally[0].Load(), tally[1].Load(), tally[2].Load(), tally[3].Load(), reachedN.Load(), codes, s.Inflight, s.InflightKeys, s.InflightTimers, maxTimers.Load(), len(left), s.InflightCancelled)
