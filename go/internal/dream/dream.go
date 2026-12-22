@@ -225,6 +225,11 @@ const pickClaimGrace = 1 * time.Minute
 // cycle degrades to cycle+1min, which is the honest bound anyway — a worker
 // cannot hold a block longer than its own cycle context allows.
 //
+// A title or content write ends the claim (store.InvalidateEmbeddingTx, issue
+// #452): the block is due with its new text, and with dream.parallelism above
+// one another worker can take it while the cycle over the old text still runs.
+// What that cycle finds is bound to the text it picked and does not land.
+//
 // CooldownTransientMinutes itself stays what it is for the explicit error
 // paths (keyword generation exhausted, eval failure, temporal failure): those
 // are post-cycle retry delays, not claims.
@@ -527,19 +532,29 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	// stale links and the sweep keeps them as they are. A candidate the
 	// aggregate cap dropped (capped) never entered the candidate set; its
 	// link is swept like that of any block the search did not return this
-	// cycle, the replace semantics the cycle has always had.
+	// cycle, the replace semantics the cycle has always had. A candidate whose
+	// text changed since the search read it is kept like an unevaluated one.
+	if len(links) > 0 {
+		unevaluated = append(unevaluated, rewrittenCandidates(ctx, pool, candidates)...)
+	}
 	written, err := WriteLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links, unevaluated...)
 	if errors.Is(err, ErrSourceLeftScope) || errors.Is(err, store.ErrTextChanged) {
 		// Moved or archived during the cycle: no verdict about the block was
 		// recorded, so no back-off step either — a moved block comes back in
 		// its new scope after the transient cooldown (issue #284). The same
-		// when the links' verdicts are about texts the source or their targets
-		// no longer hold (issue #452): the next cycle reads the current ones.
+		// when the source's text was replaced, or a target's while the batch
+		// wrote (issue #452): the next cycle reads the current texts.
 		slog.Info("dream: no links written, the transient cooldown applies", "block_id", block.ID, "reason", err)
 		_ = SetDreamCooldownMinutes(ctx, pool, block, CooldownTransientMinutes)
 		return 0, nil
 	}
-	if err != nil {
+	// Every link found points to a target that was rewritten meanwhile: no
+	// transient miss, or a block whose relations are rewritten all the time
+	// would be evaluated every five minutes, and no inert one either.
+	targetsRewritten := errors.Is(err, ErrTargetsRewritten)
+	if targetsRewritten {
+		slog.Info("dream: no links written, their targets were rewritten since the cycle read them", "block_id", block.ID, "links", len(links))
+	} else if err != nil {
 		slog.Warn("dream: write links failed", "block_id", block.ID, "error", err)
 	} else if len(recurrentLinks) > 0 {
 		slog.Info("dream: recurrent links written",
@@ -559,8 +574,9 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	}
 
 	// Step 7: Set adaptive back-off cooldown. inert = no links written this cycle,
-	// which starts the block further up the curve (backoff.InertOffset).
-	_ = SetDreamCooldown(ctx, pool, block, written == 0, backoff)
+	// which starts the block further up the curve (backoff.InertOffset); links
+	// that were found but whose targets were rewritten do not count as none.
+	_ = SetDreamCooldown(ctx, pool, block, written == 0 && !targetsRewritten, backoff)
 
 	// Step 8: Promote eligible blocks to canonical.
 	// Welle 46 Convention-Switch (2026-05-22): under "A supersedes B" → A=source=newer,
@@ -936,9 +952,10 @@ func ComputeBackoffStats(ctx context.Context, pool *pgxpool.Pool, scopes, linkab
 // curve's floor is 1h, SetDreamCooldownMinutes writes 5m — and left alone:
 // restamping a live claim would let a sibling worker pick the same block.
 // A new stamp landing in the past simply makes the block eligible now; the
-// scheduler pulls it on its normal cadence. A title or content write that
-// commits while the restamp waits for its row has cleared the stamp (issue
-// #452), and the block stays due. A non-nil empty scopes
+// scheduler pulls it on its normal cadence. A stamp that changed since the
+// statement read it is left alone: a title or content write cleared it (issue
+// #452) and the block stays due, or a worker claimed the block after that. A
+// non-nil empty scopes
 // (windowClosed) restamps nothing and runs no statement; nil keeps the
 // unchanged statement.
 func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []string, bc BackoffConfig) (restamped, skippedTransient int64, err error) {
@@ -948,7 +965,7 @@ func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []
 	off := bc.InertOffset
 	row := pool.QueryRow(ctx,
 		`WITH eligible AS (
-			SELECT id, (dream_cooldown_until - dream_checked_at) < interval '1 hour' AS transient
+			SELECT id, dream_cooldown_until, (dream_cooldown_until - dream_checked_at) < interval '1 hour' AS transient
 			FROM context_blocks
 			WHERE dream_checked_at IS NOT NULL
 			  AND dream_cooldown_until IS NOT NULL
@@ -965,7 +982,7 @@ func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []
 					END
 				)) * interval '1 hour'
 			FROM eligible e
-			WHERE b.id = e.id AND NOT e.transient AND b.dream_cooldown_until IS NOT NULL
+			WHERE b.id = e.id AND NOT e.transient AND b.dream_cooldown_until = e.dream_cooldown_until
 			RETURNING b.id
 		)
 		SELECT (SELECT count(*) FROM upd), (SELECT count(*) FROM eligible WHERE transient)`,

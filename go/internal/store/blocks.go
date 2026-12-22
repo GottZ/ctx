@@ -1383,10 +1383,10 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     after a cycle over the old text, or the claim of a worker that dreams it
 //     now. The new text was in no cycle, so it is due at once; what a cycle in
 //     flight still finds is bound to the text it picked (dream.WriteLinks,
-//     dream.SetDreamCooldown). dream_checked_at stays: it is the block's place
-//     in the pick's order, so a block that is rewritten often does not go
-//     ahead of one that has waited longer. dream_eval_count stays as well: the
-//     cooldown after the new text's cycle is that of a block with its history.
+//     dream.SetDreamCooldown). dream_checked_at stays: the pick orders the due
+//     blocks by it, so the block takes its place by its last cycle, not ahead
+//     of the others. dream_eval_count stays as well: the cooldown after the
+//     new text's cycle is that of a block with its history.
 //   - The sensitivity audit's stamp of an attempt without a verdict
 //     (sensitivity_audited_at while sensitivity_source is 'default',
 //     MarkAuditAttempt; issue #452): the retry cooldown it starts is about the

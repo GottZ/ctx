@@ -552,7 +552,7 @@ var _ = pgx.TxOptions{}
 // TestWriteLinks_BoundLinkWithoutATargetText: a link that names the source's
 // text but no target text (bindLinks found no candidate for it) is bound to a
 // text no block holds: it is dropped, and a batch of nothing else answers
-// store.ErrTextChanged (issue #452).
+// ErrTargetsRewritten (issue #452).
 func TestWriteLinks_BoundLinkWithoutATargetText(t *testing.T) {
 	mock := newPool(t)
 	defer mock.Close()
@@ -566,8 +566,8 @@ func TestWriteLinks_BoundLinkWithoutATargetText(t *testing.T) {
 	links := []Link{{TargetID: targetID, Relationship: "topical", Confidence: 0.9,
 		Read: LinkRead{Source: store.TextVersion{Title: "src", ContentHash: "h-" + sourceID}}}}
 	written, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0, links)
-	if written != 0 || !errors.Is(err, store.ErrTextChanged) {
-		t.Errorf("written=%d err=%v, want 0 and ErrTextChanged", written, err)
+	if written != 0 || !errors.Is(err, ErrTargetsRewritten) {
+		t.Errorf("written=%d err=%v, want 0 and ErrTargetsRewritten", written, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("DB calls: %v", err)

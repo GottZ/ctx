@@ -18,6 +18,7 @@ import (
 	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/util"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -171,6 +172,37 @@ func bindLinks(links []Link, source BlockInfo, candidates []BlockInfo) {
 	for i := range links {
 		links[i].Read = LinkRead{Source: src, Target: read[links[i].TargetID]}
 	}
+}
+
+// rewrittenCandidates names the candidates that hold another title or content
+// than the cycle read. "No link" is a verdict on the text the model saw as
+// well: for such a candidate the cycle has none on the text it holds now, so
+// the write keeps its existing link like an unevaluated candidate's instead
+// of sweeping it (issue #452). A read that fails names none and is logged:
+// the sweep then runs as for unchanged candidates.
+func rewrittenCandidates(ctx context.Context, pool *pgxpool.Pool, candidates []BlockInfo) []string {
+	read := make(map[string]store.TextVersion, len(candidates))
+	ids := make([]string, len(candidates))
+	for i, c := range candidates {
+		ids[i], read[c.ID] = c.ID, c.textVersion()
+	}
+	var rewritten []string
+	var id string
+	var holds store.TextVersion
+	rows, err := pool.Query(ctx, `SELECT id::text, title, content_hash FROM context_blocks WHERE id = ANY($1::uuid[])`, ids)
+	if err == nil {
+		_, err = pgx.ForEachRow(rows, []any{&id, &holds.Title, &holds.ContentHash}, func() error {
+			if holds != read[id] {
+				rewritten = append(rewritten, id)
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		slog.Warn("dream: candidate text lookup failed, their earlier links are swept as usual", "error", err)
+		return nil
+	}
+	return rewritten
 }
 
 // ErrOutputCapHit marks an evaluation whose answer was truncated at the

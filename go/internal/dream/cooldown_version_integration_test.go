@@ -75,7 +75,7 @@ func TestDreamCooldownEndsWithTheText(t *testing.T) {
 			if c := rig.start().wait(t); c.err != nil {
 				t.Fatalf("cycle: %v", c.err)
 			}
-			if b := rig.booking(t); b.evalCount != 1 || b.cooldown < 24*time.Hour {
+			if b := rig.booking(t); b.evalCount != 1 || !b.inert || b.cooldown < 24*time.Hour {
 				t.Fatalf("precondition: the source is booked %+v, want the inert back-off", b)
 			}
 			if b := rig.pick(t); b != nil {
@@ -102,8 +102,8 @@ func TestDreamCooldownEndsWithTheText(t *testing.T) {
 }
 
 // TestDreamCooldownKeepsTheQueueOrder: a rewritten block is due, but it takes
-// its place among the due blocks by its last cycle. A block that is rewritten
-// all the time does not go ahead of one that has waited longer.
+// its place among the due blocks by its last cycle, behind one whose last
+// cycle is longer ago.
 func TestDreamCooldownKeepsTheQueueOrder(t *testing.T) {
 	rig := newLVRig(t)
 	rig.exec(t, `UPDATE context_blocks SET dream_checked_at = now() - interval '2 hours', dream_cooldown_until = now() - interval '1 hour' WHERE id = $1`, rig.other)
@@ -138,7 +138,7 @@ func TestDreamCooldownOfAReplacedTextIsNotBooked(t *testing.T) {
 			rig.during(t, crEvalMarker, func() { rig.update(t, rig.source, store.UpdateBlockData{Content: lvStr(lvNewText)}) })
 
 			b := rig.booking(t)
-			if b.evalCount != 0 || b.cooldown != 0 {
+			if b.evalCount != 0 || b.inert || b.cooldown != 0 {
 				t.Errorf("the source is booked %+v for the text the cycle picked, want its new text due now with no completed eval", b)
 			}
 			if !b.checked {
@@ -202,5 +202,41 @@ func TestDreamCooldownRestampLeavesAReplacedTextDue(t *testing.T) {
 	}
 	if b := rig.booking(t); b.cooldown != 0 {
 		t.Errorf("the restamp gave the rewritten block a cooldown of %s, want it due", b.cooldown)
+	}
+}
+
+// TestDreamCooldownRestampLeavesALaterClaimAlone: the restamp read a block
+// whose cooldown had expired while a worker's claim of it was in flight. It
+// waits for the row and must leave the claim: replaced by a stamp in the past,
+// the claim would hand the block to a second worker.
+func TestDreamCooldownRestampLeavesALaterClaimAlone(t *testing.T) {
+	rig := newLVRig(t)
+	rig.exec(t, `UPDATE context_blocks SET dream_eval_count = 1, dream_checked_at = now() - interval '30 days', dream_cooldown_until = now() - interval '9 days' WHERE id = $1`, rig.source)
+	ctx := context.Background()
+	// PickBlock claims in a statement of its own, which no test can hold; the
+	// claim is its assignment.
+	tx, err := rig.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET dream_cooldown_until = now() + interval '3 hours' WHERE id = $1`, rig.source); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	restamped, done := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, err := dream.RestampBackoff(ctx, rig.pool, []string{lvScope}, rig.set.DreamLinkableTypes(), lvBackoff)
+		restamped <- err
+	}()
+	testdb.WaitBlockedBy(t, rig.pool, tx.Conn().PgConn().PID(), done, "the restamp", "")
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit claim: %v", err)
+	}
+	if err := <-restamped; err != nil {
+		t.Fatalf("restamp: %v", err)
+	}
+	if b := rig.booking(t); b.cooldown < 2*time.Hour {
+		t.Errorf("the claim of 3h has %s left after the restamp", b.cooldown)
 	}
 }

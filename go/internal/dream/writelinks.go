@@ -124,6 +124,12 @@ var errUnregisteredSourceType = errors.New("dream: source type not registered")
 // block is picked again soon in its new scope.
 var ErrSourceLeftScope = errors.New("dream: write links: the source left the scope it was picked in")
 
+// ErrTargetsRewritten: the target of every link the batch could have written
+// holds another title or content than the cycle read (issue #452). The batch
+// writes nothing. The model did find relations of the source's text, so the
+// cycle is booked as a completed one that is not inert.
+var ErrTargetsRewritten = errors.New("dream: write links: the targets were rewritten since the cycle read them")
+
 // readAnotherText reports whether a link of the batch is a verdict on another
 // text than holds, the one the source holds (issue #452).
 func readAnotherText(links []Link, holds store.TextVersion) bool {
@@ -171,13 +177,14 @@ func readAnotherText(links []Link, holds store.TextVersion) bool {
 // another one loses its link of this batch and is kept from the sweep like an
 // unevaluated one: the cycle has no verdict on the text it holds, so its
 // existing link and its lifecycle stay as they are. When such drops leave
-// nothing to write, the answer is store.ErrTextChanged as well, not (0, nil):
-// the model did find a relation, so the cycle is no inert one. Both texts are
+// nothing to write, the answer is ErrTargetsRewritten, not (0, nil). Both texts are
 // read without a row lock: a write of either that commits after the read
 // leaves what it leaves when it comes after the batch. Only the reconcile
 // writes a target row, so it compares the text again under its lock
 // (store.ReconcileSupersedesVerdicts); a target rewritten in between rolls the
-// batch back with the same answer.
+// batch back with store.ErrTextChanged. A target the model found no link to is
+// not in links; the caller names it in unevaluated when its text changed
+// (rewrittenCandidates).
 //
 // The supersedes side-effect (snapshot marking, restore, pointer moves) runs
 // once at the END of the transaction over every target whose supersedes state
@@ -502,7 +509,7 @@ func WriteLinks(ctx context.Context, pool interface {
 			}
 			supersedesTargets = append(supersedesTargets, staleTargets...)
 		} else if len(rewritten) > 0 {
-			return fmt.Errorf("dream: write links: every link's target: %w", store.ErrTextChanged)
+			return ErrTargetsRewritten
 		}
 
 		_, err := store.ReconcileSupersedesVerdicts(ctx, tx, supersedesTargets, sourceID, readText)

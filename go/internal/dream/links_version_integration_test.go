@@ -280,6 +280,7 @@ func (rig *lvRig) wantKnowledge(t *testing.T, id string) {
 // lvBooking is what a cycle left on the source for the next pick.
 type lvBooking struct {
 	evalCount int
+	inert     bool
 	checked   bool
 	cooldown  time.Duration // 0: due now
 }
@@ -289,9 +290,9 @@ func (rig *lvRig) booking(t *testing.T) lvBooking {
 	var b lvBooking
 	var secs float64
 	if err := rig.pool.QueryRow(context.Background(),
-		`SELECT dream_eval_count, dream_checked_at IS NOT NULL,
+		`SELECT dream_eval_count, dream_last_inert, dream_checked_at IS NOT NULL,
 		        COALESCE(GREATEST(EXTRACT(EPOCH FROM dream_cooldown_until - now()), 0), 0)::float8
-		   FROM context_blocks WHERE id = $1`, rig.source).Scan(&b.evalCount, &b.checked, &secs); err != nil {
+		   FROM context_blocks WHERE id = $1`, rig.source).Scan(&b.evalCount, &b.inert, &b.checked, &secs); err != nil {
 		t.Fatalf("read booking: %v", err)
 	}
 	b.cooldown = time.Duration(secs * float64(time.Second))
@@ -390,9 +391,9 @@ func TestDreamLinksOfAReplacedSource(t *testing.T) {
 }
 
 // TestDreamLinksOnlyToAReplacedTarget: every link the eval found points to a
-// target whose text was replaced. Nothing is written, and the cycle is no
-// "nothing relates": the source is due again after the transient cooldown,
-// without a step on its back-off.
+// target whose text was replaced. Nothing is written. The cycle is a completed
+// one (a retry in five minutes would repeat for as long as the target is
+// rewritten) and no "nothing relates": the back-off has no inert offset.
 func TestDreamLinksOnlyToAReplacedTarget(t *testing.T) {
 	rig := newLVRig(t)
 	rig.evalSays(dream.Link{TargetID: rig.target, Relationship: "supersedes"})
@@ -404,8 +405,37 @@ func TestDreamLinksOnlyToAReplacedTarget(t *testing.T) {
 		t.Errorf("a link to the rewritten target landed: %+v", got)
 	}
 	rig.wantKnowledge(t, rig.target)
-	if b := rig.booking(t); b.evalCount != 0 || b.cooldown > dream.CooldownTransientMinutes*time.Minute || b.cooldown == 0 {
-		t.Errorf("the source is booked %+v, want the transient cooldown and no completed eval", b)
+	if b := rig.booking(t); b.evalCount != 1 || b.inert || b.cooldown < 12*time.Hour || b.cooldown > 24*time.Hour {
+		t.Errorf("the source is booked %+v, want one completed eval and the back-off of a cycle that found links (19.2h)", b)
+	}
+}
+
+// TestDreamLinksNoVerdictOnAReplacedTarget: "no link" is a verdict on the text
+// the eval showed as well. The target was rewritten while the eval ran, so the
+// link of an earlier cycle to it stays; to a target that kept its text it is
+// swept, as before.
+func TestDreamLinksNoVerdictOnAReplacedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data store.UpdateBlockData
+		want lvLink
+	}{
+		{"content replaced", store.UpdateBlockData{Content: lvStr(lvNewText)}, lvEarlier},
+		{"title replaced", store.UpdateBlockData{Title: lvStr(lvNewTitle)}, lvEarlier},
+		{"tags written", store.UpdateBlockData{Tags: []string{"field-work"}}, lvLink{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newLVRig(t)
+			rig.earlierLink(t)
+			rig.evalSays(dream.Link{TargetID: rig.other, Relationship: "topical"})
+			c := rig.during(t, crEvalMarker, func() { rig.update(t, rig.target, tc.data) })
+			if c.err != nil || c.written != 1 {
+				t.Fatalf("cycle: written=%d err=%v, want the link to the other candidate", c.written, c.err)
+			}
+			if got := rig.link(t, rig.target); got != tc.want {
+				t.Errorf("earlier link to the target = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
