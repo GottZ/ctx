@@ -374,6 +374,15 @@ describe('testFindings', () => {
     expect(bad(result({ window: { ...none, tokens: 4096 } }))[0]).toContain('its server runs 4096')
     expect(texts(result({ window: none }), 'openrouter')).toContain('window: per request')
     expect(bad(result({ window: none }), 'openrouter')).toEqual([])
+    // A server that says what an openrouter row gets per request is believed.
+    expect(texts(result({ window: { ...none, auto: { tokens: 253952 } } }), 'openrouter')).toContain(
+      'window: per request, 253952 at its best provider',
+    )
+    const off = { ...none, auto: { tokens: 0, reason: 'off' } }
+    expect(bad(result({ window: off }), 'openrouter')[0]).toContain('pool.openrouter_window_ttl is 0')
+    const dark = { ...none, auto: { tokens: 0, reason: 'no_provider_window' } }
+    expect(bad(result({ window: dark }), 'openrouter')[0]).toContain('no provider window found')
+    expect(texts(result({ window: { ...off, fallback: 8192 } }), 'openrouter')).toContain('window: 8192 (pool fallback)')
     expect(texts(result({ window: { ...none, fallback: 8192 } }))).toContain('window: 8192 (pool fallback)')
     expect(bad(result({ window: { ...none, fallback: 8192 } }))).toEqual([])
   })

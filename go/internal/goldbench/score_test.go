@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"math"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/dream"
 )
 
 func almostEqual(t *testing.T, got, want float64, what string) {
@@ -138,7 +140,7 @@ func TestScoreLinksContract(t *testing.T) {
 		// Leerer Output → kein Response, parse fail.
 		mkRun(t, "e", `{}`, goldLink, ``),
 	}
-	res, _ := scoreLinks(runs)
+	res, _ := scoreLinks(runs, dream.DefaultWriteGates())
 	almostEqual(t, res.ParseRate, 0.8, "parse rate")
 	almostEqual(t, res.PrimaryScore, (1.0+0.5+1.0+0+0)/5, "link score")
 	if res.Confusion["topical"]["causal"] != 1 || res.Confusion["topical"]["topical"] != 1 ||
@@ -158,7 +160,7 @@ func TestScoreRecurrence(t *testing.T) {
 		mkRun(t, "c", `{}`, `{"verdict":"none"}`,
 			`{"verdict":"none","pattern":"none","confidence":0.8}`),
 	}
-	res, _ := scoreRecurrence(runs)
+	res, _ := scoreRecurrence(runs, dream.DefaultWriteGates())
 	almostEqual(t, res.PrimaryScore, 2.0/3.0, "accuracy")
 	almostEqual(t, res.Secondary["none_fp_rate"], 0.5, "none fp rate")
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/promptguard"
 )
 
@@ -138,11 +139,11 @@ func TestLinksAxisMakesNoCallWithoutRoom(t *testing.T) {
 		want float64
 	}{{"", 1}, {linksBudgetID(1), 0}} {
 		c := benchCase(t, linksBudgetInput(strings.Repeat(`"`, promptguard.BudgetDreamEval/6+1), 3), linksBudgetGold(tc.gold))
-		reqs, err := axisLinks().build(c)
+		reqs, err := axisLinks(dream.DefaultWriteGates()).build(c)
 		if err != nil || len(reqs) != 0 {
 			t.Fatalf("gold %q: %d requests, err %v; want none", tc.gold, len(reqs), err)
 		}
-		res, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{}}})
+		res, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{}}}, dream.DefaultWriteGates())
 		if perCase[0].Parsed || perCase[0].Score != tc.want || res.ParseRate != 0 {
 			t.Errorf("gold %q: parsed %v, score %v, parse rate %v; want no answer parsed, score %v", tc.gold, perCase[0].Parsed, perCase[0].Score, res.ParseRate, tc.want)
 		}
@@ -162,7 +163,7 @@ func TestLinksAxisScoresOnlyTheCandidatesThePromptShows(t *testing.T) {
 		want   float64
 	}{{"shown", 1, 1}, {"left out", n, 0}} {
 		c := benchCase(t, linksBudgetInput("c", n), linksBudgetGold(linksBudgetID(tc.target)))
-		reqs, err := axisLinks().build(c)
+		reqs, err := axisLinks(dream.DefaultWriteGates()).build(c)
 		if err != nil || len(reqs) != 1 {
 			t.Fatalf("%s: %d requests, err %v; want one", tc.name, len(reqs), err)
 		}
@@ -170,7 +171,7 @@ func TestLinksAxisScoresOnlyTheCandidatesThePromptShows(t *testing.T) {
 			t.Fatalf("%s: premise: the prompt shows %d of %d candidates; want a prefix", tc.name, shown, n)
 		}
 		out := fmt.Sprintf(`[{"target_id": %q, "type": "topical", "confidence": 0.9}]`, linksBudgetID(tc.target))
-		_, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{out}}})
+		_, perCase := scoreLinks([]caseRun{{c: c, reqs: reqs, outputs: []string{out}}}, dream.DefaultWriteGates())
 		if !perCase[0].Parsed || perCase[0].Score != tc.want {
 			t.Errorf("%s: parsed %v, score %v; want parsed, %v", tc.name, perCase[0].Parsed, perCase[0].Score, tc.want)
 		}

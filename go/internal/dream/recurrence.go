@@ -71,6 +71,9 @@ type recurrenceVerdict struct {
 	Verdict    string  `json:"verdict"`
 	Pattern    string  `json:"pattern"`
 	Confidence float64 `json:"confidence"`
+	// served is the row that answered: the verdict meets the gates of its
+	// model (WriteGates.forRow).
+	served *backends.Backend
 }
 
 // recurrenceCandidate is one Phase-1 pair: source paired with a target
@@ -169,11 +172,11 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 		default:
 			continue
 		}
-		if floor := gates.recurrence(decided, verdict.Verdict); verdict.Confidence < floor {
-			slog.Debug("dream: recurrence below threshold",
+		if gate := gates.forRow(verdict.served).recurrence(decided, verdict.Verdict); !meetsGate(verdict.Confidence, gate) {
+			slog.Debug("dream: recurrence verdict does not meet its write gate",
 				"source", source.ID, "target", c.TargetID,
 				"verdict", verdict.Verdict, "confidence", verdict.Confidence,
-				"floor", floor, "decided", decided)
+				"gate", gate, "decided", decided)
 			continue
 		}
 		links = append(links, Link{
@@ -272,6 +275,7 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 		entry.Err = fmt.Errorf("parse: %w", parseErr)
 		return recurrenceVerdict{}, parseErr
 	}
+	verdict.served = served
 	return verdict, nil
 }
 

@@ -12,6 +12,8 @@
 package dream
 
 import (
+	"slices"
+
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -78,6 +80,41 @@ func BenchEvalShown(source BlockInfo, candidates []BlockInfo) int {
 // Drift-Formen (parse.go:40). Rückgabe wie parseLinks: (links, format, err).
 func BenchParseLinks(raw string) ([]Link, string, error) { return parseLinks(raw) }
 
+// BenchGeneratedLinks bildet die geparsten Links einer dream-eval-Antwort auf
+// die Links ab, die eine Zeile mit den Schreib-Gates gates schriebe, jeder mit
+// dem geschriebenen Typ: die Post-Parse-Schritte der Evaluation
+// (finishGeneratedLinks, Registry-Boden LinkFloorDefault für Typ-only-
+// Antworten), danach die Prüfungen aus WriteLinks, die ein Blockpaar allein
+// entscheidet (V10 factual einer Kategorie → topical, V8 supersedes, V9
+// causal). titleSim rechnet die Titel-Ähnlichkeit, die V8 in PG liest. Scope,
+// Archiv, Typ-Policy, Zyklen und Text-Bindung hängen an der Datenbank und
+// fehlen. shown sind die Kandidaten, die der Prompt zeigt (BenchEvalShown).
+// links bleibt, wie es ist.
+func BenchGeneratedLinks(source BlockInfo, shown []BlockInfo, links []Link, gates WriteGates, titleSim func(a, b string) float64) []Link {
+	kept, _ := finishGeneratedLinks(source, shown, slices.Clone(links), LinkFloorDefault, gates)
+	target := make(map[string]BlockInfo, len(shown))
+	for _, c := range shown {
+		target[c.ID] = c
+	}
+	for i := range kept {
+		kept[i].Relationship = coerceCategoryFactual(kept[i].Relationship, source.Category, target[kept[i].TargetID].Category)
+	}
+	return slices.DeleteFunc(kept, func(l Link) bool {
+		t := target[l.TargetID]
+		ok := true
+		switch l.Relationship {
+		case "supersedes":
+			// UpdatedAt, das enforceSupersedesDirection liest: Gold-Blöcke
+			// nennen einen Tag, und zwei desselben Tages haben keine Ordnung
+			// (goldbench dateForDirection).
+			ok, _ = acceptSupersedes(source.Category, t.Category, source.CreatedAt, t.UpdatedAt, titleSim(source.Title, t.Title))
+		case "causal":
+			ok, _ = acceptCausal(source.CreatedAt, t.CreatedAt)
+		}
+		return !ok
+	})
+}
+
 // BenchBuildRecurrencePrompt baut System- und User-Prompt der
 // dream-recurrence-Pipeline (recurrence.go:235). Der interne Typ
 // recurrenceCandidate ist aus einem Gold-Case nicht direkt konstruierbar,
@@ -98,6 +135,12 @@ func BenchBuildRecurrencePrompt(source BlockInfo, targetID, targetTitle, targetT
 func BenchParseRecurrenceResponse(raw string) (verdict, pattern string, confidence float64, err error) {
 	v, err := parseRecurrenceResponse(raw)
 	return v.Verdict, v.Pattern, v.Confidence, err
+}
+
+// BenchRecurrenceGated meldet, ob der DetectRecurrence-Loop einen generierten
+// Verdict (recurrent, supersedes) bei den Schreib-Gates gates schreibt.
+func BenchRecurrenceGated(verdict string, confidence float64, gates WriteGates) bool {
+	return meetsGate(confidence, gates.recurrence(false, verdict))
 }
 
 // Decide-Modus (2026-09-20): Shims für die goldbench-Achsen links-decide und
@@ -140,10 +183,11 @@ func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm
 			continue
 		}
 		if l, ok := decisionToLink(c.ID, *decisions[i]); ok {
+			l.gate = gates.decided
 			links = append(links, l)
 		}
 	}
-	return finishDecideLinks(source, candidates, links, tieOdds, gates.decided)
+	return finishDecideLinks(source, candidates, links, tieOdds)
 }
 
 // BenchDecideLinkArgmax liefert den Relationship-Typ der Entscheidung ohne
@@ -181,7 +225,7 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 	v := decisionToRecurrenceVerdict(d)
 	switch v.Verdict {
 	case "recurrent", "supersedes":
-		return v.Verdict, v.Confidence, v.Confidence >= gates.recurrence(true, v.Verdict)
+		return v.Verdict, v.Confidence, meetsGate(v.Confidence, gates.recurrence(true, v.Verdict))
 	default:
 		return v.Verdict, v.Confidence, false
 	}

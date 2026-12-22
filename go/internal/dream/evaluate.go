@@ -151,13 +151,18 @@ type Link struct {
 	// the parser assigned the built-in write gate of its type as a
 	// provisional value (absent confidence, string-map drift form — PR #12).
 	// applyLinkFloor sets such links to the configured
-	// dream.link_floor_confidence, never below the router's write gate of the
-	// type, before filtering.
+	// dream.link_floor_confidence before the gates are read.
 	Floored bool `json:"-"`
 	// Read is the pair of texts the verdict was given on (issue #452):
 	// WriteLinks writes the link only while both blocks hold them. The zero
 	// value binds nothing; every link of a dream cycle carries it.
 	Read LinkRead `json:"-"`
+	// gate is the write gate per type of the path and the row the verdict was
+	// given on (WriteGates.generating or .decided). WriteLinks holds the link
+	// to it at the type it writes, which can differ from the one the
+	// evaluation gated when a category changed in between. nil: the caller
+	// gave none (the recurrence confirm gates its verdicts itself).
+	gate func(rel string) float64
 }
 
 // LinkRead names the source's and the target's text a link's verdict was
@@ -234,7 +239,7 @@ var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 // builder renders the same prompt from them, its budget pass included);
 // prompted are the first of them the prompt shows. Everything that reads the
 // answer reads prompted: a candidate the budget left out is one the model
-// never saw, so a link to it is no answer (candidateIDs), the llmlog row
+// never saw, so a link to it is no answer (finishGeneratedLinks), the llmlog row
 // does not name it (blockIDs), and the write keeps its existing link
 // (omitted). archiveIDs name every block the inputs hold.
 type evalRequest struct {
@@ -246,7 +251,6 @@ type evalRequest struct {
 	source       BlockInfo
 	candidates   []BlockInfo
 	prompted     []BlockInfo
-	candidateIDs map[string]bool
 	capped       int
 	budget       promptguard.Report
 }
@@ -454,25 +458,22 @@ func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped, budget i
 	blockIDs = append(blockIDs, source.ID)
 	archiveIDs := make([]string, 0, 1+len(candidates))
 	archiveIDs = append(archiveIDs, source.ID)
-	candidateIDs := make(map[string]bool, len(prompted))
 	for i, c := range candidates {
 		archiveIDs = append(archiveIDs, c.ID)
 		if i < shown {
 			blockIDs = append(blockIDs, c.ID)
-			candidateIDs[c.ID] = true
 		}
 	}
 	return &evalRequest{
 		system: system, user: user, nonce: nonce,
-		blockIDs:     blockIDs,
-		archiveIDs:   archiveIDs,
-		required:     foldSensitivity(source, candidates),
-		source:       source,
-		candidates:   candidates,
-		prompted:     prompted,
-		candidateIDs: candidateIDs,
-		capped:       capped,
-		budget:       rep,
+		blockIDs:   blockIDs,
+		archiveIDs: archiveIDs,
+		required:   foldSensitivity(source, candidates),
+		source:     source,
+		candidates: candidates,
+		prompted:   prompted,
+		capped:     capped,
+		budget:     rep,
 	}, nil
 }
 
@@ -588,27 +589,14 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 	entry.Metadata["links_parsed"] = len(links)
 
-	// Operator floor for links the model named without a strength signal
-	// (Floored, PR #12): set to dream.link_floor_confidence (default 0.9,
-	// hot via the per-iteration router), never below the type's write gate,
-	// before direction enforcement and filtering, so downstream gates and the
-	// write path see the final value. Both read the router's generating
-	// gates (dream.min_confidence_<type>).
-	gates := r.writeGates()
-	links = applyLinkFloor(links, r.LinkFloor, gates.generating)
-
-	// Welle 46 (2026-05-22): post-parse hard-constraint on supersedes
-	// direction. Downgrades inverted supersedes links to topical. The old
-	// len-diff telemetry here was structurally dead (downgrade never changes
-	// the count) — the function now reports the downgrade count itself.
-	var dirDowngraded int
-	links, dirDowngraded = enforceSupersedesDirection(links, req.source.CreatedAt, req.prompted)
-	if dirDowngraded > 0 {
-		entry.Metadata["supersedes_direction_downgraded"] = dirDowngraded
+	// The post-parse steps, at the gates of the row that answered: the
+	// confidence of a type-only link, the supersedes direction (Welle 46: an
+	// inverted link becomes topical), the answer filter with the gates, the cap.
+	kept, n := finishGeneratedLinks(req.source, req.prompted, links, r.linkFloor(), r.writeGates().forRow(served))
+	if n.downgraded > 0 {
+		entry.Metadata["supersedes_direction_downgraded"] = n.downgraded
 	}
-
-	valid := filterValidCandidates(links, req.candidateIDs, gates.generating)
-	if noteDroppedInvalid(entry, len(links), len(valid)) && len(valid) == 0 {
+	if noteDroppedInvalid(entry, len(links), n.valid) && n.valid == 0 {
 		// Every link the model named was rejected. The function still returns
 		// a zero-link success, which the cycle books as "nothing to link" and
 		// answers with the multi-day inert back-off — so this line is the only
@@ -616,13 +604,11 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 		slog.Warn("dream: every parsed link dropped by the candidate filter",
 			"block_id", req.source.ID, "links_parsed", len(links), "parse_format", format)
 	}
-
-	if capped, dropped := applyHardCap(valid, MaxLinksPerCycle); dropped > 0 {
-		entry.Metadata["links_capped"] = dropped
-		valid = capped
+	if n.capped > 0 {
+		entry.Metadata["links_capped"] = n.capped
 	}
 
-	return attemptResult{links: valid, served: served}
+	return attemptResult{links: kept, served: served}
 }
 
 // backendName is the log-safe name of the row that answered; served is nil on

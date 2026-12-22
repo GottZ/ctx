@@ -1442,7 +1442,7 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	entry.StampPrompt(promptID)
 	StampSentVariant(&entry, variants, attempts)
 	applyBudgetTelemetry(&entry, sent.report)
-	StampServed(&entry, backends.RoleSynthesis, served)
+	StampServedChat(&entry, backends.RoleSynthesis, served)
 	// Read back BEFORE ApplyProviderTelemetry may overwrite the column with the
 	// provider's models-fallback pick: the result reports the model this pool
 	// resolved, "" when no backend answered.

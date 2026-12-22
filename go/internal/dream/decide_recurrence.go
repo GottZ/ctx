@@ -157,5 +157,7 @@ func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router,
 	}
 	stampDecision(entry, d, decideRecurrenceNames)
 	entry.Metadata["parse_format"] = "decide"
-	return decisionToRecurrenceVerdict(d), nil
+	verdict := decisionToRecurrenceVerdict(d)
+	verdict.served = served
+	return verdict, nil
 }

@@ -25,7 +25,8 @@ package handler
 // well, and the answer then names that (reasonNoAPI, #708).
 //
 // Both name the model a chat request carries: extra_body.model, where a row on
-// the openai wire sets one, is merged over the model_map's (sentChatModel).
+// the openai wire sets one, is merged over the model_map's
+// (backends.SentChatModel).
 //
 // Cost: one completion token per chat model per probe, on a metered backend
 // too — the same as probe "chat". Every request is admitted (dispatch, I-D1).
@@ -41,6 +42,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/httpx"
@@ -64,7 +66,7 @@ type modelCheck struct {
 	// Model is the name the request carried.
 	Model string `json:"model"`
 	// Replaces are the row's model_map names that extra_body.model replaced
-	// on the wire (sentChatModel); absent where the request carried the
+	// on the wire (backends.SentChatModel); absent where the request carried the
 	// model_map's own.
 	Replaces []string `json:"replaces,omitempty"`
 	// Kind is chat or embed: the request that was sent.
@@ -85,6 +87,9 @@ type windowReport struct {
 	// Declared is the row's num_ctx (0 = none).
 	Declared int `json:"declared"`
 	backends.WindowDiscovery
+	// Auto is what a question plans an openrouter-class row of the pool with
+	// that declares none; absent for every other row and an unsaved spec.
+	Auto *autoWindow `json:"auto,omitempty"`
 	// Fallback is pool.external_num_ctx_fallback for the caller (0 = unset):
 	// the window a row without one is planned with.
 	Fallback int `json:"fallback"`
@@ -93,12 +98,38 @@ type windowReport struct {
 	ServedModels []string `json:"served_models,omitempty"`
 }
 
-// chatRoles are the roles answered by a chat request; embedRolesProbe by an
-// embedding. Rerank and pinned roles are not probed.
-var (
-	chatRoles       = []string{backends.RoleSynthesis, backends.RoleTranslate, backends.RoleChat, backends.RoleDigest, backends.RoleDream, backends.RoleClassify}
-	embedRolesProbe = []string{backends.RoleEmbed, backends.RoleDreamEmbed}
-)
+// autoWindow is the window an openrouter-class row gets per request
+// (llm.AutoWindow): its best provider's, less the completion reserve. Tokens 0
+// = none, and Reason says why: off (pool.openrouter_window_ttl is 0) or
+// no_provider_window (the discovery failed, or names no window above the
+// reserve). Such a row refuses
+// every question like any other without a window, unless the fallback plans it.
+type autoWindow struct {
+	Tokens int    `json:"tokens"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// autoWindowOf resolves it the way a question does, over the discovery cache
+// the questions share. nil for a row it does not apply to, and for an unsaved
+// spec: a wrong key in a draft would make that cache back off for the row the
+// questions use, which has the same host and model.
+func (h *ManageHandler) autoWindowOf(ctx context.Context, b *backends.Backend) *autoWindow {
+	if b.ID == "" || b.ProviderClass != backends.ProviderOpenRouter || b.NumCtx > 0 {
+		return nil
+	}
+	ttl := h.openRouterTTL(ctx)
+	if ttl <= 0 {
+		return &autoWindow{Reason: "off"}
+	}
+	if n := llm.AutoWindow(ctx, b, backends.RoleSynthesis, ttl); n > 0 {
+		return &autoWindow{Tokens: n}
+	}
+	return &autoWindow{Reason: "no_provider_window"}
+}
+
+// embedRolesProbe are the roles answered by an embedding, backends.ChatRoles
+// those answered by a chat request. Rerank and pinned roles are not probed.
+var embedRolesProbe = []string{backends.RoleEmbed, backends.RoleDreamEmbed}
 
 // handleWindowProbe answers backend-test probe "window".
 func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request, req manageRequest, spec *backendSpec) {
@@ -111,7 +142,7 @@ func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "probe": probeWindow, "failure": failure})
 		return
 	}
-	model := sentChatModel(cand, cand.ModelFor(backends.RoleSynthesis).Model)
+	model := cand.SentChatModel(cand.ModelFor(backends.RoleSynthesis))
 	result := map[string]any{"success": true, "probe": probeWindow, "model": model}
 	report, check := h.chatWindow(ctx, cand, model, "")
 	result["window"] = report
@@ -126,23 +157,6 @@ func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request
 // with this base_url answer a question.
 const reasonNoAPI = "no_api"
 
-// sentChatModel is the model a chat request of b carries for the model_map's
-// model: on the openai wire the row's extra_body is merged over the request's
-// own fields (llm.applyOpenAIBodyExtras, buildStreamBody), its model included,
-// so the pipelines' and the web chat's calls ask the server for that one. A
-// /v1 request forwarded to the row keeps the model_map's (llm putFrame writes
-// the frame last). The anthropic wire refuses the key at the write, and the
-// ollama wire sends no extra_body.
-func sentChatModel(b *backends.Backend, model string) string {
-	if b.Protocol != backends.ProtocolOpenAI {
-		return model
-	}
-	if m, ok := b.ExtraBody["model"].(string); ok && m != "" {
-		return m
-	}
-	return model
-}
-
 // chatWindow reads the window of model on b. check is the outcome of a chat
 // already sent for model ("" = none): on the ollama wire a model that is not
 // loaded is loaded by the one-token chat when none was sent, and its outcome
@@ -150,7 +164,7 @@ func sentChatModel(b *backends.Backend, model string) string {
 // window endpoint from a base_url with a wrong path — sent only where the
 // window would have to be given by hand.
 func (h *ManageHandler) chatWindow(ctx context.Context, b *backends.Backend, model, check string) (windowReport, string) {
-	report := windowReport{Declared: b.NumCtx, Fallback: h.windowFallback(ctx)}
+	report := windowReport{Declared: b.NumCtx, Fallback: h.windowFallback(ctx), Auto: h.autoWindowOf(ctx, b)}
 	report.WindowDiscovery = backends.DiscoverWindow(ctx, b, model)
 	if report.Tokens == 0 && report.Reason == "not_loaded" && b.Protocol == backends.ProtocolOllama && check == "" {
 		check = admittedChatCheck(ctx, h.admitter, b, model, ollamaLoadTimeout, loadChat)
@@ -190,17 +204,27 @@ func (h *ManageHandler) windowFallback(ctx context.Context) int {
 	return 0
 }
 
-// openRouterAuto reports whether the AUTO window of openrouter-class rows is
-// on for the caller (pool.openrouter_window_ttl > 0, the default); true
-// without a config store (unit rigs), as the default is.
-func (h *ManageHandler) openRouterAuto(ctx context.Context) bool {
-	if h.cfg == nil {
-		return true
+// openRouterTTL is pool.openrouter_window_ttl as the caller's request sees
+// it: 0 turns the AUTO window of openrouter-class rows off. Without a config
+// store (unit rigs) it is the registry default.
+func (h *ManageHandler) openRouterTTL(ctx context.Context) time.Duration {
+	c := (*config.Config)(nil)
+	if h.cfg != nil {
+		c = h.cfg.SnapshotForRequest(ctx)
 	}
-	if c := h.cfg.SnapshotForRequest(ctx); c != nil {
-		return c.Pool.OpenRouterWindowTTL > 0
+	if c == nil {
+		c = config.Defaults()
 	}
-	return true
+	return time.Duration(c.Pool.OpenRouterWindowTTL) * time.Second
+}
+
+// sentModelOf is the model the calls of a chat role ask b for: the web chat's
+// stream for role chat, a pipeline's chat for the others.
+func sentModelOf(b *backends.Backend, role string, spec backends.ModelSpec) string {
+	if role == backends.RoleChat {
+		return b.SentStreamModel(spec)
+	}
+	return b.SentChatModel(spec)
 }
 
 // probeModelsOf runs probe "models" over the row: one request per model and
@@ -217,17 +241,18 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 	for _, role := range b.Roles {
 		kind := ""
 		switch {
-		case slices.Contains(chatRoles, role):
+		case slices.Contains(backends.ChatRoles, role):
 			kind = "chat"
 		case slices.Contains(embedRolesProbe, role):
 			kind = "embed"
 		default:
 			continue
 		}
-		mapped := b.ModelFor(role).Model
+		spec := b.ModelFor(role)
+		mapped := spec.Model
 		model := mapped
 		if kind == "chat" {
-			model = sentChatModel(b, mapped)
+			model = sentModelOf(b, role, spec)
 		}
 		key := kind + "\x00" + model
 		i, seen := index[key]
@@ -284,7 +309,7 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 	if !b.HasRole(backends.RoleSynthesis) {
 		return out, nil
 	}
-	model := sentChatModel(b, b.ModelFor(backends.RoleSynthesis).Model)
+	model := b.SentChatModel(b.ModelFor(backends.RoleSynthesis))
 	sent := ""
 	for _, c := range out {
 		if c.Kind == "chat" && c.Model == model {
@@ -412,8 +437,7 @@ func capModelNames(list []string) []string {
 // pool.openrouter_window_ttl is on, and pool.external_num_ctx_fallback plans
 // every row without one; neither case is named. "" = nothing to say.
 func (h *ManageHandler) windowlessSynthesisWarning(ctx context.Context, b *backends.Backend) string {
-	if !b.HasRole(backends.RoleSynthesis) || b.NumCtx > 0 ||
-		(b.ProviderClass == backends.ProviderOpenRouter && h.openRouterAuto(ctx)) || h.windowFallback(ctx) > 0 {
+	if !b.HasRole(backends.RoleSynthesis) || windowResolved(b, h.openRouterTTL(ctx) > 0, h.windowFallback(ctx)) {
 		return ""
 	}
 	return b.Name + " serves synthesis and declares no context window (num_ctx), and pool.external_num_ctx_fallback " +

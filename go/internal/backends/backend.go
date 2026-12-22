@@ -94,6 +94,12 @@ type ModelSpec struct {
 	// llm.ChatChainVia). nil, or a body it does not name: the body itself,
 	// byte for byte.
 	Prompts map[string]string `json:"prompts,omitempty"`
+	// Gates are the dream write gates of this entry's model (gates.go): what
+	// it reports as a confidence, or shows as a probability, is on its own
+	// scale. Read for the answer of role dream's row that gave it
+	// (dream.WriteGates.forRow); a gate the entry does not name is the
+	// setting's (dream.min_confidence_*, dream.decide_min_confidence_*).
+	Gates WriteGateOverrides `json:"gates,omitempty"`
 }
 
 // Protocol selects the wire dialect of a backend.

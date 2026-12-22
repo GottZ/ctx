@@ -116,7 +116,7 @@ func TestDreamEvalRequestLeavesOutWhatTheBudgetDrops(t *testing.T) {
 		}
 	}
 	if got := slices.Sorted(func(yield func(string) bool) {
-		for id := range req.candidateIDs {
+		for id := range blockIDSet(req.prompted) {
 			if !yield(id) {
 				return
 			}

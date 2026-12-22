@@ -477,7 +477,7 @@ func (e *Engine) stepLease(ctx context.Context, adm llm.Admission, chain []backe
 	l, rc, admErr := e.acquireQueuedAt(ctx, adm, chain, i, iter, sink, usable)
 	if admErr != nil {
 		b := chain[i]
-		return &stepHold{}, &streamOutcome{backend: b, model: b.ModelFor("chat").Model, err: admErr, canceled: ctx.Err() != nil, spent: spent}
+		return &stepHold{}, &streamOutcome{backend: b, model: chatModel(&b), err: admErr, canceled: ctx.Err() != nil, spent: spent}
 	}
 	return &stepHold{lease: l, runCtx: rc}, nil
 }
@@ -517,6 +517,10 @@ func withSessionAffinity(ctx context.Context, sessID string) context.Context {
 
 // hasChatModel is the walk's rule for a row it attempts at all.
 func hasChatModel(b *backends.Backend) bool { return b.ModelFor("chat").Model != "" }
+
+// chatModel is the model a turn's request to b carries, what its frames, the
+// stored message and the llmlog row name (backends.SentStreamModel).
+func chatModel(b *backends.Backend) string { return b.SentStreamModel(b.ModelFor("chat")) }
 
 // queued runs a blocking acquire with the "queued" keepalive of
 // acquireQueued.
@@ -595,7 +599,7 @@ chainLoop:
 		// the queue only to give the lease back unused): asked on chain[i],
 		// whose model every row of its group shares.
 		if _, left := e.budgetFor(chain[i], budgetLeft, spent); !left {
-			return streamOutcome{backend: chain[i], model: chain[i].ModelFor("chat").Model, err: errEmptyAnswer, spent: spent}
+			return streamOutcome{backend: chain[i], model: chatModel(&chain[i]), err: errEmptyAnswer, spent: spent}
 		}
 		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent, whole)
 		if failed != nil {
@@ -603,7 +607,7 @@ chainLoop:
 		}
 		b := chain[i]
 		lastBackend = b
-		model := b.ModelFor("chat").Model
+		model := chatModel(&b)
 		tools, toolsActive, choiceNone := e.toolsFor(&b, toolsEnabled, closing)
 		ev := map[string]any{
 			"backend": b.Name, "model": model, "trust": string(b.Trust),

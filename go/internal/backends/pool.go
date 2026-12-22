@@ -642,11 +642,12 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 
 // specStrict is the part of a model_map entry a stored row's read
 // (ReadModelMap) keeps strict: model and params, as they always were. The
-// fields added after them — thinking, prompts — are dropped when their JSON
-// has the wrong type, instead of failing the row: a release without them
+// fields added after them — thinking, prompts, gates — are dropped when their
+// JSON has the wrong type, instead of failing the row: a release without them
 // ignored them, so a value written with psql past the validation took nothing
 // down then and must not now. A dropped prompts sends the row's calls the
-// body, the wording every row can answer. A new optional entry field is read
+// body, the wording every row can answer; dropped gates leave its answers at
+// the settings' gates. A new optional entry field is read
 // in readSpecTolerant the way these are.
 type specStrict struct {
 	Model  string         `json:"model"`
@@ -687,6 +688,10 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 		if err != nil && dropped != nil {
 			spec, err = readSpecTolerant(v, func(field string, err error) { dropped(role, field, err) })
 		}
+		var gate *WriteGateError
+		if errors.As(err, &gate) {
+			return nil, fmt.Errorf("role %q: %w", role, gate)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("role %q: neither string nor {model,params} object", role)
 		}
@@ -695,8 +700,8 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 	return out, nil
 }
 
-// readSpecTolerant reads the entry v into a ModelSpec with a thinking or a
-// prompts of the wrong JSON type dropped (reported to dropped) instead of
+// readSpecTolerant reads the entry v into a ModelSpec with a thinking, a
+// prompts or a gates of the wrong JSON type (or no write gate) dropped (reported to dropped) instead of
 // failing it. model and params are decoded from v's own bytes into
 // specStrict — the same key matching as the full decode, a repeated key in
 // another letter case read as on a release without the optional fields — and
@@ -723,6 +728,14 @@ func readSpecTolerant(v json.RawMessage, dropped func(field string, err error)) 
 		dropped("prompts", err)
 	} else {
 		spec.Prompts = picks.Prompts
+	}
+	var gates struct {
+		Gates WriteGateOverrides `json:"gates"`
+	}
+	if err := json.Unmarshal(v, &gates); err != nil {
+		dropped("gates", err)
+	} else {
+		spec.Gates = gates.Gates
 	}
 	return spec, nil
 }
@@ -873,8 +886,9 @@ func (p *Pool) eligible(snap *snapshot, now time.Time, role string, required Sen
 }
 
 // ChainRows are the rows Chain(role, required, tenant) resolves to, for a
-// caller that reads what the call will walk before it builds the prompt: the
-// windows a prompt budget is derived from (llm.PromptRows, #745). In no order
+// caller that reads what a call would walk: the windows a prompt budget is
+// derived from before the prompt is built (llm.PromptRows, #745), and /health
+// for the windows of the synthesis chain (#708). In no order
 // and with the cooldown alone in their RouteMark (Chain walks those rows
 // last), so nothing to walk, and without the log line Chain writes for an
 // empty chain: the call that follows resolves the chain itself and reports
@@ -1003,6 +1017,9 @@ func (p *Pool) TrustCeilings(role string) TrustCeilings {
 // model no global caller can reach, and a query response could echo a foreign
 // tenant's model name. A tenant-aware variant would need the tenant as a
 // parameter and is deliberately NOT this function.
+//
+// For a chat role it is the model the request would carry (SentChatModel),
+// as the answer of a question that was sent names it.
 func (p *Pool) PrimaryModel(role string) string {
 	snap := p.snap.Load()
 	best := -1
@@ -1013,7 +1030,12 @@ func (p *Pool) PrimaryModel(role string) string {
 			continue
 		}
 		if b.Priority > best {
-			if m := b.ModelFor(role).Model; m != "" {
+			spec := b.ModelFor(role)
+			m := spec.Model
+			if slices.Contains(ChatRoles, role) {
+				m = b.SentChatModel(spec)
+			}
+			if m != "" {
 				best = b.Priority
 				model = m
 			}
