@@ -950,7 +950,7 @@ func verdictWholeRows(chain []backends.Backend, size int) []backends.Backend {
 // prose and no bound: measured on the Qwen3 tokenizer, series of numbers take
 // a token per character and ids, hashes and logs nearly so (review of PR
 // #824). A budget that is off there costs a cut; here N would be archived on
-// a text the model did not see. The price is a window up to four times what
+// a text the model did not see. The price is a window about three times what
 // prose takes.
 //
 // Only the window the row itself declares counts (num_ctx): a row without one
