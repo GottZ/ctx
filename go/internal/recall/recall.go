@@ -42,7 +42,7 @@ type Config struct {
 	StrataBounds      string  // "b1,b2" class bounds (K3: pinned to 4096,65536)
 	ExactBudgetMS     int     // run-wide exact-leg time budget; <=0 = unlimited
 	LegTimeoutMS      int     // hard per-leg statement_timeout cap
-	EfSearch          int     // ANN-leg hnsw.ef_search; 0 = pgvector default 40
+	EfSearch          int     // ANN-leg hnsw.ef_search; 0 = the connection's value
 	Epsilon           float64 // tie tolerance of the recall definition
 	// ExactTouchBudgetBytes is the second budget dimension (§6.2): the capped
 	// heap+TOAST read volume of the exact legs over the whole run. <=0 =
@@ -169,7 +169,7 @@ func RunOnceWithHooks(ctx context.Context, pool *pgxpool.Pool, cfg Config, regis
 		plans = hooks.SelectStrata(plans)
 	}
 
-	logVecs, err := SampleLogQueries(ctx, pool, hooks.EmbedModel, hooks.EmbedQueryPrefix, cfg.QueriesPerStratum)
+	queryVecs, err := SampleQueries(ctx, pool, hooks.EmbedModel, hooks.EmbedQueryPrefix, cfg.QueriesPerStratum)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -210,7 +210,7 @@ func RunOnceWithHooks(ctx context.Context, pool *pgxpool.Pool, cfg Config, regis
 
 			if stopReason != "" {
 				markInvalid(&run, stopReason)
-			} else if err := measureStratum(ctx, pool, cfg, plan, k, logVecs, hooks, clock, touch, legTimeout, plan.Stratum == bufCacheStratum, &run); err != nil {
+			} else if err := measureStratum(ctx, pool, cfg, plan, k, queryVecs, hooks, clock, touch, legTimeout, plan.Stratum == bufCacheStratum, &run); err != nil {
 				return result, err
 			} else if run.Meta["invalid_reason"] == ReasonBudgetExhausted ||
 				run.Meta["invalid_reason"] == ReasonDemandDeferred {
@@ -246,7 +246,7 @@ func markInvalid(run *Run, reason string) {
 
 // measureStratum runs the probe set for one stratum × k and fills run with
 // either the aggregate or the fail-closed invalid shape.
-func measureStratum(ctx context.Context, pool *pgxpool.Pool, cfg Config, plan StratumPlan, k int, logVecs [][]float32, hooks Hooks, clock *budgetClock, touch *touchClock, legTimeout time.Duration, measureBufCache bool, run *Run) error {
+func measureStratum(ctx context.Context, pool *pgxpool.Pool, cfg Config, plan StratumPlan, k int, queryVecs [][]float32, hooks Hooks, clock *budgetClock, touch *touchClock, legTimeout time.Duration, measureBufCache bool, run *Run) error {
 	// N-reduction (§6.2): queries_per_stratum is the CEILING; the touch budget
 	// scales it down per stratum. Below minMeasurableQueries we refuse a
 	// pseudo-statistic — valid=false/budget_exhausted, no recall number.
@@ -257,7 +257,7 @@ func measureStratum(ctx context.Context, pool *pgxpool.Pool, cfg Config, plan St
 		return nil
 	}
 
-	inputs, source, err := buildProbeInputs(ctx, pool, plan, logVecs, targetN)
+	inputs, source, err := buildProbeInputs(ctx, pool, plan, queryVecs, targetN)
 	if err != nil {
 		return err
 	}
@@ -375,20 +375,21 @@ func touchScaledN(cfg Config, corpusEmbedded int, touch *touchClock) (targetN in
 	return targetN, estPerLeg
 }
 
-// buildProbeInputs assembles up to targetN probe inputs — logged query vectors
-// first (real production profile), leave-one-out document vectors filling the
-// rest (the small-scope normal case, §4.2.2) — and reports the query_source
-// mix ("log" | "loo" | "mixed").
-func buildProbeInputs(ctx context.Context, pool *pgxpool.Pool, plan StratumPlan, logVecs [][]float32, targetN int) ([]probeInput, string, error) {
+// buildProbeInputs assembles up to targetN probe inputs — the query vectors
+// first (SampleQueries: real production profile), leave-one-out document
+// vectors filling the rest (the small-scope normal case, §4.2.2) — and reports
+// the query_source mix: "log" query vectors only, "loo" document vectors only,
+// "mixed" both.
+func buildProbeInputs(ctx context.Context, pool *pgxpool.Pool, plan StratumPlan, queryVecs [][]float32, targetN int) ([]probeInput, string, error) {
 	var inputs []probeInput
-	for _, v := range logVecs {
+	for _, v := range queryVecs {
 		if len(inputs) >= targetN {
 			break
 		}
 		inputs = append(inputs, probeInput{vec: v})
 	}
-	nLog := len(inputs)
-	if need := targetN - nLog; need > 0 {
+	nQuery := len(inputs)
+	if need := targetN - nQuery; need > 0 {
 		loo, err := SampleLOO(ctx, pool, plan.Scopes, plan.VisibleTypes, need)
 		if err != nil {
 			return nil, "", err
@@ -399,9 +400,9 @@ func buildProbeInputs(ctx context.Context, pool *pgxpool.Pool, plan StratumPlan,
 	}
 	source := "loo"
 	switch {
-	case nLog > 0 && len(inputs) > nLog:
+	case nQuery > 0 && len(inputs) > nQuery:
 		source = "mixed"
-	case nLog > 0:
+	case nQuery > 0:
 		source = "log"
 	}
 	return inputs, source, nil

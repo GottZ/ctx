@@ -3,9 +3,12 @@ package rrf
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
 )
@@ -167,6 +170,10 @@ func Search(ctx context.Context, pool *pgxpool.Pool, embedding []float32, query,
 // then be attributed to the wrong strategy. Routing it through q makes probe,
 // fusion and arms one coherent snapshot. On the live path q IS the pool, so
 // nothing changes there.
+//
+// q is the pool or a transaction, nothing between: with policy.EfSearch set,
+// the depth has to be set in the transaction of the statement, and
+// queryRRFAtDepth opens one of its own only when q is the pool.
 func SearchTx(ctx context.Context, pool *pgxpool.Pool, q Querier, embedding []float32, query, querySpaced string, scopes []string, category *string, tags []string, limit int, temporal string, queryOR string, visibleTypes []string, dampedTypes []string, dampedFactors []float64, categoriesExclude []string, typesExclude []string, grantedBlockIDs []string, policy SelectorPolicy) ([]SearchResult, SelectorDecision, error) {
 	limit = clampSearchLimit(limit)
 	base, err := rrfBaseArgs(embedding, query, querySpaced, scopes, category, tags, limit,
@@ -199,6 +206,9 @@ func SearchTx(ctx context.Context, pool *pgxpool.Pool, q Querier, embedding []fl
 			// in-place append would let one attempt overwrite the next one's
 			// selector positions.
 			args = append(append(make([]any, 0, len(base)+3), base...), mode, scanTuples, exactCap)
+		}
+		if mode == ModeANN && policy.EfSearch > 0 {
+			return queryRRFAtDepth(ctx, q, policy.EfSearch, sql, args)
 		}
 		return queryRRF(ctx, q, sql, args)
 	}
@@ -282,6 +292,33 @@ const rrfQueryLegacy = rrfQueryCols + `
 // $16 p_semantic_mode, $17 p_scan_tuples, $18 p_exact_cap.
 const rrfQueryGen15 = rrfQueryCols + `
 		 FROM ctx_rrf($1, $2, $3, $4::text[], $5, $6::text[], $7, $8, $9, $10::text[], $11::text[], $12::float8[], $13::text[], $14::text[], $15::uuid[], $16::text, $17::int, $18::int)`
+
+// queryRRFAtDepth is queryRRF with hnsw.ef_search = efSearch (issue #694).
+//
+// The value is set for the transaction of the statement (SET LOCAL, written
+// as set_config because SET takes no parameter), never on the session: the
+// connection goes back to the pool with the value it had. On the pool that
+// takes a transaction of its own, read-only, around the one statement — one
+// per attempt, so the ann retry after an exact_cap_hit (runSelected) does not
+// run inside the transaction the cap guard aborted. A transaction the caller
+// handed in keeps the value until its end, which is what ArmRanksTx needs:
+// the arms run at the depth the fusion ran at.
+func queryRRFAtDepth(ctx context.Context, q Querier, efSearch int, sql string, args []any) ([]SearchResult, error) {
+	if pool, ok := q.(*pgxpool.Pool); ok {
+		var results []SearchResult
+		err := pgxdb.Read(ctx, pool, pgxdb.At("rrf: search at query.ef_search"), func(tx pgx.Tx) error {
+			var err error
+			results, err = queryRRFAtDepth(ctx, tx, efSearch, sql, args)
+			return err
+		})
+		return results, err
+	}
+	var set string
+	if err := q.QueryRow(ctx, `SELECT set_config('hnsw.ef_search', $1, true)`, strconv.Itoa(efSearch)).Scan(&set); err != nil {
+		return nil, fmt.Errorf("rrf: set hnsw.ef_search = %d: %w", efSearch, err)
+	}
+	return queryRRF(ctx, q, sql, args)
+}
 
 // queryRRF runs one ctx_rrf statement and scans the result rows.
 func queryRRF(ctx context.Context, q Querier, sql string, args []any) ([]SearchResult, error) {
