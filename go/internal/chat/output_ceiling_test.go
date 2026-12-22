@@ -131,6 +131,9 @@ func TestRunStreamPinnedCapAfterAFailover(t *testing.T) {
 		if got := b.bodies[0]["max_tokens"]; got != tc.want {
 			t.Errorf("%s: extra_body %v, row limit %d: sent max_tokens %v, want %v", tc.protocol, tc.extra, tc.rowLimit, got, tc.want)
 		}
+		if v, ok := b.bodies[0]["max_completion_tokens"]; ok {
+			t.Errorf("%s: extra_body %v: sent max_completion_tokens %v, which the row does not state", tc.protocol, tc.extra, v)
+		}
 	}
 }
 
