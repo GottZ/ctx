@@ -15,6 +15,7 @@ package llm
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -5793,6 +5794,794 @@ func resolveTokenEdge(tok string, backward bool, now time.Time) phraseEdge {
 	return phraseEdge{} // zero = unresolved
 }
 
+// --- Bare Months ---.
+
+// The words of a bare month (matchBareMonth, issue #487).
+var (
+	// monthPrepositions stand right before a month that names the time asked
+	// for ("im März", "in March", "vom März"); "für" and "for" name it only
+	// beside a word of a plan ("Was ist für März geplant?"): the bill "für
+	// Oktober" is as often one of the past.
+	monthPrepositions = toWordSet("im", "in", "vom", "during", "für", "for")
+	thisWords         = toWordSet("diesem", "diesen", "this")
+	// nounPrepositions open, beside an article (titleArticles,
+	// englishDeterminers), a noun phrase a month behind it may belong to rather
+	// than to the verb ("aus dem Meeting im März", "about incidents in June").
+	nounPrepositions = toWordSet("von", "vom", "zum", "zur", "zu", "mit", "bei", "beim", "über", "im", "in", "am", "an", "auf",
+		"aus", "für", "gegen", "um", "unter", "durch", "wegen", "trotz", "laut", "pro", "ohne",
+		"of", "on", "at", "for", "from", "by", "with", "about", "into", "during", "over", "under", "to")
+	nounArticles = toWordSet("unser", "unsere", "unserem", "unseren", "unserer", "mein", "meine", "meinen", "meiner", "alle", "all")
+	// monthEdges are the words behind which a phrase with a month names an
+	// edge ("seit dem Umbau im März"), until a verb ends the phrase ("Nach
+	// welchen Kriterien haben wir im März …"); those of monthEdgeClauses, and
+	// those of monthEdges before a subject, open a clause that is one ("bevor
+	// wir im März …", "the switch in June").
+	monthEdges       = toWordSet("seit", "bis", "ab", "vor", "nach")
+	monthEdgeClauses = toWordSet("since", "until", "till", "after", "before", "following", "prior", "bevor", "nachdem", "seitdem",
+		"infolge", "anschluss", "abgesehen")
+	// monthTails right behind a month make it an edge or another thing's
+	// ("im Dezember bis …", "March of the Penguins", "Mai Tai"), and fromTails
+	// do behind "vom" ("vom Januar an").
+	monthTails = toWordSet("bis", "until", "till", "onwards", "onward", "of", "tai")
+	fromTails  = toWordSet("an", "ab")
+	// monthLeads right before the preposition take the month away from the
+	// question: a part of it ("in der ersten Woche im März"), or an exception
+	// ("nicht im März").
+	monthLeads = toWordSet("woche", "wochen", "tag", "tage", "tagen", "hälfte", "drittel", "week", "weeks", "day", "days",
+		"nicht", "außer", "not", "except")
+	// planPredicates say of the month that something is to come in it,
+	// beside planParticiples; planNouns name such a thing, and a month behind
+	// one may be the one it is in.
+	planPredicates = toWordSet("planen", "planst", "fällig", "planned", "planning", "scheduled", "due", "expiring")
+	planNouns      = toWordSet("plan", "pläne", "agenda", "roadmap", "vorhaben", "termin", "termine", "frist", "fristen",
+		"deadline", "deadlines", "urlaub", "plans", "schedule", "vacation")
+	bookedWords = toWordSet("planned", "scheduled", "booked", "confirmed", "announced", "reserved", "bestätigt", "vereinbart",
+		"zugesagt", "plan", "schedule", "book", "confirm", "announce", "reserve")
+	// lookupWords open a request for what the store holds; readerWords are
+	// the reader of the question it may turn to ("Can you show me …?").
+	lookupWords = toWordSet("zeig", "zeige", "zeigen", "such", "suche", "suchen", "finde", "finden", "find", "liste", "list",
+		"auflisten", "nenne", "nenn", "show", "search", "summarize", "summarise", "fasse", "zusammenfassen", "vergleiche",
+		"vergleich", "compare", "tell", "erzähl", "erzähle", "give", "gib")
+	readerWords = toWordSet("you", "du", "bitte", "please")
+	// decidedWords before "to", and decideWords behind "did", say what was
+	// decided ("Who decided to migrate in March?"), whose month is as often one
+	// to come; intentWords before "to" what is wanted.
+	decidedWords = toWordSet("decided", "agreed", "planned", "promised", "wanted", "proposed", "intended", "hoped")
+	decideWords  = toWordSet("decide", "agree", "plan", "promise", "want", "propose", "intend", "hope", "say")
+	intentWords  = toWordSet("want", "wants", "need", "needs", "have", "has", "going", "plan", "like")
+	modalWords   = toWordSet("kann", "kannst", "können", "könnt", "könnte", "könnten", "könntest", "soll", "sollen", "sollten", "muss", "müssen",
+		"müssten", "darf", "dürfen", "möchte", "möchten", "wollen", "can", "could", "should", "shall", "must", "may", "might", "would")
+	aheadWords = toWordSet("will", "wird", "werden", "werde", "won't", "won\u2019t")
+	// vagueWords leave a present without a direction: a reason, news or a
+	// count of a month, and what "es gibt" there, is as often of one that has
+	// been ("Why is latency high in March?", "What's new in March?").
+	vagueWords = toWordSet("warum", "wieso", "weshalb", "why", "neues", "new", "viele", "many", "gibt", "there", "gibt's", "drin")
+	// habitWords ask for every such month, beside recurrenceKeywords.
+	habitWords = toWordSet("normalerweise", "üblicherweise", "usually", "typically", "generally", "jeweils", "alljährlich",
+		"traditionell", "traditionally", "annually")
+	// monthNames are the months that are a given name as well: before a
+	// word written with its capital they may be one ("in April Jones's
+	// review"), as "March" is the Madness.
+	monthNames = toWordSet("april", "may", "june", "august", "march")
+)
+
+// nounPhrase says what kind of noun phrase, not yet followed by a verb, stands
+// before a word (monthPlace): none, the subject right behind "wird" or
+// "werden", another one an article opens, one a preposition opens.
+type nounPhrase int
+
+const (
+	noPhrase nounPhrase = iota
+	subjectPhrase
+	articlePhrase
+	prepositionPhrase
+)
+
+// bareMonth is a month a question names without its year: the words
+// [start, at] of its phrase, how the phrase points from today (own: -1 for
+// "letzten"/"last", 1 for "nächsten"/"next", 0 for neither), whether it shares
+// the reading of the month before it ("im März und April"), and the noun
+// phrase it stands behind.
+type bareMonth struct {
+	month     time.Month
+	start, at int
+	own       int
+	shares    bool
+	behind    nounPhrase
+}
+
+// matchBareMonth reads a month named without its year behind its preposition
+// ("Was war im März?", "What is due in May?", "reviews im April") as the
+// window of that month, by the tense of its clause (tenseAt), issue #487: the
+// last one in the past, the next one ahead, the running month in both.
+// "letzten" and "nächsten" name the month beside the running one themselves.
+// Without a tense a present looks ahead, as for a weekday, and a search
+// without a verb back: of the dates blocks carry, few lie in a month after the
+// one they were written in.
+//
+// A wrong reading moves the window by a year, so the rule answers last and
+// only where the form of the question tells both the month and its direction
+// (bareMonths, monthReader). It leaves every other question as a whole to the
+// LLM fallback, as before.
+func matchBareMonth(query string, c clauseWords, now time.Time) *TemporalResult {
+	months := c.bareMonths(strings.ToLower(query))
+	if len(months) == 0 {
+		return nil
+	}
+	r := monthReader{c: c, tr: newTenseReader(query), now: now, months: map[int]bool{}, clauses: map[int]monthClause{}}
+	for _, m := range months {
+		r.months[m.at] = true
+	}
+	var dates []TemporalDate
+	seen := map[string]bool{}
+	var ahead bool
+	var prev time.Time
+	for k, m := range months {
+		if !m.shares {
+			var ok bool
+			if ahead, ok = r.ahead(m); !ok {
+				return nil
+			}
+		}
+		first := resolveBareMonth(m, ahead, now)
+		// "im November und Dezember" asked in November, "im Dezember und
+		// Januar" in December: the running month parts two months that stand
+		// together, and which years they mean the question does not say.
+		if m.shares && first.Before(prev) && (m.month > months[k-1].month || m.month == months[k-1].month%12+1) {
+			return nil
+		}
+		prev = first
+		if key := fmtDate(first); !seen[key] {
+			seen[key] = true
+			dates = append(dates, TemporalDate{Ref: strings.Join(c.words[m.start:m.at+1], " "), Date: key,
+				End: ptrStr(fmtDate(lastOfMonth(first))), Dir: "range"})
+		}
+	}
+	return multiResult(dates)
+}
+
+// resolveBareMonth returns the 1st of the month m names (matchBareMonth).
+func resolveBareMonth(m bareMonth, ahead bool, now time.Time) time.Time {
+	y, running := now.Year(), now.Month()
+	switch {
+	case m.own < 0 && m.month >= running, m.own == 0 && !ahead && m.month > running:
+		y--
+	case m.own > 0 && m.month <= running, m.own == 0 && ahead && m.month < running:
+		y++
+	}
+	return time.Date(y, m.month, 1, 0, 0, 0, 0, now.Location())
+}
+
+// bareMonths returns the months of c the rule reads, or nil where the
+// question names a year, a quarter or a habit, or a month in a way the rule
+// does not read: with its year, a day or a place in it ("Ende März", "am 15.
+// März"), as the end of a span or of an edge ("zwischen März und Mai", "seit
+// dem Umbau im März"), or as an attribute ("der im März gefundene Bug").
+// lower is the lowercased question; each word is read once.
+func (c clauseWords) bareMonths(lower string) []bareMonth {
+	scanned(len(c.words))
+	found, capital := false, false // a month name, one written with its capital
+	for i, w := range c.words {
+		if _, ok := lookupMonth(w); ok {
+			found, capital = true, capital || c.written[i]
+		}
+	}
+	if !found {
+		return nil
+	}
+	var out []bareMonth
+	quoted := quotedWords(lower, c.offs)
+	var p monthPlace
+	behind := make([]nounPhrase, len(c.words)) // per word, the noun phrase before it
+	for i, w := range c.words {
+		if c.starts[i] {
+			p = monthPlace{}
+		}
+		behind[i] = p.np
+		named, read := !quoted[i], true
+		if named {
+			named, read = c.monthNamed(lower, i)
+		}
+		if !read {
+			return nil
+		}
+		if named {
+			m, stands := c.bareMonthAt(i, out)
+			switch {
+			case stands && p.edge == "":
+				m.month, _ = lookupMonth(w)
+				m.behind = behind[m.start]
+				out = append(out, m)
+				p.np = noPhrase
+				continue
+			case stands || !c.homographAt(i, capital):
+				return nil
+			}
+		}
+		p.read(c, i)
+	}
+	return out
+}
+
+// monthNamed reports whether word i of c is a month name that may name a
+// month (named), and whether the rule can read the question with it (read): not
+// with a year or a quarter, a habit, or a month glued or joined to a word that
+// makes it another date ("august/september", "mid-March"). A month inside a
+// compound ("Mai-Release") and a surname ("Frau März") name none.
+func (c clauseWords) monthNamed(lower string, i int) (named, read bool) {
+	w := c.words[i]
+	if _, year := isYear(w); year || habitWords[w] || otherPeriod(w) {
+		return false, false
+	}
+	if _, ok := lookupMonth(w); !ok {
+		return false, !monthInside(w)
+	}
+	if c.compoundMonth(lower, i) {
+		return false, !c.joinsDate(i)
+	}
+	return !c.surnameAt(i), true
+}
+
+// seasons are times of the year a question may name beside a month.
+var seasons = toWordSet("sommer", "herbst", "frühling", "summer", "autumn")
+
+// otherPeriod reports whether w names a year, a quarter or a season ("Jahres",
+// "last year", "Q3", "Quartal").
+func otherPeriod(w string) bool {
+	return seasons[w] || strings.Contains(w, "jahr") || strings.Contains(w, "year") || strings.HasPrefix(w, "quart") ||
+		len(w) == 2 && w[0] == 'q' && w[1] >= '1' && w[1] <= '4'
+}
+
+// monthPlace is what stands before a word in its clause that takes a month
+// behind it from the verb: a word that makes it an edge (edge; edgeStays: no
+// verb ends it), and a noun phrase no verb has followed (np).
+type monthPlace struct {
+	edge      string
+	edgeStays bool
+	np        nounPhrase
+}
+
+// read takes word i of c into p.
+func (p *monthPlace) read(c clauseWords, i int) {
+	w, next, before := c.words[i], "", c.wordBeforeIn(i)
+	if i+1 < len(c.words) && !c.starts[i+1] {
+		next = c.words[i+1]
+	}
+	switch {
+	case monthEdgeClauses[w] || w == "to" && before == "up":
+		p.edge, p.edgeStays = w, true
+	case monthEdges[w] && next != "" && next != "allem":
+		p.edge, p.edgeStays = w, p.edgeStays || subjectWords[next]
+	case subjectWords[w] || c.finiteAt(i):
+		p.np = noPhrase
+		if !p.edgeStays {
+			p.edge = ""
+		}
+	case c.joinedNext[i] || i > 0 && c.joinedNext[i-1] || p.np == prepositionPhrase || w == "to" && intentWords[before]:
+	default:
+		p.np = max(p.np, phraseOpened(w, before))
+	}
+}
+
+// phraseOpened returns the noun phrase w opens behind the word before: none
+// where it is no article and no preposition, and none for a preposition behind
+// a form of "be", which opens what is said ("Who is on call in December?").
+func phraseOpened(w, before string) nounPhrase {
+	switch {
+	case nounPrepositions[w]:
+		if copulaWords[before] || strings.HasSuffix(before, "'s") || strings.HasSuffix(before, "\u2019s") {
+			return noPhrase
+		}
+		return prepositionPhrase
+	case !titleArticles[w] && !englishDeterminers[w] && !nounArticles[w]:
+		return noPhrase
+	case before == "wird" || before == "werden":
+		return subjectPhrase
+	}
+	return articlePhrase
+}
+
+// finiteAt reports whether word i of c is a finite verb the rules know.
+func (c clauseWords) finiteAt(i int) bool {
+	w := c.words[i]
+	return w != "am" && (copulaWords[w] || pastVerbSet[w] || futureVerbSet[w] || perfektAux[w] || germanFiniteWords[w] || englishFiniteWords[w])
+}
+
+// bareMonthAt returns the phrase of the month at word i of c behind the
+// months before it, and whether the rule reads it (bareMonths).
+func (c clauseWords) bareMonthAt(i int, before []bareMonth) (bareMonth, bool) {
+	m := bareMonth{start: i, at: i}
+	// A month behind the comma or the conjunction that joins it to a month
+	// read right before it ("im Mai, Juni und Juli").
+	if n := len(before); n > 0 && (before[n-1].at == i-1 && c.starts[i] || before[n-1].at == i-2 && edgeConjunctions[c.words[i-1]]) {
+		m.shares, m.own = true, before[n-1].own
+		return m, c.monthEnds(i, "")
+	}
+	if i == 0 || c.starts[i] {
+		return m, false
+	}
+	switch d := c.words[i-1]; {
+	case explicitPastSet[d]:
+		m.start, m.own = i-1, -1
+	case explicitFutureSet[d]:
+		m.start, m.own = i-1, 1
+	case thisWords[d]:
+		m.start = i - 1
+	case d == "monat" && c.wordBeforeIn(i-1) == "im":
+		m.start = i - 1
+	}
+	prep := c.wordBeforeIn(m.start)
+	if monthPrepositions[prep] {
+		// German has "im" before a month: "in April" there is a person.
+		person := prep == "in" && m.start == i && c.lang == langGerman
+		m.start--
+		return m, !person && !c.takesMonth(m.start) && c.monthEnds(i, prep)
+	}
+	// Without a preposition only "last March", and not behind a word that
+	// makes the month another thing's ("the last March release").
+	return m, m.start < i && !titleArticles[prep] && !nounPrepositions[prep] && !englishNPJoiners[prep] && !monthEdges[prep] && c.monthEnds(i, "")
+}
+
+// takesMonth reports whether the word before the preposition at word i of c
+// takes the month behind it away from the question: an article that makes it an
+// attribute ("der im März gefundene Bug"), a part of it (monthLeads, a number,
+// "Anfang"), or a hyphen that makes the preposition a part of a word ("log-in
+// may").
+func (c clauseWords) takesMonth(i int) bool {
+	lead := c.wordBeforeIn(i)
+	return titleArticles[lead] || monthPositionModifiers[lead] != "" || monthLeads[lead] || startsWithDigit(lead) ||
+		lead != "" && c.joinedNext[i-1]
+}
+
+// wordBeforeIn returns the word before word i of c in its clause, or "".
+func (c clauseWords) wordBeforeIn(i int) string {
+	if i == 0 || c.starts[i] {
+		return ""
+	}
+	return c.words[i-1]
+}
+
+// startsWithDigit reports whether w starts with an ASCII digit.
+func startsWithDigit(w string) bool {
+	return w != "" && w[0] >= '0' && w[0] <= '9'
+}
+
+// monthEnds reports whether the word behind the month at word i of c, behind
+// the preposition prep, leaves it a bare month: no number ("im März 24"), no
+// word that makes it an edge, and, where the month may be a name or a word of
+// its own (not behind "im"), no name behind it and, written in lower case, no
+// word a "may" or "march" has behind it as a verb or a noun ("the mode it is in
+// may change").
+func (c clauseWords) monthEnds(i int, prep string) bool {
+	if i+1 == len(c.words) || c.starts[i+1] {
+		return true
+	}
+	next := c.words[i+1]
+	if startsWithDigit(next) || monthTails[next] {
+		return false
+	}
+	switch prep {
+	case "im":
+		return true
+	case "vom":
+		return !fromTails[next]
+	}
+	if monthNames[c.words[i]] && c.written[i+1] && !c.titled && !c.upper[i+1] {
+		return false
+	}
+	return !monthWords[c.words[i]] || c.written[i] || englishNPJoiners[next] || edgeConjunctions[next]
+}
+
+// homographAt reports whether word i of c, a month name the rule does not
+// read, is surely the word spelt like it: a "may" before its verb or subject
+// ("jobs that may have failed", "May I …?"), or "may", "march" or "august" in
+// lower case where another month of the question is written with its capital.
+func (c clauseWords) homographAt(i int, capital bool) bool {
+	w, next := c.words[i], ""
+	if i+1 < len(c.words) && !c.starts[i+1] {
+		next = c.words[i+1]
+	}
+	if w == "may" && (next == "have" || next == "be" || next == "not" || subjectWords[next]) {
+		return true
+	}
+	return monthWords[w] && !c.written[i] && capital
+}
+
+// compoundMonth reports whether the month at word i of c is a part of a
+// compound, or of one a hyphen leaves open ("Mai- und Juni-Release").
+func (c clauseWords) compoundMonth(lower string, i int) bool {
+	end := c.offs[i] + len(c.words[i])
+	return i > 0 && c.joinedNext[i-1] || end < len(lower) && lower[end] == '-'
+}
+
+// joinsDate reports whether the month at word i of c is joined to a word
+// that makes it a date of another kind: a number, another month, or a place in
+// it ("März-April", "mid-March", "15-March").
+func (c clauseWords) joinsDate(i int) bool {
+	dated := func(w string) bool {
+		_, month := lookupMonth(w)
+		_, part := dayPartsBefore[w]
+		return month || part || w == "mid" || monthPositionModifiers[w] != "" || strings.Trim(w, "0123456789") == ""
+	}
+	return c.joinedNext[i] && dated(c.words[i+1]) || i > 0 && c.joinedNext[i-1] && dated(c.words[i-1])
+}
+
+// monthInside reports whether w holds a month name beside something other
+// than a letter ("august/september", "march's").
+func monthInside(w string) bool {
+	other := func(r rune) bool { return !unicode.IsLetter(r) }
+	return strings.IndexFunc(w, other) >= 0 && slices.ContainsFunc(strings.FieldsFunc(w, other), func(part string) bool {
+		_, ok := lookupMonth(part)
+		return ok
+	})
+}
+
+// quotedWords reports, for each of the words at offs in lower, whether it
+// stands between two quotation marks: a title or a word cited, not a time
+// ("Wo liegt „Rückblick im März“?"). A mark without a second one behind it
+// quotes nothing; an apostrophe is a mark right before a word and right
+// behind one.
+func quotedWords(lower string, offs []int) []bool {
+	scanned(len(offs))
+	out := make([]bool, len(offs))
+	open, first, k := false, 0, 0 // first: the first word behind the opening mark; k: the first one behind the last mark
+	for i, r := range lower {
+		if !strings.ContainsRune("\"\u201e\u201c\u201d\u00ab\u00bb", r) &&
+			(!strings.ContainsRune("'\u2018\u2019\u201a", r) || !apostropheQuotes(lower, i, !open)) {
+			continue
+		}
+		for k < len(offs) && offs[k] < i {
+			k++
+		}
+		if open {
+			for ; first < k; first++ {
+				out[first] = true
+			}
+		}
+		open, first = !open, k
+	}
+	return out
+}
+
+// apostropheQuotes reports whether the apostrophe at the byte offset i of
+// lower opens (open) or closes a quotation: a space, or nothing, on its outer
+// side and none on the inner one.
+func apostropheQuotes(lower string, i int, open bool) bool {
+	before, _ := utf8.DecodeLastRuneInString(lower[:i])
+	_, size := utf8.DecodeRuneInString(lower[i:])
+	after, _ := utf8.DecodeRuneInString(lower[i+size:])
+	outerBefore := i == 0 || unicode.IsSpace(before) || before == '('
+	outerAfter := i+size == len(lower) || !unicode.IsLetter(after) && !unicode.IsDigit(after)
+	if open {
+		return outerBefore && !outerAfter
+	}
+	return !outerBefore && outerAfter
+}
+
+// monthReader reads the direction of the bare months of one question
+// (monthReader.ahead), each clause once.
+type monthReader struct {
+	c       clauseWords
+	tr      *tenseReader
+	now     time.Time
+	months  map[int]bool // the words that are the months read
+	clauses map[int]monthClause
+	whole   *monthClause
+}
+
+// monthClause is what the direction of a month reads of its clause beside
+// its tense.
+type monthClause struct {
+	verb     bool // a finite verb or an interrogative
+	past     bool // a past form the tense detection leaves out
+	present  bool // a verb in a form only a present has
+	when     bool // "wann", "when"
+	plan     bool // a word that says something is to come (planPredicates, planParticiples)
+	planNoun bool // a thing to come (planNouns)
+	booked   bool // the Perfekt or the "did" that arranged one
+	already  bool // "schon", "noch", "already"
+	lookup   bool // a request for what the store holds
+	vague    bool // a present that is as often of what has been
+	perfect  bool // the perfect behind a modal ("could have broken")
+	both     bool // a word of the future, beside a past
+	open     bool // an infinitive or a request that names what is still to do
+}
+
+// ahead reports whether the month m names is the next one, and whether the
+// question tells (matchBareMonth): by its own word, by the tense of its
+// clause, and without one by monthClause.
+func (r *monthReader) ahead(m bareMonth) (ahead, ok bool) {
+	if m.own != 0 {
+		return m.own > 0, true
+	}
+	k, tense := r.clauseAt(m.at)
+	if tense == "neutral" && k.past {
+		tense = "past"
+	}
+	planned := k.plan || k.planNoun
+	switch prep := r.c.words[m.start]; {
+	case prep == "für" || prep == "for":
+		return true, tense != "past" && planned
+	case tense == "past":
+		return false, !k.open && !k.both && !k.booked && r.backStands(m, k)
+	case tense == "future":
+		return true, !k.past && !k.open && !k.perfect && prep != "vom" && r.c.aheadStands(m, k)
+	case k.lookup || prep == "vom" || !k.verb && !k.open:
+		return false, !planned && r.backStands(m, k)
+	}
+	return true, !k.open && r.c.presentStands(m, k)
+}
+
+// backStands reports whether the month m may be the last one: not on the
+// first day of the running month, when nothing of it has been, and not where
+// it may be the month of a thing arranged for one right ahead, nearer by far
+// than the last — behind a preposition ("Who signed up for the party in
+// December?" asked in November), or behind an article beside a word of a plan
+// or an "already" ("Hat der Kunde den Termin im Februar bestätigt?").
+func (r *monthReader) backStands(m bareMonth, k monthClause) bool {
+	back := (int(r.now.Month()) - int(m.month) + 12) % 12
+	if back == 0 {
+		return r.now.Day() > 1
+	}
+	arranged := m.behind == prepositionPhrase || m.behind != noPhrase && (k.plan || k.planNoun || k.already)
+	return !arranged || back <= 3*(12-back)
+}
+
+// aheadStands reports whether the month m of a clause in the future belongs
+// to its verb: "Will the outage in March be investigated?" and "I need the
+// notes from the meeting in April" name one that has been, "Wird das Upgrade
+// im März eingespielt?" and "Will there be a release in January?" none. An
+// "already" or a "noch" speaks of a thing that is there ("Wird der Ausfall im
+// März noch untersucht?").
+func (c clauseWords) aheadStands(m bareMonth, k monthClause) bool {
+	s, e := c.clauseOf(m.at)
+	if m.at+1 < e && (englishBeForms[c.words[m.at+1]] || c.words[m.at+1] == "have") {
+		return false
+	}
+	return m.behind == noPhrase || m.behind == subjectPhrase && !k.already || m.behind == articlePhrase && slices.Contains(c.words[s:e], "there")
+}
+
+// presentStands is aheadStands for a clause without a tense: it has a word
+// of a plan, or a present that names a time, and the month belongs to it — not to a noun
+// phrase before it ("Wo ist das Protokoll vom Meeting im März?"), an article's
+// only where "wann" asks for the time ("When is the audit in May?"), nor to a
+// noun right before it ("Was sagen Notizen im März …?").
+func (c clauseWords) presentStands(m bareMonth, k monthClause) bool {
+	if k.plan && m.behind != prepositionPhrase {
+		return true
+	}
+	if !k.present || k.vague || k.perfect {
+		return false
+	}
+	return m.behind == noPhrase && (k.when || m.start == 0 || !c.nameAt(m.start-1)) || m.behind == articlePhrase && k.when
+}
+
+// clauseAt returns the facts and the tense of the clause of word i, or of the
+// whole question where the clause has no verb: "In May, what did we ship?" (the
+// tense detection takes the "may" for one).
+func (r *monthReader) clauseAt(i int) (monthClause, string) {
+	s, e := r.c.clauseOf(i)
+	k, read := r.clauses[s]
+	if !read {
+		k = r.clause(s, e)
+		r.clauses[s] = k
+	}
+	if k.verb || k.open || s == 0 && e == len(r.c.words) {
+		return k, r.tr.at(r.c.offs[i])
+	}
+	if r.whole == nil {
+		w := r.clause(0, len(r.c.words))
+		r.whole = &w
+		if r.tr.whole == "" {
+			r.tr.whole = r.c.wholeTense()
+		}
+	}
+	return *r.whole, r.tr.whole
+}
+
+// clause reads the words [s, e).
+func (r *monthReader) clause(s, e int) monthClause {
+	scanned(e - s)
+	c := r.c
+	words := slices.Clone(c.words[s:e])
+	for i := range words {
+		if r.months[s+i] {
+			words[i] = "" // the "may" of "in May" is no verb
+		}
+	}
+	has := func(sets ...map[string]bool) bool {
+		return slices.ContainsFunc(words, func(w string) bool {
+			return slices.ContainsFunc(sets, func(set map[string]bool) bool { return set[w] })
+		})
+	}
+	tail := words[len(words)-1]
+	k := monthClause{
+		when:     has(whenWords),
+		plan:     has(planParticiples, planPredicates),
+		planNoun: has(planNouns),
+		vague:    has(vagueWords),
+		booked:   has(haveForms, didWords) && has(planParticiples, bookedWords),
+		already:  has(alreadyWords),
+		lookup:   lookupWords[words[0]] || has(readerWords) && has(lookupWords),
+		both:     has(aheadWords),
+		open:     pairOf(words, decidedWords, "to") || has(didWords) && pairOf(words, decideWords, "to"),
+		// The English "was" in a clause without a German word ("Was latency
+		// high in August?").
+		past: words[0] == "was" && c.lang == langMixed && !has(germanMarkers) && len(words) > 1 && !weakPastShape(words[1]),
+	}
+	modal := has(modalWords)
+	// "What could have broken in March?", "Was soll im März passiert sein?"
+	k.perfect = modal && (slices.Contains(words, "have") ||
+		len(words) > 1 && (tail == "sein" || tail == "haben") && participleEnding(words[len(words)-2]))
+	k.present = modal && !has(readerWords) || pairOf(words, intentWords, "to") || has(presentVerbs)
+	k.readVerbs(c, words, s)
+	k.open = k.open || c.stillToDo(words, s, e, k.verb)
+	if c.languageOf(s, e) != langEnglish {
+		k.readGermanAux(words, c.written[s:e], has(seinAux), has(haveForms))
+	}
+	k.readEnglishBe(words, modal, has(subjectWords))
+	return k
+}
+
+// readVerbs adds to k the verbs of words, the clause of c that starts at s:
+// the ones the rules know, the ones glued to another word, and a present right
+// before "wir".
+func (k *monthClause) readVerbs(c clauseWords, words []string, s int) {
+	for i, w := range words {
+		if w == "" {
+			continue
+		}
+		verb, past := gluedVerb(words, i)
+		k.verb = k.verb || verb || clauseOpeners[w] || subjectWords[w] || c.finiteAt(s+i) || presentVerbs[w]
+		k.past = k.past || past
+		k.present = k.present || i+1 < len(words) && words[i+1] == "wir" && presentBeforeWir(w)
+	}
+}
+
+// readGermanAux adds to k what a form of "sein" (sein) or "haben" (have) in
+// words says with the last one, written whether a word has its capital: a word
+// in lower case that ends like a participle makes a state or a Perfekt the
+// tense detection does not know ("Was haben wir im März deployt?"), any other
+// word, and the month itself, a present ("Wer hat im Dezember Bereitschaft?").
+func (k *monthClause) readGermanAux(words []string, written []bool, sein, have bool) {
+	last := len(words) - 1
+	tail := words[last]
+	if have && last > 0 && haveForms[tail] { // "was wir im März deployt haben"
+		last--
+		tail = words[last]
+	}
+	participle := participleEnding(tail) && !written[last]
+	switch {
+	case sein && participle:
+		k.vague = true
+	case sein:
+		k.present = true
+	case !have:
+	case tail == "" || written[last] || haveParticles[tail]:
+		k.present = true
+	case participle && slices.Contains(written, true) && !slices.Contains(words, "zu"):
+		k.past = true
+	}
+}
+
+// participleEnding reports whether w ends like a German participle.
+func participleEnding(w string) bool {
+	return (strings.HasSuffix(w, "t") || strings.HasSuffix(w, "en")) && !noParticiples[w]
+}
+
+// readEnglishBe adds to k what an English form of "be" and "do" in words
+// says: a present, unless a participle behind "be" makes a state or a passive
+// that names no time ("Is the outage in March documented?"), "do" only with a
+// subject pronoun ("What do notes in March say …?").
+func (k *monthClause) readEnglishBe(words []string, modal, pronoun bool) {
+	be := false
+	for i, w := range words {
+		_, clitic, _ := strings.Cut(strings.ReplaceAll(w, "\u2019", "'"), "'")
+		switch {
+		case w == "" || w == "be" && modal:
+		case englishBeForms[w] || w == "am" && i > 0 && words[i-1] == "i" || clitic == "s" || clitic == "re":
+			be = true
+		case be && !noParticiples[w] && (englishPerfectParticiple(w) || englishIrregularPast[w] || plainPasts[w]):
+			k.vague = true
+		case pronoun && (w == "do" || w == "does" || w == "don't" || w == "doesn't"):
+			k.present = true
+		}
+	}
+	k.present = k.present || be
+}
+
+// presentBeforeWir reports whether w, right before "wir", is the present of a
+// verb ("Was deployen wir im Januar?"): a form on -en that is no simple past.
+func presentBeforeWir(w string) bool {
+	return strings.HasSuffix(w, "en") && !pastVerbSet[w] && !perfektAux[w] && !strongPastWord(w) && !strongPlurals[w] &&
+		(!strings.HasSuffix(w, "ten") || slices.Contains(presentTForms, w))
+}
+
+// pairOf reports whether a word of set stands right before next in words.
+func pairOf(words []string, set map[string]bool, next string) bool {
+	for i := 1; i < len(words); i++ {
+		if set[words[i-1]] && words[i] == next {
+			return true
+		}
+	}
+	return false
+}
+
+// gluedVerb reports whether words[i] has an English verb glued to it or to
+// "not" ("what's", "there's"), and whether that makes a past ("didn't", "we'd
+// shipped", "what've we shipped").
+func gluedVerb(words []string, i int) (verb, past bool) {
+	stem, clitic, ok := strings.Cut(strings.ReplaceAll(words[i], "\u2019", "'"), "'")
+	if !ok {
+		return false, false
+	}
+	perfect := (clitic == "d" || clitic == "ve") && slices.ContainsFunc(words[i+1:min(i+3, len(words))], func(w string) bool {
+		return englishParticiple(w) || englishIrregularPast[w]
+	})
+	return clauseOpeners[stem] || subjectWords[stem] || stem == "there" || stem == "let", pastAuxStems[stem] || perfect
+}
+
+// stillToDo reports whether the clause [s, e) of c, whose words less the
+// months read are words, names what is to do rather than what is or was: "Wer
+// hat beschlossen, im Januar zu migrieren?" has an infinitive, a request a
+// verb the rules do not know (verbFirst). "Wie ist der Stand im Mai?" has the
+// noun, not the past of "stehen", and tells no more.
+func (c clauseWords) stillToDo(words []string, s, e int, verb bool) bool {
+	if pairOf(words, titleArticles, "stand") && slices.Contains(words, "ist") || c.imperativeAt(s, e) {
+		return true
+	}
+	return !verb && len(words) > 1 && (slices.Contains(words[:len(words)-1], "zu") || c.verbFirst(s))
+}
+
+// verbFirst reports whether the first word of the clause of c that starts at
+// s, which has no verb the rules know, may be one: of a request ("Schedule the
+// upgrade in March", "Buche den Raum im Mai") or of a German yes/no question,
+// whose verb ends in -t or -en ("Endet der Vertrag im März?"). A noun has these
+// shapes too ("Support Tickets im Juli?"); the two cannot be told apart.
+func (c clauseWords) verbFirst(s int) bool {
+	w, next := c.words[s], c.words[s+1]
+	if englishNPJoiners[w] || titleArticles[w] || nounPrepositions[w] || monthPrepositions[next] {
+		return false
+	}
+	verbal := strings.HasSuffix(w, "t") || strings.HasSuffix(w, "en")
+	return imperativeObjects[next] || requestObjects[next] || verbal && (c.asks[s] || titleArticles[next])
+}
+
+// The verb forms monthClause reads beside those of the tense detection.
+var (
+	alreadyWords = toWordSet("schon", "bereits", "noch", "already", "yet", "still")
+	whenWords    = toWordSet("wann", "when", "when's", "when\u2019s")
+	didWords     = toWordSet("did", "didn't", "didn\u2019t")
+	haveForms    = toWordSet("habe", "hab", "hast", "hat", "haben", "habt", "have", "has")
+	// haveParticles end a present of "haben" ("Was haben wir im Juni vor?").
+	haveParticles = toWordSet("vor", "frei", "an", "auf")
+	// noParticiples end like a participle and are none.
+	noParticiples = toWordSet("nicht", "jetzt", "oft", "mit", "fest", "bereit", "leicht", "gut", "recht", "sonst", "zuletzt",
+		"when", "then", "often", "even", "seven", "ten", "open")
+	// requestObjects behind the first word of a German clause make it a
+	// request.
+	requestObjects = toWordSet("mich", "mir", "uns", "den", "einen", "bitte", "mal", "sich")
+	// presentVerbs are presents of the verbs a question about a month asks
+	// with, no noun and no past as well.
+	presentVerbs = toWordSet("kommt", "kommen", "gilt", "steht", "stehen", "läuft", "laufen", "geht", "gehen", "fehlt", "fehlen",
+		"bleibt", "bleiben", "liegt", "liegen", "braucht", "brauchen", "bekommt", "bekommen", "endet", "enden", "beginnt",
+		"beginnen", "startet", "macht", "machen", "ändert", "ändern", "passiert", "erwartet", "kostet", "arbeitet", "findet",
+		"finden", "ansteht", "anstehen", "expire", "expires", "happen", "happens", "begin", "begins", "arrive", "arrives",
+		"comes", "goes", "ends", "starts", "awaits", "falls")
+	// plainPasts are English participles that are the plain form as well.
+	plainPasts = toWordSet("cut", "put", "hit", "set", "let", "quit", "shut", "reset", "split", "spread", "cast", "cost", "hurt",
+		"read", "beat", "upset", "rebuilt")
+	// strongPlurals are strong simple pasts on -en that strongPastForms does
+	// not hold.
+	strongPlurals = toWordSet("schoben", "verschoben", "strichen", "gestrichen", "griffen", "rissen", "halfen", "starben", "luden",
+		"hoben", "froren", "schnitten", "stritten", "litten", "ritten", "schossen", "gossen", "bogen", "logen", "mieden",
+		"schmolzen", "sprangen", "tranken", "sangen", "schliefen", "wuschen", "zwangen", "drangen", "bissen", "krochen",
+		"rochen", "schufen", "fraßen", "maßen", "verglichen", "wogen", "empfahlen", "befahlen", "bekamen", "vergaßen")
+	// pastAuxStems are the English auxiliaries of the past and the perfect
+	// before "n't".
+	pastAuxStems = toWordSet("didn", "wasn", "weren", "hadn", "hasn", "haven")
+)
+
 // --- Main Entry Point ---.
 
 // dateSpaces turns the two no-break spaces into spaces before the rules read
@@ -5943,12 +6732,24 @@ func NormalizeTemporalRules(query string, now time.Time) *TemporalResult {
 		return r
 	}
 
-	// Priority 12: Simple keywords (heute/gestern/morgen + typos) — pure linear
-	if r := matchSimpleKeywords(query, now); r != nil {
-		r.DimensionWeights = dwLinear()
-		return r
-	}
+	// Priority 12: Simple keywords (heute/gestern/morgen + typos) — pure
+	// linear, then a bare month ("Was war im März?") — linear + month
+	return matchKeywordsOrMonth(query, cw, recur, now)
+}
 
+// matchKeywordsOrMonth is Priority 12 of NormalizeTemporalRules: the simple
+// keywords, then a bare month. A recurrence (recur: "immer im Dezember") asks
+// for every such month and stays with the LLM fallback.
+func matchKeywordsOrMonth(query string, c clauseWords, recur bool, now time.Time) *TemporalResult {
+	if r := matchSimpleKeywords(query, now); r != nil {
+		return withWeights(r, dwLinear)
+	}
+	if recur {
+		return nil
+	}
+	if r := matchBareMonth(query, c, now); r != nil {
+		return withWeights(r, dwLinearMonth)
+	}
 	return nil
 }
 

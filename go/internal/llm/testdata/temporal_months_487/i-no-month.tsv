@@ -1,0 +1,33 @@
+# Holdout of the bare month (issue #487), i-no-month: a name, a word, a title, a compound; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+i-001	2026-11-22	G	What may have broken the build?	NONE	NIL
+i-002	2026-11-22	G	May I restart the daemon?	NONE	NIL
+i-003	2026-11-22	G	How do I march through the queue?	NONE	NIL
+i-004	2026-11-22	G	Which mode are we in may I ask?	NONE	NIL
+i-005	2026-11-22	G	The state the job is in may change, how do I lock it?	NONE	NIL
+i-006	2026-11-22	G	Logging in may fail after an update, why?	NONE	NIL
+i-007	2026-11-22	G	Wer ist August Müller?	NONE	NIL
+i-008	2026-11-22	G	Was hat Jan Mai im Review angemerkt?	NONE	NIL
+i-009	2026-11-22	G	Was sagt Frau März zum Vertrag?	NONE	NIL
+i-010	2026-11-22	G	Did April approve the PR?	NONE	NIL
+i-011	2026-11-22	G	What is in April Jones's review?	NONE	NIL
+i-012	2026-11-22	G	Was steht im Mai-Release?	NONE	NIL
+i-013	2026-11-22	G	Was ist das April-Flag?	NONE	NIL
+i-014	2026-11-22	G	Wie heißt der August-Branch?	NONE	NIL
+i-015	2026-11-22	G	Wer schrieb das Gedicht "Im März"?	NONE	NIL
+i-016	2026-11-22	G	Wo liegt das Dokument "Rückblick auf die Arbeit im März"?	NONE	NIL
+i-017	2026-11-22	G	Wo ist der Block „Ausfälle im Juni“?	NONE	NIL
+i-018	2026-11-22	G	Which block is titled 'Incidents in June'?	NONE	NIL
+i-019	2026-11-22	G	What does Project March do?	NONE	NIL
+i-020	2026-11-22	G	Alles neu macht der Mai, oder?	NONE	NIL
+i-021	2026-11-22	G	soldiers in march formation	NONE	NIL
+i-022	2026-11-22	G	an august company, what is it?	NONE	NIL
+i-023	2026-11-22	G	Wer gewann bei March Madness?	NONE	NIL
+i-024	2026-11-22	G	Was ist Mai Tai?	NONE	NIL
+i-025	2026-11-22	G	June Carter und ihre Lieder?	NONE	NIL
+i-026	2026-11-22	G	How does the May flag interact with retries?	NONE	NIL
+i-027	2026-11-22	F	Was hat Frau Mai im Mai präsentiert?	W:2026-05-01..2026-05-31	NIL
+i-028	2026-11-22	F	Was hat Herr März im Juni gemacht?	W:2026-06-01..2026-06-30	NIL
+i-029	2026-11-22	F	Which jobs may have failed in June?	W:2026-06-01..2026-06-30	NIL
+i-030	2026-11-22	F	Was wurde im Oktober am August-Release geändert?	W:2026-10-01..2026-10-31	NIL

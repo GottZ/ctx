@@ -52,16 +52,18 @@ func probeVerdict(query string, now time.Time) string {
 }
 
 // TestW0FallbackProbe asserts the documented W0 verdicts. The FALLBACK set is
-// complete (all 10 from the measurement doc); rules-hit and no-handling carry
-// the documented examples.
+// complete (the 10 of the measurement doc less "im März", which a rule reads
+// since issue #487); rules-hit and no-handling carry the documented examples.
+// The questions with a place in a month are the ones bucket F of the
+// eval-cyclic gold asks since then: the bucket measures the fallback model, so
+// a rule that reads them has to move it to other questions.
 func TestW0FallbackProbe(t *testing.T) {
 	probes := []struct {
 		query   string
 		verdict string
 	}{
-		// --- FALLBACK: the real target set (complete, W0 doc table) ---
+		// --- FALLBACK: the real target set (W0 doc table) ---
 		{"jeden Monat", "fallback"},
-		{"im März", "fallback"},
 		{"jeden dritten Monat", "fallback"},
 		{"in jedem Monat", "fallback"},
 		{"jede Woche", "fallback"},
@@ -70,11 +72,18 @@ func TestW0FallbackProbe(t *testing.T) {
 		{"jeden Monat im Quartal", "fallback"},
 		{"jedes Jahr", "fallback"},
 		{"jedes Jahr im Sommer", "fallback"},
+		// --- FALLBACK: bucket F of the eval-cyclic gold (issue #487) ---
+		{"was geschah Ende Mai", "fallback"},
+		{"was war Anfang März", "fallback"},
+		{"reviews Mitte April", "fallback"},
+		{"was passierte Ende Juni", "fallback"},
+		{"was lief Mitte Februar", "fallback"},
 		// --- rules-hit: weekday phrases are fully caught by the rules parser (R1) ---
 		{"immer dienstags", "rules-hit"},
 		{"dienstags", "rules-hit"},
 		{"every tuesday", "rules-hit"},
 		{"am Wochenende", "rules-hit"},
+		{"im März", "rules-hit"},
 		// --- no-handling: HasTemporalIntent vocabulary gap (out of scope, documented) ---
 		{"quartalsweise", "no-handling"},
 		{"Q1 Reviews", "no-handling"},
