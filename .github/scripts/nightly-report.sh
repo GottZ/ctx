@@ -67,6 +67,9 @@ done <<<"$results"
 # The REST list holds pull requests too; they carry a pull_request key.
 listed=$(gh api "repos/$REPO/issues?state=open&labels=$LABEL&per_page=100") ||
   fail "could not list the open issues with label $LABEL"
+# An answer of nothing is not a list without issues: jq reads it as one, and a
+# red night would open a second issue.
+[ -n "$listed" ] || fail "the list of open issues with label $LABEL came back empty of an answer"
 ours=$(jq -r --arg t "$TITLE" '[.[] | select(.pull_request == null and .title == $t) | .number] | sort | .[]' <<<"$listed") ||
   fail "could not read the issue list"
 issue=$(head -n 1 <<<"$ours")

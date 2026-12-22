@@ -4,10 +4,27 @@ package testdb
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// TestDeploymentRandomPageCostIsThePostgresDefault: DeploymentRandomPageCost
+// is what a server plans with that sets nothing (boot_val), on every image. The
+// tests below and runPostgres take the constant as it is: with "1.1" in it
+// every pull request would plan as timescaledb-tune does, and
+// RandomPageCosts would hold one value twice.
+func TestDeploymentRandomPageCostIsThePostgresDefault(t *testing.T) {
+	var boot string
+	if err := SetupTestDB(t).QueryRow(context.Background(),
+		"SELECT boot_val FROM pg_settings WHERE name = 'random_page_cost'").Scan(&boot); err != nil {
+		t.Fatal(err)
+	}
+	if boot != DeploymentRandomPageCost {
+		t.Errorf("DeploymentRandomPageCost is %s, PostgreSQL's default %s", DeploymentRandomPageCost, boot)
+	}
+}
 
 // TestContainerStartsAtTheDeploymentRandomPageCost: the server's own
 // random_page_cost — what a session gets that sets none, read on a pool
@@ -32,6 +49,18 @@ func TestContainerStartsAtTheDeploymentRandomPageCost(t *testing.T) {
 	}
 	if setting != DeploymentRandomPageCost || source != "command line" {
 		t.Errorf("the test container plans with random_page_cost %s (source %q), want %s from the command line", setting, source, DeploymentRandomPageCost)
+	}
+}
+
+// TestClientToolSeesPGOPTIONS: a client program in the container runs with the
+// test binary's PGOPTIONS, as every pool does.
+func TestClientToolSeesPGOPTIONS(t *testing.T) {
+	_, dsn := SetupTestDBWithDSN(t)
+	for _, v := range RandomPageCosts {
+		t.Setenv("PGOPTIONS", "-c random_page_cost="+v)
+		if code, out := RunClientTool(t, dsn, "psql", "-XAtc", "SHOW random_page_cost"); code != 0 || strings.TrimSpace(out) != v {
+			t.Errorf("psql with PGOPTIONS random_page_cost=%s: exit %d, %q", v, code, out)
+		}
 	}
 }
 
