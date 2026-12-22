@@ -264,10 +264,13 @@ that confines them is in force:
    settings, `approvals.approvers: []` into your profiles, then the routes, the admin lists and the settings
    below into the default profile's `config.yaml`. It refuses, and writes none of Hermes' configuration, when the
    member profile would not pass its check once prepared (also before it is recorded), when one profile is chosen
-   both for members and for operators, when a key it manages is set in two places, and on a package-managed Hermes.
-   It refuses as well when a new route would lead into a member profile that does not pass its check; such a
-   refusal still writes the default profile's removals: the member roles, conversation channels and wake names of
-   servers the run does not let in go, nothing is added, no route changes. The server is *pending*.
+   both for members and for operators, and on a package-managed Hermes. The member profiles are written before
+   anything else is decided (what the plugin writes there only narrows), so what stops a run after that leaves them
+   written, and the message names them: a key the plugin manages in the default profile that is set in two places, a
+   run that would leave Hermes' Discord allowlist open to everyone, a write that fails, and a new route into a member
+   profile that does not pass its check. That last refusal still writes the default profile's removals: the member
+   roles, conversation channels and wake names of servers the run does not let in go, nothing is added, no route
+   changes. The server is *pending*.
 2. **Restart the gateway.** A server whose member profile is the general member profile gets no route of its own
    before its members are let in: the catch-all route takes them there. Once that route is in force (the gateway
    restarted after the first activation wrote it), such a server needs no restart; Finish lets its members in at

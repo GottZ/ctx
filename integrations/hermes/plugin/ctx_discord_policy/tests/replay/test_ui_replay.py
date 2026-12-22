@@ -383,6 +383,23 @@ async def test_a_failed_configuration_write_shows_the_state_that_holds_now(ui):
         await h.close()
 
 
+async def test_an_activation_whose_member_profile_cannot_be_written_does_not_claim_its_routes(ui):
+    """#738 point 8 (the review bot on #737): since 4.2.5 a member profile whose write fails leaves the run going (the
+    removals are written) without the route into it; the activation said "Hermes' configuration has the routes of this
+    server" all the same. It says now that they are not written yet, and what to do. Red on 4.2.8: the success text."""
+    h = await harness(ui)
+    try:
+        ui.world.fail_write = {"fresh"}
+        after = await activate_through_ui(h, role="everyone", profile="fresh")
+        assert not description(after).startswith("✅"), description(after)
+        assert "does not have its routes yet" in description(after), description(after)
+        assert "fresh" in description(after) and ROUTE not in route_names(ui)
+        assert ui.state() == "pending"
+        assert h.task_errors == []
+    finally:
+        await h.close()
+
+
 async def test_an_environment_override_keeps_members_out_with_the_reason(ui):
     ui.world.env["DISCORD_ALLOWED_ROLES"] = "1"
     h = await harness(ui)
