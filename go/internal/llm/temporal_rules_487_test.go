@@ -21,11 +21,16 @@ func TestRules_FollowUpsOfTheDayKeywordRules(t *testing.T) {
 		"We merged it on Monday and the team tests it on Tuesday.":              "2026-11-16/past 2026-11-24/future",
 		"On Monday the auditor checks what we changed on Friday?":               "2026-11-23/future 2026-11-20/past",
 		"We merged it on Monday and the team reviews on Friday the open parts.": "2026-11-16/past 2026-11-27/future",
+		"We merged it on Monday and the agent files the report on Tuesday.":     "2026-11-16/past 2026-11-24/future",
+		"The build broke on Monday and the vendor checks again on Tuesday.":     "2026-11-16/past 2026-11-24/future",
+		"The build broke on Monday and the client checks in on Tuesday.":        "2026-11-16/past 2026-11-24/future",
+		"The contract ended on Monday and the vendor sends invoices on Friday.": "2026-11-16/past 2026-11-27/future",
 		// 2: the clause of the main verb begins behind a relative clause
 		// without its pronoun, however short.
 		"Will the server we repaired on Monday be restarted on Friday?": "2026-11-16/past 2026-11-27/future",
 		"The bug we found will be fixed on Friday.":                     "2026-11-27/future",
 		"Was the server we repaired on Monday restarted on Friday?":     "2026-11-16/past 2026-11-20/past",
+		"Will the docs we wrote be published on Friday?":                "2026-11-27/future",
 		// 3: every participle of a chain has the auxiliary of the first.
 		"Will it be fixed and deployed and reviewed and merged on Monday?": "2026-11-23/future",
 		"Was it fixed and deployed and reviewed and merged on Monday?":     "2026-11-16/past",
@@ -37,8 +42,14 @@ func TestRules_FollowUpsOfTheDayKeywordRules(t *testing.T) {
 		"Yesterday was Saturday, what happened?":                  "2026-11-21/past",
 		"Was ist gestern, am Samstag, passiert?":                  "2026-11-21/past",
 		"Letzten Montag lief alles, nächsten Montag auch?":        "2026-11-16/past 2026-11-23/future",
+		// Behind an article the direction counts among others: the keyword's day
+		// stays one day, and a story goes on in the past.
+		"Ist heute der letzte Sonntag im Monat?":                  "2026-11-22/today",
+		"Is tomorrow the last Monday of the month?":               "2026-11-23/future",
+		"We met on Monday and the next Friday we shipped, right?": "2026-11-16/past 2026-11-20/past",
 		// 5: a window is no repetition of the day it starts on.
 		"What broke last night, and what happened over the weekend?": "2026-11-21/past@23 2026-11-21..2026-11-22/past",
+		"Was lief gestern Abend, also am Wochenende, schief?":        "2026-11-21/past@19",
 		// 6: the day before yesterday keeps its day beside a part of the day.
 		"What happened the day before yesterday evening?":     "2026-11-20/past@19",
 		"What is planned for the day after tomorrow morning?": "2026-11-24/future@8",
@@ -47,21 +58,26 @@ func TestRules_FollowUpsOfTheDayKeywordRules(t *testing.T) {
 		"Guten Morgen! Was steht heute an und wer übernimmt?":  "2026-11-22/today",
 		"Wer hat heute den Morgenkaffee und die Kekse geholt?": "2026-11-22/today",
 		"Was steht heute und morgen an?":                       "2026-11-22..2026-11-23/range",
+		"Was steht heute am Morgen und am Abend an?":           "2026-11-22/today",
 		"Was lief gestern/heute und warum?":                    "2026-11-21..2026-11-22/range",
 		"Compare yesterday’s and today's deploys":              "2026-11-21..2026-11-22/range",
 		// 8: a part of the day that heads its phrase.
-		"Has the afternoon been busy?":             "2026-11-22/today@15",
-		"How did the morning go for the team?":     "2026-11-22/today@8",
-		"Why was the night so noisy?":              "2026-11-22/today@23",
-		"Will the evening be quiet?":               "2026-11-22/today@19",
-		"Was the evening quiet at the office?":     "2026-11-22/today@19",
-		"How did the night shift go for the team?": "nil",
-		"Was the night shift at the plant busy?":   "nil",
+		"Has the afternoon been busy?":              "2026-11-22/today@15",
+		"How did the morning go for the team?":      "2026-11-22/today@8",
+		"Why was the night so noisy?":               "2026-11-22/today@23",
+		"Will the evening be quiet?":                "2026-11-22/today@19",
+		"Was the evening quiet at the office?":      "2026-11-22/today@19",
+		"How did the night shift go for the team?":  "nil",
+		"Was the night shift at the plant busy?":    "nil",
+		"Did the morning start time change?":        "nil",
+		"Can the morning go-live be moved?":         "nil",
+		"How do I enable the night quiet hours?":    "nil",
+		"Is the evening free tier still available?": "nil",
 	})
 }
 
-// TestRules_WindowEdgesOfIssue487: "since the" and "until the" before a date
-// are "seit dem" and "bis zum", a date in quotation marks is the edge it is
+// TestRules_WindowEdgesOfIssue487: "since the" is "seit dem" and "until the"
+// before a day date "bis zum", a date in quotation marks is the edge it is
 // without them, and a month without its year that is running ends this month,
 // not the next year's.
 func TestRules_WindowEdgesOfIssue487(t *testing.T) {
@@ -73,6 +89,9 @@ func TestRules_WindowEdgesOfIssue487(t *testing.T) {
 		"Was galt bis »15.03.2024«?":                  "2024-03-15/until",
 		"What changed since the release?":             "nil",
 		"What happened on the 15.03.2024?":            "2024-03-15/past",
+		"What changed since (2024-03-15)?":            "2024-03-15..2026-11-22/range",
+		"What broke since the Friday deploy?":         "2026-11-20..2026-11-22/range",
+		"What did we do until the Friday release?":    "2026-11-20/past",
 		"Was muss bis November fertig sein?":          "2026-11-22..2026-11-30/range",
 		"Was muss bis Ende November fertig sein?":     "2026-11-22..2026-11-30/range",
 		"Was muss bis Anfang November fertig sein?":   "2026-11-22..2027-11-01/range",
@@ -88,12 +107,14 @@ func TestRules_WindowEdgesOfIssue487(t *testing.T) {
 
 // TestRules_HoldoutOfIssue487 is the gate of the holdout of the follow-ups
 // (testdata/temporal_classes_487), written with its expectations and hashed
-// before the first rule changed.
+// before the first rule changed, and of the questions of a fresh reviewer
+// (r1-review).
 func TestRules_HoldoutOfIssue487(t *testing.T) {
 	checkHoldout(t, "temporal_classes_487", "ba090aaa", map[string]int{
 		"g1-plural": 27, "g2-reduced-relative": 22, "g3-participle-chain": 15, "g4-weekday-beside-keyword": 17,
 		"g5-window-beside-day": 8, "g6-day-before-yesterday-part": 11, "g7-second-keyword": 16,
 		"g8-part-heads-its-phrase": 24, "g9-window-edges": 18,
+		"r1-review": 228,
 	})
 }
 

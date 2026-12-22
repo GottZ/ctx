@@ -553,7 +553,7 @@ func (c *clauseWords) embeddedClauses(s, e int) {
 		case englishRelativeOpeners[w]:
 			relative = i
 		case relative >= 0 && i >= relative+3 && englishMainAux[w] && !englishSubjects[c.words[i-1]] &&
-			(w != "be" || c.words[i-1] != "to" && !englishFiniteWords[c.words[i-1]]):
+			(w != "be" || c.words[i-1] != "to" && !englishMainAux[c.words[i-1]] && !englishPerfectAux[c.words[i-1]]):
 			// The auxiliary of the main clause behind a relative clause
 			// without a comma ends it: "Which PRs that we merged on Monday
 			// will ship on Friday?" (issue #532).
@@ -2014,11 +2014,12 @@ var (
 		"nobody", "anyone", "anybody", "one")
 	englishAfterPresent = toWordSet("live", "online", "place", "effect", "next", "early", "late", "tomorrow", "tonight",
 		"ahead", "soon")
-	// englishPluralHeads are plurals that head a noun of two words and that
-	// English does not use as a verb behind one; englishObjectVerbs those
-	// that are the present of a verb as well, one that takes an object ("the
-	// team reviews the docs", "the security reviews on Tuesday"). Both are
-	// open lists: a plural neither holds reads as a present, as before.
+	// englishPluralHeads are plurals that head a noun of two words and are a
+	// verb behind one only with an object ("the agent files the report");
+	// englishObjectVerbs those that are the present of a verb as often, one
+	// that takes an object or a particle ("the team reviews the docs", "the
+	// vendor checks again", "the security reviews on Tuesday"). Both are open
+	// lists: a plural neither holds reads as a present, as before.
 	englishPluralHeads = toWordSet("notes", "docs", "logs", "nodes", "jobs", "tickets", "results", "details", "servers",
 		"backups", "snapshots", "alerts", "errors", "warnings", "metrics", "stats", "figures", "numbers", "rates", "fees",
 		"points", "slides", "minutes", "invoices", "contracts", "pages", "files", "scripts", "tools", "services", "clients",
@@ -2057,10 +2058,12 @@ func (c clauseWords) englishPresentAt(s, k, e int) bool {
 		return true
 	}
 	// The head of a noun of two words is no verb ("the release notes on
-	// Tuesday"): a plural that is one as good as never and, behind a
-	// determiner, the form of a verb that takes an object where none follows
-	// (issue #487).
-	if englishPluralHeads[words[k]] {
+	// Tuesday"): a plural without an object behind it and, behind a
+	// determiner, the form of a verb that takes one with nothing but a date
+	// behind it (issue #487). A plural right behind a form on -s is the object
+	// of that form, and the clause has its present ("the vendor sends invoices
+	// on Tuesday").
+	if englishPluralHeads[words[k]] && !c.objectFollows(s+k, e) && (k < 2 || !presentShape(words[k-1]) || englishPluralHeads[words[k-1]]) {
 		return false
 	}
 	n := 0
@@ -2068,7 +2071,7 @@ func (c clauseWords) englishPresentAt(s, k, e int) bool {
 		x := words[j]
 		switch {
 		case englishDeterminers[x] || attributeOpeners[x]:
-			return n > 0 && (!englishObjectVerbs[words[k]] || c.objectFollows(s+k, e))
+			return n > 0 && (!englishObjectVerbs[words[k]] || !c.dateFollows(s+k, e) || c.objectFollows(s+k, e))
 		case dateWord(x) || dayKeywords[x]:
 			return n > 0 && c.bareSubjectVerb(s+j+1, s+k)
 		case !subjectNoun(x):
@@ -2082,21 +2085,40 @@ func (c clauseWords) englishPresentAt(s, k, e int) bool {
 	return false
 }
 
+// afterDate returns the word behind the phrase of a date that follows word k
+// of c in the clause that ends at e ("on Friday", "last Monday"), or k+1 where
+// none does.
+func (c clauseWords) afterDate(k, e int) int {
+	for i := k + 1; i < e; i++ {
+		if w := c.words[i]; dateWord(w) || dayKeywords[w] {
+			scanned(i - k)
+			return i + 1
+		} else if !datePhraseWords[w] {
+			break
+		}
+	}
+	scanned(1)
+	return k + 1
+}
+
+// dateFollows reports whether word k of c, in the clause that ends at e, ends
+// it or stands right before the phrase of a date (englishPresentAt). A
+// particle before the date's preposition is the verb's ("the client checks in
+// on Tuesday").
+func (c clauseWords) dateFollows(k, e int) bool {
+	if k+2 < e && c.words[k+1] == "in" && datePhraseWords[c.words[k+2]] && !englishDeterminers[c.words[k+2]] &&
+		c.words[k+2] != "last" && c.words[k+2] != "next" {
+		return false
+	}
+	return k+1 == e || c.afterDate(k, e) > k+1
+}
+
 // objectFollows reports whether an object follows word k of c in the clause
 // that ends at e (englishPresentAt): right behind it ("the admin updates it on
 // Friday"), behind the date ("the team reviews on Friday the changes …"), or as
 // a clause of its own ("the auditor checks what we changed").
 func (c clauseWords) objectFollows(k, e int) bool {
-	j := k + 1
-	for i := j; i < e; i++ {
-		if w := c.words[i]; dateWord(w) || dayKeywords[w] {
-			j = i + 1
-			break
-		} else if !datePhraseWords[w] {
-			break
-		}
-	}
-	scanned(j - k)
+	j := c.afterDate(k, e)
 	if j == e {
 		return e < len(c.words) && !c.sentence[e] && englishEmbedOpeners[c.words[e]]
 	}
@@ -3852,6 +3874,12 @@ func matchBis(query string, now time.Time) *TemporalResult {
 	}
 	m := submatches(lower, idx)
 	e := resolvePhraseEdge(m[2], false, now)
+	// "until the" is "bis zum" before a day date. Before a weekday or a month
+	// it names what happened then ("What did we do until the Friday
+	// release?"), and the day stays the one the clause means (issue #487).
+	if m[1] == "until" && strings.TrimSpace(lower[idx[3]:idx[4]]) == "the" && len(findDayDates(m[2])) == 0 {
+		return nil
+	}
 	if e.day.IsZero() || m[1] == "until" && bareMonthWord(m[2], e) || e.year && !yearEdgeStands(clauseTokens(lower), idx[0]) {
 		return nil
 	}
@@ -4365,15 +4393,19 @@ func (c clauseWords) withHolidays(query, lower string, hits []keywordHit, dates 
 		if loc == nil {
 			continue
 		}
+		ownClause := false
 		if i := c.wordAt(loc[0]); i >= 0 {
-			if cs, _ := c.clauseOf(i); inHit[cs] {
+			cs, ce := c.clauseOf(i)
+			if inHit[cs] {
 				continue
 			}
+			ownClause = c.hasOwnVerb(cs, ce)
 		}
 		// A window is no repetition of the day it starts on ("What broke last
 		// night, and what happened over the weekend?", asked on a Sunday), issue
-		// #487.
-		if extra := x.match(query, now); extra != nil && (extra.Dates[0].End != nil || !seen[extra.Dates[0].Date]) {
+		// #487; in a clause without a verb it says when the day was ("gestern
+		// Abend, also am Wochenende").
+		if extra := x.match(query, now); extra != nil && (!seen[extra.Dates[0].Date] || extra.Dates[0].End != nil && ownClause) {
 			seen[extra.Dates[0].Date] = true
 			dates = append(dates, extra.Dates[0])
 		}
@@ -4653,8 +4685,7 @@ func (c clauseWords) partBeforeNoun(k, o int) bool {
 	if lastNightOf[c.words[n]] {
 		return true
 	}
-	if beforeNoNoun(c.words, k) || englishFiniteWords[c.words[n]] || dayPartPredicates[c.words[n]] ||
-		dayPartVerbs[c.words[n]] && o > 0 && !c.starts[o] && doOrModal[c.words[o-1]] {
+	if beforeNoNoun(c.words, k) || englishFiniteWords[c.words[n]] || dayPartHeads[c.words[n]] || c.predicateAt(n, o) {
 		return false
 	}
 	if !c.subjectAt(o) {
@@ -4664,21 +4695,33 @@ func (c clauseWords) partBeforeNoun(k, o int) bool {
 	return m < len(c.words) && !c.starts[m] && !englishAfterVerb[c.words[m]] && !strings.HasSuffix(c.words[m], "ly")
 }
 
-// The words behind a part of the day that say what it was like or how it went,
-// so that it heads its phrase wherever they end the clause or not (issue #487):
-// "Was the evening quiet at the office?", "Why was the night so noisy?", "Has
-// the afternoon been busy?", and behind a form of "do" or a modal
-// (doOrModal) the verb of the question ("How did the morning go for the
-// team?"). English names no thing "evening quiet" or "morning go"; a word the
-// lists do not hold is read by its place, as before ("the night shift at …").
+// The words behind a part of the day that make it the head of its phrase
+// (issue #487): dayPartHeads a form of "be" or a word of degree ("Has the
+// afternoon been busy?", "Why was the night so noisy?"); dayPartPredicates one
+// that says what it was like ("Was the evening quiet at the office?"), and
+// behind a form of "do" or a modal (doOrModal) dayPartVerbs the verb of the
+// question ("How did the morning go for the team?"), both only where no noun
+// follows (predicateAt). A word the lists do not hold is read by its place, as
+// before ("the night shift at …").
 var (
-	dayPartPredicates = toWordSet("be", "been", "being", "so", "too", "very", "quite", "rather", "pretty",
-		"quiet", "calm", "busy", "noisy", "loud", "slow", "long", "short", "hectic", "stressful", "productive", "relaxed",
-		"smooth", "rough", "good", "bad", "great", "nice", "fine", "free", "okay", "ok", "hard", "tough", "easy", "peaceful",
-		"boring", "crazy", "eventful", "uneventful", "chaotic", "successful")
+	dayPartHeads      = toWordSet("be", "been", "being", "so", "too", "very", "quite", "rather", "pretty")
+	dayPartPredicates = toWordSet("quiet", "calm", "busy", "noisy", "loud", "slow", "long", "short", "hectic", "stressful",
+		"productive", "relaxed", "smooth", "rough", "good", "bad", "great", "nice", "fine", "free", "okay", "ok", "hard",
+		"tough", "easy", "peaceful", "boring", "crazy", "eventful", "uneventful", "chaotic", "successful")
 	dayPartVerbs = toWordSet("go", "start", "end", "begin", "feel", "turn", "look", "unfold")
 	doOrModal    = toWordSet("do", "does", "did", "will", "would", "can", "could", "should", "may", "might", "must")
 )
+
+// predicateAt reports whether word n of c, behind a part of the day whose
+// phrase opens at word o, is its predicate (dayPartPredicates, dayPartVerbs):
+// not joined by a hyphen and with no noun behind it in its clause — "the night
+// quiet hours", "the morning start time" and "the morning go-live" are things.
+func (c clauseWords) predicateAt(n, o int) bool {
+	if c.joinedNext[n] || n+1 < len(c.words) && !c.starts[n+1] && !beforeNoNoun(c.words, n) {
+		return false
+	}
+	return dayPartPredicates[c.words[n]] || dayPartVerbs[c.words[n]] && o > 0 && !c.starts[o] && doOrModal[c.words[o-1]]
+}
 
 // subjectAt reports whether the noun phrase that opens at word o of c is the
 // subject of a question behind its auxiliary: one that opens the clause
@@ -4929,11 +4972,18 @@ func findAllWeekdays(tokens []string) []struct {
 	return results
 }
 
+// directionArticles are the articles behind which "last" and "next" count among
+// others (ownDirection). "dem" is not one: "mit dem letzten Mittwoch" names the
+// Wednesday before today.
+var directionArticles = toWordSet("the", "der", "den")
+
 // ownDirection returns the direction a word right before word i of c gives
 // it, backward for "last" and "letzten", forward for "next" and "nächsten";
-// directed is false without one.
+// directed is false without one, and behind an article, where it counts among
+// others instead of pointing from today ("Ist heute der letzte Sonntag im
+// Monat?", "We met on Monday and the next Friday we shipped").
 func (c clauseWords) ownDirection(i int) (backward, directed bool) {
-	if i == 0 || c.starts[i] {
+	if i == 0 || c.starts[i] || i > 1 && !c.starts[i-1] && directionArticles[c.words[i-2]] {
 		return false, false
 	}
 	prev := c.words[i-1]
@@ -5052,6 +5102,15 @@ func matchMultiKeyword(query string, now time.Time) *TemporalResult {
 	return nil
 }
 
+// morningArticles before "morgen" make it the morning ("heute am Morgen", "jeden
+// Morgen"), not the day after today.
+var morningArticles = toWordSet("am", "jeden", "diesen", "jenen", "vom")
+
+// morningAt reports whether word i of c is "morgen" as the morning.
+func (c clauseWords) morningAt(i int) bool {
+	return c.words[i] == "morgen" && i > 0 && !c.starts[i] && morningArticles[c.words[i-1]]
+}
+
 // keywordsNamed returns the day keywords of c that name their day
 // (dayKeywordWord), also as a part of a word that something other than a
 // letter ends ("yesterday's and today's deploys", "gestern/heute"): the
@@ -5062,7 +5121,7 @@ func (c clauseWords) keywordsNamed() map[string]bool {
 	named := map[string]bool{}
 	for i, w := range c.words {
 		for _, part := range strings.FieldsFunc(w, func(r rune) bool { return !unicode.IsLetter(r) }) {
-			if kw, ok := dayKeywordDays[part]; ok && (part != w || c.dayKeywordWord(i)) {
+			if kw, ok := dayKeywordDays[part]; ok && (part != w || c.dayKeywordWord(i) && !c.morningAt(i)) {
 				named[dayBeforeOrAfter(c.words, i, kw).word] = true
 			}
 		}
@@ -5138,9 +5197,9 @@ func matchSimpleKeywords(query string, now time.Time) *TemporalResult {
 	seen := make(map[string]bool)
 
 	for i, tok := range tokens {
-		// A greeting and a compound name no day ("Guten Morgen",
-		// "Morgen-Report"), issue #532.
-		if c.greetingAt(i) || c.inCompound(i) {
+		// A greeting, a compound and the morning name no day ("Guten Morgen",
+		// "Morgen-Report", issue #532; "heute am Morgen", issue #487).
+		if c.greetingAt(i) || c.inCompound(i) || c.morningAt(i) {
 			continue
 		}
 		for _, kw := range simpleKeywords {
