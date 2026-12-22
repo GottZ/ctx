@@ -302,6 +302,125 @@ func TestKeysetLabelIsCheckedUnderTheLock(t *testing.T) {
 	}
 }
 
+// TestKeysetReplaceIDsAreCheckedUnderTheLock (issue #601, case 2): a request
+// with replace_ids waits for the tenant lock while the caller's repeat, which
+// named the same key, replaces it and commits its own. The waiting set must
+// see the repeat's key: it is refused, the key stays active and nothing of the
+// set exists. Read before the lock, the named key would be the label's only
+// one, and the set would leave two.
+func TestKeysetReplaceIDsAreCheckedUnderTheLock(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	tid := freshTenant(t, ctx, pool, "ks-ids")
+	ksScope(t, pool, "ks-ids:a", tid)
+	verified := seedKeyRole(t, pool, "ks-ids-label", tid, "member", true)
+	key := ksKey("ks-ids-label", "ks-ids:a", false)
+	key.ReplaceIDs = []string{verified}
+	var saved string
+	err := ownerInterleave(ctx, t, pool, tid,
+		func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, `UPDATE context_api_keys SET active = false WHERE id = $1::uuid`, verified); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow(ctx, `WITH p AS (INSERT INTO context_principals (display_name) VALUES ('ks-ids-label') RETURNING id)
+				INSERT INTO context_api_keys (key_hash, label, home_scope, tenant_id, principal_id)
+				SELECT 'ks-ids-hash', 'ks-ids-label', 'ks-ids:a', $1::uuid, p.id FROM p RETURNING id::text`, tid).Scan(&saved); err != nil {
+				t.Fatal(err)
+			}
+		},
+		func() error {
+			_, err := store.ProvisionKeyset(ctx, pool, tid, []string{"ks-ids:b"}, []store.KeysetKey{key}, store.AuditStamp{})
+			return err
+		})
+	var lr *store.KeysetLabelRefusal
+	if !errors.Is(err, store.ErrKeysetLabelTaken) || !errors.As(err, &lr) || fmt.Sprint(lr.Labels) != "[ks-ids-label]" {
+		t.Errorf("the repeat's key committed while the set waited: err %v, want ErrKeysetLabelTaken naming the label", err)
+	}
+	if _, active := keyRoleActive(t, pool, saved); !active {
+		t.Error("the waiting set deactivated the key the repeat made")
+	}
+	if n := ksActive(t, pool, tid, "ks-ids-label"); n != 1 {
+		t.Errorf("%d active key(s) with the label, want the repeat's alone", n)
+	}
+	var scopes int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_tenant_scopes WHERE scope = 'ks-ids:b'`).Scan(&scopes); err != nil || scopes != 0 {
+		t.Errorf("the refused set left its scope behind (%d, err %v)", scopes, err)
+	}
+}
+
+// TestKeysetLabelStatementsReadTheirLabelsOnly (issue #598): under the tenant
+// lock a set looks for active keys of its labels and deactivates those it
+// replaces, by label or by id (issue #601). Each of these statements reads the
+// index entries of its labels or ids — at most four pages each: three levels of
+// the index and the heap page of a key found — and not the keys of the tenant,
+// 20 000 here on far more pages. Both plans of a prepared statement, both
+// random_page_cost settings.
+func TestKeysetLabelStatementsReadTheirLabelsOnly(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	tid := freshTenant(t, ctx, pool, "ks-idx")
+	if _, err := pool.Exec(ctx, `
+		WITH p AS (INSERT INTO context_principals (display_name)
+		           SELECT 'ks-idx-' || g FROM generate_series(1, 20000) g RETURNING id, display_name)
+		INSERT INTO context_api_keys (key_hash, label, home_scope, tenant_id, principal_id)
+		SELECT 'ks-idx-hash-' || p.display_name, p.display_name, 'ks-idx:main', $1::uuid, p.id FROM p`, tid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `VACUUM ANALYZE context_api_keys`); err != nil {
+		t.Fatal(err)
+	}
+	var heap int64
+	if err := pool.QueryRow(ctx, `SELECT pg_relation_size('context_api_keys') / current_setting('block_size')::bigint`).Scan(&heap); err != nil {
+		t.Fatal(err)
+	}
+	// Labels of the set apart from each other: a quarter of them taken.
+	labels := make([]string, 64)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("ks-idx-%d", (i+1)*300)
+		if i%4 != 0 {
+			labels[i] += "-free"
+		}
+	}
+	// 64 keys by id, each beside its label: what replace_ids names.
+	var idLabels, ids []string
+	if err := pool.QueryRow(ctx, `SELECT array_agg(label::text ORDER BY label), array_agg(id::text ORDER BY label)
+		  FROM (SELECT label, id FROM context_api_keys WHERE tenant_id = $1::uuid ORDER BY key_hash LIMIT 64) k`, tid).Scan(&idLabels, &ids); err != nil {
+		t.Fatal(err)
+	}
+	noKeys := make([]string, 64)
+	for i := range noKeys {
+		noKeys[i] = fmt.Sprintf("0195b0a0-0000-7000-8000-%012d", i)
+	}
+	bound := int64(4 * len(labels))
+	if heap < 2*bound {
+		t.Fatalf("fixture: %d heap pages, want at least twice the bound %d", heap, bound)
+	}
+	for _, rpc := range testdb.RandomPageCosts {
+		p := testdb.WithRandomPageCost(t, pool, rpc)
+		for _, st := range []struct {
+			what, sql string
+			args      []any
+		}{
+			{"label check", store.KeysetLabelsTakenSQL, []any{tid, labels, []string{}}},
+			{"role check of the replaced keys", store.KeysetProtectedSQL, []any{tid, labels}},
+			// Only free labels: EXPLAIN ANALYZE runs the UPDATE.
+			{"replacement by label", store.KeysetReplaceLabelsSQL, []any{tid, labels[1:4]}},
+			{"check of the named ids", store.KeysetReplaceIDsSQL, []any{tid, idLabels, ids}},
+			// Ids of no key, for the same reason.
+			{"replacement by id", store.KeysetReplaceKeysSQL, []any{tid, noKeys}},
+		} {
+			for plan, c := range map[string]testdb.PlanCost{
+				"custom": testdb.ExplainCustom(t, p, st.sql, st.args...), "generic": testdb.ExplainGeneric(t, p, st.sql, st.args...),
+			} {
+				t.Logf("random_page_cost %s, %s, %s plan: %s (heap %d pages)", rpc, st.what, plan, c, heap)
+				if c.Buffers > bound {
+					t.Errorf("random_page_cost %s: the %s reads %d buffers on its %s plan, want at most %d:\n%s", rpc, st.what, c.Buffers, plan, bound, c.Plan)
+				}
+			}
+		}
+	}
+}
+
 // TestKeysetConcurrentFirstRunsLeaveOneActiveKey: two callers provision the
 // same label without replace_label at the same time, round after round (two
 // machines running the same first set). Serialised by the tenant lock, one
@@ -420,8 +539,7 @@ func TestKeysetSixtyFourCost(t *testing.T) {
 	if _, err := pool.Exec(ctx, `ANALYZE context_api_keys; ANALYZE context_tenant_scopes`); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := pool.Query(ctx, `EXPLAIN UPDATE context_api_keys SET active = false, updated_at = now()
-		  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`, tid, []string{"hermes:discord:1000:g00"})
+	rows, err := pool.Query(ctx, `EXPLAIN `+store.KeysetReplaceLabelsSQL, tid, []string{"hermes:discord:1000:g00"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,8 +590,7 @@ func TestKeysetSixtyFourCost(t *testing.T) {
 		t.Fatalf("the same 64 labels again: err %v, want ErrKeysetLabelTaken", err)
 	}
 	t.Logf("the same set again, refused by the label check (64 labels taken): %v", time.Since(t0))
-	rows, err = pool.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) SELECT array_agg(DISTINCT label::text COLLATE "C" ORDER BY label::text COLLATE "C") FROM context_api_keys
-		  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`, tid, labels)
+	rows, err = pool.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) `+store.KeysetLabelsTakenSQL, tid, labels, []string{})
 	if err != nil {
 		t.Fatal(err)
 	}

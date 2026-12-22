@@ -3379,6 +3379,43 @@ Until the index stands the schema-contract manifest is red: `/health` reports `d
 - *Without the second source while this release keeps running:* `DROP INDEX CONCURRENTLY idx_blocks_guard_keys;`. A guard batch in flight goes on without the source. Keep the row in `_migrations`, or the next start builds the index again (below the threshold); the manifest is red until it is back.
 - *Going back to a binary before 208:* stop every instance that embeds 208, then `DROP INDEX CONCURRENTLY idx_blocks_guard_keys;`, `DROP FUNCTION ctx_guard_keys(text, text);` and `DELETE FROM _migrations WHERE version = 208;`, and start the older binary. The English note may stay. Verdicts recorded in between stay as they are. An older binary on a database that keeps the row finds `_migrations:208` without an embedded file and an index and a function it does not know: it starts in mode `warn` and refuses in mode `enforce`; it reads neither and pays the index's writes.
 
+### Migration 209: a key carries its creator's reference, and the label check reads an index
+
+Issues #601 and #598. Adds `context_api_keys.client_ref VARCHAR(64)` — `NULL` for every existing key; `keyset-provision` stores the caller's `client_ref` there and `api-key-list` returns it ([API](api.md#manage-actions), "Key sets") — and the index behind the label statements of `keyset-provision`:
+
+```sql
+CREATE INDEX idx_api_keys_tenant_label ON context_api_keys (tenant_id, label COLLATE "C") WHERE active;
+```
+
+**Why the index.** `keyset-provision` looks under the lock of the tenant row for active keys that carry a label of the set. Without an index on the label that check read every key of the tenant, the deactivated ones included, and every other scope and key write of the tenant waited for it. Measured on the production image, all keys in one tenant, warm cache (`TestKeysetLabelCheckAtSize`, `CTX_KEYSET_KEYS=10000,100000,1000000`): the check for 64 free labels, and a whole set of one key in a tenant without `max_keys`. The times are the lowest and the highest median of 7 in three runs on a host under load, the check's as custom / generic plan.
+
+| keys | buffers of the check, without / with the index | the check without | with | a set of one key, without / with |
+|---:|---:|---:|---:|---:|
+| 10 000 | 371 / 128 | 1.4–3.4 / 13–28 ms | 0.2 ms | 4–6 / 1–3 ms |
+| 100 000 | 3 785 / 192 | 27–46 / 84–125 ms | 0.2 ms | 16–27 / 1–2 ms |
+| 1 000 000 | 38 404 / 256 | 113–298 / 715–1 544 ms | 0.4 ms | 99–315 / 1–4 ms |
+
+A tenant of 100 keys paid 0.1–0.4 ms without the index, whatever the table held, and pays 0.1 ms with it. An index in the database's own collation takes nine times as long to build (9.0–9.9 s against 0.9–1.1 s at 1 000 000 keys), so the index and the statements compare under `COLLATE "C"`; for an equality that is the same answer. The index takes one entry per insert of an active key and per update of one that is not HOT (82 MB at 1 000 000 active keys). An authentication writes `last_used_at`, which no index names, so no update that was HOT stops being HOT.
+
+**The migration.** `ADD COLUMN` rewrites and reads no row, but holds `ACCESS EXCLUSIVE` on `context_api_keys` until the file commits, and the index is built under it: every authentication waits for the whole file. It took 17–38 ms at 10 000 keys, 0.12–0.16 s at 100 000 and 1.3 s at 1 000 000 (`TestMigration209LockWindow`, `CTX_M209_KEYS=10000,100000,1000000`); the time is linear in the keys, and there is no row threshold. To spare a large key table that wait, build the index before the upgrade while the old release runs — readers, writers and authentications go on (1.6 s at 1 000 000 keys). The old release does not know the index: its `/health` reads `degraded` from its next contract check to the upgrade.
+
+```sql
+CREATE INDEX CONCURRENTLY idx_api_keys_tenant_label
+    ON context_api_keys (tenant_id, label COLLATE "C") WHERE active;
+```
+
+The migration adopts it, and the file then takes 10–56 ms whatever the size. An `INVALID` index of this definition, what an aborted `CONCURRENTLY` build leaves, is dropped and built again. Anything else under the name (another definition, a relation that is not an index) is left alone with a `WARNING`: `keyset-provision` answers the same, its label check reads every key of the tenant as before, and the schema-contract manifest stays red (`degraded` in mode `warn`; in mode `enforce` the binary refuses to start) until it is renamed and the index built by the statement above. Behind a transaction that holds `context_api_keys` for more than 3 s the file fails (`lock_timeout`), nothing is changed, and the next start tries again; while it waits, authentications queue behind it.
+
+**Rolling deploy and way back.** A binary before 209 names its columns, never reads `client_ref`, and answers a `keyset-provision` that sends `replace_ids` or `client_ref` with `400` (unknown field). On a database that keeps the row it finds `_migrations:209` without an embedded file, a column and an index it does not know: it starts in mode `warn` and refuses in mode `enforce`. To go back, stop every instance that embeds 209, then, one statement each (`TestMigration209/way_back`):
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS idx_api_keys_tenant_label;
+ALTER TABLE context_api_keys DROP COLUMN IF EXISTS client_ref;
+DELETE FROM _migrations WHERE version = 209;
+```
+
+The references are gone with the column; every key keeps working.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.
