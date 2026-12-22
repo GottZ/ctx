@@ -232,8 +232,15 @@ func TestRecordTenantSwitch(t *testing.T) {
 // TestRecordPruneBesideTheWriter is acceptance 4 of #677: the tenant's
 // delete runs while calls of the tenant are recorded; afterwards no row
 // names one of its scopes, and the control tenant's rows are all there.
+//
+// Each caller lets the recorder settle after every burst of calls. Callers
+// on a clock (one call every 2 ms) filled the queue whenever the delete took
+// longer than a second: the inserts wait for it, and the recorder drops what
+// finds no room, as it is meant to. Bounded this way, all callers together
+// never have more than half a queue waiting, on a host of any speed.
 func TestRecordPruneBesideTheWriter(t *testing.T) {
-	f := newFixture(t, record.Options{Slots: 2})
+	const callers, burst = 4, 32
+	f := newFixture(t, record.Options{Slots: 2, MaxQueue: 2 * callers * burst})
 	tt := f.tenant(t, "arch-pt", "arch-pt1", "arch-pt2")
 	c := f.tenant(t, "arch-pc", "arch-pc1")
 	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{tt: true, c: true} })
@@ -245,33 +252,48 @@ func TestRecordPruneBesideTheWriter(t *testing.T) {
 	if n := f.rows(t, `scopes && ARRAY['arch-pt1','arch-pt2']`); n != 20 {
 		t.Fatalf("before the prune: %d rows of the tenant, want 20", n)
 	}
+	// A row the recorder never settles ends the callers with its error.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	var made atomic.Int64
 	var control atomic.Int64
-	for w := range 4 {
+	for w := range callers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; !stop.Load(); i++ {
-				if w == 3 {
+				if w == callers-1 {
 					f.call(t, "guard-verdict", "arch-pc1")
 					control.Add(1)
 				} else {
 					f.call(t, "dream-eval", []string{"arch-pt1", "arch-pt2"}[i%2])
 					made.Add(1)
 				}
-				// Paced like the store's prune-beside-writers test: the
-				// queue is not what this test is about.
-				time.Sleep(2 * time.Millisecond)
+				if i%burst == burst-1 {
+					if err := f.rec.Settle(ctx); err != nil {
+						t.Error(err)
+						return
+					}
+				}
 			}
 		}()
 	}
-	time.Sleep(50 * time.Millisecond)
+	// The callers of the tenant are at work before the delete starts and
+	// after it has ended.
+	more := func(n int64) {
+		for from := made.Load(); made.Load() < from+n && !t.Failed(); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	more(callers)
+	before := made.Load()
 	if err := store.PruneTenant(context.Background(), f.pool, tt, store.AuditStamp{}); err != nil {
 		t.Fatalf("PruneTenant: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	beside := made.Load() - before
+	more(callers)
 	stop.Store(true)
 	wg.Wait()
 	f.settle(t)
@@ -284,10 +306,7 @@ func TestRecordPruneBesideTheWriter(t *testing.T) {
 	if n := f.rows(t, `scopes = ARRAY['arch-pc1']`); int64(n) != control.Load() {
 		t.Errorf("control tenant: %d rows, want %d (one per call)", n, control.Load())
 	}
-	if made.Load() == 0 {
-		t.Error("no call of the pruned tenant ran beside the prune")
-	}
-	t.Logf("calls of the pruned tenant during the run: %d; stats %+v", made.Load(), f.rec.Stats())
+	t.Logf("calls of the pruned tenant during the run: %d, %d of them beside the prune; stats %+v", made.Load(), beside, f.rec.Stats())
 }
 
 // TestRecordDatabaseGone is acceptance 6 of #677 for the database: with the

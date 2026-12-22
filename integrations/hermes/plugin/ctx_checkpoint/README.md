@@ -65,7 +65,8 @@ once (through the dispatch it waited for the entry's tool timeout); ctx itself d
 not stop a call it is working on, so a store the checkpoint gave up on can still be
 saved — the checkpoint keeps that write's slot, and a retry meets the saved block. On
 an entry with `trust: untrusted` Hermes asks the user before every `store` (ctx marks
-only its reads read-only), and the time limit starts after the answer: a store the
+only its reads read-only; since Hermes 1.0.0 it asks before every call, the reads
+included), and the time limit starts after the answer: a store the
 checkpoint gave up on while the question was open is sent when the user approves it
 later, and neither the grant nor the checkpoint can end it then. The plugin does not
 refuse such an entry, because a checkpoint whose stores are approved in time (or for
@@ -612,7 +613,9 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   existing one keeps its mode and the command warns when others can read it; a variable that more than one
   line of the `.env` sets is refused before anything is sent (Hermes' writer replaces the first of them
   and the profile reads the last: keep one); a second line that appears while ctx answers is named and
-  the run counts as stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
+  the run counts as stopped: remove every line that sets the variable, then run the command again; a `.env`
+  that cannot be replaced (its folder takes no file, a read-only mount, an immutable file, a file bound into a
+  container without the write bit) is refused before anything is sent), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
   line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
   group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
   its fields). A `--read` scope must already be a scope of the tenant, named `<name>` or
@@ -641,9 +644,12 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   A key of the label that the `.env` does not hold is refused as well
   (another machine with a profile of this name), unless a run of this profile left it: the profile
   notes in `ctx_state/access-provision.pending` that it sent a set, with the `X-Request-ID` it chose for
-  it before sending, and, once ctx answered, the key's id, until the set's `.env` line is written. Nothing is written when ctx refuses (a 4xx answer; a
+  it before sending, and, once ctx answered, the key's id, until a `.env` line of the label is written — one
+  note per set, with the ctx server and tenant it went to, so neither a run against another server nor a
+  later run ctx refused loses it. Nothing is written when
+  ctx refuses (a 4xx answer in ctx's own form; a
   reached `max_keys` or `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or
-  a proxy error) the set may have been created (with `--replace`, the earlier key of the label may
+  the answer of a proxy, a 4xx included) the set may have been created (with `--replace`, the earlier key of the label may
   already be inactive): run the same command again — without `--replace` it deactivates by id the key
   the note explains (the noted id, or without one the key whose create row in ctx's audit trail
   carries the noted request id — ctx records a client's valid `X-Request-ID` there, and `access provision`
@@ -710,8 +716,9 @@ one binding is off for another reason than its group's own fields (`enabled: fal
 with `governed_unbound: off`), or ctx refused its write or store client, the report is not ok and its summary starts with
 `✗ M of N access-group bindings off`. A profile without a connection of its own (`ungoverned: local`
 or `off`, no `CTX_KEY`) is ok when all its groups are bound. Groups whose base blocks were not
-delivered are named in `access_base_blocks`; a status file that cannot be read makes the report not
-ok as well (`access_unreadable`). Without access groups the report is as before.
+delivered are named in `access_base_blocks`; a status file that cannot be read, or a folder
+`ctx_state/access` that cannot be listed, makes the report not
+ok as well (`access_unreadable`; `access status` names it too). Without access groups the report is as before.
 
 **The write limit.** On REST connections and group bindings (the MCP transport reads no `whoami`), the
 checkpoint chain plans its writes per minute below the write limit its key's `whoami` reports
@@ -846,15 +853,21 @@ Hermes builds the system prompt at the first turn of a session and again at ever
 compaction, after the checkpoint (the compaction already replaces the cached prefix
 there; the memory block sits in the prompt's volatile part). The head is upserted under
 one title per root session, so the block is byte-identical at later compactions of
-the same session. The head comes from the outcome file
-(`ctx_state/checkpoint-status.state`, `heads`: the 512 root sessions checkpointed
-last), so a new provider of the same profile — the next gateway message, a restart, a
+the same session. The head comes from
+`ctx_state/checkpoint-heads.state` (the 512 recorded last, one per root session and
+connection), so a new provider of the same profile — the next gateway message, a restart, a
 resumed session, a model switch that rebuilds the prompt — names it too, also after a
-later checkpoint failed. A checkpoint recorded after a later one of the same root session and binding
-leaves the later head in place (the outcome file keeps when ctx confirmed each head). It is local to the profile: on another machine (`ctx_handover`)
+later checkpoint failed. Up to 0.21.0 there was one per root session, in the outcome file;
+what stands there is still read, and left there for a Hermes process that has not
+restarted since the update. A checkpoint recorded after a later one of the same root session and binding
+leaves the later head in place (the file keeps when each head was sent and confirmed; where two
+checkpoints overlapped, the id of the head tells which one ctx made later). A checkpoint that cannot have
+the file's lock within 2 s does not record its head and returns its receipt instead. It is local to the profile: on another machine (`ctx_handover`)
 or in another profile the block appears with that side's first checkpoint of the
 session, and a head written through another ctx server entry, transport or category is
-not named. Two Hermes paths do not rebuild the prompt: gateway session
+not named; nor, on `transport: rest`, one of another scope than the key's now (over MCP the plugin reads no
+`whoami`: after a change to a key of another scope the block names the earlier head until the
+next checkpoint). Two Hermes paths do not rebuild the prompt: gateway session
 hygiene and `/compress` in a gateway channel keep the session's stored prompt; their
 pointer reaches the session with its next prompt build. Hermes withholds the whole
 block when the `memory` toolset is turned off for the session
@@ -1014,8 +1027,8 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   API key goes to `.env` as `CTX_API_KEY`; `compression.checkpoint_required` only
   when you choose a different mode; never the compaction thresholds. The Settings →
   Plugins form is written by Hermes itself. **At every checkpoint:**
-  `$HERMES_HOME/ctx_state/checkpoint-status.state` (its outcome and the head id of each
-  of the 512 root sessions checkpointed last, mode 0600) and the
+  `$HERMES_HOME/ctx_state/checkpoint-status.state` (its outcome), `checkpoint-heads.state` next to it
+  (the head id per root session and connection, the 512 recorded last; both mode 0600) and the
   empty lock file `checkpoint-status.lock` next to it, which serializes the writers. With
   memory features on, also small state files under `$HERMES_HOME/ctx_state/`
   (fact dedupe keys and digest segments per root session: `<root>.json` and `<root>.digest.json`; a group
@@ -1028,7 +1041,8 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   `ctx_state/access-sessions.state` (once per platform and connection: messaging sessions that ran
   without an access group, also on a Hermes without access groups). `access provision` writes one
   line into the profile's `.env` (under `ctx_state/access-provision.lock`, through Hermes' `.env` writer),
-  `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet),
+  `ctx_state/access-provision.pending` (the sets it sent and wrote no line for yet, with the ctx server and
+  tenant each went to),
   `ctx_state/access-provision.keys` (the platform, server and group each key it made is for, with the
   key's digest and the ctx server and tenant it lives at; a run drops the records of its own ctx's keys
   that are no longer active and no longer in a line; both files are read up to 8 MiB, and one that cannot
@@ -1075,10 +1089,20 @@ cd integrations/hermes/plugin/ctx_checkpoint && ruff check . && ruff format --ch
 ```
 
 The workflow `.github/workflows/hermes-ctx-checkpoint.yml` runs ruff,
-`hermes plugins validate` and both suites against a pinned hermes-agent checkout
-for every change of this directory, of `integrations/hermes/scripts/install.sh` or
+`hermes plugins validate` and both suites against two pinned hermes-agent checkouts (the
+commit of the reference deployment and a 1.0 release)
+for every change of this directory, of `integrations/hermes/scripts/install.sh`,
 of the ctx MCP handlers (`go/internal/handler/mcp*.go`, whose answers the plugin
-parses). Its `e2e` job writes a checkpoint chain and its retry against the ctx MCP
+parses) or of the server files an access-group binding goes through (keys, per-request
+narrowing, `whoami`, `keyset-provision`, store, manage, audit).
+`tests/test_hermes_contract.py` checks that every name the plugin imports from Hermes is
+there: most of them are read behind `try`, so a moved one would only show as a fallback.
+`.github/workflows/hermes-ctx-checkpoint-upstream.yml` runs `validate` and both suites
+every day against Hermes `main` and the latest release, so a change of Hermes turns red there
+before it reaches a user. The `real-ctxd` job starts a `ctxd` built from the same checkout and runs
+`tests/test_s3_real_ctxd.py` against it (access groups: `provision`, the proof, the base-block
+hook, the guard verdict of a narrowed write; about a minute, and once a day on root; locally:
+`HERMES_REPO=… bash tests/run_real_ctxd.sh /path/to/venv/bin/python`, needs Docker and Go). The `e2e` job writes a checkpoint chain and its retry against the ctx MCP
 endpoint on a fresh database, through Hermes' own MCP client
 (`tests/e2e_real_ctx.py`, started by
 `go/internal/handler/mcp_checkpoint_e2e_integration_test.go`; locally: set
@@ -1101,7 +1125,8 @@ memory/              the engine: provider, tools, client (REST), mcp_client, con
                      markers), narrowing (the proof, rules E2 to E7), base_blocks (the
                      hook), access_cli (hermes ctx_checkpoint access …)
 tests/               umbrella suite (tests/fakes/: the fake ctx server and Hermes' access-group
-                     surface; test_s3_*: opt-in runs against a real ctxd and Hermes)
+                     surface; test_s3_*: runs against a real ctxd (run_real_ctxd.sh) and, by
+                     hand, a Hermes with access groups)
 memory/tests/        engine suite (loads the engine as package ctx_plugin)
 ```
 

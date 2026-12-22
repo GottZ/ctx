@@ -50,6 +50,9 @@ func TestParseWriteGates(t *testing.T) {
 		{`{"dream.decide_min_confidence":0.6}`, "unbekannter Schlüssel"},
 		{`{"dream.decide_min_confidence_supersedes":1.5}`, "nicht in [0,1]"},
 		{`{"dream.decide_min_confidence_link":-0.1}`, "nicht in [0,1]"},
+		{`{"dream.decide_min_confidence_link":null}`, "null ist keine Zahl"},
+		{`{"dream.decide_min_confidence_link":0.6,"dream.decide_min_confidence_supersedes":null}`, "dream.decide_min_confidence_supersedes = null"},
+		{`null`, "leeres Objekt"},
 		{`{}`, "leeres Objekt"},
 		{`[0.6]`, "kein JSON-Objekt"},
 	} {
@@ -146,7 +149,22 @@ func TestRunDecideAxesScoreAtTheConfiguredGates(t *testing.T) {
 		len(set.Env.WriteGates) != 3 {
 		t.Fatalf("gate stamp %v", set.Env.WriteGates)
 	}
-	if md := Markdown(set); !strings.Contains(md, "`dream.decide_min_confidence_recurrent` 0.95") {
+	if md := Markdown(set); !strings.Contains(md, "`dream.decide_min_confidence_recurrent` 0.95") ||
+		!strings.Contains(md, "nicht bei den Registry-Defaults") {
 		t.Fatalf("markdown does not name the gates:\n%s", md)
+	}
+
+	// The defaults, named with the flag: stamped, and called what they are.
+	named, err := ParseWriteGates(`{"dream.decide_min_confidence_recurrent":0.5}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *named != dream.DefaultWriteGates() {
+		t.Fatalf("fixture: 0.5 must be the registry default of decide_recurrent, gates %+v", *named)
+	}
+	md := Markdown(run(named))
+	if !strings.Contains(md, "`dream.decide_min_confidence_recurrent` 0.5") || !strings.Contains(md, "(die Registry-Defaults, mit -write-gates genannt") ||
+		strings.Contains(md, "nicht bei den Registry-Defaults") {
+		t.Fatalf("markdown of a run at the defaults:\n%s", md)
 	}
 }

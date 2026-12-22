@@ -22,11 +22,32 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GottZ/ctx/internal/store"
 )
+
+// i474Moved is how far the first sync has come: the saved fetch cursor and
+// the issues mapped.
+type i474Moved struct {
+	since  time.Time
+	mapped int
+}
+
+func (e i491Env) i474Moved(t *testing.T) (m i474Moved) {
+	t.Helper()
+	proj, err := store.GetProjectByID(context.Background(), e.pool, e.proj.ID)
+	if err != nil || proj == nil {
+		t.Fatalf("project row: %v", err)
+	}
+	_, m.since, _ = readCursor(proj.SyncCursor)
+	if err := e.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_project_sync_map WHERE project_id = $1::uuid`, e.proj.ID).Scan(&m.mapped); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
 
 // i474Backoff reads the project's backoff state as a status read serves it.
 func (e i491Env) i474Backoff(t *testing.T) (n int, until *time.Time, lastErr string) {
@@ -51,24 +72,36 @@ func i474Catalog(n int) []fakeIssue {
 	return issues
 }
 
+// TestATruncatedRunThatMovesOnGrowsNoBackoff runs a first sync that never
+// fits one run until it is done, and reads after every run that a bound cut
+// whether that run moved on: then the project has no backoff.
+//
+// How many pages a run gets through before its deadline is up to the host.
+// The deadline case therefore holds the run at the apply of its fourth page
+// until the deadline has passed, so a run is cut after three pages; a run
+// too slow for even one of them is judged by the other half of the rule (its
+// backoff grows), and the next run gets twice the time. With one deadline for
+// every host, a loaded one got no page through, and the test took the grown
+// backoff for a fault.
 func TestATruncatedRunThatMovesOnGrowsNoBackoff(t *testing.T) {
+	timeout := 250 * time.Millisecond
+	var held atomic.Bool // the run was held at its fourth page
 	cases := []struct {
 		name  string
 		setup func(m *SyncManager)
 		bound string
 	}{
-		// A first sync that never fits the deadline: each page's apply takes
-		// 300 ms, the deadline is 1 s.
 		{"deadline", func(m *SyncManager) {
-			orig := m.applyIssues
+			orig, pages := m.applyIssues, 0
+			held.Store(false)
 			m.applyIssues = func(ctx context.Context, p store.ProjectRow, is []IssueRemote) (ApplyResult, error) {
-				select {
-				case <-time.After(300 * time.Millisecond):
-				case <-ctx.Done():
+				if pages++; pages > 3 {
+					held.Store(true)
+					<-ctx.Done()
 				}
 				return orig(ctx, p, is)
 			}
-			m.SetRunTimeout(time.Second)
+			m.SetRunTimeout(timeout)
 		}, "project.sync.run_timeout"},
 		// A leg that reads 3 pages per run (the bound of 1000, scaled down).
 		{"page bound", func(m *SyncManager) { m.pageBound = 3 }, "pages in one run"},
@@ -88,29 +121,48 @@ func TestATruncatedRunThatMovesOnGrowsNoBackoff(t *testing.T) {
 					t.Fatalf("stamp reset: %v", err)
 				}
 			}
-			runs := 0
-			for ; runs < 12; runs++ {
+			cutAndMoved, stood := 0, 0
+			for run := 1; ; run++ {
+				before := e.i474Moved(t)
 				m := e.i509Mgr(e.pool)
 				c.setup(m)
 				st, err := e.i509RunOn(m)
 				n, until, lastErr := e.i474Backoff(t)
-				t.Logf("run %d: applied %d err %v | backoff_n %d backoff_until %v", runs+1, st.Applied, err, n, until)
+				after := e.i474Moved(t)
+				moved := after.since.After(before.since) || after.mapped > before.mapped
+				t.Logf("run %d: applied %d, moved on %v, err %v | backoff_n %d backoff_until %v", run, st.Applied, moved, err, n, until)
 				if err == nil {
 					break
 				}
-				if !strings.Contains(lastErr, c.bound) || st.BackoffSet {
-					t.Errorf("run %d: last_error %q, backoff set %v — want the bound named and no backoff", runs+1, lastErr, st.BackoffSet)
+				if !strings.Contains(lastErr, c.bound) {
+					t.Fatalf("run %d: last_error %q, want the bound named", run, lastErr)
 				}
-				if n != 0 || until != nil {
-					t.Errorf("run %d moved the cursor on and left backoff_n %d, backoff_until %v — want 0 and none", runs+1, n, until)
+				if !moved {
+					stood++
+					if n != stood || until == nil || !st.BackoffSet {
+						t.Errorf("run %d got nothing before its bound: backoff_n %d, backoff_until %v, backoff set %v — want the backoff grown to %d", run, n, until, st.BackoffSet, stood)
+					}
+					if c.name != "deadline" {
+						t.Fatalf("run %d met the page bound and did not move on", run)
+					}
+					if held.Load() {
+						t.Fatalf("run %d applied three pages before its deadline and did not move on", run)
+					}
+					if timeout *= 2; timeout > time.Minute {
+						t.Fatalf("no page got through in %s", timeout/2)
+					}
+					continue
+				}
+				cutAndMoved, stood = cutAndMoved+1, 0
+				if n != 0 || until != nil || st.BackoffSet {
+					t.Errorf("run %d moved the cursor on and left backoff_n %d, backoff_until %v, backoff set %v — want 0 and none", run, n, until, st.BackoffSet)
 				}
 			}
-			var mapped int
-			if err := e.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_project_sync_map WHERE project_id = $1::uuid`, e.proj.ID).Scan(&mapped); err != nil {
-				t.Fatal(err)
+			if got := e.i474Moved(t).mapped; got != 14 {
+				t.Errorf("a run without an error left %d of 14 issues mapped", got)
 			}
-			if runs == 12 || mapped != 14 {
-				t.Errorf("after %d runs %d of 14 issues mapped — want the first sync done", runs+1, mapped)
+			if cutAndMoved < 2 {
+				t.Errorf("%d runs were cut and moved on, want at least 2 — the sync fits one run, the test shows nothing", cutAndMoved)
 			}
 		})
 	}

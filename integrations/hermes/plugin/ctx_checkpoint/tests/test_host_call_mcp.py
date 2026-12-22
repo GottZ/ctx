@@ -9,8 +9,8 @@ through Hermes' ``PluginContext.call_mcp(server, tool, args, timeout)``, which b
 with the caller's timeout and cancels the call on Hermes' MCP loop when it runs out.
 
 The first group runs that against Hermes' own code: the memory plugin loader's provider collector
-hands ``register()`` its context, and every call runs through ``tools.mcp_tool_handlers``'
-``_make_tool_handler`` on Hermes' MCP event loop under the entry's ``asyncio.Lock`` — the handler
+hands ``register()`` its context, and every call runs through Hermes' ``_make_tool_handler``
+(``_hermes_mcp_runtime`` names the module) on Hermes' MCP event loop under the entry's ``asyncio.Lock`` — the handler
 the tool registry dispatches to, and the one ``call_mcp`` builds. Only the server session is a
 stand-in: a tiny ctx whose ``call_tool`` can be told to never answer.
 """
@@ -108,59 +108,81 @@ class HangingSession:
         )
 
 
-# This suite reads and resets the MCP loop's state as module globals. Hermes 0.23.6 moved those
-# modules into the package tools/mcp and kept the globals under the same names
-# (tools/mcp/client.py ``_servers``, ``_server_error_counts``, ``_mcp_loop``; tools/mcp/loop.py;
-# tools/mcp/handlers.py), so the suite imports them from there first. Hermes 1.0.0 keeps that state
-# in a per-scope typed store (tools/mcp/{runtime,handlers,models}.py; neither tools/mcp_tool.py nor
-# tools/mcp/loop.py exists), so on such a Hermes every test skips (GottZ/ctx#579); porting the
-# fixture to the typed store is a follow-up. find_spec, not an import: the skip must not depend on
-# import errors of the new package's contents (finding tools.mcp.loop runs only the package's
-# __init__.py, which imports nothing on 0.23.6 and 1.0.0). It assumes Hermes' compat finder is not
-# installed in the test process (it maps tools.mcp_tool on 1.0.0; today no test installs it).
-_OLD_HERMES_MCP = (
-    importlib.util.find_spec("tools.mcp_tool") is not None or importlib.util.find_spec("tools.mcp.loop") is not None
-)
-pytestmark = pytest.mark.skipif(
-    not _OLD_HERMES_MCP,
-    reason="this Hermes keeps the MCP loop's state in a per-scope typed store (v1.0.0, no "
-    "tools/mcp/loop.py); porting the fixture to it is a follow-up (GottZ/ctx#579)",
-)
+def _hermes_mcp_runtime() -> types.SimpleNamespace:
+    """Where the running Hermes keeps its MCP client: the handler factory, the loop's start and stop, whether
+    it runs, and the registries this suite fills (``servers``, ``trust_levels``, ``read_only_hints``) or empties
+    (``breaker``: owner and attribute of each). Three layouts (GottZ/ctx#579): since Hermes 1.0.0 one typed
+    store (``tools/mcp/models.py`` ``MCPRuntimeStore``) behind ``tools/mcp/{handlers,runtime}.py``; in 0.23.6
+    module globals in ``tools/mcp/client.py`` beside ``tools/mcp/loop.py``; before that in
+    ``tools/mcp_tool.py`` beside ``tools/mcp_tool_{handlers,loop}.py``. A Hermes with none of them fails the
+    tests here: the plugin's bounded calls run through this very code."""
+    try:
+        from tools.mcp import handlers, runtime
+        from tools.mcp.models import get_runtime_store
+    except ImportError:
+        pass
+    else:
+        store = get_runtime_store()
+        return types.SimpleNamespace(
+            make_handler=handlers._make_tool_handler,
+            ensure_loop=runtime._ensure_mcp_loop,
+            stop_loop=runtime._stop_mcp_loop,
+            running=lambda: store.loop is not None and store.loop.is_running(),
+            servers=store.servers,
+            trust_levels=store.trust_levels,
+            read_only_hints=store.tool_read_only_hints,
+            breaker=[(store, name) for name in ("error_counts", "breaker_opened_at", "errors_all_application")],
+        )
+    try:
+        from tools.mcp import client, handlers, loop
+    except ImportError:
+        from tools import mcp_tool as client
+        from tools import mcp_tool_handlers as handlers
+        from tools import mcp_tool_loop as loop
+    names = ("_server_error_counts", "_server_breaker_opened_at", "_server_errors_all_application")
+    return types.SimpleNamespace(
+        make_handler=handlers._make_tool_handler,
+        ensure_loop=loop._ensure_mcp_loop,
+        stop_loop=loop._stop_mcp_loop,
+        running=lambda: client._mcp_loop is not None and client._mcp_loop.is_running(),
+        servers=client._servers,
+        trust_levels=client._server_trust_levels,
+        read_only_hints=client._tool_read_only_hints,
+        breaker=[(client, name) for name in names],
+    )
 
 
 @pytest.fixture
 def hermes_mcp(monkeypatch):
     """Hermes' MCP loop with one connected server entry ``ctx`` (the stand-in session), fresh breaker
     state, and the entry's tools in Hermes' tool registry with the handlers Hermes registers."""
-    try:  # Hermes 0.23.6: the same modules in the package tools/mcp
-        from tools.mcp import client as mcp_tool
-        from tools.mcp import handlers as mcp_tool_handlers
-        from tools.mcp import loop as mcp_tool_loop
-    except ImportError:
-        from tools import mcp_tool, mcp_tool_handlers, mcp_tool_loop
-
-    for name in ("_server_error_counts", "_server_breaker_opened_at", "_server_errors_all_application"):
-        monkeypatch.setattr(mcp_tool, name, {})
-    loop_was_running = mcp_tool._mcp_loop is not None and mcp_tool._mcp_loop.is_running()
-    mcp_tool_loop._ensure_mcp_loop()
+    runtime = _hermes_mcp_runtime()
+    for owner, name in runtime.breaker:
+        monkeypatch.setattr(owner, name, {})
+    loop_was_running = runtime.running()
+    runtime.ensure_loop()
     ctx = TinyCtx()
     session = HangingSession(ctx)
     server = types.SimpleNamespace(session=session, _rpc_lock=asyncio.Lock())
-    monkeypatch.setitem(mcp_tool._servers, "ctx", server)
+    monkeypatch.setitem(runtime.servers, "ctx", server)
     from tools.registry import registry
 
     names = []
-    for tool in TOOLS:  # as Hermes registers an entry's tools (tools/mcp_tool_registration.py)
+    for tool in TOOLS:  # as Hermes registers an entry's tools
         name = mcp_tool_name("ctx", tool)
-        handler = mcp_tool_handlers._make_tool_handler("ctx", tool, ENTRY_TOOL_TIMEOUT_S, native_images=True)
+        handler = runtime.make_handler("ctx", tool, ENTRY_TOOL_TIMEOUT_S, native_images=True)
         schema = {"name": name, "description": f"ctx {tool}", "parameters": {"type": "object", "properties": {}}}
         registry.register(name=name, toolset="mcp-ctx", schema=schema, handler=handler)
         names.append(name)
-    yield types.SimpleNamespace(server=server, session=session, ctx=ctx)
+    # The first call of a process loads what Hermes' client needs (Hermes 1.0: 1.6 to 2.3 s on a busy host,
+    # measured), more than the checkpoint's calls have here: spend that before the test.
+    registry.dispatch(mcp_tool_name("ctx", "search"), {"query": "warm-up"})
+    ctx.calls.clear()
+    yield types.SimpleNamespace(server=server, session=session, ctx=ctx, runtime=runtime)
     for name in names:
         registry.deregister(name)
     if not loop_was_running:
-        mcp_tool_loop._stop_mcp_loop()  # cancels a call still hanging
+        runtime.stop_loop()  # cancels a call still hanging
 
 
 def _write_config(home: Path, *, granted: bool) -> None:
@@ -496,24 +518,23 @@ def test_the_largest_head_and_manifest_reads_stay_under_hermes_plugin_cap():
 # -- A6 (#289): an entry that needs an approval for its writes -----------------------------------
 
 
-def _untrusted(monkeypatch, consent) -> list[str]:
-    """The entry ``ctx`` as ``trust: untrusted``: Hermes asks the user before every call of a tool
-    that is not read-only (ctx marks search, get and query read-only, store not), in the call's
-    handler, before the call's own timeout starts (tools/mcp_tool_handlers.py ``_trust_gate_check``).
-    ``consent`` stands in for the user's answer; returns the tools Hermes asked about."""
-    try:  # Hermes 0.23.6: approval/prompt.py and tools/mcp/client.py
+def _untrusted(monkeypatch, runtime, consent) -> list[str]:
+    """The entry ``ctx`` as ``trust: untrusted``: Hermes asks the user in the call's handler, before the
+    call's own timeout starts (``_trust_gate_check``) — up to 0.23.6 before every call of a tool that is
+    not read-only (ctx marks search, get and query read-only, store not), since 1.0.0 before every call.
+    ``consent(tool)`` stands in for the user's answer; returns the tools Hermes asked about."""
+    try:  # since Hermes 0.23.6: approval/prompt.py
         from approval import prompt as approval_prompt
-        from tools.mcp import client as mcp_tool
     except ImportError:
-        from tools import approval_prompt, mcp_tool
+        from tools import approval_prompt
 
-    monkeypatch.setitem(mcp_tool._server_trust_levels, "ctx", "untrusted")
-    monkeypatch.setitem(mcp_tool._tool_read_only_hints, "ctx", {"search": True, "get": True, "query": True})
+    monkeypatch.setitem(runtime.trust_levels, "ctx", "untrusted")
+    monkeypatch.setitem(runtime.read_only_hints, "ctx", {"search": True, "get": True, "query": True})
     asked: list[str] = []
 
     def ask(message, description, **kwargs):
         asked.append(message.split("'")[1])  # "MCP tool '<tool>' on UNTRUSTED server ..."
-        return consent()
+        return consent(asked[-1])
 
     monkeypatch.setattr(approval_prompt, "request_elicitation_consent", ask)
     return asked
@@ -525,14 +546,16 @@ def test_with_the_grant_a_checkpoint_whose_writes_are_approved_in_time_completes
     """Today's success case on an entry that needs approval: each store is approved within the
     checkpoint's bound, and the checkpoint completes. Refusing the host path (or the checkpoint) for
     such an entry would lose it, so the plugin does not; the README says what a late approval does."""
-    asked = _untrusted(monkeypatch, lambda: (time.sleep(0.2), "accept")[1])
+    asked = _untrusted(monkeypatch, hermes_mcp.runtime, lambda tool: (time.sleep(0.2), "accept")[1])
     _write_config(_isolated_hermes_home, granted=True)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
 
     receipt = provider.on_pre_compress(_turns("approved"), require_checkpoint=True)
 
     assert "ctx checkpoint head:" in receipt
-    assert asked == ["store", "store", "store"]  # the part, the manifest and the head; no read asks
+    sent = [tool for tool, _args in hermes_mcp.ctx.calls]
+    assert sent.count("store") == 3  # the part, the manifest and the head
+    assert asked in (["store"] * 3, sent), "Hermes asks before the stores, or since 1.0.0 before every call"
     assert len(hermes_mcp.ctx.heads()) == 1
 
 
@@ -544,13 +567,13 @@ def test_with_the_grant_a_store_approved_after_the_checkpoint_gave_up_still_reac
     given afterwards still sends that store — the grant cannot end a call that has not started —
     and ctx stores it: the write the checkpoint gave up on keeps its slot, and a retry meets it."""
     answer = threading.Event()
-    asked = _untrusted(monkeypatch, lambda: (answer.wait(30), "accept")[1])
+    asked = _untrusted(monkeypatch, hermes_mcp.runtime, lambda tool: (tool != "store" or answer.wait(30)) and "accept")
     _write_config(_isolated_hermes_home, granted=True)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
 
     with pytest.raises(CtxCheckpointError, match=r"\[timeout\]"):
         provider.on_pre_compress(_turns("late"), require_checkpoint=True)
-    assert asked == ["store"] and not hermes_mcp.server._rpc_lock.locked()
+    assert asked[-1] == "store" and asked.count("store") == 1 and not hermes_mcp.server._rpc_lock.locked()
     stores = [args for tool, args in hermes_mcp.ctx.calls if tool == "store"]
     assert stores == []
 
@@ -611,11 +634,15 @@ def _recall_provider(hermes_mcp, home: Path, *, granted: bool):
 
 @pytest.mark.parametrize("granted", [False, True], ids=["dispatch", "call_mcp"])
 def test_an_abandoned_second_recall_query_holds_the_entry_only_without_the_grant(
-    hermes_mcp, _isolated_hermes_home, granted
+    hermes_mcp, _isolated_hermes_home, monkeypatch, granted
 ):
     """Through Hermes' dispatch the abandoned second query keeps the entry's RPC lock (the next recall
     would wait behind it until the tool timeout), so the provider keeps that query off for the entry;
     through call_mcp Hermes cancels it at its timeout and the entry is free at once."""
+    # Without the grant the second query follows only a first one of at most 1 s, which has a test of its own
+    # (memory/tests/test_session_digest_recall.py): how fast this host is must not decide here.
+    engine = sys.modules[f"{_SPEC.name}.memory.provider"]
+    monkeypatch.setattr(engine, "SESSION_DIGEST_RECALL_FAST_MAIN_S", engine.HOST_PREFETCH_WAIT_S)
     provider, entry = _recall_provider(hermes_mcp, _isolated_hermes_home, granted=granted)
     context = provider.prefetch("when does the queue drain?")
     assert hermes_mcp.session.hung == 1

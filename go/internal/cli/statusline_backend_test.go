@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // #265: the statusline shows the block count whenever the stats call returned
@@ -165,11 +167,8 @@ func TestStatuslineEmptyStoreShowsZero(t *testing.T) {
 // (red indicator, no count) — the timeout state does not swallow it.
 func TestStatuslineUnreachableServerIsOffline(t *testing.T) {
 	isolateStatuslineDirs(t)
-	srv := httptest.NewServer(http.NotFoundHandler())
-	url := srv.URL
-	srv.Close()
 
-	out := runStatusline(t, url, statusKeyA)
+	out := runStatusline(t, testrefused.URL(t), statusKeyA)
 	if !strings.Contains(out, glyphOffline) {
 		t.Errorf("an unreachable server is not shown as offline: %q", statusANSI.ReplaceAllString(out, ""))
 	}

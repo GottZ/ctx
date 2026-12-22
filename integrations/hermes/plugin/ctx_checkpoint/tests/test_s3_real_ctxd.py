@@ -929,6 +929,31 @@ def test_group_capture_writes_only_its_write_scope_and_follows_the_write_budget(
     _note("chain", {"writes": len(answers), "receipt": str(receipt)[:200]})
 
 
+def test_a_profile_connection_that_reads_a_groups_scope_keeps_a_chain_of_its_own(world, host, monkeypatch, tmp_path):
+    """A group writes the chain of a session; an operator whose key also reads the group's scope goes on with
+    that session on the profile's connection (GottZ/ctx#600). ctx's search shows the operator both heads:
+    the operator's chain starts without the group's manifest and then continues itself."""
+    scopes, owner = world["scopes"], world["owner"]
+    _settings(world["homes"]["members"], "    restricted_allow: [recall, capture]\n")
+    monkeypatch.setattr(_PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    group = _member_provider(world, _member_fields(world, capture=True))
+    group.on_pre_compress(_messages(tag="grp"), require_checkpoint=True)
+    data = {"label": "s3-operator", "home_scope": scopes["main"], "allowed_scopes": [scopes["membersA"]]}
+    made = must(manage(owner, {"action": "api-key-create", "data": data}), "operator key")
+    host.secrets.set_base({"CTX_BASE_URL": URL, "CTX_KEY": str(made["api_key"])})
+    operator = Provider(config={"transport": "rest", "memory": True})
+    operator.initialize("s3-session", hermes_home=str(tmp_path), platform="cli", agent_context="primary")
+    assert operator._active and operator._group is None and operator._home_scope == scopes["main"]
+    chain = []
+    for tag in ("one", "two"):
+        operator.on_pre_compress(_messages(tag=tag), require_checkpoint=True)
+        chain.append(operator._last_chain_receipt)
+    rows = operator._client.search(cp.head_title_for("s3-session"), tags=["checkpoint-head"], types=["checkpoint"])
+    assert {row["scope"] for row in rows["results"]} == {scopes["main"], scopes["membersA"]}, "guard: both are found"
+    assert chain[0].parent_manifest_id is None and chain[1].parent_manifest_id == chain[0].manifest_id
+    assert chain[1].head_id == chain[0].head_id and chain[1].lookup == "server"
+
+
 def test_group_without_fields_in_a_restricted_profile_sends_nothing(world, host):
     with proxy() as fwd:
         host.secrets.set_base({"CTX_BASE_URL": fwd.url, "CTX_KEY_111_MEMBERS": world["keys"]["members"]})
@@ -1077,6 +1102,13 @@ def _pending(home: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
+def _note_of(home: Path, label: str) -> dict[str, Any]:
+    """The one note of a run of *home* that sent its set and wrote no ``.env`` line."""
+    [note] = _pending(home).values()
+    assert note["label"] == label
+    return note
+
+
 def _provision_via(host, monkeypatch, url: str) -> None:
     """``provision`` of this thread reads the ctx URL *url* (the profile's CTX_BASE_URL)."""
     host.secrets.set_base({"CTX_BASE_URL": url})
@@ -1185,15 +1217,15 @@ def _stopped_by_a_lost_answer(world, monkeypatch, host, name: str) -> tuple[Path
     _provision_via(host, monkeypatch, URL)
     assert rc == 1 and "no clear answer from ctx" in out, out
     assert dropped and dropped[0][0] == 200, f"ctx committed the set: {dropped}"
-    note = _pending(home).get(label) or {}
-    assert set(note) == {"sent", "group", "request"}, f"a run whose answer was lost notes no key id: {note}"
+    note = _note_of(home, label)
+    assert "id" not in note and note["request"], f"a run whose answer was lost notes no key id: {note}"
     [orphan] = _label_keys(world, label)
     return home, label, orphan
 
 
 def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctx_s_audit_trail(world, provisioning, monkeypatch):
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "lost")
-    note = _pending(home)[label]
+    note = _note_of(home, label)
     made_by = cli._made_by_request(URL, world["owner"], orphan["id"])
     _note("request_id_against_the_note", {"audit_request_id": made_by, "note_request": note["request"]})
     assert made_by == note["request"], "ctx keeps the set's X-Request-ID in the key's create row"
@@ -1219,7 +1251,8 @@ def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctx_s_audit_trai
 def test_a_note_whose_request_made_no_key_explains_none_and_it_is_replaced_by_hand(world, provisioning, monkeypatch):
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "stale")
     pending = _pending(home)
-    pending[label]["request"] = "0" * 32  # another request than the one that made the key
+    for note in pending.values():
+        note["request"] = "0" * 32  # another request than the one that made the key
     (home / "ctx_state" / cli.PENDING_FILE).write_text(json.dumps(pending), encoding="utf-8")
     with proxy() as fwd:
         _provision_via(provisioning, monkeypatch, fwd.url)
@@ -1254,7 +1287,7 @@ def test_a_run_whose_env_line_failed_is_repeated_by_the_key_id_it_noted(world, p
     rc, out = _provision(home, SERVER_A, "idnote", "idnote")
     assert rc == 1 and "could not be written" in out, out
     [orphan] = _label_keys(world, label)
-    assert _pending(home)[label].get("id") == orphan["id"]
+    assert _note_of(home, label).get("id") == orphan["id"]
     rc, out = _provision(home, SERVER_A, "idnote", "idnote")
     assert rc == 0 and f"key {orphan['id']} of a run that stopped before its .env line: deactivated" in out, out
     [active] = _label_keys(world, label)

@@ -70,7 +70,11 @@ func holdBuilds(t *testing.T, pool *pgxpool.Pool) func() {
 }
 
 // buildingPID waits until a backend runs CREATE INDEX CONCURRENTLY of name
-// and waits (the held build) and returns its pid.
+// and is held (holdBuilds), and returns its pid. The held build waits for the
+// virtual transaction of the holder, which it does only after it committed
+// the index to the catalog as INVALID: from here on every session sees that
+// index and its oid. Any other wait of the statement (a read, a lock of the
+// buffer pool) can be from before that commit.
 func buildingPID(t *testing.T, pool *pgxpool.Pool, name string) int32 {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
@@ -80,7 +84,7 @@ func buildingPID(t *testing.T, pool *pgxpool.Pool, name string) int32 {
 			`SELECT pid FROM pg_stat_activity
 			 WHERE datname = current_database() AND pid <> pg_backend_pid()
 			   AND query LIKE 'CREATE INDEX CONCURRENTLY%' AND query LIKE '%' || $1 || '%'
-			   AND wait_event_type IS NOT NULL AND state = 'active'
+			   AND wait_event_type = 'Lock' AND wait_event = 'virtualxid' AND state = 'active'
 			 LIMIT 1`, name).Scan(&pid)
 		if err == nil {
 			return pid

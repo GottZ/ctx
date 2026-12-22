@@ -7,7 +7,16 @@
 // without a DOM.
 
 import { toApiError } from './api'
-import type { BackendListItem, BackendSpec, BackendView, ModelSpec, SecretMeta, SettingView } from './api/types'
+import type {
+  BackendListItem,
+  BackendSpec,
+  BackendTestResult,
+  BackendView,
+  BackendWindowReport,
+  ModelSpec,
+  SecretMeta,
+  SettingView,
+} from './api/types'
 
 export interface BackendFieldError {
   field: string
@@ -23,6 +32,55 @@ export function fieldErrors(err: unknown): BackendFieldError[] {
     (x): x is BackendFieldError =>
       typeof x === 'object' && x !== null && typeof (x as { field?: unknown }).field === 'string',
   )
+}
+
+/** True for the 400 a write or a probe answers when a ctx model key would
+ *  travel to a plain http:// base_url without confirm_plaintext_credential
+ *  (B24). The dialog holds only the secret's name, so the server says it; its
+ *  text names the field. */
+export function asksPlaintextConfirm(err: unknown): boolean {
+  const e = toApiError(err)
+  return e.status === 400 && e.message.includes('confirm_plaintext_credential')
+}
+
+/** One line of a test verdict. */
+export interface TestFinding {
+  text: string
+  bad: boolean
+}
+
+/**
+ * The findings of a backend test, in the order they are read: the probe's
+ * checks, then per model what the server answered to a real request, then the
+ * chat model's window. A model's request is in `checks` too (the older answer
+ * shape, `model_<name>`) and is not listed twice.
+ */
+export function testFindings(t: BackendTestResult, providerClass: string): TestFinding[] {
+  const models = t.models ?? []
+  const named = new Set(models.map((m) => `model_${m.model}`))
+  const out: TestFinding[] = Object.entries(t.checks)
+    .filter(([k]) => !named.has(k))
+    .map(([k, v]) => ({ text: `${k}: ${v}`, bad: v.startsWith('error') }))
+  for (const m of models) {
+    let text = `${m.kind} ${m.model}`
+    if (m.replaces?.length) text += ` (extra_body, not ${m.replaces.join(', ')})`
+    text += `: ${m.served === false ? 'not served' : m.check}`
+    if (m.served === false && m.served_models?.length) text += ` — it serves ${m.served_models.join(', ')}`
+    out.push({ text, bad: m.check !== 'ok' })
+  }
+  if (t.window) out.push(windowFinding(t.window, providerClass))
+  return out
+}
+
+// A chat row without a window answers no question (promptguard, E10); an
+// openrouter row resolves its own per request, and the pool's fallback plans
+// every row without one.
+function windowFinding(w: BackendWindowReport, providerClass: string): TestFinding {
+  const reported = w.tokens > 0 ? `, its server runs ${w.tokens}` : ''
+  if (w.declared > 0) return { text: `window: ${w.declared}${reported}`, bad: false }
+  if (providerClass === 'openrouter') return { text: 'window: per request', bad: false }
+  if (w.fallback > 0) return { text: `window: ${w.fallback} (pool fallback)${reported}`, bad: false }
+  return { text: `window: none declared${reported} — every question ends in "synthesis failed"`, bad: true }
 }
 
 // Trust levels, most→least trusted, with the user's semantics (design §3.5).

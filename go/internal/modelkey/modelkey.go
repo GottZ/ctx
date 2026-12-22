@@ -34,6 +34,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
@@ -148,6 +149,16 @@ func Parse(raw string) (Key, error) {
 		return Key{}, ErrShape
 	}
 	return newKey(raw), nil
+}
+
+// PlainHTTP reports whether baseURL is an http:// URL (url.Parse lowercases
+// the scheme): a key sent to it travels unencrypted. A backend row's base_url
+// is http or https (its validation), so every other row is TLS. ctxd asks it
+// before it stores or sends a key (handler, B24), ctx init before it asks the
+// operator's confirm for one.
+func PlainHTTP(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && u.Scheme == "http"
 }
 
 // HasPrefix reports whether raw claims to be a model key: the prefix after

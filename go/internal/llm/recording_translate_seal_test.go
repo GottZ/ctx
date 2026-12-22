@@ -19,6 +19,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // sealLogBuffer captures the process's log lines for the test's duration.
@@ -67,9 +68,6 @@ func TestRecordingTranslateSealsBackendAnswers(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
-	gone := httptest.NewServer(http.NotFoundHandler())
-	goneURL := gone.URL
-	gone.Close()
 	row := func(name, host string, priority int) backends.Backend {
 		r := recordingRow(name, backends.TrustFull, backends.LocalityLocal, 32768)
 		r.Host, r.Priority = host, priority
@@ -77,7 +75,7 @@ func TestRecordingTranslateSealsBackendAnswers(t *testing.T) {
 	}
 	pool := backends.NewPool(nil, nil)
 	pool.SeedSnapshotForTest([]backends.Backend{
-		row("gone", goneURL, 40),
+		row("gone", testrefused.URL(t), 40),
 		row("busy", echo(0, http.StatusServiceUnavailable), 30),
 		row("fault", echo(1, http.StatusInternalServerError), 20),
 		row("after", echo(2, http.StatusOK), 10),

@@ -35,7 +35,7 @@ def test_reported_limit_over_100_never_raises_the_window():
 
 # -- S2: the window below a reported limit -----------------------------------------------------
 
-# The window without a reported limit, as 0.19.1 computes it (``ChainWriter._window_writes``).
+# The window without a reported limit, as 0.19.1 computes it.
 _TODAY = {max_parts: max(1, min(max_parts, cp.MAX_PARTS_CEILING)) + 2 for max_parts in (1, 3, 10, 80, 95, 96, 500)}
 
 
@@ -84,12 +84,12 @@ def test_a_limit_that_is_absent_unlimited_or_not_an_int_leaves_todays_window(rep
 
 def test_the_writer_plans_its_runs_with_the_reported_limit():
     writer = cp.ChainWriter(client=None, rate_limit_write=40)
-    assert writer._window_writes() == 37
     run = writer.new_run(started=0.0, deadline=20.0, budget_s=20.0, planned_writes=82)
     assert run.window_writes == 37
     assert run.planned_windows == 3
-    assert cp.ChainWriter(client=None)._window_writes() == cp.DEFAULT_MAX_PARTS + 2
-    assert cp.ChainWriter(client=None, rate_limit_write=0)._window_writes() == cp.DEFAULT_MAX_PARTS + 2
+    for writer in (cp.ChainWriter(client=None), cp.ChainWriter(client=None, rate_limit_write=0)):
+        run = writer.new_run(started=0.0, deadline=20.0, budget_s=20.0, planned_writes=82)
+        assert run.window_writes == cp.DEFAULT_MAX_PARTS + 2
 
 
 # -- S2: the real chain write path (provider → ChainWriter → server entry) ----------------------
