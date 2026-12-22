@@ -24,8 +24,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -266,10 +269,12 @@ func TestV1RecordingFollowUps(t *testing.T) {
 
 // TestV1RecordedRequestsAtShutdown: a recording consumer's requests that run
 // when the daemon is told to stop — one at its backend, one whose row is
-// still being written — end inside the daemon's shutdown sequence with the
-// shutdown's 503, and both rows hold the request and that answer: nothing
-// stays open, nothing is lost (issue #574, not checked in #573). The signal
-// itself is main's NotifyContext; here its context ends.
+// still being written, two whose body is still arriving (on the chat route and
+// on an unknown path) — end inside the daemon's shutdown sequence with the
+// shutdown's 503 (the unknown path with its 404), and every row holds what
+// came of the request and that answer: nothing stays open, nothing is lost
+// (issue #574, not checked in #573). The signal itself is main's
+// NotifyContext; here its context ends.
 func TestV1RecordedRequestsAtShutdown(t *testing.T) {
 	ctx := context.Background()
 	w := newRecViewWorld(t, localFullTrust)
@@ -318,14 +323,44 @@ func TestV1RecordedRequestsAtShutdown(t *testing.T) {
 	}
 	second := send(atHold)
 	reached("the second request's row does not wait", func() bool { return recordingLocks(t, f) > 0 })
+	onItsWay, nowhere := `{"model":"part of a chat`, `part of a body for nobody`
+	stalled := func(path, part string) <-chan v1Answer {
+		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), srv.Client().Transport.(*http.Transport).TLSClientConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_, _ = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer %s\r\nContent-Length: 4096\r\n\r\n%s", path, w.recKey, part)
+		done := make(chan v1Answer, 1)
+		go func() {
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				done <- v1Answer{body: []byte(err.Error())}
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, _ := io.ReadAll(resp.Body)
+			done <- v1Answer{status: resp.StatusCode, header: resp.Header, body: b}
+		}()
+		return done
+	}
+	third, fourth := stalled("/v1/chat/completions", onItsWay), stalled("/v1/nowhere", nowhere)
+	reached("the requests with a stalled body did not arrive", func() bool { return v1InFlight(w.recID) == 4 })
 
 	f.stop()
 	time.AfterFunc(300*time.Millisecond, func() { _ = tx.Commit(ctx) }) // the database answers again while the daemon drains
 	shutdownSequence(srv.Config, noWait{}, f.pool, func() {}, func() {}, func() {})
-	for body, done := range map[string]<-chan v1Answer{atBackend: first, atHold: second} {
+	if n := v1InFlight(w.recID); n != 0 {
+		t.Errorf("%d requests still run after the shutdown sequence", n)
+	}
+	for body, done := range map[string]<-chan v1Answer{atBackend: first, atHold: second, onItsWay: third, nowhere: fourth} {
 		a := <-done
-		if a.status != http.StatusServiceUnavailable || v1RecCode(a) != oai.CodeInternalError {
-			t.Errorf("client %d %q (%.120s) — want the shutdown's 503 internal_error", a.status, v1RecCode(a), a.body)
+		status, code := http.StatusServiceUnavailable, oai.CodeInternalError
+		if body == nowhere {
+			status, code = http.StatusNotFound, oai.CodeNotFound
+		}
+		if a.status != status || v1RecCode(a) != code {
+			t.Errorf("client %d %q (%.120s) — want %d %q", a.status, v1RecCode(a), a.body, status, code)
 		}
 		found := false
 		for _, r := range v1RecRows(t, f, w.recID) {
@@ -333,14 +368,24 @@ func TestV1RecordedRequestsAtShutdown(t *testing.T) {
 				continue
 			}
 			found = true
-			if r.state != llmlog.RecordingDone || deref16(r.status) != a.status || derefS(r.code) != oai.CodeInternalError || !bytes.Equal(r.response, a.body) {
-				t.Errorf("row %q status %d code %q, the client's answer %v — want done 503 internal_error with it", r.state, deref16(r.status), derefS(r.code), bytes.Equal(r.response, a.body))
+			if r.state != llmlog.RecordingDone || deref16(r.status) != a.status || body != nowhere && derefS(r.code) != code || !bytes.Equal(r.response, a.body) {
+				t.Errorf("row %q status %d code %q, the client's answer %v — want done %d %q with it", r.state, deref16(r.status), derefS(r.code), bytes.Equal(r.response, a.body), status, code)
 			}
 		}
 		if !found {
 			t.Errorf("no row holds the request %.60s", body)
 		}
 	}
+}
+
+// v1InFlight is how many of the consumer's requests this process still runs.
+func v1InFlight(consumer string) int64 {
+	for _, c := range oai.RecordingStats().Consumers {
+		if c.ConsumerID == consumer {
+			return c.InFlight
+		}
+	}
+	return 0
 }
 
 // recordingLocks counts the statements that wait for the recordings table.

@@ -1,6 +1,7 @@
 package oai_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -521,34 +522,93 @@ func TestRecordingKeepsABodyNobodyRead(t *testing.T) {
 			t.Errorf("the account holds %d bytes more after the request", after-held)
 		}
 	})
-	t.Run("waits_for_room", func(t *testing.T) {
+	t.Run("waits_for_its_turn", func(t *testing.T) {
 		store := newRecStore(nil)
-		release := oai.FillUnreadAccount(maxBody)
+		ca := knownConsumer(t, maxBody)
+		release := oai.FillUnreadTurns(ca.ConsumerID, unreadTurns(maxBody))
 		w := httptest.NewRecorder()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			req := httptest.NewRequest(http.MethodPost, "/v1/nowhere", strings.NewReader(fill(2<<20)))
-			unreadStage(store, recordingConsumer(true), maxBody, time.Minute).ServeHTTP(w, req)
+			unreadStage(store, ca, maxBody, time.Minute).ServeHTTP(w, req)
 		}()
 		waited := waitFor(5*time.Second, func() bool { return oai.RecordingStats().WaitingStatements == 1 })
 		release()
 		<-done
 		if r := store.only(t); !waited || len(r.body) != 2<<20 || !r.req.Complete {
-			t.Errorf("waited %v, row %d bytes complete %v — want the whole body once the account had room", waited, len(r.body), r.req.Complete)
+			t.Errorf("waited %v, row %d bytes complete %v — want the whole body once the consumer's others had ended", waited, len(r.body), r.req.Complete)
+		}
+	})
+	// The holds of other requests fill the recording's account: the row of a
+	// body that was read does not wait for them.
+	t.Run("beside_a_full_recording_account", func(t *testing.T) {
+		s := chatSettings()
+		s.MaxRequestBytes = maxBody
+		defer oai.FillRecordingAccount(oai.RecordingAccountLimit(s))()
+		defer oai.SetRecordStatementLimit(time.Second)()
+		store := newRecStore(nil)
+		req := httptest.NewRequest(http.MethodPost, "/v1/nowhere", strings.NewReader(fill(2<<20)))
+		unreadStage(store, recordingConsumer(true), maxBody, time.Second).ServeHTTP(httptest.NewRecorder(), req)
+		if n := len(store.rows); n != 1 || len(store.only(t).body) != 2<<20 {
+			t.Errorf("%d rows — want one with the whole body", n)
+		}
+	})
+	// The bodies of other consumers hold all the account but room: nothing
+	// waits for them. A body takes what leaves as much free, the next one
+	// still finds room, and what is cut says so.
+	t.Run("does_not_wait_for_other_consumers", func(t *testing.T) {
+		const room = 1 << 20
+		defer oai.FillUnreadAccount(2*unreadTurns(maxBody) - room)()
+		held := oai.RecordingHeld()
+		for _, tc := range []struct {
+			name           string
+			n, atLeast, to int
+		}{{"small", 700, 700, 700}, {"large", 2 << 20, room / 4, room / 2}} {
+			store := newRecStore(nil)
+			ca := recordingConsumer(true)
+			ca.ConsumerID = uuid.NewString()
+			req := httptest.NewRequest(http.MethodPost, "/v1/nowhere", strings.NewReader(fill(tc.n)))
+			start := time.Now()
+			unreadStage(store, ca, maxBody, time.Minute).ServeHTTP(httptest.NewRecorder(), req)
+			r := store.only(t)
+			if took := time.Since(start); took > 30*time.Second || len(r.body) < tc.atLeast || len(r.body) > tc.to ||
+				string(r.body) != fill(tc.n)[:len(r.body)] || r.req.Complete != (len(r.body) == tc.n) || r.req.Declared != int64(tc.n) {
+				t.Errorf("%s: %d of %d bytes, complete %v, after %v — want %d to %d at once, complete only when whole", tc.name, len(r.body), tc.n, r.req.Complete, took, tc.atLeast, tc.to)
+			}
+			if after := oai.RecordingHeld(); after != held {
+				t.Errorf("%s: the account holds %d bytes more after the request", tc.name, after-held)
+			}
 		}
 	})
 }
 
-// TestRecordingUnreadBodiesWaitForEachOther: bodies nobody read that arrive
-// together are read one after the other when together they are larger than one
-// at the cap — each whole up to the cap, none cut because the others hold what
-// it needs (issue #574, point 11).
+// knownConsumer is a recording consumer under an id of its own that has sent
+// a request before.
+func knownConsumer(t *testing.T, maxBody int64) *auth.ConsumerAuth {
+	t.Helper()
+	ca := recordingConsumer(true)
+	ca.ConsumerID = uuid.NewString()
+	unreadStage(newRecStore(nil), ca, maxBody, time.Minute).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/nowhere", nil))
+	return ca
+}
+
+// unreadTurns is how much one consumer's bodies read for their row alone may
+// be together at maxBody.
+func unreadTurns(maxBody int64) int64 {
+	return oai.UnreadAccountLimit(oai.Settings{MaxRequestBytes: maxBody}) / 2
+}
+
+// TestRecordingUnreadBodiesWaitForEachOther: bodies of one consumer that
+// nobody read and that arrive together wait for each other when together they
+// are more than its part of the account — here there is room for one at a time
+// — each whole up to the cap, none cut because the others hold what it needs
+// (issue #574, point 11).
 func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 	const maxBody, n = 2 << 20, 12
 	store := newRecStore(nil)
-	ca := recordingConsumer(true)
-	ca.ConsumerID = uuid.NewString()
+	ca := knownConsumer(t, maxBody)
+	defer oai.FillUnreadTurns(ca.ConsumerID, unreadTurns(maxBody)-maxBody)()
 	srv := serveHTTP(t, unreadStage(store, ca, maxBody, time.Minute))
 	body := strings.Repeat("x", maxBody+1)
 	held := oai.RecordingHeld()
@@ -568,7 +628,7 @@ func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if !waitFor(time.Minute, func() bool { c := statsOf(ca.ConsumerID); return c.InFlight == 0 && c.Admitted == n }) {
+	if !waitFor(time.Minute, func() bool { c := statsOf(ca.ConsumerID); return c.InFlight == 0 && c.Admitted == n+1 }) {
 		t.Fatalf("counts %+v, want %d requests ended", statsOf(ca.ConsumerID), n)
 	}
 	store.mu.Lock()
@@ -584,16 +644,16 @@ func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 }
 
 // TestRecordingStalledBodyHoldsUpNoOtherRequest: clients that stop in the
-// middle of a body nobody asked for keep the room of such bodies until the
-// server's read timeout, never the room another request's hold needs: a
-// recorded chat is held and answered beside them (issue #574, point 11).
+// middle of a body nobody asked for keep what they sent until their wait ends,
+// never the room another request's hold needs: a recorded chat is held and
+// answered beside them (issue #574, point 11).
 func TestRecordingStalledBodyHoldsUpNoOtherRequest(t *testing.T) {
 	const maxBody = 8 << 20
 	stalled := newRecStore(nil)
 	ca := recordingConsumer(true)
 	ca.ConsumerID = uuid.NewString()
 	srv := serveHTTP(t, unreadStage(stalled, ca, maxBody, time.Hour))
-	part := strings.Repeat("x", 7<<20)
+	part, held := strings.Repeat("x", 7<<20), oai.RecordingHeld()
 	for range 5 {
 		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
 		if err != nil {
@@ -604,9 +664,12 @@ func TestRecordingStalledBodyHoldsUpNoOtherRequest(t *testing.T) {
 			_, _ = fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", maxBody+1, part)
 		}()
 	}
-	// One is being read and four wait for its room.
-	if !waitFor(time.Minute, func() bool { return oai.RecordingStats().WaitingStatements == 4 }) {
-		t.Fatalf("%d bodies wait, want 4 behind the one that stalled", oai.RecordingStats().WaitingStatements)
+	// Two fill the consumer's half of the account, three wait for their turn.
+	full := func() bool {
+		return oai.RecordingStats().WaitingStatements == 3 && oai.RecordingHeld()-held == 2*maxBody
+	}
+	if !waitFor(time.Minute, full) {
+		t.Fatalf("%d bodies wait, %d bytes held — want 3 behind the two that stalled", oai.RecordingStats().WaitingStatements, oai.RecordingHeld()-held)
 	}
 	u := newUpstream(t, recChatAnswer)
 	store := newRecStore(nil)
@@ -617,8 +680,187 @@ func TestRecordingStalledBodyHoldsUpNoOtherRequest(t *testing.T) {
 	if r := store.only(t); a.status != http.StatusOK || r.out.Status != http.StatusOK {
 		t.Errorf("a recorded chat beside stalled bodies: %d after %v, row %d — want 200 in both", a.status, time.Since(start), r.out.Status)
 	}
-	if got := oai.RecordingStats().WaitingStatements; got != 4 {
-		t.Errorf("%d bodies wait after the chat, want the same 4 (the test does not hold what it set up)", got)
+	if !waitFor(time.Minute, full) {
+		t.Error("the stalled bodies ended during the chat (the test does not hold what it set up)")
+	}
+}
+
+// twoConsumers mounts the recording stage before a handler that refuses with
+// 413 without looking at the body, for a consumer per request: the one the
+// request's X-Consumer header names.
+func twoConsumers(t *testing.T, store *recStore, maxBody int64, wait time.Duration, consumers map[string]*auth.ConsumerAuth) *httptest.Server {
+	t.Helper()
+	s := chatSettings()
+	s.MaxRequestBytes = maxBody
+	stage := oai.NewRecordingStage(store,
+		func(ctx context.Context) *auth.ConsumerAuth {
+			ca, _ := ctx.Value(consumerKey{}).(*auth.ConsumerAuth)
+			return ca
+		},
+		func() oai.Settings { return s }, func() time.Duration { return wait })
+	h := stage.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { oai.RefuseRequestTooLarge(w, r, maxBody) }))
+	return serveHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), consumerKey{}, consumers[r.Header.Get("X-Consumer")])))
+	}))
+}
+
+// stalledRequest sends the head of a request with n declared bytes and part
+// of its body, and nothing more: the client stalls with the connection open
+// until t ends.
+func stalledRequest(t *testing.T, srv *httptest.Server, path, consumer string, n int, part string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nX-Consumer: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", path, consumer, n, part); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// TestRecordingStalledBodyHoldsUpNoOtherConsumer: a client that stalls in a
+// body past the cap holds up no other consumer. Another recording consumer's
+// refusal — of a small body, of one at the cap — goes out while it stalls, its
+// row with the whole body, also when the stalled ones hold all their consumer
+// may; so does another small one of the same consumer beside one that stalls
+// (issue #574, point 11; the check of PR #813 measured 20 s for the first).
+func TestRecordingStalledBodyHoldsUpNoOtherConsumer(t *testing.T) {
+	const maxBody = 8 << 20
+	store := newRecStore(nil)
+	a, b := recordingConsumer(true), recordingConsumer(true)
+	a.ConsumerID, b.ConsumerID = uuid.NewString(), uuid.NewString()
+	srv := twoConsumers(t, store, maxBody, 20*time.Second, map[string]*auth.ConsumerAuth{"a": a, "b": b})
+	held := oai.RecordingHeld()
+	for _, tc := range []struct {
+		name, consumer string
+		body           string
+		stalled        int64 // requests of a that stall beside it
+	}{
+		{"another_consumer", "b", "twenty bytes of body", 1},
+		{"another_consumer_at_the_cap", "b", strings.Repeat("x", maxBody), 1},
+		{"the_same_consumer", "a", "twenty bytes too, a", 1},
+		{"another_consumer_beside_a_full_one", "b", "twenty bytes again b", 2},
+		{"another_consumer_at_the_cap_beside_a_full_one", "b", strings.Repeat("y", maxBody), 2},
+	} {
+		if tc.stalled > statsOf(a.ConsumerID).InFlight {
+			stalledRequest(t, srv, "/v1/nowhere", "a", maxBody+1, strings.Repeat("a", maxBody-1))
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			if !waitFor(10*time.Second, func() bool { return oai.RecordingHeld()-held == tc.stalled*maxBody }) {
+				t.Fatalf("%d bytes held — want %d stalled bodies", oai.RecordingHeld()-held, tc.stalled)
+			}
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/nowhere", strings.NewReader(tc.body))
+			req.Header.Set("X-Consumer", tc.consumer)
+			start := time.Now()
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			took := time.Since(start)
+			if statsOf(a.ConsumerID).InFlight != tc.stalled {
+				t.Errorf("the refusal took %v, past the end of a stalled request — want it beside them", took)
+			}
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			found := false
+			for _, r := range store.rows {
+				found = found || string(r.body) == tc.body && r.req.Complete
+			}
+			if resp.StatusCode != http.StatusRequestEntityTooLarge || !found {
+				t.Errorf("client %d after %v, a row with the whole body %v — want 413 and the row", resp.StatusCode, took, found)
+			}
+		})
+	}
+}
+
+// TestRecordingStalledBodyEndsWithItsWait: a body read for its row alone has
+// the hold's wait (dispatch.external_max_wait) to arrive; one that stalls ends
+// then with its refusal, and its row has what came (issue #574, point 11).
+func TestRecordingStalledBodyEndsWithItsWait(t *testing.T) {
+	defer oai.SetRecordStatementLimit(100 * time.Millisecond)()
+	const maxBody = 8 << 20
+	store := newRecStore(nil)
+	a := recordingConsumer(true)
+	a.ConsumerID = uuid.NewString()
+	held := oai.RecordingHeld()
+	srv := twoConsumers(t, store, maxBody, 300*time.Millisecond, map[string]*auth.ConsumerAuth{"a": a})
+	conn := stalledRequest(t, srv, "/v1/nowhere", "a", maxBody+1, "the part that came")
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no answer to the stalled request: %v", err)
+	}
+	answer, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	r := store.only(t)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || string(r.body) != "the part that came" || r.req.Complete || string(r.response) != string(answer) {
+		t.Errorf("client %d, row body %q complete %v, the client's answer %v — want 413, the part, not complete",
+			resp.StatusCode, r.body, r.req.Complete, string(r.response) == string(answer))
+	}
+	if after := oai.RecordingHeld(); after != held {
+		t.Errorf("the account holds %d bytes more after the request", after-held)
+	}
+}
+
+// TestRecordingBodyOnItsWayAtTheShutdown: a body that is still arriving when
+// the daemon stops — read for its row alone after a refusal, or read by a
+// route — does not take its request with the process: the read ends one
+// statement's bound after the stop, the row holds what came with the answer
+// the client gets, and the HTTP drain ends by itself (issue #574, point 11).
+func TestRecordingBodyOnItsWayAtTheShutdown(t *testing.T) {
+	defer oai.SetRecordStatementLimit(100 * time.Millisecond)()
+	const part = `{"model":"pub","part":"that came`
+	check := func(t *testing.T, srv *httptest.Server, store *recStore, consumer, path string, stop func(), status int) {
+		t.Helper()
+		conn := stalledRequest(t, srv, path, "a", 4096, part)
+		if !waitFor(5*time.Second, func() bool { return statsOf(consumer).InFlight == 1 }) {
+			t.Fatal("the stalled request did not arrive")
+		}
+		stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := srv.Config.Shutdown(ctx)
+		if c := statsOf(consumer); err != nil || c.InFlight != 0 || c.Recorded != 1 {
+			t.Fatalf("after the drain (%v): %+v — want the request recorded and none in flight", err, c)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("no answer: %v", err)
+		}
+		answer, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		r := store.only(t)
+		if resp.StatusCode != status || r.out.Status != status || string(r.response) != string(answer) || string(r.body) != part || r.req.Complete {
+			t.Errorf("client %d %q, row status %d body %q complete %v, the client's answer %v — want %d in both, the part, not complete",
+				resp.StatusCode, answer, r.out.Status, r.body, r.req.Complete, string(r.response) == string(answer), status)
+		}
+	}
+	t.Run("read_for_the_row", func(t *testing.T) {
+		store := newRecStore(nil)
+		ca := recordingConsumer(true)
+		ca.ConsumerID = uuid.NewString()
+		life, stop := context.WithCancel(context.Background())
+		defer stop()
+		stage := oai.NewRecordingStage(store, func(context.Context) *auth.ConsumerAuth { return ca },
+			chatSettings, func() time.Duration { return time.Minute })
+		stage.StopsWith(life)
+		srv := serveHTTP(t, stage.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { oai.NotFound(w, r) })))
+		check(t, srv, store, ca.ConsumerID, "/v1/nowhere", stop, http.StatusNotFound)
+	})
+	for _, rt := range recRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			store := newRecStore(nil)
+			life, stop := context.WithCancel(context.Background())
+			defer stop()
+			rig := rt.rig(t, store, func(r *chatRig) { r.deps.Lifecycle = life })
+			rig.recStage.StopsWith(life)
+			ca := countedConsumer(rig)
+			check(t, serveHTTP(t, rig.router), store, ca.ConsumerID, rt.path, stop, http.StatusServiceUnavailable)
+		})
 	}
 }
 

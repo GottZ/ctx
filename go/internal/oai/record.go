@@ -64,6 +64,8 @@ import (
 //     length over the cap, an unknown path, a full in-flight budget) is read
 //     then, up to the cap (keepUnread). A request for which no row could be
 //     written at all is counted (unrecordable); it was refused, never served.
+//     A body that is still arriving when the daemon stops is cut off one
+//     statement's bound later (cutRead): its row has what came.
 //
 // The writes are synchronous and never queued; at most
 // maxRecordingStatements of them run at once (a slot), so a hanging
@@ -79,6 +81,7 @@ import (
 // statement of a captured answer takes its copies even past the account's
 // bound (at most maxRecordingStatements at once): it already holds its
 // capture, and waiting for room the other captures hold could wait on itself.
+// So does the row of a body read for it alone.
 
 // recordingMessage is its text.
 const recordingMessage = "The request could not be recorded; retry shortly."
@@ -146,17 +149,49 @@ type recordingAccount struct {
 
 var recAccount = &recordingAccount{wake: make(chan struct{})}
 
-// unreadAccount is the account of the bodies that are read for their row alone
-// (keepUnread). Its own, because such a body is booked while its client still
-// sends it: a client that stalls must not take the room the holds of other
-// requests wait for. Its size is the row of one body at the cap
-// (unreadAccountLimit) — small ones are read beside each other, the largest
-// one alone.
+// unreadAccount is what the bodies that are read for their row alone hold
+// (keepUnread). Its own, because how long such a body takes is up to its
+// client: what one that stalls keeps must not be the room the holds of other
+// requests wait for. Nobody waits for it either (share): a client can hold up
+// bodies of its own consumer, never another consumer's answer.
 var unreadAccount = &recordingAccount{wake: make(chan struct{})}
 
-// unreadAccountLimit is unreadAccount's size under s.
-func unreadAccountLimit(s Settings) int64 {
-	return (1 + recordCopyFactor) * s.MaxRequestBytes
+// unreadAccountLimit is unreadAccount's size under s: the smallest in which a
+// consumer that holds all it may, half, leaves the next one its share, half of
+// the rest, for a whole body at the cap.
+func unreadAccountLimit(s Settings) int64 { return 4 * s.MaxRequestBytes }
+
+// unreadShare is one consumer's part of unreadAccount.
+type unreadShare struct {
+	// turns are the sizes its bodies can have, booked before a body's first
+	// byte: bodies that together pass half of unreadAccount — what share
+	// leaves a consumer that is alone — wait for each other, so that none is
+	// cut short by another one of the same consumer.
+	turns *recordingAccount
+	// held is what they hold (under unreadAccount.mu).
+	held int64
+}
+
+// share takes n bytes more for the consumer that holds *mine of the account,
+// at once or not at all: no consumer takes more than it leaves free, so
+// however many hold what they have, the next one finds room.
+func (a *recordingAccount) share(mine *int64, n, limit int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if *mine+n > limit-a.held-n {
+		return false
+	}
+	a.held += n
+	*mine += n
+	return true
+}
+
+// unshare gives n bytes of share back.
+func (a *recordingAccount) unshare(mine *int64, n int64) {
+	a.mu.Lock()
+	a.held -= n
+	*mine -= n
+	a.mu.Unlock()
 }
 
 func (a *recordingAccount) now() int64 {
@@ -251,9 +286,10 @@ type RecordingStage struct {
 
 // StopsWith binds the stage's waits to the daemon's lifecycle, before it
 // serves: once lifecycle has ended, a statement waits for its turn no longer
-// than one may run (recordStatementLimit), so that every row and outcome is
-// written, or counted and logged as not written, inside the shutdown's HTTP
-// drain — not cut off with the process after the longer wait of a hold.
+// than one may run (recordStatementLimit), and so long a body that is still
+// arriving has to end (cutRead), so that every row and outcome is written, or
+// counted and logged as not written, inside the shutdown's HTTP drain — not
+// cut off with the process after the longer wait of a hold or of a client.
 func (s *RecordingStage) StopsWith(lifecycle context.Context) { s.lifecycle = lifecycle }
 
 // NewRecordingStage builds the stage over store, the door's consumer
@@ -276,6 +312,10 @@ func (s *RecordingStage) Handler(next http.Handler) http.Handler {
 		}
 		rr := s.begin(ca, r)
 		rr.w, rr.entry = w, w.Header().Clone() // entry: what a replaced answer starts from (release)
+		if s.lifecycle != nil && r.ContentLength != 0 {
+			stop := context.AfterFunc(s.lifecycle, func() { time.AfterFunc(recordStatementLimit, rr.cutRead) })
+			defer stop()
+		}
 		defer func() {
 			p := recover()
 			rr.endStage(p, w, r)
@@ -331,6 +371,8 @@ type requestRecording struct {
 	heldCode        int
 	heldBody        []byte
 	entry           http.Header
+	// readDone: nothing reads the body any more (cutRead; under statusMu).
+	readDone bool
 
 	// row: a row of the request is committed (open, or inserted at the
 	// end); opened: it was opened before the walk; ended: its outcome is
@@ -359,10 +401,10 @@ type requestRecording struct {
 	// inflight is the in-flight reservation a refused request's row still
 	// waits under (endInRoute); nil once the account holds the body.
 	inflight *Reservation
-	// booked is what unreadAccount holds of a body read for its row alone and
-	// of the row's copies of it (keepUnread); waitsUntil is when the wait of
-	// the two together ends.
-	booked     int64
+	// unread is what a body read for its row alone holds of unreadAccount
+	// (keepUnread); waitsUntil is when its wait for room, its arrival and the
+	// row's wait for a slot together end.
+	unread     int64
 	waitsUntil time.Time
 }
 
@@ -404,6 +446,25 @@ func (rr *requestRecording) setBody(body []byte, complete bool) {
 		return
 	}
 	rr.req.Body, rr.req.Complete, rr.bodyRead = body, complete, true
+	rr.endRead()
+}
+
+// endRead notes that nothing reads the request's body any more.
+func (rr *requestRecording) endRead() {
+	rr.statusMu.Lock()
+	rr.readDone = true
+	rr.statusMu.Unlock()
+}
+
+// cutRead ends the read of the request's body where it is: the read fails and
+// the row has what came. Nothing once nothing reads the body — the deadline is
+// the connection's, and net/http reads on there for a client that leaves.
+func (rr *requestRecording) cutRead() {
+	rr.statusMu.Lock()
+	defer rr.statusMu.Unlock()
+	if !rr.readDone {
+		_ = http.NewResponseController(rr.w).SetReadDeadline(time.Now())
+	}
 }
 
 // parsed notes the model name and the stream flag the route's parse read.
@@ -456,8 +517,9 @@ func (rr *requestRecording) holdWait() time.Duration {
 // statement runs one recording statement: n bytes of the account first
 // (waiting for room until wait ends), then a slot (waiting until wait ends),
 // then fn under recordWriteTimeout. In this order nobody waits while holding
-// a slot — a slot holder only waits for the database. force (a captured
-// answer's final copies) takes its n bytes past the bound, and only once it
+// a slot — a slot holder only waits for the database. force (the final copies
+// of a captured answer or of a body read for its row alone, whose bytes are
+// held already) takes its n bytes past the bound, and only once it
 // holds a slot: taking does not wait, and the forced copies at any moment
 // are those of at most maxRecordingStatements statements.
 func (rr *requestRecording) statement(ctx context.Context, wait time.Duration, n int64, force bool, fn func(context.Context) error) error {
@@ -763,8 +825,9 @@ func (rr *requestRecording) noteStatus(code int) {
 // stream's or a rerank answer's captured bytes; a request refused before its
 // walk gets its row with what was read of the body — the body and the
 // statement's copies held against the account, waiting for room while the
-// request's in-flight reservation still books the body (endInRoute). A
-// failure is counted, never retried later.
+// request's in-flight reservation still books the body (endInRoute); a body
+// read for the row alone stands in unreadAccount, and only the copies are
+// taken, past the bound. A failure is counted, never retried later.
 func (rr *requestRecording) end(code string) {
 	if rr.ended && !rr.withheld {
 		rr.settled = true
@@ -800,16 +863,11 @@ func (rr *requestRecording) end(code string) {
 			"consumer_id", rr.req.ConsumerID)
 		return
 	}
-	n := (1+recordCopyFactor)*int64(len(rr.req.Body)) + recordCopyFactor*int64(len(o.Response))
-	if rr.booked > 0 {
-		// keepUnread has booked the body and its copies: only the refusal's
-		// own bytes are missing — one envelope, taken past the bound, since
-		// waiting for room while holding some could wait on itself.
-		unreadAccount.take(n - rr.booked)
-		defer unreadAccount.release(n)
-		n, rr.booked = 0, 0
+	n, unread := recordCopyFactor*int64(len(rr.req.Body)+len(o.Response)), rr.unread > 0
+	if !unread {
+		n += int64(len(rr.req.Body))
 	}
-	if err := rr.statement(ctx, rr.holdWait(), n, false,
+	if err := rr.statement(ctx, rr.holdWait(), n, unread,
 		func(sctx context.Context) error { return rr.stage.store.Insert(sctx, rr.req, o) }); err != nil {
 		slog.Error("gateway: a refused request of a recording consumer could not be recorded", "consumer_id", rr.req.ConsumerID, "error", err)
 		return
@@ -887,60 +945,83 @@ func (rr *requestRecording) endInRoute(w http.ResponseWriter, r *http.Request) {
 // read it — a declared length over gateway.max_request_bytes, an unknown
 // path, a wrong method, a refusal of the ingress, a full in-flight budget —
 // for its row: up to gateway.max_request_bytes, as much as a route reads of
-// a chunked body, request_complete when that is all of it (issue #574). What
-// it can hold is booked in unreadAccount before the first byte is read, with
-// the copies the row will make of it: a body waits for room (holdWait) while
-// it holds none, and one that finds none leaves its declared size, as every
-// such row did before. The server's read timeout bounds the read like every
-// body's.
-func (rr *requestRecording) keepUnread(r *http.Request) {
+// a chunked body, request_complete when that is all of it (issue #574). It
+// has holdWait to arrive, its wait for the consumer's other bodies included
+// (unreadShare.turns); one that stalls is cut off there, or when the daemon
+// stops, and leaves what came; one that never got its turn leaves its
+// declared size. letGo gives back what the body holds, once its row is
+// written or given up.
+func (rr *requestRecording) keepUnread(r *http.Request) (letGo func()) {
+	letGo = func() {}
 	if st := rr.writeStatus(); st >= http.StatusOK && st < http.StatusMultipleChoices {
-		return // answered: a model list, whose request has no body to keep
+		return letGo // answered: a model list, whose request has no body to keep
 	}
 	if rr.bodyRead || r.Body == nil || r.Body == http.NoBody || rr.stage.store == nil {
-		return
+		return letGo
 	}
 	s := rr.stage.settings()
-	size := s.MaxRequestBytes // a chunked body can be any size
+	size, limit := s.MaxRequestBytes, unreadAccountLimit(s) // a chunked body can be any size
 	if r.ContentLength > 0 {
 		size = min(size, r.ContentLength)
 	}
-	booked := (1 + recordCopyFactor) * size
 	rr.waitsUntil = time.Now().Add(rr.holdWait())
-	if !rr.roomForUnread(booked, unreadAccountLimit(s)) {
-		return
+	if !rr.unreadTurn(size, limit/2) {
+		return letGo
 	}
-	declared := int64(-1)
-	if r.ContentLength > 0 {
-		declared = size
+	mine := &rr.stats.unread
+	letGo = func() {
+		rr.req.Body = nil
+		unreadAccount.unshare(&mine.held, rr.unread)
+		mine.turns.release(size)
 	}
-	body, _, err := readBodyKeep(io.LimitReader(r.Body, size), declared, true)
-	complete := err == nil && r.ContentLength <= size
-	if complete && declared < 0 && int64(len(body)) == size { // whole only when nothing follows
-		var probe [1]byte
-		_, perr := io.ReadFull(r.Body, probe[:])
-		complete = errors.Is(perr, io.EOF)
-	}
-	if cap(body) > len(body) {
-		body = bytes.Clone(body)
-	}
-	rr.booked = (1 + recordCopyFactor) * int64(len(body))
-	unreadAccount.release(booked - rr.booked)
-	rr.setBody(body, complete)
+	late := time.AfterFunc(time.Until(rr.waitsUntil), rr.cutRead)
+	defer late.Stop()
+	rr.setBody(rr.readUnread(r, size, limit))
+	return letGo
 }
 
-// roomForUnread takes n bytes of unreadAccount, waiting until waitsUntil.
-func (rr *requestRecording) roomForUnread(n, limit int64) bool {
+// unreadTurn books a body of up to n bytes among the consumer's bodies that
+// are read for their row alone, waiting until waitsUntil for the others.
+func (rr *requestRecording) unreadTurn(n, limit int64) bool {
 	recordWaiting.Add(1)
 	defer recordWaiting.Add(-1)
 	wctx, cancel := rr.waitContext(context.Background(), time.Until(rr.waitsUntil))
 	defer cancel()
-	if err := unreadAccount.acquire(wctx, n, limit); err != nil {
+	if err := rr.stats.unread.turns.acquire(wctx, n, limit); err != nil {
 		slog.Warn("gateway: no room to read the body of a refused request for its recording — the row holds its declared size",
 			"consumer_id", rr.req.ConsumerID, "recording_id", rr.req.ID, "error", err)
 		return false
 	}
 	return true
+}
+
+// readUnread reads up to size bytes of r's body into a buffer that grows as
+// they come, each step taken of unreadAccount before it is allocated: a body
+// holds what its client sent, not what it announced. whole: that is all of it.
+func (rr *requestRecording) readUnread(r *http.Request, size, limit int64) (body []byte, whole bool) {
+	for int64(len(body)) < size {
+		if have := int64(cap(body)); int64(len(body)) == have {
+			next := min(max(2*have, readChunkMin), size)
+			if !unreadAccount.share(&rr.stats.unread.held, next-have, limit) {
+				slog.Warn("gateway: no room to read on in the body of a refused request for its recording — the row holds what came",
+					"consumer_id", rr.req.ConsumerID, "recording_id", rr.req.ID, "bytes", len(body))
+				return body, false
+			}
+			rr.unread += next - have
+			body = append(make([]byte, 0, next), body...) // the old buffer: garbage from here on
+		}
+		n, err := r.Body.Read(body[len(body):cap(body)])
+		body = body[:len(body)+n]
+		if err != nil {
+			return body, errors.Is(err, io.EOF)
+		}
+	}
+	if r.ContentLength > size {
+		return body, false
+	}
+	var probe [1]byte // whole only when nothing follows
+	_, err := io.ReadFull(r.Body, probe[:])
+	return body, errors.Is(err, io.EOF)
 }
 
 // dropCapture gives the captured answer back to the account.
@@ -973,10 +1054,13 @@ func (rr *requestRecording) endStage(p any, w http.ResponseWriter, r *http.Reque
 		// the row's own attempt below (its wait and recordWriteTimeout more).
 		_ = http.NewResponseController(w).Flush()
 	}
-	if p == nil {
-		rr.keepUnread(r)
-	}
-	rr.end(code)
+	func() {
+		if p == nil {
+			defer rr.keepUnread(r)()
+		}
+		rr.endRead()
+		rr.end(code)
+	}()
 	if p == nil {
 		if o := rr.release(w); o != nil {
 			rr.supersedeReplaced(*o)
@@ -1210,6 +1294,8 @@ func (w recordingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter 
 type recordingConsumerStats struct {
 	admitted, inFlight, recorded, unrecordable int64
 	unfinished, streamAnswersUnrecorded        int64
+	// unread is what the consumer's bodies read for their row alone hold.
+	unread unreadShare
 }
 
 // recordingStats are the counts of every recording consumer since the
@@ -1227,7 +1313,7 @@ func (s *recordingStats) admit(consumer string) *recordingConsumerStats {
 	defer s.mu.Unlock()
 	c := s.by[consumer]
 	if c == nil {
-		c = &recordingConsumerStats{}
+		c = &recordingConsumerStats{unread: unreadShare{turns: &recordingAccount{wake: make(chan struct{})}}}
 		s.by[consumer] = c
 	}
 	c.admitted++

@@ -451,7 +451,9 @@ func (c *chatCall) readBody() ([]byte, bool) {
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
 	case c.client.Err() != nil:
-		// the client went away while sending
+		// The client went away while sending — or the daemon stopped, and a
+		// recording's read with it (cutRead): then the client is still there.
+		c.verdict()
 	default:
 		c.refuse(CodeInvalidJSON, "The request body could not be read.", false)
 	}
