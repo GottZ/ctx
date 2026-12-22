@@ -197,21 +197,22 @@ func TestRecordConsumerSwitchOffDuringTheCall(t *testing.T) {
 // waits for a lock (pg_stat_activity), and fails the test after 10 s.
 func (f *fixture) waitingOn(t *testing.T, like string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var n int
-		if err := f.pool.QueryRow(context.Background(), `SELECT count(*)::int FROM pg_stat_activity
-		  WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1`, like).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		if n > 0 {
-			return
-		}
+	for deadline := time.Now().Add(10 * time.Second); !f.waits(t, like); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no statement like %q waits for a lock", like)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// waits reports whether such a statement waits for a lock now.
+func (f *fixture) waits(t *testing.T, like string) bool {
+	t.Helper()
+	var n int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*)::int FROM pg_stat_activity
+	  WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1`, like).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n > 0
 }
 
 // archiveScopeGate holds the archive gate of scope exclusively in a
