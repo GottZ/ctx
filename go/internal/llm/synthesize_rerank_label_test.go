@@ -46,6 +46,36 @@ func blended(w float64, relevance ...float64) []Source {
 	return out
 }
 
+// TestClassifySourcesOfAModelTheThresholdIsNotFor: the relevance of a
+// cross-encoder rerank.confident_threshold was not measured for decides no
+// label (RerankUncalibrated, issue #764); the score before the reranker does,
+// on the fusion's scale, as after the LLM judge.
+func TestClassifySourcesOfAModelTheThresholdIsNotFor(t *testing.T) {
+	s := rerankLabelSettings()
+	s.RerankUncalibrated = true
+	low := blended(0.5, 0.95, 0.40)
+	for i := range low {
+		low[i].RRFScoreOriginal = f64(0.0079)
+	}
+	none := blended(0.5, 0.95, 0.40)
+	for i := range none {
+		none[i].RRFScoreOriginal = f64(0.0009)
+	}
+	for _, c := range []struct {
+		name    string
+		sources []Source
+		want    string
+	}{
+		{"relevance below the threshold, fusion confident", blended(0.5, 0.0024, 0.0012), ConfidenceConfident},
+		{"relevance far above it, fusion below query.confident_threshold", low, ConfidenceLow},
+		{"relevance far above it, fusion below query.score_threshold", none, ConfidenceNoRelevant},
+	} {
+		if got := ClassifySources(c.sources, s); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 // TestClassifySourcesReadsTheCrossEncodersRelevance: with a cross-encoder the
 // label follows the highest relevance among the sources, at either blend
 // weight; the blended score (at least the blend weight, far above 0.008)

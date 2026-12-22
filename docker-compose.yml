@@ -121,6 +121,7 @@ services:
       # didn't hurt (graph+ce-bw0.5 R@20 0.811, best overall).
       CTX_RERANK_BLEND_WEIGHT: ${CTX_RERANK_BLEND_WEIGHT:-0.5}
       CTX_RERANK_CONFIDENT_THRESHOLD: ${CTX_RERANK_CONFIDENT_THRESHOLD:-}
+      CTX_RERANK_CONFIDENT_MODEL: ${CTX_RERANK_CONFIDENT_MODEL:-}
 
       # ── graph.* (16) ──
       # Dream-graph expansion (Wave 1). Post-RRF stage that 1-hop-expands the top

@@ -164,7 +164,7 @@ func TestStatementOutcome(t *testing.T) {
 func TestToolWriteNotesOutsideACall(t *testing.T) {
 	ctx := context.Background()
 	noteToolWrite(ctx, nil)
-	noteToolStaged(ctx, errors.New("x"), false)
+	noteToolStaged(ctx, errors.New("x"))
 	noteToolBlock(ctx, "b")
 	noteToolCount(ctx, 3)
 	if toolWriteOf(ctx) != nil {
@@ -177,7 +177,7 @@ func TestToolWriteNotesOutsideACall(t *testing.T) {
 	if tw.outcome != writeCommitted || tw.blockID != "b1" || tw.staged {
 		t.Errorf("record %+v, want committed b1 not staged", tw)
 	}
-	noteToolStaged(ctx, fmt.Errorf("stage: %w", &pgconn.PgError{Code: "P0001"}), false)
+	noteToolStaged(ctx, fmt.Errorf("stage: %w", &pgconn.PgError{Code: "P0001"}))
 	if tw.outcome != writeRolledBack || !tw.staged {
 		t.Errorf("record %+v, want rolled_back staged", tw)
 	}

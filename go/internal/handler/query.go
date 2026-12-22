@@ -591,6 +591,22 @@ func applyTemporalGravity(ctx context.Context, pool *pgxpool.Pool, results []rrf
 	return results
 }
 
+// uncalibratedRerank holds the pairs of a rerank model and the model of
+// rerank.confident_model warnUncalibratedRerank has named in this process.
+var uncalibratedRerank sync.Map
+
+// warnUncalibratedRerank says once per model that its answers are labelled
+// without rerank.confident_threshold, which was measured for another one
+// (issue #764): the label falls back to the fusion's scale by itself, and
+// only the operator can measure the new model.
+func warnUncalibratedRerank(model, calibrated string) {
+	if _, named := uncalibratedRerank.LoadOrStore([2]string{model, calibrated}, true); named {
+		return
+	}
+	slog.Warn("rerank.confident_threshold was measured for another cross-encoder and is not read for this one: answers are labelled by the query.* thresholds on the score before the reranker; measure the model, then set rerank.confident_threshold and rerank.confident_model",
+		"model", model, "rerank.confident_model", calibrated)
+}
+
 // sourceResponse is a single source in the query response.
 type sourceResponse struct {
 	ID               string   `json:"id"`
@@ -635,7 +651,8 @@ type sourceResponse struct {
 	UntrustedOrigin string `json:"untrusted_origin,omitempty"`
 	// RerankRelevance is the cross-encoder's relevance of the source
 	// (rrf.SearchResult.RerankRelevance): the value the confidence label
-	// reads when a cross-encoder ranked the answer (llm.ClassifySources).
+	// reads when a cross-encoder rerank.confident_model names ranked the
+	// answer (llm.ClassifySources).
 	// Absent for a source it did not score.
 	RerankRelevance *float64 `json:"rerank_relevance,omitempty"`
 }
@@ -1430,6 +1447,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// over the synthesis chain (up to 15). Both fail open — on error or empty
 	// chain the pre-rerank order is kept (the judge is a configuration
 	// alternative, not a failover target).
+	synthSettings := cfg.SynthesisSettings()
 	if rerankCfg.Enabled {
 		if h.backendPool.RoleConfiguredFor(backends.RoleRerank, ar.HomeScope) {
 			maxDocs := rerankCfg.MaxDocs
@@ -1468,6 +1486,10 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 				} else if booked {
 					if rerr == nil {
 						results = reranked
+						if !cfg.Rerank.CalibratedFor(model) {
+							synthSettings.RerankUncalibrated = true
+							warnUncalibratedRerank(model, cfg.Rerank.ConfidentModel)
+						}
 					} else {
 						slog.Warn("rerank failed, using original order",
 							"error", rerr, "request_id", requestID)
@@ -1590,7 +1612,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		resp := queryResponse{
 			Success:             true,
 			Sources:             withTitleFloorScore(buildSourceResponses(sources, supersedesMap, retrievalSnippetRunes(req.IncludeContent, cfg.Query.MaxSourceRunes, len(sources))), results),
-			Confidence:          llm.ClassifySources(sources, cfg.SynthesisSettings()),
+			Confidence:          llm.ClassifySources(sources, synthSettings),
 			Translated:          translated,
 			ActivatedDimWeights: activatedDimWeights(temporalResult),
 		}
@@ -1666,7 +1688,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	if temporalResult != nil {
 		temporalDates = temporalResult.Dates
 	}
-	synthResult, err := llm.Synthesize(ctx, h.pool, h.backendPool, h.quota, cfg.SynthesisSettings(), querySens, originalQuery, sources, temporalDates, ar.ApiKeyID, ar.HomeScope, h.admission())
+	synthResult, err := llm.Synthesize(ctx, h.pool, h.backendPool, h.quota, synthSettings, querySens, originalQuery, sources, temporalDates, ar.ApiKeyID, ar.HomeScope, h.admission())
 	if err != nil {
 		logRequestError(ctx, "synthesis failed",
 			"error", err,
@@ -1927,7 +1949,8 @@ func (h *QueryHandler) logAccess(ar *auth.AuthResult, results []rrf.SearchResult
 			"source": source,
 		}
 		if r.RerankRelevance != nil {
-			// The value the confidence label read (llm.ClassifySources).
+			// The value the confidence label read (llm.ClassifySources), or
+			// would read of a model it is calibrated for.
 			metadata["rerank_relevance"] = math.Round(*r.RerankRelevance*10000) / 10000
 		}
 		if embeddedText != queryText {

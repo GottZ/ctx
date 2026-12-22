@@ -1,0 +1,15 @@
+# Holdout of issue #487, g6-day-before-yesterday-part: the day before yesterday and the day after tomorrow with a part of the day (point 6); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g6-001	2026-11-22	F	What happened the day before yesterday evening?	D:2026-11-20@19	D:2026-11-21@19
+g6-002	2026-11-25	F	Who was on call the day before yesterday morning?	D:2026-11-23@8	D:2026-11-24@8
+g6-003	2026-11-25	F	What broke the day before yesterday night?	D:2026-11-23@23	D:2026-11-24@23
+g6-004	2026-11-22	F	What is planned for the day after tomorrow morning?	D:2026-11-24	D:2026-11-23
+g6-005	2026-11-25	F	Is the office open the day after tomorrow afternoon?	D:2026-11-27	D:2026-11-26
+g6-006	2026-11-25	F	Did anything fail the day before yesterday afternoon?	D:2026-11-23@15	D:2026-11-24@15
+g6-007	2026-11-22	G	What happened yesterday evening?	D:2026-11-21@19	D:2026-11-21@19
+g6-008	2026-11-22	G	What is planned for tomorrow morning?	D:2026-11-23	D:2026-11-23
+g6-009	2026-11-25	G	What happened the day before yesterday?	D:2026-11-23	D:2026-11-23
+g6-010	2026-11-25	G	What is on the day after tomorrow?	D:2026-11-27	D:2026-11-27
+g6-011	2026-11-25	G	Which day was worse, before yesterday evening?	D:2026-11-24@19	U:2026-11-23
+g6-012	2026-11-25	G	Was war vorgestern Abend?	D:2026-11-23@19	D:2026-11-23@19

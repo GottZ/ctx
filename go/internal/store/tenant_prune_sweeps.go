@@ -48,8 +48,12 @@ var pruneScopeSweeps = []struct{ table, rel, sql string }{
 	// owning tenant is gone.
 	{"context_secrets", "context_secrets", `DELETE FROM context_secrets WHERE scope IN ` + pruneOwnedSQL},
 	// A stage of a key of another tenant whose lists named the scope (the
-	// tenant's own keys' stages go with them in the key step).
-	{"context_pending_writes", "context_pending_writes", `DELETE FROM context_pending_writes WHERE scope IN ` + pruneOwnedSQL},
+	// tenant's own keys' stages go with them in the key step) — also a staged
+	// batch with an item in it: the row binds the first of its items' scopes
+	// (OpStoreBatch), its payload carries the content of all, and its confirm
+	// writes all or none.
+	{"context_pending_writes", "context_pending_writes", `DELETE FROM context_pending_writes WHERE scope IN ` + pruneOwnedSQL + `
+	    OR (op = '` + OpStoreBatch + `' AND EXISTS (SELECT 1 FROM jsonb_path_query(payload, '$.items[*].scope') AS i(scope) WHERE i.scope #>> '{}' IN ` + pruneOwnedSQL + `))`},
 	// A chat session of another tenant that read one of the scopes (through
 	// a cross-tenant grant): its messages carry what it read there, and its
 	// gate (read_scopes) names a scope the next owner of the name gets.

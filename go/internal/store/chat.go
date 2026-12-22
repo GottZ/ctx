@@ -131,7 +131,7 @@ func CreateSession(ctx context.Context, pool *pgxpool.Pool, scope string, readSc
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: create chat session"), func(tx pgx.Tx) error {
 		// The request's key first (issue #555, holdRequestKey): a session
 		// carries its scope and read scopes.
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, append([]string{scope}, readScopes...)...); err != nil {
 			return err
 		}
 		var err error
