@@ -87,6 +87,13 @@ type recStore struct {
 	// counts the Finish calls waiting there.
 	finishGate chan struct{}
 	inFinish   atomic.Int64
+	// finishTakes, when above 0, is how many Finish calls the store commits
+	// before it refuses every later one.
+	finishTakes, finished int
+	// insertGate, when set, holds every Insert until it is closed; inInsert
+	// counts the Insert calls waiting there.
+	insertGate chan struct{}
+	inInsert   atomic.Int64
 }
 
 func newRecStore(hits func() int64) *recStore {
@@ -152,6 +159,9 @@ func (s *recStore) Finish(ctx context.Context, id string, o llmlog.RecordedOutco
 	if s.finishErr != nil {
 		return s.finishErr
 	}
+	if s.finishTakes > 0 && s.finished >= s.finishTakes {
+		return errors.New("finish refused from here on")
+	}
 	if s.finishFailures > 0 {
 		s.finishFailures--
 		return errors.New("finish refused once")
@@ -162,6 +172,7 @@ func (s *recStore) Finish(ctx context.Context, id string, o llmlog.RecordedOutco
 	}
 	r.state, r.out, r.response = llmlog.RecordingDone, o, append([]byte(nil), o.Response...)
 	s.order = append(s.order, "finish")
+	s.finished++
 	if s.finishLost > 0 {
 		s.finishLost--
 		return errors.New("finish committed, its acknowledgement lost")
@@ -169,8 +180,20 @@ func (s *recStore) Finish(ctx context.Context, id string, o llmlog.RecordedOutco
 	return nil
 }
 
-func (s *recStore) Insert(_ context.Context, q llmlog.RecordedRequest, o llmlog.RecordedOutcome) error {
+func (s *recStore) Insert(ctx context.Context, q llmlog.RecordedRequest, o llmlog.RecordedOutcome) error {
 	s.calls.Add(1)
+	s.mu.Lock()
+	gate := s.insertGate
+	s.mu.Unlock()
+	if gate != nil {
+		s.inInsert.Add(1)
+		defer s.inInsert.Add(-1)
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.insertErr != nil {
@@ -742,11 +765,12 @@ func TestRecordingStatementSlots(t *testing.T) {
 	for range 10 {
 		wg.Go(func() { rig.post(t, chatBody("pub")) })
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for store.inOpen.Load() < 4 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	// The other six wait for a slot: every request has got as far as it can.
+	if !waitFor(3*time.Second, func() bool {
+		return store.inOpen.Load() >= 4 && store.inOpen.Load()+oai.RecordingStats().WaitingStatements >= 10
+	}) {
+		t.Fatalf("%d Opens run and %d statements wait, want 10 together", store.inOpen.Load(), oai.RecordingStats().WaitingStatements)
 	}
-	time.Sleep(100 * time.Millisecond) // room for a fifth, should one get in
 	running := store.inOpen.Load()
 	close(gate)
 	wg.Wait()
@@ -759,7 +783,8 @@ func TestRecordingStatementSlots(t *testing.T) {
 // context_llm_log row of a recording consumer's request carries no bodies —
 // its request and answer are in context_llm_recordings alone — while the row
 // of the same request without the switch carries both; the recorded row is
-// marked with its recording id. Chat, a stream, embeddings and rerank.
+// marked with its recording id, and its route built no text for it. Chat, a
+// stream, embeddings and rerank.
 func TestRecordedLLMLogRowCarriesNoBodies(t *testing.T) {
 	// loggedAnswer: the route hands its answer to the LLM-log row (a
 	// non-streamed chat answer); the stream, embeddings and rerank rows carry
@@ -782,6 +807,11 @@ func TestRecordedLLMLogRowCarriesNoBodies(t *testing.T) {
 		if on.RequestSystem != "" || on.RequestUser != "" || on.ResponseContent != "" {
 			t.Errorf("the recorded llmlog row carries bodies (request %d, response %d bytes) — want none, the recording holds them",
 				len(on.RequestUser), len(on.ResponseContent))
+		}
+		// The route builds no text the row would drop (issue #574).
+		if rows[1].Request != "" || rows[1].Response != "" {
+			t.Errorf("the route handed the recorded row %d request and %d response bytes to drop — want none built",
+				len(rows[1].Request), len(rows[1].Response))
 		}
 		if r := store.only(t); !rows[1].Recorded || rows[1].RecordingID != r.req.ID {
 			t.Errorf("recorded row: recorded %v recording_id %q, want true %q", rows[1].Recorded, rows[1].RecordingID, r.req.ID)
@@ -1219,7 +1249,9 @@ func TestRecordingRefusedBodyStaysBooked(t *testing.T) {
 	done := make(chan chatAnswer, 1)
 	go func() { done <- rig.post(t, body) }()
 	// The route has read and refused the body; its row waits for room.
-	time.Sleep(500 * time.Millisecond)
+	if !waitFor(5*time.Second, func() bool { return oai.RecordingStats().WaitingStatements == 1 }) {
+		t.Fatal("the refused request's row did not wait for room in the full account")
+	}
 	booked := rig.budget.InUse()
 	once.Do(release)
 	a := <-done
@@ -1333,7 +1365,9 @@ func TestRecordingForcedCopiesWaitWithoutBooking(t *testing.T) {
 	}
 	before := oai.RecordingHeld()
 	engineOnce.Do(func() { close(engine) })
-	time.Sleep(300 * time.Millisecond) // R1–R4 have their answers captured and wait for a slot
+	if !waitFor(5*time.Second, func() bool { return oai.RecordingStats().WaitingStatements == 4 }) {
+		t.Fatal("R1–R4 did not wait for a slot with their answers captured")
+	}
 	waiting := oai.RecordingHeld() - before
 	gateOnce.Do(func() { close(gate) })
 	wg.Wait()
