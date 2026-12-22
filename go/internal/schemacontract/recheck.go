@@ -11,7 +11,8 @@ import (
 
 // latestReport is the process-wide report holder (design/03 §4.1/§4.5):
 // written by RunCheckSingleFlight (boot's initial check, the periodic
-// re-check ticker, and — from W03-4 — the ?refresh=1 admin endpoint), read
+// re-check ticker, — from W03-4 — the ?refresh=1 admin endpoint, and, through
+// RunCheckAfterChange, the steps of a re-embed migration), read
 // by every consumer (health, /api/contract, the CLI, test.sh's T07
 // successor) without re-introspecting. A nil pointer means "no check has
 // run yet in this process" — LatestReport's ok=false, never a zero Report
@@ -117,6 +118,26 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 			return Report{Status: StatusUnchecked}, ctx.Err()
 		}
 	}
+}
+
+// RunCheckAfterChange is RunCheckSingleFlight for a caller that has just
+// changed what the check expects — the confirm, the rollback and the cleanup
+// of a re-embed migration (issue #693): its report is of a check that began
+// after the call. A check in flight may have read the catalog before the
+// change, so it is waited for and not taken as the answer; a check that
+// begins after it is.
+func RunCheckAfterChange(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
+	flightMu.Lock()
+	f := inFlight
+	flightMu.Unlock()
+	if f != nil {
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return Report{Status: StatusUnchecked}, ctx.Err()
+		}
+	}
+	return RunCheckSingleFlight(ctx, pool)
 }
 
 // runFlight runs the check cycle of f on ctx, stores its report unless the

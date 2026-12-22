@@ -2199,3 +2199,112 @@ def test_a_catalog_entry_larger_than_the_plugin_reads_of_a_profile_file_is_read_
         "  requires_env: [BIG_CATALOG_KEY]\n", encoding="utf-8")
     assert (catalog / "chatbot.yaml").stat().st_size > hermes_api.SMALL_FILE_LIMIT
     assert "BIG_CATALOG_KEY" in hermes_api._catalog_platform_default_env(catalog)
+
+
+# ── #672, point 1: a model provider that comes from a plugin turned off for members ────────────────────────────────
+
+GOOGLE = frozenset({"gemini", "google", "google-ai-ultra"})
+
+
+@pytest.fixture
+def providers(world, monkeypatch):
+    """Hermes there, with the two model providers that left its core (``hermes_api.left_core_providers``); a home's
+    ``used`` is what the case says, its .env names ``env``."""
+    def put(config, *, used=False, env=None, own=(), chain=(), auth=None, root_auth=None, channels=None):
+        rows = [hermes_api.PluginProvider("google", "Google (Gemini & Google AI Ultra)", GOOGLE,
+                                          frozenset({"GOOGLE_API_KEY", "GEMINI_API_KEY"}), used),
+                hermes_api.PluginProvider("github-copilot", "GitHub Copilot", frozenset({"copilot", "github"}),
+                                          frozenset(), False)]
+        monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+        monkeypatch.setattr(hermes_api, "left_core_providers", lambda home: rows)
+        monkeypatch.setattr(hermes_api, "effective_config", lambda config: config)
+        monkeypatch.setattr(hermes_api, "names_own_endpoint", lambda name, config: name in own)
+        monkeypatch.setattr(hermes_api, "fallback_providers", lambda config: list(chain))
+        monkeypatch.setattr(hermes_api, "env_classification", lambda: (
+            {n: "provider" for n in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY")}, {}))
+        home = world.home("members")
+        (home / ".env").write_text("".join(f"{k}={v}\n" for k, v in (env or {}).items()), encoding="utf-8")
+        if auth is not None:
+            (home / "auth.json").write_text(auth, encoding="utf-8")
+        if root_auth is not None:
+            (world.root / "auth.json").write_text(root_auth, encoding="utf-8")
+        document = {"model": config} if config is not None else {}
+        if channels is not None:
+            document["discord"] = {"channel_overrides": channels}
+        return restricted.model_provider_problems(home, document)
+    return put
+
+
+@pytest.mark.parametrize("model, env, name", [
+    ({"provider": "gemini", "default": "gemini-3-pro"}, {}, "gemini"),
+    ({"provider": " Google "}, {}, "google"),
+    ({"provider": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta"}, {}, "gemini"),
+    ({"default": {"provider": "google-ai-ultra", "model": "m"}}, {}, "google-ai-ultra"),
+    ({"provider": "copilot"}, {}, "copilot"),
+    ({"default": "m"}, {"HERMES_INFERENCE_PROVIDER": "gemini"}, "gemini"),
+])
+def test_a_main_provider_from_a_plugin_no_member_profile_runs_is_a_problem(providers, model, env, name):
+    """Since Hermes 1.0.0 Google is a plugin Hermes installs into every new profile, and the plugin turns it off in a
+    member profile: Hermes then knows no provider ``gemini`` there. Such a profile passed and answered no one. Red on
+    4.2.6: no such finding."""
+    problems = providers(model, env=env)
+    assert len(problems) == 1 and repr(name) in problems[0] and "would get no answer" in problems[0], problems
+    assert "name a provider of Hermes' core" in problems[0]
+
+
+@pytest.mark.parametrize("model, kw", [
+    ({"provider": "anthropic"}, {}), ({"provider": "openrouter", "default": "google/gemini-3-pro"}, {}),
+    ({"provider": "gemini"}, {"own": ("gemini",)}),                          # an endpoint of the profile's own
+    ({"provider": "gemini"}, {"chain": ("anthropic",)}),                     # a fallback answers
+    ({"provider": "anthropic"}, {"env": {"HERMES_INFERENCE_PROVIDER": "gemini"}}),    # model.provider wins
+    ({"provider": "anthropic"}, {"used": True, "env": {"GEMINI_API_KEY": "k"}}),     # a Gemini side route
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k", "ANTHROPIC_API_KEY": "k"}}),   # another key
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k"}, "auth": '{"active_provider": "nous"}'}),
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k"},
+                        "auth": '{"credential_pool": {"gemini": [{}], "openrouter": [{"api_key": "k"}]}}'}),
+    ({"default": "m"}, {"used": True, "env": {"GEMINI_API_KEY": "k"},                 # every profile falls back to it
+                        "root_auth": '{"credential_pool": {"openrouter": [{"access_token": "k"}]}}'}),
+    ({"default": "m", "base_url": "http://127.0.0.1:1234/v1"}, {"used": True, "env": {"GEMINI_API_KEY": "k"}}),
+    ({"provider": "anthropic"}, {"channels": {"1": {"provider": "openrouter"}, "2": {"model": "m"}, "3": "x"}}),
+    ({"provider": "anthropic"}, {"channels": {"1": {"provider": "gemini"}}, "own": ("gemini",)}),
+    ({"default": "m"}, {}), (None, {}),                                      # nothing to say: no provider at all
+])
+def test_a_model_that_answers_without_such_a_plugin_is_none(providers, model, kw):
+    assert providers(model, **kw) == []
+
+
+def test_a_fallback_from_a_plugin_no_member_profile_runs_does_not_answer_either(providers):
+    assert len(providers({"provider": "gemini"}, chain=("google", "copilot"))) == 1
+
+
+def test_a_key_of_such_a_provider_alone_is_a_problem_where_no_provider_is_named(providers):
+    """Hermes picks the main provider by the key it finds where ``model.provider`` names none; the only one is for a
+    provider of a plugin turned off for members."""
+    pooled = '{"version": 1, "providers": {}, "credential_pool": {"gemini": [{"source": "env:GEMINI_API_KEY"}]}}'
+    for model, auth in (({"default": "m"}, None), ({"default": "m", "provider": "auto"}, None), ({"default": "m"}, pooled)):
+        problems = providers(model, used=True, env={"GEMINI_API_KEY": "k"}, auth=auth)
+        assert len(problems) == 1 and "the only credential Hermes could pick one by" in problems[0], problems
+
+
+def test_the_check_names_such_a_provider_once(world, monkeypatch, providers):
+    """The check has the finding; where Hermes would install the plugin, that finding names what selects it already."""
+    providers({"provider": "gemini"})
+    config = {**world.read("members"), "model": {"provider": "gemini", "default": "m"}}
+    world.write("members", config)
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: [])
+    problems = restricted.home_problems("members", world.home("members"), config=config)
+    assert len([p for p in problems if "would get no answer" in p]) == 1, problems
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: [("google", "Google")])
+    problems = restricted.home_problems("members", world.home("members"), config=config)
+    assert not [p for p in problems if "would get no answer" in p] and any("'google' plugin" in p for p in problems)
+
+
+def test_a_channels_own_provider_from_such_a_plugin_is_a_problem_beside_a_main_one_that_answers(providers):
+    """``discord.channel_overrides.<id>.provider``: Hermes resolves it without a fallback
+    (gateway/run_turn_prepare.py:_resolve_channel_runtime), so members of that channel get no answer though the rest of
+    the profile answers (the fremd review of 4.2.7)."""
+    problems = providers({"provider": "anthropic"}, chain=("openrouter",),
+                         channels={"111": {"provider": "Gemini", "model": "m"}, "222": {"provider": "gemini"},
+                                   "333": {"provider": "anthropic"}})
+    assert len(problems) == 1 and "111, 222" in problems[0] and "333" not in problems[0], problems
+    assert "members in those channels would get no answer" in problems[0]

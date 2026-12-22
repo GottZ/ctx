@@ -55,7 +55,8 @@ from .desired import (PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, Desired, FileWish, Serv
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
-                         defaults_to_turn_off, home_blocked, toolsets_off_form_problem, toolsets_to_disable)
+                         defaults_to_turn_off, home_blocked, prepared_blocked, toolsets_off_form_problem,
+                         toolsets_to_disable)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -128,9 +129,9 @@ def installed_version() -> Optional[str]:
 def version_note(running: str, installed: str) -> str:
     """What an apply in a process that runs version ``running`` says while ``installed`` is on disk."""
     return (f"this process runs plugin version {running}, {installed} is installed: an apply here runs {running}'s "
-            f"code, and after the restart {installed} takes no member out when their profile loses the plugin until it "
-            "has applied. Fix what `hermes ctx-discord-policy check-profile` finds, then restart the gateway, then "
-            "apply")
+            f"code. After the restart {installed} takes no member out when a profile loses the plugin until it has "
+            "applied. Run `hermes ctx-discord-policy check-profile`, fix until it passes, then restart the gateway, "
+            "then apply")
 
 
 def _merge(wishes: list[FileWish]) -> dict[str, FileWish]:
@@ -464,6 +465,12 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
                 wish = _member_wish(profile, home, doc, entry) if is_member else owner_wishes[profile]
                 changes = reconcile(doc, entry, wish)
+                if is_member and changes:
+                    # the look the checks take of the home, on the file as it would be written: what the plugin adds must
+                    # not push it over a bound of that look, or the profile fails every check from then on
+                    beyond = prepared_blocked(home, doc)
+                    if beyond:
+                        raise ValueError("; ".join(beyond))
             except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
                 # docpath.Conflict is a ValueError; anything else (a failure of Hermes' reader or resolver) is named
                 why = (f"config.yaml cannot be prepared: {hermes_api.shown(exc)}"

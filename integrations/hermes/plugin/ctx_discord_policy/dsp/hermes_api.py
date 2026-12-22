@@ -27,7 +27,10 @@ process's environment reads it),
 which Hermes installs into a home that uses one, and the platforms among them), and
 ``hermes_cli.left_core_migration.migrate`` (on 0.23.2 the module above: its ``_read_config``, ``_marked``,
 ``_predates_split``, ``_INSTALLED_KEY``, ``_DEFAULT_INSTALLED_KEY`` and the names ``_pending``'s code refers to;
-:func:`_left_core_ruled_out`: the records Hermes' installer reads before it installs). One writes:
+:func:`_left_core_ruled_out`: the records Hermes' installer reads before it installs), and
+``hermes_cli.fallback_config.get_fallback_chain`` and
+``hermes_cli.runtime_provider_custom.named_custom_provider_config_path`` (:func:`fallback_providers`,
+:func:`names_own_endpoint`: which model routes a profile's configuration has beside its main provider). One writes:
 ``hermes_cli.config_backups.backup_config`` with ``hermes_cli.config_backups.list_config_backups``
 (:func:`keep_good_copy`: the good copy of a member profile's file the plugin wrote, which Hermes writes itself of a
 file it parses as the active home and falls back to when the file breaks; nothing else of Hermes' backups is
@@ -42,11 +45,13 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import json
 import os
 import re
 import stat
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -504,6 +509,17 @@ def default_config_paths() -> Optional[list[str]]:
     return out
 
 
+def default_config() -> Optional[dict[str, Any]]:
+    """Hermes' ``DEFAULT_CONFIG`` itself (``hermes_cli.config``, on the published plugin API; never changed here): what
+    Hermes lays a profile's file over. ``{}`` without Hermes (the plugin's unit tests), None where Hermes is there and
+    has none to read."""
+    try:
+        from hermes_cli.config import DEFAULT_CONFIG
+    except ImportError:
+        return None if hermes_available() else {}
+    return DEFAULT_CONFIG if isinstance(DEFAULT_CONFIG, dict) else None
+
+
 def hermes_available() -> bool:
     """Whether this process runs with Hermes importable (the gateway, the CLI, the contract suite), as opposed to
     the plugin's own unit tests. A check that cannot ask Hermes fails closed only where Hermes is there to ask."""
@@ -820,6 +836,14 @@ VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that
 TWO_WAYS = "read two ways"                      # a YAML file that starts with more than one byte order mark
 
 
+def bound_text(what: str) -> str:
+    """``what`` of :func:`config_unreadable` with the bound it names, for a message about ``config.yaml`` alone."""
+    return {TOO_LARGE: f"larger than {SMALL_FILE_LIMIT} bytes",
+            TOO_NESTED: f"nested more than {HOME_YAML_DEPTH} deep",
+            TOO_MANY_VALUES: f"more than {HOME_VALUES} values with its YAML aliases expanded",
+            TWO_WAYS: "more than one byte order mark at its start, so Hermes' readers read it two ways"}.get(what, what)
+
+
 class HomeTooLarge(RuntimeError):
     """The look at a member profile's home (:func:`home_paths`) went beyond :data:`HOME_ENTRIES` or
     :data:`HOME_DEPTH`, or found a loop of links: ``path`` and ``what`` (:data:`TOO_MANY`, :data:`TOO_DEEP`,
@@ -1023,14 +1047,75 @@ _KINDS = ((stat.S_ISFIFO, "a FIFO"), (stat.S_ISCHR, "a character device"), (stat
           (stat.S_ISSOCK, "a socket"), (stat.S_ISDIR, "a folder"))
 
 
-def home_unreadable(home: Path) -> list[tuple[Path, str]]:
+def config_as_written(home: os.PathLike | str, document: dict[str, Any]) -> bytes:
+    """``config.yaml`` of ``home`` as :func:`write_config_raw` would leave it with ``document``, without touching it:
+    Hermes' own writer (``atomic_config_replace``: it merges ``document`` into the file, comments kept, and lays it out
+    anew) run on a copy of the file in a folder of the plugin's own (``plugin-data``, 0700), removed before this
+    returns. A process killed in between leaves the folder: the next call removes one older than ten minutes."""
+    import shutil
+    import tempfile
+
+    try:
+        from hermes_cli.config import atomic_config_replace
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.config.atomic_config_replace: {exc}") from exc
+    source = config_path(home)
+    base = plugin_data_dir()
+    for left in base.glob("as-written-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - left.stat().st_mtime > 600:
+                shutil.rmtree(left, ignore_errors=True)
+    folder = Path(tempfile.mkdtemp(prefix="as-written-", dir=base))
+    try:
+        path = config_path(folder)
+        if source.is_file():
+            shutil.copyfile(source, path)
+            path.chmod(0o600)
+        try:
+            with home_override(folder):
+                atomic_config_replace(path, document)
+            return path.read_bytes()
+        except Exception as exc:
+            raise ConfigNotWritable(f"{source}: {exc}") from exc
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path, str]]:
+    """What :func:`home_unreadable` would find in ``home`` once its ``config.yaml`` holds ``document``: asked before an
+    apply writes it (#731, point 2: a file just under a bound that the plugin's own entries push over it was written,
+    and the profile then failed every check until someone cut the file down). ``document`` in one line, filled up with a
+    comment to :data:`_WRITER_GROWTH` times what it and the file hold now, stands in for the file first: it has the same
+    values and nesting and is larger than Hermes' writer makes it, so a home within the bounds with it needs no copy of
+    the file. Only where that is beyond a bound (from about 130 KB on, an eighth of :data:`SMALL_FILE_LIMIT`, or near
+    another one) is the file laid out as Hermes would write it (:func:`config_as_written`)."""
+    try:
+        size = os.stat(config_path(home)).st_size
+    except OSError:
+        size = 0
+    line = json.dumps(to_plain(document), ensure_ascii=False, default=str).encode("utf-8", "replace") + b"\n# "
+    stand_in = line + b"x" * (_WRITER_GROWTH * (size + len(line)) - len(line))
+    if not home_unreadable(home, config=stand_in):
+        return []
+    return home_unreadable(home, config=config_as_written(home, document))
+
+
+# How much larger than the file and its new content together a file can be that Hermes' writer lays out anew
+# (``hermes_yaml.roundtrip_yaml``: mappings indented by 2, sequences by 4). What grows is indentation: a list in a list
+# indented by one space a level comes out with four, a mapping with two; a comma in a flow list gets a space. A contract
+# test holds documents made to grow against it (the largest, 3.2 times).
+_WRITER_GROWTH = 4
+
+
+def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
     :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
     (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
     place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
     :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else :func:`_beyond` (the files Hermes reads whole together, and the
-    YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter)."""
+    YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter). ``config``: the content
+    ``config.yaml`` is about to have, looked at in the place of the file's (:func:`prepared_unreadable`)."""
     home = Path(home)
     try:
         paths = home_paths(home)
@@ -1039,7 +1124,11 @@ def home_unreadable(home: Path) -> list[tuple[Path, str]]:
 
     def whole(path: Path) -> bool:
         return read_whole(home, path)
-    return _unreadable(paths, whole) or _beyond(paths, whole, config_path(home), home / "plugins", home)
+    ours = config_path(home)
+    if config is not None and len(config) > SMALL_FILE_LIMIT:
+        return [(ours, TOO_LARGE)]
+    return _unreadable([p for p in paths if config is None or p != ours], whole) \
+        or _beyond(paths, whole, ours, home / "plugins", home, config)
 
 
 def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -1144,7 +1233,7 @@ def _virtual(path: Path) -> bool:
 
 
 def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Optional[Path],
-            home: Optional[Path] = None) -> list[tuple[Path, str]]:
+            home: Optional[Path] = None, content: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """``[(path, what)]`` where the regular files of ``paths`` Hermes reads whole (``whole(path)``) hold more than
     :data:`HOME_READ_BYTES` together (:data:`TOO_MUCH`, the file where they pass it), else of the first YAML document
     among them beyond what the check lets Hermes parse (:func:`_yaml_shape`): ``config`` (``config.yaml``), the manifests
@@ -1153,10 +1242,15 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
     (``agent/skill_utils.py:parse_frontmatter``); the YAML parsed together is bounded by :data:`HOME_YAML_BYTES`. Each
     document is read without blocking, made into the text Hermes' readers make of it (a file they read two ways is
     :data:`TWO_WAYS`), and parsed by both parsers Hermes' loader loads with, events only (:func:`_yaml_shape`): nothing is built, so neither deep nesting nor an alias costs more than the text, and what
-    one parser reads where the other stops is counted as Hermes would load it. ``[]`` when none is."""
+    one parser reads where the other stops is counted as Hermes would load it. ``content``: read in the place of
+    ``config``'s. ``[]`` when none is."""
     total = 0
     for path in paths:
-        if whole(path):
+        if content is not None and path == config:
+            total += len(content)
+            if total > HOME_READ_BYTES:
+                return [(path, TOO_MUCH)]
+        elif whole(path):
             try:
                 info = os.stat(path)
             except OSError:
@@ -1175,7 +1269,7 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
         else:
             continue
         try:
-            raw = read_small(path)
+            raw = content if content is not None and path == config else read_small(path)
         except (OSError, ValueError):
             continue                     # not there, or named above
         if raw.startswith(_TWO_MARKS):
@@ -1391,6 +1485,69 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
         if used and not ruled_out(row):
             found.add((plugin, label))
     return sorted(found)
+
+
+@dataclass(frozen=True)
+class PluginProvider:
+    """A model provider that left Hermes' core for a catalog plugin (:func:`left_core_providers`): the plugin, Hermes'
+    label for it, the provider names it registers (ids and aliases, lower case), the .env names that are its own, and
+    whether Hermes counts the home as using it."""
+    plugin: str
+    label: str
+    names: frozenset[str]
+    env: frozenset[str]
+    used: bool
+
+
+def left_core_providers(home: Path) -> list[PluginProvider]:
+    """The model providers a plugin supplies since they left Hermes' core, by Hermes' own table
+    (``hermes_cli.left_core_migration.LEFT_CORE``, the rows with ``providers``: Google and GitHub Copilot on main
+    7945d567ccb), each with whether Hermes counts the profile whose home is ``home`` as using it (``feature_in_use``, the
+    home's files only). Without its plugin such a name resolves to no provider (``provider_left_core``: no other source
+    may stand in for it). ``[]`` where this Hermes has no such table, and where it cannot answer
+    (:func:`left_core_installs`, asked before, says so: a finding of its own)."""
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
+    except Exception:
+        return []
+    if left_core_unreadable(Path(home)):
+        return []
+    out = []
+    try:
+        for row in LEFT_CORE:
+            names = frozenset(str(n).strip().lower() for n in getattr(row, "providers", ()) or ())
+            if names:
+                env = frozenset(str(n) for key in ("secret_env", "private_env") for n in getattr(row, key, ()) or ())
+                out.append(PluginProvider(str(row.plugin), str(getattr(row, "label", "") or row.plugin), names, env,
+                                          bool(feature_in_use(row, Path(home), process_env=False))))
+    except Exception:
+        return []
+    return out
+
+
+def fallback_providers(config: dict[str, Any]) -> list[str]:
+    """The provider of each usable entry (one with a provider and a model) of the fallback chain Hermes walks when the
+    main provider of ``config`` does not resolve (``hermes_cli.fallback_config.get_fallback_chain``, as
+    ``hermes_cli/runtime_provider.py:resolve_runtime_with_fallback`` takes them), lower case; ``[]`` where Hermes cannot
+    say."""
+    try:
+        from hermes_cli.fallback_config import get_fallback_chain
+
+        return [str(entry.get("provider")).strip().lower() for entry in get_fallback_chain(config)
+                if str(entry.get("provider") or "").strip() and str(entry.get("model") or "").strip()]
+    except Exception:
+        return []
+
+
+def names_own_endpoint(provider: str, config: dict[str, Any]) -> bool:
+    """Whether ``provider`` names an endpoint of ``config``'s own ``providers:`` or ``custom_providers:``, which Hermes
+    takes before any provider of that name (``hermes_cli.runtime_provider_custom.named_custom_provider_config_path``)."""
+    try:
+        from hermes_cli.runtime_provider_custom import named_custom_provider_config_path
+
+        return named_custom_provider_config_path(provider, config) is not None
+    except Exception:
+        return False
 
 
 def _left_core_ruled_out(home: Path) -> Any:

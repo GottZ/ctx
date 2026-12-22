@@ -41,11 +41,13 @@ def _fold(text: str) -> str:
 
 
 _I = f"{_IGNORED}*"
-# ``media`` + optional blanks + ``:``, followed by something a path or a quoted path can start with, or by a token
-# that contains a separator or an extension (prose such as "social media: ..." stays as it is).
-_DIRECTIVE = re.compile(
-    rf"m{_I}e{_I}d{_I}i{_I}a{_I}[ \t]*(?P<colon>:)"
-    r"(?=\s*(?:[`\"'*_~/\\.]|[a-z]:|file:|[^\s`\"']*[/\\]|[^\s`\"']*\.[a-z0-9]{1,10}(?![a-z0-9])))")
+# ``media`` + optional blanks + ``:``, with the white space after it. It is a directive when something follows that a
+# path or a quoted path can start with (``_PATH_START``), or a word that contains a separator or an extension
+# (``_WORD_MARK``); prose such as "social media: ..." stays as it is.
+_DIRECTIVE = re.compile(rf"m{_I}e{_I}d{_I}i{_I}a{_I}[ \t]*(?P<colon>:)\s*")
+_PATH_START = re.compile(r"[`\"'*_~/\\.]|[a-z]:|file:")
+# The first separator or extension of a word (``path``), or where the word ends: white space or a quote.
+_WORD_MARK = re.compile(r"(?P<path>[/\\]|\.[a-z0-9]{1,10}(?![a-z0-9]))|[\s`\"']")
 # Where a host path starts (on the fold): ``file:`` URLs, UNC ``\\host``, drive ``x:\``/``x:/``, home ``~/`` or
 # ``~user/``, and a ``/`` that is not inside a word, a number, a relative path or a URL's ``://``.
 _ANCHOR = re.compile(
@@ -77,19 +79,41 @@ def _looks_like_path(token: str) -> bool:
     return "/" in body or "\\" in body or bool(_EXTENSION.search(body))
 
 
+def _directive_colons(fold: str) -> list[int]:
+    """Where the colons of the attachment directives are. Many directives can stand in one word: the word's next
+    separator, extension or end is looked for once and kept for all of them, so the text is read once."""
+    colons = []
+    mark, is_path = -1, False       # the first _WORD_MARK at or after the last place looked at
+    for match in _DIRECTIVE.finditer(fold):
+        start = match.end()
+        if not _PATH_START.match(fold, start):
+            if mark < start:
+                found = _WORD_MARK.search(fold, start)
+                mark = found.start() if found is not None else len(fold)
+                is_path = found is not None and found["path"] is not None
+            if not is_path:
+                continue
+        colons.append(match.start("colon"))
+    return colons
+
+
 def neutralize_paths(text: str) -> str:
-    """Directives lose their colon; host paths their separators. Idempotent."""
+    """Directives lose their colon; host paths their separators. Idempotent. The work grows with the length of the
+    text, whatever it consists of: it is folded once, and a word is rewritten once, from its first path on."""
     if not text:
         return text
     chars = list(text)
-    fold = _fold(text)
-    for match in _DIRECTIVE.finditer(fold):
-        chars[match.start("colon")] = COLON
-    fold = _fold("".join(chars))
+    folded = list(_fold(text))
+    for i in _directive_colons("".join(folded)):
+        chars[i] = folded[i] = COLON                # the look-alikes fold to themselves
+    fold = "".join(folded)
     raw = "".join(chars)
     starts = sorted({m.start() for m in _ANCHOR.finditer(fold)} | {m.start() for m in _RAW_ANCHOR.finditer(raw)})
+    done = 0                # the end of the last word rewritten: an anchor before it has nothing left to rewrite
     for start in starts:
-        while start > 0 and fold[start - 1] in "/\\":
+        if start < done:
+            continue
+        while start > done and fold[start - 1] in "/\\":
             start -= 1          # a separator variant right before the anchor belongs to the path (idempotence)
         end = _token(fold, start)
         token = fold[start:end]
@@ -102,7 +126,7 @@ def neutralize_paths(text: str) -> str:
                 chars[i] = BACKSLASH
             elif fold[i] == ":" and fold[max(start, i - 4):i] == "file":
                 chars[i] = COLON
-        fold = _fold("".join(chars))
+        done = end
     return "".join(chars)
 
 

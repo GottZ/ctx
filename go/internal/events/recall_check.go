@@ -174,7 +174,13 @@ func (s *Scheduler) recallCheckOnce(ctx context.Context, includeExpensive bool, 
 	// pattern): a launch deferred before start does NOT advance it.
 	s.lastRecallNs.Store(time.Now().UnixNano())
 
-	res, err := recall.RunOnceWithHooks(ctx, s.pool, recallConfigFrom(rc, touchBudget), s.blocktypes, hooks)
+	runCfg := recallConfigFrom(rc, touchBudget)
+	if runCfg.EfSearch == 0 {
+		// #694: the check measures the search as it runs. 0 here as well means
+		// neither key is set and the connection's value applies to both.
+		runCfg.EfSearch = cfg.Query.EfSearch
+	}
+	res, err := recall.RunOnceWithHooks(ctx, s.pool, runCfg, s.blocktypes, hooks)
 	if err != nil {
 		if ctx.Err() != nil {
 			return true // shutdown mid-run — not an error worth logging loudly

@@ -639,6 +639,175 @@ def test_a_google_key_beside_a_pinned_main_provider_is_no_use_of_google(hermes, 
     assert not refused and admitted == [GUILD], refused
 
 
+# A stand-in for the Google plugin's provider code (no network, no dependency): it registers Hermes' name for Gemini.
+_GEMINI_PROVIDER = """
+from providers import register_provider
+from providers.base import ProviderProfile
+register_provider(ProviderProfile(name="gemini", aliases=("google", "google-gemini", "google-ai-studio"),
+                                  env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+                                  base_url="https://generativelanguage.googleapis.com/v1beta/openai"))
+"""
+
+_RESOLVE = """
+import json, sys
+from pathlib import Path
+from gateway.config import Platform
+from gateway.run import (_get_channel_override, _profile_runtime_scope, _resolve_runtime_agent_kwargs,
+                         _resolve_runtime_agent_kwargs_for_provider)
+from gateway.run_config_loaders import _profile_channel_overrides
+home, channel = Path(sys.argv[1]), sys.argv[2]
+with _profile_runtime_scope(home):
+    try:
+        found = _get_channel_override(_profile_channel_overrides(home, Platform.DISCORD), Platform.DISCORD, channel) \\
+            if channel else None
+        runtime = _resolve_runtime_agent_kwargs_for_provider(found.provider, target_model=found.model) if found \\
+            else _resolve_runtime_agent_kwargs()
+        print(json.dumps({"provider": runtime.get("provider")}))
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+"""
+
+
+def _resolved_in_a_routed_turn(hermes, root: Path, home: Path, channel: str = "") -> dict:
+    """The model provider the gateway resolves for a turn routed to ``home`` (``gateway/run.py:
+    _resolve_runtime_agent_kwargs`` in the profile's runtime scope; ``channel``: for a turn in that Discord channel, whose
+    own provider ``gateway/run_turn_prepare.py:_resolve_channel_runtime`` resolves), in a fresh process: ``{"provider"}``
+    or ``{"error"}``. No model is called."""
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_TOKEN"))}
+    env.update(HERMES_HOME=str(root), PYTHONPATH=str(hermes.src), HERMES_DISABLE_LAZY_INSTALLS="1",
+               AWS_EC2_METADATA_DISABLED="true")
+    done = subprocess.run([sys.executable, "-c", _RESOLVE, str(home), channel], env=env, capture_output=True, text=True,
+                          timeout=300, check=False)
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+ANTHROPIC = {"provider": "anthropic", "model": "claude-test"}
+
+
+OPENROUTER_AT_THE_ROOT = {"version": 1, "credential_pool": {"openrouter": [
+    {"id": "a1", "label": "x", "auth_type": "api_key", "priority": 0, "source": "manual",
+     "access_token": "sk-or-v1-0123456789abcdef0123456789abcdef"}]}}
+
+
+def test_a_key_of_a_turned_off_provider_beside_an_openrouter_login_at_the_root_is_none(hermes, tmp_path, monkeypatch):
+    """The fremd review of 4.2.7: Hermes falls back to the OpenRouter credential pooled in the root's ``auth.json`` for a
+    profile that names no provider (``hermes_cli/auth.py:read_credential_pool``), so its members do get an answer though
+    the profile's own only key is Google's."""
+    from contract.test_without_plugin import GUILD
+
+    _google_row()
+    root, home = _gemini_profile(hermes, tmp_path, monkeypatch, {}, [], ("GEMINI_API_KEY",))
+    (root / "auth.json").write_text(json.dumps(OPENROUTER_AT_THE_ROOT), encoding="utf-8")
+    admitted, refused = _apply_members(root)
+    assert _resolved_in_a_routed_turn(hermes, root, home) == {"provider": "openrouter"}
+    assert admitted == [GUILD] and not refused, refused
+
+
+def test_red_a_channel_whose_own_provider_is_turned_off_is_named_where_hermes_resolves_none(hermes, tmp_path,
+                                                                                          monkeypatch):
+    """The fremd review of 4.2.7: ``discord.channel_overrides.<id>.provider: gemini`` beside a main provider that
+    answers. Hermes resolves the channel's provider without a fallback: members there got no answer, and the profile
+    passed. Red on 4.2.6: let in."""
+    _google_row()
+    channel = "123456789012345678"
+    root, home = _gemini_profile(hermes, tmp_path, monkeypatch, {"provider": "anthropic"}, [],
+                                 ("GEMINI_API_KEY", "ANTHROPIC_API_KEY"),
+                                 discord={"channel_overrides": {channel: {"provider": "gemini", "model": "g"}}})
+    admitted, refused = _apply_members(root)
+    assert _resolved_in_a_routed_turn(hermes, root, home) == {"provider": "anthropic"}
+    assert "error" in _resolved_in_a_routed_turn(hermes, root, home, channel)
+    assert admitted == [] and channel in refused and "would get no answer" in refused, refused
+
+
+def _gemini_profile(hermes, tmp_path, monkeypatch, model, chain, keys, **more) -> tuple[Path, Path]:
+    """``(root, home)`` of a profile as Hermes makes it, Google's plugin (its stand-in registers ``gemini``) installed and
+    on, with ``model``, the fallback chain ``chain``, the .env names ``keys`` and ``more`` top-level keys."""
+    root = _google_profile(hermes, tmp_path, monkeypatch, "key_pinned_provider")
+    home = root / "profiles" / "fresh"
+    if "google" not in _recorded_defaults(home):
+        pytest.skip("this Hermes does not install Google into a new profile by default")
+    (home / "plugins" / "google" / "__init__.py").write_text(_GEMINI_PROVIDER, encoding="utf-8")
+    (home / ".env").write_text("".join(f"{key}=k-0123456789abcdefghijklmnopqrstuvwxyz\n" for key in keys),
+                               encoding="utf-8")
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        doc.update(more, model={"default": "test-model", **model})
+        doc.pop("stt", None)
+        if chain:
+            doc["fallback_providers"] = chain
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+    return root, home
+
+
+@pytest.mark.parametrize("model, chain, keys, answers", [
+    ({"provider": "gemini"}, [], ("GEMINI_API_KEY", "ANTHROPIC_API_KEY"), None),
+    ({"provider": "google"}, [], ("GEMINI_API_KEY",), None),
+    ({"provider": "gemini"}, [{"provider": "google", "model": "m"}], ("GEMINI_API_KEY", "ANTHROPIC_API_KEY"), None),
+    ({}, [], ("GEMINI_API_KEY",), None),                                                 # picked by the key alone
+    ({"provider": "gemini"}, [ANTHROPIC], ("GEMINI_API_KEY", "ANTHROPIC_API_KEY"), "anthropic"),
+    ({}, [], ("GEMINI_API_KEY", "ANTHROPIC_API_KEY"), "anthropic"),
+    ({"provider": "anthropic"}, [], ("GEMINI_API_KEY", "ANTHROPIC_API_KEY"), "anthropic"),
+], ids=["gemini", "google", "a_fallback_of_the_same_plugin", "by_its_key", "a_fallback_answers", "another_key",
+        "another_provider"])
+def test_red_a_member_profile_whose_model_provider_the_apply_turns_off_is_named_where_hermes_resolves_none(
+        hermes, tmp_path, monkeypatch, model, chain, keys, answers):
+    """#672, point 1: Hermes 1.0.0 and newer install Google's provider as a plugin into every new profile, and the plugin
+    turns it off in a member profile. Hermes then resolves no provider for a routed turn whose model runs through it: the
+    profile passed, its members were let in and got no answer. The check names it exactly where Hermes' own resolution
+    fails for the profile as the apply leaves it, and not where a fallback or another credential answers. Red on 4.2.6:
+    the members of the first four were let in."""
+    from contract.test_without_plugin import GUILD
+
+    _google_row()
+    root, home = _gemini_profile(hermes, tmp_path, monkeypatch, model, chain, keys)
+    before = _resolved_in_a_routed_turn(hermes, root, home)
+    assert before == {"provider": model.get("provider") if answers == "anthropic" and model.get("provider") == "anthropic"
+                      else "gemini"} or (not model and before.get("provider") in ("gemini", "anthropic")), before
+    admitted, refused = _apply_members(root)
+    after = _resolved_in_a_routed_turn(hermes, root, home)                    # as the apply left the profile
+    from dsp.managed import restricted
+
+    try:
+        problems = [p for p in restricted.check("fresh", root).problems if "would get no answer" in p]
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report(f"provider-off-{'-'.join([*model.values(), *(c['provider'] for c in chain), *keys]).lower()}",
+                        {"before": before, "after": after, "named": bool(problems)})
+    if answers:
+        assert after == {"provider": answers} and admitted == [GUILD] and not refused and not problems, (after, refused)
+    else:
+        assert "error" in after, after                                        # Hermes: no provider for the turn
+        assert admitted == [] and "would get no answer" in refused and len(problems) == 1, (refused, problems)
+
+
+def test_every_model_provider_hermes_installs_by_default_is_one_the_check_knows_the_names_of(hermes):
+    """The check names a turned-off model provider by the names Hermes' left-core table gives for its plugin
+    (``hermes_api.left_core_providers``). A catalog default of the category ``models`` without such a row would be turned
+    off without a finding: a new one turns this red."""
+    from hermes_cli import plugin_catalog
+
+    from dsp import hermes_api
+
+    try:
+        entries = [e for e in plugin_catalog.load_catalog() if e.default and e.category == "models"
+                   and hermes_api.catalog_default_written(e.default)]
+        named = {row.plugin for row in _rows().values() if getattr(row, "providers", ())}
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("default-model-providers", {"defaults": sorted(e.name for e in entries), "named": sorted(named)})
+    assert {e.name for e in entries} <= named, sorted({e.name for e in entries} - named)
+
+
 def _recorded_defaults(home: Path) -> list:
     from hermes_cli.config_backend import read_config_doc
 

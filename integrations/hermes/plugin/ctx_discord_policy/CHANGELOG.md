@@ -2,6 +2,124 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.8
+
+What the plugin does with a text a member or the model wrote takes time that grows with the length of the text and not
+faster, whatever the text consists of (part of #738). Nothing the plugin held back or rewrote before is let through now.
+Run against Hermes 0.23.2, 1.0.6 to 1.0.8 and main (7945d567ccb).
+
+Hermes gives a plugin's hook 30 seconds (`plugins.hook_callback_timeout`) and then goes on without it for a minute, for
+every member of the profile. A text that takes the plugin that long is therefore everyone's: answers are withheld for
+that minute, and a turn runs without the refusal of `pre_llm_call`.
+
+### Security
+
+- **The answer filter goes over an answer once** (`dsp/turn/answer.py`). It went over the same parts again and again, and
+  the time for some answers grew with the square of their length: up to 43 seconds of CPU for 32 000 characters. Hermes
+  then withheld the answer (nothing left unfiltered) and those of the profile's other members for a minute, and in one
+  of the two cases the whole gateway stood still meanwhile. The same answers take 0.04 to 0.07 seconds now, a million
+  characters up to 1.5. What the filter rewrites is unchanged, byte for byte: 8.9 million generated texts, 6.1 million
+  of them every combination of the parts its patterns look for up to a given length, gave the same answer in 4.2.7 and
+  now, and a test holds the filter to its rule written down plainly.
+- **The check for `@` references no longer hands Hermes' parser a whole text first** (`dsp/policy/hooks.py`). The parser
+  takes more than linear time for some texts, an inlined attachment included; that kept a worker thread of the gateway
+  busy, and in `pre_llm_call` it could outlast Hermes' time limit. The parser is asked about each start of a reference
+  by itself now, and about the whole text only where it finds none that way, so a form of reference only a newer Hermes
+  knows is found as before; where it fails, what looks like a reference counts as one, as before. A little more is held
+  back: a reference kind a plugin registered, inside the value of an `@name:` that none registered.
+
+### Fixes
+
+- The unknown `{fields}` of a server's guidance are collected in time that grows with its length (`dsp/prompts`). The
+  store's limit of 20 000 characters kept that to a tenth of a second.
+- The note of an apply that runs beside a newer installed version says to go on with `check-profile` until it passes,
+  as the README and the gateway's log line do: a finding can hide another one.
+
+### Tests
+
+- `tests/unit/test_text_cost.py` compares, for the readers of the answer, the message and the quoted history, the CPU
+  time for two lengths a factor of 16 apart (47 pieces of text, in six settings each); the contract suite does the same
+  with Hermes' own parser behind the check for references. The growth is judged, never the speed of the machine.
+
+### For operators: what you see after the update
+
+Nothing to change: no key, no default and no finding of the member-profile check is new. As after every update, and
+before the restart, check each member profile with the installed version (`hermes ctx-discord-policy check-profile
+<profile>`) and fix what it finds, then check again until it passes. Then restart the gateway, then apply once.
+
+## 4.2.7
+
+The blocks of Hermes' own speech providers are read key by key, and what 4.2.6 made of an empty value in `approvals`,
+`privacy` and `webapp` holds in every block the allowlist reads key by key (#672); with three open points of the bounds
+4.2.4 and 4.2.5 added (#731, points 2 to 4). Run against Hermes
+0.23.2, 1.0.6 to 1.0.8 and main (7945d567ccb).
+
+### Security
+
+- **The blocks of Hermes' own speech providers are read key by key** (#672, point 2). A rule per provider allowed each
+  block whole, and with it keys Hermes reads there and does not list in its `DEFAULT_CONFIG`, so no comparison of
+  defaults named them. What chooses model, voice, language and quality, and the profile's own key for the provider, stays
+  allowed. Left to the operator (`member_profile_keys`), each with its reason: an address in place of the provider's,
+  where the audio members send, or the text of a spoken answer, and the profile's key go (`stt.<provider>.base_url` for
+  openai, xai, elevenlabs and deepinfra, as `stt.gemini.base_url` since 4.2.1; `tts.<provider>.base_url`,
+  `tts.xai.streaming_url`, `tts.elevenlabs.wss_url`), and a file or folder of the host Hermes reads or fills for a spoken
+  answer (`tts.gemini.persona_prompt_file`, whose text goes into the speech instruction, `tts.neutts.ref_audio`,
+  `tts.neutts.ref_text`, `tts.piper.voices_dir`). `tts.streaming.provider` pins `auto` or one of Hermes' own providers,
+  as `tts.provider` names one.
+- **An empty value counts everywhere as Hermes merges it.** Hermes lays a profile's file over its defaults key by key:
+  `null` over a block of settings is ignored and `{}` changes nothing in one, any other value there takes the place of
+  the whole block, and an empty value at a key whose default is no block takes the place of that default. 4.2.6 read
+  `approvals`, `privacy` and `webapp` that way; now every block read key by key is (`browser` and `voice`, the open point
+  of 4.2.6, `agent`, `context`, `display`, `gateway`, `memory`, `plugins`, `providers`, `security`, `skills`, `stt`,
+  `telemetry`, `terminal`, `tts`, each speech provider's and live voice engine's block, `security.website_blocklist`) and
+  the top of the file: a key no rule reads is a finding with an empty value too, and such a block passes only as a block
+  of settings, `{}` or `null`, whatever the operator allows. At a key the plugin leaves to the operator on purpose an
+  empty value passes where it leaves Hermes' default standing, asked of the running Hermes: `cron: {}` does,
+  `security.redact_secrets: ""` does not (it turned the redaction of the profile's logs off). A contract test asks
+  Hermes' own merge about every key of its defaults.
+
+### Fixes
+
+- **A member profile whose model provider is a plugin turned off for members is a finding** (#672, point 1). Since
+  Hermes 1.0.0 Google is a plugin Hermes installs into every new profile, and 4.2.1 turns it off in a member profile:
+  a profile set to `gemini` passed, its members were let in and got no answer. The check names it, by Hermes' own table of
+  the providers that left its core, where neither a fallback nor an endpoint of the profile's own is named; the same where
+  the profile names no provider and the only credential Hermes could pick one by is Google's, and for a channel's own
+  provider (`discord.channel_overrides.<id>.provider`), for which Hermes has no fallback.
+- **An apply does not push a member profile's `config.yaml` over a bound of the check's look** (#731, point 2). The look
+  read the file on disk and the check the prepared data, so a file just under 1 MiB (or under 100 000 values, or, with
+  the other files of the home, under 4 MiB of YAML or 32 MiB) was written beyond the bound with the plugin's own entries, and the profile
+  then failed every check until someone cut the file down. The choice of a profile, `plan` and the apply now look at the
+  file as Hermes' writer would leave it; nothing is written there, and the finding says why. The good copy an apply has
+  Hermes make of the file after the write (`backups/config/`) is not counted before it, but it is part of the home's
+  4 MiB of YAML (since 4.2.5): with a `config.yaml` of about 700 KB or more, several applies that change it can still
+  take the profile over that bound. The next check then refuses the profile until older copies there are removed.
+- **The withdrawal says that an apply brings the members back** (#731, point 3). When a member profile loses its
+  `config.yaml` (one beyond a bound of the look counts as lost), the timer takes the members out, and repairing the file
+  alone lets nobody in. The log line named only the reason, and `status` did not say that the repair is not enough; the
+  log, the message to the operators, `status` and the README do now, and name the bound the file passed.
+- A key that holds a dot (`approvals: {"a.b": 1}`) has a finding path of its own (`approvals."a.b"`). It read as the
+  nested key `approvals.a.b`, so the settings page offered an entry that opened nothing; no entry can name such a key, and
+  the finding says to remove it. The same for a key that is empty, `*` or padded with spaces, and one that reads as a
+  variable of the `.env` (`env:FOO`). A finding at a key left to the operator says why it is and that it may be allowed.
+
+### Tests
+
+- The contract run names a key Hermes adds to a block read key by key at any depth (`stt.openai`, `voice.grok_live`), not
+  only in the first two levels (#672, point 3), and one a speech module of Hermes reads in a provider's block that the
+  plugin does not know. A key added inside a block the list admits as a whole was named since 4.2.3; a test now holds that
+  for every block of the tested Hermes.
+- The child process of `test_plugin_rewire.py` writes no bytecode cache (#731, point 4): version 2 of its stand-in has
+  the size and the timestamp of version 1.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
+gateway, then apply once, as after every update. A member profile that passed under 4.2.6 fails only for one of the seven
+reasons "Upgrading from 4.2.6" in the README lists; the likely one is `stt.openai.base_url` or `tts.openai.base_url` of a
+speech server of your own, which one entry of `member_profile_keys` allows.
+
 ## 4.2.6
 
 The plugin follows Hermes 1.0.8 and Hermes main again (the daily compatibility run of 2026-12-21, #765): every key and

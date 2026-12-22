@@ -149,7 +149,8 @@ def test_locked_paths_and_refused_values(extra, path, needle):
     {"custom_providers": [{"name": "c", "base_url": "http://x", "api_key": "k"}]},
     {"_config_version": 22, "onboarding": {"seen": {"x": True}}, "telemetry": {"shared_metrics": {"enabled": False}},
      "known_plugin_toolsets": {"discord": []}, "_default_plugins_installed": []},
-    {"cron": None, "unknown_empty": {}},                                                  # empty: nothing set
+    {"cron": None, "mcp_servers": {}, "quick_commands": {}, "honcho": {}},    # known, empty, no default lost (4.2.7:
+                                                                              # an unknown key also counts when empty)
     {"secrets": {"onepassword": {"enabled": False}}, "model": {"codex_bin": ""},
      "hooks": {"pre_llm_call": []}, "telegram": {"enabled": False, "token": ""}},       # locked, but off
 ])
@@ -209,7 +210,7 @@ def test_a_missing_required_value_and_an_unreadable_section():
     del config["terminal"]
     config["memory"] = "off"
     found = findings(config, context=CTX)
-    assert paths(found) == [("memory", UNCLASSIFIED), ("memory.memory_enabled", REQUIRED),
+    assert paths(found) == [("memory", LOCKED), ("memory.memory_enabled", REQUIRED),
                             ("memory.user_profile_enabled", REQUIRED), ("terminal.cwd", REQUIRED)]
     assert "is not set (the plugin sets it to '" + WS + "')" in found[3].text
 
@@ -806,10 +807,11 @@ def test_a_gateway_platform_key_is_read_as_hermes_compares_it(key):
 @pytest.mark.parametrize("block", [{"enabled": True}, {"server": "irc.invalid", "channel": "#x"}, {"token": "t"}])
 def test_a_gateway_key_no_rule_knows_that_holds_settings_is_locked_as_a_platforms_block(block):
     """``gateway.<name>`` with settings is the block of the platform ``<name>`` whenever a plugin registers that name,
-    also one the check does not know: locked, whatever the operator allows. Empty, it passes."""
+    also one the check does not know: locked, whatever the operator allows. Empty, it is a key no rule reads (4.2.7), which
+    the operator may allow."""
     found = findings(base(gateway={"xmpp": block}), context=CTX, unlocked=["gateway.xmpp", "gateway"])
     assert paths(found) == [("gateway.xmpp", LOCKED)] and "platform" in found[0].text, found
-    assert findings(base(gateway={"xmpp": {}}), context=CTX) == []
+    assert paths(findings(base(gateway={"xmpp": {}}), context=CTX)) == [("gateway.xmpp", UNCLASSIFIED)]
 
 
 def test_gateway_settings_that_are_no_platform_block_keep_their_class():
@@ -1121,3 +1123,180 @@ def test_approvals_privacy_or_webapp_as_no_block_of_settings_is_a_finding_whatev
 def test_approvals_privacy_or_webapp_as_null_or_an_empty_block_passes(block, value):
     """Null and ``{}`` at a block keep Hermes' defaults of the block (``_deep_merge`` leaves them), as absent does."""
     assert findings(base(**{block: value}), context=CTX) == []
+
+
+# ── 4.2.7: the same for every block the allowlist reads key by key (#672 and the open point of #787). ``_deep_merge``
+# (hermes_cli/config.py:1304-1319, main 7945d567ccb) treats every node alike, so where an empty value is no absence in
+# approvals it is none in browser, voice or stt either. ───────────────────────────────────────────────────────────────
+
+# Every node read key by key: the heads with rules below them and none of their own, the nodes between such a head and a
+# rule, and the blocks with a rule that says so. A head whose keys the plugin writes (agent, gateway, memory, ...) had
+# its missing value named already; the value itself was "not on the list", which an entry for the head let through.
+KEY_BY_KEY = ["agent", "browser", "context", "display", "gateway", "memory", "platform_toolsets", "plugins", "providers",
+              "security", "skills", "stt", "telemetry", "terminal", "tts", "voice", "plugins.entries",
+              "plugins.entries.other", "providers.corp", "security.website_blocklist", "voice.gpt_live",
+              "voice.grok_live", "voice.gemini_live", "voice.elevenlabs_live", "tts.streaming",
+              *(f"stt.{name}" for name in sorted(allowed.STT_PROVIDERS)),
+              *(f"tts.{name}" for name in sorted(allowed.TTS_PROVIDERS))]
+
+
+def test_every_block_read_key_by_key_is_in_the_list_of_these_tests():
+    rules = allowed.rules_for()
+    heads = {r.pattern[0] for r in allowed.RULES if len(r.pattern) > 1} | {p[0] for p in allowed.REQUIRED_VALUES}
+    found = {h for h in heads if rules.read_key_by_key((h,), rules.best((h,)))}
+    found |= {".".join(r.pattern) for r in allowed.RULES if r.block}
+    found |= {"plugins.entries", "plugins.entries.other", "providers.corp"}             # nodes between a head and a rule
+    assert found == set(KEY_BY_KEY) | {"approvals", "privacy", "webapp"}, sorted(found ^ set(KEY_BY_KEY))
+
+
+@pytest.mark.parametrize("unlocked", [False, True])
+@pytest.mark.parametrize("value", ["", [], False, "off", ["x"]], ids=repr)
+@pytest.mark.parametrize("path", KEY_BY_KEY)
+def test_a_block_read_key_by_key_passes_only_as_a_block_whatever_the_operator_allows(path, value, unlocked):
+    """Red on 4.2.6: ``""`` and ``[]`` passed as empty; any other value was a finding an entry for the block let
+    through, and at a provider's or live engine's block (``stt.openai: off``) none at all."""
+    config = _at(path, value)
+    entries = [path, path.split(".")[0]] if unlocked else []
+    found = [f for f in findings(config, context=CTX, unlocked=entries) if f.path == path]
+    assert [f.kind for f in found] == [LOCKED] and "no block of settings" in found[0].text, found
+
+
+@pytest.mark.parametrize("value", [None, {}], ids=repr)
+@pytest.mark.parametrize("path", KEY_BY_KEY)
+def test_a_block_read_key_by_key_as_null_or_an_empty_block_is_no_finding_itself(path, value):
+    """Hermes leaves the block's defaults standing. (What the plugin writes below it is then missing: named there.)"""
+    assert not [f for f in findings(_at(path, value), context=CTX) if f.path == path]
+
+
+@pytest.mark.parametrize("value", [None, "", [], {}], ids=repr)
+@pytest.mark.parametrize("path", [p for p in KEY_BY_KEY if p not in ("providers", "platform_toolsets",
+                                                                      "plugins.entries")] + [""])
+def test_a_key_no_rule_reads_is_a_finding_also_when_empty_in_every_block_and_at_the_top(path, value):
+    """An empty value takes the place of whatever default a newer Hermes gives the key. Red on 4.2.6 everywhere but in
+    approvals, privacy and webapp. The operator may allow the key. (Not in ``providers``, ``platform_toolsets`` and
+    ``plugins.entries``: every key there is a name the operator gives, not a setting.)"""
+    key = f"{path}.brand_new_knob" if path else "brand_new_knob"
+    found = [f for f in findings(_at(key, value), context=CTX) if f.path == key]
+    assert [(f.kind, f.unlockable) for f in found] == [(UNCLASSIFIED, True)] and "empty value" in found[0].text, found
+    assert not [f for f in findings(_at(key, value), context=CTX, unlocked=[key]) if f.path == key]
+
+
+# What Hermes' DEFAULT_CONFIG holds at a few deliberately unclassified keys (main 7945d567ccb).
+KNOWN_DEFAULTS = {"cron": {"preflight": True, "model": ""}, "quick_commands": {}, "agent": {"environment_hint": ""},
+                  "security": {"redact_secrets": True}, "gateway": {"loop_watchdog": True},
+                  "display": {"runtime_footer": {"enabled": False}}, "plugins": {"auto_update_check_hours": 24}}
+
+
+@pytest.mark.parametrize("path, value, absent", [
+    ("cron", None, True), ("cron", {}, True), ("cron", "", False), ("cron", [], False),      # a block of defaults
+    ("display.runtime_footer", None, True), ("display.runtime_footer", "", False),
+    ("cron.model", "", True), ("cron.model", None, True), ("cron.preflight", "", False),       # below one
+    ("quick_commands", {}, True), ("quick_commands", [], True), ("agent.environment_hint", None, True),  # empty default
+    ("mcp_servers", {}, True), ("mcp_servers", None, True), ("honcho", {}, True),              # no default at all
+    ("security.redact_secrets", "", False), ("security.redact_secrets", None, False),          # falsy, the default is not
+    ("gateway.loop_watchdog", None, False), ("plugins.auto_update_check_hours", "", False)])
+def test_an_empty_value_at_a_key_left_to_the_operator_passes_only_where_hermes_default_stays(path, value, absent):
+    """The deliberately unclassified keys were read once, so an empty value there is no finding where it does nothing, by
+    Hermes' own merge over its defaults: ``security.redact_secrets: ""`` is falsy where the default is true and turned
+    the redaction of the profile's logs off (red on 4.2.6: every empty value passed)."""
+    context = Context(workspace=WS, defaults=KNOWN_DEFAULTS)
+    found = [f for f in findings(_at(path, value), context=context) if f.path == path]
+    assert (found == []) is absent and all(f.kind == UNCLASSIFIED for f in found), found
+    unknown = Context(workspace=WS, defaults=None)                       # Hermes cannot say its defaults
+    assert [f for f in findings(_at(path, value), context=unknown) if f.path == path]
+
+
+# ── #672, point 2: the blocks of Hermes' own speech providers, key by key ──────────────────────────────────────────
+
+ADDRESSES = ["stt.openai.base_url", "stt.xai.base_url", "stt.elevenlabs.base_url", "stt.deepinfra.base_url",
+             "stt.gemini.base_url", "tts.openai.base_url", "tts.xai.base_url", "tts.xai.streaming_url",
+             "tts.elevenlabs.base_url", "tts.elevenlabs.wss_url", "tts.gemini.base_url", "tts.mistral.base_url",
+             "tts.minimax.base_url", "tts.deepinfra.base_url"]
+HOST_FILES = ["tts.gemini.persona_prompt_file", "tts.neutts.ref_audio", "tts.neutts.ref_text", "tts.piper.voices_dir"]
+
+
+@pytest.mark.parametrize("path", ADDRESSES + HOST_FILES)
+def test_an_address_or_a_host_path_of_a_speech_provider_is_the_operators_to_allow(path):
+    """Hermes reads each of these in its own provider's block (speech/transcription, speech/synthesis; main
+    7945d567ccb): an address takes the member's audio, or the text of an answer, and the profile's key elsewhere, and a
+    path is a file or folder of the host read (or filled) for a spoken answer. Red on 4.2.6: the provider's block was
+    allowed whole (all but stt.gemini.base_url)."""
+    found = findings(_at(path, "x"), context=CTX)
+    assert paths(found) == [(path, UNCLASSIFIED)] and found[0].unlockable, found
+    assert allowed.unlock_problem(path) is None and allowed.UNCLASSIFIED_KNOWN[path]
+    assert findings(_at(path, "x"), context=CTX, unlocked=[path]) == []
+    assert findings(_at(path, ""), context=CTX) == []                      # Hermes has no default there, or an empty one
+
+
+def test_the_speech_tables_name_every_provider_a_member_profile_may_choose():
+    assert set(allowed._STT_KEYS) == allowed.STT_PROVIDERS and set(allowed._TTS_KEYS) == allowed.TTS_PROVIDERS
+
+
+@pytest.mark.parametrize("config", [
+    {"stt": {"enabled": True, "provider": "local", "local": {"model": "small", "language": "de", "device": "cpu",
+                                                             "compute_type": "int8", "vad": False}}},
+    {"stt": {"openai": {"model": "whisper-1", "language": "", "timeout": 60, "max_retries": 1, "api_key": "k",
+                        "streaming_model": "gpt-live-transcribe"}}},
+    {"stt": {"xai": {"model": "", "language": "de", "format": True, "diarize": True},
+             "elevenlabs": {"model_id": "scribe_v2", "language_code": "deu", "tag_audio_events": False}}},
+    {"tts": {"provider": "openai", "openai": {"voice": "marin", "instructions": "Speak warmly.", "speed": 1.1,
+                                              "consent_attestation": "", "pcm_sample_rate": 24000}}},
+    {"tts": {"gemini": {"model": "m", "voice": "Kore", "audio_tags": {"enabled": True}},
+             "minimax": {"region": "global", "group_id": "1", "emotion": "neutral", "max_text_length": 500}}},
+    {"tts": {"piper": {"voice": "/srv/voices/own.onnx", "length_scale": 1.2}, "neutts": {"model": "m", "device": "cpu"},
+             "streaming": {"min_len": 6, "provider": "auto"}, "keep_warm_seconds": 0}},
+])
+def test_what_chooses_model_voice_language_and_quality_stays_allowed(config):
+    assert findings(base(**config), context=CTX) == []
+
+
+@pytest.mark.parametrize("name, passes", [("auto", True), ("elevenlabs", True), ("", True), (None, True),
+                                          ("someones_streamer", False)])
+def test_a_pinned_streamer_is_one_of_hermes_own_as_the_provider_is(name, passes):
+    """``tts.streaming.provider`` pins a streamer by name, a plugin's provider among them
+    (speech/synthesis/streaming.py:resolve_streaming_provider): held to Hermes' own names like ``tts.provider``. Red on
+    4.2.6: the block tts.streaming was allowed whole."""
+    found = findings(base(tts={"streaming": {"provider": name}}), context=CTX, unlocked=["tts.streaming.provider"])
+    assert paths(found) == ([] if passes else [("tts.streaming.provider", LOCKED)]), found
+
+
+# ── a key with a dot in its name (the review bot on PR #787) ───────────────────────────────────────────────────────
+
+def test_a_key_that_holds_a_dot_has_a_path_of_its_own_and_is_not_offered_as_the_nested_one():
+    """``approvals: {"a.b": 1}`` and ``approvals: {a: {b: 1}}`` had one finding path, so the settings page offered the
+    nested one for the literal key, and the entry opened nothing. The literal key now reads ``approvals."a.b"``, no
+    entry can name it, and the finding says so. Red on 4.2.6: the same path twice, both offered."""
+    literal = findings(base(approvals={"a.b": 1}), context=CTX)
+    nested = findings(base(approvals={"a": {"b": 1}}), context=CTX)
+    assert paths(literal) == [('approvals."a.b"', UNCLASSIFIED)] and paths(nested) == [("approvals.a.b", UNCLASSIFIED)]
+    assert nested[0].unlockable and not literal[0].unlockable
+    assert "no entry of member_profile_keys names it" in literal[0].text and "no entry" not in nested[0].text
+    assert findings(base(approvals={"a": {"b": 1}}), context=CTX, unlocked=["approvals.a.b"]) == []
+    assert findings(base(approvals={"a.b": 1}), context=CTX, unlocked=["approvals.a.b", 'approvals."a.b"']) == literal
+    both = findings(base(approvals={"a.b": 1, "a": {"b": 1}}), context=CTX)
+    assert len({f.path for f in both}) == 2, both
+
+
+@pytest.mark.parametrize("key", ["", "*", " x", "x "], ids=repr)
+def test_no_entry_can_name_a_blank_starred_or_padded_key_either(key):
+    found = findings(base(approvals={key: 1}), context=CTX)
+    assert [(f.kind, f.unlockable) for f in found] == [(UNCLASSIFIED, False)], found
+
+
+def test_a_key_that_reads_as_a_variable_of_the_env_is_not_offered_either():
+    """``env:FOO`` at the top of config.yaml: the entry of that name allows the .env variable, not the key."""
+    found = findings(base(**{"env:FOO": 1}), context=CTX)
+    assert [(f.kind, f.unlockable) for f in found] == [(UNCLASSIFIED, False)], found
+    assert findings(base(**{"env:FOO": 1}), context=CTX, unlocked=["env:FOO"]) == found
+
+
+def test_a_finding_at_a_key_left_to_the_operator_says_why_and_that_it_may_be_allowed():
+    found = findings(_at("stt.openai.base_url", "http://127.0.0.1:9000/v1"), context=CTX)
+    assert "the audio members send" in found[0].text and "you may allow it" in found[0].text
+    dotted_ = findings(base(cron={"a.b": "x"}), context=CTX)
+    assert "you may allow it" not in dotted_[0].text and "no entry" in dotted_[0].text, dotted_
+
+
+def test_a_dotted_key_does_not_pass_for_a_deliberately_unclassified_nested_one():
+    """``stt: {"openai.base_url": ...}`` is no key Hermes reads; its text path equalled the nested key's."""
+    assert allowed._known(("stt", "openai.base_url")) is None and allowed._known(("stt", "openai", "base_url"))

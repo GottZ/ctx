@@ -403,11 +403,13 @@ type DreamConfig struct {
 	// re-burns one eval call every five minutes forever.
 	// LIMIT: a serving context_backends row whose extra_body carries a
 	// numeric max_tokens outbids Options.NumPredict on the wire
-	// (applyOpenAIBodyExtras merges last-write-wins), so the retry could not
-	// take effect there. The pipeline detects that row and SKIPS the retry,
-	// returning the plain parse error — the "no behaviour change when the
-	// retry cannot take effect" side, not a silent inert booking. Tune
-	// extra_body.max_tokens on such rows instead.
+	// (applyOpenAIBodyExtras merges last-write-wins; the ollama wire sends no
+	// extra_body), and so does a max_completion_tokens in its extra_body or
+	// params, so the retry could not take effect there. The pipeline detects
+	// that row (llm.OutputCapFor) and SKIPS the retry, returning the plain
+	// parse error — the "no behaviour change when the retry cannot take
+	// effect" side, not a silent inert booking. Tune the pinned value on such
+	// rows instead.
 	// Validated by V19 (validateDream): a negative value is an ERROR — the
 	// off-semantics are <= 1, and a negative factor would render as a
 	// configured multiplier while shrinking the cap if it ever applied.
@@ -1094,6 +1096,25 @@ type QueryConfig struct {
 	// tenant's OWN questions reach retrieval, and "off" removes a wire call
 	// (the translation; the temporal fallback on the same role stays).
 	Translate string `key:"query.translate" env:"CTX_QUERY_TRANSLATE" default:"auto" mut:"hot" tenancy:"tenant-overridable"`
+	// EfSearch is the hnsw.ef_search of the semantic arm (issue #694): how
+	// many candidates the HNSW graph search keeps while it looks for the
+	// nearest vectors. rrf sets it for the transaction of the ctx_rrf
+	// statement, so a request and a dream candidate search use it and the
+	// pooled connection keeps the session's value.
+	//
+	// 0, the default, sets nothing: the value the connection has applies —
+	// pgvector's own, or the one an operator gave the database or the role
+	// (ALTER DATABASE … SET hnsw.ef_search). The depth a store needs is a
+	// property of its vectors and its graph, so the key carries no number of
+	// its own; docs/operations.md, "Check the search after the confirm", says
+	// what to read before and after a change. V80 keeps a set value inside the
+	// range pgvector takes.
+	//
+	// global-only, unlike the keys above and like guard.ef_search and
+	// cluster.centroid_ef_search: it sets how much of the shared index one
+	// search reads. parse:"strict" for guard.ef_search's reason: a value the
+	// parser cannot read must not run as "not set".
+	EfSearch int `key:"query.ef_search" env:"CTX_QUERY_EF_SEARCH" default:"0" mut:"hot" parse:"strict" tenancy:"global-only"`
 }
 
 // DigestConfig is the LINEAR topic map's remaining knob (plan-cluster-topicmap
@@ -2165,7 +2186,8 @@ type RecallCheckConfig struct {
 	// ParkMaxMS bounds the mid-run demand park loop (§4.3, W01-3); beyond it
 	// the run aborts with invalid_reason='demand_deferred'.
 	ParkMaxMS int `key:"recall_check.park_max_ms" env:"CTX_RECALL_CHECK_PARK_MAX_MS" default:"600000" mut:"hot" tenancy:"global-only"`
-	// EfSearch is the ANN-leg hnsw.ef_search; 0 = pgvector default (40).
+	// EfSearch is the ANN-leg hnsw.ef_search; 0 = the depth the search runs
+	// at (query.ef_search, and the connection's value when that is 0 too).
 	// Non-zero enables live tuning probes without a deploy.
 	EfSearch int `key:"recall_check.ef_search" env:"CTX_RECALL_CHECK_EF_SEARCH" default:"0" mut:"hot" tenancy:"global-only"`
 	// Epsilon is the tie tolerance of the distance-based recall definition
@@ -3189,8 +3211,14 @@ type GuardConfig struct {
 	// circle at which both cost the same moves with the installation:
 	// measured ≈ 230 at 224 000 rows and ≈ 400 at 1.12 M; the default is the
 	// latter, the target line. A declared resource limit like
-	// cluster.centroid_ann_threshold, not a semantic one. 0 sends every
-	// block through the index.
+	// cluster.centroid_ann_threshold, not a semantic one.
+	//
+	// It is also the budget of the second candidate source of a block checked
+	// through the index (issue #783: the blocks of the same content or a close
+	// title, guard/secondsource.go): each of its ten probes examines at most
+	// this many rows and keeps at most a tenth of them, so the exact cosine of
+	// what it names costs at most about an exact check. 0 sends every block
+	// through the index alone.
 	ExactMaxCandidates int `key:"guard.exact_max_candidates" env:"CTX_GUARD_EXACT_MAX_CANDIDATES" default:"400" mut:"hot" parse:"strict" tenancy:"global-only"`
 	// Verdict names who gives the guard's final verdict (guard.VerdictOff |
 	// guard.VerdictLLM). off is the cosine verdict of the batch: a near
@@ -3406,6 +3434,9 @@ func (c *Config) SelectorRRF() rrf.SelectorPolicy {
 		GreyMax:        c.Selector.GreyMax,
 		GreyScanTuples: c.Selector.GreyScanTuples,
 		StatsTTL:       c.Selector.StatsTTL,
+		// #694: the one field of the query group. It holds with the selector
+		// off as well: the depth belongs to the ann arm, not to the dispatch.
+		EfSearch: c.Query.EfSearch,
 	}
 }
 

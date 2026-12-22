@@ -185,9 +185,7 @@ def _template(name: str, overrides: Mapping[str, str], settings: Mapping[str, An
 
 
 def _merge_unknown(target: list[str], found: tuple[str, ...]) -> None:
-    for item in found:
-        if item not in target:
-            target.append(item)
+    target[:] = dict.fromkeys((*target, *found))
 
 
 def _quote(body: str) -> str:
