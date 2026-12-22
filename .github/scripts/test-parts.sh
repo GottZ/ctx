@@ -13,8 +13,11 @@
 #       the tests of a `go test -list .` output that a test run executes
 #   bash .github/scripts/test-parts.sh complete <shard> <dir>
 #       fails unless <dir> holds the lists of every part (<dir>/<artifact of
-#       the part>/{ran,listed}.txt) and the parts together ran every listed
-#       test exactly once
+#       the part>/{ran,listed,attempt}.txt) and the parts together ran every
+#       listed test exactly once
+#
+# Inputs of `complete` (env): GITHUB_RUN_ATTEMPT, and PARTS_RESULT, the result
+# of the job integration-tests in this attempt.
 #
 # Checked by .github/scripts/test-parts.test.sh (lint job).
 set -euo pipefail
@@ -26,10 +29,16 @@ set -euo pipefail
 # one more pattern here plus its row in the matrix. A pattern has no space
 # and no `/` (go test would match the part behind it against subtests).
 #
-# handler: 713 s in the nightly run 50959841313, 349 s of them (49 %) in the
-# tests A to F.
+# Placed by the seconds per test, in per cent of the package: store 36/31/33,
+# guard 48/52 and events 40/60 in the nightly run 50959841313, handler 50/50 in
+# run 51021396010, after #809 took the waits and seeds out of its first part.
+# The log of a part shows the seconds per test (it runs with -v), for the next
+# cut.
 declare -A CUT=(
-  [handler]='^Test[A-F]'
+  [handler]='^Test[A-H]'
+  [store]='^Test[A-L] ^TestM'
+  [guard]='^Test[A-G]'
+  [events]='^Test[A-D]'
 )
 
 fail() {
@@ -86,7 +95,16 @@ cmd_complete() {
       bad=1
       continue
     fi
-    echo "$shard-$i ran $(wc -l <"$d/ran.txt") of $(wc -l <"$d/listed.txt") tests"
+    echo "$shard-$i ran $(wc -l <"$d/ran.txt") of $(wc -l <"$d/listed.txt") tests, in attempt $(cat "$d/attempt.txt")"
+    # A re-run keeps the lists of earlier attempts. They stand for a part that
+    # was green and not run again (`gh run rerun --failed`), or for one that ran
+    # again and is red now; no list tells the two apart, so an old list counts
+    # only in an attempt without a red shard.
+    if [ "$(cat "$d/attempt.txt")" != "${GITHUB_RUN_ATTEMPT:?}" ] && [ "${PARTS_RESULT:?}" != success ]; then
+      echo "::error::the lists of $shard-$i are from attempt $(cat "$d/attempt.txt"), and a shard is red in attempt $GITHUB_RUN_ATTEMPT: re-run the red ones"
+      bad=1
+      continue
+    fi
     ran+=("$d/ran.txt")
   done
   [ "$bad" = 0 ] || fail "$shard is not complete"
