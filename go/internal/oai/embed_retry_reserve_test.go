@@ -24,7 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/testalloc"
 )
 
-// retryAlloc is the least of what five requests allocate, of inputs to the
+// retryAlloc is the least that one of five requests of inputs allocates, to the
 // credentials alias at E = 1 (a block per input) on leanEmbedEngine, or on
 // retryEmbedEngine when retry is set — with the calls the engine dropped
 // per request. Each request starts after two collections, with net/http's
