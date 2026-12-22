@@ -230,6 +230,20 @@ func servAwaitWaiter(t *testing.T, pool *pgxpool.Pool, what, where string) {
 	}
 }
 
+// servHolder is a session of its own named app, outside the pool.
+func servHolder(t *testing.T, pool *pgxpool.Pool, app string) *pgx.Conn {
+	t.Helper()
+	ctx := context.Background()
+	cfg := pool.Config().ConnConfig.Copy()
+	cfg.RuntimeParams["application_name"] = app
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(ctx) })
+	return conn
+}
+
 // servNearStore is a store of the model's vectors in which three blocks wait
 // for the guard at cosine 0.99 to three checked ones: the shipped 0.98
 // archives them, the model's calibration (0.995) sends them to review.
@@ -838,34 +852,34 @@ func TestEmbedMigrationServingLockWaits(t *testing.T) {
 		t.Parallel()
 		// A reader does not keep the naming out; a request for the whole table
 		// behind it does, and nobody holds the table in a mode that would.
+		// Both come while the naming waits for a round, after its unlocked
+		// check, which would stand in the same queue.
 		pool, h := servOwnStore(t)
-		reader, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = reader.Rollback(ctx) }()
-		if _, err := reader.Exec(ctx, `SET LOCAL application_name = 'a long report'; SELECT count(*) FROM context_blocks`); err != nil {
-			t.Fatal(err)
-		}
-		alter, err := pool.Begin(ctx)
-		if err != nil {
+		reader, alter := servHolder(t, pool, "a long report"), servHolder(t, pool, "a schema change")
+		round := servRoundInFlight(t, pool)
+		defer func() { _ = round.Rollback(ctx) }()
+		res := servAsync(t, h, servModel)
+		servAwaitRoundWait(t, pool)
+		if _, err := reader.Exec(ctx, `BEGIN; LOCK TABLE context_blocks IN ACCESS SHARE MODE`); err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			_, _ = alter.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`)
+			_, _ = alter.Exec(ctx, `BEGIN; LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE; ROLLBACK`)
 		}()
 		servAwaitLockWait(t, pool, "AccessExclusiveLock")
-		rec := servName(t, h, servModel)
-		for _, w := range []string{" — in the queue for context_blocks: pid ", "with AccessExclusiveLock", "itself waiting for pid ", "a long report"} {
-			if !strings.Contains(rec.Body.String(), w) {
-				t.Errorf("answer %s lacks %q", rec.Body.String(), w)
+		if err := round.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		body := (<-res).Body.String()
+		for _, w := range []string{" — in the queue for context_blocks: pid ", `\"a schema change\"`, "with AccessExclusiveLock", "itself waiting for pid ", `(\"a long report\")`} {
+			if !strings.Contains(body, w) {
+				t.Errorf("answer %s lacks %q", body, w)
 			}
 		}
-		_ = reader.Rollback(ctx)
+		_ = reader.Close(ctx)
 		<-done
-		_ = alter.Rollback(ctx)
 	})
 
 	// The answer to a lock timeout names who holds the lock, read from the
@@ -879,13 +893,7 @@ func TestEmbedMigrationServingLockWaits(t *testing.T) {
 		t.Run(c.name+" that outlasts the lock timeout is named in the answer", func(t *testing.T) {
 			t.Parallel()
 			pool, h := servOwnStore(t)
-			cfg := pool.Config().ConnConfig.Copy()
-			cfg.RuntimeParams["application_name"] = "holder of " + c.table
-			conn, err := pgx.ConnectConfig(ctx, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = conn.Close(ctx) }()
+			conn := servHolder(t, pool, "holder of "+c.table)
 			tx, err := conn.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
