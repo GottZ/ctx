@@ -157,6 +157,17 @@ def test_the_choice_of_a_profile_and_the_apply_prepare_the_same_file(world, monk
     assert manage.store(world.root).read().data == before
 
 
+def test_preparing_a_profile_changes_neither_its_file_nor_the_record_it_is_given(world):
+    """In memory only: an apply that cannot prepare a profile keeps what it recorded there before."""
+    from dsp.managed import prepare
+
+    before = world.text("fresh")
+    record = {"lists": {}, "scalars": {}}
+    ready = prepare.member("fresh", world.home("fresh"), record)
+    assert ready.changes and ready.entry["scalars"] and record == {"lists": {}, "scalars": {}}
+    assert world.text("fresh") == before
+
+
 def test_a_profile_cannot_be_chosen_while_the_plugins_record_cannot_be_read(world):
     """Every apply refuses then (nothing is changed until the record is restored), so a choice refuses too, and says
     why; the check of a profile as it is does not need the record."""
