@@ -654,7 +654,9 @@ func logInertEval(err error, blockID string, opts llm.Options, r *Router) {
 }
 
 // PromoteToCanonical upgrades a block to 'canonical' if it meets all criteria:
-// quality_score >= 0.8, no inbound supersedes, lifecycle_state = 'knowledge'.
+// quality_score >= 0.8, no inbound supersedes, lifecycle_state = 'knowledge',
+// and an outbound supersedes that stands: the cycle's verdict alone is none,
+// since its link is not written over a target rewritten meanwhile (issue #452).
 //
 // Welle 46 Convention-Switch (2026-05-22): under the English convention
 // "A supersedes B" → A=source=newer, B=target=outdated. A block is OUTDATED
@@ -672,6 +674,10 @@ func PromoteToCanonical(ctx context.Context, pool *pgxpool.Pool, blockID string)
 		  AND NOT EXISTS (
 			SELECT 1 FROM context_dream_links
 			WHERE target_block_id = $1 AND relationship = 'supersedes'
+		  )
+		  AND EXISTS (
+			SELECT 1 FROM context_dream_links
+			WHERE source_block_id = $1 AND relationship = 'supersedes'
 		  )`,
 		blockID,
 	)
@@ -1029,10 +1035,8 @@ func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []
 // (block's title and content) and are written only while the block holds it
 // (issue #452). A write that replaced it meanwhile has cleared the cooldown
 // (store.InvalidateEmbeddingTx), so the new text is due at once, or another
-// worker has claimed it already, and its claim stays. dream_checked_at is
-// written either way: it is no statement about the text but the block's place
-// in the pick's order, and a block rewritten during each of its cycles would
-// otherwise stay the first one picked.
+// worker has claimed it already, and its claim stays, dream_checked_at included
+// (checkedAtSQL).
 func SetDreamCooldown(ctx context.Context, pool *pgxpool.Pool, block *BlockInfo, inert bool, bc BackoffConfig) error {
 	off := 0
 	if inert {
@@ -1041,7 +1045,7 @@ func SetDreamCooldown(ctx context.Context, pool *pgxpool.Pool, block *BlockInfo,
 	read := block.textVersion()
 	return bookCooldown(ctx, pool, block.ID,
 		`UPDATE context_blocks SET
-			dream_checked_at = now(),
+			dream_checked_at = `+checkedAtSQL("content_hash = $11 AND title = $12")+`,
 			dream_eval_count = CASE WHEN content_hash = $11 AND title = $12 THEN dream_eval_count + 1 ELSE dream_eval_count END,
 			dream_last_inert = CASE WHEN content_hash = $11 AND title = $12 THEN $8::bool ELSE dream_last_inert END,
 			dream_cooldown_until = CASE WHEN content_hash = $11 AND title = $12 THEN now() + GREATEST(1.0, LEAST($5::float8,
@@ -1068,12 +1072,24 @@ func SetDreamCooldownMinutes(ctx context.Context, pool *pgxpool.Pool, block *Blo
 	read := block.textVersion()
 	return bookCooldown(ctx, pool, block.ID,
 		`UPDATE context_blocks SET
-			dream_checked_at = now(),
+			dream_checked_at = `+checkedAtSQL("content_hash = $3 AND title = $4")+`,
 			dream_cooldown_until = CASE WHEN content_hash = $3 AND title = $4 THEN now() + interval '1 minute' * $2 ELSE dream_cooldown_until END
 		WHERE id = $1
 		RETURNING content_hash = $3 AND title = $4`,
 		block.ID, minutes, read.ContentHash, read.Title,
 	)
+}
+
+// checkedAtSQL is the dream_checked_at a booking writes; same is its condition
+// that the block still holds the text the cycle picked. The stamp is no statement
+// about the text but the block's place in the pick's order, so it moves for a
+// replaced text as well: a block rewritten during each of its cycles would
+// otherwise stay the first one picked. Only where another worker has booked the
+// new text by now (its cooldown stands) that worker's stamp stays: the restamp
+// tells a regular booking from a transient one by the time between the two
+// (issue #452).
+func checkedAtSQL(same string) string {
+	return `CASE WHEN ` + same + ` OR dream_cooldown_until IS NULL THEN now() ELSE dream_checked_at END`
 }
 
 // bookCooldown runs one of the two statements above, which answers whether

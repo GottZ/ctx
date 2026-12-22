@@ -1,9 +1,7 @@
 package handler
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -48,9 +46,7 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 		return
 	}
 	var spec purgeSpec
-	dec := json.NewDecoder(bytes.NewReader(req.Data))
-	dec.DisallowUnknownFields()
-	if len(req.Data) == 0 || dec.Decode(&spec) != nil || dec.More() {
+	if len(req.Data) == 0 || decodeExact(req.Data, &spec) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": purgeSpecHelp})
 		return
 	}

@@ -1472,7 +1472,7 @@ func distillTypeGuard(ctx context.Context, pool *pgxpool.Pool, category, title, 
 	var have string
 	err := pool.QueryRow(ctx,
 		`SELECT type_name FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
+		  WHERE `+store.LiveIdentitySQL("$1", "$2", "$3"),
 		category, title, scope).Scan(&have)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -1988,7 +1988,7 @@ func (s *Scheduler) distillReadShardRow(ctx context.Context, opts distillWriteOp
 	g := distillShardGroup{running: 1, lower: map[string]struct{}{}}
 	err := s.pool.QueryRow(ctx,
 		`SELECT type_name, content FROM context_blocks
-		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
+		  WHERE `+store.LiveIdentitySQL("$1", "$2", "$3"),
 		opts.category, title, opts.scope).Scan(&g.haveType, &g.content)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

@@ -903,6 +903,31 @@ func (s *Scheduler) NotifyWrite() {
 	s.NotifyBlockWrite("")
 }
 
+// NotifyBlockTouched signals an update of the block id that changes no line of
+// a topic map (blockNotifyPayload.Map): a stamp of the dream, an embedding, a
+// verdict of the guard, a new content. It schedules the guard and leaves the
+// digest's debounce alone (issue #525): counted as a write, a dream or an
+// embedding backfill that never pauses for a debounce kept the digest from
+// running, and its first pause started a run although no line had changed. A
+// topic map of the background digest is noted as NotifyBlockWrite does.
+func (s *Scheduler) NotifyBlockTouched(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.guardPending = true
+	s.noteOwnMap(id)
+}
+
+// noteOwnMap notes a notification of a topic map the background digest wrote and
+// reports whether id is one. The caller holds s.mu.
+func (s *Scheduler) noteOwnMap(id string) bool {
+	m, own := s.digestMaps[id]
+	if own {
+		m.notified = time.Now()
+		s.digestMaps[id] = m
+	}
+	return own
+}
+
 // NotifyBlockWrite signals that the block id was written (ctx_block_write).
 // It schedules the guard, and the digest unless id names a topic map the
 // background digest wrote (digestMaps, issue #525). Such a notification is the
@@ -922,9 +947,7 @@ func (s *Scheduler) NotifyBlockWrite(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.guardPending = true
-	if m, own := s.digestMaps[id]; own {
-		m.notified = time.Now()
-		s.digestMaps[id] = m
+	if s.noteOwnMap(id) {
 		return
 	}
 	s.lastWriteAt = time.Now()
@@ -1021,8 +1044,9 @@ func (s *Scheduler) settleDigestMaps(ctx context.Context) {
 // window — a key whose read scopes are fewer than the tenant's — would stand
 // until the next block is written: it counts as a write, and the background
 // digest writes its own map again after the debounce. One over the same window
-// is the same map. A map this process's background digest never wrote needs no
-// call: its notification is a write already (issue #525).
+// is the same map. So does a map this process's background digest never wrote:
+// what window it is of is not known here, and its notification says nothing of
+// it when the row stood before (blockNotifyPayload.Map).
 //
 // While a background run is under way, the map can be one that run wrote and
 // has not reported yet, whose notification the run's end takes for its own: the
@@ -1032,12 +1056,12 @@ func (s *Scheduler) DigestMapWritten(id string, window []string) {
 	defer s.mu.Unlock()
 	m, own := s.digestMaps[id]
 	switch {
-	case own && !sameScopes(m.window, window):
+	case !own && s.digestRun != nil:
+		s.digestRun.reported = append(s.digestRun.reported, reportedMap{id: id, window: window})
+	case !own || !sameScopes(m.window, window):
 		s.lastWriteAt = time.Now()
 		s.digestPending = true
 		s.writeGen++
-	case !own && s.digestRun != nil:
-		s.digestRun.reported = append(s.digestRun.reported, reportedMap{id: id, window: window})
 	}
 }
 
@@ -1085,8 +1109,9 @@ func (s *Scheduler) endDigestRun(r *digestRunNotes, maps map[string][]string) {
 	}
 	// Another digest wrote a map this run wrote as well, over other scopes, and
 	// which of the two stands is not known here: written again, it is this one's.
+	// One of no known map is a write, as it is outside a run.
 	for _, w := range r.reported {
-		if m, own := s.digestMaps[w.id]; own && !sameScopes(m.window, w.window) {
+		if m, own := s.digestMaps[w.id]; !own || !sameScopes(m.window, w.window) {
 			s.digestPending = true
 			s.writeGen++
 			return
@@ -1125,9 +1150,6 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 	digestTicker := time.NewTicker(5 * time.Second) // Check digest debounce every 5s.
 	defer digestTicker.Stop()
-
-	embedCacheTicker := time.NewTicker(embedCacheEvictInterval)
-	defer embedCacheTicker.Stop()
 
 	// W13: the webhook inbox arm drains pending deliveries and fires one debounced
 	// forge sync per project. Own ticker (the inter-tick window is the debounce
@@ -1225,6 +1247,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// Issue #291: the embed_excluded markers follow a registry change of a
 	// type's retrieval policy (migration 175), arm on or off.
 	s.arms.start("embed excluded reconcile", func() { s.runEmbedExcludedReconcile(ctx) })
+	// The six-hour housekeeping: own goroutine, since the first sweep after a
+	// retention was switched on or lowered works off a whole history (issue
+	// #536: 5 000 000 rows of the write log took 20.9 s), and a case of this
+	// select would hold guard, digest and webhooks for it.
+	s.arms.start("six-hour janitor", func() { s.runSixHourJanitorLoop(ctx) })
 
 	for {
 		select {
@@ -1240,9 +1267,6 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 		case <-digestTicker.C:
 			s.digestTick(ctx)
-
-		case <-embedCacheTicker.C:
-			s.runSixHourJanitor(ctx)
 
 		case <-webhookInboxTicker.C:
 			s.runWebhookInbox(ctx)
@@ -2069,8 +2093,24 @@ func (s *Scheduler) runEmbedCacheEviction(ctx context.Context) {
 		})
 }
 
+// runSixHourJanitorLoop runs the housekeeping bundle every
+// embedCacheEvictInterval until ctx ends. One goroutine, so one bundle at a time
+// per process: a tick that comes while the bundle still works is dropped.
+func (s *Scheduler) runSixHourJanitorLoop(ctx context.Context) {
+	ticker := time.NewTicker(embedCacheEvictInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runSixHourJanitor(ctx)
+		}
+	}
+}
+
 // runSixHourJanitor is the housekeeping bundle that shares the embed-cache
-// tick — the lines that used to sit inline in the ticker case above.
+// tick (runSixHourJanitorLoop).
 //
 // It became a named method with the ninth line (wave C5-B, finding N-13): a
 // retention consumer that is built but never fired is the failure mode this
@@ -3055,10 +3095,14 @@ const backfillArmErrorWait = 10 * time.Second
 // interval later. A wire-class memo holds its tenant for one interval from
 // the end of that pick, so that tenant's backend is probed once per interval
 // and never sooner. When the failed chain reached a shared backend row
-// (backfillFailedShared), the backend every tenant may route to is suspect,
-// and the whole arm waits one interval, as it did for every wire memo
-// before: a shared backend that is down is probed once per interval, not
-// once per tenant.
+// (backfillFailedShared), the fault is the backend's, or lies in what this
+// tenant sent it: a second tenant tells (issue #536). The failure holds its own
+// tenant for the interval like any wire memo, and only when the shared
+// backend fails another tenant next, none embedded between them, does the
+// whole arm wait one interval. So a shared backend that is down is asked twice
+// per interval, not once per tenant, and one that answers 500 to the blocks of
+// one tenant serves the others meanwhile: held at the first failure, they got
+// a fifth of their throughput while that tenant had a block to fail.
 //
 // The tenant list (backgroundTenants: one query plus one per tenant) is read
 // again before a pick when it is older than min(interval, backfillArmPoll),
@@ -3082,9 +3126,12 @@ type backfillArmPace struct {
 	// held maps a tenant (backgroundTenant.scope) to its hold; a tenant
 	// without an entry is due.
 	held map[string]backfillArmHold
-	// sharedSince is the end of the last pick whose chain failed on a shared
-	// backend row; no tenant is due for one interval from it.
+	// sharedSince is the end of the pick at which a shared backend row had
+	// failed two tenants; no tenant is due for one interval from it.
 	sharedSince time.Time
+	// sharedFailed is the tenant a shared backend row failed last, while no
+	// tenant has embedded a block since; "" for none.
+	sharedFailed string
 }
 
 // backfillArmHold is one tenant's hold: since is the round of an empty pick,
@@ -3163,8 +3210,15 @@ func (p *backfillArmPace) record(scope string, outcome backfillOutcome, now time
 		// backend (review finding m3: waiting the interval after each
 		// oversize memo cost 1000 such blocks ≈ 4 h at the 15 s default).
 		delete(p.held, scope)
+		if outcome == backfillEmbedded {
+			p.sharedFailed = ""
+		}
 	case backfillFailedShared:
-		p.sharedSince = now
+		if p.sharedFailed != "" && p.sharedFailed != scope {
+			p.sharedSince = now
+		}
+		p.sharedFailed = scope
+		p.held[scope] = backfillArmHold{since: now, failed: true}
 	case backfillFailed:
 		p.held[scope] = backfillArmHold{since: now, failed: true}
 	default: // backfillIdle
@@ -3356,8 +3410,8 @@ const (
 	backfillFailed
 	// backfillFailedShared: as backfillFailed, but the failed chain reached a
 	// shared backend row (wireFailedOnShared), which every tenant may route
-	// to: the whole arm waits an interval, so that backend is probed once per
-	// interval and not once per tenant.
+	// to: once it fails a second tenant the whole arm waits an interval, so a
+	// backend that is down is not probed once per tenant (backfillArmPace).
 	backfillFailedShared
 )
 

@@ -628,12 +628,14 @@ type BackfillReleaseResult struct {
 //
 // A server-admin's release deletes the memo: the block is as a content change
 // leaves it, at its first attempt. A tenant-admin's release keeps it and
-// makes it due (next_attempt_at = now()), its attempts and all, and records
-// the release in first_seen, so a block the backend still cannot take is
-// parked again on the same row, one attempt more. That row is what bounds a
-// tenant reader's repeat: an oversize memo of more than one attempt is
-// released again only once its hold has passed, Hold * 2^(attempts-2) after
-// first_seen (the release before, or the first park), at most HoldCap.
+// makes it due (next_attempt_at = now()), its attempts and all, counts the
+// release (releases, migration 210) and records its time in first_seen, so a
+// block the backend still cannot take is parked again on the same row. That row
+// is what bounds a tenant reader's repeat: an oversize memo that such a release
+// took before is released again only once its hold has passed,
+// Hold * 2^(releases-1) after first_seen, at most HoldCap. The attempts say
+// nothing about it: a block that failed on the wire before it was parked has
+// several of them and was never released (issue #536).
 // Without the bound a tenant-admin that released its blocks in a loop while
 // they kept not fitting held one turn of the background arm in every round
 // of its tenants for good — a pick each, and a wire call each for a block the
@@ -708,7 +710,7 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 		page += `DELETE FROM context_embed_failures d USING page
 		 WHERE d.block_id = page.block_id AND d.migration_id IS NULL`
 	} else {
-		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now()
+		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now(), releases = u.releases + 1
 		  FROM page WHERE u.block_id = page.block_id AND u.migration_id IS NULL`
 	}
 	// The count and the page decide eligibility at ONE instant (issue #536):
@@ -786,7 +788,7 @@ func (s *releaseSelection) source(cond string, locked bool) string {
 		  SELECT b.id FROM context_blocks b
 		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived) p
 		CROSS JOIN LATERAL (
-		  SELECT f.block_id, f.last_class, f.attempts, f.first_seen FROM context_embed_failures f
+		  SELECT f.block_id, f.last_class, f.releases, f.first_seen FROM context_embed_failures f
 		   WHERE f.block_id = p.id AND ` + cond + `
 		   LIMIT 1` + lateralLock + `) f
 		WHERE ts.tenant_id = ` + s.tenant + `::uuid`
@@ -830,9 +832,9 @@ func (r BackfillRelease) selection() (releaseSelection, error) {
 			// up to a ceiling make_interval and first_seen + hold can carry.
 			capSecs = backfillReleaseHoldCeiling.Seconds()
 		}
-		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(f.attempts, 32) - 2), ` + sel.add(capSecs) + `::float8))`
+		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(f.releases, 31) - 1), ` + sel.add(capSecs) + `::float8))`
 		sel.holdEnd = `f.first_seen + ` + hold
-		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR f.attempts <= 1 OR ` + sel.holdEnd + ` <= now())`
+		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR f.releases = 0 OR ` + sel.holdEnd + ` <= now())`
 	}
 	return sel, nil
 }

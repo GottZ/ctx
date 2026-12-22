@@ -402,11 +402,8 @@ func ClampLimit(limit, defaultVal, maxVal int) int {
 // CONFLICT target is partial on NOT is_archived. The integration gates in
 // blocks_identical_match_integration_test.go pin this predicate through
 // IdenticalContentMatch.
-const identicalContentWhere = `content_hash = encode(digest($1, 'sha256'), 'hex')
-		   AND NOT is_archived
-		   AND scope = $2
-		   AND category = $3
-		   AND title = $4`
+var identicalContentWhere = `content_hash = encode(digest($1, 'sha256'), 'hex')
+		   AND ` + LiveIdentitySQL("$3", "$4", "$2")
 
 // guardVerdictSQL is the duplicate guard's part of the metadata document doc:
 // every key with the guard_ prefix (the decision applyDecision writes, the
@@ -1168,7 +1165,7 @@ func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
 	}
 	gate, args := provenanceGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
 	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb", u.typeName)},
-		`category = $1 AND title = $3 AND scope = $6 AND NOT is_archived AND `+gate, args...)
+		LiveIdentitySQL("$1", "$3", "$6")+` AND `+gate, args...)
 	var bound *BlockBoundError
 	switch {
 	case errors.As(err, &bound):
@@ -1233,7 +1230,7 @@ func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	rowID := ""
 	if err := tx.QueryRow(ctx,
 		`SELECT id::text FROM context_blocks
-		 WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived
+		 WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`
 		 FOR NO KEY UPDATE`,
 		category, title, scope,
 	).Scan(&rowID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -1536,6 +1533,9 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 // a vector: the duplicate guard neither checks nor matches a stale one, and
 // the dream candidates, the cluster centroids and the /status channel probe
 // read visible types only.
+//
+// A write that sets the metadata itself ends the guard's marks in its own
+// expression (endedTextMarksSQL), so the document is written once.
 func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) error {
 	// The memo first: the block row, which the caller's write already holds,
 	// still shows whether the block was pending before this change. Only
@@ -1575,6 +1575,19 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		return fmt.Errorf("store: invalidate embedding: %w", err)
 	}
 	return nil
+}
+
+// endedTextMarksSQL is doc, the metadata an update of a block writes, without the
+// guard's marks where the update changes the text they are about: one of
+// changed, the update's conditions on the row as it was. InvalidateEmbeddingTx
+// drops them behind such an update; where the update writes the document
+// anyway, that was a second whole copy of it (issue #452). Without a text the
+// update names, doc stays as it is.
+func endedTextMarksSQL(doc string, changed []string) string {
+	if len(changed) == 0 {
+		return doc
+	}
+	return `CASE WHEN ` + strings.Join(changed, " OR ") + ` THEN (` + doc + `) - 'guard_checked_at' - ` + GuardVerdictTextKeysSQL + ` ELSE ` + doc + ` END`
 }
 
 // dropInvalidatedMarks removes from a write's answer the metadata keys
@@ -2001,9 +2014,29 @@ type UpdateBlockData struct {
 var ErrBlockChanged = errors.New("store: update block: the block changed since the update was staged")
 
 // blockIdentityIndex is the partial unique index that makes (category, title,
-// scope) the identity of an ACTIVE block (113_baseline.sql, the fold of
-// 005_scope_unique.sql: WHERE NOT is_archived).
-const blockIdentityIndex = "uq_context_category_title_scope"
+// scope) the identity of an ACTIVE block (migration 210: scope, then category
+// and title by their bytes, WHERE NOT is_archived). legacyBlockIdentityIndex is
+// the one it replaced, in the database's collation; it stands until a start of a
+// release with migration 210, or its daemon, has dropped it, and while both
+// stand PostgreSQL may name either as the one a write violates.
+const (
+	blockIdentityIndex       = "uq_blocks_identity"
+	legacyBlockIdentityIndex = "uq_context_category_title_scope"
+)
+
+// LiveIdentitySQL is the condition for the active block of an identity, on the
+// bare columns of context_blocks: category, title and scope are the statement's
+// expressions for the three. Category and title are compared by their bytes,
+// as blockIdentityIndex holds them, and only a statement that says so reads
+// that index: one descent, whatever the size of the corpus and whatever the
+// title's script. A plain title = $n asks for the database's collation, and the
+// one index left for it is the trigram index of the title, whose scan grows
+// with the corpus (1 503 buffers at 400 000 blocks). The rows are the same:
+// equality under a deterministic collation is byte equality, and a database's
+// default collation is deterministic.
+func LiveIdentitySQL(category, title, scope string) string {
+	return `scope = ` + scope + ` AND category COLLATE "C" = ` + category + ` AND title COLLATE "C" = ` + title + ` AND NOT is_archived`
+}
 
 // BlockIdentityTakenError is the refusal of a by-id update that would give a
 // block the (category, title, scope) of another active block (issue #227), and
@@ -2022,7 +2055,7 @@ const blockIdentityIndex = "uq_context_category_title_scope"
 type BlockIdentityTakenError struct {
 	ConflictID string
 	// refusedKey is the DETAIL of the 23505, PostgreSQL's own statement of the
-	// key it refused ("Key (category, title, scope)=(…) already exists.").
+	// key it refused ("Key (scope, category, title)=(…) already exists.").
 	refusedKey string
 }
 
@@ -2033,13 +2066,14 @@ func (e *BlockIdentityTakenError) Error() string {
 	return "store: update block: block " + e.ConflictID + " already has this category and title in this scope"
 }
 
-// blockIdentityViolation reports the 23505 of blockIdentityIndex and of no
+// blockIdentityViolation reports the 23505 of the identity's index and of no
 // other constraint, with the error's DETAIL (the refused key): a unique
 // violation elsewhere is not a collision this layer can explain, and it stays
 // the caller's server fault.
 func blockIdentityViolation(err error) (refusedKey string, ok bool) {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == blockIdentityIndex {
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+		(pgErr.ConstraintName == blockIdentityIndex || pgErr.ConstraintName == legacyBlockIdentityIndex) {
 		return pgErr.Detail, true
 	}
 	return "", false
@@ -2092,10 +2126,10 @@ func blockIdentityHolder(ctx context.Context, pool *pgxpool.Pool, id string, dat
 	var holder, category, title, scope string
 	if err := pool.QueryRow(ctx,
 		`SELECT id::text, category, title, scope FROM context_blocks
-		  WHERE category = COALESCE($2::text, (SELECT category FROM context_blocks WHERE id = $1))
-		    AND title    = COALESCE($3::text, (SELECT title    FROM context_blocks WHERE id = $1))
-		    AND scope    = COALESCE($4::text, (SELECT scope    FROM context_blocks WHERE id = $1))
-		    AND NOT is_archived
+		  WHERE `+LiveIdentitySQL(
+			`COALESCE($2::text, (SELECT category FROM context_blocks WHERE id = $1))`,
+			`COALESCE($3::text, (SELECT title FROM context_blocks WHERE id = $1))`,
+			`COALESCE($4::text, (SELECT scope FROM context_blocks WHERE id = $1))`)+`
 		    AND id <> $1
 		    AND scope = ANY($5::text[])
 		  LIMIT 1`,
@@ -2103,7 +2137,8 @@ func blockIdentityHolder(ctx context.Context, pool *pgxpool.Pool, id string, dat
 	).Scan(&holder, &category, &title, &scope); err != nil {
 		return ""
 	}
-	if !strings.Contains(refusedKey, "=("+category+", "+title+", "+scope+")") {
+	if !strings.Contains(refusedKey, "=("+scope+", "+category+", "+title+")") &&
+		!strings.Contains(refusedKey, "=("+category+", "+title+", "+scope+")") { // legacyBlockIdentityIndex
 		return ""
 	}
 	return holder
@@ -2288,8 +2323,10 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 		args = append(args, *data.Category)
 		argIdx++
 	}
+	var textChanged []string
 	if data.Title != nil {
 		u.assign = append(u.assign, updateAssignment{"title", fmt.Sprintf("$%d", argIdx)})
+		textChanged = append(textChanged, fmt.Sprintf("title IS DISTINCT FROM $%d", argIdx))
 		args = append(args, *data.Title)
 		argIdx++
 	}
@@ -2310,6 +2347,7 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 		u.assign = append(u.assign,
 			updateAssignment{"content", fmt.Sprintf("$%d", argIdx)},
 			updateAssignment{"content_times", fmt.Sprintf("$%d::timestamptz[]", argIdx+1)})
+		textChanged = append(textChanged, fmt.Sprintf("content IS DISTINCT FROM $%d", argIdx))
 		if data.Edits != nil {
 			u.edits = &contentEditPlan{edits: data.Edits, arg: len(args), writeScopes: writeScopes}
 			args = append(args, nil, nil)
@@ -2330,7 +2368,7 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	metaExpr, args, auditArg = updateMetadataExpr(data, args)
 	argIdx += len(args) - before
 	if metaExpr != "" {
-		u.assign = append(u.assign, updateAssignment{"metadata", metaExpr})
+		u.assign = append(u.assign, updateAssignment{"metadata", endedTextMarksSQL(metaExpr, textChanged)})
 	}
 	if u.metadataSent = data.Metadata != nil || data.MetadataMerge != nil; u.metadataSent {
 		u.bounded.metadata = metaExpr
@@ -3481,8 +3519,8 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string) (*St
 const ListMetaMaxRows = 10000
 
 // ListMetaCursor is a position in the list-meta order (category, title,
-// scope): the last row of the previous page. (category, title, scope) is
-// unique among the non-archived rows (uq_context_category_title_scope), so
+// scope, each by its bytes): the last row of the previous page. (category,
+// title, scope) is unique among the non-archived rows (blockIdentityIndex), so
 // the order is total and a page boundary skips or repeats no row. The cursor
 // is a position only — any three strings are one — and carries no filter or
 // scope: each page applies the read scopes and type filters of its own
@@ -3535,29 +3573,45 @@ func listMeta(ctx context.Context, pool *pgxpool.Pool, readScopes []string, type
 
 // listMetaSQL composes ListMeta's statement: the page plus one probe row.
 // Pure, like searchBlocksSQL, so a cost gate can EXPLAIN the statement
-// production runs. scope is the tie-break that makes the order total; before
-// #212 rows of one (category, title) in two scopes came in no defined order.
+// production runs. The order is that of the bytes, scope as the tie-break that
+// makes it total: the same pages on every database, and the order in which
+// blockIdentityIndex holds the blocks of a scope. Each read scope is one range
+// of that index from the cursor on, at most a page of it, and the index answers
+// alone (it carries the type and the id); the rows of the page are read by
+// their ids. So a page costs the read scopes' ranges and never a block of
+// another scope, however many lie between two of the reader's. The scope is
+// stated as a range for the reason statsSQL gives.
 func listMetaSQL(readScopes []string, types []string, typesExclude []string, after *ListMetaCursor, page int) (string, []any) {
-	q := `SELECT id, title, category, tags, scope, type_name, lifecycle_state, type_source, updated_at
-		 FROM context_blocks
-		 WHERE scope = ANY($1::text[]) AND NOT is_archived`
 	args := []any{readScopes}
+	arm := ""
 	if len(types) > 0 {
 		args = append(args, types)
-		q += fmt.Sprintf(` AND type_name = ANY($%d::text[])`, len(args))
+		arm += fmt.Sprintf(` AND type_name = ANY($%d::text[])`, len(args))
 	}
 	if len(typesExclude) > 0 {
 		args = append(args, typesExclude)
-		q += fmt.Sprintf(` AND NOT (type_name = ANY($%d::text[]))`, len(args))
+		arm += fmt.Sprintf(` AND NOT (type_name = ANY($%d::text[]))`, len(args))
 	}
 	if after != nil && (after.Category != "" || after.Title != "" || after.Scope != "") {
 		args = append(args, after.Category, after.Title, after.Scope)
-		q += fmt.Sprintf(` AND (category, title, scope) > ($%d, $%d, $%d)`, len(args)-2, len(args)-1, len(args))
+		c, t, sc := len(args)-2, len(args)-1, len(args)
+		arm += fmt.Sprintf(` AND (category COLLATE "C", title COLLATE "C") >= ($%d, $%d)
+			      AND (s.scope COLLATE "C" > $%d OR (category COLLATE "C", title COLLATE "C") <> ($%d, $%d))`, c, t, sc, c, t)
 	}
 	// The limit stays a literal, as it was: a bind parameter would leave a
 	// generic plan to guess the row count. page is the caller's int, never
 	// request input.
-	q += fmt.Sprintf(` ORDER BY category, title, scope LIMIT %d`, page+1)
+	q := fmt.Sprintf(`SELECT b.id, b.title, b.category, b.tags, b.scope, b.type_name, b.lifecycle_state, b.type_source, b.updated_at
+		 FROM (SELECT x.id FROM (SELECT DISTINCT unnest($1::text[]) AS scope) s
+			CROSS JOIN LATERAL (
+			    SELECT id, category, title, scope FROM context_blocks
+			     WHERE scope >= s.scope AND scope <= s.scope AND NOT is_archived%[1]s
+			     ORDER BY scope, category COLLATE "C", title COLLATE "C"
+			     LIMIT %[2]d) x
+			ORDER BY x.category COLLATE "C", x.title COLLATE "C", x.scope COLLATE "C"
+			LIMIT %[2]d) p
+		 JOIN context_blocks b ON b.id = p.id
+		 ORDER BY b.category COLLATE "C", b.title COLLATE "C", b.scope COLLATE "C"`, arm, page+1)
 	return q, args
 }
 

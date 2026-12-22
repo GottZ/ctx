@@ -368,7 +368,7 @@ func pulledTitle(ctx context.Context, tx pgx.Tx, blockID string, c ForgeIssueCon
 		title = forgeTitle(c.Number, n, c.Title)
 		var taken bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks
-			WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived)`, category, title, scope).Scan(&taken); err != nil || !taken {
+			WHERE `+LiveIdentitySQL("$1", "$2", "$3")+`)`, category, title, scope).Scan(&taken); err != nil || !taken {
 			return title, err
 		}
 	}

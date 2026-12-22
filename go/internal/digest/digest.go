@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -322,48 +324,70 @@ func writeStub(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, home
 	return block.ID, nil
 }
 
-// mapSourceQuery reads the map's source: the non-archived blocks of the read
-// window ($1) whose type the digest includes ($2), grouped by category — the
-// one property of the order the builder relies on (mapBuilder.add closes a
-// category when the next row names another). Everything else about the order
-// is the builder's own: it orders categories, and titles within a category, by
-// bytes with the id as the last key (renderFull, lineBefore), so no row order
-// of the database reaches the map.
+// The map's source is read in two steps, in one snapshot (issue #525). The
+// block counters say how many blocks each category holds in each scope of the
+// read window, of the types the digest includes (store.CategoryCounts); from
+// them follows how many lines of a category any map of this budget can list
+// (mapBuilder.linesPerCategory), and mapSourceQuery reads that many titles, the
+// first by their bytes, per scope and category. So a run costs the lines a map
+// can show and the window's categories, not the window's blocks: read whole, the
+// source took 0.9 s at 1 M blocks and 2.4 s at 3 M.
 //
-// The grouping sorts in the "C" collation, by bytes, rather than in the
-// database's collation (issue #525): a cluster initialised with a glibc
-// locale such as en_US.utf8 — the production image — compares two strings
-// through strcoll, whose cost grows steeply with the runes outside its
-// tables (1,500 titles of 70 emoji each took 15.6 s to sort there, against
-// 7 ms in "C"); the CI image's C.UTF-8 compares by bytes anyway. The map
-// never needed that order, so the database's collation decided the run time
-// and nothing else.
-const mapSourceQuery = `SELECT id, title, category, scope
-		FROM context_blocks
-		WHERE scope = ANY($1::text[]) AND NOT is_archived
-		  AND type_name = ANY($2::text[])
-		ORDER BY category COLLATE "C"`
+// mapSourceQuery takes the pairs of scope and category ($1, $2), the types ($3)
+// and the lines per pair ($4). Each pair is one range of the identity's index
+// (store.LiveIdentitySQL), which holds what the map shows of a block, titles in
+// the order of their bytes. The rows come grouped by category, the one property
+// of the order the builder relies on (mapBuilder.add); it orders categories, and
+// titles within a category, by bytes with the id as the last key itself
+// (renderFull, lineBefore). No comparison of the statement asks for the
+// database's collation: under a glibc locale 1,500 titles of 70 emoji took
+// 15.6 s to sort there, against 7 ms by bytes.
+const mapSourceQuery = `SELECT r.id, r.title, r.category, r.scope
+		FROM unnest($1::text[], $2::text[]) AS p(scope, category)
+		CROSS JOIN LATERAL (
+			SELECT id, title, category, scope FROM context_blocks
+			 WHERE (scope, category COLLATE "C") >= (p.scope, p.category)
+			   AND (scope, category COLLATE "C") <= (p.scope, p.category)
+			   AND NOT is_archived AND type_name = ANY($3::text[])
+			 ORDER BY scope, category COLLATE "C", title COLLATE "C"
+			 LIMIT $4) r
+		ORDER BY r.category COLLATE "C"`
 
-// scanMapRows streams the source of the map (mapSourceQuery) into b,
-// restricted to the digest.include type allowlist (WF T8). digestTypes is a
-// code-owned bind value from the run's policy snapshot, never user input; an
-// empty list is legitimate policy ("nothing digests") and yields no rows.
+// scanMapRows streams the source of the map into b, restricted to the
+// digest.include type allowlist (WF T8). digestTypes is a code-owned bind value
+// from the run's policy snapshot, never user input; an empty list is legitimate
+// policy ("nothing digests") and yields no rows.
 func scanMapRows(ctx context.Context, pool *pgxpool.Pool, readScopes, digestTypes []string, b *mapBuilder) error {
-	rows, err := pool.Query(ctx, mapSourceQuery, readScopes, digestTypes)
-	if err != nil {
-		return fmt.Errorf("query block meta: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var r mapRow
-		if err := rows.Scan(&r.id, &r.title, &r.category, &r.scope); err != nil {
-			return fmt.Errorf("scan block meta: %w", err)
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	return pgxdb.WriteOpts(ctx, pool, opts, pgxdb.At("read map source"), func(tx pgx.Tx) error {
+		counts, err := store.CategoryCounts(ctx, tx, readScopes, digestTypes)
+		if err != nil {
+			return err
 		}
-		b.add(r)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("rows error: %w", err)
-	}
-	return nil
+		if len(counts) == 0 {
+			return nil
+		}
+		scopes, categories := make([]string, len(counts)), make([]string, len(counts))
+		for i, c := range counts {
+			scopes[i], categories[i] = c.Scope, c.Category
+		}
+		src := newMapSource(b, counts)
+		rows, err := tx.Query(ctx, mapSourceQuery, scopes, categories, digestTypes, src.lines)
+		if err != nil {
+			return fmt.Errorf("query block meta: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r mapRow
+			if err := rows.Scan(&r.id, &r.title, &r.category, &r.scope); err != nil {
+				return fmt.Errorf("scan block meta: %w", err)
+			}
+			src.add(r)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("rows error: %w", err)
+		}
+		src.finish()
+		return nil
+	})
 }
