@@ -319,6 +319,22 @@ the plugin and runs over either transport.
   (upsert, `latest_manifest_id`). The head is published **last**: a failing part or
   manifest never moves it. If the server search misses the head, the manifest this
   process wrote last for the root links the chain.
+- A chain lives in one scope. ctx keeps one head per title and scope, and a key that also reads another
+  scope finds the head of another chain of the root there (an access group's, or the one written with an
+  earlier key of the connection): neither its manifest nor its fact keys are taken over. On REST the scope is
+  the one `whoami` names. Over MCP it is the scope of the first part the checkpoint stored: once the search
+  lists a head, ctx is asked for the part's scope and the search repeated (two more reads per checkpoint after
+  the first of a root; where the search misses the head, two searches and two reads more, for the manifest this
+  process wrote last too). A scope that cannot be read fails the checkpoint, as a head that cannot does. Only
+  the scope is asked for (`get` with `fields`, ctx 5.71.0 on). An older ctx answers the whole part: through
+  `call_mcp` (the `mcp_allowlist` grant) one longer than Hermes' 64 KB cap fails the checkpoint there.
+  What 0.21.0 took over from another scope is dropped at the root's next checkpoint, as far as the key still
+  reads the other head: the fact keys that head names (a fact both stored may be stored once more, under the
+  title it has; when that head cannot be read, the chain starts its list of fact keys anew). The
+  foreign parent of a manifest is dropped only when the same checkpoint is repeated; an older manifest keeps the
+  link it was written with.
+  The fact ledger of the profile's connection (`ctx_state/<root>.json`) knows no scope: after a change to a
+  key of another scope, a fact stored before counts as stored.
 - Manifest and head bodies are bit-identical to upstream; titles keep upstream's prefixes
   (`Compaction checkpoint head <root>`, `Compaction source <root> <sha16> <cpid> manifest` /
   `… after <parent id> manifest`; up to 0.9.0 without the parent): the server classifies them

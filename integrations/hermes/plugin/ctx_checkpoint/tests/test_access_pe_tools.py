@@ -102,8 +102,9 @@ def test_provision_twice_leaves_one_active_key_per_label(fake_ctx, monkeypatch, 
     assert _provision(tmp_path, "--emit-yaml") == 0
     assert _provision(tmp_path, "--replace") == 0  # rotating the group's key is asked for (fresh review, finding 2)
     calls = [r.body for r in fake_ctx.requests("/api/manage") if r.action == "keyset-provision"]
-    # Only the rotation sends replace_label: a first run deactivates no key (PR review, 4815624939).
-    assert [k.get("replace_label") for c in calls for k in c["data"]["keys"]] == [False, True]
+    # Only the rotation names a key to replace: a first run deactivates none (PR review, 4815624939).
+    first = next(k for k in fake_ctx.keys.values() if k.label.startswith("hermes:"))
+    assert [k["replace_ids"] for c in calls for k in c["data"]["keys"]] == [[], [first.id]] and not first.active
     labels = [k.label for k in fake_ctx.keys.values() if k.active and k.label.startswith("hermes:")]
     assert labels == ["hermes:discord:111:members"]
     out = capsys.readouterr().out

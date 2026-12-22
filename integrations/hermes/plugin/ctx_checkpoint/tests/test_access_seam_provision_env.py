@@ -27,8 +27,9 @@ VAR = "CTX_KEY_111_MEMBERS"
 WAIT_S = 10.0  # the most a barrier waits: a run that never reaches it fails the test, it does not hang
 
 
-@pytest.fixture
-def ctx(fake_ctx, monkeypatch, tmp_path):
+@pytest.fixture(params=[False, True], ids=["ctx", "older ctx"])
+def ctx(fake_ctx, monkeypatch, tmp_path, request):
+    fake_ctx.without_replace_ids = request.param  # before 5.103.57: the run then sends what 0.21.1 sent
     fake_ctx.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
     ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
     monkeypatch.setenv("CTX_ADMIN", ADMIN_KEY)

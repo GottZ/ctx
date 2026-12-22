@@ -6,6 +6,48 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.2] — 2026-12-22
+
+`access provision` uses what `keyset-provision` of ctx 5.103.57 offers, and the points an independent review
+of 0.21.1 left open.
+
+- **A set names the keys it replaces** (`access_cli.py`, `_send_set`: `replace_ids`). `--replace` sent
+  `replace_label`, which deactivates every active key of the label when ctx takes the set. It now sends the ids
+  its check verified, and ctx refuses the set while the label has another active key. So a key made on
+  another machine between the check and the set stays active, and so does the key of a later run when an
+  earlier rotation reaches ctx late. The refusal names the ids of the keys in the way.
+- **The key carries the run's reference** (`client_ref`, the random id the run notes before it sends). The repeat of
+  a run whose answer was lost finds its key by it, also behind a proxy that sets its own `X-Request-ID`; the
+  audit trail is read only for a key without a reference.
+- **A set that reached ctx twice is told as such** (`_refused`). When something on the way sent the set again,
+  ctx's answer to the second one is its own 409, and the run said "nothing was created" and dropped its note while
+  the first one's key stayed active. After a 409 that names the label the run reads the list of keys once more: its
+  own key keeps the note, and the same command again replaces it. So does a list that cannot be read.
+- **An older ctx** refuses the two fields (400, unknown field) before it makes anything. The run says so and
+  sends the set as 0.21.1 did, with that version's limits (README, "An older ctx").
+- **Over MCP a chain never goes on from another scope** (`checkpoint.py`, `load_previous_head`, `_previous`).
+  0.21.1 checked the scope only where ctx listed heads of several scopes or one an access group wrote. After a
+  change to a key of another scope that still reads the old one, the first checkpoint took over the old
+  chain's manifest and fact keys; and the manifest the process wrote last was taken as parent whatever scope it lies
+  in. Now every head whose scope ctx names, and that manifest, is compared with the scope of the first
+  stored part (two more reads per checkpoint after the first of a root, four where the search misses the head).
+  Only the scope is asked for (`get_block(fields=…)` of both clients, ctx 5.71.0 on), because `call_mcp` hands a
+  plugin at most 64 KB of an answer.
+- **What an earlier version took over from another scope is dropped** (`_own_fact_hashes`, `_scope_named`). 0.21.0
+  could hang a profile's chain on an access group's; 0.21.1 kept the group's manifest as parent when the same
+  transcript was checkpointed again, and its fact keys in every later head, so those facts were never
+  stored for the profile. The keys go at the next checkpoint, the parent when that checkpoint is repeated; a
+  manifest written before keeps its link.
+- **A head recorded without a scope is not named blindly** (`status.py`, `unplaced_head`, `place_head`;
+  `../__init__.py`, `_place_recorded_head`). 0.21.0 recorded none: on `transport: rest` the prompt named such a head
+  also after the profile's key was moved to another scope, and one that a process of 0.21.0 recorded later
+  displaced a head whose scope was known. Its scope is asked for once when a session starts or is resumed and goes
+  into the record, and a head of another scope, or one ctx does not show the key, is not named.
+- **Removed**: `checkpoint._written_for_a_group`; the comparison above covers it.
+- **Tests**: `tests/test_provision_replace_ids.py`, `tests/test_chain_scope.py`; the provision suites run against a
+  fake ctx with and without the two fields; `tests/test_s3_real_ctxd.py` asks a real ctxd for each of these cases
+  and also passes against ctxd 5.103.56.
+
 ## [ctx_checkpoint 0.21.1] — 2026-12-22
 
 The open review points of 0.20.0 (GottZ/ctx#600), Hermes 1.0 (GottZ/ctx#579) and the run against a
