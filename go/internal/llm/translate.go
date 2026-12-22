@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -814,15 +815,24 @@ func has(set map[string]struct{}, w []byte) bool {
 // cost budget under block, gets *backends.ErrQuotaExceeded, external_off
 // drops external backends — the caller's fail-open path handles both. A nil
 // accountant leaves the chain ungated.
-func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, quotaScope string, querySens backends.Sensitivity, query, apiKeyID string, adm Admission) (string, error) {
+//
+// The question goes through the guard like every other prompt it enters
+// (translatePrompt), and whole or not at all (#745): a part
+// of it translated would replace the whole question in every retrieval arm.
+// Rows whose window cannot hold it are left out, and with none left the
+// error is a WindowError, one more case for the caller's fail-open path.
+// windowFallback is pool.external_num_ctx_fallback of the caller's
+// configuration.
+func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, quotaScope string, querySens backends.Sensitivity, query, apiKeyID string, windowFallback int, adm Admission) (string, error) {
+	system, user := translatePrompt(query)
 	resp, err := ChainCall{
 		Pool:       bpool,
 		Role:       backends.RoleTranslate,
 		Required:   querySens,
 		Pipeline:   "query-translate",
 		Prompt:     promptTranslate,
-		System:     translationSystemPrompt,
-		User:       query,
+		System:     system,
+		User:       user,
 		Opts:       translateOptions(),
 		DefTimeout: TranslateTimeout,
 		APIKeyID:   apiKeyID, // T35b: foreground caller attribution
@@ -830,7 +840,8 @@ func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 		QuotaScope: quotaScope,
 		// The prompt shows no block: the caller's home scope (the request's
 		// owner) is the row's scope and its anchor (#680).
-		Archive: &Archive{Inputs: translateInputs{Query: query}},
+		Archive:        &Archive{Inputs: translateInputs{Query: query}},
+		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return query, fmt.Errorf("llm: translate: %w", err)
@@ -847,6 +858,17 @@ func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 	}
 
 	return translated, nil
+}
+
+// translatePrompt is the prompt of the query translation. The question is the
+// whole user message, so there is no block to delimit and no markup to escape
+// it into: Neutralize alone breaks the tokens it would need to forge a turn. A
+// question without one is sent byte for byte. An answer that keeps a broken
+// token is refused like one that keeps the token (validateTranslation), and
+// the question stays.
+func translatePrompt(query string) (system, user string) {
+	user, _ = promptguard.Neutralize(query)
+	return translationSystemPrompt, user
 }
 
 // translateOptions are the query translation's options with its variants:

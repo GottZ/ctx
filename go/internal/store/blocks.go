@@ -1566,7 +1566,7 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		     dream_keywords = NULL, dream_keywords_generated_at = NULL,
 		     dream_cooldown_until = NULL,
 		     sensitivity_audited_at = CASE WHEN sensitivity_source <> 'default' THEN sensitivity_audited_at END,
-		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
+		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_window_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
 		                     THEN metadata - 'guard_checked_at' - `+GuardVerdictTextKeysSQL+` ELSE metadata END
 		 FROM r
 		 WHERE id = $1`,

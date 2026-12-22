@@ -18,6 +18,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // TestArchiveHoldsNoRequestOrHeader is the AST census of #677 (ENTWURF §E2):
@@ -34,7 +35,7 @@ func TestArchiveHoldsNoRequestOrHeader(t *testing.T) {
 	forbidden := map[string]bool{"Request": true, "Header": true, "Response": true}
 	var hits []string
 	files := 0
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
 		}

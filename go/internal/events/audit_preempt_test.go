@@ -32,7 +32,7 @@ func TestAuditPreemptedClassifyAbortsDrain(t *testing.T) {
 		llm.QuestionCredentials: {err: preempted},
 	})
 
-	sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, auditBlockFixture(), true)
+	sample, abort := s.auditOneBlock(context.Background(), auditFixtureCfg().Pool.LLMAuditMinSensitivity, 0, auditBlockFixture(), true)
 	if !abort {
 		t.Fatal("preempted classify must abort the drain run (infrastructure condition, not a verdict)")
 	}

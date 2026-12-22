@@ -13,16 +13,16 @@ import (
 // prompt from, so that a later build renders the same case again. Each type
 // names its builder.
 
-// translateInputs are the inputs of the query translation: the system
-// prompt is the constant translationSystemPrompt (or a variant's body,
-// named on the attempt), the user prompt is the query as it is.
+// translateInputs are the inputs of the query translation (translatePrompt):
+// the system prompt is the constant translationSystemPrompt (or a variant's
+// body, named on the attempt), the user prompt the query through the guard.
 type translateInputs struct {
 	Query string `json:"query"`
 }
 
-// temporalInputs are the inputs of the temporal normalisation: the system
-// prompt is fmt.Sprintf(temporalPromptTemplate, buildCalendar(Now in Zone)),
-// the user prompt the query as it is. Zone is the name of Now's location
+// temporalInputs are the inputs of the temporal normalisation
+// (temporalPrompt, Now read in Zone): the template with that calendar, and
+// the query through the guard. Zone is the name of Now's location
 // (query.timezone, time.LoadLocation; for "Local" the zone's own name,
 // callarchive.ZoneName): JSON keeps Now's offset, not its
 // zone, and buildCalendar's AddDate steps over a change of the zone's

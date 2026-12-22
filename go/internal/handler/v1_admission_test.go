@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +36,7 @@ import (
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 const (
@@ -1129,12 +1129,7 @@ func TestAdmissionRace(t *testing.T) {
 	set.ExternalMaxWait = 20 * time.Millisecond
 	r := newV1Rig(t, set, v1Policy(3, 1, v1HostA))
 	row := v1Row("a", v1HostA)
-	settle := func() int {
-		runtime.GC()
-		time.Sleep(20 * time.Millisecond)
-		return runtime.NumGoroutine()
-	}
-	base := settle()
+	base := testgoroutine.TakeSettled(time.Second)
 	var leases, busy, unavailable, other atomic.Int64
 	var wg sync.WaitGroup
 	for i := 0; i < 1000; i++ {
@@ -1178,11 +1173,8 @@ func TestAdmissionRace(t *testing.T) {
 			t.Fatalf("target %s holds %d leases (Σw %d) after the releases", ts.Origin, ts.Held, ts.HeldWeight)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for settle() > base && time.Now().Before(deadline) {
-	}
-	if g := runtime.NumGoroutine(); g > base {
-		t.Fatalf("goroutines %d after the runs, %d before", g, base)
+	if left := base.Left(2 * time.Second); len(left) != 0 {
+		t.Fatalf("%d goroutines after the runs, the first:\n%s", len(left), left[0].Stack)
 	}
 	t.Logf("1000 runs: %d leases, %d busy, %d unavailable", leases.Load(), busy.Load(), unavailable.Load())
 }

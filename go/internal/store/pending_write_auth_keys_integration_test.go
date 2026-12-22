@@ -160,6 +160,7 @@ func TestPendingWriteChunkLifecycleLeavesTheAuthTablesAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer func() { _ = rtx.Rollback(ctx) }()
 		if _, err := rtx.Exec(ctx, `SELECT 1 FROM `+rel+` LIMIT 1`); err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +173,9 @@ func TestPendingWriteChunkLifecycleLeavesTheAuthTablesAlone(t *testing.T) {
 		if answered, valid := pwAuth(t, dsn, plain, 3*time.Second); !answered || !valid {
 			t.Errorf("an authentication beside a reader of %s and the eviction: answered=%v valid=%v", rel, answered, valid)
 		}
-		_ = rtx.Rollback(ctx)
+		if err := rtx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if dropped != 1 {
 			t.Errorf("eviction beside a reader of %s dropped %d chunks, want the aged one", rel, dropped)
 		}
@@ -181,6 +184,21 @@ func TestPendingWriteChunkLifecycleLeavesTheAuthTablesAlone(t *testing.T) {
 			VALUES ($1, 'private', 'store', 'mcp', '{"op":"store"}', 'aged', now() - interval '3 days')`, key.ID); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	// (c) While the drop holds its locks: EvictPendingWrites' statement in a
+	// transaction left open.
+	dtx, err := wlConn(t, dsn).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dtx.Rollback(ctx) }()
+	var dropped int
+	if err := dtx.QueryRow(ctx, `SELECT count(*)::int FROM drop_chunks('context_pending_writes', older_than => now() - interval '1 day')`).Scan(&dropped); err != nil || dropped != 1 {
+		t.Fatalf("an open drop: %d chunks (%v), want the aged one", dropped, err)
+	}
+	if answered, valid := pwAuth(t, dsn, plain, 3*time.Second); !answered || !valid {
+		t.Errorf("an authentication while a chunk drop is open: answered=%v valid=%v, want both", answered, valid)
 	}
 }
 
@@ -217,6 +235,7 @@ func TestPendingWriteStageAndTenantPruneAreOrdered(t *testing.T) {
 	}
 
 	t.Run("stage first", func(t *testing.T) {
+		ctx := testdb.HangGuard(t)
 		tn, err := store.CreateTenant(ctx, pool, "pw-order-a", "a")
 		if err != nil {
 			t.Fatal(err)
@@ -258,6 +277,7 @@ func TestPendingWriteStageAndTenantPruneAreOrdered(t *testing.T) {
 	})
 
 	t.Run("prune first", func(t *testing.T) {
+		ctx := testdb.HangGuard(t)
 		tn, err := store.CreateTenant(ctx, pool, "pw-order-b", "b")
 		if err != nil {
 			t.Fatal(err)
@@ -296,6 +316,7 @@ func TestPendingWriteStageAndTenantPruneAreOrdered(t *testing.T) {
 	// the key delete takes it, and the stage delete — by the ids the key
 	// delete returned — takes its stage.
 	t.Run("key minted during the prune", func(t *testing.T) {
+		ctx := testdb.HangGuard(t)
 		tn, err := store.CreateTenant(ctx, pool, "pw-order-c", "c")
 		if err != nil {
 			t.Fatal(err)
@@ -419,10 +440,10 @@ func pwPruneTenantKey(t *testing.T, pool *pgxpool.Pool, slug, hash string) (tena
 // its stage delete, a statement after, sees the stage as they left it.
 func TestPendingWriteRearmAndConsumeBesideTheTenantPrune(t *testing.T) {
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
-	ctx := context.Background()
 	payload := []byte(`{"op":"store"}`)
 
 	t.Run("re-arm in an open transaction", func(t *testing.T) {
+		ctx := testdb.HangGuard(t)
 		tn, key := pwPruneTenantKey(t, pool, "pw-rearm-tx", "rearm-tx")
 		st := wlConn(t, dsn)
 		tx, err := st.Begin(ctx)
@@ -455,6 +476,7 @@ func TestPendingWriteRearmAndConsumeBesideTheTenantPrune(t *testing.T) {
 
 	for _, op := range []string{"re-arm", "consume"} {
 		t.Run(op+" held in its statement", func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
 			hash := "hold-" + op
 			tn, key := pwPruneTenantKey(t, pool, "pw-"+op, hash)
 			release := pwHoldUpdates(t, pool, dsn)

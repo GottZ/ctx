@@ -37,7 +37,7 @@ func TestRerankJudgeFailureHandsOutTheError(t *testing.T) {
 			// The input order is not the score order a judge would give: a
 			// failure that re-sorted would show.
 			results := []SearchResult{rc("C", 0.004, "c"), rc("A", 0.008, "a"), rc("B", 0.006, "b")}
-			out, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", results, "", rerankTestAdmission(t))
+			out, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", results, "", 0, rerankTestAdmission(t))
 			if err == nil {
 				t.Fatal("Rerank swallowed the judge's failure: err = nil")
 			}

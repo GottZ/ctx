@@ -8,12 +8,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -136,9 +138,23 @@ var (
 )
 
 // errDecideFallback marks a decide attempt whose answer could not be read as
-// a decision (no logprobs / no label mass). evaluateRelationships catches it
-// and runs the generating path once.
+// a decision (no logprobs / no label mass), or a pair of a link evaluation
+// whose prompt no row's window holds (decideOnePair). evaluateRelationships
+// catches it and runs the generating path once.
 var errDecideFallback = errors.New("dream: decide fallback")
+
+// errPairNoRoom marks a pair whose prompt does not fit its budget even with
+// its contents cut to their floor (promptBudget, #745). No call is made.
+var errPairNoRoom = errors.New("dream: the pair's prompt does not fit its budget")
+
+// warnPairCut logs a pair prompt its budget cut, as the other passes of this
+// package do.
+func warnPairCut(pipeline, sourceID, targetID string, rep promptguard.Report) {
+	if rep.Cut() {
+		slog.Warn("dream: pair prompt cut to its budget", "pipeline", pipeline,
+			"block_id", sourceID, "target_id", targetID, "truncated", rep.Truncated, "budget", rep.Budget)
+	}
+}
 
 // decideIncapable remembers, per backend row (Backend.ID), when a decide call
 // last came back without a readable decision (no logprobs). A router lives
@@ -243,7 +259,23 @@ func wantDecide(r *Router, stage decideStage) bool {
 // source block's link evaluation carries the same one, so the system prompt
 // and the source block — the first ~790 of ~1 060 prompt tokens — are one
 // prefix the serving engine caches across the series.
-func buildDecideEvalPrompt(source, cand BlockInfo, nonce string) (system, user string, variants *llm.PromptVariants) {
+//
+// budget is the call's (promptBudget). The pair renders below the ceiling
+// promptguard.BudgetDreamEval at its input caps, so the pass cuts only where
+// every row's window is smaller (#745): the candidate's content alone, because the
+// source block belongs to the prefix the series shares. The fixed part counts
+// the longest system prompt, so the row of a variant holds the prompt too. A
+// pair without room for the candidate renders "" for the user prompt.
+func buildDecideEvalPrompt(source, cand BlockInfo, nonce string, budget int) (system, user string, variants *llm.PromptVariants, rep promptguard.Report) {
+	rule := "\n\n" + promptguard.Rule(nonce)
+	render := func(body string) string { return body + rule }
+	system = render(decideEvalSystemPrompt)
+	variants = llm.RenderVariants(promptDecideEval.ID, decideEvalVariants, render)
+	longest := utf8.RuneCountInString(system)
+	for _, v := range variants.Systems {
+		longest = max(longest, utf8.RuneCountInString(v))
+	}
+
 	var b strings.Builder
 	b.WriteString("<source>\n")
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",
@@ -255,13 +287,29 @@ func buildDecideEvalPrompt(source, cand BlockInfo, nonce string) (system, user s
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",
 		cand.ID, promptguard.GuardLine(promptTitle(cand.Title)), promptguard.GuardLine(cand.Category),
 		cand.UpdatedAt.Format("2006-01-02"))
-	b.WriteString(promptguard.Wrap(nonce, "candidate",
-		promptguard.GuardText(truncate(cand.Content, MaxContentLen/2))))
-	b.WriteString("\n</candidate>")
+	head := b.String()
+	const tail = "\n</candidate>"
 
-	rule := "\n\n" + promptguard.Rule(nonce)
-	render := func(body string) string { return body + rule }
-	return render(decideEvalSystemPrompt), b.String(), llm.RenderVariants(promptDecideEval.ID, decideEvalVariants, render)
+	item := blockItem("candidate", nonce, truncate(cand.Content, MaxContentLen/2))
+	fitted, rep := promptguard.Fit(longest+utf8.RuneCountInString(head)+utf8.RuneCountInString(tail),
+		[]promptguard.Item{item}, budget)
+	if rep.Err != nil || fitted[0].Dropped {
+		return system, "", variants, rep
+	}
+	return system, head + item.Render(fitted[0].Text) + tail, variants, rep
+}
+
+// blockItem is one block's content as an item of a pair prompt's budget pass:
+// the content through GuardText in its nonce block, shown at the builder's own
+// cap; a cut the budget makes ends in the truncation marker.
+func blockItem(kind, nonce, shown string) promptguard.Item {
+	return promptguard.Item{
+		Ref:    kind,
+		Shown:  shown,
+		Render: func(text string) string { return promptguard.Wrap(nonce, kind, promptguard.GuardText(text)) },
+		Marker: redact.Truncated,
+		Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
+	}
 }
 
 // decisionToLink maps one decision to at most one link. The relationship is
@@ -425,18 +473,27 @@ func loadCandidateCreatedAt(ctx context.Context, pool *pgxpool.Pool, candidates 
 // showed back into a later prompt under the same nonce
 // (TestDecideSeriesReadsNoBlockTextAfterItsFirstCall).
 func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, cand BlockInfo, capped int, nonce string) (Link, bool, error) {
-	system, user, variants := buildDecideEvalPrompt(source, cand, nonce)
 	required := backends.MaxSensitivity(source.Sensitivity, cand.Sensitivity)
+	system, user, variants, rep := buildDecideEvalPrompt(source, cand, nonce,
+		r.promptBudget(backends.RoleDream, required, promptguard.BudgetDreamEval))
+	if user == "" {
+		// The generating prompt goes on for the block: its pass leaves a
+		// candidate without room out and keeps its existing link, or finds
+		// that the source block alone has none (ErrEvalNoRoom).
+		return Link{}, false, fmt.Errorf("%w: %w (%d runes, candidate %s)", errDecideFallback, errPairNoRoom, rep.Budget, cand.ID)
+	}
+	warnPairCut("dream-eval", source.ID, cand.ID, rep)
 
 	entry := newDreamEntry("dream-eval", system, user, []string{source.ID, cand.ID}, promptDecideEval)
 	noteCandidatesCapped(entry, capped)
+	llm.StampBudget(entry, rep)
 	if entry.Metadata == nil {
 		entry.Metadata = map[string]any{}
 	}
 	entry.Metadata["decide"] = true
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	ctx = archiveCall(ctx, "dream-eval", promptDecideEval,
-		decideEvalInputs{Source: decideInput(source), Candidate: decideInput(cand)},
+		decideEvalInputs{Source: decideInput(source), Candidate: decideInput(cand), Budget: rep.Budget},
 		nonce, archiveScopes(source.Scope, cand.Scope), []string{source.ID, cand.ID}, required, entry)
 
 	start := time.Now()

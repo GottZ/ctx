@@ -581,3 +581,64 @@ func TestGuardVerdictKeep_TheSameTextAsksNobody(t *testing.T) {
 		})
 	}
 }
+
+// A block a person kept, written again with a candidate's own text, goes to
+// that person at once, also beside a candidate no row's window holds (#745):
+// that one could add a link at most and is recorded as not asked. Waiting for
+// a window would keep the review from the person for as long as no row has one.
+func TestGuardVerdictKeep_IdenticalTextReachesItsPersonWithoutAWindow(t *testing.T) {
+	for name, c := range map[string]struct {
+		seed                 func(*testing.T, *pgxpool.Pool)
+		same, content, title string
+	}{
+		"the identical one first": {gvR5LastCandidateLarge, gvOld, "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", "Messung  Guard"},
+		"the identical one last":  {gvR5TwoCandidates, gvOther, "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", "Messung Guard  qwen"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			c.seed(t, pool)
+			gvKeep(t, pool, gvNew)
+			gvKeepWrite(t, pool, c.content, c.title)
+			calls := gvLongSeam(t, gvSays("F"))
+			if st := gvLongRun(t, pool, windowRouter(8192)); st.Kept != 1 || len(*calls) != 0 {
+				t.Errorf("%+v, %d calls; want N settled without a call", st, len(*calls))
+			}
+			if n := gvRead(t, pool, gvNew); n.archived || n.status != "needs_review" || n.verdict == "" || n.action != guard.VerdictActionNone {
+				t.Errorf("N: %+v, want live and needs_review with the shortcut's verdict", n)
+			}
+			if matched, why := gvReview(t, pool); matched != c.same || why != "kept" {
+				t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, c.same)
+			}
+		})
+	}
+}
+
+// The candidate a kept block's review stands for is replaced while the model
+// is asked about another one: no review is left, and the block is read again
+// rather than written clean beside the candidate no row's window holds.
+func TestGuardVerdictKeep_AReviewLostToAReplacementReadsTheBlockAgain(t *testing.T) {
+	const third = "019f0000-0000-7000-8000-0000000000a4"
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvR5TwoCandidates(t, pool)
+	gvInsert(t, pool, third, "private", "Messung Guard bge", "Für bge liegt die Schwelle bei 0,96.", gvVec(0), time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+	gvR2Batch(t, pool)
+	gvKeep(t, pool, gvNew, third)
+	gvKeepWrite(t, pool, "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", "Messung Guard  qwen")
+	calls := gvLongSeam(t, func(string) (*llm.ChatResponse, error) {
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET superseded_by = $2::uuid WHERE id = $1::uuid`, gvOther, third); err != nil {
+			t.Error(err)
+		}
+		return gvLetter("F"), nil
+	})
+	if st := gvLongRun(t, pool, windowRouter(8192)); st.Stale != 1 || len(*calls) != 1 {
+		t.Errorf("%+v, %d calls; want N read again after one call", st, len(*calls))
+	}
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "needs_review" || n.verdict != "" {
+		t.Errorf("N: %+v, want it flagged and unjudged", n)
+	}
+	gvR2Due(t, pool, gvNew)
+	if st := gvLongRun(t, pool, windowRouter(8192)); st.Deferred != 1 || len(*calls) != 1 {
+		t.Errorf("the pass after it: %+v, %d calls; want N to wait for a window", st, len(*calls))
+	}
+}

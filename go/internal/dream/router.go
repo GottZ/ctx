@@ -41,6 +41,11 @@ type Router struct {
 	// so that a block a tenant's row lifts does not hold the head of the
 	// pick. nil = the scopes of the configuration's own floor only.
 	FloorScopes []string
+	// WindowFallback is pool.external_num_ctx_fallback of the configuration
+	// the router is built from: the window a row that declares none counts
+	// with in a prompt's budget (promptBudget). 0 = such a row says nothing
+	// about the budget.
+	WindowFallback int
 	// Report feeds attempt outcomes into pool health (llm.PoolReporter).
 	Report llm.ReportFunc
 	// Admit is the dispatch binding of every chat this router walks (MW3,
@@ -223,6 +228,18 @@ func (r *Router) available(role string) bool {
 	return r.Pool.TrustCeilings(role).For(r.Tenant) >= backends.SensPublic.Rank()
 }
 
+// promptBudget is the rune budget of a prompt of role at required: the
+// pipeline's ceiling, lowered to what the largest window of the rows the call
+// can walk holds (llm.PromptRows, #745). Every builder of this package holds
+// its prompt to it by a pass over the rendered parts, and the call leaves out
+// the rows whose window does not hold what was built (chain). A row in
+// cooldown counts (AwaitCooled): a link, a verdict or a review stands for
+// weeks, and is not made on less because the large row was out for a minute.
+func (r *Router) promptBudget(role string, required backends.Sensitivity, ceiling int) int {
+	return llm.PromptRows{Pool: r.Pool, Role: role, Required: required, Tenant: r.Tenant,
+		WindowFallback: r.WindowFallback, AwaitCooled: true}.Budget(ceiling)
+}
+
 // asCaller is opts naming the dream stage's llmlog pipeline as its caller:
 // a row's thinking.callers keys a stage on it (llm.Options.ApplyThinking).
 // The decide calls name none on purpose — they read the first generated
@@ -269,6 +286,17 @@ func (r *Router) chatSealed(ctx context.Context, chain []backends.Backend, role 
 	}), chain, role, systemPrompt, userPrompt, baseOpts, defTimeout, r.Report, r.Admit)
 }
 
+// chain resolves the rows a prompt of role at required is walked over: the
+// chain in the iterated tenant's view (see available()), without the rows
+// whose window does not hold the prompt (llm.HoldingRows, #745).
+func (r *Router) chain(role string, required backends.Sensitivity, systemPrompt, userPrompt string, variants *llm.PromptVariants) ([]backends.Backend, error) {
+	chain, err := r.Pool.Chain(role, required, r.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	return llm.HoldingRows(chain, role, r.WindowFallback, systemPrompt, userPrompt, variants)
+}
+
 // chatMode resolves the chain for role at required and walks it through the
 // dream chatJSON seam — llm.ChatChainVia owns the attempt loop (Classify
 // doctrine, health reporting), dreamChat keeps every wire call mockable by the
@@ -283,7 +311,7 @@ func (r *Router) chatSealed(ctx context.Context, chain []backends.Backend, role 
 func (r *Router) chatMode(ctx context.Context, role string, required backends.Sensitivity,
 	systemPrompt, userPrompt string, baseOpts llm.Options, defTimeout time.Duration, jsonMode bool,
 ) (*llm.ChatResponse, *backends.Backend, []llm.ChainAttempt, error) {
-	chain, err := r.Pool.Chain(role, required, r.Tenant) // iterated tenant, see available()
+	chain, err := r.chain(role, required, systemPrompt, userPrompt, baseOpts.Variants)
 	if err != nil {
 		return nil, nil, nil, err
 	}

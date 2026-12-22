@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/recblocks"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 // tinyBodies are request bodies of n bytes made of as many elements as fit:
@@ -71,12 +72,8 @@ func TestSplitHoldsNoListOfItsPieces(t *testing.T) {
 	const n, bound = 1 << 20, 30
 	for name, in := range tinyBodies(n) {
 		in.State, in.Status, in.ResponseNull = "done", 200, true
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
-		r := recblocks.DecomposeWindow(in, 0, 500)
-		runtime.ReadMemStats(&after)
-		if got := int64(after.TotalAlloc - before.TotalAlloc); got > bound*n {
+		var r recblocks.Result
+		if got := testalloc.Own(func() { r = recblocks.DecomposeWindow(in, 0, 500) }).Bytes; got > bound*n {
 			t.Errorf("%s: the split of %d bytes into %d blocks allocated %d bytes, %.1f × the body — want at most %d ×",
 				name, n, r.Total, got, float64(got)/n, bound)
 		}

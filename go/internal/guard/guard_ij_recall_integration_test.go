@@ -63,6 +63,7 @@ import (
 	pgvec "github.com/pgvector/pgvector-go"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -75,7 +76,7 @@ const (
 
 // ijHNSWPlan is guardIndexPlanOn (checkpath.go): with no sequential scan,
 // bitmap scan or sort to choose, the planner takes the HNSW index.
-const ijHNSWPlan = "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_sort = off"
+const ijHNSWPlan = guard.IndexPlanOnForTest
 
 // annSelect is the same-scope filtered-ANN SELECT that M074's function body
 // runs (candidate filter + scope conjunct + halfvec cosine ORDER BY). The test

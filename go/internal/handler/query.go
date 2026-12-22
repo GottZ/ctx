@@ -910,6 +910,21 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Step 2e (#745): a question no synthesis row can hold beside the prompt's
+	// own text is refused here, before any work and before the keepalive
+	// commits a 200, so its 400 travels. What only the finished source set
+	// decides (a source that raises the required sensitivity off the one row
+	// that holds the question) is answered after the synthesis, with the same
+	// body.
+	if req.Synthesize == nil || *req.Synthesize {
+		if err := llm.CheckSynthesisQuestion(h.backendPool, cfg.SynthesisSettings(), querySens, query, ar.HomeScope); err != nil {
+			slog.Warn("query refused: the question does not fit the synthesis prompt", "error", err,
+				"over_window", llm.OverWindow(err), "query_bytes", len(query), "request_id", requestID)
+			writeQueryOverWindow(w, err)
+			return
+		}
+	}
+
 	// Clamp limit: 1-MaxPromptSources, default 5. The upper bound is named in
 	// internal/llm because it is half of the synthesis prompt's worst case
 	// (MaxPromptSources x MaxBlockChars) and the H12 budget gate reads it there.
@@ -962,7 +977,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		slog.Info("non-english heuristic matched, translating",
 			"request_id", requestID,
 		)
-		translatedQuery, err := llm.TranslateQuery(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, query, ar.ApiKeyID, h.admission())
+		translatedQuery, err := llm.TranslateQuery(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, query, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
 		if err != nil {
 			// Fail-open (design 03 §2.4 translate row) — covers the empty
 			// chain (trust/profile/disabled) AND exhausted attempts alike,
@@ -1009,7 +1024,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		// non-deterministic half of this stage, and the pin exists to remove
 		// exactly that variance from a sweep run.
 		var err error
-		temporalResult, err = llm.NormalizeTemporal(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, originalQuery, now, ar.ApiKeyID, h.admission())
+		temporalResult, err = llm.NormalizeTemporal(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, querySens, originalQuery, now, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
 		if err != nil {
 			slog.Warn("temporal LLM fallback failed, no temporal expansion available",
 				"error", err,
@@ -1504,7 +1519,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			required := rerankRequired(querySens, results, rrf.RerankMaxDocs)
-			results, err = rrf.Rerank(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, required, originalQuery, results, ar.ApiKeyID, h.admission())
+			results, err = rrf.Rerank(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, required, originalQuery, results, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
 			if err != nil {
 				// Rerank logged the failure and kept the input order; a
 				// wait the client gave up is marked for the 499 line, as at
@@ -1728,12 +1743,11 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// A question the synthesis prompt cannot hold beside the rest of it
-		// gets a message of its own instead of the generic one (#745). The
-		// 200 is committed on this path (commit above), so the client reads
-		// success:false and the message; the 400 does not travel, as the 429
-		// and 503 above do not.
+		// (#745), where step 2e could not tell yet: the 200 is committed on
+		// this path (commit above), so the client reads the body alone, as for
+		// the 429 and 503 above.
 		if errors.Is(err, llm.ErrQuestionOverBudget) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "Query too long for synthesis"})
+			writeQueryOverWindow(w, err)
 			return
 		}
 		// In heartbeat mode the 200 is already committed -> success:false in body.
@@ -1773,6 +1787,21 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	)
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// queryOverWindowCode is the error_code of a question that fits the window of
+// no row that can serve its synthesis.
+const queryOverWindowCode = "query_over_window"
+
+// writeQueryOverWindow answers such a question: a 400 with its own code and
+// over_window, the largest window in tokens the question does not fit, as the
+// /v1 routes name it in error.over_window. A shorter question is the remedy,
+// or synthesize:false, whose path builds no prompt.
+func writeQueryOverWindow(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"success": false, "error": "Query too long for synthesis",
+		"error_code": queryOverWindowCode, "over_window": llm.OverWindow(err),
+	})
 }
 
 // Access-log provenance (B-W2). "agent" is the value every production query

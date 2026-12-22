@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // TestWireLengthHasOneDefinition is the census of the length functions: the
@@ -27,7 +29,7 @@ func TestWireLengthHasOneDefinition(t *testing.T) {
 	}
 	internal := filepath.Dir(self)
 	defs := map[string][]string{}
-	err = filepath.WalkDir(internal, func(path string, d fs.DirEntry, err error) error {
+	err = testtree.WalkDir(internal, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
 		}

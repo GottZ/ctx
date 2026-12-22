@@ -309,6 +309,38 @@ func TestGuardVerdictLong_WaitsForAParkedRow(t *testing.T) {
 	}
 }
 
+// A whole pair stays with the rows whose own window holds it, whatever the
+// other rules of the windows say (#745): the operator's floor for a row that
+// declares none lets that row into a call of the measured form, not into this
+// one, and hundreds of tags, which that form may cut, are shown to the last.
+func TestGuardVerdictLong_TagsAndTheFloorChangeNothingWhole(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvLongSeed(t, pool, gvLongText(100, "Absatz"), gvLongText(100, "Abschnitt"))
+	tags := make([]string, 300)
+	for i := range tags {
+		tags[i] = fmt.Sprintf("schlagwort-%03d-der-messreihe", i)
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET tags = $1 WHERE id = ANY($2::uuid[])`, tags, []string{gvNew, gvOld}); err != nil {
+		t.Fatal(err)
+	}
+	router := gvLongRouter(gvLongRow{"undeclared", 0}, gvLongRow{"large", 131072})
+	router.WindowFallback = 1 << 20
+	calls := gvLongSeam(t, gvSays("A"))
+	gvLongRun(t, pool, router)
+	if got := gvLongHosts(*calls); !slices.Equal(got, []string{"large", "large"}) {
+		t.Fatalf("rows asked: %v, want the declared one in both orders", got)
+	}
+	for i, call := range *calls {
+		if strings.Contains(call.user, "gekürzt") || strings.Count(call.user, tags[len(tags)-1]) != 2 ||
+			!strings.Contains(call.user, "Absatz 100:") || !strings.Contains(call.user, "Abschnitt 100:") {
+			t.Errorf("call %d does not show both blocks whole with every tag", i)
+		}
+	}
+	if s := gvRead(t, pool, gvNew); !s.archived {
+		t.Errorf("N: %+v, want archived", s)
+	}
+}
+
 // A long pair whose whole form failed is asked cut when the row had the
 // prompt and the block has failed before: a refused request, an answer cut at
 // its cap, a timeout, a server fault, an answer without a letter. The block

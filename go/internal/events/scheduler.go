@@ -871,6 +871,7 @@ func (s *Scheduler) newRouter(cfg *config.Config, tenant string) *dream.Router {
 		Pool:       s.backendPool,
 		Tenant:     tenant,
 		Floor:      cfg.Pool.ScopeSensitivityFloor.Apply,
+		WindowFallback: cfg.Pool.ExternalNumCtxFallback,
 		Report:     llm.PoolReporter(s.backendPool),
 		Admit:      s.backgroundAdmission(), // MW3: dream + 03:00 daily are background (N1/N8a)
 		Blocktypes:      s.blocktypes,

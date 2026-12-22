@@ -211,10 +211,10 @@ func ValidateTemporal(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 	}
 
 	// Phase 2: LLM review for implicit/missed references.
-	userPrompt, budget := temporalReviewPrompt(block)
+	userPrompt, rep := temporalReviewPrompt(block, r.promptBudget(backends.RoleDream, block.Sensitivity, promptguard.BudgetDreamEval))
 	if userPrompt == "" {
 		// The prompt cannot show the whole title and the content up to
-		// temporalContentLimit within the dream role's ceiling (#733): no
+		// temporalContentLimit within its budget (#733): no
 		// call, nothing recorded, the block stays due like after an LLM
 		// failure. A review of less would be recorded as the review of the
 		// version (review of #743). The block comes back only with its next
@@ -222,8 +222,8 @@ func ValidateTemporal(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 		// line is written once per pick of the block, not once per cycle.
 		slog.Warn("dream: temporal phase2 prompt cannot show the whole title and content within its budget, no call; the block stays due",
 			"block_id", block.ID, "title_runes", utf8.RuneCountInString(block.Title),
-			"content_runes", utf8.RuneCountInString(block.Content), "truncated", budget.Truncated,
-			"dropped", budget.Dropped, "budget", promptguard.BudgetDreamEval, "error", budget.Err)
+			"content_runes", utf8.RuneCountInString(block.Content), "truncated", rep.Truncated,
+			"dropped", rep.Dropped, "budget", rep.Budget, "error", rep.Err)
 		return false, nil
 	}
 	validateOpts := llm.Options{
@@ -243,11 +243,11 @@ func ValidateTemporal(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 
 	entry := newDreamEntry("dream-temporal", temporalValidationPrompt, userPrompt, []string{block.ID},
 		promptTemporalReview)
-	llm.StampBudget(entry, budget)
+	llm.StampBudget(entry, rep)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	if callarchive.Enabled() { // the inputs only while the archive records
 		ctx = archiveCall(ctx, "dream-temporal", promptTemporalReview,
-			temporalReviewInputs{Title: block.Title, Content: block.Content, CreatedAt: block.CreatedAt}, "",
+			temporalReviewInputs{Title: block.Title, Content: block.Content, CreatedAt: block.CreatedAt, Budget: rep.Budget}, "",
 			archiveScopes(block.Scope), []string{block.ID}, block.Sensitivity, entry)
 	}
 
@@ -351,21 +351,25 @@ func recordTemporalReview(ctx context.Context, pool *pgxpool.Pool, block *BlockI
 // the control tokens before the existing XML escaping runs (§4.2 order).
 //
 // Its budget pass is part of it (temporalReviewPrompt): the same block
-// renders the same prompt. "" when the prompt cannot show the whole title
-// and the content up to temporalContentLimit.
+// renders the same prompt, here at the ceiling of the dream role
+// (temporalReviewPrompt takes the budget). "" when the prompt cannot show the
+// whole title and the content up to temporalContentLimit.
 func buildTemporalReviewPrompt(block *BlockInfo) string {
-	user, _ := temporalReviewPrompt(block)
+	user, _ := temporalReviewPrompt(block, promptguard.BudgetDreamEval)
 	return user
 }
 
-// temporalReviewPrompt is buildTemporalReviewPrompt with the verdict of its
-// budget pass.
+// temporalReviewPrompt is buildTemporalReviewPrompt at a budget, with the
+// verdict of its budget pass.
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The review runs on
-// the dream role, whose ceiling is promptguard.BudgetDreamEval; the system
+// the dream role, whose ceiling is promptguard.BudgetDreamEval, lowered to
+// what the largest window of the call's rows holds (promptBudget, #745): a
+// block no window can show whole is not reviewed, because an engine that
+// truncates would review it in part all the same. The system
 // prompt, the date line and the whole title as GuardText renders it are
 // fixed, the content counts as GuardText renders it, and promptguard.Fit
-// holds the whole to the ceiling. The content cap of 3 000 raw runes
+// holds the whole to the budget. The content cap of 3 000 raw runes
 // rendered up to 18 000 runes of quotes (22 106 in all with a title at the
 // write path's cap), above the ceiling of 20 000 it held before; under the
 // ceiling the review holds since the review of #743 the budget cuts no
@@ -379,7 +383,7 @@ func buildTemporalReviewPrompt(block *BlockInfo) string {
 // reviewed), and a prompt the budget would cut, or that leaves the content
 // no room at all (promptguard.ErrRuleOverBudget), renders "" (no call; the
 // block stays due). The cut at temporalContentLimit still shows no marker.
-func temporalReviewPrompt(block *BlockInfo) (string, promptguard.Report) {
+func temporalReviewPrompt(block *BlockInfo, budget int) (string, promptguard.Report) {
 	head := "Block created: " + block.CreatedAt.Format("2006-01-02") +
 		"\n<block>\nTitle: " + promptguard.GuardText(block.Title) + "\nContent:\n"
 	const tail = "\n</block>"
@@ -396,7 +400,7 @@ func temporalReviewPrompt(block *BlockInfo) (string, promptguard.Report) {
 		Marker: redact.Truncated,
 		Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
 	}
-	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{item}, promptguard.BudgetDreamEval)
+	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{item}, budget)
 	if rep.Err != nil || fitted[0].Dropped || fitted[0].Text != item.Shown {
 		return "", rep
 	}

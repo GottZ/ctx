@@ -2,6 +2,7 @@ package dream
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -114,12 +115,12 @@ func TestGuardVerdictPromptWhole(t *testing.T) {
 		n, c := budgetVerdictBlock("n", unit, 1), budgetVerdictBlock("c", unit, 1) // 9 000 runes each
 		n.Content = budgetText(unit, 20000)
 		for _, nFirst := range []bool{true, false} {
-			system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, true)
+			system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, true, promptguard.BudgetGuardVerdict)
 			if !nWhole || rep.Err != nil || rep.Cut() || rep.Runes != budgetRunes(system, user) ||
 				!strings.Contains(user, "Inhalt (20000 Zeichen):") || !strings.Contains(user, "Inhalt (9000 Zeichen):") {
 				t.Errorf("%s, n first %v: N whole %v, report %+v, %d runes; want both contents whole", kind, nFirst, nWhole, rep, budgetRunes(system, user))
 			}
-			_, user, nWhole, _ = guardVerdictPrompt(n, c, nFirst, budgetNonce, false)
+			_, user, nWhole, _ = guardVerdictPrompt(n, c, nFirst, budgetNonce, false, promptguard.BudgetGuardVerdict)
 			if nWhole || !strings.Contains(user, "Inhalt (20000 Zeichen, hier gekürzt):") || !strings.Contains(user, "Inhalt (9000 Zeichen, hier gekürzt):") {
 				t.Errorf("%s, n first %v: N whole %v in the measured form, want both contents cut", kind, nFirst, nWhole)
 			}
@@ -128,7 +129,8 @@ func TestGuardVerdictPromptWhole(t *testing.T) {
 }
 
 // TestGuardVerdictLongPairWithoutAChainWaits: with no backend for the pair a
-// long N waits, also where its cut form has no room (tags over the ceiling):
+// long N waits, also where its cut form has no room (an origin line over the
+// ceiling; tags are cut since #745):
 // a row that is away can hold the pair whole. A short N in that state has no
 // room on any row and is recorded as not asked, as before.
 func TestGuardVerdictLongPairWithoutAChainWaits(t *testing.T) {
@@ -137,7 +139,7 @@ func TestGuardVerdictLongPairWithoutAChainWaits(t *testing.T) {
 	r := &Router{Pool: p}
 	for runes, noRoom := range map[int]bool{guardVerdictContentCap: true, guardVerdictContentCap + 1: false} {
 		n, c := budgetVerdictBlock("n", "x", 1), budgetVerdictBlock("c", "x", 1)
-		n.Content, n.Tags = budgetText("x", runes), []string{budgetText("x", promptguard.BudgetGuardVerdict)}
+		n.Content, n.Origin.Source = budgetText("x", runes), budgetText("x", promptguard.BudgetGuardVerdict)
 		_, _, err := r.verdictCallOf(n, c, true, false, backends.SensInternal, budgetNonce)
 		if err == nil || errors.Is(err, errVerdictNoRoom) != noRoom {
 			t.Errorf("N of %d runes: %v, want no room %v", runes, err, noRoom)
@@ -150,7 +152,7 @@ func TestGuardVerdictLongPairWithoutAChainWaits(t *testing.T) {
 // short of both beside the answer gets the pair cut.
 func TestGuardVerdictCallCountsTheWholePrompt(t *testing.T) {
 	n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
-	system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, true)
+	system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, true, promptguard.BudgetGuardVerdict)
 	window := len(system) + len(user) + guardVerdictMaxTokens
 	for _, tc := range []struct {
 		window int
@@ -162,6 +164,45 @@ func TestGuardVerdictCallCountsTheWholePrompt(t *testing.T) {
 		call, _, err := (&Router{Pool: p}).verdictCallOf(n, c, true, false, backends.SensInternal, budgetNonce)
 		if err != nil || call.whole != tc.whole {
 			t.Errorf("a window of %d for a prompt of %d bytes: whole %v (%v), want %v", tc.window, len(system)+len(user), call.whole, err, tc.whole)
+		}
+	}
+}
+
+// TestGuardVerdictWholePairKeepsItsTags (#674, #745): the whole form cuts
+// nothing, the tag lists included, which the measured form may cut and whose
+// pass counts them as parts of their own: a budget without them would cut C
+// in a pair the audit calls whole.
+func TestGuardVerdictWholePairKeepsItsTags(t *testing.T) {
+	n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
+	n.Content, c.Content = budgetText(budgetKinds["prose"], 20000), budgetText(budgetKinds["code"], 21000)
+	for i := range 400 {
+		n.Tags, c.Tags = append(n.Tags, fmt.Sprintf("n-tag-%03d-%s", i, budgetText("x", 60))), append(c.Tags, fmt.Sprintf("c-tag-%03d-%s", i, budgetText("y", 60)))
+	}
+	for _, nFirst := range []bool{true, false} {
+		for _, budget := range []int{promptguard.BudgetGuardVerdict, promptguard.RuneBudget(8192), 0} {
+			system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, true, budget)
+			if !nWhole || rep.Err != nil || rep.Cut() || rep.Runes != budgetRunes(system, user) || strings.Contains(user, "gekürzt") ||
+				!strings.Contains(user, c.Tags[399]) || !strings.Contains(user, n.Tags[399]) {
+				t.Errorf("n first %v, a budget of %d handed in: N whole %v, report %+v, %d runes; want both blocks whole with every tag",
+					nFirst, budget, nWhole, rep, budgetRunes(system, user))
+			}
+		}
+	}
+}
+
+// TestGuardVerdictMeasuredFormCountsTheFloor (#745): a row that declares no
+// window counts in the measured form with the operator's floor for such rows,
+// and is left out of a call it does not hold with it; without a floor nothing
+// says it cannot hold the pair, and it is asked.
+func TestGuardVerdictMeasuredFormCountsTheFloor(t *testing.T) {
+	n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
+	n.Content, c.Content = budgetText(budgetKinds["prose"], guardVerdictContentCap), budgetText(budgetKinds["prose"], guardVerdictContentCap-1)
+	r := windowRouter(0, 393216)
+	for floor, want := range map[int]int{0: 2, 4096: 1} {
+		r.WindowFallback = floor
+		call, _, err := r.verdictCallOf(n, c, true, false, backends.SensInternal, budgetNonce)
+		if err != nil || len(call.rows) != want || call.rows[len(call.rows)-1].NumCtx != 393216 {
+			t.Errorf("a floor of %d: %d rows (%v), want %d with the declared one", floor, len(call.rows), err, want)
 		}
 	}
 }

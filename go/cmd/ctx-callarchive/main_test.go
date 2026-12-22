@@ -7,32 +7,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
-)
 
-// localDir is a 0700 directory under the working directory, outside the
-// shared temp roots.
-func localDir(t *testing.T) string {
-	t.Helper()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := os.MkdirTemp(cwd, ".callarchive-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(d) })
-	if err := os.Chmod(d, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
+	"github.com/GottZ/ctx/internal/testtree"
+)
 
 // TestRunExitWithoutDB pins the exit code contract on every path that needs
 // no database: usage, flags and the perimeter end the run with 1 before the
 // boot, and a refused target leaves no file behind.
 func TestRunExitWithoutDB(t *testing.T) {
-	d := localDir(t)
+	d := testtree.Scratch(t)
 	if err := os.Mkdir(filepath.Join(d, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -32,7 +32,7 @@ const dvNonce = "0123456789abcdef"
 // whose rows pick no variant sends (distillOneCall renders it through
 // distillBuildPromptWith with the call's nonce).
 func distillBuildPrompt(items []distillsource.Item) (system, user string, shown distillShown, rep promptguard.Report, err error) {
-	return distillBuildPromptWith(items, distillSystemPrompt, promptguard.NewNonce())
+	return distillBuildPromptWith(items, distillSystemPrompt, promptguard.NewNonce(), promptguard.BudgetDistill)
 }
 
 // dvItems are n chunks of distinct blocks, each runes long: five of 4 700
@@ -60,11 +60,11 @@ func TestDistillVariantIsTheMeasuredText(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := []distillsource.Item{dxItem(dxUUID1, 1, dxChunk), dxItem(dxUUID2, 1, dxChunk2)}
-	system, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	system, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	got := strings.ReplaceAll(v.Systems["source-language"], dvNonce, "<NONCE16>")
 	if got != string(want) {
 		t.Errorf("source-language is not the measured text:\n got %q\nwant %q", got, want)
@@ -102,14 +102,14 @@ func TestDistillVariantIsTheMeasuredText(t *testing.T) {
 // prompt and shown map, and every chunk it keeps is one the body keeps.
 func TestDistillVariantGetsItsOwnBudgetPass(t *testing.T) {
 	items := dvItems(5, 4700)
-	_, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	_, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !rep.Cut() {
 		t.Fatal("the budget did not bind — the fixture measures nothing")
 	}
-	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	vu, ok := v.Users["source-language"]
 	if !ok || len([]rune(vu)) >= len([]rune(user)) {
 		t.Fatal("the variant did not get its own, shorter user prompt")
@@ -184,11 +184,11 @@ func dvRow(name, host string, prio int, picks map[string]string) backends.Backen
 // shown map is what keeps G3 honest.
 func TestDistillGateScreensWhatTheAnsweringRowWasShown(t *testing.T) {
 	items := dvItems(5, 4700)
-	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	vs := builds["source-language"].shown
 	// A 40-rune window of the last chunk the body shows and the variant cuts.
 	var key distillChunkKey
@@ -222,7 +222,7 @@ func TestDistillGateScreensWhatTheAnsweringRowWasShown(t *testing.T) {
 		tick := distillTick{opts: distillCallOpts{numPredict: 1536, timeout: 5 * time.Second, breakerFailures: 3, breakerCooldown: time.Minute}}
 		// The cut positions do not depend on the nonce (always 16 hex digits
 		// in the markup), so the window found above holds for the call's own.
-		s.distillOneCall(context.Background(), tick, items, res, &distillRuneMeter{})
+		s.distillOneCall(context.Background(), tick, items, promptguard.BudgetDistill, res, &distillRuneMeter{})
 		if res.calls != 1 {
 			t.Fatalf("calls = %d", res.calls)
 		}
@@ -250,11 +250,11 @@ func dvDroppingItems(t *testing.T) (items []distillsource.Item, dropped string) 
 			fmt.Fprintf(&b, "chunk4 word%d deploy migration result ", w)
 		}
 		cand[4] = dxItem(cand[4].Origin.BlockID, 4, b.String()[:400])
-		_, user, shown, _, err := distillBuildPromptWith(cand, distillSystemPrompt, dvNonce)
+		_, user, shown, _, err := distillBuildPromptWith(cand, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			continue
 		}
-		_, builds := distillVariantPrompts(cand, dvNonce, user, shown.blockIDs)
+		_, builds := distillVariantPrompts(cand, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 		vb, ok := builds["source-language"]
 		if !ok {
 			continue
@@ -275,11 +275,11 @@ func dvDroppingItems(t *testing.T) (items []distillsource.Item, dropped string) 
 // (llm walkBlockIDs reads them).
 func TestDistillVariantCarriesTheBlockIDsOfItsPass(t *testing.T) {
 	items, dropped := dvDroppingItems(t)
-	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	ids, ok := v.BlockIDs["source-language"]
 	if !ok || slices.Contains(ids, dropped) || !slices.Equal(ids, builds["source-language"].shown.blockIDs) {
 		t.Errorf("variant block ids %v (set %v), want its pass's %v without %s", ids, ok, builds["source-language"].shown.blockIDs, dropped)
@@ -295,11 +295,11 @@ func TestDistillVariantCarriesTheBlockIDsOfItsPass(t *testing.T) {
 // body and for a variant with a longer system prompt (#633).
 func TestDistillCutChunkStaysInItsRoom(t *testing.T) {
 	items := dvItems(5, 4700)
-	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs, promptguard.BudgetDistill)
 	vb, ok := builds["source-language"]
 	if !ok || v.Users["source-language"] == "" {
 		t.Fatal("the source-language variant has no rendering of its own")
@@ -362,7 +362,7 @@ func TestDistillCutChunkStaysInItsRoom(t *testing.T) {
 		// Assemble takes over = total - budget from the last part, leaving it
 		// m1 + space: the first chunk's length sets that.
 		items[0].Text = dvItems(1, promptguard.BudgetDistill-space-rule-2*len("\n\n")-m0-m1)[0].Text
-		_, _, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+		_, _, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("space %d: %v", space, err)
 		}
@@ -381,7 +381,7 @@ func TestDistillCutChunkStaysInItsRoom(t *testing.T) {
 		}
 
 		whole := dvItems(1, space)
-		_, _, shown, _, err = distillBuildPromptWith(whole, distillSystemPrompt, dvNonce)
+		_, _, shown, _, err = distillBuildPromptWith(whole, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("space %d, whole: %v", space, err)
 		}

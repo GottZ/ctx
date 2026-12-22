@@ -29,6 +29,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -276,10 +277,11 @@ var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?})\\s*```")
 // class, F3 §2.2 folds temporal into the translate role) to resolve temporal
 // references in a query. Writes a slim llmlog row per wire call.
 // Returns nil if no temporal references are found or if the LLM call fails.
-// quota/quotaScope gate the chain exactly as in TranslateQuery (§C3).
-func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, quotaScope string, querySens backends.Sensitivity, query string, now time.Time, apiKeyID string, adm Admission) (*TemporalResult, error) {
-	calendar := buildCalendar(now)
-	systemPrompt := fmt.Sprintf(temporalPromptTemplate, calendar)
+// quota/quotaScope gate the chain exactly as in TranslateQuery (§C3), and the
+// question is guarded and sent whole or not at all as there (#745): a
+// reference past a cut would go unread.
+func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, quotaScope string, querySens backends.Sensitivity, query string, now time.Time, apiKeyID string, windowFallback int, adm Admission) (*TemporalResult, error) {
+	system, user := temporalPrompt(query, now)
 
 	resp, err := ChainCall{
 		Pool:       bpool,
@@ -287,8 +289,8 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		Required:   querySens,
 		Pipeline:   "query-temporal",
 		Prompt:     promptTemporal,
-		System:     systemPrompt,
-		User:       query,
+		System:     system,
+		User:       user,
 		Opts:       TemporalOptions(0),
 		DefTimeout: TemporalTimeout,
 		APIKeyID:   apiKeyID, // T35b: foreground caller attribution
@@ -296,13 +298,22 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		QuotaScope: quotaScope,
 		// The prompt shows no block: the caller's home scope (the request's
 		// owner) is the row's scope and its anchor (#680).
-		Archive: &Archive{Inputs: temporalInputs{Query: query, Now: now, Zone: callarchive.ZoneName(now.Location().String())}},
+		Archive:        &Archive{Inputs: temporalInputs{Query: query, Now: now, Zone: callarchive.ZoneName(now.Location().String())}},
+		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return nil, fmt.Errorf("llm: temporal: %w", err)
 	}
 
 	return parseTemporalResponse(strings.TrimSpace(resp.Message.Content), query)
+}
+
+// temporalPrompt is the prompt of the temporal normalisation: the template
+// with the calendar of now, and the question through the guard as in
+// translatePrompt.
+func temporalPrompt(query string, now time.Time) (system, user string) {
+	user, _ = promptguard.Neutralize(query)
+	return fmt.Sprintf(temporalPromptTemplate, buildCalendar(now)), user
 }
 
 // parseTemporalResponse turns the raw LLM answer into a TemporalResult and

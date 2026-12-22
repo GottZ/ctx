@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // The order probe of F-W7 (design/04 §7 F-W7 (b), Finding 14): instance B
@@ -69,15 +69,15 @@ type orderProbeObs struct {
 	// dream outcomes on B.
 	dreamErrs   int
 	dreamStatus map[int]int
-	// goroutines before and after the run.
-	goroutinesBefore, goroutinesAfter int
+	// goroutines of the run that outlive it.
+	goroutinesLeft int
 }
 
 func (o orderProbeObs) String() string {
 	return fmt.Sprintf("enforcing=%v interactive{err=%v class=%v status=%d wait=%v seq=%d} handoff=%v firstLease=%v "+
-		"peerA{peak=%d refused=%v} dreams{errs=%d status=%v} goroutines{before=%d after=%d}",
+		"peerA{peak=%d refused=%v} dreams{errs=%d status=%v} goroutines left %d",
 		o.enforcing, o.interactiveErr, o.interactiveClass, o.interactiveStatus, o.interactiveWait, o.interactiveSeq,
-		o.handoff, o.firstLease, o.peak, o.refused, o.dreamErrs, o.dreamStatus, o.goroutinesBefore, o.goroutinesAfter)
+		o.handoff, o.firstLease, o.peak, o.refused, o.dreamErrs, o.dreamStatus, o.goroutinesLeft)
 }
 
 // fakePeerA is A's door for one consumer: at most orderProbeL1 concurrent
@@ -176,7 +176,8 @@ func targetWaiting(d *dispatch.Dispatcher, origin string) (held, background, int
 // (handler.WithScheduler); without it the rank order alone has to act.
 func runOrderProbe(t *testing.T, limits map[string]any, herald bool) orderProbeObs {
 	t.Helper()
-	obs := orderProbeObs{goroutinesBefore: runtime.NumGoroutine(), interactiveSeq: -1, dreamStatus: map[int]int{}}
+	base := testgoroutine.TakeSettled(time.Second)
+	obs := orderProbeObs{interactiveSeq: -1, dreamStatus: map[int]int{}}
 
 	a := newFakePeerA()
 	srv := httptest.NewServer(a)
@@ -361,8 +362,7 @@ func runOrderProbe(t *testing.T, limits map[string]any, herald bool) orderProbeO
 	obs.firstLease = time.Duration(firstLease.Load())
 
 	stop()
-	orderProbeWait(func() bool { return runtime.NumGoroutine() <= obs.goroutinesBefore })
-	obs.goroutinesAfter = runtime.NumGoroutine()
+	obs.goroutinesLeft = len(base.Left(5 * time.Second))
 	return obs
 }
 
@@ -396,8 +396,8 @@ func TestCtxRowOrderHoldsBeforePeerL1(t *testing.T) {
 		if obs.peak <= orderProbeL1 {
 			t.Errorf("A saw at most %d concurrent requests on a pass-through row, want > %d", obs.peak, orderProbeL1)
 		}
-		if obs.goroutinesAfter > obs.goroutinesBefore {
-			t.Errorf("goroutines %d before, %d after the probe", obs.goroutinesBefore, obs.goroutinesAfter)
+		if obs.goroutinesLeft != 0 {
+			t.Errorf("%d goroutines outlive the probe", obs.goroutinesLeft)
 		}
 	})
 }
@@ -434,7 +434,7 @@ func assertOrderHolds(t *testing.T, obs orderProbeObs) {
 	if obs.dreamErrs != 0 || obs.dreamStatus[http.StatusOK] != orderProbeDreams {
 		t.Errorf("dream flood: %d errors, statuses %v, want all %d answered 200", obs.dreamErrs, obs.dreamStatus, orderProbeDreams)
 	}
-	if obs.goroutinesAfter > obs.goroutinesBefore {
-		t.Errorf("goroutines %d before, %d after the probe", obs.goroutinesBefore, obs.goroutinesAfter)
+	if obs.goroutinesLeft != 0 {
+		t.Errorf("%d goroutines outlive the probe", obs.goroutinesLeft)
 	}
 }
