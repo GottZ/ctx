@@ -293,6 +293,14 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 	return edited, temporalExtraction(edited), nil
 }
 
+// typeName is the type the update names, "" for none.
+func (d UpdateBlockData) typeName() string {
+	if d.Type == nil {
+		return ""
+	}
+	return *d.Type
+}
+
 // updateMetadataExpr builds the one assignment of the metadata column an
 // update makes ("" = it makes none) and appends its arguments. Exactly one
 // assignment per column is legal in SQL, so the replacement or the merge and
@@ -316,6 +324,9 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 //
 // The merge (issue #406) reads the column of the row the statement locked:
 // (stored || set) - removed. A NULL metadata merges as {}.
+//
+// Neither reaches ctx's keys of an issue or a comment, and an update that makes
+// a block one takes them off it (keptIssueKeysSQL).
 func updateMetadataExpr(data UpdateBlockData, args []any) (string, []any, int) {
 	metaExpr := ""
 	switch {
@@ -326,6 +337,13 @@ func updateMetadataExpr(data UpdateBlockData, args []any) (string, []any, int) {
 		set, drop := splitMetadataMerge(stripGuardKeys(data.MetadataMerge))
 		metaExpr = fmt.Sprintf("(COALESCE(metadata, '{}'::jsonb) || $%d::jsonb) - $%d::text[]", len(args)+1, len(args)+2)
 		args = append(args, set, drop)
+	}
+	typeName := data.typeName()
+	if metaExpr == "" && isIssueDomain(typeName) {
+		metaExpr = "COALESCE(metadata, '{}'::jsonb)"
+	}
+	if metaExpr != "" {
+		metaExpr = keptIssueKeysSQL(metaExpr, typeName)
 	}
 	if data.Sensitivity == nil {
 		return metaExpr, args, -1

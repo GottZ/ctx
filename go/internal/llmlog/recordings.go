@@ -171,13 +171,16 @@ func (r Recordings) Open(ctx context.Context, q RecordedRequest) error {
 // Finish ends the open row id with its outcome (state done); nil once the
 // update is committed. A row that is not open is an error: an outcome is
 // written once — unless it supersedes a withheld answer (o.Supersedes),
-// which it replaces on the done row.
+// which it replaces on the done row. A row the retention has cleared meanwhile
+// (request_body NULL, requestBody) gets its outcome and the answer's size, not
+// the answer: evictRecordingBodies would never find it again.
 func (r Recordings) Finish(ctx context.Context, id string, o RecordedOutcome) error {
 	if r.Pool == nil {
 		return errRecordingPool
 	}
 	tag, err := r.Pool.Exec(ctx, `UPDATE context_llm_recordings
-		SET state = 'done', finished_at = now(), status = $2, code = $3, response_bytes = $4, response_body = $5
+		SET state = 'done', finished_at = now(), status = $2, code = $3, response_bytes = $4,
+		    response_body = CASE WHEN request_body IS NULL THEN NULL ELSE $5::bytea END
 		WHERE id = $1::uuid AND (state = 'open' OR $6)`,
 		id, nullStatus(o.Status), nullText(o.Code), int64(len(o.Response)), bodyBytes(o.Response), o.Supersedes)
 	if err != nil {
@@ -192,7 +195,8 @@ func (r Recordings) Finish(ctx context.Context, id string, o RecordedOutcome) er
 // Insert writes the row of a request that was never opened — refused before
 // its walk —, already done with its outcome; nil once committed. An open row
 // of the same id (an Open whose commit the caller did not see) is ended
-// instead, its request kept.
+// instead, its request kept (and, cleared by the retention, without the
+// answer, as Finish).
 func (r Recordings) Insert(ctx context.Context, q RecordedRequest, o RecordedOutcome) error {
 	if r.Pool == nil {
 		return errRecordingPool
@@ -205,7 +209,8 @@ func (r Recordings) Insert(ctx context.Context, q RecordedRequest, o RecordedOut
 		        $14, $15, $16, $17)
 		ON CONFLICT (id) DO UPDATE
 		   SET state = 'done', finished_at = now(), status = EXCLUDED.status, code = EXCLUDED.code,
-		       response_bytes = EXCLUDED.response_bytes, response_body = EXCLUDED.response_body
+		       response_bytes = EXCLUDED.response_bytes,
+		       response_body = CASE WHEN t.request_body IS NULL THEN NULL ELSE EXCLUDED.response_body END
 		 WHERE t.state = 'open'`,
 		q.ID, ProcessID, q.ConsumerID, nullUUIDText(q.ModelKeyID), q.Path, nullText(q.Op), nullText(q.ClientRequestID),
 		nullText(q.Model), q.Stream, declared(q.Declared), int64(len(q.Body)), q.Complete, requestBody(q.Body),

@@ -776,7 +776,7 @@ under [`get`](#get)).
 | `title` | string | required | issue title; the `#L<seq>` prefix is added automatically |
 | `content` | string | | body in Markdown, at most 50 KB |
 | `tags` | string[] | | tags |
-| `metadata` | object | | metadata (e.g. labels) |
+| `metadata` | object | | metadata (e.g. labels), without the keys that are [ctx's](api.md#issue-corpus) (`local_seq`, the forge sync's notes): they are dropped |
 | `status` | string | | initial workflow status; must be a valid entry status for the issue type (default from type policy) |
 
 Writes the key's home scope.
@@ -788,7 +788,7 @@ Writes the key's home scope.
 | `issue_id` | string | required | UUID of the parent issue, in a scope the key may write |
 | `content` | string | | comment in Markdown, at most 50 KB |
 | `author` | string | | author label (default `anon`) |
-| `metadata` | object | | metadata |
+| `metadata` | object | | metadata, without ctx's keys as above |
 
 The comment inherits the issue's scope.
 
