@@ -821,11 +821,15 @@ var ErrWalkClass = errors.New("llm: walk class not allowed")
 // the prompt over a row at the window floor the walk reached (walkEnd): no
 // row has a larger or unknown window that could still take it. The check
 // itself makes no wire attempt; /v1 answers it as context_length_exceeded,
-// like a refusal of the prompt by the row (#721).
+// like a refusal of the prompt by the row (#721). A call of ctx's own pipelines
+// ends with it when no row's window holds its prompt at the budget's ratio
+// (HoldingRows, #745).
 var ErrPromptOverWindow = errors.New("llm: the prompt cannot fit the window of a row left in the chain")
 
 // WindowError is the window answer of a gateway walk decided at a known
-// window (walkEnd.windowAnswer, #732 point 5): Err is the answer at that
+// window (walkEnd.windowAnswer, #732 point 5), of a call no row of which
+// holds the prompt (HoldingRows) and of a synthesis whose question alone outgrows
+// the window (ErrQuestionOverBudget, #745): Err is the answer at that
 // window — ErrPromptOverWindow, an engine's refusal or a ctx row's —, Window
 // the window, the largest one the prompt is shown not to fit (by an
 // engine's refusal at its window, by the check before the call, or by the

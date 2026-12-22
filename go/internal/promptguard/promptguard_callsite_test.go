@@ -98,12 +98,6 @@ const wantPipelineSites = 24
 // and needs none. One justification line each; a reason that does not survive
 // review does not belong here. Value = the file the site must live in.
 var noPromptGuard = map[string]string{
-	// The prompt carries exclusively the caller's own query. Same principal
-	// writes the text and reads the answer, so there is no role to escalate
-	// into and nothing foreign to neutralise.
-	"query-translate": "internal/llm/translate.go",
-	"query-temporal":  "internal/llm/temporal.go",
-
 	// Cross-encoder log site. The rerank backend (internal/rerank/rerank.go) is
 	// a scoring API without a chat template: it returns a number, never a turn,
 	// so no role switch is constructible from the document text.
@@ -265,7 +259,7 @@ func TestPromptPipelineCallSitesAreGuarded(t *testing.T) {
 
 	// The closed lists do not grow, shrink or drift. Compared against literals
 	// on purpose: reading the expectation out of the maps would assert nothing.
-	if got, want := slices.Sorted(maps.Keys(noPromptGuard)), []string{"gateway-chat", "gateway-embeddings", "gateway-rerank", "query-rerank", "query-temporal", "query-translate"}; !slices.Equal(got, want) {
+	if got, want := slices.Sorted(maps.Keys(noPromptGuard)), []string{"gateway-chat", "gateway-embeddings", "gateway-rerank", "query-rerank"}; !slices.Equal(got, want) {
 		t.Errorf("noPromptGuard list changed: got %v, want %v — a new unguarded pipeline needs wiring (H2-H8 pattern), not an exception", got, want)
 	}
 	if got, want := slices.Sorted(maps.Keys(guardedElsewhere)), []string{"web-chat"}; !slices.Equal(got, want) {

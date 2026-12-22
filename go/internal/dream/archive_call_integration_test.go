@@ -272,7 +272,7 @@ func callArchiveRecordsTheGuardVerdict(t *testing.T, long bool) {
 		if err := json.Unmarshal(unz(t, a.inZ), &in); err != nil || in.N == nil || in.C == nil {
 			t.Fatalf("row %d: inputs %v", i, err)
 		}
-		sys, usr, _, _ := guardVerdictPrompt(in.N, in.C, in.NFirst, a.nonces[0], in.Whole)
+		sys, usr, _, _ := guardVerdictPrompt(in.N, in.C, in.NFirst, a.nonces[0], in.Whole, in.Budget)
 		msgs, _ := wire["messages"].([]any)
 		if len(msgs) != 2 || msgs[0].(map[string]any)["content"] != sys || msgs[1].(map[string]any)["content"] != usr {
 			t.Errorf("row %d: the archived inputs do not render the archived prompt", i)

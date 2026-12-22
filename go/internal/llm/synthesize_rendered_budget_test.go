@@ -191,7 +191,7 @@ func escapedRun(user, marker string) int {
 // W02-4 sentence and a date line of three references. 58 115 runes, 61 875
 // at the escape density of the live corpus's 90th percentile
 // (promptguard/budget.go). Sized
-// with short titles and a question of QuestionReserve before (39 287 of the
+// with short titles and a question of 4 000 runes before (39 287 of the
 // old 40 000; review of #743): categories at their cap alone left the last
 // source cut. It goes red the day a cap or the count grows without the
 // budget.

@@ -120,7 +120,12 @@ var jsonArrayPattern = regexp.MustCompile(`\[\s*[\d\s,]+\]`)
 // results in their input order, unscored, together with that error (logged
 // here at WARN), so the caller can mark a wait for an admission slot its
 // client gave up (issue #483). The error never changes the order returned.
-func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, scope string, required backends.Sensitivity, query string, results []SearchResult, apiKeyID string, adm llm.Admission) ([]SearchResult, error) {
+//
+// The prompt is held to the judge's ceiling, or to what the largest window of
+// the rows that serve it holds below that (llm.PromptRows, #745);
+// windowFallback is pool.external_num_ctx_fallback of the caller's
+// configuration.
+func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *backends.QuotaAccountant, scope string, required backends.Sensitivity, query string, results []SearchResult, apiKeyID string, windowFallback int, adm llm.Admission) ([]SearchResult, error) {
 	if len(results) < RerankMinResults {
 		slog.Debug("rerank: skipping, fewer than min results",
 			"result_count", len(results),
@@ -136,24 +141,26 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 	}
 
 	nonce := promptguard.NewNonce()
-	system, user, shown, budget := rerankJudgePrompt(nonce, query, docsToRerank)
-	if budget.Err != nil {
+	budget := llm.PromptRows{Pool: bpool, Role: backends.RoleSynthesis, Required: required, Quota: quota, QuotaScope: scope,
+		WindowFallback: windowFallback}.Budget(promptguard.BudgetRerankJudge)
+	system, user, shown, rep := rerankJudgePrompt(nonce, query, docsToRerank, budget)
+	if rep.Err != nil {
 		// The query alone outgrows the judge's budget: no prompt that fits,
 		// fail-open like any other judge error.
 		err := fmt.Errorf("rerank: the query does not fit the judge's prompt budget (%d runes): %w",
-			promptguard.BudgetRerankJudge, budget.Err)
+			budget, rep.Err)
 		slog.Warn("rerank: query over the judge's prompt budget, returning original order", "error", err)
 		return results, err
 	}
 	if shown == 0 {
-		err := fmt.Errorf("rerank: no document fits the judge's prompt budget (%d runes) beside the query", promptguard.BudgetRerankJudge)
+		err := fmt.Errorf("rerank: no document fits the judge's prompt budget (%d runes) beside the query", budget)
 		slog.Warn("rerank: no document left in the judge's prompt, returning original order", "error", err)
 		return results, err
 	}
-	if budget.Cut() {
+	if rep.Cut() {
 		slog.Warn("rerank: judge prompt cut to its budget",
-			"docs", len(docsToRerank), "shown", shown, "truncated", budget.Truncated, "dropped", budget.Dropped,
-			"budget", promptguard.BudgetRerankJudge)
+			"docs", len(docsToRerank), "shown", shown, "truncated", rep.Truncated, "dropped", rep.Dropped,
+			"budget", budget)
 	}
 	// The judge scores the documents its prompt shows: the first shown of
 	// docsToRerank (the budget leaves out from the last). The others keep
@@ -183,8 +190,9 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 		// The call archive (#680): the documents as the builder reads them
 		// (its budget pass included), the nonce, and their scopes (the
 		// caller's home scope joins from the request's owner).
-		Archive: judgeArchive(nonce, query, judged),
-		Budget:  budget,
+		Archive:        judgeArchive(nonce, query, judged, budget),
+		Budget:         rep,
+		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		slog.Warn("rerank: LLM call failed, returning original order", "error", err)
@@ -242,15 +250,18 @@ func truncRunes(s string, n int) string {
 // Order is load-bearing: truncate BEFORE guarding, so the cap is measured
 // against the original text and not against a CGJ-inflated one, and no later
 // step can rejoin a control token across the cut.
+//
+// It renders at the pipeline's ceiling: the prompt of a call whose rows hold
+// it (buildRerankJudgePromptWith takes the budget).
 func buildRerankJudgePrompt(query string, docsToRerank []SearchResult) (system, user string) {
-	return buildRerankJudgePromptWith(promptguard.NewNonce(), query, docsToRerank)
+	return buildRerankJudgePromptWith(promptguard.NewNonce(), query, docsToRerank, promptguard.BudgetRerankJudge)
 }
 
-// buildRerankJudgePromptWith is buildRerankJudgePrompt with the nonce handed
-// in: a pure function of its arguments, which the call archive keeps as the
-// call's inputs (#680) so a later build renders the same prompt.
-func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult) (system, user string) {
-	system, user, _, _ = rerankJudgePrompt(nonce, query, docsToRerank)
+// buildRerankJudgePromptWith is buildRerankJudgePrompt with the nonce and the
+// budget handed in: a pure function of its arguments, which the call archive
+// keeps as the call's inputs (#680) so a later build renders the same prompt.
+func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult, budget int) (system, user string) {
+	system, user, _, _ = rerankJudgePrompt(nonce, query, docsToRerank, budget)
 	return system, user
 }
 
@@ -260,9 +271,10 @@ func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). Each document counts
 // as its header line and its block as rendered (renderJudgeDoc), the system
-// prompt and the query line as they are, and the whole is held to
-// BudgetRerankJudge by promptguard.Fit, from the last document. The
-// constant used to be held by a static product of the raw cap and the count
+// prompt and the query line as they are, and the whole is held to the
+// budget by promptguard.Fit, from the last document: BudgetRerankJudge, or
+// what the largest window of the rows that serve the call holds below it
+// (#745). The constant used to be held by a static product of the raw cap and the count
 // alone; the prompt carries the content through GuardText (six runes for a
 // quote) and titles and categories nobody counted: 15 documents at the cap
 // rendered 8 567 runes of prose, 20 567 of ChatML openers and 38 567 of
@@ -271,7 +283,7 @@ func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult
 //
 // A cut a document gets from the budget ends in the truncation marker; the
 // cut at RerankContentLimit still shows none (truncRunes).
-func rerankJudgePrompt(nonce, query string, docsToRerank []SearchResult) (system, user string, shown int, rep promptguard.Report) {
+func rerankJudgePrompt(nonce, query string, docsToRerank []SearchResult, budget int) (system, user string, shown int, rep promptguard.Report) {
 	system = rerankSystemPrompt + "\n\n" + promptguard.Rule(nonce) + rerankHarden
 	head := "Query: " + promptguard.GuardLine(query) + "\n\n"
 	items := make([]promptguard.Item, len(docsToRerank))
@@ -284,7 +296,7 @@ func rerankJudgePrompt(nonce, query string, docsToRerank []SearchResult) (system
 			Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
 		}
 	}
-	fitted, rep := promptguard.Fit(utf8.RuneCountInString(system)+utf8.RuneCountInString(head), items, promptguard.BudgetRerankJudge)
+	fitted, rep := promptguard.Fit(utf8.RuneCountInString(system)+utf8.RuneCountInString(head), items, budget)
 	if rep.Err != nil {
 		return system, head, 0, rep
 	}

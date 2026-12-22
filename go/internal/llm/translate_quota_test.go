@@ -50,7 +50,7 @@ func TestTranslateQueryQuotaGated(t *testing.T) {
 	const q = "wie ist der status der datenbank"
 
 	b, hits := countingTranslateBackend(t, "database status")
-	got, err := TranslateQuery(testPrincipalCtx(), nil, translatePool(b), calls, "t-over", backends.SensPersonal, q, "", testAdmission(t, dispatch.ClassInteractive))
+	got, err := TranslateQuery(testPrincipalCtx(), nil, translatePool(b), calls, "t-over", backends.SensPersonal, q, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	var qe *backends.ErrQuotaExceeded
 	if !errors.As(err, &qe) || qe.Reason != "daily_calls" {
 		t.Fatalf("over call budget: err = %v; want *ErrQuotaExceeded daily_calls", err)
@@ -61,13 +61,13 @@ func TestTranslateQueryQuotaGated(t *testing.T) {
 
 	ext, extHits := countingTranslateBackend(t, "database status")
 	ext.Locality = backends.LocalityExternal
-	_, err = TranslateQuery(testPrincipalCtx(), nil, translatePool(ext), cost, "t-cost", backends.SensPersonal, q, "", testAdmission(t, dispatch.ClassInteractive))
+	_, err = TranslateQuery(testPrincipalCtx(), nil, translatePool(ext), cost, "t-cost", backends.SensPersonal, q, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	var ne *backends.ErrNoEligibleBackend
 	if !errors.As(err, &ne) || extHits.Load() != 0 {
 		t.Fatalf("external_off: err = %v, wire hits %d; want *ErrNoEligibleBackend and 0 hits", err, extHits.Load())
 	}
 
-	got, err = TranslateQuery(testPrincipalCtx(), nil, translatePool(b), calls, "t-free", backends.SensPersonal, q, "", testAdmission(t, dispatch.ClassInteractive))
+	got, err = TranslateQuery(testPrincipalCtx(), nil, translatePool(b), calls, "t-free", backends.SensPersonal, q, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	if err != nil || got != "database status" || hits.Load() != 1 {
 		t.Fatalf("control: got %q err %v hits %d; want the translation from one wire call", got, err, hits.Load())
 	}
@@ -81,7 +81,7 @@ func TestNormalizeTemporalQuotaGated(t *testing.T) {
 	now := time.Date(2026, 6, 11, 12, 0, 0, 0, time.UTC)
 
 	b, hits := countingTranslateBackend(t, answer)
-	res, err := NormalizeTemporal(testPrincipalCtx(), nil, translatePool(b), calls, "t-over", backends.SensPersonal, "what happened yesterday", now, "", testAdmission(t, dispatch.ClassInteractive))
+	res, err := NormalizeTemporal(testPrincipalCtx(), nil, translatePool(b), calls, "t-over", backends.SensPersonal, "what happened yesterday", now, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	var qe *backends.ErrQuotaExceeded
 	if !errors.As(err, &qe) || res != nil || hits.Load() != 0 {
 		t.Fatalf("over call budget: res %v err %v hits %d; want *ErrQuotaExceeded, nil, 0 hits", res, err, hits.Load())
@@ -89,13 +89,13 @@ func TestNormalizeTemporalQuotaGated(t *testing.T) {
 
 	ext, extHits := countingTranslateBackend(t, answer)
 	ext.Locality = backends.LocalityExternal
-	_, err = NormalizeTemporal(testPrincipalCtx(), nil, translatePool(ext), cost, "t-cost", backends.SensPersonal, "what happened yesterday", now, "", testAdmission(t, dispatch.ClassInteractive))
+	_, err = NormalizeTemporal(testPrincipalCtx(), nil, translatePool(ext), cost, "t-cost", backends.SensPersonal, "what happened yesterday", now, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	var ne *backends.ErrNoEligibleBackend
 	if !errors.As(err, &ne) || extHits.Load() != 0 {
 		t.Fatalf("external_off: err = %v, wire hits %d; want *ErrNoEligibleBackend and 0 hits", err, extHits.Load())
 	}
 
-	res, err = NormalizeTemporal(testPrincipalCtx(), nil, translatePool(b), calls, "t-free", backends.SensPersonal, "what happened yesterday", now, "", testAdmission(t, dispatch.ClassInteractive))
+	res, err = NormalizeTemporal(testPrincipalCtx(), nil, translatePool(b), calls, "t-free", backends.SensPersonal, "what happened yesterday", now, "", 0, testAdmission(t, dispatch.ClassInteractive))
 	if err != nil || res == nil || len(res.Dates) != 1 || hits.Load() != 1 {
 		t.Fatalf("control: res %+v err %v hits %d; want one resolved date from one wire call", res, err, hits.Load())
 	}

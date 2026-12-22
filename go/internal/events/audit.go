@@ -61,7 +61,7 @@ var ErrAuditRunning = errors.New("sensitivity audit already running")
 // binding (MW3, design/01 §4.6 N1: classify is the one ChainCall consumer
 // classified background).
 type classifyFunc func(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
-	question, title, content, blockID, scope string, adm llm.Admission) (bool, error)
+	question, title, content, blockID, scope string, windowFallback int, adm llm.Admission) (bool, error)
 
 // AuditSample is one dry-run verdict for the N=30 gate: what the model
 // answered and what the run WOULD have written.
@@ -248,7 +248,7 @@ func (s *Scheduler) auditTenantScope(ctx context.Context, bt backgroundTenant, d
 			}
 			// floor is THIS tenant's (cfg's value and its rows'): the audit
 			// floor is tenant-overridable and must not be read process-wide.
-			sample, abort := s.auditOneBlock(ctx, floor, blk, dryRun)
+			sample, abort := s.auditOneBlock(ctx, floor, cfg.Pool.ExternalNumCtxFallback, blk, dryRun)
 			if abort {
 				return true
 			}
@@ -313,13 +313,14 @@ func clampVerdict(v backends.Sensitivity, content string, floor backends.Sensiti
 // _global value to every tenant and turn "a tenant can be stricter for
 // itself" into a false promise at exactly the security-relevant seam (design
 // 04 §4.5-c). An empty floor ranks as credentials (clampVerdict).
-func (s *Scheduler) auditOneBlock(ctx context.Context, floor backends.Sensitivity, blk store.AuditBlock, dryRun bool) (AuditSample, bool) {
+// windowFallback is the same generation's pool.external_num_ctx_fallback.
+func (s *Scheduler) auditOneBlock(ctx context.Context, floor backends.Sensitivity, windowFallback int, blk store.AuditBlock, dryRun bool) (AuditSample, bool) {
 	sample := AuditSample{ID: blk.ID, Title: blk.Title}
 	// The two questions about one block are one group in the call archive
 	// (#680).
 	ctx = archiveGroup(ctx)
 
-	cred, err := s.classify(ctx, s.pool, s.backendPool, llm.QuestionCredentials, blk.Title, blk.Content, blk.ID, blk.Scope, s.backgroundAdmission())
+	cred, err := s.classify(ctx, s.pool, s.backendPool, llm.QuestionCredentials, blk.Title, blk.Content, blk.ID, blk.Scope, windowFallback, s.backgroundAdmission())
 	verdict, noVerdict := backends.SensCredentials, false
 	switch {
 	case err != nil && !isParseFailure(err):
@@ -331,7 +332,7 @@ func (s *Scheduler) auditOneBlock(ctx context.Context, floor backends.Sensitivit
 		sample.Credentials = &cred
 	default:
 		sample.Credentials = &cred
-		pers, perr := s.classify(ctx, s.pool, s.backendPool, llm.QuestionPersonal, blk.Title, blk.Content, blk.ID, blk.Scope, s.backgroundAdmission())
+		pers, perr := s.classify(ctx, s.pool, s.backendPool, llm.QuestionPersonal, blk.Title, blk.Content, blk.ID, blk.Scope, windowFallback, s.backgroundAdmission())
 		switch {
 		case perr != nil && !isParseFailure(perr):
 			s.auditAbort(fmt.Sprintf("classify chain: %v", perr))

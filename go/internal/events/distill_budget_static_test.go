@@ -106,7 +106,7 @@ func v24Largest(accepts func(int) bool) int {
 func TestDistillBudgetReservesCoverTheRendering(t *testing.T) {
 	quote := v24Prose(derived.MinQuoteRunes)
 	for _, b := range v24Bodies() {
-		system, _, _, rep, err := distillBuildPromptWith(v24Items(1, derived.MinQuoteRunes, 1), b.body, dvNonce)
+		system, _, _, rep, err := distillBuildPromptWith(v24Items(1, derived.MinQuoteRunes, 1), b.body, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("%s: %v", b.name, err)
 		}
@@ -135,7 +135,7 @@ func TestDistillBudgetReservesCoverTheRendering(t *testing.T) {
 	for _, chunk := range []int{1, math.MaxInt, math.MinInt} {
 		items := v24Items(maxRows, 1, 1)
 		items[maxRows-1].Text, items[maxRows-1].Origin.ChunkIndex = quote, chunk
-		_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+		_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce, promptguard.BudgetDistill)
 		if err != nil {
 			t.Fatalf("chunk %d: %v", chunk, err)
 		}
@@ -180,7 +180,7 @@ func TestDistillBudgetCheckAcceptsNoCutProse(t *testing.T) {
 		}
 		items := v24Items(rows, maxRunes, math.MinInt)
 		for _, b := range v24Bodies() {
-			_, _, shown, rep, err := distillBuildPromptWith(items, b.body, dvNonce)
+			_, _, shown, rep, err := distillBuildPromptWith(items, b.body, dvNonce, promptguard.BudgetDistill)
 			switch {
 			case err != nil:
 				t.Errorf("rows %d x %d runes, %s: %v", rows, maxRunes, b.name, err)

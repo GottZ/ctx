@@ -405,6 +405,95 @@ func TestArchiveWebChatInputsRenderACondensedHistory(t *testing.T) {
 	}
 }
 
+// TestArchiveWebChatInputsRenderACallCutToTheWindow (#745): a turn whose
+// tool results outgrow the row's window goes out cut, within the window; its
+// inputs name the budget and render exactly the messages on the wire, and the
+// row still names every block the turn's results showed. The stored messages
+// stay whole. Base: the second and third call of the turn went out over the
+// window.
+func TestArchiveWebChatInputsRenderACallCutToTheWindow(t *testing.T) {
+	const window = 8192
+	f := newChatArch(t)
+	var blocks, answers []string
+	for i := range 2 {
+		id := seedBlock(t, f.pool, "wc-a1", "Long "+strings.Repeat("x", i+1), strings.Repeat("long content ", 550), backends.SensInternal)
+		blocks = append(blocks, id)
+		answers = append(answers, sseToolCall("c1", "ctx_get", `{"id":"`+id+`"}`))
+	}
+	eng, _ := f.engine(t, chat.Config{WindowFallback: window}, append(answers, sseContent("both say the same"))...)
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1"})
+	runTurn(t, eng, sess, "what do the two blocks say?")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 {
+		t.Fatalf("%d rows, want 3", len(rows))
+	}
+	budgets := make([]int, len(rows))
+	for i, r := range rows {
+		renderedIsWire(t, r)
+		var in struct {
+			WindowBudget int `json:"window_budget"`
+		}
+		if err := json.Unmarshal(r.inputs, &in); err != nil {
+			t.Fatal(err)
+		}
+		budgets[i] = in.WindowBudget
+		var body struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		if err := json.Unmarshal(r.req, &body); err != nil {
+			t.Fatal(err)
+		}
+		runes := 0
+		for _, m := range body.Messages {
+			runes += len([]rune(m.Content))
+		}
+		if limit := (window - 2048) * 9 / 5; runes > limit {
+			t.Errorf("call %d: %d runes of messages, the window holds %d beside the answer", i+1, runes, limit)
+		}
+	}
+	if budgets[0] != 0 || budgets[2] == 0 {
+		t.Errorf("window budgets in the inputs %v, want none on the first call and one on the last", budgets)
+	}
+	if last := rows[2]; !slices.Equal(last.blockIDs, callarchive.SortedSet(blocks...)) {
+		t.Errorf("the last call names %v, want both blocks %v", last.blockIDs, blocks)
+	}
+	var shortest int
+	if err := f.pool.QueryRow(context.Background(), `SELECT min(length(content)) FROM context_chat_messages WHERE session_id = $1::uuid AND role = 'tool'`, sess.ID).Scan(&shortest); err != nil {
+		t.Fatal(err)
+	}
+	if shortest < 7000 {
+		t.Errorf("a stored tool result has %d characters: the cut reached the session", shortest)
+	}
+}
+
+// TestArchiveWebChatClosingCallKeepsTheTurn (#745): the closing call of a turn
+// appends a user message of its own behind the question. On a small window the
+// older turn goes, not the question and not the result the turn gathered.
+func TestArchiveWebChatClosingCallKeepsTheTurn(t *testing.T) {
+	f := newChatArch(t)
+	id := seedBlock(t, f.pool, "wc-a1", "Long", strings.Repeat("long content ", 550), backends.SensInternal)
+	eng, _ := f.engine(t, chat.Config{WindowFallback: 8600, MaxIterations: 1},
+		sseContent("noted"), sseToolCall("c1", "ctx_get", `{"id":"`+id+`"}`), sseContent("it says so"))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1"})
+	runTurn(t, eng, sess, "an older turn "+strings.Repeat("y", 6000))
+	runTurn(t, eng, sess, "what does the block say?")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 {
+		t.Fatalf("%d rows, want 3", len(rows))
+	}
+	closing := rows[2]
+	renderedIsWire(t, closing)
+	wire := string(closing.req)
+	if !strings.Contains(wire, "Tool budget exhausted") || strings.Contains(wire, "an older turn") {
+		t.Errorf("premise: the closing call, without the older turn; it shows the older turn: %v", strings.Contains(wire, "an older turn"))
+	}
+	if !strings.Contains(wire, "what does the block say?") || !strings.Contains(wire, "long content") || strings.Contains(wire, "does not fit this model") {
+		t.Errorf("the closing call lost the question or a part of the result the turn gathered")
+	}
+}
+
 // TestArchiveWebChatNamesTheBlocksOfEveryReadTool: the results of ctx_query,
 // ctx_search and ctx_recent, as the executor writes them, name their blocks
 // to the archive: the closing run of a turn that called all three names
