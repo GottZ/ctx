@@ -186,12 +186,17 @@ type Result struct {
 // neither internal/config (depguard) nor internal/handler (which imports it).
 const classifyFollowUpTimeout = 5 * time.Second
 
-// classifyAfterCommit classifies a written topic map on ctx's values but not
-// its cancellation, within classifyFollowUpTimeout.
+// classifyAfterCommit classifies a written topic map and writes its date rows
+// (store.RefreshMapTemporal), on ctx's values but not its cancellation, both
+// within classifyFollowUpTimeout. It returns the classification's error; that
+// of the rows is logged.
 func classifyAfterCommit(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, block *store.Block) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), classifyFollowUpTimeout)
 	defer cancel()
 	_, err := store.ClassifyBlockAfterUpsert(ctx, pool, set, block.ID, block.Title, block.Metadata)
+	if terr := store.RefreshMapTemporal(ctx, pool, block); terr != nil {
+		slog.Warn("digest: topic map date rows failed", "error", terr, "block_id", block.ID)
+	}
 	return err
 }
 

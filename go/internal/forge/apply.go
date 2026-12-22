@@ -519,8 +519,9 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 		}
 	}
 	var res ApplyResult
+	var wrote *store.Block // the block a pull wrote, nil for every other decision
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		res = ApplyResult{}
+		res, wrote = ApplyResult{}, nil
 		cur, err := store.LockPulledBlock(ctx, tx, m.BlockID, writable, targets)
 		if errors.Is(err, store.ErrIssueNotFound) {
 			return nil // archived/vanished since the read — skip, as the read does
@@ -555,7 +556,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 			if err != nil {
 				return err
 			}
-			res.Applied = 1
+			res.Applied, wrote = 1, b
 			return store.UpdateSyncMapBase(ctx, tx, m.BlockID, p.forgeH, p.forgeFields, p.fUpdated, &b.UpdatedAt)
 		case decNoop, decConverge:
 			if d == decNoop && !locked.Conflict && !locked.PullGate {
@@ -576,6 +577,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 	}); err != nil {
 		return ApplyResult{}, err
 	}
+	store.FinishBlockTemporal(ctx, a.pool, wrote)
 	return res, nil
 }
 
@@ -685,6 +687,7 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	var wrote *store.Block
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		// The new block is no other transaction's to lock or to wait for
 		// (its id is unknown until the commit), so the reference write may
@@ -693,6 +696,7 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 		if err != nil {
 			return err
 		}
+		wrote = b
 		if err := store.InsertSyncMap(ctx, tx, store.SyncMap{
 			ProjectID: project.ID, EntityKind: entityKindIssue, ForgeID: iss.Number,
 			BlockID: b.ID, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: fUpdated,
@@ -703,6 +707,7 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 	}); err != nil {
 		return ApplyResult{}, err
 	}
+	store.FinishBlockTemporal(ctx, a.pool, wrote)
 	return ApplyResult{Applied: 1}, nil
 }
 
@@ -806,6 +811,7 @@ func (a *Applier) pullCreateComment(ctx context.Context, project store.ProjectRo
 	// The floor under all four sites is the primitive itself: an empty parent is
 	// ErrCommentParentRequired before any write. Pinned by
 	// TestApply_CommentParentByConstruction (apply_comment_parent_integration_test.go).
+	var wrote *store.Block
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		b, err := store.InsertCommentBlock(ctx, tx, parentBlockID, store.CommentFields{
 			Content:        cappedBody,
@@ -814,6 +820,7 @@ func (a *Applier) pullCreateComment(ctx context.Context, project store.ProjectRo
 		if err != nil {
 			return err
 		}
+		wrote = b
 		return store.InsertSyncMap(ctx, tx, store.SyncMap{
 			ProjectID: project.ID, EntityKind: entityKindComment, ForgeID: c.ID,
 			BlockID: b.ID, BaseHash: forgeH, BaseFields: forgeFields, ForgeUpdatedAt: fUpdated,
@@ -821,6 +828,7 @@ func (a *Applier) pullCreateComment(ctx context.Context, project store.ProjectRo
 	}); err != nil {
 		return ApplyResult{}, err
 	}
+	store.FinishBlockTemporal(ctx, a.pool, wrote)
 	return ApplyResult{Applied: 1}, nil
 }
 
