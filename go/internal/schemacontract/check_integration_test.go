@@ -42,6 +42,19 @@ func TestCheck_FreshDB_NoDrift(t *testing.T) {
 	}
 }
 
+// TestCheck_BeforeTheEmbedMigrationsTable: a database before migration 114
+// has no context_embed_migrations; the check still runs and expects no
+// rollback anchor (issue #693).
+func TestCheck_BeforeTheEmbedMigrationsTable(t *testing.T) {
+	report, err := Check(context.Background(), testdb.SetupTestDBUpTo(t, 113))
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if report.Status != StatusDrift || report.RollbackAnchor != nil || findDrift(report.Drifts, "table:context_embed_migrations") == nil {
+		t.Errorf("status %s, anchor %+v; want drift that names the missing table, and no anchor", report.Status, report.RollbackAnchor)
+	}
+}
+
 // TestCheck_DefinitionDrift_FunctionBodyPatch: a psql-Exec CREATE OR REPLACE
 // of a declared contract function (design/03 §7 W03-2 Gate 2, bullet 1)
 // must surface as definition_drift/param — a MODIFIED body is not the same

@@ -75,15 +75,18 @@ func (c *confirmedMigration) same(o *confirmedMigration) bool {
 	return c.id == o.id && c.record == o.record
 }
 
-// errAnchorMoved ends a check that read two states (Check starts it again).
-var errAnchorMoved = errors.New("a step of an embed migration committed during the check")
-
-// sqlstateUndefinedTable: a database before migration 114 has no
-// context_embed_migrations, and so no anchor.
-const sqlstateUndefinedTable = "42P01"
+// The two answers of readConfirmedMigration's statement that say there is no
+// migration to expect an anchor of: a database before migration 114 has no
+// context_embed_migrations, and a role that checks the catalog may not read
+// the table. Nothing is hidden by either: without an anchor its objects are
+// unknown_object, as before issue #693.
+const (
+	sqlstateUndefinedTable        = "42P01"
+	sqlstateInsufficientPrivilege = "42501"
+)
 
 // readConfirmedMigration reads the newest confirmed migration, nil when there
-// is none. The same row events.NewestConfirmedMigration names to the rollback
+// is none (or none this role can see). The same row events.NewestConfirmedMigration names to the rollback
 // and the cleanup; read here with a statement of its own, as contract.mode is.
 func readConfirmedMigration(ctx context.Context, q Querier) (*confirmedMigration, error) {
 	var c confirmedMigration
@@ -92,10 +95,11 @@ func readConfirmedMigration(ctx context.Context, q Querier) (*confirmedMigration
 		`SELECT id::text, verify_report->'rollback_anchor' FROM context_embed_migrations WHERE status = 'done'
 		 ORDER BY finished_at DESC NULLS LAST, created_at DESC LIMIT 1`).Scan(&c.id, &raw)
 	var pgErr *pgconn.PgError
-	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == sqlstateUndefinedTable) {
+	switch {
+	case errors.Is(err, pgx.ErrNoRows),
+		errors.As(err, &pgErr) && (pgErr.Code == sqlstateUndefinedTable || pgErr.Code == sqlstateInsufficientPrivilege):
 		return nil, nil
-	}
-	if err != nil {
+	case err != nil:
 		return nil, err
 	}
 	c.record = string(raw)

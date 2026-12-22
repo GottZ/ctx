@@ -340,13 +340,6 @@ func TestContractRollbackAnchorOfAnOlderConfirm(t *testing.T) {
 	}
 	execAll(t, pool, `DROP INDEX idx_blocks_scope_updated_old`)
 
-	// A column gone is a finding here too, and its way out is the same.
-	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embed_model_old`)
-	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"rollback_anchor table:context_blocks.embed_model_old"}) {
-		t.Errorf("a column gone without a record: %q, want exactly its finding", a.driftObjects())
-	}
-	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old`)
-
 	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}))
 	if a := getContract(t, pool, false); a.Status != schemacontract.StatusOK || a.RollbackAnchor != nil {
 		t.Errorf("after the cleanup: contract %s with %q, anchor %+v; want ok and no anchor", a.Status, a.driftObjects(), a.RollbackAnchor)
@@ -360,17 +353,42 @@ func TestContractRollbackAnchorOfAnOlderConfirm(t *testing.T) {
 	}
 }
 
+// TestContractRollbackAnchorOfAnOlderConfirmLost: without a record a lost
+// column is a finding too, and once the rest is dropped the cleanup ends it.
+func TestContractRollbackAnchorOfAnOlderConfirmLost(t *testing.T) {
+	pool, h, _ := anchorRig(t)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	execAll(t, pool, `UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`,
+		`ALTER TABLE context_blocks DROP COLUMN embed_model_old`)
+	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"rollback_anchor table:context_blocks.embed_model_old"}) {
+		t.Errorf("a column gone without a record: %q, want exactly its finding", a.driftObjects())
+	}
+	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old`)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}))
+	if a := getContract(t, pool, false); a.Status != schemacontract.StatusOK || a.RollbackAnchor != nil {
+		t.Errorf("after the cleanup: contract %s with %q, anchor %+v; want ok and no anchor", a.Status, a.driftObjects(), a.RollbackAnchor)
+	}
+}
+
 // onStatement is a pgx tracer that runs do once, before the first statement
-// whose text holds needle is sent.
+// whose text holds needle is sent; with fail that statement then fails.
 type onStatement struct {
 	needle string
 	once   sync.Once
 	do     func()
+	fail   bool
 }
 
 func (o *onStatement) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	if strings.Contains(d.SQL, o.needle) {
-		o.once.Do(o.do)
+		o.once.Do(func() {
+			o.do()
+			if o.fail {
+				gone, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = gone
+			}
+		})
 	}
 	return ctx
 }
@@ -394,12 +412,19 @@ func poolOnStatement(t *testing.T, pool *pgxpool.Pool, tracer *onStatement) *pgx
 // another ctxd checks the contract — it has read the tables and the indexes,
 // not yet everything — leaves that instance no report of two states: neither
 // "the way back is gone" after a confirm nor ten unknown objects after a
-// cleanup.
+// cleanup. Nor an unchecked one when the statement beside the step fails, as
+// one does that deparses an index the step has dropped.
 func TestContractRollbackAnchorStepDuringACheck(t *testing.T) {
+	t.Run("the statement goes on", func(t *testing.T) { stepDuringACheck(t, false) })
+	t.Run("the statement fails", func(t *testing.T) { stepDuringACheck(t, true) })
+}
+
+func stepDuringACheck(t *testing.T, fail bool) {
+	t.Helper()
 	pool, h, id := anchorRig(t)
 	for _, step := range []string{"embed-migration-confirm", "embed-migration-cleanup"} {
 		ran := false
-		other := poolOnStatement(t, pool, &onStatement{needle: "FROM pg_policy", do: func() {
+		other := poolOnStatement(t, pool, &onStatement{needle: "FROM pg_policy", fail: fail, do: func() {
 			ran = true
 			mustSuccess(t, manageAdmin(t, h, map[string]any{"action": step}))
 		}})
