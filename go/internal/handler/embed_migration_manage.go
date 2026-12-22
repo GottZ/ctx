@@ -211,6 +211,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrProbedRowsChanged),
 		errors.Is(err, events.ErrConfirmGatewayConsumers),
 		errors.Is(err, events.ErrConfirmTenantEmbedRows),
+		errors.Is(err, events.ErrConfirmOlderInstance),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),

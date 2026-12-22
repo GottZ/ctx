@@ -34,11 +34,14 @@ import (
 // behind it (Issue #40, findings 2 and 8c).
 type GravityParams struct {
 	// TargetDate is the date the query anchors on. Required — every distance
-	// is measured against it.
+	// is measured against it, by the calendar day (distanceDays). A time of
+	// day in it, the hour of a question about a part of the day, orders the
+	// dates of that day that carry a time (hourDistance) and nothing else.
 	TargetDate time.Time
 
 	// Direction restricts which side of TargetDate may contribute: "past"
-	// drops dates after it, "future" drops dates before it. Zero value (empty
+	// drops dates of a later day, "future" dates of an earlier one; every time
+	// of the target's own day passes both (issue #487). Zero value (empty
 	// string): no direction filter, identical to "both".
 	Direction string
 
@@ -68,18 +71,22 @@ type GravityParams struct {
 }
 
 // distanceDays returns how many days d lies after the target (negative:
-// before it) — after TargetDate, or, with a window, how many days d's day
-// lies after the window's end day or before its start day, 0 inside it.
+// before it): the calendar days between d and TargetDate, or, with a window,
+// how many days d's day lies after the window's end day or before its start
+// day, 0 inside it.
 //
-// A window's edges are days, so a date outside it counts by its day: every
+// A target and a window's edges are days, so a date counts by its day: every
 // time of the day before the start is a day away, as every time of the day
 // after the end day is (issue #463). Measured by the hour from the start's
 // 00:00 and the end day's 00:00, a time an hour before the start was half a
 // day away (the closest distance counted) and a time an hour after the end
-// day more than a day; a date at 00:00 lies as far away either way.
+// day more than a day; a date at 00:00 lies as far away either way. The day
+// TargetDate is read the same way (issue #487): measured from an hour of that
+// day, the day's own dates without a time lay before the target and those of
+// the next day nearer to an evening than they.
 func (p GravityParams) distanceDays(d time.Time) float64 {
 	if p.WindowStart.IsZero() && p.WindowEnd.IsZero() {
-		return d.Sub(p.TargetDate).Hours() / 24.0
+		return calendarDay(d.In(p.TargetDate.Location())).Sub(calendarDay(p.TargetDate)).Hours() / 24.0
 	}
 	if !p.WindowStart.IsZero() && d.Before(p.WindowStart) {
 		return math.Floor(d.Sub(p.WindowStart).Hours() / 24.0)
@@ -90,6 +97,32 @@ func (p GravityParams) distanceDays(d time.Time) float64 {
 		return math.Floor(d.Sub(p.WindowEnd).Hours() / 24.0)
 	}
 	return 0
+}
+
+// hourDistance returns, in days, how far d lies after the hour of TargetDate
+// (negative: before it), for a d of the target's own day: the hour orders the
+// dates of that day that name a time (issue #487). It is 0 where one of the
+// two names none — midnight, which is how the content extraction stores a
+// date without a time — and with a window, whose edges are days.
+func (p GravityParams) hourDistance(d time.Time) float64 {
+	d = d.In(p.TargetDate.Location())
+	if !p.WindowStart.IsZero() || !p.WindowEnd.IsZero() || atMidnight(d) || atMidnight(p.TargetDate) {
+		return 0
+	}
+	return d.Sub(p.TargetDate).Hours() / 24.0
+}
+
+// calendarDay returns the day t names in its location, as an instant in UTC,
+// so that two of them differ by whole days.
+func calendarDay(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// atMidnight reports whether t is the first instant of its day.
+func atMidnight(t time.Time) bool {
+	h, m, s := t.Clock()
+	return h == 0 && m == 0 && s == 0 && t.Nanosecond() == 0
 }
 
 // ComputeGravity returns the total gravitational score for a set of dates
@@ -133,6 +166,12 @@ func ComputeGravity(dates []time.Time, params GravityParams) float64 {
 		// and silently reduce the reranker to a no-op (Issue #40, finding 8c).
 		if params.Cutoff > 0 && math.Abs(distDays) > float64(params.Cutoff) {
 			continue
+		}
+
+		// Inside the target's day the hour of the target orders the dates that
+		// name a time; the filters above count by the day.
+		if distDays == 0 {
+			distDays = params.hourDistance(d)
 		}
 
 		// Asymmetric power:

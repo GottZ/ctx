@@ -182,6 +182,35 @@ func (s *abortStore) row(name, scope, model string, metadata map[string]any) *ba
 	return b
 }
 
+// A tenant's background embeds the blocks of every scope the tenant owns with
+// the row homed in the first of them (events.backgroundTenantFor): the abort
+// leaves such vectors in all of them. A row homed anywhere else — in another
+// scope of the tenant, or in one of the default tenant, whose background runs
+// under _global — writes the blocks of its own scope alone, and a vector under
+// its label in a scope beside it is cleared.
+func TestAbortClearKeepsWhatATenantsRowWrites(t *testing.T) {
+	for _, c := range []struct {
+		home        string
+		kept, other string
+	}{
+		{"acme", "acme:notes", "shared"},
+		{"acme:notes", "acme:notes", "acme"},
+		{"private", "private", "shared"},
+	} {
+		t.Run("a row in "+c.home, func(t *testing.T) {
+			s := newAbortStore(t)
+			s.exec(`WITH t AS (INSERT INTO context_tenants (slug, display_name) VALUES ('acme', 'acme') RETURNING id)
+				INSERT INTO context_tenant_scopes (scope, tenant_id) SELECT v, t.id FROM t, unnest(ARRAY['acme', 'acme:notes']) AS v`)
+			s.row("tenant-own", c.home, abortTenant, map[string]any{"embed_equivalence_verified": true})
+			home, kept, other := s.left(c.home, abortTenant), s.left(c.kept, abortTenant), s.left(c.other, abortTenant)
+			m := s.abort()
+			if m["unchecked_cleared"] != float64(1) || s.label(home) != abortTenant || s.label(kept) != abortTenant || s.label(other) != "" {
+				t.Errorf("abort: %v, labels %q in %s, %q in %s and %q in %s — want only the last one cleared", m, s.label(home), c.home, s.label(kept), c.kept, s.label(other), c.other)
+			}
+		})
+	}
+}
+
 // A registered alias of from_model whose row carries the equivalence proof
 // writes into the column by right (store.checkServingSpace). Its vectors are
 // right ones: the abort leaves them, with the row on or off, and the next

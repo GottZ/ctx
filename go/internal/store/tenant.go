@@ -200,8 +200,10 @@ const tenantStatusOffboarding = "offboarding"
 var ErrTenantPruneIncomplete = errors.New("store: the tenant-delete stopped part-way; the tenant stays offboarding")
 
 // ErrTenantStatusSetBack: the tenant's status was no longer offboarding when
-// its delete came to delete the tenant row — an operator set it back while
-// the delete ran (issue #555). The delete stopped (it also carries
+// its delete came to delete the tenant row — set back while the delete ran by
+// something that does not ask UpdateTenant's question (ErrTenantDeleteRunning):
+// an instance of an older version, an UPDATE in SQL (issue #555). The delete
+// stopped (it also carries
 // ErrTenantPruneIncomplete), but the tenant is NOT offboarding: what is left
 // of its keys, sessions and OAuth tokens authenticates again.
 var ErrTenantStatusSetBack = errors.New("store: the tenant's status was set back while its delete ran")
@@ -715,20 +717,23 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // takes none of them and does not wait for the prune
 // (TestTenantPruneBesideAuthenticatedWriters samples it).
 //
-// WRITERS (issues #547, #555): nothing that names the tenant or one of its
+// WRITERS (issues #547, #555, #593): nothing that names the tenant or one of its
 // scopes outlives a prune that reports success. Its first step sets the
 // tenant's status to 'offboarding' (markTenantOffboarding): ctx_auth refuses
 // every key of a tenant that is not active, so a request that starts after it
-// never reaches a write, and it takes the run tenant's gate exclusively, so a
-// server run's write for the tenant (the digest, the daily synthesis, the
-// root map, the overview's persist: store.WithRunTenant) commits before it
-// or writes nothing (holdRunTenant). Its key step comes next, before any data
+// never reaches a write, and a server run's write for the tenant (the
+// digest, the daily synthesis, the root map, the overview's persist:
+// store.WithRunTenant) that asks after it writes nothing (holdRunTenant). It
+// then waits for the run writes in flight, which hold the run tenant's gate
+// (awaitRunTenantWrites), so they commit before the passes. The mark comes
+// before that wait, not after it: the tenant's door closes at once, however
+// long a run writes. Its key step comes next, before any data
 // pass: it takes the gate of every key it deletes or takes a scope from —
 // the tenant's keys, and every other key that names one of its scopes — and
 // a request write holds its key's gate as its transaction's first lock
 // (holdRequestKey), so the key step waits for the request writes in flight
-// and every one after it finds its key gone or its scope taken and writes
-// nothing (ErrRequestKeyGone). The passes over the tenant's scopes then run
+// and every one after it that names one of the tenant's scopes finds its key
+// gone or the scope taken and writes nothing (ErrRequestKeyGone). The passes over the tenant's scopes then run
 // beside no writer of the tenant; the closing rounds after them
 // (pruneTenantClose) take what a writer that holds no gate still wrote (an
 // older instance during a rolling deploy) and delete the tenant row in the
@@ -756,9 +761,11 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // snapshot cannot see a row of the next owner without seeing the scope as
 // that owner's — the next owner gets the scope only after the tenant row,
 // and with it its scope mappings, is gone. Both deletes may run to their end;
-// what they delete is the tenant's either way. No lock spans the delete, so
-// nothing is left held when its instance dies part-way (the tenant stays
-// offboarding and the next delete finishes it).
+// what they delete is the tenant's either way. No lock another delete waits
+// for spans the delete, so none is left held when its instance dies part-way
+// (the tenant stays offboarding and the next delete finishes it); the mark of
+// a running delete (holdTenantDelete) spans it, and only keeps UpdateTenant
+// from setting the tenant's status back.
 //
 // STAGED WRITES (issue #277): step 7 deletes the staged writes of the keys
 // it deletes (context_pending_writes, which hold block content), right after
@@ -786,6 +793,13 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	// that compares the tenant as text (the queued reconciles' group,
 	// pruneQueueSQL) would miss its rows under another spelling.
 	tenantID = tn.ID
+	// The mark of a running delete, to its end (issue #593): the tenant's
+	// status cannot be set back meanwhile (UpdateTenant).
+	release, err := holdTenantDelete(ctx, pool, tenantID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// 0: the door closes first (see "WRITERS" above).
 	if err := markTenantOffboarding(ctx, pool, tenantID); err != nil {
 		return err
@@ -797,6 +811,9 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 			err = fmt.Errorf("%w: %w", ErrTenantPruneIncomplete, err)
 		}
 	}()
+	if err := awaitRunTenantWrites(ctx, pool, tenantID); err != nil {
+		return err
+	}
 	scopes, err := TenantScopes(ctx, pool, tenantID)
 	if err != nil {
 		return fmt.Errorf("store: prune tenant scopes: %w", err)
@@ -904,23 +921,42 @@ func pruneTenantModelConsumers(ctx context.Context, tx pgx.Tx, tenantID string) 
 	return nil
 }
 
+// updateTenantSQL is UpdateTenant's statement.
+const updateTenantSQL = `UPDATE context_tenants
+    SET status       = COALESCE(NULLIF($2,''), status),
+        display_name = COALESCE(NULLIF($3,''), display_name),
+        updated_at   = now()
+  WHERE id = $1::uuid
+ RETURNING ` + tenantCols
+
 // UpdateTenant patches status and/or display_name (empty string = leave
 // unchanged, COALESCE(NULLIF(...))) and returns the updated row, or
 // ErrTenantNotFound. The 059 CHECK is the backstop for an invalid status (the
 // handler validates the status domain first → 400). Status='suspended' takes
 // effect at the next auth via the 060 ctx_auth status gate; the per-turn cut for
 // already-running sessions is E6 (T05c), not this function.
+//
+// A status other than 'offboarding' is refused while a delete of the tenant
+// runs (ErrTenantDeleteRunning, issue #593): before, a tenant set back to
+// active in the middle of its delete was open for writes until the delete
+// was repeated — the running one deleted its data and then stopped short of
+// the tenant row (ErrTenantStatusSetBack). Once the delete has ended
+// part-way, or for a tenant set to 'offboarding' by hand, the status can be
+// set back as before.
 func UpdateTenant(ctx context.Context, pool *pgxpool.Pool, id, status, displayName string) (*Tenant, error) {
 	if id == "" {
 		return nil, ErrTenantNotFound
 	}
-	t, err := scanTenant(pool.QueryRow(ctx,
-		`UPDATE context_tenants
-		    SET status       = COALESCE(NULLIF($2,''), status),
-		        display_name = COALESCE(NULLIF($3,''), display_name),
-		        updated_at   = now()
-		  WHERE id = $1::uuid
-		 RETURNING `+tenantCols, id, status, displayName))
+	var t *Tenant
+	var err error
+	if status == "" || status == tenantStatusOffboarding {
+		t, err = scanTenant(pool.QueryRow(ctx, updateTenantSQL, id, status, displayName))
+	} else {
+		t, err = updateTenantStatus(ctx, pool, id, status, displayName)
+	}
+	if errors.Is(err, ErrTenantDeleteRunning) {
+		return nil, err
+	}
 	if err != nil {
 		if pgxdb.AbsentOrMalformed(err) {
 			return nil, ErrTenantNotFound

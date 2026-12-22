@@ -18,6 +18,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -75,6 +76,22 @@ func TestBackgroundTenantRuleIsTheScopeOwnerRule(t *testing.T) {
 				t.Errorf("tenant %s: no background resolution, but owns %v (SQL rule %v)", tn.ID, owned, sql)
 			}
 			continue
+		}
+		// The embed rows of a tenant are read by the same rule (issue #706):
+		// the background writes the blocks of all its scopes with a row homed
+		// in the one scope it resolves under, and with no other.
+		written, err := embedmigration.ScopesWrittenFrom(ctx, pool, append([]string{"own-rule-nobodys"}, owned...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sc := range append([]string{"own-rule-nobodys"}, owned...) {
+			want := []string{sc}
+			if sc == bt.scope {
+				want = bt.owned
+			}
+			if !slices.Equal(written[sc], want) {
+				t.Errorf("tenant %s: an embed row homed in %s writes %v, ScopesWrittenFrom says %v", tn.ID, sc, want, written[sc])
+			}
 		}
 		for _, sc := range owned {
 			compared++

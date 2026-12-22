@@ -172,10 +172,12 @@ type BatchResult struct {
 // Lock order, the same for every batch, so two batches never wait for each
 // other in opposite orders:
 //
-//  0. the request key's gate, a shared advisory lock (holdRequestKey, issue
-//     #555) — a batch whose key a tenant-delete removed, or took a scope
-//     from, writes nothing; it waits for nothing but that delete's key step,
-//     so it comes before every lock below;
+//  0. the request key's gate, a shared advisory lock (gateRequestKey, issue
+//     #555) — a batch whose key a tenant-delete removed, or took a scope the
+//     batch names from, writes nothing; it waits for nothing but that
+//     delete's key step, so it comes before every lock below. With a budget
+//     the key's writes in the window are counted here, before the locks
+//     (windowUsed, issue #593);
 //  1. the supersedes lock of every scope the batch names — written or not,
 //     an update item's current scope (read without a lock first,
 //     readBatchUpdateTargets) and the scope it moves to — EXCLUSIVE, in sorted
@@ -364,17 +366,30 @@ type batchIdentity struct{ scope, category, title string }
 // earlier run of the transaction asked for), the lock pass over every item
 // with its no-op decision, the writes, then the parent links. The budget is
 // the caller's, spent after this (WriteBudget.spend); a budget already used
-// up refuses the batch before its first write (refuseSpentBudget).
+// up refuses the batch before its first write (refuseSpentBudget), by a count
+// taken before the scope locks (windowUsed).
 func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep batchPrep, apiKeyID string, types *blocktype.Set, extra []string, budget *WriteBudget) ([]BatchResult, error) {
-	// The request's key before every other lock (issue #555, holdRequestKey).
-	if err := holdRequestKey(ctx, tx); err != nil {
+	// The request's key before every other lock (issue #555, gateRequestKey);
+	// a key that lost a scope is refused when the batch names it (issue #593).
+	lost, err := gateRequestKey(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
 	current, err := readBatchUpdateTargets(ctx, tx, items)
+	if len(lost) > 0 && errors.Is(err, ErrBlockNotFound) {
+		return nil, ErrRequestKeyGone // it may have gone with the lost scope (blockUpdate.refuseLost)
+	}
 	if err != nil {
 		return nil, err
 	}
 	held := batchScopes(items, current, extra)
+	if err := lost.refuse(held...); err != nil {
+		return nil, err
+	}
+	used, err := windowUsed(ctx, tx, budget)
+	if err != nil {
+		return nil, err
+	}
 	for _, scope := range held {
 		if err := LockSupersedesScope(ctx, tx, scope); err != nil {
 			return nil, err
@@ -397,7 +412,7 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 	if err := batchIdentityClash(items, holds); err != nil {
 		return nil, err
 	}
-	if err := refuseSpentBudget(ctx, tx, budget, holds); err != nil {
+	if err := refuseSpentBudget(ctx, tx, budget, used, holds); err != nil {
 		return nil, err
 	}
 	results := make([]BatchResult, len(items))
@@ -598,6 +613,15 @@ func (b WriteBudget) book(ctx context.Context, tx pgx.Tx, blockIDs []string, int
 	return nil
 }
 
+// CheckWriteIntents refuses n write intents that do not fit the window, by a
+// count without the budget lock: the early refusal of a stage, before its
+// card is written — a card refused after its insert has cost its pages and
+// its WAL by then, and a refused stage books nothing. ReserveWriteIntents
+// decides after it.
+func CheckWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) error {
+	return b.check(ctx, tx, n)
+}
+
 // ReserveWriteIntents spends n writes of the budget as write INTENTS (block_id
 // NULL) in the caller's transaction: the stage of an MCP batch for a
 // confirm_writes key, which stages its card in the same transaction, so the
@@ -631,17 +655,35 @@ func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes
 	return u.execDeclared(ctx, tx, SupersedesDeclaration{TargetID: it.Supersedes, APIKeyID: apiKeyID, Types: types}, tgt)
 }
 
+// windowUsed counts the writes the budget's key made in the window, without
+// the budget lock — what refuseSpentBudget goes by. 0 without a budget or a
+// limit: nothing is counted.
+func windowUsed(ctx context.Context, tx pgx.Tx, budget *WriteBudget) (int, error) {
+	if budget == nil || budget.Limit <= 0 {
+		return 0, nil
+	}
+	return CheckRateLimitByAction(ctx, tx, budget.APIKeyID, "write")
+}
+
 // refuseSpentBudget is the early refusal of a batch whose key has no budget
 // left for the items that write (issue #555): after the lock pass decided
 // which items change nothing (holds[i].match.Unchanged()), before the first
-// write, the count without the budget lock (WriteBudget.check) — as a single
-// update refuses before its statement (UpdateBlockBooked). Before, such a
-// batch ran every write, its triggers and its parent links and rolled them
-// back when spend refused it. spend, under the lock after the writes, stays
-// the decision for a key with budget left; a batch that writes nothing is
-// neither counted nor refused. nil budget: nothing.
-func refuseSpentBudget(ctx context.Context, tx pgx.Tx, budget *WriteBudget, holds []batchHold) error {
-	if budget == nil {
+// write — as a single update refuses before its statement
+// (UpdateBlockBooked). Before, such a batch ran every write, its triggers and
+// its parent links and rolled them back when spend refused it. spend, under
+// the lock after the writes, stays the decision for a key with budget left; a
+// batch that writes nothing is not refused. nil budget: nothing.
+//
+// It decides by used, the count taken before the scope locks: counted here,
+// inside the section those locks serialise, the scan of the access log was a
+// second one per write that every other writer of the scope waited for (issue
+// #593, point 1: one key's 64 writers ran at 0.68 of the writes per second).
+// used may be old by the wait for the locks. Too low, the batch goes on and
+// spend refuses it; too high — bookings that left the window meanwhile — it
+// must not refuse, so a refusal is counted again first (WriteBudget.check): a
+// key at its limit pays that scan, no other does.
+func refuseSpentBudget(ctx context.Context, tx pgx.Tx, budget *WriteBudget, used int, holds []batchHold) error {
+	if budget == nil || budget.Limit <= 0 {
 		return nil
 	}
 	writes := 0
@@ -649,6 +691,9 @@ func refuseSpentBudget(ctx context.Context, tx pgx.Tx, budget *WriteBudget, hold
 		if !h.match.Unchanged() {
 			writes++
 		}
+	}
+	if used+writes <= budget.Limit {
+		return nil
 	}
 	return budget.check(ctx, tx, writes)
 }

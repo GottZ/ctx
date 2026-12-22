@@ -113,6 +113,13 @@ type SynthesisSettings struct {
 	// the blended score did not do before the key existed (#764).
 	RerankConfidentThreshold float64
 
+	// RerankUncalibrated: the cross-encoder that ranked the answer is not the
+	// one RerankConfidentThreshold was measured for (settings key
+	// rerank.confident_model, issue #764). ClassifySources then reads no
+	// relevance and labels as after the LLM judge. The caller sets it per
+	// answer, from the row that served the call.
+	RerankUncalibrated bool
+
 	// LowConfidenceMaxSources is how many of the filtered sources a
 	// low_confidence answer's prompt carries — settings key
 	// query.low_confidence_max_sources (#226). A value at or above the source
@@ -479,8 +486,9 @@ type SynthesisResult struct {
 //     relevance never says no_relevant_blocks_found on its own: a question
 //     about a date ranks by the dates the cross-encoder does not see, and the
 //     model's refusal still lowers the label (ApplyConfidenceOverride).
-//   - the LLM judge (a source carries RerankScore but no relevance): its
-//     integer verdicts are on no calibrated scale, so the label reads the
+//   - the LLM judge (a source carries RerankScore but no relevance), or a
+//     cross-encoder the threshold was not measured for (s.RerankUncalibrated):
+//     the verdicts are on no calibrated scale, so the label reads the
 //     highest score the sources had before the judge rewrote it
 //     (RRFScoreOriginal) — ClassifyConfidence on the fusion's scale, as
 //     without a reranker.
@@ -500,7 +508,7 @@ type SynthesisResult struct {
 // the weakest question it expects to be confident sits at 0.071.
 func ClassifySources(sources []Source, s SynthesisSettings) string {
 	filtered, maxScore := FilterByScore(sources, s)
-	if rel, ok := maxRelevance(filtered); ok {
+	if rel, ok := maxRelevance(filtered); ok && !s.RerankUncalibrated {
 		if orig, ok := maxRerankedOriginal(filtered); ok && orig < s.ScoreThreshold {
 			return ConfidenceNoRelevant
 		}
@@ -1204,8 +1212,8 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	// (ClassifySources — the function the retrieval-only path labels with).
 	// A label of no_relevant_blocks_found skips the model like an empty
 	// filter: without a reranker it means exactly that, after a reranker it
-	// means every source scored below query.score_threshold before the
-	// reranker rewrote its score.
+	// means every source the filter keeps scored below query.score_threshold
+	// before the reranker rewrote its score.
 	filtered, _ := FilterByScore(sources, settings)
 	confidence := ClassifySources(filtered, settings)
 	if len(filtered) == 0 || confidence == ConfidenceNoRelevant {

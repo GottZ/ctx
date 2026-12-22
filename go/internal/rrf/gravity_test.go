@@ -837,3 +837,63 @@ func TestMonthdayRingSeparatesDay31FromDay1(t *testing.T) {
 		t.Errorf("Monatsende: day 31 (%.3f) must outrank day 1 (%.3f)", s31, s1)
 	}
 }
+
+// TestComputeGravityCountsByTheCalendarDay: a content date belongs to its day,
+// whatever hour the target or the date carries (issue #487). The direction
+// filter drops other days only, a date without a time is as near as its day,
+// and an hour of the target orders the dates of that day that carry a time.
+// Each cell is the share of the anchor (maxDateGravity) one date earns.
+func TestComputeGravityCountsByTheCalendarDay(t *testing.T) {
+	at := func(day, hour int) time.Time { return time.Date(2026, 11, day, hour, 0, 0, 0, time.UTC) }
+	const full, none = 1.0, 0.0
+	nextDay := 1 / maxDateGravity(1.5) // one day ahead: 1/1^1.8 of the anchor
+	for _, c := range []struct {
+		name      string
+		target    time.Time
+		direction string
+		date      time.Time
+		want      float64
+	}{
+		// A day without an hour takes everything of that day.
+		{"ahead, no hour: the day", at(24, 0), "future", at(24, 0), full},
+		{"ahead, no hour: that day in the evening", at(24, 0), "future", at(24, 21), full},
+		{"ahead, no hour: the next day", at(24, 0), "future", at(25, 0), nextDay},
+		{"ahead, no hour: the evening before", at(24, 0), "future", at(23, 23), none},
+		{"behind, no hour: the day", at(20, 0), "past", at(20, 0), full},
+		{"behind, no hour: that day in the morning", at(20, 0), "past", at(20, 7), full},
+		{"behind, no hour: that day in the evening", at(20, 0), "past", at(20, 21), full},
+		{"behind, no hour: the next day", at(20, 0), "past", at(21, 0), none},
+		// An hour does not move the target off its day.
+		{"ahead in the morning: the day", at(24, 8), "future", at(24, 0), full},
+		{"ahead in the morning: an hour earlier", at(24, 8), "future", at(24, 7), full * math.Pow(2, 1.5) / maxDateGravity(1.5)},
+		{"ahead in the morning: the next day", at(24, 8), "future", at(25, 0), nextDay},
+		{"ahead in the evening: the day", at(24, 19), "future", at(24, 0), full},
+		{"ahead in the evening: the next day", at(24, 19), "future", at(25, 0), nextDay},
+		{"today in the evening: the day", at(22, 19), "today", at(22, 0), full},
+		{"today in the evening: the next day", at(22, 19), "today", at(23, 0), nextDay},
+		{"behind in the evening: the day", at(20, 19), "past", at(20, 0), full},
+		{"behind in the evening: later that evening", at(20, 19), "past", at(20, 22), full},
+		{"behind in the evening: the next day", at(20, 19), "past", at(21, 0), none},
+		// The hour orders the times of that day.
+		{"ahead in the morning: that evening", at(24, 8), "future", at(24, 21), math.Pow(24.0/13, 1.8) / maxDateGravity(1.5)},
+	} {
+		p := GravityParams{TargetDate: c.target, Direction: c.direction, Cutoff: 14, Power: 1.5}
+		got := ComputeGravity([]time.Time{c.date}, p) / maxDateGravity(p.Power)
+		if math.Abs(got-c.want) > 0.001 {
+			t.Errorf("%s: %.3f of the anchor, want %.3f", c.name, got, c.want)
+		}
+	}
+}
+
+// TestComputeGravityReadsTheDayInTheTargetsZone: the rows come back in the
+// zone of the process, and a day is the target's.
+func TestComputeGravityReadsTheDayInTheTargetsZone(t *testing.T) {
+	target := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	p := GravityParams{TargetDate: target, Direction: "past", Cutoff: 14, Power: 1.5}
+	east := time.FixedZone("east", 5*3600)
+	for _, d := range []time.Time{target.In(east), target.Add(21 * time.Hour).In(east)} {
+		if got := ComputeGravity([]time.Time{d}, p) / maxDateGravity(p.Power); math.Abs(got-1) > 0.001 {
+			t.Errorf("%s: %.3f of the anchor, want the full gravity of the target's day", d, got)
+		}
+	}
+}
