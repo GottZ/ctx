@@ -27,10 +27,13 @@ What a paired device may do, what leaves this machine, and the exact list of wha
   and change the server's dashboard token (a new `HERMES_DASHBOARD_SESSION_TOKEN` value, then restart as in [Set up](setup.md),
   step 4 — or a new dashboard password).
 - **A pairing line is a password for 10 minutes** (by default). Keep it to yourself until it is used or has expired.
-- **Network.** The plugin talks only to the machines you pair, and only while you pair, check (`doctor`), look at the
-  status or hand over. Each handover tells the other machine facts about this one (system, host and user name, folders,
-  versions, free disk space — never the values of environment variables). No other services, no telemetry, no update
-  checks.
+- **Network.** The plugin talks to the machines you pair, only while you pair, check (`doctor`), look at the status,
+  hand over or take a session back, or when an interrupted handover is resumed. Each handover tells the other machine
+  facts about this one (system, host and user name, folders, versions, free disk space — never the values of environment
+  variables). Two things go elsewhere: `/handover setup` asks this machine's own address once which sign-in its dashboard
+  uses, and with ctx_checkpoint as memory provider and your consent in `/handover setup`, this machine sends one redacted
+  record for its side of a handover to your ctx server, after a search there for the session's checkpoint. Apart from
+  these and the model calls in the next point: no other services, no telemetry, no update checks.
 - **Your AI model is asked which files the work needs.** By default the plugin asks a model you already use: where you
   allowed that, the session's own model, which then reads the whole conversation once, as the session does anyway; where
   that is not possible or its answer is missing, fails, times out or does not parse as a valid reply, your main model,
@@ -63,21 +66,30 @@ back here; the copy on the other gateway stays active.
 
 ## Disclosure
 
-**Network:** HTTPS to the gateways you pair, only during pairing, `doctor`, status and handovers you start or
-claim (plain HTTP only on loopback or for a peer you mark `--allow-insecure`); a Basic-login peer gets a password
-login on its dashboard; `/handover setup` reads this gateway's own `/api/auth/providers` once. `doctor` sends one
-signed hello per paired gateway; only `doctor --measure` (local CLI, TUI or Desktop) uploads zero-filled test
+**Network:** HTTPS to the gateways you pair, only during pairing, `doctor`, status, handovers you start or claim (also
+when an interrupted one is resumed) and the notice after a reclaim (plain HTTP only on loopback or for a peer you mark
+`--allow-insecure`); a Basic-login peer gets a password login on its dashboard; `/handover setup` reads this gateway's
+own `/api/auth/providers` once (a GET without the dashboard's credential at `listen_url`, else at `webapp.public_url` or
+`dashboard.public_url`, over plain HTTP when that address starts with `http://`; it follows redirects and uses the proxy
+settings of the environment; no request while none of the three is set). `doctor` sends one signed hello per paired
+gateway; only `doctor --measure` (local CLI, TUI or Desktop) uploads zero-filled test
 bodies of 1, 2, 4 and 8 MiB — up to 15 MiB per paired gateway — and remembers the largest size that passed. Each
 handover sends the other side this machine's environment facts: OS and architecture, host name, user name, home
 folder, Hermes home and profile name, shell, locale, time zone, Hermes and Python versions, model and provider,
 whether it runs in WSL or a container, tool versions and paths, the workspace root and allowed roots with their free
-disk space — never values of environment variables. No third-party services,
-no telemetry, no update checks.
+disk space — never values of environment variables. With ctx_checkpoint as memory provider and your consent in
+`/handover setup`, one redacted record for this side of a handover goes to that ctx server, after a `search` there for
+the checkpoint head (none for a session that `export --keep` leaves active; see *ctx (optional)* below). Apart from this
+and the calls under *Model use*: no third-party services, no telemetry, no update checks.
 
-**Inbound:** once a peer is paired or a pairing code is pending, Ed25519-signed routes under
-`/api/plugins/ctx_handover/v1/` behind the dashboard sign-in. A peer with the pull right can list and take this
-profile's sessions with their working files; a peer with the push right can create sessions and write workspace
-copies here, and — only if you enable `allow_remote_continue` — start one continuation turn.
+**Inbound:** Ed25519-signed routes under `/api/plugins/ctx_handover/v1/` behind the dashboard sign-in. With
+`inbound: auto` (the default) they answer while a peer that connects here is paired or a pairing code is pending; with
+`inbound: on` as soon as this profile has a handover key, even when no peer is paired (*Writes* below names what creates
+the key; since 0.1.5 the first export does). While they answer, two requests need no signature: `GET hello` returns the
+protocol version, this gateway's instance id and public key, and whether a pairing code is pending; `POST pair/redeem`
+takes only a pending one-time code made here. A peer with the pull right can list and take this profile's sessions with
+their working files; a peer with the push right can create sessions and write workspace copies here, and — only if you
+enable `allow_remote_continue` — start one continuation turn.
 
 **Reads:** the handed-over session through Hermes' session store, plus — to detect pending work — the queued prompts
 and running delegated tasks of the session: on Hermes before v0.23.3 by read-only SQL on `session_admissions` and
@@ -174,8 +186,10 @@ already got and passes it on, and for an offer without one the plugin asks again
 
 **ctx (optional):** with ctx_checkpoint as memory provider and your consent in `/handover setup`, one redacted
 record per side of each handover through Hermes' MCP dispatch, with a `search` for the checkpoint head before each
-`store` (to link the record to it); a side finished without ctx (e.g. offline) is recorded later. A long session id,
-or one with other characters (such as Hermes' 70-character `local-<sha256>` ids), is shortened for that search the way
+`store` (to link the record to it); a side finished without ctx (e.g. offline) is recorded later. A session
+that `export --keep` leaves active gets no record on this side. Before your consent nothing is sent: the record of a
+finished side waits in the plugin's ledger and goes out once you consent; with `ctx_persist: off` none is made. A long
+session id, or one with other characters (such as Hermes' 70-character `local-<sha256>` ids), is shortened for that search the way
 ctx_checkpoint shortens it in its titles (cut, with a hash of the full id), so the record finds the head for every
 id. The search names the type `checkpoint` and the head tag `checkpoint-head` (0.1.2, GottZ/ctx#342), because ctx
 may leave that type out of a search that names none. A ctx server that refuses the type there (before #342) is

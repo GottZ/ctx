@@ -413,6 +413,9 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 				return err
 			}
 			w.counts.Rows++
+			if !admitted(row.Sensitivity) {
+				w.counts.IncludedCredentials++
+			}
 			if row.CredentialHeaders {
 				w.counts.IncludedCredentialHeaders++
 			}
@@ -452,11 +455,8 @@ func (w *walker) readPage(ctx context.Context, q string, args []any) ([]rawRow, 
 // decode checks the row against the sensitivity rule once more and
 // decompresses its three columns.
 func (w *walker) decode(r *rawRow) (*Row, error) {
-	if !admitted(r.sensitivity) {
-		if !w.opts.IncludeCredentials {
-			return nil, fmt.Errorf("%w: row %s", ErrFilterBreach, r.id)
-		}
-		w.counts.IncludedCredentials++
+	if !admitted(r.sensitivity) && !w.opts.IncludeCredentials {
+		return nil, fmt.Errorf("%w: row %s", ErrFilterBreach, r.id)
 	}
 	held, err := credentialHeaders(r.meta)
 	if err != nil {

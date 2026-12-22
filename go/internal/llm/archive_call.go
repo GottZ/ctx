@@ -55,7 +55,7 @@ type Archive struct {
 // the caller, and the
 // request's owner (its home scope joins the scopes and anchors the call,
 // callarchive.Call.Own). Off, or without a, it returns ctx as it is and
-// costs one atomic load; ChainCall.Do and Synthesize call it only while the
+// costs callarchive.Enabled's check; ChainCall.Do and Synthesize call it only while the
 // archive records, so a call site's cost when off is the small Archive value
 // a ChainCall literal builds (a few dozen bytes; the synthesis and the rerank
 // judge build theirs only while the archive records).

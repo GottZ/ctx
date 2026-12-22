@@ -555,3 +555,27 @@ def test_suggestions_from_hermes_defaults_never_offer_a_locked_or_required_path_
                        "terminal.cwd", "secrets", "model", "model.default"}, keys
     for key in keys:
         assert allowed.unlock_problem(key) is None, key
+
+
+def test_the_page_offers_no_entry_for_a_key_no_entry_can_name(world):
+    """A key with a dot in its name (``approvals: {"a.b": 1}``) read as the nested path ``approvals.a.b``: the page offered
+    that entry, and saving it opened nothing (the review bot on PR #787). Only what an entry can open is offered. Red on
+    4.2.6."""
+    config_ = world.read("members")
+    config_["approvals"] = {"a.b": 1, "c": 1}
+    world.write("members", config_)
+    offered = {s["key"] for s in member_profiles.key_suggestions(world.root)["suggestions"] if s["carried_by"]}
+    assert "approvals.c" in offered and not {k for k in offered if "a" in k.split(".") or '"' in k}, offered
+
+
+def test_the_page_offers_an_address_of_a_speech_provider_with_its_reason(world):
+    """#672, point 2: what the list leaves to the operator is offered as it is named, with why."""
+    config_ = world.read("members")
+    config_["stt"] = {"openai": {"base_url": "http://127.0.0.1:9000/v1", "model": "m"}}
+    world.write("members", config_)
+    rows = {s["key"]: s for s in member_profiles.key_suggestions(world.root)["suggestions"]}
+    assert rows["stt.openai.base_url"]["carried_by"] == ["members"] and "audio" in rows["stt.openai.base_url"]["why"]
+    assert "stt.openai" not in rows and "stt.openai.model" not in rows
+    assert not manage.check_member_profile("members", world.root).ok
+    _settings(world, ALLOW_BOTH + ", stt.openai.base_url")
+    assert manage.check_member_profile("members", world.root).ok

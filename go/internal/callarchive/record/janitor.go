@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -105,8 +106,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	}
 	pol := r.policy()
 	if pol.RetentionDays > 0 {
-		cutoff := time.Now().Add(-time.Duration(pol.RetentionDays) * 24 * time.Hour)
-		if _, err := r.dropBefore(ctx, pool, cutoff); err != nil {
+		if _, err := r.dropBefore(ctx, pool, retentionCutoff(time.Now(), pol.RetentionDays)); err != nil {
 			return err
 		}
 	}
@@ -143,6 +143,18 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	}
 	r.jmu.Unlock()
 	return nil
+}
+
+// durationDays is how many whole days a time.Duration holds (about 292
+// years).
+const durationDays = int(math.MaxInt64 / (24 * time.Hour))
+
+// retentionCutoff is days before now. A setting past durationDays reads as
+// durationDays: the product would wrap and put the cutoff into the future,
+// where every chunk is due, the newest included (#698 point 5). No row is
+// that old, so the setting still means what it says: nothing is due.
+func retentionCutoff(now time.Time, days int) time.Time {
+	return now.Add(-time.Duration(min(days, durationDays)) * 24 * time.Hour)
 }
 
 func chunkEnds(ctx context.Context, pool *pgxpool.Pool) ([]time.Time, error) {
