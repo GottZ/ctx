@@ -28,7 +28,8 @@ package backends
 //     counts only when /v1/models lists the row's model (or lists nothing),
 //     or /props names it as model_alias — and never when /props names
 //     another model as model_alias. A chat row pointed at a server that runs
-//     only harrier would otherwise be declared with harrier's window.
+//     only harrier would otherwise be declared with harrier's window. A
+//     list entry's aliases are names of its model too (listedNames).
 //   - ollama wire: POST /api/show — the num_ctx the model's Modelfile sets
 //     (serving_context_length, or the num_ctx line of parameters); else
 //     GET /api/ps, context_length of the loaded model — what Ollama runs it
@@ -48,6 +49,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -79,6 +81,8 @@ type WindowDiscovery struct {
 	// without a source: anthropic, a ctx peer, openrouter — whose windows the
 	// runtime resolves per request), not_served (the server does not know the
 	// model), not_loaded (Ollama names no window until the model runs),
+	// http_status_404 (the paths that name a window or a model are not there,
+	// on either wire: ReasonNoEndpoint),
 	// not_listed (the server's list or its /props names other models than
 	// the row's), no_field, unreachable, timeout, http_status_<n>, bad_body,
 	// body_too_large, no_model. Never a URL or a body excerpt.
@@ -87,6 +91,11 @@ type WindowDiscovery struct {
 	// a missing window (Ollama's model_info) — information, never a window.
 	Limit int `json:"limit,omitempty"`
 }
+
+// ReasonNoEndpoint is the reason of a server that answers 404 on every path a
+// window is read from: it says nothing about whether the server serves the
+// model, and a base_url with a wrong path answers the same.
+const ReasonNoEndpoint = "http_status_404"
 
 // DiscoverWindow asks b's server for the window it runs model with. It never
 // fails: an unanswered question is a WindowDiscovery with Tokens 0 and a
@@ -109,13 +118,48 @@ func DiscoverWindow(ctx context.Context, b *Backend, model string) WindowDiscove
 
 // windowListEntry is one entry of GET /v1/models as window discovery reads it.
 type windowListEntry struct {
-	ID          string `json:"id"`
-	MaxModelLen int    `json:"max_model_len"`
+	ID string `json:"id"`
+	// Aliases are the entry's other names: llama.cpp's --alias on a server
+	// with one model, the alias option of a router's preset. A request that
+	// names one is answered by this entry's model.
+	Aliases     modelAliases `json:"aliases"`
+	MaxModelLen int          `json:"max_model_len"`
+}
+
+// modelAliases reads a list of names; another shape of the field is no
+// alias, and it does not cost the list its other fields.
+type modelAliases []string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (a *modelAliases) UnmarshalJSON(raw []byte) error {
+	var names []string
+	if json.Unmarshal(raw, &names) == nil {
+		*a = names
+	}
+	return nil
+}
+
+// names reports whether model is the entry's id or one of its aliases.
+func (e windowListEntry) names(model string) bool {
+	return e.ID == model || slices.Contains(e.Aliases, model)
+}
+
+// listedNames are the names the listed entry of model goes by, nil when no
+// entry goes by model. A llama.cpp router starts a model under its id
+// whatever name the request used, so its /props answers model_alias=<id> to
+// a row that names an alias: that answer is the row's model.
+func listedNames(data []windowListEntry, model string) []string {
+	for _, m := range data {
+		if m.names(model) {
+			return append([]string{m.ID}, m.Aliases...)
+		}
+	}
+	return nil
 }
 
 // listedWindow is the window the model list names for model (Tokens 0: none)
-// and whether the list names model by its id. A list of exactly one model
-// under another id names the window of the model the server runs, the
+// and whether the list names model, by an id or an alias. A list of exactly
+// one model under other names names the window of the model the server runs, the
 // vision probe's rule (modelListVision, #732): the window the row's requests
 // get, or none, when the server checks the name and refuses them all. It
 // has its own source, so the operator sees it was not the row's id; a row
@@ -125,7 +169,7 @@ type windowListEntry struct {
 func listedWindow(data []windowListEntry, model string, exact bool) (WindowDiscovery, bool) {
 	listed := false
 	for _, m := range data {
-		if m.ID != model {
+		if !m.names(model) {
 			continue
 		}
 		listed = true
@@ -168,7 +212,8 @@ func engineWindow(ctx context.Context, b *Backend, base, model string) WindowDis
 	// that names ANOTHER model speaks for that model, whatever the list says
 	// or fails to say (#704 review: /v1/models answering 404 let harrier's
 	// window through as a chat model's).
-	otherModel := props.ModelAlias != "" && props.ModelAlias != model
+	otherModel := props.ModelAlias != "" && props.ModelAlias != model &&
+		!slices.Contains(listedNames(list.Data, model), props.ModelAlias)
 	ownModel := !otherModel && (listed || props.ModelAlias == model || listReason != "" || len(list.Data) == 0)
 	switch {
 	case propsReason == "" && props.Settings.NCtx > 0 && ownModel:
@@ -179,9 +224,13 @@ func engineWindow(ctx context.Context, b *Backend, base, model string) WindowDis
 		return WindowDiscovery{Reason: "no_field"}
 	case listReason == "" && listed:
 		return WindowDiscovery{Reason: "no_field"}
-	case listReason == "" && len(list.Data) > 0:
+	case listReason == "" && (len(list.Data) > 0 || propsReason == ReasonNoEndpoint):
+		// A list that was read and is empty is no missing endpoint: the server
+		// serves no model yet.
 		return WindowDiscovery{Reason: "not_listed"}
-	case listReason == "":
+	case listReason == "" || listReason == ReasonNoEndpoint:
+		// ReasonNoEndpoint only where both paths are missing: a /props that
+		// refuses the key or fails says more than the list's 404.
 		return WindowDiscovery{Reason: propsReason}
 	}
 	return WindowDiscovery{Reason: listReason}
@@ -198,7 +247,13 @@ func ollamaWindow(ctx context.Context, b *Backend, base, model string) WindowDis
 	}
 	switch r := capRequest(ctx, b, http.MethodPost, base+"/api/show", body, capEngineBodyCap, &show); r {
 	case "":
-	case "http_status_404":
+	case ReasonNoEndpoint:
+		// Ollama answers 404 for a model it does not have — and so does every
+		// server that has no such path. The model list tells them apart.
+		var tags struct{}
+		if capGET(ctx, b, base+"/api/tags", capModelListBodyCap, &tags) == ReasonNoEndpoint {
+			return WindowDiscovery{Reason: ReasonNoEndpoint}
+		}
 		return WindowDiscovery{Reason: "not_served"}
 	default:
 		return WindowDiscovery{Reason: r}
@@ -268,8 +323,8 @@ func trainedLength(info map[string]any) int {
 }
 
 // ServedModels lists the models b's server says it serves: data[].id of
-// /v1/models on the openai wire, models[].name of /api/tags on the ollama
-// wire. The second value is the value-free reason when the list could not be
+// /v1/models on the openai wire, each followed by its aliases (llama.cpp),
+// models[].name of /api/tags on the ollama wire. The second value is the value-free reason when the list could not be
 // read (then the first is nil); no_discovery on a wire without a list.
 //
 // A list is evidence only where the engine checks the name: SGLang and a
@@ -297,9 +352,7 @@ func ServedModels(ctx context.Context, b *Backend) ([]string, string) {
 		return out, ""
 	case capProbeKind(b) == "engine":
 		var list struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
+			Data []windowListEntry `json:"data"`
 		}
 		if r := capGET(ctx, b, base+"/v1/models", capModelListBodyCap, &list); r != "" {
 			return nil, r
@@ -307,6 +360,12 @@ func ServedModels(ctx context.Context, b *Backend) ([]string, string) {
 		out := make([]string, 0, len(list.Data))
 		for _, m := range list.Data {
 			out = append(out, m.ID)
+			for _, a := range m.Aliases {
+				// A server with one model lists its id among its aliases.
+				if a != m.ID {
+					out = append(out, a)
+				}
+			}
 		}
 		return out, ""
 	}

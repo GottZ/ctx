@@ -20,16 +20,21 @@ import type {
  * required when raising trust (create: any non-public; update: rank rose) —
  * else the server answers 400. confirm_data_collection arms an openrouter
  * backend's data collection (off→on) — also 400 without it.
+ * confirm_plaintext_credential lets a ctx model key travel to a plain http://
+ * base_url (B24): asked on create, on an update that moves the host or the key,
+ * and by the probe of an unsaved spec, which would send that key.
  */
 export interface ConfirmFlags {
   confirmTrustElevation?: boolean
   confirmDataCollection?: boolean
+  confirmPlaintextCredential?: boolean
 }
 
 function dataWithConfirm(spec: BackendSpec, c: ConfirmFlags): Record<string, unknown> {
   const data: Record<string, unknown> = { ...spec }
   if (c.confirmTrustElevation) data.confirm_trust_elevation = true
   if (c.confirmDataCollection) data.confirm_data_collection = true
+  if (c.confirmPlaintextCredential) data.confirm_plaintext_credential = true
   return data
 }
 
@@ -86,10 +91,14 @@ export function deleteBackend(id: string): Promise<BackendDeleteResponse> {
  * BEFORE create, which the validate.go 422 otherwise blocks. id is passed
  * when editing an existing backend without base_url changes.
  */
-export function testEmbedEquivalence(spec: BackendSpec, id?: string): Promise<EmbedEquivalenceResult> {
+export function testEmbedEquivalence(
+  spec: BackendSpec,
+  id?: string,
+  confirm: ConfirmFlags = {},
+): Promise<EmbedEquivalenceResult> {
   const req: Record<string, unknown> = {
     action: 'backend-test',
-    data: { ...spec, probe: 'embed-equivalence' },
+    data: { ...dataWithConfirm(spec, confirm), probe: 'embed-equivalence' },
   }
   if (id) req.id = id
   return apiFetch<EmbedEquivalenceResult>('/api/manage', {
@@ -98,11 +107,18 @@ export function testEmbedEquivalence(spec: BackendSpec, id?: string): Promise<Em
   })
 }
 
-/** Dry-run reachability probe; probeChat=true adds a 1-token chat round-trip. */
-export function testBackend(id: string, probeChat = false): Promise<BackendTestResult> {
-  const req = probeChat
-    ? { action: 'backend-test', id, data: { probe: 'chat' } }
-    : { action: 'backend-test', id }
+/** What a row's test asks: its models (default, as `ctx backends test`), or
+ *  only whether the base URL answers (`--reachability-only`). */
+export type BackendProbe = 'models' | 'reachability'
+
+/** Probe a saved row without settings effect. "models" sends one real request
+ *  per model of the row (a chat of one token, the embedding of one word) and
+ *  reads the chat model's window. */
+export function testBackend(id: string, probe: BackendProbe = 'models'): Promise<BackendTestResult> {
+  const req =
+    probe === 'models'
+      ? { action: 'backend-test', id, data: { probe: 'models' } }
+      : { action: 'backend-test', id }
   return apiFetch<BackendTestResult>('/api/manage', {
     method: 'POST',
     body: JSON.stringify(req),

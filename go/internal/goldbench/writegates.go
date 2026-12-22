@@ -49,7 +49,9 @@ func ParseWriteGates(raw string) (*dream.WriteGates, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	var in map[string]float64
+	// Zeiger, damit null von 0 zu unterscheiden ist: in float64 dekodiert wäre
+	// null das Gate 0, also ein Lauf, der alles durchlässt.
+	var in map[string]*float64
 	if err := json.Unmarshal([]byte(raw), &in); err != nil {
 		return nil, fmt.Errorf("goldbench: -write-gates: kein JSON-Objekt aus Schlüssel → Zahl: %w", err)
 	}
@@ -70,10 +72,12 @@ func ParseWriteGates(raw string) (*dream.WriteGates, error) {
 			return nil, fmt.Errorf("goldbench: -write-gates: %s gated den generierenden Pfad — die Achsen links und recurrence werten ohne Gate, der Wert hätte keine Wirkung (messen über -dump-outputs)", k)
 		case !ok:
 			return nil, fmt.Errorf("goldbench: -write-gates: unbekannter Schlüssel %q (gültig: dream.decide_min_confidence_link, _supersedes, _recurrent)", k)
-		case !(v >= 0 && v <= 1):
-			return nil, fmt.Errorf("goldbench: -write-gates: %s = %v liegt nicht in [0,1]", k, v)
+		case v == nil:
+			return nil, fmt.Errorf("goldbench: -write-gates: %s = null ist keine Zahl — Schlüssel weglassen für den Registry-Default", k)
+		case !(*v >= 0 && *v <= 1):
+			return nil, fmt.Errorf("goldbench: -write-gates: %s = %v liegt nicht in [0,1]", k, *v)
 		}
-		*field(&g) = v
+		*field(&g) = *v
 	}
 	return &g, nil
 }
