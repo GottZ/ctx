@@ -41,13 +41,13 @@
 -- of one type. It holds stale blocks only. idx_blobs_scope_updated is the order
 -- of the two blob lists, which read and sorted every blob of their scopes.
 --
--- WHO BUILDS THEM. The runner builds the three CONCURRENTLY before it opens
--- this file's transaction (internal/store/migrations_online.go); the file
--- adopts an index that stands with exactly its definition and builds what is
--- missing. So writers wait for a build only where the runner's did not come
--- about (behind a transaction older than 3 s, or beside a re-embed migration's
--- own index build). No row threshold: there is no size from which on the file
--- goes another way.
+-- THIS FILE BUILDS THEM, whatever the size: the time is linear in the rows and
+-- short (below), so there is no size from which on it goes another way. An index
+-- that stands with exactly its definition is kept. The identity is not built
+-- CONCURRENTLY, by nobody: PostgreSQL maintains a unique index from the middle of
+-- such a build on, but takes it for an ON CONFLICT target only once it is
+-- valid, and of two first stores of one identity in between one fails with
+-- 23505. The same holds for a DROP INDEX CONCURRENTLY of the old one.
 --
 -- (2) NO STATISTICS OF THE TITLE. ANALYZE, an autovacuum's too, sorts its sample
 -- of the titles in the database's collation. No plan of ctx needs the histogram:
@@ -56,9 +56,9 @@
 --
 -- (3) THE BLOCK COUNTS KNOW THE TYPE. type_name joins the key of
 -- context_block_counts and context_block_count_deltas (migration 170) and the
--- three triggers that write them. The topic map reads from it how many blocks of
--- its types a category holds, and with the index above no longer the whole
--- window; a query reads from it whether its scopes hold a block of an
+-- three triggers that write them. The topic map reads from the counts how many
+-- blocks of its types a category holds, and with the index above no longer the
+-- whole window; a query reads from them whether its scopes hold a block of an
 -- aggregating type. The counters are counted anew: under the lock below no write
 -- can fall between the count and the triggers.
 --
@@ -66,7 +66,9 @@
 -- write is an insert, or it gave title, category, scope, type or the archived
 -- flag another value. The background digest counts no other write: a stamp of
 -- the dream or an embedding put its debounce off again and again, and its first
--- pause started a run although no line of a map had changed.
+-- pause started a run although no line of a map had changed. A delete notifies
+-- as well now, once per statement and from the trigger that counts it: a deleted
+-- block is a line less in the maps, and nothing said so before.
 --
 -- (5) context_embed_failures.releases counts a tenant's releases of a parked
 -- block. The hold of a repeat was read off the failures, so a block that had
@@ -77,10 +79,13 @@
 -- though the core is the same set of blocks. NULL for the names that stand: they
 -- stay until their core or a later name changes.
 --
--- WHAT THE RUNNER DROPS AFTER THE FILE, CONCURRENTLY, at this start or the next:
+-- WHAT IS DROPPED AFTER THE FILE, by the runner or, where a reader is in the way,
+-- by the daemon it starts (internal/store/schema_indexes.go):
 -- uq_context_category_title_scope, once uq_blocks_identity stands, and
 -- idx_blocks_dream_keywords_pending (issue #619), which no statement reads and
--- which took every write of dream_keywords out of HOT.
+-- which took every write of dream_keywords out of HOT. A DROP INDEX takes ACCESS
+-- EXCLUSIVE; asked for here, on top of the lock this file holds, it could meet a
+-- transaction that has read the table and waits to write it (40P01).
 --
 -- LOCKS AND DURATION. context_blocks in SHARE ROW EXCLUSIVE from the first
 -- statement to the commit: readers go on, writers wait. Then, for the last
@@ -90,34 +95,32 @@
 -- production image (TestMigration210LockWindow; 1.5 KB of heap a row, 50
 -- scopes): the longest wait of a writer beside the whole start, and of a reader.
 --
---     rows         indexes built by the runner      by the file
---        12 600    50 ms, reader  7 ms             81 ms, reader 11 ms
---       100 000   166 ms, reader  2 ms            290 ms, reader 11 ms
---     1 000 000   730 ms, reader 15 ms            4.7 s, reader 20 ms
+--     rows         writer      reader
+--        12 600     81 ms      11 ms
+--       100 000    290 ms      11 ms
+--     1 000 000    4.7 s       20 ms
 --
--- The whole start took 0.2, 0.6 and 5.5 s with the runner's builds. The time is
--- linear in the rows. `SET LOCAL lock_timeout = '3s'` (house pattern) bounds the
--- wait for the lock: behind a transaction that writes context_blocks longer the
--- file fails with 55P03, rolls back with nothing changed, and the next start
--- tries again.
+-- The time is linear in the rows. `SET LOCAL lock_timeout = '3s'` (house pattern)
+-- bounds each wait for a lock: behind a transaction that has written
+-- context_blocks, or only read one of the four tables that get a column or
+-- another key (a dump reads them all), the file fails with 55P03 after 3 s,
+-- rolls back with nothing changed, and the next start tries again.
 --
 -- An index of one of the three names with another definition is left alone with a
 -- WARNING; the old identity then stays, and the schema-contract manifest is red
--- until it is renamed and the index built:
---     CREATE UNIQUE INDEX CONCURRENTLY uq_blocks_identity ON context_blocks
+-- until it is renamed. The next start builds the other two again; the identity
+-- is built by hand, beside no writer:
+--     CREATE UNIQUE INDEX uq_blocks_identity ON context_blocks
 --         (scope, category COLLATE "C", title COLLATE "C") INCLUDE (type_name, id)
 --         WHERE NOT is_archived;
---     CREATE INDEX CONCURRENTLY idx_embedding_stale_type_scope ON context_blocks
---         (type_name, scope, id) WHERE embedding_stale AND NOT is_archived;
---     CREATE INDEX CONCURRENTLY idx_blobs_scope_updated ON context_blobs
---         (scope, updated_at DESC, id DESC);
 --
 -- OLDER BINARY. Beside this schema it stores, reads and counts as before, with
--- two exceptions: its fold of the counters names the key of 170 and fails until
+-- these exceptions: its fold of the counters names the key of 170 and fails until
 -- an instance of this release folds, or the way back is taken (the counts stay
--- right, the deltas grow), and so does its correction of a drift. Its lookup of
--- a block by its identity is served by the trigram index of the title or by the
--- scope's range.
+-- right, the deltas grow), and so does its correction of a drift. It knows the
+-- identity's index by its old name, so an update onto a taken identity answers a
+-- server error instead of a 409. Its lookup of a block by its identity is served
+-- by the trigram index of the title or by the scope's range.
 --
 -- WAY BACK: docs/operations.md, "Migration 210".
 --
@@ -130,7 +133,7 @@ SET LOCAL lock_timeout = '3s';
 
 LOCK TABLE context_blocks IN SHARE ROW EXCLUSIVE MODE;
 
--- (1) The indexes: adopted where the runner built them, built where not.
+-- (1) The indexes.
 DO $do$
 DECLARE
     c_names  CONSTANT TEXT[] := ARRAY['uq_blocks_identity', 'idx_embedding_stale_type_scope', 'idx_blobs_scope_updated'];
@@ -155,8 +158,10 @@ BEGIN
                     c_names[i], COALESCE(v_def, format('a relation of relkind %s, not an index', v_kind));
                 CONTINUE;
             END IF;
-            CONTINUE WHEN v_valid;
-            EXECUTE format('DROP INDEX public.%I', c_names[i]);
+            -- Unfinished: what an aborted CONCURRENTLY build leaves. The daemon
+            -- builds the others again; the identity has to stand now.
+            CONTINUE WHEN v_valid OR c_names[i] <> 'uq_blocks_identity';
+            DROP INDEX public.uq_blocks_identity;
         END IF;
         EXECUTE c_defs[i];
     END LOOP;
@@ -211,6 +216,9 @@ BEGIN
     SELECT r.scope, r.category, r.type_name, r.is_archived, r.guard_status, -count(*)
       FROM old_rows r
      GROUP BY 1, 2, 3, 4, 5;
+    IF FOUND THEN
+        PERFORM pg_notify('ctx_block_write', '{"op": "DELETE", "map": true}');
+    END IF;
     RETURN NULL;
 END;
 $$;

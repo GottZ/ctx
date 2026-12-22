@@ -1033,8 +1033,9 @@ func (s *Scheduler) settleDigestMaps(ctx context.Context) {
 // window — a key whose read scopes are fewer than the tenant's — would stand
 // until the next block is written: it counts as a write, and the background
 // digest writes its own map again after the debounce. One over the same window
-// is the same map. A map this process's background digest never wrote needs no
-// call: its notification is a write already (issue #525).
+// is the same map. So does a map this process's background digest never wrote:
+// what window it is of is not known here, and its notification says nothing of
+// it when the row stood before (blockNotifyPayload.Map).
 //
 // While a background run is under way, the map can be one that run wrote and
 // has not reported yet, whose notification the run's end takes for its own: the
@@ -1044,12 +1045,12 @@ func (s *Scheduler) DigestMapWritten(id string, window []string) {
 	defer s.mu.Unlock()
 	m, own := s.digestMaps[id]
 	switch {
-	case own && !sameScopes(m.window, window):
+	case !own && s.digestRun != nil:
+		s.digestRun.reported = append(s.digestRun.reported, reportedMap{id: id, window: window})
+	case !own || !sameScopes(m.window, window):
 		s.lastWriteAt = time.Now()
 		s.digestPending = true
 		s.writeGen++
-	case !own && s.digestRun != nil:
-		s.digestRun.reported = append(s.digestRun.reported, reportedMap{id: id, window: window})
 	}
 }
 
@@ -1097,8 +1098,9 @@ func (s *Scheduler) endDigestRun(r *digestRunNotes, maps map[string][]string) {
 	}
 	// Another digest wrote a map this run wrote as well, over other scopes, and
 	// which of the two stands is not known here: written again, it is this one's.
+	// One of no known map is a write, as it is outside a run.
 	for _, w := range r.reported {
-		if m, own := s.digestMaps[w.id]; own && !sameScopes(m.window, w.window) {
+		if m, own := s.digestMaps[w.id]; !own || !sameScopes(m.window, w.window) {
 			s.digestPending = true
 			s.writeGen++
 			return

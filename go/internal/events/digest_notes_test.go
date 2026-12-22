@@ -96,7 +96,7 @@ func TestDigestMapReportedDuringTheRunThatWroteIt(t *testing.T) {
 	}{
 		{"over fewer scopes", "M", []string{"a"}, true},
 		{"over the same", "M", []string{"b", "a"}, false},
-		{"a map the run did not write, whose notification is a write by itself", "other", []string{"a"}, false},
+		{"a map the run did not write, whose notification says nothing of its window", "other", []string{"a"}, true},
 	} {
 		s := &Scheduler{}
 		notes := s.beginDigestRun(1)

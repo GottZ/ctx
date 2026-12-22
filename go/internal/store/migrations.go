@@ -70,8 +70,11 @@ func RunMigrationsUpTo(ctx context.Context, pool *pgxpool.Pool, maxVersion int) 
 	if err := runMigrations(ctx, pool, migrations.FS, maxVersion, migrationLockWait); err != nil {
 		return err
 	}
-	_, err := dropRetired(ctx, pool, maxVersion, onlineLockTimeout)
-	return err
+	// An index too many costs its writes, not the start; the daemon tries again.
+	if _, err := dropRetired(ctx, pool, maxVersion); err != nil {
+		slog.Warn("not dropped by this start", "error", err)
+	}
+	return nil
 }
 
 // The migration lock (issue #398). Several ctxd instances on one database
@@ -257,13 +260,7 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, maxVersi
 			return fmt.Errorf("reading migration %s: %w", m.filename, err)
 		}
 
-		apply := func() error { return applyMigration(ctx, pool, m.version, m.filename, sql, fresh, lockWait) }
-		// A new database has no writer a build could keep out and no row to read.
-		if builds := onlineBuilds[m.version]; len(builds) > 0 && !fresh {
-			err = applyOnline(ctx, pool, m.version, builds, lockWait, apply)
-		} else {
-			err = apply()
-		}
+		err = applyMigration(ctx, pool, m.version, m.filename, sql, fresh, lockWait)
 		if errors.Is(err, errAppliedMeanwhile) {
 			slog.Info("migration applied by another instance", "version", m.version, "file", m.filename)
 			continue

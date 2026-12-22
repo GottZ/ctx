@@ -2016,9 +2016,9 @@ var ErrBlockChanged = errors.New("store: update block: the block changed since t
 // blockIdentityIndex is the partial unique index that makes (category, title,
 // scope) the identity of an ACTIVE block (migration 210: scope, then category
 // and title by their bytes, WHERE NOT is_archived). legacyBlockIdentityIndex is
-// the one it replaced, in the database's collation; it stands until the first
-// start of a release with migration 210 has dropped it, and while both stand
-// PostgreSQL may name either as the one a write violates.
+// the one it replaced, in the database's collation; it stands until a start of a
+// release with migration 210, or its daemon, has dropped it, and while both
+// stand PostgreSQL may name either as the one a write violates.
 const (
 	blockIdentityIndex       = "uq_blocks_identity"
 	legacyBlockIdentityIndex = "uq_context_category_title_scope"

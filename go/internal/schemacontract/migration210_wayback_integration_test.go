@@ -64,6 +64,15 @@ func TestMigration210WayBack(t *testing.T) {
 	}
 	want := schema(testdb.SetupTestDBUpTo(t, 209))
 
+	for _, unfinished := range []bool{false, true} {
+		t.Run(map[bool]string{false: "after the drops", true: "beside unfinished old indexes"}[unfinished], func(t *testing.T) {
+			testWayBack210(t, schema, want, unfinished)
+		})
+	}
+}
+
+func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string, unfinished bool) {
+	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, 209)
 	write := func(from, to int) {
 		t.Helper()
@@ -81,6 +90,17 @@ func TestMigration210WayBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(151, 170)
+	if unfinished {
+		for _, s := range []string{
+			`CREATE UNIQUE INDEX uq_context_category_title_scope ON context_blocks (category, title, scope) WHERE NOT is_archived`,
+			`CREATE INDEX idx_blocks_dream_keywords_pending ON context_blocks (id) WHERE dream_keywords IS NULL AND NOT is_archived`,
+			`UPDATE pg_index SET indisvalid = false WHERE indexrelid IN ('uq_context_category_title_scope'::regclass, 'idx_blocks_dream_keywords_pending'::regclass)`,
+		} {
+			if _, err := pool.Exec(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if _, err := pool.Exec(ctx, wayBack210(t)); err != nil {
 		t.Fatalf("way back: %v", err)
 	}
@@ -88,10 +108,19 @@ func TestMigration210WayBack(t *testing.T) {
 		g, w := strings.Split(got, "\n"), strings.Split(want, "\n")
 		for i := range min(len(g), len(w)) {
 			if g[i] != w[i] {
-				t.Fatalf("the schema after the way back differs from 209's at line %d:\n %s\nwant\n %s", i, g[i], w[i])
+				t.Fatalf("the schema after the way back differs from 209's at line %d:\n %s\nwant\n %s", i, strings.Join(g[i:min(i+6, len(g))], "\n "), w[i])
 			}
 		}
 		t.Fatalf("the schema after the way back has %d lines, 209's %d", len(g), len(w))
+	}
+	var invalid int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_index WHERE NOT indisvalid`).Scan(&invalid); err != nil || invalid != 0 {
+		t.Errorf("%d invalid indexes after the way back (%v)", invalid, err)
+	}
+	// The store of the releases before 210 finds its target.
+	if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ('c-1', 't 1', 'again', 's-1')
+		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET content = EXCLUDED.content`); err != nil {
+		t.Errorf("a store after the way back: %v", err)
 	}
 	write(171, 180) // the triggers of 209 count on
 	var drift int
