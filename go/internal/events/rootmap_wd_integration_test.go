@@ -12,6 +12,7 @@ package events
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -191,6 +192,14 @@ func TestRootMapBlockShape(t *testing.T) {
 	}
 }
 
+// mapMinute is a time as the map prints it (rootmap's tsLayout).
+var mapMinute = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z`)
+
+// withoutMinutes is a map's text without the times it prints.
+func withoutMinutes(content string) string {
+	return mapMinute.ReplaceAllString(content, "<minute>")
+}
+
 // TestRootMapIdempotency is gate 2: an unchanged partition writes NOTHING.
 //
 // Every content-changing upsert invalidates the embedding and rewrites the TOAST
@@ -198,6 +207,12 @@ func TestRootMapBlockShape(t *testing.T) {
 // recurring cost for zero information. The comparison is only decidable because
 // no wall clock reaches the text (R3) — a `generated_at` line would make part
 // (i) fail by construction.
+//
+// The head does print the minute the partition was computed in, and every
+// rebuild computes it anew: two rebuilds on either side of a minute's turn
+// give two texts of one partition, and the second is written. So part (i)
+// compares two runs that print the same minutes, and the texts without them
+// in any case (the test was red whenever a minute turned under it, #369).
 //
 // RED against a version without the content comparison: updated_at moves on the
 // second run. RED against a renderer that prints the render time: same.
@@ -222,18 +237,26 @@ func TestRootMapIdempotency(t *testing.T) {
 		t.Fatal("no root map after the first run")
 	}
 
-	// (i) identical partition ⇒ no write.
-	s.rebuildOverviewOnce(ctx, bt)
-	second, ok := readMap(t, pool, "private")
-	if !ok {
-		t.Fatal("root map vanished on the second run")
-	}
-	if !second.updatedAt.Equal(first.updatedAt) {
-		t.Errorf("unchanged partition still wrote: updated_at %v → %v", first.updatedAt, second.updatedAt)
-	}
-	if second.content != first.content {
-		t.Errorf("two runs over the same partition rendered different bytes:\n--- 1 ---\n%s\n--- 2 ---\n%s",
-			first.content, second.content)
+	// (i) identical partition ⇒ no write. A run on the other side of a
+	// minute's turn is the new first one.
+	for {
+		s.rebuildOverviewOnce(ctx, bt)
+		second, ok := readMap(t, pool, "private")
+		if !ok {
+			t.Fatal("root map vanished on the second run")
+		}
+		if withoutMinutes(second.content) != withoutMinutes(first.content) {
+			t.Fatalf("two runs over the same partition rendered different bytes:\n--- 1 ---\n%s\n--- 2 ---\n%s",
+				first.content, second.content)
+		}
+		if second.content == first.content {
+			if !second.updatedAt.Equal(first.updatedAt) {
+				t.Errorf("unchanged partition still wrote: updated_at %v → %v", first.updatedAt, second.updatedAt)
+			}
+			break
+		}
+		t.Logf("a minute turned between the runs: %v → %v", first.updatedAt, second.updatedAt)
+		first = second
 	}
 
 	// (ii) changed membership ⇒ the comparison must DISCRIMINATE, otherwise the
@@ -248,7 +271,7 @@ func TestRootMapIdempotency(t *testing.T) {
 	if !ok {
 		t.Fatal("root map vanished after the corpus grew")
 	}
-	if third.content == first.content {
+	if withoutMinutes(third.content) == withoutMinutes(first.content) {
 		t.Error("a grown cluster produced byte-identical text — the comparison does not discriminate")
 	}
 }
