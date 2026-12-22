@@ -13,6 +13,8 @@
 package events
 
 import (
+	"github.com/GottZ/ctx/internal/config"
+
 	"context"
 	"errors"
 	"fmt"
@@ -138,6 +140,7 @@ func (s *Scheduler) classifyTenantScope(ctx context.Context, bt backgroundTenant
 	if scope == "" {
 		scope = "private"
 	}
+	_, _ = config.RenderValue(cfg, "query.max_source_runes")
 	slog.Info("scheduler: credentials classify started", "dry_run", dryRun, "limit", limit, "scope", scope)
 
 	afterID := ""

@@ -37,8 +37,9 @@ import (
 // first: its key has to be on the list, and every key on the list has to have
 // one. cmd/ctxd is such a place: the model API takes its configuration there,
 // for a model key at the scope of its consumer, which has no home. A read of
-// the _global configuration (Snapshot().…) is of no scope's row. A new file
-// here that takes a named scope's configuration has to say below whose it is.
+// the _global configuration (Snapshot().…, or the one of GlobalScope) is of no
+// scope's row. A new file here that takes a named scope's configuration has to
+// say below whose it is.
 //
 // Not seen: a configuration that comes back out of a type of the standard
 // library (atomic.Pointer), one kept in a field between two functions of this
@@ -46,11 +47,10 @@ import (
 // settings rows themselves is TestTenantWideKeysAreTheOnesReadPerTenant's.
 func TestBeyondHomeKeysAreTheOnesReadBeyondTheHome(t *testing.T) {
 	takesNamedScope := map[string]string{
-		"internal/handler/webhook_github.go":        "the project's scope: the delivery has no key",
-		"internal/handler/settings_scope.go":        "the scope ?scope= names, for the settings API's answer",
-		"internal/handler/digest.go":                "the caller's home scope",
-		"internal/handler/backfill_owner_floor.go":  "the caller's home scope",
-		"internal/handler/embed_migration_probe.go": "_global",
+		"internal/handler/webhook_github.go":       "the project's scope: the delivery has no key",
+		"internal/handler/settings_scope.go":       "the scope ?scope= names, for the settings API's answer",
+		"internal/handler/digest.go":               "the caller's home scope",
+		"internal/handler/backfill_owner_floor.go": "the caller's home scope",
 	}
 	c := readSettingsReaders(t)
 	for _, file := range slices.Sorted(maps.Keys(c.named)) {
@@ -133,7 +133,8 @@ func readSettingsReaders(t *testing.T) settingsReaders {
 		return ok && groups[n.Obj()]
 	}
 	// taken is the name of the method that hands out the configuration x reads
-	// from, "" when x does not start at such a call.
+	// from, "" when x does not start at such a call. The one of GlobalScope is
+	// that of Snapshot.
 	var taken func(tp *typedPackage, x ast.Expr) string
 	taken = func(tp *typedPackage, x ast.Expr) string {
 		switch x := ast.Unparen(x).(type) {
@@ -141,6 +142,9 @@ func readSettingsReaders(t *testing.T) settingsReaders {
 			return taken(tp, x.X)
 		case *ast.CallExpr:
 			if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && carries(tp.info.TypeOf(x)) {
+				if n := len(x.Args); n > 0 && strings.HasSuffix(types.ExprString(x.Args[n-1]), "GlobalScope") {
+					return "Snapshot"
+				}
 				return sel.Sel.Name
 			}
 		}
