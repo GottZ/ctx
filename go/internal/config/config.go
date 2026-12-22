@@ -543,7 +543,9 @@ type RerankConfig struct {
 	// question it expects to be confident 0.071, and 0.06 lies between them
 	// in the logit; at 0.06 six of 341 questions with a carrying source
 	// among the first five fall to low_confidence. The value belongs to the
-	// model: another cross-encoder needs its own measurement. 0 lets no
+	// model: another cross-encoder needs its own measurement, and until
+	// ConfidentModel names it the threshold is not read for its answers. 0
+	// lets no
 	// relevance lower the label; that settles the relevance comparison, not
 	// the final label. Before the comparison an answer whose kept sources all
 	// scored below query.score_threshold before the reranker is
@@ -557,6 +559,26 @@ type RerankConfig struct {
 	// tenant-overridable with the rest of the group: it changes only how the
 	// tenant's OWN answers are labelled and cut.
 	ConfidentThreshold float64 `key:"rerank.confident_threshold" env:"CTX_RERANK_CONFIDENT_THRESHOLD" default:"0.06" mut:"hot" tenancy:"tenant-overridable"`
+	// ConfidentModel names the cross-encoder ConfidentThreshold was measured
+	// for (#764): the threshold is read only for an answer whose rerank row
+	// sends a model name that contains it, case aside (CalibratedFor), so
+	// "bge-reranker-v2-m3" covers the row of a GGUF file and of
+	// "BAAI/bge-reranker-v2-m3" alike. An answer another model ranked is
+	// labelled on the fusion's scale by the query.* thresholds, as after the
+	// LLM judge (llm.ClassifySources): a relevance is a probability by its
+	// form only, and what 0.06 of it means is a property of the model. "*" is
+	// every model, the behaviour before the key; empty is the same.
+	//
+	// tenant-overridable with the threshold it belongs to: a tenant that
+	// brings its own rerank row sets the pair.
+	ConfidentModel string `key:"rerank.confident_model" env:"CTX_RERANK_CONFIDENT_MODEL" default:"bge-reranker-v2-m3" mut:"hot" tenancy:"tenant-overridable"`
+}
+
+// CalibratedFor reports whether ConfidentThreshold was measured for the
+// cross-encoder model, the name the rerank row sends (ConfidentModel).
+func (r RerankConfig) CalibratedFor(model string) bool {
+	want := strings.TrimSpace(r.ConfidentModel)
+	return want == "" || want == "*" || strings.Contains(strings.ToLower(model), strings.ToLower(want))
 }
 
 // GraphConfig is the dream-graph expansion stage (post-RRF 1-hop traversal).
