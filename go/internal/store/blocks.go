@@ -1355,6 +1355,19 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     takes every caller_timeout block. A caller_timeout memo of a block that
 //     has been embedded since is a leftover and is deleted, as is every
 //     other class.
+//   - The dream's cooldown (dream_cooldown_until, issue #452): it is the wait
+//     after a cycle over the old text, or the claim of a worker that dreams it
+//     now. The new text was in no cycle, so it is due at once; what a cycle in
+//     flight still finds is bound to the text it picked (dream.WriteLinks,
+//     dream.SetDreamCooldown). dream_checked_at stays: the pick orders the due
+//     blocks by it, so the block takes its place by its last cycle, not ahead
+//     of the others. dream_eval_count stays as well: the cooldown after the
+//     new text's cycle is that of a block with its history.
+//   - The sensitivity audit's stamp of an attempt without a verdict
+//     (sensitivity_audited_at while sensitivity_source is 'default',
+//     MarkAuditAttempt; issue #452): the retry cooldown it starts is about the
+//     old text. On a classified block the column is the time of its verdict,
+//     which a text change leaves as it leaves the classification.
 //   - Derived results of the text (issue #452): the dream's keywords
 //     (dream_keywords, dream_keywords_generated_at) are generated from the
 //     title and the content and reused by every later cycle, so they are
@@ -1379,19 +1392,6 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     strip the mark already: a title-only UpdateBlock, an UpdateIssueBlock of
 //     the title or body, the push rename; UpdateBlock and UpsertBlock strip it
 //     for a content write, PullUpdateIssueBlock in its metadata expression.
-//   - The dream's cooldown (dream_cooldown_until, issue #452): it is the wait
-//     after a cycle over the old text, or the claim of a worker that dreams it
-//     now. The new text was in no cycle, so it is due at once; what a cycle in
-//     flight still finds is bound to the text it picked (dream.WriteLinks,
-//     dream.SetDreamCooldown). dream_checked_at stays: the pick orders the due
-//     blocks by it, so the block takes its place by its last cycle, not ahead
-//     of the others. dream_eval_count stays as well: the cooldown after the
-//     new text's cycle is that of a block with its history.
-//   - The sensitivity audit's stamp of an attempt without a verdict
-//     (sensitivity_audited_at while sensitivity_source is 'default',
-//     MarkAuditAttempt; issue #452): the retry cooldown it starts is about the
-//     old text. On a classified block the column is the time of its verdict,
-//     which a text change leaves as it leaves the classification.
 //
 // This is the pgxdb.Execer-parameterized primitive (same pattern as
 // StoreEmbedding): it does NOT own a transaction, so a caller that needs the
