@@ -16,6 +16,7 @@
 //     flip never carries the body). A truncated body is HARD-excluded — if the
 //     (truncated) body is what diverged, the entity is flagged conflict, never
 //     written (data-loss guard: the 50 KB cap would overwrite a 64 KB forge body).
+//     The same holds for a comment.
 //   - comments push AFTER their issue (CreateComment needs the forge number).
 //
 // GATES (§5.6, §6.1): push_enabled=false ⇒ 0 wire writes; conflict ⇒ 0 wire
@@ -115,6 +116,8 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 	pol issueTypePolicy, allow func() bool, c *store.IssuePushCandidate, res *PushResult) (bool, error) {
 
 	ctxFields, ctxH := pol.ctxIssueBase(&c.Block, c.BaseFields)
+	base, baseOK := parseIssueProjection(c.BaseFields)
+	baseCut := bodyIsCut(base)
 	projected := func(b *store.Block) string {
 		_, h := pol.ctxIssueBase(b, c.BaseFields)
 		return h
@@ -127,19 +130,18 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 		// candidates through the bound advance (issue #452) — otherwise it
 		// stays listed for good and, past pushBatchLimit, keeps later
 		// candidates out of the listing.
-		skip, err := p.section(ctx, c.Block.ID, c.BaseHash, nil, rec.advance(false))
+		skip, err := p.section(ctx, c.Block.ID, c.BaseHash, baseCut, nil, rec.advance(false))
 		noteSkip(res, c.Block.ID, skip)
 		err = rec.settle(ctx, p.pool, res, err)
 		return true, err
 	}
 	ctxProj, _ := parseIssueProjection(ctxFields)
-	truncated := metaBool(c.Block.Metadata, "truncated")
 
 	if c.ForgeID == 0 {
 		return p.createIssue(ctx, project, client, repo, allow, c, ctxProj, ctxH, ctxFields, res)
 	}
 
-	base, baseOK := parseIssueProjection(c.BaseFields)
+	truncated := metaBool(c.Block.Metadata, store.ForgeTruncated) || baseCut
 	patch, conflict := diffIssue(base, baseOK, ctxProj, truncated)
 	if conflict || cutFieldDiverged(base, baseOK, ctxProj) {
 		if err := store.FlagPushConflict(ctx, p.pool, c.Block.ID, p.clock()); err != nil {
@@ -150,12 +152,12 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 	}
 	if patch.empty() {
 		// Only a never-pushed field (milestone) diverged: advance base, 0 wire.
-		skip, err := p.section(ctx, c.Block.ID, c.BaseHash, nil, rec.advance(false))
+		skip, err := p.section(ctx, c.Block.ID, c.BaseHash, baseCut, nil, rec.advance(false))
 		noteSkip(res, c.Block.ID, skip)
 		err = rec.settle(ctx, p.pool, res, err)
 		return true, err
 	}
-	cont, err := p.wireSection(ctx, c.Block.ID, c.BaseHash, allow, res, func(ctx context.Context) error {
+	cont, err := p.wireSection(ctx, c.Block.ID, c.BaseHash, baseCut, allow, res, func(ctx context.Context) error {
 		var err error
 		if rec.stamp, err = client.UpdateIssue(ctx, repo, c.ForgeID, patch); err == nil {
 			noteNoStamp(c.Block.ID, "issue update", rec.stamp)
@@ -178,7 +180,8 @@ const pushUnlockGrace = 5 * time.Second
 
 // section runs one write of the push about an entity — the wire write and
 // the advance that records it, or the advance alone — under the entity's
-// push lock (store.TryLockPushEntity, issue #491): a session-level advisory
+// push lock (store.TryLockPushEntity, issue #491, which asks for the base the
+// push listed and whether that knew its body to be cut): a session-level advisory
 // lock on one pool connection the section holds until it ends. An entity
 // another instance is writing now, wrote since this push listed it or
 // flagged since (its pull saw both sides move), is left to the next run:
@@ -203,12 +206,12 @@ const pushUnlockGrace = 5 * time.Second
 // the PATCH could land after the lock went back and another instance's
 // push recorded a newer version, and the advance would be lost for a write
 // the forge holds.
-func (p *Pusher) section(ctx context.Context, blockID, listedBase string, wire func(context.Context) error, record func(context.Context, pgx.Tx) error) (store.PushSkip, error) {
+func (p *Pusher) section(ctx context.Context, blockID, listedBase string, listedCut bool, wire func(context.Context) error, record func(context.Context, pgx.Tx) error) (store.PushSkip, error) {
 	conn, err := p.pool.Acquire(ctx)
 	if err != nil {
 		return "", fmt.Errorf("forge: push section: acquire a connection: %w", err)
 	}
-	locked, skip, err := store.TryLockPushEntity(ctx, conn, blockID, listedBase)
+	locked, skip, err := store.TryLockPushEntity(ctx, conn, blockID, listedBase, listedCut)
 	switch {
 	case locked:
 		defer unlockPushEntity(ctx, conn, blockID)
@@ -271,11 +274,11 @@ func closePushConn(ctx context.Context, conn *pgxpool.Conn) {
 // the section holds the entity (a busy entity costs no token), then send
 // writes the forge and record advances the base. It answers cont=false when
 // the bucket ran dry (the caller stops the pass).
-func (p *Pusher) wireSection(ctx context.Context, blockID, listedBase string, allow func() bool, res *PushResult,
+func (p *Pusher) wireSection(ctx context.Context, blockID, listedBase string, listedCut bool, allow func() bool, res *PushResult,
 	send func(context.Context) error, record func(context.Context, pgx.Tx) error) (bool, error) {
 
 	sent := false
-	skip, err := p.section(ctx, blockID, listedBase, func(ctx context.Context) error {
+	skip, err := p.section(ctx, blockID, listedBase, listedCut, func(ctx context.Context) error {
 		if !allow() {
 			return errThrottled
 		}
@@ -377,17 +380,19 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge, repo RepoRef,
 	allow func() bool, c *store.CommentPushCandidate, res *PushResult) (bool, error) {
 
-	block := &store.Block{Content: c.Content}
-	ctxFields, ctxH := CtxCommentBase(block)
+	block := &store.Block{Content: c.Content, Metadata: c.Metadata}
+	ctxFields, ctxH := ctxCommentBase(block, c.BaseFields)
+	base, _ := parseIssueProjection(c.BaseFields)
+	baseCut := bodyIsCut(base)
 	projected := func(b *store.Block) string {
-		_, h := CtxCommentBase(b)
+		_, h := ctxCommentBase(b, c.BaseFields)
 		return h
 	}
 	rec := pushRecord{blockID: c.BlockID, listed: c.BaseHash, ctxH: ctxH, ctxFields: ctxFields, projected: projected,
 		projectID: projectID, leg: legOf(entityKindComment)}
 	if ctxH == c.BaseHash {
 		// In sync — 0 wire; the row leaves the candidates as in pushIssue.
-		skip, err := p.section(ctx, c.BlockID, c.BaseHash, nil, rec.advance(false))
+		skip, err := p.section(ctx, c.BlockID, c.BaseHash, baseCut, nil, rec.advance(false))
 		noteSkip(res, c.BlockID, skip)
 		err = rec.settle(ctx, p.pool, res, err)
 		return true, err
@@ -418,17 +423,17 @@ func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge
 		return true, nil
 	}
 
-	// forge_id>0: the comment projection is {body}, so ctxH != base ⇒ the body
-	// diverged. A truncated body can not be safely pushed ⇒ conflict (data-loss
-	// guard, mirror of the issue rule).
-	if truncated {
+	// forge_id>0: the comment projection is its body, so ctxH != base ⇒ the body
+	// diverged. A truncated body can not be safely pushed, and none over a body
+	// the pull holds cut ⇒ conflict (data-loss guard, mirror of the issue rule).
+	if truncated || metaBool(c.Metadata, store.ForgeTruncated) || baseCut {
 		if err := store.FlagPushConflict(ctx, p.pool, c.BlockID, p.clock()); err != nil {
 			return false, err
 		}
 		res.Conflicts++
 		return true, nil
 	}
-	cont, err := p.wireSection(ctx, c.BlockID, c.BaseHash, allow, res, func(ctx context.Context) error {
+	cont, err := p.wireSection(ctx, c.BlockID, c.BaseHash, baseCut, allow, res, func(ctx context.Context) error {
 		var err error
 		if rec.stamp, err = client.UpdateComment(ctx, repo, c.ForgeID, body); err == nil {
 			noteNoStamp(c.BlockID, "comment update", rec.stamp)

@@ -350,9 +350,10 @@ func (c *rerankCall) readBody() ([]byte, bool) {
 		c.overloaded()
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
+	case lateBody(c.client, err):
+		c.refuse(c.d.lateBodyRefusal())
 	case c.client.Err() != nil:
-		// The client went away while sending — or the daemon stopped, and a
-		// recording's read with it (cutRead): then the client is still there.
+		// The client went away while sending, or its key was revoked.
 		c.verdict()
 	default:
 		c.refuse(CodeInvalidJSON, "The request body could not be read.", false)
@@ -629,7 +630,7 @@ func (c *rerankCall) walk(chain []backends.Backend) {
 		}
 		return
 	}
-	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, target, c.verdict, c.w, c.r) {
+	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, target, c.verdict, c.rec, c.w, c.r) {
 		c.endLimit(func(l LimitReservation) { l.Abort() })
 		return
 	}
@@ -934,7 +935,7 @@ func (c *rerankCall) stickyStop(st *rerankState) embedOutcome {
 // itself ended (embedCall.verdict).
 func (c *rerankCall) verdict() (ended bool, code string) {
 	c.syncLifecycle()
-	cause := context.Cause(c.ctx)
+	cause, left := context.Cause(c.ctx), context.Cause(c.client) // chatCall.verdict
 	switch {
 	case errors.Is(cause, errGatewayOff):
 		c.rec.Reason = CodeNotFound
@@ -946,14 +947,13 @@ func (c *rerankCall) verdict() (ended bool, code string) {
 	case errors.Is(cause, errShutdown):
 		c.refuse(CodeInternalError, shutdownMessage, true)
 		return true, CodeInternalError
-	case errors.Is(cause, auth.ErrCredentialRevoked):
+	case errors.Is(left, auth.ErrCredentialRevoked):
 		// The door's in-flight registry ended the request: its key stopped
-		// authenticating (W01-8). Before the client check — the request's
-		// context is the one the registry canceled.
+		// authenticating (W01-8).
 		c.rec.Reason = CodeInvalidAPIKey
 		WriteInvalidAPIKey(c.w)
 		return true, CodeInvalidAPIKey
-	case c.client.Err() != nil:
+	case left != nil:
 		return true, ""
 	case errors.Is(cause, errRouteRefused) && c.own != nil:
 		return true, c.own()
@@ -974,7 +974,10 @@ func (c *rerankCall) success(st *rerankState) embedOutcome {
 	switch err := c.d.stillServes(c.ctx, t); {
 	case errors.Is(err, errGatewayOff), errors.Is(err, errModelGone):
 		c.cancel(err)
-		_, code := c.verdict()
+		ended, code := c.verdict()
+		if !ended { // the run had passed its deadline, and keeps that cause
+			code = refuseHeld(err, c.rec, c.w, c.r)
+		}
 		return embedOutcome{finish: llmlog.FinishAborted, redacted: &llmlog.RedactedErr{Class: backends.ClassCanceled.String(), Code: code}}
 	case err != nil:
 		if ended, code := c.verdict(); ended {

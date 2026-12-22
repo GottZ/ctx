@@ -46,7 +46,7 @@ func TestGuardVerdictNWithACutTitleIsNotWhole(t *testing.T) {
 		n.Content = budgetText(budgetKinds["prose"], 200)
 		c.Content = budgetText(budgetKinds["code"], 200)
 		for _, nFirst := range []bool{true, false} {
-			_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce)
+			_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false)
 			if user == "" || rep.Cut() {
 				t.Fatalf("title of %d runes, n first %v: premise: a prompt with both contents whole, report %+v", tc.titleRunes, nFirst, rep)
 			}
@@ -54,8 +54,8 @@ func TestGuardVerdictNWithACutTitleIsNotWhole(t *testing.T) {
 				t.Errorf("title of %d runes, n first %v: N whole %v, want %v", tc.titleRunes, nFirst, nWhole, tc.whole)
 			}
 			a := verdictAnswer{d: archive, thought: true, logprobs: true, nWhole: nWhole}
-			if eligible(a, n) != tc.whole {
-				t.Errorf("title of %d runes, n first %v: an archive answer is eligible %v, want %v", tc.titleRunes, nFirst, eligible(a, n), tc.whole)
+			if eligible(a) != tc.whole {
+				t.Errorf("title of %d runes, n first %v: an archive answer is eligible %v, want %v", tc.titleRunes, nFirst, eligible(a), tc.whole)
 			}
 		}
 	}

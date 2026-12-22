@@ -1,0 +1,30 @@
+# Holdout of the bare month (issue #487), a-de-past: a German clause in the past; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+a-001	2026-11-22	F	was war im März	W:2026-03-01..2026-03-31	NIL
+a-002	2026-11-22	F	was geschah im Mai	W:2026-05-01..2026-05-31	NIL
+a-003	2026-11-22	F	was passierte im Juni	W:2026-06-01..2026-06-30	NIL
+a-004	2026-11-22	F	was lief im Februar	W:2026-02-01..2026-02-28	NIL
+a-005	2026-12-22	F	Was war im März los?	W:2026-03-01..2026-03-31	NIL
+a-006	2026-12-22	F	Was haben wir im August am Guard geändert?	W:2026-08-01..2026-08-31	NIL
+a-007	2026-11-22	F	Wer hat im Juli den Reverse Proxy umgestellt?	W:2026-07-01..2026-07-31	NIL
+a-008	2026-11-22	F	Welche Fehler traten im September auf?	W:2026-09-01..2026-09-30	NIL
+a-009	2026-03-20	F	Was wurde im Dezember alles gelöscht?	W:2025-12-01..2025-12-31	NIL
+a-010	2026-03-20	F	Wann fiel im Januar der Strom aus?	W:2026-01-01..2026-01-31	NIL
+a-011	2026-05-05	F	Wieso war im April die Suche so langsam?	W:2026-04-01..2026-04-30	NIL
+a-012	2026-11-22	F	Im Juni gab es zwei Datenverluste, warum?	W:2026-06-01..2026-06-30	NIL
+a-013	2026-11-22	F	Haben wir im Oktober schon mit PG18 gearbeitet?	W:2026-10-01..2026-10-31	NIL
+a-014	2026-11-22	F	Gab es im August Beschwerden?	W:2026-08-01..2026-08-31	NIL
+a-015	2026-11-22	F	Was hat uns der Ausfall im Mai gekostet?	W:2026-05-01..2026-05-31	NIL
+a-016	2026-11-22	F	Wer hatte im Juli Urlaub?	W:2026-07-01..2026-07-31	NIL
+a-017	2026-11-22	F	Woran sind die Backups im April gescheitert?	W:2026-04-01..2026-04-30	NIL
+a-018	2026-11-22	F	Weißt du noch, was im Februar mit dem Router war?	W:2026-02-01..2026-02-28	NIL
+a-019	2026-11-22	F	Mich interessiert, wer im März die Keys rotiert hat.	W:2026-03-01..2026-03-31	NIL
+a-020	2026-11-22	F	Der Bug, den wir im Juni gefunden haben, ist der behoben?	W:2026-06-01..2026-06-30	NIL
+a-021	2026-11-22	F	Welcher Block beschreibt, was wir im September beschlossen haben?	W:2026-09-01..2026-09-30	NIL
+a-022	2026-11-22	F	Was ging im Januar schief und wer hat es repariert?	W:2026-01-01..2026-01-31	NIL
+a-023	2026-11-22	F	was hamma im august gemacht	W:2026-08-01..2026-08-31	NIL
+a-024	2026-11-22	F	Was gab's im April Neues?	W:2026-04-01..2026-04-30	NIL
+a-025	2026-11-22	F	Wie viele Releases hatten wir im Juli?	W:2026-07-01..2026-07-31	NIL
+a-026	2026-12-22	F	Was haben wir im November geschafft?	W:2026-11-01..2026-11-30	NIL
+a-027	2026-11-22	F	Warum wurde im maerz der Dienst abgeschaltet?	W:2026-03-01..2026-03-31	NIL

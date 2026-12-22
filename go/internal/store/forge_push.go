@@ -315,6 +315,14 @@ type PushProjection func(b *Block) string
 // entity's stamp and no ETag, so that pull lists the entity again —
 // forge.legCursor).
 //
+// What the row's base says of its body (body_cut) stays where the base this
+// writes has the same body: a pull can have found since the section's check that
+// the forge's, unsent or sent and converged on, is longer than ctx holds it.
+//
+// The push gate (GateSyncMap) stays as well where a pull set it since the
+// section's check: it could not take in a version that landed after the PATCH,
+// and the next push would send a local change over it.
+//
 // Locks: the block row (FOR NO KEY UPDATE, the lock StampForgeState's UPDATE
 // takes — no lock upgrade), then the mapping row — the order of the pull's
 // writes. The mapping row's base is compared in the UPDATE itself, on
@@ -420,18 +428,23 @@ func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHas
 	// base's content, while the row still holds that base (issue #509).
 	// Only an observation of the base's content counts: a flag the pull set
 	// in the window raises the stamp too, over other content, and keeps it
-	// in forge_seen — that is a divergence, not a revert. A row without a
-	// forge stamp (a stamp reset, a mapping from before stamps were kept)
-	// holds no observation: the comparison is false, not NULL — a NULL here
-	// made conflict NULL and the advance failed (23502) after the PATCH.
+	// in forge_seen — that is a divergence, not a revert. So is the version a
+	// pull could not take in, which raises the stamp behind the gate
+	// (GateSyncMap). A row without a forge stamp (a stamp reset, a mapping from
+	// before stamps were kept) holds no observation: the comparison is false,
+	// not NULL — a NULL here made conflict NULL and the advance failed (23502)
+	// after the PATCH.
 	// The SET expressions read the row as it was; RETURNING reads the row
 	// as written unless a column is old-qualified, and there base_hash is
 	// the sent version already — so the RETURNING copy reads old.
 	revertedOf := func(row string) string {
 		return `($9 AND ` + row + `base_hash = $6 AND ` + row + `base_hash <> $2 AND COALESCE(` + row + `forge_updated_at > $8::timestamptz, false)
-		AND COALESCE(` + row + `metadata->'forge_seen'->>'hash', ` + row + `base_hash) = ` + row + `base_hash)`
+		AND COALESCE(` + row + `metadata->'forge_seen'->>'hash', ` + row + `base_hash) = ` + row + `base_hash
+		AND NOT ` + row + `synced_at = 'infinity'::timestamptz)`
 	}
 	reverted := revertedOf("")
+	const written = `(metadata || CASE WHEN metadata->'base_fields' ? 'body_cut' AND metadata->'base_fields'->'body' = $3::jsonb->'base_fields'->'body'
+		THEN jsonb_set($3::jsonb, '{base_fields,body_cut}', metadata->'base_fields'->'body_cut') ELSE $3::jsonb END)`
 	// younger (Y below): the row's forge snapshot, or for a moved base the
 	// base itself, is an observation later than the PATCH's answer
 	// ($8; none without an answer stamp — the comparison is false, not NULL).
@@ -442,12 +455,13 @@ func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHas
 	err = tx.QueryRow(ctx, `
 		UPDATE context_project_sync_map
 		   SET base_hash = CASE WHEN base_hash IN ($6, $2) THEN $2 ELSE $7 END,
-		       synced_at = CASE WHEN $4 THEN $5::timestamptz ELSE '-infinity'::timestamptz END,
+		       synced_at = CASE WHEN synced_at = 'infinity'::timestamptz THEN 'infinity'::timestamptz
+		                        WHEN $4 THEN $5::timestamptz ELSE '-infinity'::timestamptz END,
 		       metadata = CASE WHEN `+reverted+`
-		                       THEN (metadata || $3::jsonb) || jsonb_build_object('forge_seen', jsonb_build_object(
+		                       THEN `+written+` || jsonb_build_object('forge_seen', jsonb_build_object(
 		                              'fields', metadata->'base_fields', 'hash', base_hash, 'at', `+utcJSON(`forge_updated_at`)+`))
-		                       WHEN base_hash IN ($6, $2) AND `+seenYounger+` THEN metadata || $3::jsonb
-		                       WHEN base_hash IN ($6, $2) THEN (metadata || $3::jsonb) - 'forge_seen'
+		                       WHEN base_hash IN ($6, $2) AND `+seenYounger+` THEN `+written+`
+		                       WHEN base_hash IN ($6, $2) THEN `+written+` - 'forge_seen'
 		                       WHEN `+seenYounger+` THEN metadata - 'base_fields'
 		                       WHEN `+baseYounger+`
 		                       THEN (metadata - 'base_fields') || jsonb_build_object('forge_seen', jsonb_build_object(
@@ -576,7 +590,8 @@ const (
 	// instance whose wire write of the entity may be on its way now.
 	PushSkipInFlight PushSkip = "in flight"
 	// PushSkipOvertaken: the mapping's base moved since the push listed the
-	// entity — another instance wrote it since, or a pull moved it.
+	// entity — another instance wrote it since, or a pull moved it or found its
+	// body to be cut.
 	PushSkipOvertaken PushSkip = "overtaken"
 	// PushSkipFlagged: the mapping was flagged since the listing (a pull saw
 	// both sides move).
@@ -606,7 +621,8 @@ const (
 // on the block id — without waiting, and answers why the section may not
 // write (skip, "" when it may): the lock was held by another session, or the
 // mapping row is no longer the candidate the push's listing read — at
-// listedBase, the base the listing saw, and not conflict-flagged (issue
+// listedBase, the base the listing saw, its body cut only where the listing
+// knew it (listedCut: no hash carries it), and not conflict-flagged (issue
 // #491). locked reports that this call holds the lock now; the caller gives
 // it back with UnlockPushEntity on the same connection, whatever skip says.
 //
@@ -632,7 +648,7 @@ const (
 // another one's wire call, however long that one hangs. err with locked =
 // false means the lock statement's outcome is unknown; the caller closes the
 // connection, so a lock it may hold ends with the session.
-func TryLockPushEntity(ctx context.Context, conn *pgxpool.Conn, blockID, listedBase string) (locked bool, skip PushSkip, err error) {
+func TryLockPushEntity(ctx context.Context, conn *pgxpool.Conn, blockID, listedBase string, listedCut bool) (locked bool, skip PushSkip, err error) {
 	if err := conn.QueryRow(ctx, pushLockSQL, blockID).Scan(&locked); err != nil {
 		return false, "", fmt.Errorf("store: push lock: %w", err)
 	}
@@ -640,15 +656,15 @@ func TryLockPushEntity(ctx context.Context, conn *pgxpool.Conn, blockID, listedB
 		return false, PushSkipInFlight, nil
 	}
 	var base string
-	var conflict, gated bool
+	var conflict, gated, cut bool
 	err = conn.QueryRow(ctx,
-		`SELECT base_hash, conflict, synced_at = 'infinity'::timestamptz FROM context_project_sync_map WHERE block_id = $1::uuid`, blockID).Scan(&base, &conflict, &gated)
+		`SELECT base_hash, conflict, COALESCE((metadata->'base_fields'->>'body_cut')::boolean, false), synced_at = 'infinity'::timestamptz FROM context_project_sync_map WHERE block_id = $1::uuid`, blockID).Scan(&base, &conflict, &cut, &gated)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return true, PushSkipGone, nil
 	case err != nil:
 		return true, "", fmt.Errorf("store: push lock: read base: %w", err)
-	case base != listedBase:
+	case base != listedBase || cut && !listedCut:
 		return true, PushSkipOvertaken, nil
 	case conflict:
 		return true, PushSkipFlagged, nil

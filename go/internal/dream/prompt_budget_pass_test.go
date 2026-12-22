@@ -239,7 +239,7 @@ func TestGuardVerdictBudgetCutsCFirst(t *testing.T) {
 	n.Content = budgetText(budgetKinds["quote"], 1500) // 9 000 runes rendered
 	c := budgetVerdictBlock("c", budgetKinds["quote"], 1)
 	for _, nFirst := range []bool{true, false} {
-		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce)
+		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false)
 		if user == "" || !nWhole {
 			t.Fatalf("n first %v: prompt %d runes, N whole %v; want a prompt with N whole", nFirst, budgetRunes(user), nWhole)
 		}
@@ -264,7 +264,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 	n.Content = budgetText(budgetKinds["quote"], 5000)
 	var users []string
 	for _, nFirst := range []bool{true, false} {
-		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce)
+		system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false)
 		if user == "" || nWhole {
 			t.Fatalf("n first %v: prompt %d runes, N whole %v; want a prompt with N cut", nFirst, budgetRunes(user), nWhole)
 		}
@@ -276,7 +276,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 		}
 		users = append(users, user)
 		a := verdictAnswer{d: llm.Decision{Best: "A", Probs: map[string]float64{"A": 1}}, thought: true, logprobs: true, nWhole: nWhole}
-		if eligible(a, n) {
+		if eligible(a) {
 			t.Errorf("n first %v: an answer on a budget-cut N is eligible to archive", nFirst)
 		}
 	}
@@ -291,7 +291,7 @@ func TestGuardVerdictBudgetCutsNOnlyWhenCHasNoRoom(t *testing.T) {
 func TestGuardVerdictNoRoomHasNoPrompt(t *testing.T) {
 	n, c := budgetVerdictBlock("n", budgetKinds["openers"], budgetTitleCap), budgetVerdictBlock("c", budgetKinds["openers"], budgetTitleCap)
 	c.Tags = []string{budgetText(budgetKinds["openers"], 20000)}
-	if _, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
+	if _, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, false); user != "" || !errors.Is(rep.Err, promptguard.ErrRuleOverBudget) {
 		t.Errorf("reference lines over the ceiling: prompt of %d runes, err %v; want none", budgetRunes(user), rep.Err)
 	}
 }
@@ -342,7 +342,7 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 	}
 	fixedOf := func(tagRunes int) int {
 		n, c := pair("a", "b", tagRunes)
-		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce)
+		system, user, _, _ := guardVerdictPrompt(n, c, true, budgetNonce, false)
 		return budgetRunes(system, user) - budgetRunes(verdictItem("neu", n, budgetNonce).Render("a")) -
 			budgetRunes(verdictItem("kandidat", c, budgetNonce).Render("b"))
 	}
@@ -362,7 +362,7 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 				t.Fatalf("%s: a tag of %d runes leaves a room of %d, want %d", tc.name, tagRunes, promptguard.BudgetGuardVerdict-fixedOf(tagRunes), room)
 			}
 			n, c := pair(tc.n, tc.c, tagRunes)
-			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce)
+			system, user, _, rep := guardVerdictPrompt(n, c, true, budgetNonce, false)
 			if room < need {
 				if user != "" {
 					t.Errorf("%s, room %d below the shortest cuts' %d: a prompt of %d runes", tc.name, room, need, budgetRunes(system, user))

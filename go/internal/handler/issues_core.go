@@ -101,9 +101,29 @@ func issueCreateCore(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set
 	}
 	f.Scope = env.Scope
 	f.Status = status
-	return issueTx(ctx, pool, func(tx pgx.Tx) (*store.Block, error) {
+	return datedIssue(ctx, pool, true, func(tx pgx.Tx) (*store.Block, error) {
 		return store.InsertIssueBlock(ctx, tx, f, env.WritableScopes)
 	})
+}
+
+// datedIssue is issueTx for a write that may store a content (content says
+// whether this one does): after the commit it runs the temporal afterwork every
+// other content write runs (issue #451). Before, an issue or a comment got its
+// date rows from the first start of ctxd after it was written, and one whose
+// body was edited kept those of the body before. The block is committed: a
+// client that leaves no longer ends the afterwork (issue #453), and its failure
+// is not the write's.
+func datedIssue(ctx context.Context, pool *pgxpool.Pool, content bool, fn func(tx pgx.Tx) (*store.Block, error)) (*store.Block, error) {
+	b, err := issueTx(ctx, pool, fn)
+	if err != nil || !content {
+		return b, err
+	}
+	fctx, cancel := followUpContext(ctx)
+	defer cancel()
+	if _, err := store.RefreshBlockTemporal(fctx, pool, b); err != nil {
+		logRequestError(fctx, "issue: temporal refresh failed", "error", err, "block_id", b.ID, "request_id", RequestIDFromContext(ctx))
+	}
+	return b, nil
 }
 
 // issueUpdateCore applies a by-id field/state change. The transition itself is
@@ -118,7 +138,7 @@ func issueUpdateCore(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set
 	if set == nil {
 		return nil, errIssueRegistryUnavailable
 	}
-	return issueTx(ctx, pool, func(tx pgx.Tx) (*store.Block, error) {
+	return datedIssue(ctx, pool, u.Content != nil, func(tx pgx.Tx) (*store.Block, error) {
 		return store.UpdateIssueBlock(ctx, tx, blockID, u, set, env.WritableScopes)
 	})
 }
@@ -131,7 +151,7 @@ func issueUpdateCore(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set
 // the same transaction, so env.Scope is deliberately unused on this path.
 func issueCommentCore(ctx context.Context, pool *pgxpool.Pool,
 	env issueWriteEnv, parentID string, f store.CommentFields) (*store.Block, error) {
-	return issueTx(ctx, pool, func(tx pgx.Tx) (*store.Block, error) {
+	return datedIssue(ctx, pool, true, func(tx pgx.Tx) (*store.Block, error) {
 		return store.InsertCommentBlock(ctx, tx, parentID, f, env.WritableScopes)
 	})
 }

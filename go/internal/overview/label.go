@@ -104,7 +104,11 @@ func sqlStage(expr string) string {
 // sensitivity audit the tag rung fires rarely and most topics are named by
 // their categories. That is the conservative direction and it is visible —
 // not a silent degradation.
-var fallbackTagStage = `(SELECT string_agg(x.tg, ' · ' ORDER BY x.cnt DESC, x.tg)
+//
+// Tags of the same count follow each other by their bytes, here and in the
+// category stage: which three make the label, and in which order, must not
+// depend on the locale of the cluster (#525).
+var fallbackTagStage = `(SELECT string_agg(x.tg, ' · ' ORDER BY x.cnt DESC, x.tg COLLATE "C")
                  FROM (SELECT ` + sqlNorm("tg.tg") + ` AS tg, count(*) AS cnt
                          FROM unnest(n.core_blocks) AS cb
                          JOIN context_blocks b ON b.id = cb AND b.scope = n.scope
@@ -112,16 +116,16 @@ var fallbackTagStage = `(SELECT string_agg(x.tg, ' · ' ORDER BY x.cnt DESC, x.t
                          CROSS JOIN LATERAL unnest(b.tags) AS tg(tg)
                         WHERE ` + sqlNorm("tg.tg") + ` <> ''
                         GROUP BY 1
-                        ORDER BY count(*) DESC, 1
+                        ORDER BY count(*) DESC, ` + sqlNorm("tg.tg") + ` COLLATE "C"
                         LIMIT 3) x)`
 
 // fallbackCategoryStage reads the already-aggregated category_counts of the
 // node row — no second pass over context_blocks.
-var fallbackCategoryStage = `(SELECT string_agg(y.cat, ' · ' ORDER BY y.cnt DESC, y.cat)
+var fallbackCategoryStage = `(SELECT string_agg(y.cat, ' · ' ORDER BY y.cnt DESC, y.cat COLLATE "C")
                  FROM (SELECT ` + sqlNorm("key") + ` AS cat, (value)::int AS cnt
                          FROM jsonb_each(n.category_counts)
                         WHERE ` + sqlNorm("key") + ` <> ''
-                        ORDER BY (value)::int DESC, 1
+                        ORDER BY (value)::int DESC, ` + sqlNorm("key") + ` COLLATE "C"
                         LIMIT 3) y)`
 
 // fallbackTitleStage is today's map text — and repr_title was already on the

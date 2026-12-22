@@ -1,5 +1,5 @@
-// ctx blocks — block corpus maintenance: sensitivity LLM audit (G41) and the
-// deterministic credentials pattern re-audit (G40).
+// ctx blocks — block corpus maintenance: sensitivity LLM audit (G41), the
+// deterministic credentials pattern re-audit (G40) and the date pass (#451).
 //
 //	ctx blocks audit                  # = status
 //	ctx blocks audit status           # progress: pending, by-source, run state
@@ -8,6 +8,9 @@
 //	ctx blocks classify               # = status
 //	ctx blocks classify dry-run       # full pattern scan, NO writes (FP gate)
 //	ctx blocks classify start [--limit N] # live run (raises hits to credentials)
+//	ctx blocks dates                  # = status
+//	ctx blocks dates dry-run          # which blocks hold other dates than their content yields
+//	ctx blocks dates start [--limit N]# live run (writes those dates)
 //
 // All subcommands need an ADMIN key (corpus-wide mutation + topology
 // disclosure). Envelope discipline: success:false reaches stderr with exit 1.
@@ -107,7 +110,119 @@ func blocksCmd(getClient func() (*Client, error)) *cobra.Command {
 
 	cmd.AddCommand(auditCmd)
 	cmd.AddCommand(classifyCmd(getClient))
+	cmd.AddCommand(datesCmd(getClient))
 	return cmd
+}
+
+// datesStatusView mirrors the server's blocks-dates-status wire shape.
+type datesStatusView struct {
+	Run struct {
+		Running   bool   `json:"running"`
+		DryRun    bool   `json:"dry_run"`
+		StartedAt string `json:"started_at"`
+		Scanned   int    `json:"scanned"`
+		Stale     int    `json:"stale"`
+		StaleRows int    `json:"stale_rows"`
+		Written   int    `json:"written"`
+		Changed   int    `json:"changed"`
+		Failed    int    `json:"failed"`
+		Aborted   bool   `json:"aborted"`
+		LastError string `json:"last_error"`
+		Samples   []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			Rows  bool   `json:"rows"`
+		} `json:"samples"`
+	} `json:"run"`
+}
+
+// datesCmd builds `ctx blocks dates` (#451), the date pass: dry-run counts and
+// names the blocks that hold other dates than their content yields, start
+// writes them.
+func datesCmd(getClient func() (*Client, error)) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "dates",
+		Short: "Date pass: give blocks the dates their content yields now (#451)",
+		Long: "Compares the dates every live block holds with the ones its content yields\n" +
+			"under this server's rules, and writes those that differ. A write leaves a block\n" +
+			"with its dates, so this is for the time after an update that changed the rules\n" +
+			"or a writer. Run dry-run first; a block whose date rows are written again is\n" +
+			"due for the dream's temporal review, one LLM call each.",
+		Example: `  ctx blocks dates                # status
+  ctx blocks dates dry-run        # count and name them, NO writes
+  ctx blocks dates start          # write them
+  ctx blocks dates start --limit 100`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runBlocksDatesStatus(getClient, nil)
+		},
+	}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "Show the current or last date pass",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runBlocksDatesStatus(getClient, nil)
+		},
+	})
+	for _, leg := range []struct {
+		use, short string
+		dryRun     bool
+	}{
+		{"dry-run", "Count and name the blocks whose dates differ, WITHOUT writing", true},
+		{"start", "Live run: write the dates of the blocks whose dates differ", false},
+	} {
+		var limit int
+		c := &cobra.Command{
+			Use:   leg.use,
+			Short: leg.short,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return runBlocksDatesStart(getClient, blocksStartData(leg.dryRun, limit))
+			},
+		}
+		c.Flags().IntVar(&limit, "limit", 0, "stop after N blocks read (0 = all)")
+		cmd.AddCommand(c)
+	}
+	return cmd
+}
+
+func printDatesStatus(resp json.RawMessage) error {
+	return renderOrJSON(resp, func(resp []byte) error {
+		var v datesStatusView
+		if err := json.Unmarshal(resp, &v); err != nil {
+			PrintJSON(resp)
+			return err
+		}
+		state := "idle"
+		switch {
+		case v.Run.Running:
+			state = "running"
+		case v.Run.Aborted:
+			state = "ABORTED: " + v.Run.LastError
+		case v.Run.StartedAt != "":
+			state = "finished"
+		}
+		if v.Run.DryRun {
+			state += " (dry-run)"
+		}
+		fmt.Printf("run: %s\n", state)
+		if v.Run.StartedAt == "" {
+			return nil
+		}
+		fmt.Printf("scanned: %d   other dates: %d (date rows: %d)   written: %d   changed meanwhile: %d   failed: %d\n",
+			v.Run.Scanned, v.Run.Stale, v.Run.StaleRows, v.Run.Written, v.Run.Changed, v.Run.Failed)
+		if len(v.Run.Samples) > 0 {
+			w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+			_, _ = fmt.Fprintln(w, "DIFFERS\tTITLE\tID")
+			for _, s := range v.Run.Samples {
+				what := "content_times"
+				if s.Rows {
+					what = "date rows"
+				}
+				_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", what, truncate(s.Title, 48), s.ID)
+			}
+			_ = w.Flush()
+		}
+		return nil
+	})
 }
 
 // classifyStatusView mirrors the server's blocks-classify-status wire shape.
@@ -281,7 +396,7 @@ func printClassifyStatus(resp json.RawMessage) error {
 // blocksRun binds one blocks-* manage action to the renderer of its family:
 // start and status answer through one envelope per family (server side:
 // design 03 §4.5), so the action name and the printer are the whole difference
-// between the four legs. data is nil for a status leg and the start payload
+// between the legs. data is nil for a status leg and the start payload
 // for a start leg.
 func blocksRun(action string, print func(json.RawMessage) error) func(func() (*Client, error), json.RawMessage) error {
 	return func(getClient func() (*Client, error), data json.RawMessage) error {
@@ -299,12 +414,14 @@ func blocksStartData(dryRun bool, limit int) json.RawMessage {
 	return data
 }
 
-// The four CLI legs, one per blocks-* manage action.
+// The CLI legs, one per blocks-* manage action.
 var (
 	runBlocksAuditStatus    = blocksRun("blocks-audit-status", printAuditStatus)
 	runBlocksAuditStart     = blocksRun("blocks-audit-start", printAuditStatus)
 	runBlocksClassifyStatus = blocksRun("blocks-classify-status", printClassifyStatus)
 	runBlocksClassifyStart  = blocksRun("blocks-classify-start", printClassifyStatus)
+	runBlocksDatesStatus    = blocksRun("blocks-dates-status", printDatesStatus)
+	runBlocksDatesStart     = blocksRun("blocks-dates-start", printDatesStatus)
 )
 
 func blocksManageCall(getClient func() (*Client, error), action string, data json.RawMessage) (json.RawMessage, error) {
