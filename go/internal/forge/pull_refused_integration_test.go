@@ -662,6 +662,31 @@ func TestAnOlderFetchLeavesTheGateOfARefusal(t *testing.T) {
 	}
 }
 
+// Nor does it end the flag of a mapping whose block is back at the base.
+func TestAnOlderFetchLeavesTheFlagOfARefusal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	e := i491Setup(t, "off", "", fakeIssue{Title: "Crane", Body: "b"})
+	e.edit(t, store.IssueUpdate{Content: str("a local text")})
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "another version" })
+	if r := e.pullOn(t, e.pool); r.Conflicts != 1 {
+		t.Fatalf("the pull: %+v", r)
+	}
+	e.edit(t, store.IssueUpdate{Content: str("b")})
+	older := e.fetch(t)
+	defer e.refuse(t, "refuse-me")()
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "refuse-me" })
+	e.pullOn(t, e.pool)
+	if _, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, older); err != nil {
+		t.Fatal(err)
+	}
+	e.edit(t, store.IssueUpdate{Content: str("a local text")})
+	if r := e.pushOn(t, e.pool); r.Pushed != 0 || e.gh.issue(t, 5).Body != "refuse-me" {
+		t.Errorf("the push: %+v, the forge holds %q", r, e.gh.issue(t, 5).Body)
+	}
+}
+
 // Whether the forge moved past the base is asked of the row as it is when the
 // version is refused: another instance can have moved it since the page was read.
 func TestARefusalIsHeldAgainstTheBaseAsItIs(t *testing.T) {

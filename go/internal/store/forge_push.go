@@ -430,17 +430,17 @@ func AdvancePushBase(ctx context.Context, tx pgx.Tx, blockID, listedBase, ctxHas
 	// in the window raises the stamp too, over other content, and keeps it
 	// in forge_seen — that is a divergence, not a revert. So is the version a
 	// pull could not take in, which raises the stamp behind the gate
-	// (GateSyncMap). A row without a
-	// forge stamp (a stamp reset, a mapping from before stamps were kept)
-	// holds no observation: the comparison is false, not NULL — a NULL here
-	// made conflict NULL and the advance failed (23502) after the PATCH.
+	// (GateSyncMap). A row without a forge stamp (a stamp reset, a mapping from
+	// before stamps were kept) holds no observation: the comparison is false,
+	// not NULL — a NULL here made conflict NULL and the advance failed (23502)
+	// after the PATCH.
 	// The SET expressions read the row as it was; RETURNING reads the row
 	// as written unless a column is old-qualified, and there base_hash is
 	// the sent version already — so the RETURNING copy reads old.
 	revertedOf := func(row string) string {
 		return `($9 AND ` + row + `base_hash = $6 AND ` + row + `base_hash <> $2 AND COALESCE(` + row + `forge_updated_at > $8::timestamptz, false)
 		AND COALESCE(` + row + `metadata->'forge_seen'->>'hash', ` + row + `base_hash) = ` + row + `base_hash
-		AND ` + row + `synced_at <> 'infinity'::timestamptz)`
+		AND NOT ` + row + `synced_at = 'infinity'::timestamptz)`
 	}
 	reverted := revertedOf("")
 	const written = `(metadata || CASE WHEN metadata->'base_fields' ? 'body_cut' AND metadata->'base_fields'->'body' = $3::jsonb->'base_fields'->'body'

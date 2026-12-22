@@ -281,14 +281,17 @@ func LockForgeEntity(ctx context.Context, tx pgx.Tx, projectID, kind string, for
 // nobody could read) and stamp at that a pull saw and could not take in: the push
 // leaves it alone until a pull decided over its entity, which opens the gate
 // whatever it decides. The stamp is recorded, so a fetch from before that version
-// is an older one and decides nothing. A mapping whose base is that version is
-// left as it is, and so is a flagged one, which the push leaves alone already.
+// is an older one and decides nothing. A flagged mapping takes the stamp alone:
+// the push leaves it be already, and the version its flag recorded is not the
+// forge's any more. One whose base is that version is left as it is.
 func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID, forgeH string, at *time.Time) error {
-	if _, err := db.Exec(ctx, `
-		UPDATE context_project_sync_map
-		   SET synced_at = 'infinity'::timestamptz, forge_updated_at = GREATEST(forge_updated_at, $3::timestamptz)
-		 WHERE block_id = $1::uuid AND NOT conflict AND base_hash <> $2`, blockID, forgeH, at); err != nil {
-		return fmt.Errorf("store: gate sync map: %w", err)
+	for _, set := range []string{
+		`synced_at = 'infinity'::timestamptz, forge_updated_at = GREATEST(forge_updated_at, $3::timestamptz) WHERE NOT conflict`,
+		`forge_updated_at = GREATEST(forge_updated_at, $3::timestamptz) WHERE conflict`,
+	} {
+		if _, err := db.Exec(ctx, `UPDATE context_project_sync_map SET `+set+` AND block_id = $1::uuid AND base_hash <> $2`, blockID, forgeH, at); err != nil {
+			return fmt.Errorf("store: gate sync map: %w", err)
+		}
 	}
 	return nil
 }

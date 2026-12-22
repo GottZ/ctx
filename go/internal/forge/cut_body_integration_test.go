@@ -730,6 +730,38 @@ func TestCutBodyNoteOutlivesAnOlderFetch(t *testing.T) {
 	})
 }
 
+// A newer version that is the kept text and no more takes it back.
+func TestCutBodyNoteGoesWithANewerWholeBody(t *testing.T) {
+	whole, grown := growing(store.MaxForgeBodyBytes)
+	eachCutEntity(t, "cbg", grown, func(t *testing.T, e cutEntity) {
+		e.remoteEdit(t, whole)
+		e.pullAll(t)
+		e.write(t, store.UpdateBlockData{Content: str("a local text")})
+		if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.onForge(t) != "a local text" {
+			t.Errorf("the push: %+v, the forge holds %d bytes", r, len(e.onForge(t)))
+		}
+	})
+}
+
+// Nor does it with another title of that second, which the pull writes.
+func TestCutBodyNoteOutlivesAnOlderFetchWithATitle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	whole, grown := growing(store.MaxForgeBodyBytes)
+	e := cutEntity{i491Env: i491Setup(t, "cbh", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Title = "Ibis" })
+	older := e.fetch(t)
+	e.gh.editInSecond(t, 5, func(f *fakeIssue) { f.Title, f.Body = "Crane", grown })
+	e.pullAll(t)
+	if _, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, older); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := e.block(t); b.Title != "#5 Ibis" || b.Metadata["truncated"] != true || e.baseNote(t) != "true" {
+		t.Errorf("after the older fetch: %q, truncated %v, body_cut %q of the base", b.Title, b.Metadata["truncated"], e.baseNote(t))
+	}
+}
+
 // Nor does it where a flag goes with it: the block holds the text again both sides
 // had, and the fetch is from the same second as the longer one.
 func TestCutBodyNoteOutlivesAnOlderFetchUnderAFlag(t *testing.T) {
