@@ -30,7 +30,32 @@ import (
 // trustworthy. Expected, self-describing schema conditions (a pre-108
 // database missing the checksum column, a version gap, a failed GUC probe)
 // are never Go errors — they become Drift entries with Status=drift.
+//
+// The catalog and the migration that says which rollback anchor to expect
+// (anchor.go) are read by several statements. When a confirm, a rollback or a
+// cleanup committed between them, on this instance or another, the check
+// starts again: its report would miss an anchor that stands, or not know one,
+// and a statement that met an object the step dropped can have failed. Each
+// repetition takes another such step of an operator.
 func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
+	before, err := readConfirmedMigration(ctx, pool)
+	for err == nil {
+		report, checkErr := checkAgainst(ctx, pool, before)
+		after, readErr := readConfirmedMigration(ctx, pool)
+		if checkErr != nil && readErr != nil {
+			return report, checkErr
+		}
+		if readErr == nil && after.same(before) {
+			return report, checkErr
+		}
+		before, err = after, readErr
+	}
+	return Report{Status: StatusUnchecked, CheckedAt: time.Now().UTC(), ManifestMax: Embedded().GeneratedAgainst.MigrationMax,
+		Mode: DefaultMode, ModeSource: DefaultModeSource}, fmt.Errorf("confirmed embed migration: %w", err)
+}
+
+// checkAgainst is one check, with the rollback anchor of confirmed expected.
+func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedMigration) (Report, error) {
 	m := Embedded()
 
 	report := Report{
@@ -70,6 +95,10 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 	drifts, excluded := diffDetailed(m, live)
 	report.ExcludedSnapshotTables = excluded
 
+	// The objects a confirmed re-embed migration keeps for its rollback are
+	// expected until its cleanup (issue #693).
+	drifts, anchor := foldRollbackAnchor(m, live, confirmed, drifts)
+
 	miDrifts, liveMax, err := checkMigrationIntegrity(ctx, pool)
 	if err != nil {
 		report.Status = StatusUnchecked
@@ -87,6 +116,7 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 
 	sortDrifts(drifts)
 	report.Drifts = drifts
+	report.RollbackAnchor = anchor
 
 	if len(drifts) == 0 {
 		report.Status = StatusOK

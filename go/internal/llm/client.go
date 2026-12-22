@@ -69,6 +69,15 @@ type Options struct {
 	// truncates the JSON (prod: BRADES block, 9× completion_tokens=1200,
 	// "keywords too few (1)"). JSON-tagged off: never a wire field.
 	CapLocked bool `json:"-"`
+	// OutputCeiling > 0 is the most output tokens the request may state after
+	// every body overlay: a row's extra_body, which replaces NumPredict on the
+	// wire, is held to it (clampOutputCap). The web chat sets it to what the
+	// turn's budget has left (chat.Engine.outputCeiling); NumPredict, the
+	// caller's own limit, stays at or below it. The anthropic wire adds its
+	// thinking reserve to it as to NumPredict. chatOpenAI and chatOllama do
+	// not read it: no caller there has a budget over several calls.
+	// JSON-tagged off: never an Ollama option.
+	OutputCeiling int `json:"-"`
 	// Extra carries model_map params that have no dedicated Options field
 	// (e.g. chat_template_kwargs.enable_thinking for vLLM/LiteLLM-served
 	// models) to the OpenAI wire path. JSON-tagged off on purpose: Ollama's
@@ -187,6 +196,12 @@ type ChatResponse struct {
 	// A caller that derives something from the text it sent reads back here
 	// which text that was.
 	PromptVariant string
+	// OutputCap is the output cap the answering attempt was sent (outputCap,
+	// set by ChatChainVia): the caller's NumPredict after NumPredictScale and
+	// the row's params and extra_body. 0: the request states none as a
+	// positive number. A provider that names no stop reason cut an answer
+	// whose EvalCount reaches it.
+	OutputCap int
 }
 
 

@@ -266,6 +266,15 @@ func anthropicMaxTokens(opts Options, effort string) int {
 	return min(n+reserve, anthropicMaxOutputTokens)
 }
 
+// anthropicOutputCeiling is Options.OutputCeiling on this wire: the
+// max_tokens a call with that many visible tokens left would send. 0: none.
+func anthropicOutputCeiling(opts Options, effort string) int {
+	if opts.OutputCeiling <= 0 {
+		return 0
+	}
+	return anthropicMaxTokens(Options{NumPredict: opts.OutputCeiling}, effort)
+}
+
 // outputLimitWithoutText reports the thinking-ate-the-budget case: the
 // answer ended at the output limit (finish "length": max_tokens or the
 // context window) with no text and no tool call. ExactMaxTokens callers
@@ -323,7 +332,8 @@ func anthropicSystem(systemPrompt string) []anthropicTextBlock {
 // buildAnthropicBody marshals the request and merges the two extra carriers
 // — Options.Extra (model_map params) first, b.ExtraBody last, so a backend
 // row's extra_body keeps the final word exactly as on the openai wire
-// (applyOpenAIBodyExtras). The effort key is consumed by
+// (applyOpenAIBodyExtras) — a pinned max_tokens only up to
+// anthropicOutputCeiling. The effort key is consumed by
 // resolveAnthropicEffort and never merged top-level (it is not a Messages
 // API field). Everything else merges verbatim: that is the operator's
 // escape hatch for fields this wire does not model (thinking.display,
@@ -365,6 +375,9 @@ func buildAnthropicBody(req anthropicRequest, opts Options, b *backends.Backend)
 	if outputConfig != nil {
 		outputConfig[anthropicEffortKey] = req.OutputConfig.Effort
 		extra[anthropicOutputConfigKey] = outputConfig
+	}
+	if _, pinned := extra["max_tokens"]; pinned {
+		clampOutputCap(extra, anthropicOutputCeiling(opts, req.OutputConfig.Effort))
 	}
 	return mergeJSONFields(body, extra)
 }
@@ -506,7 +519,7 @@ func chatAnthropic(ctx context.Context, b backends.Backend, systemPrompt, userPr
 	}
 	finish := mapAnthropicStopReason(result.StopReason)
 	if outputLimitWithoutText(opts, finish, text.String(), 0) {
-		return nil, errOutputLimitNoText(req.MaxTokens, effort, result.Usage.OutputTokens)
+		return nil, errOutputLimitNoText(outputCap(opts, &b), effort, result.Usage.OutputTokens)
 	}
 	prompt, output, cacheRead, cacheCreate := anthropicUsageTotals(result.Usage)
 	return &ChatResponse{
