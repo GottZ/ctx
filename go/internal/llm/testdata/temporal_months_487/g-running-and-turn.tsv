@@ -1,0 +1,24 @@
+# Holdout of the bare month (issue #487), g-running-and-turn: the running month, the first and the last day of a month, the turn of the year; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+g-001	2026-12-22	F	Was war im Dezember?	W:2026-12-01..2026-12-31	NIL
+g-002	2026-12-22	F	Was ist im Dezember noch geplant?	W:2026-12-01..2026-12-31	NIL
+g-003	2026-12-22	F	Was haben wir im Dezember released?	W:2026-12-01..2026-12-31	NIL
+g-004	2026-12-22	F	What did we ship in December?	W:2026-12-01..2026-12-31	NIL
+g-005	2026-11-22	F	Was haben wir im November gemacht?	W:2026-11-01..2026-11-30	NIL
+g-006	2026-11-22	F	Was kommt im November noch?	W:2026-11-01..2026-11-30	NIL
+g-007	2027-01-01	F	Was war im Januar?	W:2026-01-01..2026-01-31	NIL
+g-008	2027-01-01	F	Was ist im Januar geplant?	W:2027-01-01..2027-01-31	NIL
+g-009	2027-01-01	F	Was haben wir im Dezember gemacht?	W:2026-12-01..2026-12-31	NIL
+g-010	2026-12-31	F	Was passierte im Dezember?	W:2026-12-01..2026-12-31	NIL
+g-011	2026-12-31	F	Was machen wir im Januar?	W:2027-01-01..2027-01-31	NIL
+g-012	2026-12-31	F	What is due in December?	W:2026-12-01..2026-12-31	NIL
+g-013	2026-12-01	F	Was war im Dezember los?	W:2025-12-01..2025-12-31	NIL
+g-014	2026-12-01	F	Was steht im Dezember an?	W:2026-12-01..2026-12-31	NIL
+g-015	2026-12-01	F	What broke in November?	W:2026-11-01..2026-11-30	NIL
+g-016	2026-03-20	F	Was war im März?	W:2026-03-01..2026-03-31	NIL
+g-017	2026-03-20	F	reviews im März	W:2026-03-01..2026-03-31	NIL
+g-018	2026-03-20	F	Was haben wir im April gemacht?	W:2025-04-01..2025-04-30	NIL
+g-019	2026-05-05	F	was geschah im Mai	W:2026-05-01..2026-05-31	NIL
+g-020	2027-01-01	F	reviews im Februar	W:2026-02-01..2026-02-28	NIL
+g-021	2026-03-20	F	What happened in February?	W:2026-02-01..2026-02-28	NIL

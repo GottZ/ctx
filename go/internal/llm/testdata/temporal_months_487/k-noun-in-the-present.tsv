@@ -1,0 +1,20 @@
+# Holdout of the bare month (issue #487), k-noun-in-the-present: a month behind a noun in the present; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+k-001	2026-11-22	G	Wo ist das Protokoll vom Meeting im März?	NONE | W:2026-03-01..2026-03-31	NIL
+k-002	2026-11-22	G	Is the outage in March documented?	NONE | W:2026-03-01..2026-03-31	NIL
+k-003	2026-11-22	G	What do we know about the incident in June?	NONE | W:2026-06-01..2026-06-30	NIL
+k-004	2026-11-22	G	Was wissen wir über den Ausfall im Juli?	NONE | W:2026-07-01..2026-07-31	NIL
+k-005	2026-11-22	G	Welcher Block dokumentiert den Umzug im April?	NONE | W:2026-04-01..2026-04-30	NIL
+k-006	2026-11-22	G	What does the report say about the crash in May?	NONE | W:2026-05-01..2026-05-31	NIL
+k-007	2026-11-22	G	Is there a postmortem for the outage in August?	NONE | W:2026-08-01..2026-08-31	NIL
+k-008	2026-11-22	G	Wird der im März gemeldete Fehler behoben?	NONE	NIL
+k-009	2026-11-22	G	Who owns the action items from the review in September?	NONE | W:2026-09-01..2026-09-30	NIL
+k-010	2026-11-22	G	Wie ist der Stand der Migration im Mai?	NONE	NIL
+k-011	2026-11-22	G	Will the outage in March be investigated?	NONE | W:2026-03-01..2026-03-31	NIL
+k-012	2026-11-22	G	Wo finde ich die Notizen zum Umbau im Oktober?	NONE | W:2026-10-01..2026-10-31	NIL
+k-013	2026-11-22	F	Wann ist das Audit im Mai?	W:2027-05-01..2027-05-31	NIL
+k-014	2026-11-22	F	When is the audit in May?	W:2027-05-01..2027-05-31	NIL
+k-015	2026-11-22	F	Can we expect the fix in February?	W:2027-02-01..2027-02-28	NIL
+k-016	2026-11-22	F	Wird das Upgrade im Januar eingespielt?	W:2027-01-01..2027-01-31	NIL
+k-017	2026-11-22	F	Wann kommt das Update im März?	W:2027-03-01..2027-03-31	NIL

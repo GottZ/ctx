@@ -1,0 +1,23 @@
+# Holdout of the bare month (issue #487), f-direction: "letzten", "nächsten", "last", "next", "this" before the month; written with its expectations and hashed before any rule changed (2026-12-22T17:54:02Z, sha256 of the list 62627e61f0885c99).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at 8d9bbe5c.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule.
+f-001	2026-11-22	F	Was war im letzten März?	W:2026-03-01..2026-03-31	NIL
+f-002	2026-12-22	F	Was war im letzten Dezember?	W:2025-12-01..2025-12-31	NIL
+f-003	2026-12-22	F	Was haben wir im vergangenen Dezember gemacht?	W:2025-12-01..2025-12-31	NIL
+f-004	2026-11-22	F	What did we do last March?	W:2026-03-01..2026-03-31	NIL
+f-005	2026-12-22	F	What did we ship last December?	W:2025-12-01..2025-12-31	NIL
+f-006	2026-11-22	F	Was haben wir letzten Mai entschieden?	W:2026-05-01..2026-05-31	NIL
+f-007	2026-11-22	F	Was ist im nächsten März geplant?	W:2027-03-01..2027-03-31	NIL
+f-008	2026-12-22	F	Was machen wir im nächsten Dezember?	W:2027-12-01..2027-12-31	NIL
+f-009	2026-11-22	F	What is due next April?	W:2027-04-01..2027-04-30	NIL
+f-010	2026-12-22	F	What happens next December?	W:2027-12-01..2027-12-31	NIL
+f-011	2026-11-22	F	Was steht im kommenden Februar an?	W:2027-02-01..2027-02-28	NIL
+f-012	2026-11-22	F	Releases im vergangenen August	W:2026-08-01..2026-08-31	NIL
+f-013	2026-12-22	F	Was war in diesem Dezember los?	W:2026-12-01..2026-12-31	NIL
+f-014	2026-11-22	F	Was haben wir diesen März gemacht?	W:2026-03-01..2026-03-31	NIL
+f-015	2026-11-22	F	What did we ship this June?	W:2026-06-01..2026-06-30	NIL
+f-016	2026-03-20	F	What are we doing this May?	W:2026-05-01..2026-05-31	NIL
+f-017	2026-11-22	F	reviews last April	W:2026-04-01..2026-04-30	NIL
+f-018	2026-11-22	G	Die letzten Mai-Zahlen fehlen, wo sind sie?	NONE	NIL
+f-019	2026-11-22	G	What comes next may surprise you	NONE	NIL
+f-020	2026-11-22	G	The last March release, what was in it?	NONE	NIL
