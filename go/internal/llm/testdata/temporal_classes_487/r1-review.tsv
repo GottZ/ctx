@@ -1,0 +1,307 @@
+# Holdout of issue #487, r1-review: the questions a fresh reviewer of the pull request wrote with their expectations before running them, everyday questions and counter-cases of every new rule; those with a single reading that names days or none (2026-12-22).
+# id, day, kind (F: wrong at ba090aaa, G: right there), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected as in the other files of this directory; two questions the reviewer called disputed (r1-113, r1-184) and the two days of r1-085, which are one window, carry both readings.
+r1-001	2026-11-22	F	The tests passed on Monday and the script records the metrics on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-17
+r1-002	2026-11-22	G	The deploy failed on Monday and the agent files the report on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-24
+r1-003	2026-11-22	G	The server crashed on Monday and the admin logs the hours on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-004	2026-11-22	F	The team met on Monday and the manager details the plan on Thursday?	D:2026-11-16;D:2026-11-26	D:2026-11-16;D:2026-11-19
+r1-005	2026-11-22	F	The disk died on Monday and the technician services the rack on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-17
+r1-006	2026-11-22	G	The build broke on Monday and the vendor checks again on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-24
+r1-007	2026-11-22	G	The build broke on Monday and the vendor reports back on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-24
+r1-008	2026-11-22	F	The contract ended on Monday and the supplier requests payment on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-009	2026-11-22	F	The disk died on Monday and the company orders hardware on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-010	2026-11-22	F	The build broke on Monday and the auditor reviews everything on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-011	2026-11-22	G	The build broke on Monday and the vendor comes on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-24
+r1-012	2026-11-22	F	The job ran on Monday and the release notes on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-24
+r1-013	2026-11-22	F	The job ran on Monday and the unit tests on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-24
+r1-014	2026-11-22	G	The import finished on Monday and the bot pages the team on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-24
+r1-015	2026-11-22	G	The draft was approved on Monday and the lawyer drafts contracts on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-016	2026-11-22	F	The office closed on Friday and the team tests on Monday?	D:2026-11-20;D:2026-11-23	D:2026-11-20;D:2026-11-16
+r1-017	2026-11-22	G	The service failed on Monday and our provider updates its firmware on Thursday?	D:2026-11-16;D:2026-11-26	D:2026-11-16;D:2026-11-26
+r1-018	2026-11-22	F	The migration ran on Monday and the team builds two images on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-17
+r1-019	2026-11-22	G	The migration ran on Monday and the customer tests with real data on Tuesday?	D:2026-11-16;D:2026-11-24	D:2026-11-16;D:2026-11-24
+r1-020	2026-11-22	G	The node crashed on Monday and the operator patches it on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-021	2026-11-22	F	Will the server we repaired on Monday be restarted on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-022	2026-11-22	G	Was the fix we shipped on Monday reverted on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-023	2026-11-22	G	Did the people we invited on Monday come on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-024	2026-11-22	F	Should the job you started yesterday be stopped on Friday?	D:2026-11-21;D:2026-11-27	D:2026-11-21;D:2026-11-20
+r1-025	2026-11-22	F	Can the report I wrote on Monday be published on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-026	2026-11-22	G	If we deployed on Monday, will it be up on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-027	2026-11-22	F	Is Friday the day we shipped the release?	D:2026-11-20	D:2026-11-27
+r1-028	2026-11-22	G	What did we do on Monday and what will we do on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-029	2026-11-22	G	Has the server we rebooted on Monday been stable on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-030	2026-11-22	G	Did the bug we found on Monday get fixed on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-031	2026-11-22	F	Is the release we planned on Monday still on for Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-032	2026-11-22	G	What did the customer we visited on Monday order on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-033	2026-11-22	F	Which of the servers we moved on Monday will be sold on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-034	2026-11-22	F	Did the host you said we should replace on Friday crash on Monday?	D:2026-11-27;D:2026-11-16	D:2026-11-27;D:2026-11-23
+r1-035	2026-11-22	G	Why was the job I started on Monday killed on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-17
+r1-036	2026-11-22	F	Will it be fixed and deployed and reviewed and merged on Monday?	D:2026-11-23	D:2026-11-16
+r1-037	2026-11-22	G	Was it fixed and deployed and merged on Monday?	D:2026-11-16	D:2026-11-16
+r1-038	2026-11-22	G	Has it been tested and signed and shipped on Monday?	D:2026-11-16	D:2026-11-16
+r1-039	2026-11-22	G	What was built, tested and deployed on Friday?	D:2026-11-20	D:2026-11-20
+r1-040	2026-11-22	F	Will it be tested on Monday, approved on Tuesday and shipped on Friday?	D:2026-11-23;D:2026-11-24;D:2026-11-27	D:2026-11-23;D:2026-11-17;D:2026-11-20
+r1-041	2026-11-22	G	It will be reviewed later, and they fixed and deployed and merged it on Monday?	D:2026-11-16	D:2026-11-16
+r1-042	2026-11-22	G	Is it fixed and who deployed it on Monday?	D:2026-11-16	D:2026-11-16
+r1-043	2026-11-22	F	The bug is known and caused and produced errors on Monday?	D:2026-11-16	D:2026-11-23
+r1-044	2026-11-22	G	The change is approved and we built and shipped and tagged it on Monday?	D:2026-11-16	D:2026-11-16
+r1-045	2026-11-22	F	Who is assigned and closed and archived tickets on Monday?	D:2026-11-16	D:2026-11-23
+r1-046	2026-11-22	G	The release is finished and broke and corrupted the index on Friday?	D:2026-11-20	D:2026-11-20
+r1-047	2026-11-22	G	What is planned and who wrote and reviewed and merged the change on Friday?	D:2026-11-20	D:2026-11-20
+r1-048	2026-11-22	F	Compare yesterday with next Saturday	D:2026-11-21;D:2026-11-28	D:2026-11-21
+r1-049	2026-11-22	F	Was haben wir gestern für nächsten Dienstag beschlossen?	D:2026-11-21;D:2026-11-24	D:2026-11-21;D:2026-11-17
+r1-050	2026-11-22	G	Was passiert morgen und nächsten Montag?	D:2026-11-23	D:2026-11-23
+r1-051	2026-11-22	F	What happens today and next Sunday?	D:2026-11-22;D:2026-11-29	D:2026-11-22
+r1-052	2026-11-22	F	Was war heute und letzten Sonntag?	D:2026-11-22;D:2026-11-15	D:2026-11-22
+r1-053	2026-11-22	F	What did we decide yesterday about next Monday's release?	D:2026-11-21;D:2026-11-23	D:2026-11-21
+r1-054	2026-11-22	G	What did I miss yesterday and last Tuesday?	D:2026-11-21;D:2026-11-17	D:2026-11-21;D:2026-11-17
+r1-055	2026-11-22	F	What did we plan on Monday for next Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-23;D:2026-11-27
+r1-056	2026-11-22	F	Was haben wir letzten Montag für Freitag geplant?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-057	2026-11-22	G	Ist morgen Montag?	D:2026-11-23	D:2026-11-23
+r1-058	2026-11-22	G	Was war gestern am Samstag los?	D:2026-11-21	D:2026-11-21
+r1-059	2026-11-22	G	Is tomorrow the last Monday of the month?	D:2026-11-23	D:2026-11-23
+r1-060	2026-11-22	G	Ist heute der letzte Sonntag im Monat?	D:2026-11-22	D:2026-11-22
+r1-061	2026-11-22	G	Was yesterday the last Saturday before the freeze?	D:2026-11-21	D:2026-11-21
+r1-062	2026-11-22	G	Is today the next Sunday on call?	D:2026-11-22	D:2026-11-22
+r1-063	2026-11-22	G	Heute ist der letzte Sonntag vor dem Release, was fehlt noch?	D:2026-11-22	D:2026-11-22
+r1-064	2026-11-22	G	Was war gestern, am letzten Samstag?	D:2026-11-21	D:2026-11-21
+r1-065	2026-11-22	G	Was steht morgen, am nächsten Montag, an?	D:2026-11-23	D:2026-11-23
+r1-066	2026-11-22	G	Wer kommt morgen und wer kam letzten Montag?	D:2026-11-23;D:2026-11-16	D:2026-11-23;D:2026-11-16
+r1-067	2026-11-22	F	Did we ship yesterday what was promised for next Wednesday?	D:2026-11-21;D:2026-11-25	D:2026-11-21;D:2026-11-18
+r1-068	2026-11-22	F	What happened the day before yesterday evening?	D:2026-11-20@19	D:2026-11-21@19
+r1-069	2026-11-22	G	Was war vorgestern Abend?	D:2026-11-20@19	D:2026-11-20@19
+r1-070	2026-11-22	F	What happens the day after tomorrow morning?	D:2026-11-24@8	D:2026-11-23
+r1-071	2026-11-22	F	What did we deploy the day before yesterday morning?	D:2026-11-20@8	D:2026-11-21@8
+r1-072	2026-11-22	F	Was steht morgen früh an?	D:2026-11-23@8	D:2026-11-23
+r1-073	2026-11-22	F	What's on tomorrow evening?	D:2026-11-23@19	D:2026-11-23
+r1-074	2026-11-22	F	Was war heute Morgen los?	D:2026-11-22@8	D:2026-11-22
+r1-075	2026-11-22	F	Was ist heute Abend geplant?	D:2026-11-22@19	D:2026-11-22
+r1-076	2026-11-22	G	What did we do the day before yesterday?	D:2026-11-20	D:2026-11-20
+r1-077	2026-11-22	F	What was fixed yesterday afternoon and what comes tomorrow morning?	D:2026-11-21@15;D:2026-11-23@8	D:2026-11-21@15;D:2026-11-23
+r1-078	2026-11-22	F	Guten Morgen! Was steht heute an und wer übernimmt?	D:2026-11-22	W:2026-11-22..2026-11-23
+r1-079	2026-11-22	F	Morgen-Report von heute und gestern	D:2026-11-22;D:2026-11-21	W:2026-11-21..2026-11-23
+r1-080	2026-11-22	F	Was machen wir heute und morgen?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-081	2026-11-22	F	Was steht Heute und Morgen an?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-082	2026-11-22	F	Treffen wir uns heute oder Morgen?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-083	2026-11-22	F	Was steht heute am Morgen und am Abend an?	D:2026-11-22	W:2026-11-22..2026-11-23
+r1-084	2026-11-22	F	Was steht heute und morgen früh an?	D:2026-11-22;D:2026-11-23@8	D:2026-11-22;D:2026-11-23
+r1-085	2026-11-22	G	What happened yesterday and the day before yesterday?	D:2026-11-21;D:2026-11-20 | W:2026-11-20..2026-11-21	D:2026-11-21;D:2026-11-20
+r1-086	2026-11-22	F	What did we do today, tomorrow and the day after tomorrow?	D:2026-11-22;D:2026-11-23;D:2026-11-24	W:2026-11-22..2026-11-23
+r1-087	2026-11-22	F	Termine heute/morgen und wer kommt?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-088	2026-11-22	F	What are today's and tomorrow's tasks?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-089	2026-11-22	F	HEUTE UND MORGEN: was steht an?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-090	2026-11-22	F	Was habe ich heute und jeden Morgen zu tun?	D:2026-11-22	W:2026-11-22..2026-11-23
+r1-091	2026-11-22	F	Was war vorgestern und gestern?	D:2026-11-20;D:2026-11-21	W:2026-11-20..2026-11-21
+r1-092	2026-11-22	F	Kannst du mir heute und übermorgen helfen?	D:2026-11-22;D:2026-11-24	W:2026-11-22..2026-11-24
+r1-093	2026-11-22	F	Was muss ich heute erledigen und was Morgen?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-094	2026-11-22	G	Heute Sonntag und Morgen Montag: wer hat Dienst?	D:2026-11-22;D:2026-11-23	D:2026-11-22;D:2026-11-23
+r1-095	2026-11-22	F	Was liegt heute und Morgen Abend an?	D:2026-11-22;D:2026-11-23@19	D:2026-11-22;D:2026-11-23
+r1-096	2026-11-22	F	What is due today&tomorrow?	D:2026-11-22;D:2026-11-23	NIL
+r1-097	2026-11-22	F	Gestern-Heute-Vergleich der Metriken	D:2026-11-21;D:2026-11-22	NIL
+r1-098	2026-11-22	F	Vergleiche den Stand von gestern und von heute	D:2026-11-21;D:2026-11-22	W:2026-11-21..2026-11-22
+r1-099	2026-11-22	G	Was ist heute, morgen und am Dienstag los?	D:2026-11-22;D:2026-11-23;D:2026-11-24	D:2026-11-22;D:2026-11-23;D:2026-11-24
+r1-100	2026-11-22	G	How was the evening?	D:2026-11-22@19	D:2026-11-22@19
+r1-101	2026-11-22	F	Has the afternoon been busy?	D:2026-11-22@15	NIL
+r1-102	2026-11-22	F	How did the morning go for the team?	D:2026-11-22@8	NIL
+r1-103	2026-11-22	G	Was the night shift busy?	NONE	NIL
+r1-104	2026-11-22	G	Will the morning start script run?	NONE	NIL
+r1-105	2026-11-22	G	Did the morning start time change?	NONE	NIL
+r1-106	2026-11-22	G	Can the morning go-live be moved?	NONE	NIL
+r1-107	2026-11-22	G	Does the evening look work for the wedding?	NONE	NIL
+r1-108	2026-11-22	G	When was the night long exposure taken?	NONE	NIL
+r1-109	2026-11-22	G	Was the night hard drive swap completed?	NONE	NIL
+r1-110	2026-11-22	G	Is the evening free tier still available?	NONE	NIL
+r1-111	2026-11-22	G	Did the night end job finish?	NONE	NIL
+r1-112	2026-11-22	F	What did the morning look like?	D:2026-11-22@8	NIL
+r1-113	2026-11-22	G	Should the night be used for backups?	NONE | D:2026-11-22@23	NIL
+r1-114	2026-11-22	G	Is the morning easy run logged?	NONE	NIL
+r1-115	2026-11-22	G	Was the evening quiet hours setting changed?	NONE	NIL
+r1-116	2026-11-22	G	Is the night quiet mode enabled?	NONE	NIL
+r1-117	2026-11-22	F	Did the evening turn into chaos?	D:2026-11-22@19	NIL
+r1-118	2026-11-22	G	How do I enable the night quiet hours?	NONE	NIL
+r1-119	2026-11-22	G	What is the morning busy threshold?	NONE	NIL
+r1-120	2026-11-22	G	What changed since the release?	NONE	NIL
+r1-121	2026-11-22	G	What changed since the March release?	NONE	NIL
+r1-122	2026-11-22	G	What changed since the 2024 release?	NONE	NIL
+r1-123	2026-11-22	G	What happened since the last release?	NONE	NIL
+r1-124	2026-11-22	G	What changed since the morning?	D:2026-11-22@8	D:2026-11-22@8
+r1-125	2026-11-22	G	What changed since the May update?	NONE	NIL
+r1-126	2026-11-22	G	Did it work until the May release?	NONE	NIL
+r1-127	2026-11-22	G	How long is it valid until the 1st?	NONE	NIL
+r1-128	2026-11-22	G	Wann ist der nächste Termin?	NONE	NIL
+r1-129	2026-11-22	G	Was gibt es Neues?	NONE	NIL
+r1-130	2026-11-22	G	What did Damien say on Friday?	D:2026-11-20	D:2026-11-20
+r1-131	2026-11-22	G	Show me the last three deploys	NONE	NIL
+r1-132	2026-11-22	G	Who broke the build on Thursday?	D:2026-11-19	D:2026-11-19
+r1-133	2026-11-22	G	Wer hat am Dienstag Bereitschaft?	D:2026-11-24	D:2026-11-24
+r1-134	2026-11-22	F	Welche Dienste laufen nachts?	NONE	D:2026-11-22@23
+r1-135	2026-11-22	G	Bis wann läuft der Vertrag?	NONE	NIL
+r1-136	2026-11-22	G	What was the outage on Wednesday about?	D:2026-11-18	D:2026-11-18
+r1-137	2026-11-22	G	Kannst du die Notizen von gestern zusammenfassen?	D:2026-11-21	D:2026-11-21
+r1-138	2026-11-22	G	Which meetings are on Tuesday and Thursday?	D:2026-11-24;D:2026-11-26	D:2026-11-24;D:2026-11-26
+r1-139	2026-11-22	G	Did the team tests pass on Monday?	D:2026-11-16	D:2026-11-16
+r1-140	2026-11-22	G	How do I restart the container?	NONE	NIL
+r1-141	2026-11-22	G	Was kostet der Server pro Monat?	NONE	NIL
+r1-142	2026-11-22	G	Remind me tomorrow to call the bank	D:2026-11-23	D:2026-11-23
+r1-143	2026-11-22	G	Wann hat Peter gestern Abend angerufen?	D:2026-11-21@19	D:2026-11-21@19
+r1-144	2026-11-22	G	What did the client want on Tuesday morning?	D:2026-11-17@8	D:2026-11-17@8
+r1-145	2026-11-22	G	Haben wir am Mittwoch und am Donnerstag deployed?	D:2026-11-18;D:2026-11-19	D:2026-11-18;D:2026-11-19
+r1-146	2026-11-22	F	Is Friday the last Friday of the month?	D:2026-11-27	D:2026-11-20
+r1-147	2026-11-22	F	Ist Freitag der letzte Freitag im Monat?	D:2026-11-27	D:2026-11-20
+r1-148	2026-11-22	G	Morgen ist der letzte Montag im November, wer hat Dienst?	D:2026-11-23	D:2026-11-23
+r1-149	2026-11-22	G	Heute ist der letzte Sonntag im Kirchenjahr, richtig?	D:2026-11-22	D:2026-11-22
+r1-150	2026-11-22	G	Is today the last Sunday of November?	D:2026-11-22	D:2026-11-22
+r1-151	2026-11-22	F	Will the maintenance last Monday and Tuesday?	D:2026-11-23;D:2026-11-24	D:2026-11-16;D:2026-11-17
+r1-152	2026-11-22	F	Will the migration last Friday and Saturday?	D:2026-11-27;D:2026-11-28	D:2026-11-20;D:2026-11-21
+r1-153	2026-11-22	G	Was passiert am letzten Montag und Dienstag im Log?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-17
+r1-154	2026-11-22	G	Was wurde für nächsten Montag und Dienstag geplant?	D:2026-11-23;D:2026-11-24	D:2026-11-23;D:2026-11-24
+r1-155	2026-11-22	G	What did we do last Monday and Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-17
+r1-156	2026-11-22	G	What are we doing next Monday and Tuesday?	D:2026-11-23;D:2026-11-24	D:2026-11-23;D:2026-11-24
+r1-157	2026-11-22	G	What did we plan for next Monday and Tuesday?	D:2026-11-23;D:2026-11-24	D:2026-11-23;D:2026-11-24
+r1-158	2026-11-22	G	We met on Monday and the next Friday we shipped, right?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-159	2026-11-22	G	Vergleiche letzten Montag mit Dienstag	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-17
+r1-160	2026-11-22	G	Compare last Monday with last Friday	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-161	2026-11-22	F	Compare last Friday with next Friday	D:2026-11-20;D:2026-11-27	D:2026-11-20
+r1-162	2026-11-22	F	What was decided last Monday for this Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-163	2026-11-22	G	Was haben wir letzten Freitag gemacht und was kommt nächsten Freitag?	D:2026-11-20;D:2026-11-27	D:2026-11-20;D:2026-11-27
+r1-164	2026-11-22	G	Was the meeting yesterday the last Saturday shift?	D:2026-11-21	D:2026-11-21
+r1-165	2026-11-22	F	Who works today and next Sunday?	D:2026-11-22;D:2026-11-29	D:2026-11-22
+r1-166	2026-11-22	F	Wer arbeitet heute und nächsten Sonntag?	D:2026-11-22;D:2026-11-29	D:2026-11-22
+r1-167	2026-11-22	G	Wer arbeitet morgen und kommenden Montag?	D:2026-11-23	D:2026-11-23
+r1-168	2026-11-22	G	Is tomorrow next Monday?	D:2026-11-23	D:2026-11-23
+r1-169	2026-11-22	G	Haben wir gestern den letzten Samstag im Plan verschoben?	D:2026-11-21	D:2026-11-21
+r1-170	2026-11-22	G	Ist morgen schon der letzte Montag vor Weihnachten?	D:2026-11-23	D:2026-11-23
+r1-171	2026-11-22	G	What broke tonight and what did we do yesterday evening?	D:2026-11-22;D:2026-11-21@19	D:2026-11-22;D:2026-11-21@19
+r1-172	2026-11-22	F	Was lief gestern, also am Wochenende, schief?	D:2026-11-21	W:2026-11-21..2026-11-22
+r1-173	2026-11-22	F	What failed yesterday, over the weekend?	D:2026-11-21	W:2026-11-21..2026-11-22
+r1-174	2026-11-22	F	What happens today, at the weekend?	D:2026-11-22	W:2026-11-28..2026-11-29
+r1-175	2026-11-22	F	Which server is overloaded and crashed and restarted on Monday?	D:2026-11-16	D:2026-11-23
+r1-176	2026-11-22	F	Which node is deprecated and crashed and rebooted on Monday?	D:2026-11-16	D:2026-11-23
+r1-177	2026-11-22	F	What is broken and failed and crashed on Monday?	D:2026-11-16	D:2026-11-23
+r1-178	2026-11-22	F	Who is affected and lost data and complained on Friday?	D:2026-11-20	D:2026-11-27
+r1-179	2026-11-22	G	Is the disk replaced and rebuilt and checked on Monday?	D:2026-11-23	D:2026-11-23
+r1-180	2026-11-22	G	What gets built and tested and deployed on Tuesday?	D:2026-11-24	D:2026-11-24
+r1-181	2026-11-22	G	Were the servers patched and rebooted and tested on Tuesday?	D:2026-11-17	D:2026-11-17
+r1-182	2026-11-22	G	Which tickets are closed and were reviewed and merged on Monday?	D:2026-11-16	D:2026-11-16
+r1-183	2026-11-22	G	The host is patched and rebooted and came back on Monday?	D:2026-11-16	D:2026-11-16
+r1-184	2026-11-22	G	Which jobs are scheduled and started and finished on Friday?	D:2026-11-20 | D:2026-11-27	D:2026-11-20
+r1-185	2026-11-22	G	What was fixed and is tested and deployed on Tuesday?	D:2026-11-24	D:2026-11-24
+r1-186	2026-11-22	G	Did the team we met on Monday sign on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-187	2026-11-22	G	What did the vendor you called on Monday say on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-17
+r1-188	2026-11-22	F	Did the tests I should run on Monday pass on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-23;D:2026-11-27
+r1-189	2026-11-22	G	Which of the tickets you closed on Monday were reopened on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-190	2026-11-22	F	The report I sent on Monday is due on Friday, right?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-191	2026-11-22	G	The report I sent on Monday was rejected on Friday, right?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-192	2026-11-22	F	Can the job we started on Monday and paused on Tuesday be resumed on Friday?	D:2026-11-16;D:2026-11-17;D:2026-11-27	D:2026-11-16;D:2026-11-17;D:2026-11-20
+r1-193	2026-11-22	G	Is the PR you opened on Monday merged?	D:2026-11-16	D:2026-11-16
+r1-194	2026-11-22	F	Will the docs we wrote be published on Friday?	D:2026-11-27	D:2026-11-20
+r1-195	2026-11-22	G	Was the doc we wrote published on Friday?	D:2026-11-20	D:2026-11-20
+r1-196	2026-11-22	F	Does the build we made on Monday run on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-197	2026-11-22	G	The migration ran on Monday and the team tests today?	D:2026-11-16;D:2026-11-22	D:2026-11-16;D:2026-11-22
+r1-198	2026-11-22	G	We froze the code on Monday and the team tests the build on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-199	2026-11-22	G	The audit started on Monday and the auditor checks what we changed on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-20
+r1-200	2026-11-22	G	The import broke on Monday, and the vendor fixes it on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-201	2026-11-22	G	The import broke on Monday and the vendor fixes that bug on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-202	2026-11-22	G	The import broke on Monday and the script logs an error on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-203	2026-11-22	F	The import broke on Monday and the job costs money on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-204	2026-11-22	G	The network failed on Monday and the provider issues refunds on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-205	2026-11-22	F	The server moved on Monday and the user keys on Friday?	D:2026-11-16;D:2026-11-20	D:2026-11-16;D:2026-11-27
+r1-206	2026-11-22	G	The app shipped on Monday and the store features it on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-207	2026-11-22	F	The shop opened on Monday and the baker files his taxes on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-208	2026-11-22	G	The server failed on Monday and the operator tasks a colleague on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-209	2026-11-22	G	The deploy failed on Monday and the bot tickets it on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-210	2026-11-22	G	The deploy ran on Monday and the client scripts broke on Tuesday?	D:2026-11-16;D:2026-11-17	D:2026-11-16;D:2026-11-17
+r1-211	2026-11-22	G	The deploy ran on Monday and the client values the result on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-27
+r1-212	2026-11-22	F	Was ist heute, Morgen oder übermorgen fällig?	D:2026-11-22;D:2026-11-23;D:2026-11-24	W:2026-11-22..2026-11-24
+r1-213	2026-11-22	F	Schaffen wir das heute noch oder morgen?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-214	2026-11-22	F	Welche Aufgaben sind für heute&morgen offen?	D:2026-11-22;D:2026-11-23	NIL
+r1-215	2026-11-22	F	Was gab es gestern Neues und was kommt morgen?	D:2026-11-21;D:2026-11-23	W:2026-11-21..2026-11-23
+r1-216	2026-11-22	F	Guten Morgen, was war gestern und was ist heute?	D:2026-11-21;D:2026-11-22	W:2026-11-21..2026-11-23
+r1-217	2026-11-22	F	Morgenkaffee heute und gestern?	D:2026-11-22;D:2026-11-21	W:2026-11-21..2026-11-23
+r1-218	2026-11-22	G	Was steht heute und am Montag morgen an?	D:2026-11-22;D:2026-11-23@8	D:2026-11-22;D:2026-11-23@8
+r1-219	2026-11-22	F	Was haben wir gestern und vorgestern geschafft?	D:2026-11-21;D:2026-11-20	W:2026-11-20..2026-11-21
+r1-220	2026-11-22	F	Wer hat gestern und heute Morgen gearbeitet?	D:2026-11-21;D:2026-11-22@8	D:2026-11-21;D:2026-11-22
+r1-221	2026-11-22	F	Good morning! What's due today and tomorrow?	D:2026-11-22;D:2026-11-23	W:2026-11-22..2026-11-23
+r1-222	2026-11-22	F	Was ist der Unterschied zwischen gestern-abend und heute?	D:2026-11-21@19;D:2026-11-22	W:2026-11-21..2026-11-22
+r1-223	2026-11-22	G	How was the night?	D:2026-11-22@23	D:2026-11-22@23
+r1-224	2026-11-22	G	How are the night builds?	NONE	NIL
+r1-225	2026-11-22	G	Why is the night build so slow?	NONE	NIL
+r1-226	2026-11-22	F	Is the evening good for a call?	D:2026-11-22@19	NIL
+r1-227	2026-11-22	G	Did the evening go well?	D:2026-11-22@19	D:2026-11-22@19
+r1-228	2026-11-22	F	Why does the morning standup start late?	NONE	D:2026-11-22@23
+r1-229	2026-11-22	F	Did the night turn cold?	D:2026-11-22@23	NIL
+r1-230	2026-11-22	F	Why was the evening so long?	D:2026-11-22@19	NIL
+r1-231	2026-11-22	F	What did the night cost us?	D:2026-11-22@23	NIL
+r1-232	2026-11-22	F	Is the evening okay for everyone?	D:2026-11-22@19	NIL
+r1-233	2026-11-22	G	Why do the evening good night messages fail?	NONE	NIL
+r1-234	2026-11-22	G	What is the night long backup window?	NONE	NIL
+r1-235	2026-11-22	G	Why does the night end job hang?	NONE	NIL
+r1-236	2026-11-22	G	Where is the evening start time configured?	NONE	NIL
+r1-237	2026-11-22	F	Who owns the morning very early batch?	NONE	D:2026-11-22@8
+r1-238	2026-11-22	F	Did we agree that the morning be free of meetings?	NONE	D:2026-11-22@8
+r1-239	2026-11-22	G	Since the 2.0 release, what broke?	NONE	NIL
+r1-240	2026-11-22	G	What did we ship until the summer?	NONE	NIL
+r1-241	2026-11-22	G	Since the night of the release nothing works	NONE	NIL
+r1-242	2026-11-22	G	What is open until the evening?	D:2026-11-22@19	D:2026-11-22@19
+r1-243	2026-11-22	G	Was ist am Dienstag und was war am Montag?	D:2026-11-24;D:2026-11-16	D:2026-11-24;D:2026-11-16
+r1-244	2026-11-22	G	What time is the standup?	NONE	NIL
+r1-245	2026-11-22	G	Welche Kunden haben offene Rechnungen?	NONE	NIL
+r1-246	2026-11-22	G	Wie viele Tickets wurden am Freitag geschlossen?	D:2026-11-20	D:2026-11-20
+r1-247	2026-11-22	G	Hat Anna am Mittwoch frei?	D:2026-11-25	D:2026-11-25
+r1-248	2026-11-22	G	When is the next release?	NONE	NIL
+r1-249	2026-11-22	G	What's the weather like today?	D:2026-11-22	D:2026-11-22
+r1-250	2026-11-22	G	Welche Tickets sind heute fällig?	D:2026-11-22	D:2026-11-22
+r1-251	2026-11-22	G	Was gab es letzten Freitag zum Mittagessen?	D:2026-11-20	D:2026-11-20
+r1-252	2026-11-22	G	Wann war der letzte Ausfall?	NONE	NIL
+r1-253	2026-11-22	F	Zeig mir die Logs von Mittwoch	D:2026-11-18	D:2026-11-25
+r1-254	2026-11-22	G	Do we have a meeting on Thursday afternoon?	D:2026-11-26@15	D:2026-11-26@15
+r1-255	2026-11-22	G	What are the docs for the night mode?	NONE	NIL
+r1-256	2026-11-22	G	Liste die Aufgaben für Dienstag und Mittwoch	D:2026-11-24;D:2026-11-25	D:2026-11-24;D:2026-11-25
+r1-257	2026-11-22	G	Wie spät war es gestern?	D:2026-11-21	D:2026-11-21
+r1-258	2026-11-22	G	What does the note since the 'beta' say?	NONE	NIL
+r1-259	2026-11-22	G	What is on this evening?	D:2026-11-22@19	D:2026-11-22@19
+r1-260	2026-11-22	F	Was passiert heute Nacht?	D:2026-11-22@23	D:2026-11-22
+r1-261	2026-11-22	F	What is on tonight?	D:2026-11-22@23	D:2026-11-22
+r1-262	2026-11-22	F	Was steht heute Nachmittag und morgen Vormittag an?	D:2026-11-22@15;D:2026-11-23@10	D:2026-11-22;D:2026-11-23
+r1-263	2026-11-22	G	What happens today evening?	D:2026-11-22@19	D:2026-11-22@19
+r1-264	2026-11-24	G	Ist heute der letzte Dienstag im Monat?	D:2026-11-24	D:2026-11-24
+r1-265	2026-11-24	G	Heute ist der letzte Dienstag vor dem Freeze, was ist offen?	D:2026-11-24	D:2026-11-24
+r1-266	2026-11-24	G	Is today the last Tuesday before the freeze?	D:2026-11-24	D:2026-11-24
+r1-267	2026-11-24	G	Was tomorrow supposed to be the last Wednesday meeting?	D:2026-11-25	D:2026-11-25
+r1-268	2026-11-24	G	Findet heute der letzte Dienstag-Termin statt?	D:2026-11-24	D:2026-11-24
+r1-269	2026-11-24	F	Is today's standup the last Tuesday standup this year?	D:2026-11-24	D:2026-11-17
+r1-270	2026-11-24	G	Haben wir heute den letzten Dienstag im November?	D:2026-11-24	D:2026-11-24
+r1-271	2026-11-24	G	Wer hat heute Dienst und wer hatte letzten Dienstag Dienst?	D:2026-11-24;D:2026-11-17	D:2026-11-24;D:2026-11-17
+r1-272	2026-11-24	F	Was war gestern und letzten Montag?	D:2026-11-23;D:2026-11-16	D:2026-11-23
+r1-273	2026-11-24	F	What did we ship yesterday and last Monday?	D:2026-11-23;D:2026-11-16	D:2026-11-23
+r1-274	2026-11-24	G	Morgen ist der nächste Mittwoch im Schichtplan, wer kommt?	D:2026-11-25	D:2026-11-25
+r1-275	2026-11-24	G	Gestern war der letzte Montag des Monats?	D:2026-11-23	D:2026-11-23
+r1-276	2026-11-24	G	Yesterday was the last Monday of November, right?	D:2026-11-23	D:2026-11-23
+r1-277	2026-11-24	G	Is tomorrow the last Wednesday before Thanksgiving?	D:2026-11-25	D:2026-11-25
+r1-278	2026-11-24	G	Will tomorrow be the last Wednesday we work?	D:2026-11-25	D:2026-11-25
+r1-279	2026-11-22	G	Was lief gestern Abend, also am Wochenende, schief?	D:2026-11-21@19	D:2026-11-21@19
+r1-280	2026-11-22	G	What failed last night, on the weekend shift?	D:2026-11-21@23	D:2026-11-21@23
+r1-281	2026-11-24	F	The deploy failed on Friday and the on-call engineer pages the vendor on Wednesday?	D:2026-11-20;D:2026-11-25	D:2026-11-20;D:2026-11-18
+r1-282	2026-11-24	G	The rollout began on Friday and the ops team scripts the rest on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-283	2026-11-24	F	The rollout began on Friday and the team reviews progress on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-19
+r1-284	2026-11-24	G	The rollout began on Friday and the vendor builds again on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-285	2026-11-24	G	The rollout began on Friday and the client checks in on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-286	2026-11-24	G	The rollout began on Friday and the bank issues a new card on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-287	2026-11-24	G	We signed on Friday and the lawyer reviews contracts on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-288	2026-11-24	F	We signed on Friday and the lawyer reviews old contracts on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-19
+r1-289	2026-11-24	F	The site moved on Friday and the hosting company orders new disks on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-19
+r1-290	2026-11-24	G	The disk failed on Friday and the cron job backups the data on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-291	2026-11-24	F	The parser failed on Friday and the tool logs everything on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-19
+r1-292	2026-11-24	G	The site moved on Friday and the scheduler queues the import on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-293	2026-11-24	G	The site moved on Friday and the crawler records it on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-294	2026-11-24	G	The site moved on Friday and the manager reports to the board on Thursday?	D:2026-11-20;D:2026-11-26	D:2026-11-20;D:2026-11-26
+r1-295	2026-11-22	F	Will the server we repaired be restarted on Friday?	D:2026-11-27	D:2026-11-20
+r1-296	2026-11-22	F	Can the report you sent be published on Friday?	D:2026-11-27	D:2026-11-20
+r1-297	2026-11-22	F	Will the docs we wrote be published on Friday?	D:2026-11-27	D:2026-11-20
+r1-298	2026-11-22	F	Should the branch she merged be deployed on Friday?	D:2026-11-27	D:2026-11-20
+r1-299	2026-11-22	F	Will the disk we ordered yesterday arrive on Friday?	D:2026-11-21;D:2026-11-27	D:2026-11-21;D:2026-11-20
+r1-300	2026-11-22	F	Does the server we repaired on Monday restart on Friday?	D:2026-11-16;D:2026-11-27	D:2026-11-16;D:2026-11-20
+r1-301	2026-11-22	F	Was steht heute am Morgen und am Abend an?	D:2026-11-22	W:2026-11-22..2026-11-23
+r1-302	2026-11-22	F	Was mache ich heute und jeden Morgen?	D:2026-11-22	W:2026-11-22..2026-11-23
+r1-303	2026-11-22	F	Was haben wir heute gegen Morgen und Abend geplant?	D:2026-11-22	W:2026-11-22..2026-11-23
+r1-304	2026-11-22	G	Is the team tests page still up on Tuesday?	D:2026-11-24	D:2026-11-24
