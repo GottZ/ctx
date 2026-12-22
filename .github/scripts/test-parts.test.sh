@@ -18,7 +18,12 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 failed=0 case_no=0 out="" rc=0
-run() { out=$(bash "$SCRIPT" "$@" 2>&1) && rc=0 || rc=$?; }
+# The cases run on cuts of their own, so moving the real cut does not touch
+# them: cut_as writes the script with the patterns given for handler.
+cut_as() { sed "s/^  \[handler\]=.*/  [handler]='$1'/" "$SCRIPT"; } # <patterns>
+cut_as '^Test[A-F]' >"$WORK/two.sh"
+cut_as '^TestA ^Test[A-F]' >"$WORK/three.sh"
+run() { out=$(bash "$WORK/two.sh" "$@" 2>&1) && rc=0 || rc=$?; }
 check() { # name function [args]
   local name=$1
   shift
@@ -33,18 +38,19 @@ check() { # name function [args]
 }
 says() { [ "$rc" = "$1" ] && grep -qF -- "$2" <<<"$out"; } # <rc> <text>
 
+export GITHUB_RUN_ATTEMPT=1 PARTS_RESULT=success
+
 run flags handler-1
 check "the first part runs its pattern" says 0 "-run=^Test[A-F]"
 run flags handler-2
 check "the last part runs what the pattern leaves" says 0 "-skip=^Test[A-F]"
 run flags handler-3
 check "a part behind the last is refused" says 1 "handler has the parts 1 to 2"
-run flags guard-1
-check "a shard without a cut is refused" says 1 "shard guard is not cut into parts"
+run flags oai-1
+check "a shard without a cut is refused" says 1 "shard oai is not cut into parts"
 
-# The rule for more than two parts, on a cut of its own: part 2 skips part 1,
+# The rule for more than two parts: part 2 skips part 1,
 # part 3 skips both.
-sed "s/^  \[handler\]=.*/  [handler]='^TestA ^Test[A-F]'/" "$SCRIPT" >"$WORK/three.sh"
 three() {
   [ "$(bash "$WORK/three.sh" flags handler-1)" = "-run=^TestA" ] &&
     [ "$(bash "$WORK/three.sh" flags handler-2)" = "-run=^Test[A-F] -skip=^TestA" ] &&
@@ -97,10 +103,11 @@ parts() {
       return 1
     }
     bash "$script" ran "$WORK/run.log" >"$d/ran.txt" && bash "$script" listed "$WORK/list.log" >"$d/listed.txt" || return 1
+    echo 1 >"$d/attempt.txt"
   done
 }
 two_parts() {
-  parts "$SCRIPT" 2 || return 1
+  parts "$WORK/two.sh" 2 || return 1
   run complete handler "$WORK/lists"
   says 0 "the 2 parts of handler ran every test of the shard exactly once" &&
     says 0 "handler-1 ran 3 of 10 tests" && says 0 "handler-2 ran 7 of 10 tests"
@@ -135,6 +142,18 @@ check "a part without its lists (red, or no such row) is red" says 1 "part handl
 rm -rf "$WORK/lists"
 run complete handler "$WORK/lists"
 check "no part at all is red" says 1 "part handler-1 left no list"
+
+# Re-runs: part 1 kept the lists of attempt 1, part 2 ran again.
+broken
+echo 2 >"$P-2/attempt.txt"
+GITHUB_RUN_ATTEMPT=2 run complete handler "$WORK/lists"
+check "a part that was green and did not run again counts" says 0 "ran every test of the shard exactly once"
+GITHUB_RUN_ATTEMPT=2 PARTS_RESULT=failure run complete handler "$WORK/lists"
+check "an old list counts for nothing while a shard is red" says 1 "the lists of handler-1 are from attempt 1"
+broken
+PARTS_RESULT=failure run complete handler "$WORK/lists"
+check "a red shard elsewhere leaves a shard green whose parts ran in this attempt" says 0 "ran every test of the shard exactly once"
+
 echo "ok  	example.com/parts	0.1s" >"$WORK/quiet.log"
 run ran "$WORK/quiet.log"
 check "a log without -v is no list of tests" says 1 "no test ran in"
@@ -155,7 +174,7 @@ rows_match_the_cut() {
   done < <(sed -n "s/^  \[\([a-z]*\)\]='.*/\1/p" "$SCRIPT")
   have=$(job integration-tests | awk '$1 == "-" && $2 == "shard:" { s = $3 } $1 == "part:" && $2 == "true" { printf "%s ", s }')
   out="ci.yml has the parts: $have— the cut: $want"
-  [ -n "$want" ] && [ "$have" = "$want" ]
+  [ -n "$want" ] && [ "$(tr ' ' '\n' <<<"$have" | sort)" = "$(tr ' ' '\n' <<<"$want" | sort)" ]
 }
 check "ci.yml runs every part of the cut and checks the shard" rows_match_the_cut
 
