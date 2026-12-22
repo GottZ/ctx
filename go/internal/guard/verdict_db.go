@@ -353,32 +353,43 @@ func verdictNeighboursQuery(cond string) string {
 // C. For a scope of at most guard.exact_max_candidates live blocks the
 // statement therefore runs exactly (verdictCandidatesExactSQL, the distance
 // order no index serves), as the guard batch does for a small circle.
-var verdictCandidatesSQL = verdictCandidatesQuery(`c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`, "")
+var verdictCandidatesSQL = verdictCandidatesQuery("context_blocks", `c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`, "")
 
 // verdictCandidatesExactSQL is verdictCandidatesSQL computed exactly: "+ 0"
 // keeps every index from serving the order (guardCheckSourceExact's device).
-var verdictCandidatesExactSQL = verdictCandidatesQuery(`(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, "")
+var verdictCandidatesExactSQL = verdictCandidatesQuery("context_blocks", `(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, "")
 
 // verdictCandidatesModelSQL and verdictCandidatesExactModelSQL are the two
 // among the blocks of one embedding model ($8 its labels, issue #651 point
 // 1).
 var (
-	verdictCandidatesModelSQL      = verdictCandidatesQuery(`c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`, verdictModelCond)
-	verdictCandidatesExactModelSQL = verdictCandidatesQuery(`(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, verdictModelCond)
+	verdictCandidatesModelSQL      = verdictCandidatesQuery("context_blocks", `c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`, verdictModelCond)
+	verdictCandidatesExactModelSQL = verdictCandidatesQuery("context_blocks", `(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, verdictModelCond)
 )
 
 // verdictModelCond is the candidates' condition of a pass bound to a model.
 const verdictModelCond = "\n\t   AND c.embed_model = ANY($8::text[])"
 
+// verdictCandidatesAmongSQL and verdictCandidatesAmongModelSQL are the exact
+// statement among the blocks named by the last parameter: the index's answer
+// and the second source's candidates (secondsource.go, issue #783).
+var (
+	verdictCandidatesAmongSQL      = verdictCandidatesQuery(amongSQL("$8"), `(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, "")
+	verdictCandidatesAmongModelSQL = verdictCandidatesQuery(amongSQL("$9"), `(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, verdictModelCond)
+)
+
 // verdictScopeLiveSQL counts the live blocks of a scope from the block
 // counters (migration 170): the size of the verdict's candidate circle.
 var verdictScopeLiveSQL = `SELECT COALESCE(sum(k.n), 0)::bigint FROM ` + store.BlockCountRowsSQL + ` k WHERE NOT k.is_archived AND k.scope = $1`
 
-func verdictCandidatesQuery(order, cond string) string {
+// verdictCandidatesQuery is the statement over the candidates of from
+// (context_blocks, or the named ones of amongSQL) in order, with cond after
+// the vector conditions; all three are code-owned SQL.
+func verdictCandidatesQuery(from, order, cond string) string {
 	return `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, round(x.sim::numeric, 4)::float8 FROM (
 	SELECT c.id::text AS id, c.scope, c.title, COALESCE(c.sensitivity, '') AS sensitivity, c.created_at,
 	       1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) AS sim
-	  FROM context_blocks c
+	  FROM ` + from + ` c
 	 WHERE c.id != $2::uuid
 	   AND c.scope = $3
 	   AND NOT c.is_archived
@@ -399,29 +410,65 @@ func verdictCandidatesQuery(order, cond string) string {
 // floor, in a read-only transaction of its own — exactly when N's scope has
 // at most exactMax live blocks, else through the HNSW index with the guard's
 // search window (efSearch), the iterative scan and the index plan the batch
-// pins (guardIndexPlanOn).
+// pins (guardIndexPlanOn), together with the candidates of the second source
+// (secondsource.go, bounded by exactMax), as the batch's check: a block the
+// batch flagged for a neighbour the graph misses would otherwise reach the
+// verdict without it and be written clean.
 func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch, exactMax int, floor float64, exclude []string) ([]VerdictNeighbour, error) {
 	if exclude == nil {
 		exclude = []string{}
 	}
 	labels := set.GuardServingLabels()
-	return verdictNearest(ctx, pool, "guard: verdict candidates", id, set.GuardServingModel(), labels, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
+	return verdictNearest(ctx, pool, "guard: verdict candidates", id, set.GuardServingModel(), labels, efSearch, func(tx pgx.Tx, vec, scope, _ string) ([]VerdictNeighbour, error) {
 		var live int64
 		if err := tx.QueryRow(ctx, verdictScopeLiveSQL, scope).Scan(&live); err != nil {
 			return nil, err
 		}
-		stmt, exactStmt := verdictCandidatesSQL, verdictCandidatesExactSQL
+		stmt, exactStmt, amongStmt := verdictCandidatesSQL, verdictCandidatesExactSQL, verdictCandidatesAmongSQL
 		args := []any{vec, id, scope, set.GuardCandidateTypes(), exclude, n, floor}
 		if labels != nil {
-			stmt, exactStmt, args = verdictCandidatesModelSQL, verdictCandidatesExactModelSQL, append(args, labels)
+			stmt, exactStmt, amongStmt = verdictCandidatesModelSQL, verdictCandidatesExactModelSQL, verdictCandidatesAmongModelSQL
+			args = append(args, labels)
 		}
 		if live <= int64(exactMax) {
 			if _, err := tx.Exec(ctx, guardIndexPlanOff); err != nil {
 				return nil, err
 			}
-			stmt = exactStmt
+			return collectNeighbours(tx.Query(ctx, exactStmt, args...))
 		}
-		return tx.Query(ctx, stmt, args...)
+		found, err := collectNeighbours(tx.Query(ctx, stmt, args...))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, guardIndexPlanOff); err != nil {
+			return nil, err
+		}
+		ids, err := secondSourceIDs(ctx, tx, id, set.GuardCandidateTypes(), true, exactMax)
+		if err != nil {
+			return nil, err
+		}
+		known := len(found)
+		for _, f := range found {
+			if !slices.Contains(ids, f.ID) {
+				ids = append(ids, f.ID)
+			}
+		}
+		if len(ids) == known {
+			return found, nil // the second source names no other block
+		}
+		return collectNeighbours(tx.Query(ctx, amongStmt, append(args, ids)...))
+	})
+}
+
+// collectNeighbours reads the rows of a verdict's nearest-neighbour query.
+func collectNeighbours(rows pgx.Rows, err error) ([]VerdictNeighbour, error) {
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (VerdictNeighbour, error) {
+		var v VerdictNeighbour
+		err := r.Scan(&v.ID, &v.Scope, &v.Title, &v.Sensitivity, &v.CreatedAt, &v.Similarity)
+		return v, err
 	})
 }
 
@@ -431,11 +478,11 @@ func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 // (efSearch) and the index plan the batch pins (guardIndexPlanOn).
 func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int) ([]VerdictNeighbour, error) {
 	labels := set.GuardServingLabels()
-	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, set.GuardServingModel(), labels, efSearch, func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error) {
+	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, set.GuardServingModel(), labels, efSearch, func(tx pgx.Tx, vec, scope, typeName string) ([]VerdictNeighbour, error) {
 		if labels != nil {
-			return tx.Query(ctx, verdictNeighboursModelSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n, labels)
+			return collectNeighbours(tx.Query(ctx, verdictNeighboursModelSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n, labels))
 		}
-		return tx.Query(ctx, verdictNeighboursSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n)
+		return collectNeighbours(tx.Query(ctx, verdictNeighboursSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n))
 	})
 }
 
@@ -449,7 +496,7 @@ func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 // a swap's renames wait for, held to the end of this transaction): when it is
 // not model, the pass was bound before a swap, its floor and labels belong to
 // the other space, and the block is stale too (points 6 and 12).
-func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id, model string, labels []string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error)) ([]VerdictNeighbour, error) {
+func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id, model string, labels []string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) ([]VerdictNeighbour, error)) ([]VerdictNeighbour, error) {
 	var out []VerdictNeighbour
 	err := pgxdb.WriteOpts(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly},
 		pgxdb.At(at), func(tx pgx.Tx) error {
@@ -473,15 +520,8 @@ func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id, model stri
 			if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "+guardIndexPlanOn); err != nil {
 				return err
 			}
-			rows, err := query(tx, vec, scope, typeName)
-			if err != nil {
-				return err
-			}
-			out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (VerdictNeighbour, error) {
-				var v VerdictNeighbour
-				err := r.Scan(&v.ID, &v.Scope, &v.Title, &v.Sensitivity, &v.CreatedAt, &v.Similarity)
-				return v, err
-			})
+			var err error
+			out, err = query(tx, vec, scope, typeName)
 			return err
 		})
 	if err != nil {

@@ -1,12 +1,11 @@
 //go:build integration
 
 // Wave I-J recall gate (design/02 §4.7, §7-I-J): the filtered-ANN recall probe.
-// A 0.99 same-scope issue duplicate next to 100k foreign-scope rows MUST still
-// be found by the same-scope guard. The hazard (§4.7): plain filtered-ANN
-// examines only ef_search index candidates; if the foreign rows crowd that
-// window, the scope predicate filters them all out and the guard reports a
-// false "clean" (duplicate detection silently dead). M074 sets
-// hnsw.iterative_scan='relaxed_order' in the same-scope branch so pgvector
+// A 0.99 same-scope issue duplicate next to 100k foreign-scope rows. The
+// hazard (§4.7): plain filtered-ANN examines only ef_search index candidates;
+// if the foreign rows crowd that window, the scope predicate filters them all
+// out and the guard reports a false "clean" (duplicate detection silently
+// dead). ctx_guard_check sets hnsw.iterative_scan='relaxed_order' so pgvector
 // iterates the graph until the predicate yields the same-scope neighbour.
 //
 // FINDING (design/02 §4.7 premise inversion — reported, not silently resolved):
@@ -18,24 +17,28 @@
 // it) only materialises once the same-scope set is large enough that the
 // planner prefers the HNSW index (the 1M+/large-repo regime). So the gate's
 // literal 100-block fixture does NOT go red without iterative_scan — the exact
-// path finds the dup regardless. Recall is nonetheless correct end-to-end in
-// both regimes. This test proves both:
+// path finds the dup regardless.
+//
+// What a graph search FINDS is no gate (issue #783): the graph is random and
+// cannot be seeded, and now and then one holds the duplicate out of reach of
+// every search window, on the guard's own route too. Asserted here, the claim
+// failed 9 of 520 CI runs. It is a rate over many graphs now, measured every
+// night against its baseline
+// (TestGuardIndexMissRate). This test holds what does not depend on the graph:
 //   - repo-small (100 blocks): ctx_guard_check finds the 0.99 dup among 100k
-//     foreign (the literal fixture / core deliverable); EXPLAIN logs the exact
-//     scope-index plan (finding evidence).
-//   - repo-big (large scope, HNSW plan): EXPLAIN asserts the HNSW plan;
-//     iterative_scan='off' MISSES the dup while 'relaxed_order' (M074) FINDS
-//     it — the GUC is load-bearing exactly there; ctx_guard_check finds it too.
+//     foreign (the literal fixture / core deliverable), on a plan that reads
+//     no HNSW index;
+//   - repo-big (large scope): the guard's plan switches give the HNSW plan,
+//     and with iterative_scan='off' that plan MISSES the dup — the crowd fills
+//     the window on every graph, so the GUC is load-bearing exactly there;
 //     The plan is forced (ijHNSWPlan) as the guard's index branch forces it
 //     (guardIndexPlanOn, checkpath.go): left to the planner, 8 000 rows sit at
 //     the edge between the HNSW index and the scope index plus a sort at
 //     random_page_cost 4 — the HNSW plan priced 787 to 905 in seven runs on
 //     both images, the scope index plus sort 849, and the natural planner
 //     took the scope index in a run of the whole package (issue #514) — so
-//     the regime this gate is about is not left to a coin.
-//
-// M074 status verified in-tree: 074_guard_check_type_policy.sql:126 already sets
-// relaxed_order in the same-scope branch — this wave adds NO migration (K1).
+//     the regime this gate is about is not left to a coin;
+//   - both forms of ctx_guard_check turn iterative_scan to relaxed_order.
 //
 // Corpus documented in the wave return. Defaults: 100k foreign, 100 small-home,
 // 8k big-home; override via CTX_IJ_RECALL_FOREIGN_N / _SMALL_N / _BIG_N.
@@ -56,6 +59,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
 
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -75,8 +79,8 @@ const ijHNSWPlan = "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan 
 
 // annSelect is the same-scope filtered-ANN SELECT that M074's function body
 // runs (candidate filter + scope conjunct + halfvec cosine ORDER BY). The test
-// runs it directly, on the HNSW plan, to show the recall delta between
-// iterative_scan off and on; the production path goes through ctx_guard_check.
+// runs it directly, on the HNSW plan, to show what iterative_scan off misses;
+// the production path goes through ctx_guard_check.
 const annSelect = `
 	SELECT cb.id::text
 	FROM context_blocks cb
@@ -98,30 +102,18 @@ func envN(key string, def int) int {
 	return def
 }
 
-func TestIJRecallFilteredANN(t *testing.T) {
-	foreignN := envN("CTX_IJ_RECALL_FOREIGN_N", 100_000)
-	smallN := envN("CTX_IJ_RECALL_SMALL_N", 100)
-	bigN := envN("CTX_IJ_RECALL_BIG_N", 8_000)
+// ijNearForeign is how many foreign rows sit nearer the query than the
+// duplicate: more than pgvector's default window of 40.
+const ijNearForeign = 300
 
-	pool := testdb.SetupTestDB(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-
-	// Issue policy from the registry — the same-scope value is RESOLVED through
-	// the Set, not hard-coded, so the gate exercises the Go policy path. Since
-	// Welle I-C the issue type is a builtin seed (migration 084 §4.1) already in
-	// the DB — resolve it, do NOT re-insert (uq_block_types_name_scope collision).
-	reg := blocktype.NewRegistry()
-	if err := reg.Reload(ctx, pool); err != nil {
-		t.Fatalf("registry reload: %v", err)
-	}
-	set := reg.Snapshot()
-	sameScopeOnly := set.GuardSameScopeOnly("issue")
-	if !sameScopeOnly {
-		t.Fatalf("resolved issue GuardSameScopeOnly = false, want true")
-	}
-	candidateTypes := set.GuardCandidateTypes()
-
+// ijSeed fills context_blocks with the gate's fixture, inserted row by row
+// into the standing HNSW index: foreignN rows of scope other, smallN and bigN
+// rows of the scopes repo-small and repo-big, each of the two with a query
+// block and its duplicate at cosine 0.99, inserted last. The two tests of
+// this fixture read it: the deterministic gate below and the nightly rate
+// (TestGuardIndexMissRate).
+func ijSeed(ctx context.Context, t *testing.T, pool *pgxpool.Pool, foreignN, smallN, bigN int) {
+	t.Helper()
 	qEmb := unitVec1024(0, 1.0)
 	t0 := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
 
@@ -136,20 +128,19 @@ func TestIJRecallFilteredANN(t *testing.T) {
 	// so fill the ef_search window; it is NOT that all 100k are nearer (that
 	// would push the dup beyond relaxed_order's scan budget — an unrelated
 	// failure). So:
-	//   - nearForeignN DISTINCT rows at cosine (0.994, 0.999) to the query —
+	//   - ijNearForeign DISTINCT rows at cosine (0.994, 0.999) to the query —
 	//     each nearer than the 0.99 dup, > ef_search count ⇒ they own the
 	//     initial window. Distinct axis-1 offsets (step > halfvec ULP) keep the
 	//     HNSW graph navigable (identical vectors degenerate traversal).
 	//   - the remaining foreign are orthogonal (axis 700, cosine 0) — table
 	//     mass at the target scale, outside the query neighbourhood.
-	const nearForeignN = 300
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO context_blocks (id, category, title, content, scope, embedding, lifecycle_state, type_name)
 		SELECT ('019f2212-0000-7000-9000-' || lpad(to_hex(i), 12, '0'))::uuid,
 		       'projects', 'near-foreign-' || i, 'x', 'other',
 		       ('[1,' || (0.05 + i * 0.0002)::text || repeat(',0', 1022) || ']')::vector(1024),
 		       'knowledge', 'issue'
-		FROM generate_series(0, $1::int - 1) AS g(i)`, nearForeignN); err != nil {
+		FROM generate_series(0, $1::int - 1) AS g(i)`, ijNearForeign); err != nil {
 		t.Fatalf("seed near foreign: %v", err)
 	}
 	// The far mass MUST be distinct (not one repeated vector): 100k IDENTICAL
@@ -163,7 +154,7 @@ func TestIJRecallFilteredANN(t *testing.T) {
 		       'projects', 'far-foreign-' || i, 'x', 'other',
 		       ('[' || repeat('0,', 50 + (i % 950)) || '1' || repeat(',0', 1023 - (50 + (i % 950))) || ']')::vector(1024),
 		       'knowledge', 'issue'
-		FROM generate_series(0, $1::int - $2::int - 1) AS g(i)`, foreignN, nearForeignN); err != nil {
+		FROM generate_series(0, $1::int - $2::int - 1) AS g(i)`, foreignN, ijNearForeign); err != nil {
 		t.Fatalf("seed far foreign: %v", err)
 	}
 	// Low-similarity filler (axis 500) for the two home scopes.
@@ -198,8 +189,35 @@ func TestIJRecallFilteredANN(t *testing.T) {
 	}
 	t.Logf("seeded %d foreign + %d repo-small + %d repo-big rows in %s",
 		foreignN, smallN, bigN, time.Since(seedStart).Round(time.Millisecond))
+}
 
-	qVec := pgvec.NewVector(qEmb)
+func TestIJRecallFilteredANN(t *testing.T) {
+	foreignN := envN("CTX_IJ_RECALL_FOREIGN_N", 100_000)
+	smallN := envN("CTX_IJ_RECALL_SMALL_N", 100)
+	bigN := envN("CTX_IJ_RECALL_BIG_N", 8_000)
+
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	// Issue policy from the registry — the same-scope value is RESOLVED through
+	// the Set, not hard-coded, so the gate exercises the Go policy path. Since
+	// Welle I-C the issue type is a builtin seed (migration 084 §4.1) already in
+	// the DB — resolve it, do NOT re-insert (uq_block_types_name_scope collision).
+	reg := blocktype.NewRegistry()
+	if err := reg.Reload(ctx, pool); err != nil {
+		t.Fatalf("registry reload: %v", err)
+	}
+	set := reg.Snapshot()
+	sameScopeOnly := set.GuardSameScopeOnly("issue")
+	if !sameScopeOnly {
+		t.Fatalf("resolved issue GuardSameScopeOnly = false, want true")
+	}
+	candidateTypes := set.GuardCandidateTypes()
+
+	ijSeed(ctx, t, pool, foreignN, smallN, bigN)
+
+	qVec := pgvec.NewVector(unitVec1024(0, 1.0))
 
 	// annMatch runs annSelect on the HNSW plan (ijHNSWPlan) after setting
 	// hnsw.iterative_scan to the given mode, in a tx-scoped SET LOCAL. Returns
@@ -287,8 +305,10 @@ func TestIJRecallFilteredANN(t *testing.T) {
 	t.Run("NaturalPlannerRecall_SmallScope", func(t *testing.T) {
 		ctxGuardCheck(t, ijSmallQuery, ijSmallDup)
 		plan := explainPlan(t, "repo-small", ijSmallQuery, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
-		t.Logf("repo-small natural plan (uses_hnsw=%v uses_scope_index=%v):\n%s",
-			strings.Contains(plan, "idx_embedding_hnsw"), strings.Contains(plan, "idx_context_scope"), plan)
+		t.Logf("repo-small natural plan (uses_scope_index=%v):\n%s", strings.Contains(plan, "idx_context_scope"), plan)
+		if strings.Contains(plan, "idx_embedding_hnsw") {
+			t.Errorf("repo-small plan reads the HNSW index: what it finds depends on the graph:\n%s", plan)
+		}
 	})
 
 	// HNSW-regime gate: at the large repo-big scope the plan annMatch runs is
@@ -316,16 +336,28 @@ func TestIJRecallFilteredANN(t *testing.T) {
 		}
 	})
 
-	// GREEN (HNSW plan, relaxed_order = M074's GUC): the same query finds the dup.
-	t.Run("GreenWithIterativeScan_Finds", func(t *testing.T) {
-		got := annMatch("relaxed_order", "repo-big", ijBigQuery)
-		if got != ijBigDup {
-			t.Errorf("iterative_scan=relaxed_order matched=%q, want %s (recall under crowding)", got, ijBigDup)
+	// Both forms of the function defend against it: they leave the scan
+	// iterating in the transaction they ran in.
+	t.Run("CheckTurnsIterativeScanOn", func(t *testing.T) {
+		for _, call := range []string{
+			`ctx_guard_check($1::uuid, 0.97, 0.90, $2::text[], true)`,
+			`ctx_guard_check($1::uuid, 0.97, 0.90, $2::text[], true, ARRAY['none'])`,
+		} {
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mode string
+			if _, err := tx.Exec(ctx, `SELECT * FROM `+call, ijBigQuery, candidateTypes); err != nil {
+				t.Fatalf("%s: %v", call, err)
+			}
+			if err := tx.QueryRow(ctx, `SELECT current_setting('hnsw.iterative_scan')`).Scan(&mode); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "relaxed_order" {
+				t.Errorf("%s leaves hnsw.iterative_scan = %q, want relaxed_order", call, mode)
+			}
+			_ = tx.Rollback(ctx)
 		}
-	})
-
-	// GREEN via the production path in the HNSW regime: ctx_guard_check finds it.
-	t.Run("NaturalPlannerRecall_BigScope_ViaCtxGuardCheck", func(t *testing.T) {
-		ctxGuardCheck(t, ijBigQuery, ijBigDup)
 	})
 }
