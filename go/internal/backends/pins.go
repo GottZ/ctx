@@ -104,6 +104,28 @@ func (b *Backend) SentModel(role string) string {
 	return spec.Model
 }
 
+// ChatRoles are the roles whose calls ctx makes as a chat request of its own:
+// the pipelines and the web chat (SentChatModel).
+var ChatRoles = []string{RoleSynthesis, RoleTranslate, RoleChat, RoleDigest, RoleDream, RoleClassify}
+
+// SentChatModel is the model a chat request of ctx's own calls carries on b
+// for the model_map's model: on the openai wire the row's extra_body is
+// merged over the request's own fields (llm.applyOpenAIBodyExtras,
+// buildStreamBody), its model included, so the server is asked for that one.
+// A /v1 request forwarded to the row keeps the model_map's (llm putFrame
+// writes the frame last), and so do SentModel and the pinned names. The
+// anthropic wire refuses the key at the write, and the ollama wire sends no
+// extra_body.
+func (b *Backend) SentChatModel(mapped string) string {
+	if b.Protocol != ProtocolOpenAI || mapped == "" {
+		return mapped
+	}
+	if m, ok := b.ExtraBody["model"].(string); ok && m != "" {
+		return m
+	}
+	return mapped
+}
+
 // RoleModel is the model b serves role with as a name a request can pin:
 // SentModel for a row that carries the role, else "".
 func (b *Backend) RoleModel(role string) string {

@@ -123,7 +123,22 @@ type windowListEntry struct {
 	// with one model, the alias option of a router's preset. A request that
 	// names one is answered by this entry's model.
 	Aliases     modelAliases `json:"aliases"`
-	MaxModelLen int          `json:"max_model_len"`
+	MaxModelLen windowTokens `json:"max_model_len"`
+}
+
+// windowTokens reads a token count. A server can write it as a float
+// (32768.0), which an int field refuses, and with it the whole list (#708);
+// a value that is no count is no window, and it does not cost the list its
+// names.
+type windowTokens int
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (w *windowTokens) UnmarshalJSON(raw []byte) error {
+	var n float64
+	if json.Unmarshal(raw, &n) == nil && positiveInteger(n) {
+		*w = windowTokens(n)
+	}
+	return nil
 }
 
 // modelAliases reads a list of names; another shape of the field is no
@@ -174,11 +189,11 @@ func listedWindow(data []windowListEntry, model string, exact bool) (WindowDisco
 		}
 		listed = true
 		if m.MaxModelLen > 0 {
-			return WindowDiscovery{Tokens: m.MaxModelLen, Source: WindowSourceModelList}, true
+			return WindowDiscovery{Tokens: int(m.MaxModelLen), Source: WindowSourceModelList}, true
 		}
 	}
 	if !listed && len(data) == 1 && data[0].MaxModelLen > 0 && !exact {
-		return WindowDiscovery{Tokens: data[0].MaxModelLen, Source: WindowSourceModelListOnly}, false
+		return WindowDiscovery{Tokens: int(data[0].MaxModelLen), Source: WindowSourceModelListOnly}, false
 	}
 	return WindowDiscovery{}, listed
 }

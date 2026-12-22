@@ -1188,6 +1188,8 @@ func (c *StatusCollector) buildCheap(ctx context.Context, cfg *config.Config) *c
 	health.Status = foldSchemaContractStatus(health.Status, health.SchemaContract)
 	health.SensitivityFloor = sensitivityFloorHealthValue(cfg)
 	health.Status = foldSensitivityFloorStatus(health.Status, health.SensitivityFloor)
+	health.ChatWindow = chatWindowHealthValue(cfg, c.backendPool)
+	health.Status = foldChatWindowStatus(health.Status, health.ChatWindow)
 
 	mode, throttle := c.dreams.GetDreamMode()
 	llm24h, complete := c.queryLLM24h(ctx)

@@ -787,7 +787,7 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 				continue
 			}
 			if want.role == backends.RoleSynthesis && res.Window != nil &&
-				!windowSettled(res.Window.Declared, row.ProviderClass, res.Window.Fallback) {
+				!res.Window.settled(row.ProviderClass) {
 				parts = append(parts, fmt.Sprintf("%s: %s (no window)", want.label, row.Name))
 				hints = append(hints, noWindowHint(row, *res.Window))
 				worse(backendsBroken)
@@ -898,8 +898,16 @@ func noWindowHint(row backendRow, w windowAnswer) string {
 	if w.Tokens > 0 {
 		n = strconv.Itoa(w.Tokens)
 	}
-	return fmt.Sprintf("%s declares no context window — every question it is asked ends in `synthesis failed`: "+
-		"`ctx backends update %s '{\"num_ctx\":%s}'`", row.Name, row.ID, n)
+	why := ""
+	if w.Auto != nil {
+		// An openrouter-class row reads its providers' windows per request.
+		why = ", and its providers name none"
+		if w.Auto.Reason == "off" {
+			why = ", and reading its providers' is off (pool.openrouter_window_ttl is 0)"
+		}
+	}
+	return fmt.Sprintf("%s declares no context window%s — every question it is asked ends in `synthesis failed`: "+
+		"`ctx backends update %s '{\"num_ctx\":%s}'`", row.Name, why, row.ID, n)
 }
 
 func probeBackendRow(c *Client, row backendRow) (rowProbe, error) {

@@ -26,6 +26,14 @@ const orCostTail = "data: {\"id\":\"gen-1\",\"model\":\"qwen/served\",\"choices\
 // provider class and returns the web-chat llmlog row (recordEntry seam, no DB).
 func streamCostRow(t *testing.T, class string) llmlog.Entry {
 	t.Helper()
+	entry, _ := streamRow(t, class, nil)
+	return entry
+}
+
+// streamRow is streamCostRow with the row's extra_body, and with the outcome
+// the turn ended in.
+func streamRow(t *testing.T, class string, extra map[string]any) (llmlog.Entry, streamOutcome) {
+	t.Helper()
 	var mu sync.Mutex
 	var entries []llmlog.Entry
 	orig := recordEntry
@@ -48,6 +56,8 @@ func streamCostRow(t *testing.T, class string) llmlog.Entry {
 
 	b := streamBackend("or", srv.URL)
 	b.ProviderClass = class
+	b.Protocol = backends.ProtocolOpenAI
+	b.ExtraBody = extra
 	b.Locality = backends.LocalityExternal
 	b.Trust = backends.TrustNoCredentials
 
@@ -61,7 +71,22 @@ func streamCostRow(t *testing.T, class string) llmlog.Entry {
 	if len(entries) != 1 {
 		t.Fatalf("entries = %d, want 1", len(entries))
 	}
-	return entries[0]
+	return entries[0], so
+}
+
+// TestRunStreamNamesTheModelTheRequestCarried (#708): a row whose extra_body
+// sets model is asked for that one; the turn's outcome (the frames and the
+// stored message) and its llmlog row name it. A row without keeps the
+// model_map's.
+func TestRunStreamNamesTheModelTheRequestCarried(t *testing.T) {
+	if en, so := streamRow(t, backends.ProviderGeneric, map[string]any{"model": "sent"}); en.Model != "sent" || so.model != "sent" {
+		t.Errorf("row %q, outcome %q; want the model the request carried", en.Model, so.model)
+	}
+	b := streamBackend("b", "http://h")
+	mapped := b.ModelFor("chat").Model
+	if en, so := streamRow(t, backends.ProviderGeneric, nil); en.Model != mapped || so.model != mapped {
+		t.Errorf("row %q, outcome %q; want the model_map's %q", en.Model, so.model, mapped)
+	}
 }
 
 // TestRunStreamBooksOpenRouterCost (§C1): the tenant cost budget sums

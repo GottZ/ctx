@@ -869,3 +869,36 @@ func TestModelHintNamesTheExtraBodyModel(t *testing.T) {
 		t.Errorf("hint = %q", h)
 	}
 }
+
+// #708: an openrouter-class row declares no window and gets one per request,
+// where its providers name one. The server's answer says whether they do; init
+// said "ready" over a row that has none and refuses every question.
+func TestInitBackendsStepReadsTheWindowPerRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		window map[string]any
+		want   backendsOutcome
+		says   string
+	}{
+		{"named", map[string]any{"tokens": 0, "reason": "no_discovery", "auto": map[string]any{"tokens": 122880}}, backendsServing, ""},
+		{"a server before it", map[string]any{"tokens": 0, "reason": "no_discovery"}, backendsServing, ""},
+		{"discovery off", map[string]any{"tokens": 0, "auto": map[string]any{"tokens": 0, "reason": "off"}}, backendsBroken, "pool.openrouter_window_ttl is 0"},
+		{"none named", map[string]any{"tokens": 0, "auto": map[string]any{"tokens": 0, "reason": "no_provider_window"}}, backendsBroken, "its providers name none"},
+		{"none named, the fallback plans it", map[string]any{"tokens": 0, "fallback": 8192, "auto": map[string]any{"tokens": 0, "reason": "no_provider_window"}}, backendsServing, ""},
+	} {
+		m := newInitMock(t, serverAdmin, []map[string]any{
+			{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "protocol": "openai", "provider_class": "openrouter",
+				"base_url": "https://openrouter.ai/api", "roles": []string{"synthesis", "chat"}},
+			{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+				"base_url": "http://gpu:8081", "roles": []string{"embed"}},
+		})
+		m.reachable["id-chat"], m.reachable["id-embed"] = true, true
+		m.window = tc.window
+		ask, _ := scriptedAsk(nil, "")
+		var outcome backendsOutcome
+		out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+		if outcome != tc.want || !strings.Contains(out, tc.says) || (tc.says != "") != strings.Contains(out, "(no window)") {
+			t.Errorf("%s: outcome %v, want %v and %q:\n%s", tc.name, outcome, tc.want, tc.says, out)
+		}
+	}
+}

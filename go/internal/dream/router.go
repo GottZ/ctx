@@ -401,7 +401,7 @@ func (r *Router) applyChainTelemetry(entry *llmlog.Entry, role string, required 
 		}
 		entry.Metadata["chain"] = attempts
 	}
-	llm.StampServed(entry, role, served)
+	llm.StampServedChat(entry, role, served)
 	// AFTER the pool's stamp, BEFORE the fold — the exact order ChainCall.Do
 	// walks. The provider's models-fallback pick must overwrite the model this
 	// pool resolved, not the other way round.

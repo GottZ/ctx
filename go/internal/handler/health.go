@@ -88,6 +88,11 @@ type healthResponse struct {
 	// no key, no scope, no value; those are in /api/status and the settings
 	// API.
 	SensitivityFloor string `json:"sensitivity_floor"`
+	// ChatWindow is "ok" or "undeclared" (issue #708, chat_window_state.go):
+	// a row of the synthesis chain declares no context window and nothing
+	// resolves one, so the questions walked over it are refused although the
+	// chat is reachable. Name-free: no row, no model.
+	ChatWindow string `json:"chat_window"`
 	// Version names the build that answers (FOLGE-X, LOOP Queue 72):
 	// provenance.BuildVersion — the release stamp the image build sets
 	// (build-arg CTX_VERSION), the same value the boot line "starting HTTP
@@ -218,6 +223,8 @@ func (h *HealthHandler) Health(w http.ResponseWriter, r *http.Request) {
 	// post-pass as the status collector's.
 	resp.SensitivityFloor = sensitivityFloorHealthValue(cfg)
 	resp.Status = foldSensitivityFloorStatus(resp.Status, resp.SensitivityFloor)
+	resp.ChatWindow = chatWindowHealthValue(cfg, h.backendPool)
+	resp.Status = foldChatWindowStatus(resp.Status, resp.ChatWindow)
 
 	statusCode := http.StatusOK
 	if resp.Status == "unhealthy" {

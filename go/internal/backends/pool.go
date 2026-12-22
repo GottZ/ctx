@@ -810,11 +810,44 @@ func (p *Pool) Chain(role string, required Sensitivity, tenant string) ([]Backen
 // enabled, an active disable-profile, trust — and the order are the one
 // definition both share, so a gate added here holds for a pinned chain too.
 func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, member func(*Backend, string) bool) ([]Backend, error) {
-	snap := p.snap.Load()
 	now := time.Now()
+	eligible, excluded := p.eligible(p.snap.Load(), now, role, required, tenant, member)
+	if len(eligible) == 0 {
+		err := &ErrNoEligibleBackend{Role: role, Required: required, Excluded: excluded}
+		slog.Warn("backends: empty chain", "role", role, "required", string(required),
+			"excluded", fmt.Sprintf("%+v", excluded))
+		return nil, err
+	}
 
-	var eligible []Backend
-	var excluded []ExclusionReason
+	marks := p.routeMarks(eligible, now)
+	for i := range eligible {
+		// The copy in the chain carries what the walk's balance reads
+		// (Balanced): the cooldown that sorts it, the sit-out in its group
+		// and the busy hint of its last busy answer.
+		eligible[i].Route = marks[eligible[i].ID]
+		eligible[i].Route.Pooled = true
+		eligible[i].Route.pool = p
+	}
+	cooled := func(id string) bool { return marks[id].Cooled }
+	sort.SliceStable(eligible, func(i, j int) bool {
+		ci, cj := cooled(eligible[i].ID), cooled(eligible[j].ID)
+		if ci != cj {
+			return !ci // not-cooled first
+		}
+		if eligible[i].Priority != eligible[j].Priority {
+			return eligible[i].Priority > eligible[j].Priority
+		}
+		return eligible[i].Name < eligible[j].Name
+	})
+	return eligible, nil
+}
+
+// eligible applies the gates of chainWhere to one snapshot: the rows that
+// pass them, as copies in the snapshot's order and without a RouteMark, and
+// the reasons of the rows of the routing table that do not.
+func (p *Pool) eligible(snap *snapshot, now time.Time, role string, required Sensitivity, tenant string,
+	member func(*Backend, string) bool,
+) (eligible []Backend, excluded []ExclusionReason) {
 	for i := range snap.backends {
 		b := &snap.backends[i]
 		switch {
@@ -849,34 +882,16 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 			eligible = append(eligible, *b)
 		}
 	}
-	if len(eligible) == 0 {
-		err := &ErrNoEligibleBackend{Role: role, Required: required, Excluded: excluded}
-		slog.Warn("backends: empty chain", "role", role, "required", string(required),
-			"excluded", fmt.Sprintf("%+v", excluded))
-		return nil, err
-	}
+	return eligible, excluded
+}
 
-	marks := p.routeMarks(eligible, now)
-	for i := range eligible {
-		// The copy in the chain carries what the walk's balance reads
-		// (Balanced): the cooldown that sorts it, the sit-out in its group
-		// and the busy hint of its last busy answer.
-		eligible[i].Route = marks[eligible[i].ID]
-		eligible[i].Route.Pooled = true
-		eligible[i].Route.pool = p
-	}
-	cooled := func(id string) bool { return marks[id].Cooled }
-	sort.SliceStable(eligible, func(i, j int) bool {
-		ci, cj := cooled(eligible[i].ID), cooled(eligible[j].ID)
-		if ci != cj {
-			return !ci // not-cooled first
-		}
-		if eligible[i].Priority != eligible[j].Priority {
-			return eligible[i].Priority > eligible[j].Priority
-		}
-		return eligible[i].Name < eligible[j].Name
-	})
-	return eligible, nil
+// ChainRows are the rows Chain(role, required, tenant) resolves to, for a
+// caller that reads what a call would walk and walks nothing itself (/health:
+// the windows of the synthesis chain, #708). In no order and without a
+// RouteMark, and without the log line Chain writes for an empty chain.
+func (p *Pool) ChainRows(role string, required Sensitivity, tenant string) []Backend {
+	rows, _ := p.eligible(p.snap.Load(), time.Now(), role, required, tenant, (*Backend).HasRole)
+	return rows
 }
 
 // isSelfLooped is selfLooped (hop.go) as one bool, for the gates of Chain
@@ -993,6 +1008,9 @@ func (p *Pool) TrustCeilings(role string) TrustCeilings {
 // model no global caller can reach, and a query response could echo a foreign
 // tenant's model name. A tenant-aware variant would need the tenant as a
 // parameter and is deliberately NOT this function.
+//
+// For a chat role it is the model the request would carry (SentChatModel),
+// as the answer of a question that was sent names it.
 func (p *Pool) PrimaryModel(role string) string {
 	snap := p.snap.Load()
 	best := -1
@@ -1003,7 +1021,11 @@ func (p *Pool) PrimaryModel(role string) string {
 			continue
 		}
 		if b.Priority > best {
-			if m := b.ModelFor(role).Model; m != "" {
+			m := b.ModelFor(role).Model
+			if slices.Contains(ChatRoles, role) {
+				m = b.SentChatModel(m)
+			}
+			if m != "" {
 				best = b.Priority
 				model = m
 			}
