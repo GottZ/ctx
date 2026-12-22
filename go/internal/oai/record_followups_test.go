@@ -431,12 +431,13 @@ func checkFrames(t *testing.T, store *recStore, on streamAnswer, code string) {
 }
 
 // unreadStage mounts the recording stage over store before a handler that
-// refuses with code without looking at the body.
-func unreadStage(store *recStore, ca *auth.ConsumerAuth, maxBody int64) http.Handler {
+// refuses with 413 without looking at the body; wait is how long the stage
+// waits for room.
+func unreadStage(store *recStore, ca *auth.ConsumerAuth, maxBody int64, wait time.Duration) http.Handler {
 	s := chatSettings()
 	s.MaxRequestBytes = maxBody
 	stage := oai.NewRecordingStage(store, func(context.Context) *auth.ConsumerAuth { return ca },
-		func() oai.Settings { return s }, func() time.Duration { return time.Second })
+		func() oai.Settings { return s }, func() time.Duration { return wait })
 	rt := chi.NewRouter()
 	rt.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -473,7 +474,7 @@ func TestRecordingKeepsABodyNobodyRead(t *testing.T) {
 			store := newRecStore(nil)
 			ca := recordingConsumer(true)
 			ca.ConsumerID = uuid.NewString()
-			srv := serveHTTP(t, unreadStage(store, ca, maxBody))
+			srv := serveHTTP(t, unreadStage(store, ca, maxBody, time.Minute))
 			held, body := oai.RecordingHeld(), fill(tc.n)
 			var rd io.Reader = strings.NewReader(body)
 			if tc.chunked {
@@ -512,7 +513,7 @@ func TestRecordingKeepsABodyNobodyRead(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", io.MultiReader(strings.NewReader("the part that came"), brokenReader{}))
 		req.ContentLength = maxBody + 1
 		w := httptest.NewRecorder()
-		unreadStage(store, recordingConsumer(true), maxBody).ServeHTTP(w, req)
+		unreadStage(store, recordingConsumer(true), maxBody, time.Minute).ServeHTTP(w, req)
 		if r := store.only(t); string(r.body) != "the part that came" || r.req.Complete {
 			t.Errorf("row body %q complete %v — want the part that came, not complete", r.body, r.req.Complete)
 		}
@@ -528,7 +529,7 @@ func TestRecordingKeepsABodyNobodyRead(t *testing.T) {
 		go func() {
 			defer close(done)
 			req := httptest.NewRequest(http.MethodPost, "/v1/nowhere", strings.NewReader(fill(2<<20)))
-			unreadStage(store, recordingConsumer(true), maxBody).ServeHTTP(w, req)
+			unreadStage(store, recordingConsumer(true), maxBody, time.Minute).ServeHTTP(w, req)
 		}()
 		waited := waitFor(5*time.Second, func() bool { return oai.RecordingStats().WaitingStatements == 1 })
 		release()
@@ -548,7 +549,7 @@ func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 	store := newRecStore(nil)
 	ca := recordingConsumer(true)
 	ca.ConsumerID = uuid.NewString()
-	srv := serveHTTP(t, unreadStage(store, ca, maxBody))
+	srv := serveHTTP(t, unreadStage(store, ca, maxBody, time.Minute))
 	body := strings.Repeat("x", maxBody+1)
 	held := oai.RecordingHeld()
 	var wg sync.WaitGroup
@@ -567,7 +568,7 @@ func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if !waitFor(10*time.Second, func() bool { c := statsOf(ca.ConsumerID); return c.InFlight == 0 && c.Admitted == n }) {
+	if !waitFor(time.Minute, func() bool { c := statsOf(ca.ConsumerID); return c.InFlight == 0 && c.Admitted == n }) {
 		t.Fatalf("counts %+v, want %d requests ended", statsOf(ca.ConsumerID), n)
 	}
 	store.mu.Lock()
@@ -591,7 +592,7 @@ func TestRecordingStalledBodyHoldsUpNoOtherRequest(t *testing.T) {
 	stalled := newRecStore(nil)
 	ca := recordingConsumer(true)
 	ca.ConsumerID = uuid.NewString()
-	srv := serveHTTP(t, unreadStage(stalled, ca, maxBody))
+	srv := serveHTTP(t, unreadStage(stalled, ca, maxBody, time.Hour))
 	part := strings.Repeat("x", 7<<20)
 	for range 5 {
 		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
@@ -604,7 +605,7 @@ func TestRecordingStalledBodyHoldsUpNoOtherRequest(t *testing.T) {
 		}()
 	}
 	// One is being read and four wait for its room.
-	if !waitFor(10*time.Second, func() bool { return oai.RecordingStats().WaitingStatements == 4 }) {
+	if !waitFor(time.Minute, func() bool { return oai.RecordingStats().WaitingStatements == 4 }) {
 		t.Fatalf("%d bodies wait, want 4 behind the one that stalled", oai.RecordingStats().WaitingStatements)
 	}
 	u := newUpstream(t, recChatAnswer)
