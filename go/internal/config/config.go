@@ -1400,8 +1400,9 @@ type WritesConfig struct {
 	BatchMaxItems int `key:"writes.batch_max_items" env:"CTX_WRITES_BATCH_MAX_ITEMS" default:"100" mut:"hot" parse:"strict" tenancy:"global-only"`
 	// BlockTagsMaxBytes and BlockMetadataMaxBytes bound what one block may
 	// hold in its tags and its metadata (issue #569, store.BlockBounds), in
-	// bytes of their JSON text with every character counted as sent; a write
-	// of a request that would pass one is refused (size_cap). 0 = no bound.
+	// bytes of the JSON text ctx writes for them; a request's write that would
+	// leave a block with more, and with more than it held, is refused
+	// (size_cap). 0 = no bound.
 	// global-only: every reader of the block pays for it, in the database and
 	// in the answer, whoever wrote it.
 	//
@@ -1409,10 +1410,10 @@ type WritesConfig struct {
 	// is enough:
 	//
 	//   - metadata: 1 MiB, the body cap of the JSON write routes
-	//     (DefaultMaxBodySize, cmd/ctxd). What one request can store is
-	//     stored; what only merges could pile up is refused, because no
-	//     request could send that document back (get, edit, update).
-	//   - tags: 32 KiB. Every row of a listing carries its tags whole, and the
+	//     (DefaultMaxBodySize, cmd/ctxd). What merges pile up beyond it is a
+	//     document no request to them could send back whole (get, edit,
+	//     update).
+	//   - tags: 32 KiB. Every compact search row carries its tags whole, and the
 	//     ctx CLI reads an answer up to 10 MiB (internal/cli maxResponseSize)
 	//     and cuts the rest: 32 KiB is the largest binary size at which a page
 	//     of store.SearchMaxLimit compact rows still fits when every byte of

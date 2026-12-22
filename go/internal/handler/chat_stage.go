@@ -173,9 +173,6 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 	if rej := claimReject(nil, strOrEmpty(data.Category), "", "", data.Metadata); rej != nil {
 		return nil, rej.Msg, nil
 	}
-	if rej := sizeCapReject(store.CheckBlockBounds(ctx, tags, metadata)); rej != nil {
-		return nil, rej.Msg, nil // issue #569
-	}
 
 	var ttl time.Duration
 	if s.cfg != nil {
@@ -206,6 +203,9 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 	// (issue #275, the MCP update stage's check).
 	if rej := derivativeTargetReject(block); rej != nil {
 		return nil, rej.Msg, nil
+	}
+	if rej := sizeCapReject(store.CheckUpdateBounds(ctx, block, data)); rej != nil {
+		return nil, rej.Msg, nil // the block's bounds (issue #569)
 	}
 
 	cw := store.CanonicalWrite{

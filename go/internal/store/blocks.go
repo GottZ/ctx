@@ -959,8 +959,8 @@ type upsertStatement struct {
 	writer                 provenanceIdentity
 	badged                 bool
 	category, title, scope string
-	// bounds is the request's (issue #569): execHeld decides a merge of the
-	// metadata by it.
+	// bounds is the request's (issue #569), which execHeld holds the written
+	// tags and metadata to.
 	bounds BlockBounds
 	// written is the content the statement stores and its content_times,
 	// handed to the afterwork with the block (issue #434).
@@ -972,8 +972,8 @@ type upsertStatement struct {
 // before it opens the write's transaction: on a large content it takes
 // milliseconds, and inside the transaction it would extend the hold of the
 // rows it locked. A tag over MaxTagBytes refuses the write here
-// (ErrTagOverCap), for every caller, and tags or a metadata document over
-// bounds with *BlockBoundError.
+// (ErrTagOverCap), for every caller; bounds are held to what the statement
+// wrote (execHeld).
 func prepareUpsert(bounds BlockBounds, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
 	if TagOverCap(tags) {
 		return upsertStatement{}, ErrTagOverCap
@@ -1017,9 +1017,6 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// on every client write, but guard_checked_at: the next guard batch
 	// re-checks the new vector, and its verdict replaces the keys it writes.
 	metadata = stripGuardKeys(metadata)
-	if err := bounds.check(tags, metadata); err != nil {
-		return upsertStatement{}, err
-	}
 	insertCols := "category, tags, title, content, metadata, scope"
 	insertVals := "$1, $2, $3, $4, $5::jsonb, $6"
 	args := []any{category, tags, title, content, metadata, scope}
@@ -1087,9 +1084,9 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// "did this write replace the content of an existing row" (issue #281):
 	// old.* is the conflicting row before the update and NULL on an insert
 	// (PostgreSQL 18), so it is true only on the conflict branch with a
-	// different content — whatever the pre-read in exec saw. The last one is
-	// the document an identical-content write merged its metadata into, for
-	// the request's bound (mergedFromCol).
+	// different content — whatever the pre-read in exec saw. The columns
+	// after it are the row's tags and metadata before the write, for the
+	// request's bounds (storedCols).
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
@@ -1098,7 +1095,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 		RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
 		          (old.id IS NOT NULL AND old.content IS DISTINCT FROM new.content),
 		          %s`,
-		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, bounds.mergedFromCol("old.content = new.content AND "))
+		insertCols, insertVals, strings.Join(setClauses, ",\n\t\t\t"), gate, bounds.storedCols())
 	return upsertStatement{
 		query: query, args: args, writer: writer, badged: badged,
 		category: category, title: title, scope: scope, bounds: bounds,
@@ -1181,11 +1178,11 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 
 	b := &Block{}
 	var contentReplaced bool
-	var mergedFrom map[string]any
+	var stored blockHolds
 	if err := tx.QueryRow(ctx, u.query, u.args...).Scan(
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&contentReplaced, &mergedFrom,
+		&contentReplaced, &stored.tags, &stored.metadata,
 	); err != nil {
 		// No row: the conflict branch met a row the S3 gate does not admit
 		// (the WHERE of the DO UPDATE). It is the only way this statement
@@ -1201,10 +1198,8 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		}
 		return nil, fmt.Errorf("store: upsert block: %w", err)
 	}
-	if mergedFrom != nil {
-		if err := u.bounds.checkMerged(mergedFrom, b.Metadata); err != nil {
-			return nil, err
-		}
+	if err := u.bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
+		return nil, err
 	}
 
 	// Only a REAL content change on an existing row invalidates the vector.
@@ -2135,10 +2130,10 @@ type blockUpdate struct {
 	// moveScopes is nil unless the update names a scope (a possible scope
 	// move); then it carries the caller's write scopes.
 	moveScopes []string
-	// merge is the request's bound on the metadata a MetadataMerge leaves, none
-	// without one (issue #569): the query returns the document it was merged
-	// into, which execHeld decides by.
-	merge BlockBounds
+	// bounds is the request's, none for an update that names neither the tags
+	// nor the metadata (issue #569): execHeld holds what the statement wrote
+	// to it.
+	bounds BlockBounds
 	// idIdx, scopeIdx and pinIdx are the $n of the id, the write scopes and
 	// the ExpectUpdatedAt pin (0 = no pin) in args.
 	idIdx, scopeIdx, pinIdx int
@@ -2149,8 +2144,7 @@ type updateAssignment struct{ col, expr string }
 
 // prepareUpdate builds the statement of a by-id update: its SET list, its
 // WHERE (the id within the write scopes, live, not a derivative, and the
-// ExpectUpdatedAt pin) and its RETURNING. It writes nothing. Tags or a
-// replacing metadata document over bounds are refused here (*BlockBoundError).
+// ExpectUpdatedAt pin) and its RETURNING. It writes nothing.
 func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeScopes []string) (blockUpdate, error) {
 	if err := CheckUpdatePatch(data); err != nil {
 		return blockUpdate{}, fmt.Errorf("store: update block: %w", err)
@@ -2158,10 +2152,7 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	if TagOverCap(data.Tags) {
 		return blockUpdate{}, ErrTagOverCap
 	}
-	if err := bounds.check(data.Tags, data.Metadata); err != nil {
-		return blockUpdate{}, err
-	}
-	u := blockUpdate{id: id, data: data, writeScopes: writeScopes, merge: bounds.ofMerge(data.MetadataMerge)}
+	u := blockUpdate{id: id, data: data, writeScopes: writeScopes, bounds: bounds.ofUpdate(data)}
 	args := []any{}
 	argIdx := 1
 
@@ -2295,9 +2286,9 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	//
 	// An update that names a field of the identity returns one more: whether
 	// the identity actually moved (identityMovedCol), which decides the
-	// archived-claim probe (guardIdentityMove). The column before it is the
-	// document a metadata merge was merged into (mergedFromCol), NULL for
-	// every other update.
+	// archived-claim probe (guardIdentityMove). The two before it are the
+	// tags and the metadata the row held (storedCols), NULL for an update that
+	// names neither.
 	u.identitySent = data.Category != nil || data.Title != nil || data.Scope != nil
 	movedCol := ""
 	if u.identitySent {
@@ -2311,7 +2302,7 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 		           `+untrustedOriginCol+`,
 		           (old.title IS DISTINCT FROM new.title OR old.content IS DISTINCT FROM new.content),
 		           %s%s`,
-		strings.Join(setClauses, ", "), u.idIdx, u.scopeIdx, pinSQL, guardRedactedMetadataSQL(fmt.Sprintf("$%d", u.scopeIdx)), u.merge.mergedFromCol(""), movedCol,
+		strings.Join(setClauses, ", "), u.idIdx, u.scopeIdx, pinSQL, guardRedactedMetadataSQL(fmt.Sprintf("$%d", u.scopeIdx)), u.bounds.storedCols(), movedCol,
 	)
 	u.args = args
 	if data.Scope != nil {
@@ -2486,11 +2477,11 @@ var errUpdateMiss = errors.New("store: update block: no row")
 // errUpdateMiss.
 func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held updateHold) (swept int, needsReEmbed bool, err error) {
 	var moved bool
-	var mergedFrom map[string]any
+	var stored blockHolds
 	dest := []any{
 		&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&b.UntrustedOrigin, &needsReEmbed, &mergedFrom,
+		&b.UntrustedOrigin, &needsReEmbed, &stored.tags, &stored.metadata,
 	}
 	if u.identitySent {
 		dest = append(dest, &moved)
@@ -2508,7 +2499,7 @@ func (u blockUpdate) execHeld(ctx context.Context, tx pgx.Tx, b *Block, held upd
 		// unlocked (archiveSupersedesSource; issue #284). Run again.
 		return 0, false, errSupersedesSourceChanged
 	}
-	if err := u.merge.checkMerged(mergedFrom, b.Metadata); err != nil {
+	if err := u.bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
 		return 0, false, err
 	}
 	if moved {

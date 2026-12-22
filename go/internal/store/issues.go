@@ -139,19 +139,6 @@ type CommentFields struct {
 	Metadata map[string]any
 }
 
-// checkIssueSizes refuses a body over the persistence cap (ErrIssueBody), a
-// tag over MaxTagBytes (ErrTagOverCap), and tags or a whole metadata document
-// over the request's bounds (*BlockBoundError).
-func checkIssueSizes(ctx context.Context, body *string, tags []string, metadata map[string]any) error {
-	if body != nil && len(*body) > maxIssueBodyBytes {
-		return ErrIssueBody
-	}
-	if TagOverCap(tags) {
-		return ErrTagOverCap
-	}
-	return blockBoundsOf(ctx).check(tags, metadata)
-}
-
 // scopeIn reports whether scope is in the allowed set.
 func scopeIn(scope string, allowed []string) bool {
 	for _, s := range allowed {
@@ -239,8 +226,11 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if err := rejectReservedMetadata(f.Metadata); err != nil { // I7/S3b
 		return nil, err
 	}
-	if err := checkIssueSizes(ctx, &f.Content, f.Tags, f.Metadata); err != nil {
-		return nil, err
+	if len(f.Content) > maxIssueBodyBytes {
+		return nil, ErrIssueBody
+	}
+	if TagOverCap(f.Tags) {
+		return nil, ErrTagOverCap
 	}
 	// The request's key, the first lock of the caller's transaction (issue
 	// #555, holdRequestKey; issueTx and the forge's apply open it for this).
@@ -260,6 +250,9 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	tags := f.Tags
 	if tags == nil {
 		tags = []string{}
+	}
+	if err := blockBoundsOf(ctx).check(blockHolds{}, blockHolds{tags, meta}); err != nil {
+		return nil, err
 	}
 	title := fmt.Sprintf("#L%d %s", seq, f.Title)
 	var status any
@@ -294,8 +287,8 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if err := rejectReservedMetadata(f.Metadata); err != nil { // I7/S3b
 		return nil, err
 	}
-	if err := checkIssueSizes(ctx, &f.Content, nil, f.Metadata); err != nil {
-		return nil, err
+	if len(f.Content) > maxIssueBodyBytes {
+		return nil, ErrIssueBody
 	}
 	// Resolve the parent scope + title prefix + local_seq under FOR SHARE (the
 	// scope must not change between here and the child insert/PutBlockParent).
@@ -333,6 +326,9 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	meta["local_seq"] = seq
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author
+	}
+	if err := blockBoundsOf(ctx).check(blockHolds{}, blockHolds{nil, meta}); err != nil {
+		return nil, err
 	}
 	title := fmt.Sprintf("%s.cL%d %s", prefix, seq, author)
 
@@ -492,8 +488,11 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	if !scopeIn(scope, writableScopes) {
 		return nil, ErrIssueNotFound // uniform no-oracle: not writable = not found
 	}
-	if err := checkIssueSizes(ctx, u.Content, u.Tags, nil); err != nil {
-		return nil, err
+	if u.Content != nil && len(*u.Content) > maxIssueBodyBytes {
+		return nil, ErrIssueBody
+	}
+	if TagOverCap(u.Tags) {
+		return nil, ErrTagOverCap
 	}
 
 	set2 := setClauseBuilder{}
@@ -545,19 +544,17 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		movedCol = ", " + identityMovedCol
 		extra = append(extra, &moved)
 	}
-	// The request's bound on the metadata this update merges, none for an
-	// update without (issue #569).
-	merge := blockBoundsOf(ctx).ofMerge(u.Metadata)
+	bounds := blockBoundsOf(ctx) // issue #569
 	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d RETURNING %s, %s, %s%s`,
-		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, merge.mergedFromCol(""), movedCol)
+		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, bounds.storedCols(), movedCol)
 	set2.args = append(set2.args, id, writableScopes)
 	var textChanged bool
-	var mergedFrom map[string]any
-	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &mergedFrom}, extra...)...)
+	var stored blockHolds
+	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &stored.tags, &stored.metadata}, extra...)...)
 	if err != nil {
 		return nil, fmt.Errorf("store: update issue: %w", blockIdentityTaken(err))
 	}
-	if err := merge.checkMerged(mergedFrom, b.Metadata); err != nil {
+	if err := bounds.check(stored, blockHolds{b.Tags, b.Metadata}); err != nil {
 		return nil, err
 	}
 	if moved {

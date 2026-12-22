@@ -91,8 +91,18 @@ func bbPad(n int) string { return strings.Repeat("m", n) }
 
 // bbNotRefused says why r is not the size refusal a write surface owes, "" when it
 // is: 413 size_cap (REST), an error with that code (MCP), 422 with it on the
-// issue surfaces.
+// issue verbs, the chunk's own failure on ingest.
 func bbNotRefused(r nulSweepResult, setting string) string {
+	want := http.StatusRequestEntityTooLarge
+	switch {
+	case strings.Contains(r.c.body, `"action":"issue-`):
+		want = http.StatusUnprocessableEntity
+	case r.c.url == "/api/ingest":
+		if r.status != http.StatusOK || !strings.Contains(r.answer, `"status":"failed"`) || !strings.Contains(r.answer, setting) || bbErrorLine(r) {
+			return "the chunk did not fail with the bound: " + strings.Join(r.lines, "; ")
+		}
+		return ""
+	}
 	switch {
 	case !strings.Contains(r.answer, setting):
 		return "the answer names no " + setting
@@ -100,7 +110,7 @@ func bbNotRefused(r nulSweepResult, setting string) string {
 		return "code " + r.code
 	case r.c.mcp && !r.isError:
 		return "no tool error"
-	case !r.c.mcp && r.status != http.StatusRequestEntityTooLarge && r.status != http.StatusUnprocessableEntity:
+	case !r.c.mcp && r.status != want:
 		return fmt.Sprintf("status %d", r.status)
 	case bbErrorLine(r):
 		return "an ERROR line: " + strings.Join(r.lines, "; ")
@@ -181,7 +191,7 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 				return f.mcp(kc, "store_batch", bbItems(bbItem("bb whole staged batch", fl, v), map[string]any{"id": target, fl: v}))
 			},
 			"POST /api/ingest, block mode": func(fl string, v any) nulSweepResult {
-				return f.post(k, "/api/ingest", map[string]any{"chunks": []any{bbItem("bb whole ingest ok"), bbItem("bb whole ingest", fl, v)}})
+				return f.post(k, "/api/ingest", map[string]any{"chunks": []any{bbItem("bb beside a refused chunk"), bbItem("bb whole ingest", fl, v)}})
 			},
 			"POST /api/ingest, chunk mode": func(fl string, v any) nulSweepResult {
 				return f.post(k, "/api/ingest", map[string]any{"chunks": []any{bbItem("bb whole chunk", fl, v, "source_id", src, "chunk_index", 0)}})
@@ -205,7 +215,11 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 			}
 		}
 		// An issue comment takes metadata, no tags.
+		// Its author is stored in the metadata as well.
 		over := map[string]any{"a": bbPad(bbMetaMax)}
+		if r := f.manage(k, "issue-comment-create", "", map[string]any{"parent_id": issueID, "content": "bb whole comment", "author": bbPad(bbMetaMax)}); bbNotRefused(r, metaKey) != "" {
+			t.Errorf("manage issue-comment-create, an author over the bound: %s — %d %s", bbNotRefused(r, metaKey), r.status, bbShort(r.answer))
+		}
 		if r := f.manage(k, "issue-comment-create", "", map[string]any{"parent_id": issueID, "content": "bb whole comment", "metadata": over}); bbNotRefused(r, metaKey) != "" {
 			t.Errorf("manage issue-comment-create: %s — %d %s", bbNotRefused(r, metaKey), r.status, bbShort(r.answer))
 		}
@@ -308,13 +322,12 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 			t.Errorf("%d cards of staged updates, want the 4 merges that fit and the one that shrinks", cards)
 		}
 
-		// Ingest answers per chunk: the batch is accepted, the chunk fails.
+		// Ingest answers per chunk: the one fails, the one beside it is written.
 		const title = "bb merged ingest"
 		f.seed(title)
 		for i := range 5 {
-			r := f.post(k, "/api/ingest", map[string]any{"chunks": []any{bbItem(title, "metadata", map[string]any{fmt.Sprintf("k%d", i): bbPad(1000)})}})
-			failed := strings.Contains(r.answer, `"status":"failed"`) && strings.Contains(r.answer, metaKey)
-			if r.status != http.StatusOK || failed != (i == 4) || bbErrorLine(r) {
+			r := f.post(k, "/api/ingest", map[string]any{"chunks": []any{bbItem(title, "metadata", map[string]any{fmt.Sprintf("k%d", i): bbPad(1000)}), bbItem(fmt.Sprint("bb merged ingest beside ", i))}})
+			if refused := bbNotRefused(r, metaKey) == ""; refused != (i == 4) || refused == bbOK(r) || !strings.Contains(r.answer, `"status":"updated"`) {
 				t.Errorf("ingest, merge %d: %d %s %v", i, r.status, bbShort(r.answer), r.lines)
 			}
 		}
@@ -358,8 +371,8 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 				chunk["source_id"], chunk["chunk_index"] = src, 0
 			}
 			r := f.post(k, "/api/ingest", map[string]any{"chunks": []any{chunk}})
-			if r.status != http.StatusOK || !strings.Contains(r.answer, `"status":"failed"`) || !strings.Contains(r.answer, metaKey) || bbErrorLine(r) {
-				t.Errorf("ingest, %s mode, the detector's key over the bound: %d %s %v", mode, r.status, bbShort(r.answer), r.lines)
+			if why := bbNotRefused(r, metaKey); why != "" {
+				t.Errorf("ingest, %s mode, the detector's key over the bound: %s — %d %s", mode, why, r.status, bbShort(r.answer))
 			}
 		}
 	})
@@ -367,22 +380,25 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 
 // TestBlockStoredOverItsBounds: a block that holds more than the bounds — one
 // written before they existed, or before they were lowered — stays readable
-// and writable; only a write that would make it larger is refused.
+// and writable, stored again as it is (a second run of an ingest, a repeated
+// save) included; only a write that would make its tags or its metadata larger
+// is refused, at the stage of a card as at the write.
 func TestBlockStoredOverItsBounds(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	f := newBlockBoundsFixture(t)
-	k := f.key("bb-over", false)
-	const metaKey = "writes.block_metadata_max_bytes"
+	k, kc := f.key("bb-over", false), f.key("bb-over-confirm", true)
+	const tagsKey, metaKey = "writes.block_tags_max_bytes", "writes.block_metadata_max_bytes"
 	const title = "bb stored over"
 	md := map[string]any{}
 	for i := range 8 {
 		md[fmt.Sprintf("k%d", i)] = bbPad(1000)
 	}
 	// Without a request's context: the write as the binary before made it.
+	big := []string{bbPad(900), bbPad(901)}
 	b, err := store.UpsertBlock(context.Background(), f.pool, "learnings", title, "body of "+title,
-		[]string{bbPad(900), bbPad(901)}, md, "private", true, store.SensitivityWrite{}, "")
+		big, md, "private", true, store.SensitivityWrite{}, "")
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -399,6 +415,35 @@ func TestBlockStoredOverItsBounds(t *testing.T) {
 		}
 	}
 	ok("get", f.manage(k, "get", b.ID, nil))
+	same := bbItem(title, "tags", big, "metadata", md)
+	if r := f.post(k, "/api/store", same); !bbOK(r) || !strings.Contains(r.answer, `"action":"noop"`) {
+		t.Errorf("the same store again: %d %s", r.status, bbShort(r.answer))
+	}
+	if r := f.post(k, "/api/ingest", map[string]any{"chunks": []any{same}}); !bbOK(r) || !strings.Contains(r.answer, `"status":"skipped"`) {
+		t.Errorf("the same ingest again: %d %s", r.status, bbShort(r.answer))
+	}
+	larger := []string{bbPad(900), bbPad(902)}
+	for what, r := range map[string]nulSweepResult{
+		"store":           f.post(k, "/api/store", bbItem(title, "tags", larger)),
+		"update":          f.restUpdate(k, b.ID, map[string]any{"tags": larger}),
+		"a staged store":  f.mcp(kc, "store", bbItem(title, "tags", larger)),
+		"a staged update": f.mcpUpdate(kc, b.ID, map[string]any{"tags": larger}),
+	} {
+		if why := bbNotRefused(r, tagsKey); why != "" {
+			t.Errorf("%s with larger tags: %s — %d %s", what, why, r.status, bbShort(r.answer))
+		}
+	}
+	for what, r := range map[string]nulSweepResult{
+		"store":  f.mcp(kc, "store", bbItem(title, "tags", big[1:], "metadata", md)),
+		"update": f.mcpUpdate(kc, b.ID, map[string]any{"tags": []string{bbPad(900), bbPad(900)}, "metadata": md}),
+	} {
+		if !bbHash.MatchString(r.answer) {
+			t.Errorf("a staged %s that grows nothing has no card: %s", what, bbShort(r.answer))
+		}
+	}
+	ok("a tag shorter, still over", f.restUpdate(k, b.ID, map[string]any{"tags": []string{bbPad(900), bbPad(900)}}))
+	ok("a confirmed downgrade adds its audit entry", f.restUpdate(k, b.ID, map[string]any{"sensitivity": "internal", "confirm_sensitivity_downgrade": true}))
+	ok("a merge that takes it off", f.restUpdate(k, b.ID, map[string]any{"metadata_merge": map[string]any{"sensitivity_audit": nil}}))
 	ok("a new content", f.restUpdate(k, b.ID, map[string]any{"content": "body of " + title + "."}))
 	ok("the content back", f.restUpdate(k, b.ID, map[string]any{"content": "body of " + title}))
 	ok("a store that names no metadata", f.post(k, "/api/store", bbItem(title, "tags", []string{"small"})))
@@ -415,6 +460,13 @@ func TestBlockStoredOverItsBounds(t *testing.T) {
 	ok("a new key for a larger one", f.restUpdate(k, b.ID, map[string]any{"metadata_merge": map[string]any{"k9": "x", "k4": nil}}))
 	ok("a small document whole", f.restUpdate(k, b.ID, map[string]any{"metadata": map[string]any{"a": 1}}))
 	keys(1)
+
+	// A run a request starts writes ctx's own document, whatever the bounds.
+	f.t.Setenv("CTX_WRITES_BLOCK_METADATA_MAX_BYTES", "10")
+	f.router = nulSweepInstance(t, context.Background(), f.pool)
+	if r := f.post("admin", "/api/digest", map[string]any{}); !bbOK(r) {
+		t.Errorf("POST /api/digest under a bound its document passes: %d %s %v", r.status, bbShort(r.answer), r.lines)
+	}
 }
 
 // TestBlockBoundsLoweredWhileACardWaits: a card outlives the bounds it was
@@ -470,9 +522,9 @@ func TestBlockBoundsLoweredWhileACardWaits(t *testing.T) {
 
 // TestBlockMetadataDefaultIsTheRequestCap holds the derivation of the default
 // (config.WritesConfig): writes.block_metadata_max_bytes is the body cap of the
-// JSON write routes, so what one request sends is stored and only what merges
-// pile up on it is refused — the case of issue #569, on the defaults: before,
-// each repeat of the store added its request to the block.
+// JSON write routes, so a full request is stored and what merges pile up
+// beyond it is refused — the case of issue #569, on the defaults: before, each
+// repeat of the store added its request to the block.
 func TestBlockMetadataDefaultIsTheRequestCap(t *testing.T) {
 	if got := config.Defaults().Writes.BlockMetadataMaxBytes; got != DefaultMaxBodySize {
 		t.Fatalf("writes.block_metadata_max_bytes defaults to %d, the body cap of the write routes is %d", got, DefaultMaxBodySize)

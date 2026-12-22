@@ -26,15 +26,15 @@ func TestBlockBoundsCount(t *testing.T) {
 		}
 	}
 	guard := map[string]any{"guard_status": "clean", "a": "b"}
-	if err := (BlockBounds{MetadataBytes: len(`{"a":"b"}`)}).check(nil, guard); err != nil {
+	if err := (BlockBounds{MetadataBytes: len(`{"a":"b"}`)}).check(blockHolds{}, blockHolds{nil, guard}); err != nil {
 		t.Errorf("a document at the bound beside a guard key: %v", err)
 	}
 }
 
-// TestCheckUpdateBoundsMerge: the stage's check of a metadata_merge is the one
-// the write makes — on (stored || set) - removed, refusing only growth.
-func TestCheckUpdateBoundsMerge(t *testing.T) {
-	stored := map[string]any{"a": "12345", "b": "12345"} // 25 bytes
+// TestCheckUpdateBounds: the stage's check of an update is the one the write
+// makes — on what the update would leave, refusing only growth.
+func TestCheckUpdateBounds(t *testing.T) {
+	stored := &Block{Tags: []string{"12345", "1234"}, Metadata: map[string]any{"a": "12345", "b": "12345"}} // 16 and 25 bytes
 	ctx := WithBlockBounds(context.Background(), BlockBounds{TagsBytes: 10, MetadataBytes: 20})
 	for _, c := range []struct {
 		name string
@@ -48,9 +48,12 @@ func TestCheckUpdateBoundsMerge(t *testing.T) {
 		{"a key less", ctx, UpdateBlockData{MetadataMerge: map[string]any{"a": nil}}, ""},
 		{"a new key for a larger one", ctx, UpdateBlockData{MetadataMerge: map[string]any{"a": nil, "c": "1"}}, ""},
 		{"no metadata", ctx, UpdateBlockData{Tags: []string{"123456"}}, ""},
-		{"tags", ctx, UpdateBlockData{Tags: []string{"1234567"}}, "tags"},
-		{"a whole document", ctx, UpdateBlockData{Metadata: map[string]any{"a": "123456789012345"}}, "metadata"},
-		{"no bounds", context.Background(), UpdateBlockData{MetadataMerge: map[string]any{"c": "1"}, Tags: []string{"1234567"}}, ""},
+		{"fewer tags, still over", ctx, UpdateBlockData{Tags: []string{"1234567"}}, ""},
+		{"larger tags", ctx, UpdateBlockData{Tags: []string{"12345", "12345"}}, "tags"},
+		{"a smaller document, still over", ctx, UpdateBlockData{Metadata: map[string]any{"a": "123456789012345"}}, ""},
+		{"a larger document", ctx, UpdateBlockData{Metadata: map[string]any{"a": "1234567890123456789"}}, "metadata"},
+		{"neither named", ctx, UpdateBlockData{Title: new(string)}, ""},
+		{"no bounds", context.Background(), UpdateBlockData{MetadataMerge: map[string]any{"c": "1"}, Tags: []string{"12345", "12345"}}, ""},
 	} {
 		var bound *BlockBoundError
 		field := ""

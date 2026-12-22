@@ -12,8 +12,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // BlockBounds is the most bytes the tags and the metadata of a block may take,
@@ -30,11 +35,16 @@ type blockBoundsCtx struct{}
 // WithBlockBounds returns ctx carrying the bounds the request's block writes
 // hold to. The router puts the instance's settings into every request
 // (handler.BlockBounds), so a write holds them on whatever surface it came in.
-// The scheduler's runs (digest, dream, distill, forge sync) carry none: ctx
-// builds their documents itself and writes them whole, a source list that
-// grows with the corpus among them, and a refusal would only stop the run.
 func WithBlockBounds(ctx context.Context, b BlockBounds) context.Context {
 	return context.WithValue(ctx, blockBoundsCtx{}, b)
+}
+
+// WithoutBlockBounds is ctx for a run of ctx's own that a request started (the
+// digest, the daily synthesis, a forge sync), which holds no bound, as the
+// scheduler's runs hold none: ctx builds those documents itself and writes
+// them whole, and a refusal would only stop the run.
+func WithoutBlockBounds(ctx context.Context) context.Context {
+	return WithBlockBounds(ctx, BlockBounds{})
 }
 
 // blockBoundsOf is what WithBlockBounds put into ctx, no bound without it.
@@ -43,8 +53,17 @@ func blockBoundsOf(ctx context.Context) BlockBounds {
 	return b
 }
 
+// ofUpdate is b for an update that names the tags or the metadata, no bound
+// for one that does not: the audit entry a confirmed downgrade adds is ctx's.
+func (b BlockBounds) ofUpdate(d UpdateBlockData) BlockBounds {
+	if d.Tags == nil && d.Metadata == nil && d.MetadataMerge == nil {
+		return BlockBounds{}
+	}
+	return b
+}
+
 // BlockBoundError is the refusal of a write that would leave a block with tags
-// or metadata over its bound; the write stores nothing.
+// or metadata over their bound and larger than they were; it stores nothing.
 type BlockBoundError struct {
 	Field   string // "tags" or "metadata"
 	Setting string // the bound's settings key
@@ -54,6 +73,36 @@ type BlockBoundError struct {
 
 func (e *BlockBoundError) Error() string {
 	return fmt.Sprintf("%s: the block would hold %d bytes, at most %d are allowed (%s)", e.Field, e.Bytes, e.Max, e.Setting)
+}
+
+// blockHolds is what a block holds of what the bounds count.
+type blockHolds struct {
+	tags     []string
+	metadata map[string]any
+}
+
+// check refuses a write that leaves a block (after) with tags or metadata over
+// their bound, unless they take no more than they did before it (stored, empty
+// for a new block): a block over a bound — stored before it existed, or before
+// it was lowered — can be stored again as it is and made smaller step by step.
+// The guard's keys are no caller's and do not count.
+func (b BlockBounds) check(stored, after blockHolds) error {
+	if err := checkBound("tags", "writes.block_tags_max_bytes", b.TagsBytes, stored.tags, after.tags); err != nil {
+		return err
+	}
+	return checkBound("metadata", "writes.block_metadata_max_bytes", b.MetadataBytes,
+		stripGuardKeys(stored.metadata), stripGuardKeys(after.metadata))
+}
+
+func checkBound[T []string | map[string]any](field, setting string, most int, stored, after T) error {
+	if most <= 0 {
+		return nil
+	}
+	n := blockJSONBytes(after)
+	if n <= most || n <= blockJSONBytes(stored) {
+		return nil
+	}
+	return &BlockBoundError{Field: field, Setting: setting, Bytes: n, Max: most}
 }
 
 // blockJSONBytes is the length of v's JSON text; an empty list or object takes
@@ -73,75 +122,65 @@ func blockJSONBytes[T []string | map[string]any](v T) int {
 	return buf.Len() - 1 // Encode ends the text with a newline
 }
 
-// check refuses tags or a whole metadata document over their bound. The
-// guard's keys are not the caller's and are not stored from its document
-// (stripGuardKeys), so they do not count.
-func (b BlockBounds) check(tags []string, metadata map[string]any) error {
-	if n := blockJSONBytes(tags); b.TagsBytes > 0 && n > b.TagsBytes {
-		return &BlockBoundError{Field: "tags", Setting: "writes.block_tags_max_bytes", Bytes: n, Max: b.TagsBytes}
+// storedCols are the last two RETURNING columns of a statement that writes tags
+// or metadata over a row: both as the statement found them (old.*, PostgreSQL
+// 18; NULL for a new row), scanned into a blockHolds and compared with what it
+// wrote (check). The statement holds the row, so two writers of one block are
+// decided one after the other, each on what the one before it left. NULL
+// without a bound, and for stored metadata that is no object.
+func (b BlockBounds) storedCols() string {
+	if b == (BlockBounds{}) {
+		return "NULL::text[], NULL::jsonb"
 	}
-	return b.checkMerged(nil, metadata)
+	return "old.tags, CASE WHEN jsonb_typeof(old.metadata) = 'object' THEN old.metadata END"
 }
 
-// checkMerged refuses a merged document over the bound that takes more than
-// the stored one it was merged into. One that does not grow passes over the
-// bound too: a block stored before the bound, or before it was lowered, can
-// still lose keys one at a time and take a write that adds none.
-func (b BlockBounds) checkMerged(stored, merged map[string]any) error {
-	if b.MetadataBytes <= 0 {
+// CheckUpsertBounds is the request's bound check of a store ahead of its write,
+// for the gates of every store surface: a card must not promise what the
+// confirm would refuse. It reads the stored block only when what the write
+// sends is over a bound by itself. What a merge into the metadata of identical
+// content adds up to is decided by the write alone.
+func CheckUpsertBounds(ctx context.Context, q pgxdb.Rower, category, title, scope string, tags []string, metadata map[string]any) error {
+	b, sent := blockBoundsOf(ctx), blockHolds{tags, metadata}
+	over := b.check(blockHolds{}, sent)
+	if over == nil {
 		return nil
 	}
-	n := blockJSONBytes(stripGuardKeys(merged))
-	if n <= b.MetadataBytes || n <= blockJSONBytes(stripGuardKeys(stored)) {
-		return nil
+	var stored blockHolds
+	err := q.QueryRow(ctx,
+		`SELECT tags, CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata END FROM context_blocks
+		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
+		category, title, scope).Scan(&stored.tags, &stored.metadata)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return over
 	}
-	return &BlockBoundError{Field: "metadata", Setting: "writes.block_metadata_max_bytes", Bytes: n, Max: b.MetadataBytes}
+	if err != nil {
+		return fmt.Errorf("store: block bounds: %w", err)
+	}
+	return b.check(stored, sent)
 }
 
-// ofMerge is b for a write that merges metadata, no bound for one that sends
-// none: it merges nothing, and its statement returns no document to compare.
-func (b BlockBounds) ofMerge(metadata map[string]any) BlockBounds {
-	if metadata == nil {
-		return BlockBounds{}
+// CheckUpdateBounds is the same check of an update of block, as a stage read
+// it: on the tags and the metadata the update would leave, a metadata_merge
+// applied as the statement applies it ((stored || set) - removed,
+// updateMetadataExpr).
+func CheckUpdateBounds(ctx context.Context, block *Block, d UpdateBlockData) error {
+	stored := blockHolds{block.Tags, block.Metadata}
+	after := stored
+	if d.Tags != nil {
+		after.tags = d.Tags
 	}
-	return b
-}
-
-// mergedFromCol is the RETURNING column of a statement that merged metadata
-// into the stored document: that document as the statement found it (old.*,
-// PostgreSQL 18), read by checkMerged once the statement holds the row — so
-// two merges of one block are decided one after the other, each on what the
-// one before it left. when limits it to the rows that were merged ("" = every
-// row). NULL without a bound, and for a stored value that is no object.
-func (b BlockBounds) mergedFromCol(when string) string {
-	if b.MetadataBytes <= 0 {
-		return "NULL::jsonb"
+	switch {
+	case d.Metadata != nil:
+		after.metadata = d.Metadata
+	case d.MetadataMerge != nil:
+		set, drop := splitMetadataMerge(stripGuardKeys(d.MetadataMerge))
+		after.metadata = make(map[string]any, len(stored.metadata)+len(set))
+		maps.Copy(after.metadata, stored.metadata)
+		maps.Copy(after.metadata, set)
+		for _, k := range drop {
+			delete(after.metadata, k)
+		}
 	}
-	return "CASE WHEN " + when + "jsonb_typeof(old.metadata) = 'object' THEN old.metadata END"
-}
-
-// CheckBlockBounds is the request's bound check of a write that sends tags and
-// metadata whole, for a surface that stages the write instead of making it:
-// a card must not promise what the confirm would refuse. The store functions
-// check again.
-func CheckBlockBounds(ctx context.Context, tags []string, metadata map[string]any) error {
-	return blockBoundsOf(ctx).check(tags, metadata)
-}
-
-// CheckUpdateBounds is CheckBlockBounds for an update of a block whose stored
-// metadata the stage read: a metadata_merge is decided on the document it
-// would leave ((stored || set) - removed, updateMetadataExpr).
-func CheckUpdateBounds(ctx context.Context, stored map[string]any, d UpdateBlockData) error {
-	b := blockBoundsOf(ctx)
-	if err := b.check(d.Tags, d.Metadata); err != nil || d.MetadataMerge == nil {
-		return err
-	}
-	set, drop := splitMetadataMerge(stripGuardKeys(d.MetadataMerge))
-	merged := make(map[string]any, len(stored)+len(set))
-	maps.Copy(merged, stored)
-	maps.Copy(merged, set)
-	for _, k := range drop {
-		delete(merged, k)
-	}
-	return b.checkMerged(stored, merged)
+	return blockBoundsOf(ctx).ofUpdate(d).check(stored, after)
 }

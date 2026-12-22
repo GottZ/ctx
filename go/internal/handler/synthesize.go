@@ -312,6 +312,7 @@ func (h *SynthesizeHandler) HandleDaily(w http.ResponseWriter, r *http.Request) 
 		day = parsed
 	}
 
+	ctx = store.WithoutBlockBounds(ctx) // the report is ctx's own document (issue #569)
 	router := h.dailyRouter(ctx)
 	floor, err := h.dailyFloor(ctx, scope)
 	if err != nil {

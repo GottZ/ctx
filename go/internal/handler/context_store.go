@@ -391,8 +391,8 @@ var tagOverCapMsg = fmt.Sprintf("Tag exceeds %d bytes", store.MaxTagBytes)
 // sizeCapReject maps the store's own size refusals of a write (issue #569)
 // onto the answer of the gates, 413 size_cap: a tag over the cap that no gate
 // checked (store.ErrTagOverCap, a confirm card staged before the cap), and
-// tags or metadata over the block's bound (store.BlockBoundError), which for a
-// merge only the write itself can decide. nil = err is neither.
+// tags or metadata over the block's bounds (store.BlockBoundError). nil = err
+// is neither.
 func sizeCapReject(err error) *writeReject {
 	var bound *store.BlockBoundError
 	switch {

@@ -117,18 +117,22 @@ func runStageWriteGates(
 	metadata := req.Metadata
 	sens, metadata = applyWriteDetector(req.Content, reqID, sens, metadata)
 
-	// The block's bounds (issue #569), on the metadata the write stores — the
-	// detector's key included.
-	if rej := sizeCapReject(store.CheckBlockBounds(ctx, req.Tags, metadata)); rej != nil {
-		return nil, rej
-	}
-
 	// Scope gate: same formula as every block write site — literally the same
 	// function since E-M4 (resolveWriteScope), which is what lets the MCP
 	// store tool's own `scope` field reach REST's verdict without a copy.
 	writeScope, scopeExplicit, scopeRej := resolveWriteScope(ar, req.Scope)
 	if scopeRej != nil {
 		return nil, scopeRej
+	}
+
+	// The block's bounds (issue #569), on the metadata the write stores — the
+	// detector's key included.
+	if err := store.CheckUpsertBounds(ctx, pool, req.Category, req.Title, writeScope, req.Tags, metadata); err != nil {
+		if rej := sizeCapReject(err); rej != nil {
+			return nil, rej
+		}
+		logRequestError(ctx, "stage gates: block bounds check error", "error", err, "request_id", reqID)
+		return nil, classInternal.reject("Internal server error")
 	}
 
 	// Write rate limit (0 = disabled). Staging COUNTS as write intent: an LLM

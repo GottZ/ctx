@@ -252,11 +252,6 @@ func (h *IngestHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 			writeJSONReject(w, rej.prefixed(fmt.Sprintf("chunk[%d]: ", i)))
 			return
 		}
-		// The block's bounds (issue #569): the request's cap is far above them.
-		if rej := sizeCapReject(store.CheckBlockBounds(ctx, chunk.Tags, chunk.Metadata)); rej != nil {
-			writeJSONReject(w, rej.prefixed(fmt.Sprintf("chunk[%d]: ", i)))
-			return
-		}
 		if nulChunks[i] != "" {
 			continue
 		}
@@ -396,7 +391,7 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg}
 		}
 		if rej := sizeCapReject(err); rej != nil {
-			return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // the block's bounds
+			return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // over the block's bounds
 		}
 		if rej := identityTakenReject(err); rej != nil {
 			// Another active block holds the chunk's identity (issue #275):
@@ -433,7 +428,7 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 				return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg} // issue #569, as in chunk mode
 			}
 			if rej := sizeCapReject(err); rej != nil {
-				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // a merge over the block's bound
+				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // over the block's bounds
 			}
 			logRequestError(ctx, "ingest: upsert block error",
 				"error", err, "index", index, "request_id", reqID, "write_outcome", writeOutcome(err))

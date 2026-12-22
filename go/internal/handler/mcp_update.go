@@ -366,10 +366,10 @@ func mcpStageUpdate(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inp
 	if rej := derivativeTargetReject(block); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
-	// The block's bounds (issue #569), a metadata_merge on the document the
-	// card pins: no card for a write the confirm would refuse.
+	// The block's bounds (issue #569), on what the update would leave of the
+	// block the card pins: no card for a write the confirm would refuse.
 	data, _ := updateFieldsOf(input)
-	if rej := sizeCapReject(store.CheckUpdateBounds(ctx, block.Metadata, data)); rej != nil {
+	if rej := sizeCapReject(store.CheckUpdateBounds(ctx, block, data)); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
 
