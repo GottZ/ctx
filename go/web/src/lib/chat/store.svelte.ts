@@ -11,15 +11,18 @@
 
 import { toApiError, type ApiError } from '../api'
 import { deleteSession, getSession, listSessions } from './api'
+import { floorKey } from './status'
 import { streamTurn } from './stream'
 import type {
   BackendEvent,
   ChatMessage,
   ChatSessionListItem,
   DoneEvent,
+  FloorCheck,
   StreamRequest,
   ToolCallEvent,
   ToolResultEvent,
+  UsageEvent,
 } from './types'
 
 /** One tool invocation assembled live from tool_call + tool_result events. */
@@ -54,7 +57,16 @@ export class ChatStore {
   liveAssistant = $state('')
   liveTools = $state<LiveTool[]>([])
   liveBackend = $state<BackendEvent | null>(null)
+  liveUsage = $state<UsageEvent[]>([])
   done = $state<DoneEvent | null>(null)
+
+  /**
+   * The open session's floor check (issue #750): stored tool results the next
+   * turn sends below today's floor of their scopes. floorSent is the floorKey
+   * of a warning the user sent past; the status line mutes it while it holds.
+   */
+  floor = $state<FloorCheck | null>(null)
+  floorSent = $state<string | null>(null)
 
   /**
    * The turn is waiting in the dispatcher queue (MW8 `queued` SSE keepalive):
@@ -80,6 +92,7 @@ export class ChatStore {
   loadError = $state<ApiError | null>(null)
 
   #ctrl: AbortController | null = null
+  #floorPending: string | null = null
   // CSRF-Synchronizer-Getter (ex Bearer-Key-Getter, OAuth R4): Auth fährt als
   // Session-Cookie mit, der Stream-POST braucht nur noch den X-CSRF-Token.
   #csrf: () => string | null
@@ -116,6 +129,7 @@ export class ChatStore {
       const detail = await getSession(id)
       this.currentId = id
       this.messages = detail.messages
+      this.floor = detail.floor_check ?? null
       this.loadError = null
     } catch (err) {
       const e = toApiError(err)
@@ -135,6 +149,7 @@ export class ChatStore {
     if (this.streaming) return
     this.currentId = null
     this.messages = []
+    this.floor = null
     this.turnError = null
     this.cancelSaturation()
     this.#clearLive()
@@ -167,6 +182,9 @@ export class ChatStore {
 
     const req: StreamRequest = { message, ...opts }
     if (this.currentId) req.session_id = this.currentId
+    // Sending is the decision over a shown warning: no dialog, no block. It
+    // counts once the server took the turn (the session event).
+    this.#floorPending = this.floor && this.floor.state !== 'ok' ? floorKey(this.currentId, this.floor) : null
 
     // Drop any lingering optimistic message (e.g. a prior saturated turn we kept
     // in view) before appending this one — idempotent, avoids a duplicate bubble.
@@ -274,6 +292,7 @@ export class ChatStore {
     switch (name) {
       case 'session':
         this.currentId = (data as { session_id: string }).session_id
+        if (this.#floorPending) this.floorSent = this.#floorPending
         break
       case 'queued':
         // MW8 dispatcher-queue keepalive (design/03 §4.4): the acquire is
@@ -298,6 +317,9 @@ export class ChatStore {
         this.liveTools = this.liveTools.map((t) => (t.id === e.id ? { ...t, result: e } : t))
         break
       }
+      case 'usage':
+        this.liveUsage = [...this.liveUsage, data as UsageEvent]
+        break
       case 'done':
         this.done = data as DoneEvent
         break
@@ -314,14 +336,16 @@ export class ChatStore {
         }
         break
       }
-      // tool_call_start / usage / unknown: ignored (forward-compat, §3.5).
+      // tool_call_start / unknown: ignored (forward-compat, §3.5).
     }
   }
 
   async #reloadCurrent(): Promise<void> {
     if (!this.currentId) return
     try {
-      this.messages = (await getSession(this.currentId)).messages
+      const detail = await getSession(this.currentId)
+      this.messages = detail.messages
+      this.floor = detail.floor_check ?? null
     } catch (err) {
       this.loadError = toApiError(err)
     }
@@ -331,6 +355,7 @@ export class ChatStore {
     this.liveAssistant = ''
     this.liveTools = []
     this.liveBackend = null
+    this.liveUsage = []
     this.liveQueued = false
     this.done = null
   }
