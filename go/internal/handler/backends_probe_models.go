@@ -127,9 +127,11 @@ const reasonNoAPI = "no_api"
 
 // sentChatModel is the model a chat request of b carries for the model_map's
 // model: on the openai wire the row's extra_body is merged over the request's
-// own fields (llm.applyOpenAIBodyExtras), its model included, so the row's
-// calls ask the server for that one. The anthropic wire refuses the key at
-// the write, and the ollama wire sends no extra_body.
+// own fields (llm.applyOpenAIBodyExtras, buildStreamBody), its model included,
+// so the pipelines' and the web chat's calls ask the server for that one. A
+// /v1 request forwarded to the row keeps the model_map's (llm putFrame writes
+// the frame last). The anthropic wire refuses the key at the write, and the
+// ollama wire sends no extra_body.
 func sentChatModel(b *backends.Backend, model string) string {
 	if b.Protocol != backends.ProtocolOpenAI {
 		return model

@@ -164,6 +164,18 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 		{"not_listed", ProtocolOpenAI, "Qwen4-35B-A3B-Spark",
 			map[string]string{"GET /v1/models": llamaRouterModels},
 			WindowDiscovery{Reason: "not_listed"}},
+		// #708: http_status_404 means that BOTH paths are missing. A list that
+		// was read and is empty names no model, and a /props that answers
+		// something else than 404 is a path that is there.
+		{"both_paths_missing", ProtocolOpenAI, "m",
+			map[string]string{},
+			WindowDiscovery{Reason: ReasonNoEndpoint}},
+		{"empty_list_and_no_props", ProtocolOpenAI, "m",
+			map[string]string{"GET /v1/models": `{"object":"list","data":null}`},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"no_list_and_a_broken_props", ProtocolOpenAI, "m",
+			map[string]string{"GET /props?model=m": `<html>`},
+			WindowDiscovery{Reason: "bad_body"}},
 		{"ollama_modelfile_serving_context_length", ProtocolOllama, "all-minilm",
 			map[string]string{"POST /api/show": ollamaShowMinilm},
 			WindowDiscovery{Tokens: 256, Source: WindowSourceOllamaRun, Limit: 512}},

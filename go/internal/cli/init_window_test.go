@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -494,18 +495,22 @@ func TestInitBackendsStepAsksAWindowWhereTheEndpointsAreMissing(t *testing.T) {
 				"base_url": "http://gpu:8000", "roles": []string{"embed"}},
 		}
 	}
-	m := newInitMock(t, serverAdmin, rows())
-	m.reachable["id-chat"], m.reachable["id-embed"] = true, true
-	m.window = map[string]any{"tokens": 0, "reason": "http_status_404"}
-	var questions []string
-	ask := backendsAsk{line: func(q string) string { questions = append(questions, q); return "16384" }}
 	var outcome backendsOutcome
-	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
-	if outcome != backendsServing || len(m.updates) != 1 || numberOf(m.updates[0]["data"].(map[string]any)["num_ctx"]) != 16384 {
-		t.Fatalf("outcome %v, updates %v:\n%s", outcome, m.updates, out)
-	}
-	if len(questions) != 1 || strings.Contains(questions[0], "[") || !strings.Contains(out, "no endpoint that names a window") {
-		t.Errorf("want one question without a default and the reason named; questions %q:\n%s", questions, out)
+	// "ok": the chat ctxd sends such a server with the probe since #708 was
+	// answered; "": an older ctxd, which sends none.
+	for _, check := range []string{"ok", ""} {
+		m := newInitMock(t, serverAdmin, rows())
+		m.reachable["id-chat"], m.reachable["id-embed"] = true, true
+		m.window, m.windowCheck = map[string]any{"tokens": 0, "reason": "http_status_404"}, check
+		var questions []string
+		ask := backendsAsk{line: func(q string) string { questions = append(questions, q); return "16384" }}
+		out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+		if outcome != backendsServing || len(m.updates) != 1 || numberOf(m.updates[0]["data"].(map[string]any)["num_ctx"]) != 16384 {
+			t.Fatalf("check %q: outcome %v, updates %v:\n%s", check, outcome, m.updates, out)
+		}
+		if len(questions) != 1 || strings.Contains(questions[0], "[") || !strings.Contains(out, "no endpoint that names a window") {
+			t.Errorf("check %q: want one question without a default and the reason named; questions %q:\n%s", check, questions, out)
+		}
 	}
 
 	dead := newInitMock(t, serverAdmin, rows())
@@ -657,6 +662,50 @@ func TestInitBackendsStepAsksTheConfirmForAPlaintextModelKey(t *testing.T) {
 	if rows[seedEmbedName]["confirm_plaintext_credential"] != true || rows[seedChatName]["confirm_plaintext_credential"] != nil {
 		t.Errorf("confirm on chat %v, embed %v — want the embed row alone",
 			rows[seedChatName]["confirm_plaintext_credential"], rows[seedEmbedName]["confirm_plaintext_credential"])
+	}
+
+	// The chat host's key next to an embedding host of its own, and the two
+	// keys of the anthropic branch: every key init reads is asked about.
+	m, questions, out, outcome = run("http://peer:8080", modelKey, "https://embed:8443", "", "y", "y", "n")
+	rows = createdByName(m)
+	if outcome != backendsServing || asked(questions) != 1 ||
+		rows[seedChatName]["confirm_plaintext_credential"] != true || rows[seedEmbedName]["confirm_plaintext_credential"] != nil {
+		t.Errorf("own embedding host, key on the chat host: outcome %v, questions %q, rows %v:\n%s", outcome, questions, rows, out)
+	}
+	for name, c := range map[string]struct {
+		chat, embed string
+		confirmed   []string
+	}{
+		"embedding key": {"https://api.anthropic.com", "http://peer:8080", []string{seedEmbedName}},
+		"chat key":      {"http://proxy:8080", "https://embed:8443", []string{seedChatName}},
+	} {
+		m := newInitMock(t, serverAdmin, nil)
+		var questions []string
+		answers := []string{c.chat, "anthropic", "claude", "e", "", c.embed, "openai", "y", "y"}
+		ask := backendsAsk{
+			line: func(q string) string {
+				questions = append(questions, q)
+				if len(answers) == 0 {
+					return ""
+				}
+				a := answers[0]
+				answers = answers[1:]
+				return a
+			},
+			secret: func(string) (string, error) { return modelKey, nil },
+		}
+		out := captureStdout(t, func() {
+			_ = captureStderr(t, func() { _ = runBackendsStep(m.client(), ask) })
+		})
+		var confirmed []string
+		for _, name := range []string{seedChatName, seedEmbedName} {
+			if createdByName(m)[name]["confirm_plaintext_credential"] == true {
+				confirmed = append(confirmed, name)
+			}
+		}
+		if len(m.creates) != 2 || asked(questions) != 1 || !slices.Equal(confirmed, c.confirmed) {
+			t.Errorf("anthropic, %s: creates %d, questions %q, confirmed %v, want %v:\n%s", name, len(m.creates), questions, confirmed, c.confirmed, out)
+		}
 	}
 
 	// No question where there is nothing to confirm.

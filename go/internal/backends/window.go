@@ -224,9 +224,13 @@ func engineWindow(ctx context.Context, b *Backend, base, model string) WindowDis
 		return WindowDiscovery{Reason: "no_field"}
 	case listReason == "" && listed:
 		return WindowDiscovery{Reason: "no_field"}
-	case listReason == "" && len(list.Data) > 0:
+	case listReason == "" && (len(list.Data) > 0 || propsReason == ReasonNoEndpoint):
+		// A list that was read and is empty is no missing endpoint: the server
+		// serves no model yet.
 		return WindowDiscovery{Reason: "not_listed"}
-	case listReason == "":
+	case listReason == "" || listReason == ReasonNoEndpoint:
+		// ReasonNoEndpoint only where both paths are missing: a /props that
+		// refuses the key or fails says more than the list's 404.
 		return WindowDiscovery{Reason: propsReason}
 	}
 	return WindowDiscovery{Reason: listReason}

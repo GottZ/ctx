@@ -128,22 +128,25 @@
   let plaintextConfirmed = $state<string | null>(null)
   const confirmPlaintext = $derived(plaintextConfirmed === keyRoute)
 
-  function showFailure(err: unknown): void {
+  // route is the pair the failed request carried: the fields stay editable
+  // while the cosine test runs.
+  function showFailure(err: unknown, route: string): void {
     error = toApiError(err).message
-    if (asksPlaintextConfirm(err)) plaintextRefused = keyRoute
+    if (asksPlaintextConfirm(err)) plaintextRefused = route
   }
 
   async function runEquivTest(): Promise<void> {
     equivRunning = true
     error = null
     const fingerprint = specFingerprint
+    const route = keyRoute
     try {
       equiv = await testEmbedEquivalence({ name: name.trim() || undefined, ...collectDraft() }, backend?.id, {
         confirmPlaintextCredential: confirmPlaintext,
       })
       equivFingerprint = fingerprint
     } catch (err) {
-      showFailure(err)
+      showFailure(err, route)
     } finally {
       equivRunning = false
     }
@@ -200,6 +203,7 @@
     saving = true
     error = null
     fieldErrs = []
+    const route = keyRoute
     try {
       const warnings = await save({
         mode,
@@ -212,7 +216,7 @@
       void warnings
       dialogEl?.close()
     } catch (err) {
-      showFailure(err)
+      showFailure(err, route)
       fieldErrs = fieldErrors(err)
       confirmStep = false // back to the form to fix
     } finally {

@@ -1103,7 +1103,7 @@ func openRouterDetails(ctx context.Context, b *backends.Backend) map[string]any 
 			}
 		}
 	}
-	model := b.ModelFor(backends.RoleSynthesis).Model
+	model := sentChatModel(b, b.ModelFor(backends.RoleSynthesis).Model)
 	if model == "" {
 		return details
 	}

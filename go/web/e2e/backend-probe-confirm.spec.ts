@@ -44,21 +44,29 @@ interface Sent {
   data?: Record<string, unknown>
 }
 
-/** The manage surface as handler/backends_plaintext.go judges it: a create
- *  whose key the server knows as a ctx model key is a 400 without the confirm
- *  on an http:// base_url. */
-async function installManage(page: Page): Promise<Sent[]> {
+/** The manage surface as handler/backends_plaintext.go judges it: a create, an
+ *  update that moves the host and the probe of an unsaved spec are a 400
+ *  without the confirm on an http:// base_url. `hold` keeps the probe's answer
+ *  back until it resolves. */
+async function installManage(page: Page, hold: () => Promise<void> = () => Promise.resolve()): Promise<Sent[]> {
   const sent: Sent[] = []
   await page.route('**/api/manage', async (route: Route) => {
     const body = route.request().postDataJSON() as Sent
     const data = body.data ?? {}
     if (body.action === 'backend-list') return route.fulfill({ json: { success: true, backends: [ROW] } })
-    if (body.action === 'backend-create') {
+    const refused = String(data.base_url).startsWith('http://') && data.confirm_plaintext_credential !== true
+    if (body.action === 'backend-create' || body.action === 'backend-update') {
       sent.push(body)
-      if (String(data.base_url).startsWith('http://') && data.confirm_plaintext_credential !== true) {
-        return route.fulfill({ status: 400, json: { success: false, error: REFUSAL } })
-      }
+      if (refused) return route.fulfill({ status: 400, json: { success: false, error: REFUSAL } })
       return route.fulfill({ json: { success: true, backend: ROW } })
+    }
+    if (body.action === 'backend-test' && data.probe === 'embed-equivalence') {
+      sent.push(body)
+      await hold()
+      if (refused) return route.fulfill({ status: 400, json: { success: false, error: REFUSAL } })
+      return route.fulfill({
+        json: { success: true, probe: 'embed-equivalence', verified: false, failure: 'candidate: timeout' },
+      })
     }
     if (body.action === 'backend-test') {
       sent.push(body)
@@ -111,7 +119,12 @@ test.describe('backend pool — probe and plaintext confirm (#708)', () => {
     await expect(box).not.toBeChecked()
     await box.check()
 
-    // Another host is another question: the box is gone, the confirm with it.
+    // Another key or another host is another question: the box is gone, the
+    // confirm with it.
+    await dialog.getByPlaceholder(/secret name/).fill('other-key')
+    await expect(box).toHaveCount(0)
+    await dialog.getByPlaceholder(/secret name/).fill('peer-key')
+    await expect(box).toBeChecked()
     await baseURL.fill('http://other:8080')
     await expect(box).toHaveCount(0)
     await dialog.getByRole('button', { name: 'Create' }).click()
@@ -124,6 +137,58 @@ test.describe('backend pool — probe and plaintext confirm (#708)', () => {
     expect(sent).toHaveLength(3)
     expect(sent.at(-1)?.data).toMatchObject({ base_url: 'http://other:8080', confirm_plaintext_credential: true })
     expect(errors, errors.join('\n')).toEqual([])
+  })
+
+  test('the confirm travels with the update that moves the host', async ({ page }) => {
+    await seedSession(page, { role: 'server-admin', theme: 'dark' })
+    const sent = await installManage(page)
+    await gotoArea(page, '/settings/backends')
+    await page.locator('tbody[data-id="b-chat"]').getByRole('button', { name: 'edit', exact: true }).click()
+
+    const dialog = page.getByRole('dialog')
+    await dialog.getByPlaceholder('http://host:port').fill('http://peer:8080')
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    await dialog.getByRole('checkbox', { name: /send this ctx model key unencrypted/ }).check()
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(sent.at(-1)).toEqual({
+      action: 'backend-update',
+      id: 'b-chat',
+      data: { base_url: 'http://peer:8080', confirm_plaintext_credential: true },
+    })
+  })
+
+  test('the cosine test asks for the pair it sent and takes the confirm along', async ({ page }) => {
+    let release: () => void = () => {}
+    let held = new Promise<void>((resolve) => (release = resolve))
+    await seedSession(page, { role: 'server-admin', theme: 'dark' })
+    const sent = await installManage(page, () => held)
+    await gotoArea(page, '/settings/backends')
+    await page.getByRole('button', { name: '+ new backend' }).click()
+
+    const dialog = page.getByRole('dialog')
+    const baseURL = dialog.getByPlaceholder('http://host:port')
+    await baseURL.fill('http://peer:8080')
+    await dialog.getByPlaceholder(/secret name/).fill('peer-key')
+    await dialog.getByRole('checkbox', { name: 'embed', exact: true }).check()
+    const box = dialog.getByRole('checkbox', { name: /send this ctx model key unencrypted/ })
+    await dialog.getByRole('button', { name: 'cosine-test' }).click()
+
+    // The host changes while the probe runs: its refusal is about the pair it
+    // sent, not about the one in the fields now.
+    await baseURL.fill('http://other:8080')
+    release()
+    await expect(dialog.getByRole('alert')).toContainText('confirm_plaintext_credential')
+    await expect(box).toHaveCount(0)
+    await baseURL.fill('http://peer:8080')
+    await expect(box).not.toBeChecked()
+
+    held = Promise.resolve()
+    await box.check()
+    await dialog.getByRole('button', { name: 'cosine-test' }).click()
+    await expect(dialog).toContainText('candidate: timeout')
+    expect(sent).toHaveLength(2)
+    expect(sent.at(-1)?.data).toMatchObject({ base_url: 'http://peer:8080', confirm_plaintext_credential: true })
   })
 
   test('test names the model and the window, reach asks the base URL alone', async ({ page }) => {

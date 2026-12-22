@@ -613,10 +613,11 @@ or `error: <class>` (an answer ctx cannot store names its reason, e.g. a vector
 shorter than the column); a failed request whose server lists its models adds
 `served` and, when the model is not among them, `served_models` (an `aliases`
 entry of `/v1/models` counts as a name of its model). `model` is the name the
-request carried: on an `openai` row whose `extra_body` sets `model`, every chat
-of the row asks the server for that one, so it is named here, in
-`checks.model_<m>` and in the window probe, and `replaces` lists the `model_map`
-names it stands in for. A row with the
+request carried: on an `openai` row whose `extra_body` sets `model`, the chats
+of ctx's own pipelines and of the web chat ask the server for that one, so the
+probes do, and it is named here, in `checks.model_<m>` and in the window probe;
+`replaces` lists the `model_map` names it stands in for (a `/v1` request
+forwarded to such a row keeps the `model_map`'s and is not probed). A row with the
 `synthesis` role also gets `window`: `declared` (its `num_ctx`), what the server
 reports (`tokens` and `source`, or `reason`, and `limit` where the server names
 the model's trained maximum) and `fallback` (`pool.external_num_ctx_fallback`).
@@ -630,9 +631,9 @@ window, is in [operations — the chat row's window](operations.md#the-chat-rows
 On an `ollama` row whose model is not loaded the probe loads it with the
 one-token chat first and adds its outcome as `check`. A server without the
 paths a window is read from has the `reason` `http_status_404`; where neither
-the row nor the fallback gives a window, the probe then sends the one-token chat
-too and adds its outcome as `check`, and when that is answered with a `404` as
-well, the `reason` is `no_api`: with this `base_url` and model the row answers
+the row nor the fallback gives a window, `probe:"window"` then sends the
+one-token chat too and adds its outcome as `check`, and when that is answered
+with a `404` as well, its `reason` is `no_api`: with this `base_url` and model the row answers
 no question, whatever window it declares. On an `ollama` row that
 declares `num_ctx`, the probe's chat carries it, as a question's does (Ollama
 reloads a model whose window changes), so the reported window is the declared
