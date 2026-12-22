@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -58,8 +59,9 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 	}
 }
 
-// presentSQL: the table exists (a schema before migration 204 has none).
-const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL`
+// presentSQL: the table exists (a schema before migration 204 has none);
+// and the database's clock, which the rows' times and the retention are on.
+const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL, now()`
 
 // chunksSQL lists the archive's chunks, oldest first, with their end.
 const chunksSQL = `SELECT range_end FROM timescaledb_information.chunks
@@ -85,11 +87,20 @@ const strataLostSQL = `WITH doomed AS (
 // dropSQL drops every chunk that ends at or before $1.
 const dropSQL = `SELECT count(*)::bigint FROM drop_chunks('context_call_archive', older_than => $1::timestamptz)`
 
-// Janitor is one run: drop the chunks past archive.retention_days, then —
-// as a fallback, since the writer keeps the budget at the admission — the
-// oldest chunks while the archive holds more than archive.max_bytes (never
-// the newest chunk); count the strata whose last row went with a dropped
-// chunk; measure the stored bytes per pipeline for the writer's running sum.
+// Janitor is one run: drop the chunks past archive.retention_days, on the
+// database's clock (#698 point L), measure the stored bytes per pipeline for
+// the writer's running sum, then — as a fallback, since the writer keeps the
+// budget at the admission — drop the oldest chunk while the archive holds
+// more than archive.max_bytes (never the newest chunk); count the strata
+// whose last row went with a dropped chunk.
+//
+// A chunk is a day of every tenant's rows, so an eviction is decided on what
+// the table holds and on nothing else: the running sum counts a row twice
+// that was written while a measurement ran, and the measurement keeps the
+// old sum of a chunk whose counters have not reached the statistics yet (a
+// clear a moment ago; track_counts off: always). Above the limit by that sum,
+// the run reads every chunk once more and drops one only when the stored
+// bytes themselves are above it (#698 points 1 and 3).
 func (r *Recorder) Janitor(ctx context.Context) error {
 	r.janitorRun.Lock()
 	defer r.janitorRun.Unlock()
@@ -98,22 +109,33 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		return nil
 	}
 	var present bool
-	if err := pool.QueryRow(ctx, presentSQL).Scan(&present); err != nil {
+	var now time.Time
+	if err := pool.QueryRow(ctx, presentSQL).Scan(&present, &now); err != nil {
 		return fmt.Errorf("call archive: janitor: %w", err)
 	}
 	if !present {
 		return nil
 	}
-	pol := r.policy()
-	if pol.RetentionDays > 0 {
-		if _, err := r.dropBefore(ctx, pool, retentionCutoff(time.Now(), pol.RetentionDays)); err != nil {
+	if days := r.policy().RetentionDays; days > 0 {
+		if _, err := r.dropBefore(ctx, pool, retentionCutoff(now, days)); err != nil {
 			return err
 		}
 	}
-	if err := r.measure(ctx, pool); err != nil {
+	if _, err := r.measure(ctx, pool, false); err != nil {
 		return err
 	}
-	for pol.MaxBytes > 0 && r.budget.total() > pol.MaxBytes {
+	over := func(bytes int64) bool {
+		limit := r.policy().MaxBytes // as it is now: raised meanwhile, it saves the chunk
+		return limit > 0 && bytes > limit
+	}
+	for over(r.budget.total()) {
+		stored, err := r.measure(ctx, pool, true)
+		if err != nil {
+			return err
+		}
+		if !over(stored) {
+			break
+		}
 		ends, err := chunkEnds(ctx, pool)
 		if err != nil {
 			return err
@@ -128,7 +150,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		if dropped == 0 {
 			break // nothing more this run can drop: no loop on a chunk that stays
 		}
-		if err := r.measure(ctx, pool); err != nil {
+		if _, err := r.measure(ctx, pool, false); err != nil {
 			return err
 		}
 	}
@@ -206,10 +228,52 @@ func (r *Recorder) dropBefore(ctx context.Context, pool *pgxpool.Pool, cutoff ti
 	return dropped, nil
 }
 
-// measure replaces the budget's base with the stored bytes per pipeline.
-// What the writer counted before the measurement began is in it; what it
-// writes meanwhile stays counted on top (at worst a row twice until the
-// next run — the error falls on the safe side).
+// ensureMeasured makes sure that one measurement of the table succeeded
+// before a row is decided against the budget (#698 point 2): after a start
+// the running sum is empty, and rows admitted against it could take an
+// archive at its limit over it, for which a later run of the janitor would
+// drop the oldest day. The writer waits for a measurement that is running
+// (the janitor's first) or makes it itself, and the rows behind it wait in
+// the queue. It waits once and no longer than an insert may take: a table
+// that cannot be measured in that time, or at all right now, costs no row.
+// The writer then goes on with the sum it has, as before, until the janitor's
+// next measurement. Without a byte limit nothing is measured here.
+func (r *Recorder) ensureMeasured(pol Policy) {
+	if pol.MaxBytes <= 0 || r.measured.Load() || r.unmeasured.Load() || r.opts.Pool == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
+	defer cancel()
+	if _, err := r.measureUnless(ctx, r.opts.Pool, false, &r.measured); err != nil {
+		r.unmeasured.Store(true)
+		slog.Warn("call archive: no measurement of the stored bytes before the first row; rows are admitted without it until the janitor measures", "error", err)
+	}
+}
+
+// measure is measureLocked while no other measurement runs.
+func (r *Recorder) measure(ctx context.Context, pool *pgxpool.Pool, fresh bool) (int64, error) {
+	return r.measureUnless(ctx, pool, fresh, new(atomic.Bool))
+}
+
+// measureUnless is measure, but for nothing once done is set.
+func (r *Recorder) measureUnless(ctx context.Context, pool *pgxpool.Pool, fresh bool, done *atomic.Bool) (int64, error) {
+	select {
+	case r.measureRun <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	defer func() { <-r.measureRun }()
+	if done.Load() {
+		return 0, nil
+	}
+	return r.measureLocked(ctx, pool, fresh)
+}
+
+// measureLocked replaces the budget's base with the stored bytes per
+// pipeline and returns their sum. What the writer counted before the
+// measurement began is in it; what it writes meanwhile stays counted on top
+// (at worst a row twice until the next run — on the safe side of the
+// admission, and never of an eviction: Janitor).
 //
 // It reads the table chunk by chunk and keeps the sums of a chunk that is
 // older than hotChunkAge (rows land only in the chunk of a call's start, so
@@ -221,8 +285,9 @@ func (r *Recorder) dropBefore(ctx context.Context, pool *pgxpool.Pool, cutoff ti
 // time limit, and the reads must not grow with it (review F7 of #689). A
 // counter that is not flushed yet when a run reads it keeps an old sum one
 // run longer: deletes in an old chunk count one run late, on the safe side
-// of the budget.
-func (r *Recorder) measure(ctx context.Context, pool *pgxpool.Pool) error {
+// of the admission. fresh reads every chunk and keeps no sum of an earlier
+// run.
+func (r *Recorder) measureLocked(ctx context.Context, pool *pgxpool.Pool, fresh bool) (int64, error) {
 	r.budget.mu.Lock()
 	snap := make(map[string]int64, len(r.budget.since))
 	for k, v := range r.budget.since {
@@ -232,17 +297,17 @@ func (r *Recorder) measure(ctx context.Context, pool *pgxpool.Pool) error {
 
 	chunks, err := chunkStats(ctx, pool)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	hotEdge := time.Now().Add(-hotChunkAge)
 	base := map[string]int64{}
+	var stored int64
 	keep := make(map[string]chunkSums, len(chunks))
 	read := 0
 	for _, c := range chunks {
 		sums, ok := r.chunkCache[c.name]
-		if !ok || c.end.After(hotEdge) || sums.version != c.version {
+		if fresh || !ok || c.young || sums.version != c.version {
 			if sums.bytes, err = chunkSizes(ctx, pool, c.schema, c.table); err != nil {
-				return err
+				return 0, err
 			}
 			sums.version = c.version
 			read++
@@ -250,6 +315,7 @@ func (r *Recorder) measure(ctx context.Context, pool *pgxpool.Pool) error {
 		keep[c.name] = sums
 		for p, n := range sums.bytes {
 			base[p] += n
+			stored += n
 		}
 	}
 	r.chunkCache = keep
@@ -266,7 +332,8 @@ func (r *Recorder) measure(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 	}
 	r.budget.mu.Unlock()
-	return nil
+	r.measured.Store(true)
+	return stored, nil
 }
 
 // hotChunkAge: a chunk whose end lies less than this in the past may still
@@ -281,23 +348,24 @@ type chunkSums struct {
 	bytes   map[string]int64
 }
 
-// chunkInfo is one chunk of the archive: its name, end and counters.
+// chunkInfo is one chunk of the archive: its name, whether it may still take
+// rows (hotChunkAge) and its counters.
 type chunkInfo struct {
 	name, schema, table string
-	end                 time.Time
+	young               bool
 	version             [3]int64
 }
 
 // chunkStatsSQL lists the archive's chunks with the insert, update and
-// delete counters of each.
-const chunkStatsSQL = `SELECT c.chunk_schema, c.chunk_name, c.range_end,
+// delete counters of each, and whether it ended after now() − $1.
+const chunkStatsSQL = `SELECT c.chunk_schema, c.chunk_name, c.range_end > now() - $1::interval,
        coalesce(s.n_tup_ins, 0), coalesce(s.n_tup_upd, 0), coalesce(s.n_tup_del, 0)
   FROM timescaledb_information.chunks c
   LEFT JOIN pg_stat_all_tables s ON s.schemaname = c.chunk_schema AND s.relname = c.chunk_name
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive'`
 
 func chunkStats(ctx context.Context, pool *pgxpool.Pool) ([]chunkInfo, error) {
-	rows, err := pool.Query(ctx, chunkStatsSQL)
+	rows, err := pool.Query(ctx, chunkStatsSQL, hotChunkAge)
 	if err != nil {
 		return nil, fmt.Errorf("call archive: janitor: chunks: %w", err)
 	}
@@ -305,7 +373,7 @@ func chunkStats(ctx context.Context, pool *pgxpool.Pool) ([]chunkInfo, error) {
 	var out []chunkInfo
 	for rows.Next() {
 		var c chunkInfo
-		if err := rows.Scan(&c.schema, &c.table, &c.end, &c.version[0], &c.version[1], &c.version[2]); err != nil {
+		if err := rows.Scan(&c.schema, &c.table, &c.young, &c.version[0], &c.version[1], &c.version[2]); err != nil {
 			return nil, err
 		}
 		c.name = c.schema + "." + c.table

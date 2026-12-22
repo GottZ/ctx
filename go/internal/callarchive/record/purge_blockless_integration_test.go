@@ -188,22 +188,16 @@ func TestRecordBlocklessRowInFlightDuringAFilteredPurge(t *testing.T) {
 // row without block_ids whose insert holds its scope's gate when an
 // unfiltered purge reaches its archive pass. The purge waits for the insert
 // to commit and then deletes the row; it does not pass it and leave it
-// behind. The writer is held inside its insert by the test, which holds the
-// row's tenant gate (store.HoldRunTenant, taken after the scope's).
+// behind. The writer is held inside its insert by the test, once it holds
+// its gates.
 func TestRecordUnfilteredPurgeWaitsForABlocklessInsert(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, record.Options{InsertTimeout: 20 * time.Second})
 	a := f.tenant(t, "arch-pw", "arch-pw1")
 	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
 
-	hold, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = hold.Rollback(ctx) }()
-	if _, err := hold.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`, a); err != nil {
-		t.Fatal(err)
-	}
+	reached, release := record.HoldInsertForTest(f.rec)
+	defer release()
 	waiting := func() int {
 		return f.count(t, `SELECT count(*)::int FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)
 	}
@@ -216,9 +210,11 @@ func TestRecordUnfilteredPurgeWaitsForABlocklessInsert(t *testing.T) {
 		return false
 	}
 
-	f.call(t, "guard-verdict", "arch-pw1") // its insert now waits for the tenant gate
-	if !waitFor(1) {
-		t.Fatal("the writer's insert does not wait for the tenant gate the test holds")
+	f.call(t, "guard-verdict", "arch-pw1")
+	select {
+	case <-reached: // its insert holds the scope's gate
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writer's insert did not reach its INSERT")
 	}
 	type out struct {
 		res *store.PurgeResult
@@ -230,7 +226,7 @@ func TestRecordUnfilteredPurgeWaitsForABlocklessInsert(t *testing.T) {
 		res, err := store.PurgeScope(ctx, f.pool, store.PurgeQuery{Scope: "arch-pw1", AllTenants: true, ConfirmBlocks: &zero})
 		done <- out{res, err}
 	}()
-	barrier := waitFor(2)
+	barrier := waitFor(1)
 	var o out
 	ended := false
 	select {
@@ -242,9 +238,7 @@ func TestRecordUnfilteredPurgeWaitsForABlocklessInsert(t *testing.T) {
 			t.Error("the purge neither ended nor waits for the insert")
 		}
 	}
-	if err := hold.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	if !ended {
 		select {
 		case o = <-done:

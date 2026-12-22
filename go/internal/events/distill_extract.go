@@ -1720,8 +1720,7 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	// out of every rendering, so the archive row names every block of the
 	// group (#716), a superset of every rendering's; the llmlog row names
 	// the shown ones.
-	arch := &llm.Archive{Inputs: distillInputs{Items: group}, Nonces: []string{nonce}, Scopes: []string{t.scope},
-		BlockIDs: distillItemBlocks(group)}
+	arch := distillArchive(group, t.scope, nonce)
 	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs, arch)
 	t.gpu.add(time.Since(started))
 	t.calls.add()

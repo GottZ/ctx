@@ -13,9 +13,8 @@ import (
 )
 
 // TestOptOutAndClearBesideAWaitingRow (#751 point 2): a row passes the
-// opt-out check and then waits in its insert for a lock on a block it
-// shows (a transaction that holds the block FOR UPDATE: a delete or a key
-// change in flight). Meanwhile the tenant opts out and clears its archive.
+// opt-out check and is then held in its insert, before its INSERT (what a
+// slow database does). Meanwhile the tenant opts out and clears its archive.
 // The clear empties the archive of every row the opt-out did not stop: it
 // waits for the row that read the opt-out before it was set, and deletes it
 // once it is in. Before, the clear ran beside the waiting row, did not see
@@ -42,32 +41,14 @@ func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hold, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			_ = hold.Rollback(ctx)
-		}
-	}
+	reached, release := record.HoldInsertForTest(f.rec)
 	defer release()
-	if _, err := hold.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = $1::uuid FOR UPDATE`, b.ID); err != nil {
-		t.Fatal(err)
-	}
-
 	f.callShowing(t, "guard-verdict", []string{b.ID}, "arch-optclear-s")
-	// The writer passed the tenant's checks and waits for the block.
-	waitFor(t, 10*time.Second, "the row's insert waiting for the held block", func() bool {
-		var n int
-		if err := f.pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_stat_activity
-		 WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR KEY SHARE%'`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n == 1
-	})
+	select {
+	case <-reached: // the writer passed the tenant's checks
+	case <-time.After(10 * time.Second):
+		t.Fatal("the row's insert did not reach its INSERT")
+	}
 
 	f.setting(t, "arch-optclear-s", "true")
 	scopes, err := store.TenantScopes(ctx, f.pool, tn)
@@ -90,7 +71,7 @@ func TestOptOutAndClearBesideAWaitingRow(t *testing.T) {
 	f.callShowing(t, "guard-verdict", []string{other.ID}, "arch-optclear-s")
 	waitFor(t, 5*time.Second, "the later row refused while the clear may wait", func() bool { return f.rec.Stats().SkippedTenant == 1 })
 	// Without the wait a clear of a near-empty table returns in
-	// milliseconds; with it, it cannot return before the block is released.
+	// milliseconds; with it, it cannot return before the insert is let go.
 	var res cleared
 	waited := false
 	select {
