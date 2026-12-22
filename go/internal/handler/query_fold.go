@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/rrf"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/visibility"
 )
 
@@ -93,6 +94,14 @@ const (
 // — a corpus without aggregating blocks (e.g. the eval baseline) never widens, so
 // the RRF candidate set and every downstream stage stay byte-identical. Fail-safe:
 // a probe error logs and returns the base (degrade to no over-fetch, never crash).
+//
+// The probe is planned with its types and scopes on every execution
+// (store.CustomPlanMode, issue #536): the generic plan pgx's statement cache
+// ran from its sixth execution on a connection knows neither, expects the
+// first row to match and scanned the whole table where nothing does. Where
+// aggregating blocks are common in the instance and absent from a large part
+// of it the caller reads, the custom plan expects an early match too and
+// still scans.
 func (h *QueryHandler) aggregateOverFetchLimit(ctx context.Context, base int, aggTypes, readScopes []string) int {
 	if len(aggTypes) == 0 || len(readScopes) == 0 {
 		return base
@@ -103,7 +112,7 @@ func (h *QueryHandler) aggregateOverFetchLimit(ctx context.Context, base int, ag
 			SELECT 1 FROM context_blocks
 			WHERE type_name = ANY($1::text[]) AND scope = ANY($2::text[]) AND NOT is_archived
 			LIMIT 1)`,
-		aggTypes, readScopes).Scan(&exists)
+		store.CustomPlanMode(h.pool), aggTypes, readScopes).Scan(&exists)
 	if err != nil {
 		slog.Warn("aggregate over-fetch: presence probe failed; using base limit", "error", err)
 		return base
