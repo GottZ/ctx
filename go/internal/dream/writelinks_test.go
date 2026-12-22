@@ -8,6 +8,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/pashagolub/pgxmock/v5"
 )
@@ -37,9 +38,9 @@ var (
 // the scope every test passes (issue #284: a source that left it writes
 // nothing).
 func expectSourceFetch(mock pgxmock.PgxPoolIface, sid, cat string, updated, created time.Time, title string) {
-	rows := mock.NewRows([]string{"category", "updated_at", "created_at", "title", "type_name", "scope", "is_archived"}).
-		AddRow(cat, updated, created, title, "knowledge", "private", false)
-	mock.ExpectQuery(`SELECT category, updated_at, created_at, title, type_name, scope, is_archived FROM context_blocks WHERE id = \$1`).
+	rows := mock.NewRows([]string{"category", "updated_at", "created_at", "title", "type_name", "scope", "is_archived", "content_hash"}).
+		AddRow(cat, updated, created, title, "knowledge", "private", false, "h-"+sid)
+	mock.ExpectQuery(`SELECT category, updated_at, created_at, title, type_name, scope, is_archived, content_hash FROM context_blocks WHERE id = \$1`).
 		WithArgs(sid).
 		WillReturnRows(rows)
 }
@@ -47,18 +48,18 @@ func expectSourceFetch(mock pgxmock.PgxPoolIface, sid, cat string, updated, crea
 // expectSourceFetchTyped is expectSourceFetch with an explicit source type
 // (WF T8 link-class gate tests).
 func expectSourceFetchTyped(mock pgxmock.PgxPoolIface, sid, cat string, updated, created time.Time, title, typeName string) {
-	rows := mock.NewRows([]string{"category", "updated_at", "created_at", "title", "type_name", "scope", "is_archived"}).
-		AddRow(cat, updated, created, title, typeName, "private", false)
-	mock.ExpectQuery(`SELECT category, updated_at, created_at, title, type_name, scope, is_archived FROM context_blocks WHERE id = \$1`).
+	rows := mock.NewRows([]string{"category", "updated_at", "created_at", "title", "type_name", "scope", "is_archived", "content_hash"}).
+		AddRow(cat, updated, created, title, typeName, "private", false, "h-"+sid)
+	mock.ExpectQuery(`SELECT category, updated_at, created_at, title, type_name, scope, is_archived, content_hash FROM context_blocks WHERE id = \$1`).
 		WithArgs(sid).
 		WillReturnRows(rows)
 }
 
 // expectTargetFetch sets up the target-block lookup (type_name='knowledge').
 func expectTargetFetch(mock pgxmock.PgxPoolIface, tid, scope string, archived bool, quality float64, cat string, updated, created time.Time, title string) {
-	rows := mock.NewRows([]string{"scope", "is_archived", "quality_score", "category", "updated_at", "created_at", "title", "type_name", "previous_relationship"}).
-		AddRow(scope, archived, quality, cat, updated, created, title, "knowledge", nil)
-	mock.ExpectQuery(`SELECT scope, is_archived, quality_score, category, updated_at, created_at, title, type_name,`).
+	rows := mock.NewRows([]string{"scope", "is_archived", "quality_score", "category", "updated_at", "created_at", "title", "type_name", "content_hash", "previous_relationship"}).
+		AddRow(scope, archived, quality, cat, updated, created, title, "knowledge", "h-"+tid, nil)
+	mock.ExpectQuery(`SELECT scope, is_archived, quality_score, category, updated_at, created_at, title, type_name, content_hash,`).
 		WithArgs(tid, sourceID).
 		WillReturnRows(rows)
 }
@@ -347,9 +348,9 @@ func TestWriteLinks_SupersedesRevert_WritesKnowledge_NotNull(t *testing.T) {
 		WillReturnRows(staleRows)
 	// End-of-transaction reconcile: one ordered lock pass over the targets
 	// (FOR NO KEY UPDATE), then the per-target state read.
-	mock.ExpectQuery(`(?s)SELECT id::text\s+FROM context_blocks\s+WHERE id = ANY\(\$1::uuid\[\]\)\s+ORDER BY id\s+FOR NO KEY UPDATE`).
+	mock.ExpectQuery(`(?s)SELECT id::text, title, content_hash\s+FROM context_blocks\s+WHERE id = ANY\(\$1::uuid\[\]\)\s+ORDER BY id\s+FOR NO KEY UPDATE`).
 		WithArgs([]string{otherID}).
-		WillReturnRows(mock.NewRows([]string{"id"}).AddRow(otherID))
+		WillReturnRows(mock.NewRows([]string{"id", "title", "content_hash"}).AddRow(otherID, "other", "h-"+otherID))
 	mock.ExpectQuery(`SELECT lifecycle_state, superseded_by::text, is_archived, scope`).
 		WithArgs(otherID).
 		WillReturnRows(mock.NewRows([]string{"lifecycle_state", "superseded_by", "is_archived", "scope"}).
@@ -547,3 +548,28 @@ var _ = (func(_ context.Context, _ interface {
 
 // silence "unused" for pgx import in some build configurations.
 var _ = pgx.TxOptions{}
+
+// TestWriteLinks_BoundLinkWithoutATargetText: a link that names the source's
+// text but no target text (bindLinks found no candidate for it) is bound to a
+// text no block holds: it is dropped, and a batch of nothing else answers
+// ErrTargetsRewritten (issue #452).
+func TestWriteLinks_BoundLinkWithoutATargetText(t *testing.T) {
+	mock := newPool(t)
+	defer mock.Close()
+
+	mock.ExpectBeginTx(pgxdb.WriteTxOptions)
+	expectScopeLock(mock)
+	expectSourceFetch(mock, sourceID, "decisions", tEarly, tEarly, "src")
+	expectTargetFetch(mock, targetID, "private", false, 1.0, "decisions", tLate, tLate, "tgt")
+	mock.ExpectRollback()
+
+	links := []Link{{TargetID: targetID, Relationship: "topical", Confidence: 0.9,
+		Read: LinkRead{Source: store.TextVersion{Title: "src", ContentHash: "h-" + sourceID}}}}
+	written, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0, links)
+	if written != 0 || !errors.Is(err, ErrTargetsRewritten) {
+		t.Errorf("written=%d err=%v, want 0 and ErrTargetsRewritten", written, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("DB calls: %v", err)
+	}
+}
