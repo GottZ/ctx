@@ -937,7 +937,7 @@ func UpsertBlock(ctx context.Context, pool *pgxpool.Pool, category, title, conte
 	var b *Block
 	if err := pgxdb.Write(ctx, pool, pgxdb.At("store: upsert block"), func(tx pgx.Tx) error {
 		// A request's key first (issue #555, holdRequestKey).
-		if err := holdRequestKey(ctx, tx); err != nil {
+		if err := holdRequestKey(ctx, tx, scope); err != nil {
 			return err
 		}
 		var err error
@@ -2473,16 +2473,20 @@ func runBlockUpdate(ctx context.Context, pool *pgxpool.Pool, b *Block, u blockUp
 		// move into another; one whose key the tenant-delete's key step
 		// removed writes nothing. Taken first, no lock cycle runs through
 		// that step (a booking's foreign key would otherwise take the key's
-		// row after the block's).
-		if err := holdRequestKey(ctx, tx); err != nil {
+		// row after the block's). A key that lost a scope is refused once
+		// the update holds its block's row (refuseLost).
+		lost, err := gateRequestKey(ctx, tx)
+		if err != nil {
 			return err
 		}
 		var held updateHold
 		if scopeMove {
-			var err error
 			if held.targets, held.missed, err = lockSupersedesSource(ctx, tx, u.id, u.moveScopes); err != nil {
 				return err
 			}
+		}
+		if err := u.refuseLost(ctx, tx, lost); err != nil {
+			return err
 		}
 		if ok, err := u.edits.resolve(ctx, tx, u.id, u.args); !ok {
 			return cmp.Or(err, pgxdb.ErrRollback) // a miss writes nothing, as below
@@ -2522,6 +2526,36 @@ func runBlockUpdate(ctx context.Context, pool *pgxpool.Pool, b *Block, u blockUp
 		slog.Info("store: scope move swept divergent links", "block_id", u.id, "new_scope", b.Scope, "links_deleted", swept)
 	}
 	return true, needsReEmbed, nil
+}
+
+// refuseLost answers ErrRequestKeyGone for an update of a request whose key
+// lost a scope since the authentication (gateRequestKey) when the update's
+// block lies in that scope or moves into it. The block's row is locked for
+// the read, so the scope the update writes into is the one compared; it is
+// the row the update locks first anyway, and on a scope move the lock pass
+// before this holds it already. A block that is not there is refused too: it
+// may have gone with the scope the key lost. Nothing for a key that lost
+// none, the ordinary update.
+func (u blockUpdate) refuseLost(ctx context.Context, tx pgx.Tx, lost lostScopes) error {
+	if len(lost) == 0 {
+		return nil
+	}
+	if u.data.Scope != nil {
+		if err := lost.refuse(*u.data.Scope); err != nil {
+			return err
+		}
+	}
+	var scope string
+	err := tx.QueryRow(ctx,
+		`SELECT scope::text FROM context_blocks WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived FOR NO KEY UPDATE`,
+		u.id, u.writeScopes).Scan(&scope)
+	if pgxdb.AbsentOrMalformed(err) {
+		return ErrRequestKeyGone
+	}
+	if err != nil {
+		return fmt.Errorf("store: update block: scope: %w", err)
+	}
+	return lost.refuse(scope)
 }
 
 // updateHold is what the lock pass of a by-id update holds before its

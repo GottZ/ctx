@@ -85,10 +85,39 @@ type PendingWrite struct {
 // one row lock of the key per call — the re-arm took neither before 194's
 // code; the new stage's lock is the one the foreign key's check took.
 //
-// q is the pool, or the transaction of a staged block batch that reserves its
-// write budget in the same transaction (issue #211).
-func StagePendingWrite(ctx context.Context, q pgxdb.Rower, apiKeyID, scope, op, origin string, payload json.RawMessage, payloadHash string, ttl time.Duration) (*PendingWrite, error) {
-	row := q.QueryRow(ctx, `
+// In its own transaction (StagePendingWriteTx); a stage that spends the write
+// budget too composes that one with ReserveWriteIntents.
+func StagePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, scope, op, origin string, payload json.RawMessage, payloadHash string, ttl time.Duration) (*PendingWrite, error) {
+	var pw *PendingWrite
+	if err := pgxdb.Write(ctx, pool, pgxdb.At("pending write: stage"), func(tx pgx.Tx) error {
+		var err error
+		pw, err = StagePendingWriteTx(ctx, tx, apiKeyID, scope, op, origin, payload, payloadHash, ttl)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return pw, nil
+}
+
+// StagePendingWriteTx is StagePendingWrite in the caller's transaction, whose
+// FIRST lock it takes: the request key's gate (holdRequestKey), as every
+// write of a request that puts a row into a scope does (issue #593, point 2).
+// A key of another tenant that names a scope of a deleted tenant keeps its
+// row, so the key row alone does not tell a stage that comes after the
+// delete's key step; it left the scope's name, and the staged content, in a
+// row the delete had passed. A caller that spends the write budget with the
+// card (ReserveWriteIntents) does so after this call, the budget lock being
+// the last of a write transaction (WriteBudget.spend): a stage that held it
+// and then waited for its gate behind the key step would keep the key's other
+// writers waiting for the budget while the key step waits for them.
+//
+// also names further scopes the payload writes into: the row binds one, a
+// staged batch may write into several (OpStoreBatch).
+func StagePendingWriteTx(ctx context.Context, tx pgx.Tx, apiKeyID, scope, op, origin string, payload json.RawMessage, payloadHash string, ttl time.Duration, also ...string) (*PendingWrite, error) {
+	if err := holdRequestKey(ctx, tx, append([]string{scope}, also...)...); err != nil {
+		return nil, fmt.Errorf("pending write: stage: %w", err)
+	}
+	row := tx.QueryRow(ctx, `
 		WITH rearm AS (
 			UPDATE context_pending_writes
 			   SET expires_at = CASE WHEN $7 <= 0::double precision THEN NULL
@@ -139,8 +168,32 @@ func StagePendingWrite(ctx context.Context, q pgxdb.Rower, apiKeyID, scope, op, 
 // before the stage is locked (pendingWriteKeySQL): a key that is gone
 // consumes nothing, and a consume and the tenant prune are ordered. Cost: one
 // primary-key read and one row lock of the key per confirm.
-func ConsumePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, payloadHash string) (*PendingWrite, error) {
-	row := pool.QueryRow(ctx, `
+//
+// scopes are those the card writes into, as the caller read them: its row's
+// and, of a staged batch, its items' (none: a key that lost any scope is
+// refused). The request key's gate comes first (holdRequestKey, issue #593):
+// the prune's sweep of the stages other keys left for its scopes deletes
+// nothing when it waited for a consume of the row (pendingWriteKeySQL), so a
+// consume of such a key must end before the key step or not begin.
+// ErrRequestKeyGone then: the stage is not consumed, and the prune takes it.
+func ConsumePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, payloadHash string, scopes ...string) (*PendingWrite, error) {
+	var pw *PendingWrite
+	if err := pgxdb.Write(ctx, pool, pgxdb.At("pending write: consume"), func(tx pgx.Tx) error {
+		if err := holdRequestKey(ctx, tx, scopes...); err != nil {
+			return fmt.Errorf("pending write: consume: %w", err)
+		}
+		var err error
+		pw, err = consumePendingWrite(ctx, tx, apiKeyID, payloadHash)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return pw, nil
+}
+
+// consumePendingWrite is ConsumePendingWrite's statement.
+func consumePendingWrite(ctx context.Context, tx pgx.Tx, apiKeyID, payloadHash string) (*PendingWrite, error) {
+	row := tx.QueryRow(ctx, `
 		UPDATE context_pending_writes
 		   SET consumed_at = now()
 		 WHERE id = (SELECT id
