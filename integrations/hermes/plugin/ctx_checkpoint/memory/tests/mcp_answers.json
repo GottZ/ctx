@@ -31,13 +31,13 @@
   },
   "get": {
     "sample_id": "019f6000-0000-7000-8000-000000000101",
-    "keys": ["id", "title", "category", "content", "metadata", "type"]
+    "keys": ["id", "title", "category", "content", "metadata", "type", "scope"]
   },
   "search": {
     "query": "Compaction checkpoint head 019f6000-0000-7000-8000-00000000c0de",
     "tags": ["checkpoint-head"],
     "types": ["checkpoint"],
-    "row_keys": ["id", "title", "category", "type"],
+    "row_keys": ["id", "title", "category", "type", "scope"],
     "types_refused": "block type \"checkpoint\" is not retrieval-visible"
   },
   "session_digest": {

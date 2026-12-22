@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -48,7 +47,7 @@ func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backe
 	if strings.TrimSpace(b.APIKeyRef) == "" {
 		return false, nil
 	}
-	if !plainHTTP(b.Host) {
+	if !modelkey.PlainHTTP(b.Host) {
 		return false, nil
 	}
 	box := h.sealboxOrNil()
@@ -76,7 +75,7 @@ func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backe
 // asks it through plaintextModelKey; a probe of an unsaved row asks it of the
 // very value it resolved to send (unsavedCandidate, #704 review).
 func plaintextModelKeyValue(host string, value []byte) bool {
-	return plainHTTP(host) && modelkey.HasPrefix(string(value))
+	return modelkey.PlainHTTP(host) && modelkey.HasPrefix(string(value))
 }
 
 // checkPlaintextModelKey gates one backend write on B24. armed says whether
@@ -105,11 +104,4 @@ func (h *ManageHandler) checkPlaintextModelKey(w http.ResponseWriter, r *http.Re
 	}
 	slog.Warn("backends: confirmed plaintext model-key transport", "backend", b.Name, "scope", rowScope)
 	return plaintextModelKeyWarning, true
-}
-
-// plainHTTP reports whether host is an http:// URL (url.Parse lowercases the
-// scheme); validation admits http and https only, so every other row is TLS.
-func plainHTTP(host string) bool {
-	u, err := url.Parse(host)
-	return err == nil && u.Scheme == "http"
 }

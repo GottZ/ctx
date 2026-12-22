@@ -34,6 +34,7 @@ import (
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
@@ -350,11 +351,9 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		defer resetMigrationFixture(t, pool)
 		migID := seedMigrationRow(t, pool, "running")
 		seedBlocks(2)
-		down := httptest.NewServer(http.NotFoundHandler())
-		down.Close() // connection refused: the chain goes on to the next row
 		b := newSpaceServer(t, 1, 0)
 		s := newSched()
-		r := router(embedNextPoolRow("embed-a", down.URL, 200), embedNextPoolRow("embed-b", b.url, 100))
+		r := router(embedNextPoolRow("embed-a", testrefused.URL(t), 200), embedNextPoolRow("embed-b", b.url, 100)) // embed-a refuses: the chain goes on to the next row
 		for i := 0; i < migrationRowMisses+1; i++ {
 			cycle(s, r, 2)
 		}

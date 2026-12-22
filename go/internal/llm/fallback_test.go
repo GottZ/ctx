@@ -12,6 +12,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 func ollamaOK(marker string, hits *atomic.Int64) http.HandlerFunc {
@@ -19,15 +20,6 @@ func ollamaOK(marker string, hits *atomic.Int64) http.HandlerFunc {
 		hits.Add(1)
 		fmt.Fprintf(w, `{"message":{"role":"assistant","content":"%s"},"eval_count":1,"prompt_eval_count":1}`, marker)
 	}
-}
-
-// deadURL returns a URL whose port is guaranteed closed (dial refused).
-func deadURL(t *testing.T) string {
-	t.Helper()
-	srv := httptest.NewServer(http.NotFoundHandler())
-	url := srv.URL
-	srv.Close()
-	return url
 }
 
 func chainBackend(id, name, url string) backends.Backend {
@@ -48,7 +40,7 @@ func TestChatChainFailsOverOnTransport(t *testing.T) {
 	defer fb.Close()
 
 	chain := []backends.Backend{
-		chainBackend("p", "primary", deadURL(t)),
+		chainBackend("p", "primary", testrefused.URL(t)),
 		chainBackend("f", "fallback", fb.URL),
 	}
 	resp, served, attempts, err := ChatChain(context.Background(), chain,
@@ -128,8 +120,8 @@ func TestChatChain502GoesNext(t *testing.T) {
 // attempts carry the full walk, every failure is reported into health.
 func TestChatChainExhausted(t *testing.T) {
 	chain := []backends.Backend{
-		chainBackend("a", "a", deadURL(t)),
-		chainBackend("b", "b", deadURL(t)),
+		chainBackend("a", "a", testrefused.URL(t)),
+		chainBackend("b", "b", testrefused.URL(t)),
 	}
 	var reports atomic.Int64
 	report := func(id string, class backends.ErrClass, _ time.Duration) {

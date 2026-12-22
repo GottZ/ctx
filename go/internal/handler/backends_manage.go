@@ -1107,7 +1107,7 @@ func openRouterDetails(ctx context.Context, b *backends.Backend) map[string]any 
 			}
 		}
 	}
-	model := b.ModelFor(backends.RoleSynthesis).Model
+	model := sentChatModel(b, b.ModelFor(backends.RoleSynthesis).Model)
 	if model == "" {
 		return details
 	}
@@ -1316,7 +1316,8 @@ func probeChat(ctx context.Context, adm dispatch.Admitter, b *backends.Backend, 
 		checks["chat"] = "error: no model in model_map"
 		return
 	}
-	checks["model_"+spec.Model] = chatCheck(ctx, adm, b, spec.Model)
+	model := sentChatModel(b, spec.Model)
+	checks["model_"+model] = chatCheck(ctx, adm, b, model)
 }
 
 // trustRankRose reports an elevation: the new trust admits MORE sensitive

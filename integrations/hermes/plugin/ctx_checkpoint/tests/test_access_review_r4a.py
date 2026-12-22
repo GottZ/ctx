@@ -237,8 +237,10 @@ def test_a_write_retry_after_a_429_is_not_sent_once_another_client_of_its_bindin
     go = _lost_read_client_while_a_write_waits(
         fake, provider, monkeypatch, lambda: provider.on_memory_write("add", "memory", "a remembered fact rx")
     )
+    worker = provider._write_thread
     go.set()
-    pc._settle(provider)
+    worker.join(WAIT_S)
+    assert not worker.is_alive(), "the mirror's worker has to end before its requests are counted"
     assert fake.count("/api/store") == 1, "the retry went out after the read client lost its narrowing"
     assert _blocks_with(fake, "remembered fact rx") == []
 

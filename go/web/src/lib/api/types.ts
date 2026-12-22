@@ -325,16 +325,47 @@ export interface BackendReorderResponse {
 // Source: go/internal/handler/backends_manage.go (backend-test). Always HTTP
 // 200 even when unreachable — the verdict is in the body. checks is a free map
 // of probe-name → status string; openrouter is present only for that class.
+// models and window answer probe "models" (backends_probe_models.go): one real
+// request per model of the row, and the window of its synthesis model (absent
+// on a row without that role).
 export interface BackendTestResult {
   success: true
   reachable: boolean
   latency_ms: number
   checks: Record<string, string>
+  models?: BackendModelCheck[] | null
+  window?: BackendWindowReport
   openrouter?: {
     credits_remaining?: number
     usage_usd?: number
     zdr_endpoints?: number
   }
+}
+
+/** One model of the row as its server answered it (handler modelCheck). */
+export interface BackendModelCheck {
+  /** the name the request carried */
+  model: string
+  /** model_map names the row's extra_body.model replaced on the wire */
+  replaces?: string[]
+  kind: 'chat' | 'embed'
+  roles: string[]
+  /** "ok" or "error: <class>" */
+  check: string
+  /** set on a failed request whose server lists its models */
+  served?: boolean
+  served_models?: string[]
+}
+
+/** The context window of the row's synthesis model (handler windowReport). */
+export interface BackendWindowReport {
+  declared: number
+  tokens: number
+  source?: string
+  reason?: string
+  limit?: number
+  fallback: number
+  served_models?: string[]
 }
 
 // Source: go/internal/handler/status.go (dreamStatus). mode is on|throttled|

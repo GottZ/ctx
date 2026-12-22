@@ -16,6 +16,7 @@ import {
   reorderBackends,
   testBackend,
   updateBackend,
+  type BackendProbe,
   type ConfirmFlags,
 } from '../../../lib/api/backends'
 import type { BackendListItem, BackendSpec, BackendTestResult } from '../../../lib/api/types'
@@ -201,12 +202,12 @@ export class PoolModel {
   }
 
   /**
-   * Reachability/chat probe — returns the verdict for the caller to render.
+   * Model or reachability probe — returns the verdict for the caller to render.
    * Read-only, so it does NOT take the mutation guard; the table tracks its
    * own per-row running state (a probe must not freeze unrelated mutations).
    */
-  test(id: string, probeChat: boolean): Promise<BackendTestResult> {
-    return this.#api.test(id, probeChat)
+  test(id: string, probe: BackendProbe): Promise<BackendTestResult> {
+    return this.#api.test(id, probe)
   }
 
   async #tablePatch(id: string, spec: BackendSpec): Promise<void> {

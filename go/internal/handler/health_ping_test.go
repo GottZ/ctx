@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // TestPingHostStatusClass pins the reachability semantics per status code.
@@ -78,7 +79,7 @@ func TestPingHostStatusClass(t *testing.T) {
 // AND that the wrapped transport error survives into the /health warn log —
 // the only diagnostic that path has.
 func TestPingHostTransportFailure(t *testing.T) {
-	err := pingHost(context.Background(), closedPortHost(t))
+	err := pingHost(context.Background(), testrefused.URL(t))
 	if err == nil {
 		t.Fatal("pingHost on a closed port = nil, want unreachable")
 	}
