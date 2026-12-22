@@ -265,14 +265,12 @@ func dailyArchiveSensitivity(r *Router, scope string, blocks []dailyNewBlock) ba
 }
 
 // guardVerdictInputs are the inputs of guardVerdictPrompt
-// (BenchBuildGuardVerdictPrompt at the ceiling). Budget is the room the rows
-// of the call gave the prompt (Router.verdictRows, #674), without which the
-// same pair would render another one; a row from before it, without the key,
-// was rendered at the ceiling with each content cut at
-// guardVerdictContentCap.
+// (BenchBuildGuardVerdictPrompt in the measured form). Whole says that the
+// call showed both contents whole (#674); a row from before it, without the
+// key, showed each up to guardVerdictContentCap, as a false one does.
 type guardVerdictInputs struct {
 	N      *guard.VerdictBlock `json:"n"`
 	C      *guard.VerdictBlock `json:"c"`
 	NFirst bool                `json:"n_first"`
-	Budget int                 `json:"budget"`
+	Whole  bool                `json:"whole"`
 }

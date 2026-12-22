@@ -40,42 +40,51 @@ func foldSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 // VerdictValuesMissing counts the values of N, title and content, that C does
 // not carry: what an N longer than the measurement's needs besides the
 // verdict before it is archived (dream.judgePair, issue #674). A value is a
-// word with a digit in it — a number, a date, a version, a port, an id, a
-// measurement with its unit — without the quotes, brackets and sentence marks
-// around it; signs, units and comparisons stay ("-5" is not "5", ">5" not
-// "5"). It counts as carried only where C holds the same word, never where it
-// stands inside another one: "10" occurs in "100" (review B1 of #635).
+// word with a digit in it — a number, a date, a version, a port, an id —
+// without the quotes, brackets and sentence marks around it. It is compared
+// as it is written: a sign, a unit or a comparison written onto it belongs to
+// it ("-5" is not "5", ">5" not "5"), one that stands beside it does not
+// ("30 s" and "30 min" carry the same "30"). C carries a value of N's content
+// when it holds that word at least as often — a changed number in a long text
+// often occurs elsewhere in it — and one of N's title when it holds it at
+// all; never where it stands inside another word: "10" occurs in "100"
+// (review B1 of #635).
 //
 // It answers one side only. A value C lacks says that N holds something of
 // its own, or writes it differently ("1.000" for "1000"), and N is kept: the
 // error is a duplicate that stays. No value missing says nothing about the
-// words, which are the model's to read. Counted over the 934 pairs of the
-// measurement (GUARD-LLM.md): of the 222 with an N over 6 000 characters that
-// must not be archived it finds a missing value in 220, and in all five that
-// may be; a copy, a shortened copy and a reformatted one miss none.
+// words, nor about two values that changed places; those are the model's to
+// read. Counted over the 934 pairs of the measurement (GUARD-LLM.md): of the
+// 227 with an N over 6 000 characters it finds a missing value in all 222
+// that must not be archived, and in all five that may be. What it lets
+// through is a copy, a shortened copy and a reformatted one.
 func VerdictValuesMissing(n, c *VerdictBlock) int {
-	have := verdictValues(c)
-	missing := 0
-	for v := range verdictValues(n) {
-		if !have[v] {
-			missing++
+	have := verdictValues(c.Title, c.Content)
+	missing := map[string]bool{}
+	for v, times := range verdictValues(n.Content) {
+		if have[v] < times {
+			missing[v] = true
 		}
 	}
-	return missing
+	for v := range verdictValues(n.Title) {
+		if have[v] == 0 {
+			missing[v] = true
+		}
+	}
+	return len(missing)
 }
 
 // verdictValueMarks are the characters taken off both ends of a word before
-// it is compared: quotes, brackets, markup and sentence marks. A sign, a unit
-// or a comparison belongs to the value and stays.
+// it is compared: quotes, brackets, markup and sentence marks.
 const verdictValueMarks = "\"'`„“”‚‘’«»()[]{}*_,;:.!?…|"
 
-// verdictValues is the set of the values in b's title and content.
-func verdictValues(b *VerdictBlock) map[string]bool {
-	out := map[string]bool{}
-	for _, text := range []string{b.Title, b.Content} {
+// verdictValues counts the values in texts.
+func verdictValues(texts ...string) map[string]int {
+	out := map[string]int{}
+	for _, text := range texts {
 		for w := range strings.FieldsSeq(text) {
 			if w = strings.Trim(w, verdictValueMarks); strings.ContainsFunc(w, unicode.IsNumber) {
-				out[w] = true
+				out[w]++
 			}
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -52,12 +51,13 @@ import (
 // archive; measured, such a row found half the duplicates anyway.
 //
 // The measurement showed at most guardVerdictContentCap runes of a content.
-// Until issue #674 that was a limit: an N over it was cut, and a cut N is
-// never archived, so long duplicates stayed for good. Now the pair is shown
-// whole wherever it fits, and what it has to fit is the window of the row
-// that answers (verdictRows). An N longer than the measured ones is archived
-// only when, besides both orders, every value of N stands in C
-// (guard.VerdictValuesMissing).
+// Until issue #674 that was a limit: a longer N was cut, and a cut N is never
+// archived, so long duplicates stayed for good. Now the window of the row
+// that answers is the limit: a longer N is shown whole, with C whole, on a row
+// whose declared window holds the pair (verdictWholeRows), and archived only
+// when, besides both orders, every value of N stands in C
+// (guard.VerdictValuesMissing). For an N within the measured length nothing
+// of this applies.
 
 // guardVerdictSystemPrompt is the measured prompt (GUARD-LLM.md §1.2, "P6"),
 // byte for byte, with the thinking instruction the measurement appended.
@@ -100,14 +100,14 @@ const (
 	// letter in all 592 development calls, so the value only decides ties.
 	guardVerdictArchive = 0.5
 	// guardVerdictContentCap is the most runes of a content the measurement
-	// showed (6 000 characters). A pair no row's window holds whole is shown
-	// like that, each content up to the cap; a cut N is never archived (the
-	// prompt says so, and eligible refuses it). It is no limit on the
-	// archive: a pair that fits is shown whole (guardVerdictPrompt), and an N
-	// over the cap then needs the values check as well (judgePair).
+	// showed (6 000 characters), and what the prompt shows of each unless it
+	// is asked for the pair whole; a cut N is never archived (the prompt says
+	// so, and eligible refuses it). It is no limit on the archive: an N over
+	// it is shown whole where a row's window holds the pair, and then needs
+	// the values check as well (verdictCallOf, judgePair).
 	guardVerdictContentCap = 6000
 	// guardVerdictMaxTokens bounds the thinking and the letter (measured
-	// maximum 3 050 tokens of thinking).
+	// maximum 4 955 tokens; it does not grow with the pair's length).
 	guardVerdictMaxTokens = 6000
 	// guardVerdictNeighbours is how many near blocks per side the prompt shows.
 	guardVerdictNeighbours = 3
@@ -325,6 +325,13 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 				return err
 			}
 			p, err := judgePair(ctx, pool, r, n, cb, linked, plan.Archive < 0, asked)
+			if err != nil && plan.Archive >= 0 && ctx.Err() == nil {
+				// N is one a person kept, and what it is put up for stands
+				// already: this candidate could only have added a link.
+				slog.Warn("dream: guard verdict: a kept block goes to its person without the rest of its candidates",
+					"block_id", id, "candidate_id", c.ID, "error", err)
+				break
+			}
 			if err != nil {
 				// The caller pauses the block with the reason
 				// (verdictDeferReason reads it through the wrap).
@@ -499,12 +506,13 @@ var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 // would archive is recorded without the second order, which could change
 // nothing (not_archived "kept").
 //
-// An N longer than the measured ones (guardVerdictContentCap) is archived on
-// the two answers only if every value of N stands in C (#674). What the
-// measurement says about the model's word ends at that length; the values —
-// the numbers, dates, versions and ids a reader of a long text passes over —
-// can be compared without it. Of the 222 measured pairs with such an N that
-// must not be archived the comparison alone stops 220
+// An N longer than the measured ones (guardVerdictContentCap) is asked about
+// whole where a row holds the pair, and archived on the two answers only if
+// every value of N stands in C (#674). What the measurement says about the
+// model's word ends at that length; the values — the numbers, dates, versions
+// and ids a reader of a long text passes over — can be compared without it.
+// Of the 222 measured pairs with such an N that must not be archived the
+// comparison alone stops every one, and it stops the five that may be as well
 // (guard.VerdictValuesMissing).
 func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked, archives bool, asked *verdictAsked) (guard.PairVerdict, error) {
 	p := guard.PairVerdict{CandidateID: c.ID, Candidate: c.State(), Similarity: c.Similarity, Detail: map[string]any{}}
@@ -520,7 +528,11 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 	// Both orders of the pair are one group in the call archive (#677): the
 	// archive decision reads them together (archiveDecision).
 	ctx = archiveSeries(ctx)
-	first, err := askVerdict(ctx, pool, r, n, c, true, asked)
+	first, err := askVerdict(ctx, pool, r, n, c, true, false, asked)
+	if failedWhole(first, err, n) {
+		p.Detail["whole_failed"] = string(verdictDeferReason(err))
+		first, err = askVerdict(ctx, pool, r, n, c, true, true, asked)
+	}
 	if errors.Is(err, errVerdictNoRoom) {
 		// No prompt of this pair fits its ceiling (#733): the pair is kept
 		// as not asked, the block goes on with its other candidates. Both
@@ -561,7 +573,11 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 				return barred("values")
 			}
 		}
-		second, err := askVerdict(ctx, pool, r, n, c, false, asked)
+		second, err := askVerdict(ctx, pool, r, n, c, false, false, asked)
+		if failedWhole(second, err, n) {
+			p.Detail["whole_failed"] = string(verdictDeferReason(err))
+			return barred("no second order")
+		}
 		if err != nil {
 			return p, err
 		}
@@ -596,7 +612,20 @@ type verdictAnswer struct {
 	thought        bool
 	logprobs       bool // read from logprobs, not parsed from the text
 	nWhole         bool // the prompt showed N's content and title whole (guardVerdictPrompt)
+	whole          bool // the call was one of the whole form (verdictCallOf); set beside an error too
 	model, backend string
+}
+
+// failedWhole reports whether a call that showed a long pair whole failed in
+// a way its length explains: the backend refused the request (its engine
+// holds less than the row declares), the answer ran into the token cap, or,
+// where the block has failed before, into the time limit. judgePair then asks
+// the pair cut, as it is asked where no row holds it: it can still be linked
+// or kept, and it does not use up the block's attempts on a prompt that will
+// not do better.
+func failedWhole(a verdictAnswer, err error, n *guard.VerdictBlock) bool {
+	return a.whole && err != nil && (errors.Is(err, errVerdictRejected) || errors.Is(err, errVerdictCut) ||
+		(n.Attempts > 0 && backends.Classify(err, "") == backends.ClassTimeout))
 }
 
 // wantsArchive: the answer puts the majority on same or contained.
@@ -609,9 +638,9 @@ func wantsArchive(a verdictAnswer) bool {
 // whole (review M3: a letter without logprobs counted as certainty, and a row
 // without thinking was measured at half the hits). Whole means that neither
 // the cap nor the budget cut its content in this prompt (nWhole, #733), not
-// that it is short: that was the limit of #674. Nor is an N whole whose title
-// the prompt cut at promptTitleRunes (review of #743): every essential
-// statement of N must stand in C, and the title is one of them.
+// that it is short: judgePair asks more of a long one (#674). Nor is an N
+// whole whose title the prompt cut at promptTitleRunes (review of #743): every
+// essential statement of N must stand in C, and the title is one of them.
 func eligible(a verdictAnswer) bool {
 	return a.thought && a.logprobs && a.nWhole
 }
@@ -642,35 +671,75 @@ func keepLetter(d llm.Decision) string {
 	return best
 }
 
-// askVerdict is one wire call with its own llmlog row and a nonce of its own
-// (promptguard.NewNonce: fresh per prompt build).
-func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst bool, asked *verdictAsked) (verdictAnswer, error) {
-	nonce := promptguard.NewNonce()
-	required := verdictSensitivity(r, n, c)
-	// The chain comes before the prompt: how much of the pair the prompt can
-	// show is a question of its rows' windows (verdictRows). An empty chain
-	// is the call's error, after the pair had its chance to be too long for
-	// any row.
-	chain, chainErr := r.Pool.Chain(backends.RoleDream, required, r.Tenant) // iterated tenant, see available()
-	rows, room := r.verdictRows(chain, guardVerdictWholeRunes(n, c, nonce))
-	system, user, nWhole, budget := guardVerdictPrompt(n, c, nFirst, nonce, room)
-	if user == "" {
+// verdictCall is what one call of the verdict sends, and to which rows.
+type verdictCall struct {
+	rows         []backends.Backend
+	system, user string
+	nWhole       bool // guardVerdictPrompt's
+	whole        bool // both contents whole, whatever their length
+}
+
+// verdictCallOf builds a call of the verdict: its form, its rows and its
+// prompt.
+//
+// An N over guardVerdictContentCap is shown whole, with C whole, to the rows
+// of the chain whose declared window holds the pair (verdictWholeRows); the
+// other rows are left out of the call, not sent it cut: a text is judged once
+// and a cut N is never archived, so their verdict would settle for good what
+// the larger row can still decide. While that row does not answer the block
+// waits, like after any failed call, and so it does while the row is in an
+// active disable profile (wholeRowParked). Where no row holds the pair, and
+// when cut asks for it (failedWhole), every row gets it cut to the verdict's
+// ceiling, as an N within the cap is asked about.
+func (r *Router) verdictCallOf(n, c *guard.VerdictBlock, nFirst, cut bool, required backends.Sensitivity, nonce string) (verdictCall, promptguard.Report, error) {
+	var call verdictCall
+	// The chain comes before the prompt: whether it can show the pair whole
+	// is a question of the rows' windows.
+	rows, chainErr := r.Pool.Chain(backends.RoleDream, required, r.Tenant) // iterated tenant, see available()
+	call.rows = rows
+	if utf8.RuneCountInString(n.Content) > guardVerdictContentCap && !cut && chainErr == nil {
+		_, _, _, size := guardVerdictPrompt(n, c, nFirst, nonce, true)
+		if holding := verdictWholeRows(rows, size.Runes); len(holding) > 0 {
+			call.rows, call.whole = holding, true
+		} else if r.wholeRowParked(required, size.Runes) {
+			return call, promptguard.Report{}, errors.New("dream: guard verdict: the row whose window holds the pair is in an active disable profile")
+		}
+	}
+	var budget promptguard.Report
+	call.system, call.user, call.nWhole, budget = guardVerdictPrompt(n, c, nFirst, nonce, call.whole)
+	// A long pair without a chain waits even where its cut form has no room:
+	// a row that is away can hold it whole.
+	if chainErr != nil && (call.user != "" || utf8.RuneCountInString(n.Content) > guardVerdictContentCap) {
+		return call, budget, fmt.Errorf("dream: guard verdict: %w", chainErr)
+	}
+	if call.user == "" {
 		slog.Warn("dream: guard verdict prompt over its budget, no call; the pair is recorded as not asked",
 			"block_id", n.ID, "candidate_id", c.ID, "n_runes", utf8.RuneCountInString(n.Content),
 			"c_runes", utf8.RuneCountInString(c.Content), "dropped", budget.Dropped,
-			"budget", budget.Budget, "error", budget.Err)
-		return verdictAnswer{}, errVerdictNoRoom
-	}
-	if chainErr != nil {
-		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", chainErr)
+			"budget", promptguard.BudgetGuardVerdict, "error", budget.Err)
+		return call, budget, errVerdictNoRoom
 	}
 	if budget.Cut() {
 		slog.Warn("dream: guard verdict prompt cut to its budget",
-			"block_id", n.ID, "candidate_id", c.ID, "n_whole", nWhole,
-			"truncated", budget.Truncated, "budget", budget.Budget)
+			"block_id", n.ID, "candidate_id", c.ID, "n_whole", call.nWhole,
+			"truncated", budget.Truncated, "budget", promptguard.BudgetGuardVerdict)
 	}
+	return call, budget, nil
+}
 
-	entry := newDreamEntry(GuardVerdictPipeline, system, user, []string{n.ID, c.ID}, promptGuardVerdict)
+// askVerdict is one wire call with its own llmlog row and a nonce of its own
+// (promptguard.NewNonce: fresh per prompt build). cut asks about a long N in
+// the measured form also where a row holds the pair (verdictCallOf).
+func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst, cut bool, asked *verdictAsked) (verdictAnswer, error) {
+	nonce := promptguard.NewNonce()
+	required := verdictSensitivity(r, n, c)
+	call, budget, err := r.verdictCallOf(n, c, nFirst, cut, required, nonce)
+	if err != nil {
+		return verdictAnswer{}, err
+	}
+	none := verdictAnswer{whole: call.whole}
+
+	entry := newDreamEntry(GuardVerdictPipeline, call.system, call.user, []string{n.ID, c.ID}, promptGuardVerdict)
 	if entry.Metadata == nil {
 		entry.Metadata = map[string]any{}
 	}
@@ -684,12 +753,12 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		}
 	}()
 	ctx = archiveCall(ctx, GuardVerdictPipeline, promptGuardVerdict,
-		guardVerdictInputs{N: n, C: c, NFirst: nFirst, Budget: room}, nonce, verdictScopes(n, c), verdictBlockIDs(n, c), required, entry)
+		guardVerdictInputs{N: n, C: c, NFirst: nFirst, Whole: call.whole}, nonce, verdictScopes(n, c), verdictBlockIDs(n, c), required, entry)
 
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline
 	start := time.Now()
-	resp, served, attempts, err := r.chatSealed(ctx, rows, backends.RoleDream, system, user, opts, guardVerdictTimeout)
+	resp, served, attempts, err := r.chatSealed(ctx, call.rows, backends.RoleDream, call.system, call.user, opts, guardVerdictTimeout)
 	sent = err == nil || chainSent(attempts)
 	rejected := blockRejected(err)
 	if err == nil || modelAsked(attempts) || rejected {
@@ -707,19 +776,19 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		}
 	}
 	if rejected {
-		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictRejected, err)
+		return none, fmt.Errorf("%w: %w", errVerdictRejected, err)
 	}
 	if err != nil && preemptedWalk(attempts) {
-		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictPreempted, err)
+		return none, fmt.Errorf("%w: %w", errVerdictPreempted, err)
 	}
 	if err != nil {
-		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", err)
+		return none, fmt.Errorf("dream: guard verdict: %w", err)
 	}
 	if resp.FinishReason == "length" {
 		// Cut at the cap, most likely inside the thinking: whatever letter
 		// the read-out finds is no answer (review M4).
 		entry.Err = errVerdictCut
-		return verdictAnswer{}, errVerdictCut
+		return none, errVerdictCut
 	}
 	d, err := llm.Decide(resp, guardVerdictLabels)
 	fromLogprobs := err == nil
@@ -728,7 +797,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	if err != nil {
 		entry.Err = err
-		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictNoAnswer, err)
+		return none, fmt.Errorf("%w: %w", errVerdictNoAnswer, err)
 	}
 	stampDecision(entry, d, guardVerdictCodes)
 	entry.Metadata["thought"] = resp.Thought
@@ -736,7 +805,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	// the row's model for the dream role, or the model an OpenRouter fallback
 	// answered with. Backend.Model is empty on a row whose model comes from
 	// model_map, and the archive condition compared nothing then (#674).
-	return verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, nWhole: nWhole,
+	return verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, nWhole: call.nWhole, whole: call.whole,
 		backend: backendName(served), model: entry.Model}, nil
 }
 
@@ -797,51 +866,42 @@ func verdictRefsShown(n, c *guard.VerdictBlock) map[string]any {
 var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehrend", "causal": "ursächlich",
 	"factual": "faktisch", "supersedes": "ersetzt", "references": "verweist"}
 
-// verdictRows are the rows of a resolved chain a verdict prompt goes to, and
-// the runes it may render: whole is what the pair renders with both contents
-// whole (guardVerdictWholeRunes).
-//
-// promptguard.BudgetGuardVerdict is what every row of the dream role is sent,
-// whether or not it declares a window. A pair that fits it goes to the whole
-// chain. A longer pair goes, whole, to the rows alone whose window holds it
-// beside the answer (guardVerdictMaxTokens), so the limit on what the verdict
-// can archive is the window of the row that answers, not a number of ctx's
-// (#674). A row that declares no window counts with WindowFallback, and
-// without one it says nothing about its window and gets no pair over the
-// ceiling. The other rows are left out of the call and not sent a cut pair: a
-// verdict is given once per text, a cut N is never archived, and with the
-// row that holds the pair out of reach the block waits for it like for any
-// failed call. Where no row holds the pair, all of them get it cut to the
-// ceiling, as before.
-func (r *Router) verdictRows(chain []backends.Backend, whole int) (rows []backends.Backend, budget int) {
-	if whole <= promptguard.BudgetGuardVerdict {
-		return chain, promptguard.BudgetGuardVerdict
-	}
+// verdictWholeRows are the rows of a resolved chain whose window holds a
+// prompt of runes beside the verdict's answer (guardVerdictMaxTokens), at the
+// ratio every prompt budget converts with. Only the window the row itself
+// declares counts (num_ctx): a row without one says nothing about what it
+// holds, and an engine that is sent more can cut the prompt without a word —
+// N would be archived on a text the model did not see. The floor
+// pool.external_num_ctx_fallback is none either: a tenant may set it, and it
+// would lengthen the prompts on the operator's rows. A row without a model
+// for the role is one the walk passes over.
+func verdictWholeRows(chain []backends.Backend, runes int) []backends.Backend {
+	var rows []backends.Backend
 	for i := range chain {
-		window := chain[i].NumCtx
-		if window <= 0 {
-			window = r.WindowFallback
+		if holdsVerdict(&chain[i], runes) {
+			rows = append(rows, chain[i])
 		}
-		room := promptguard.RuneBudget(window - guardVerdictMaxTokens)
-		if room < whole || chain[i].ModelFor(backends.RoleDream).Model == "" {
-			continue // too small, or a row the walk passes over
-		}
-		if len(rows) == 0 || room < budget {
-			budget = room
-		}
-		rows = append(rows, chain[i])
 	}
-	if len(rows) == 0 {
-		return chain, promptguard.BudgetGuardVerdict
-	}
-	return rows, budget
+	return rows
 }
 
-// guardVerdictWholeRunes is what the verdict prompt of a pair renders with
-// both contents whole (the same in both orders; a nonce has one length).
-func guardVerdictWholeRunes(n, c *guard.VerdictBlock, nonce string) int {
-	_, _, _, rep := guardVerdictPrompt(n, c, true, nonce, math.MaxInt)
-	return rep.Runes
+func holdsVerdict(b *backends.Backend, runes int) bool {
+	return b.NumCtx >= promptguard.TokenEstimate(runes)+guardVerdictMaxTokens && b.ModelFor(backends.RoleDream).Model != ""
+}
+
+// wholeRowParked reports whether a row that holds a prompt of runes would be
+// in the chain but for an active disable profile: it is away for a while (the
+// eject switch), and the pair waits for it like for a row that is down. A row
+// switched off (enabled = false) is gone; the pair is asked cut then.
+func (r *Router) wholeRowParked(required backends.Sensitivity, runes int) bool {
+	parked := r.Pool.DisabledBy()
+	for _, b := range r.Pool.Snapshot() {
+		if parked[b.ID] != "" && b.Enabled && b.HasRole(backends.RoleDream) && backends.VisibleTo(b.Scope, r.Tenant) &&
+			b.Trust.Allows(required) && holdsVerdict(&b, runes) {
+			return true
+		}
+	}
+	return false
 }
 
 // guardVerdictPrompt renders the system prompt and the pair as the
@@ -853,16 +913,17 @@ func guardVerdictWholeRunes(n, c *guard.VerdictBlock, nonce string) int {
 // reads it) and what the pass cut. A pure function of its arguments: the
 // call archive keeps them, and the same pair renders the same prompt.
 //
-// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). budget is the room the
-// rows of the call leave it (verdictRows): promptguard.BudgetGuardVerdict,
-// below the dream role's largest (promptguard.BudgetDreamEval), or more where
-// the pair is longer and a window holds it. The system
+// whole shows both contents whole and holds the prompt to nothing: the caller
+// has found the rows whose window holds it, by the runes the report counts
+// (verdictCallOf, #674). The rest of this comment is about the other form, the
+// measured one, with each content up to guardVerdictContentCap.
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
+// is promptguard.BudgetGuardVerdict, below the dream role's largest
+// (promptguard.BudgetDreamEval). The system
 // prompt with its rule, both reference blocks and the frame are fixed; each
 // content counts as its head line and its block as rendered
-// (verdictContent), and promptguard.Fit holds the whole to the budget. A pair
-// that fits is shown whole, whatever its contents' length (#674); one that
-// does not is shown as measured, each content up to guardVerdictContentCap,
-// and cut further where the budget needs it.
+// (verdictContent), and promptguard.Fit holds the whole to the ceiling.
 // Without a pass two contents at guardVerdictContentCap rendered 27 710 runes
 // of code and 88 334 of quotes with titles at the write path's caps.
 //
@@ -875,10 +936,10 @@ func guardVerdictWholeRunes(n, c *guard.VerdictBlock, nonce string) int {
 // is not eligible (nWhole false), like one on an N over the cap, and so is
 // an answer on an N whose title promptTitle cut (verdictRefs). A cut, by
 // the cap or by the budget, ends in the German marker and its head says
-// "hier gekürzt". A pair whose fixed part outgrows the budget, or that
-// cannot show both contents, renders "" (askVerdict: no call,
+// "hier gekürzt". A pair whose fixed part outgrows the ceiling, or that
+// cannot show both contents, renders "" (verdictCallOf: no call,
 // errVerdictNoRoom).
-func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string, budget int) (system, user string, nWhole bool, rep promptguard.Report) {
+func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string, whole bool) (system, user string, nWhole bool, rep promptguard.Report) {
 	system = guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce)
 	rn := verdictRefs("NEUER BLOCK (N)", "neu", n, c.ID, nonce)
 	rc := verdictRefs("KANDIDAT (C)", "kandidat", c, n.ID, nonce)
@@ -895,14 +956,16 @@ func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string, bud
 		len("\n\n") + utf8.RuneCountInString(tail)
 
 	in, ic := verdictItem("neu", n, nonce), verdictItem("kandidat", c, nonce)
-	if fixed+utf8.RuneCountInString(in.Render(n.Content))+utf8.RuneCountInString(ic.Render(c.Content)) <= budget {
-		in.Shown, ic.Shown = n.Content, c.Content // the pair fits whole: no cap
+	budget := promptguard.BudgetGuardVerdict
+	if whole {
+		in.Shown, ic.Shown = n.Content, c.Content
+		budget = fixed + utf8.RuneCountInString(in.Render(n.Content)) + utf8.RuneCountInString(ic.Render(c.Content))
 	}
 	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{in, ic}, budget)
 	fn, fc := fitted[0], fitted[1]
 	if rep.Err == nil && fc.Dropped {
 		// C cannot keep a cut beside N whole: the room is split.
-		fn, fc, rep = splitVerdictRoom(fixed, in, ic, budget)
+		fn, fc, rep = splitVerdictRoom(fixed, in, ic)
 	}
 	if rep.Err != nil || fn.Dropped || fc.Dropped {
 		return system, "", false, rep
@@ -990,8 +1053,8 @@ func verdictRefs(name, kind string, b *guard.VerdictBlock, partnerID, nonce stri
 // beside a plain C (or a plain N beside a dense C) was left out and the pair
 // recorded as not asked (review of #743). Where both fit their halves the
 // split is the half split it was.
-func splitVerdictRoom(fixed int, in, ic promptguard.Item, budget int) (fn, fc promptguard.Fitted, rep promptguard.Report) {
-	rep = promptguard.Report{Budget: budget}
+func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fitted, rep promptguard.Report) {
+	rep = promptguard.Report{Budget: promptguard.BudgetGuardVerdict}
 	size := func(it promptguard.Item, text string) int { return utf8.RuneCountInString(it.Render(text)) }
 	fit := func(it promptguard.Item, room int) promptguard.Fitted {
 		if size(it, it.Shown) <= room {
@@ -1008,7 +1071,7 @@ func splitVerdictRoom(fixed int, in, ic promptguard.Item, budget int) (fn, fc pr
 		}
 		return promptguard.Fitted{Text: text, Keep: keep}
 	}
-	room := budget - fixed
+	room := promptguard.BudgetGuardVerdict - fixed
 	share := room - min(size(ic, ic.Shown), room/2)
 	if least, leastC := shortestVerdictRendering(in), shortestVerdictRendering(ic); least+leastC <= room {
 		share = min(max(share, least), room-leastC)
@@ -1049,8 +1112,7 @@ func shortestVerdictRendering(it promptguard.Item) int {
 }
 
 // verdictItem is the content of one block of the verdict prompt as an item
-// of its budget pass where the pair does not fit whole (guardVerdictPrompt):
-// shown whole up to guardVerdictContentCap runes, else
+// of its budget pass: shown whole up to guardVerdictContentCap runes, else
 // cut there with the German marker naming the whole length; a cut the budget
 // makes is a prefix of the whole content with the same marker (one marker,
 // never a second behind the cap's).

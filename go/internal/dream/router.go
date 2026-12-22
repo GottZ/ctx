@@ -41,10 +41,6 @@ type Router struct {
 	// so that a block a tenant's row lifts does not hold the head of the
 	// pick. nil = the scopes of the configuration's own floor only.
 	FloorScopes []string
-	// WindowFallback is pool.external_num_ctx_fallback of the configuration
-	// the router is built from: the window a row counts with that declares
-	// none (verdictRows). 0 = such a row says nothing about its window.
-	WindowFallback int
 	// Report feeds attempt outcomes into pool health (llm.PoolReporter).
 	Report llm.ReportFunc
 	// Admit is the dispatch binding of every chat this router walks (MW3,
@@ -257,7 +253,7 @@ func (r *Router) chatPlain(ctx context.Context, role string, required backends.S
 // never the backend's answer, which can quote the prompt. For a stage whose
 // error lands where the prompt's blocks must not (the guard verdict: block
 // metadata and the server log, review B2 of #635, round 2), and which reads
-// the chain's windows before it builds its prompt (verdictRows).
+// the chain's windows before it builds its prompt (verdictWholeRows).
 func (r *Router) chatSealed(ctx context.Context, chain []backends.Backend, role string,
 	systemPrompt, userPrompt string, baseOpts llm.Options, defTimeout time.Duration,
 ) (*llm.ChatResponse, *backends.Backend, []llm.ChainAttempt, error) {

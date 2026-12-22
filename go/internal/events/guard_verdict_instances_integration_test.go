@@ -55,6 +55,10 @@ func TestGuardVerdictPassIsAnnounced(t *testing.T) {
 	if err != nil || at.Before(before.Add(-time.Millisecond)) || at.After(after) {
 		t.Errorf("announced %q (%v), want a time between %v and %v", n.Payload, err, before, after)
 	}
+	// The container shares the host's clock.
+	if calls := f.model.arrivals(); len(calls) != 1 || at.After(calls[0]) {
+		t.Errorf("announced at %v, the model was asked at %v; want the announcement first", at, calls)
+	}
 }
 
 // TestGuardVerdictPassOfAnotherInstanceIsHeard: the listener ctxd runs takes
@@ -97,15 +101,15 @@ func TestGuardVerdictPassOfAnotherInstanceIsHeard(t *testing.T) {
 }
 
 // TestGuardVerdictPassReadsTheRowsWindow (issue #674, point 1): the
-// scheduler's router carries pool.external_num_ctx_fallback, so a pair over
-// the ceiling goes whole to a row that declares no window where the operator
-// names one. Without it the row gets the pair cut, as before. The model is an
-// OpenAI-compatible server that keeps the prompts it gets.
+// scheduler's pass sends a long pair whole to a row whose num_ctx holds it,
+// and cut, as before, to one that declares none; the operator's floor for
+// such rows (pool.external_num_ctx_fallback) sends no row more. The model is
+// an OpenAI-compatible server that keeps the prompts it gets.
 func TestGuardVerdictPassReadsTheRowsWindow(t *testing.T) {
 	for name, tc := range map[string]struct {
-		fallback int
-		whole    bool
-	}{"named by the operator": {131072, true}, "unknown": {0, false}} {
+		window, fallback int
+		whole            bool
+	}{"declared": {131072, 0, true}, "not declared": {0, 131072, false}} {
 		t.Run(name, func(t *testing.T) {
 			f := newGYFixture(t, 0, false)
 			prompts := make(chan string, 8)
@@ -127,7 +131,7 @@ func TestGuardVerdictPassReadsTheRowsWindow(t *testing.T) {
 			f.s.backendPool.SeedSnapshotForTest([]backends.Backend{{
 				ID: "gy-674", Name: "gy-674", Host: srv.URL, Protocol: backends.ProtocolOpenAI, ProviderClass: backends.ProviderLlamaCpp,
 				Trust: backends.TrustFull, Locality: "lan", Roles: []string{backends.RoleDream},
-				ModelMap: map[string]backends.ModelSpec{"default": {Model: "m-674"}}, Priority: 100, Enabled: true,
+				ModelMap: map[string]backends.ModelSpec{"default": {Model: "m-674"}}, NumCtx: tc.window, Priority: 100, Enabled: true,
 			}})
 			cfg := *f.s.cfg.Snapshot()
 			cfg.Pool.ExternalNumCtxFallback = tc.fallback

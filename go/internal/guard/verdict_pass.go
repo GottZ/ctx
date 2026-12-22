@@ -16,9 +16,9 @@ import (
 // The time is the store's (issue #691, point 4): every ctxd of a store runs
 // its own scheduler, and each announces its passes to the others
 // (events.channelVerdictStart), so each of them knows the last one, whoever
-// ran it. No row keeps it: after a start it is unknown until the next pass
-// of any of them, at most an interval later where the verdict is on. The
-// skipped passes are this process's own, like DeferredVerdicts.
+// ran it. No row keeps it: after a start it is unknown until any of them
+// starts its next pass. The skipped passes are this process's own, like
+// DeferredVerdicts.
 var verdictPass struct {
 	mu      sync.Mutex
 	last    time.Time // start of the last pass, zero before the first

@@ -14,9 +14,13 @@ func TestVerdictValuesMissing(t *testing.T) {
 		{"C holds more", "0,98", "0,98 und 0,995", 0},
 		{"a changed value", "Port 9090", "Port 8080", 1},
 		{"counted once each", "9090 9090 9091", "8080", 2},
+		{"a changed value that C holds elsewhere", "Lauf 7051, Lauf 7051", "Lauf 7050, Lauf 7051", 1},
+		{"C repeats a value more often", "Lauf 7051", "Lauf 7051, Lauf 7051", 0},
+		{"two values that changed places", "Port A 9090, Port B 8080", "Port A 8080, Port B 9090", 0},
 		{"a value inside another one", "Grenzwert 10", "Grenzwert 100", 1},
 		{"a sign", "-5 °C", "5 °C", 1},
 		{"a unit", "5% Verlust", "5 Verlust", 1},
+		{"a unit beside it", "30 min", "30 s", 0},
 		{"a comparison", ">5 s", "<5 s", 1},
 		{"another notation", "1.000 Zeilen", "1000 Zeilen", 1},
 		{"an id", "Block 01a28e5b-558c", "Block 01a28e5b-558d", 1},
@@ -33,5 +37,9 @@ func TestVerdictValuesMissing(t *testing.T) {
 	}
 	if got := VerdictValuesMissing(&VerdictBlock{Content: "Lauf 7"}, &VerdictBlock{Title: "Lauf 7"}); got != 0 {
 		t.Errorf("a value in C's title: %d missing, want 0", got)
+	}
+	// A title that names a value of its own text needs it in C once.
+	if got := VerdictValuesMissing(&VerdictBlock{Title: "Lauf 7", Content: "Lauf 7"}, &VerdictBlock{Title: "Lauf", Content: "Lauf 7"}); got != 0 {
+		t.Errorf("a value in N's title and text, once in C: %d missing, want 0", got)
 	}
 }

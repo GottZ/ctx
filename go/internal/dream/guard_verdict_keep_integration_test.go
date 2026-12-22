@@ -256,6 +256,33 @@ func TestGuardVerdictKeep_JudgesTheLessSimilarCandidatesToo(t *testing.T) {
 	}
 }
 
+// What a kept block is put up for stands with the first candidate whose
+// verdict would archive it: a later candidate that fails costs its link, not
+// the review. A block nobody kept, whose first candidate failed, waits.
+func TestGuardVerdictKeep_ALaterCandidateThatFailsLeavesTheReview(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	third := gvVec(0)
+	third[1] = 0.2 // cosine 0.98 to N, behind C's 1
+	gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+	gvR2Batch(t, pool)
+	gvKeep(t, pool, gvNew, gvOther)
+	gvKeepWrite(t, pool, "Dieselbe Schwelle, dieselbe Messung.")
+	calls := gvR2Seam(t, func(_ int, user string) (*llm.ChatResponse, error) {
+		if strings.Contains(user, "DRITTER Inhalt.") {
+			return nil, gvDown()
+		}
+		return gvLetter("A"), nil
+	})
+	st := gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); *calls != 3 || st.Deferred != 0 || n.archived || n.status != "needs_review" || n.verdict != guard.VerdictSame {
+		t.Errorf("%d calls, %+v, N %+v; want the review of the first candidate written", *calls, st, n)
+	}
+	if matched, why := gvReview(t, pool); matched != gvOld || why != "kept" {
+		t.Errorf("review names %q, not_archived %q; want %s, kept", matched, why, gvOld)
+	}
+}
+
 // The candidate of the verdict comes from the second source alone (issue
 // #783): N's scope is past the exact limit and C has no element in the graph.
 // Both the batch and the pass find C by its title or its content, and the

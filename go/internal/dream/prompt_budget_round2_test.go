@@ -22,7 +22,7 @@ func TestGuardVerdictSplitCountsCWhenItLeavesBothOut(t *testing.T) {
 	n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
 	in, ic := verdictItem("neu", n, budgetNonce), verdictItem("kandidat", c, budgetNonce)
 	fixed := promptguard.BudgetGuardVerdict - shortestVerdictRendering(in) + 1
-	fn, fc, rep := splitVerdictRoom(fixed, in, ic, promptguard.BudgetGuardVerdict)
+	fn, fc, rep := splitVerdictRoom(fixed, in, ic)
 	if !fn.Dropped || !fc.Dropped {
 		t.Fatalf("premise: N dropped %v, C dropped %v; want both left out", fn.Dropped, fc.Dropped)
 	}
@@ -46,7 +46,7 @@ func TestGuardVerdictNWithACutTitleIsNotWhole(t *testing.T) {
 		n.Content = budgetText(budgetKinds["prose"], 200)
 		c.Content = budgetText(budgetKinds["code"], 200)
 		for _, nFirst := range []bool{true, false} {
-			_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, promptguard.BudgetGuardVerdict)
+			_, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, budgetNonce, false)
 			if user == "" || rep.Cut() {
 				t.Fatalf("title of %d runes, n first %v: premise: a prompt with both contents whole, report %+v", tc.titleRunes, nFirst, rep)
 			}
