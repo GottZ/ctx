@@ -1022,8 +1022,13 @@ def test_red_the_choice_of_a_member_profile_judges_the_discord_row_as_the_apply_
     if login:
         (home / "auth.json").write_text(json.dumps({"providers": {"spotify": {"access_token": "t"}}}), encoding="utf-8")
     before = (home / "config.yaml").read_bytes()
+    copies = home / "backups" / "config"
+    had = {path.name for path in copies.iterdir()} if copies.is_dir() else set()
     chosen = restricted.check("fresh", root, prepared=True)
     assert (home / "config.yaml").read_bytes() == before
+    # Hermes 0.23.2 keeps a copy of each file it parses: of the profile's own only, never of the one it was asked about
+    assert [path.name for path in (copies.iterdir() if copies.is_dir() else ()) if path.name not in had
+            and path.read_bytes() != before] == []
     admitted, why = _apply_members(root)
     assert bool(admitted) is not login, why
     assert chosen.ok is not login, chosen.problems

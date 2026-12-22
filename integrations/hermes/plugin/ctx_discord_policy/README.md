@@ -309,7 +309,8 @@ in are dropped meanwhile. Add a user allowlist or remove that setting, then appl
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable (one beyond a
 bound of the check's look counts as unreadable: larger than 1 MiB, nested more than 100 deep, more than 100 000 values
-with its aliases expanded, more than one byte order mark; "The member-profile check") runs
+with its aliases expanded, more than one byte order mark, or what costs a reader more than its length; "The
+member-profile check") runs
 members' turns with Hermes' default tools, and one without the plugin's copy (not installed, or not in its
 `plugins.enabled`) runs them without any of the plugin's checks. With the plugin loaded in the bot's profile and
 `withdraw_on_lost_second_line` on (the default), the gateway checks every 30 seconds (and soon after a member's

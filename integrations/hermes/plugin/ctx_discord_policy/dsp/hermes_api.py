@@ -478,7 +478,8 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None, *,
     if limit is not None and st.st_size > limit:
         return None
     signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-    cached = _YAML_CACHE.get(f"{path}\0{distinct}")
+    kept = f"{path}\0{distinct}\0{limit is None}"        # a document beyond the look's bounds is one only without a limit
+    cached = _YAML_CACHE.get(kept)
     if cached is not None and cached[0] == signature:
         return cached[1]
     try:
@@ -496,7 +497,7 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None, *,
         value = to_plain(data, distinct=distinct) if isinstance(data, dict) else None
     except Exception:
         value = None
-    _YAML_CACHE[f"{path}\0{distinct}"] = (signature, value)
+    _YAML_CACHE[kept] = (signature, value)
     return value
 
 
@@ -1219,7 +1220,8 @@ def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple
     :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
     (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
     place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
-    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else :func:`_beyond` (the files Hermes reads whole together, and the
+    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else of each entry of Hermes' own state it could not read to an end
+    (:func:`_state_unreadable`), else :func:`_beyond` (the files Hermes reads whole together, and the
     YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter). ``config``: the content
     ``config.yaml`` is about to have, looked at in the place of the file's (:func:`prepared_unreadable`)."""
     home = Path(home)
@@ -1705,20 +1707,24 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
     return sorted(found)
 
 
+_WRITTEN_WHILE_READ = frozenset({"backups", "cache", "logs"})
+
+
 def left_core_installs_as_written(home: Path, document: dict[str, Any]) -> list[tuple[str, str]]:
     """:func:`left_core_installs` of ``home`` as it will be once its ``config.yaml`` holds ``document``, nothing written
     there. Hermes says yes or no to a feature, never why, and a home can use one for two reasons (Spotify: the toolset in
     the Discord row an apply replaces, and a login in ``auth.json``), so what stays is asked of Hermes, not guessed: about
     a folder of the same name whose ``config.yaml`` is ``document`` and whose other entries are links to those of
-    ``home`` (:func:`_as_written_folder`). Hermes reads nothing but the files of the folder it is asked about
-    (``feature_in_use`` with ``process_env=False``; 0.23.2, 1.0.6 to 1.0.8 and main). Raises as
-    :func:`left_core_installs`, and ``OSError`` where that folder cannot be made."""
+    ``home`` (:func:`_as_written_folder`), but for the folders Hermes writes while it reads a home
+    (:data:`_WRITTEN_WHILE_READ`: its copy of the file it parsed is not to land among the profile's own). Hermes reads
+    nothing but the files of the folder it is asked about (``feature_in_use`` with ``process_env=False``; 0.23.2, 1.0.6 to
+    1.0.8 and main). Raises as :func:`left_core_installs`, and ``OSError`` where that folder cannot be made."""
     home = Path(os.path.abspath(home))
     with _as_written_folder() as folder:
         stand_in = folder / home.name
         stand_in.mkdir()
         for name in os.listdir(home):
-            if name != "config.yaml":
+            if name != "config.yaml" and name not in _WRITTEN_WHILE_READ:
                 os.symlink(home / name, stand_in / name)
         config_path(stand_in).write_bytes(_in_one_line(document))
         return left_core_installs(stand_in)

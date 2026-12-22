@@ -86,8 +86,9 @@ def test_the_default_profiles_file_is_read_as_before(tmp_path):
     make, _what = COSTLY["base 60"]
     path = tmp_path / "config.yaml"
     path.write_text("operators: ['1']\n" + make(200), encoding="utf-8")
-    assert (hermes_api.read_yaml_cached(path, distinct=False) or {}).get("operators") == ["1"]
-    assert hermes_api.read_yaml_cached(path, limit=hermes_api.SMALL_FILE_LIMIT) is None
+    for _again in range(2):                                    # and neither answer is taken for the other's
+        assert (hermes_api.read_yaml_cached(path, distinct=False) or {}).get("operators") == ["1"]
+        assert hermes_api.read_yaml_cached(path, limit=hermes_api.SMALL_FILE_LIMIT, distinct=False) is None
 
 
 def test_the_look_itself_costs_time_that_grows_with_the_document():
@@ -99,7 +100,12 @@ def test_the_look_itself_costs_time_that_grows_with_the_document():
             hermes_api._yaml_shape(text)
             best = min(best, time.thread_time() - start)
         return best
-    for form, (make, _what) in COSTLY.items():
+    documents = {**{form: make for form, (make, _what) in COSTLY.items()},
+                 "nearly a number": lambda n: "note: 1" + ":00" * (n // 3) + "x\n",
+                 "nearly a float": lambda n: "note: 1" + "_1" * (n // 2) + ".1e\n",
+                 "closed references": lambda n: "note: '" + "${A}" * (n // 4) + "'\n",
+                 "many short numbers": lambda n: "note: [" + "1:20, " * (n // 6) + "1]\n"}
+    for form, make in documents.items():
         assert seconds(make(160_000)) < 64 * max(seconds(make(10_000)), 1e-3), form
     aliases = "a: &a [" + ", ".join(["x"] * 100) + "]\nb: [" + ", ".join(["*a"] * 900) + "]\n"
     assert hermes_api._yaml_shape(aliases) is None and seconds(aliases) < 0.5
