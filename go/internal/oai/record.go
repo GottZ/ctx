@@ -165,8 +165,9 @@ func unreadAccountLimit(s Settings) int64 { return 4 * s.MaxRequestBytes }
 type unreadShare struct {
 	// turns are the sizes its bodies can have, booked before a body's first
 	// byte: bodies that together pass half of unreadAccount — what share
-	// leaves a consumer that is alone — wait for each other, so that none is
-	// cut short by another one of the same consumer.
+	// grants a consumer while it is alone there — wait for each other, so that
+	// a consumer's own bodies alone cut none of them short. Beside another
+	// consumer's its share is smaller, and a large one can be.
 	turns *recordingAccount
 	// held is what they hold (under unreadAccount.mu).
 	held int64
@@ -288,8 +289,8 @@ type RecordingStage struct {
 // serves: once lifecycle has ended, a statement waits for its turn no longer
 // than one may run (recordStatementLimit), and so long a body that is still
 // arriving has to end (cutRead), so that every row and outcome is written, or
-// counted and logged as not written, inside the shutdown's HTTP drain — not
-// cut off with the process after the longer wait of a hold or of a client.
+// counted and logged as not written, while the shutdown runs — not cut off
+// with the process after the longer wait of a hold or of a client.
 func (s *RecordingStage) StopsWith(lifecycle context.Context) { s.lifecycle = lifecycle }
 
 // NewRecordingStage builds the stage over store, the door's consumer
@@ -371,8 +372,9 @@ type requestRecording struct {
 	heldCode        int
 	heldBody        []byte
 	entry           http.Header
-	// readDone: nothing reads the body any more (cutRead; under statusMu).
-	readDone bool
+	// readDone: nothing reads the body any more; cut: its read was ended
+	// (cutRead; both under statusMu).
+	readDone, cut bool
 
 	// row: a row of the request is committed (open, or inserted at the
 	// end); opened: it was opened before the walk; ended: its outcome is
@@ -457,12 +459,15 @@ func (rr *requestRecording) endRead() {
 }
 
 // cutRead ends the read of the request's body where it is: the read fails and
-// the row has what came. Nothing once nothing reads the body — the deadline is
-// the connection's, and net/http reads on there for a client that leaves.
+// the row has what came. Nothing once nothing reads the body: the deadline is
+// the connection's, where net/http then reads on to see the client leave, and
+// a read that fails there ends the context of the requests after this one too
+// (keepUnread closes the connection for a body that ended at that moment).
 func (rr *requestRecording) cutRead() {
 	rr.statusMu.Lock()
 	defer rr.statusMu.Unlock()
 	if !rr.readDone {
+		rr.cut = true
 		_ = http.NewResponseController(rr.w).SetReadDeadline(time.Now())
 	}
 }
@@ -977,6 +982,9 @@ func (rr *requestRecording) keepUnread(r *http.Request) (letGo func()) {
 	late := time.AfterFunc(time.Until(rr.waitsUntil), rr.cutRead)
 	defer late.Stop()
 	rr.setBody(rr.readUnread(r, size, limit))
+	if rr.cut { // settled: setBody ended the read
+		rr.w.Header().Set("Connection", "close")
+	}
 	return letGo
 }
 
@@ -1367,9 +1375,10 @@ type RecordingSnapshot struct {
 	// HeldBytes is what the recording account holds now.
 	HeldBytes int64 `json:"held_bytes"`
 	// WaitingStatements are the recording statements that wait now — for
-	// room in the account or for one of the statement slots: above 0 for
-	// longer than a moment, the database takes the rows slower than the
-	// recording consumers send them.
+	// room in the account or for one of the statement slots —, and the bodies
+	// read for their row alone that wait for others of their consumer: above 0
+	// for longer than a moment, the database takes the rows slower than the
+	// recording consumers send them, or a client stalls in such bodies.
 	WaitingStatements int64               `json:"waiting_statements"`
 	Consumers         []RecordingConsumer `json:"consumers"`
 }

@@ -602,8 +602,8 @@ func unreadTurns(maxBody int64) int64 {
 // TestRecordingUnreadBodiesWaitForEachOther: bodies of one consumer that
 // nobody read and that arrive together wait for each other when together they
 // are more than its part of the account — here there is room for one at a time
-// — each whole up to the cap, none cut because the others hold what it needs
-// (issue #574, point 11).
+// — each whole up to the cap, none cut because the others of its consumer hold
+// what it needs (issue #574, point 11).
 func TestRecordingUnreadBodiesWaitForEachOther(t *testing.T) {
 	const maxBody, n = 2 << 20, 12
 	store := newRecStore(nil)
@@ -704,9 +704,9 @@ func twoConsumers(t *testing.T, store *recStore, maxBody int64, wait time.Durati
 	}))
 }
 
-// stalledRequest sends the head of a request with n declared bytes and part
-// of its body, and nothing more: the client stalls with the connection open
-// until t ends.
+// stalledRequest sends the head of a request with n declared bytes (below 0:
+// chunked) and part of its body, and nothing more: the client stalls with the
+// connection open until t ends.
 func stalledRequest(t *testing.T, srv *httptest.Server, path, consumer string, n int, part string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
@@ -714,7 +714,11 @@ func stalledRequest(t *testing.T, srv *httptest.Server, path, consumer string, n
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nX-Consumer: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", path, consumer, n, part); err != nil {
+	length := fmt.Sprintf("Content-Length: %d", n)
+	if n < 0 {
+		length, part = "Transfer-Encoding: chunked", fmt.Sprintf("%x\r\n%s\r\n", len(part), part)
+	}
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nX-Consumer: %s\r\nContent-Type: application/json\r\n%s\r\n\r\n%s", path, consumer, length, part); err != nil {
 		t.Fatal(err)
 	}
 	return conn
@@ -813,9 +817,9 @@ func TestRecordingStalledBodyEndsWithItsWait(t *testing.T) {
 func TestRecordingBodyOnItsWayAtTheShutdown(t *testing.T) {
 	defer oai.SetRecordStatementLimit(100 * time.Millisecond)()
 	const part = `{"model":"pub","part":"that came`
-	check := func(t *testing.T, srv *httptest.Server, store *recStore, consumer, path string, stop func(), status int) {
+	check := func(t *testing.T, srv *httptest.Server, store *recStore, consumer, path string, n int, stop func(), status int) {
 		t.Helper()
-		conn := stalledRequest(t, srv, path, "a", 4096, part)
+		conn := stalledRequest(t, srv, path, "a", n, part)
 		if !waitFor(5*time.Second, func() bool { return statsOf(consumer).InFlight == 1 }) {
 			t.Fatal("the stalled request did not arrive")
 		}
@@ -839,18 +843,20 @@ func TestRecordingBodyOnItsWayAtTheShutdown(t *testing.T) {
 				resp.StatusCode, answer, r.out.Status, r.body, r.req.Complete, string(r.response) == string(answer), status)
 		}
 	}
-	t.Run("read_for_the_row", func(t *testing.T) {
-		store := newRecStore(nil)
-		ca := recordingConsumer(true)
-		ca.ConsumerID = uuid.NewString()
-		life, stop := context.WithCancel(context.Background())
-		defer stop()
-		stage := oai.NewRecordingStage(store, func(context.Context) *auth.ConsumerAuth { return ca },
-			chatSettings, func() time.Duration { return time.Minute })
-		stage.StopsWith(life)
-		srv := serveHTTP(t, stage.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { oai.NotFound(w, r) })))
-		check(t, srv, store, ca.ConsumerID, "/v1/nowhere", stop, http.StatusNotFound)
-	})
+	for name, n := range map[string]int{"read_for_the_row": 4096, "read_for_the_row_chunked": -1} {
+		t.Run(name, func(t *testing.T) {
+			store := newRecStore(nil)
+			ca := recordingConsumer(true)
+			ca.ConsumerID = uuid.NewString()
+			life, stop := context.WithCancel(context.Background())
+			defer stop()
+			stage := oai.NewRecordingStage(store, func(context.Context) *auth.ConsumerAuth { return ca },
+				chatSettings, func() time.Duration { return time.Minute })
+			stage.StopsWith(life)
+			srv := serveHTTP(t, stage.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { oai.NotFound(w, r) })))
+			check(t, srv, store, ca.ConsumerID, "/v1/nowhere", n, stop, http.StatusNotFound)
+		})
+	}
 	for _, rt := range recRoutes {
 		t.Run(rt.name, func(t *testing.T) {
 			store := newRecStore(nil)
@@ -859,8 +865,88 @@ func TestRecordingBodyOnItsWayAtTheShutdown(t *testing.T) {
 			rig := rt.rig(t, store, func(r *chatRig) { r.deps.Lifecycle = life })
 			rig.recStage.StopsWith(life)
 			ca := countedConsumer(rig)
-			check(t, serveHTTP(t, rig.router), store, ca.ConsumerID, rt.path, stop, http.StatusServiceUnavailable)
+			check(t, serveHTTP(t, rig.router), store, ca.ConsumerID, rt.path, 4096, stop, http.StatusServiceUnavailable)
 		})
+	}
+}
+
+// lateEOF is a request's body whose end reaches its reader only after pause:
+// net/http has seen the end by then.
+type lateEOF struct {
+	io.ReadCloser
+	pause time.Duration
+}
+
+func (b lateEOF) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		time.Sleep(b.pause)
+	}
+	return n, err
+}
+
+// TestRecordingCutReadEndsNoOtherRequest: a body that ends at the moment its
+// wait does is whole, and the deadline that would have cut it — the
+// connection's, whose context net/http ends with a read that fails — reaches
+// no later request of the client: the connection closes with the answer.
+func TestRecordingCutReadEndsNoOtherRequest(t *testing.T) {
+	defer oai.SetRecordStatementLimit(50 * time.Millisecond)()
+	store := newRecStore(nil)
+	stage := oai.NewRecordingStage(store, func(context.Context) *auth.ConsumerAuth { return recordingConsumer(true) },
+		chatSettings, func() time.Duration { return 50 * time.Millisecond })
+	h := stage.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { oai.NotFound(w, r) }))
+	ended := make(chan error, 2)
+	srv := serveHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ended <- r.Context().Err()
+		r.Body = lateEOF{r.Body, 200 * time.Millisecond}
+		h.ServeHTTP(w, r)
+	}))
+	for i := range 2 {
+		a := postVia(t, srv, "/v1/nowhere", "a whole body")
+		if err := <-ended; err != nil || a.status != http.StatusNotFound {
+			t.Errorf("request %d: started with its context ended (%v), answer %d — want a live one and 404", i+1, err, a.status)
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, r := range store.rows {
+		if string(r.body) != "a whole body" || !r.req.Complete {
+			t.Errorf("row body %q complete %v — want the whole body", r.body, r.req.Complete)
+		}
+	}
+}
+
+// revokedBody revokes the running requests at its first read, which fails.
+type revokedBody struct{ rv *revoker }
+
+func (b revokedBody) Read([]byte) (int, error) {
+	b.rv.revoke()
+	return 0, io.ErrUnexpectedEOF
+}
+
+// TestBodyReadThatFailsAfterARevocation: a key revoked while its client still
+// sends the body gets its 401 when that read fails, recorded or not — not an
+// answer nobody wrote, which net/http sends as an empty 200.
+func TestBodyReadThatFailsAfterARevocation(t *testing.T) {
+	for _, rt := range recRoutes {
+		for _, on := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/recorded_%v", rt.name, on), func(t *testing.T) {
+				store := newRecStore(nil)
+				rig := rt.rig(t, store)
+				rig.ca.Store(recordingConsumer(on))
+				rv := newRevoker()
+				w := httptest.NewRecorder()
+				rv.wrap(rig.router).ServeHTTP(w, httptest.NewRequest(http.MethodPost, rt.path, revokedBody{rv}))
+				if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), oai.CodeInvalidAPIKey) {
+					t.Errorf("client %d %q — want 401 %s", w.Code, w.Body, oai.CodeInvalidAPIKey)
+				}
+				if on {
+					if r := store.only(t); r.out.Status != http.StatusUnauthorized || r.out.Code != oai.CodeInvalidAPIKey {
+						t.Errorf("row status %d code %q — want the 401", r.out.Status, r.out.Code)
+					}
+				}
+			})
+		}
 	}
 }
 
