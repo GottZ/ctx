@@ -573,3 +573,52 @@ func TestWriteLinks_BoundLinkWithoutATargetText(t *testing.T) {
 		t.Errorf("DB calls: %v", err)
 	}
 }
+
+// TestWriteLinks_GatesTheTypeItWrites: a category that changed between the
+// evaluation and the write gives the link another type than the evaluation
+// gated (issue #625). The link meets the gate of the type written, in both
+// directions; a link without gates (a caller outside the evaluation) is
+// written as before.
+func TestWriteLinks_GatesTheTypeItWrites(t *testing.T) {
+	g := DefaultWriteGates()
+	g.Topical, g.Factual = 0.7, 0.5
+	h := DefaultWriteGates()
+	h.Topical, h.Factual = 0.5, 0.7
+	for _, tc := range []struct {
+		name    string
+		tgtCat  string
+		gate    func(string) float64
+		written int
+	}{
+		{"factual turned topical below the topical gate", "cat", g.generating, 0},
+		{"factual turned topical above the topical gate", "cat", h.generating, 1},
+		{"factual kept, below the factual gate", "other", h.generating, 0},
+		{"factual kept, above the factual gate", "other", g.generating, 1},
+		{"no gate given", "cat", nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newPool(t)
+			defer mock.Close()
+			mock.ExpectBeginTx(pgxdb.WriteTxOptions)
+			expectScopeLock(mock)
+			expectSourceFetch(mock, sourceID, "cat", tLate, tLate, "T")
+			expectTargetFetch(mock, targetID, "private", false, 1.0, tc.tgtCat, tEarly, tEarly, "T")
+			if tc.written > 0 {
+				expectInsertLink(mock)
+				expectDeleteStaleNonEmpty(mock)
+			}
+			mock.ExpectCommit()
+			if tc.written > 0 {
+				expectAuditLog(mock)
+			}
+			n, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0,
+				[]Link{{TargetID: targetID, Relationship: "factual", Confidence: 0.6, gate: tc.gate}})
+			if err != nil || n != tc.written {
+				t.Fatalf("written %d, err %v; want %d", n, err, tc.written)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

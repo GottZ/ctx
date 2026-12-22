@@ -11,6 +11,8 @@
 package dream
 
 import (
+	"slices"
+
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -77,6 +79,17 @@ func BenchEvalShown(source BlockInfo, candidates []BlockInfo) int {
 // Drift-Formen (parse.go:40). Rückgabe wie parseLinks: (links, format, err).
 func BenchParseLinks(raw string) ([]Link, string, error) { return parseLinks(raw) }
 
+// BenchGeneratedLinks fährt über die geparsten Links einer dream-eval-Antwort
+// die Post-Parse-Schritte der Produktion (finishGeneratedLinks) bei den
+// Schreib-Gates gates und dem Registry-Boden der Typ-only-Antworten
+// (LinkFloorDefault): die Links, die eine Zeile mit diesen Gates schriebe.
+// shown sind die Kandidaten, die der Prompt zeigt (BenchEvalShown). links
+// bleibt, wie es ist.
+func BenchGeneratedLinks(source BlockInfo, shown []BlockInfo, links []Link, gates WriteGates) []Link {
+	kept, _ := finishGeneratedLinks(source, shown, slices.Clone(links), LinkFloorDefault, gates)
+	return kept
+}
+
 // BenchBuildRecurrencePrompt baut System- und User-Prompt der
 // dream-recurrence-Pipeline (recurrence.go:235). Der interne Typ
 // recurrenceCandidate ist aus einem Gold-Case nicht direkt konstruierbar,
@@ -97,6 +110,12 @@ func BenchBuildRecurrencePrompt(source BlockInfo, targetID, targetTitle, targetT
 func BenchParseRecurrenceResponse(raw string) (verdict, pattern string, confidence float64, err error) {
 	v, err := parseRecurrenceResponse(raw)
 	return v.Verdict, v.Pattern, v.Confidence, err
+}
+
+// BenchRecurrenceGated meldet, ob der DetectRecurrence-Loop einen generierten
+// Verdict (recurrent, supersedes) bei den Schreib-Gates gates schreibt.
+func BenchRecurrenceGated(verdict string, confidence float64, gates WriteGates) bool {
+	return meetsGate(confidence, gates.recurrence(false, verdict))
 }
 
 // Decide-Modus (2026-09-20): Shims für die goldbench-Achsen links-decide und
@@ -139,10 +158,11 @@ func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm
 			continue
 		}
 		if l, ok := decisionToLink(c.ID, *decisions[i]); ok {
+			l.gate = gates.decided
 			links = append(links, l)
 		}
 	}
-	return finishDecideLinks(source, candidates, links, tieOdds, gates.decided)
+	return finishDecideLinks(source, candidates, links, tieOdds)
 }
 
 // BenchDecideLinkArgmax liefert den Relationship-Typ der Entscheidung ohne
@@ -179,7 +199,7 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 	v := decisionToRecurrenceVerdict(d)
 	switch v.Verdict {
 	case "recurrent", "supersedes":
-		return v.Verdict, v.Confidence, v.Confidence >= gates.recurrence(true, v.Verdict)
+		return v.Verdict, v.Confidence, meetsGate(v.Confidence, gates.recurrence(true, v.Verdict))
 	default:
 		return v.Verdict, v.Confidence, false
 	}
