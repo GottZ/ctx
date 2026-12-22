@@ -646,7 +646,7 @@ func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes
 		return nil, err
 	}
 	if it.Supersedes == "" {
-		return u.execHeld(ctx, tx, h.hadRow)
+		return u.execHeld(ctx, tx, h.rowID)
 	}
 	tgt, err := rereadSupersedesTarget(ctx, tx, h.target, it.Scope)
 	if err != nil {
