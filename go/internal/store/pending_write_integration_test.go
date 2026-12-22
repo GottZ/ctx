@@ -100,6 +100,39 @@ func TestPendingWriteStageConsume(t *testing.T) {
 		}
 	})
 
+	// The re-arm takes an open stage only: a consumed or an expired one of the
+	// same payload stays what it is, and the same request stages anew (a
+	// re-arm of any stage survived the tests, review of #548).
+	t.Run("a consumed or expired stage is not re-armed", func(t *testing.T) {
+		for _, c := range []struct{ name, hash, end string }{
+			{"consumed", "hash-again-consumed", `UPDATE context_pending_writes SET consumed_at = now() WHERE id = $1`},
+			{"expired", "hash-again-expired", `UPDATE context_pending_writes SET expires_at = now() - interval '1 second' WHERE id = $1`},
+		} {
+			stage := func() *store.PendingWrite {
+				t.Helper()
+				pw, err := store.StagePendingWrite(ctx, pool, key.ID, "private", "store", "mcp", payload, c.hash, 10*time.Minute)
+				if err != nil {
+					t.Fatalf("%s: stage: %v", c.name, err)
+				}
+				return pw
+			}
+			first := stage()
+			if open := stage(); open.ID != first.ID {
+				t.Fatalf("%s: a second stage of an open payload is row %s, want the first's %s re-armed", c.name, open.ID, first.ID)
+			}
+			if _, err := pool.Exec(ctx, c.end, first.ID); err != nil {
+				t.Fatal(err)
+			}
+			again := stage()
+			if again.ID == first.ID {
+				t.Errorf("%s: the same payload re-armed the %s stage", c.name, c.name)
+			}
+			if got, err := store.ConsumePendingWrite(ctx, pool, key.ID, c.hash); err != nil || got.ID != again.ID {
+				t.Errorf("%s: consume after staging anew: %+v %v, want the new stage %s", c.name, got, err, again.ID)
+			}
+		}
+	})
+
 	t.Run("expired stage rejects fail-closed", func(t *testing.T) {
 		if _, err := store.StagePendingWrite(ctx, pool, key.ID, "private", "store", "mcp", payload, "hash-expired", 10*time.Minute); err != nil {
 			t.Fatalf("stage: %v", err)

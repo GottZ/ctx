@@ -52,6 +52,29 @@ func TestContainerStartsAtTheDeploymentRandomPageCost(t *testing.T) {
 	}
 }
 
+// TestExplainCustomStaysCustom: a driver-cached statement may turn to its
+// generic plan at the sixth execution of a connection; an EXPLAIN that gets
+// the arguments with it does not. Ten in a row on one connection keep the
+// argument in the plan, and ExplainGeneric on the same one does not.
+func TestExplainCustomStaysCustom(t *testing.T) {
+	cfg := SetupTestDB(t).Config()
+	cfg.MaxConns = 1
+	one, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(one.Close)
+	const sql = `SELECT id FROM context_blocks WHERE title = $1`
+	for i := range 10 {
+		if plan := ExplainCustom(t, one, sql, "the argument").Plan; !strings.Contains(plan, "the argument") {
+			t.Fatalf("execution %d is not planned with its argument:\n%s", i+1, plan)
+		}
+	}
+	if plan := ExplainGeneric(t, one, sql, "the argument").Plan; strings.Contains(plan, "the argument") {
+		t.Errorf("the generic plan holds the argument:\n%s", plan)
+	}
+}
+
 // TestClientToolSeesPGOPTIONS: a client program in the container runs with the
 // test binary's PGOPTIONS, as every pool does.
 func TestClientToolSeesPGOPTIONS(t *testing.T) {
