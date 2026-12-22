@@ -257,14 +257,14 @@ func TestWindowlessSynthesisWarning(t *testing.T) {
 }
 
 func TestEmbedCheckNamesCtxsOwnRefusal(t *testing.T) {
-	if got := embedCheck(nil, ""); got != "ok" {
+	if got := embedCheck(nil, &backends.Backend{}); got != "ok" {
 		t.Errorf("nil: %q", got)
 	}
 	short := errors.New("embed: embedding too short: got 384, need >= 1024")
-	if got := embedCheck(short, ""); got != "error: server_fault: embed: embedding too short: got 384, need >= 1024" {
+	if got := embedCheck(short, &backends.Backend{}); got != "error: server_fault: embed: embedding too short: got 384, need >= 1024" {
 		t.Errorf("own refusal: %q", got)
 	}
-	if got := embedCheck(errAdmitterNotWired, ""); got != "error: dispatch admitter not wired" {
+	if got := embedCheck(errAdmitterNotWired, &backends.Backend{}); got != "error: dispatch admitter not wired" {
 		t.Errorf("no admitter: %q", got)
 	}
 }

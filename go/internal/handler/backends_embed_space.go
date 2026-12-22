@@ -7,8 +7,6 @@ package handler
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/backends"
-	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedmigration"
 )
 
@@ -68,14 +65,14 @@ func embedSpaceRefusals(ctx context.Context, tx pgx.Tx, b *backends.Backend) ([]
 	var digests map[string]string
 	for _, m := range models {
 		if m != serving && digests == nil {
-			if digests, err = registerPrefixDigests(ctx, tx, append([]string{serving}, models...)); err != nil {
+			if digests, err = embedmigration.RegisterPrefixDigests(ctx, tx, append([]string{serving}, models...)); err != nil {
 				return nil, err
 			}
 		}
 	}
 	var errs []backends.FieldError
 	for i, m := range models {
-		if m != serving && !provenEquivalentTo(b, m, serving, digests) {
+		if m != serving && !embedmigration.ProvenEquivalentTo(b, m, serving, digests) {
 			errs = append(errs, backends.FieldError{Field: "model_map", Message: fmt.Sprintf(
 				"role %s embeds with %q, but the vector column holds %q (the serving model: the register's pointer, else the newest re-embed migration) — this row would write another space into it; "+
 					"serve %q under that name, or prove the row equivalent to it (backend-test probe embed-equivalence)", roles[i], m, serving, serving)})
@@ -127,7 +124,7 @@ func embedRowsOffSpace(ctx context.Context, tx pgx.Tx, serving string) ([]string
 		_, ms := embedRolesOf(&bs[i])
 		models = append(models, ms...)
 	}
-	digests, err := registerPrefixDigests(ctx, tx, models)
+	digests, err := embedmigration.RegisterPrefixDigests(ctx, tx, models)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +133,7 @@ func embedRowsOffSpace(ctx context.Context, tx pgx.Tx, serving string) ([]string
 		b := &bs[i]
 		roles, ms := embedRolesOf(b)
 		for j, m := range ms {
-			if m != serving && !provenEquivalentTo(b, m, serving, digests) {
+			if m != serving && !embedmigration.ProvenEquivalentTo(b, m, serving, digests) {
 				out = append(out, fmt.Sprintf("%s (%s → %q)", b.Name, roles[j], m))
 			}
 		}
@@ -187,68 +184,6 @@ func (h *ManageHandler) checkEmbedSpace(_ http.ResponseWriter, _ *http.Request, 
 		}
 	}
 	return "", true
-}
-
-// provenEquivalentTo reports whether b carries the equivalence probe's proof
-// that its model m embeds like serving — under the prefixes both models have
-// now (digests: model → prefixDigest of its register row, read in the write's
-// transaction). The proof names the digest of each side's effective prefixes
-// at the probe (ref_prefixes, prefixes); a proof without them was made before
-// migration 200, when every model embedded under ctx's built-in pair, and
-// counts as made under it (PR #638 review: a model registered with other
-// prefixes after the probe was never compared under them).
-func provenEquivalentTo(b *backends.Backend, m, serving string, digests map[string]string) bool {
-	if ok, _ := b.Metadata["embed_equivalence_verified"].(bool); !ok {
-		return false
-	}
-	proof, _ := b.Metadata["embed_equivalence_proof"].(map[string]any)
-	ref, _ := proof["ref_model"].(string)
-	model, _ := proof["model"].(string)
-	if ref != serving || model != m {
-		return false
-	}
-	builtin := prefixDigest(backends.EmbedProfile{})
-	refDigest, ok := proof["ref_prefixes"].(string)
-	if !ok {
-		refDigest = builtin
-	}
-	modelDigest, ok := proof["prefixes"].(string)
-	if !ok {
-		modelDigest = builtin
-	}
-	return refDigest == digests[serving] && modelDigest == digests[m]
-}
-
-// prefixDigest identifies the prefixes a register row makes a model embed
-// under: sha256 over the effective query and document prefix (NULL = the
-// built-in one), which an equivalence proof records for both of its sides.
-func prefixDigest(prof backends.EmbedProfile) string {
-	sum := sha256.Sum256([]byte(embed.PrefixQuery.For(prof) + "\x00" + embed.PrefixDocument.For(prof)))
-	return hex.EncodeToString(sum[:])
-}
-
-// registerPrefixDigests reads the register rows of models in the write's
-// transaction: model → prefixDigest, the built-in pair's for a model without
-// a row.
-func registerPrefixDigests(ctx context.Context, tx pgx.Tx, models []string) (map[string]string, error) {
-	out := make(map[string]string, len(models))
-	for _, m := range models {
-		out[m] = prefixDigest(backends.EmbedProfile{})
-	}
-	rows, err := tx.Query(ctx, `SELECT model_key, query_prefix, document_prefix FROM context_embed_models WHERE model_key = ANY($1)`, models)
-	if err != nil {
-		return nil, fmt.Errorf("embed space: register prefixes: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var key string
-		var prof backends.EmbedProfile
-		if err := rows.Scan(&key, &prof.QueryPrefix, &prof.DocumentPrefix); err != nil {
-			return nil, fmt.Errorf("embed space: register prefixes: %w", err)
-		}
-		out[key] = prefixDigest(prof)
-	}
-	return out, rows.Err()
 }
 
 // servedPrefixedModel is a model an enabled row of the snapshot serves under

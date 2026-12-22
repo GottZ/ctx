@@ -1096,7 +1096,7 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class, Ms: elapsed.Milliseconds(), WaitMs: waitMs})
 			return nil, attempts, err
 		}
-		class := backends.Classify(err, b.ProviderClass)
+		class := b.Classify(err)
 		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs})
 		lastErr = err
 		if report != nil && class.Reports() {
@@ -1248,7 +1248,7 @@ const (
 	answerLoop
 )
 
-// rowFault reports whether class is a failure of the row that no retry of
+// rowFault reports whether class is a failure of the row b that no retry of
 // the client heals, only an operator: ctx's credentials for the row (auth:
 // 401, 403, a peer's invalid_api_key, permission_denied,
 // peer_instance_mismatch), the row's account (billing: 402) and the
@@ -1256,8 +1256,20 @@ const (
 // sorts the row behind the others — Pool.Chain never drops a cooled row —, so
 // the next request meets the same answer. A key door's passing trouble
 // (auth_overloaded, auth_unavailable) is gateway, not auth (Classify).
-func rowFault(class backends.ErrClass) bool {
-	return class == backends.ClassAuth || class == backends.ClassBilling || class == backends.ClassNoProviders
+//
+// A row refused because its key did not resolve at the last reload
+// (ClassKeyUnresolved, issue #785) is one when that lookup answered that
+// there is no key (Backend.KeyAbsent): the operator has to write it. When the
+// lookup got no answer, a reload may bring the key, the refusal starts one,
+// and a retry may be served.
+func rowFault(class backends.ErrClass, b *backends.Backend) bool {
+	switch class {
+	case backends.ClassAuth, backends.ClassBilling, backends.ClassNoProviders:
+		return true
+	case backends.ClassKeyUnresolved:
+		return b.KeyAbsent
+	}
+	return false
 }
 
 // saw records the failed attempt on chain[i] (class, err) that the walk goes
@@ -1272,7 +1284,7 @@ func (w *walkEnd) saw(chain, next []backends.Backend, i int, class backends.ErrC
 		kind = answerRefused
 	case class == backends.ClassBadRequest:
 		kind = answerNoModel
-	case rowFault(class):
+	case rowFault(class, &chain[i]):
 		kind = answerRowFault
 	case class == backends.ClassLoop:
 		kind = answerLoop
