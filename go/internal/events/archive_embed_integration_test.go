@@ -463,7 +463,8 @@ func TestArchiveEmbedSitesAskTheArchiveFirst(t *testing.T) {
 		return spy.take(), before, rec.Stats()
 	}
 	// migrate seeds three migratable blocks and runs one round: a list of
-	// three on four slots.
+	// three on four slots. The check of the row, whose reference names no block
+	// and no scope, has a cycle of its own before it.
 	migrate := func(t *testing.T) ([]*callarchive.Call, record.Stats, record.Stats) {
 		t.Helper()
 		for range 3 {
@@ -473,8 +474,14 @@ func TestArchiveEmbedSitesAskTheArchiveFirst(t *testing.T) {
 		srv := newListEmbedServer(t, nil)
 		bpool := backends.NewPool(nil, nil)
 		bpool.SeedSnapshotForTest([]backends.Backend{embedNextPoolRow("embed-a", srv.srv.URL, 100)})
+		router := backfillRouter(bpool, slotDispatcher(t, map[string]int{srv.srv.URL: 4}))
+		if err := s.runEmbedMigrationCycle(ctx, router, migCfg(0, 0)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		aeSettle(t, pool, rec)
+		spy.take()
 		before := rec.Stats()
-		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(bpool, slotDispatcher(t, map[string]int{srv.srv.URL: 4})), migCfg(3, 0)); err != nil {
+		if err := s.runEmbedMigrationCycle(ctx, router, migCfg(3, 0)); err != nil {
 			t.Fatalf("cycle: %v", err)
 		}
 		aeSettle(t, pool, rec)
