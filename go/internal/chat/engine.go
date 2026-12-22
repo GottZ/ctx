@@ -455,9 +455,9 @@ func (e *Engine) acquireQueued(ctx context.Context, adm llm.Admission, b *backen
 // has equal peers (balance.md): the dispatcher picks the member, which then
 // stands at chain[i] (llm.Admission.AcquireAt). Only the goroutine that runs
 // the acquire touches chain until it returns.
-func (e *Engine) acquireQueuedAt(ctx context.Context, adm llm.Admission, chain []backends.Backend, i, iter int, sink Sink, usable func(*backends.Backend) bool) (*dispatch.Lease, context.Context, error) {
+func (e *Engine) acquireQueuedAt(ctx context.Context, adm llm.Admission, chain []backends.Backend, i, iter int, sink Sink) (*dispatch.Lease, context.Context, error) {
 	return e.queued(iter, sink, func() (*dispatch.Lease, context.Context, error) {
-		return adm.AcquireAt(ctx, chain, i, "chat", usable,
+		return adm.AcquireAt(ctx, chain, i, "chat", hasChatModel,
 			func(*backends.Backend) time.Duration { return e.cfg.LLMTimeout })
 	})
 }
@@ -465,16 +465,12 @@ func (e *Engine) acquireQueuedAt(ctx context.Context, adm llm.Admission, chain [
 // stepLease takes the first lease of step i when chain[i] has equal peers
 // (backends.Balanced): the dispatcher picks the row, which then stands at
 // chain[i]. A row without peers gets an empty hold — its run loop acquires
-// as before. A failed acquire comes back as the turn's outcome. Peers are
-// alike in whole (wholeFirst): the dispatcher picks by load, and a row the
-// turn would be cut for is no equal of one that holds it.
-func (e *Engine) stepLease(ctx context.Context, adm llm.Admission, chain []backends.Backend, i, iter int, sink Sink, spent int, whole map[rowKey]bool) (*stepHold, *streamOutcome) {
-	like := whole[keyOf(&chain[i])]
-	usable := func(b *backends.Backend) bool { return hasChatModel(b) && whole[keyOf(b)] == like }
-	if members, _ := backends.Balanced(chain, i, "chat", usable, backends.AffinityFrom(ctx)); len(members) == 1 && members[0] == i {
+// as before. A failed acquire comes back as the turn's outcome.
+func (e *Engine) stepLease(ctx context.Context, adm llm.Admission, chain []backends.Backend, i, iter int, sink Sink, spent int) (*stepHold, *streamOutcome) {
+	if members, _ := backends.Balanced(chain, i, "chat", hasChatModel, backends.AffinityFrom(ctx)); len(members) == 1 && members[0] == i {
 		return &stepHold{}, nil
 	}
-	l, rc, admErr := e.acquireQueuedAt(ctx, adm, chain, i, iter, sink, usable)
+	l, rc, admErr := e.acquireQueuedAt(ctx, adm, chain, i, iter, sink)
 	if admErr != nil {
 		b := chain[i]
 		return &stepHold{}, &streamOutcome{backend: b, model: chatModel(&b), err: admErr, canceled: ctx.Err() != nil, spent: spent}
@@ -583,7 +579,6 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 	arch := turnArchiveFrom(ctx).forStream(msgs, required)
 	arch.ready(ctx)
 	own := ownMessage(ctx, msgs)
-	whole := e.wholeFirst(chain, msgs, toolsEnabled, closing, budgetLeft)
 chainLoop:
 	for i := 0; i < len(chain); i++ {
 		if !hasChatModel(&chain[i]) {
@@ -601,7 +596,7 @@ chainLoop:
 		if _, left := e.budgetFor(chain[i], budgetLeft, spent); !left {
 			return streamOutcome{backend: chain[i], model: chatModel(&chain[i]), err: errEmptyAnswer, spent: spent}
 		}
-		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent, whole)
+		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent)
 		if failed != nil {
 			return *failed
 		}
@@ -629,8 +624,10 @@ chainLoop:
 		opts := e.chatOptions(b, limit)
 		opts.OutputCeiling = e.outputCeiling(budgetLeft, spent)
 		opts.ToolChoiceNone = choiceNone
-		// The messages as this row's window holds them (window.go).
-		fitted, rep := e.fitRow(&b, msgs, own, opts, tools, sessID, iter)
+		// The messages as this row's window holds them, whole while a healthy
+		// row behind it holds them all (window.go).
+		held := e.heldBehind(chain[i+1:], msgs, toolsEnabled, closing, budgetLeft, spent)
+		fitted, rep := e.fitRow(&b, held, msgs, own, opts, tools, sessID, iter)
 
 		// At most two runs on this row: the step, and — when it thought by the
 		// row's stage and gave no answer (noAnswer: cut in the thinking, or cut

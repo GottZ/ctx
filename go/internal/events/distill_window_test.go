@@ -116,13 +116,22 @@ func TestDistillWaitsForTheVariantItsRowsPick(t *testing.T) {
 		p.SeedSnapshotForTest([]backends.Backend{b})
 		return p
 	}
-	picked := distillBodies(pool(map[string]string{promptDistill.ID: "source-language"}))
+	picked := distillBodies(pool(map[string]string{promptDistill.ID: "source-language"}), 0, budget)
 	if len(picked) != 2 || !distillLacksWindow(group, picked, budget) {
 		t.Errorf("%d bodies, the row that picks the variant: lacks a window %v; want it to wait", len(picked), distillLacksWindow(group, picked, budget))
 	}
-	plain := distillBodies(pool(nil))
+	plain := distillBodies(pool(nil), 0, budget)
 	if len(plain) != 1 || distillLacksWindow(group, plain, budget) {
 		t.Errorf("%d bodies, the row without the variant: lacks a window %v; want the call", len(plain), distillLacksWindow(group, plain, budget))
+	}
+	// The variant of a smaller row beside the one that sized the prompt is
+	// never sent a prompt it does not show whole.
+	small, large := dvRow("small", "http://unused", 2, map[string]string{promptDistill.ID: "source-language"}), dvRow("large", "http://unused", 1, nil)
+	small.NumCtx, large.NumCtx = window/2, window
+	both := backends.NewPool(nil, nil)
+	both.SeedSnapshotForTest([]backends.Backend{small, large})
+	if bodies := distillBodies(both, 0, budget); len(bodies) != 1 {
+		t.Errorf("%d bodies beside a small row with a variant, want the body alone", len(bodies))
 	}
 	if distillLacksWindow(group, picked, promptguard.BudgetDistill) {
 		t.Error("the ceiling holds the group, and it waits")

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
@@ -175,6 +176,26 @@ func TestGuardVerdictR5_APairNoWindowHoldsIsLeftToAPerson(t *testing.T) {
 	}
 }
 
+// gvR5TwoCandidates stores N, flagged by the batch, with two candidates in the
+// order gvOld, gvOther. gvOld's origin line of 12 000 runes puts its pair
+// under the verdict's ceiling and over a window of 8 192 tokens.
+func gvR5TwoCandidates(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gvInsert(t, pool, gvOld, "private", "Messung Guard", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", gvVec(0), t0)
+	gvInsert(t, pool, gvOther, "private", "Messung Guard qwen", "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", gvVec(0), t0.Add(12*time.Hour))
+	gvInsert(t, pool, gvNew, "private", "Messung Guard neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: harrier braucht 0,995.", gvVec(0), t0.Add(24*time.Hour))
+	if _, err := guard.RunGuardBatch(context.Background(), pool, blocktype.NewRegistry().Snapshot(), 10,
+		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
+		t.Fatalf("guard batch: %v", err)
+	}
+	gvR2Keep(t, pool, gvOld, gvOther)
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET metadata = jsonb_set(metadata, '{source}', to_jsonb($2::text)) WHERE id = $1::uuid`,
+		gvOld, budgetText(budgetKinds["prose"], 12000)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestGuardVerdictR5_ACandidateWithoutAWindowHoldsTheBlock (#745): one of N's
 // two candidates fits the window, the other only a larger one. N waits
 // (no_backend, uncounted, no call: the retries would ask about the first one
@@ -184,20 +205,7 @@ func TestGuardVerdictR5_APairNoWindowHoldsIsLeftToAPerson(t *testing.T) {
 func TestGuardVerdictR5_ACandidateWithoutAWindowHoldsTheBlock(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
-	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	gvInsert(t, pool, gvOld, "private", "Messung Guard", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", gvVec(0), t0)
-	gvInsert(t, pool, gvOther, "private", "Messung Guard qwen", "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", gvVec(0), t0.Add(12*time.Hour))
-	gvInsert(t, pool, gvNew, "private", "Messung Guard neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: harrier braucht 0,995.", gvVec(0), t0.Add(24*time.Hour))
-	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
-		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
-		t.Fatalf("guard batch: %v", err)
-	}
-	gvR2Keep(t, pool, gvOld, gvOther)
-	// An origin line of 12 000 runes: under the ceiling, over 8 192 tokens.
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = jsonb_set(metadata, '{source}', to_jsonb($2::text)) WHERE id = $1::uuid`,
-		gvOld, budgetText(budgetKinds["prose"], 12000)); err != nil {
-		t.Fatal(err)
-	}
+	gvR5TwoCandidates(t, pool)
 	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
 	run := func(window int) GuardVerdictStats {
 		t.Helper()
@@ -223,6 +231,55 @@ func TestGuardVerdictR5_ACandidateWithoutAWindowHoldsTheBlock(t *testing.T) {
 	}
 	if n := gvRead(t, pool, gvNew); n.status != "clean" || n.verdict != guard.VerdictDistinct {
 		t.Errorf("N judged distinct: %+v; want clean, distinct", n)
+	}
+}
+
+// TestGuardVerdictR5_ANeighbourRaisesThePairOffTheLargeRow (#745): the
+// sensitivity of a pair is that of everything its prompt shows. A neighbour
+// that raises it off the large row leaves the small one, which does not hold
+// the pair: N waits without a call, on every pass. Looked at before the
+// neighbours were read, the large row counted, and each retry asked the model
+// about the other candidate again.
+func TestGuardVerdictR5_ANeighbourRaisesThePairOffTheLargeRow(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	const secret = "019f0000-0000-7000-8000-0000000000a9"
+	gvInsert(t, pool, secret, "private", "Zugang", "Etwas ganz anderes.", gvVec(1), time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+	gvR5TwoCandidates(t, pool)
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET sensitivity = 'credentials' WHERE id = $1::uuid`, secret); err != nil {
+		t.Fatal(err)
+	}
+	r := windowRouter(393216, 8192)
+	rows := r.Pool.Snapshot()
+	rows[0].Trust = backends.TrustNoCredentials
+	r.Pool.SeedSnapshotForTest(rows)
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+	for pass := range 2 {
+		st, err := RunGuardVerdicts(ctx, pool, r, blocktype.NewRegistry().Snapshot(), []string{"private"},
+			GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
+		if err != nil || st.Deferred != 1 || *calls != 0 {
+			t.Errorf("pass %d: %+v (%v), %d calls; want N deferred without a call", pass+1, st, err, *calls)
+		}
+		gvR2Due(t, pool, gvNew)
+	}
+}
+
+// TestGuardVerdictR5_IdenticalTextNeedsNoWindow (#745): beside a candidate no
+// window holds, a candidate with N's own text (white space aside) still
+// archives N, without a model.
+func TestGuardVerdictR5_IdenticalTextNeedsNoWindow(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvR5TwoCandidates(t, pool)
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks o SET title = replace(n.title, ' ', '  '), content = n.content FROM context_blocks n
+		WHERE o.id = $1::uuid AND n.id = $2::uuid`, gvOther, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+	st, err := RunGuardVerdicts(ctx, pool, windowRouter(8192), blocktype.NewRegistry().Snapshot(), []string{"private"},
+		GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
+	if err != nil || st.Archived != 1 || *calls != 0 {
+		t.Errorf("%+v (%v), %d calls; want N archived without a call", st, err, *calls)
 	}
 }
 

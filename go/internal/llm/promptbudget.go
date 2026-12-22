@@ -81,15 +81,21 @@ func (r PromptRows) Budget(ceiling int) int {
 	return promptguard.WindowBudget(windows, r.WindowFallback, ceiling)
 }
 
-// Variants are the variants of the prompt id the rows of the call pick, for a
-// pipeline that has to know what every rendering it may send holds.
-func (r PromptRows) Variants(id string) []string {
+// Variants are the variants of the prompt id picked by the rows that hold a
+// prompt of budget runes, for a pipeline that has to know what every rendering
+// it sends shows. A smaller row does not get a prompt built for that budget
+// unless it is shorter, and then it shows everything.
+func (r PromptRows) Variants(id string, budget int) []string {
 	if r.Pool == nil {
 		return nil
 	}
 	var names []string
 	for _, b := range r.rows() {
-		if name := b.ModelFor(r.Role).Prompts[id]; name != "" {
+		w := b.NumCtx
+		if w <= 0 {
+			w = r.WindowFallback
+		}
+		if name := b.ModelFor(r.Role).Prompts[id]; name != "" && (w <= 0 || promptguard.RuneBudget(w) >= budget) {
 			names = append(names, name)
 		}
 	}

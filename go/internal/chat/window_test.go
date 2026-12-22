@@ -260,51 +260,52 @@ func TestStreamFitsTheMessagesToEachRow(t *testing.T) {
 	}
 }
 
-// TestStreamAsksARowThatHoldsTheTurnFirst: a small row at the head of the
-// chain does not answer on a part of the turn while the row behind it holds
-// it whole, nor does the dispatcher pick it as an equal of that row. In
-// cooldown the large row stays last, and the small one answers on what it can
-// hold; a turn both hold goes to the head of the chain. Base with the fit
-// alone: the small row answered, and the large one was never asked.
-func TestStreamAsksARowThatHoldsTheTurnFirst(t *testing.T) {
-	long := []llm.ChatMsg{{Role: "system", Content: "s"}, {Role: "user", Content: "what does the block say?"},
+// TestStreamCutsATurnOnlyWhereNoRowBehindHoldsIt: a small row at the head of
+// the chain keeps its place and gets a turn its budget does not hold whole
+// while a healthy row behind it does: an engine that takes it answers on all
+// of it (prose is shorter in tokens than the budget counts), one that refuses
+// sends the walk on to the row that holds it. With no such row, or one that
+// cools down or sits out, the small row answers on what it can hold. Cut
+// whatever stood behind it, the small row answered on a part of the
+// conversation and the large one was never asked.
+func TestStreamCutsATurnOnlyWhereNoRowBehindHoldsIt(t *testing.T) {
+	msgs := []llm.ChatMsg{{Role: "system", Content: "s"}, {Role: "user", Content: "what does the block say?"},
 		toolCallMsg("a"), {Role: "tool", ToolCallID: "a", Content: strings.Repeat("alpha ", 3000)}}
-	short := long[:2]
+	whole := promptRunes(stripCalls(msgs))
 	for _, tc := range []struct {
-		name        string
-		msgs        []llm.ChatMsg
-		equal, cool bool
-		want        string
-		cut         bool
+		name  string
+		small int // the small row's status
+		equal bool
+		route backends.RouteMark // the large row's
+		want  string
+		cut   bool // of what the small row got
 	}{
-		{"the turn outgrows the first row", long, false, false, "large", false},
-		{"equal rows", long, true, false, "large", false},
-		{"the large row cools down", long, false, true, "small", true},
-		{"both hold the turn", short, false, false, "small", false},
+		{"the small row's engine takes it", http.StatusOK, false, backends.RouteMark{}, "small", false},
+		{"the small row's engine refuses it", http.StatusBadRequest, false, backends.RouteMark{}, "large", false},
+		{"of equal priority, refused", http.StatusBadRequest, true, backends.RouteMark{}, "large", false},
+		{"the large row cools down", http.StatusOK, false, backends.RouteMark{Cooled: true}, "small", true},
+		{"the large row sits out", http.StatusOK, false, backends.RouteMark{SitsOut: true}, "small", true},
 	} {
-		smallURL, small := windowServer(t, http.StatusOK)
+		smallURL, small := windowServer(t, tc.small)
 		largeURL, large := windowServer(t, http.StatusOK)
 		a, b := streamBackend("small", smallURL), streamBackend("large", largeURL)
-		a.ID, b.ID, a.NumCtx, b.NumCtx, a.Priority, b.Priority = "a", "b", 8192, 393216, 2, 1
-		a.Route.Pooled, b.Route.Pooled = true, true
+		a.ID, b.ID, a.NumCtx, b.NumCtx, a.Priority, b.Priority, b.Route = "a", "b", 8192, 393216, 2, 1, tc.route
 		if tc.equal {
 			b.Priority = a.Priority
 		}
-		b.Route.Cooled = tc.cool
 		e := streamEngine()
 		d := dispatch.New(nil, dispatch.DefaultSettings())
-		so := e.runStream(context.Background(), []backends.Backend{a, b}, tc.msgs, false, false, 0, 1, "s", "k",
+		so := e.runStream(context.Background(), []backends.Backend{a, b}, msgs, false, false, 0, 1, "s", "k",
 			backends.SensInternal, interactiveStreamAdmission(t, d), newEventSink())
 		d.Close()
-		got := *small
-		if tc.want == "large" {
-			got = *large
+		if !so.served || so.backend.Name != tc.want {
+			t.Fatalf("%s: served %v by %q (err %v), want %s", tc.name, so.served, so.backend.Name, so.err, tc.want)
 		}
-		if !so.served || so.backend.Name != tc.want || len(got) != len(tc.msgs) {
-			t.Fatalf("%s: served %v by %q with %d messages (err %v), want %s", tc.name, so.served, so.backend.Name, len(got), so.err, tc.want)
+		if n := promptRunes(*small); (n < whole) != tc.cut || n == 0 {
+			t.Errorf("%s: the small row got %d of %d runes, want cut: %v", tc.name, n, whole, tc.cut)
 		}
-		if cut := promptRunes(got) < promptRunes(stripCalls(tc.msgs)); cut != tc.cut {
-			t.Errorf("%s: cut %v, want %v", tc.name, cut, tc.cut)
+		if n := promptRunes(*large); tc.want == "large" && n != whole {
+			t.Errorf("%s: the large row got %d of %d runes", tc.name, n, whole)
 		}
 	}
 }

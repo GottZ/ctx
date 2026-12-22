@@ -364,12 +364,17 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 
 // candidateWithoutWindow is the first candidate of n whose pair no row's
 // window holds although the verdict's ceiling does (verdictLacksWindow), ""
-// without one. It reads what the pair's prompt shows only where the windows
-// are smaller than the ceiling. Where a shortcut archives n without a model,
-// no window matters.
+// without one. It reads what the pairs' prompts show only where the windows
+// are smaller than the ceiling at some sensitivity: a neighbour can raise the
+// pair's. Where a shortcut archives n without a model, no window matters.
 func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, n *guard.VerdictBlock,
 	near []guard.VerdictNeighbour, cands []guard.VerdictNeighbour, blocks map[string]*guard.VerdictBlock, efSearch int,
 ) (candidate string, err error) {
+	if !slices.ContainsFunc(backends.SensitivityLevels[:], func(s backends.Sensitivity) bool {
+		return r.promptBudget(backends.RoleDream, s, promptguard.BudgetGuardVerdict) < promptguard.BudgetGuardVerdict
+	}) {
+		return "", nil
+	}
 	for _, c := range cands {
 		cb := blocks[c.ID]
 		if cb == nil {
@@ -381,15 +386,13 @@ func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, 
 				return "", err
 			}
 		}
-		if r.promptBudget(backends.RoleDream, verdictSensitivity(r, n, cb), promptguard.BudgetGuardVerdict) >= promptguard.BudgetGuardVerdict {
-			continue
-		}
 		cnear, err := guard.VerdictNeighbours(ctx, pool, set, c.ID, guardVerdictNeighbours+1, efSearch)
 		if err != nil {
 			return "", err
 		}
 		cb.Neighbours, n.Neighbours = without(cnear, n.ID), without(near, c.ID)
-		if candidate == "" && verdictLacksWindow(r, n, cb) {
+		budget := r.promptBudget(backends.RoleDream, verdictSensitivity(r, n, cb), promptguard.BudgetGuardVerdict)
+		if candidate == "" && verdictLacksWindow(n, cb, budget) {
 			candidate = c.ID
 		}
 	}
@@ -401,14 +404,13 @@ func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, 
 const verdictSizingNonce = "0000000000000000"
 
 // verdictLacksWindow reports that the pair has a prompt at the verdict's
-// ceiling and none at the budget the windows of the rows that serve it leave:
-// a larger row would let it be asked. Both orders show the same parts.
-func verdictLacksWindow(r *Router, n, c *guard.VerdictBlock) bool {
+// ceiling and none at budget, what the windows of the rows that serve it
+// leave: a larger row would let it be asked. Both orders show the same parts.
+func verdictLacksWindow(n, c *guard.VerdictBlock, budget int) bool {
 	fits := func(budget int) bool {
 		_, user, _, _ := guardVerdictPrompt(n, c, true, verdictSizingNonce, budget)
 		return user != ""
 	}
-	budget := r.promptBudget(backends.RoleDream, verdictSensitivity(r, n, c), promptguard.BudgetGuardVerdict)
 	return budget < promptguard.BudgetGuardVerdict && !fits(budget) && fits(promptguard.BudgetGuardVerdict)
 }
 
@@ -538,9 +540,9 @@ var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token ca
 var errVerdictNoRoom = errors.New("dream: guard verdict: the pair's prompt does not fit its budget")
 
 // errVerdictNoWindow is errVerdictNoRoom where the windows of the rows that
-// serve the pair are the bound (verdictLacksWindow, #745). Unless another
-// pair archives the block, the block waits, uncounted, whatever its other
-// pairs said (judgeWaitingBlock).
+// serve the pair are the bound (verdictLacksWindow, #745). The block waits,
+// uncounted, before a model is asked about any of its pairs
+// (judgeWaitingBlock); only identical text still archives it.
 var errVerdictNoWindow = fmt.Errorf("%w: the rows' windows are the bound", errVerdictNoRoom)
 
 // The reasons a pair was not asked, in its audit detail.
@@ -687,7 +689,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 			"block_id", n.ID, "candidate_id", c.ID, "n_runes", utf8.RuneCountInString(n.Content),
 			"c_runes", utf8.RuneCountInString(c.Content), "dropped", rep.Dropped,
 			"budget", rep.Budget, "error", rep.Err)
-		if verdictLacksWindow(r, n, c) {
+		if verdictLacksWindow(n, c, rep.Budget) {
 			return verdictAnswer{}, errVerdictNoWindow
 		}
 		return verdictAnswer{}, errVerdictNoRoom

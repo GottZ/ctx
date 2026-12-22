@@ -19,9 +19,12 @@ import (
 // tool results the turn itself gathers were in no budget, and neither knew a
 // window. fitWindow holds the messages of one run to what the window of ITS
 // row holds beside the answer and the tool definitions. Per row, not per
-// chain, and the rows that hold the turn whole are asked first (wholeFirst): a
-// turn is cut only for a row that is asked because no healthy row holds it
-// whole, or after those that do have failed.
+// chain, and only where no healthy row behind it holds the turn whole
+// (heldBehind): while one does, the row gets the turn whole, as before it knew
+// a window. Its engine takes it (the budget's ratio is the densest text
+// measured, prose is shorter in tokens) or refuses it, and a refusal sends the
+// walk on. The order of the chain stays the operator's: a long conversation
+// does not leave a local row for one of a lower priority on a rune count.
 
 // cutMarker ends a tool result fitWindow cut.
 const cutMarker = "… [cut: the rest does not fit this model's context window]"
@@ -52,42 +55,24 @@ func (e *Engine) windowBudget(b *backends.Backend, opts llm.Options, tools []llm
 	return max(budget, 1)
 }
 
-// rowKey names a row of a chain.
-type rowKey struct{ id, name string }
-
-func keyOf(b *backends.Backend) rowKey { return rowKey{b.ID, b.Name} }
-
-// wholeFirst moves the rows of chain whose window holds msgs whole before the
-// ones they would be cut for, within the cooldown state the chain is sorted
-// by and otherwise in its order, and returns the first kind. Without it a
-// small row at the head of the chain answers on a part of the conversation
-// while the row behind it holds all of it; before the turn knew a window, the
-// small row's engine refused and the walk went on to that one.
-func (e *Engine) wholeFirst(chain []backends.Backend, msgs []llm.ChatMsg, toolsEnabled, closing bool, budgetLeft int) map[rowKey]bool {
+// heldBehind reports whether a row of rest holds msgs whole and can be
+// expected to answer: one that cools down or sits out after a failure cannot,
+// and the row before it answers on what it holds instead of handing the turn
+// to it.
+func (e *Engine) heldBehind(rest []backends.Backend, msgs []llm.ChatMsg, toolsEnabled, closing bool, budgetLeft, spent int) bool {
 	runes := 0
 	for _, m := range msgs {
 		runes += messageRunes(m)
 	}
-	whole := make(map[rowKey]bool, len(chain))
-	for i := range chain {
-		b := &chain[i]
-		limit, _ := e.budgetFor(*b, budgetLeft, 0)
-		tools, _, _ := e.toolsFor(b, toolsEnabled, closing)
-		budget := e.windowBudget(b, e.chatOptions(*b, limit), tools)
-		whole[keyOf(b)] = budget == 0 || runes <= budget
-	}
-	place := func(b *backends.Backend) int {
-		n := 0
-		if b.Route.Cooled {
-			n = 2
+	return slices.ContainsFunc(rest, func(b backends.Backend) bool {
+		limit, left := e.budgetFor(b, budgetLeft, spent)
+		if !left || !hasChatModel(&b) || b.Route.Cooled || b.Route.SitsOut {
+			return false
 		}
-		if !whole[keyOf(b)] {
-			n++
-		}
-		return n
-	}
-	slices.SortStableFunc(chain, func(a, b backends.Backend) int { return place(&a) - place(&b) })
-	return whole
+		tools, _, _ := e.toolsFor(&b, toolsEnabled, closing)
+		budget := e.windowBudget(&b, e.chatOptions(b, limit), tools)
+		return budget == 0 || runes <= budget
+	})
 }
 
 // ownMessage is the index of the turn's own user message in msgs: the last
@@ -105,11 +90,12 @@ func ownMessage(ctx context.Context, msgs []llm.ChatMsg) int {
 	return 0
 }
 
-// fitRow is fitWindow for a run on row b, with its log line. own is the index
-// of the turn's own user message in msgs.
-func (e *Engine) fitRow(b *backends.Backend, msgs []llm.ChatMsg, own int, opts llm.Options, tools []llm.ToolDef, sessID string, iter int) ([]llm.ChatMsg, promptguard.Report) {
+// fitRow is fitWindow for a run on row b, with its log line; held says that a
+// row behind b holds msgs whole (heldBehind), and b gets them as they are. own
+// is the index of the turn's own user message in msgs.
+func (e *Engine) fitRow(b *backends.Backend, held bool, msgs []llm.ChatMsg, own int, opts llm.Options, tools []llm.ToolDef, sessID string, iter int) ([]llm.ChatMsg, promptguard.Report) {
 	budget := e.windowBudget(b, opts, tools)
-	if budget == 0 {
+	if held || budget == 0 {
 		return msgs, promptguard.Report{}
 	}
 	out, rep := fitWindow(msgs, own, budget)

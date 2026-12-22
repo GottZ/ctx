@@ -1643,7 +1643,7 @@ func (s *Scheduler) distillExtract(ctx context.Context, t distillTick, items []d
 		// back, so the group is cut to the budget before the call and the rest
 		// waits for the next one.
 		budget := distillPromptBudget(s.backendPool, t.opts.windowFallback)
-		bodies := distillBodies(s.backendPool)
+		bodies := distillBodies(s.backendPool, t.opts.windowFallback, budget)
 		end := start + distillGroupSize(items[start:min(start+size, len(items))], bodies, budget)
 		if distillLacksWindow(items[start:end], bodies, budget) {
 			// The windows of the rows and not the group are the reason. What the
@@ -1684,11 +1684,11 @@ func distillPromptBudget(pool *backends.Pool, windowFallback int) int {
 	return distillRows(pool, windowFallback).Budget(promptguard.BudgetDistill)
 }
 
-// distillBodies are the system prompt bodies the rows of a distill call get:
-// the body and the variants they pick.
-func distillBodies(pool *backends.Pool) []string {
+// distillBodies are the system prompt bodies the rows of a distill call of
+// budget runes get: the body and the variants picked by the rows that hold it.
+func distillBodies(pool *backends.Pool, windowFallback, budget int) []string {
 	bodies := []string{distillSystemPrompt}
-	for _, name := range distillRows(pool, 0).Variants(promptDistill.ID) {
+	for _, name := range distillRows(pool, windowFallback).Variants(promptDistill.ID, budget) {
 		if body, ok := distillVariants[name]; ok {
 			bodies = append(bodies, body)
 		}
