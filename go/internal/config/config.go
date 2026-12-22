@@ -1424,9 +1424,10 @@ type WritesConfig struct {
 	BatchMaxItems int `key:"writes.batch_max_items" env:"CTX_WRITES_BATCH_MAX_ITEMS" default:"100" mut:"hot" parse:"strict" tenancy:"global-only"`
 	// BlockTagsMaxBytes and BlockMetadataMaxBytes bound what one block may
 	// hold in its tags and its metadata (issue #569, store.BlockBounds), in
-	// bytes of the JSON text ctx writes for them; a request's write that would
-	// leave a block with more, and with more than it held, is refused
-	// (size_cap). 0 = no bound.
+	// bytes of the JSON text PostgreSQL stores for them; a request's write that
+	// would leave a block with more, and with more than it held, is refused
+	// (size_cap), and the forge's pull cuts what it takes from the forge at the
+	// metadata's (store.CapForgeMeta). 0 = no bound.
 	// global-only: every reader of the block pays for it, in the database and
 	// in the answer, whoever wrote it.
 	//
