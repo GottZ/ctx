@@ -30,7 +30,8 @@ func measured(t *testing.T, name string) string {
 // TestDecideVariantIsTheMeasuredText: the system prompt a row picking
 // none-by-default gets is the measured head plus the same nonce rule the
 // body gets — the measurement swapped exactly the head, so its numbers hold
-// for this code. The user prompt is one for both.
+// for this code, but for the supersedes line, turned round after the
+// measurement (turnedRound). The user prompt is one for both.
 func TestDecideVariantIsTheMeasuredText(t *testing.T) {
 	system, user, variants := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB), promptguard.NewNonce())
 	m := userNonce.FindStringSubmatch(user)
@@ -38,10 +39,11 @@ func TestDecideVariantIsTheMeasuredText(t *testing.T) {
 		t.Fatal("no nonce in the user prompt")
 	}
 	rule := "\n\n" + promptguard.Rule(m[1])
+	head := turnedRound(t, measured(t, "links_P1.txt"))
 	if system != decideEvalSystemPrompt+rule {
 		t.Errorf("the body's system prompt moved")
 	}
-	if got, want := variants.Systems["none-by-default"], measured(t, "links_P1.txt")+rule; got != want {
+	if got, want := variants.Systems["none-by-default"], head+rule; got != want {
 		t.Errorf("none-by-default is not the measured text:\n got %q\nwant %q", got, want)
 	}
 	if len(variants.Users) != 0 {
@@ -54,7 +56,7 @@ func TestDecideVariantIsTheMeasuredText(t *testing.T) {
 	}
 	// The bench builds the same text (BenchBuildDecideEvalPromptVariant).
 	bs, _, ok := BenchBuildDecideEvalPromptVariant(srcBlock(uuidA), candBlock(uuidB), "none-by-default", promptguard.NewNonce())
-	if !ok || !strings.HasPrefix(bs, measured(t, "links_P1.txt")+"\n\n") {
+	if !ok || !strings.HasPrefix(bs, head+"\n\n") {
 		t.Errorf("the bench does not build the variant production sends: ok=%v", ok)
 	}
 	if _, _, ok := BenchBuildDecideEvalPromptVariant(srcBlock(uuidA), candBlock(uuidB), "no-such-variant", promptguard.NewNonce()); ok {
@@ -118,7 +120,7 @@ func TestDecideFollowsTheRow(t *testing.T) {
 				t.Fatal("the two rows did not get one user prompt")
 			}
 			rule := "\n\n" + promptguard.Rule(userNonce.FindStringSubmatch(h1[1])[1])
-			want := map[string]string{"": decideEvalSystemPrompt + rule, "none-by-default": measured(t, "links_P1.txt") + rule}
+			want := map[string]string{"": decideEvalSystemPrompt + rule, "none-by-default": turnedRound(t, measured(t, "links_P1.txt")) + rule}
 			if h1[0] != want[tc.wantH1] {
 				t.Errorf("h1 got the wrong text (want variant %q)", tc.wantH1)
 			}

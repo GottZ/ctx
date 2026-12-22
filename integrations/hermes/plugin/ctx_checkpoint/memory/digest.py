@@ -5,8 +5,8 @@
   The fingerprints make the threshold "≥ N exchanges SINCE THE LAST DIGEST" robust against
   compaction (the kept head/tail reappear in the next segment) and process restarts.
 - ``resolve_lineage_root``: compression-lineage root of a session id, read-only from the
-  profile's ``state.db`` — same walk as the host's ``SessionDB.get_compression_lineage``
-  (hermes_state_compression.py:790-828, fork markers hermes_state_messages.py:1908).
+  profile's ``state.db`` — the walk of Hermes' own lineage; the fork markers are those of
+  ``_is_explicit_fork_child_row``.
 - ``prune_state_dir``: drop ``ctx_state`` files untouched for N days.
 
 Never raises into the agent: every helper degrades to "no state" / "no root" / 0.
@@ -180,9 +180,11 @@ def resolve_lineage_root(hermes_home: str, session_id: str) -> str:
     """Compression-lineage root of ``session_id`` from ``<hermes_home>/state.db`` (read-only).
 
     Walks ``parent_session_id`` upwards while the row is a compression continuation (parent
-    ``end_reason == 'compression'``, row not a branch/delegate/tool/reset fork) — the host's
-    ``get_compression_lineage(session_id)[0]``. Returns "" when the DB or the row is missing
-    (caller falls back to its own rule). Never raises.
+    ``end_reason == 'compression'``, row not a branch/delegate/tool/reset fork) — the first session of
+    the lineage Hermes' storage interface gives (``persistence_assembly``: ``store.lineage.lineage``;
+    ``get_compression_lineage`` before 1.0.0), but for a second continuation of one session, which
+    Hermes answers alone and which keeps the common root here, as in the running process. Returns ""
+    when the DB or the row is missing (caller falls back to its own rule). Never raises.
     """
     sid = str(session_id or "").strip()
     if not sid or not hermes_home:

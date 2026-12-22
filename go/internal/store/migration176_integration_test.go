@@ -116,10 +116,7 @@ func m176Apply(t *testing.T, dsn string, reader *pgxpool.Pool, body []byte, relt
 	if run.modes, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
 		t.Fatal(err)
 	}
-	rctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	var n int
-	run.readerWaited = reader.QueryRow(rctx, `SELECT count(*) FROM context_blocks WHERE id = '00000000-0000-0000-0000-000000000000'`).Scan(&n) != nil
-	cancel()
+	run.readerWaited = m18xWaits(t, reader, `SELECT count(*) FROM context_blocks WHERE id = '00000000-0000-0000-0000-000000000000'`, "context_blocks", "AccessShareLock")
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

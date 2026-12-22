@@ -714,6 +714,27 @@ def _connection_identity_of(entry: dict[str, Any]) -> Any:
     return {key: entry[key] for key in _CONNECTION_IDENTITY_KEYS if key in entry}
 
 
+def _identity_header_of(entry: dict[str, Any], home: str) -> list[str] | None:
+    """The header Hermes adds to every request of an HTTP entry (``identity_header``: ``name`` and a
+    ``value``, or ``value_from: profile``), as far as it tells one connection from another; None without
+    one. ``_connection_identity`` leaves it out, but Hermes lends a connection to another profile only
+    when what it was opened with is the same too (``_adopter_identity_digest``), so two profiles with the
+    same entry and ``value_from: profile`` have two connections. Read as Hermes reads it
+    (``_resolve_identity_header``, ``_apply_identity_header``): a header of the same name under
+    ``headers`` wins. ``home`` stands for the profile."""
+    raw = entry.get("identity_header")
+    if not entry.get("url") or not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+        return None
+    name, headers = raw["name"].strip().lower(), entry.get("headers")
+    if not name or name in {str(key).lower() for key in (headers if isinstance(headers, dict) else ())}:
+        return None
+    source = str(raw.get("value_from") or "static").strip().lower()
+    if source == "profile":
+        return [name, "profile", home]
+    value = raw.get("value")
+    return [name, "static", value] if source == "static" and isinstance(value, str) and value.strip() else None
+
+
 def _mcp_grant(config: dict[str, Any], plugin_id: str, server: str) -> bool:
     """Whether ``plugins.entries.<plugin_id>.mcp_allowlist`` lists ``server``, read as Hermes reads it
     (``PluginContext._mcp_allowlist``: a list, anything else grants nothing)."""
@@ -746,10 +767,6 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         self._call_mcp = call_mcp
         self._plugin_id = plugin_id or PLUGIN_ID
         self._mcp_granted = False
-        # Hermes' user-visible warning sink (passed to initialize() on CLI-platform sessions)
-        # and the last notice sent through it, so a repeated failure is reported once.
-        self._warning_callback: Callable[[str], Any] | None = None
-        self._last_warning = ""
         # The ctx keys of this profile (``_profile_secrets``), resolved on every connect.
         self._profile_keys: tuple[str, ...] = ()
         # What Hermes showed of this provider to its agent since ``initialize`` (``_prompt_names_head``):
@@ -841,7 +858,8 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         and one RPC lock, and with one ctx key one write window). A change of another field (a
         timeout) keeps the state; a changed route or key is another connection once Hermes
         reconnects. An OAuth entry is never adopted across profiles: it is keyed by the profile as
-        well. Only compared, never logged; the digest is no copy of the key the entry carries. A
+        well, and an entry whose identity header names the profile too (``_identity_header_of``). Only
+        compared, never logged; the digest is no copy of the key the entry carries. A
         group binding writes over REST whatever the transport: its entry is the REST one. ``lease``: the
         call's snapshot (None: the binding now); an OAuth entry is that of the snapshot's profile home,
         whose client the call writes through, also after the instance was built for another profile."""
@@ -850,10 +868,13 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             return super()._entry_key_of(lease)
         name = self._server_name()
         entry = _configured_server(_effective_config(), name)
-        canonical = json.dumps(_connection_identity_of(entry), sort_keys=True, ensure_ascii=False, default=str)
+        home = lease.home if lease is not None else self._hermes_home
+        identity, header = _connection_identity_of(entry), _identity_header_of(entry, str(home))
+        canonical = json.dumps(
+            identity if header is None else [identity, header], sort_keys=True, ensure_ascii=False, default=str
+        )
         fingerprint = hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()[:32] if entry else ""
         oauth = str(entry.get("auth") or "").strip().lower() == "oauth"
-        home = lease.home if lease is not None else self._hermes_home
         return ("mcp", name, fingerprint, str(home) if oauth else "")
 
     def _profile_secrets(self) -> tuple[str, ...]:
@@ -950,9 +971,6 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     # -- lifecycle -----------------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs) -> None:
-        callback = kwargs.get("warning_callback")
-        self._warning_callback = callback if callable(callback) else None
-        self._last_warning = ""
         # Hermes builds the agent's tool list right after this (its ``add_provider`` asked for the schemas
         # before): what it shows of the provider is learnt anew from here on.
         self._prompt_block_asked = self._gate_seen = False
@@ -967,21 +985,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             if (self._hermes_home, warning) not in _mode_warnings_logged:
                 _mode_warnings_logged.add((self._hermes_home, warning))
                 logger.warning("%s", warning)
-            self._notify_user(warning)
-
-    def _checkpoint_notice(self, message: str) -> None:
-        """A paced checkpoint takes minutes and the compaction waits for it: say so before."""
-        self._notify_user(message)
-
-    def _notify_user(self, message: str) -> None:
-        """Pass a notice to Hermes' warning callback, once per distinct message; never raises."""
-        if self._warning_callback is None or message == self._last_warning:
-            return
-        self._last_warning = message
-        try:
-            self._warning_callback(message)
-        except Exception:
-            logger.debug("ctx_checkpoint: warning callback failed", exc_info=True)
+            self._notices.send(warning)
 
     # -- checkpoint outcome --------------------------------------------------------
 
@@ -1057,7 +1061,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             if not (lease.active and self._lease_current(lease) and self._chain_readable(lease)):
                 return ""
             binding = self._pointer_binding(lease)
-            if _st.known_head(lease.home, lease.root, binding=binding) != receipt.head_id:
+            if _st.known_head(lease.home, lease.root, binding=binding, scope=lease.home_scope) != receipt.head_id:
                 return ""
             if self._prompt_block_asked:
                 return "Hermes rebuilds at the commit"
@@ -1089,6 +1093,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         try:
             lease = call.lease if call is not None else None
             receipt = call.receipt if call is not None else self._last_chain_receipt
+            notices = call.notices if call is not None else self._notices
             skipped = "" if (error is not None or receipt is not None) else self._skip_reason(lease)
             secrets = self._bound_secrets() if error is not None else ()
             # The session kind of the call's snapshot, not of a session the instance was built for since.
@@ -1116,15 +1121,17 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
                 root=root,
                 head_id=str(receipt.head_id or "") if receipt is not None else "",
                 binding=self._pointer_binding(lease),
-                # When ctx confirmed the head: a checkpoint recorded late never replaces a later head.
+                scope=lease.home_scope if lease is not None else "",
+                # When ctx took the head: a checkpoint recorded late never replaces a later head.
+                published_from=getattr(receipt, "published_from", None) or None,
                 published_at=getattr(receipt, "published_at", None) or None,
             )
             if outcome["error"]:
-                self._notify_user(_st.failure_warning(outcome, self._server_name()))
+                notices.send(_st.failure_warning(outcome, self._server_name()))
             elif outcome["skipped"]:
-                self._notify_user(_st.skip_warning(outcome))
+                notices.send(_st.skip_warning(outcome))
             else:
-                self._last_warning = ""
+                notices.reset()
         except Exception:
             logger.debug("ctx_checkpoint: checkpoint outcome not recorded", exc_info=True)
 
@@ -1133,9 +1140,9 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         it had none)."""
         if lease is None or not (lease.active and lease.client):
             return "the provider is not connected"
-        if self.pre_compress_checkpoint_api_version < 2:
+        if self._checkpoint_api(lease.config) < 2:
             return "checkpoint_mode: off"
-        if not self._config.get("checkpoint_chain", True):
+        if not lease.config.get("checkpoint_chain", True):
             return "checkpoint_chain: false"
         return "no transcript chain was written"
 
@@ -1206,7 +1213,11 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     def _pointer_binding(self, lease: Any = None) -> str:
         """What a recorded head belongs to: transport, ctx server (MCP entry name or REST base
         URL) and chain category, as a digest. A head written through another binding is not
-        named — its id would not resolve there, or the search would run in another category.
+        named — its id would not resolve there, or the search would run in another category. The key of
+        a profile connection is not part of it: a rotated key writes into the same scope, and the
+        heads stay readable. A key of another scope (REST: ``whoami`` names it) is told by the scope the
+        record keeps (``status.known_head``); over MCP no answer names the key's scope, so there the
+        next checkpoint replaces the head.
         ``lease``: the call's snapshot (None: the binding now), with the category its chain was written in."""
         group = lease.group if lease is not None else self._group
         rest = self.transport == "rest" or group is not None
@@ -1246,9 +1257,11 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
 
     def _pointer_head(self) -> str:
         """The checkpoint head the pointer block names for the session root, ``""`` while none is
-        known. It comes from the outcome file every checkpoint updates (``memory/status.py``), so
+        known. It comes from the heads every checkpoint records (``memory/status.py``), so
         every process of the profile names it; no network call."""
-        return _st.known_head(self._hermes_home, self._checkpoint_root(), binding=self._pointer_binding())
+        return _st.known_head(
+            self._hermes_home, self._checkpoint_root(), binding=self._pointer_binding(), scope=self._home_scope
+        )
 
     def _pointer_block(self, head: str) -> str:
         """The pointer block for the session root and ``head``."""

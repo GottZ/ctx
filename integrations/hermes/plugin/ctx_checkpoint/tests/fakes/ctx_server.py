@@ -203,7 +203,7 @@ class FakeCtx:
         return scope
 
     def add_block(self, scope: str, title: str, content: str, *, block_id: str = "", **extra: Any) -> str:
-        block_id = block_id or str(uuid.uuid4())
+        block_id = block_id or str(uuid.uuid7())  # as ctx makes them: later blocks, larger ids
         self.blocks[block_id] = {
             "id": block_id,
             "title": title,

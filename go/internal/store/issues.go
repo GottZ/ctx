@@ -83,7 +83,27 @@ var (
 	// guard-resolve both answer 403. Client-creatable and client-unremovable is
 	// a class this store must not have.
 	ErrReservedMetadata = errors.New("store: 'provenance' is the derived layer's metadata key — not client-writable")
+	// ErrIssueMilestone — the write would set, change or remove the milestone
+	// of an issue (metadata.milestone, issue #508). The pull writes it and the
+	// push never sends it: a local milestone was accepted, recorded as the
+	// base by the next push and undone by the next remote edit, without a
+	// conflict. A write that leaves the milestone as it is passes, so a caller
+	// may send back the document it read.
+	ErrIssueMilestone = errors.New("store: an issue's milestone comes from the forge — a local write cannot set, change or remove it")
 )
+
+// milestoneChangedCol is the RETURNING column by which every local write that
+// can reach an issue's metadata answers ErrIssueMilestone: true when the
+// written row is an issue and its milestone is not the one it had (old/new in
+// RETURNING, PostgreSQL 18; old is NULL for a new row, whose milestone was
+// none). An absent key, null and the empty string are one, no milestone; any
+// other value is compared as JSON, so 5 is not "5" (the projection reads
+// strings alone and would see none). The write has happened when it answers
+// true, so its caller ends the transaction with the error.
+// PullCreateIssueBlock and PullUpdateIssueBlock, the forge's writers, do not
+// read it.
+const milestoneChangedCol = `('` + IssueTypeName + `' IN (COALESCE(old.type_name, new.type_name), new.type_name)
+	AND COALESCE(NULLIF(old.metadata->'milestone', 'null'), '""') <> COALESCE(NULLIF(new.metadata->'milestone', 'null'), '""'))`
 
 // rejectReservedMetadata is the one guard behind ErrReservedMetadata, sharing
 // its predicate with the handler gate through derived.HasProvenance.
@@ -260,11 +280,15 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 		INSERT INTO context_blocks
 		  (category, tags, title, content, metadata, scope, type_name, type_source, workflow_status)
 		VALUES ($1, $2, $3, $4, $5, $6, '`+IssueTypeName+`', 'manual', $7)
-		RETURNING `+issueScanCols,
+		RETURNING `+issueScanCols+`, `+milestoneChangedCol,
 		IssueTypeName, tags, title, f.Content, meta, f.Scope, status)
-	b, err := scanIssue(row)
+	var milestone bool
+	b, err := scanIssue(row, &milestone)
 	if err != nil {
 		return nil, fmt.Errorf("store: insert issue: %w", blockIdentityTaken(err))
+	}
+	if milestone {
+		return nil, ErrIssueMilestone
 	}
 	return b, nil
 }
@@ -443,7 +467,8 @@ func ListIssues(ctx context.Context, pool *pgxpool.Pool, q IssueListQuery) ([]Wo
 // vector (InvalidateEmbeddingTx: it stays searchable, marked stale, until the
 // scheduler re-embeds the block) — one sent unchanged does not (issue #236).
 // A title change onto the identity of an archived derivative writes nothing
-// and returns ErrProvenanceProtected (guardIdentityMove).
+// and returns ErrProvenanceProtected (guardIdentityMove); so does a change of
+// an issue's milestone, with ErrIssueMilestone.
 func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, set *blocktype.Set, writableScopes []string) (*Block, error) {
 	// I7/S3b, ahead of the lookup: this is the one client-supplied metadata map
 	// in the tree that is MERGED (`metadata = metadata || $n::jsonb`) rather
@@ -538,13 +563,16 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		movedCol = ", " + identityMovedCol
 		extra = append(extra, &moved)
 	}
-	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d RETURNING %s, %s%s`,
-		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, movedCol)
+	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d RETURNING %s, %s, %s%s`,
+		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, milestoneChangedCol, movedCol)
 	set2.args = append(set2.args, id, writableScopes)
-	var textChanged bool
-	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged}, extra...)...)
+	var textChanged, milestone bool
+	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &milestone}, extra...)...)
 	if err != nil {
 		return nil, fmt.Errorf("store: update issue: %w", blockIdentityTaken(err))
+	}
+	if milestone {
+		return nil, ErrIssueMilestone
 	}
 	if moved {
 		if err := guardIdentityMove(ctx, tx, b); err != nil {

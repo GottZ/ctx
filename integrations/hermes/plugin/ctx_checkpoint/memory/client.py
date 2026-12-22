@@ -326,13 +326,15 @@ class CtxApiError(Exception):
     """Raised for HTTP/connection errors. Callers degrade, never crash.
 
     ``status`` = HTTP status (None for connection errors), ``code`` = the server's
-    machine-readable rejection code (``""`` when the answer carried none).
+    machine-readable rejection code (``""`` when the answer carried none), ``from_ctx`` = an error
+    answer whose body is ctx's refusal envelope (``success: false``), not one of something in between.
     """
 
-    def __init__(self, message: str, *, status: int | None = None, code: str = ""):
+    def __init__(self, message: str, *, status: int | None = None, code: str = "", from_ctx: bool = False):
         super().__init__(message)
         self.status = status
         self.code = code or ""
+        self.from_ctx = from_ctx
 
     @property
     def permanent(self) -> bool:
@@ -358,6 +360,16 @@ def is_failure_envelope(data: Any) -> bool:
         return True
     success = data.get("success")
     return success is False or (success is not True and bool(data.get("error")))
+
+
+def refused_by_ctx(body: str) -> bool:
+    """Whether an error answer's body is ctx's own: every refusal of ctx is a JSON object with
+    ``success: false``; a proxy between the client and ctx answers in a form of its own."""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("success") is False
 
 
 def _parse_error_body(body: str) -> tuple:
@@ -506,7 +518,7 @@ class CtxClient:
             code = self._redact(code)
         detail = self._redact(err_text) or self._redact(body)[:300] or self._redact(exc.reason)
         message = f"HTTP {exc.code}{f' [{code}]' if code else ''}: {detail[:300]}"
-        return CtxApiError(message, status=exc.code, code=code)
+        return CtxApiError(message, status=exc.code, code=code, from_ctx=refused_by_ctx(body))
 
     def _request(
         self,

@@ -50,7 +50,7 @@ from .client import (
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.21.0"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
+PLUGIN_VERSION = "0.21.1"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
 UPSTREAM_REF = "GottZ/ctx integrations/hermes/plugin/ctx_checkpoint 0.4.3 @ 38fdb74 (MPL-2.0)"
 
 CATEGORY_CHECKPOINT = "compaction-checkpoints"
@@ -844,21 +844,32 @@ def _merge_hashes(previous: list[str], new: list[str], cap: int = FACT_HASHES_ME
     return merged[-cap:]
 
 
-def _find_block_id_by_title(value: Any, title: str) -> str | None:
+def _find_blocks_by_title(value: Any, title: str) -> list[tuple[str, str]]:
+    """``(id, scope)`` of every block titled ``title`` in a (possibly nested) answer, in its order;
+    scope ``""`` where the answer names none."""
+    found: list[tuple[str, str]] = []
     if isinstance(value, dict):
-        candidate = value.get("id")
+        candidate, scope = value.get("id"), value.get("scope")
         if value.get("title") == title and isinstance(candidate, str) and _UUID_RE.fullmatch(candidate):
-            return candidate
-        for nested in value.values():
-            found = _find_block_id_by_title(nested, title)
-            if found:
-                return found
-    elif isinstance(value, list):
-        for nested in value:
-            found = _find_block_id_by_title(nested, title)
-            if found:
-                return found
-    return None
+            return [(candidate, scope if isinstance(scope, str) else "")]
+    for nested in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+        found += [block for block in _find_blocks_by_title(nested, title) if block not in found]
+    return found
+
+
+def _written_for_a_group(block: Any) -> bool:
+    """Whether a head of this plugin names the access group it was written for (``ctx_plugin.access``)."""
+    if isinstance(block, str) and block[:1] in "{[":
+        try:
+            block = json.loads(block)
+        except ValueError:
+            return False
+    if isinstance(block, dict):
+        plugin = block.get("ctx_plugin")
+        if isinstance(plugin, dict):
+            return bool(plugin.get("access"))
+        return any(_written_for_a_group(nested) for nested in block.values())
+    return isinstance(block, list) and any(_written_for_a_group(nested) for nested in block)
 
 
 def _short_root(root_session_id: str) -> str:
@@ -1344,6 +1355,12 @@ _ENTRY_STATES: dict[tuple[str, ...], EntryState] = {}
 _ENTRY_STATES_LOCK = threading.Lock()
 
 
+def rest_entry_key(base_url: str, key_digest: str) -> tuple[str, ...]:
+    """The REST entry of a key (its SHA-256, ``""`` without one) at a base URL without a trailing slash:
+    the provider and the base-block hook name one entry by it."""
+    return ("rest", base_url, key_digest)
+
+
 def entry_state(key: tuple[str, ...]) -> EntryState:
     """The process-wide state of the server entry ``key`` (created on first use)."""
     with _ENTRY_STATES_LOCK:
@@ -1475,8 +1492,10 @@ class ChainReceipt:
     # The chain's run, which the required facts after it continue (#299: its windows, deadline and
     # notice, against the same entry); None when nothing was written.
     run: _ChainRun | None = field(default=None, repr=False, compare=False)
-    # When ctx confirmed the head (wall clock, ``time.time()``; 0.0: no head): the outcome file keeps
-    # the head published last for a root and binding, also when an earlier one is recorded after it.
+    # When the head was sent and when ctx had confirmed it (wall clock, ``time.time()``; 0.0: no head):
+    # ctx took it in between. The outcome file keeps the head published last for a root and binding, also
+    # when an earlier one is recorded, or answered, after it.
+    published_from: float = 0.0
     published_at: float = 0.0
 
     def frame(self, read_path: str = "") -> str:
@@ -1627,6 +1646,11 @@ class _ChainRun:
     # A head of the root that carries the head tag but no valid ``latest_manifest_id`` (#289):
     # its id; the new head is published over it.
     invalid_head: str = ""
+    # The scope the run's blocks go to (ChainWriter.scope). None: not known yet (the MCP transport), so a
+    # head that may lie in another scope is passed over and ``scope_in_doubt`` set; the first stored part
+    # then tells the scope. "": ctx's answers name none, and the first head found is taken.
+    scope: str | None = None
+    scope_in_doubt: bool = False
     # GottZ/ctx#299: the deadline never moves past ``wait_limit`` (monotonic; the end of the
     # host's wait for the compaction less HOST_WAIT_MARGIN_S, ``inf`` without one), and
     # ``capped`` records that it was held there; ``host_wait_s`` names the host's window.
@@ -1686,6 +1710,10 @@ class ChainWriter:
     # design 02 §4.2 step 6): ``ctx_plugin.access`` of head and manifest, provenance and no right.
     # None: a session of no access group (as before).
     access: dict[str, str] | None = None
+    # The scope the client writes to (the bound key's home, a group's write scope); "" when the binding
+    # does not know it (MCP). A chain lives in one scope: ctx keeps one head per title and scope, and a key
+    # that also reads another scope finds the head of another chain of the root there.
+    scope: str = ""
     # The process-wide state of the server entry the client writes to (entry_state; the provider
     # binds it before each checkpoint). None: every chain keeps a state of its own (before 0.17.0).
     entry: EntryState | None = field(default=None, repr=False)
@@ -1703,11 +1731,6 @@ class ChainWriter:
             self.notify(message)
         except Exception:
             logger.debug("ctx checkpoint: notice failed", exc_info=True)
-
-    def _window_writes(self) -> int:
-        """Writes of one chain inside one rate window: ``max_parts`` parts plus manifest and head,
-        below the write limit the server reported for the key (``window_writes``)."""
-        return window_writes(self.max_parts, self.rate_limit_write)
 
     # -- transport with budget, pacing and rate-limit waits --
 
@@ -2108,6 +2131,11 @@ class ChainWriter:
         published over it. Its dedupe keys are not taken over; the blocks of the earlier chain stay.
         ``record_invalid=False`` (the 0.6.0 title, whose head is not replaced): only logged.
 
+        A head in another scope than the run's (``run.scope``) belongs to another chain of the root (an
+        access group's, which the profile's key may read) and is none here. While the run does not know its
+        scope, heads in several scopes and a head written for an access group leave that open
+        (``run.scope_in_doubt``): none is taken yet.
+
         Narrowed to heads by their tag (every head carries ``checkpoint-head``) and to the
         ``checkpoint`` type. Parts and manifests share that type, and a ctx server before
         GottZ/ctx#342 refuses the type over MCP (the client then searches without it), so without
@@ -2134,10 +2162,19 @@ class ChainWriter:
             **({"tags": ["checkpoint-head"]} if tagged else {}),
             limit=10,
         )
-        head_id = _find_block_id_by_title(result, head_title)
-        if not head_id:
+        found = _find_blocks_by_title(result, head_title)
+        if run.scope:
+            found = [(block_id, scope) for block_id, scope in found if scope in ("", run.scope)]
+        if not found:
+            return None, [], ""
+        head_id = found[0][0]
+        if run.scope is None and len({scope for _block_id, scope in found}) > 1:
+            run.scope_in_doubt = True
             return None, [], ""
         head = self._call("head read", run, self.client.get_block, block_id=head_id)
+        if run.scope is None and _written_for_a_group(head):
+            run.scope_in_doubt = True
+            return None, [], ""
         if root_session_id is not None and _find_value(head, "root_session_id") != root_session_id:
             return None, [], ""
         manifest_id = _find_value(head, "latest_manifest_id")
@@ -2230,6 +2267,7 @@ class ChainWriter:
             planned_writes=int(planned_writes),
             entry=entry,
             window_budget_s=float(budget_s),
+            scope=self.scope or None,
         )
         run.reservation, load = entry.register(
             int(planned_writes),
@@ -2357,32 +2395,15 @@ class ChainWriter:
             run.close()
         return receipt
 
-    def _write_run(
-        self,
-        run: _ChainRun,
-        chunks: list[str],
-        header: str,
-        *,
-        digest: str,
-        root: str,
-        session_id: str,
-        platform: str,
-        agent_context: str,
-        started: float,
-        cached_manifest_id: str | None,
-        host_api: int,
-        negotiated_api: int,
-        tool_status: str,
-        fact_hashes: list[str] | None,
-    ) -> ChainReceipt:
-        """The chain's calls in ``run`` (see :meth:`write`): head lookup, parts, manifest, head."""
-        now = datetime.now(timezone.utc).isoformat()
-        short_root = _short_root(root)
+    def _previous(
+        self, run: _ChainRun, *, root: str, digest: str, checkpoint_id: str, cached_manifest_id: str | None
+    ) -> tuple[str | None, list[str], str]:
+        """``(parent manifest id, fact_hashes of the previous head, lookup)`` of the chain this run
+        continues (``ChainReceipt.lookup``: where the parent came from)."""
         head_title = head_title_for(root)
-        checkpoint_id = checkpoint_id_for(root, digest)
         previous_manifest_id, previous_fact_hashes, head_checkpoint_id = self.load_previous_head(head_title, run)
         lookup = "server" if previous_manifest_id else ("head-invalid" if run.invalid_head else "none")
-        if lookup == "none":
+        if lookup == "none" and not run.scope_in_doubt:
             # #289: a block under the head title that lost the head tag (an update or store
             # outside the plugin replaced its tags) cut the chain silently: the head search
             # missed it and the new head replaced it with no parent. One more search, only
@@ -2391,6 +2412,8 @@ class ChainWriter:
                 head_title, run, tagged=False
             )
             lookup = "untagged" if previous_manifest_id else ("head-invalid" if run.invalid_head else "none")
+        if run.scope_in_doubt:
+            return None, [], lookup  # asked again once the first part is stored (_write_run)
         # The head already names this transcript's checkpoint: its manifest's own parent is the
         # parent (possibly none) — neither the process cache nor the 0.6.0 title may replace it.
         own_checkpoint = bool(previous_manifest_id) and head_checkpoint_id == checkpoint_id
@@ -2417,8 +2440,34 @@ class ChainWriter:
             )
             if previous_manifest_id:
                 lookup = "legacy"
-        # P4: cumulative fact dedupe keys (previous head ∪ this run), newest kept, capped
-        chain_fact_hashes = _merge_hashes(previous_fact_hashes, fact_hashes or [])
+        return previous_manifest_id, previous_fact_hashes, lookup
+
+    def _write_run(
+        self,
+        run: _ChainRun,
+        chunks: list[str],
+        header: str,
+        *,
+        digest: str,
+        root: str,
+        session_id: str,
+        platform: str,
+        agent_context: str,
+        started: float,
+        cached_manifest_id: str | None,
+        host_api: int,
+        negotiated_api: int,
+        tool_status: str,
+        fact_hashes: list[str] | None,
+    ) -> ChainReceipt:
+        """The chain's calls in ``run`` (see :meth:`write`): head lookup, parts, manifest, head."""
+        now = datetime.now(timezone.utc).isoformat()
+        short_root = _short_root(root)
+        head_title = head_title_for(root)
+        checkpoint_id = checkpoint_id_for(root, digest)
+        previous_manifest_id, previous_fact_hashes, lookup = self._previous(
+            run, root=root, digest=digest, checkpoint_id=checkpoint_id, cached_manifest_id=cached_manifest_id
+        )
         title_base = f"Compaction source {short_root} {digest[:16]} {checkpoint_id}"
         common_metadata: dict[str, Any] = {
             "evidence_date": now,
@@ -2470,6 +2519,17 @@ class ChainWriter:
                 )
             )
 
+        if run.scope_in_doubt:
+            # The first part went where the manifest and head will go: its scope tells which head is this
+            # chain's own. A part that cannot be read fails the checkpoint, as a head that cannot: publishing
+            # without knowing the parent would cut the chain.
+            part = self._call("part read", run, self.client.get_block, block_id=chunk_ids[0])
+            run.scope, run.scope_in_doubt = _find_value(part, "scope") or "", False
+            previous_manifest_id, previous_fact_hashes, lookup = self._previous(
+                run, root=root, digest=digest, checkpoint_id=checkpoint_id, cached_manifest_id=cached_manifest_id
+            )
+        # P4: cumulative fact dedupe keys (previous head ∪ this run), newest kept, capped
+        chain_fact_hashes = _merge_hashes(previous_fact_hashes, fact_hashes or [])
         manifest = (
             "# Compaction checkpoint manifest\n\n"
             "Stable source index created before lossy context compaction. The linked "
@@ -2510,6 +2570,7 @@ class ChainWriter:
             f"- Transcript SHA-256: `{digest}`\n"
             f"- Source parts: {len(chunk_ids)}\n"
         )
+        published_from = time.time()
         head_id = self._store(
             "head publish",
             run,
@@ -2523,6 +2584,7 @@ class ChainWriter:
             },
             tags=self.tags_for(HEAD_TAGS),
         )
+        published_at = time.time()  # before the notice below, whose receiver may hold the thread
         if run.invalid_head:
             linked = " linked to the last checkpoint of this process" if previous_manifest_id else ""
             self._notify(
@@ -2547,5 +2609,6 @@ class ChainWriter:
             windows=run.windows,
             deadline=run.deadline,
             run=run,
-            published_at=time.time(),
+            published_from=published_from,
+            published_at=published_at,
         )

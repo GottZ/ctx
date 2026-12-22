@@ -129,7 +129,7 @@ func TestPromptVariantRowsDecide(t *testing.T) {
 		rows[0], rows[1] = rows[1], rows[0]
 	}
 	v := rows[0]
-	if v.metadata["prompt_id"] != "dream.decideEvalSystemPrompt" || v.metadata["prompt_variant"] != "none-by-default" || v.metadata["prompt_version"] != "2026-12-14" {
+	if v.metadata["prompt_id"] != "dream.decideEvalSystemPrompt" || v.metadata["prompt_variant"] != "none-by-default" || v.metadata["prompt_version"] != "2026-12-21" {
 		t.Errorf("variant row metadata %v", v.metadata)
 	}
 	if !strings.Contains(v.system, "Default: if you are not sure that both blocks treat the same specific topic, use none.") {
@@ -139,7 +139,7 @@ func TestPromptVariantRowsDecide(t *testing.T) {
 		t.Errorf("variant row chain variants %v", got)
 	}
 	b := rows[1]
-	if _, ok := b.metadata["prompt_variant"]; ok || b.metadata["prompt_version"] != "2026-09-20" {
+	if _, ok := b.metadata["prompt_variant"]; ok || b.metadata["prompt_version"] != "2026-12-21" {
 		t.Errorf("fallback row metadata %v, want the body", b.metadata)
 	}
 	if !strings.Contains(b.system, "doesn't clearly fit a stronger type, use topical.") {

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from ctx_plugin.checkpoint import ChainWriter, _ChainRun
+from ctx_plugin.checkpoint import ChainWriter, _ChainRun, window_writes
 from ctx_plugin.client import store_action, store_block_id
 from ctx_plugin.mcp_client import McpClient
 
@@ -42,13 +42,14 @@ def _get_answer() -> str:
         "content": WRITE["changed_content"],
         "metadata": WRITE["metadata"],
         "type": WRITE["type"],
+        "scope": "private",
     }
     assert set(values) == set(FIXTURE["get"]["keys"]), "the sample answer must carry exactly the pinned keys"
     return json.dumps(values, indent=2, ensure_ascii=False)
 
 
 def _search_answer() -> str:
-    row = {"id": BLOCK_ID, "title": WRITE["title"], "category": WRITE["category"], "type": WRITE["type"]}
+    row = {key: WRITE[key] for key in ("title", "category", "type")} | {"id": BLOCK_ID, "scope": "private"}
     assert set(row) == set(FIXTURE["search"]["row_keys"]), "the sample row must carry exactly the pinned keys"
     return json.dumps([row], indent=2, ensure_ascii=False)
 
@@ -104,7 +105,7 @@ def test_a_no_change_answer_is_a_noop_on_the_existing_block():
 def test_the_chain_writer_counts_each_store_answer_once(form):
     client, _calls = _client({"store": _render(FIXTURE["store"][form])})
     writer = ChainWriter(client=client, category=WRITE["category"])
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
     block_id = writer._store(
         "head", run, title=WRITE["title"], content=WRITE["content"], metadata=WRITE["metadata"], tags=WRITE["tags"]
     )
@@ -116,7 +117,7 @@ def test_the_head_lookup_reads_search_and_get_answers():
     """search finds the head by its title, get yields manifest, fact hashes and checkpoint id."""
     client, calls = _client({"search": _search_answer(), "get": _get_answer()})
     writer = ChainWriter(client=client, category=WRITE["category"])
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
     manifest_id, fact_hashes, checkpoint_id = writer.load_previous_head(WRITE["title"], run)
     meta = WRITE["metadata"]
     assert (manifest_id, fact_hashes, checkpoint_id) == (
@@ -147,7 +148,7 @@ def test_the_head_lookup_falls_back_on_the_refusal_of_a_server_before_342():
 
     client = McpClient(dispatch)
     writer = ChainWriter(client=client, category=WRITE["category"])
-    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=writer._window_writes())
+    run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     searches = [args for name, args in calls if name == "mcp__ctx__search"]

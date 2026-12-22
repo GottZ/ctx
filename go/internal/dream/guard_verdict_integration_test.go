@@ -66,8 +66,21 @@ func gvSeed(t *testing.T, pool *pgxpool.Pool) {
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
 		t.Fatalf("guard batch: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
-		t.Fatal(err)
+	gvKeep(t, pool, gvOld)
+}
+
+// gvKeep resolves blocks as a person does: guard-resolve keep.
+func gvKeep(t *testing.T, pool *pgxpool.Pool, ids ...string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, id := range ids {
+		var scope string
+		if err := pool.QueryRow(ctx, `SELECT scope FROM context_blocks WHERE id = $1::uuid`, id).Scan(&scope); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := store.GuardResolve(ctx, pool, id, "keep", []string{scope}); err != nil || b == nil {
+			t.Fatalf("guard-resolve keep %s: %v %v", id, b, err)
+		}
 	}
 }
 
@@ -244,20 +257,26 @@ func TestGuardVerdict_NoAnswerLeavesTheBlockWaiting(t *testing.T) {
 }
 
 // TestGuardVerdict_PersonWins: a block a person resolved through
-// guard-resolve is never judged again, even when it is flagged again.
+// guard-resolve is not judged while its text is the one they kept, nor is a
+// flagged block with another resolution than keep (the state a repair that
+// brings a person's archive back leaves).
 func TestGuardVerdict_PersonWins(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	gvSeed(t, pool)
-	if _, err := pool.Exec(context.Background(),
-		`UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvNew); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, gvNew)
 	calls, _ := gvSeam(t, gvLetter("A"))
 	if st := gvRun(t, pool); st.Picked != 0 || len(*calls) != 0 {
 		t.Fatalf("a resolved block was judged: %+v calls %d", st, len(*calls))
 	}
 	if n := gvRead(t, pool, gvNew); n.archived {
 		t.Fatalf("archived against a person's verdict: %+v", n)
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET guard_status = 'needs_review',
+			metadata = metadata || '{"guard_resolution": "archive"}' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	if st := gvRun(t, pool); st.Picked != 0 || len(*calls) != 0 {
+		t.Fatalf("a block resolved with archive was judged: %+v calls %d", st, len(*calls))
 	}
 }
 
@@ -306,9 +325,7 @@ func TestGuardVerdict_PromptGuardsTheContent(t *testing.T) {
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, gvOld)
 	calls, _ := gvSeam(t, gvLetter("F"))
 	gvRun(t, pool)
 	if len(*calls) != 1 {
@@ -385,7 +402,8 @@ func TestGuardVerdict_PersonUndoesAnArchive(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT metadata->>'guard_resolution' FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&resolution); err != nil || resolution != "keep" {
 		t.Fatalf("guard_resolution = %q (%v)", resolution, err)
 	}
-	// Flagged again (a content write re-checks it): the person's keep wins.
+	// Flagged again with the verdict it had, on the same text: the person's
+	// keep wins.
 	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, gvNew); err != nil {
 		t.Fatal(err)
 	}
@@ -475,10 +493,7 @@ func TestGuardVerdict_SupersedesFamilyIsNoCandidate(t *testing.T) {
 	if _, err := guard.RunGuardBatch(ctx, pool, set, 10, guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = ANY($1::uuid[])`,
-		[]string{gvOld, gvOther}); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, gvOld, gvOther)
 	var mu sync.Mutex
 	var sawX bool
 	mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, _, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
@@ -518,9 +533,7 @@ func TestGuardVerdict_LinkedPairGoesToTheModel(t *testing.T) {
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, gvOld)
 	calls, _ := gvSeam(t, gvLetter("F"))
 	gvRun(t, pool)
 	if len(*calls) != 1 {

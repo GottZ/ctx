@@ -51,6 +51,7 @@ func TestTenantFloorKeysAreTheRegistryKeys(t *testing.T) {
 	for _, c := range []struct{ key, typ string }{
 		{ScopeFloorKey, "scope_floor"},
 		{AuditMinKey, "sensitivity"},
+		{WriteBudgetKey, "int"},
 	} {
 		k, ok := config.KeyByName(c.key)
 		if !ok {

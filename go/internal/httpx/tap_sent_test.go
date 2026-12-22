@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // The request headers of the call archive (issue #697): what the tap gets
@@ -320,16 +322,10 @@ func headerValue(reqs []SentRequest, name string) string {
 // TestTapSentNothingWithoutAWrite: a dial that fails writes nothing — the
 // attempt reports no request.
 func TestTapSentNothingWithoutAWrite(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
 	tap := &fakeTap{}
 	withTap(t, tap)
 	body := []byte(`{}`)
-	if _, err := DoRetryOnce(PooledClient(), newReq(t, context.Background(), "http://"+addr+"/x", body), body, WireOpenAIChat); err == nil {
+	if _, err := DoRetryOnce(PooledClient(), newReq(t, context.Background(), testrefused.URL(t)+"/x", body), body, WireOpenAIChat); err == nil {
 		t.Fatal("a closed port answered")
 	}
 	if len(tap.attempts) != 1 || tap.attempts[0].sentN != 1 || len(tap.attempts[0].sent) != 0 || tap.attempts[0].failed == "" {

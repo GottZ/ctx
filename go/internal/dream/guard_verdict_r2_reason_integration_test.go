@@ -20,6 +20,7 @@ import (
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 type gvR2Wait struct {
@@ -125,9 +126,7 @@ func TestGuardVerdictR2_B2_DeferredHoldsACodeOnly(t *testing.T) {
 	t.Run("host unreachable", func(t *testing.T) {
 		pool := testdb.SetupTestDB(t)
 		gvSeed(t, pool)
-		srv := httptest.NewServer(nil)
-		url := srv.URL
-		srv.Close()
+		url := testrefused.URL(t)
 		if _, err := RunGuardVerdicts(ctx, pool, gvR2HTTPRouter(url), set, []string{"private"}, opts); err != nil {
 			t.Fatal(err)
 		}
