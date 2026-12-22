@@ -143,7 +143,7 @@ def test_two_first_runs_on_two_machines_end_with_one_key_and_ctx_s_refusal(ctx, 
     (b_key,) = _labelled(ctx)
     assert b_key.active and b_key.home.endswith("-mods"), "a key nobody asked to replace was deactivated"
     assert _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n" and not (host_a / ".env").exists()
-    assert LABEL not in cli._stopped_runs(str(host_a)), "a refused set leaves no stopped run to repeat"
+    assert cli._stopped_runs(str(host_a)) == {}, "a refused set leaves no stopped run to repeat"
 
 
 def test_a_key_of_this_group_that_another_machine_holds_is_not_replaced_without_replace(ctx, tmp_path, capsys):
