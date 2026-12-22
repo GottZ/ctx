@@ -178,6 +178,23 @@ func (b Baseline) New(dump []G) []G {
 	return out
 }
 
+// Left waits up to max for the goroutines the test started since the baseline
+// (New) to end and returns those that did not; before each look it calls every
+// each, which may let go of what keeps one alive (a server's or a client's
+// connections). It is a leak gate's answer: none of the process's other
+// goroutines count, so one of them ending meanwhile hides no leak and one
+// starting is none.
+func (b Baseline) Left(max time.Duration, each ...func()) []G {
+	for deadline := time.Now().Add(max); ; time.Sleep(5 * time.Millisecond) {
+		for _, f := range each {
+			f()
+		}
+		if left := b.New(Dump()); len(left) == 0 || time.Now().After(deadline) {
+			return left
+		}
+	}
+}
+
 // Len is how many goroutines the test owned at the baseline.
 func (b Baseline) Len() int { return len(b.own) }
 

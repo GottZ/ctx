@@ -9,9 +9,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"runtime"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // TestSettleEndsOnce: a settling lease ends exactly once whoever comes first
@@ -99,7 +100,7 @@ func TestSettleEndsOnce(t *testing.T) {
 // every lease ends exactly once (the books return to zero), no settling lease
 // stays, and no goroutine outlives Close.
 func TestSettleRaceAndLeak(t *testing.T) {
-	before := runtime.NumGoroutine()
+	base := testgoroutine.TakeSettled(time.Second)
 	d := New(slog.New(slog.DiscardHandler), DefaultSettings())
 	policies := []Policy{
 		settlePolicy(t, 64, 16, settleMS(20, 10), false),
@@ -164,12 +165,8 @@ func TestSettleRaceAndLeak(t *testing.T) {
 		t.Fatal("counter drift after every lease ended")
 	}
 	d.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n := runtime.NumGoroutine(); n > before {
-		t.Fatalf("goroutines %d after Close, %d before", n, before)
+	if left := base.Left(2 * time.Second); len(left) != 0 {
+		t.Fatalf("%d goroutines outlive Close, the first:\n%s", len(left), left[0].Stack)
 	}
 }
 

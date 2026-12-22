@@ -22,7 +22,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +34,7 @@ import (
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/oai"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // ifBound is R6's bound: a revoked stream ends within 5 s (expected ≪ 1 s).
@@ -796,7 +796,7 @@ func TestInflightLeakProbe(t *testing.T) {
 		<-r.Context().Done()
 	})
 	h := e.door.Handler(leak)
-	g0 := runtime.NumGoroutine()
+	base := testgoroutine.TakeSettled(time.Second)
 	var tally [4]atomic.Int64
 	var codesMu sync.Mutex
 	codes := map[int]int{}
@@ -866,11 +866,10 @@ func TestInflightLeakProbe(t *testing.T) {
 	close(jobs)
 	wg.Wait()
 	e.emptyAfter(t)
-	var g1 int
-	settled := ifWait(5*time.Second, func() bool { g1 = runtime.NumGoroutine(); return g1 <= g0 })
+	left := base.Left(5 * time.Second)
 	s := e.door.Stats()
-	t.Logf("10⁴ requests (done %d, client gone %d, panic %d, revoked %d), %d reached the handler, recorder codes %v: registry %d running, %d keys, %d timers; max timers while running %d (keys 20); goroutines %d → %d; ended by the registry %d",
-		tally[0].Load(), tally[1].Load(), tally[2].Load(), tally[3].Load(), reachedN.Load(), codes, s.Inflight, s.InflightKeys, s.InflightTimers, maxTimers.Load(), g0, g1, s.InflightCancelled)
+	t.Logf("10⁴ requests (done %d, client gone %d, panic %d, revoked %d), %d reached the handler, recorder codes %v: registry %d running, %d keys, %d timers; max timers while running %d (keys 20); %d goroutines left; ended by the registry %d",
+		tally[0].Load(), tally[1].Load(), tally[2].Load(), tally[3].Load(), reachedN.Load(), codes, s.Inflight, s.InflightKeys, s.InflightTimers, maxTimers.Load(), len(left), s.InflightCancelled)
 	t.Logf("first refusals: %q; door stats %+v", bodies, s)
 	if reachedN.Load() != 10000 {
 		t.Errorf("%d of 10⁴ requests reached the handler behind the door, want all — the probe must exercise the registry, not the door's refusals", reachedN.Load())
@@ -878,8 +877,8 @@ func TestInflightLeakProbe(t *testing.T) {
 	if maxTimers.Load() > int64(len(keys)) {
 		t.Errorf("%d timers while running, want ≤ %d distinct keys", maxTimers.Load(), len(keys))
 	}
-	if !settled {
-		t.Errorf("goroutines %d → %d after settling, want ± 0", g0, g1)
+	if len(left) != 0 {
+		t.Errorf("%d goroutines outlive their requests, the first:\n%s", len(left), left[0].Stack)
 	}
 }
 
