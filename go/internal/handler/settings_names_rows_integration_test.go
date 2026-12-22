@@ -152,14 +152,17 @@ func TestSettingsRowBesideAnUnreadableOperatorRow(t *testing.T) {
 	snDo(t, f, first, http.MethodPut, key, `{"`+tfrFirst+`":"personal"}`, http.StatusOK)
 	snDo(t, f, f.admin, http.MethodPut, key, row, http.StatusOK)
 	lbBreakRow(t, f, settings.ScopeFloorKey, store.GlobalScope, `"{\"`+tfrOther+`\":\"classified\"}"`)
-	if err := settings.Reload(t.Context(), f.pool, f.api.cfg); err != nil {
-		t.Fatal(err)
-	}
 	var want any
 	if err := json.Unmarshal([]byte(row), &want); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
+	// The second time with the override layer off: the base has no row then,
+	// and the tenant's generation reads the one at _global all the same.
+	for _, off := range []string{"", "1"} {
+		t.Setenv(settings.EnvDisable, off)
+		if err := settings.Reload(t.Context(), f.pool, f.api.cfg); err != nil {
+			t.Fatal(err)
+		}
 		got := snDo(t, f, f.admin, http.MethodGet, key, nil, http.StatusOK)["setting"].(map[string]any)
 		rows, _ := got["tenant_rows"].([]any)
 		refused, _ := got["refused"].(map[string]any)

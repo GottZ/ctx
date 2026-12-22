@@ -119,18 +119,33 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	if key == OptOutKey {
 		return optOutView(v, rows), nil
 	}
+	// Every generation refuses the key while the row at _global cannot be read.
+	// That is not about the tenant's rows: each one's value alone decides then.
+	// With the override layer off the base has no such row, and the generations
+	// of the scopes read it all the same.
 	base, _ := gens.SnapshotForTenantResolved(ctx, store.GlobalScope)
+	globalUnread := base.RowRefused(key) || slices.ContainsFunc(rows, func(row store.SettingOverride) bool {
+		_, ok := rowValue(key, row)
+		return row.Scope == store.GlobalScope && !ok
+	})
 	for _, row := range rows {
 		if row.Scope == store.GlobalScope {
 			continue
 		}
-		if value, ok := tenantRowValue(ctx, gens, base, key, row); ok {
+		value, ok := rowValue(key, row)
+		if ok && !globalUnread {
+			// What the folds read: they send nothing when it refused the row. One
+			// that does not build is their error.
+			g, _ := gens.SnapshotForTenantResolved(ctx, row.Scope)
+			ok = !g.RowRefused(key)
+		}
+		if ok {
 			v.Rows = append(v.Rows, TenantRow{Scope: row.Scope, Value: value})
 		} else {
 			v.Unread = append(v.Unread, row.Scope)
 		}
 	}
-	if tenantID == "" || len(v.Unread) > 0 || base.RowRefused(key) {
+	if tenantID == "" || len(v.Unread) > 0 || globalUnread {
 		return v, nil
 	}
 	if key == AuditMinKey {
@@ -151,16 +166,11 @@ func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c
 	return v, err
 }
 
-// tenantRowValue is the value of a row on one of the two floors; ok is false
-// when the folds send nothing on it: the generation of its scope, which they
-// read, refused the row, or the value is none. Every generation refuses the key
-// while the row at _global cannot be read (base, the _global one): that is not
-// about this row, and its value alone decides. A generation that does not build
-// is the folds' error.
-func tenantRowValue(ctx context.Context, gens Generations, base *config.Config, key string, row store.SettingOverride) (value any, ok bool) {
-	g, _ := gens.SnapshotForTenantResolved(ctx, row.Scope)
+// rowValue is the value of a row on one of the two floors; ok is false when it
+// is none this binary reads.
+func rowValue(key string, row store.SettingOverride) (value any, ok bool) {
 	raw, err := ScalarValue(row.Value)
-	if err != nil || g.RowRefused(key) && !base.RowRefused(key) {
+	if err != nil {
 		return nil, false
 	}
 	if value, err = config.ParseValue(key, raw); err != nil {

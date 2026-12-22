@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -33,6 +35,7 @@ func TestSensitivityGuardBesideAnotherWrite(t *testing.T) {
 		query       string
 		value       string // of a PUT
 		at, other   string // what the other write sets, "" at the tenant's scope
+		sql         bool   // it is no request: it does not take the lock
 		want        int
 	}{
 		{name: "a DELETE of a row that was raised", row: "internal", method: http.MethodDelete, other: credentials, want: http.StatusConflict},
@@ -41,6 +44,8 @@ func TestSensitivityGuardBesideAnotherWrite(t *testing.T) {
 		{name: "a DELETE whose level _global gave", global: "credentials", row: "credentials", method: http.MethodDelete, at: store.GlobalScope, other: internal, want: http.StatusConflict},
 		{name: "a PUT over a row that was raised", row: "internal", method: http.MethodPut, value: "personal", other: credentials, want: http.StatusConflict},
 		{name: "a PUT where no row was", method: http.MethodPut, value: "internal", other: credentials, want: http.StatusConflict},
+		{name: "a DELETE of a row that SQL raised", row: "internal", method: http.MethodDelete, other: credentials, sql: true, want: http.StatusConflict},
+		{name: "a DELETE whose level at _global SQL lowered", global: "credentials", row: "credentials", method: http.MethodDelete, at: store.GlobalScope, other: internal, sql: true, want: http.StatusConflict},
 		{name: "a DELETE beside the same value", row: "internal", method: http.MethodDelete, other: internal, want: http.StatusOK},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -63,8 +68,10 @@ func TestSensitivityGuardBesideAnotherWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tx.Rollback(ctx) //nolint:errcheck // committed below
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), hashtext($1))`, key); err != nil {
-				t.Fatal(err)
+			if !c.sql {
+				if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), hashtext($1))`, key); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := store.UpsertSetting(ctx, tx, key, scope, json.RawMessage(c.other), nil); err != nil {
 				t.Fatal(err)
@@ -119,5 +126,48 @@ func TestSensitivityGuardBesideAnotherWrite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestSensitivityGuardReadsTheRows: a PUT asks for the confirm by the rows of
+// the level it writes, not by the generation this process serves. That one can
+// be from before a row was raised, by another request here that did not reload
+// yet or by another instance. And a server-admin's is the one of its own home
+// scope, whose row says nothing about _global.
+func TestSensitivityGuardReadsTheRows(t *testing.T) {
+	a, base := newSSAPI(t)
+	ctx := context.Background()
+	tn := a.tenant("ssg")
+	raise := func(key, scope string) {
+		t.Helper()
+		if err := pgx.BeginFunc(ctx, base.pool, func(tx pgx.Tx) error {
+			return store.UpsertSetting(ctx, tx, key, scope, json.RawMessage(`"credentials"`), nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{settings.AuditMinKey, "pool.default_query_sensitivity"} {
+		a.setting(tn.owner, http.MethodPut, key, "", "personal")
+		raise(key, tn.home)
+		code, body := a.do(tn.owner, http.MethodPut, "/api/settings/"+key, map[string]any{"value": "personal"})
+		if code != http.StatusUnprocessableEntity || !strings.Contains(body, "lowering credentials → personal") {
+			t.Errorf("PUT %s below a row this process did not load: %d %s, want 422", key, code, body)
+		}
+		if now, _ := scopeRowValue(t, base.pool, key, tn.home); now != `"credentials"` {
+			t.Errorf("%s: the row is %q, want the raised one", key, now)
+		}
+	}
+
+	var home string
+	if err := base.pool.QueryRow(ctx, `SELECT home_scope FROM context_api_keys WHERE label = 'ss-operator'`).Scan(&home); err != nil || home == store.GlobalScope {
+		t.Fatalf("premise: the operator's home scope: %q, %v", home, err)
+	}
+	raise(settings.AuditMinKey, home)
+	if err := settings.Reload(ctx, base.pool, base.cfg); err != nil {
+		t.Fatal(err)
+	}
+	code, body := a.do(ssOperatorKey, http.MethodPut, "/api/settings/"+settings.AuditMinKey, map[string]any{"value": "personal"})
+	if code != http.StatusOK || strings.Contains(body, "lowered") {
+		t.Errorf("the server-admin raises _global beside a higher row at its home scope: %d %s, want 200 and nothing lowered", code, body)
 	}
 }

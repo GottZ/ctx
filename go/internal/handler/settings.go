@@ -572,7 +572,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	_, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
+	base, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
 	reader := h.reader(r, lv)
 	warnings := append([]string{}, newWarnings(reader.issues(candIssues), baseIssues)...)
 	warnings = append(warnings, shippedCopyWarning(key, raw)...)
@@ -593,8 +593,14 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	warnings = append(warnings, h.refusedRowWarning(r, candidate, key, baseRows, rs, ws, prev.Unread)...)
 
 	// Guarded sensitivity defaults (F3 §3.5): LOWERING needs an explicit
-	// confirm (downgradeGuard).
-	if refusal := downgradeGuard(r, info, raw, own, body.ConfirmSensitivityDowngrade); refusal != "" {
+	// confirm (downgradeGuard), from what the rows of the written level set, as
+	// for a DELETE (removalGuard). The generation can be from before one of
+	// them was written.
+	was := base
+	if settings.SettingsUnread(own) {
+		was = own
+	}
+	if refusal := downgradeGuard(r, info, raw, was, body.ConfirmSensitivityDowngrade); refusal != "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
 		return
 	}
@@ -623,7 +629,7 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := v.Config
-	effect, err := h.effectWarnings(r, reader, info, raw, lv, own, candidate, v)
+	effect, err := h.effectWarnings(r, reader, info, raw, lv, was, candidate, v)
 	if err != nil {
 		internalError(w, r.Context(), "settings: persisted but the scopes of the caller's tenant could not be read", err)
 		return
@@ -656,8 +662,8 @@ func displacedWarning(key string, displaced *store.DisplacedSetting) []string {
 }
 
 // downgradeGuard is the guard of a guard:"sensitivity-downgrade" key (F3
-// §3.5): a value below the current one at the written level (own, that scope's
-// generation) needs the confirm flag; refusal is the 422 text without it. The
+// §3.5): a value below the current one at the written level (own, what that
+// level's rows set) needs the confirm flag; refusal is the 422 text without it. The
 // value is already type-valid (the candidate build passed), so the rank
 // comparison is sound; raising stays free. With the flag the write is logged,
 // and downgradeWarning names what takes effect. On a settings.TenantWide key

@@ -524,8 +524,10 @@ var ErrSettingChanged = errors.New("settings: the setting changed while the requ
 const settingLockSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:setting'), hashtext($1::text))`
 
 // HoldSettingRows is the first step of a write of key that was decided on seen,
-// the rows it held at scopes: until tx ends no other write that takes this step
-// changes them, and ErrSettingChanged says that one did since they were read.
+// the rows it held at scopes: until tx ends no other write changes them, and
+// ErrSettingChanged says that one did since they were read. A write that does
+// not take this step (SQL) is waited for by the row; one that inserts a row is
+// not.
 func HoldSettingRows(ctx context.Context, tx pgx.Tx, key string, scopes []string, seen []SettingOverride) error {
 	// The request's key first, as in every write that names a scope
 	// (holdRequestKey, issue #555).
@@ -535,7 +537,7 @@ func HoldSettingRows(ctx context.Context, tx pgx.Tx, key string, scopes []string
 	if _, err := tx.Exec(ctx, settingLockSQL, key); err != nil {
 		return fmt.Errorf("settings: hold %s: %w", key, err)
 	}
-	rows, err := tx.Query(ctx, `SELECT scope, value::text FROM context_settings WHERE key = $1 AND scope = ANY($2::text[])`, key, scopes)
+	rows, err := tx.Query(ctx, `SELECT scope, value::text FROM context_settings WHERE key = $1 AND scope = ANY($2::text[]) FOR UPDATE`, key, scopes)
 	if err != nil {
 		return fmt.Errorf("settings: read %s again: %w", key, err)
 	}
