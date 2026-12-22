@@ -24,7 +24,7 @@ import (
 // the prompt identity, the prompt builder's inputs as the bench shims take
 // them, the build's nonce ("" for a builder without one), the scopes whose
 // content the prompt shows and the sensitivity of the call. Off, it returns
-// ctx as it is and costs one atomic load.
+// ctx as it is and costs callarchive.Enabled's check.
 func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, inputs any,
 	nonce string, scopes, blockIDs []string, required backends.Sensitivity, entry *llmlog.Entry,
 ) context.Context {

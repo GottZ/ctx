@@ -16,11 +16,14 @@ import (
 // enumeration is under WHAT IS DELIBERATELY NOT AN AXIS) stay freely
 // overlayable in BOTH directions — a dream.link_classes allowlist can be
 // overlaid back to nil = all (policy.go:191-193), a guard.candidates of
-// same-scope back to all. That is inert today because the
-// guard consumes the BASE generation (events/scheduler.go:1680,
-// s.blocktypes.Snapshot()), not the tenant set. T12 MERKER: the per-tenant loop
-// announced at events/scheduler.go:1673-1675 makes those axes reachable — the
-// wave that builds it has to decide whether they join this list.
+// same-scope back to all. For the guard that is inert today, and so are N1 and
+// N2 below: the guard consumes the BASE generation (s.blocktypes.Snapshot() in
+// Scheduler.runGuard and Scheduler.runGuardVerdicts, events/scheduler.go), not
+// the tenant set, so no guard axis of an overlay reaches it and a tenant-own
+// type is never guard-checked (issue #185, docs/api.md "Overlays may only
+// narrow"). T12 MERKER: the per-tenant guard loop announced in runGuard makes
+// those axes reachable — the wave that builds it has to decide whether they
+// join this list.
 //
 // WHY IT IS A WRITE RULE AND NOT A READ RULE. buildTenantSet still merges with
 // "the tenant row WINS" (registry.go:252-291) and this file does not change

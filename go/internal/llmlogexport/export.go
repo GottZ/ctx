@@ -125,14 +125,45 @@ func CheckExportDir(dir string) error {
 	return nil
 }
 
+// CheckExportTarget löst den Zielpfad einmal auf, prüft das Verzeichnis,
+// in dem die Datei entstünde (CheckExportDir), und liefert den aufgelösten
+// Pfad. Aufgelöst wird wie beim Öffnen: Symlinks zuerst, dann "..". Ein
+// lexikalisch gekürzter Pfad (filepath.Dir) ist ein anderer, sobald ".."
+// hinter einem Symlink steht (dir/link/../x), und geprüft würde dann ein
+// Verzeichnis, in dem die Datei nicht landet (#698 Punkt 13).
+func CheckExportTarget(path string) (string, error) {
+	dir, base := filepath.Split(path)
+	if base == "" || base == "." || base == ".." {
+		return "", fmt.Errorf("%w: %q nennt keine Datei", ErrExportPerimeter, path)
+	}
+	if !filepath.IsAbs(dir) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", ErrExportPerimeter, err)
+		}
+		// Nicht filepath.Join: das kürzt lexikalisch.
+		dir = wd + string(filepath.Separator) + dir
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrExportPerimeter, err)
+	}
+	if err := CheckExportDir(real); err != nil {
+		return "", err
+	}
+	return filepath.Join(real, base), nil
+}
+
 // CreateExportFile öffnet die Zieldatei mit O_CREATE|O_EXCL und Modus 0600
-// (nie umask-Default) — nachdem CheckExportDir das Verzeichnis freigegeben
-// hat. Eine bestehende Datei wird NICHT überschrieben.
+// (nie umask-Default) an dem Pfad, den CheckExportTarget aufgelöst und
+// freigegeben hat; (*os.File).Name nennt ihn, auch zum Aufräumen. Eine
+// bestehende Datei wird NICHT überschrieben.
 func CreateExportFile(path string) (*os.File, error) {
-	if err := CheckExportDir(filepath.Dir(path)); err != nil {
+	target, err := CheckExportTarget(path)
+	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("llmlog export: create %s: %w", path, err)
 	}

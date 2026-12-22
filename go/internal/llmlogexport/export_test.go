@@ -106,3 +106,86 @@ func TestCreateExportFile(t *testing.T) {
 		t.Fatal("existing export must not be overwritten (O_EXCL)")
 	}
 }
+
+// TestCreateExportFileChecksWhereTheFileLands is #698 point 13: ".." behind a
+// symlink leads out of the symlink's target, not back to where the link
+// stands. The directory checked is the one the open resolves to, the file is
+// created at that path, and its Name says so.
+func TestCreateExportFileChecksWhereTheFileLands(t *testing.T) {
+	base, err := filepath.EvalSymlinks(privateBase(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// from/link points into <name>/sub: from/link/.. is <name>.
+	from := filepath.Join(base, "from")
+	if err := os.Mkdir(from, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	via := func(name string, mode os.FileMode) (path, dir string) {
+		t.Helper()
+		dir = filepath.Join(base, name)
+		sub := filepath.Join(dir, "sub")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(from, "to-"+name)
+		if err := os.Symlink(sub, link); err != nil {
+			t.Fatal(err)
+		}
+		return link + "/../x.jsonl", dir // no Join: it would cut the link away
+	}
+
+	t.Run("a readable directory behind the link", func(t *testing.T) {
+		path, dir := via("open", 0o755)
+		f, err := CreateExportFile(path)
+		if err == nil {
+			_ = f.Close()
+		}
+		if !errors.Is(err, ErrExportPerimeter) {
+			t.Fatalf("want ErrExportPerimeter for %s (mode 0755), got %v", dir, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "x.jsonl")); !os.IsNotExist(err) {
+			t.Fatalf("a refused target was created (lstat: %v)", err)
+		}
+	})
+	t.Run("a private directory behind the link", func(t *testing.T) {
+		path, dir := via("private", 0o700)
+		f, err := CreateExportFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		want := filepath.Join(dir, "x.jsonl")
+		if f.Name() != want {
+			t.Errorf("Name() = %s, want the path the file was created at, %s", f.Name(), want)
+		}
+		if _, err := os.Lstat(want); err != nil {
+			t.Error(err)
+		}
+		if _, err := os.Lstat(filepath.Join(from, "x.jsonl")); !os.IsNotExist(err) {
+			t.Errorf("a file beside the link (lstat: %v)", err)
+		}
+	})
+	t.Run("a relative path", func(t *testing.T) {
+		_, dir := via("relative", 0o700)
+		t.Chdir(from)
+		got, err := CheckExportTarget("to-relative/../y.jsonl")
+		if want := filepath.Join(dir, "y.jsonl"); err != nil || got != want {
+			t.Errorf("CheckExportTarget = %q, %v; want %q", got, err, want)
+		}
+		got, err = CheckExportTarget("z.jsonl")
+		if want := filepath.Join(from, "z.jsonl"); err != nil || got != want {
+			t.Errorf("CheckExportTarget = %q, %v; want %q", got, err, want)
+		}
+	})
+	t.Run("no file name", func(t *testing.T) {
+		for _, p := range []string{"", base + "/", base + "/.", base + "/from/.."} {
+			if got, err := CheckExportTarget(p); !errors.Is(err, ErrExportPerimeter) {
+				t.Errorf("%q names no file, got %q, %v", p, got, err)
+			}
+		}
+	})
+}

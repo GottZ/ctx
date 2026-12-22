@@ -22,8 +22,8 @@ import (
 // TestToolResultBlocksReadsEveryForm: the block ids of each form a tool
 // result takes — the listing rows of ctx_query, ctx_search and ctx_recent,
 // the block of ctx_get, the target of a staged update, none for a staged
-// store and an error — and false for any other form or an id that is no
-// uuid.
+// store and an error — in the database's text form whatever the spelling
+// (#741 point 9), and false for any other form or an id that is no uuid.
 func TestToolResultBlocksReadsEveryForm(t *testing.T) {
 	const a, b = "019f0000-0000-7000-8000-0000000000aa", "019f0000-0000-7000-8000-0000000000bb"
 	ok := []struct {
@@ -34,6 +34,8 @@ func TestToolResultBlocksReadsEveryForm(t *testing.T) {
 		{"empty listing", `{"count":0,"blocks":[]}`, nil},
 		{"get", mustJSON(map[string]any{"id": a, "content": "x", "scope": "s"}), []string{a}},
 		{"staged update", mustJSON(map[string]any{"staged": StagedWrite{Op: "update", TargetID: b, Title: "t"}, "note": "n"}), []string{b}},
+		{"staged update, the id as the model wrote it", mustJSON(map[string]any{"staged": StagedWrite{Op: "update", TargetID: strings.ToUpper(b), Title: "t"}, "note": "n"}), []string{b}},
+		{"other spellings of an id", `{"blocks":[{"id":"{` + a + `}"},{"id":"urn:uuid:` + b + `"}]}`, []string{a, b}},
 		{"staged store", mustJSON(map[string]any{"staged": StagedWrite{Op: "store", Title: "t"}, "note": "n"}), nil},
 		{"error", errOutcome("block not found").Content, nil},
 		{"encode fallback", `{"error":"failed to encode tool result"}`, nil},

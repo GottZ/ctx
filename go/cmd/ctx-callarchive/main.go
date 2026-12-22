@@ -128,22 +128,34 @@ func (f filterFlags) options() (export.Options, error) {
 		}
 		opts.TenantID = *f.tenant
 	}
-	for s := range strings.SplitSeq(*f.scopes, ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			opts.Scopes = append(opts.Scopes, s)
-		}
+	if opts.Scopes, err = csvFilter("-scope", *f.scopes); err != nil {
+		return opts, err
 	}
 	if *f.limit < 0 {
 		return opts, errors.New("-limit: must not be negative")
 	}
 	opts.Limit = *f.limit
-	for p := range strings.SplitSeq(*f.pipelines, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			opts.Pipelines = append(opts.Pipelines, p)
-		}
+	if opts.Pipelines, err = csvFilter("-pipeline", *f.pipelines); err != nil {
+		return opts, err
 	}
 	opts.IncludeCredentials = *f.includeCredentials
 	return opts, nil
+}
+
+// csvFilter are the entries of a CSV filter flag. A value that names none
+// (",") is an error: an empty list is no filter, and the command would read
+// every row where the flag asked for some (#698 point 14).
+func csvFilter(flagName, csv string) ([]string, error) {
+	var out []string
+	for v := range strings.SplitSeq(csv, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	if csv != "" && len(out) == 0 {
+		return nil, fmt.Errorf("%s: %q names no entry", flagName, csv)
+	}
+	return out, nil
 }
 
 func runShow(args []string, stdout, stderr io.Writer, say func(...any)) int {
@@ -222,10 +234,10 @@ func runExport(args []string, stderr io.Writer, say func(...any)) int {
 			say(name+": export:", err)
 			// A file without its trailer is not whole, and it holds
 			// prompts: it does not stay behind.
-			if rmErr := os.Remove(*out); rmErr != nil {
+			if rmErr := os.Remove(f.Name()); rmErr != nil {
 				say(name+": export: remove the incomplete file:", rmErr)
 			} else {
-				say(name+": export: removed the incomplete file", *out)
+				say(name+": export: removed the incomplete file", f.Name())
 			}
 			return 1
 		}

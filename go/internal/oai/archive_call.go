@@ -40,8 +40,8 @@ import (
 //   - The row's scopes are the consumer's: its tenant scope, or every scope
 //     of its tenant for a consumer without one — read at the insert.
 //
-// Off (archive.record false) a request pays one atomic load at its first
-// wire call and an uncontended lock per wire call and at its row; a
+// Off (archive.record false) a request pays callarchive.Enabled's check at its
+// first wire call and an uncontended lock per wire call and at its row; a
 // consumer that does not record pays its site's few values once and a
 // refusal value on each wire call's context.
 
