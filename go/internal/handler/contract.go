@@ -1,6 +1,7 @@
 // Evokoa-Clean-Room design/03 §4.6, wave W03-4: GET /api/contract serves the
 // full schema-contract Report (mode/mode_source/excluded_snapshot_tables/
-// drifts — object names and hashes included) behind RequireAdmin (N11).
+// drifts/rollback_anchor — object names and hashes included) behind
+// RequireAdmin (N11).
 // Drift details are topology information and never public (design/03 §5);
 // the public projection is /health's name-free schema_contract field
 // (health.go).

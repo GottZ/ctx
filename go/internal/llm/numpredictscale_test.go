@@ -50,6 +50,19 @@ func TestApplyModelParams_ScaleBeatsRowOverride(t *testing.T) {
 	}
 }
 
+// TestApplyModelParams_BothCapNames: a row whose params carry both names of the
+// cap sends the same one on every call (max_tokens), not the one the map's
+// random order visits last.
+func TestApplyModelParams_BothCapNames(t *testing.T) {
+	params := map[string]any{"num_predict": float64(600), "max_tokens": float64(300)}
+	for i := 0; i < 100; i++ {
+		b := backends.Backend{Model: "m"}
+		if got, _ := applyModelParams(Options{NumPredict: 400}, params, &b); got.NumPredict != 300 {
+			t.Fatalf("call %d: NumPredict = %d, want max_tokens' 300", i, got.NumPredict)
+		}
+	}
+}
+
 // TestApplyModelParams_ScaleLeavesOtherOptionsAlone pins that the scaling is
 // surgical: only the output cap moves, every other sampling parameter travels
 // untouched.

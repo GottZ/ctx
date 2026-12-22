@@ -16,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -81,6 +82,8 @@ type recurrenceCandidate struct {
 	TargetText  string
 	TitleSim    float64
 	TargetSens  backends.Sensitivity
+	// Read is the target's text phase 1 read (TargetText is cut).
+	Read store.TextVersion
 }
 
 // DetectRecurrence is the Welle 38b entry point. Phase 1 (deterministic SQL)
@@ -120,6 +123,7 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 	// One group in the call archive (#677), like the nonce.
 	ctx = archiveSeries(ctx)
 	gates := r.writeGates()
+	read := source.textVersion()
 	links := make([]Link, 0, len(candidates))
 	for _, c := range candidates {
 		var verdict recurrenceVerdict
@@ -172,6 +176,7 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 			TargetID:     c.TargetID,
 			Relationship: verdict.Verdict,
 			Confidence:   verdict.Confidence,
+			Read:         LinkRead{Source: read, Target: c.Read},
 		})
 	}
 	return links
@@ -183,7 +188,7 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 func pickRecurrenceCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, sourceID, sourceTitle, sourceScope string) ([]recurrenceCandidate, error) {
 	rows, err := pool.Query(ctx,
 		`SELECT DISTINCT b.id::text, b.title, LEFT(b.content, $4),
-		        similarity(b.title, $2) AS title_sim, b.sensitivity, b.scope
+		        similarity(b.title, $2) AS title_sim, b.sensitivity, b.scope, b.content_hash
 		 FROM context_temporal a
 		 JOIN context_temporal b_t
 		   ON a.dimension = b_t.dimension AND a.value = b_t.value AND a.block_id <> b_t.block_id
@@ -206,9 +211,10 @@ func pickRecurrenceCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router
 	for rows.Next() {
 		var c recurrenceCandidate
 		var sens, scope string
-		if err := rows.Scan(&c.TargetID, &c.TargetTitle, &c.TargetText, &c.TitleSim, &sens, &scope); err != nil {
+		if err := rows.Scan(&c.TargetID, &c.TargetTitle, &c.TargetText, &c.TitleSim, &sens, &scope, &c.Read.ContentHash); err != nil {
 			return nil, err
 		}
+		c.Read.Title = c.TargetTitle
 		c.TargetSens = r.FloorSens(backends.Sensitivity(sens), scope)
 		out = append(out, c)
 	}

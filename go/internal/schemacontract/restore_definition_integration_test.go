@@ -19,54 +19,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/GottZ/ctx/internal/testdb"
 )
-
-// restoreIntoFreshDB dumps the store of srcDSN with pg_dump -Fc and restores
-// it into an empty database of the same server, with TimescaleDB's pre- and
-// post-restore around pg_restore, as a database is restored from ctx's dumps.
-func restoreIntoFreshDB(t *testing.T, src *pgxpool.Pool, srcDSN, target string) *pgxpool.Pool {
-	t.Helper()
-	ctx := context.Background()
-	dump := "/tmp/" + target + ".dump"
-	if code, out := testdb.RunClientTool(t, srcDSN, "pg_dump", "-Fc", "-f", dump); code != 0 {
-		t.Fatalf("pg_dump exit %d: %s", code, out)
-	}
-	if _, err := src.Exec(ctx, `DROP DATABASE IF EXISTS `+target); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := src.Exec(ctx, `CREATE DATABASE `+target); err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(srcDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Path = "/" + target
-	dstDSN := u.String()
-	for _, sql := range []string{`CREATE EXTENSION IF NOT EXISTS timescaledb`, `SELECT timescaledb_pre_restore()`} {
-		if code, out := testdb.RunClientTool(t, dstDSN, "psql", "-v", "ON_ERROR_STOP=1", "-c", sql); code != 0 {
-			t.Fatalf("%s: exit %d: %s", sql, code, out)
-		}
-	}
-	if code, out := testdb.RunClientTool(t, dstDSN, "pg_restore", "--no-owner", dump); code != 0 {
-		t.Fatalf("pg_restore exit %d:\n%s", code, out)
-	}
-	if code, out := testdb.RunClientTool(t, dstDSN, "psql", "-v", "ON_ERROR_STOP=1", "-c", `SELECT timescaledb_post_restore()`); code != 0 {
-		t.Fatalf("post restore: exit %d: %s", code, out)
-	}
-	dst, err := pgxpool.New(ctx, dstDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Cleanups run last-in first-out: the pool closes before its database
-	// is dropped.
-	t.Cleanup(func() { _, _ = src.Exec(context.Background(), `DROP DATABASE IF EXISTS `+target+` WITH (FORCE)`) })
-	t.Cleanup(dst.Close)
-	return dst
-}
 
 // TestRestoredStoreHasNoDefinitionDrift: a migrated store and its restore
 // both check clean, and a store restored from the restore as well (the
@@ -79,7 +33,7 @@ func TestRestoredStoreHasNoDefinitionDrift(t *testing.T) {
 	if report, err := Check(ctx, src); err != nil || len(report.Drifts) != 0 {
 		t.Fatalf("source store: drifts %+v, err %v; want none", report.Drifts, err)
 	}
-	dst := restoreIntoFreshDB(t, src, srcDSN, "ctx666_restored")
+	dst := testdb.RestoreIntoFreshDB(t, src, srcDSN, "ctx666_restored")
 	report, err := Check(ctx, dst)
 	if err != nil {
 		t.Fatalf("Check on the restored store: %v", err)
@@ -93,7 +47,7 @@ func TestRestoredStoreHasNoDefinitionDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.Path = "/ctx666_restored"
-	again := restoreIntoFreshDB(t, dst, u.String(), "ctx666_restored_twice")
+	again := testdb.RestoreIntoFreshDB(t, dst, u.String(), "ctx666_restored_twice")
 	if report, err := Check(ctx, again); err != nil || len(report.Drifts) != 0 {
 		t.Errorf("store restored from a restore: drifts %+v, err %v; want none", report.Drifts, err)
 	}

@@ -282,8 +282,9 @@ type openAIStreamRequest struct {
 // anyway). TopP/TopK/MinP/NumCtx are not part of the openai wire — parity
 // with chatOpenAI, sampling parity comes from the server start profile.
 // extraBody entries are merged last and win on key collision (F3's escape
-// hatch: OpenRouter provider/zdr objects, per-backend reasoning override);
-// ChatStream then runs the OpenRouter ZDR force on top (applyOpenAIBodyExtras).
+// hatch: OpenRouter provider/zdr objects, per-backend reasoning override),
+// an output cap among them only up to opts.OutputCeiling; ChatStream then runs
+// the OpenRouter ZDR force on top (applyOpenAIBodyExtras).
 func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options, extraBody map[string]any) ([]byte, error) {
 	req := openAIStreamRequest{
 		Model:         model,
@@ -321,6 +322,7 @@ func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options
 	for k, v := range extraBody {
 		m[k] = v
 	}
+	clampOutputCap(m, opts.OutputCeiling)
 	return json.Marshal(m)
 }
 

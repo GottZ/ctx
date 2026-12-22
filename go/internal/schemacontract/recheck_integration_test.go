@@ -460,5 +460,57 @@ func TestRunCheckSingleFlight_WaiterWhoseCallerGoesAway(t *testing.T) {
 	wantInactive(t, stored, "index:"+scopeUpdatedIndex, SeverityBreaking, "leftover of an aborted")
 }
 
+// TestRunCheckAfterChange (issue #693): the check a step asks for after it
+// changed the schema does not take the answer of a check that began before the
+// change. RunCheckSingleFlight would: it waits for the check in flight and
+// answers its report, in which the tables were read before the column came.
+func TestRunCheckAfterChange(t *testing.T) {
+	pool := staleOKBeforeALeftover(t)
+	bg := context.Background()
+	const column = "table:context_tenants.probe_693"
+
+	entered, release := holdCheckInPause(t)
+	held := runCheckAsync(bg, pool)
+	waitHeld(t, entered, release, held)
+	if _, err := pool.Exec(bg, `ALTER TABLE context_tenants ADD COLUMN probe_693 text`); err != nil {
+		close(release)
+		<-held
+		t.Fatalf("the change: %v", err)
+	}
+	after := make(chan checkResult, 1)
+	go func() {
+		r, err := RunCheckAfterChange(bg, pool)
+		after <- checkResult{r, err}
+	}()
+	answeredWhileHeld(t, after, release, held)
+	close(release)
+
+	f, a := <-held, <-after
+	if f.err != nil || a.err != nil {
+		t.Fatalf("errors: in flight %v, after the change %v", f.err, a.err)
+	}
+	if findDrift(f.report.Drifts, column) != nil {
+		t.Fatal("the check in flight saw the change: not the case under test")
+	}
+	if findDrift(a.report.Drifts, column) == nil {
+		t.Errorf("the check after the change does not see it: %+v", a.report.Drifts)
+	}
+	if stored, _ := LatestReport(); !stored.CheckedAt.Equal(a.report.CheckedAt) {
+		t.Errorf("stored a report of %v, want the check after the change of %v", stored.CheckedAt, a.report.CheckedAt)
+	}
+
+	// A caller that goes away while it waits gets no answer of that check.
+	gone, cancel := context.WithCancel(bg)
+	cancel()
+	entered, release = holdCheckInPause(t)
+	held = runCheckAsync(bg, pool)
+	waitHeld(t, entered, release, held)
+	if r, err := RunCheckAfterChange(gone, pool); !errors.Is(err, context.Canceled) || r.Status != StatusUnchecked {
+		t.Errorf("a caller that went away: status=%s err=%v, want unchecked and context.Canceled", r.Status, err)
+	}
+	close(release)
+	<-held
+}
+
 // findDrift is defined in check_integration_test.go (same package,
 // integration-tagged); reused here without redeclaration.

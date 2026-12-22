@@ -495,7 +495,7 @@ func TestEvaluateRelationships_NoStopReason_RetriesOnTokenHeuristic(t *testing.T
 	// entry is function-local and llmlog.Record is a no-op on a nil pool (see
 	// TestCapHit).
 	entry := &llmlog.Entry{Pipeline: "dream-eval"}
-	if !capHit(entry, &llm.ChatResponse{EvalCount: 600}, llm.Options{NumPredict: 600}) {
+	if !capHit(entry, &llm.ChatResponse{EvalCount: 600, OutputCap: 600}) {
 		t.Fatal("a silent provider at the budget must still read as a cap hit")
 	}
 	if entry.Metadata["cap_hit_source"] != "tokens" {
@@ -508,19 +508,26 @@ func TestEvaluateRelationships_NoStopReason_RetriesOnTokenHeuristic(t *testing.T
 // Options.NumPredict never reaches the wire (extra_body is merged last), so
 // the retry would send the identical cap, hit it again and book the block
 // inert for a row setting. The retry is skipped and the plain parse error
-// returned — one call, no sentinel.
+// returned — one call, no sentinel. A pin that is no positive number is no cap
+// the check can reason about and does not suppress the retry.
 func TestEvaluateRelationships_ExtraBodyMaxTokensRow_SkipsRetry(t *testing.T) {
-	for _, pinned := range []any{float64(600), 600} {
-		t.Run(fmt.Sprintf("%T", pinned), func(t *testing.T) {
+	for _, tc := range []struct {
+		pinned any
+		calls  int
+	}{
+		{float64(600), 1}, {600, 1}, // both JSONB round-trip shapes
+		{"600", 2}, {float64(0), 2}, {-1, 2},
+	} {
+		t.Run(fmt.Sprintf("%T %v", tc.pinned, tc.pinned), func(t *testing.T) {
 			r := retryRouter(2)
 			p := backends.NewPool(nil, nil)
 			p.SeedSnapshotForTest([]backends.Backend{{
 				ID: "pinned-backend-id", Name: "pinned-backend",
-				Host: "h", APIKey: "k",
+				Host: "h", APIKey: "k", Protocol: backends.ProtocolOpenAI,
 				Trust: backends.TrustFull, Locality: "lan",
 				Roles:     []string{backends.RoleDream},
 				ModelMap:  map[string]backends.ModelSpec{"default": {Model: "m"}},
-				ExtraBody: map[string]any{"max_tokens": pinned},
+				ExtraBody: map[string]any{"max_tokens": tc.pinned},
 				Priority:  100, Enabled: true,
 			}})
 			r.Pool = p
@@ -529,13 +536,13 @@ func TestEvaluateRelationships_ExtraBodyMaxTokensRow_SkipsRetry(t *testing.T) {
 			_, err := EvaluateRelationships(context.Background(), nil, r,
 				llm.Options{NumPredict: 600}, srcBlock(uuidA), []BlockInfo{candBlock(uuidB)})
 			if err == nil {
-				t.Fatal("want the plain parse error, got nil")
+				t.Fatal("want an error, got nil")
 			}
-			if errors.Is(err, ErrOutputCapHit) {
-				t.Error("a retry that cannot take effect must not escalate to the inert booking")
+			if errors.Is(err, ErrOutputCapHit) != (tc.calls == 2) {
+				t.Errorf("err %v after a retry: %v — a retry that cannot take effect must not escalate to the inert booking", err, tc.calls == 2)
 			}
-			if len(*seen) != 1 {
-				t.Errorf("want exactly 1 wire call (retry skipped), got %d", len(*seen))
+			if len(*seen) != tc.calls {
+				t.Errorf("%d wire calls, want %d", len(*seen), tc.calls)
 			}
 		})
 	}
@@ -550,41 +557,33 @@ func TestCapHit(t *testing.T) {
 	tests := []struct {
 		name       string
 		evalCount  int
-		numPredict int
-		scale      float64
+		sentCap    int
 		finish     string
 		want       bool
 		wantSource string
 	}{
 		// The provider states it outright — token count irrelevant.
-		{"finish-reason-length", 12, 600, 0, "length", true, "finish_reason"},
-		{"finish-reason-length-cased", 12, 600, 0, "LENGTH", true, "finish_reason"},
+		{"finish-reason-length", 12, 600, "length", true, "finish_reason"},
+		{"finish-reason-length-cased", 12, 600, "LENGTH", true, "finish_reason"},
+		{"finish-reason-length-uncapped", 12, 0, "length", true, "finish_reason"},
 		// A stated natural stop is an answer: the token count must not
-		// overrule it, or the retry attempt below would misfire.
-		{"finish-reason-stop-at-cap", 600, 600, 0, "stop", false, ""},
-		{"finish-reason-tool-calls", 900, 600, 0, "tool_calls", false, ""},
+		// overrule it.
+		{"finish-reason-stop-at-cap", 600, 600, "stop", false, ""},
+		{"finish-reason-tool-calls", 900, 600, "tool_calls", false, ""},
 		// Provider silent: the heuristic carries it.
-		{"silent-exactly-at-cap", 600, 600, 0, "", true, "tokens"},
+		{"silent-exactly-at-cap", 600, 600, "", true, "tokens"},
 		// Some backends count the stop token in, so > is a hit too.
-		{"silent-over-cap", 601, 600, 0, "", true, "tokens"},
+		{"silent-over-cap", 601, 600, "", true, "tokens"},
 		// Malformed but well short of the budget: a real parse failure.
-		{"silent-below-cap", 42, 600, 0, "", false, ""},
-		{"silent-one-below-cap", 599, 600, 0, "", false, ""},
-		// Uncapped request (dailySynthesisOptions shape): nothing to hit.
-		{"silent-uncapped", 900, 0, 0, "", false, ""},
-		// THE retry rows: opts.NumPredict is still the base cap on this side
-		// of the chain walk, so the comparison must scale it. 900 tokens under
-		// a 600x2 cap is not a cap hit; 1200 is.
-		{"retry-below-scaled-cap", 900, 600, 2, "", false, ""},
-		{"retry-at-scaled-cap", 1200, 600, 2, "", true, "tokens"},
-		// A scale <= 1 leaves the reference cap alone.
-		{"scale-one-is-base-cap", 600, 600, 1, "", true, "tokens"},
+		{"silent-below-cap", 42, 600, "", false, ""},
+		{"silent-one-below-cap", 599, 600, "", false, ""},
+		// No cap the request stated: nothing to hit.
+		{"silent-uncapped", 900, 0, "", false, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			entry := &llmlog.Entry{Pipeline: "dream-eval"}
-			resp := &llm.ChatResponse{EvalCount: tt.evalCount, FinishReason: tt.finish}
-			got := capHit(entry, resp, llm.Options{NumPredict: tt.numPredict, NumPredictScale: tt.scale})
+			got := capHit(entry, &llm.ChatResponse{EvalCount: tt.evalCount, OutputCap: tt.sentCap, FinishReason: tt.finish})
 			if got != tt.want {
 				t.Fatalf("capHit = %v, want %v", got, tt.want)
 			}
@@ -605,65 +604,11 @@ func TestCapHit(t *testing.T) {
 // TestCapHit_NilInputs pins the guards: a nil entry or a nil response (the
 // LLM-error path, where resp is nil) must never be a cap hit and never panic.
 func TestCapHit_NilInputs(t *testing.T) {
-	if capHit(nil, &llm.ChatResponse{EvalCount: 600, FinishReason: "length"}, llm.Options{NumPredict: 600}) {
+	if capHit(nil, &llm.ChatResponse{EvalCount: 600, OutputCap: 600, FinishReason: "length"}) {
 		t.Error("nil entry must not report a cap hit")
 	}
-	if capHit(&llmlog.Entry{Pipeline: "dream-eval"}, nil, llm.Options{NumPredict: 600}) {
+	if capHit(&llmlog.Entry{Pipeline: "dream-eval"}, nil) {
 		t.Error("nil response must not report a cap hit")
-	}
-}
-
-// TestEffectiveCap pins the reference cap the token heuristic compares
-// against: the base cap times a scale above 1, the base cap otherwise.
-func TestEffectiveCap(t *testing.T) {
-	tests := []struct {
-		name string
-		opts llm.Options
-		want int
-	}{
-		{"unscaled", llm.Options{NumPredict: 600}, 600},
-		{"scale-below-one", llm.Options{NumPredict: 600, NumPredictScale: 0.5}, 600},
-		{"scale-one", llm.Options{NumPredict: 600, NumPredictScale: 1}, 600},
-		{"scale-two", llm.Options{NumPredict: 600, NumPredictScale: 2}, 1200},
-		{"scale-fractional", llm.Options{NumPredict: 600, NumPredictScale: 1.5}, 900},
-		{"uncapped", llm.Options{NumPredictScale: 2}, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := effectiveCap(tt.opts); got != tt.want {
-				t.Errorf("effectiveCap = %d, want %d", got, tt.want)
-			}
-		})
-	}
-}
-
-// TestRowPinsMaxTokens pins the retry-suppression predicate: only a POSITIVE
-// numeric extra_body.max_tokens (both JSONB round-trip shapes) suppresses the
-// retry. Anything else falls through to the retry, which is the conservative
-// branch.
-func TestRowPinsMaxTokens(t *testing.T) {
-	if rowPinsMaxTokens(nil) {
-		t.Error("a nil served backend must not suppress the retry")
-	}
-	tests := []struct {
-		name string
-		body map[string]any
-		want bool
-	}{
-		{"no-extra-body", map[string]any{}, false},
-		{"float-shape", map[string]any{"max_tokens": float64(4096)}, true},
-		{"int-shape", map[string]any{"max_tokens": 4096}, true},
-		{"zero-is-no-pin", map[string]any{"max_tokens": float64(0)}, false},
-		{"negative-is-no-pin", map[string]any{"max_tokens": -1}, false},
-		{"string-is-not-a-cap-we-can-read", map[string]any{"max_tokens": "4096"}, false},
-		{"other-keys-ignored", map[string]any{"provider": map[string]any{"zdr": true}}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := rowPinsMaxTokens(&backends.Backend{ExtraBody: tt.body}); got != tt.want {
-				t.Errorf("rowPinsMaxTokens = %v, want %v", got, tt.want)
-			}
-		})
 	}
 }
 
@@ -747,7 +692,7 @@ func TestEvaluateRelationships_LinksParsedRecorded(t *testing.T) {
 			// The same inputs the success path hands capHit must NOT
 			// read as a cap hit — 120 tokens is far under the 600 budget.
 			entry := &llmlog.Entry{Pipeline: "dream-eval"}
-			if capHit(entry, &llm.ChatResponse{EvalCount: 120}, opts) {
+			if capHit(entry, &llm.ChatResponse{EvalCount: 120, OutputCap: opts.NumPredict}) {
 				t.Error("a well-formed answer under the cap must not be flagged cap_hit")
 			}
 		})
