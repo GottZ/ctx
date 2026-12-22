@@ -329,7 +329,7 @@ func TestBackgroundDigestForgetsATenantThatLeft(t *testing.T) {
 	if err := s.cfg.Replace(&next); err != nil {
 		t.Fatalf("replace config: %v", err)
 	}
-	if s.digestHold.configChanged(ctx, s.cfg) {
+	if s.digestHold.release(ctx, s.cfg, time.Now()) {
 		t.Error("a tenant that left still makes a setting change start the digest")
 	}
 	s.backgroundTenantsFn = tenants

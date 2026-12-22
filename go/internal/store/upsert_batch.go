@@ -343,14 +343,13 @@ func prepareBatch(bounds BlockBounds, items []BatchUpsert) (batchPrep, error) {
 }
 
 // batchHold is what the lock pass of a batch learned about one item: the row
-// it holds (rowID, "" for a store item whose identity has no row yet) and
-// whether that row existed (the pre-read's answer), its no-op comparison, the
-// locked target of a supersedes item, the identity the item's block has after
-// the batch, and for an update item the identity its block has on the locked
-// row (from) and the supersedes targets a scope move locked.
+// it holds (rowID, "" for a store item whose identity has no row yet), its
+// no-op comparison, the locked target of a supersedes item, the identity the
+// item's block has after the batch, and for an update item the identity its
+// block has on the locked row (from) and the supersedes targets a scope move
+// locked.
 type batchHold struct {
 	rowID    string
-	hadRow   bool
 	match    IdenticalContent
 	target   supersedesTarget
 	identity batchIdentity
@@ -461,7 +460,7 @@ func lockBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, u *blockUpdat
 		if err != nil {
 			return batchHold{}, err
 		}
-		h = batchHold{rowID: sourceID, hadRow: sourceID != "", target: tgt}
+		h = batchHold{rowID: sourceID, target: tgt}
 	} else {
 		var err error
 		if h, err = lockBatchMatch(ctx, tx, it); err != nil {
@@ -507,10 +506,10 @@ func lockBatchMatch(ctx context.Context, tx pgx.Tx, it BatchUpsert) (batchHold, 
 		return batchHold{}, fmt.Errorf("store: upsert block batch: lock: %w", err)
 	}
 	if !sameContent {
-		return batchHold{rowID: id, hadRow: true}, nil
+		return batchHold{rowID: id}, nil
 	}
 	m.ID = id
-	return batchHold{rowID: id, hadRow: true, match: m}, nil
+	return batchHold{rowID: id, match: m}, nil
 }
 
 // WriteBudget is a key's write budget (query.rate_limit_write: writes per api
@@ -646,7 +645,7 @@ func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes
 		return nil, err
 	}
 	if it.Supersedes == "" {
-		return u.execHeld(ctx, tx, h.hadRow)
+		return u.execHeld(ctx, tx, h.rowID)
 	}
 	tgt, err := rereadSupersedesTarget(ctx, tx, h.target, it.Scope)
 	if err != nil {

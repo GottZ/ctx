@@ -116,7 +116,8 @@ type OverviewMetaState struct {
 // neither coverage nor gap.
 //
 // modularity/resolution come from the newest SUCCESSFUL row (scope as the
-// deterministic tiebreak) — a skip stamp carries neither. The cap reason
+// deterministic tiebreak, by bytes: the map's text must not depend on the
+// locale of the cluster, #525) — a skip stamp carries neither. The cap reason
 // deliberately skips 'advisory-lock': that is CONTENTION (another instance is
 // building this very partition successfully), not a freeze, and must never
 // render a cap line (design/02 §3.1 point 3).
@@ -134,17 +135,17 @@ SELECT (SELECT max(computed_at) FROM live),
        (SELECT COALESCE(sum(node_n), 0)::int FROM live),
        (SELECT COALESCE(sum(candidate_n), 0)::int FROM live),
        COALESCE((SELECT l.modularity FROM live l WHERE l.computed_at IS NOT NULL
-                  ORDER BY l.computed_at DESC, l.scope LIMIT 1), 0)::float8,
+                  ORDER BY l.computed_at DESC, l.scope COLLATE "C" LIMIT 1), 0)::float8,
        COALESCE((SELECT l.resolution FROM live l WHERE l.computed_at IS NOT NULL
-                  ORDER BY l.computed_at DESC, l.scope LIMIT 1), 0)::float8,
+                  ORDER BY l.computed_at DESC, l.scope COLLATE "C" LIMIT 1), 0)::float8,
        COALESCE((SELECT l.skip_reason FROM live l
                   WHERE l.skip_reason IS NOT NULL AND l.skip_reason <> 'advisory-lock'
-                  ORDER BY l.last_attempt_at DESC NULLS LAST, l.skip_reason LIMIT 1), ''),
+                  ORDER BY l.last_attempt_at DESC NULLS LAST, l.skip_reason COLLATE "C" LIMIT 1), ''),
        EXISTS (SELECT 1 FROM live l WHERE l.skip_reason = 'advisory-lock'),
        EXISTS (SELECT 1 FROM live l WHERE l.super_n IS NOT NULL),
        (SELECT COALESCE(sum(super_n), 0)::int FROM live),
        COALESCE((SELECT l.super_resolution FROM live l WHERE l.super_n IS NOT NULL AND l.super_n > 0
-                  ORDER BY l.computed_at DESC NULLS LAST, l.scope LIMIT 1), 0)::float8`
+                  ORDER BY l.computed_at DESC NULLS LAST, l.scope COLLATE "C" LIMIT 1), 0)::float8`
 
 // overviewStaleScopesSQL names the rows overviewMetaSQL excluded — a meta row
 // that reports mass for a partition with no cluster rows left.
@@ -154,7 +155,7 @@ SELECT m.scope
  WHERE m.scope = ANY($1::text[])
    AND (m.cluster_n > 0 OR m.node_n > 0)
    AND NOT EXISTS (SELECT 1 FROM graph_cluster_node n WHERE n.scope = m.scope)
- ORDER BY m.scope`
+ ORDER BY m.scope COLLATE "C"`
 
 // OverviewMeta reads the liveness state of the caller's partitions. Two small
 // queries over one row per scope — O(scope), independent of corpus and cluster

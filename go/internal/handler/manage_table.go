@@ -148,7 +148,7 @@ func gamingModeTier(req manageRequest) adminTier {
 	return tierOpen
 }
 
-// manageActions is the dispatch table: 123 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677), alphabetical, one row each.
+// manageActions is the dispatch table: 125 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677 + the two date pass actions of #451), alphabetical, one row each.
 //
 // The tiers are the pre-table behaviour, action for action — this wave routes
 // differently, it does not re-cut permissions.
@@ -201,6 +201,8 @@ var manageActions = map[string]manageAction{
 	"blocks-audit-status":    {tier: tierServerAdmin, handle: dropAuthReq((*ManageHandler).handleBlocksAuditStatus)},
 	"blocks-classify-start":  {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleBlocksClassifyStart)},
 	"blocks-classify-status": {tier: tierServerAdmin, handle: dropAuthReq((*ManageHandler).handleBlocksClassifyStatus)},
+	"blocks-dates-start":     {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleBlocksDatesStart)},
+	"blocks-dates-status":    {tier: tierServerAdmin, handle: dropAuthReq((*ManageHandler).handleBlocksDatesStatus)},
 	// call-archive-clear (#677): the archive rows of the own tenant or of one
 	// owned scope (a server-admin: any), by the purge's reader rule.
 	"call-archive-clear":     {tier: tierTenantAdmin, handle: (*ManageHandler).handleCallArchiveClear},

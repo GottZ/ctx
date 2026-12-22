@@ -35,6 +35,13 @@ func (c *auditControllerStub) StartCredentialsClassify(dryRun bool, limit int) e
 	return c.err
 }
 
+func (c *auditControllerStub) StartBlockDates(dryRun bool, limit int) error {
+	c.calls, c.family, c.dryRun, c.limit = c.calls+1, "dates", dryRun, limit
+	return c.err
+}
+
+func (c *auditControllerStub) BlockDatesStatus() events.DatesStatus { return events.DatesStatus{} }
+
 func (c *auditControllerStub) SensitivityAuditStatus() events.AuditStatus { return events.AuditStatus{} }
 
 func (c *auditControllerStub) CredentialsClassifyStatus() events.ClassifyStatus {
@@ -127,6 +134,15 @@ func TestBlocksRunStartContract(t *testing.T) {
 			failMsg: "Failed to start classify",
 			errLog:  "ERROR manage: blocks-classify-start failed",
 			infoLog: "INFO manage: credentials classify started",
+		},
+		{
+			name:    "dates",
+			call:    (*ManageHandler).handleBlocksDatesStart,
+			running: events.ErrDatesRunning,
+			busyMsg: "Date pass already running",
+			failMsg: "Failed to start the date pass",
+			errLog:  "ERROR manage: blocks-dates-start failed",
+			infoLog: "INFO manage: date pass started",
 		},
 	}
 

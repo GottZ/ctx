@@ -229,6 +229,17 @@ func (s *Store) SnapshotForTenant(ctx context.Context, tenantScope string) *Conf
 	return cfg
 }
 
+// CurrentForTenant is SnapshotForTenant where that takes no build: the cached
+// generation of tenantScope while nothing overtook it, or the base for a scope
+// that never has one of its own (no overlay, an empty or a reserved scope).
+// current is false, and cfg nil, when the generation would have to be built. A
+// caller that asks often whether a generation it holds is still the one in
+// force asks here first. Same scope rule as SnapshotForTenant.
+func (s *Store) CurrentForTenant(tenantScope string) (cfg *Config, current bool) {
+	cfg, _, current = s.cached(s.p.Load(), tenantScope)
+	return cfg, current
+}
+
 // SnapshotForTenantResolved is SnapshotForTenant that also says where the
 // generation came from. resolved is true when the overlay answered for
 // tenantScope (a cached or a fresh build; the generation can be the base
