@@ -213,10 +213,13 @@ func Run(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, cfg Config
 	// classifyFollowUpTimeout (issue #453).
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), classifyFollowUpTimeout)
 	_, err = store.ClassifyBlockAfterUpsert(cctx, pool, set, block.ID, block.Title, block.Metadata)
-	cancel()
 	if err != nil {
 		slog.Warn("rootmap: classify failed", "error", err, "block_id", block.ID)
 	}
+	if err := store.RefreshMapTemporal(cctx, pool, block); err != nil {
+		slog.Warn("rootmap: date rows failed", "error", err, "block_id", block.ID)
+	}
+	cancel()
 
 	return Result{Written: true, BlockID: block.ID, Title: title,
 		Length: len(rendered.Text), Text: rendered.Text}, nil

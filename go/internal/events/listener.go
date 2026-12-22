@@ -736,6 +736,8 @@ func NewPgxlistenListener(dsn string, reconnectDelay time.Duration, scheduler *S
 	// backlog of every reconnect sweeps it. Always LISTENed: the sink is
 	// installed after Run (SetModelAccessSink) and read per notification.
 	listener.Handle(channelModelAccessWrite, &ModelAccessHandler{scheduler: scheduler})
+	// Issue #691: the verdict passes of every ctxd of the store.
+	listener.Handle(channelVerdictStart, VerdictPassHandler{})
 	// W9: forward ctx_project_write (081) to the SSE domain-event hub. Registered
 	// ONLY when the hub is wired — a nil hub leaves the channel un-LISTENed, so
 	// the 081 notifies are Postgres no-ops (the listener-discard invariant also

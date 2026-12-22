@@ -176,7 +176,7 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 			return batchHold{}, fmt.Errorf("store: upsert block batch: compare update target: %w", err)
 		}
 	}
-	h := batchHold{rowID: rowID, hadRow: true, identity: ident, from: ident}
+	h := batchHold{rowID: rowID, identity: ident, from: ident}
 	if u.data.Scope != nil {
 		h.identity.scope = *u.data.Scope
 	}

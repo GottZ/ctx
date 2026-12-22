@@ -216,6 +216,7 @@ internal/testalloc/testalloc.go	In	# testalloc: Testhelfer der Allokations-Pins 
 internal/testalloc/testalloc.go	profiled	# testalloc: Testhelfer der Allokations-Pins (Frame-gebundene Messung aus dem Speicherprofil statt prozessweitem TotalAlloc, issue #369), 0 Prod by design — wie testdb
 internal/testdb/clienttool.go	RestoreIntoFreshDB	# testdb: integration-getaggter Umzug einer Test-DB durch pg_dump/pg_restore (issues #666, #693), 0 Prod
 internal/testdb/clienttool.go	RunClientTool	# testdb: integration-getaggter Aufruf von pg_dump/pg_restore im Testcontainer (issue #351), 0 Prod
+internal/testdb/collation.go	SetupTestDBLinguistic	# testdb: integration-getaggte Test-DB mit sprachlicher Kollation wie das Produktions-Cluster (issue #525), 0 Prod
 internal/testdb/commithold.go	CommitHold.Release	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	CommitHold.TraceBatchEnd	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	CommitHold.TraceBatchQuery	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
@@ -235,6 +236,7 @@ internal/testdb/keydelete.go	OwnConn	# testdb: integration-getaggte Halter, Wart
 internal/testdb/keydelete.go	ProjectHold.Hold	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
 internal/testdb/keydelete.go	keyDeleteTriggerOrder	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
 internal/testdb/keydelete.go	recreateForeignKeys	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/dates.go	WantBlockDates	# testdb: integration-getaggte Prüfung der Datumsspeicher eines Blocks (issue #451), 0 Prod
 internal/testdb/explain.go	ExplainCustom	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	ExplainGeneric	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	PlanCost.String	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod

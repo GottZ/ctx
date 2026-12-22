@@ -75,6 +75,8 @@ func TestActionTier_Classification(t *testing.T) {
 		{"blocks-audit-status", "", tierServerAdmin},
 		{"blocks-classify-start", "", tierServerAdmin},
 		{"blocks-classify-status", "", tierServerAdmin},
+		{"blocks-dates-start", "", tierServerAdmin},
+		{"blocks-dates-status", "", tierServerAdmin},
 		{"tenant-create", "", tierServerAdmin},
 		// project-provision (I-I): CREATES a tenant → server-admin (E4). Removing
 		// its actionTier entry drops it to the fail-open tierOpen default → this row

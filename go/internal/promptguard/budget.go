@@ -29,7 +29,9 @@ const (
 // pipelineConst half of `budget = min(pipelineConst, tokenBudget(chain))`:
 // a ceiling the pipeline accepts regardless of how large a window the chain
 // happens to offer, so a 262 144-token provider does not silently turn a
-// 15-document judge prompt into a 400-document one.
+// 15-document judge prompt into a 400-document one. (The guard verdict's is
+// the ceiling of its measured form: a long pair, two blocks and never more,
+// goes by the window alone, dream.verdictWholeRows.)
 //
 // Each value holds the pipeline's prose worst case at ALL its caps AS THE
 // PROMPT RENDERS IT: markup, system prompt and question included (#733), and
@@ -78,7 +80,7 @@ const (
 	// prompts without a pass of their own (link decide, recurrence,
 	// keywords) render below it at their input caps (the gates in
 	// internal/dream): a dream row whose window holds dream-eval holds every
-	// dream prompt, the guard verdict's included. The largest ceiling of the
+	// dream prompt, the guard verdict's measured form included. The largest ceiling of the
 	// dream role.
 	BudgetDreamEval = 36000
 	// BudgetGuardVerdict is guard-verdict: two blocks at the verdict's
@@ -86,7 +88,10 @@ const (
 	// lines (titles of 8 links and 3 neighbours each), held at run time by
 	// promptguard.Fit (#733). Prose at the caps with every title at the
 	// 500-rune title cap renders about 28 230 runes, and a cut N is never
-	// archived, so the ceiling holds that case whole. Tags have a cap per tag
+	// archived, so the ceiling holds that case whole. It holds
+	// the measured form of the prompt. A longer N is shown whole beyond it, on
+	// the rows alone whose declared window holds the pair
+	// (dream.verdictWholeRows, #674). Tags have a cap per tag
 	// and none on their number; a block with many long tags can leave a pair
 	// without room (it is recorded as not asked).
 	BudgetGuardVerdict = 30000
