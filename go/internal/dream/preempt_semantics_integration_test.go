@@ -308,7 +308,7 @@ func TestDreamCooldown_TransientPreservesRegularAdvances_DB(t *testing.T) {
 	}
 
 	// Transient path (what a preempted eval takes).
-	if err := dream.SetDreamCooldownMinutes(ctx, pool, ipCooldownID, dream.CooldownTransientMinutes); err != nil {
+	if err := dream.SetDreamCooldownMinutes(ctx, pool, pickedBlock(t, pool, ipCooldownID), dream.CooldownTransientMinutes); err != nil {
 		t.Fatalf("SetDreamCooldownMinutes: %v", err)
 	}
 	var count int
@@ -329,7 +329,7 @@ func TestDreamCooldown_TransientPreservesRegularAdvances_DB(t *testing.T) {
 	// Counter-probe: the regular step-7 path DOES advance the count — the
 	// assertion above is falsifiable.
 	bc := dream.BackoffConfig{Mode: "exp", Factor: 1.6, Grace: 0, MinHours: 1, CapHours: 1080, InertOffset: 2}
-	if err := dream.SetDreamCooldown(ctx, pool, ipCooldownID, false, bc); err != nil {
+	if err := dream.SetDreamCooldown(ctx, pool, pickedBlock(t, pool, ipCooldownID), false, bc); err != nil {
 		t.Fatalf("SetDreamCooldown: %v", err)
 	}
 	if err := pool.QueryRow(ctx,

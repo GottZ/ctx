@@ -1379,6 +1379,14 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     strip the mark already: a title-only UpdateBlock, an UpdateIssueBlock of
 //     the title or body, the push rename; UpdateBlock and UpsertBlock strip it
 //     for a content write, PullUpdateIssueBlock in its metadata expression.
+//   - The dream's cooldown (dream_cooldown_until, issue #452): it is the wait
+//     after a cycle over the old text, or the claim of a worker that dreams it
+//     now. The new text was in no cycle, so it is due at once; what a cycle in
+//     flight still finds is bound to the text it picked (dream.WriteLinks,
+//     dream.SetDreamCooldown). dream_checked_at stays: it is the block's place
+//     in the pick's order, so a block that is rewritten often does not go
+//     ahead of one that has waited longer. dream_eval_count stays as well: the
+//     cooldown after the new text's cycle is that of a block with its history.
 //
 // This is the pgxdb.Execer-parameterized primitive (same pattern as
 // StoreEmbedding): it does NOT own a transaction, so a caller that needs the
@@ -1441,6 +1449,7 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		     embedding_next = NULL, embed_model_next = NULL,
 		     embed_excluded = NOT embed_excluded,
 		     dream_keywords = NULL, dream_keywords_generated_at = NULL,
+		     dream_cooldown_until = NULL,
 		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
 		                     THEN metadata - 'guard_checked_at' - `+GuardVerdictTextKeysSQL+` ELSE metadata END
 		 FROM r
