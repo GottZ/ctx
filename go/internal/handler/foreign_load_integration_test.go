@@ -10,7 +10,7 @@
 // (the foreign_load key never appears) — the "erst rot ohne Detektor" proof
 // of B-06-26. Since W06-8b rounds come from the detector's own ticker, and
 // tick() adds that ticker's one step (kickForeignLoad). The last test (the
-// rollup read) calls into the detector directly.
+// read of ctx's logged calls) calls into the detector directly.
 //
 //	go test -tags=integration -p 1 ./internal/handler/ -run 'Foreign' -count=1 -v
 package handler
@@ -672,78 +672,58 @@ func TestForeignLoadStatusReadStartsNoRound(t *testing.T) {
 	}
 }
 
-// The hourly gate's ctx side against the real rollup (migration 159): rows
-// written into context_llm_log land in context_llm_usage_hourly by trigger,
-// and queryForeignLoadHourly sums duration_n of ONE bucket over the origin's
-// rollup keys — wire calls of every row on the origin (by name, and by raw
-// base_url for a row logged without backend_name), never another backend,
-// never another hour, never a K9 rejection row (no duration). A key longer
-// than the rollup's 100-character cut still matches its cut row.
-func TestForeignLoadHourlyRollupRead(t *testing.T) {
+// The hourly gate's ctx side against the real log: queryCallsByOrigin counts
+// the wire calls of ONE hour per normalized origin of the base_url they went
+// to — whatever row made them and however it spells the origin, a call logged
+// without a backend name included —, never another hour, never a K9 rejection
+// row (no duration) nor a walk no backend answered (no host). A /v1 request
+// the gateway split into sub-blocks is one row and one call per block it sent:
+// the blocks with a result, and on an error row the one that failed.
+func TestForeignLoadCallsByOrigin(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	hour := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
-	longName := strings.Repeat("ä", 120) // 120 characters, cut to 100 by the trigger
-	ins := func(at time.Time, backend, host *string, duration *int) {
+	ins := func(at time.Time, backend, host string, duration *int) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, `INSERT INTO context_llm_log (pipeline, model, host, backend_name, duration_ms, created_at)
-			VALUES ('query-synthesize', 'qwen38-27b', $1, $2, $3, $4)`, host, backend, duration, at); err != nil {
+			VALUES ('query-synthesize', 'qwen38-27b', $1, NULLIF($2, ''), $3, $4)`, host, backend, duration, at); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
 	}
-	s := func(v string) *string { return &v }
 	ms := func(v int) *int { return &v }
-	spark, raw := "spark-chat", "http://spark:30000"
-	for i := 0; i < 7; i++ {
-		ins(hour.Add(time.Duration(i)*time.Minute), s(spark), s(raw), ms(800))
+	for i := range 7 {
+		ins(hour.Add(time.Duration(i)*time.Minute), "spark-chat", "http://spark:30000", ms(800))
 	}
-	ins(hour.Add(30*time.Minute), nil, s(raw), ms(500))         // logged by host only
-	ins(hour.Add(31*time.Minute), s(longName), s(raw), ms(500)) // name past the 100-char cut
-	ins(hour.Add(32*time.Minute), s(spark), s(raw), nil)        // K9 rejection: no wire call
-	ins(hour.Add(33*time.Minute), s("other-gpu"), s("http://other:1"), ms(500))
-	ins(hour.Add(-time.Minute), s(spark), s(raw), ms(500)) // previous hour
-	ins(hour.Add(time.Hour), s(spark), s(raw), ms(500))    // next hour
+	ins(hour, "spark-chat", "http://Spark:30000/", ms(0))
+	ins(hour.Add(time.Hour-time.Microsecond), "", "http://spark:30000/v1", ms(500))
+	ins(hour.Add(32*time.Minute), "spark-chat", "http://spark:30000", nil)      // K9 rejection: no wire call
+	ins(hour.Add(33*time.Minute), "spark-chat", "http://other:1", ms(500))      // the same name elsewhere
+	ins(hour.Add(34*time.Minute), "", "", ms(500))                              // no backend answered
+	ins(hour.Add(-time.Microsecond), "spark-chat", "http://spark:30000", ms(1)) // previous hour
+	ins(hour.Add(time.Hour), "spark-chat", "http://spark:30000", ms(1))         // next hour
 
-	n, err := queryForeignLoadHourly(ctx, pool, hour, []string{spark, raw, longName})
+	for _, r := range []struct{ metadata, err string }{
+		{`{"sub_batches": 4, "sub_batches_done": 4}`, ""},                  // 4 answers
+		{`{"sub_batches": 1, "sub_batches_done": 1}`, ""},                  // 1
+		{`{"sub_batches": 4, "sub_batches_done": 2}`, "bad_request 400"},   // 2 and the refusal
+		{`{"sub_batches": 4, "sub_batches_done": 0}`, "gateway 503"},       // the refusal
+		{`{"sub_batches": 4, "sub_batches_done": "no number"}`, "unknown"}, // the row
+	} {
+		if _, err := pool.Exec(ctx, `INSERT INTO context_llm_log (pipeline, model, host, backend_name, duration_ms, created_at, metadata, error)
+			VALUES ('gateway-embed', 'e', 'http://embed:1', 'spark-embed', 5, $1, $2::jsonb, NULLIF($3, ''))`, hour, r.metadata, r.err); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
+	calls, err := queryCallsByOrigin(ctx, pool, hour)
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
-	if n != 9 {
-		t.Fatalf("ctx requests of hour 10 = %d, want 9 (7 named + 1 host-only + 1 long name)", n)
+	if n := calls["http://embed:1"]; n != 4+1+3+1+1 {
+		t.Errorf("calls of the split requests = %d, want 10", n)
 	}
-	if n, _ := queryForeignLoadHourly(ctx, pool, hour, []string{"nobody"}); n != 0 {
-		t.Fatalf("unknown key read %d, want 0", n)
-	}
-
-	// Plan probe for the report: the read is one bucket over a bucket_start-
-	// led index, not a scan of the rollup.
-	if _, err := pool.Exec(ctx, `ANALYZE context_llm_usage_hourly`); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // read-only plan probe
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := tx.Query(ctx, `EXPLAIN SELECT COALESCE(sum(duration_n), 0)::bigint FROM context_llm_usage_hourly
-		WHERE bucket_start = $1 AND backend_name IN (SELECT left(k, 100) FROM unnest($2::text[]) AS k)`, hour, []string{spark})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan []string
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, line)
-	}
-	rows.Close()
-	t.Logf("plan:\n%s", strings.Join(plan, "\n"))
-	if !strings.Contains(strings.Join(plan, "\n"), "bucket_start = ") {
-		t.Fatalf("plan does not drive the bucket_start equality through an index:\n%s", strings.Join(plan, "\n"))
+	delete(calls, "http://embed:1")
+	if len(calls) != 2 || calls["http://spark:30000"] != 9 || calls["http://other:1"] != 1 {
+		t.Fatalf("calls of hour 10 = %v, want 9 on http://spark:30000 and 1 on http://other:1", calls)
 	}
 }
