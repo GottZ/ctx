@@ -32,6 +32,8 @@ that minute, and a turn runs without the refusal of `pre_llm_call`.
 
 - The unknown `{fields}` of a server's guidance are collected in time that grows with its length (`dsp/prompts`). The
   store's limit of 20 000 characters kept that to a tenth of a second.
+- The note of an apply that runs beside a newer installed version says to go on with `check-profile` until it passes,
+  as the README and the gateway's log line do: a finding can hide another one.
 
 ### Tests
 
@@ -43,7 +45,7 @@ that minute, and a turn runs without the refusal of `pre_llm_call`.
 
 Nothing to change: no key, no default and no finding of the member-profile check is new. As after every update, and
 before the restart, check each member profile with the installed version (`hermes ctx-discord-policy check-profile
-<profile>`) and fix what it finds, then restart the gateway, then apply once.
+<profile>`) and fix what it finds, then check again until it passes. Then restart the gateway, then apply once.
 
 ## 4.2.7
 
