@@ -1,18 +1,15 @@
 //go:build integration
 
-// The title "#<number> <title>" of a pulled issue can be taken in its scope:
-// the pull recognises the block of a deleted project as its own, and takes the
-// next title beside any other block. It never stops there.
+// The title "#<number> <title>" of a pulled issue can be taken in its scope: the
+// pull takes the next one beside it and never stops there.
 //
-//	go test -tags=integration ./internal/forge/ -run 'TestTakenTitle|TestAProjectSetUpAgain|TestTwoInstances' -count=1 -v
+//	go test -tags=integration ./internal/forge/ -run 'TestTakenTitle|TestTwoInstances' -count=1 -v
 package forge
 
 import (
 	"context"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -93,69 +90,28 @@ func TestTakenTitleDoesNotStopThePull(t *testing.T) {
 	if a, b := e.issueBlock(t, 6), e.issueBlock(t, 5); a.Title != "#006 Taken" || a.Content != "six, edited" || b.Title != "#5 Ibis" {
 		t.Errorf("after the next edits: %q %q and %q", a.Title, a.Content, b.Title)
 	}
+
+	// Another number before the forge's title is no title of the issue.
+	if _, _, err := store.UpdateBlock(context.Background(), e.pool, e.id(t), store.UpdateBlockData{Title: str("#9 Ibis")}, []string{e.proj.Scope}); err != nil {
+		t.Fatal(err)
+	}
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "b, edited" })
+	e.pullOn(t, e.pool)
+	if got := e.issueBlock(t, 5); got.Title != "#5 Ibis" || got.Content != "b, edited" {
+		t.Errorf("after a write of another number: %q %q", got.Title, got.Content)
+	}
 }
 
-// Nor is an issue block under the title taken for the issue's own when it is a
-// local one that was renamed, or another project's.
-func TestTakenTitleOfAnotherIssue(t *testing.T) {
+// The blocks of a deleted project stay, and with them the titles of its issues:
+// a project over the same scope is pulled beside them.
+func TestTakenTitleOfADeletedProject(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	ctx := context.Background()
-	e := i491Setup(t, "tto", "", fakeIssue{Title: "Crane", Body: "b"})
-	other, _, err := store.CreateProject(ctx, e.pool, store.CreateProjectParams{TenantID: e.proj.TenantID, ScopeName: "tto:other", Identity: "github:a/tto-other"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	five := e.id(t)
-	if _, err := e.pool.Exec(ctx, `UPDATE context_project_sync_map SET project_id = $2::uuid WHERE block_id = $1::uuid`, five, other.ID); err != nil {
-		t.Fatal(err)
-	}
-	var six *store.Block
-	if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) (err error) {
-		six, err = store.InsertIssueBlock(ctx, tx, store.IssueFields{Scope: e.proj.Scope, Title: "local", Content: "a local issue"}, []string{e.proj.Scope})
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.UpdateBlock(ctx, e.pool, six.ID, store.UpdateBlockData{Title: str("#6 Heron")}, []string{e.proj.Scope}); err != nil {
-		t.Fatal(err)
-	}
-	e.gh.addIssue(fakeIssue{Number: 6, Updated: e.gh.issue(t, 5).Updated, Title: "Heron", Body: "six"})
-	if r := e.pullOn(t, e.pool); r.Applied != 2 || len(r.refused) != 0 {
-		t.Fatalf("the pull: %+v, want both issues made", r)
-	}
-	if a, b := e.issueBlock(t, 5), e.issueBlock(t, 6); a.ID == five || b.ID == six.ID || a.Title != "#05 Crane" || b.Title != "#06 Heron" {
-		t.Errorf("issue #5 is %q in block %s, #6 %q in %s", a.Title, a.ID, b.Title, b.ID)
-	}
-}
-
-// A project deleted and set up again in its scope finds the blocks of its
-// first pull and goes on with them: one block per issue and comment, in sync
-// where both sides agree, flagged where they do not.
-func TestAProjectSetUpAgainGoesOnWithItsBlocks(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test")
-	}
-	ctx := context.Background()
-	e := i491Setup(t, "psa", "", fakeIssue{Title: "Crane", Body: "b"})
-	at := e.gh.issue(t, 5).Updated
-	e.gh.addIssue(fakeIssue{Number: 6, Updated: at, Title: "Heron", Body: longBody})
-	e.gh.addIssue(fakeIssue{Number: 7, Updated: at, Title: "Ibis", Body: "seven"})
+	e := i491Setup(t, "tdp", "", fakeIssue{Title: "Crane", Body: "b"})
 	e.gh.addComment(77, 5, "a comment")
-	e.gh.addComment(78, 6, longBody)
 	e.i509MustRun(t)
-	type entity struct {
-		kind string
-		n    int64
-	}
-	ids := map[entity]string{{"issue", 5}: "", {"issue", 6}: "", {"issue", 7}: "", {"comment", 77}: "", {"comment", 78}: ""}
-	for k := range ids {
-		ids[k], _, _ = e.i474mBlock(t, k.kind, k.n)
-	}
-	e.other(t, "#8 Later")
-	e.i474mEditIssue(t, 7, "a local text nobody pushed")
-
 	if ok, err := store.DeleteProject(ctx, e.pool, e.proj.ID); err != nil || !ok {
 		t.Fatalf("delete the project: %v %v", ok, err)
 	}
@@ -163,54 +119,8 @@ func TestAProjectSetUpAgainGoesOnWithItsBlocks(t *testing.T) {
 		e.proj.TenantID, e.proj.Scope).Scan(&e.proj.ID); err != nil {
 		t.Fatal(err)
 	}
-	e.gh.addIssue(fakeIssue{Number: 8, Updated: at.Add(time.Hour), Title: "Later", Body: "eight"})
-	st := e.i509MustRun(t)
-	if st.Applied != 1 || st.Conflicts != 1 {
-		t.Errorf("the first sync of the new project: %+v, want the one new issue and the one flag", st)
-	}
-	for k, want := range ids {
-		if id, flagged, _ := e.i474mBlock(t, k.kind, k.n); id != want || flagged != (k == entity{"issue", 7}) {
-			t.Errorf("%s %d: block %s, flagged %v, want its block %s", k.kind, k.n, id, flagged, want)
-		}
-	}
-	if b := e.issueBlock(t, 7); b.Content != "a local text nobody pushed" {
-		t.Errorf("the unpushed text became %q", b.Content)
-	}
-	if b := e.issueBlock(t, 8); b.Title != "#08 Later" {
-		t.Errorf("the new issue is %q", b.Title)
-	}
-	if i, c := e.count(t, "issue"), e.count(t, "comment"); i != 4 || c != 2 {
-		t.Errorf("%d issues and %d comments, want 4 and 2", i, c)
-	}
-	if st := e.i509MustRun(t); st.Applied+st.Conflicts != 0 {
-		t.Errorf("the next sync: %+v, want nothing", st)
-	}
-}
-
-// A block mapped again is not pushed before the pull has decided over it, as
-// after a process that ended between the two.
-func TestAProjectSetUpAgainPushesNothingBeforeThePull(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test")
-	}
-	ctx := context.Background()
-	e := i491Setup(t, "psp", "", fakeIssue{Title: "Crane", Body: "b"})
-	id := e.id(t)
-	if _, err := e.pool.Exec(ctx, `DELETE FROM context_project_sync_map WHERE block_id = $1::uuid`, id); err != nil {
-		t.Fatal(err)
-	}
-	if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
-		_, err := store.MapLeftBlock(ctx, tx, store.SyncMap{ProjectID: e.proj.ID, EntityKind: entityKindIssue, ForgeID: 5}, id)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e.edit(t, store.IssueUpdate{Content: str("a local text")})
-	if r := e.pushOn(t, e.pool); r.Pushed != 0 || e.gh.issue(t, 5).Body != "b" {
-		t.Errorf("the push before the pull: %+v, the forge holds %q", r, e.gh.issue(t, 5).Body)
-	}
-	if r := e.pullOn(t, e.pool); r.Conflicts != 1 {
-		t.Errorf("the pull: %+v, want the flag", r)
+	if st := e.i509MustRun(t); st.Applied != 2 || e.issueBlock(t, 5).Title != "#05 Crane" {
+		t.Errorf("the first sync: %+v, #5 is %q", st, e.issueBlock(t, 5).Title)
 	}
 }
 

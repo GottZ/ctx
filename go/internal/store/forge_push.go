@@ -581,7 +581,8 @@ const (
 	// instance whose wire write of the entity may be on its way now.
 	PushSkipInFlight PushSkip = "in flight"
 	// PushSkipOvertaken: the mapping's base moved since the push listed the
-	// entity — another instance wrote it since, or a pull moved it.
+	// entity — another instance wrote it since, or a pull moved it or found its
+	// body to be cut.
 	PushSkipOvertaken PushSkip = "overtaken"
 	// PushSkipFlagged: the mapping was flagged since the listing (a pull saw
 	// both sides move).
@@ -611,7 +612,8 @@ const (
 // on the block id — without waiting, and answers why the section may not
 // write (skip, "" when it may): the lock was held by another session, or the
 // mapping row is no longer the candidate the push's listing read — at
-// listedBase, the base the listing saw, and not conflict-flagged (issue
+// listedBase, the base the listing saw, its body cut only where the listing
+// knew it (listedCut: no hash carries it), and not conflict-flagged (issue
 // #491). locked reports that this call holds the lock now; the caller gives
 // it back with UnlockPushEntity on the same connection, whatever skip says.
 //
@@ -637,7 +639,7 @@ const (
 // another one's wire call, however long that one hangs. err with locked =
 // false means the lock statement's outcome is unknown; the caller closes the
 // connection, so a lock it may hold ends with the session.
-func TryLockPushEntity(ctx context.Context, conn *pgxpool.Conn, blockID, listedBase string) (locked bool, skip PushSkip, err error) {
+func TryLockPushEntity(ctx context.Context, conn *pgxpool.Conn, blockID, listedBase string, listedCut bool) (locked bool, skip PushSkip, err error) {
 	if err := conn.QueryRow(ctx, pushLockSQL, blockID).Scan(&locked); err != nil {
 		return false, "", fmt.Errorf("store: push lock: %w", err)
 	}
@@ -645,15 +647,15 @@ func TryLockPushEntity(ctx context.Context, conn *pgxpool.Conn, blockID, listedB
 		return false, PushSkipInFlight, nil
 	}
 	var base string
-	var conflict, gated bool
+	var conflict, gated, cut bool
 	err = conn.QueryRow(ctx,
-		`SELECT base_hash, conflict, synced_at = 'infinity'::timestamptz FROM context_project_sync_map WHERE block_id = $1::uuid`, blockID).Scan(&base, &conflict, &gated)
+		`SELECT base_hash, conflict, COALESCE((metadata->'base_fields'->>'body_cut')::boolean, false), synced_at = 'infinity'::timestamptz FROM context_project_sync_map WHERE block_id = $1::uuid`, blockID).Scan(&base, &conflict, &cut, &gated)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return true, PushSkipGone, nil
 	case err != nil:
 		return true, "", fmt.Errorf("store: push lock: read base: %w", err)
-	case base != listedBase:
+	case base != listedBase || cut && !listedCut:
 		return true, PushSkipOvertaken, nil
 	case conflict:
 		return true, PushSkipFlagged, nil

@@ -34,7 +34,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -227,19 +226,6 @@ func forgeTitle(number int64, n int, title string) string {
 	return fmt.Sprintf("#%0*d %s", len(strconv.FormatInt(number, 10))+n-1, number, title)
 }
 
-// LeftBlockError answers a pull-create whose block is there already: a project
-// was deleted, which leaves its blocks (DeleteProject), and one set up again in
-// its scope pulls the same forge. BlockID is the block, which no mapping names.
-type LeftBlockError struct{ BlockID string }
-
-func (e *LeftBlockError) Error() string {
-	return "store: pull-create: block " + e.BlockID + " was pulled from this entity by a project deleted since"
-}
-
-// notMapped is the condition on b, a row of context_blocks, that no forge
-// entity is mapped to it.
-const notMapped = `NOT EXISTS (SELECT 1 FROM context_project_sync_map m WHERE m.block_id = b.id)`
-
 // PullCreateIssueBlock inserts a forge-pulled issue as a new block (§4.5.2
 // creation case). The title is the authoritative "#<nr> <title>"; type_source is
 // 'manual' so the auto-classifier never re-types it; embedding stays NULL for the
@@ -248,8 +234,7 @@ const notMapped = `NOT EXISTS (SELECT 1 FROM context_project_sync_map m WHERE m.
 //
 // The title can be taken: any write may store a block under category issue. The
 // number is the forge's, so the issue takes the next title beside it
-// (forgeTitle) — unless the block there is this issue's own, which answers
-// *LeftBlockError and writes nothing.
+// (forgeTitle).
 func PullCreateIssueBlock(ctx context.Context, tx pgx.Tx, scope string, c ForgeIssueContent) (*Block, error) {
 	var status any
 	if c.WorkflowStatus != "" {
@@ -270,45 +255,7 @@ func PullCreateIssueBlock(ctx context.Context, tx pgx.Tx, scope string, c ForgeI
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("store: pull-create issue: %w", err)
 		}
-		var left string
-		err = tx.QueryRow(ctx, `
-			SELECT b.id::text FROM context_blocks b
-			 WHERE b.category = $1 AND b.title = $2 AND b.scope = $3 AND NOT b.is_archived
-			   AND b.type_name = '`+IssueTypeName+`' AND b.metadata->'forge'->'number' = to_jsonb($4::bigint) AND `+notMapped,
-			IssueTypeName, title, scope, c.Number).Scan(&left)
-		if err == nil {
-			return nil, &LeftBlockError{BlockID: left}
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("store: pull-create issue: %w", err)
-		}
 	}
-}
-
-// LeftComments are the comments under parents a deleted project's pull left
-// (LeftBlockError), of those the forge names ids: block by forge id. A
-// comment's title carries no forge id, so nothing but this look tells them, and
-// the pull asks it once for a page.
-func LeftComments(ctx context.Context, q pgxdb.Querier, parents []string, ids []int64) (map[int64]string, error) {
-	rows, err := q.Query(ctx, `
-		SELECT (b.metadata->'`+forgeCommentIDKey+`')::bigint, b.id::text FROM context_blocks b
-		 WHERE b.parent_id = ANY($1::uuid[]) AND b.type_name = '`+CommentTypeName+`' AND NOT b.is_archived
-		   AND b.metadata->'`+forgeCommentIDKey+`' = ANY(ARRAY(SELECT to_jsonb(i) FROM unnest($2::bigint[]) AS i)) AND `+notMapped+`
-		 ORDER BY b.created_at DESC`, parents, ids)
-	if err != nil {
-		return nil, fmt.Errorf("store: left comments: %w", err)
-	}
-	defer rows.Close()
-	out := map[int64]string{}
-	for rows.Next() {
-		var id int64
-		var block string
-		if err := rows.Scan(&id, &block); err != nil {
-			return nil, fmt.Errorf("store: left comments: %w", err)
-		}
-		out[id] = block
-	}
-	return out, rows.Err()
 }
 
 // LockPulledBlock reads an issue or comment block of scopes inside the pull's

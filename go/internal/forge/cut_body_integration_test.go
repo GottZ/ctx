@@ -302,9 +302,9 @@ func TestCutBodyKeepsTheHashOfTheReleaseBefore(t *testing.T) {
 	})
 }
 
-// Bases an earlier release wrote are not known where a project was set up again:
-// the texts decide, not the notes on the blocks.
-func TestCutBodyOfAnEarlierReleaseIsTakenOver(t *testing.T) {
+// Over an unknown base the texts decide whether both sides agree, not the note
+// on the block, which an earlier release left out.
+func TestCutBodyOverAnUnknownBaseIsNoted(t *testing.T) {
 	eachCutEntity(t, "cbt", longBody, func(t *testing.T, e cutEntity) {
 		e.dropNote(t)
 		b, _ := e.block(t)
@@ -410,6 +410,60 @@ func TestCutBodyNoteGoesWhereBothSidesMeet(t *testing.T) {
 		e.write(t, store.UpdateBlockData{Content: str("a local text")})
 		if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.onForge(t) != "a local text" {
 			t.Errorf("the push: %+v, the forge holds %q", r, e.onForge(t))
+		}
+	})
+}
+
+// A pull can find a body to be cut after a push has listed the entity: the push
+// leaves it to the next run, which knows.
+func TestCutBodyFoundAfterThePushListedIt(t *testing.T) {
+	full := longBody[:store.MaxForgeBodyBytes]
+	for _, kind := range []string{entityKindIssue, entityKindComment} {
+		t.Run(kind, func(t *testing.T) {
+			if testing.Short() {
+				t.Skip("integration test")
+			}
+			e := cutEntity{i491Env: i491Setup(t, "cbl"+kind[:1], "", fakeIssue{Title: "Crane", Body: "b"}), kind: kind, n: 6}
+			e.gh.addIssue(fakeIssue{Number: 6, Updated: e.gh.issue(t, 5).Updated, Title: "Heron", Body: full})
+			e.gh.addComment(900, 5, "c")
+			e.gh.addComment(901, 5, full)
+			e.pullAll(t)
+			found := func() {
+				e.remoteEdit(t, longBody)
+				e.pullAll(t)
+			}
+			if kind == entityKindComment {
+				e.n = 901
+				e.i474mEditComment(t, 900, "a local text")
+				e.gh.commentSeam(found)
+			} else {
+				e.edit(t, store.IssueUpdate{Content: str("a local text")})
+				e.gh.seam(nil, found)
+			}
+			e.write(t, store.UpdateBlockData{Content: str("a local text")})
+			if r := e.pushOn(t, e.pool); r.Pushed != 1 || r.Skipped != 1 || e.onForge(t) != longBody {
+				t.Errorf("the push: %+v, the forge holds %d bytes, want its own %d", r, len(e.onForge(t)), len(longBody))
+			}
+			e.wantNotSent(t, longBody)
+		})
+	}
+}
+
+// A fetch older than what the mapping records is counted once, also where it
+// shows the body of the base to be cut.
+func TestCutBodyOfAnOlderFetchIsCounted(t *testing.T) {
+	eachCutEntity(t, "cbs", longBody, func(t *testing.T, e cutEntity) {
+		if e.kind == entityKindComment {
+			t.Skip("a comment is its body alone: an older fetch of the same one is the same version")
+		}
+		e.fromBefore(t)
+		if _, err := e.pool.Exec(context.Background(), `UPDATE context_project_sync_map SET conflict = true, conflict_at = now() WHERE forge_id = 5`); err != nil {
+			t.Fatal(err)
+		}
+		e.edit(t, store.IssueUpdate{Title: str("Heron")})
+		r, err := e.applier(e.pool).ApplyIssues(context.Background(), e.proj, []IssueRemote{{Number: 5, Title: "Before", Body: longBody, State: "open", UpdatedAt: e.gh.issue(t, 5).Updated.Add(-time.Hour)}})
+		if err != nil || r.Skipped != 1 {
+			t.Errorf("the older fetch: %+v %v, want it counted", r, err)
 		}
 	})
 }
