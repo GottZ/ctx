@@ -83,6 +83,26 @@ def test_the_readme_says_main_does_not_block_where_the_workflow_lets_it_pass():
     assert "does not block" in row and "daily run" in row, row
 
 
+def test_the_contract_job_counts_findings_as_the_daily_run_does():
+    """#765: a contract test that skipped on every current Hermes passed the pull request of 4.2.5 and was reported as
+    a security finding every night after it. The contract job runs the daily run's own count over its results
+    (``ci/compat_report.py``: a skipped contract test is a finding), on every ref but the oldest supported release,
+    which the daily run does not test."""
+    job = _workflow()["jobs"]["contract"]
+    oldest = "v" + _manifest()["requires_hermes"].removeprefix(">=")
+    refs = job["strategy"]["matrix"]["ref"]
+    assert oldest in refs and len(refs) > 1, refs
+    tests = next(step for step in job["steps"] if step.get("name") == "Contract tests")
+    out = tests["env"]["CONTRACT_OUT"].removeprefix("${{ github.workspace }}/")
+    assert '--junitxml="$CONTRACT_OUT/compat-$HERMES_REF/junit.xml"' in tests["run"]
+    count = next(step for step in job["steps"] if "ci/compat_report.py" in step.get("run", ""))
+    assert count["if"] == f"${{{{ matrix.ref != '{oldest}' }}}}", count["if"]
+    assert "continue-on-error" not in count and count["env"]["HERMES_REF"] == "${{ matrix.ref }}"
+    assert f'summarize "$GITHUB_WORKSPACE/{out}" --expect "$HERMES_REF"' in count["run"]
+    assert "verdict " in count["run"].split("summarize ", 1)[1]
+    assert job["steps"].index(tests) < job["steps"].index(count)
+
+
 def test_platforms_without_a_test_run_are_named_in_the_readme():
     """The manifest lists macOS and Windows; every job of the plugin's workflows runs on Linux."""
     repo = _repo()

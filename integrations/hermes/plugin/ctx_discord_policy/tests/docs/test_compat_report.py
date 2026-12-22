@@ -334,3 +334,17 @@ def test_an_unclassified_hermes_key_is_a_security_finding(report, tmp_path):
                                        "failed")])
     rep = report.summarize(tmp_path, ["main"])
     assert [(f["category"], f["ref"]) for f in rep["findings"]] == [("security", "main")]
+
+
+def test_a_skipped_test_of_the_protection_turns_the_run_red_and_a_passed_one_does_not(report, tmp_path, capsys):
+    """The count the contract job of a pull request shares with the daily run (#765): one ref, its results under
+    ``compat-<ref>/junit.xml``. A skip is a finding whatever its reason says."""
+    name = "test_red_a_credential_hermes_takes_from_a_members_env_is_a_finding_however_it_reads_the_file"
+    for state, code in (("skipped", 1), ("failed", 1), ("passed", 0)):
+        _junit(tmp_path / "compat-v1.0.8", [("tests.contract.test_reader_parity", name, state)])
+        out = tmp_path / "report.json"
+        assert report.main(["summarize", str(tmp_path), "--expect", "v1.0.8", "--out", str(out)]) == 0
+        capsys.readouterr()
+        assert report.main(["verdict", str(out)]) == code, state
+        assert (f"::error::security v1.0.8: `tests.contract.test_reader_parity::{name} {state}" in capsys.readouterr().out) \
+            is bool(code), state
