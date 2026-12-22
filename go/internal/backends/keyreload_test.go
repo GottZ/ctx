@@ -433,30 +433,42 @@ func TestAWritesReloadWithoutAnAnswerEndsThePause(t *testing.T) {
 	}
 }
 
-// A key reload that fails books nothing where another reload published
-// meanwhile: that one looked for the keys, and what it could not find is not
-// a reload in vain of this one.
-func TestAFailedKeyReloadBooksNoRowsOfAnother(t *testing.T) {
-	p, q, s := keyPool(t, []string{"cloud", "later"}, "cloud")
-	q.hold = func(ctx context.Context) error {
-		q.hold = nil
+// A key reload that waits behind another one: what the other publishes is not
+// in its books when it never gets the slot, for it looked for no key; when it
+// gets the slot and its read fails, the rows as they stand then are.
+func TestAKeyReloadThatWaitedBooksWhatItRead(t *testing.T) {
+	for _, gotTheSlot := range []bool{false, true} {
+		p, q, s := keyPool(t, []string{"cloud", "later"}, "cloud")
+		q.hold = func(context.Context) error { return errors.New("the database refuses") }
+		p.reloadSlot <- struct{}{} // the other reload runs
+		bound := 20 * time.Millisecond
+		if gotTheSlot {
+			bound = time.Minute
+		}
+		done := make(chan struct{})
+		go func() { p.runKeyReload("cloud", "cloud", bound); close(done) }()
+		if gotTheSlot {
+			time.Sleep(20 * time.Millisecond) // it waits at the slot by now
+		} else {
+			<-done
+		}
 		s.set("later", true)
 		snap := *p.snap.Load()
 		snap.backends = slices.Clone(snap.backends)
 		snap.backends[1].APIKey = ""
-		p.publish(&snap, false)
-		return errors.New("the database refuses")
-	}
-	p.runKeyReload("cloud", "cloud", time.Minute)
-	n := q.reads.Load()
-	for _, b := range chainOf(t, p) {
-		if b.Name == "later" {
-			refuse(p, &b)
+		p.publish(&snap, false) // the other reload lost the key of later
+		<-p.reloadSlot
+		<-done
+		n := q.reads.Load()
+		for _, b := range chainOf(t, p) {
+			if b.Name == "later" {
+				refuse(p, &b)
+			}
 		}
-	}
-	keyReloadsDone(t, p)
-	if got := q.reads.Load() - n; got != 1 {
-		t.Errorf("%d reloads for the first refusal of the row the other reload lost, want 1", got)
+		keyReloadsDone(t, p)
+		if got, want := q.reads.Load()-n, map[bool]int64{false: 1, true: 0}[gotTheSlot]; got != want {
+			t.Errorf("the key reload got the slot %t: %d reloads for the first refusal after it, want %d", gotTheSlot, got, want)
+		}
 	}
 }
 

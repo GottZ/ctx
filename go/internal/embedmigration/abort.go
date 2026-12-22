@@ -17,9 +17,10 @@ import (
 
 // UncheckedVectors is what ClearUncheckedVectors found and cleared.
 type UncheckedVectors struct {
-	// Found is the number of vectors to clear at the first look, Left what is
-	// still to clear at the end: counted again after the last slice, Found
-	// without the cleared ones where an error ended the run.
+	// Found is the number of vectors to clear at the first look, more where
+	// others came in behind it. Left is what is still to clear at the end:
+	// counted again after the last slice, Found without the cleared ones where
+	// an error ended the run.
 	Found, Left int64
 	// Cleared is the number of vectors cleared per model label.
 	Cleared map[string]int64
@@ -93,6 +94,8 @@ func ClearUncheckedVectors(ctx context.Context, db CreateDB, id string, batch in
 			break
 		}
 		last = ids[len(ids)-1]
+		u.Found = max(u.Found, u.Total()+int64(len(ids)))
+		u.Left = u.Found - u.Total()
 		ok, err := clearSlice(ctx, db, id, f.labels, ids, &u)
 		if err != nil {
 			return u, err

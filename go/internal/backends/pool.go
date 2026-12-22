@@ -239,13 +239,22 @@ func (p *Pool) Reload(ctx context.Context) error { return p.reload(ctx, false) }
 // row when that row's lookup fails in passing at this moment. A reload after
 // a write leaves such a row without its key, as before: the write may be the
 // one that revoked it, and the row's next refusal looks again.
-func (p *Pool) reload(ctx context.Context, forKey bool) error {
+func (p *Pool) reload(ctx context.Context, forKey bool) (err error) {
 	select {
 	case p.reloadSlot <- struct{}{}:
 	case <-ctx.Done():
 		return fmt.Errorf("backends: reload: waiting for the reload before it: %w", ctx.Err())
 	}
-	defer func() { <-p.reloadSlot }()
+	defer func() {
+		if err != nil && forKey {
+			// Nothing published. Booked while the slot is held: the rows are
+			// the ones this reload read beside, no other's.
+			p.healthM.Lock()
+			p.bookMissingKeys(p.snap.Load().backends)
+			p.healthM.Unlock()
+		}
+		<-p.reloadSlot
+	}()
 	var before map[string]*Backend
 	if forKey {
 		cur := p.snap.Load().backends
@@ -292,7 +301,6 @@ func (p *Pool) reload(ctx context.Context, forKey bool) error {
 		embedProfiles, err = loadEmbedProfiles(ctx, q)
 		return err
 	}
-	var err error
 	if b, ok := p.q.(pgxdb.Beginner); ok {
 		err = pgxdb.WriteOpts(ctx, b, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 			pgxdb.Stages{Begin: "backends: load: begin", Commit: "backends: load: commit"},

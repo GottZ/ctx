@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/sealbox"
 )
 
 // equivTestPool seeds a snapshot with ONE local reference embed backend.
@@ -45,6 +47,8 @@ func stubEquivProbe(t *testing.T, base, cand []float32) {
 func equivRequest(t *testing.T, bp *backends.Pool, body map[string]any) map[string]any {
 	t.Helper()
 	h := NewManageHandler(nil, nil, nil, bp, nil, nil, nil, nil)
+	// No master key, whatever the environment has: there is no database.
+	h.openBox = func() (*sealbox.Box, error) { return nil, errors.New("no sealbox in this test") }
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close) // its goroutine logs, into whatever a later test captures
 	h.SetAdmitter(d)

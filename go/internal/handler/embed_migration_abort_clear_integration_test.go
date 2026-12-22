@@ -264,6 +264,28 @@ func TestAbortClearGoesOnWhereItStopped(t *testing.T) {
 	}
 }
 
+// Vectors that come in behind the look are counted with it: what is left is
+// never less than what the run had before it when it failed.
+func TestAbortClearCountsWhatCameInBehindTheLook(t *testing.T) {
+	s := newAbortStore(t)
+	first, second, third := s.left("shared", abortOther), s.block("shared"), s.block("shared")
+	// The clearing of the first one brings two more, and that of the last fails.
+	s.exec(`CREATE FUNCTION behind_the_look() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+		IF OLD.id = '` + third + `' THEN RAISE EXCEPTION 'the last one fails'; END IF;
+		UPDATE context_blocks SET embedding = OLD.embedding, embed_model = OLD.embed_model WHERE id IN ('` + second + `', '` + third + `');
+		RETURN NEW; END $$`)
+	s.exec(`CREATE TRIGGER behind_the_look BEFORE UPDATE ON context_blocks FOR EACH ROW
+		WHEN (OLD.embedding IS NOT NULL AND NEW.embedding IS NULL AND OLD.id <> '` + second + `') EXECUTE FUNCTION behind_the_look()`)
+	s.exec(`UPDATE context_embed_migrations SET status = 'aborted', finished_at = now(), abort_reason = 'test'`)
+	u, err := embedmigration.ClearUncheckedVectors(context.Background(), s.pool, s.id, 1)
+	if err == nil || s.label(first) != "" || s.label(second) != "" || s.label(third) != abortOther {
+		t.Fatalf("fixture: %+v, %v, labels %q %q %q", u, err, s.label(first), s.label(second), s.label(third))
+	}
+	if u.Total() != 2 || u.Found != 3 || u.Left != 1 {
+		t.Errorf("cleared %d of %d, left %d — want 2 of 3 and 1", u.Total(), u.Found, u.Left)
+	}
+}
+
 // A block another write holds is left out: the abort waits for no block while
 // it holds the backend writes. The answer counts it.
 func TestAbortClearPassesOverAHeldBlock(t *testing.T) {

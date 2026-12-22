@@ -96,10 +96,11 @@ func (p *Pool) startKeyReload(b *Backend) {
 
 // runKeyReload is the reload startKeyReload starts. Every row it leaves
 // without its key — also one that was not asked, the reload looked for its key
-// too — is booked (bookMissingKeys) in the step that publishes the snapshot:
-// what another reload publishes after it is not in its books.
+// too — is booked (bookMissingKeys) in the step that publishes the snapshot,
+// and where it fails before it gives the reload slot back: what another reload
+// publishes after it is not in its books. One that never got the slot looked
+// for no key and books none.
 func (p *Pool) runKeyReload(id, name string, bound time.Duration) {
-	started := p.snap.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	err := p.reload(ctx, true)
 	cancel()
@@ -107,11 +108,6 @@ func (p *Pool) runKeyReload(id, name string, bound time.Duration) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	p.keyReloading = false
-	if err != nil && p.snap.Load() == started {
-		// Nothing published. Where another reload did meanwhile, that one
-		// looked for the keys, and its rows are not this one's to book.
-		p.bookMissingKeys(started.backends)
-	}
 	b, ok := p.rowByID(id)
 	window := max(0, time.Until(p.healthOf(id).keyRetryAt)).Round(time.Second)
 	switch {
