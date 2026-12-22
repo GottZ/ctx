@@ -242,3 +242,37 @@ func TestRerankJudgePromptFitsTheLargestWindow(t *testing.T) {
 		t.Errorf("%d of %d documents shown, want some left out", docs, RerankMaxDocs)
 	}
 }
+
+// TestRerankPromptIsBuiltForARowThatCanBeAsked (#745): a large row below the
+// documents' trust, or one that cools down, does not size the judge prompt:
+// the small healthy row gets one it holds.
+func TestRerankPromptIsBuiltForARowThatCanBeAsked(t *testing.T) {
+	const window = 4096
+	for name, mut := range map[string]func(p *backends.Pool, rows []backends.Backend){
+		"below the trust": func(p *backends.Pool, rows []backends.Backend) {
+			rows[0].Trust = backends.TrustPublic
+			p.SeedSnapshotForTest(rows)
+		},
+		"in cooldown": func(p *backends.Pool, rows []backends.Backend) {
+			p.ReportFailure(rows[0].ID, backends.ClassTransport, 0)
+		},
+	} {
+		large, small := newJudgeStub(t), newJudgeStub(t)
+		rows := make([]backends.Backend, 0, 2)
+		for i, j := range []*judgeStub{large, small} {
+			rows = append(rows, backends.Backend{ID: fmt.Sprint("row", i), Name: fmt.Sprint("row", i), Host: j.srv.URL, Protocol: backends.ProtocolOllama,
+				Trust: backends.TrustFull, Enabled: true, Priority: 2 - i, NumCtx: []int{393216, window}[i], Roles: []string{backends.RoleSynthesis},
+				ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}})
+		}
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest(rows)
+		mut(bpool, rows)
+		if _, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPersonal, "q", judgeWorstDocs(judgeKinds["prose"], 1), "", 0, rerankTestAdmission(t)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if large.runs != 0 || small.docs == 0 || small.runs > promptguard.RuneBudget(window) {
+			t.Errorf("%s: large row %d runes, small row %d runes with %d documents; want the small one alone, within %d",
+				name, large.runs, small.runs, small.docs, promptguard.RuneBudget(window))
+		}
+	}
+}

@@ -387,9 +387,16 @@ var errEmptyCutAnswer = errors.New("empty answer cut at the output cap")
 // is cut to MaxContentLen, so the source part stays near 10 000 runes and the
 // first candidate fits beside it. Dream rows none of whose windows holds that
 // part can get a block here (#745).
-// RunDreamCycle books it like a second cap hit (evalEndsInert), not as a
+// RunDreamCycle books it like a second cap hit (evalEndsInert), unless the
+// windows are the reason (ErrEvalNoWindow), not as a
 // transient failure: the same prompt has no more room five minutes later.
 var ErrEvalNoRoom = errors.New("dream: the eval prompt does not fit its budget")
+
+// ErrEvalNoWindow is ErrEvalNoRoom where the windows of the dream rows are the
+// bound and not the block: the pipeline's ceiling holds the source block and a
+// candidate (#745). RunDreamCycle lets the block wait one base step of the
+// back-off curve without counting an evaluation (bookEvalWithoutAnswer).
+var ErrEvalNoWindow = fmt.Errorf("%w: no window of its rows holds it", ErrEvalNoRoom)
 
 // foldSensitivity is the chain sensitivity of a source-plus-candidates call
 // (max over all, zero folds to credentials) — the same fold buildEvalRequest
@@ -420,11 +427,17 @@ func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped, budget i
 	nonce := promptguard.NewNonce()
 	system, user, shown, rep := evalPrompt(nonce, source, candidates, budget)
 	if rep.Err != nil || shown == 0 {
+		noRoom := ErrEvalNoRoom
+		if budget < promptguard.BudgetDreamEval {
+			if _, _, atCeiling, _ := evalPrompt(nonce, source, candidates, promptguard.BudgetDreamEval); atCeiling > 0 {
+				noRoom = ErrEvalNoWindow
+			}
+		}
 		err := fmt.Errorf("%w (%d runes): the source block and %d candidates leave no candidate in the prompt",
-			ErrEvalNoRoom, budget, len(candidates))
+			noRoom, budget, len(candidates))
 		if rep.Err != nil {
 			err = fmt.Errorf("%w (%d runes): the source block alone outgrows it: %w",
-				ErrEvalNoRoom, budget, rep.Err)
+				noRoom, budget, rep.Err)
 		}
 		slog.Warn("dream: eval prompt over its budget, no call",
 			"block_id", source.ID, "candidates", len(candidates), "dropped", rep.Dropped,

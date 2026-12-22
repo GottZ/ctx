@@ -41,12 +41,12 @@ type fn struct {
 	key string // "<dir below the module root>.<Name>" or "<dir>.<Recv>.<Method>"
 	dir string
 	pos string
-	// uses are the names it references: "promptguard.Fit" for a function,
+	// uses are the names it references, with how often: "promptguard.Fit" for a function,
 	// constant or type of another package, the bare name for one of its own
 	// (a method as ".Name"), "Whole:" for a key of a composite literal.
-	uses map[string]bool
+	uses map[string]int
 	// calls are the names it calls, spelled as in uses.
-	calls map[string]bool
+	calls map[string]int
 	refs  []string // the functions of the module it references, resolved
 }
 
@@ -92,7 +92,7 @@ func parseModule(sources map[string][]byte) (*module, error) {
 			}
 			n := into[key]
 			if n == nil {
-				n = &fn{key: key, dir: dir, pos: fset.Position(at).String(), uses: map[string]bool{}, calls: map[string]bool{}}
+				n = &fn{key: key, dir: dir, pos: fset.Position(at).String(), uses: map[string]int{}, calls: map[string]int{}}
 				into[key] = n
 				m.byName[dir+"\x00"+short] = append(m.byName[dir+"\x00"+short], key)
 			}
@@ -178,14 +178,14 @@ func (n *fn) read(node ast.Node, imports map[string]string) {
 		}
 		return "", ""
 	}
-	add := func(set map[string]bool, pkg, spelled string) {
+	add := func(set map[string]int, pkg, spelled string) {
 		switch {
 		case spelled == "":
 		case pkg == "":
-			set[spelled] = true
+			set[spelled]++
 		default:
-			set[pkg+":"+spelled] = true
-			set[path.Base(pkg)+"."+spelled] = true
+			set[pkg+":"+spelled]++
+			set[path.Base(pkg)+"."+spelled]++
 		}
 	}
 	var visit func(ast.Node) bool
@@ -207,19 +207,19 @@ func (n *fn) read(node ast.Node, imports map[string]string) {
 				for _, el := range e.Elts {
 					if kv, ok := el.(*ast.KeyValueExpr); ok {
 						if id, ok := kv.Key.(*ast.Ident); ok {
-							n.uses[typ+"."+id.Name+":"] = true
+							n.uses[typ+"."+id.Name+":"]++
 						}
 					}
 				}
 			}
 		case *ast.KeyValueExpr:
 			if id, ok := e.Key.(*ast.Ident); ok {
-				n.uses[id.Name+":"] = true
+				n.uses[id.Name+":"]++
 				ast.Inspect(e.Value, visit)
 				return false
 			}
 		case *ast.Ident:
-			n.uses[e.Name] = true
+			n.uses[e.Name]++
 		}
 		return true
 	}
@@ -249,7 +249,7 @@ func closure(start *fn, sets ...map[string]*fn) map[string]*fn {
 
 func anyUses(fns map[string]*fn, name string) bool {
 	for _, n := range fns {
-		if n.uses[name] {
+		if n.uses[name] > 0 {
 			return true
 		}
 	}
@@ -258,7 +258,7 @@ func anyUses(fns map[string]*fn, name string) bool {
 
 func anyCalls(fns map[string]*fn, name string) bool {
 	for _, n := range fns {
-		if n.calls[name] {
+		if n.calls[name] > 0 {
 			return true
 		}
 	}
@@ -280,7 +280,7 @@ type censusLists struct {
 	none       map[string]string // no prompt builders
 	wire       []string          // the functions that send a prompt
 	notCallers map[string]string // users of those that are no pipeline's caller
-	uses       map[string]string // functions and what they have to use
+	uses       []censusUse       // functions and what they have to use
 }
 
 // censusPrompts holds the prompt builders of m to the closed lists and
@@ -322,7 +322,7 @@ func censusPrompts(m *module, lists censusLists) []string {
 	var work []string
 	for _, n := range m.prod {
 		for g := range guardFuncs {
-			if n.uses[g] {
+			if n.uses[g] > 0 {
 				via[n.key] = ""
 			}
 		}
@@ -378,7 +378,7 @@ func censusPrompts(m *module, lists censusLists) []string {
 		if b.budget != "" && !anyUses(sent, "promptguard."+b.budget) {
 			bad = append(bad, b.sender+": does not name the budget promptguard."+b.budget)
 		}
-		if caller := m.prod[b.call]; !sender.uses[b.window] && (caller == nil || !caller.uses[b.window]) {
+		if caller := m.prod[b.call]; sender.uses[b.window] == 0 && (caller == nil || caller.uses[b.window] == 0) {
 			bad = append(bad, b.sender+": the budget is not derived from the window of the rows that serve the call ("+b.window+")")
 		}
 		target := b.builder
@@ -426,15 +426,17 @@ func censusCalls(m *module, lists censusLists) []string {
 		}
 		callers[call] = b
 	}
-	calls := map[string]bool{}
+	calls := map[string]int{}
 	for _, n := range m.prod {
 		// The literal of another package is its call: a method on it carries no
-		// package here.
+		// package here. A wire function handed on as a value counts as well.
 		calls[n.key] = n.uses["llm.ChainCall"]
-		for _, r := range n.refs {
-			calls[n.key] = calls[n.key] || wire[r]
+		for name, times := range n.uses {
+			if slices.ContainsFunc(m.resolve(n.dir, name), func(k string) bool { return k != n.key && wire[k] }) {
+				calls[n.key] += times
+			}
 		}
-		if !calls[n.key] {
+		if calls[n.key] == 0 {
 			continue
 		}
 		b, listed := callers[n.key]
@@ -442,23 +444,27 @@ func censusCalls(m *module, lists censusLists) []string {
 			bad = append(bad, fmt.Sprintf("%s: %s makes a model call and is the caller of no listed prompt — list its builder (promptBuilders), "+
 				"or say why it is none (notPromptCallers)", n.pos, n.key))
 		}
-		if listed && (n.uses["ChainCall"] || n.uses["llm.ChainCall"]) && b.pass != passRefuse && !n.uses[windowOfCall] {
+		if listed && calls[n.key] > 1 {
+			bad = append(bad, fmt.Sprintf("%s: %s makes %d model calls and is listed for one prompt — a second prompt needs a function and a line of its own",
+				n.pos, n.key, calls[n.key]))
+		}
+		if listed && n.uses["ChainCall"]+n.uses["llm.ChainCall"] > 0 && b.pass != passRefuse && n.uses[windowOfCall] == 0 {
 			bad = append(bad, n.key+": its ChainCall does not name the window of a row that declares none (WindowFallback)")
 		}
 	}
 	for k := range callers {
-		if m.prod[k] != nil && !calls[k] {
+		if m.prod[k] != nil && calls[k] == 0 {
 			bad = append(bad, k+": listed as the caller of a prompt and makes no model call")
 		}
 	}
 	for k := range lists.notCallers {
-		if !calls[k] {
+		if calls[k] == 0 {
 			bad = append(bad, k+": listed as no caller of a prompt and makes no model call any more — a stale line")
 		}
 	}
-	for k, use := range lists.uses {
-		if n := m.prod[k]; n == nil || !n.uses[use] {
-			bad = append(bad, k+": does not use "+use+" any more, which the lists rely on")
+	for _, u := range lists.uses {
+		if n := m.prod[u.fn]; n == nil || n.uses[u.name] < max(u.times, 1) {
+			bad = append(bad, u.fn+": does not use "+u.name+" any more, which the lists rely on")
 		}
 	}
 	return bad
@@ -544,7 +550,7 @@ func censusVerdict(t *testing.T, edit map[string]string, none map[string]string,
 			budget: "BudgetP", pass: passFit, window: windowRows, tests: append([]string{"p:TestWorstCase"}, tests...)}},
 		wire:       []string{"internal/llm.wire", "internal/llm.ChainCall.Do"},
 		notCallers: map[string]string{"internal/llm.ChainCall.Do": "wire"},
-		uses:       map[string]string{"internal/llm.ChainCall.Do": "HoldingRows"}})
+		uses:       []censusUse{{fn: "internal/llm.ChainCall.Do", name: "HoldingRows"}}})
 }
 
 // TestPromptCensusCatches: each way a prompt can lose its budget, or a list
@@ -595,6 +601,9 @@ func TestPromptCensusCatches(t *testing.T) {
 		{name: "a model call past the guard",
 			edit: map[string]string{"internal/p/raw.go": "package p\nimport \"github.com/GottZ/ctx/internal/llm\"\nfunc Raw(s string) { llm.ChainCall{User: s, WindowFallback: 1}.Do() }\n"},
 			want: "internal/p.Raw makes a model call and is the caller of no listed prompt"},
+		{name: "a second model call beside the listed one",
+			edit: map[string]string{"internal/p/builder.go": strings.Replace(builder, "func Send(s string) {", "func Send(s string) { llm.ChainCall{User: s, WindowFallback: 1}.Do();", 1)},
+			want: "internal/p.Send makes 2 model calls"},
 		{name: "a call without the operator's window",
 			edit: map[string]string{"internal/p/builder.go": strings.Replace(builder, ", WindowFallback: 1", "", 1)},
 			want: "internal/p.Send: its ChainCall does not name the window"},

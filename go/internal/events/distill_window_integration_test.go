@@ -18,11 +18,8 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// distillWindowTicks runs one tick of the distiller over n chunks of 3 000
-// runes, each of a block of its own, on a digest row of each window in turn,
-// and returns the chunks and the calls every tick made. The source hands the
-// batch out until its watermark has moved past it, once per tick.
-func distillWindowTicks(t *testing.T, pool *pgxpool.Pool, n int, windows ...int) (items []distillsource.Item, calls [][]json.RawMessage) {
+// distillWindowItems are n chunks of 3 000 runes, each of a block of its own.
+func distillWindowItems(t *testing.T, pool *pgxpool.Pool, n int) (items []distillsource.Item) {
 	t.Helper()
 	for i, id := range arcEVDistillBlocks(t, pool, n) {
 		items = append(items, distillsource.Item{
@@ -33,6 +30,15 @@ func distillWindowTicks(t *testing.T, pool *pgxpool.Pool, n int, windows ...int)
 			Untrusted:   true,
 		})
 	}
+	return items
+}
+
+// distillWindowTicks runs one tick of the distiller over items on a digest row
+// of each window in turn (picks: the prompt variants it picks), and returns
+// the calls every tick made. The source hands the batch out until its
+// watermark has moved past it, once per tick.
+func distillWindowTicks(t *testing.T, pool *pgxpool.Pool, items []distillsource.Item, picks map[string]string, windows ...int) (calls [][]json.RawMessage) {
+	t.Helper()
 	for _, window := range windows {
 		served := false
 		src := &fakeDistillSource{
@@ -49,9 +55,9 @@ func distillWindowTicks(t *testing.T, pool *pgxpool.Pool, n int, windows ...int)
 		}
 		be := newArcEVBackend(t, func(string, string) string { return `{"insights":[]}` })
 		bpool := backends.NewPool(nil, nil)
-		bpool.SeedSnapshotForTest([]backends.Backend{{ID: "small", Name: "small", Host: be.srv.URL,
-			Protocol: backends.ProtocolOpenAI, Model: "m", Trust: backends.TrustFull, Locality: backends.LocalityLAN,
-			NumCtx: window, Enabled: true, Priority: 1, Roles: []string{backends.RoleDigest}}})
+		row := dvRow("row", be.srv.URL, 1, picks)
+		row.NumCtx = window
+		bpool.SeedSnapshotForTest([]backends.Backend{row})
 		a8Scheduler(pool, a8Config(), src, bpool).distillOnce(context.Background(), dfNoDemand)
 		reqs, _ := be.seen()
 		tick := make([]json.RawMessage, len(reqs))
@@ -60,7 +66,7 @@ func distillWindowTicks(t *testing.T, pool *pgxpool.Pool, n int, windows ...int)
 		}
 		calls = append(calls, tick)
 	}
-	return items, calls
+	return calls
 }
 
 // TestDistillRunWaitsForAWindowThatHoldsAChunk (#745): a digest row whose
@@ -76,7 +82,8 @@ func TestDistillRunWaitsForAWindowThatHoldsAChunk(t *testing.T) {
 		t.Skip("integration test")
 	}
 	pool := testdb.SetupTestDB(t)
-	items, calls := distillWindowTicks(t, pool, 3, 1024, 2048, 393216)
+	items := distillWindowItems(t, pool, 3)
+	calls := distillWindowTicks(t, pool, items, nil, 1024, 2048, 393216)
 	if _, user, _, rep, err := distillBuildPromptWith(items[:1], distillSystemPrompt, distillSizingNonce, promptguard.RuneBudget(2048)); err != nil || !rep.Cut() || user == "" {
 		t.Fatalf("premise: 2 048 tokens hold a part of a chunk (report %+v, err %v)", rep, err)
 	}
@@ -106,6 +113,34 @@ func TestDistillRunWaitsForAWindowThatHoldsAChunk(t *testing.T) {
 	}
 }
 
+// TestDistillRunWaitsForAWindowThatHoldsTheRowsVariant (#745): a row that
+// picks the longer variant of the prompt is held to that one. On a window
+// where the body still shows a chunk whole and the variant does not, nothing
+// is sent and nothing booked. Sent, the chunk went out cut and was booked as
+// processed.
+//
+//	go test -tags=integration -p 1 ./internal/events/ -run TestDistillRunWaitsForAWindowThatHoldsTheRowsVariant -count=1 -v
+func TestDistillRunWaitsForAWindowThatHoldsTheRowsVariant(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	items := distillWindowItems(t, pool, 1)
+	window := 0
+	for w := 2000; w < 6000 && window == 0; w++ {
+		if b := promptguard.RuneBudget(w); !distillCuts(items, distillSystemPrompt, b) && distillCuts(items, distillVariants["source-language"], b) {
+			window = w
+		}
+	}
+	if window == 0 {
+		t.Fatal("premise: no window holds the body's prompt and not the variant's")
+	}
+	calls := distillWindowTicks(t, pool, items, map[string]string{promptDistill.ID: "source-language"}, window, 393216)
+	if len(calls[0]) != 0 || len(calls[1]) != 1 {
+		t.Errorf("%d calls on %d tokens and %d on a large row; want the chunk to wait for the second", len(calls[0]), window, len(calls[1]))
+	}
+}
+
 // TestDistillRunSizesItsCallsToTheWindow (#745): on a digest row of 8 192
 // tokens a batch of five chunks of 3 000 runes goes out in as many calls as
 // it takes to show every chunk whole, each within the window. Base: one call
@@ -118,7 +153,8 @@ func TestDistillRunSizesItsCallsToTheWindow(t *testing.T) {
 	}
 	const window = 8192
 	pool := testdb.SetupTestDB(t)
-	items, calls := distillWindowTicks(t, pool, 5, window)
+	items := distillWindowItems(t, pool, 5)
+	calls := distillWindowTicks(t, pool, items, nil, window)
 	reqs := calls[0]
 	if len(reqs) < 2 {
 		t.Fatalf("%d calls, want the batch split over more than one", len(reqs))

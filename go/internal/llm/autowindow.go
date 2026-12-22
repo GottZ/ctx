@@ -11,8 +11,9 @@
 //     actually offer (max over the discovered endpoints) minus the completion
 //     reserve. It enters promptguard.ChainRuneBudget as a normal window, so
 //     the min() over the chain still holds: a small fixed member next to an
-//     AUTO one keeps sizing the prompt, which is correct — the prompt must
-//     survive every failover leg.
+//     AUTO one keeps sizing the prompt — it must survive every failover leg —
+//     unless it has no room for the question, or for one source beside it
+//     while another member has (forQuestion, #745); then it is left out.
 //  2. CONSTRAIN — after the prompt exists, its measured size decides WHICH
 //     providers may serve it. OpenRouter's routing does not filter on prompt
 //     size (it filters output-side on max_tokens), so ctx does the input side

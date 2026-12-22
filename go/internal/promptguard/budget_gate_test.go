@@ -75,18 +75,42 @@ const (
 	windowRefuse  = string(passRefuse)
 )
 
-// censusUses are the functions a name of the lists above stands for, and the
-// walks every prompt goes through, each with what it has to use for the name
-// to keep its meaning.
-var censusUses = map[string]string{
-	"internal/dream.Router.promptBudget":  windowRows,
-	"internal/events.distillPromptBudget": windowRows,
-	"internal/chat.Engine.fitRow":         ".windowBudget",
-	"internal/llm.ChainCall.Do":           "HoldingRows",
-	"internal/dream.Router.chain":         "llm.HoldingRows",
-	"internal/dream.Router.chatMode":      ".chain",
-	"internal/dream.Router.chatSealed":    ".chain",
+// censusUse is a function and a name it has to use, times times (0: at least
+// once).
+type censusUse struct {
+	fn, name string
+	times    int
 }
+
+// censusUses are the functions a name of the lists above stands for and the
+// walks every prompt goes through, each with what it has to use for the name
+// to keep its meaning; and the functions that hand the operator's window for
+// a row that declares none (pool.external_num_ctx_fallback) to the pipelines:
+// one that stops doing so changes no prompt of a row with a window, and no
+// test of those.
+var censusUses = []censusUse{
+	{fn: "internal/dream.Router.promptBudget", name: windowRows},
+	{fn: "internal/events.distillPromptBudget", name: "distillRows"},
+	{fn: "internal/events.distillRows", name: windowRows},
+	{fn: "internal/chat.Engine.fitRow", name: ".windowBudget"},
+	{fn: "internal/llm.ChainCall.Do", name: "HoldingRows"},
+	{fn: "internal/dream.Router.chain", name: "llm.HoldingRows"},
+	{fn: "internal/dream.Router.chatMode", name: ".chain"},
+	{fn: "internal/dream.Router.chatSealed", name: ".chain"},
+
+	{fn: "internal/events.Scheduler.newRouter", name: fallbackKey},
+	{fn: "internal/events.Scheduler.labelTopicsOnce", name: fallbackKey},
+	{fn: "internal/events.Scheduler.distillTickLocked", name: fallbackKey},
+	{fn: "internal/events.Scheduler.auditTenantScope", name: fallbackKey},
+	{fn: "internal/handler.ChatHandler.HandleStream", name: fallbackKey},
+	{fn: "internal/handler.SynthesizeHandler.windowFallback", name: fallbackKey},
+	{fn: "internal/handler.SynthesizeHandler.dailyRouter", name: ".windowFallback"},
+	// The translation, the temporal parse and the rerank judge.
+	{fn: "internal/handler.QueryHandler.HandleQuery", name: fallbackKey, times: 3},
+}
+
+// fallbackKey is the field of the configuration.
+const fallbackKey = ".ExternalNumCtxFallback"
 
 // promptBuilder is one function that renders foreign text into a prompt.
 type promptBuilder struct {

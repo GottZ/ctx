@@ -2,6 +2,7 @@ package llm
 
 import (
 	"log/slog"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -21,7 +22,9 @@ import (
 //     prompt that was built (HoldingRows: ChainCall.Do, dream.Router).
 //
 // So the row that can show the most decides what a prompt shows, and a small
-// row beside it serves the prompts it holds. A prompt without a part a pass
+// row beside it serves the prompts it holds. A row in cooldown decides only
+// where every row is, or where the pipeline would rather wait for it
+// (PromptRows.AwaitCooled). A prompt without a part a pass
 // may cut (a question that is translated, a block that is audited) needs the
 // second step alone.
 
@@ -42,10 +45,19 @@ type PromptRows struct {
 	// configuration: the window a row counts with that declares none (0: the
 	// ceiling stands beside such a row, promptguard.WindowBudget).
 	WindowFallback int
+	// AwaitCooled counts a row in cooldown like any other. Without it such a
+	// row counts only where every row is in cooldown: the walk asks it last,
+	// and a prompt built for it would keep the healthy smaller row from being
+	// asked at all. With it the prompt keeps the length of the largest row,
+	// and a call that finds that row still failing fails like any other: for
+	// a pipeline whose answer stands for long (the dream's links, the guard's
+	// verdict), a run that comes back beats a decision on less.
+	AwaitCooled bool
 }
 
 // Budget is the rune budget of the call's prompt: the pipeline's ceiling,
-// lowered to what the largest window of the rows holds.
+// lowered to what the largest window of the rows holds (AwaitCooled: which of
+// them count).
 //
 // It reads the pool once, before the prompt is built, and the call resolves
 // its chain again: a reload between the two can take the largest row away.
@@ -55,20 +67,47 @@ func (r PromptRows) Budget(ceiling int) int {
 	if r.Pool == nil {
 		return ceiling
 	}
+	var windows, cooled []int
+	for _, b := range r.rows() {
+		if b.Route.Cooled && !r.AwaitCooled {
+			cooled = append(cooled, b.NumCtx)
+			continue
+		}
+		windows = append(windows, b.NumCtx)
+	}
+	if len(windows) == 0 {
+		windows = cooled
+	}
+	return promptguard.WindowBudget(windows, r.WindowFallback, ceiling)
+}
+
+// Variants are the variants of the prompt id the rows of the call pick, for a
+// pipeline that has to know what every rendering it may send holds.
+func (r PromptRows) Variants(id string) []string {
+	if r.Pool == nil {
+		return nil
+	}
+	var names []string
+	for _, b := range r.rows() {
+		if name := b.ModelFor(r.Role).Prompts[id]; name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// rows are the rows the walk can attempt.
+func (r PromptRows) rows() []backends.Backend {
 	rows := r.Pool.ChainRows(r.Role, r.Required, r.Tenant)
 	// A refusal of the quota is the call's own answer (ChainCall.Do).
 	if gated, err := GateQuota(r.Quota, r.QuotaScope, rows, r.Role, r.Required); err == nil {
 		rows = gated
 	}
-	var windows []int
-	for _, b := range rows {
+	return slices.DeleteFunc(rows, func(b backends.Backend) bool {
 		// A walk passes a row without a model for the role over.
-		if b.ModelFor(r.Role).Model == "" || (r.LocalOnly && b.Locality == backends.LocalityExternal) {
-			continue
-		}
-		windows = append(windows, b.NumCtx)
-	}
-	return promptguard.WindowBudget(windows, r.WindowFallback, ceiling)
+		return b.ModelFor(r.Role).Model == "" || (r.LocalOnly && b.Locality == backends.LocalityExternal)
+	})
 }
 
 // HoldingRows are the rows of a resolved chain whose window holds the prompt

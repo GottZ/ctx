@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -18,10 +19,9 @@ import (
 // tool results the turn itself gathers were in no budget, and neither knew a
 // window. fitWindow holds the messages of one run to what the window of ITS
 // row holds beside the answer and the tool definitions. Per row, not per
-// chain: a turn whose first row holds everything keeps everything, also when
-// a fallback row behind it is small, and the smaller row, asked after a
-// failure or because a tool result raised the session's sensitivity off the
-// larger one, gets what it can hold.
+// chain, and the rows that hold the turn whole are asked first (wholeFirst): a
+// turn is cut only for a row that is asked because no healthy row holds it
+// whole, or after those that do have failed.
 
 // cutMarker ends a tool result fitWindow cut.
 const cutMarker = "… [cut: the rest does not fit this model's context window]"
@@ -50,6 +50,44 @@ func (e *Engine) windowBudget(b *backends.Backend, opts llm.Options, tools []llm
 		}
 	}
 	return max(budget, 1)
+}
+
+// rowKey names a row of a chain.
+type rowKey struct{ id, name string }
+
+func keyOf(b *backends.Backend) rowKey { return rowKey{b.ID, b.Name} }
+
+// wholeFirst moves the rows of chain whose window holds msgs whole before the
+// ones they would be cut for, within the cooldown state the chain is sorted
+// by and otherwise in its order, and returns the first kind. Without it a
+// small row at the head of the chain answers on a part of the conversation
+// while the row behind it holds all of it; before the turn knew a window, the
+// small row's engine refused and the walk went on to that one.
+func (e *Engine) wholeFirst(chain []backends.Backend, msgs []llm.ChatMsg, toolsEnabled, closing bool, budgetLeft int) map[rowKey]bool {
+	runes := 0
+	for _, m := range msgs {
+		runes += messageRunes(m)
+	}
+	whole := make(map[rowKey]bool, len(chain))
+	for i := range chain {
+		b := &chain[i]
+		limit, _ := e.budgetFor(*b, budgetLeft, 0)
+		tools, _, _ := e.toolsFor(b, toolsEnabled, closing)
+		budget := e.windowBudget(b, e.chatOptions(*b, limit), tools)
+		whole[keyOf(b)] = budget == 0 || runes <= budget
+	}
+	place := func(b *backends.Backend) int {
+		n := 0
+		if b.Route.Cooled {
+			n = 2
+		}
+		if !whole[keyOf(b)] {
+			n++
+		}
+		return n
+	}
+	slices.SortStableFunc(chain, func(a, b backends.Backend) int { return place(&a) - place(&b) })
+	return whole
 }
 
 // ownMessage is the index of the turn's own user message in msgs: the last

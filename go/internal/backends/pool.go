@@ -875,11 +875,17 @@ func (p *Pool) eligible(snap *snapshot, now time.Time, role string, required Sen
 // ChainRows are the rows Chain(role, required, tenant) resolves to, for a
 // caller that reads what the call will walk before it builds the prompt: the
 // windows a prompt budget is derived from (llm.PromptRows, #745). In no order
-// and without a RouteMark, so nothing to walk, and without the log line Chain
-// writes for an empty chain: the call that follows resolves the chain itself
-// and reports that.
+// and with the cooldown alone in their RouteMark (Chain walks those rows
+// last), so nothing to walk, and without the log line Chain writes for an
+// empty chain: the call that follows resolves the chain itself and reports
+// that.
 func (p *Pool) ChainRows(role string, required Sensitivity, tenant string) []Backend {
-	rows, _ := p.eligible(p.snap.Load(), time.Now(), role, required, tenant, (*Backend).HasRole)
+	now := time.Now()
+	rows, _ := p.eligible(p.snap.Load(), now, role, required, tenant, (*Backend).HasRole)
+	marks := p.routeMarks(rows, now)
+	for i := range rows {
+		rows[i].Route.Cooled = marks[rows[i].ID].Cooled
+	}
 	return rows
 }
 

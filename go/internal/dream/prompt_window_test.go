@@ -145,6 +145,49 @@ func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 	}
 }
 
+// TestDreamPromptsAreBuiltForTheRowsOfTheirCall: a large row the call may not
+// go to (its trust is below the blocks') does not size the prompt: the small
+// row gets one it holds. Sized for the large one the small row would be left
+// out, and the call would end without a row. A large row in cooldown sizes it:
+// the prompt stays whole and goes to that row, and nothing is decided on the
+// part the healthy small row could hold.
+func TestDreamPromptsAreBuiltForTheRowsOfTheirCall(t *testing.T) {
+	for name, call := range windowCalls() {
+		run := func(small int, mut func(p *backends.Pool, rows []backends.Backend)) (window, runes int) {
+			t.Helper()
+			r := windowRouter(393216, small)
+			if mut != nil {
+				mut(r.Pool, r.Pool.Snapshot())
+			}
+			mockChatJSON(t, func(_ context.Context, host, _, _ string, _ *bool, sys, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
+				if window == 0 {
+					window, _ = strconv.Atoi(host)
+					runes = budgetRunes(sys, usr)
+				}
+				return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: `["alpha","beta","gamma"]`}, EvalCount: 1,
+					TopLogprobs: logprobsFor(map[string]float64{"A": 0.9, "C": 0.05, "E": 0.05})}, nil
+			})
+			if err := call(r); window == 0 {
+				t.Errorf("%s: no call (err %v)", name, err)
+			}
+			return window, runes
+		}
+		_, full := run(1, nil)
+		small := promptguard.TokenEstimate(full) * 9 / 10
+		if w, n := run(small, func(p *backends.Pool, rows []backends.Backend) {
+			rows[0].Trust = backends.TrustPublic
+			p.SeedSnapshotForTest(rows)
+		}); w != small || n > promptguard.RuneBudget(small) {
+			t.Errorf("%s, the large row below the trust: %d runes to the row of %d, want the row of %d, which holds %d", name, n, w, small, promptguard.RuneBudget(small))
+		}
+		if w, n := run(small, func(p *backends.Pool, rows []backends.Backend) {
+			p.ReportFailure(rows[0].ID, backends.ClassTransport, 0)
+		}); w != 393216 || n != full {
+			t.Errorf("%s, the large row in cooldown: %d runes to the row of %d, want the whole %d on the large one", name, n, w, full)
+		}
+	}
+}
+
 // TestDreamPromptsKeepTheirCeilingOnALargeWindow: a chain whose windows hold
 // the ceiling, or declare none, gets the prompt it got before the budget knew
 // a window: byte for byte the one built at the ceiling.
@@ -272,18 +315,20 @@ func TestDecidePromptFitsWithEverySystemPromptOfItsRows(t *testing.T) {
 	}
 }
 
-// TestDreamSourceOverTheWindowIsBookedInert: a source block no row's window
-// holds beside the system prompt makes no call, and the evaluation ends
-// inert, not transient (ErrEvalNoRoom, #745 point 4).
-func TestDreamSourceOverTheWindowIsBookedInert(t *testing.T) {
+// TestDreamSourceOverTheWindowMakesNoCall: a source block no row's window
+// holds beside the system prompt makes no call, and the evaluation ends not
+// as a transient failure (#745 point 4) but naming the windows as the reason
+// (ErrEvalNoWindow; how it is booked:
+// TestDreamCooldownWithoutAWindowCountsNoEvaluation).
+func TestDreamSourceOverTheWindowMakesNoCall(t *testing.T) {
 	sent := sentPrompts(t, `[]`)
 	src := budgetBlock(0, budgetKinds["quote"], 1) // 4 800 runes of content in the prompt
 	for _, mode := range []string{DecideModeOff, DecideModeEval} {
 		r := windowRouter(2500)
 		r.DecideMode = mode
 		_, _, err := evaluateRelationships(context.Background(), nil, r, DreamOptions(), src, []BlockInfo{budgetBlock(1, "x", 1)}, 0)
-		if !errors.Is(err, ErrEvalNoRoom) || !evalEndsInert(err) {
-			t.Errorf("mode %s: err %v, want ErrEvalNoRoom, booked inert", mode, err)
+		if !errors.Is(err, ErrEvalNoWindow) || !evalEndsInert(err) {
+			t.Errorf("mode %s: err %v, want ErrEvalNoWindow, not transient", mode, err)
 		}
 	}
 	if len(*sent) != 0 {

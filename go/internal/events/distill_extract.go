@@ -49,7 +49,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1644,7 +1643,19 @@ func (s *Scheduler) distillExtract(ctx context.Context, t distillTick, items []d
 		// back, so the group is cut to the budget before the call and the rest
 		// waits for the next one.
 		budget := distillPromptBudget(s.backendPool, t.opts.windowFallback)
-		end := start + distillGroupSize(items[start:min(start+size, len(items))], budget)
+		bodies := distillBodies(s.backendPool)
+		end := start + distillGroupSize(items[start:min(start+size, len(items))], bodies, budget)
+		if distillLacksWindow(items[start:end], bodies, budget) {
+			// The windows of the rows and not the group are the reason. What the
+			// prompt does not show would be booked as processed and never come
+			// back, so the tick ends and the range waits, like one whose block
+			// has no room left, until a row holds it.
+			slog.Error("scheduler: no row of the distiller holds a chunk whole beside the system prompt, the range waits — "+
+				"declare a larger num_ctx on a digest row or lower distill.max_row_runes",
+				"budget", budget)
+			res.stop = distillSkipBudget
+			return res
+		}
 		if stop := s.distillOneCall(ctx, t, items[start:end], budget, &res, runes); stop != "" {
 			res.stop = stop
 			return res
@@ -1658,44 +1669,65 @@ func (s *Scheduler) distillExtract(ctx context.Context, t distillTick, items []d
 	return res
 }
 
-// distillPromptBudget is the rune budget of one distill call's prompt: the
-// ceiling promptguard.BudgetDistill, lowered to what the largest window of
-// the rows the call can walk holds (llm.PromptRows, #745). Read per
-// call, like the chain itself: a tick can outlive a reload of the pool.
-func distillPromptBudget(pool *backends.Pool, windowFallback int) int {
+// distillRows are the rows a distill call can walk (distillCall resolves with
+// the same fields).
+func distillRows(pool *backends.Pool, windowFallback int) llm.PromptRows {
 	return llm.PromptRows{Pool: pool, Role: backends.RoleDigest, Required: backends.SensCredentials,
-		LocalOnly: true, WindowFallback: windowFallback}.Budget(promptguard.BudgetDistill)
+		LocalOnly: true, WindowFallback: windowFallback}
 }
 
-// distillGroupSize is how many of the items one call takes: the longest
-// prefix whose prompt holds every chunk whole, for the body and for each of
-// its variants, and never less than one. A single chunk that does not fit is
-// cut by the prompt's own pass at the ceiling, as before, and waits where only
-// the rows' windows are too small for it (distillOneCall). The settings check (V24) keeps a
-// group of prose inside the ceiling, so the group shrinks only where a row's
-// window is smaller or its chunks are dense in marker tokens.
-func distillGroupSize(items []distillsource.Item, budget int) int {
-	n := len(items)
-	for ; n > 1; n-- {
-		cut := false
-		for _, body := range distillBodies() {
-			_, _, _, rep, _ := distillBuildPromptWith(items[:n], body, distillSizingNonce, budget)
-			cut = cut || rep.Err != nil || rep.Cut()
-		}
-		if !cut {
-			break
+// distillPromptBudget is the rune budget of one distill call's prompt: the
+// ceiling promptguard.BudgetDistill, lowered to what the largest window of
+// the rows the call can walk holds (llm.PromptRows, #745). Read per call, like
+// the chain itself: a tick can outlive a reload of the pool.
+func distillPromptBudget(pool *backends.Pool, windowFallback int) int {
+	return distillRows(pool, windowFallback).Budget(promptguard.BudgetDistill)
+}
+
+// distillBodies are the system prompt bodies the rows of a distill call get:
+// the body and the variants they pick.
+func distillBodies(pool *backends.Pool) []string {
+	bodies := []string{distillSystemPrompt}
+	for _, name := range distillRows(pool, 0).Variants(promptDistill.ID) {
+		if body, ok := distillVariants[name]; ok {
+			bodies = append(bodies, body)
 		}
 	}
-	return n
+	return bodies
 }
 
 // distillSizingNonce stands in for a nonce where a prompt is measured and
 // never sent: every nonce has its width (promptguard.CanonicalRule's idea).
 const distillSizingNonce = "0000000000000000"
 
-// distillBodies are the system prompt bodies a row of a distill call can get.
-func distillBodies() []string {
-	return append([]string{distillSystemPrompt}, slices.Collect(maps.Values(distillVariants))...)
+// distillCuts reports that the prompt of items over body does not show every
+// chunk whole within budget.
+func distillCuts(items []distillsource.Item, body string, budget int) bool {
+	_, _, _, rep, _ := distillBuildPromptWith(items, body, distillSizingNonce, budget)
+	return rep.Err != nil || rep.Cut()
+}
+
+// distillGroupSize is how many of the items one call takes: the longest
+// prefix whose prompt holds every chunk whole, for each of bodies, and never
+// less than one. A single chunk that does not fit is cut by the prompt's own
+// pass at the ceiling, as before, and waits where only the rows' windows are
+// too small for it (distillLacksWindow). The settings check (V24) keeps a
+// group of prose inside the ceiling, so the group shrinks only where every
+// window is smaller or its chunks are dense in marker tokens.
+func distillGroupSize(items []distillsource.Item, bodies []string, budget int) int {
+	n := len(items)
+	for n > 1 && slices.ContainsFunc(bodies, func(body string) bool { return distillCuts(items[:n], body, budget) }) {
+		n--
+	}
+	return n
+}
+
+// distillLacksWindow reports that a rendering of the group is cut for the
+// rows' windows alone: the ceiling holds it whole (#745).
+func distillLacksWindow(group []distillsource.Item, bodies []string, budget int) bool {
+	return budget < promptguard.BudgetDistill && slices.ContainsFunc(bodies, func(body string) bool {
+		return distillCuts(group, body, budget) && !distillCuts(group, body, promptguard.BudgetDistill)
+	})
 }
 
 // distillCallMeter is the per-source, per-tick call clamp (§4.6.2). A budget of
@@ -1741,19 +1773,6 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 ) string {
 	nonce := promptguard.NewNonce()
 	system, user, shown, rep, err := distillBuildPromptWith(group, distillSystemPrompt, nonce, budget)
-	if budget < promptguard.BudgetDistill && (err != nil || rep.Cut()) {
-		// The windows of the rows and not the group are the reason where the
-		// ceiling holds the group whole (#745). What this prompt does not show
-		// would be booked as processed and never come back, so the tick ends
-		// and the range waits, like one whose block has no room left, until a
-		// row holds it.
-		if _, _, _, atCeiling, ceilErr := distillBuildPromptWith(group, distillSystemPrompt, nonce, promptguard.BudgetDistill); ceilErr == nil && !atCeiling.Cut() {
-			slog.Error("scheduler: no row of the distiller holds a chunk whole beside the system prompt, the range waits — "+
-				"declare a larger num_ctx on a digest row or lower distill.max_row_runes",
-				"budget", budget, "needs", atCeiling.Runes)
-			return distillSkipBudget
-		}
-	}
 	if err != nil {
 		slog.Error("scheduler: distiller could not build its prompt", "error", err)
 		return ""
@@ -1791,6 +1810,13 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	// the shown ones.
 	arch := distillArchive(group, t.scope, nonce, budget)
 	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs, arch)
+	if errors.Is(err, llm.ErrPromptOverWindow) {
+		// The rows changed between the budget and the call and none holds the
+		// prompt now: no call was made, so nothing is booked and no backend is
+		// at fault. The next tick sizes the group for the rows it finds.
+		slog.Warn("scheduler: distiller prompt fits no row any more, the range waits", "budget", budget, "error", err)
+		return distillSkipBudget
+	}
 	t.gpu.add(time.Since(started))
 	t.calls.add()
 	res.calls++

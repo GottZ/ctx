@@ -184,7 +184,9 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		st.Picked++
 		var asked verdictAsked
 		err := judgeWaitingBlock(ctx, pool, r, bound, id, opts, &asked)
-		counted := bool(asked) // only an attempt that asked a model counts (review C3, round 3)
+		// Only an attempt that asked a model counts (review C3, round 3), and
+		// not one that ended for want of a window (#745).
+		counted := bool(asked) && !errors.Is(err, errVerdictNoWindow)
 		switch {
 		case err == nil:
 			st.Kept++
@@ -209,7 +211,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			st.Deferred++
 			reason := verdictDeferReason(err)
 			if !counted {
-				reason = guard.VerdictDeferNoBackend // no model was asked: no eligible backend, or admission refused
+				reason = guard.VerdictDeferNoBackend // no model was asked: no eligible backend, no window that holds a pair, or admission refused
 			}
 			deferVerdict(ctx, pool, id, guardVerdictRetryPause, reason, counted, err)
 		default:
@@ -296,6 +298,19 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 		if err != nil {
 			return err
 		}
+		lacks, err := candidateWithoutWindow(ctx, pool, r, set, n, near, cands, cblocks, opts.EfSearch)
+		if err != nil {
+			return err
+		}
+		if lacks != "" {
+			// The windows of the rows are the reason, not the pair: the block
+			// waits like one no backend may see (no_backend, uncounted) and is
+			// judged against ALL its candidates once a row holds them. Judged
+			// without this one it would be written clean for good although the
+			// duplicate may be the candidate nobody asked about; and no model is
+			// asked first, or every retry would ask about the others again.
+			return fmt.Errorf("%w: candidate %s: %w", errVerdictDeferred, lacks, errVerdictNoWindow)
+		}
 		for _, c := range cands {
 			cb := cblocks[c.ID]
 			if cb == nil {
@@ -325,11 +340,9 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			}
 		}
 	}
-	if verdictNeedsAWindow(plan.Pairs) {
-		// No pair could be asked, and for one of them the windows of the rows
-		// are the reason, not the pair: the block waits like one no backend
-		// may see (no_backend, uncounted) and is judged once a row holds the
-		// pair, instead of being left to a person for the pool's sake.
+	if plan.Archive < 0 && slices.ContainsFunc(plan.Pairs, func(p guard.PairVerdict) bool { return p.Detail[guard.VerdictDetailNotAsked] == notAskedWindow }) {
+		// The same where the rows changed since the look above, or a shortcut
+		// it counted on did not archive.
 		return fmt.Errorf("%w: %w", errVerdictDeferred, errVerdictNoWindow)
 	}
 	archived, err := guard.ApplyVerdict(ctx, pool, set, plan)
@@ -349,11 +362,54 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	return nil
 }
 
-// verdictNeedsAWindow reports that no pair of a block was judged and that a
-// larger window would let at least one of them be asked (notAskedWindow).
-func verdictNeedsAWindow(pairs []guard.PairVerdict) bool {
-	return !slices.ContainsFunc(pairs, func(p guard.PairVerdict) bool { return !p.NotAsked() }) &&
-		slices.ContainsFunc(pairs, func(p guard.PairVerdict) bool { return p.Detail[guard.VerdictDetailNotAsked] == notAskedWindow })
+// candidateWithoutWindow is the first candidate of n whose pair no row's
+// window holds although the verdict's ceiling does (verdictLacksWindow), ""
+// without one. It reads what the pair's prompt shows only where the windows
+// are smaller than the ceiling. Where a shortcut archives n without a model,
+// no window matters.
+func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, n *guard.VerdictBlock,
+	near []guard.VerdictNeighbour, cands []guard.VerdictNeighbour, blocks map[string]*guard.VerdictBlock, efSearch int,
+) (candidate string, err error) {
+	for _, c := range cands {
+		cb := blocks[c.ID]
+		if cb == nil {
+			continue
+		}
+		if guard.VerdictShortcut(n, cb) != "" {
+			linked, err := guard.VerdictPairLinked(ctx, pool, n.ID, c.ID)
+			if err != nil || !linked {
+				return "", err
+			}
+		}
+		if r.promptBudget(backends.RoleDream, verdictSensitivity(r, n, cb), promptguard.BudgetGuardVerdict) >= promptguard.BudgetGuardVerdict {
+			continue
+		}
+		cnear, err := guard.VerdictNeighbours(ctx, pool, set, c.ID, guardVerdictNeighbours+1, efSearch)
+		if err != nil {
+			return "", err
+		}
+		cb.Neighbours, n.Neighbours = without(cnear, n.ID), without(near, c.ID)
+		if candidate == "" && verdictLacksWindow(r, n, cb) {
+			candidate = c.ID
+		}
+	}
+	return candidate, nil
+}
+
+// verdictSizingNonce stands in for a nonce where a prompt is measured and
+// never sent: every nonce has its width.
+const verdictSizingNonce = "0000000000000000"
+
+// verdictLacksWindow reports that the pair has a prompt at the verdict's
+// ceiling and none at the budget the windows of the rows that serve it leave:
+// a larger row would let it be asked. Both orders show the same parts.
+func verdictLacksWindow(r *Router, n, c *guard.VerdictBlock) bool {
+	fits := func(budget int) bool {
+		_, user, _, _ := guardVerdictPrompt(n, c, true, verdictSizingNonce, budget)
+		return user != ""
+	}
+	budget := r.promptBudget(backends.RoleDream, verdictSensitivity(r, n, c), promptguard.BudgetGuardVerdict)
+	return budget < promptguard.BudgetGuardVerdict && !fits(budget) && fits(promptguard.BudgetGuardVerdict)
 }
 
 // without drops id from a neighbour list and keeps the first
@@ -482,11 +538,9 @@ var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token ca
 var errVerdictNoRoom = errors.New("dream: guard verdict: the pair's prompt does not fit its budget")
 
 // errVerdictNoWindow is errVerdictNoRoom where the windows of the rows that
-// serve the pair are the bound: the pair has a prompt at the verdict's own
-// ceiling and none at the budget the largest of them leaves (#745). The
-// pair is recorded as not asked all the same; when no pair of the block could
-// be asked, the block waits instead of being left to a person
-// (judgeWaitingBlock).
+// serve the pair are the bound (verdictLacksWindow, #745). Unless another
+// pair archives the block, the block waits, uncounted, whatever its other
+// pairs said (judgeWaitingBlock).
 var errVerdictNoWindow = fmt.Errorf("%w: the rows' windows are the bound", errVerdictNoRoom)
 
 // The reasons a pair was not asked, in its audit detail.
@@ -629,16 +683,12 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	system, user, nWhole, rep := guardVerdictPrompt(n, c, nFirst, nonce,
 		r.promptBudget(backends.RoleDream, required, promptguard.BudgetGuardVerdict))
 	if user == "" {
-		slog.Warn("dream: guard verdict prompt over its budget, no call; the pair is recorded as not asked",
+		slog.Warn("dream: guard verdict prompt over its budget, no call",
 			"block_id", n.ID, "candidate_id", c.ID, "n_runes", utf8.RuneCountInString(n.Content),
 			"c_runes", utf8.RuneCountInString(c.Content), "dropped", rep.Dropped,
 			"budget", rep.Budget, "error", rep.Err)
-		if rep.Budget < promptguard.BudgetGuardVerdict {
-			// The window is the reason only where the pair has a prompt at the
-			// ceiling: one that has none there fits no larger row either.
-			if _, atCeiling, _, _ := guardVerdictPrompt(n, c, nFirst, nonce, promptguard.BudgetGuardVerdict); atCeiling != "" {
-				return verdictAnswer{}, errVerdictNoWindow
-			}
+		if verdictLacksWindow(r, n, c) {
+			return verdictAnswer{}, errVerdictNoWindow
 		}
 		return verdictAnswer{}, errVerdictNoRoom
 	}

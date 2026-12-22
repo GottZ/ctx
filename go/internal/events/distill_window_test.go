@@ -57,17 +57,18 @@ func TestDistillPromptBudgetReadsTheRowsOfTheCall(t *testing.T) {
 // ceiling the default group of prose is taken whole.
 func TestDistillGroupIsWhatThePromptHoldsWhole(t *testing.T) {
 	items := dvItems(5, 1500)
-	if n := distillGroupSize(dvItems(5, 4000), promptguard.BudgetDistill); n != 5 {
+	bodies := []string{distillSystemPrompt, distillVariants["source-language"]}
+	if n := distillGroupSize(dvItems(5, 4000), bodies, promptguard.BudgetDistill); n != 5 {
 		t.Errorf("the default group of prose at the ceiling: %d items, want 5", n)
 	}
 	for _, window := range []int{16384, 8192, 4096, 2048} {
 		budget := promptguard.RuneBudget(window)
-		n := distillGroupSize(items, budget)
+		n := distillGroupSize(items, bodies, budget)
 		if n < 1 || n > len(items) {
 			t.Fatalf("window %d: group of %d", window, n)
 		}
 		cut := func(k int) bool {
-			for _, body := range distillBodies() {
+			for _, body := range bodies {
 				system, user, _, rep, err := distillBuildPromptWith(items[:k], body, dvNonce, budget)
 				if err != nil || rep.Cut() {
 					return true
@@ -84,5 +85,42 @@ func TestDistillGroupIsWhatThePromptHoldsWhole(t *testing.T) {
 		if n < len(items) && !cut(n+1) {
 			t.Errorf("window %d: a group of %d, and %d items are held whole too", window, n, n+1)
 		}
+	}
+}
+
+// TestDistillWaitsForTheVariantItsRowsPick (#745): a chunk the body shows
+// whole and the longer variant of the row does not lacks a window like one no
+// rendering holds; where no row picks the variant it does not count, and at
+// the ceiling nothing waits.
+func TestDistillWaitsForTheVariantItsRowsPick(t *testing.T) {
+	const window = 2700
+	budget := promptguard.RuneBudget(window)
+	body, variant := utf8.RuneCountInString(distillSystemPrompt), utf8.RuneCountInString(distillVariants["source-language"])
+	if variant <= body {
+		t.Fatalf("premise: the variant (%d runes) is longer than the body (%d)", variant, body)
+	}
+	// The longest chunk the body still shows whole.
+	n := budget
+	for distillCuts(dvItems(1, n), distillSystemPrompt, budget) {
+		n--
+	}
+	group := dvItems(1, n)
+	pool := func(picks map[string]string) *backends.Pool {
+		b := dvRow("row", "http://unused", 1, picks)
+		b.NumCtx = window
+		p := backends.NewPool(nil, nil)
+		p.SeedSnapshotForTest([]backends.Backend{b})
+		return p
+	}
+	picked := distillBodies(pool(map[string]string{promptDistill.ID: "source-language"}))
+	if len(picked) != 2 || !distillLacksWindow(group, picked, budget) {
+		t.Errorf("%d bodies, the row that picks the variant: lacks a window %v; want it to wait", len(picked), distillLacksWindow(group, picked, budget))
+	}
+	plain := distillBodies(pool(nil))
+	if len(plain) != 1 || distillLacksWindow(group, plain, budget) {
+		t.Errorf("%d bodies, the row without the variant: lacks a window %v; want the call", len(plain), distillLacksWindow(group, plain, budget))
+	}
+	if distillLacksWindow(group, picked, promptguard.BudgetDistill) {
+		t.Error("the ceiling holds the group, and it waits")
 	}
 }

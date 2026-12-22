@@ -1,13 +1,15 @@
 package backends
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 )
 
 // TestChainRowsAreTheRowsOfChain: ChainRows and Chain resolve to the same
-// rows for every role, sensitivity and tenant of the ceilings' fixture; a
-// prompt budget is derived from the rows the call will walk (#745).
+// rows, in the same cooldown state, for every role, sensitivity and tenant of
+// the ceilings' fixture; a prompt budget is derived from the rows the call
+// will walk (#745).
 func TestChainRowsAreTheRowsOfChain(t *testing.T) {
 	p := NewPool(nil, nil)
 	row := func(id string, trust Trust, scope string, roles ...string) Backend {
@@ -22,10 +24,11 @@ func TestChainRowsAreTheRowsOfChain(t *testing.T) {
 		row("ejected", TrustFull, GlobalScope, RoleDream),
 		off,
 	}, map[string]string{"ejected": "eject"})
+	p.ReportFailure("full", ClassTransport, 0) // in cooldown: still a row of the chain, marked
 	names := func(rows []Backend) []string {
 		out := make([]string, 0, len(rows))
 		for _, b := range rows {
-			out = append(out, b.ID)
+			out = append(out, fmt.Sprint(b.ID, " cooled ", b.Route.Cooled))
 		}
 		slices.Sort(out)
 		return out

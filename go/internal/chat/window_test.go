@@ -260,6 +260,55 @@ func TestStreamFitsTheMessagesToEachRow(t *testing.T) {
 	}
 }
 
+// TestStreamAsksARowThatHoldsTheTurnFirst: a small row at the head of the
+// chain does not answer on a part of the turn while the row behind it holds
+// it whole, nor does the dispatcher pick it as an equal of that row. In
+// cooldown the large row stays last, and the small one answers on what it can
+// hold; a turn both hold goes to the head of the chain. Base with the fit
+// alone: the small row answered, and the large one was never asked.
+func TestStreamAsksARowThatHoldsTheTurnFirst(t *testing.T) {
+	long := []llm.ChatMsg{{Role: "system", Content: "s"}, {Role: "user", Content: "what does the block say?"},
+		toolCallMsg("a"), {Role: "tool", ToolCallID: "a", Content: strings.Repeat("alpha ", 3000)}}
+	short := long[:2]
+	for _, tc := range []struct {
+		name        string
+		msgs        []llm.ChatMsg
+		equal, cool bool
+		want        string
+		cut         bool
+	}{
+		{"the turn outgrows the first row", long, false, false, "large", false},
+		{"equal rows", long, true, false, "large", false},
+		{"the large row cools down", long, false, true, "small", true},
+		{"both hold the turn", short, false, false, "small", false},
+	} {
+		smallURL, small := windowServer(t, http.StatusOK)
+		largeURL, large := windowServer(t, http.StatusOK)
+		a, b := streamBackend("small", smallURL), streamBackend("large", largeURL)
+		a.ID, b.ID, a.NumCtx, b.NumCtx, a.Priority, b.Priority = "a", "b", 8192, 393216, 2, 1
+		a.Route.Pooled, b.Route.Pooled = true, true
+		if tc.equal {
+			b.Priority = a.Priority
+		}
+		b.Route.Cooled = tc.cool
+		e := streamEngine()
+		d := dispatch.New(nil, dispatch.DefaultSettings())
+		so := e.runStream(context.Background(), []backends.Backend{a, b}, tc.msgs, false, false, 0, 1, "s", "k",
+			backends.SensInternal, interactiveStreamAdmission(t, d), newEventSink())
+		d.Close()
+		got := *small
+		if tc.want == "large" {
+			got = *large
+		}
+		if !so.served || so.backend.Name != tc.want || len(got) != len(tc.msgs) {
+			t.Fatalf("%s: served %v by %q with %d messages (err %v), want %s", tc.name, so.served, so.backend.Name, len(got), so.err, tc.want)
+		}
+		if cut := promptRunes(got) < promptRunes(stripCalls(tc.msgs)); cut != tc.cut {
+			t.Errorf("%s: cut %v, want %v", tc.name, cut, tc.cut)
+		}
+	}
+}
+
 // stripCalls leaves the contents alone, as windowServer reads them.
 func stripCalls(msgs []llm.ChatMsg) []llm.ChatMsg {
 	out := make([]llm.ChatMsg, len(msgs))

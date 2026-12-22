@@ -225,10 +225,12 @@ func (r *Router) available(role string) bool {
 // pipeline's ceiling, lowered to what the largest window of the rows the call
 // can walk holds (llm.PromptRows, #745). Every builder of this package holds
 // its prompt to it by a pass over the rendered parts, and the call leaves out
-// the rows whose window does not hold what was built (chain).
+// the rows whose window does not hold what was built (chain). A row in
+// cooldown counts (AwaitCooled): a link, a verdict or a review stands for
+// weeks, and is not made on less because the large row was out for a minute.
 func (r *Router) promptBudget(role string, required backends.Sensitivity, ceiling int) int {
 	return llm.PromptRows{Pool: r.Pool, Role: role, Required: required, Tenant: r.Tenant,
-		WindowFallback: r.WindowFallback}.Budget(ceiling)
+		WindowFallback: r.WindowFallback, AwaitCooled: true}.Budget(ceiling)
 }
 
 // asCaller is opts naming the dream stage's llmlog pipeline as its caller:

@@ -479,7 +479,7 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 	if user == "" {
 		// The generating prompt goes on for the block: its pass leaves a
 		// candidate without room out and keeps its existing link, or finds
-		// that the source block alone has none (ErrEvalNoRoom, booked inert).
+		// that the source block alone has none (ErrEvalNoRoom).
 		return Link{}, false, fmt.Errorf("%w: %w (%d runes, candidate %s)", errDecideFallback, errPairNoRoom, rep.Budget, cand.ID)
 	}
 	warnPairCut("dream-eval", source.ID, cand.ID, rep)
