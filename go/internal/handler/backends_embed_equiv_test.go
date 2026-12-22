@@ -12,6 +12,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/httpx"
 )
 
 // equivTestPool seeds a snapshot with ONE local reference embed backend.
@@ -123,6 +124,28 @@ func TestEmbedEquivalenceDivergent(t *testing.T) {
 	minCos, _ := resp["min_cosine"].(float64)
 	if minCos >= backends.EmbedEquivalenceThreshold {
 		t.Errorf("min_cosine = %v, expected below threshold %v", minCos, backends.EmbedEquivalenceThreshold)
+	}
+}
+
+// TestEmbedEquivalenceDraftWithoutItsKey (review of #807): a draft whose
+// api_key_ref does not resolve is called without the key, and its refusal
+// reads key_unresolved, as that of the saved row tested by its id; a draft
+// that names no ref reads auth.
+func TestEmbedEquivalenceDraftWithoutItsKey(t *testing.T) {
+	orig := embedEquivProbe
+	embedEquivProbe = func(_ context.Context, b backends.Backend, _ string, _ embed.Prefix) ([]float32, error) {
+		if b.Host == "http://ref:8081" {
+			return []float32{1, 0}, nil
+		}
+		return nil, &httpx.StatusError{Code: http.StatusUnauthorized}
+	}
+	t.Cleanup(func() { embedEquivProbe = orig })
+	for ref, want := range map[string]string{"no-such-key": "candidate: key_unresolved", "": "candidate: auth"} {
+		body := unsavedEquivBody()
+		body["data"].(map[string]any)["api_key_ref"] = ref
+		if resp := equivRequest(t, equivTestPool(), body); resp["verified"] != false || resp["failure"] != want {
+			t.Errorf("api_key_ref %q: %v, want %q", ref, resp, want)
+		}
 	}
 }
 

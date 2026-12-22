@@ -57,16 +57,13 @@ func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backe
 	if err != nil {
 		return false, err
 	}
-	for _, scope := range scopes {
-		plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, b.APIKeyRef, scope)
-		if err != nil {
-			continue
-		}
-		isKey := plaintextModelKeyValue(b.Host, plaintext)
-		clear(plaintext)
-		return isKey, nil
+	plaintext, _, err := store.ResolveBackendSecret(ctx, h.pool, box, b.APIKeyRef, scopes)
+	if err != nil {
+		return false, nil //nolint:nilerr // no key the pool could send
 	}
-	return false, nil
+	isKey := plaintextModelKeyValue(b.Host, plaintext)
+	clear(plaintext)
+	return isKey, nil
 }
 
 // plaintextModelKeyValue is B24's one predicate over a resolved key: value,

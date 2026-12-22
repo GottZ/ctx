@@ -74,25 +74,18 @@ func BackendSecretResolver(pool *pgxpool.Pool) backends.SecretResolver {
 		if err != nil {
 			return "", err
 		}
-		var last error
-		for i, s := range scopes {
-			plaintext, rerr := store.ResolveRefSecret(ctx, pool, box, name, s)
-			if rerr == nil {
-				if i > 0 {
-					slog.Info("backends: tenant row fell back to shared _global secret",
-						"scope", scope, "api_key_ref", name)
-				}
-				return string(plaintext), nil
-			}
-			if errors.Is(rerr, store.ErrSecretNotRead) {
-				// No answer about this scope's secret. The next scope is not
-				// asked: the row would go out with the operator's key although
-				// the tenant may hold one of its own.
-				return "", rerr
-			}
-			last = rerr
+		plaintext, from, err := store.ResolveBackendSecret(ctx, pool, box, name, scopes)
+		switch {
+		case errors.Is(err, store.ErrSecretNotRead):
+			return "", err // no answer
+		case err != nil:
+			return "", fmt.Errorf("%w: %w", backends.ErrNoKey, err)
 		}
-		return "", fmt.Errorf("%w: %w", backends.ErrNoKey, last)
+		if from != scopes[0] {
+			slog.Info("backends: tenant row fell back to shared _global secret",
+				"scope", scope, "api_key_ref", name)
+		}
+		return string(plaintext), nil
 	}
 }
 
@@ -359,8 +352,11 @@ func tenantSecretResolver(ctx context.Context, pool *pgxpool.Pool, tenant string
 		if err == nil {
 			return string(plaintext), nil
 		}
-		if !allowSharedFallback {
-			return "", err // strict isolation: no silent inheritance of operator credentials
+		if !allowSharedFallback || !errors.Is(err, store.ErrNoSuchSecret) {
+			// Strict isolation: no silent inheritance of operator credentials;
+			// with the opt-in none in place of an own secret that is not read
+			// or does not open either.
+			return "", err
 		}
 		shared, gerr := store.ResolveRefSecret(ctx, pool, box, name, store.GlobalScope)
 		if gerr != nil {
