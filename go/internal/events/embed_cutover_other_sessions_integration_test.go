@@ -427,6 +427,12 @@ func TestSwapSeesTheOtherInstances(t *testing.T) {
 	}
 	old()
 
+	// A named one from before the space reference (migration 211, issue #650):
+	// its re-embed arm stores without holding anything to it.
+	arm := otherSession(t, pool, "ctxd DDDD4444 v210 env=", listens)
+	refused(embedmigration.ErrOlderArm, "ctxd DDDD4444 of schema 210 (pid ")
+	arm()
+
 	// One that connects between the preflight and the swap is seen as well.
 	var late func()
 	confirmBeforeSwapHook = func() { late = otherSession(t, pool, "", listens) }
@@ -438,7 +444,7 @@ func TestSwapSeesTheOtherInstances(t *testing.T) {
 	// listens by hand, and one that calls itself something like a ctxd are no
 	// reason.
 	otherSession(t, pool, "ctxd exporter", `SELECT 1`)
-	otherSession(t, pool, "ctxd BBBB2222 v209 env=", listens)
+	otherSession(t, pool, "ctxd BBBB2222 v211 env=", listens)
 	otherSession(t, pool, "psql", `LISTEN ctx_block_write`)
 	if _, err := ConfirmEmbedMigration(ctx, pool, bpool(), migID); err != nil {
 		t.Fatalf("confirm beside an instance of this release: %v", err)

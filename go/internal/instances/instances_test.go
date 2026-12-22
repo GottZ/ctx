@@ -26,17 +26,17 @@ func TestSessionName(t *testing.T) {
 		if got != c.want || len(got) > maxName {
 			t.Errorf("%s: %q (%d bytes), want %q", c.what, got, len(got), c.want)
 		}
-		if id, env, ok := parse(got); !ok || id != "ABCD2345" || !slices.Equal(env, c.env) {
-			t.Errorf("%s: read back %q %v %v, want ABCD2345 %v", c.what, id, env, ok, c.env)
+		if id, schema, env, ok := parse(got); !ok || id != "ABCD2345" || schema != 209 || !slices.Equal(env, c.env) {
+			t.Errorf("%s: read back %q %d %v %v, want ABCD2345 209 %v", c.what, id, schema, env, ok, c.env)
 		}
 	}
 	// A list the server cuts short still says that something is set.
 	long := sessionName("ABCD2345", 209, append(both, "CTX_ANOTHER_ONE"), "")
-	if _, env, ok := parse(long); len(long) != maxName || !ok || len(env) != 3 {
+	if _, _, env, ok := parse(long); len(long) != maxName || !ok || len(env) != 3 {
 		t.Errorf("a list that does not fit: %q reads back %v", long, env)
 	}
-	for _, name := range []string{"", "psql", "ctxd", "ctxd ABCD2345", "ctxd short v209 env=", "ctxd ABCD2345 209 env=", "ctxd ABCD2345 v209", "ctxd ABCD2345 v209 lab", "ctx-goldset"} {
-		if id, _, ok := parse(name); ok {
+	for _, name := range []string{"", "psql", "ctxd", "ctxd ABCD2345", "ctxd short v209 env=", "ctxd ABCD2345 209 env=", "ctxd ABCD2345 vX env=", "ctxd ABCD2345 v209", "ctxd ABCD2345 v209 lab", "ctx-goldset"} {
+		if id, _, _, ok := parse(name); ok {
 			t.Errorf("%q reads as the instance %q", name, id)
 		}
 	}

@@ -83,8 +83,9 @@ var (
 	ErrReuseOtherSpace   = errors.New("embedmigration: create: ReuseExisting set but to_backend answers in another space than the vectors the aborted migration left — purge them first, or create the migration for the row that stored them")
 	// ErrReferenceNotWired: the caller supplied no way to embed the reference.
 	ErrReferenceNotWired = errors.New("embedmigration: create: no way to embed the migration's space reference (CreateParams.Reference)")
-	// ErrMigrationSinceChecks: another migration ended after this one's checks
-	// read the leftover vectors, so those are not what is there now.
+	// ErrMigrationSinceChecks: another migration ended, or an older release
+	// counted vectors of the last one, after this one's checks read the
+	// leftover vectors: those are not what is there now.
 	ErrMigrationSinceChecks  = errors.New("embedmigration: create: another migration ended while this one was checked — create again")
 	ErrActiveMigrationExists = errors.New("embedmigration: create: another migration is already active (idx_embed_migration_single_active)")
 	ErrDiskCheckFailed       = errors.New("embedmigration: create: disk pre-flight check itself failed — fail-closed, refusing to start blind")
@@ -195,7 +196,8 @@ func StatfsChecker(path string) DiskChecker {
 //     MODE (the swap's lock: no backend write lands until the commit, and
 //     a backend write that holds its lock is waited for and seen), to_backend
 //     again, CreateParams.UnderLock (the embed rows against from_model, the
-//     probed rows), the newest migration row again (ErrMigrationSinceChecks),
+//     probed rows), no arm of an older release (ErrOlderArm), the newest
+//     migration row again (ErrMigrationSinceChecks),
 //     then the INSERT — a backend write's embed space check
 //     reads ServingModel after its own lock, so it sees either no migration
 //     or this one with a from_model checked against the rows it ran beside.
@@ -363,8 +365,12 @@ func validateToBackend(ctx context.Context, q Querier, backendName, toModel stri
 	return nil
 }
 
-// migrationRow is a migration's id and status; both "" for none.
-type migrationRow struct{ id, status string }
+// migrationRow is a migration's id, its status and the vectors counted beside
+// its space reference; the zero value for none.
+type migrationRow struct {
+	id, status string
+	beside     int64
+}
 
 func (m migrationRow) ended() bool {
 	return m.status == string(StatusDone) || m.status == string(StatusAborted) || m.status == string(StatusRolledBack)
@@ -372,7 +378,8 @@ func (m migrationRow) ended() bool {
 
 // newestMigration reads the migration created last.
 func newestMigration(ctx context.Context, q Querier) (m migrationRow, err error) {
-	err = q.QueryRow(ctx, `SELECT id::text, status FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`).Scan(&m.id, &m.status)
+	err = q.QueryRow(ctx, `SELECT id::text, status, migrated_count - referenced_count FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`).
+		Scan(&m.id, &m.status, &m.beside)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return m, fmt.Errorf("embedmigration: create: read the last migration: %w", err)
 	}
@@ -380,10 +387,15 @@ func newestMigration(ctx context.Context, q Querier) (m migrationRow, err error)
 }
 
 // newestUnchanged holds what the checks read of the leftover vectors until the
-// insert: the newest migration is still the one they read, in the status they
-// read — one that ended since may have stored some (ErrMigrationSinceChecks).
-// An active one is the unique index's to refuse.
+// insert: no arm of an older release is connected (ErrOlderArm), and the
+// newest migration is still the one they read, in the status they read and
+// with no vector counted beside its reference since — otherwise it may have
+// left some (ErrMigrationSinceChecks). An active one is the unique index's to
+// refuse.
 func newestUnchanged(ctx context.Context, tx pgx.Tx, read migrationRow) error {
+	if err := refuseOlderArms(ctx, tx); err != nil {
+		return err
+	}
 	now, err := newestMigration(ctx, tx)
 	if err == nil && now != read && now.ended() {
 		return ErrMigrationSinceChecks

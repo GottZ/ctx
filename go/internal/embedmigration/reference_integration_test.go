@@ -10,8 +10,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -173,7 +176,62 @@ func TestCreateRefusesAfterAMigrationEndedMeanwhile(t *testing.T) {
 	if n := migrations(t, pool); n != 1 {
 		t.Errorf("migrations = %d, want 1", n)
 	}
+	// The same when an older release counts a vector of the ended one.
+	meanwhile.ReuseExisting = true
+	meanwhile.Reference = func(context.Context, string) ([]float32, error) {
+		_, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET migrated_count = migrated_count + 1`)
+		return axisVec(1), err
+	}
+	if _, err := embedmigration.Create(ctx, pool, meanwhile, abundantDisk); !errors.Is(err, embedmigration.ErrMigrationSinceChecks) {
+		t.Errorf("create while an older release counts at the last migration: %v, want ErrMigrationSinceChecks", err)
+	}
+	meanwhile.ReuseExisting = false
 	if _, err := embedmigration.Create(ctx, pool, meanwhile, abundantDisk); !errors.Is(err, embedmigration.ErrRestEmbeddingNextData) {
 		t.Errorf("create again: %v, want ErrRestEmbeddingNextData", err)
+	}
+}
+
+// The re-embed arm of a release before 211 goes on to the end of its cycle
+// after an abort and counts at the aborted migration: a create beside such a
+// ctxd would take its vectors for none.
+func TestCreateRefusesBesideAnOlderArm(t *testing.T) {
+	ctx := context.Background()
+	pool, p := referenceFixture(t)
+	connect := func(name, statement string) *pgx.Conn {
+		t.Helper()
+		cfg := pool.Config().ConnConfig.Copy()
+		cfg.RuntimeParams["application_name"] = name
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close(ctx) })
+		if statement != "" {
+			if _, err := conn.Exec(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return conn
+	}
+	connect("ctxd CCCC4444 v211 env=", "")
+	for _, c := range []struct{ session, statement, naming string }{
+		{"ctxd AAAA2222 v210 env=", "", "ctxd AAAA2222 of schema 210"},
+		{"", `listen "ctx_block_write"`, "a ctxd of an older release"},
+	} {
+		conn := connect(c.session, c.statement)
+		if _, err := embedmigration.Create(ctx, pool, p, abundantDisk); !errors.Is(err, embedmigration.ErrOlderArm) || !strings.Contains(err.Error(), c.naming) {
+			t.Errorf("create beside %q: %v, want ErrOlderArm naming %q", c.session, err, c.naming)
+		}
+		_ = conn.Close(ctx)
+	}
+	var gone bool
+	for range 100 { // a closed session leaves pg_stat_activity a moment later
+		if err := pool.QueryRow(ctx, `SELECT count(*) = 0 FROM pg_stat_activity WHERE application_name LIKE 'ctxd AAAA%' OR query LIKE 'listen "ctx%'`).Scan(&gone); err != nil || gone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := embedmigration.Create(ctx, pool, p, abundantDisk); err != nil {
+		t.Errorf("create beside a ctxd of this release alone: %v", err)
 	}
 }

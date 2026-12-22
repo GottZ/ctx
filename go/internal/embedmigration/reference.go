@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/pgvector/pgvector-go"
+
+	"github.com/GottZ/ctx/internal/instances"
 )
 
 // The space reference of a migration (migration 211, issue #650 point 1):
@@ -54,6 +58,26 @@ var (
 	// arms that hold their rows to the reference counted.
 	ErrVectorsBesideReference = errors.New("a ctxd of a release before migration 211 stored vectors of this migration, which nothing held to its space reference")
 )
+
+// ErrOlderArm refuses a create and a confirm beside a ctxd of a release before
+// migration 211. Its arm goes on to the end of its cycle after the migration
+// was aborted, and counts what it stored at that one: a purge and the next
+// create in between would leave its vectors under the new migration, seen by
+// nobody. While none is connected its last cycle has ended.
+var ErrOlderArm = errors.New("another ctxd of a release before migration 211 is connected to this database: its re-embed arm stores vectors without holding them to the space reference — " +
+	"stop it, then run this again (a session a lost host left behind ends with SELECT pg_terminate_backend(<pid>))")
+
+// refuseOlderArms is ErrOlderArm, naming the processes.
+func refuseOlderArms(ctx context.Context, q Querier) error {
+	o, err := instances.ReadOthers(ctx, q)
+	if err != nil {
+		return fmt.Errorf("embedmigration: create: %w", err)
+	}
+	if old := slices.Concat(o.Older, o.BeforeReference); len(old) > 0 {
+		return fmt.Errorf("embedmigration: create: %w (%s)", ErrOlderArm, strings.Join(old, "; "))
+	}
+	return nil
+}
 
 // ReadReference reads migration id's reference. ErrNoReference when it has
 // none, ErrVectorsBesideReference when an arm that does not know the reference

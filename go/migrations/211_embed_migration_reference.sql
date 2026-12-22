@@ -26,24 +26,27 @@
 -- With the reference in the row there are no unchecked vectors: every instance
 -- holds every row, to_backend included, to the same vector first.
 --
--- A MIGRATION THAT IS NOT CONFIRMED YET keeps its vectors, its counters and its
--- status here, and has no reference: nothing says whether its first vectors
--- were compared. This release does not go on with it (the arm pauses it with
--- the reason, the confirm refuses). Confirm it before the upgrade, or after the
--- way back below on the release that created it; or abort it, purge and create
--- it again. A migration that has ended is not touched by any of this.
+-- A MIGRATION THAT IS NOT CONFIRMED YET keeps its vectors and counters here,
+-- and has no reference: nothing says whether its first vectors were compared.
+-- This release does not go on with it: the arm pauses it with the reason (one in
+-- `verifying` too, it verifies again later), the confirm refuses. Confirm it
+-- before the upgrade, or after the way back below on the release that created
+-- it; or abort it, purge and create it again. A migration that has ended is not
+-- touched by any of this.
 --
 -- LOCKS AND DURATION. ACCESS EXCLUSIVE on context_embed_migrations until the
--- file commits; one row per migration ever created, and no row is rewritten
--- (the default is a constant). No other table is locked. A round of the
--- migration arm of another instance reads the table and stays in its
--- transaction over its wire call: behind one of more than 3 s the file fails
--- with 55P03, nothing is changed, and the next start tries again. Pause a
--- running migration before a rolling upgrade.
+-- file commits, 2 to 6 ms; one row per migration ever created, and no row is
+-- rewritten (the default is a constant). No other table is locked. Behind a
+-- transaction that has read the table and lasts longer than 3 s (a round of the
+-- migration arm of another instance over its wire call, a pg_dump) the file
+-- fails with 55P03, nothing is changed, and the next start tries again; readers
+-- of the table wait behind it for those 3 s at most.
 --
 -- OLDER BINARY. It names its columns and reads none of these. Its create leaves
--- the reference NULL and its arm holds no row to one that is there; both show
--- as described above.
+-- the reference NULL, and its arm holds no row to one that is there. The create
+-- and the confirm of this release refuse while one is connected; what one
+-- started later stores and counts shows in the counters. Its own confirm asks
+-- for neither.
 --
 -- WAY BACK (docs/operations.md, "Migration 211"), with every instance that
 -- embeds this file stopped:
@@ -55,8 +58,8 @@
 --         DROP COLUMN IF EXISTS referenced_count;
 --     DELETE FROM _migrations WHERE version = 211;
 --     COMMIT;
--- Vectors, counters and status of a migration stay, and the older release goes
--- on with it.
+-- Vectors and counters of a migration stay, and the older release goes on with
+-- it.
 --
 -- Three columns; no index, no function. The schema-contract manifest gains them
 -- and migration_max 210 -> 211. Idempotent, forward-only. Registration by the

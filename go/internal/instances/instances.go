@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,7 +86,15 @@ type Others struct {
 	CosineEnv []string
 	// Older are the processes of a release that does not name its sessions.
 	Older []string
+	// BeforeReference are the named processes of a release before
+	// referenceSchema.
+	BeforeReference []string
 }
+
+// referenceSchema is the migration from which a ctxd holds the vectors its
+// re-embed arm stores to the migration's space reference
+// (embedmigration/reference.go, issue #650).
+const referenceSchema = 211
 
 // othersSQL reads the sessions of this database that a ctxd named, or that
 // wait for its notifications without such a name. The name shows to every
@@ -119,7 +128,7 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 		if since != nil {
 			at += ", connected since " + since.UTC().Format(time.RFC3339)
 		}
-		id, env, ok := parse(name)
+		id, schema, env, ok := parse(name)
 		switch {
 		case !ok && !listens: // some other client that calls itself "ctxd …"
 		case !ok:
@@ -133,6 +142,9 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 			if len(env) > 0 {
 				o.CosineEnv = append(o.CosineEnv, fmt.Sprintf("%s in the environment of ctxd %s %s)", strings.Join(env, ", "), id, at))
 			}
+			if schema < referenceSchema {
+				o.BeforeReference = append(o.BeforeReference, fmt.Sprintf("ctxd %s of schema %d %s)", id, schema, at))
+			}
 		}
 		return nil
 	}); err != nil {
@@ -141,12 +153,16 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 	return o, nil
 }
 
-// parse reads a name sessionName made: its id and its environment variables.
-// ok is false for any other name.
-func parse(name string) (id string, env []string, ok bool) {
+// parse reads a name sessionName made: its id, the highest migration it ships
+// and its environment variables. ok is false for any other name.
+func parse(name string) (id string, schema int, env []string, ok bool) {
 	f := strings.Split(name, " ")
 	if len(f) < 4 || f[0] != "ctxd" || len(f[1]) != idLen || !strings.HasPrefix(f[2], "v") {
-		return "", nil, false
+		return "", 0, nil, false
+	}
+	schema, err := strconv.Atoi(f[2][1:])
+	if err != nil {
+		return "", 0, nil, false
 	}
 	list, ok := strings.CutPrefix(f[3], "env=")
 	if ok && list != "" {
@@ -154,5 +170,5 @@ func parse(name string) (id string, env []string, ok bool) {
 			env = append(env, "CTX_"+v)
 		}
 	}
-	return f[1], env, ok
+	return f[1], schema, env, ok
 }

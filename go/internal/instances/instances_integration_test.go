@@ -1,6 +1,6 @@
 //go:build integration
 
-package instances
+package instances_test
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/GottZ/ctx/internal/instances"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -49,13 +50,19 @@ func TestReadOthersUnderAnotherRole(t *testing.T) {
 	}
 	reader := connect("", role)
 	defer func() { _ = reader.Close(ctx) }() // before the role goes
-	o, err := ReadOthers(ctx, reader)
+	o, err := instances.ReadOthers(ctx, reader)
 	want := fmt.Sprintf("CTX_SEMANTIC_FLOOR in the environment of ctxd AAAA2222 (pid %d)", named.PgConn().PID())
 	if err != nil || len(o.CosineEnv) != 1 || o.CosineEnv[0] != want || len(o.Older) != 0 {
 		t.Errorf("read as another role = %+v (%v), want %q and no older one", o, err, want)
 	}
-	o, err = ReadOthers(ctx, pool)
+	o, err = instances.ReadOthers(ctx, pool)
 	if err != nil || len(o.CosineEnv) != 1 || !strings.Contains(o.CosineEnv[0], ", connected since 20") || len(o.Older) != 1 {
 		t.Errorf("read as the owner = %+v (%v), want both", o, err)
+	}
+	// Of the named ones, those from before the space reference.
+	connect("ctxd BBBB3333 v211 env=", "")
+	o, err = instances.ReadOthers(ctx, pool)
+	if err != nil || len(o.BeforeReference) != 1 || !strings.HasPrefix(o.BeforeReference[0], "ctxd AAAA2222 of schema 209 (pid ") {
+		t.Errorf("from before the reference = %q (%v), want the one of schema 209 alone", o.BeforeReference, err)
 	}
 }

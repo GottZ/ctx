@@ -829,7 +829,7 @@ func confirmPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string)
 func confirmReferenced(ctx context.Context, q embedmigration.Querier, migrationID string) error {
 	_, err := embedmigration.ReadReference(ctx, q, migrationID)
 	if errors.Is(err, embedmigration.ErrNoReference) || errors.Is(err, embedmigration.ErrVectorsBesideReference) {
-		return fmt.Errorf("%w: %w%s", ErrConfirmUnreferenced, err, migrationReferenceWayOut)
+		return fmt.Errorf("%w: %w%s", ErrConfirmUnreferenced, err, migrationReferenceWayOut(err))
 	}
 	return err
 }

@@ -160,9 +160,16 @@ const (
 	rowSpaceOther
 )
 
-// migrationReferenceWayOut ends the pause of a migration whose vectors are not
-// all known to be held to its reference.
-const migrationReferenceWayOut = " — finish it on the release that created it (docs/operations.md, \"Migration 211\"), or abort it, purge and create it again"
+// migrationReferenceWayOut ends the pause and the confirm's refusal of a
+// migration whose vectors are not all known to be held to its reference (err).
+// The release that stored vectors beside one is no way out: it would confirm
+// them without a look.
+func migrationReferenceWayOut(err error) string {
+	if errors.Is(err, embedmigration.ErrVectorsBesideReference) {
+		return " — stop that ctxd, then abort the migration, purge and create it again (docs/operations.md, \"Migration 211\")"
+	}
+	return " — finish it on the release that created it (docs/operations.md, \"Migration 211\"), or abort it, purge and create it again"
+}
 
 // checkMigrationRows runs once per cycle, before the batch: it reads the
 // migration's reference and checks the configurations that are due. A failed
@@ -175,7 +182,7 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 	ref, err := embedmigration.ReadReference(ctx, s.pool, mig.ID)
 	switch {
 	case errors.Is(err, embedmigration.ErrNoReference), errors.Is(err, embedmigration.ErrVectorsBesideReference):
-		return "model guard: " + err.Error() + migrationReferenceWayOut, false
+		return "model guard: " + err.Error() + migrationReferenceWayOut(err), false
 	case err != nil:
 		slog.Warn("scheduler: embed migration row check not made — no row is checked this cycle", "migration_id", mig.ID, "error", err)
 		return "", true

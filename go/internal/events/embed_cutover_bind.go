@@ -124,6 +124,8 @@ func confirmOtherInstances(ctx context.Context, q embedmigration.Querier) error 
 		return fmt.Errorf("%w (%s)", ErrConfirmCosineEnv, strings.Join(o.CosineEnv, "; "))
 	case len(o.Older) > 0:
 		return fmt.Errorf("%w (%s)", ErrConfirmOlderInstance, strings.Join(o.Older, "; "))
+	case len(o.BeforeReference) > 0:
+		return fmt.Errorf("embed-cutover: confirm: %w (%s)", embedmigration.ErrOlderArm, strings.Join(o.BeforeReference, "; "))
 	}
 	return nil
 }

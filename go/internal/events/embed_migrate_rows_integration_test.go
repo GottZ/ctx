@@ -111,6 +111,26 @@ func (h *queryHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trac
 
 func (h *queryHook) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// afterQuery runs after, once, when the first statement whose SQL contains
+// match has ended, before the connection's next one.
+type afterQuery struct {
+	match string
+	after func()
+	once  sync.Once
+}
+
+type afterQueryKey struct{}
+
+func (q *afterQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, afterQueryKey{}, strings.Contains(d.SQL, q.match))
+}
+
+func (q *afterQuery) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if hit, _ := ctx.Value(afterQueryKey{}).(bool); hit {
+		q.once.Do(q.after)
+	}
+}
+
 func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -400,11 +420,11 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 	// nothing is stored, the pause says why, and the confirm refuses.
 	t.Run("a_migration_without_a_reference_or_with_vectors_beside_it", func(t *testing.T) {
 		for _, tc := range []struct {
-			name, sql, naming string
-			want              error
+			name, sql, naming, way string
+			want                   error
 		}{
-			{"no_reference", `UPDATE context_embed_migrations SET reference_text = NULL, reference_vector = NULL`, "no space reference", embedmigration.ErrNoReference},
-			{"vectors_beside_it", `UPDATE context_embed_migrations SET migrated_count = migrated_count + 3`, "3 counted", embedmigration.ErrVectorsBesideReference},
+			{"no_reference", `UPDATE context_embed_migrations SET reference_text = NULL, reference_vector = NULL`, "no space reference", "the release that created it", embedmigration.ErrNoReference},
+			{"vectors_beside_it", `UPDATE context_embed_migrations SET migrated_count = migrated_count + 3`, "3 counted", "stop that ctxd", embedmigration.ErrVectorsBesideReference},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				defer resetMigrationFixture(t, pool)
@@ -416,7 +436,7 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 					t.Fatal(err)
 				}
 				cycle(s, r, 2)
-				paused(id, tc.naming, "Migration 211", "purge")
+				paused(id, tc.naming, tc.way, "Migration 211", "purge")
 				stored("after it", 2)
 				if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(),
 					verify_report = '{"result":"green"}'`); err != nil {
@@ -426,6 +446,41 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 					t.Errorf("confirm: %v, want %v for %v", err, ErrConfirmUnreferenced, tc.want)
 				}
 			})
+		}
+	})
+
+	// An abort that comes after the round's last look waits for its commit, so
+	// the purge or the create after the abort sees what it stored.
+	t.Run("an_abort_beside_a_commit_waits_for_it", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		id := start(1)
+		aborted := make(chan error, 1)
+		look := &afterQuery{match: "FOR SHARE", after: func() {
+			go func() {
+				aborted <- embedmigration.Transition(ctx, pool, id, embedmigration.StatusRunning, embedmigration.StatusAborted, embedmigration.WithAbortReason("test"))
+			}()
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				var waits bool
+				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE context_embed_migrations SET status%')`).Scan(&waits); err != nil {
+					t.Error(err)
+					return
+				}
+				if waits {
+					return
+				}
+				if len(aborted) > 0 {
+					t.Error("the abort went through between the round's look and its commit")
+					return
+				}
+			}
+			t.Error("the abort neither waited nor went through")
+		}}
+		cycle(schedOn(traced(t, look)), router(embedNextPoolRow("embed-a", newSpaceServer(t, 1).url, 100)), 1)
+		if err := <-aborted; err != nil {
+			t.Fatalf("abort: %v", err)
+		}
+		if n, err := embedmigration.Purge(ctx, pool, 0); err != nil || n != 1 {
+			t.Errorf("purge after the abort cleared %d (%v), want the round's vector", n, err)
 		}
 	})
 

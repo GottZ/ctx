@@ -188,6 +188,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrReuseUnreferenced),
 		errors.Is(err, embedmigration.ErrReuseOtherSpace),
 		errors.Is(err, embedmigration.ErrMigrationSinceChecks),
+		errors.Is(err, embedmigration.ErrOlderArm),
 		errors.Is(err, embedmigration.ErrDiskCheckFailed),
 		errors.Is(err, embedmigration.ErrDiskInsufficient),
 		errors.Is(err, embedmigration.ErrTransitionNotAllowed),
