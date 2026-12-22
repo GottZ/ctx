@@ -183,6 +183,17 @@ func TestSettingsNameNoOtherTenant(t *testing.T) {
 		do(t, f.admin, http.MethodDelete, settings.ScopeFloorKey, "", http.StatusOK)
 	})
 
+	// A scope of others in the tenant's own row of a single name or a list is
+	// its own word too, and stays; one it would have from the operator goes.
+	t.Run("an_own_name", func(t *testing.T) {
+		for key, want := range map[string]any{"scheduler.home_scope": tfrOther, "scheduler.read_scopes": []any{tfrOther}} {
+			if got := field(t, do(t, f.admin, http.MethodPut, key, put(tfrOther), http.StatusOK), "value"); !reflect.DeepEqual(got, want) {
+				t.Errorf("PUT %s answers %v, want %v", key, got, want)
+			}
+			clean(t, do(t, f.admin, http.MethodDelete, key, "", http.StatusOK), "DELETE "+key)
+		}
+	})
+
 	// The operator's row cannot be read, and the reason it gives names a
 	// scope: a refused write of the tenant gives the reason of its own value.
 	t.Run("a_refusal", func(t *testing.T) {

@@ -2,6 +2,7 @@ package record
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -113,6 +114,7 @@ func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
 		stopped, wanted []int // of live, those whose copy stops
 		verdict         bool  // its copy stops
 		announced       int64 // the verdict's Content-Length, then read 4 KiB at a time
+		asks            int   // the verdict's answer (0: 300 KiB)
 	}{
 		{name: "the_bulk_waits_for_the_writer", limit: 1258291, queued: 800 * kib,
 			live: []int{4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib}, written: -1, verdict: true},
@@ -122,10 +124,12 @@ func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
 			live: []int{16 * kib, 512 * kib, 16 * kib, 128 * kib}, written: 1, verdict: true},
 		{name: "its_share_comes_first", limit: 600 * kib, queued: 256 * kib,
 			live: []int{64 * kib, 64 * kib, 64 * kib}, written: -1, verdict: true},
-		{name: "an_announced_answer_is_asked_for_whole", limit: 1258291, queued: 800 * kib,
+		{name: "an_announced_answer_is_asked_for_whole", limit: 1056 * kib, queued: 800 * kib,
 			live: []int{4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib, 4 * kib}, written: -1, verdict: true, announced: 300 * kib},
 		{name: "an_announced_answer_that_fits", limit: 1024 * kib, queued: 512 * kib,
 			live: []int{64 * kib, 128 * kib, 128 * kib, 64 * kib, 64 * kib}, written: -1, wanted: []int{1, 2}, announced: 300 * kib},
+		{name: "an_announced_answer_alone", limit: 1024 * kib, written: -1, announced: 300 * kib},
+		{name: "more_than_its_own_share", limit: 1100 * kib, live: []int{600 * kib}, written: -1, verdict: true, asks: 700 * kib},
 		{name: "a_length_past_every_account", limit: 1258291, queued: 800 * kib,
 			live: []int{4 * kib, 4 * kib}, written: -1, verdict: true, announced: math.MaxInt64},
 	} {
@@ -163,7 +167,7 @@ func TestNoCopyStopsForRoomThatDoesNotCome(t *testing.T) {
 					t.Errorf("the copy of an answer of %d B books %d B", 300*kib, v.row.respCap)
 				}
 			} else {
-				_, _ = v.Write(make([]byte, 300*kib))
+				_, _ = v.Write(make([]byte, cmp.Or(c.asks, 300*kib)))
 			}
 			if c.written >= 0 {
 				live[c.written].mu.Unlock()
