@@ -23,7 +23,8 @@ type translateInputs struct {
 // temporalInputs are the inputs of the temporal normalisation: the system
 // prompt is fmt.Sprintf(temporalPromptTemplate, buildCalendar(Now in Zone)),
 // the user prompt the query as it is. Zone is the name of Now's location
-// (query.timezone, time.LoadLocation): JSON keeps Now's offset, not its
+// (query.timezone, time.LoadLocation; for "Local" the zone's own name,
+// callarchive.ZoneName): JSON keeps Now's offset, not its
 // zone, and buildCalendar's AddDate steps over a change of the zone's
 // offset by the zone's rules — a reading a week before such a change at
 // midnight renders another calendar at the fixed offset (#716).

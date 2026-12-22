@@ -74,18 +74,47 @@ type showMeta struct {
 	ErrorClass  *string         `json:"error_class"`
 	DurationMS  *int            `json:"duration_ms"`
 	// The header columns (migration 205).
-	HeaderLevel       *string              `json:"header_level"`
-	RequestHeaders    []sentShow           `json:"request_headers"`
-	ResponseHeaders   map[string]*[]string `json:"headers"`
-	CredentialHeaders []string             `json:"credential_headers"`
-	HeadersWithheld   []string             `json:"headers_withheld"`
+	HeaderLevel       *string     `json:"header_level"`
+	RequestHeaders    []sentShow  `json:"request_headers"`
+	ResponseHeaders   headersShow `json:"headers"`
+	CredentialHeaders []string    `json:"credential_headers"`
+	HeadersWithheld   []string    `json:"headers_withheld"`
 }
 
 // sentShow is one request of request_headers: a value left out is nil.
 type sentShow struct {
-	Method  string       `json:"method"`
-	Target  string       `json:"target"`
-	Headers [][2]*string `json:"headers"`
+	Method  string           `json:"method"`
+	Target  string           `json:"target"`
+	Headers [][2]*headerText `json:"headers"`
+	HeadCut bool             `json:"head_cut"`
+	Answer  *struct {
+		Status  int         `json:"status"`
+		Headers headersShow `json:"headers"`
+	} `json:"answer"`
+}
+
+// headersShow is a header map of the row: name -> its values, nil for a
+// header whose value was left out.
+type headersShow map[string]*[]headerText
+
+// headerText is one header value as the row holds it: a JSON string, or
+// {"base64": "…"} for bytes JSON text cannot carry (record.headerText).
+type headerText string
+
+func (h *headerText) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*h = headerText(s)
+		return nil
+	}
+	var raw struct {
+		Base64 []byte `json:"base64"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*h = headerText(raw.Base64)
+	return nil
 }
 
 func showRow(w io.Writer, r *Row, view ShowOptions) error {
@@ -135,25 +164,35 @@ func showRow(w io.Writer, r *Row, view ShowOptions) error {
 			for _, h := range rq.Headers {
 				fmt.Fprintf(&b, "  scope=%s sent[%d] %s: %s\n", scopes, i+1, headerName(h[0]), headerValue(h[1], view.ContentMax))
 			}
-		}
-		for _, name := range sortedKeys(m.ResponseHeaders) {
-			vs := m.ResponseHeaders[name]
-			if vs == nil {
-				fmt.Fprintf(&b, "  scope=%s response_header %s: %s\n", scopes, esc(name), headerValue(nil, view.ContentMax))
-				continue
-			}
-			for _, v := range *vs {
-				fmt.Fprintf(&b, "  scope=%s response_header %s: %s\n", scopes, esc(name), headerValue(&v, view.ContentMax))
+			if rq.Answer != nil {
+				showHeaders(&b, fmt.Sprintf("  scope=%s sent[%d] answer_header", scopes, i+1), rq.Answer.Headers, view.ContentMax)
 			}
 		}
+		showHeaders(&b, fmt.Sprintf("  scope=%s response_header", scopes), m.ResponseHeaders, view.ContentMax)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
 }
 
+// showHeaders prints one line per value of m, by name, each after prefix.
+func showHeaders(b *strings.Builder, prefix string, m headersShow, maxBytes int) {
+	for _, name := range sortedKeys(m) {
+		vs := m[name]
+		if vs == nil {
+			fmt.Fprintf(b, "%s %s: %s\n", prefix, esc(name), headerValue(nil, maxBytes))
+			continue
+		}
+		for _, v := range *vs {
+			fmt.Fprintf(b, "%s %s: %s\n", prefix, esc(name), headerValue(&v, maxBytes))
+		}
+	}
+}
+
 // sentSummary is the requests of request_headers without a value: per
 // request "METHOD:target{Name:length,...}", a left-out value as
-// "Name:withheld", requests joined by "|"; "-" for none.
+// "Name:withheld", then "(head cut)" for a head that was not written in full
+// and "->status{Name:length,...}" for the redirect that answered it;
+// requests joined by "|"; "-" for none.
 func sentSummary(reqs []sentShow) string {
 	if len(reqs) == 0 {
 		return "-"
@@ -164,14 +203,21 @@ func sentSummary(reqs []sentShow) string {
 		for _, h := range rq.Headers {
 			fields = append(fields, headerName(h[0])+":"+headerLength(h[1]))
 		}
-		parts = append(parts, esc(rq.Method)+":"+esc(rq.Target)+"{"+strings.Join(fields, ",")+"}")
+		part := esc(rq.Method) + ":" + esc(rq.Target) + "{" + strings.Join(fields, ",") + "}"
+		if rq.HeadCut {
+			part += "(head cut)"
+		}
+		if a := rq.Answer; a != nil {
+			part += "->" + strconv.Itoa(a.Status) + responseSummary(a.Headers)
+		}
+		parts = append(parts, part)
 	}
 	return strings.Join(parts, "|")
 }
 
 // responseSummary is the response headers without a value: "{Name:length,
 // ...}" by name, one entry per value; "-" for none.
-func responseSummary(m map[string]*[]string) string {
+func responseSummary(m headersShow) string {
 	if len(m) == 0 {
 		return "-"
 	}
@@ -189,7 +235,7 @@ func responseSummary(m map[string]*[]string) string {
 	return "{" + strings.Join(fields, ",") + "}"
 }
 
-func sortedKeys(m map[string]*[]string) []string {
+func sortedKeys(m headersShow) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -198,14 +244,14 @@ func sortedKeys(m map[string]*[]string) []string {
 	return out
 }
 
-func headerName(n *string) string {
+func headerName(n *headerText) string {
 	if n == nil {
 		return "-"
 	}
-	return esc(*n)
+	return esc(string(*n))
 }
 
-func headerLength(v *string) string {
+func headerLength(v *headerText) string {
 	if v == nil {
 		return "withheld"
 	}
@@ -214,7 +260,7 @@ func headerLength(v *string) string {
 
 // headerValue is a header's value for -content, escaped and cut like a
 // content; "<withheld>" for a value the level left out.
-func headerValue(v *string, maxBytes int) string {
+func headerValue(v *headerText, maxBytes int) string {
 	if v == nil {
 		return "<withheld>"
 	}

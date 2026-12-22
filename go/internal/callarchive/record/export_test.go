@@ -1,6 +1,9 @@
 package record
 
-import "time"
+import (
+	"sync"
+	"time"
+)
 
 // SetClockForTest sets the clock the recorder reads an attempt's start and
 // duration from: a test puts ctxd's clock ahead of or behind the database's.
@@ -14,3 +17,29 @@ func BudgetForTest(r *Recorder, pipeline string) (inflight, committed int64) {
 	defer r.budget.mu.Unlock()
 	return r.budget.inflight[pipeline], r.budget.since[pipeline]
 }
+
+// HoldInsertForTest holds the recorder's next insert in flight: it has its
+// gates and blocks and has read the switches, and stops before its INSERT.
+// reached is closed when an insert stops there; release lets it go on and
+// every later insert pass. Call it before the calls it is to hold.
+func HoldInsertForTest(r *Recorder) (reached <-chan struct{}, release func()) {
+	at, free := make(chan struct{}), make(chan struct{})
+	var first, once sync.Once
+	r.hooks.beforeInsert = func() {
+		first.Do(func() {
+			close(at)
+			<-free
+		})
+	}
+	return at, func() { once.Do(func() { close(free) }) }
+}
+
+// ParkedForTest is how many rows have stepped aside for a held lock.
+func ParkedForTest(r *Recorder) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.parking.rows
+}
+
+// AccountForTest is what the memory account holds.
+func AccountForTest(r *Recorder) int64 { return r.account.used.Load() }

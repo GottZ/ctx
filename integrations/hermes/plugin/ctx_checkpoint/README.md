@@ -638,34 +638,42 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   with and without it. A key without such a record (another machine, a key made by hand) is refused with
   the way to replace it by hand: check it with `ctx manage api-key-list`, deactivate it with `ctx manage
   api-key-update` and `active=false`, remove the line from the `.env`, and run `provision` again without
-  `--replace`. Only `--replace` sends `replace_label`, and only when its check found this group's key, so
-  a first run deactivates no key, and ctx refuses a set without it while an active key carries the
-  label (409 naming the labels: a key made after the check; run the command again to see whose it is).
+  `--replace`. Only `--replace` replaces a key, and only the ones its check found to be this group's: the set
+  names their ids (`replace_ids`), so a first run deactivates no key, and ctx refuses a set while the label
+  has an active key it does not name (409: a key made after the check; the message names its id, run the
+  command again to see whose it is).
   A key of the label that the `.env` does not hold is refused as well
   (another machine with a profile of this name), unless a run of this profile left it: the profile
-  notes in `ctx_state/access-provision.pending` that it sent a set, with the `X-Request-ID` it chose for
-  it before sending, and, once ctx answered, the key's id, until a `.env` line of the label is written — one
+  notes in `ctx_state/access-provision.pending` that it sent a set, with the random reference it chose for
+  it before sending (the set's `X-Request-ID` and the `client_ref` ctx keeps on the key), and, once ctx
+  answered, the key's id, until a `.env` line of the label is written — one
   note per set, with the ctx server and tenant it went to, so neither a run against another server nor a
   later run ctx refused loses it. Nothing is written when
   ctx refuses (a 4xx answer in ctx's own form; a
-  reached `max_keys` or `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or
+  reached `max_keys` or `max_scopes` answers 429). When ctx refuses because the label is taken, the run reads
+  the list of keys once more: a key with its own reference means that something on the way sent the set
+  twice and ctx's answer to the first one is lost; the run says so and keeps its note, and the same command
+  again replaces that key. Without a clear answer (no answer in time, a 5xx or
   the answer of a proxy, a 4xx included) the set may have been created (with `--replace`, the earlier key of the label may
   already be inactive): run the same command again — without `--replace` it deactivates by id the key
-  the note explains (the noted id, or without one the key whose create row in ctx's audit trail
-  carries the noted request id — ctx records a client's valid `X-Request-ID` there, and `access provision`
-  reads it with `GET /api/audit`; a proxy that sets its own request id leaves no such proof, and the key
-  is then named with the way by hand), then asks for a new
+  the note explains (the noted id, or without one the key that carries the noted reference), then asks for a new
   key; with `--replace` it rotates only keys recorded for this group or explained by that note. Either
   way one key per label stays active and lands in the `.env`, and a key it cannot place (one another
   machine made since, or one replaced by hand) is refused with the way to check it, never deactivated. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
   from the check to the `.env` line: a second run sees what the first committed, and the `.env` ends
   with the key ctx committed last. A run that cannot have the lock within 5 s, or on a platform or file
   system without file locks, sends nothing. Two machines share no lock, but ctx decides the label under
-  its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
-  Two rotations of a label no active key carries send no `replace_label` and are decided the same
-  way. Still open across machines:
-  `replace_label` deactivates every active key of the label when ctx commits, so a key made by hand on
-  another machine between a rotation's check and its set is deactivated as well. Sessions bound with an earlier
+  its tenant lock: of two first runs at the same moment one gets the key and the other the refusal. Two
+  rotations are decided the same way, and so is a rotation whose set reaches ctx late, after a later run
+  wrote its line: a set names the keys its own check verified, and ctx deactivates no other. **An older ctx**
+  (before 5.103.57) knows neither `replace_ids` nor `client_ref` and refuses a set that names them before
+  it makes anything. The run says so and sends the set again as version 0.21.1 did, with two limits.
+  `--replace` then sends `replace_label`, which deactivates every active key of the label when ctx takes the
+  set: a key made by hand on another machine between the check and the set, and the key of a later run when a
+  rotation reaches ctx late. And the key of a run whose answer was lost is found through ctx's audit trail
+  (`GET /api/audit`; ctx records a client's valid `X-Request-ID` in the row of the key's creation): a proxy
+  that sets its own request id leaves no such proof, and the key is then named with the way by hand.
+  Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
   them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
@@ -865,9 +873,11 @@ checkpoints overlapped, the id of the head tells which one ctx made later). A ch
 the file's lock within 2 s does not record its head and returns its receipt instead. It is local to the profile: on another machine (`ctx_handover`)
 or in another profile the block appears with that side's first checkpoint of the
 session, and a head written through another ctx server entry, transport or category is
-not named; nor, on `transport: rest`, one of another scope than the key's now (over MCP the plugin reads no
+not named; nor, on `transport: rest`, one of another scope than the key's now. A head that 0.21.0 or older
+recorded names no scope: the plugin asks ctx for it once when a session starts or is resumed and keeps the
+scope ctx names; one that ctx does not show the key is not named. Over MCP the plugin reads no
 `whoami`: after a change to a key of another scope the block names the earlier head until the
-next checkpoint). Two Hermes paths do not rebuild the prompt: gateway session
+next checkpoint. Two Hermes paths do not rebuild the prompt: gateway session
 hygiene and `/compress` in a gateway channel keep the session's stored prompt; their
 pointer reaches the session with its next prompt build. Hermes withholds the whole
 block when the `memory` toolset is turned off for the session

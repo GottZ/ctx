@@ -428,11 +428,7 @@ func chatStreamAnthropic(ctx context.Context, b backends.Backend, model string,
 	}
 
 	res, err := parseAnthropicSSE(resp.Body, onEvent)
-	if err == nil {
-		// Read to its end (message_stop, or its end of file after the stop
-		// reason): the call archive's copy holds it whole (#680).
-		httpx.StreamEnded(resp.Body)
-	}
+	archiveStreamEnd(resp.Body, err)
 	if err == nil && outputLimitWithoutText(opts, res.FinishReason, res.Content, len(res.ToolCalls)) {
 		return nil, errOutputLimitNoText(outputCap(opts, &b), effort, res.CompletionTokens)
 	}

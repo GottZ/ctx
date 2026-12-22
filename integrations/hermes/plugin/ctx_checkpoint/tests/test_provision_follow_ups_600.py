@@ -17,11 +17,12 @@ cli, LABEL, VAR, ADMIN_KEY = pi.cli, pi.LABEL, pi.VAR, pi.ADMIN_KEY
 _provision, _active, _labelled, _env, _home = pi._provision, pi._active, pi._labelled, pi._env, pi._home
 
 
-@pytest.fixture
-def two(fake_ctx, monkeypatch, tmp_path):
+@pytest.fixture(params=[False, True], ids=["ctx", "older ctx"])
+def two(fake_ctx, monkeypatch, tmp_path, request):
     """(ctx A, ctx B, use): two ctx servers the operator administers; ``use(ctx)`` points the profile to one."""
     other = FakeCtx().start()
     for server in (fake_ctx, other):
+        server.without_replace_ids = request.param  # before 5.103.57: the run then sends what 0.21.1 sent
         server.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
     host = ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
     monkeypatch.setenv("CTX_ADMIN", ADMIN_KEY)
@@ -36,13 +37,19 @@ def two(fake_ctx, monkeypatch, tmp_path):
         other.stop()
 
 
+def _refused_for_its_fields(fake, body):
+    """Whether *fake* is an older ctx and *body* the set it refuses for the fields it does not know."""
+    return fake.without_replace_ids and any("client_ref" in key for key in body["data"]["keys"])
+
+
 def _answers(fake, status, payload, *, times=1, after_ctx=True):
     """The next ``times`` key sets are answered with ``status`` and ``payload`` by something between the client
-    and ctx, after ctx made the key (``after_ctx``) or without asking it."""
+    and ctx, after ctx made the key (``after_ctx``) or without asking it. The set an older ctx refuses for its
+    fields is none of them."""
     real, left = fake._answer, [times]
 
     def answer(method, path, action, *rest):
-        if action != "keyset-provision" or not left[0]:
+        if action != "keyset-provision" or not left[0] or _refused_for_its_fields(fake, rest[0]):
             return real(method, path, action, *rest)
         left[0] -= 1
         if after_ctx:
@@ -129,10 +136,12 @@ def test_a_set_ctx_commits_after_a_later_run_looked_is_still_retired(two, tmp_pa
     real, late = a._answer, []
 
     def answer(method, path, action, *rest):
-        if action == "keyset-provision" and not late:
+        if action != "keyset-provision" or _refused_for_its_fields(a, rest[0]):
+            return real(method, path, action, *rest)
+        if not late:
             late.append((a._request.id, (method, path, action, *rest)))
             return 504, {"error": "gateway timeout"}, None
-        if action == "keyset-provision" and len(late) == 1:
+        if len(late) == 1:
             own, a._request.id = a._request.id, late[0][0]
             late.append(real(*late[0][1]))
             a._request.id = own

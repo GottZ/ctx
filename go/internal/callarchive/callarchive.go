@@ -18,8 +18,11 @@ package callarchive
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -89,7 +92,33 @@ type Call struct {
 	// for every other call.
 	Consumer string
 
+	began time.Time    // when NewCall made it (Age)
 	tries atomic.Int32 // physical attempts begun without an Attempt context
+}
+
+// Age is how long ago NewCall made c, on this process's monotonic clock; 0
+// for a Call made without it. The recorder puts the call's start before the
+// attempt's with it: a fallback attempt that begins after a purge of the
+// scope sends what its call read before it (#698 point G).
+func (c *Call) Age() time.Duration {
+	if c.began.IsZero() {
+		return 0
+	}
+	return time.Since(c.began)
+}
+
+// Refused asks the recorder's admission (SetSiteCheck, the one WithSite
+// asks) for c: the reason it would refuse the call's attempts for now, 0 for
+// a call it admits or without a recorder. A call site of the chat chain asks
+// it once c names its pipeline, sensitivity, scopes and anchor and before it
+// marshals the builder's inputs, and puts the refusal in the call's place
+// (WithRefusal): a call that writes no row copies nothing for it.
+func (c *Call) Refused() Refusal {
+	f := siteCheck.Load()
+	if f == nil {
+		return 0
+	}
+	return (*f)(c.Pipeline, c.Sensitivity, c.HomeTenant, c.Scopes, c.Anchored() && (len(c.Scopes) > 0 || c.Consumer != ""))
 }
 
 // Anchored reports whether the recorder can tie every scope of c to the
@@ -387,7 +416,7 @@ func Onto(onto, ctx context.Context) (context.Context, *Call) {
 
 // NewCall returns a call with a fresh id for pipeline.
 func NewCall(pipeline string) *Call {
-	c := &Call{ID: NewID()}
+	c := &Call{ID: NewID(), began: time.Now()}
 	c.Pipeline = pipeline // assigned, not keyed: no prompt is built here (promptguard's call-site census)
 	return c
 }
@@ -540,6 +569,34 @@ const (
 // archive.headers.
 func ValidHeaderLevel(s string) bool {
 	return s == HeadersAll || s == HeadersNoCredentials || s == HeadersNone
+}
+
+// ZoneName is the name of the time zone name as another host reads it, for
+// the inputs of a builder that renders a clock: "Local" (time.LoadLocation's
+// name for the zone of the process) becomes the zone's own name, from TZ or
+// from the link /etc/localtime is; every other name stays, and "Local" where
+// neither names a zone.
+func ZoneName(name string) string {
+	const local = "Local"
+	if name != local {
+		return name
+	}
+	if n := time.Local.String(); n != local { // TZ names it, or there is no /etc/localtime (UTC)
+		return n
+	}
+	return linkedZone("/etc/localtime")
+}
+
+// linkedZone is the zone the link path points at, "Local" for none.
+func linkedZone(path string) string {
+	if target, err := os.Readlink(path); err == nil {
+		if _, zone, ok := strings.Cut(target, "zoneinfo/"); ok {
+			if _, err := time.LoadLocation(zone); err == nil {
+				return zone
+			}
+		}
+	}
+	return "Local"
 }
 
 // MarshalInputs is the JSON of v for Call.Inputs; nil when v does not

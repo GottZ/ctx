@@ -799,7 +799,9 @@ func TestArchiveGatewaySwitchOffDuringARequest(t *testing.T) {
 		done := make(chan chatAnswer, 1)
 		go func() { done <- rig.post(t, chatBody("chat")) }()
 		<-entered
-		f.settle(t) // the first attempt's row is in before the switch
+		// The first attempt's row is in before the switch (Settle would wait
+		// for the second attempt too, which the test holds).
+		waitFor(20*time.Second, func() bool { return f.rec.Stats().Recorded == 1 })
 		if rows := f.rows(t); len(rows) != 1 || rows[0].status != http.StatusBadGateway || rows[0].try != 0 {
 			t.Fatalf("before the switch: rows %+v, want the first attempt's", rows)
 		}

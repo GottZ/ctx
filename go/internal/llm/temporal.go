@@ -28,6 +28,7 @@ import (
 	"unicode"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -295,7 +296,7 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		QuotaScope: quotaScope,
 		// The prompt shows no block: the caller's home scope (the request's
 		// owner) is the row's scope and its anchor (#680).
-		Archive: &Archive{Inputs: temporalInputs{Query: query, Now: now, Zone: now.Location().String()}},
+		Archive: &Archive{Inputs: temporalInputs{Query: query, Now: now, Zone: callarchive.ZoneName(now.Location().String())}},
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return nil, fmt.Errorf("llm: temporal: %w", err)
