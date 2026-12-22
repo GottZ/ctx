@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func windowRouter(windows ...int) *Router {
 	rows := make([]backends.Backend, len(windows))
 	for i, w := range windows {
 		rows[i] = backends.Backend{
-			ID: fmt.Sprintf("row-%d", i), Name: fmt.Sprintf("row-%d", i), Host: "h", APIKey: "k",
+			ID: fmt.Sprintf("row-%d", i), Name: fmt.Sprintf("row-%d", i), Host: fmt.Sprint(w), APIKey: "k",
 			Trust: backends.TrustFull, Locality: "lan", NumCtx: w,
 			Roles:    []string{backends.RoleDream, backends.RoleDigest},
 			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}},
@@ -87,34 +88,60 @@ func windowCalls() map[string]func(r *Router) error {
 	}
 }
 
-// TestDreamPromptsFitTheSmallestWindowOfTheirChain: on a chain whose smallest
-// row declares a window one tenth short of what the prompt renders at its
-// caps, every call sends a prompt that window holds, whichever row is asked
-// first, and shows that it was cut. Base: the prompts were built for the
-// ceiling alone and went out over the window.
-func TestDreamPromptsFitTheSmallestWindowOfTheirChain(t *testing.T) {
+// TestDreamPromptsFitTheLargestWindowOfTheirChain: every call builds its
+// prompt for the row that can show the most and sends it to a row whose window
+// holds it. A small row, before the large one or behind it, cuts nothing and
+// is not asked, also when the large one fails; where every row is small, the
+// prompt is cut to the largest of them. Base: the prompts were built for the
+// ceiling alone and went out over the window of the first row.
+func TestDreamPromptsFitTheLargestWindowOfTheirChain(t *testing.T) {
 	for name, call := range windowCalls() {
-		run := func(windows ...int) (runes int, user string) {
-			sent := sentPrompts(t, `["alpha","beta","gamma"]`)
-			err := call(windowRouter(windows...))
-			if len(*sent) == 0 {
+		type sentTo struct {
+			window int
+			runes  int
+			cut    bool
+		}
+		run := func(fail bool, windows ...int) []sentTo {
+			t.Helper()
+			var sent []sentTo
+			mockChatJSON(t, func(_ context.Context, host, _, _ string, _ *bool, sys, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
+				w, _ := strconv.Atoi(host)
+				sent = append(sent, sentTo{w, budgetRunes(sys, usr),
+					strings.Contains(usr, promptguard.GuardText(redact.Truncated)) || strings.Contains(usr, "[… gekürzt")})
+				if fail {
+					return nil, errors.New("connection refused")
+				}
+				return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: `["alpha","beta","gamma"]`}, EvalCount: 1,
+					TopLogprobs: logprobsFor(map[string]float64{"A": 0.9, "C": 0.05, "E": 0.05})}, nil
+			})
+			if err := call(windowRouter(windows...)); len(sent) == 0 {
 				t.Fatalf("%s, windows %v: no call went out (err %v)", name, windows, err)
 			}
-			return budgetRunes((*sent)[0][0], (*sent)[0][1]), (*sent)[0][1]
+			return sent
 		}
-		full, _ := run(0)
-		w := promptguard.TokenEstimate(full) * 9 / 10
-		for _, windows := range [][]int{{w}, {393216, w}, {0, w}} {
-			n, user := run(windows...)
-			if n > promptguard.RuneBudget(w) {
-				t.Errorf("%s, windows %v: %d runes on the wire, the smallest window holds %d", name, windows, n, promptguard.RuneBudget(w))
+		full := run(false, 0)[0]
+		small := promptguard.TokenEstimate(full.runes) * 9 / 10 // one tenth short of the whole prompt
+		for _, windows := range [][]int{{small, 393216}, {393216, small}} {
+			for _, fail := range []bool{false, true} {
+				for _, s := range run(fail, windows...) {
+					if s.window != 393216 || s.runes != full.runes {
+						t.Errorf("%s, windows %v (failing %v): %d runes to the row of %d; want the whole %d on the large one alone",
+							name, windows, fail, s.runes, s.window, full.runes)
+					}
+				}
+			}
+		}
+		for _, windows := range [][]int{{small}, {small / 2, small}} {
+			s := run(false, windows...)[0]
+			if s.window != small || s.runes > promptguard.RuneBudget(small) {
+				t.Errorf("%s, windows %v: %d runes to the row of %d, which holds %d", name, windows, s.runes, s.window, promptguard.RuneBudget(s.window))
 			}
 			// The link evaluation can also end at a candidate boundary.
-			if name != "link evaluation" && !strings.Contains(user, promptguard.GuardText(redact.Truncated)) && !strings.Contains(user, "[… gekürzt") {
+			if name != "link evaluation" && !s.cut {
 				t.Errorf("%s, windows %v: the prompt shows no cut", name, windows)
 			}
 		}
-		t.Logf("%s: %d runes at the ceiling, window %d", name, full, w)
+		t.Logf("%s: %d runes at the ceiling, window %d", name, full.runes, small)
 	}
 }
 
@@ -137,8 +164,8 @@ func TestDreamPromptsKeepTheirCeilingOnALargeWindow(t *testing.T) {
 }
 
 // TestDreamWindowFallbackCountsForARowWithoutOne: pool.external_num_ctx_fallback
-// is the window of a row that declares none; a declared window stands beside
-// it, and the ceiling holds where neither is lower.
+// is the window of a row that declares none; the larger of it and a declared
+// one beside it counts, and without it the ceiling stands beside such a row.
 func TestDreamWindowFallbackCountsForARowWithoutOne(t *testing.T) {
 	for _, tc := range []struct {
 		windows  []int
@@ -147,8 +174,9 @@ func TestDreamWindowFallbackCountsForARowWithoutOne(t *testing.T) {
 	}{
 		{[]int{0}, 0, promptguard.BudgetDreamEval},
 		{[]int{0}, 8192, promptguard.RuneBudget(8192)},
-		{[]int{16384, 0}, 8192, promptguard.RuneBudget(8192)},
-		{[]int{4096, 0}, 8192, promptguard.RuneBudget(4096)},
+		{[]int{16384, 0}, 8192, promptguard.RuneBudget(16384)},
+		{[]int{4096, 0}, 8192, promptguard.RuneBudget(8192)},
+		{[]int{4096, 0}, 0, promptguard.BudgetDreamEval},
 		{[]int{393216, 0}, 393216, promptguard.BudgetDreamEval},
 	} {
 		r := windowRouter(tc.windows...)
@@ -161,7 +189,8 @@ func TestDreamWindowFallbackCountsForARowWithoutOne(t *testing.T) {
 
 // TestDreamPromptBudgetReadsTheCallsOwnRows: the budget reads the rows the
 // call's chain resolves to. A row below the required trust, a disabled one,
-// one of another role and one of another tenant do not lower it.
+// one of another role, one of another tenant and one without a model do not
+// raise it.
 func TestDreamPromptBudgetReadsTheCallsOwnRows(t *testing.T) {
 	row := func(id string, w int, mut func(*backends.Backend)) backends.Backend {
 		b := backends.Backend{ID: id, Name: id, Host: "h", Trust: backends.TrustFull, Locality: "lan", NumCtx: w,
@@ -173,18 +202,18 @@ func TestDreamPromptBudgetReadsTheCallsOwnRows(t *testing.T) {
 	}
 	p := backends.NewPool(nil, nil)
 	p.SeedSnapshotForTest([]backends.Backend{
-		row("own", 16384, nil),
-		row("public-only", 1024, func(b *backends.Backend) { b.Trust = backends.TrustPublic }),
-		row("disabled", 1024, func(b *backends.Backend) { b.Enabled = false }),
-		row("other-role", 1024, func(b *backends.Backend) { b.Roles = []string{backends.RoleSynthesis} }),
-		row("other-tenant", 1024, func(b *backends.Backend) { b.Scope = "elsewhere" }),
-		row("no-model", 1024, func(b *backends.Backend) { b.ModelMap = nil }),
+		row("own", 4096, nil),
+		row("public-only", 16384, func(b *backends.Backend) { b.Trust = backends.TrustPublic }),
+		row("disabled", 16384, func(b *backends.Backend) { b.Enabled = false }),
+		row("other-role", 16384, func(b *backends.Backend) { b.Roles = []string{backends.RoleSynthesis} }),
+		row("other-tenant", 16384, func(b *backends.Backend) { b.Scope = "elsewhere" }),
+		row("no-model", 16384, func(b *backends.Backend) { b.ModelMap = nil }),
 	})
 	r := &Router{Pool: p, Admit: testAdmit(), Tenant: "private"}
-	if got, want := r.promptBudget(backends.RoleDream, backends.SensPersonal, promptguard.BudgetDreamEval), promptguard.RuneBudget(16384); got != want {
+	if got, want := r.promptBudget(backends.RoleDream, backends.SensPersonal, promptguard.BudgetDreamEval), promptguard.RuneBudget(4096); got != want {
 		t.Errorf("budget %d, want %d of the one row the call can walk", got, want)
 	}
-	if got, want := r.promptBudget(backends.RoleDream, backends.SensPublic, promptguard.BudgetDreamEval), promptguard.RuneBudget(1024); got != want {
+	if got, want := r.promptBudget(backends.RoleDream, backends.SensPublic, promptguard.BudgetDreamEval), promptguard.RuneBudget(16384); got != want {
 		t.Errorf("budget %d at public, want %d: the row below the trust serves that level", got, want)
 	}
 }

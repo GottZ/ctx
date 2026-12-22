@@ -199,29 +199,46 @@ func TestRerankJudgeQueryOverItsBudgetMakesNoCall(t *testing.T) {
 	}
 }
 
-// TestRerankJudgePromptFitsTheSmallestWindow (#745): the judge prompt is held
-// to the smallest window of the synthesis rows below the pipeline's ceiling,
-// and the judge scores what is shown. Base: 15 documents of prose went out at
-// 8 567 runes to a row that holds 7 372.
-func TestRerankJudgePromptFitsTheSmallestWindow(t *testing.T) {
+// TestRerankJudgePromptFitsTheLargestWindow (#745): the judge prompt is held
+// to the largest window of the synthesis rows below the pipeline's ceiling,
+// and goes to a row that holds it: a small row before a large one is left out
+// and takes no document away; where every row is small, the documents the
+// largest has no room for are left out. Base: 15 documents of prose went out
+// at 8 567 runes to the first row, which holds 7 372.
+func TestRerankJudgePromptFitsTheLargestWindow(t *testing.T) {
 	const window = 4096
-	j := newJudgeStub(t)
-	row := func(id string, prio, w int) backends.Backend {
+	small, large := newJudgeStub(t), newJudgeStub(t)
+	row := func(id string, j *judgeStub, prio, w int) backends.Backend {
 		return backends.Backend{ID: id, Name: id, Host: j.srv.URL, Protocol: backends.ProtocolOllama,
 			Trust: backends.TrustFull, Enabled: true, Priority: prio, NumCtx: w, Roles: []string{backends.RoleSynthesis},
 			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}
 	}
-	bpool := backends.NewPool(nil, nil)
-	bpool.SeedSnapshotForTest([]backends.Backend{row("big", 2, 393216), row("small", 1, window)})
-	if _, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", judgeWorstDocs(judgeKinds["prose"], 1), "", 0, rerankTestAdmission(t)); err != nil {
-		t.Fatalf("Rerank: %v", err)
+	judge := func(rows ...backends.Backend) {
+		t.Helper()
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest(rows)
+		if _, err := Rerank(context.Background(), nil, bpool, nil, "", backends.SensPublic, "q", judgeWorstDocs(judgeKinds["prose"], 1), "", 0, rerankTestAdmission(t)); err != nil {
+			t.Fatalf("Rerank: %v", err)
+		}
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.runs > promptguard.RuneBudget(window) {
-		t.Errorf("%d runes on the wire, the smallest window holds %d", j.runs, promptguard.RuneBudget(window))
+	got := func(j *judgeStub) (runes, docs int) {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		return j.runs, j.docs
 	}
-	if j.docs == 0 || j.docs >= RerankMaxDocs {
-		t.Errorf("%d of %d documents shown, want some left out", j.docs, RerankMaxDocs)
+	judge(row("small", small, 2, window), row("large", large, 1, 393216))
+	if runes, _ := got(small); runes != 0 {
+		t.Errorf("the small row got %d runes, it holds %d", runes, promptguard.RuneBudget(window))
+	}
+	if _, docs := got(large); docs != RerankMaxDocs {
+		t.Errorf("the large row was shown %d of %d documents", docs, RerankMaxDocs)
+	}
+	judge(row("small", small, 2, window), row("smaller", large, 3, 2048))
+	runes, docs := got(small)
+	if runes == 0 || runes > promptguard.RuneBudget(window) {
+		t.Errorf("%d runes on the wire, the largest window holds %d", runes, promptguard.RuneBudget(window))
+	}
+	if docs == 0 || docs >= RerankMaxDocs {
+		t.Errorf("%d of %d documents shown, want some left out", docs, RerankMaxDocs)
 	}
 }

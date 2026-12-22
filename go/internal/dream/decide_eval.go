@@ -262,7 +262,7 @@ func wantDecide(r *Router, stage decideStage) bool {
 //
 // budget is the call's (promptBudget). The pair renders below the ceiling
 // promptguard.BudgetDreamEval at its input caps, so the pass cuts only where
-// a row's window is smaller (#745): the candidate's content alone, because the
+// every row's window is smaller (#745): the candidate's content alone, because the
 // source block belongs to the prefix the series shares. The fixed part counts
 // the longest system prompt, so the row of a variant holds the prompt too. A
 // pair without room for the candidate renders "" for the user prompt.

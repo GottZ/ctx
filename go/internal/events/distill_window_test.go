@@ -13,13 +13,14 @@ import (
 // serve it. A chunk its prompt leaves out is booked as processed and never
 // comes back, so the group is sized to the budget before the call.
 
-// distillWindowPool is a pool whose digest rows declare the given windows.
-func distillWindowPool(external bool, windows ...int) *backends.Pool {
+// distillWindowPool is a pool whose digest rows declare the given windows; a
+// negative one is an external row's.
+func distillWindowPool(windows ...int) *backends.Pool {
 	rows := make([]backends.Backend, len(windows))
 	for i, w := range windows {
 		rows[i] = dvRow("row"+strings.Repeat("i", i), "http://unused", 100-i, nil)
-		rows[i].NumCtx = w
-		if external {
+		rows[i].NumCtx = max(w, -w)
+		if w < 0 {
 			rows[i].Locality = backends.LocalityExternal
 		}
 	}
@@ -28,8 +29,8 @@ func distillWindowPool(external bool, windows ...int) *backends.Pool {
 	return p
 }
 
-// TestDistillPromptBudgetReadsTheRowsOfTheCall: the smallest declared window
-// lowers the ceiling, a row without one counts with the operator's fallback,
+// TestDistillPromptBudgetReadsTheRowsOfTheCall: the largest window lowers
+// the ceiling, a row without one counts with the operator's fallback,
 // and an external row, which this call never walks (LocalOnly), does not count.
 func TestDistillPromptBudgetReadsTheRowsOfTheCall(t *testing.T) {
 	for _, tc := range []struct {
@@ -38,11 +39,12 @@ func TestDistillPromptBudgetReadsTheRowsOfTheCall(t *testing.T) {
 		fallback int
 		want     int
 	}{
-		{"large window", distillWindowPool(false, 393216), 0, promptguard.BudgetDistill},
-		{"small window behind a large one", distillWindowPool(false, 393216, 8192), 0, promptguard.RuneBudget(8192)},
-		{"no window", distillWindowPool(false, 0), 0, promptguard.BudgetDistill},
-		{"no window, fallback", distillWindowPool(false, 0), 8192, promptguard.RuneBudget(8192)},
-		{"external row", distillWindowPool(true, 1024), 0, promptguard.BudgetDistill},
+		{"large window", distillWindowPool(393216), 0, promptguard.BudgetDistill},
+		{"small window behind a large one", distillWindowPool(393216, 8192), 0, promptguard.BudgetDistill},
+		{"small windows", distillWindowPool(4096, 8192), 0, promptguard.RuneBudget(8192)},
+		{"no window", distillWindowPool(0), 0, promptguard.BudgetDistill},
+		{"no window, fallback", distillWindowPool(0), 8192, promptguard.RuneBudget(8192)},
+		{"external row beside a small one", distillWindowPool(-393216, 8192), 0, promptguard.RuneBudget(8192)},
 	} {
 		if got := distillPromptBudget(tc.pool, tc.fallback); got != tc.want {
 			t.Errorf("%s: budget %d, want %d", tc.name, got, tc.want)

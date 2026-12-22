@@ -33,7 +33,7 @@ func windowOf(r *Router, window int) {
 }
 
 // TestTemporalReviewAsksOnlyOnAWindowThatHoldsTheBlock: a review records the
-// version it read, so a block the smallest window cannot show whole is not
+// version it read, so a block no row's window can show whole is not
 // asked about and stays due; a window that holds it gets the prompt. Base:
 // the prompt went out over the window, and what an engine that truncates had
 // read of it was recorded as the review of the block.

@@ -165,11 +165,11 @@ func TestClusterLabelWithoutRoomQuiescesTheTopic(t *testing.T) {
 	}
 }
 
-// TestClusterLabelPromptFitsTheSmallestWindow (#745): the label prompt is
-// held to the smallest window of the digest rows below the pipeline's
-// ceiling. Base: 24 titles of 500 runes went out at 13 700 runes to a row
+// TestClusterLabelPromptFitsTheLargestWindow (#745): the label prompt is
+// held to the largest window of the digest rows below the pipeline's
+// ceiling; a smaller row beside it cuts nothing more. Base: 24 titles of 500 runes went out at 13 700 runes to a row
 // that holds 7 372.
-func TestClusterLabelPromptFitsTheSmallestWindow(t *testing.T) {
+func TestClusterLabelPromptFitsTheLargestWindow(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	const scope, window = "w745label", 4096
 	var core []string
@@ -184,7 +184,7 @@ func TestClusterLabelPromptFitsTheSmallestWindow(t *testing.T) {
 	runes, calls := 0, 0
 	d := w6Deps(pool, &fakeChat{}, func(d *Deps) {
 		d.Backends = backends.NewPool(nil, nil)
-		d.Backends.SeedSnapshotForTest([]backends.Backend{row("big", 393216), row("small", window)})
+		d.Backends.SeedSnapshotForTest([]backends.Backend{row("smaller", 1024), row("row", window)})
 		d.Cfg.PromptMaxTitles = len(core)
 		d.Chat = func(_ context.Context, _ Deps, _ backends.Sensitivity, s, u string, _ []string, _ *llm.Archive, rep promptguard.Report) (string, string, error) {
 			calls++
@@ -199,7 +199,7 @@ func TestClusterLabelPromptFitsTheSmallestWindow(t *testing.T) {
 		t.Fatalf("calls %d, stats %+v; want one call and the topic labelled", calls, st)
 	}
 	if runes > promptguard.RuneBudget(window) {
-		t.Errorf("%d runes in the prompt, the smallest window holds %d", runes, promptguard.RuneBudget(window))
+		t.Errorf("%d runes in the prompt, the largest window holds %d", runes, promptguard.RuneBudget(window))
 	}
 }
 
@@ -207,7 +207,8 @@ func TestClusterLabelPromptFitsTheSmallestWindow(t *testing.T) {
 // that has a prompt at the pipeline's ceiling and none on the window of its
 // row is not quiesced: that would take the topic out for good because of the
 // pool. It is booked like the failed call the row answered the whole prompt
-// with: stale and one attempt, so it is labelled once a row holds it.
+// with: stale and one attempt, so it is labelled when a row holds it at one of
+// its next tries.
 func TestClusterLabelWithoutRoomOnASmallWindowIsAFailedAttempt(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	const scope = "w745label-small"

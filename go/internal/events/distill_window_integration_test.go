@@ -64,10 +64,11 @@ func distillWindowTicks(t *testing.T, pool *pgxpool.Pool, n int, windows ...int)
 }
 
 // TestDistillRunWaitsForAWindowThatHoldsAChunk (#745): a digest row whose
-// window has no room for a chunk beside the system prompt gets no call, and
-// nothing is booked: no chunk is marked seen, the watermark stays, and the
-// tick after it on a row that holds them sends every chunk. Booked as
-// processed they would never have come back.
+// window has no room for a chunk beside the system prompt, or only for a part
+// of one, gets no call, and nothing is booked: no chunk is marked seen, the
+// watermark stays, and the tick after it on a row that holds them sends every
+// chunk whole. Booked as processed, what was not shown would never have come
+// back.
 //
 //	go test -tags=integration -p 1 ./internal/events/ -run TestDistillRunWaitsForAWindowThatHoldsAChunk -count=1 -v
 func TestDistillRunWaitsForAWindowThatHoldsAChunk(t *testing.T) {
@@ -75,9 +76,12 @@ func TestDistillRunWaitsForAWindowThatHoldsAChunk(t *testing.T) {
 		t.Skip("integration test")
 	}
 	pool := testdb.SetupTestDB(t)
-	items, calls := distillWindowTicks(t, pool, 3, 1024, 393216)
-	if len(calls[0]) != 0 {
-		t.Fatalf("%d calls on a window of 1 024 tokens, want none", len(calls[0]))
+	items, calls := distillWindowTicks(t, pool, 3, 1024, 2048, 393216)
+	if _, user, _, rep, err := distillBuildPromptWith(items[:1], distillSystemPrompt, distillSizingNonce, promptguard.RuneBudget(2048)); err != nil || !rep.Cut() || user == "" {
+		t.Fatalf("premise: 2 048 tokens hold a part of a chunk (report %+v, err %v)", rep, err)
+	}
+	if len(calls[0]) != 0 || len(calls[1]) != 0 {
+		t.Fatalf("%d and %d calls on windows of 1 024 and 2 048 tokens, want none", len(calls[0]), len(calls[1]))
 	}
 	var skip string
 	var wm int64
@@ -86,7 +90,7 @@ func TestDistillRunWaitsForAWindowThatHoldsAChunk(t *testing.T) {
 		t.Errorf("the first run: skip_reason %q, watermark %d (%v); want %q and none", skip, wm, err, distillSkipBudget)
 	}
 	sent := ""
-	for _, raw := range calls[1] {
+	for _, raw := range calls[2] {
 		var body struct {
 			Messages []struct{ Content string } `json:"messages"`
 		}

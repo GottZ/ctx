@@ -817,7 +817,7 @@ func has(set map[string]struct{}, w []byte) bool {
 // accountant leaves the chain ungated.
 //
 // The question goes through the guard like every other prompt it enters
-// (translatePrompt), and whole or not at all (ChainCall.Whole, #745): a part
+// (translatePrompt), and whole or not at all (#745): a part
 // of it translated would replace the whole question in every retrieval arm.
 // Rows whose window cannot hold it are left out, and with none left the
 // error is a WindowError, one more case for the caller's fail-open path.
@@ -841,7 +841,6 @@ func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 		// The prompt shows no block: the caller's home scope (the request's
 		// owner) is the row's scope and its anchor (#680).
 		Archive:        &Archive{Inputs: translateInputs{Query: query}},
-		Whole:          true,
 		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
 	if err != nil {

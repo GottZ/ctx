@@ -77,7 +77,8 @@ func promptRunes(msgs []llm.ChatMsg) int {
 // tool result beside the call it answers; a result is cut from its end with
 // the marker; the history starts at a user message; and a result of the turn
 // is touched only when no history is left. Messages that cannot fit come back
-// as they are, with the report saying so.
+// as short as they get, the turn alone with every result at its marker, with
+// the report saying so.
 func TestFitWindowKeepsWhatATurnNeeds(t *testing.T) {
 	rng := rand.New(rand.NewSource(745))
 	whole, cut, over, turnCut := 0, 0, 0, 0
@@ -99,8 +100,13 @@ func TestFitWindowKeepsWhatATurnNeeds(t *testing.T) {
 		}
 		if rep.Err != nil {
 			over++
-			if !reflect.DeepEqual(out, msgs) {
-				t.Fatal("messages that cannot fit came back changed")
+			if n := promptRunes(out); n <= budget || n != rep.Runes || len(out) != len(msgs)-own+1 || out[1].Content != msgs[own].Content {
+				t.Fatalf("%d runes in %d messages against %d (report %+v); want the turn alone, over the budget", n, len(out), budget, rep)
+			}
+			for i, m := range out {
+				if m.Role == "tool" && m.Content != cutMarker && m.Content != msgs[own-1+i].Content {
+					t.Fatalf("a result of %d runes in messages that do not fit", utf8.RuneCountInString(m.Content))
+				}
 			}
 			continue
 		}

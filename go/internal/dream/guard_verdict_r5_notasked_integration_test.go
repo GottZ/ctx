@@ -119,19 +119,19 @@ func TestGuardVerdictR5_NoPairAskedLeavesTheBlockToAPerson(t *testing.T) {
 	}
 }
 
-// TestGuardVerdictR5_ASmallWindowMakesTheBlockWait (#745): where the window of
-// the dream row and not the pair is what leaves a block's pairs unasked, the
-// block waits like one no backend may see (no_backend, uncounted, with a
-// pause) and is judged once a row holds the pair. It is not left to a person:
-// a pool whose large row is out for an hour would hand every waiting block to
-// one.
+// TestGuardVerdictR5_ASmallWindowMakesTheBlockWait (#745): where the windows
+// of the dream rows and not the pair are what leaves a block's pairs unasked,
+// the block waits like one no backend may see (no_backend, uncounted, with a
+// pause) and is judged once ONE row holds the pair, the small one beside it or
+// not. It is not left to a person: a pool whose large row is out for an hour
+// would hand every waiting block to one.
 func TestGuardVerdictR5_ASmallWindowMakesTheBlockWait(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	gvSeed(t, pool)
 	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
-	run := func(window int) GuardVerdictStats {
+	run := func(windows ...int) GuardVerdictStats {
 		t.Helper()
-		st, err := RunGuardVerdicts(context.Background(), pool, windowRouter(window), blocktype.NewRegistry().Snapshot(),
+		st, err := RunGuardVerdicts(context.Background(), pool, windowRouter(windows...), blocktype.NewRegistry().Snapshot(),
 			[]string{"private"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
 		if err != nil {
 			t.Fatal(err)
@@ -148,7 +148,7 @@ func TestGuardVerdictR5_ASmallWindowMakesTheBlockWait(t *testing.T) {
 		t.Errorf("guard list verdict_exhausted: %+v (%v); want none", list, err)
 	}
 	gvR2Due(t, pool, gvNew)
-	if st := run(32768); st.Picked != 1 || *calls != 1 {
+	if st := run(1024, 32768); st.Picked != 1 || *calls != 1 {
 		t.Errorf("a window that holds the pair: %+v, %d calls; want N judged", st, *calls)
 	}
 	if n := gvRead(t, pool, gvNew); n.status != "clean" || n.verdict != guard.VerdictDistinct {

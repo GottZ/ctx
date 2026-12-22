@@ -77,8 +77,9 @@ func (e *Engine) fitRow(b *backends.Backend, msgs []llm.ChatMsg, own int, opts l
 	out, rep := fitWindow(msgs, own, budget)
 	switch {
 	case rep.Err != nil:
-		slog.Warn("chat: the turn's messages do not fit the row's window with every tool result cut, sent as they are",
-			"session", sessID, "iteration", iter, "backend", b.Name, "window", b.NumCtx, "budget", budget, "runes", rep.Runes)
+		slog.Warn("chat: the turn's messages do not fit the row's window with everything cut that can be, sent that way",
+			"session", sessID, "iteration", iter, "backend", b.Name, "window", b.NumCtx, "budget", budget, "runes", rep.Runes,
+			"truncated", rep.Truncated, "left_out", rep.Dropped)
 	case rep.Cut():
 		slog.Warn("chat: the turn's messages are cut to the row's window",
 			"session", sessID, "iteration", iter, "backend", b.Name, "window", b.NumCtx, "budget", budget,
@@ -96,9 +97,10 @@ func (e *Engine) fitRow(b *backends.Backend, msgs []llm.ChatMsg, own int, opts l
 // of this turn, the oldest first. The system prompt, the turn's own user
 // message (msgs[own]) and the model's tool calls are never cut, and no tool
 // message goes missing beside the call it answers: a result without room
-// keeps its marker. Messages that do not fit with every result cut come back
-// as they are, with Report.Err set: the ratio of the budget is the densest
-// text measured, so the row's engine decides.
+// keeps its marker. Messages that do not fit with all of that cut come back
+// cut all the same, with Report.Err set: the ratio of the budget is the
+// densest text measured, so the row's engine may still take them, and it is
+// asked for the shortest prompt there is.
 //
 // Report counts the results cut (Truncated) and what is left out (Dropped):
 // results, history messages, and the ProviderBlocks of a message. A changed
@@ -117,17 +119,16 @@ func fitWindow(msgs []llm.ChatMsg, own, budget int) ([]llm.ChatMsg, promptguard.
 	if len(msgs) > 0 && msgs[0].Role == "system" {
 		first = 1
 	}
-	for from := first; from <= own && from < len(msgs); from = nextUser(msgs, from, own) {
+	out, rep := msgs, promptguard.Report{Budget: budget, Runes: total, Err: promptguard.ErrRuleOverBudget}
+	for from := first; rep.Err != nil && from <= own && from < len(msgs); from = nextUser(msgs, from, own) {
 		end := own
 		if from == own {
 			end = len(msgs)
 		}
-		if out, rep := cutToolResults(msgs, first, from, end, budget); rep.Err == nil {
-			rep.Dropped += from - first
-			return out, rep
-		}
+		out, rep = cutToolResults(msgs, first, from, end, budget)
+		rep.Dropped += from - first
 	}
-	return msgs, promptguard.Report{Budget: budget, Runes: total, Err: promptguard.ErrRuleOverBudget}
+	return out, rep
 }
 
 // nextUser is the index of the next user message after from, own at the
@@ -143,8 +144,8 @@ func nextUser(msgs []llm.ChatMsg, from, own int) int {
 
 // cutToolResults fits msgs[:first] and msgs[from:] by cutting the tool
 // results in msgs[from:end], the oldest first, each to what the others leave
-// it and at most down to its marker. ErrRuleOverBudget when that is not
-// enough. The text of a result is what the prompt carries (the executor
+// it and at most down to its marker; Report.Err is ErrRuleOverBudget when that
+// is not enough. The text of a result is what the prompt carries (the executor
 // guarded and encoded it), so its runes are its rendering.
 func cutToolResults(msgs []llm.ChatMsg, first, from, end, budget int) ([]llm.ChatMsg, promptguard.Report) {
 	out := append(append(make([]llm.ChatMsg, 0, len(msgs)), msgs[:first]...), msgs[from:]...)
@@ -173,7 +174,6 @@ func cutToolResults(msgs []llm.ChatMsg, first, from, end, budget int) ([]llm.Cha
 	}
 	if rep.Runes > budget {
 		rep.Err = promptguard.ErrRuleOverBudget
-		return nil, rep
 	}
 	return out, rep
 }

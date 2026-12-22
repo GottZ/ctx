@@ -79,7 +79,7 @@ const (
 	// same ceiling and cuts no block the store can hold, and the prompts of
 	// one pair or one block (link decide, recurrence, keywords) render below
 	// it at their input caps (the gates in internal/dream), so their pass cuts
-	// only where a row's window is smaller (#745). The largest ceiling of the
+	// only where every row's window is smaller (#745). The largest ceiling of the
 	// dream role.
 	BudgetDreamEval = 36000
 	// BudgetGuardVerdict is guard-verdict: two blocks at the verdict's
@@ -260,26 +260,31 @@ func ChainRuneBudget(windows []int, fallbackTokens, pipelineCap int) (int, error
 }
 
 // WindowBudget is the prompt budget of a pipeline on the rows its call may
-// walk: the pipeline's ceiling, lowered to what the smallest declared window
-// among them holds. The rule is ChainRuneBudget's — a failover leg is walked
-// with the prompt that was already built, so the weakest member bounds it —
-// but for a row that declares no window: it counts with fallbackTokens, and
-// without one it says nothing about the budget instead of refusing the prompt.
-// The refusal is the synthesis' own decision (E10). The pipelines this one
-// serves ran on such rows before their budget knew a window (#745), and the
-// ceiling alone holds them there still.
+// walk: the pipeline's ceiling, lowered to what the LARGEST window among them
+// holds. The call leaves a row out whose window does not hold the prompt that
+// was built (llm.HoldingRows), so a small fallback row neither cuts the prompt
+// of the rows that hold it nor is sent one it cannot hold (#745). The
+// synthesis builds for the smallest of its rows instead (ChainRuneBudget): an
+// answer someone waits for is worth more with fewer sources than none.
 //
-// windows are tokens, as in ChainRuneBudget; no window at all leaves the
-// ceiling.
+// A row that declares no window counts with fallbackTokens, and without one
+// nothing says it cannot hold the ceiling: the ceiling stands. The synthesis
+// refuses such a row (E10); the pipelines this one serves ran on such rows
+// before their budget knew a window. windows are tokens, as in
+// ChainRuneBudget; no row at all leaves the ceiling.
 func WindowBudget(windows []int, fallbackTokens, ceiling int) int {
-	budget := ceiling
+	largest := 0
 	for _, w := range windows {
 		if w <= 0 {
 			w = fallbackTokens
 		}
-		if w > 0 {
-			budget = min(budget, RuneBudget(w))
+		if w <= 0 {
+			return ceiling
 		}
+		largest = max(largest, w)
 	}
-	return budget
+	if largest == 0 {
+		return ceiling
+	}
+	return min(ceiling, RuneBudget(largest))
 }

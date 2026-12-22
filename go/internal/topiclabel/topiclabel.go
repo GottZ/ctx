@@ -532,9 +532,10 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", rep.Dropped,
 			"budget", budget, "error", rep.Err)
 		if _, atCeiling, _, _ := labelPrompt(d.Cfg.Language, nonce, core, promptguard.BudgetClusterLabel); atCeiling != "" {
-			// The core has a prompt at the pipeline's ceiling: a row's window is
-			// the reason, not the core (#745). Booked like the failed call such
-			// a row answered the whole prompt with.
+			// The core has a prompt at the pipeline's ceiling: the windows of the
+			// rows are the reason, not the core (#745). A failed attempt, as the
+			// call a row refused was: it takes the topic out after maxAttempts
+			// until its core drifts, not at once.
 			st.Failed++
 			d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
 			return 0
@@ -786,9 +787,10 @@ func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, syste
 		BlockIDs:   blockIDs,
 		// Provenance: label_model has to name the model that ANSWERED, not the
 		// one the pool would have picked.
-		OnServed: func(_, model string) { served = model },
-		Archive:  arch,
-		Budget:   budget,
+		OnServed:       func(_, model string) { served = model },
+		Archive:        arch,
+		Budget:         budget,
+		WindowFallback: d.WindowFallback,
 	}.Do(ctx, d.Pool, d.Adm)
 	if err != nil {
 		return "", "", err

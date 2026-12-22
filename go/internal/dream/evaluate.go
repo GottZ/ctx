@@ -385,8 +385,8 @@ var errEmptyCutAnswer = errors.New("empty answer cut at the output cap")
 // pipeline's ceiling a block of the store cannot get here: its title is cut to
 // promptTitleRunes, its category column holds 100 characters and its content
 // is cut to MaxContentLen, so the source part stays near 10 000 runes and the
-// first candidate fits beside it. A dream row whose window is smaller than
-// that part can get a block here (#745).
+// first candidate fits beside it. Dream rows none of whose windows holds that
+// part can get a block here (#745).
 // RunDreamCycle books it like a second cap hit (evalEndsInert), not as a
 // transient failure: the same prompt has no more room five minutes later.
 var ErrEvalNoRoom = errors.New("dream: the eval prompt does not fit its budget")
@@ -777,7 +777,7 @@ func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo,
 // fixed; each candidate counts as its element as rendered (renderEvalCandidate:
 // the header line with the guarded title and category, the content through
 // GuardText in its nonce block), and the whole is held to budget
-// (promptguard.BudgetDreamEval, or what the smallest window of the call's
+// (promptguard.BudgetDreamEval, or what the largest window of the call's
 // rows holds below it, promptBudget) by promptguard.Fit, from the last
 // candidate. The budget used to be a static product of the raw content cap and the
 // candidate count; the prompt carries the content through GuardText (six

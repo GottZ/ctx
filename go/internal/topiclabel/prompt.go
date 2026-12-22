@@ -164,7 +164,7 @@ func renderTitleLine(t string) string {
 // everything of the user message but the title lines are fixed; each title
 // counts as its line as rendered (renderTitleLine), and promptguard.Fit holds
 // the whole to budget, from the last title in the order loadCore reads the
-// core: promptguard.BudgetClusterLabel, or what the smallest window of the
+// core: promptguard.BudgetClusterLabel, or what the largest window of the
 // rows that serve the call holds below it (#745). graph_overview.label_prompt_max_titles has no
 // upper bound, and 24 titles at the write path's 500-rune cap rendered
 // 13 689 runes of prose and 19 929 of ChatML openers. A cut the budget gives

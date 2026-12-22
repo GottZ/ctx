@@ -42,11 +42,11 @@ func TestClassifyPromptStaysInItsBudget(t *testing.T) {
 // the whole cap; the budget cuts only what renders longer.
 func TestClassifyBudgetKeepsTheCapForProse(t *testing.T) {
 	content := renderedText(renderedKinds["prose"], 20000)
-	user, rep := classifyPrompt(QuestionCredentials, renderedText(renderedKinds["prose"], 500), content, promptguard.BudgetClassifyAudit)
+	user, rep := classifyPrompt(QuestionCredentials, renderedText(renderedKinds["prose"], 500), content)
 	if rep.Cut() || !strings.Contains(user, string([]rune(content)[:ClassifyContentLimit])+classifyTruncSuffix) {
 		t.Errorf("prose at the cap: report %+v; want the cap's %d runes and the marker, nothing cut by the budget", rep, ClassifyContentLimit)
 	}
-	_, rep = classifyPrompt(QuestionCredentials, "t", renderedText(renderedKinds["openers"], 20000), promptguard.BudgetClassifyAudit)
+	_, rep = classifyPrompt(QuestionCredentials, "t", renderedText(renderedKinds["openers"], 20000))
 	if rep.Truncated != 1 || rep.Dropped != 0 {
 		t.Errorf("ChatML openers at the cap: report %+v, want the block cut once by the budget", rep)
 	}
@@ -56,7 +56,7 @@ func TestClassifyBudgetKeepsTheCapForProse(t *testing.T) {
 // beside the content's floor leaves no prompt, and the error is the audit's
 // no-verdict class (the block stays credentials, the run goes on).
 func TestClassifyBlockWithoutRoomIsNoVerdict(t *testing.T) {
-	user, rep := classifyPrompt(QuestionCredentials, strings.Repeat("<|", 6000), "content", promptguard.BudgetClassifyAudit)
+	user, rep := classifyPrompt(QuestionCredentials, strings.Repeat("<|", 6000), "content")
 	if user != "" || rep.Dropped != 1 {
 		t.Errorf("title of 18 000 rendered runes: user %d runes, report %+v; want no prompt and the block dropped", utf8.RuneCountInString(user), rep)
 	}
@@ -102,38 +102,49 @@ func TestClassifyBudgetCutKeepsTheFloor(t *testing.T) {
 	floor := classifyMinContentRunes + utf8.RuneCountInString(classifyTruncSuffix)
 	// A title that leaves the content exactly the floor and the marker.
 	title := strings.Repeat("t", promptguard.BudgetClassifyAudit-head-markup-floor)
-	user, rep := classifyPrompt(QuestionCredentials, title, content, promptguard.BudgetClassifyAudit)
+	user, rep := classifyPrompt(QuestionCredentials, title, content)
 	if user == "" || rep.Truncated != 1 || !strings.Contains(user, strings.Repeat("x", classifyMinContentRunes)+classifyTruncSuffix) ||
 		strings.Contains(user, strings.Repeat("x", classifyMinContentRunes+1)) {
 		t.Errorf("room for the floor: user %d runes, report %+v; want the content cut to %d runes and the marker",
 			utf8.RuneCountInString(user), rep, classifyMinContentRunes)
 	}
-	if user, rep := classifyPrompt(QuestionCredentials, title+"t", content, promptguard.BudgetClassifyAudit); user != "" || rep.Dropped != 1 {
+	if user, rep := classifyPrompt(QuestionCredentials, title+"t", content); user != "" || rep.Dropped != 1 {
 		t.Errorf("one rune less: user %d runes, report %+v; want no block", utf8.RuneCountInString(user), rep)
 	}
 }
 
-// TestClassifyPromptFitsTheSmallestWindow (#745): the audit prompt is held to
-// the window of the rows that serve it below the pipeline's ceiling. An
-// external row, which the audit never asks (LocalOnly), does not count. Base:
-// the prompt was built for the ceiling alone and went out over the window.
-func TestClassifyPromptFitsTheSmallestWindow(t *testing.T) {
-	const window = 4096
-	rec := newBudgetRecorder(t)
-	row := func(id string, locality string, w int) backends.Backend {
-		b := budgetBackend(rec.srv.URL, w)
-		b.ID, b.Name, b.Locality, b.Roles = id, id, locality, []string{backends.RoleClassify}
+// TestClassifyAsksOnlyARowThatHoldsTheBlock (#745): the audit prompt goes
+// whole to a row whose window holds it, whatever stands before that row, and
+// is not cut to a smaller one: with none left there is no call and no verdict
+// (the block stays credentials, the run goes on). A block the small row holds
+// goes to it. Base: every prompt went to the first row.
+func TestClassifyAsksOnlyARowThatHoldsTheBlock(t *testing.T) {
+	small, big := newBudgetRecorder(t), newBudgetRecorder(t)
+	row := func(rec *budgetRecorder, window, prio int) backends.Backend {
+		b := budgetBackend(rec.srv.URL, window)
+		b.ID, b.Name, b.Priority, b.Roles = "w"+itoa(window), "w"+itoa(window), prio, []string{backends.RoleClassify}
 		return b
 	}
-	audit := func(rows ...backends.Backend) (runes int, body string) {
-		_, _ = ClassifyBlockBool(context.Background(), nil, questionPool(rows), QuestionCredentials, "title", strings.Repeat("prose ", 2000),
-			"00000000-0000-7000-8000-000000000745", "private", 0, testAdmission(t, dispatch.ClassBackground)) // the stub's answer is no verdict
-		return wirePromptRunes(t, rec.lastBody()), rec.lastBody()
+	audit := func(content string, fallback int, rows ...backends.Backend) error {
+		_, err := ClassifyBlockBool(context.Background(), nil, questionPool(rows), QuestionCredentials, "title", content,
+			"00000000-0000-7000-8000-000000000745", "private", fallback, testAdmission(t, dispatch.ClassBackground))
+		return err
 	}
-	if n, body := audit(row("big", backends.LocalityLocal, 393216), row("small", backends.LocalityLAN, window)); n > promptguard.RuneBudget(window) || !strings.Contains(body, "truncated") {
-		t.Errorf("%d runes on the wire, the smallest window holds %d", n, promptguard.RuneBudget(window))
+	long := strings.Repeat("prose ", 1200) // 7 200 runes: whole at the ceiling, over the 7 372 of a window of 4 096 with its frame
+	_ = audit(long, 0, row(small, 4096, 2), row(big, 393216, 1)) // the stub's answer is no verdict
+	if small.lastBody() != "" || !strings.Contains(big.lastBody(), long) {
+		t.Errorf("small row asked: %v, the block whole on the large row: %v; want it there alone, whole", small.lastBody() != "", strings.Contains(big.lastBody(), long))
 	}
-	if n, _ := audit(row("big", backends.LocalityLocal, 393216), row("ext", backends.LocalityExternal, 1024)); n < ClassifyContentLimit {
-		t.Errorf("%d runes on the wire: an external row's window cut a prompt it is never sent", n)
+	for name, err := range map[string]error{
+		"declared": audit(long, 0, row(small, 4096, 2), row(small, 2048, 1)),
+		"fallback": audit(long, 4096, row(small, 0, 1)),
+	} {
+		if !errors.Is(err, ErrClassifyNoRoom) || small.lastBody() != "" {
+			t.Errorf("%s: err %v, asked %v; want no call and no verdict", name, err, small.lastBody() != "")
+		}
+	}
+	_ = audit("short", 0, row(small, 4096, 2), row(big, 393216, 1))
+	if small.lastBody() == "" {
+		t.Error("a block the first row holds did not go to it")
 	}
 }

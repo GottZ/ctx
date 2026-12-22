@@ -1640,7 +1640,8 @@ type PoolConfig struct {
 	// prompt may be built for such a chain; without it the budget pass
 	// refuses (promptguard.ErrUndeclaredWindow). For every other pipeline it
 	// is the window such a row counts with (promptguard.WindowBudget, #745);
-	// without it the row says nothing and the pipeline's ceiling holds alone.
+	// without it nothing says what the row cannot hold, and the pipeline's
+	// ceiling stands.
 	//
 	// Default 0 = UNSET = no fallback = refuse. Conservative on purpose: the
 	// alternative — a compiled-in rate value — is not a conservative guess but

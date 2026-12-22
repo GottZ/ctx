@@ -467,6 +467,33 @@ func TestArchiveWebChatInputsRenderACallCutToTheWindow(t *testing.T) {
 	}
 }
 
+// TestArchiveWebChatClosingCallKeepsTheTurn (#745): the closing call of a turn
+// appends a user message of its own behind the question. On a small window the
+// older turn goes, not the question and not the result the turn gathered.
+func TestArchiveWebChatClosingCallKeepsTheTurn(t *testing.T) {
+	f := newChatArch(t)
+	id := seedBlock(t, f.pool, "wc-a1", "Long", strings.Repeat("long content ", 550), backends.SensInternal)
+	eng, _ := f.engine(t, chat.Config{WindowFallback: 8600, MaxIterations: 1},
+		sseContent("noted"), sseToolCall("c1", "ctx_get", `{"id":"`+id+`"}`), sseContent("it says so"))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1"})
+	runTurn(t, eng, sess, "an older turn "+strings.Repeat("y", 6000))
+	runTurn(t, eng, sess, "what does the block say?")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 {
+		t.Fatalf("%d rows, want 3", len(rows))
+	}
+	closing := rows[2]
+	renderedIsWire(t, closing)
+	wire := string(closing.req)
+	if !strings.Contains(wire, "Tool budget exhausted") || strings.Contains(wire, "an older turn") {
+		t.Errorf("premise: the closing call, without the older turn; it shows the older turn: %v", strings.Contains(wire, "an older turn"))
+	}
+	if !strings.Contains(wire, "what does the block say?") || !strings.Contains(wire, "long content") || strings.Contains(wire, "does not fit this model") {
+		t.Errorf("the closing call lost the question or a part of the result the turn gathered")
+	}
+}
+
 // TestArchiveWebChatNamesTheBlocksOfEveryReadTool: the results of ctx_query,
 // ctx_search and ctx_recent, as the executor writes them, name their blocks
 // to the archive: the closing run of a turn that called all three names

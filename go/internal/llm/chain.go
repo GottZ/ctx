@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"slices"
 	"time"
-	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -907,14 +906,10 @@ type ChainCall struct {
 	// metadata.promptguard_dropped when it cut or left out anything; the
 	// zero value stamps nothing.
 	Budget promptguard.Report
-	// Whole says the prompt is sent whole or not at all: it has no part a
-	// budget pass may cut or leave out (a question translated or read for its
-	// dates in part is another question). Do then leaves the rows out of the
-	// walk whose window cannot hold it (rowsHolding), and with no row left
-	// makes no call: a WindowError over ErrPromptOverWindow (#745).
-	Whole bool
 	// WindowFallback is pool.external_num_ctx_fallback of the caller's
-	// configuration, the window Whole counts a row with that declares none.
+	// configuration, the window a row counts with that declares none: Do
+	// leaves the rows out of the walk whose window does not hold the prompt
+	// (HoldingRows, #745).
 	WindowFallback int
 }
 
@@ -944,7 +939,9 @@ func GateQuota(quota *backends.QuotaAccountant, scope string, chain []backends.B
 // Do resolves the chain (the trust gate: an excluded backend does not exist
 // for this call), walks it via ChatChain and records the slim llmlog row.
 // An empty chain returns *backends.ErrNoEligibleBackend — the call site
-// decides its role's fail-open/fail-hard semantics (design 03 §2.4).
+// decides its role's fail-open/fail-hard semantics (design 03 §2.4). A row
+// whose window does not hold the prompt is left out, and with none left there
+// is no call: a WindowError over ErrPromptOverWindow (HoldingRows, #745).
 // adm is the caller-bound dispatch admission (MW3): a walk that ends by
 // acquire failure WITHOUT any wire contact writes no regular llmlog row
 // (doctrine §4.3) — only the K9 rejection line where it applies (MW10).
@@ -976,13 +973,8 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 			return nil, err
 		}
 	}
-	if c.Whole {
-		if chain, err = rowsHolding(chain, c.Role, c.WindowFallback, func(b *backends.Backend) int {
-			system, user, _ := c.Opts.Variants.pick(b.ModelFor(c.Role), c.System, c.User)
-			return utf8.RuneCountInString(system) + utf8.RuneCountInString(user)
-		}); err != nil {
-			return nil, err
-		}
+	if chain, err = HoldingRows(chain, c.Role, c.WindowFallback, c.System, c.User, c.Opts.Variants); err != nil {
+		return nil, err
 	}
 
 	opts := c.Opts

@@ -803,7 +803,7 @@ func clampField(s string) string {
 // (design 04 §2.3-b).
 //
 // The prompt is held to in.Budget (promptguard.BudgetDailyReport, or what the
-// smallest window of the call's rows holds below it) by promptguard.Fit over
+// largest window of the call's rows holds below it) by promptguard.Fit over
 // its lines, each left out whole or shown whole (#745). The structural link
 // classes go first, the rarest first: a tenant's own block types name classes
 // without a bound, and a report over all of them had no bound either. A LIMIT

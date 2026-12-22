@@ -34,15 +34,12 @@ type temporalInputs struct {
 	Zone  string    `json:"zone"`
 }
 
-// classifyInputs are the inputs of classifyPrompt (the system prompt is the
-// constant classifySystemPrompt). Budget is the rune budget the call's rows
-// gave its pass (#745); a row from before it, without the key, was rendered
-// at the pipeline's ceiling.
+// classifyInputs are the inputs of buildClassifyUser (the system prompt is
+// the constant classifySystemPrompt).
 type classifyInputs struct {
 	Question string `json:"question"`
 	Title    string `json:"title"`
 	Content  string `json:"content"`
-	Budget   int    `json:"budget"`
 }
 
 // synthesisInputs are the inputs of buildPromptWith for every rendering a

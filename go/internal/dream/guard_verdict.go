@@ -326,10 +326,10 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 		}
 	}
 	if verdictNeedsAWindow(plan.Pairs) {
-		// No pair could be asked, and for one of them a row's window is the
-		// reason, not the pair: the block waits like one no backend may see
-		// (no_backend, uncounted) and is judged once a row holds the pair,
-		// instead of being left to a person for the pool's sake.
+		// No pair could be asked, and for one of them the windows of the rows
+		// are the reason, not the pair: the block waits like one no backend
+		// may see (no_backend, uncounted) and is judged once a row holds the
+		// pair, instead of being left to a person for the pool's sake.
 		return fmt.Errorf("%w: %w", errVerdictDeferred, errVerdictNoWindow)
 	}
 	archived, err := guard.ApplyVerdict(ctx, pool, set, plan)
@@ -481,18 +481,18 @@ var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token ca
 // left needs_review for a person (guard.ApplyVerdict, review of #743).
 var errVerdictNoRoom = errors.New("dream: guard verdict: the pair's prompt does not fit its budget")
 
-// errVerdictNoWindow is errVerdictNoRoom where the window of a row that
-// serves the pair is the bound: the pair has a prompt at the verdict's own
-// ceiling and none at the budget that window leaves (#745). The
+// errVerdictNoWindow is errVerdictNoRoom where the windows of the rows that
+// serve the pair are the bound: the pair has a prompt at the verdict's own
+// ceiling and none at the budget the largest of them leaves (#745). The
 // pair is recorded as not asked all the same; when no pair of the block could
 // be asked, the block waits instead of being left to a person
 // (judgeWaitingBlock).
-var errVerdictNoWindow = fmt.Errorf("%w: a row's window is the bound", errVerdictNoRoom)
+var errVerdictNoWindow = fmt.Errorf("%w: the rows' windows are the bound", errVerdictNoRoom)
 
 // The reasons a pair was not asked, in its audit detail.
 const (
 	notAskedBudget = "the pair's prompt does not fit its budget"
-	notAskedWindow = "the pair's prompt does not fit the window of a row that serves it"
+	notAskedWindow = "the pair's prompt fits the window of no row that serves it"
 )
 
 // errVerdictNoAnswer: the call answered, but with no letter to read.
@@ -787,7 +787,7 @@ var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehre
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
 // is promptguard.BudgetGuardVerdict, below the dream role's largest
-// (promptguard.BudgetDreamEval); the smallest window of the call's rows
+// (promptguard.BudgetDreamEval); the largest window of the call's rows
 // lowers it (promptBudget, #745). The system prompt with its rule, both
 // reference blocks without their tags and the frame are fixed; each content
 // counts as its head line and its block as rendered (verdictContent), each

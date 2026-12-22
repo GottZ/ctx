@@ -17,7 +17,10 @@
 // budget follows the window of the rows, and the tests that render its worst
 // case, or named below as none with the reason. A NEW builder is red here
 // until it says all of that; a builder that drops its pass, or a sender that
-// stops asking for the window, is red too.
+// stops asking for the window itself, is red too. So is a function that makes
+// a model call and is not listed, whether it goes through the guard or not:
+// the query translation sent its question past both until #745, and a census
+// of guard users alone could not see it.
 //
 // The daily report's section count is the one part still read from source:
 // three of its sections carry no SQL LIMIT at all, and that number is pinned
@@ -49,8 +52,9 @@ const (
 	// windows and refused, never cut (recording-translate).
 	passRefuse promptPass = "checkRecordingWindow"
 	// passWhole: the prompt is sent whole or not at all; the rows whose
-	// window does not hold it are left out of the call (llm.ChainCall.Whole).
-	passWhole promptPass = "Whole:"
+	// window does not hold it are left out of the call (llm.HoldingRows, by
+	// ChainCall.Do).
+	passWhole promptPass = windowOfCall
 	// passMessages: the messages of a chat run, cut to the window of the row
 	// that gets them (chat.fitWindow).
 	passMessages promptPass = "fitWindow"
@@ -59,21 +63,37 @@ const (
 // bySender reports a pass that stands at the call and not in the builder.
 func (p promptPass) bySender() bool { return p == passRefuse || p == passWhole }
 
-// The ways a budget follows the window of the rows that serve the call.
+// The ways a budget follows the window of the rows that serve the call, as the
+// sender itself (or the function that makes its call) names it.
 const (
-	windowRows   = "llm.PromptRows"              // read before the prompt is built
-	windowLocal  = "PromptRows"                  // the same, inside internal/llm
-	windowChain  = "promptguard.ChainRuneBudget" // of the resolved chain (synthesis)
-	windowOfCall = string(passWhole)             // row by row at the call
-	windowOfRow  = ".windowBudget"               // row by row in the walk (web chat)
-	windowRefuse = string(passRefuse)
+	windowRows    = "llm.PromptRows"              // read before the prompt is built
+	windowDream   = ".promptBudget"               // the same, through dream.Router
+	windowDistill = "distillPromptBudget"         // the same, through the distiller
+	windowChain   = "promptguard.ChainRuneBudget" // of the resolved chain (synthesis)
+	windowOfCall  = "ChainCall.WindowFallback:"   // row by row at the call
+	windowOfRow   = ".fitRow"                     // row by row in the walk (web chat)
+	windowRefuse  = string(passRefuse)
 )
+
+// censusUses are the functions a name of the lists above stands for, and the
+// walks every prompt goes through, each with what it has to use for the name
+// to keep its meaning.
+var censusUses = map[string]string{
+	"internal/dream.Router.promptBudget":  windowRows,
+	"internal/events.distillPromptBudget": windowRows,
+	"internal/chat.Engine.fitRow":         ".windowBudget",
+	"internal/llm.ChainCall.Do":           "HoldingRows",
+	"internal/dream.Router.chain":         "llm.HoldingRows",
+	"internal/dream.Router.chatMode":      ".chain",
+	"internal/dream.Router.chatSealed":    ".chain",
+}
 
 // promptBuilder is one function that renders foreign text into a prompt.
 type promptBuilder struct {
 	pipeline string
 	builder  string     // the function that renders the prompt
-	sender   string     // the function that asks for the budget and makes the call
+	sender   string     // the function that asks for the budget
+	call     string     // the function that makes the model call, where that is not the sender
 	budget   string     // the constant that is its ceiling ("" for none)
 	pass     promptPass // how it holds the budget
 	window   string     // how the budget follows the window
@@ -96,50 +116,50 @@ var promptBuilders = []promptBuilder{
 		pass: passWhole, window: windowOfCall,
 		tests: []string{"llm:TestQuestionPromptsLeaveARowOutThatCannotHoldThem"}},
 	{pipeline: "sensitivity-audit", builder: "internal/llm.classifyPrompt", sender: "internal/llm.ClassifyBlockBool",
-		budget: "BudgetClassifyAudit", pass: passFit, window: windowLocal,
-		tests: []string{"llm:TestClassifyPromptStaysInItsBudget", "llm:TestClassifyBudgetKeepsTheCapForProse", "llm:TestClassifyPromptFitsTheSmallestWindow"}},
+		budget: "BudgetClassifyAudit", pass: passFit, window: windowOfCall,
+		tests: []string{"llm:TestClassifyPromptStaysInItsBudget", "llm:TestClassifyBudgetKeepsTheCapForProse", "llm:TestClassifyAsksOnlyARowThatHoldsTheBlock"}},
 	{pipeline: "recording-translate", builder: "internal/llm.recordingTranslatePrompt", sender: "internal/llm.TranslateRecordingBlock",
 		pass: passRefuse, window: windowRefuse,
 		tests: []string{"llm:TestRecordingWindow"}, tested: "internal/llm.checkRecordingWindow"},
 	{pipeline: "query-rerank-judge", builder: "internal/rrf.rerankJudgePrompt", sender: "internal/rrf.Rerank",
 		budget: "BudgetRerankJudge", pass: passFit, window: windowRows,
-		tests: []string{"rrf:TestRerankJudgePromptStaysInItsBudget", "rrf:TestRerankJudgeBudgetSizesProse", "rrf:TestRerankJudgePromptFitsTheSmallestWindow"}},
+		tests: []string{"rrf:TestRerankJudgePromptStaysInItsBudget", "rrf:TestRerankJudgeBudgetSizesProse", "rrf:TestRerankJudgePromptFitsTheLargestWindow"}},
 	{pipeline: "dream-eval", builder: "internal/dream.evalPrompt", sender: "internal/dream.evaluateRelationships",
-		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
-		tests: []string{"dream:TestDreamEvalPromptStaysInItsBudget", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+		call: "internal/dream.evalAttempt", budget: "BudgetDreamEval", pass: passFit, window: windowDream,
+		tests: []string{"dream:TestDreamEvalPromptStaysInItsBudget", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-eval (decide)", builder: "internal/dream.buildDecideEvalPrompt", sender: "internal/dream.decideOnePair",
-		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
-		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+		budget: "BudgetDreamEval", pass: passFit, window: windowDream,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-recurrence", builder: "internal/dream.buildRecurrencePromptWith", sender: "internal/dream.confirmRecurrence",
-		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
-		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+		budget: "BudgetDreamEval", pass: passFit, window: windowDream,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-recurrence (decide)", builder: "internal/dream.buildDecideRecurrencePrompt", sender: "internal/dream.confirmRecurrenceDecide",
-		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
-		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+		budget: "BudgetDreamEval", pass: passFit, window: windowDream,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-keywords", builder: "internal/dream.keywordPrompt", sender: "internal/dream.GenerateKeywords",
-		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
-		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+		budget: "BudgetDreamEval", pass: passFit, window: windowDream,
+		tests: []string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-temporal", builder: "internal/dream.temporalReviewPrompt", sender: "internal/dream.ValidateTemporal",
-		budget: "BudgetDreamEval", pass: passFit, window: windowRows,
+		call: "internal/dream.Router.temporalReview", budget: "BudgetDreamEval", pass: passFit, window: windowDream,
 		tests: []string{"dream:TestTemporalReviewPromptStaysInItsBudget", "dream:TestTemporalReviewAsksOnlyOnAWindowThatHoldsTheBlock"}},
 	{pipeline: "guard-verdict", builder: "internal/dream.guardVerdictPrompt", sender: "internal/dream.askVerdict",
-		budget: "BudgetGuardVerdict", pass: passFit, window: windowRows,
-		tests: []string{"dream:TestGuardVerdictPromptStaysInItsBudget", "dream:TestGuardVerdictBudgetSizesProse", "dream:TestDreamPromptsFitTheSmallestWindowOfTheirChain"}},
+		budget: "BudgetGuardVerdict", pass: passFit, window: windowDream,
+		tests: []string{"dream:TestGuardVerdictPromptStaysInItsBudget", "dream:TestGuardVerdictBudgetSizesProse", "dream:TestDreamPromptsFitTheLargestWindowOfTheirChain"}},
 	{pipeline: "dream-daily-synthesis", builder: "internal/dream.buildDailyPrompt", sender: "internal/dream.generateDailyReportWindow",
-		budget: "BudgetDailyReport", pass: passFit, window: windowRows,
+		budget: "BudgetDailyReport", pass: passFit, window: windowDream,
 		tests: []string{"dream:TestDailyReportPromptStaysInItsBudget", "dream:TestDailyReportIsHeldToItsBudget"}},
 	{pipeline: "cluster-label", builder: "internal/topiclabel.labelPrompt", sender: "internal/topiclabel.labelOne",
-		budget: "BudgetClusterLabel", pass: passFit, window: windowRows,
-		tests: []string{"topiclabel:TestClusterLabelPromptStaysInItsBudget", "topiclabel:TestClusterLabelPromptFitsTheSmallestWindow"}},
+		call: "internal/topiclabel.ChainCall", budget: "BudgetClusterLabel", pass: passFit, window: windowRows,
+		tests: []string{"topiclabel:TestClusterLabelPromptStaysInItsBudget", "topiclabel:TestClusterLabelPromptFitsTheLargestWindow"}},
 	{pipeline: "distill-insights", builder: "internal/events.distillBuildPromptWith", sender: "internal/events.Scheduler.distillExtract",
-		budget: "BudgetDistill", pass: passAssemble, window: windowRows,
+		call: "internal/events.Scheduler.distillCall", budget: "BudgetDistill", pass: passAssemble, window: windowDistill,
 		tests: []string{"events:TestDistillBudgetChargesTheNeutralizedText", "events:TestDistillRunSizesItsCallsToTheWindow"}},
 	// The tool results of the web chat: the executor renders each, the walk
 	// cuts the messages of a run to the window of the row that gets them. No
 	// constant ceiling: webchat.tool_result_max_chars and
 	// webchat.history_budget_chars are settings.
 	{pipeline: "web-chat", builder: "internal/chat.Engine.RunTurn", sender: "internal/chat.Engine.RunTurn",
-		pass: passMessages, window: windowOfRow,
+		call: "internal/chat.Engine.runStream", pass: passMessages, window: windowOfRow,
 		tests: []string{"chat:TestFitWindowKeepsWhatATurnNeeds", "chat:TestStreamFitsTheMessagesToEachRow"}, tested: "internal/chat.fitWindow"},
 }
 
@@ -156,6 +176,7 @@ var notPromptBuilders = map[string]string{
 	"internal/llm.buildPromptWith":      "renders what the listed pass kept, through the same functions",
 	"internal/llm.synthesisCeiling":     "measures, not a prompt",
 	"internal/llm.synthesisFixedRunes":  "measures, not a prompt",
+	"internal/llm.shortestSourceRunes":  "measures, not a prompt",
 	"internal/llm.fitSourceCutToBudget": "measures, not a prompt",
 	// Checks: a claim, a quote or a label Neutralize would change is refused,
 	// the text is not rendered from here.
@@ -166,19 +187,50 @@ var notPromptBuilders = map[string]string{
 	"internal/derived.RenderBlock": "block content, not a prompt",
 }
 
+// wireFuncs are the functions that send a prompt to a model.
+var wireFuncs = []string{
+	"internal/llm.chatWithFormat", "internal/llm.Chat", "internal/llm.ChatJSON", "internal/llm.ChatStream", "internal/llm.ChatStreamBackend",
+	"internal/llm.ChatChain", "internal/llm.ChatChainVia", "internal/llm.ChainCall.Do", "internal/llm.ChatRaw", "internal/llm.ChatRawStream",
+	"internal/dream.Router.chat", "internal/dream.Router.chatPlain", "internal/dream.Router.chatSealed", "internal/dream.Router.chatMode",
+}
+
+// notPromptCallers is the closed list of functions that call a wire function
+// and are no caller of a listed prompt, with the reason.
+var notPromptCallers = map[string]string{
+	"internal/llm.Chat":                "wire",
+	"internal/llm.ChatJSON":            "wire",
+	"internal/llm.ChatStreamBackend":   "wire",
+	"internal/llm.ChatChain":           "wire",
+	"internal/llm.ChainCall.Do":        "wire",
+	"internal/llm.ChainCall.chatFunc":  "wire",
+	"internal/dream.dreamChat":         "wire",
+	"internal/dream.Router.chat":       "wire",
+	"internal/dream.Router.chatPlain":  "wire",
+	"internal/dream.Router.chatSealed": "wire",
+	"internal/dream.Router.chatMode":   "wire",
+	// A probe's prompt is a constant of ctx, a few words long.
+	"internal/handler.chatProbe": "backend test",
+	"internal/handler.loadChat":  "backend load test",
+	// The gateway relays the consumer's own body; its walk checks the window
+	// (llm.WalkRules.OverWindow).
+	"internal/oai.chatCall.attempt":       "consumer's request",
+	"internal/oai.chatCall.streamAttempt": "consumer's request",
+}
+
 // TestPromptBudgetsCoverPipelineConstants is the census over the module: see
 // censusPrompts for what it holds and the lists above for what it knows.
 //
 // Falsifying mutations, each red here or in TestPromptCensusCatches: a second
 // builder in a file that has one, with promptguard.GuardText in it or through
 // a local helper; a builder whose pass is a comment; a sender without the
-// window; a listed test that calls something else.
+// window; a model call past the guard; a listed test that calls something else.
 func TestPromptBudgetsCoverPipelineConstants(t *testing.T) {
 	m, err := parseModule(moduleSources(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bad := censusPrompts(m, promptBuilders, notPromptBuilders); len(bad) > 0 {
+	if bad := censusPrompts(m, censusLists{builders: promptBuilders, none: notPromptBuilders,
+		wire: wireFuncs, notCallers: notPromptCallers, uses: censusUses}); len(bad) > 0 {
 		t.Errorf("prompt budget census:\n\t%s", strings.Join(bad, "\n\t"))
 	}
 	if len(m.prod) < 1000 {

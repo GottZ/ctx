@@ -124,21 +124,21 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 }
 
 // holding leaves out of chain the members whose planned window does not hold
-// fixed runes, the part of the prompt no budget pass can shorten (the system
-// prompt and the question, #745), with the plan of the members that stay.
-// fallback is the window of a member without one; the caller has refused a
-// member that has neither (promptguard.ChainRuneBudget). largest is the
-// largest window among the members left out.
-func (p autoPlan) holding(chain []backends.Backend, fallback, fixed int) (kept []backends.Backend, plan autoPlan, largest int) {
+// least runes, the shortest prompt the caller would send them (#745), with
+// the plan of the members that stay. fallback is the window of a member
+// without one; the caller has refused a member that has neither
+// (promptguard.ChainRuneBudget). largest is the largest window among the
+// members left out.
+func (p autoPlan) holding(chain []backends.Backend, fallback, least int) (kept []backends.Backend, plan autoPlan, largest int) {
 	kept = chain[:0:0]
 	for i := range chain {
 		w := p.windows[i]
 		if w <= 0 {
 			w = fallback
 		}
-		if fixed > promptguard.RuneBudget(w) {
-			slog.Info("llm: the system prompt and the question do not fit a row's window, the row is left out of this request",
-				"backend", chain[i].Name, "window", w, "prompt_runes", fixed)
+		if least > promptguard.RuneBudget(w) {
+			slog.Info("llm: the shortest prompt of this request does not fit a row's window, the row is left out of it",
+				"backend", chain[i].Name, "window", w, "prompt_runes", least)
 			largest = max(largest, w)
 			continue
 		}
@@ -147,6 +147,29 @@ func (p autoPlan) holding(chain []backends.Backend, fallback, fixed int) (kept [
 		plan.auto = append(plan.auto, p.auto[i])
 	}
 	return kept, plan, largest
+}
+
+// forQuestion leaves out of THIS request's chain the members whose window does
+// not hold the system prompt and the question (fixed runes), as the gateway
+// passes over a row its prompt does not fit (#721, #745). Such a row bounded
+// the budget of the whole chain before, and one small fallback row refused a
+// question the first row holds. The sources are cut to the smallest of the
+// rows that stay; with none left the question is refused (bare: the runes
+// without it, overWindowError).
+//
+// source is the shortest rendering of the first source, 0 without one: a row
+// that holds the question and not one source beside it would take every source
+// from the rows that hold them, so it is left out as well while one of those
+// stays.
+func (p autoPlan) forQuestion(chain []backends.Backend, fallback, fixed, bare, source int) ([]backends.Backend, autoPlan, error) {
+	kept, plan, largest := p.holding(chain, fallback, fixed)
+	if len(kept) == 0 {
+		return nil, plan, overWindowError(largest, bare)
+	}
+	if withSource, sourcePlan, _ := plan.holding(kept, fallback, fixed+source); len(withSource) > 0 {
+		return withSource, sourcePlan, nil
+	}
+	return kept, plan, nil
 }
 
 // constrain applies the per-request provider constraint to the chain: AUTO

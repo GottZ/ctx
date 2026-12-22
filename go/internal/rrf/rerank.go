@@ -121,7 +121,7 @@ var jsonArrayPattern = regexp.MustCompile(`\[\s*[\d\s,]+\]`)
 // here at WARN), so the caller can mark a wait for an admission slot its
 // client gave up (issue #483). The error never changes the order returned.
 //
-// The prompt is held to the judge's ceiling, or to what the smallest window of
+// The prompt is held to the judge's ceiling, or to what the largest window of
 // the rows that serve it holds below that (llm.PromptRows, #745);
 // windowFallback is pool.external_num_ctx_fallback of the caller's
 // configuration.
@@ -141,7 +141,7 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 	}
 
 	nonce := promptguard.NewNonce()
-	budget := llm.PromptRows{Pool: bpool, Role: backends.RoleSynthesis, Required: required,
+	budget := llm.PromptRows{Pool: bpool, Role: backends.RoleSynthesis, Required: required, Quota: quota, QuotaScope: scope,
 		WindowFallback: windowFallback}.Budget(promptguard.BudgetRerankJudge)
 	system, user, shown, rep := rerankJudgePrompt(nonce, query, docsToRerank, budget)
 	if rep.Err != nil {
@@ -190,8 +190,9 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 		// The call archive (#680): the documents as the builder reads them
 		// (its budget pass included), the nonce, and their scopes (the
 		// caller's home scope joins from the request's owner).
-		Archive: judgeArchive(nonce, query, judged, budget),
-		Budget:  rep,
+		Archive:        judgeArchive(nonce, query, judged, budget),
+		Budget:         rep,
+		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		slog.Warn("rerank: LLM call failed, returning original order", "error", err)
@@ -272,7 +273,7 @@ func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult
 // as its header line and its block as rendered (renderJudgeDoc), the system
 // prompt and the query line as they are, and the whole is held to the
 // budget by promptguard.Fit, from the last document: BudgetRerankJudge, or
-// what the smallest window of the rows that serve the call holds below it
+// what the largest window of the rows that serve the call holds below it
 // (#745). The constant used to be held by a static product of the raw cap and the count
 // alone; the prompt carries the content through GuardText (six runes for a
 // quote) and titles and categories nobody counted: 15 documents at the cap

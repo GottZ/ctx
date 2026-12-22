@@ -196,6 +196,32 @@ func TestSynthesisLeavesARowOutThatCannotHoldTheQuestion(t *testing.T) {
 	}
 }
 
+// TestSynthesisKeepsItsSourcesBesideASmallRow: a fallback row that holds the
+// question and has no room for a source beside it does not take the sources
+// from the row that holds them. It is left out like one that does not hold
+// the question; alone, it still answers without a source. Base: over a band
+// of question lengths the large row got none of the three sources.
+func TestSynthesisKeepsItsSourcesBesideASmallRow(t *testing.T) {
+	const window = 4096
+	body, _ := selectSystemPrompt(budgetSettings(0))
+	fixed := synthesisFixedRunes(synthesisVariant{body: body}, recordingZeroNonce, time.Now(), "", budgetSources(3), nil)
+	question := strings.Repeat("ä", promptguard.RuneBudget(window)-fixed-50) // 50 runes are no source
+	big, small := newBudgetRecorder(t), newBudgetRecorder(t)
+	a, b := budgetBackend(big.srv.URL, 393216), budgetBackend(small.srv.URL, window)
+	a.ID, a.Name, a.Priority, b.ID, b.Name, b.Priority = "big", "big", 2, "small", "small", 1
+	if err := synthesizeQuestion(t, question, a, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"MARKER1", "MARKER2", "MARKER3"} {
+		if !strings.Contains(big.lastBody(), m) {
+			t.Errorf("source %s is not on the wire of the large row", m)
+		}
+	}
+	if err := synthesizeQuestion(t, question, b); err != nil || small.lastBody() == "" || strings.Contains(small.lastBody(), "MARKER1") {
+		t.Errorf("the small row alone: err %v, asked %v; want it asked, without a source", err, small.lastBody() != "")
+	}
+}
+
 // TestSynthesisCeilingLeavesTheQuestionToTheWindow: the constant ceiling holds
 // the sources; what the guard adds to the question does not eat into it. The
 // densest question the query handler takes (10 240 quotes, 61 440 runes)
@@ -236,16 +262,19 @@ func TestCheckSynthesisQuestionRefusesOnlyWhatEveryRowRefuses(t *testing.T) {
 		sens     backends.Sensitivity
 		question string
 		window   int // 0: no refusal
+		fallback int
 	}{
-		{"every row is too small", []backends.Backend{row(4096, nil), row(8192, nil)}, backends.SensPublic, dense, 8192},
-		{"one row holds it", []backends.Backend{row(8192, nil), row(393216, nil)}, backends.SensPublic, dense, 0},
-		{"the row that holds it may not see the question", []backends.Backend{row(8192, nil), row(393216, public)}, backends.SensPersonal, dense, 8192},
-		{"a row without a window proves nothing", []backends.Backend{row(8192, nil), row(0, nil)}, backends.SensPublic, dense, 0},
-		{"no row", nil, backends.SensPublic, dense, 0},
-		{"the system prompt alone is too long", []backends.Backend{row(512, nil)}, backends.SensPublic, dense, 0},
-		{"a question that fits", []backends.Backend{row(8192, nil)}, backends.SensPublic, "why?", 0},
+		{"every row is too small", []backends.Backend{row(4096, nil), row(8192, nil)}, backends.SensPublic, dense, 8192, 0},
+		{"one row holds it", []backends.Backend{row(8192, nil), row(393216, nil)}, backends.SensPublic, dense, 0, 0},
+		{"the row that holds it may not see the question", []backends.Backend{row(8192, nil), row(393216, public)}, backends.SensPersonal, dense, 8192, 0},
+		{"a row without a window proves nothing", []backends.Backend{row(8192, nil), row(0, nil)}, backends.SensPublic, dense, 0, 0},
+		{"a row without a window counts with the fallback", []backends.Backend{row(4096, nil), row(0, nil)}, backends.SensPublic, dense, 8192, 8192},
+		{"a row whose providers' windows are discovered proves nothing", []backends.Backend{row(0, func(b *backends.Backend) { b.ProviderClass = backends.ProviderOpenRouter })}, backends.SensPublic, dense, 0, 8192},
+		{"no row", nil, backends.SensPublic, dense, 0, 0},
+		{"the system prompt alone is too long", []backends.Backend{row(512, nil)}, backends.SensPublic, dense, 0, 0},
+		{"a question that fits", []backends.Backend{row(8192, nil)}, backends.SensPublic, "why?", 0, 0},
 	} {
-		err := CheckSynthesisQuestion(questionPool(tc.rows), budgetSettings(0), tc.sens, tc.question, "")
+		err := CheckSynthesisQuestion(questionPool(tc.rows), budgetSettings(tc.fallback), tc.sens, tc.question, "")
 		if (err != nil) != (tc.window > 0) || OverWindow(err) != tc.window || (err != nil && !errors.Is(err, ErrQuestionOverBudget)) {
 			t.Errorf("%s: err %v (window %d), want window %d", tc.name, err, OverWindow(err), tc.window)
 		}

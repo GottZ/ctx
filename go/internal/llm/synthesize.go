@@ -995,16 +995,21 @@ func synthesisCeiling(question string) int {
 // It refuses only what every synthesis of the query would refuse: a source
 // can raise the required sensitivity and a quota can drop rows, but both only
 // take rows away from these, and an untrusted source or a date line only makes
-// the prompt longer. A row that declares no window proves nothing (its window
-// may be discovered per request, planAutoWindows, or be the operator's
-// floor), so with one in the chain the answer is left to Synthesize.
+// the prompt longer. A row that declares no window counts with the operator's
+// fallback, as there; without one, or where its providers' windows are
+// discovered per request (planAutoWindows), it proves nothing, and the answer
+// is left to Synthesize.
 func CheckSynthesisQuestion(bpool *backends.Pool, settings SynthesisSettings, querySens backends.Sensitivity, question, scope string) error {
 	largest := 0
 	for _, b := range bpool.ChainRows(backends.RoleSynthesis, querySens, scope) {
-		if b.NumCtx <= 0 {
+		w := b.NumCtx
+		if w <= 0 && b.ProviderClass != backends.ProviderOpenRouter {
+			w = settings.ExternalNumCtxFallback
+		}
+		if w <= 0 {
 			return nil
 		}
-		largest = max(largest, b.NumCtx)
+		largest = max(largest, w)
 	}
 	if largest == 0 {
 		return nil // no row at all: the query's own answer
@@ -1113,6 +1118,14 @@ func synthesisItems(nonce string, sources []Source, sourceCut int) []promptguard
 		}
 	}
 	return items
+}
+
+// shortestSourceRunes is the length of the shortest rendering the budget pass
+// gives the first source of a prompt: cut to the floor of its item
+// (synthesisItems), or whole where it is shorter.
+func shortestSourceRunes(nonce string, src Source) int {
+	it := synthesisItems(nonce, []Source{src}, 0)[0]
+	return utf8.RuneCountInString(it.Render(sourceContent(src.Content, 0, it.Floor)))
 }
 
 // sourceContent is the one cut a source's content gets, and the form the
@@ -1325,18 +1338,16 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	// One clock reading for every rendering, and the one the call archive
 	// keeps as an input (buildPromptWith reads it for the date line).
 	now := time.Now()
-	// #745: a row whose window does not hold the system prompt and the
-	// question is left out of THIS request's chain, as the gateway passes over
-	// a row its prompt does not fit (#721). It bounded the budget of the whole
-	// chain before, and one small fallback row refused a question the first
-	// row holds. The sources are cut to the rows that stay; with none left the
-	// question is refused.
 	fixedWith := func(question string) int {
 		return synthesisFixedRunes(synthesisVariant{body: body}, nonce, now, question, llmSources, temporalDates)
 	}
-	chain, plan, largest := plan.holding(chain, settings.ExternalNumCtxFallback, fixedWith(originalQuery))
-	if len(chain) == 0 {
-		return nil, fmt.Errorf("llm: synthesize: %w", overWindowError(largest, fixedWith("")))
+	source := 0
+	if len(llmSources) > 0 {
+		source = shortestSourceRunes(nonce, llmSources[0])
+	}
+	chain, plan, err := plan.forQuestion(chain, settings.ExternalNumCtxFallback, fixedWith(originalQuery), fixedWith(""), source)
+	if err != nil {
+		return nil, fmt.Errorf("llm: synthesize: %w", err)
 	}
 	budget, budgetErr := promptguard.ChainRuneBudget(plan.windows, settings.ExternalNumCtxFallback, ceiling)
 	if budgetErr != nil {

@@ -80,8 +80,12 @@ var ErrClassifyParse = errors.New("llm: classify answer is no verdict")
 
 // ErrClassifyNoRoom is the block that does not fit the audit's prompt budget
 // even with its content cut to classifyMinContentRunes: a title so long that
-// the budget cannot hold it. No call is made, so there is no verdict for the
-// block, the same as for an answer that is none (it stays credentials).
+// the budget cannot hold it. Or no classify row's window holds the block's
+// prompt (#745): it is not cut to a smaller window, because a verdict of
+// "internal" on less of the block than every other audit reads would open it
+// to backends the part nobody read may not go to. No call is made, so there
+// is no verdict for the block, the same as for an answer that is none (it
+// stays credentials).
 var ErrClassifyNoRoom = fmt.Errorf("%w: the block does not fit the audit's prompt budget", ErrClassifyParse)
 
 // classifyAnswer is the strict wire shape. The pointer distinguishes a
@@ -176,27 +180,24 @@ var classifyMinContentRunes = minSourceContentRunes - utf8.RuneCountInString(cla
 // semantics for the model to verify (design 04 §4.3). Whether the three
 // one-block pipelines get a nonce anyway is decision §8-E2, not this wave.
 //
-// It renders at the pipeline's ceiling: the prompt of a call whose rows hold
-// it (classifyPrompt takes the budget). "" when the block does not fit.
+// "" when the block does not fit the budget (classifyPrompt).
 func buildClassifyUser(question, title, content string) string {
-	user, _ := classifyPrompt(question, title, content, promptguard.BudgetClassifyAudit)
+	user, _ := classifyPrompt(question, title, content)
 	return user
 }
 
-// classifyPrompt is buildClassifyUser at a budget, with the verdict of its
-// budget pass: BudgetClassifyAudit, or what the smallest window of the rows
-// that serve the call holds below it (PromptRows.Budget, #745).
+// classifyPrompt is buildClassifyUser with the verdict of its budget pass.
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The content is shown
 // at ClassifyContentLimit runes, and the whole prompt (system prompt,
-// question, the block as Wrap renders it) is held to the budget by
+// question, the block as Wrap renders it) is held to BudgetClassifyAudit by
 // promptguard.Fit. A cap of raw runes let the block render up to half as
 // long again: Neutralize breaks every "<|" with a CGJ, so 8 000 runes of
 // ChatML openers rendered 12 166 runes of user prompt against a budget of
-// 12 000. Text without marker tokens is never cut by the ceiling at the cap
+// 12 000. Text without marker tokens is never cut by the budget at the cap
 // (8 470 runes in all with the system prompt); a title the budget cannot hold
 // beside classifyMinContentRunes of content leaves no block ("").
-func classifyPrompt(question, title, content string, budget int) (string, promptguard.Report) {
+func classifyPrompt(question, title, content string) (string, promptguard.Report) {
 	render := func(text string) string {
 		return promptguard.Wrap(classifyMarkerID, classifyMarkerKind, classifyTitleLabel+title+"\n\n"+text)
 	}
@@ -209,7 +210,7 @@ func classifyPrompt(question, title, content string, budget int) (string, prompt
 		Render: render,
 		Marker: classifyTruncSuffix,
 		Floor:  classifyMinContentRunes,
-	}}, budget)
+	}}, promptguard.BudgetClassifyAudit)
 	if rep.Err != nil || fitted[0].Dropped {
 		return "", rep
 	}
@@ -222,16 +223,14 @@ func classifyPrompt(question, title, content string, budget int) (string, prompt
 // lookup, no trust shortcut. LocalOnly drops external rows even if a psql
 // edit smuggled one past the 422 validation (defense in depth). scope is the
 // block's scope, the scope of the call archive's row (#680). windowFallback
-// is pool.external_num_ctx_fallback (PromptRows).
+// is pool.external_num_ctx_fallback (ChainCall.WindowFallback).
 func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 	question, title, content, blockID, scope string, windowFallback int, adm Admission,
 ) (bool, error) {
-	budget := PromptRows{Pool: bpool, Role: backends.RoleClassify, Required: backends.SensCredentials,
-		LocalOnly: true, WindowFallback: windowFallback}.Budget(promptguard.BudgetClassifyAudit)
-	user, rep := classifyPrompt(question, title, content, budget)
+	user, budget := classifyPrompt(question, title, content)
 	if user == "" {
 		slog.Warn("sensitivity audit: the block does not fit the prompt budget, no verdict",
-			"block_id", blockID, "title_runes", utf8.RuneCountInString(title), "budget", budget)
+			"block_id", blockID, "title_runes", utf8.RuneCountInString(title), "budget", promptguard.BudgetClassifyAudit)
 		return false, ErrClassifyNoRoom
 	}
 	// TENANT-DECISION(classify-attribution): no APIKeyID set — the only caller
@@ -254,10 +253,16 @@ func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		BlockIDs:   []string{blockID},
 		// The row's sensitivity is the chain's credentials (above): the
 		// block is unclassified, its content may be anything.
-		Archive: &Archive{Inputs: classifyInputs{Question: question, Title: title, Content: content, Budget: budget},
+		Archive: &Archive{Inputs: classifyInputs{Question: question, Title: title, Content: content},
 			Scopes: []string{scope}},
-		Budget: rep,
+		Budget:         budget,
+		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
+	if errors.Is(err, ErrPromptOverWindow) {
+		slog.Warn("sensitivity audit: no classify row's window holds the block, no verdict",
+			"block_id", blockID, "prompt_runes", budget.Runes, "largest_window", OverWindow(err))
+		return false, ErrClassifyNoRoom
+	}
 	if err != nil {
 		return false, err
 	}

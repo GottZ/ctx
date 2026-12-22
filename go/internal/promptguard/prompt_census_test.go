@@ -201,6 +201,17 @@ func (n *fn) read(node ast.Node, imports map[string]string) {
 				ast.Inspect(e.X, visit)
 			}
 			return false
+		case *ast.CompositeLit:
+			// A key with its literal's type: "ChainCall.WindowFallback:".
+			if _, typ := name(e.Type); typ != "" {
+				for _, el := range e.Elts {
+					if kv, ok := el.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok {
+							n.uses[typ+"."+id.Name+":"] = true
+						}
+					}
+				}
+			}
 		case *ast.KeyValueExpr:
 			if id, ok := e.Key.(*ast.Ident); ok {
 				n.uses[id.Name+":"] = true
@@ -263,7 +274,16 @@ func reachesGuard(n *fn, fns map[string]*fn) bool {
 	return false
 }
 
-// censusPrompts holds the prompt builders of m to the two closed lists and
+// censusLists are the closed lists a module is held to (budget_gate_test.go).
+type censusLists struct {
+	builders   []promptBuilder
+	none       map[string]string // no prompt builders
+	wire       []string          // the functions that send a prompt
+	notCallers map[string]string // users of those that are no pipeline's caller
+	uses       map[string]string // functions and what they have to use
+}
+
+// censusPrompts holds the prompt builders of m to the closed lists and
 // returns what is wrong, one line each:
 //
 //   - every function that renders foreign text (a reference to a guard
@@ -271,13 +291,17 @@ func reachesGuard(n *fn, fns map[string]*fn) bool {
 //     builder, or a helper every user of which ends in one of those. The
 //     sender of a builder is no exception: a second rendering beside the
 //     listed one is reported through it;
+//   - every function that calls a wire function makes the call of a listed
+//     builder's sender, or is listed as none, whether it renders foreign text
+//     or not, and a llm.ChainCall names the operator's fallback window;
 //   - a listed builder renders foreign text, calls its pass, and is reached
 //     by its sender, which names the budget constant and derives it from the
-//     window of the rows;
+//     window of the rows itself, not through another pipeline it calls;
 //   - every named test exists and reaches the function whose worst case it is
 //     listed for.
-func censusPrompts(m *module, builders []promptBuilder, none map[string]string) []string {
-	var bad []string
+func censusPrompts(m *module, lists censusLists) []string {
+	builders, none := lists.builders, lists.none
+	bad := censusCalls(m, lists)
 	listed := map[string]bool{}
 	for _, b := range builders {
 		listed[b.builder] = true
@@ -354,7 +378,7 @@ func censusPrompts(m *module, builders []promptBuilder, none map[string]string) 
 		if b.budget != "" && !anyUses(sent, "promptguard."+b.budget) {
 			bad = append(bad, b.sender+": does not name the budget promptguard."+b.budget)
 		}
-		if !anyUses(sent, b.window) {
+		if caller := m.prod[b.call]; !sender.uses[b.window] && (caller == nil || !caller.uses[b.window]) {
 			bad = append(bad, b.sender+": the budget is not derived from the window of the rows that serve the call ("+b.window+")")
 		}
 		target := b.builder
@@ -382,6 +406,62 @@ func censusPrompts(m *module, builders []promptBuilder, none map[string]string) 
 	}
 	slices.Sort(bad)
 	return slices.Compact(bad)
+}
+
+// censusCalls holds the functions that make a model call to the lists, and
+// the functions of lists.uses to what they have to use.
+func censusCalls(m *module, lists censusLists) []string {
+	var bad []string
+	wire, callers := map[string]bool{}, map[string]promptBuilder{}
+	for _, w := range lists.wire {
+		wire[w] = true
+		if m.prod[w] == nil {
+			bad = append(bad, w+": listed as a wire function and does not exist")
+		}
+	}
+	for _, b := range lists.builders {
+		call := b.call
+		if call == "" {
+			call = b.sender
+		}
+		callers[call] = b
+	}
+	calls := map[string]bool{}
+	for _, n := range m.prod {
+		// The literal of another package is its call: a method on it carries no
+		// package here.
+		calls[n.key] = n.uses["llm.ChainCall"]
+		for _, r := range n.refs {
+			calls[n.key] = calls[n.key] || wire[r]
+		}
+		if !calls[n.key] {
+			continue
+		}
+		b, listed := callers[n.key]
+		if _, ok := lists.notCallers[n.key]; !listed && !ok {
+			bad = append(bad, fmt.Sprintf("%s: %s makes a model call and is the caller of no listed prompt — list its builder (promptBuilders), "+
+				"or say why it is none (notPromptCallers)", n.pos, n.key))
+		}
+		if listed && (n.uses["ChainCall"] || n.uses["llm.ChainCall"]) && b.pass != passRefuse && !n.uses[windowOfCall] {
+			bad = append(bad, n.key+": its ChainCall does not name the window of a row that declares none (WindowFallback)")
+		}
+	}
+	for k := range callers {
+		if m.prod[k] != nil && !calls[k] {
+			bad = append(bad, k+": listed as the caller of a prompt and makes no model call")
+		}
+	}
+	for k := range lists.notCallers {
+		if !calls[k] {
+			bad = append(bad, k+": listed as no caller of a prompt and makes no model call any more — a stale line")
+		}
+	}
+	for k, use := range lists.uses {
+		if n := m.prod[k]; n == nil || !n.uses[use] {
+			bad = append(bad, k+": does not use "+use+" any more, which the lists rely on")
+		}
+	}
+	return bad
 }
 
 // moduleSources reads the Go files below internal and cmd, but this package's
@@ -428,7 +508,7 @@ func prompt(s string, budget int) string {
 	fitted, _ := promptguard.Fit(0, nil, budget)
 	return line(s) + fitted
 }
-func Send(s string) { _ = prompt(s, llm.PromptRows{}.Budget(promptguard.BudgetP)) }
+func Send(s string) { llm.ChainCall{User: prompt(s, llm.PromptRows{}.Budget(promptguard.BudgetP)), WindowFallback: 1}.Do() }
 `,
 	"internal/p/builder_test.go": `package p
 import "testing"
@@ -439,6 +519,10 @@ func TestOther(t *testing.T) { _ = line("x") }
 	"internal/llm/rows.go": `package llm
 type PromptRows struct{}
 func (PromptRows) Budget(c int) int { return c }
+func HoldingRows() {}
+type ChainCall struct { User string; WindowFallback int }
+func (ChainCall) Do() { HoldingRows(); wire() }
+func wire() {}
 `,
 }
 
@@ -455,8 +539,12 @@ func censusVerdict(t *testing.T, edit map[string]string, none map[string]string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	return censusPrompts(m, []promptBuilder{{pipeline: "p", builder: "internal/p.prompt", sender: "internal/p.Send",
-		budget: "BudgetP", pass: passFit, window: windowRows, tests: append([]string{"p:TestWorstCase"}, tests...)}}, none)
+	return censusPrompts(m, censusLists{none: none,
+		builders: []promptBuilder{{pipeline: "p", builder: "internal/p.prompt", sender: "internal/p.Send",
+			budget: "BudgetP", pass: passFit, window: windowRows, tests: append([]string{"p:TestWorstCase"}, tests...)}},
+		wire:       []string{"internal/llm.wire", "internal/llm.ChainCall.Do"},
+		notCallers: map[string]string{"internal/llm.ChainCall.Do": "wire"},
+		uses:       map[string]string{"internal/llm.ChainCall.Do": "HoldingRows"}})
 }
 
 // TestPromptCensusCatches: each way a prompt can lose its budget, or a list
@@ -500,6 +588,19 @@ func TestPromptCensusCatches(t *testing.T) {
 		{name: "the window is not asked for",
 			edit: map[string]string{"internal/p/builder.go": strings.Replace(builder, "llm.PromptRows{}.Budget(promptguard.BudgetP)", "llm.Rows(promptguard.BudgetP)", 1)},
 			want: "the budget is not derived from the window"},
+		{name: "the window is asked for by a helper of another pipeline alone",
+			edit: map[string]string{"internal/p/builder.go": strings.Replace(builder, "llm.PromptRows{}.Budget(promptguard.BudgetP)", "other(promptguard.BudgetP)", 1),
+				"internal/p/other.go": "package p\nimport \"github.com/GottZ/ctx/internal/llm\"\nfunc other(c int) int { return llm.PromptRows{}.Budget(c) }\n"},
+			want: "the budget is not derived from the window"},
+		{name: "a model call past the guard",
+			edit: map[string]string{"internal/p/raw.go": "package p\nimport \"github.com/GottZ/ctx/internal/llm\"\nfunc Raw(s string) { llm.ChainCall{User: s, WindowFallback: 1}.Do() }\n"},
+			want: "internal/p.Raw makes a model call and is the caller of no listed prompt"},
+		{name: "a call without the operator's window",
+			edit: map[string]string{"internal/p/builder.go": strings.Replace(builder, ", WindowFallback: 1", "", 1)},
+			want: "internal/p.Send: its ChainCall does not name the window"},
+		{name: "a walk that leaves no row out",
+			edit: map[string]string{"internal/llm/rows.go": strings.Replace(censusBase["internal/llm/rows.go"], "HoldingRows(); wire()", "wire()", 1)},
+			want: "internal/llm.ChainCall.Do: does not use HoldingRows any more"},
 		{name: "another budget",
 			edit: map[string]string{"internal/p/builder.go": strings.Replace(builder, "promptguard.BudgetP", "promptguard.BudgetQ", 1)},
 			want: "does not name the budget promptguard.BudgetP"},

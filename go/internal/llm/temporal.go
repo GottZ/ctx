@@ -299,7 +299,6 @@ func NormalizeTemporal(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		// The prompt shows no block: the caller's home scope (the request's
 		// owner) is the row's scope and its anchor (#680).
 		Archive:        &Archive{Inputs: temporalInputs{Query: query, Now: now, Zone: callarchive.ZoneName(now.Location().String())}},
-		Whole:          true,
 		WindowFallback: windowFallback,
 	}.Do(ctx, db, adm)
 	if err != nil {

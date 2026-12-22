@@ -364,9 +364,9 @@ func buildTemporalReviewPrompt(block *BlockInfo) string {
 //
 // THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The review runs on
 // the dream role, whose ceiling is promptguard.BudgetDreamEval, lowered to
-// what the smallest window of the call's rows holds (promptBudget, #745): a
-// block a small window cannot show whole is not reviewed on it, because an
-// engine that truncates would review it in part all the same. The system
+// what the largest window of the call's rows holds (promptBudget, #745): a
+// block no window can show whole is not reviewed, because an engine that
+// truncates would review it in part all the same. The system
 // prompt, the date line and the whole title as GuardText renders it are
 // fixed, the content counts as GuardText renders it, and promptguard.Fit
 // holds the whole to the budget. The content cap of 3 000 raw runes
