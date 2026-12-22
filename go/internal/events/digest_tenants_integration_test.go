@@ -135,6 +135,38 @@ func TestDigestTenantsAFailedRegisterReadForgetsNobody(t *testing.T) {
 	}
 }
 
+// TestDigestTenantsTheDefaultAloneWithoutItsScopes: with the default tenant
+// alone, a failed read of its scopes gives a list of one that misses nobody by
+// name. Its run over the raw read_scopes is not the tenant's own here either.
+func TestDigestTenantsTheDefaultAloneWithoutItsScopes(t *testing.T) {
+	s, pool, _, _ := holdFixture(t, "22021")
+	ctx := context.Background()
+	s.backgroundTenantsFn = s.backgroundTenants
+	next := *s.cfg.Snapshot()
+	next.Scheduler.ReadScopes = []string{"private", "dtsound:main"}
+	if err := s.cfg.Replace(&next); err != nil {
+		t.Fatal(err)
+	}
+	windows := map[string][]string{}
+	runs := digestRuns(s, nil, windows)
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_tenant_scopes RENAME TO context_tenant_scopes_away`); err != nil {
+		t.Fatal(err)
+	}
+	s.NotifyWrite()
+	tickAfterDebounce(ctx, s)
+	if !digestPending(s) || runs[store.GlobalScope] != 1 {
+		t.Errorf("after a run without the tenant's scopes: pending %v, %d runs; want true, 1", digestPending(s), runs[store.GlobalScope])
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_tenant_scopes_away RENAME TO context_tenant_scopes`); err != nil {
+		t.Fatal(err)
+	}
+	tickAfterDebounce(ctx, s)
+	tickAfterDebounce(ctx, s)
+	if w := windows[store.GlobalScope]; !slices.Equal(w, []string{"private"}) || runs[store.GlobalScope] != 2 || digestPending(s) {
+		t.Errorf("with its scopes again: window %q, %d runs, pending %v; want its own, 2, false", w, runs[store.GlobalScope], digestPending(s))
+	}
+}
+
 // TestDigestTenantsRunsOnlyWhoNeedsIt: a setting of a held tenant gives that
 // tenant one more run and no other, a setting of a tenant that is not held
 // starts nothing, and a failure that is retried is no run of the tenants that
