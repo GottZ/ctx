@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
+import random
 import re
 
 import pytest
+from fakes import answer_rule
 
-from dsp.turn.answer import member_answer
+from dsp.turn.answer import member_answer, neutralize_paths
 
 ASKER = "900000000000000500"
 OTHER = "900000000000000501"
@@ -96,3 +99,26 @@ def test_mentions_are_defused_except_the_askers():
     assert "<@&900000000000000777>" not in clean
     assert "@everyone" not in clean and "@here" not in clean
     assert clean_of(clean) == clean
+
+
+# What the patterns and Hermes' own look at, whole and in parts, and characters that fold to them or are skipped.
+_PARTS = ("media:", "MEDIA", "media", "medi\u200ba:", "m", "file:", "file", "c:", ":", "/", "\\", "~", ".", ".txt",
+          "a", "1", "/a", "/a/b", "\\\\a", " ", "\n", "\t", "`", "\"", "'", "*", "_", ",", "(", "-", "https://",
+          "\u200b", "\u00ad", "\x00", "\uff0f", "\uff3c", "\uff1a", "\uff0e", "\u2215", "\u24d0", "\u037a",
+          "\u00b7", "\u00a0", "\uff4d\uff45\uff44\uff49\uff41", "\u0130")
+
+
+def test_the_filter_answers_what_its_rule_says_for_every_short_text():
+    """One pass over the text gives what looking again after every rewritten path gives (``fakes/answer_rule.py``)."""
+    for length in range(1, 6):
+        for parts in itertools.product(("/", "\\", "~", "file:", "media:", ".a", " "), repeat=length):
+            text = "".join(parts)
+            assert neutralize_paths(text) == answer_rule.neutralize_paths(text), text
+
+
+def test_the_filter_answers_what_its_rule_says_for_texts_of_any_make():
+    rng = random.Random(738)
+    for _ in range(6000):
+        parts = rng.sample(_PARTS, rng.randint(2, 10))
+        text = "".join(rng.choices(parts, k=rng.randint(1, 40)))
+        assert neutralize_paths(text) == answer_rule.neutralize_paths(text), text

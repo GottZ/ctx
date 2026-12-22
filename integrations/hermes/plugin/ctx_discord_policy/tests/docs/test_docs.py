@@ -247,14 +247,17 @@ def test_readme_says_each_member_has_an_own_session_until_hermes_shares_one():
     assert "`discord.shared_session_channels`" in text
 
 
-def _update_order(text: str) -> tuple[int, int, int, str]:
+def _update_order(text: str) -> tuple[int, int, int, int, str]:
     """In ``text`` (whitespace folded, lower case): where it first names ``check-profile``, where it says to fix
-    (from shortly before that on), where it first restarts the gateway after it, and what follows the restart."""
+    (from shortly before that on), where it says to go on until the profile passes, where it first restarts the
+    gateway after it, and what follows the restart."""
     low = " ".join(text.split()).lower()
     check = low.find("check-profile")
     fix = low.find("fix", max(0, check - 40)) if check >= 0 else -1
+    passes = re.search(r"until (?:it|the profile) passes", low[check:]) if check >= 0 else None
     restart = low.find("restart the gateway", check) if check >= 0 else -1
-    return check, fix, restart, low[restart:restart + 200] if restart >= 0 else ""
+    return (check, fix, check + passes.start() if passes else -1, restart,
+            low[restart:restart + 200] if restart >= 0 else "")
 
 
 def test_the_update_order_has_member_profiles_pass_their_check_before_the_restart():
@@ -273,6 +276,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.8": changelog[changelog.index("## 4.2.8"):changelog.index("\n## ", changelog.index("## 4.2.8"))],
         "CHANGELOG 4.2.7": changelog[changelog.index("## 4.2.7"):changelog.index("\n## ", changelog.index("## 4.2.7"))],
         "CHANGELOG 4.2.6": changelog[changelog.index("## 4.2.6"):changelog.index("\n## ", changelog.index("## 4.2.6"))],
         "CHANGELOG 4.2.5": changelog[changelog.index("## 4.2.5"):changelog.index("\n## ", changelog.index("## 4.2.5"))],
@@ -281,8 +285,9 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "the gateway's log line": (ROOT / "dsp" / "managed" / "withdraw.py").read_text(encoding="utf-8"),
     }
     for name, text in texts.items():
-        check, fix, restart, after = _update_order(text)
+        check, fix, passes, restart, after = _update_order(text)
         assert 0 <= check < restart and 0 <= fix < restart, (name, check, fix, restart)
+        assert check < passes < restart, (name, passes, restart)      # again after the fix: a finding can hide another
         assert "then apply" in after, (name, after)                   # the apply after the restart stays
 
 

@@ -2,6 +2,51 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.8
+
+What the plugin does with a text a member or the model wrote takes time that grows with the length of the text and not
+faster, whatever the text consists of (part of #738). Nothing the plugin held back or rewrote before is let through now.
+Run against Hermes 0.23.2, 1.0.6 to 1.0.8 and main (7945d567ccb).
+
+Hermes gives a plugin's hook 30 seconds (`plugins.hook_callback_timeout`) and then goes on without it for a minute, for
+every member of the profile. A text that takes the plugin that long is therefore everyone's: answers are withheld for
+that minute, and a turn runs without the refusal of `pre_llm_call`.
+
+### Security
+
+- **The answer filter goes over an answer once** (`dsp/turn/answer.py`). It went over the same parts again and again, and
+  the time for some answers grew with the square of their length: up to 43 seconds of CPU for 32 000 characters. Hermes
+  then withheld the answer (nothing left unfiltered) and those of the profile's other members for a minute, and in one
+  of the two cases the whole gateway stood still meanwhile. The same answers take 0.04 to 0.07 seconds now, a million
+  characters up to 1.5. What the filter rewrites is unchanged, byte for byte: 8.9 million generated texts, 6.1 million
+  of them every combination of the parts its patterns look for up to a given length, gave the same answer in 4.2.7 and
+  now, and a test holds the filter to its rule written down plainly.
+- **The check for `@` references no longer hands Hermes' parser a whole text first** (`dsp/policy/hooks.py`). The parser
+  takes more than linear time for some texts, an inlined attachment included; that kept a worker thread of the gateway
+  busy, and in `pre_llm_call` it could outlast Hermes' time limit. The parser is asked about each start of a reference
+  by itself now, and about the whole text only where it finds none that way, so a form of reference only a newer Hermes
+  knows is found as before; where it fails, what looks like a reference counts as one, as before. A little more is held
+  back: a reference kind a plugin registered, inside the value of an `@name:` that none registered.
+
+### Fixes
+
+- The unknown `{fields}` of a server's guidance are collected in time that grows with its length (`dsp/prompts`). The
+  store's limit of 20 000 characters kept that to a tenth of a second.
+- The note of an apply that runs beside a newer installed version says to go on with `check-profile` until it passes,
+  as the README and the gateway's log line do: a finding can hide another one.
+
+### Tests
+
+- `tests/unit/test_text_cost.py` compares, for the readers of the answer, the message and the quoted history, the CPU
+  time for two lengths a factor of 16 apart (47 pieces of text, in six settings each); the contract suite does the same
+  with Hermes' own parser behind the check for references. The growth is judged, never the speed of the machine.
+
+### For operators: what you see after the update
+
+Nothing to change: no key, no default and no finding of the member-profile check is new. As after every update, and
+before the restart, check each member profile with the installed version (`hermes ctx-discord-policy check-profile
+<profile>`) and fix what it finds, then check again until it passes. Then restart the gateway, then apply once.
+
 ## 4.2.7
 
 The blocks of Hermes' own speech providers are read key by key, and what 4.2.6 made of an empty value in `approvals`,
