@@ -232,10 +232,11 @@ func contextLengthAnswer(a modelalias.Alias, chain []backends.Backend) (string, 
 // its chat ("the prompt is longer than the context length"), the q4_batch
 // engine ("is N over the limit: engine max_ctx", "exceeds engine max_ctx"),
 // Anthropic's wording ("prompt is too long: N tokens") and the OpenAI code
-// itself. The detector reads what the server wrote itself, not an echo of
-// the client's input (httpx.StatusError.ErrorText, #732); each wording keeps
-// the part an engine writes and a sentence of prose rarely does (the token
-// count, the engine's field name) all the same. Pinned per
+// itself. The detector reads what the server wrote itself, not the input a
+// validation error repeats (httpx.StatusError.ErrorText, #732). A client text
+// the server puts into its own sentence stays: each wording keeps the part an
+// engine writes and a sentence of prose rarely does (the token count, the
+// engine's field name). Pinned per
 // engine against fixtures (TestContextLengthDetectorFixtures,
 // TestEmbedOllamaRefusesInsteadOfCutting). A text that matches none is
 // upstream_rejected — the detector never guesses.

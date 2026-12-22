@@ -2,41 +2,52 @@ package httpx
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"regexp"
 	"strings"
 )
 
 // errorTextKeys are the members of an error body a server writes its own
-// words into: OpenAI's envelope and the flat form of vLLM and SGLang (error,
-// message, type, code), llama.cpp's type, Ollama's error string, FastAPI's
-// detail (a string, or a list whose entries carry msg), a list of errors, and
-// the relayed answer of a provider (OpenRouter's error.metadata.raw). Every
-// other member is not the server's word: input is the client's own text
-// repeated.
+// words into, in lower case: OpenAI's envelope and the flat form of vLLM and
+// SGLang (error, message, type, code), llama.cpp's type, Ollama's error
+// string, FastAPI's detail (a string, or a list whose entries carry msg),
+// gRPC gateways' details, a list of errors, AWS's Message and SageMaker's
+// OriginalMessage, and what a relay passes on (OpenRouter's
+// error.metadata.raw and previous_errors). Every other member is not the
+// server's word: input is the client's own text repeated.
 var errorTextKeys = map[string]bool{
-	"error": true, "errors": true, "message": true, "type": true, "code": true,
-	"detail": true, "msg": true, "metadata": true, "raw": true,
+	"error": true, "errors": true, "message": true, "msg": true, "type": true, "code": true,
+	"detail": true, "details": true, "error_message": true, "error_msg": true, "originalmessage": true,
+	"metadata": true, "raw": true, "previous_errors": true,
 }
 
-// echoedInput is where a text starts to repeat the client's input: the entry
-// of a validation error printed as a Python dict (SGLang and vLLM put the
-// list of them into message) or as JSON, and pydantic's own rendering.
-var echoedInput = regexp.MustCompile(`["']input\\*["']\s*:|\binput_value=`)
+// echoedInput is where a text starts to repeat the client's input: the input
+// member of a validation error printed as a Python dict (SGLang and vLLM put
+// the list of them into message) or as JSON, and pydantic's own rendering. A
+// member follows a brace or a comma: OpenAI's "Invalid 'input': maximum
+// context length is 8192 tokens." names the parameter and repeats nothing.
+var echoedInput = regexp.MustCompile(`[{,]\s*\\*["']input\\*["']\s*:|\binput_value=`)
 
 // ErrorText is what the server itself wrote into the answer, for a reader
 // that looks for its wording: the strings of the members in errorTextKeys, a
 // member's JSON text read the same way, each up to the point where it repeats
-// the client's input. A body that is no JSON counts as one text. Body is cut
-// to what the wire clients read of it, so a JSON body may end anywhere: what
-// stands before the cut counts, a cut string included.
+// the input member of a validation error. A body that is no JSON counts as
+// one text. Body is cut to what the wire clients read of it, so a JSON body
+// may end anywhere: what stands before the cut counts, a cut string included.
 func (e *StatusError) ErrorText() string { return errorText(e.Body) }
 
 func errorText(body string) string {
 	body = strings.TrimSpace(body)
 	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
 		w := errorWalk{src: body, dec: json.NewDecoder(strings.NewReader(body))}
-		w.value(true)
-		if w.json {
+		_, err := w.value(true)
+		if err == nil {
+			_, err = w.dec.Token() // io.EOF behind the one value
+		}
+		// Any other end is a text that only starts like JSON: a Python dict,
+		// "[worker 3] …".
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return strings.Join(w.texts, "\n")
 		}
 	}
@@ -47,52 +58,50 @@ func errorText(body string) string {
 }
 
 // errorWalk reads one JSON value token by token and collects the server's
-// texts. json turns true with the first token inside the outer value: a text
-// that only starts like JSON (a Python dict) never gets there.
+// texts.
 type errorWalk struct {
 	src   string
 	dec   *json.Decoder
 	texts []string
-	json  bool
 }
 
-// value reads the next value; own says it stands under the server's members.
-// false ends the walk: the body is cut or malformed there.
-func (w *errorWalk) value(own bool) bool {
+// value reads the next value, or the brace that closes the one around it
+// (closed); own says it stands under the server's members. The error is the
+// decoder's: io.EOF or io.ErrUnexpectedEOF where the body was cut. (After a
+// Decoder.More at the cut it is another one, so More is not asked.)
+func (w *errorWalk) value(own bool) (closed bool, err error) {
 	t, err := w.dec.Token()
 	if err != nil {
-		if own {
+		if own && errors.Is(err, io.ErrUnexpectedEOF) {
 			w.cutString()
 		}
-		return false
+		return false, err
 	}
 	switch t := t.(type) {
 	case string:
-		w.json = true
 		if own {
 			w.texts = append(w.texts, errorText(t))
 		}
 	case json.Delim:
-		for w.dec.More() {
+		if t == '}' || t == ']' {
+			return true, nil
+		}
+		for {
 			member := own
 			if t == '{' {
 				key, err := w.dec.Token()
-				if err != nil {
-					return false
+				if err != nil || key == json.Delim('}') {
+					return false, err
 				}
 				name, _ := key.(string)
-				member = own && errorTextKeys[name]
+				member = own && errorTextKeys[strings.ToLower(name)]
 			}
-			w.json = true
-			if !w.value(member) {
-				return false
+			if closed, err := w.value(member); err != nil || closed {
+				return false, err
 			}
-		}
-		if _, err := w.dec.Token(); err != nil {
-			return false
 		}
 	}
-	return true
+	return false, nil
 }
 
 // cutString collects the string the body ends in the middle of.

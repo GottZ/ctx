@@ -244,6 +244,11 @@ func TestContextLengthDetectorFixtures(t *testing.T) {
 		// as Mistral's message, and a refusal longer than the 1 KiB.
 		{"openrouter_raw", `{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"object\":\"error\",\"message\":\"This model's maximum context length is 32768 tokens.\",\"code\":400}","provider_name":"p"}}}`, oai.CodeContextLengthExceeded},
 		{"mistral_message_object", `{"object":"error","message":{"detail":"Prompt contains 40000 tokens, over the model's maximum context length of 32768"},"type":"invalid_request_error"}`, oai.CodeContextLengthExceeded},
+		// Words that only look like an echo or like JSON: OpenAI names the
+		// parameter input in its embeddings refusal, and a worker process
+		// writes its address in brackets before the engine's sentence.
+		{"openai_invalid_input", `{"error":{"message":"Invalid 'input': maximum context length is 32768 tokens.","type":"invalid_request_error","param":null,"code":null}}`, oai.CodeContextLengthExceeded},
+		{"worker_prefix", `{"detail":"[address=127.0.0.1:1234, pid=7] The decoder prompt (length 40000) is longer than the maximum model length of 32768."}`, oai.CodeContextLengthExceeded},
 		{"refusal_cut", `{"error":{"code":400,"message":"This model's maximum context length is 32768 tokens. ` + strings.Repeat("Shorten it. ", 200) + `"}}`, oai.CodeContextLengthExceeded},
 	} {
 		t.Run(f.engine, func(t *testing.T) {
