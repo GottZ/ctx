@@ -554,12 +554,11 @@ func bootstrapAdminKeyBoot(ctx context.Context, pool *pgxpool.Pool) {
 	}
 }
 
-// daemonLogger is the daemon's log handler: JSON lines at INFO, without the
-// bytes Go's HTTP client quotes from an idle connection (idleBytesHandler).
-// The boot tests that re-execute a boot step log through it too, so a leak
-// probe sees the production rendering.
+// daemonLogger is the daemon's log handler: JSON lines at INFO. The boot tests
+// that re-execute a boot step log through it too, so a leak probe sees the
+// production rendering.
 func daemonLogger(w io.Writer) *slog.Logger {
-	return slog.New(idleBytesHandler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo})})
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
 func main() {
