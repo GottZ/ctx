@@ -266,6 +266,13 @@ internal/testgoroutine/testgoroutine.go	Own	# testgoroutine: Testhelfer der Goro
 internal/testgoroutine/testgoroutine.go	Take	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	TakeSettled	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testrefused/hold_unix.go	hold	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
+internal/testrefused/hold_unix.go	bindLoopback	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve.go	Port.Addr	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve.go	Port.Listen	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve.go	Reserve	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve_linux.go	listenReserved	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve_linux.go	reserve	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
+internal/testrefused/reserve_linux.go	setReusePort	# testrefused: Testhelfer, ein Port, der dem Test gehört, während Server auf ihm kommen und gehen (issue #369), 0 Prod by design — wie testdb
 internal/testrefused/testrefused.go	Addr	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
 internal/testrefused/testrefused.go	URL	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
 internal/testtree/testtree.go	Scratch	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
