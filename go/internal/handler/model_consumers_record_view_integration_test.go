@@ -4,8 +4,9 @@
 // did not read (issue #571, T1 of the review of PR #573): an update that does
 // not name record_bodies leaves the switch as it is, and the consumer it
 // answers with names the switch as read — also when the re-read after the
-// write fails and the answer falls back to the written row, whose update did
-// not read the column.
+// write fails and the answer falls back to the written row. That row carries
+// the switch as it stood under the update's lock: a switch that commits while
+// the update waits for the lock is in the answer (issue #574, point 10).
 //
 // The re-read is made to fail through the handler's own pool: a query tracer
 // notes the commit of the transaction that updated context_model_consumers,
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -134,4 +136,54 @@ func TestModelConsumerUpdateViewNamesTheReadSwitch(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("switched_while_the_update_waits", func(t *testing.T) {
+		// Another writer holds the consumer's row with the switch turned off;
+		// the rename has read "on" by then and waits for the lock.
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `UPDATE context_model_consumers SET record_bodies = false WHERE id = $1::uuid`, id); err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			status int
+			body   string
+			resp   map[string]any
+		}
+		done := make(chan answer, 1)
+		trap.tripped.Store(false)
+		trap.armed.Store(true)
+		go func() {
+			status, body, resp := mcCall(t, hf, admin, "model-consumer-update", map[string]any{"id": id, "label": "rec-view-raced"})
+			done <- answer{status, string(body), resp}
+		}()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			var waiting int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+				AND query LIKE '%context_model_consumers%'`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the update did not wait for the row's lock")
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		a := <-done
+		trap.armed.Store(false)
+		if !trap.tripped.Load() || a.status != http.StatusOK {
+			t.Fatalf("update: %d %s, re-read refused %v — want 200 from the fallback", a.status, a.body, trap.tripped.Load())
+		}
+		trap.tripped.Store(false)
+		if got := recordOf(a.resp); got != false {
+			t.Errorf("the update's answer reads record_bodies %v for a consumer switched off before the update got its lock — want false", got)
+		}
+	})
 }

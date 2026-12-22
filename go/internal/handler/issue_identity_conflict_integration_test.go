@@ -6,7 +6,9 @@
 // "<issue prefix>.cL<seq> <author>" in category comment, and an issue update
 // rewrites the title behind the kept prefix — each of them collides when
 // another active block of the scope already holds that category and title
-// (a block stored under category issue or comment, say). Before the fix every
+// (a block stored under category issue or comment, say). A create passes over
+// a number whose title is taken (nextLocalSeq), so it collides only with a
+// block that arrives while it runs. Before the fix every
 // issue transport answered the collision as a server fault: 500 "Internal
 // server error" on REST and manage, "issue write failed" on MCP, each with an
 // ERROR line. It is the caller's input, resolved by another title, so the
@@ -24,8 +26,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/store"
@@ -54,6 +60,41 @@ func TestIssueVerbsIdentityCollision(t *testing.T) {
 		if _, err := store.UpsertBlock(ctx, pool, category, title, "occupant", nil, nil, scope, true, store.SensitivityWrite{}, ""); err != nil {
 			t.Fatalf("occupy %s/%s: %v", category, title, err)
 		}
+	}
+	// arrives runs create while another transaction has written that block and
+	// not committed it: the create finds the title free, waits for the
+	// transaction at the index, and meets the block it commits.
+	arrives := func(t *testing.T, category, title string, create func()) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var holder int32
+		if err := tx.QueryRow(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ($1, $2, 'occupant', $3) RETURNING pg_backend_pid()`,
+			category, title, scope).Scan(&holder); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); create() }()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			var waits bool
+			if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database() AND $1::int = ANY(pg_blocking_pids(pid)))`, holder).Scan(&waits); err != nil {
+				t.Fatal(err)
+			}
+			if waits {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the create does not wait for the block that arrives as %q", title)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		<-done
 	}
 	titleOf := func(t *testing.T, id string) string {
 		t.Helper()
@@ -105,22 +146,30 @@ func TestIssueVerbsIdentityCollision(t *testing.T) {
 		wantConflict(t, rec.Code, w6DecodeBody(t, rec))
 	})
 
-	t.Run("manage issue-create onto a taken title", func(t *testing.T) {
-		occupy(t, store.IssueTypeName, "#L2 second")
-		code, resp := callManage(t, h, ar, "issue-create", "", map[string]any{"title": "second"})
+	t.Run("manage issue-create onto a title that arrives", func(t *testing.T) {
+		var code int
+		var resp map[string]any
+		arrives(t, store.IssueTypeName, "#L2 second", func() {
+			code, resp = callManage(t, h, ar, "issue-create", "", map[string]any{"title": "second"})
+		})
 		wantConflict(t, code, resp)
 	})
 
-	t.Run("rest create onto a taken title", func(t *testing.T) {
+	t.Run("rest create onto a title that arrives", func(t *testing.T) {
 		// The refused create above rolled back, so the next number is still 2.
-		occupy(t, store.IssueTypeName, "#L2 second-rest")
-		rec := w7Do(t, pool, reg, nil, ar, http.MethodPost, "/api/project/"+pid+"/issues", `{"title":"second-rest"}`)
+		var rec *httptest.ResponseRecorder
+		arrives(t, store.IssueTypeName, "#L2 second-rest", func() {
+			rec = w7Do(t, pool, reg, nil, ar, http.MethodPost, "/api/project/"+pid+"/issues", `{"title":"second-rest"}`)
+		})
 		wantConflict(t, rec.Code, w6DecodeBody(t, rec))
 	})
 
-	t.Run("mcp issue_create onto a taken title", func(t *testing.T) {
-		occupy(t, store.IssueTypeName, "#L2 second-mcp")
-		res, _, err := mcpIssueCreateHandler(mcpCfg)(w12Ctx(ar), nil, issueCreateInput{Title: "second-mcp"})
+	t.Run("mcp issue_create onto a title that arrives", func(t *testing.T) {
+		var res *mcp.CallToolResult
+		var err error
+		arrives(t, store.IssueTypeName, "#L2 second-mcp", func() {
+			res, _, err = mcpIssueCreateHandler(mcpCfg)(w12Ctx(ar), nil, issueCreateInput{Title: "second-mcp"})
+		})
 		if err != nil {
 			t.Fatalf("transport error: %v", err)
 		}
@@ -133,15 +182,25 @@ func TestIssueVerbsIdentityCollision(t *testing.T) {
 		}
 	})
 
-	t.Run("comment create onto a taken title", func(t *testing.T) {
-		occupy(t, store.CommentTypeName, "#L1.cL1 alice")
-		code, resp := callManage(t, h, ar, "issue-comment-create", "", map[string]any{"parent_id": issueID, "author": "alice", "content": "c"})
+	t.Run("comment create onto a title that arrives", func(t *testing.T) {
+		var code int
+		var resp map[string]any
+		arrives(t, store.CommentTypeName, "#L1.cL1 alice", func() {
+			code, resp = callManage(t, h, ar, "issue-comment-create", "", map[string]any{"parent_id": issueID, "author": "alice", "content": "c"})
+		})
 		wantConflict(t, code, resp)
 
-		rec := w7Do(t, pool, reg, nil, ar, http.MethodPost, "/api/project/"+pid+"/issues/"+issueID+"/comments", `{"author":"alice","content":"c"}`)
+		var rec *httptest.ResponseRecorder
+		arrives(t, store.CommentTypeName, "#L1.cL1 alice-rest", func() {
+			rec = w7Do(t, pool, reg, nil, ar, http.MethodPost, "/api/project/"+pid+"/issues/"+issueID+"/comments", `{"author":"alice-rest","content":"c"}`)
+		})
 		wantConflict(t, rec.Code, w6DecodeBody(t, rec))
 
-		res, _, err := mcpIssueCommentHandler(mcpCfg)(w12Ctx(ar), nil, issueCommentInput{IssueID: issueID, Author: "alice", Content: "c"})
+		var res *mcp.CallToolResult
+		var err error
+		arrives(t, store.CommentTypeName, "#L1.cL1 alice-mcp", func() {
+			res, _, err = mcpIssueCommentHandler(mcpCfg)(w12Ctx(ar), nil, issueCommentInput{IssueID: issueID, Author: "alice-mcp", Content: "c"})
+		})
 		if err != nil {
 			t.Fatalf("transport error: %v", err)
 		}

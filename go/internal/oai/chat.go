@@ -109,7 +109,7 @@ func ChatCompletions(d Deps) http.Handler {
 		// A refused request's row while its in-flight reservation still
 		// books its body (record.go endInRoute); not on a panic — the stage
 		// ends that one.
-		rr.endInRoute(w)
+		rr.endInRoute(w, r)
 	})
 }
 
@@ -388,6 +388,9 @@ func (c *chatCall) frame(stream bool) {
 		c.grace = grace
 		setWriteDeadline(c.w, c.entry.Add(grace+writeMargin))
 		c.sse = newStreamWriter(c.w, c.s, func(error) { c.cancel(errClientGone) }, c.rateHeaders)
+		if c.recording != nil {
+			c.sse.keep = c.recording.keepErrorFrame
+		}
 		return
 	}
 	c.dl = c.entry.Add(c.s.RequestDeadline)
@@ -448,7 +451,9 @@ func (c *chatCall) readBody() ([]byte, bool) {
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
 	case c.client.Err() != nil:
-		// the client went away while sending
+		// The client went away while sending — or the daemon stopped, and a
+		// recording's read with it (cutRead): then the client is still there.
+		c.verdict()
 	default:
 		c.refuse(CodeInvalidJSON, "The request body could not be read.", false)
 	}
@@ -1001,14 +1006,22 @@ func (c *chatCall) walk(chain []backends.Backend, spec llm.UpstreamSpec) {
 		return
 	}
 	c.rec.Class = planClass(plan) // the class of an L2 refusal (W06-12); a lease names it again
+	c.target = newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
 	// A recording consumer's request is held before its first attempt and
 	// before any queue wait (record.go); one that cannot be is not served.
 	if !c.recording.open(c.ctx) {
 		c.endLimit(func(l LimitReservation) { l.Abort() })
-		c.refuseRecording()
+		// A run that ended while it waited (a revoked key, the shutdown, a
+		// client that left) gets that answer.
+		if ended, _ := c.verdict(); !ended {
+			c.refuseRecording()
+		}
 		return
 	}
-	c.target = newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
+	if c.recording != nil && !c.d.servesAfterHold(c.ctx, c.cancel, c.target, c.verdict, c.w, c.r) {
+		c.endLimit(func(l LimitReservation) { l.Abort() })
+		return
+	}
 	stop := c.d.watch(c.ctx, c.cancel, c.target)
 	defer stop()
 
@@ -1549,7 +1562,7 @@ func (c *chatCall) record(plan Plan, served *backends.Backend, attempts []llm.Ch
 		}
 	}
 	request, response := "", ""
-	if c.s.BodyLogging == llmlog.BodyLoggingFull || (c.s.BodyLogging == llmlog.BodyLoggingErrors && out.redacted != nil) {
+	if c.recording.logsBodies(c.s.BodyLogging, out.redacted != nil) {
 		// The row's text of the array is sized, then booked, then written
 		// (hardening 6): under an exhausted budget the row goes without it.
 		if n := bodyLogSize(c.req.messages); c.cover(int64(n)) {

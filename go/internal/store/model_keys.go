@@ -165,8 +165,8 @@ type ModelConsumer struct {
 	// sqlConsumerCols: the consumer read path is shared with migration tests
 	// that run the store against a schema before 197 (TestModelGrantStore at
 	// 164), so the column is read on demand — ConsumerRecordBodies, and the
-	// locked read of UpdateConsumerChecked when a patch names it — and is
-	// false wherever nothing read it.
+	// locked read of UpdateConsumerChecked when a patch names it or asks for
+	// it (ReadRecordBodies) — and is false wherever nothing read it.
 	RecordBodies bool
 }
 
@@ -247,9 +247,14 @@ type ModelConsumerPatch struct {
 	Active            *bool
 	// RecordBodies switches recording on or off (migration 197). A patch
 	// that names it has the check of UpdateConsumerChecked see the locked
-	// value (current.RecordBodies); a patch without it never reads or writes
-	// the column.
+	// value (current.RecordBodies); a patch without it never writes the
+	// column, and reads it only with ReadRecordBodies.
 	RecordBodies *bool
+	// ReadRecordBodies: the written consumer carries the recording switch as
+	// it stands under the update's row lock, for a patch that does not name
+	// it — what the caller answers when its own read after the commit fails.
+	// Not a change: a patch of it alone is an empty one.
+	ReadRecordBodies bool
 }
 
 // KeyCursor is the keyset position of KeyHistory: the (created_at, id) of the
@@ -736,8 +741,8 @@ func UpdateConsumerChecked(ctx context.Context, pool *pgxpool.Pool, consumerID s
 			if c, err = writeConsumerTx(ctx, tx, consumerID, set, args); err != nil {
 				return err
 			}
-			if patch.RecordBodies != nil {
-				c.RecordBodies = *patch.RecordBodies // what the UPDATE wrote
+			if c.RecordBodies, err = patch.recordBodiesTx(ctx, tx, consumerID); err != nil {
+				return err
 			}
 			if patch.Models != nil {
 				// The transaction is stamped above.
@@ -904,6 +909,18 @@ func readLockedConsumerTx(ctx context.Context, tx pgx.Tx, consumerID string, pat
 		}
 	}
 	return cur, nil
+}
+
+// recordBodiesTx is the recording switch the updated consumer carries: what
+// the patch wrote, the locked value when it asks for it, else false (unread).
+func (p ModelConsumerPatch) recordBodiesTx(ctx context.Context, tx pgx.Tx, consumerID string) (bool, error) {
+	switch {
+	case p.RecordBodies != nil:
+		return *p.RecordBodies, nil
+	case p.ReadRecordBodies:
+		return consumerRecordBodiesTx(ctx, tx, consumerID)
+	}
+	return false, nil
 }
 
 // consumerRecordBodiesTx reads the recording switch of a consumer the

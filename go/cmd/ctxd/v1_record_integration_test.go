@@ -16,8 +16,8 @@
 //     503 instead of the answer, the row stays open;
 //
 //   - refused after the door: an unparsable body, an unknown model, a body
-//     over the cap (never read: its declared size), an unknown path, a wrong
-//     method — each leaves one row with its status and code;
+//     over the cap, an unknown path (their bodies read for the row alone), a
+//     wrong method — each leaves one row with its status and code;
 //
 //   - the consumer without the switch: no recording row, the same answer,
 //     the llmlog row's bodies of the same request;
@@ -346,10 +346,10 @@ func TestV1RecordedConsumer(t *testing.T) {
 			{"over_the_cap", http.MethodPost, "/v1/chat/completions", "{}", func(r *http.Request) {
 				r.ContentLength = over
 				r.Header.Set("Content-Length", strconv.FormatInt(over, 10))
-			}, 413, "request_too_large", "", over},
+			}, 413, "request_too_large", "{}", over},
 			// The catch-alls name no reason on the access record: the row
 			// carries their status, no code.
-			{"unknown_path", http.MethodPost, "/v1/nowhere", "{}", nil, 404, "", "", -2},
+			{"unknown_path", http.MethodPost, "/v1/nowhere", "{}", nil, 404, "", "{}", -2},
 			{"wrong_method", http.MethodGet, "/v1/chat/completions", "", nil, 405, "", "", -2},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -368,7 +368,7 @@ func TestV1RecordedConsumer(t *testing.T) {
 					t.Errorf("row: state %q status %d code %q body %q path %q — want done %d %q, body %q", r.state, deref16(r.status), derefS(r.code), r.body, r.path, tc.status, tc.code, tc.wantBody)
 				}
 				if tc.declared != -2 && (r.declared == nil || *r.declared != tc.declared) {
-					t.Errorf("declared size %v, want %d (the body was never read)", r.declared, tc.declared)
+					t.Errorf("declared size %v, want %d", r.declared, tc.declared)
 				}
 			})
 		}
