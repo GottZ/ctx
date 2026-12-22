@@ -133,6 +133,8 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
         run = _ChainRun(
             deadline=writer.monotonic() + 60.0, budget_s=60.0, window_writes=window_writes(writer.max_parts)
         )
+        # a run learns its scope from the first part it stored (0.21.2)
+        run.scope = client.get_block(first.part_ids[0])["block"].get("scope") or ""
         manifest_id, _hashes, _checkpoint_id = writer.load_previous_head(_head_title(), run)
         if manifest_id != first.manifest_id:
             _fail(f"{label}: ctx_checkpoint's head lookup answered manifest {manifest_id!r}, want {first.manifest_id}")

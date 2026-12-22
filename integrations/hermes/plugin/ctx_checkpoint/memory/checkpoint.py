@@ -50,7 +50,7 @@ from .client import (
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.21.1"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
+PLUGIN_VERSION = "0.21.2"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
 UPSTREAM_REF = "GottZ/ctx integrations/hermes/plugin/ctx_checkpoint 0.4.3 @ 38fdb74 (MPL-2.0)"
 
 CATEGORY_CHECKPOINT = "compaction-checkpoints"
@@ -857,19 +857,26 @@ def _find_blocks_by_title(value: Any, title: str) -> list[tuple[str, str]]:
     return found
 
 
-def _written_for_a_group(block: Any) -> bool:
-    """Whether a head of this plugin names the access group it was written for (``ctx_plugin.access``)."""
+# The first version that takes fact keys over from a head of its own scope only: up to 0.21.0 a profile's chain
+# went on from the head of an access group its key could read, up to 0.21.1 over MCP from the head of a scope its
+# key had before, and the fact keys of that head went into the profile's own and from there into every later one.
+OWN_FACT_KEYS_SINCE = (0, 21, 2)
+
+
+def _written_by(block: Any) -> tuple[int, ...]:
+    """The version of this plugin that wrote a block of the chain (``ctx_plugin.version``); ``()``: not named."""
     if isinstance(block, str) and block[:1] in "{[":
         try:
             block = json.loads(block)
         except ValueError:
-            return False
+            return ()
     if isinstance(block, dict):
         plugin = block.get("ctx_plugin")
         if isinstance(plugin, dict):
-            return bool(plugin.get("access"))
-        return any(_written_for_a_group(nested) for nested in block.values())
-    return isinstance(block, list) and any(_written_for_a_group(nested) for nested in block)
+            numbers = str(plugin.get("version") or "").split(".")
+            return tuple(map(int, numbers)) if all(n.isascii() and n.isdigit() for n in numbers) else ()
+    nested = block.values() if isinstance(block, dict) else block if isinstance(block, list) else ()
+    return next((version for version in map(_written_by, nested) if version), ())
 
 
 def _short_root(root_session_id: str) -> str:
@@ -1647,8 +1654,8 @@ class _ChainRun:
     # its id; the new head is published over it.
     invalid_head: str = ""
     # The scope the run's blocks go to (ChainWriter.scope). None: not known yet (the MCP transport), so a
-    # head that may lie in another scope is passed over and ``scope_in_doubt`` set; the first stored part
-    # then tells the scope. "": ctx's answers name none, and the first head found is taken.
+    # chain to go on with, whose scope ctx names, is not taken yet and ``scope_in_doubt`` set; the first
+    # stored part then tells the scope. "": ctx's answers name none, and the first head found is taken.
     scope: str | None = None
     scope_in_doubt: bool = False
     # GottZ/ctx#299: the deadline never moves past ``wait_limit`` (monotonic; the end of the
@@ -2132,9 +2139,10 @@ class ChainWriter:
         ``record_invalid=False`` (the 0.6.0 title, whose head is not replaced): only logged.
 
         A head in another scope than the run's (``run.scope``) belongs to another chain of the root (an
-        access group's, which the profile's key may read) and is none here. While the run does not know its
-        scope, heads in several scopes and a head written for an access group leave that open
-        (``run.scope_in_doubt``): none is taken yet.
+        access group's, or the one of a key the connection had before, both of which the key may read) and
+        is none here. While the run does not know its scope, a head whose scope ctx names leaves open whether
+        it is this chain's (``run.scope_in_doubt``): none is taken yet. What an earlier version took over
+        from a head of another scope is dropped again (:meth:`_own_fact_hashes`).
 
         Narrowed to heads by their tag (every head carries ``checkpoint-head``) and to the
         ``checkpoint`` type. Parts and manifests share that type, and a ctx server before
@@ -2162,19 +2170,17 @@ class ChainWriter:
             **({"tags": ["checkpoint-head"]} if tagged else {}),
             limit=10,
         )
-        found = _find_blocks_by_title(result, head_title)
+        found, elsewhere = _find_blocks_by_title(result, head_title), []
         if run.scope:
+            elsewhere = [block_id for block_id, scope in found if scope not in ("", run.scope)]
             found = [(block_id, scope) for block_id, scope in found if scope in ("", run.scope)]
         if not found:
             return None, [], ""
         head_id = found[0][0]
-        if run.scope is None and len({scope for _block_id, scope in found}) > 1:
+        if run.scope is None and any(scope for _block_id, scope in found):
             run.scope_in_doubt = True
             return None, [], ""
         head = self._call("head read", run, self.client.get_block, block_id=head_id)
-        if run.scope is None and _written_for_a_group(head):
-            run.scope_in_doubt = True
-            return None, [], ""
         if root_session_id is not None and _find_value(head, "root_session_id") != root_session_id:
             return None, [], ""
         manifest_id = _find_value(head, "latest_manifest_id")
@@ -2196,14 +2202,47 @@ class ChainWriter:
             if record_invalid:
                 run.invalid_head = head_id
             return None, [], ""
-        return manifest_id, _find_str_list(head, FACT_HASHES_KEY), _find_value(head, "checkpoint_id") or ""
+        fact_hashes = _find_str_list(head, FACT_HASHES_KEY)
+        if fact_hashes and elsewhere and _written_by(head) < OWN_FACT_KEYS_SINCE:
+            fact_hashes = self._own_fact_hashes(fact_hashes, elsewhere, run)
+        return manifest_id, fact_hashes, _find_value(head, "checkpoint_id") or ""
+
+    def _own_fact_hashes(self, fact_hashes: list[str], elsewhere: list[str], run: _ChainRun) -> list[str]:
+        """``fact_hashes`` of a head an earlier version wrote (:data:`OWN_FACT_KEYS_SINCE`) without the keys
+        the root's heads in other scopes (``elsewhere``) name: such a key may stand for a fact that was
+        never stored in this scope. A fact both chains stored may be stored once more, under the title it has
+        (the same text is no change for ctx). When one of those heads cannot be read, no key is known to be
+        this chain's, and none is taken over: the head this run writes is not looked at again."""
+        foreign: set[str] = set()
+        for head_id in elsewhere:
+            try:
+                head = self._call("head read (another scope)", run, self.client.get_block, block_id=head_id)
+            except CtxCheckpointError as exc:
+                logger.info("ctx checkpoint: head %s of another scope not readable (%s)", head_id, exc)
+                return []
+            foreign.update(_find_str_list(head, FACT_HASHES_KEY))
+        return [key for key in fact_hashes if key not in foreign]
+
+    def _scope_named(self, what: str, run: _ChainRun, block_id: str) -> str | None:
+        """The scope ctx names for a block of the chain (``""``: it names none); ``None`` when ctx shows this key
+        no such block. Only that key is asked for: Hermes hands a plugin at most 64 KB of an answer
+        (``call_mcp``), and a part whose text JSON escapes twice is longer."""
+        try:
+            block = self._call(what, run, self.client.get_block, block_id=block_id, fields=["scope"])
+        except CtxCheckpointError as exc:
+            if "not found" in str(exc).lower():
+                return None
+            raise
+        return _find_value(block, "scope") or ""
 
     def _parent_of_own_manifest(self, manifest_id: str, digest: str, run: _ChainRun) -> str | None:
         """The head already names this transcript's checkpoint (an earlier attempt completed it and
         the compaction after it did not land): its manifest is written again in place, so its
         parent is the manifest's own parent — never the manifest itself. A manifest that does not
         hold this transcript keeps the head's manifest as parent (a manifest title carries its
-        parent, so that cannot overwrite it)."""
+        parent, so that cannot overwrite it). A parent in another scope is dropped: an earlier version
+        linked it (:data:`OWN_FACT_KEYS_SINCE`), and the manifest is written anew without it. One that
+        cannot be read stays."""
         try:
             manifest = self._call("manifest read", run, self.client.get_block, block_id=manifest_id)
         except CtxCheckpointError as exc:
@@ -2214,7 +2253,14 @@ class ChainWriter:
         if _find_value(manifest, "sha256") != digest or not _find_str_list(manifest, "source_block_ids"):
             return manifest_id
         parent = _find_value(manifest, "parent_manifest_id")
-        return parent if parent and _UUID_RE.fullmatch(parent) else None
+        if not parent or not _UUID_RE.fullmatch(parent):
+            return None
+        try:
+            scope = self._scope_named("parent read", run, parent) if run.scope else ""
+        except CtxCheckpointError as exc:
+            logger.info("ctx checkpoint: parent manifest %s not readable (%s)", parent, exc)
+            return parent
+        return parent if not scope or scope == run.scope else None
 
     def tool_index_status(self, tool_evidence: Any) -> str:
         if tool_evidence is None:
@@ -2425,9 +2471,16 @@ class ChainWriter:
             and cached_manifest_id
             and _UUID_RE.fullmatch(cached_manifest_id)
         ):
-            # search miss (ranking/backfill) but this process wrote the chain → keep it linked
-            previous_manifest_id = cached_manifest_id
-            lookup = "head-invalid" if run.invalid_head else "cache"
+            # search miss (ranking/backfill) but this process wrote the chain → keep it linked. Over MCP the
+            # connection's key may have changed since: only a manifest of the scope the parts go to, which
+            # ctx shows the key. A failed read says neither and fails the checkpoint, as one of the head does.
+            if run.scope is None:
+                run.scope_in_doubt = True
+                return None, [], lookup
+            own = self.scope or not run.scope
+            if own or self._scope_named("parent read", run, cached_manifest_id) in ("", run.scope):
+                previous_manifest_id = cached_manifest_id
+                lookup = "head-invalid" if run.invalid_head else "cache"
         legacy_title = legacy_head_title_for(root)
         if not own_checkpoint and not previous_manifest_id and not run.invalid_head and legacy_title != head_title:
             # 0.6.1 changed this root's head title (an id over 48 characters such as Hermes'
@@ -2521,10 +2574,13 @@ class ChainWriter:
 
         if run.scope_in_doubt:
             # The first part went where the manifest and head will go: its scope tells which head is this
-            # chain's own. A part that cannot be read fails the checkpoint, as a head that cannot: publishing
-            # without knowing the parent would cut the chain.
-            part = self._call("part read", run, self.client.get_block, block_id=chunk_ids[0])
-            run.scope, run.scope_in_doubt = _find_value(part, "scope") or "", False
+            # chain's own (over MCP no other answer names the scope of the connection's key). A part that
+            # cannot be read fails the checkpoint, as a head that cannot: publishing without knowing the
+            # parent would cut the chain.
+            scope = self._scope_named("part read", run, chunk_ids[0])
+            if scope is None:
+                raise CtxCheckpointError("ctx checkpoint part read failed: ctx does not show the part it stored")
+            run.scope, run.scope_in_doubt = scope, False
             previous_manifest_id, previous_fact_hashes, lookup = self._previous(
                 run, root=root, digest=digest, checkpoint_id=checkpoint_id, cached_manifest_id=cached_manifest_id
             )
