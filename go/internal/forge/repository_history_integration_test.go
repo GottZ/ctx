@@ -301,6 +301,76 @@ func TestForgeHistoryKeptByThePatchGoesOn(t *testing.T) {
 	e.syncs(t)
 }
 
+// The way back to the first repository takes its mappings up again however it
+// is said — or not said — when the other one gave the project no issue: a
+// typing error in forge, an empty repository.
+func TestForgeHistoryOnTheWayBackFromAnEmptyRepository(t *testing.T) {
+	for _, back := range []store.ForgeHistory{store.ForgeHistoryUnsaid, store.ForgeHistoryKeep, store.ForgeHistoryNew} {
+		for _, synced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("back %q, synced between %v", back, synced), func(t *testing.T) {
+				e := newHistoryEnv(t, "histback")
+				one, _, _ := e.blockOf(t, 1)
+				five, _, _ := e.blockOf(t, 5)
+				e.b.mu.Lock()
+				e.b.issues = nil
+				e.b.mu.Unlock()
+				e.patch(t, "o", "other", store.ForgeHistoryNew)
+				if synced {
+					e.syncs(t)
+				}
+				e.patch(t, "o", "r", back)
+				e.syncs(t)
+				e.wantBlock(t, 1, one, "#1 Crane", "a one")
+				e.wantBlock(t, 5, five, "#5 Quay", "a five")
+				if n := e.issueBlocks(t); n != 2 {
+					t.Errorf("%d issue blocks after the way back, want the two there were", n)
+				}
+			})
+		}
+	}
+}
+
+// A repository that was deleted and created again under its old name is the
+// same target and another repository: "new" keeps its issues off the old
+// one's blocks.
+func TestForgeHistoryNewForARepositoryCreatedAgain(t *testing.T) {
+	e := newHistoryEnv(t, "histagain")
+	one, _, _ := e.blockOf(t, 1)
+	e.a.mu.Lock()
+	e.a.issues, e.a.comments = []fakeIssue{{Number: 1, Title: "Plan", Body: "a new one", Updated: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)}}, nil
+	e.a.mu.Unlock()
+	e.a.setRepository(`{"id":99,"created_at":"2026-03-31T00:00:00Z"}`)
+
+	e.patch(t, "o", "r", store.ForgeHistoryNew)
+	e.syncs(t)
+	if b := getBlock(t, e.pool, e.proj.Scope, one); b == nil || b.Content != "a one" {
+		t.Errorf("the old repository's #1 after the new one's sync: %+v", b)
+	}
+	e.wantBlock(t, 1, "", "#1 Plan", "a new one")
+	if id, _, _ := e.blockOf(t, 1); id == one {
+		t.Errorf("the new repository's #1 is the old one's block")
+	}
+}
+
+// A first sync that is cut after a page it applied has recorded its
+// repository: a PATCH to another one is asked about, not carried on.
+func TestForgeHistoryIsRecordedBeforeTheFirstPage(t *testing.T) {
+	e := newHistoryEnv(t, "histcut")
+	ctx := context.Background()
+	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = '{}' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.a.mu.Lock()
+	e.a.pageSize = 1
+	e.a.mu.Unlock()
+	e.m.pageBound = 1
+	if st := syncRow(t, e.m, e.row(t)); st.LastError != errPageBound.msg {
+		t.Fatalf("the cut run: %q, want %q", st.LastError, errPageBound.msg)
+	}
+	e.patch(t, "o", "other", "")
+	e.stops(t)
+}
+
 // Nothing is asked where nothing is at stake: a project that has listed a
 // repository and mapped none of its issues starts at the first issue of the
 // other one.

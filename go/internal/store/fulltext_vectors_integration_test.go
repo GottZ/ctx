@@ -519,6 +519,9 @@ func TestFullTextVectorsUpdateCost(t *testing.T) {
 	narrowWAL := archiveWAL(narrow)
 	wideWAL := archiveWAL(wide)
 	t.Logf("WAL of %d archives: narrow %d bytes, wide %d bytes (%.2fx)", k, narrowWAL, wideWAL, float64(wideWAL)/float64(narrowWAL))
+	if narrowWAL == 0 {
+		t.Fatalf("no WAL record of the narrow archives names a relation of context_blocks: the filter matches nothing")
+	}
 	if wideWAL > 2*narrowWAL {
 		t.Errorf("archiving %d wide blocks wrote %d bytes of WAL, more than twice the %d of %d narrow ones: the update costs with the text width",
 			k, wideWAL, narrowWAL, k)

@@ -225,10 +225,15 @@ func (c *githubClient) do(ctx context.Context, url, etag string) (*http.Response
 		return nil, errRedirectNotFollowed(resp.StatusCode)
 	case resp.StatusCode >= 400:
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("forge: unexpected status %d", resp.StatusCode)
+		return nil, readStatusError(resp.StatusCode)
 	}
 	return resp, nil
 }
+
+// readStatusError is a read the forge refused with its status.
+type readStatusError int
+
+func (e readStatusError) Error() string { return fmt.Sprintf("forge: unexpected status %d", int(e)) }
 
 // isRateLimited reports whether resp is a GitHub rate-limit rejection: a 429, or
 // a 403 whose remaining budget is 0 or which carries a Retry-After (secondary

@@ -232,14 +232,19 @@ func TestCreateComment_PostsAndReturnsID(t *testing.T) {
 // TestRepositoryID: the identity is the repository's id with its creation
 // time, whatever it is called now — GitHub answers a renamed one with a
 // redirect on its own origin, which the client follows — and an answer
-// without one of the two is an error, never an identity that would match
-// (issue #619).
+// without one of the two is none, never one that would match (issue #619).
 func TestRepositoryID(t *testing.T) {
-	for _, tc := range []struct{ name, answer, want string }{
-		{"id and created_at", `{"id":71,"created_at":"2020-01-02T03:04:05Z","full_name":"o/r"}`, "71 2020-01-02T03:04:05Z"},
-		{"no created_at", `{"id":71}`, ""},
-		{"no id", `{"created_at":"2020-01-02T03:04:05Z"}`, ""},
-		{"no JSON", `<html>`, ""},
+	for _, tc := range []struct {
+		name, answer, want string
+		status             int
+		fails              bool
+	}{
+		{name: "id and created_at", answer: `{"id":71,"created_at":"2020-01-02T03:04:05Z","full_name":"o/r"}`, want: "71 2020-01-02T03:04:05Z"},
+		{name: "no created_at", answer: `{"id":71}`},
+		{name: "no id", answer: `{"created_at":"2020-01-02T03:04:05Z"}`},
+		{name: "not served", status: http.StatusNotFound, fails: true},
+		{name: "no JSON", answer: `<html>`, fails: true},
+		{name: "a server error", status: http.StatusBadGateway, fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -247,6 +252,9 @@ func TestRepositoryID(t *testing.T) {
 				case "/repos/o/old":
 					http.Redirect(w, r, "/repositories/71", http.StatusMovedPermanently)
 				case "/repositories/71", "/repos/o/r":
+					if tc.status != 0 {
+						w.WriteHeader(tc.status)
+					}
 					_, _ = w.Write([]byte(tc.answer))
 				default:
 					http.NotFound(w, r)
@@ -255,8 +263,8 @@ func TestRepositoryID(t *testing.T) {
 			defer srv.Close()
 			for _, repo := range []string{"r", "old"} {
 				id, err := newTestClient(srv, "").RepositoryID(context.Background(), RepoRef{Owner: "o", Repo: repo, APIBase: srv.URL})
-				if id != tc.want || (err == nil) != (tc.want != "") {
-					t.Errorf("RepositoryID of o/%s = %q, %v; want %q", repo, id, err, tc.want)
+				if id != tc.want || (err != nil) != tc.fails {
+					t.Errorf("RepositoryID of o/%s = %q, %v; want %q, an error: %v", repo, id, err, tc.want, tc.fails)
 				}
 			}
 		})

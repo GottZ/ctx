@@ -99,10 +99,11 @@ func TestCheck_TextEncoding(t *testing.T) {
 		})
 	}
 
-	// The whole check over the converting connection carries the finding,
-	// whether its introspection gets through or not.
+	// The whole check over a LATIN1 client cannot read the function bodies (a
+	// dash in their comments has no LATIN1 form): it stays unchecked, and
+	// carries the finding that says why.
 	report, err := Check(ctx, open(t, "", "LATIN1"))
-	if d := findDrift(report.Drifts, "setting:client_encoding"); d == nil || report.Status == StatusOK {
-		t.Errorf("Check over a LATIN1 client: status %s, err %v, drifts %+v — want the text_encoding finding", report.Status, err, report.Drifts)
+	if d := findDrift(report.Drifts, "setting:client_encoding"); d == nil || report.Status != StatusUnchecked || err == nil {
+		t.Errorf("Check over a LATIN1 client: status %s, err %v, drifts %+v — want unchecked with the text_encoding finding", report.Status, err, report.Drifts)
 	}
 }

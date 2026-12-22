@@ -310,8 +310,10 @@ type pruneWriterStats struct {
 }
 
 // pruneHeldAgainstSQL is the lock the backend $1 waits for while one of the
-// backends $2 holds it, read from one view of the lock table (no row: none),
-// and whether that is the lock of the NOTIFY queue. Every transaction that
+// backends $2 holds it, or waits for it exclusively in front of it (a scope
+// lock is an advisory one, and a shared request queues behind an exclusive
+// one), read from one view of the lock table (no row: none), and whether that
+// is the lock of the NOTIFY queue. Every transaction that
 // sent a notification — the block triggers send one per block — takes that
 // one when it commits, for the whole cluster (PreCommit_Notify: an object lock
 // on pg_database, object 0), so two writers that commit at once queue for the
@@ -323,7 +325,8 @@ type pruneWriterStats struct {
 const pruneHeldAgainstSQL = `WITH l AS MATERIALIZED (SELECT * FROM pg_locks)
 SELECT concat_ws(' ', w.locktype, w.mode, w.relation::regclass::text, w.classid::text, w.objid::text, w.objsubid::text),
        w.locktype = 'object' AND w.classid = 'pg_database'::regclass AND w.objid = 0
-  FROM l w JOIN l h ON h.granted AND h.pid = ANY($2::int[])
+  FROM l w JOIN l h ON h.pid = ANY($2::int[])
+   AND (h.granted OR h.locktype = 'advisory' AND h.mode = 'ExclusiveLock' AND h.waitstart < w.waitstart)
    AND ROW(h.locktype, h.database, h.relation, h.page, h.tuple, h.virtualxid, h.transactionid, h.classid, h.objid, h.objsubid)
        IS NOT DISTINCT FROM
        ROW(w.locktype, w.database, w.relation, w.page, w.tuple, w.virtualxid, w.transactionid, w.classid, w.objid, w.objsubid)

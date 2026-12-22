@@ -49,6 +49,22 @@ func TestPatchForgeHistory(t *testing.T) {
 	if err := store.SetProjectSyncCursor(ctx, pool, p.ID, json.RawMessage(`{"issues":{"etag":"e","since":"2026-03-01T00:00:00Z"},"backoff_n":3}`)); err != nil {
 		t.Fatal(err)
 	}
+	// Issue #7 of the repository the project synced: something to decide over.
+	if _, err := pool.Exec(ctx, `WITH b AS (
+		    INSERT INTO context_blocks (category, title, content, scope, type_name, type_source, workflow_status)
+		    VALUES ('issue', '#7 Crane', 'seven', $2, 'issue', 'manual', 'backlog') RETURNING id)
+		  INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash)
+		  SELECT $1::uuid, 'issue', 7, id, 'base' FROM b`, p.ID, p.Scope); err != nil {
+		t.Fatal(err)
+	}
+	mapped := func() (has bool) {
+		t.Helper()
+		has, err := store.HasSyncedIssues(ctx, pool, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return has
+	}
 	before := stored()
 	unchanged := func(after string) {
 		t.Helper()
@@ -95,11 +111,11 @@ func TestPatchForgeHistory(t *testing.T) {
 		return s
 	}
 	patch(map[string]any{"forge": forge("two"), "forge_history": "keep"}, http.StatusOK)
-	if c := read(); c.Issues == nil || c.Issues.Since != "2026-03-01T00:00:00Z" || c.Repository == nil || c.Repository.Target != target() || c.Repository.ID != "" {
-		t.Errorf("sync_cursor after keep: %+v", c)
+	if c := read(); c.Issues == nil || c.Issues.Since != "2026-03-01T00:00:00Z" || c.Repository == nil || c.Repository.Target != target() || c.Repository.ID != "" || !mapped() {
+		t.Errorf("after keep: sync_cursor %+v, #7 mapped %v", c, mapped())
 	}
 	patch(map[string]any{"forge": forge("three"), "forge_history": "new"}, http.StatusOK)
-	if c := read(); c.Issues != nil || c.BackoffN != 3 || c.Repository == nil || c.Repository.Target != target() {
-		t.Errorf("sync_cursor after new: %+v, want the backoff and the new target alone", c)
+	if c := read(); c.Issues != nil || c.BackoffN != 3 || c.Repository == nil || c.Repository.Target != target() || mapped() {
+		t.Errorf("after new: sync_cursor %+v, #7 mapped %v — want the backoff and the new target alone, and no mapping", c, mapped())
 	}
 }

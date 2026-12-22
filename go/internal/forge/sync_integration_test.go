@@ -52,7 +52,7 @@ func (f *fakeForge) ListCommentsPage(context.Context, string) (CommentPage, erro
 // Push methods (I-H) — no-op spies for the I-F/I-G sync tests (which never push:
 // push_enabled defaults false). The dedicated push gates use pushSpyForge.
 func (f *fakeForge) RepositoryID(context.Context, RepoRef) (string, error) {
-	return "", errors.New("fake forge: no repository identity")
+	return "", nil
 }
 func (f *fakeForge) CreateIssue(context.Context, RepoRef, IssueCreate) (int64, *time.Time, error) {
 	return 0, nil, nil

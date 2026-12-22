@@ -278,7 +278,7 @@ func forgeSeenJSON(seen *ForgeSeen) (any, error) {
 // one (docs/architecture.md, forge sync), whose fetches every pull skipped
 // as older. found=false: blockID names no such mapping (an archived block, a
 // block out of the project's scope, one of a repository the project synced
-// before (setSyncMapsAside) — the 404 a resolution gives there; nothing
+// with before (setSyncMapsAside) — the 404 a resolution gives there; nothing
 // written). Only rows with a stamp or a snapshot to drop are
 // written — a repeated reset of 100 000 mappings rewrote every row (WAL,
 // dead tuples) to change nothing; n counts the rows it changed. kinds are

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -25,7 +26,8 @@ var errOtherRepository = &configError{"forge: forge names another repository tha
 // RepositoryID is the identity GitHub gives a repository: its number and the
 // time it was created, which a rename, a transfer and a move of the whole
 // server to another host leave as they are. The number alone is not enough
-// between two servers, whose first repositories are both number 1.
+// between two servers, whose first repositories are both number 1. An answer
+// without one of the two gives none.
 func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, error) {
 	resp, err := c.do(ctx, fmt.Sprintf("%s/repos/%s/%s", apiBase(repo), url.PathEscape(repo.Owner), url.PathEscape(repo.Repo)), "")
 	if err != nil {
@@ -40,26 +42,33 @@ func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, 
 		return "", withoutURL("forge: decode repository", err)
 	}
 	if r.ID <= 0 || r.CreatedAt.IsZero() {
-		return "", errors.New("forge: the repository's answer carries no id or no created_at")
+		return "", nil
 	}
 	return fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339)), nil
 }
 
 // checkRepository compares the target of project's forge config with the one
-// its sync state was built against and answers the cursor the run goes on
-// from:
+// its sync state was built against, before the run's first listing, and
+// answers the cursor the run goes on from. While the record names this target
+// with its identity it asks the forge nothing. Else it asks for the identity
+// once and records it, and
 //
-//   - the same target, or none recorded (a project synced before this record
-//     existed): the project's cursor as it is;
-//   - another target that is the same repository, renamed, transferred or on a
-//     server that moved: the same cursor, the record moved to the new target;
-//   - another repository, or one the forge cannot tell from it because no sync
-//     had asked for the identity: errOtherRepository — unless no issue of the
-//     project is mapped yet, then a cursor that starts at its first issue.
+//   - without a record (the project's first sync, or the first since the record
+//     exists), or with one that names this target: the run goes on;
+//   - with one of another target that is the same repository, renamed,
+//     transferred or on a server that moved: the run goes on under the new
+//     target;
+//   - with one of another repository, or of one the forge cannot tell from it:
+//     errOtherRepository — unless no issue of the project is mapped, then the
+//     run starts at the repository's first issue.
+//
+// The record comes before the listing, so a first run that is cut has it too:
+// its cursor and its mappings are about that repository already.
 //
 // The cursor is read anew: the row the run was started with may be older than a
-// PATCH that decided over it (store.ForgeHistory), and a run started since
-// would save the old one's since.
+// PATCH that decided over it (store.ForgeHistory), and the run would save the
+// old one's since. A run that applies nothing builds no state and compares
+// none; a dry run compares and records nothing.
 func (m *SyncManager) checkRepository(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, dryRun bool) (json.RawMessage, error) {
 	cursor, err := store.ProjectSyncCursor(ctx, m.pool, project.ID)
 	if err != nil {
@@ -67,16 +76,20 @@ func (m *SyncManager) checkRepository(ctx context.Context, project store.Project
 	}
 	built := decodeCursor(cursor).Repository
 	target, ok := store.ForgeTargetText(project.Forge)
-	if !ok || built == nil || built.Target == target {
+	changed := built != nil && built.Target != target
+	if !ok || m.applyIssues == nil || !changed && (dryRun || built != nil && built.ID != "") {
 		return cursor, nil
 	}
-	id, err := client.RepositoryID(ctx, repo)
-	if err != nil {
+	now := store.ForgeRepository{Target: target}
+	now.ID, err = client.RepositoryID(ctx, repo)
+	// A 404 says nothing about the target the state is of: the listing of a
+	// repository that is gone fails by itself, and a forge that serves the
+	// issues only goes on without an identity.
+	if err != nil && (changed || !errors.Is(err, readStatusError(http.StatusNotFound))) {
 		return nil, err
 	}
-	now := store.ForgeRepository{Target: target, ID: id}
-	same := built.ID != "" && built.ID == id
-	if !same {
+	other := changed && (now.ID == "" || built.ID != now.ID)
+	if other {
 		synced, err := store.HasSyncedIssues(ctx, m.pool, project.ID)
 		if err != nil {
 			return nil, err
@@ -85,35 +98,17 @@ func (m *SyncManager) checkRepository(ctx context.Context, project store.Project
 			return nil, errOtherRepository
 		}
 	}
-	if dryRun {
-		if same {
-			return cursor, nil
-		}
+	switch {
+	case dryRun && other:
 		return nil, nil
+	case dryRun:
+		return cursor, nil
 	}
-	if err := store.SetForgeRepository(ctx, m.pool, project.ID, now, !same); err != nil {
+	if changed {
+		slog.Info("forge: the project's forge target changed", "project", project.ID, "same_repository", !other)
+	}
+	if err := store.RecordForgeRepository(ctx, m.pool, project.ID, now, other); err != nil {
 		return nil, err
 	}
-	slog.Info("forge: the project's forge target changed", "project", project.ID, "same_repository", same)
 	return store.ProjectSyncCursor(ctx, m.pool, project.ID)
-}
-
-// noteRepository records the identity of the repository a run's issue leg has
-// read, once per target: the run after a PATCH to another target compares with
-// it (checkRepository). A forge that does not answer it is asked again by the
-// next run; nothing else of this one depends on it. A run that applies
-// nothing builds no state and records none.
-func (m *SyncManager) noteRepository(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, dryRun bool) {
-	built := decodeCursor(project.SyncCursor).Repository
-	target, ok := store.ForgeTargetText(project.Forge)
-	if dryRun || m.applyIssues == nil || !ok || built != nil && built.Target == target && built.ID != "" {
-		return
-	}
-	id, err := client.RepositoryID(ctx, repo)
-	if err == nil {
-		err = store.SetForgeRepository(context.WithoutCancel(ctx), m.pool, project.ID, store.ForgeRepository{Target: target, ID: id}, false)
-	}
-	if err != nil {
-		slog.Warn("forge: the repository's identity is not recorded; the next sync asks again", "project", project.ID, "error", err)
-	}
 }

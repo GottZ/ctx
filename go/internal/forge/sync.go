@@ -450,7 +450,6 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		}
 	}
 
-	m.noteRepository(ctx, project, client, repo, dryRun)
 
 	// Comment leg (I-G): only when the hook is wired and this is not a dry run.
 	if m.applyComments != nil && !dryRun {

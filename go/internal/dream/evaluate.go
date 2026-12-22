@@ -639,17 +639,18 @@ func noteCandidatesCapped(entry *llmlog.Entry, capped int) {
 //
 // Observability only: the caller still returns (valid, nil) in that case, and
 // the block is booked as after an empty answer, with commentary behind the
-// JSON or without (issue #619). The transient cooldown was the alternative,
-// and the measurements spoke against it. What is dropped is a verdict: 287 of
-// the 293 links of the recorded answers that lost every link stood below their
-// gate, 6 named no UUID (#603). An early retry finds no more there: on the
-// reference instance 84 of 11 478 generated answers lost every link
-// (2026-08-19 to 2026-12-22), and the next eval of such a block kept a link in
-// 62 % of the cases, against 74 % after an answer that named none. And the
-// transient path has no attempt counter, so a model that repeats its answer
-// would have the block evaluated every five minutes for good. A model that
-// keeps answering with ids the prompt did not show would be the case for it;
-// links_dropped_invalid = links_parsed on many of its rows is the sign.
+// JSON or without (issue #619). The transient cooldown was the alternative.
+// Against it: the transient path has no attempt counter, so a model that
+// repeats its answer would have the block evaluated every five minutes for
+// good. And the answers are verdicts, no failures: 287 of the 293 links of the
+// recorded answers that lost every link stood below their gate, 6 named no
+// UUID (#603). On the reference instance 84 of 11 478 generated answers lost
+// every link (2026-08-19 to 2026-12-22); the next eval of such a block, eight
+// days later at the median, kept a link in 62 % of them, against 74 % after an
+// answer that named none — nothing that sets these blocks apart. A model that
+// keeps answering with ids the prompt did not show would be the case for the
+// other booking; links_dropped_invalid = links_parsed on many of its rows is
+// the sign.
 //
 // Split out for the reachability reason capHit documents: the llmlog entry
 // is function-local, so the stamp is only testable as its own function.
