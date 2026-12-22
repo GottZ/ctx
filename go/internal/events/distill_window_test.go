@@ -1,11 +1,15 @@
 package events
 
 import (
+	"context"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/promptguard"
 )
 
@@ -122,5 +126,26 @@ func TestDistillWaitsForTheVariantItsRowsPick(t *testing.T) {
 	}
 	if distillLacksWindow(group, picked, promptguard.BudgetDistill) {
 		t.Error("the ceiling holds the group, and it waits")
+	}
+}
+
+// TestDistillBooksNothingWhereNoRowHoldsThePrompt (#745): the pool changed
+// between the budget and the call, and no row holds the prompt that was built.
+// No call goes out, and the tick ends without a call counted, a group booked
+// or a fault of the breaker.
+func TestDistillBooksNothingWhereNoRowHoldsThePrompt(t *testing.T) {
+	e := newDVEngine(t, http.StatusOK, `{"insights":[]}`)
+	row := dvRow("row", e.srv.URL, 1, nil)
+	row.NumCtx = 2048
+	bpool := backends.NewPool(nil, nil)
+	bpool.SeedSnapshotForTest([]backends.Backend{row})
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	s := &Scheduler{backendPool: bpool, distillBreak: &distillBreaker{}, dispatcher: d}
+	res := &distillExtractResult{rejects: map[string]int{}, g3: map[string]int{}}
+	tick := distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, breakerFailures: 1, breakerCooldown: time.Minute}}
+	stop := s.distillOneCall(context.Background(), tick, dvItems(3, 3000), promptguard.BudgetDistill, res, &distillRuneMeter{})
+	if stop != distillSkipBudget || res.calls != 0 || s.distillBreak.open(time.Now()) {
+		t.Errorf("stop %q, %d calls, breaker open %v; want %q, none, closed", stop, res.calls, s.distillBreak.open(time.Now()), distillSkipBudget)
 	}
 }
