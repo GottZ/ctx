@@ -315,6 +315,64 @@ func TestTenantWriteBudgetRowRefusals(t *testing.T) {
 	unchanged()
 }
 
+// A query parameter the single-key routes do not know is refused before
+// anything is read or written: ?Scope= or ?scope[]= named a scope the request
+// then ignored, and the write went to the caller's own row, for a
+// server-admin the one at _global (finding L1 of the check of the delta).
+func TestSettingsUnknownQueryParameterIsRefused(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn := a.tenant("ssa")
+	const other = "rerank.blend_weight"
+	rows := map[[2]string]string{
+		{settings.WriteBudgetKey, store.GlobalScope}: "90",
+		{settings.WriteBudgetKey, tn.home}:           "80",
+		{settings.WriteBudgetKey, tn.side}:           "70",
+		{other, store.GlobalScope}:                   "0.4",
+	}
+	a.budgetOK(ssOperatorKey, http.MethodPut, "", 90)
+	a.budgetOK(tn.owner, http.MethodPut, "", 80)
+	a.budgetOK(tn.admin, http.MethodPut, "", 70)
+	if code, body := a.do(ssOperatorKey, http.MethodPut, "/api/settings/"+other, map[string]any{"value": 0.4}); code != http.StatusOK {
+		t.Fatalf("PUT %s: %d %s", other, code, body)
+	}
+	for _, key := range []string{settings.WriteBudgetKey, other} {
+		for query, name := range map[string]string{
+			"?Scope=" + tn.side:                         `"Scope"`,
+			"?SCOPE=" + tn.side:                         `"SCOPE"`,
+			"?scope[]=" + tn.side:                       `"scope[]"`,
+			"?scope%5B%5D=" + tn.side:                   `"scope[]"`,
+			"?scopes=" + tn.side:                        `"scopes"`,
+			"?%20scope=" + tn.side:                      `" scope"`,
+			"?=" + tn.side:                              `""`,
+			"?force":                                    `"force"`,
+			"?scope=" + tn.side + "&Scope=" + tn.home:   `"Scope"`,
+			"?scope=" + store.GlobalScope + "&dry_run=": `"dry_run"`,
+		} {
+			for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+				for who, caller := range map[string]string{"the owner": tn.owner, "an admin": tn.admin, "the server-admin": ssOperatorKey} {
+					code, body := a.do(caller, method, "/api/settings/"+key+query, map[string]any{"value": 0})
+					var resp struct {
+						Error string `json:"error"`
+					}
+					if err := json.Unmarshal([]byte(body), &resp); err != nil || code != http.StatusBadRequest ||
+						!strings.Contains(resp.Error, "unknown query parameter "+name) {
+						t.Errorf("%s, %s %s%s: %d %s, want 400 naming %s", who, method, key, query, code, body, name)
+					}
+				}
+			}
+		}
+	}
+	for at, want := range rows {
+		if v, _ := scopeRowValue(t, base.pool, at[0], at[1]); v != want {
+			t.Errorf("the row of %s at %s is %q, want %s", at[0], at[1], v, want)
+		}
+	}
+	// What the routes take goes on: no parameter, an empty query, scope.
+	for _, query := range []string{"", "?", "?&", "?scope=" + tn.side} {
+		a.budgetOK(ssOperatorKey, http.MethodGet, query, nil)
+	}
+}
+
 // A server-admin's write at a tenant's scope waits for a delete of the tenant
 // that has begun (its gate, held exclusively), then writes nothing: a row
 // written beside the delete would stay for the next owner of the scope name

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -65,10 +66,16 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 		return settingsLevel{}, false
 	}
 	// A scope that did not arrive as one name must not address the caller's
-	// own row: an unset variable in a client's URL, a pair the parser drops.
+	// own row: an unset variable in a client's URL, a pair the parser drops,
+	// a parameter these routes do not know (?Scope=, ?scope[]=).
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return refuse(http.StatusBadRequest, "malformed query")
+	}
+	for _, name := range slices.Sorted(maps.Keys(query)) {
+		if name != "scope" {
+			return refuse(http.StatusBadRequest, fmt.Sprintf("unknown query parameter %q: this route takes scope only", name))
+		}
 	}
 	named, given := query["scope"]
 	if !given {
