@@ -11,10 +11,11 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testalloc"
 )
 
 func TestRelayOversizeChunksKeepTheirBytes(t *testing.T) {
@@ -137,18 +138,15 @@ func TestRelayOversizeGrowthBooksWhatItAllocates(t *testing.T) {
 	for i := range chunks {
 		chunks[i] = relayChunk(uint64(i), 16<<10+i<<10)
 	}
-	runtime.GC()
-	var a, b runtime.MemStats
-	runtime.ReadMemStats(&a)
-	for _, c := range chunks {
-		if err := rl.put(c); err != nil {
-			t.Fatalf("put %d B: %v", len(c), err)
+	alloc := testalloc.Own(func() { // the oversize buffers are made in put
+		for _, c := range chunks {
+			if err := rl.put(c); err != nil {
+				t.Fatalf("put %d B: %v", len(c), err)
+			}
+			<-took
 		}
-		<-took
-	}
-	runtime.ReadMemStats(&b)
+	}).Bytes
 	rl.wait()
-	alloc := int64(b.TotalAlloc - a.TotalAlloc)
 	t.Logf("FOLGE-S F2: %d oversize chunks of 16 KiB … %d KiB: booked %d B, allocated %d B", k, 16+k-1, booked, alloc)
 	if booked+16<<10 < alloc {
 		t.Errorf("the oversize buffers booked %d B and allocated %d B, want the booking to cover the allocation (every buffer made booked in full)", booked, alloc)

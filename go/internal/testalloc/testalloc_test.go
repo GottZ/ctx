@@ -77,3 +77,33 @@ func TestInReportsCutStacksApart(t *testing.T) {
 		t.Errorf("under allocateOnce: %+v, want one object under the frame and none cut", shallow)
 	}
 }
+
+// TestOwnLeavesTheRestOfTheProcessOut: what f allocates counts, at any depth
+// and past the profile's 32 frames; what another goroutine allocates while it
+// runs does not, unless it runs under a frame the caller names.
+func TestOwnLeavesTheRestOfTheProcessOut(t *testing.T) {
+	const n = 64 << 10
+	foreign := func(alloc func()) func() {
+		return func() {
+			done := make(chan struct{})
+			go func() { defer close(done); alloc() }()
+			allocateDeep(n)
+			allocateOnce(n)
+			<-done
+		}
+	}
+	noise := func() {
+		var kept []byte
+		for range 100 {
+			kept = append([]byte(nil), make([]byte, n)...)
+		}
+		_ = allocateNothing(kept)
+	}
+	// Beside the two allocations of n: the channel and the goroutine.
+	if got := Own(foreign(noise)); got.Bytes < 2*n || got.Bytes > 2*n+16<<10 {
+		t.Errorf("two allocations of %d B beside 100 of another goroutine: %+v, want the two", n, got)
+	}
+	if got := Own(foreign(noise), Frame(noise)); got.Bytes < 102*n || got.Bytes > 102*n+16<<10 {
+		t.Errorf("the same with the other goroutine's frame named: %+v, want all 102", got)
+	}
+}
