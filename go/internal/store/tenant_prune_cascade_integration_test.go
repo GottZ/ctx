@@ -10,7 +10,6 @@
 package store_test
 
 import (
-	"context"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,11 +18,12 @@ import (
 
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 func TestTenantPruneCascadesAChildOfAnotherScope(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	a, b := "p547c-a", "p547c-b"
 	tenantID := f.tenant(t, "p547c", a, b)
 	parent := f.block(t, a, "p547c parent")
@@ -33,6 +33,7 @@ func TestTenantPruneCascadesAChildOfAnotherScope(t *testing.T) {
 	var blockStatements atomic.Int64
 	dreamDone := make(chan struct{})
 	var dreamErr error
+	var waited bool // the dream batch waited for the prune
 	tr := &p547Tracer{}
 	tr.before = func(pid uint32, sql string, _ []any) {
 		if !strings.Contains(sql, "DELETE FROM context_blocks WHERE id = ANY") {
@@ -46,7 +47,7 @@ func TestTenantPruneCascadesAChildOfAnotherScope(t *testing.T) {
 			_, dreamErr = dream.WriteLinks(ctx, f.pool, f.set, child, b, 1.0,
 				[]dream.Link{{TargetID: other, Relationship: "topical", Confidence: 0.9}})
 		}()
-		p547WaitOn(t, f.pool, pid, dreamDone)
+		waited = p547WaitOn(t, f.pool, pid, dreamDone)
 	}
 	cfg, err := pgxpool.ParseConfig(f.dsn)
 	if err != nil {
@@ -59,7 +60,13 @@ func TestTenantPruneCascadesAChildOfAnotherScope(t *testing.T) {
 	}
 	defer prunePool.Close()
 	pruneErr := store.PruneTenant(ctx, prunePool, tenantID, store.AuditStamp{})
+	if blockStatements.Load() == 0 {
+		t.Fatalf("the prune ended before its first block delete: %v", pruneErr)
+	}
 	<-dreamDone
+	if !waited {
+		t.Errorf("the dream batch (%v) did not wait for the prune: the test crossed nothing", dreamErr)
+	}
 	if pruneErr != nil || tr.deadlocks.Load() != 0 {
 		t.Fatalf("prune beside a dream batch of the cascaded child's scope = %v (40P01 %d), want through", pruneErr, tr.deadlocks.Load())
 	}

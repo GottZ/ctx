@@ -338,7 +338,7 @@ func TestEveryDeadlineHoldPointLeavesTheSyncWhole(t *testing.T) {
 		}},
 	}
 	for i, p := range points {
-		t.Run(p.name, func(t *testing.T) {
+		try := func(t *testing.T, deadline time.Duration) (reached bool) {
 			e, box := i474mSetup(t, fmt.Sprintf("i474m%d", i), p.pageSize)
 			e.i474mEditIssue(t, 5, "L5")
 			e.i474mEditIssue(t, 6, "L6")
@@ -351,7 +351,7 @@ func TestEveryDeadlineHoldPointLeavesTheSyncWhole(t *testing.T) {
 			cursorBefore := e.i474mRaw(t)
 
 			m := e.i474mMgr(e.pool, box)
-			m.SetRunTimeout(2500 * time.Millisecond)
+			m.SetRunTimeout(deadline)
 			h := &i474mHooks{}
 			rel := make(chan struct{})
 			p.build(t, e, m, h, rel)
@@ -366,11 +366,14 @@ func TestEveryDeadlineHoldPointLeavesTheSyncWhole(t *testing.T) {
 				h.reached.Load(), err, st.Applied, st.Pushed, st.Conflicts, len(m.sem), adv, idle, len(e.gh.landed())-patchesBefore)
 			t.Logf("cursor before: %s", cursorBefore)
 			t.Logf("cursor after : %s", e.i474mRaw(t))
-			if !h.reached.Load() {
-				t.Errorf("hold point not reached (the deadline came elsewhere): err %v", err)
-			}
 			if adv != 0 || idle != 0 || len(m.sem) != 0 {
 				t.Errorf("LEFT LOCKED after the deadline: advisory %d idle-in-tx %d sem %d", adv, idle, len(m.sem))
+			}
+			if !h.reached.Load() {
+				if err != nil && strings.Contains(err.Error(), "deadline") {
+					return false // the deadline came elsewhere
+				}
+				t.Errorf("hold point not reached: err %v", err)
 			}
 			if err != nil && !strings.Contains(err.Error(), "deadline") {
 				t.Errorf("the run ended at the deadline with an error that does not name it: %v", err)
@@ -395,6 +398,8 @@ func TestEveryDeadlineHoldPointLeavesTheSyncWhole(t *testing.T) {
 					t.Logf("  #%d flagged after the quiet runs", n)
 				}
 			}
-		})
+			return true
+		}
+		t.Run(p.name, func(t *testing.T) { meetsDeadline(t, 2500*time.Millisecond, try) })
 	}
 }

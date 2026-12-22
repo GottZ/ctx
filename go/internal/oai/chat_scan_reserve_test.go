@@ -106,22 +106,32 @@ func scanHugeKey(lim int, val string) []byte {
 	return []byte(pre + strings.Repeat(fill, max(lim-len(pre)-len(suf), len(fill))/len(fill)) + suf)
 }
 
-// scanAlloc is what ScanRaise allocates over body (TotalAlloc, the minimum
-// of two runs, each after two collections: the patterns' matcher pools cold
-// — one collection leaves them in sync.Pool's victim cache, and a measurement
-// then depends on which matchers survived there).
+// scanAlloc is what ScanRaise allocates over body after two collections (one
+// here, one in Own): the patterns' matcher pools cold — one collection leaves
+// them in sync.Pool's victim cache, and a measurement then depends on which
+// matchers survived there.
 func scanAlloc(required backends.Sensitivity, body []byte) (alloc int64, raised backends.Sensitivity) {
-	alloc = 1 << 62
-	for range 2 {
-		runtime.GC()
-		runtime.GC()
-		var a, b runtime.MemStats
-		runtime.ReadMemStats(&a)
-		raised = federation.ScanRaise(required, body)
-		runtime.ReadMemStats(&b)
-		alloc = min(alloc, int64(b.TotalAlloc-a.TotalAlloc))
-	}
+	runtime.GC()
+	alloc = testalloc.Own(func() { raised = federation.ScanRaise(required, body) }).Bytes
 	return alloc, raised
+}
+
+// scanAllocWithin is scanAlloc for a gate over some hundred bodies that asks
+// only whether the scan stays within booked. The process's counter is never
+// below what the scan allocates: a reading within booked answers, and only one
+// above it is measured on the scan's goroutine, which takes several times as
+// long as the scan.
+func scanAllocWithin(booked int64, required backends.Sensitivity, body []byte) (alloc int64, raised backends.Sensitivity) {
+	runtime.GC()
+	runtime.GC()
+	var a, b runtime.MemStats
+	runtime.ReadMemStats(&a)
+	raised = federation.ScanRaise(required, body)
+	runtime.ReadMemStats(&b)
+	if alloc = int64(b.TotalAlloc - a.TotalAlloc); alloc <= booked {
+		return alloc, raised
+	}
+	return scanAlloc(required, body)
 }
 
 // TestScanAtCredentialsAllocatesNothing pins the short circuit the route's

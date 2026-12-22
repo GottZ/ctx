@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 var modelRowDelete = regexp.MustCompile(`(?i)DELETE\s+FROM\s+(ONLY\s+)?context_model_(consumers|keys)\b`)
@@ -35,7 +36,7 @@ func TestModelRowDeleteCensus(t *testing.T) {
 	}
 	files := 0
 	var hits []string
-	err = filepath.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
+	err = testtree.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

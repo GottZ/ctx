@@ -10,14 +10,20 @@ package oai_test
 import (
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testalloc"
 )
+
+// wireFrames are the goroutines a request of the route has beside its own: its
+// client transport's, and the in-process engine's, which the terms hold too.
+var wireFrames = append([]string{
+	"net/http.(*Server).Serve", "net/http.(*conn).serve", "net/http.(*connReader).backgroundRead",
+}, testalloc.HTTPClientFrames...)
 
 // TestEmbedWireCallReserveIsTheMeasuredOne is the relational pin of the
 // per-call term: one request of 256 three-byte texts over the route at
@@ -39,16 +45,15 @@ func TestEmbedWireCallReserveIsTheMeasuredOne(t *testing.T) {
 		rig.router = embedMemMount(rig, oai.Embeddings(rig.deps), &held)
 		best := ^uint64(0)
 		for range 5 {
-			var m0, m1 runtime.MemStats
-			runtime.ReadMemStats(&m0)
-			req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
 			w := httptest.NewRecorder()
-			rig.router.ServeHTTP(w, req)
-			runtime.ReadMemStats(&m1)
+			got := testalloc.Own(func() {
+				req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
+				rig.router.ServeHTTP(w, req)
+			}, wireFrames...).Bytes
 			if w.Code != http.StatusOK {
 				t.Fatalf("E = %d: %d %s", slots-1, w.Code, w.Body.String())
 			}
-			best = min(best, m1.TotalAlloc-m0.TotalAlloc)
+			best = min(best, uint64(got))
 		}
 		return best
 	}

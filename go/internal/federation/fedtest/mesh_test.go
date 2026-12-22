@@ -13,7 +13,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -22,6 +21,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/fedhop"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 const (
@@ -193,7 +193,7 @@ func TestMeshFanOut(t *testing.T) {
 		parallel  = 4
 	)
 	rows := instances - 1
-	goroutinesBefore := runtime.NumGoroutine()
+	base := testgoroutine.TakeSettled(2 * time.Second)
 	start := time.Now()
 	for _, v := range []struct {
 		name   string
@@ -246,21 +246,9 @@ func TestMeshFanOut(t *testing.T) {
 		})
 	}
 	t.Logf("TestMeshFanOut runtime: %v", time.Since(start))
-	if after := settledGoroutines(goroutinesBefore); after > goroutinesBefore {
-		t.Errorf("goroutines: %d before, %d after closing every mesh — a leak", goroutinesBefore, after)
-	}
-}
-
-// settledGoroutines waits up to two seconds for the goroutine count to fall
-// to want (closed servers and connections wind down asynchronously).
-func settledGoroutines(want int) int {
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		n := runtime.NumGoroutine()
-		if n <= want || time.Now().After(deadline) {
-			return n
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Closed servers and connections wind down asynchronously.
+	if left := base.Left(2 * time.Second); len(left) != 0 {
+		t.Errorf("%d goroutines after closing every mesh — a leak, the first:\n%s", len(left), left[0].Stack)
 	}
 }
 

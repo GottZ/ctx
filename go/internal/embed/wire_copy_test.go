@@ -15,7 +15,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -42,8 +41,9 @@ func copyRow(t *testing.T, n int) backends.Backend {
 	return backends.Backend{Name: "row", Host: srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m", Trust: backends.TrustFull}
 }
 
-// wireCallAlloc is the TotalAlloc of one EmbedRaw call of texts beyond the
-// allocation of its body: the least of wireAllocPasses averages over 50
+// wireCallAlloc is what one EmbedRaw call of texts allocates, its transport's
+// goroutines included and the fake engine's left out, beyond the allocation
+// of its body: the least of wireAllocPasses averages over 50
 // calls with the collector off, after a warm-up on the same connection —
 // a refill of one of net/http's pools (its 32 KiB copy buffer, its bufio
 // buffers) lands in some average and is not a call's own allocation.
@@ -75,16 +75,14 @@ func wireCallAllocPass(t *testing.T, row backends.Backend, texts []string) (perC
 	}
 	const calls = 50
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
-	runtime.GC()
-	var m0, m1 runtime.MemStats
-	runtime.ReadMemStats(&m0)
-	for range calls {
-		if _, _, err := EmbedRaw(context.Background(), row, "m", texts, 0, 0); err != nil {
-			t.Fatal(err)
+	alloc := testalloc.Own(func() {
+		for range calls {
+			if _, _, err := EmbedRaw(context.Background(), row, "m", texts, 0, 0); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	runtime.ReadMemStats(&m1)
-	return float64(m1.TotalAlloc-m0.TotalAlloc)/calls - float64(bodyAlloc), wireBodyLen("m", texts, nil, nil)
+	}, testalloc.HTTPClientFrames...)
+	return float64(alloc.Bytes)/calls - float64(bodyAlloc), wireBodyLen("m", texts, nil, nil)
 }
 
 // TestWireCallCopiesThroughOneBuffer: a wire call of a body past 32 KiB

@@ -22,6 +22,7 @@ import (
 	"github.com/GottZ/ctx/internal/keyquota"
 	"github.com/GottZ/ctx/internal/oai"
 	"github.com/GottZ/ctx/internal/promptguard"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // rerankEstimate is the meter's reservation of a request of docs to query:
@@ -40,6 +41,7 @@ func rerankEstimate(query string, docs []string) int64 {
 func TestRerankMeterEndsOncePerExit(t *testing.T) {
 	type ends struct{ admits, settles, keeps, aborts, rejects int64 }
 	docs := rerankDocs(5)
+	const refusedHost = "connection refused (no contact)" // the row's host refuses every connection
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -61,9 +63,7 @@ func TestRerankMeterEndsOncePerExit(t *testing.T) {
 			rig.deps.Planner = noContinuationPlanner{rig.planner}
 			rig.router = rig.mountRerank(oai.Rerank(rig.deps, oai.RerankJina), oai.Rerank(rig.deps, oai.RerankCohere))
 		}, rerankBody("rrsmall", "q", rerankDocs(4)), ends{admits: 1, aborts: 1}},
-		{"connection refused (no contact)", http.StatusServiceUnavailable, func(t *testing.T, _ *chatRig, e *rerankEngine, _ *modePlanner) {
-			e.srv.Close() // the row's host refuses every connection
-		}, "", ends{admits: 1, aborts: 1}},
+		{refusedHost, http.StatusServiceUnavailable, nil, "", ends{admits: 1, aborts: 1}},
 		{"upstream error after contact", http.StatusBadRequest, func(_ *testing.T, _ *chatRig, e *rerankEngine, _ *modePlanner) {
 			e.setRespond(func(w http.ResponseWriter, _ *http.Request, _ int64, _ rerankCall) bool {
 				w.WriteHeader(http.StatusBadRequest)
@@ -108,7 +108,11 @@ func TestRerankMeterEndsOncePerExit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRerankEngine(t)
 			mp := &modePlanner{}
-			rig := newRerankRig(t, []backends.Backend{e.row("spark-rerank", 10)}, 3, 1, func(r *chatRig) {
+			row := e.row("spark-rerank", 10)
+			if tc.name == refusedHost {
+				row.Host = testrefused.URL(t)
+			}
+			rig := newRerankRig(t, []backends.Backend{row}, 3, 1, func(r *chatRig) {
 				mp.AdmissionPlanner = r.deps.Planner
 				r.deps.Planner = mp
 			})

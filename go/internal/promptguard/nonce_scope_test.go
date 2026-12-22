@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // nonceScopes maps every production function that references NewNonce to the
@@ -135,7 +137,7 @@ func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 		}
 		return nil
 	}
-	if err := filepath.WalkDir(root, walk); err != nil {
+	if err := testtree.WalkDir(root, walk); err != nil {
 		t.Fatal(err)
 	}
 	names := make([]string, 0, len(found))

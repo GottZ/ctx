@@ -93,8 +93,10 @@ func TestGuardPurgeLoad(t *testing.T) {
 			default:
 			}
 			k, err := guard.RunGuardBatch(ctx, pool, f.set, 100, guard.SearchIndexForTest)
-			if err != nil {
+			if err != nil { // no work of the sample
 				t.Errorf("guard: %v", err)
+				o.guardTook = time.Since(start)
+				return
 			}
 			_, last := guard.DeferredVerdicts()
 			o.processed += int64(k)
@@ -144,6 +146,10 @@ func TestGuardPurgeLoad(t *testing.T) {
 				break
 			}
 		}
+	}
+	if both.processed+both.deferred == 0 || both.guardTook < both.purgeTook {
+		t.Errorf("no overlap over the whole purge: the guard had %d blocks and ended after %s, the purge after %s",
+			both.processed+both.deferred, both.guardTook.Round(time.Millisecond), both.purgeTook.Round(time.Millisecond))
 	}
 	rate := func(o outcome) float64 { return float64(o.processed) / o.guardTook.Seconds() }
 	t.Logf("guard alone: %d processed, %d deferred in %s (%.0f/s), 40P01 %d", alone.processed, alone.deferred, alone.guardTook.Round(time.Millisecond), rate(alone), alone.runDeadlocks)

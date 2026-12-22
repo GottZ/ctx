@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,9 @@ func RunClientTool(t *testing.T, dsn, program string, args ...string) (int, stri
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := append([]string{"sh", "-c", clientToolScript, "sh", program, db}, args...)
-	code, r, err := shared.container.Exec(ctx, cmd, tcexec.Multiplexed())
+	// A client of the container knows nothing of the test binary's PGOPTIONS
+	// (the nightly's random_page_cost 1.1): it gets them here.
+	code, r, err := shared.container.Exec(ctx, cmd, tcexec.Multiplexed(), tcexec.WithEnv([]string{"PGOPTIONS=" + os.Getenv("PGOPTIONS")}))
 	if err != nil {
 		t.Fatalf("testdb: exec %s: %v", program, err)
 	}

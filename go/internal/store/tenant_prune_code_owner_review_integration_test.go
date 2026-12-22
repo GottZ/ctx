@@ -16,7 +16,6 @@
 package store_test
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 // keyStepHold stops a prune right before the first statement of its key step:
@@ -36,7 +36,7 @@ func keyStepHold() *pruneHold {
 
 func TestSecondTenantDeleteLeavesTheNextOwnersKeys(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "keytwice", 1)
 	f.block(t, scopes[0], "keytwice seed")
 
@@ -101,7 +101,7 @@ func TestSecondTenantDeleteLeavesTheNextOwnersKeys(t *testing.T) {
 // its scopes and would never prune this one.
 func TestAssignRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "lateassign", 1)
 	f.block(t, scopes[0], "lateassign seed")
 
@@ -142,7 +142,7 @@ func TestAssignRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 // and the next delete prunes the scope.
 func TestTenantDeleteStopsAtAScopeItNeverRead(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "latescope", 1)
 	f.block(t, scopes[0], "latescope seed")
 
@@ -189,7 +189,7 @@ func TestTenantDeleteStopsAtAScopeItNeverRead(t *testing.T) {
 // registry trigger of migration 176).
 func TestTenantDeleteByAnIDInCapitalsTakesItsQueuedReconciles(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "capsid", 1)
 	f.block(t, scopes[0], "capsid seed")
 	if _, err := f.pool.Exec(ctx, `INSERT INTO context_block_types (name, scope, display_name, builtin, is_default, config)
@@ -270,7 +270,7 @@ func TestTenantPruneBoundHoldsAfterTheTwentiethRound(t *testing.T) {
 // committed into a scope no tenant owned.
 func TestTenantDeleteDoesNotFinishOverAStatusSetBack(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "setback", 1)
 	f.block(t, scopes[0], "setback seed")
 
@@ -329,7 +329,7 @@ func TestTenantDeleteDoesNotFinishOverAStatusSetBack(t *testing.T) {
 // NULL — "scope <> ALL(NULL)" is unknown for every row and counted none).
 func TestTenantDeleteStopsAtAScopeOfATenantThatOwnedNone(t *testing.T) {
 	f := newP547Fixture(t)
-	ctx := context.Background()
+	ctx := testdb.HangGuard(t)
 	tn, err := store.CreateTenant(ctx, f.pool, "nonescope", "nonescope")
 	if err != nil {
 		t.Fatal(err)

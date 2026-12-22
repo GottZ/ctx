@@ -751,12 +751,14 @@ def test_without_a_host_wait_the_deadline_holds_the_windows_of_the_chains_before
     """No wait of the host bounds them: three chains of ten writes at five per window need six
     windows together, and the last one's deadline holds them (its own budget is one window)."""
     entry = EntryDouble(clock)
+    origin = clock.now
     outcomes, _started, ended, providers = _side_by_side(clock, entry, 3, 8, max_parts=3)
 
     assert _completed(outcomes) == [0, 1, 2], [str(o)[:120] for o in outcomes]
     assert entry.max_booked_in_window() <= 5
     assert ended[2] > 5 * WINDOW_S  # the sixth window
-    assert providers[2]._last_chain_receipt.deadline >= providers[2]._last_chain_receipt.duration_s
+    # Both on the clock of the test, which starts at 1000: a deadline there is later than any duration.
+    assert providers[2]._last_chain_receipt.deadline - origin >= ended[2]
 
 
 def test_the_chains_are_served_in_the_order_they_started(clock):
