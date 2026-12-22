@@ -355,21 +355,22 @@ type Scheduler struct {
 	// issue #518). A write of the digest's own topic map does not count.
 	writeGen uint64
 
-	// digestMaps holds the ids of the topic maps the background digest of this
-	// process wrote (issue #525). A map is the digest's output, and its write
+	// digestMaps holds the topic maps the background digest of this process
+	// wrote, by id (issue #525). A map is the digest's output, and its write
 	// notifies like any other: counted as a write, the notification of the map
 	// one run wrote made the digest pending again — whenever it arrived after
 	// the run's end — and the digest ran again after every debounce. A
-	// notification naming one of these ids is no write for the digest. A
+	// notification naming one of these ids is no write for the digest as long
+	// as the block is still the map (settleDigestMaps). A
 	// rewrite of a map changes no line of a map: where the map's own type is
 	// digested (system-meta is, by default), its line shows its id, title and
 	// scope, and the rewrite keeps all three. Only the first write of a map
 	// adds it to its own source, and the map lists itself from the next write
 	// of another block on. Another instance's run writes the same rows (a
 	// map's row is its category, title and scope), so its maps are known here
-	// once this process has written them itself. One id per map row: bounded
+	// once this process has written them itself. One entry per map row: bounded
 	// by the topic maps the process ever wrote.
-	digestMaps map[string]struct{}
+	digestMaps map[string]digestMap
 	// digestRun is the open notes of the background digest run under way, nil
 	// between runs (beginDigestRun, endDigestRun).
 	digestRun *digestRunNotes
@@ -883,7 +884,9 @@ func (s *Scheduler) NotifyWrite() {
 
 // NotifyBlockWrite signals that the block id was written (ctx_block_write).
 // It schedules the guard, and the digest unless id names a topic map the
-// background digest wrote (digestMaps, issue #525).
+// background digest wrote (digestMaps, issue #525). Such a notification is the
+// digest's own write or a rewrite of the map, or somebody moved the map; the
+// digest's next tick looks at the block and tells (settleDigestMaps).
 //
 // While a background digest run is under way, the notification can be one
 // of the run's own maps whose id the run has not reported yet — the first
@@ -898,10 +901,10 @@ func (s *Scheduler) NotifyBlockWrite(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.guardPending = true
-	if id != "" {
-		if _, own := s.digestMaps[id]; own {
-			return
-		}
+	if m, own := s.digestMaps[id]; own {
+		m.notified = time.Now()
+		s.digestMaps[id] = m
+		return
 	}
 	s.lastWriteAt = time.Now()
 	if r := s.digestRun; r != nil && id != "" && !r.foreign {
@@ -934,11 +937,92 @@ func (s *Scheduler) beginDigestRun(tenants int) *digestRunNotes {
 	return r
 }
 
-// endDigestRun closes the notes r: the ids of the maps the run wrote become
-// known, and a noted id that is none of them counts as a write now. It is a
-// no-op once r is closed, so a deferred call after the regular one, or after
-// a panic of the run (maps nil: every noted id counts), is safe.
-func (s *Scheduler) endDigestRun(r *digestRunNotes, maps []string) {
+// digestMap is a topic map the background digest wrote.
+type digestMap struct {
+	window   []string  // the read window of the run that wrote it last
+	notified time.Time // when a notification last named it, zero once settled
+}
+
+// settleDigestMaps decides the notifications that named a topic map the digest
+// wrote: one for a block that is still that map was no write the digest reads.
+// A block that is not — moved to another scope by hand, renamed, archived — is
+// an ordinary one from now on, and its notification was a write like any
+// other: the scope it left has no map, and a digest that reads the block lists
+// it. Before, its id stayed known for the life of the process, and neither the
+// move nor any later edit of the block started the digest (issue #525).
+//
+// One read by primary key per map write; when it fails, the next tick asks
+// again.
+func (s *Scheduler) settleDigestMaps(ctx context.Context) {
+	s.mu.Lock()
+	var ids []string
+	asked := map[string]time.Time{}
+	for id, m := range s.digestMaps {
+		if !m.notified.IsZero() {
+			ids = append(ids, id)
+			asked[id] = m.notified
+		}
+	}
+	s.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	still, err := digest.MapsAmong(ctx, s.pool, ids)
+	if err != nil {
+		slog.Warn("scheduler: cannot tell a write of the digest's own from another, asked again on the next tick", "error", err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, at := range asked {
+		m := s.digestMaps[id]
+		switch {
+		case !still[id]:
+			delete(s.digestMaps, id)
+			s.digestPending = true
+			s.writeGen++
+			if m.notified.After(s.lastWriteAt) {
+				s.lastWriteAt = m.notified // the debounce runs from the write
+			}
+		case m.notified.Equal(at):
+			m.notified = time.Time{}
+			s.digestMaps[id] = m
+		}
+	}
+}
+
+// DigestMapWritten tells the scheduler that a digest outside the background
+// one (POST /api/digest) wrote the topic map id over the read window window.
+// The row is the background digest's as well, so a map written over another
+// window — a key whose read scopes are fewer than the tenant's — would stand
+// until the next block is written: it counts as a write, and the background
+// digest writes its own map again after the debounce. One over the same window
+// is the same map. A map this process's background digest never wrote needs no
+// call: its notification is a write already (issue #525).
+func (s *Scheduler) DigestMapWritten(id string, window []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, own := s.digestMaps[id]
+	if !own || sameScopes(m.window, window) {
+		return
+	}
+	s.lastWriteAt = time.Now()
+	s.digestPending = true
+	s.writeGen++
+}
+
+// sameScopes reports whether a and b name the same scopes, in any order.
+func sameScopes(a, b []string) bool {
+	sorted := func(s []string) []string { return slices.Compact(slices.Sorted(slices.Values(s))) }
+	return slices.Equal(sorted(a), sorted(b))
+}
+
+// endDigestRun closes the notes r: the maps the run wrote, by id with the
+// window each was read over, become known, and a noted id that is none of them
+// counts as a write now. It is a no-op once r is closed, so a deferred call
+// after the regular one, or after a panic of the run (maps nil: every noted id
+// counts), is safe.
+func (s *Scheduler) endDigestRun(r *digestRunNotes, maps map[string][]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r.closed {
@@ -948,11 +1032,13 @@ func (s *Scheduler) endDigestRun(r *digestRunNotes, maps []string) {
 	if s.digestRun == r {
 		s.digestRun = nil
 	}
-	for _, id := range maps {
+	for id, window := range maps {
 		if s.digestMaps == nil {
-			s.digestMaps = make(map[string]struct{})
+			s.digestMaps = make(map[string]digestMap)
 		}
-		s.digestMaps[id] = struct{}{}
+		m := s.digestMaps[id]
+		m.window = window
+		s.digestMaps[id] = m
 	}
 	for id := range r.ids {
 		if _, own := s.digestMaps[id]; !own {
@@ -2579,6 +2665,7 @@ func (s *Scheduler) runDreamCycle(cfg *config.Config, router *dream.Router, read
 // configuration generation moved makes it pending (digestHold.release): a
 // setting of it changed since its run failed, and it gets one more run.
 func (s *Scheduler) digestTick(ctx context.Context) {
+	s.settleDigestMaps(ctx)
 	released := s.digestHold.release(ctx, s.cfg, time.Now())
 
 	s.mu.Lock()
@@ -2635,7 +2722,7 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 	// settles them when a tenant's run panics.
 	notes := s.beginDigestRun(len(tenants))
 	defer s.endDigestRun(notes, nil)
-	var maps []string
+	maps := map[string][]string{}
 	for _, bt := range tenants {
 		if s.digestHold.settledAt(bt.scope, gen) {
 			slog.Debug("scheduler: digest settled — no block was written since the tenant's last run, and no setting "+
@@ -2652,7 +2739,7 @@ func (s *Scheduler) runDigest(ctx context.Context) {
 			continue
 		}
 		if res.MapID != "" {
-			maps = append(maps, res.MapID)
+			maps[res.MapID] = window
 		}
 		if !s.digestHold.settle(bt.scope, homeScope, gen, cfg, err) {
 			ok = false // one tenant's failure must not skip the others

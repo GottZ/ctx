@@ -38,9 +38,9 @@ func TestDigestNotesDecideEveryOrder(t *testing.T) {
 		s := &Scheduler{}
 		for _, id := range c.known {
 			if s.digestMaps == nil {
-				s.digestMaps = map[string]struct{}{}
+				s.digestMaps = map[string]digestMap{}
 			}
-			s.digestMaps[id] = struct{}{}
+			s.digestMaps[id] = digestMap{}
 		}
 		var notes *digestRunNotes
 		for _, st := range c.steps {
@@ -48,7 +48,11 @@ func TestDigestNotesDecideEveryOrder(t *testing.T) {
 			case st.begin > 0:
 				notes = s.beginDigestRun(st.begin)
 			case st.end != nil:
-				s.endDigestRun(notes, st.end)
+				wrote := map[string][]string{}
+				for _, id := range st.end {
+					wrote[id] = nil
+				}
+				s.endDigestRun(notes, wrote)
 			case st.panic:
 				s.endDigestRun(notes, nil)
 			default:

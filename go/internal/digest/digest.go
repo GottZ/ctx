@@ -89,7 +89,7 @@ func RunDigest(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Re
 	// visibility allowlist) instead of letting it slot-steal retrieval
 	// candidates (CRAG Phase 6 found 5/10 movie queries pulled
 	// topic-map-private into top-5).
-	indexTitle := "topic-map-" + homeScope
+	indexTitle := mapTitlePrefix + homeScope
 	indexTags := []string{"index", "topic-map", homeScope, "auto-generated"}
 	indexMetadata := map[string]any{
 		"source":         "context-digest",
@@ -104,7 +104,7 @@ func RunDigest(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Re
 		indexMetadata["listed_blocks"] = m.listed
 	}
 
-	block, err := store.UpsertBlock(ctx, pool, "index", indexTitle, indexContent, indexTags, indexMetadata, homeScope, true, store.SensitivityWrite{}, "")
+	block, err := store.UpsertBlock(ctx, pool, mapCategoryName, indexTitle, indexContent, indexTags, indexMetadata, homeScope, true, store.SensitivityWrite{}, "")
 	if err != nil {
 		return Result{}, fmt.Errorf("digest: upsert topic map: %w", err)
 	}
@@ -129,6 +129,39 @@ func RunDigest(ctx context.Context, pool *pgxpool.Pool, blocktypes *blocktype.Re
 	)
 
 	return Result{Listed: m.listed, Truncated: m.truncated, MapID: block.ID}, nil
+}
+
+// mapCategoryName and mapTitlePrefix + scope are the category and the title of the
+// topic map of a scope; the map lies in that scope.
+const (
+	mapCategoryName = "index"
+	mapTitlePrefix  = "topic-map-"
+)
+
+// MapsAmong returns which of the blocks ids are a topic map: a live block with
+// the category, the title and the scope a run writes one under. A map that was
+// moved to another scope, renamed or archived by hand is none, and the next
+// run writes a new one.
+func MapsAmong(ctx context.Context, pool *pgxpool.Pool, ids []string) (map[string]bool, error) {
+	rows, err := pool.Query(ctx, `SELECT id::text FROM context_blocks
+		WHERE id = ANY($1::uuid[]) AND NOT is_archived AND category = $2 AND title = $3 || scope`,
+		ids, mapCategoryName, mapTitlePrefix)
+	if err != nil {
+		return nil, fmt.Errorf("digest: read topic maps: %w", err)
+	}
+	defer rows.Close()
+	maps := make(map[string]bool, len(ids))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("digest: read topic maps: %w", err)
+		}
+		maps[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("digest: read topic maps: %w", err)
+	}
+	return maps, nil
 }
 
 // Result is what a run wrote into the topic map.
@@ -248,10 +281,10 @@ func stubText(homeScope, language string) string {
 // (E2-02/E9-02 — the stub carries the transition; archiving the two dead
 // scope blocks is its own decided wave).
 func writeStub(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, homeScope, language string) (string, error) {
-	title := "topic-map-" + homeScope
+	title := mapTitlePrefix + homeScope
 	text := stubText(homeScope, language)
 
-	old, found, err := store.MapBlockContent(ctx, pool, "index", title, homeScope)
+	old, found, err := store.MapBlockContent(ctx, pool, mapCategoryName, title, homeScope)
 	if err != nil {
 		return "", fmt.Errorf("digest: read topic map: %w", err)
 	}
@@ -260,7 +293,7 @@ func writeStub(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, home
 		return "", nil
 	}
 
-	block, err := store.UpsertBlock(ctx, pool, "index", title, text,
+	block, err := store.UpsertBlock(ctx, pool, mapCategoryName, title, text,
 		[]string{"index", "topic-map", homeScope, "auto-generated", "superseded"},
 		map[string]any{
 			"source":        "context-digest",
