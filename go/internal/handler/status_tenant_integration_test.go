@@ -111,6 +111,24 @@ func TestStatusPerTenantView(t *testing.T) {
 		}
 	})
 
+	// That a _global row's api_key_ref did not resolve is the operator's to
+	// know (review of #807): the tenant reads the refusal as auth. Its own row
+	// says so.
+	t.Run("key_state_of_a_global_row_stays_the_operators", func(t *testing.T) {
+		keyless := keylessPool("st-a")
+		col := NewStatusCollector(pool, keyless, fakeDreamMode{}, config.NewStore(&config.Config{}), nil, nil)
+		seen := map[string]backends.BackendStatus{}
+		for _, b := range col.SnapshotForTenant(ctx, "st-a", nil).Backends {
+			seen[b.Name] = b
+		}
+		if g := seen["shared-cloud"]; g.LastErrorClass != "auth" || len(g.Hints) != 0 || g.KeyReloads != 0 || g.EffectiveState != "cooldown" {
+			t.Errorf("the _global row as a tenant reads it %+v, want auth, no hint and no count", g)
+		}
+		if a := seen["own-cloud"]; a.LastErrorClass != "key_unresolved" || len(a.Hints) != 1 {
+			t.Errorf("the tenant's own row %+v, want key_unresolved and the hint", a)
+		}
+	})
+
 	t.Run("server_global_fields_zero_for_tenant", func(t *testing.T) {
 		snap := col.SnapshotForTenant(ctx, "st-a", nil)
 		// profiles is server-admin-only (N8): the per-tenant snapshot never sets

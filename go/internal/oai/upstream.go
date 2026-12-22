@@ -55,6 +55,15 @@ type failedAttempt struct {
 	lo, hi int
 }
 
+// class is the attempt's failover class, as the walk classified it: over its
+// row (backends.Backend.Classify), with none over the error alone.
+func (f failedAttempt) class() backends.ErrClass {
+	if f.b == nil {
+		return backends.Classify(f.err, "")
+	}
+	return f.b.Classify(f.err)
+}
+
 // walkAnswer is the failed attempt whose answer a failed walk gives and the
 // failed attempts that answer reads (its Retry-After, the loop check), as
 // llm.WalkChain names them (#732): after the failure of a row that could
@@ -150,11 +159,7 @@ func mapAttemptFailure(last failedAttempt, failed []failedAttempt, lastClass str
 		// A row the chain build should have kept off — a code bug (K29).
 		return attemptAnswer{code: CodeInternalError, message: "The server could not complete the request.", class: "server_fault"}
 	}
-	providerClass := ""
-	if last.b != nil {
-		providerClass = last.b.ProviderClass
-	}
-	class := backends.Classify(err, providerClass)
+	class := last.class()
 	var se *httpx.StatusError
 	status := 0
 	if errors.As(err, &se) {
@@ -195,7 +200,7 @@ func mapAttemptFailure(last failedAttempt, failed []failedAttempt, lastClass str
 // wording, else upstream_rejected — with ctx's own text, or with the
 // sanitized upstream text when gateway.relay_upstream_4xx_messages is on.
 func rejectedAnswer(se *httpx.StatusError, ac answerContext) (string, string) {
-	if contextLengthExceeded(se.Body) {
+	if contextLengthExceeded(se) {
 		return contextLengthAnswer(ac.alias, ac.chain)
 	}
 	if ac.relay4xx {
@@ -232,15 +237,19 @@ func contextLengthAnswer(a modelalias.Alias, chain []backends.Backend) (string, 
 // its chat ("the prompt is longer than the context length"), the q4_batch
 // engine ("is N over the limit: engine max_ctx", "exceeds engine max_ctx"),
 // Anthropic's wording ("prompt is too long: N tokens") and the OpenAI code
-// itself. The detector reads the whole body, which may echo the client's
-// input: each wording keeps the part an engine writes and a sentence of
-// prose rarely does (the token count, the engine's field name). Pinned per
+// itself. The detector reads what the server wrote itself, not the input a
+// validation error repeats (httpx.StatusError.ErrorText, #732). A client text
+// the server puts into its own sentence stays: each wording keeps the part an
+// engine writes and a sentence of prose rarely does (the token count, the
+// engine's field name). Pinned per
 // engine against fixtures (TestContextLengthDetectorFixtures,
 // TestEmbedOllamaRefusesInsteadOfCutting). A text that matches none is
 // upstream_rejected — the detector never guesses.
 var contextLengthPatterns = regexp.MustCompile(`(?i)maximum context length|longer than the model'?s context length|prompt is longer than the context length|longer than the maximum model length|input length \(\d+ tokens\) exceeds the maximum allowed length|over the limit: engine max_ctx|exceeds engine max_ctx|prompt is too long: \d+ tokens|exceeds? the available context size|exceed_context_size_error|exceeds the context length|context_length_exceeded`)
 
-func contextLengthExceeded(body string) bool { return contextLengthPatterns.MatchString(body) }
+func contextLengthExceeded(se *httpx.StatusError) bool {
+	return contextLengthPatterns.MatchString(se.ErrorText())
+}
 
 // contextLength is the number of the context-length text: the alias's
 // context_length, else the smallest known window of the chain's rows (the
@@ -262,11 +271,7 @@ func contextLength(a modelalias.Alias, chain []backends.Backend) int {
 // allLoops reports whether every failed attempt was a loop (and there was one).
 func allLoops(failed []failedAttempt) bool {
 	for _, f := range failed {
-		pc := ""
-		if f.b != nil {
-			pc = f.b.ProviderClass
-		}
-		if backends.Classify(f.err, pc) != backends.ClassLoop {
+		if f.class() != backends.ClassLoop {
 			return false
 		}
 	}

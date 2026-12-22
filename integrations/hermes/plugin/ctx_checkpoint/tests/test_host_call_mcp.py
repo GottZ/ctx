@@ -47,12 +47,16 @@ ENTRY_TOOL_TIMEOUT_S = 30.0  # the entry's own tool timeout (Hermes' default is 
 TOOLS = ("search", "get", "store", "query")
 
 
+SCOPE = "private"
+
+
 class TinyCtx:
     """ctx's search/get/store over a dict, answering like its MCP tools (the store texts are the ones
     go/internal/handler/mcp_checkpoint_answers_integration_test.go pins)."""
 
     def __init__(self) -> None:
         self.blocks: dict[tuple[str, str], dict] = {}
+        self.takes_fields = True  # False: a ctx before 5.71.0, whose get has no ``fields``
         self.counter = 0
         self.calls: list[tuple[str, dict]] = []
 
@@ -72,15 +76,23 @@ class TinyCtx:
         if tool == "search":
             tags = set(args.get("tags") or [])
             rows = [
-                {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint"}
+                {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint", "scope": SCOPE}
                 for b in self.blocks.values()
                 if args["query"] in b["title"] and tags <= set(b.get("tags") or [])
             ]
             return False, json.dumps(rows[: int(args.get("limit") or 10)])
         if tool == "get":
+            if "fields" in args and not self.takes_fields:  # the go-sdk's schema validation
+                return True, 'validating "arguments": validating root: unexpected additional properties ["fields"]'
             for b in self.blocks.values():
                 if b["id"] == args["id"]:
-                    return False, json.dumps({k: b.get(k) for k in ("id", "title", "category", "content", "metadata")})
+                    keys = ("id", "title", "category", "content", "metadata", "scope")
+                    keys = [k for k in keys if k == "id" or k in args.get("fields", keys)]
+                    text = json.dumps({k: {**b, "scope": SCOPE}.get(k) for k in keys}, indent=2, ensure_ascii=False)
+                    # as Go renders it (json.MarshalIndent)
+                    for char in "<>&":
+                        text = text.replace(char, f"\\u{ord(char):04x}")
+                    return False, text
             return True, "block not found"
         return True, f"unknown tool {tool}"
 
@@ -490,8 +502,37 @@ def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_disp
     assert dispatched and set(dispatched) == {"store"}
 
 
+@pytest.mark.parametrize("takes_fields", [True, False], ids=["ctx", "a ctx before 5.71.0"])
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
+    hermes_mcp, _isolated_hermes_home, granted, takes_fields
+):
+    """From the second checkpoint of a root on the first part is asked for its scope. Pasted HTML is escaped
+    by Go and once more by Hermes' envelope: the whole block passes the 64 KB cap of call_mcp, its scope does not.
+    An older ctx answers whole blocks only: through call_mcp the checkpoint fails there (README)."""
+    hermes_mcp.ctx.takes_fields = takes_fields
+    _write_config(_isolated_hermes_home, granted=granted)
+    provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+    page = "".join(f'<li class="row"><a href="/p/{i}">Item {i}</a></li>\n' for i in range(3000))
+    messages = [{"role": "user", "content": f"Look at this:\n{page}"}, {"role": "assistant", "content": "ok"}]
+    provider.on_pre_compress(messages, require_checkpoint=True)
+    first = provider._last_chain_receipt
+    messages = [*messages, {"role": "user", "content": "and now?"}, {"role": "assistant", "content": "done"}]
+    if granted and not takes_fields:
+        with pytest.raises(CtxCheckpointError, match="64 KB"):
+            provider.on_pre_compress(messages, require_checkpoint=True)
+        return
+    provider.on_pre_compress(messages, require_checkpoint=True)
+    second = provider._last_chain_receipt
+    provider.on_pre_compress([*messages, {"role": "user", "content": "thanks"}], require_checkpoint=True)
+    third = provider._last_chain_receipt
+    assert (second.parent_manifest_id, third.parent_manifest_id) == (first.manifest_id, second.manifest_id)
+    asked = [args for tool, args in hermes_mcp.ctx.calls if tool == "get" and "fields" in args]
+    assert len(asked) == (2 if takes_fields else 1), "an older ctx refuses the argument once per connection"
+
+
 def test_the_largest_head_and_manifest_reads_stay_under_hermes_plugin_cap():
-    """A chain reads its head and the head's manifest; through call_mcp an answer over Hermes'
+    """A chain reads its head and the head's manifest whole; through call_mcp an answer over Hermes'
     64 KB cap would fail every checkpoint of the root. The largest the writer makes: the part
     ceiling and the full fact-hash list, as ctx's get tool renders a block (indented JSON)."""
     from hermes_cli.plugins import PluginContext

@@ -205,6 +205,30 @@ func PutSecret(ctx context.Context, tx pgx.Tx, name, scope string, nonce, cipher
 	return created, nil
 }
 
+// ErrSecretNotRead marks a ResolveSecret error that says nothing about the
+// secret: the read of its row failed. Every other error is an answer — no such
+// row, a row that does not open, a name that never resolves.
+var ErrSecretNotRead = errors.New("secrets: load sealed row")
+
+// ErrNoSuchSecret marks a ResolveSecret error that answers that the scope
+// holds no secret of the name: the one error a lookup over several scopes
+// goes on after (ResolveBackendSecret).
+var ErrNoSuchSecret = errors.New("secrets: no such secret")
+
+// ResolveBackendSecret resolves a backend row's api_key_ref over its scopes
+// (BackendSecretScopes, in their order) and names the scope whose secret it
+// is. The first scope that holds the name decides: a tenant's own secret that
+// is not read or does not open is this error, never the operator's key from
+// the scope after it.
+func ResolveBackendSecret(ctx context.Context, pool *pgxpool.Pool, box *sealbox.Box, name string, scopes []string) (plaintext []byte, scope string, err error) {
+	for _, scope = range scopes {
+		if plaintext, err = ResolveRefSecret(ctx, pool, box, name, scope); !errors.Is(err, ErrNoSuchSecret) {
+			return plaintext, scope, err
+		}
+	}
+	return nil, "", err
+}
+
 // ResolveSecret loads one sealed secret and opens it with box. Its callers
 // are the server's own readers, each under a name it built (the webhook
 // verifier, SSO), and ResolveRefSecret, through which every name a caller
@@ -232,10 +256,10 @@ func ResolveSecret(ctx context.Context, pool *pgxpool.Pool, box *sealbox.Box, na
 		 WHERE name = $1 AND scope = $2`,
 		name, scope).Scan(&nonce, &ciphertext)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("secrets: no such secret in scope %q — create it first", scope)
+		return nil, fmt.Errorf("%w in scope %q — create it first", ErrNoSuchSecret, scope)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("secrets: load sealed row: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrSecretNotRead, err)
 	}
 
 	// usedPrev is deliberately dropped: the §3.6 re-encrypt boot sweep is a

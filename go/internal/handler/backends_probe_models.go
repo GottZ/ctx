@@ -32,6 +32,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -259,7 +260,7 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 			e := *b
 			e.Model = c.Model
 			_, err := h.admittedEmbed(ctx, e, probeEmbedText, embed.PrefixDocument)
-			c.Check = embedCheck(err, b.ProviderClass)
+			c.Check = embedCheck(err, b)
 		}
 		if c.Check == "ok" {
 			continue
@@ -349,7 +350,7 @@ func admittedChatCheck(ctx context.Context, adm dispatch.Admitter, b *backends.B
 	probe.Model = model
 	probe.ExtraBody = probeExtraBody(b.ExtraBody)
 	if _, err := send(runCtx, probe); err != nil {
-		return "error: " + backends.Classify(err, b.ProviderClass).String()
+		return "error: " + b.Classify(err).String()
 	}
 	return "ok"
 }
@@ -376,18 +377,18 @@ func probeExtraBody(extra map[string]any) map[string]any {
 	return out
 }
 
-// embedCheck renders an embed probe's outcome. A refusal of ctx itself — the
+// embedCheck renders the outcome of an embed probe on b. A refusal of ctx itself — the
 // answer is no vector ctx can store (shorter than the column, another length
 // than the model's register row) — carries its own words after the class:
 // "server_fault" alone would point at the server for a model that answered.
-func embedCheck(err error, providerClass string) string {
+func embedCheck(err error, b *backends.Backend) string {
 	if err == nil {
 		return "ok"
 	}
 	if errors.Is(err, errAdmitterNotWired) {
 		return "error: dispatch admitter not wired"
 	}
-	class := backends.Classify(err, providerClass)
+	class := b.Classify(err)
 	var se *httpx.StatusError
 	if class == backends.ClassServerFault && !errors.As(err, &se) && !httpx.IsBackendUnavailable(err) &&
 		strings.HasPrefix(err.Error(), "embed: ") {
@@ -464,9 +465,12 @@ func (h *ManageHandler) probeCandidate(ctx context.Context, req manageRequest, s
 		if prev := h.poolBackendByID(req.ID); prev != nil {
 			draft := *spec
 			draft.Scope = &prev.Scope
-			if draft.Metadata == nil {
-				// A draft without metadata leaves the row's in place, as the
-				// update does: the row's model-list rule holds (#732).
+			var keys map[string]json.RawMessage
+			_ = json.Unmarshal(req.Data, &keys)
+			if _, sent := keys["metadata"]; !sent {
+				// A draft without the key leaves the row's metadata in place,
+				// as the update does (applySpec): the row's model-list rule
+				// holds. With null it clears it there and here (#732).
 				draft.Metadata = prev.Metadata
 			}
 			spec = &draft

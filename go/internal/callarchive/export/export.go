@@ -45,7 +45,17 @@
 //
 // The header carries the filters because they are known at the start, with
 // until as the walk pinned it. The counts are known only at the end, so they
-// stand in the trailer. A file without a trailer is not whole: the export
+// stand in the trailer. They are no snapshot: every page is a READ ONLY
+// transaction of its own, and the rows left out are counted before the first
+// one. An export holds no snapshot over its whole length, which would hold
+// back the janitor's drop of a day and the vacuum of every table. So rows
+// that a purge, a clear, a tenant delete or the retention takes while it
+// runs are missing from the file, rows says what the file holds, and
+// skipped_* what the window held at the start (#698 point 12). A row of the
+// window can come in late as well: created_at is the start of the attempt,
+// and its row is written after its answer, so an attempt that began before
+// until and had not ended is in neither the file nor the counts. A file
+// without a trailer is not whole: the export
 // failed or was cut, and cmd/ctx-callarchive removes such a file. The file
 // is written 0600, never over an existing one, never into a group- or
 // other-readable directory, never under a shared temp root and, unless the
@@ -156,14 +166,15 @@ type Counts struct {
 	IncludedCredentials int64 `json:"included_credentials"`
 	// SkippedCredentials and SkippedUnclassified count the rows of the
 	// window left in the database without IncludeCredentials: sensitivity
-	// 'credentials', and NULL or unknown. The whole window, not cut by Limit.
+	// 'credentials', and NULL or unknown. The whole window at the start of
+	// the walk, not cut by Limit.
 	SkippedCredentials  int64 `json:"skipped_credentials"`
 	SkippedUnclassified int64 `json:"skipped_unclassified"`
 	// IncludedCredentialHeaders counts the rows among Rows whose headers
 	// carry a credential (only with IncludeCredentials): the file holds the
 	// backend key of each. SkippedCredentialHeaders counts those of the
-	// window left in the database without it (the whole window, not cut by
-	// Limit). A row counts here and under its sensitivity alike.
+	// window left in the database without it (the whole window at the start,
+	// not cut by Limit). A row counts here and under its sensitivity alike.
 	IncludedCredentialHeaders int64 `json:"included_credential_headers"`
 	SkippedCredentialHeaders  int64 `json:"skipped_credential_headers"`
 	// LimitReached: the walk stopped at Limit; the window may hold more.

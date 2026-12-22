@@ -80,8 +80,21 @@ func (b *headerBackend) received() []receivedHead {
 
 // headerCall makes one call of pipeline guard-verdict over scope with the
 // headers a backend row with a key, extra_headers and a hop stamp sends;
-// it returns the call's id.
+// it returns the call's id. On the test's own goroutine: sendHeaderCall is
+// for another one.
 func headerCall(t *testing.T, client *http.Client, url, scope string) string {
+	t.Helper()
+	id, err := sendHeaderCall(t, client, url, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// sendHeaderCall is headerCall that hands its error to the caller: t.Fatal
+// ends the goroutine it runs on, and a test waiting for that goroutine's
+// answer would wait for ever (#698 point 25).
+func sendHeaderCall(t *testing.T, client *http.Client, url, scope string) (string, error) {
 	t.Helper()
 	c := callarchive.NewCall("guard-verdict")
 	c.Scopes, c.Sensitivity = []string{scope}, "internal"
@@ -89,7 +102,7 @@ func headerCall(t *testing.T, client *http.Client, url, scope string) string {
 	body := []byte(`{"messages":[{"role":"user","content":"x"}]}`)
 	req, err := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	req.Header.Set("HTTP-Referer", "https://ctx.example")
 	req.Header.Set("X-Title", "ctx")
@@ -99,11 +112,10 @@ func headerCall(t *testing.T, client *http.Client, url, scope string) string {
 	req.Header.Set("X-Api-Key", headerKey)
 	resp, err := httpx.DoRetryOnce(client, req, body, httpx.WireOpenAIChat)
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	_, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	return c.ID
+	return c.ID, resp.Body.Close()
 }
 
 // headerRow is a row's header columns, decoded.
@@ -310,18 +322,30 @@ func TestRecordHeaderLevelOfTheWrite(t *testing.T) {
 	for _, c := range []struct{ from, to string }{{"all", "none"}, {"none", "all"}, {"all", "no-credentials"}} {
 		b := newHeaderBackend(t, true)
 		f.setPolicy(func(p *record.Policy) { p.Headers = c.from })
-		done := make(chan string, 1)
-		go func() { done <- headerCall(t, http.DefaultClient, b.srv.URL+"/v1/chat/completions", "arch-l1") }()
+		type sent struct {
+			id  string
+			err error
+		}
+		done := make(chan sent, 1)
+		go func() {
+			id, err := sendHeaderCall(t, http.DefaultClient, b.srv.URL+"/v1/chat/completions", "arch-l1")
+			done <- sent{id, err}
+		}()
 		select {
 		case <-b.arrived:
+		case s := <-done:
+			t.Fatalf("the call ended before its answer: %v", s.err)
 		case <-time.After(10 * time.Second):
 			t.Fatal("the call did not reach the backend")
 		}
 		f.setPolicy(func(p *record.Policy) { p.Headers = c.to })
 		close(b.release)
-		id := <-done
+		call := <-done
+		if call.err != nil {
+			t.Fatal(call.err)
+		}
 		f.settle(t)
-		rows := f.headerRows(t, id)
+		rows := f.headerRows(t, call.id)
 		if len(rows) != 1 {
 			t.Fatalf("%s -> %s: %d rows, want 1", c.from, c.to, len(rows))
 		}
@@ -348,10 +372,9 @@ func TestRecordHeaderLevelOfTheWrite(t *testing.T) {
 }
 
 // TestRecordHeaderLevelOfAQueuedRow (#697): the level is read when the
-// writer takes the row, not when the attempt ended. With one insert slot and
-// the tenant's run gate held, the first row waits in its insert and the
-// second waits in the queue; the level switched while the second is queued
-// is the level of the second row.
+// writer writes the row, not when the attempt ended. While the tenant's run
+// gate is held both rows wait for it, the second at the latest in the queue;
+// the level switched meanwhile is the level they are written at.
 func TestRecordHeaderLevelOfAQueuedRow(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, record.Options{Slots: 1})
@@ -368,22 +391,23 @@ func TestRecordHeaderLevelOfAQueuedRow(t *testing.T) {
 	}
 	first := headerCall(t, http.DefaultClient, b.srv.URL+"/v1/chat/completions", "arch-q1")
 	second := headerCall(t, http.DefaultClient, b.srv.URL+"/v1/chat/completions", "arch-q1")
-	// Both attempts ended under all; the second row waits behind the first.
+	// Both attempts ended under all, and their rows wait.
 	f.setPolicy(func(p *record.Policy) { p.Headers = "none" })
+	// No row is being tried right now: each reads the settings again.
+	waitFor(t, 10*time.Second, "both rows aside", func() bool { return record.ParkedForTest(f.rec) == 2 })
 	if err := gate.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	f.settle(t)
-	if rows := f.headerRows(t, first); len(rows) != 1 {
-		t.Fatalf("first call: %d rows", len(rows))
-	}
-	rows := f.headerRows(t, second)
-	if len(rows) != 1 {
-		t.Fatalf("second call: %d rows, want 1", len(rows))
-	}
-	if deref(rows[0].level) != "none" || rows[0].requestRaw != nil || rows[0].responseRaw != nil {
-		t.Errorf("the queued row: level %q request_headers %s headers %s, want the level of the write (none) and no header",
-			deref(rows[0].level), rows[0].requestRaw, rows[0].responseRaw)
+	for i, id := range []string{first, second} {
+		rows := f.headerRows(t, id)
+		if len(rows) != 1 {
+			t.Fatalf("call %d: %d rows, want 1", i+1, len(rows))
+		}
+		if deref(rows[0].level) != "none" || rows[0].requestRaw != nil || rows[0].responseRaw != nil {
+			t.Errorf("row %d: level %q request_headers %s headers %s, want the level of the write (none) and no header",
+				i+1, deref(rows[0].level), rows[0].requestRaw, rows[0].responseRaw)
+		}
 	}
 }
 

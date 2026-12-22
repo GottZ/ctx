@@ -2811,7 +2811,7 @@ func reportRerankOutcome(pool *backends.Pool, chain []backends.Backend, served *
 	if rerr == nil {
 		pool.ReportSuccess(b.ID)
 	} else {
-		pool.ReportFailure(b.ID, backends.Classify(rerr, b.ProviderClass), 0)
+		pool.ReportFailure(b.ID, b.Classify(rerr), 0)
 	}
 	return b, true
 }

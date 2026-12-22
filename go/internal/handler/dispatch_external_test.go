@@ -181,7 +181,7 @@ func TestForeignLoadDetectorReadsInternalPlusExternal(t *testing.T) {
 
 	d := newForeignLoadDetector(nil, disp)
 	d.logger = slog.New(slog.DiscardHandler)
-	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang, names: []string{"spark-chat"}, rollupKeys: []string{"spark-chat"}}}
+	targets := []foreignLoadTarget{{origin: origin, kind: backends.ForeignLoadProbeSGLang, names: []string{"spark-chat"}}}
 	d.mu.Lock()
 	d.syncLocked(targets)
 	d.mu.Unlock()

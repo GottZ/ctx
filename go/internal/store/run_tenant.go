@@ -97,6 +97,44 @@ func HoldRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
 	}
 }
 
+// ErrRunTenantHeld: the gate TryRunTenant asked for is held, or waited for,
+// exclusively: the tenant's delete has begun its first step or a closing
+// round. Nothing was written.
+var ErrRunTenantHeld = errors.New("store: the run tenant's gate is held by the tenant's delete")
+
+// runTenantTrySQL is runTenantLockSQL without the wait: false while the
+// gate is held exclusively and while an exclusive request waits for it (a
+// waiting delete is not passed here either).
+const runTenantTrySQL = `SELECT pg_try_advisory_xact_lock_shared(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`
+
+// TryRunTenant is HoldRunTenant for a writer that serves every tenant and
+// must not wait for one (the call archive's): it takes the gate, or answers
+// ErrRunTenantHeld at once. The delete's exclusive request can wait for a
+// run's write of minutes, and every shared request behind it with it.
+func TryRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
+	b := &pgx.Batch{}
+	b.Queue(runTenantTrySQL, tenant)
+	b.Queue(runTenantActiveSQL, tenant)
+	br := tx.SendBatch(ctx, b)
+	var got bool
+	lockErr := br.QueryRow().Scan(&got)
+	var one int
+	activeErr := br.QueryRow().Scan(&one)
+	closeErr := br.Close()
+	switch {
+	case lockErr != nil:
+		return fmt.Errorf("store: run tenant gate: %w", lockErr)
+	case !got:
+		return ErrRunTenantHeld
+	case activeErr == nil:
+		return closeErr
+	case pgxdb.AbsentOrMalformed(activeErr):
+		return ErrRunTenantGone
+	default:
+		return fmt.Errorf("store: run tenant gate: %w", activeErr)
+	}
+}
+
 // holdProjectTenant takes, in tx, the gate of the project's tenant
 // (runTenantLockSQL, shared) and answers ErrTenantOffboarding when that
 // tenant's delete has begun; a suspended tenant passes. The writers of a

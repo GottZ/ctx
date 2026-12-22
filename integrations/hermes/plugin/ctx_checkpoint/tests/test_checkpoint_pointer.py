@@ -56,6 +56,8 @@ def _ctx_dispatch(calls=None, *, fail=False):
             return json.dumps({"error": f"Unknown tool: {name}"})
         if name.endswith("__search"):
             return json.dumps({"result": "[]"})
+        if name.endswith("__get"):
+            return json.dumps({"id": args["id"], "scope": "t:main"})
         key = (args["category"], args["title"])
         ids.setdefault(key, f"019f6000-0000-7000-8000-{len(ids) + 1:012d}")
         return json.dumps({"id": ids[key]})

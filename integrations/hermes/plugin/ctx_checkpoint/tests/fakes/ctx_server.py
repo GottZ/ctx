@@ -68,6 +68,9 @@ KEYSET_FIELDS = frozenset({"scopes", "keys", "tenant_id"})
 KEYSET_KEY_FIELDS = frozenset(
     {"label", "home_scope", "allowed_scopes", "write_scopes", "scope_narrowing", "replace_label"}
 )
+# What ctx 5.103.57 (migration 209) added to a key of the set; ``FakeCtx.without_replace_ids``: a ctx before it.
+KEYSET_KEY_FIELDS_209 = frozenset({"replace_ids", "client_ref"})
+KEYSET_CLIENT_REF_MAX = 64
 NOW = "2026-12-06T00:00:00Z"
 # The X-Request-ID ctx keeps from a client (go:middleware.go:186-212 isValidRequestID); any other is
 # replaced by a random one. The id of a request is in the audit rows of what it wrote (migration 160).
@@ -97,6 +100,7 @@ class FakeKey:
     active: bool = True
     created_at: str = NOW  # keyset-provision stamps the time it made the key
     request_id: str = ""  # the X-Request-ID of the request that made it (a random one when none is given)
+    client_ref: str = ""  # the caller's own reference (keyset-provision, migration 209); "" none
     # The key's write limit per 60 s (ctx: query.rate_limit_write of the key's home scope,
     # go:whoami.go:86-90); None: the server's one limit (``FakeCtx.rate_limit_write``).
     rate_limit_write: int | None = None
@@ -160,6 +164,7 @@ class FakeCtx:
         self.echo_wrong = False
         self.without_c1 = False
         self.without_c4 = False
+        self.without_replace_ids = False  # a ctx before 5.103.57: it knows neither replace_ids nor client_ref
         self.leak_on_get = False  # get answers blocks outside the request's read set (E6 is the client's too)
         self.latency: dict[str, float] = {}  # route key ("/api/whoami", "manage:get", ...) -> seconds
         self.throttle: dict[str, int] = {}  # route key -> number of 429 answers still to give
@@ -596,8 +601,13 @@ class FakeCtx:
             "scope_narrowing": target.scope_narrowing,
             "active": target.active,
             "created_at": target.created_at,
+            **self._shown_ref(target),
         }
         return 200, {"success": True, "key": shown}
+
+    def _shown_ref(self, key: FakeKey) -> dict[str, str]:
+        """``client_ref`` as ctx answers a key: only where it has one, and from migration 209 on."""
+        return {"client_ref": key.client_ref} if key.client_ref and not self.without_replace_ids else {}
 
     def _api_key_list(self, caller: FakeKey, body: Mapping[str, Any]) -> dict[str, Any]:
         """``api-key-list`` (go:context_manage.go handleApiKeyList, store.ListApiKeys): the caller's
@@ -618,6 +628,7 @@ class FakeCtx:
                 "scope_narrowing": key.scope_narrowing,
                 "active": key.active,
                 "created_at": key.created_at,
+                **self._shown_ref(key),
             }
             for key in reversed(keys)
             if (caller.admin or key.tenant == caller.tenant) and (key.active or not active_only)
@@ -687,9 +698,10 @@ class FakeCtx:
 
     def _keyset_provision(self, admin: FakeKey, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         """Checks in ctx's order, then one transaction (nothing is written unless all pass): the names
-        and forms (400), the tenant's scopes (403) and their quota (429), the keys a ``replace_label``
-        deactivates (409), the key quota (429), ``write_scopes`` within allowed or home (400). Every
-        refusal without a code (go:errcode.go:17-27)."""
+        and forms (400), the labels active keys carry and the ids of ``replace_ids`` (409), the tenant's
+        scopes (403) and their quota (429), the keys a ``replace_label`` or ``replace_ids`` deactivates
+        (409), the key quota (429), ``write_scopes`` within allowed or home (400). Every refusal without a
+        code (go:errcode.go:17-27)."""
         if "id" in body:
             return _plain(400, "keyset-provision takes no id; a server-admin names the tenant in data.tenant_id")
         data = body.get("data")
@@ -697,9 +709,10 @@ class FakeCtx:
             return _plain(400, "Missing required field: data")
         if not isinstance(data, dict):
             return _plain(400, "Invalid data format: json: cannot unmarshal into keysetProvisionData")
-        unknown = sorted(set(data) - KEYSET_FIELDS) or sorted(
-            {name for spec in data.get("keys") or [] if isinstance(spec, dict) for name in spec} - KEYSET_KEY_FIELDS
-        )
+        known = KEYSET_KEY_FIELDS if self.without_replace_ids else KEYSET_KEY_FIELDS | KEYSET_KEY_FIELDS_209
+        named = [name for spec in data.get("keys") or [] if isinstance(spec, dict) for name in spec]
+        # Go's decoder names the first one it meets, in the order they were sent
+        unknown = [name for name in data if name not in KEYSET_FIELDS] or [name for name in named if name not in known]
         if unknown:
             return _plain(400, f'Invalid data format: json: unknown field "{unknown[0]}"')
         if data.get("tenant_id") and not admin.admin:
@@ -723,6 +736,15 @@ class FakeCtx:
             if label in labels:
                 return _plain(400, f'keys[{i}]: label "{label}" named twice')
             labels.append(label)
+            ids = spec.get("replace_ids") or []
+            if spec.get("replace_label") is True and ids:
+                text = "name replace_label (every active key of the label) or replace_ids (these keys alone), not both"
+                return _plain(400, f"keys[{i}]: {text}")
+            for j, key_id in enumerate(ids):
+                if not FULL_ID.match(str(key_id)):
+                    return _plain(400, f"keys[{i}]: replace_ids[{j}] is not a key id")
+            if len(str(spec.get("client_ref") or "")) > KEYSET_CLIENT_REF_MAX:
+                return _plain(400, f"keys[{i}]: client_ref is longer than {KEYSET_CLIENT_REF_MAX} characters")
         wanted: list[str] = []
         for i, name in enumerate(names):
             if not isinstance(name, str) or not SCOPE_NAME.match(name):
@@ -734,6 +756,8 @@ class FakeCtx:
         made: list[dict[str, Any]] = []
         for i, spec in enumerate(specs):
             resolved: dict[str, Any] = {"label": labels[i], "replace": spec.get("replace_label") is True}
+            resolved["replace_ids"] = [str(key_id).lower() for key_id in spec.get("replace_ids") or []]
+            resolved["client_ref"] = str(spec.get("client_ref") or "")
             for field_name in ("home_scope", "allowed_scopes", "write_scopes"):
                 raw = spec.get(field_name)
                 items = [raw] if field_name == "home_scope" else list(raw or [])
@@ -754,14 +778,30 @@ class FakeCtx:
             resolved["scope_narrowing"] = narrowing
             made.append(resolved)
         # -- the transaction, under the tenant's lock. First a label a key without replace_label would take
-        # from an active key of the tenant (a deactivated key does not count): 409 with the labels sorted
-        # bytewise, before the scopes and the quotas (go:store/keyset.go keysetLabelsTakenTx).
-        carried = {k.label for k in self.keys.values() if k.tenant == tenant and k.active}
-        taken = sorted({spec["label"] for spec in made if not spec["replace"]} & carried)
+        # from an active key of the tenant that its replace_ids does not name (a deactivated key does not
+        # count): 409 with the labels sorted bytewise, before the scopes and the quotas (go:store/keyset.go
+        # keysetLabelsTakenTx). Then every id of replace_ids is a key of the tenant with the label
+        # (keysetReplaceIDsTx); one that is inactive already is no obstacle.
+        own = [k for k in self.keys.values() if k.tenant == tenant]
+        taken = sorted(
+            {
+                spec["label"]
+                for spec in made
+                if not spec["replace"]
+                and any(k.active and k.label == spec["label"] and k.id not in spec["replace_ids"] for k in own)
+            }
+        )
         if taken:
             quoted = ", ".join(json.dumps(label) for label in taken)
             text = f"an active key of the tenant already carries the label {quoted}; name replace_label to replace it"
+            text += "" if self.without_replace_ids else ", or its id in replace_ids"
             return 409, {"success": False, "error": text, "labels": taken}
+        for spec in made:
+            of_label = {k.id for k in own if k.label == spec["label"]}
+            unknown_id = next((key_id for key_id in spec["replace_ids"] if key_id not in of_label), None)
+            if unknown_id is not None:
+                text = f'replace_ids: {unknown_id} is not a key of this tenant with the label "{spec["label"]}"'
+                return 409, {"success": False, "error": text, "labels": [spec["label"]]}
         have = self.tenant_scopes(tenant)
         named = list(wanted) + [
             scope for spec in made for scope in (spec["home_scope"], *spec["allowed_scopes"], *spec["write_scopes"])
@@ -773,13 +813,20 @@ class FakeCtx:
         if new and self.max_scopes is not None and len(have) + len(new) > self.max_scopes:
             return _quota("tenant scope quota exceeded", self.max_scopes, len(have), len(new))
         active = [k for k in self.keys.values() if k.tenant == tenant and k.active]
-        replaced = [k for spec in made if spec["replace"] for k in active if k.label == spec["label"]]
+        replaced = [
+            k
+            for spec in made
+            for k in active
+            if (spec["replace"] and k.label == spec["label"]) or k.id in spec["replace_ids"]
+        ]
         guarded = sorted(k.label for k in replaced if k.role != "member" or k.admin)
         if guarded:
-            text = (
-                f'replace_label: an active key labelled "{guarded[0]}" is not a member key; '
-                "revoke it with api-key-delete"
+            which = (
+                "replace_label:"
+                if self.without_replace_ids
+                else "replace_label and replace_ids replace member keys only:"
             )
+            text = f'{which} an active key labelled "{guarded[0]}" is not a member key; revoke it with api-key-delete'
             return 409, {"success": False, "error": text, "labels": [guarded[0]]}
         count = len([k for k in active if k not in replaced])
         if self.max_keys is not None and count + len(made) > self.max_keys:
@@ -809,6 +856,7 @@ class FakeCtx:
                 label=spec["label"],
                 created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),  # the database's now()
                 request_id=request_id,
+                client_ref=spec["client_ref"],
             )
             out.append(
                 {
@@ -819,6 +867,7 @@ class FakeCtx:
                     "write_scopes": list(key.write_scopes),
                     "scope_narrowing": key.scope_narrowing,
                     "api_key": secret,
+                    **self._shown_ref(key),
                 }
             )
         return 200, {"success": True, "scopes": scopes_out, "keys": out}

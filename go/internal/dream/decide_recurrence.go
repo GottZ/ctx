@@ -127,9 +127,7 @@ func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router,
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	// The candidates of phase 1 lie in the source's scope
 	// (pickRecurrenceCandidates).
-	ctx = archiveCall(ctx, "dream-recurrence", promptDecideRecurrence,
-		decideRecurrenceInputs{Source: decideInput(source), TargetID: c.TargetID,
-			TargetTitle: c.TargetTitle, TargetText: c.TargetText, TitleSim: c.TitleSim},
+	ctx = archiveCall(ctx, "dream-recurrence", promptDecideRecurrence, recurrenceInputs(source, c),
 		nonce, archiveScopes(source.Scope), []string{source.ID, c.TargetID}, required, entry)
 
 	start := time.Now()

@@ -192,7 +192,11 @@ type Backend struct {
 	// APIKeyRef names the F2 secret this backend authenticates with; "" =
 	// keyless. The NAME is harmless and shows up in list responses — the
 	// resolved value only ever lives in APIKey (in-memory, masked).
-	APIKeyRef    string
+	APIKeyRef string
+	// KeyAbsent is set by the reload whose lookup of APIKeyRef answered that
+	// there is no key (ErrNoKey), and not where the lookup got no answer:
+	// then a later reload may bring the key without anybody writing one.
+	KeyAbsent    bool `json:"-"`
 	Trust        Trust
 	Locality     string
 	Roles        []string

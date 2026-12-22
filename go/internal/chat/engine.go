@@ -56,10 +56,18 @@ type BackendProvider interface {
 // peer's busy answer (design/04 §4.4, F-W10): the row carries the busy hint
 // for the answer's Retry-After (backends.Pool.ReportFailure with ClassBusy),
 // so the choice of the next turns passes it over while an equal row is free.
-// The chat walk reports nothing else to the pool. A provider without it (a
-// test fake) takes no hint.
+// Besides it the chat walk reports only a row's missing key (KeyHinter) to
+// the pool. A provider without it (a test fake) takes no hint.
 type BusyHinter interface {
 	HintBusy(backendID string, retryAfter time.Duration)
+}
+
+// KeyHinter is the optional part of a BackendProvider that learns of a row
+// refused for want of its key (backends.ClassKeyUnresolved, issue #785): the
+// pool reloads, and the turns after it carry the key. No health report: the
+// row gets no cooldown from the chat walk, as for every other failure.
+type KeyHinter interface {
+	HintKeyUnresolved(backendID string)
 }
 
 // Config carries the web-chat knobs (filled from the F1 snapshot by the handler;
@@ -713,10 +721,10 @@ chainLoop:
 				return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, canceled: true, spent: spent}
 			}
 			lastErr = err
-			class := backends.Classify(err, b.ProviderClass)
+			class := b.Classify(err)
 			slog.Warn("chat: stream attempt failed", "backend", b.Name, "iteration", iter,
 				"class", class.String(), "error", err)
-			e.hintBusy(b.ID, class, err)
+			e.hintPool(b.ID, class, err)
 			if !started {
 				// Failover only before the first byte reached the client: the
 				// class's Next, after a busy answer the rest the busy rule
@@ -738,14 +746,19 @@ chainLoop:
 	return streamOutcome{backend: lastBackend, err: onward.Exhausted(lastErr), spent: spent}
 }
 
-// hintBusy hands a failed attempt of row id to the provider's pool when it
-// was a busy answer (class busy; BusyHinter), with the answer's Retry-After.
-func (e *Engine) hintBusy(id string, class backends.ErrClass, err error) {
-	if class != backends.ClassBusy {
-		return
-	}
-	if h, ok := e.provider.(BusyHinter); ok {
-		h.HintBusy(id, backends.RetryAfterOf(err))
+// hintPool hands a failed attempt of row id to the provider's pool when it
+// was a busy answer (class busy; BusyHinter), with the answer's Retry-After,
+// or a refusal for want of the row's key (KeyHinter).
+func (e *Engine) hintPool(id string, class backends.ErrClass, err error) {
+	switch class {
+	case backends.ClassBusy:
+		if h, ok := e.provider.(BusyHinter); ok {
+			h.HintBusy(id, backends.RetryAfterOf(err))
+		}
+	case backends.ClassKeyUnresolved:
+		if h, ok := e.provider.(KeyHinter); ok {
+			h.HintKeyUnresolved(id)
+		}
 	}
 }
 
@@ -880,7 +893,9 @@ func emitNoEligible(sink Sink) error {
 }
 
 // launderError builds the error event: class code + backend NAME only. The raw
-// error (it carries the backend URL) never reaches the client (§3.5).
+// error (it carries the backend URL) never reaches the client (§3.5). A row
+// refused for want of its key reads auth here: that its api_key_ref did not
+// resolve is the operator's to know (the row's status hint, the log).
 func launderError(err error, b backends.Backend) map[string]any {
 	class := backends.Classify(err, b.ProviderClass)
 	return map[string]any{"code": class.String(), "backend": b.Name, "retryable": class.Next()}
@@ -1227,4 +1242,12 @@ var _ BusyHinter = (*PoolProvider)(nil)
 // the pool's row (a busy answer is no failure — no streak, no cooldown).
 func (p *PoolProvider) HintBusy(backendID string, retryAfter time.Duration) {
 	p.pool.ReportFailure(backendID, backends.ClassBusy, retryAfter)
+}
+
+var _ KeyHinter = (*PoolProvider)(nil)
+
+// HintKeyUnresolved is the KeyHinter of the production provider: the pool
+// reloads for the row's key (one reload at a time, backends.ReloadForKey).
+func (p *PoolProvider) HintKeyUnresolved(backendID string) {
+	p.pool.ReloadForKey(backendID)
 }

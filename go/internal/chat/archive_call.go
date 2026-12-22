@@ -81,10 +81,12 @@ func turnArchiveFrom(ctx context.Context) *turnArchive {
 // older tool results, and how many older ones it left out — then the
 // messages the turn appended (the model's tool calls, the tool results, the
 // closing call's prompt). renderMessages renders the messages of the call
-// from them.
+// from them. Zone names the zone where Timezone is "Local", which the prompt
+// shows as it is and another host reads as its own (callarchive.ZoneName).
 type chatInputs struct {
 	Clock              time.Time  `json:"clock"`
 	Timezone           string     `json:"timezone"`
+	Zone               string     `json:"zone,omitempty"`
 	ToolsStaged        bool       `json:"tools_staged"`
 	HistoryBudgetChars int        `json:"history_budget_chars"`
 	Condensed          bool       `json:"condensed"`
@@ -246,6 +248,9 @@ func (ta *turnArchive) prepare(ctx context.Context, msgs []llm.ChatMsg) *callBas
 		return nil
 	}
 	in := ta.base
+	if z := callarchive.ZoneName(in.Timezone); z != in.Timezone {
+		in.Zone = z
+	}
 	in.History = make([]inputMsg, 0, len(ta.history)-in.Dropped)
 	for _, m := range ta.history[in.Dropped:] {
 		in.History = append(in.History, storedInput(m))

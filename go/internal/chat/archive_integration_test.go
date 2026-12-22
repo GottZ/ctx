@@ -494,6 +494,44 @@ func TestArchiveWebChatStagedUpdateInAnotherSpelling(t *testing.T) {
 	}
 }
 
+// TestArchiveWebChatGetInAnotherSpelling: a model that writes the id of a
+// ctx_get in upper case gets the block at the block's own level. The level
+// was looked up by the id as the model wrote it, found none and read as
+// credentials: the session stayed there, and an archive that records up to
+// personal lost every row of it from the next call on.
+func TestArchiveWebChatGetInAnotherSpelling(t *testing.T) {
+	f := newChatArch(t)
+	f.setPolicy(backends.SensPersonal)
+	id := seedBlock(t, f.pool, "wc-a2", "Card", "the block the model reads", backends.SensInternal)
+	llmSrv := &fakeLLM{responses: []fakeResp{
+		{sse: sseToolCall("c1", "ctx_get", `{"id":"`+strings.ToUpper(id)+`"}`)},
+		{sse: sseContent("read it")},
+		{sse: sseContent("you are welcome")},
+	}}
+	srv := httptest.NewServer(llmSrv.handler())
+	t.Cleanup(srv.Close)
+	eng := chat.NewEngine(f.pool, trustProvider{chain: []backends.Backend{fullTrustBackend("wc", srv.URL)}},
+		chat.NewExecutor(f.pool, &fakeQuery{}, 8000), chat.Config{}, testAdmitter(t))
+	sess := newSession(t, f.pool, "wc-a1", []string{"wc-a1", "wc-a2"})
+	runTurn(t, eng, sess, "read the card")
+	runTurn(t, eng, sess, "thanks")
+	f.settle(t)
+	rows := f.rows(t, sess.ID)
+	if len(rows) != 3 || llmSrv.hitCount() != 3 {
+		t.Fatalf("%d rows of %d backend calls, want a row for each of three (stats %+v)", len(rows), llmSrv.hitCount(), f.rec.Stats())
+	}
+	for i, r := range rows {
+		if r.sensitivity != string(backends.SensInternal) {
+			t.Errorf("row %d is at %q, want the block's internal", i, r.sensitivity)
+		}
+	}
+	for i, r := range rows[1:] {
+		if !slices.Equal(r.blockIDs, []string{id}) {
+			t.Errorf("row %d names %v, want the block it shows", i+1, r.blockIDs)
+		}
+	}
+}
+
 // TestArchiveWebChatFailoverRuns: a run that fails over before its first
 // byte is two calls of the session: the first row's attempt is the failed
 // backend's place in the walk with its status and the error body the reader

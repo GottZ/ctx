@@ -23,6 +23,7 @@ from ctx_plugin.mcp_client import McpClient
 FIXTURE = json.loads((Path(__file__).resolve().parent / "mcp_answers.json").read_text(encoding="utf-8"))
 WRITE = FIXTURE["write"]
 BLOCK_ID = FIXTURE["get"]["sample_id"]
+SCOPE = "private"
 
 
 def _render(template: str) -> str:
@@ -42,14 +43,14 @@ def _get_answer() -> str:
         "content": WRITE["changed_content"],
         "metadata": WRITE["metadata"],
         "type": WRITE["type"],
-        "scope": "private",
+        "scope": SCOPE,
     }
     assert set(values) == set(FIXTURE["get"]["keys"]), "the sample answer must carry exactly the pinned keys"
     return json.dumps(values, indent=2, ensure_ascii=False)
 
 
 def _search_answer() -> str:
-    row = {key: WRITE[key] for key in ("title", "category", "type")} | {"id": BLOCK_ID, "scope": "private"}
+    row = {key: WRITE[key] for key in ("title", "category", "type")} | {"id": BLOCK_ID, "scope": SCOPE}
     assert set(row) == set(FIXTURE["search"]["row_keys"]), "the sample row must carry exactly the pinned keys"
     return json.dumps([row], indent=2, ensure_ascii=False)
 
@@ -114,10 +115,14 @@ def test_the_chain_writer_counts_each_store_answer_once(form):
 
 
 def test_the_head_lookup_reads_search_and_get_answers():
-    """search finds the head by its title, get yields manifest, fact hashes and checkpoint id."""
+    """search finds the head by its title and names its scope, so the lookup waits for the scope of the run
+    (0.21.2); in that scope get yields manifest, fact hashes and checkpoint id."""
     client, calls = _client({"search": _search_answer(), "get": _get_answer()})
     writer = ChainWriter(client=client, category=WRITE["category"])
     run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
+    assert writer.load_previous_head(WRITE["title"], run) == (None, [], "") and run.scope_in_doubt
+    calls.clear()
+    run.scope = SCOPE
     manifest_id, fact_hashes, checkpoint_id = writer.load_previous_head(WRITE["title"], run)
     meta = WRITE["metadata"]
     assert (manifest_id, fact_hashes, checkpoint_id) == (
@@ -149,6 +154,7 @@ def test_the_head_lookup_falls_back_on_the_refusal_of_a_server_before_342():
     client = McpClient(dispatch)
     writer = ChainWriter(client=client, category=WRITE["category"])
     run = _ChainRun(deadline=writer.monotonic() + 30.0, budget_s=30.0, window_writes=window_writes(writer.max_parts))
+    run.scope = SCOPE
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     searches = [args for name, args in calls if name == "mcp__ctx__search"]

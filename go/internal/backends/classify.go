@@ -28,7 +28,7 @@ const (
 	ClassGateway              // 502/503/504 → next, 30s
 	ClassRateLimit            // 429 → next, Retry-After|60s, cap 5m
 	ClassBilling              // 402 → next, 1h, error log
-	ClassAuth                 // 401/403 → next, 15m, error log + pool reload (secret rotation self-heal)
+	ClassAuth                 // 401/403 → next, 15m, error log
 	ClassBadRequest           // 400/404/413 → next, NO cooldown (request-specific)
 	ClassNoProviders          // OpenRouter config-permanent → next, 1h, error log
 	ClassTimeout              // attempt deadline, parent alive → STOP (unless pool.failover_on_timeout)
@@ -48,6 +48,12 @@ const (
 	// federation_depth) of any provider class → next, NO cooldown, no health
 	// report. Any other 508 is an unknown 5xx (gateway). Appended.
 	ClassLoop
+
+	// ClassKeyUnresolved: ClassAuth's answer to a call that went out without
+	// the row's key, because its api_key_ref did not resolve at the last
+	// reload → next, and the pool reloads; its cooldown lasts until the next
+	// such reload may start (Pool.ReloadForKey, keyCooldown, issue #785). Only Backend.Classify gives it: it takes the row. Appended.
+	ClassKeyUnresolved
 )
 
 // String renders the class for slog/status output.
@@ -83,6 +89,8 @@ func (c ErrClass) String() string {
 		return "model_mismatch"
 	case ClassLoop:
 		return "loop"
+	case ClassKeyUnresolved:
+		return "key_unresolved"
 	default:
 		return "unknown"
 	}
@@ -93,7 +101,7 @@ func (c ErrClass) String() string {
 // settings flip pool.failover_on_timeout (P2) overrides at the call site.
 func (c ErrClass) Next() bool {
 	switch c {
-	case ClassTransport, ClassGateway, ClassRateLimit, ClassBilling, ClassAuth, ClassBadRequest, ClassNoProviders:
+	case ClassTransport, ClassGateway, ClassRateLimit, ClassBilling, ClassAuth, ClassKeyUnresolved, ClassBadRequest, ClassNoProviders:
 		return true
 	case ClassModelMismatch:
 		// The answer was refused before it was used, and every row holds its
@@ -223,7 +231,7 @@ func classify(err error, providerClass string) ErrClass {
 	}
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
-		if providerClass == ProviderOpenRouter && isNoProvidersBody(se.Body) {
+		if providerClass == ProviderOpenRouter && isNoProvidersBody(se.ErrorText()) {
 			return ClassNoProviders
 		}
 		// A ctx peer's error code wins over the status, with the same

@@ -627,11 +627,13 @@ func TestJanitorReadsYoungAndChangedChunks(t *testing.T) {
 		p.Tenants = map[string]bool{a: true}
 		p.RetentionDays, p.MaxBytes = 0, 100<<30
 	})
+	// The writer's first row measures the table (ensureMeasured), here while
+	// it is empty: the janitor's first run finds every chunk unread.
+	f.call(t, "guard-verdict", "arch-jc1")
+	f.settle(t)
 	f.insertOld(t, 10*24*time.Hour, 100, 1000, "arch-jc1")
 	f.insertOld(t, 20*24*time.Hour, 100, 1000, "arch-jc1")
 	f.insertOld(t, 40*24*time.Hour, 50, 1000, "arch-jc-old")
-	f.call(t, "guard-verdict", "arch-jc1")
-	f.settle(t)
 	total := f.sum(t, `true`)
 
 	if err := f.rec.Janitor(ctx); err != nil {

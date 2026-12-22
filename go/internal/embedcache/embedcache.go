@@ -391,7 +391,7 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 			attempts = append(attempts, WireAttempt{Backend: b.Name, Class: abort, Ms: elapsed, WaitMs: waitMs})
 			return nil, nil, attempts, true, lastErr
 		}
-		class := backends.Classify(werr, b.ProviderClass)
+		class := b.Classify(werr)
 		attempts = append(attempts, WireAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed, WaitMs: waitMs})
 		if report != nil && class.Reports() {
 			// The Retry-After of a 429 sets the cooldown (a busy peer's its
@@ -468,7 +468,7 @@ func Evict(ctx context.Context, pool *pgxpool.Pool, ttlDays int, maxRows int) (i
 			`DELETE FROM context_embed_cache
 			WHERE (text_hash, model) IN (
 				SELECT text_hash, model FROM context_embed_cache
-				ORDER BY last_access ASC
+				ORDER BY last_access DESC, text_hash, model
 				OFFSET $1
 			)`,
 			maxRows,
