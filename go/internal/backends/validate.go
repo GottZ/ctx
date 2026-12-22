@@ -158,6 +158,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	errs = append(errs, validateThinking(b)...)
 	errs = append(errs, validatePrompts(b)...)
 	warnings = append(warnings, promptsShadowedByARole(b)...)
+	warnings = append(warnings, gatesUnread(b)...)
 	errs = append(errs, validatePins(b)...)
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)

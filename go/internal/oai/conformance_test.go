@@ -69,6 +69,9 @@ var sdkCases = []sdkCase{
 		shouldRetry: "false", maxRetries: 2, wantHits: 1, headers: map[string]string{"WWW-Authenticate": `Bearer realm="ctx"`}},
 	{name: "request_too_large", status: http.StatusRequestEntityTooLarge, errType: "invalid_request_error", code: "request_too_large",
 		shouldRetry: "false", maxRetries: 2, wantHits: 1},
+	// A body that arrives too slowly (chatCall.readBody): retried.
+	{name: "request_timeout", status: http.StatusRequestTimeout, errType: "invalid_request_error", code: "request_timeout",
+		shouldRetry: "true", maxRetries: 1, wantHits: 2},
 	{name: "rate_limit_no_retry", status: http.StatusTooManyRequests, errType: "rate_limit_error", code: "rate_limit_exceeded",
 		shouldRetry: "false", maxRetries: 2, wantHits: 1},
 	{name: "internal_error", status: http.StatusServiceUnavailable, errType: "service_unavailable_error", code: "internal_error",
@@ -127,6 +130,9 @@ func oaiWriters() writerSet {
 		},
 		"invalid_api_key":   func(w http.ResponseWriter, _ *http.Request) { oai.WriteInvalidAPIKey(w) },
 		"request_too_large": func(w http.ResponseWriter, _ *http.Request) { oai.WriteRequestTooLarge(w, 8<<20) },
+		"request_timeout": func(w http.ResponseWriter, _ *http.Request) {
+			oai.WriteCode(w, oai.CodeRequestTimeout, "The request body did not arrive in time; retry.", true)
+		},
 		"rate_limit_no_retry": func(w http.ResponseWriter, _ *http.Request) {
 			oai.Write(w, oai.Error{Status: http.StatusTooManyRequests, Type: oai.TypeRateLimit, Code: oai.CodeRateLimitExceeded,
 				Message: "Rate limit reached."})
@@ -161,6 +167,7 @@ func houseWriters() writerSet {
 			houseJSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})(w, r)
 		},
 		"request_too_large":   houseJSON(http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": "request body exceeds 1 MB cap"}),
+		"request_timeout":     func(http.ResponseWriter, *http.Request) {}, // nothing written: net/http's empty 200
 		"rate_limit_no_retry": houseJSON(http.StatusTooManyRequests, map[string]any{"success": false, "error": "server busy — retry shortly"}),
 		"internal_error": func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "internal server error", http.StatusInternalServerError)

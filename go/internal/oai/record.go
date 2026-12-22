@@ -156,18 +156,24 @@ var recAccount = &recordingAccount{wake: make(chan struct{})}
 // bodies of its own consumer, never another consumer's answer.
 var unreadAccount = &recordingAccount{wake: make(chan struct{})}
 
+// unreadTurnsLimit is how much one consumer's bodies read for their row alone
+// may be together under s: two at the cap, so that one that stalls holds up no
+// other of its consumer.
+func unreadTurnsLimit(s Settings) int64 { return 2 * s.MaxRequestBytes }
+
 // unreadAccountLimit is unreadAccount's size under s: the smallest in which a
-// consumer that holds all it may, half, leaves the next one its share, half of
-// the rest, for a whole body at the cap.
-func unreadAccountLimit(s Settings) int64 { return 4 * s.MaxRequestBytes }
+// consumer that holds all it may leaves the next one room for all it may (share:
+// half of the rest). So what one consumer holds cuts no body of another one,
+// whichever came first; it takes others that together hold more than one may.
+func unreadAccountLimit(s Settings) int64 { return 3 * unreadTurnsLimit(s) }
 
 // unreadShare is one consumer's part of unreadAccount.
 type unreadShare struct {
 	// turns are the sizes its bodies can have, booked before a body's first
-	// byte: bodies that together pass half of unreadAccount — what share
-	// grants a consumer while it is alone there — wait for each other, so that
-	// a consumer's own bodies alone cut none of them short. Beside another
-	// consumer's its share is smaller, and a large one can be.
+	// byte (a body that has arrived counts as what it is): bodies that together
+	// pass unreadTurnsLimit — what share grants a consumer beside another one
+	// that holds as much — wait for each other, so that a consumer's own bodies
+	// cut none of them short.
 	turns *recordingAccount
 	// held is what they hold (under unreadAccount.mu).
 	held int64
@@ -977,7 +983,7 @@ func (rr *requestRecording) keepUnread(r *http.Request) (letGo func()) {
 		size = min(size, r.ContentLength)
 	}
 	rr.waitsUntil = time.Now().Add(rr.holdWait())
-	if !rr.unreadTurn(size, limit/2) {
+	if !rr.unreadTurn(size, unreadTurnsLimit(s)) {
 		return letGo
 	}
 	mine := &rr.stats.unread
@@ -989,6 +995,8 @@ func (rr *requestRecording) keepUnread(r *http.Request) (letGo func()) {
 	late := time.AfterFunc(time.Until(rr.waitsUntil), rr.cutRead)
 	defer late.Stop()
 	rr.setBody(rr.readUnread(r, size, limit))
+	mine.turns.release(size - rr.unread) // it has arrived: the next one need not wait for more than it is
+	size = rr.unread
 	if rr.cut { // settled: setBody ended the read
 		rr.w.Header().Set("Connection", "close")
 	}

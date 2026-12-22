@@ -227,7 +227,7 @@ func TestTemporalHandoverWritesExtractOnce(t *testing.T) {
 		}},
 		{"PullUpdateCommentBlock", "Pulled comment about 2031-10-06.", func(c string) (*store.Block, error) {
 			return inTx(func(tx pgx.Tx) (*store.Block, error) {
-				return store.PullUpdateCommentBlock(ctx, tx, comment, c)
+				return store.PullUpdateCommentBlock(ctx, tx, comment, c, false)
 			})
 		}},
 	} {

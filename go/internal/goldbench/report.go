@@ -59,7 +59,7 @@ func Markdown(report *Report) string {
 		if maps.Equal(report.Env.WriteGates, stampWriteGates(&defaults)) {
 			which = "die Registry-Defaults, mit -write-gates genannt"
 		}
-		fmt.Fprintf(&b, "- **Schreib-Gates** — Decide-Achsen werten bei %s (%s; nur mit Läufen bei gleichen Gates vergleichbar)\n", strings.Join(parts, ", "), which)
+		fmt.Fprintf(&b, "- **Schreib-Gates** — die Dream-Achsen werten (links, recurrence: die …_gated-Werte) bei %s (%s; nur mit Läufen bei gleichen Gates vergleichbar)\n", strings.Join(parts, ", "), which)
 	}
 	if len(report.Env.PromptVariants) > 0 {
 		ids := make([]string, 0, len(report.Env.PromptVariants))

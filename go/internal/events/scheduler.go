@@ -866,7 +866,7 @@ func (s *Scheduler) newRouter(cfg *config.Config, tenant string) *dream.Router {
 		EfSearch:        cfg.Query.EfSearch,
 		Language:        cfg.Dream.Language,
 		JSONMode:        cfg.Dream.JSONMode,
-		LinkFloor:       cfg.Dream.LinkFloorConfidence,
+		LinkFloor:       &cfg.Dream.LinkFloorConfidence,
 		Gates:           cfg.DreamWriteGates(),
 		DecideMode:      cfg.Dream.DecideMode,
 		DecideTieOdds:   cfg.Dream.DecideTieOdds,

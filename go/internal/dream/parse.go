@@ -242,12 +242,12 @@ func parseLinksBody(body string, wasFenced bool) ([]Link, string, error) {
 // strength signal. The parser assigns the built-in write gate of that type
 // (defaultGenerating: 0.7; 'recurrent' 0.8) as a provisional value and marks
 // the link Floored. The OPERATOR decides what a type-only answer is worth:
-// applyLinkFloor (evaluate.go) replaces the provisional value with
+// applyLinkFloor (linkfilters.go) replaces the provisional value with
 // dream.link_floor_confidence (default 0.9 — above the RRF graph-expansion
 // retrieval gate graph.min_confidence 0.75, so the edges are retrieval-live;
 // a floor below that retrieval gate keeps them write-only until a later cycle
-// re-classifies them with a real signal), never below the configured write
-// gate of the type (dream.min_confidence_<type>).
+// re-classifies them with a real signal), and the link meets the configured
+// write gate of its type (dream.min_confidence_<type>) with that value.
 func parseStringMapLinks(body string) ([]Link, bool) {
 	var strMap map[string]string
 	if err := json.Unmarshal([]byte(body), &strMap); err != nil {
@@ -493,8 +493,7 @@ func objectMapTarget(key, inner string) string {
 // the model committed to a relationship but gave no strength signal, the same
 // doctrine the string-map form applies (PR #12); such entries report
 // floored=true so applyLinkFloor can set them to the configured
-// dream.link_floor_confidence, never below the configured write gate of the
-// type. Present-but-unparseable values stay dropped (the model DID emit a
+// dream.link_floor_confidence. Present-but-unparseable values stay dropped (the model DID emit a
 // strength signal, it is just unreadable — retry may fix it), and absent
 // values with an unknown type cannot be floored.
 func confidenceOrFloor(raw json.RawMessage, rel string) (conf float64, floored, ok bool) {

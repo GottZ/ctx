@@ -104,6 +104,45 @@ func (b *Backend) SentModel(role string) string {
 	return spec.Model
 }
 
+// ChatRoles are the roles whose calls ctx makes as a chat request of its own:
+// the pipelines and the web chat (SentChatModel).
+var ChatRoles = []string{RoleSynthesis, RoleTranslate, RoleChat, RoleDigest, RoleDream, RoleClassify}
+
+// SentChatModel is the model a pipeline's chat request carries on b for the
+// entry spec: on the openai wire the entry's params are merged over the
+// request's own fields and the row's extra_body over both
+// (llm.mergeJSONFields, llm.applyOpenAIBodyExtras), a model in them included,
+// so the server is asked for that one. The anthropic wire refuses the key at
+// the write, and the ollama wire (/api/chat) sends neither. A /v1 request
+// forwarded to the row keeps the model_map's (llm putFrame writes the frame
+// last), and so do SentModel and the pinned names. The web chat's requests
+// take another wire: SentStreamModel.
+func (b *Backend) SentChatModel(spec ModelSpec) string {
+	if b.Protocol != ProtocolOpenAI || spec.Model == "" {
+		return spec.Model
+	}
+	return bodyModel(b.ExtraBody, bodyModel(spec.Params, spec.Model))
+}
+
+// SentStreamModel is SentChatModel for the web chat: its stream speaks the
+// openai wire to an ollama row as well (llm.ChatStreamBackend) and merges the
+// row's extra_body there, but none of the entry's params (chat chatOptions).
+func (b *Backend) SentStreamModel(spec ModelSpec) string {
+	if b.Protocol == ProtocolAnthropic || spec.Model == "" {
+		return spec.Model
+	}
+	return bodyModel(b.ExtraBody, spec.Model)
+}
+
+// bodyModel is the model a carrier merged into a request body sets, else
+// model.
+func bodyModel(carrier map[string]any, model string) string {
+	if m, ok := carrier["model"].(string); ok && m != "" {
+		return m
+	}
+	return model
+}
+
 // RoleModel is the model b serves role with as a name a request can pin:
 // SentModel for a row that carries the role, else "".
 func (b *Backend) RoleModel(role string) string {

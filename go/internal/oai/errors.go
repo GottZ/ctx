@@ -47,6 +47,7 @@ const (
 	CodeInsufficientQuota        = "insufficient_quota"
 	CodeInternalError            = "internal_error"
 	CodeRequestTooLarge          = "request_too_large"
+	CodeRequestTimeout           = "request_timeout"
 	CodeServerOverloaded         = "server_overloaded"
 	CodeServiceUnavailable       = "service_unavailable"
 	CodeInvalidJSON              = "invalid_json"
@@ -109,6 +110,7 @@ var codes = []CodeSpec{
 	{CodeInsufficientQuota, http.StatusTooManyRequests, TypeInsufficientQuota},
 	{CodeInternalError, http.StatusServiceUnavailable, TypeServiceUnavailable},
 	{CodeRequestTooLarge, http.StatusRequestEntityTooLarge, TypeInvalidRequest},
+	{CodeRequestTimeout, http.StatusRequestTimeout, TypeInvalidRequest},
 	{CodeServerOverloaded, http.StatusServiceUnavailable, TypeServiceUnavailable},
 	{CodeServiceUnavailable, http.StatusServiceUnavailable, TypeServiceUnavailable},
 	{CodeInvalidJSON, http.StatusBadRequest, TypeInvalidRequest},

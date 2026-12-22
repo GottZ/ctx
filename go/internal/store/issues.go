@@ -199,8 +199,10 @@ type CommentFields struct {
 	Content  string
 	Metadata map[string]any
 	// ForgeCommentID is the forge's id of a comment the pull brings, noted in
-	// the metadata; 0 for a local one.
+	// the metadata with Truncated, whether Content is the start of a longer
+	// body; 0 for a local one.
 	ForgeCommentID int64
+	Truncated      bool
 }
 
 // scopeIn reports whether scope is in the allowed set.
@@ -447,7 +449,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	}
 	meta[localSeqKey] = seq
 	if f.ForgeCommentID != 0 {
-		meta[forgeCommentIDKey] = f.ForgeCommentID
+		meta[forgeCommentIDKey], meta[ForgeTruncated] = f.ForgeCommentID, f.Truncated
 	}
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author

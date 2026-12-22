@@ -52,6 +52,11 @@ func constResp(content string) func(ctx context.Context, host, apiKey, model str
 	}
 }
 
+// byType is a gate that reads the type alone, for filterValidCandidates.
+func byType(gate func(rel string) float64) func(Link) float64 {
+	return func(l Link) float64 { return gate(l.Relationship) }
+}
+
 func srcBlock(id string) BlockInfo {
 	return BlockInfo{
 		ID:        id,
@@ -795,7 +800,7 @@ func TestEvaluateRelationships_AllLinksDropped_CountedNotErrored(t *testing.T) {
 func TestFilterValidCandidates_NaNConfidence_Dropped(t *testing.T) {
 	cands := map[string]bool{uuidA: true}
 	in := []Link{{TargetID: uuidA, Relationship: "topical", Confidence: math.NaN()}}
-	out := filterValidCandidates(in, cands, DefaultWriteGates().generating)
+	out := filterValidCandidates(in, cands, byType(DefaultWriteGates().generating))
 	if len(out) != 0 {
 		t.Errorf("NaN must be dropped, got %+v", out)
 	}
@@ -804,7 +809,7 @@ func TestFilterValidCandidates_NaNConfidence_Dropped(t *testing.T) {
 func TestFilterValidCandidates_PosInfConfidence_Dropped(t *testing.T) {
 	cands := map[string]bool{uuidA: true}
 	in := []Link{{TargetID: uuidA, Relationship: "topical", Confidence: math.Inf(1)}}
-	out := filterValidCandidates(in, cands, DefaultWriteGates().generating)
+	out := filterValidCandidates(in, cands, byType(DefaultWriteGates().generating))
 	if len(out) != 0 {
 		t.Errorf("+Inf must be dropped, got %+v", out)
 	}
@@ -813,7 +818,7 @@ func TestFilterValidCandidates_PosInfConfidence_Dropped(t *testing.T) {
 func TestFilterValidCandidates_NegInfConfidence_Dropped(t *testing.T) {
 	cands := map[string]bool{uuidA: true}
 	in := []Link{{TargetID: uuidA, Relationship: "topical", Confidence: math.Inf(-1)}}
-	out := filterValidCandidates(in, cands, DefaultWriteGates().generating)
+	out := filterValidCandidates(in, cands, byType(DefaultWriteGates().generating))
 	if len(out) != 0 {
 		t.Errorf("-Inf must be dropped, got %+v", out)
 	}
@@ -830,7 +835,7 @@ func TestFilterValidCandidates_AllPathsCovered(t *testing.T) {
 		{TargetID: uuidD, Relationship: "topical", Confidence: 0.65},       // below threshold
 		{TargetID: uuidE, Relationship: "topical", Confidence: 0.85},       // valid
 	}
-	out := filterValidCandidates(in, cands, DefaultWriteGates().generating)
+	out := filterValidCandidates(in, cands, byType(DefaultWriteGates().generating))
 	if len(out) != 1 || out[0].TargetID != uuidE {
 		t.Fatalf("want only uuidE survives, got %+v", out)
 	}
