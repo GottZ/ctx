@@ -241,11 +241,11 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 // before an index counts as the leftover of an aborted build
 // (secondIndexRead).
 func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	specs, invalid, err := readIndexes(ctx, q)
+	specs, defs, invalid, err := readIndexes(ctx, q)
 	if err != nil {
 		return err
 	}
-	live.Indexes, live.InvalidIndexes = specs, invalid
+	live.Indexes, live.IndexDefs, live.InvalidIndexes = specs, defs, invalid
 	return nil
 }
 
@@ -272,11 +272,11 @@ func secondIndexRead(ctx context.Context, q Querier, m Manifest, live *LiveSnaps
 		if err := recheckInvalidIndexWait(ctx); err != nil {
 			return err
 		}
-		specs, invalid, err := readIndexes(ctx, q)
+		specs, defs, invalid, err := readIndexes(ctx, q)
 		if err != nil {
 			return err
 		}
-		live.Indexes, live.InvalidIndexes = specs, invalid
+		live.Indexes, live.IndexDefs, live.InvalidIndexes = specs, defs, invalid
 		now := leftovers(m, *live)
 		confirmed := true
 		for name, oid := range now {
@@ -329,9 +329,10 @@ func leftovers(m Manifest, live LiveSnapshot) map[string]uint32 {
 	return out
 }
 
-// readIndexes is one read of the public indexes: every index's spec, and what
-// the catalog says about the ones with indisvalid false.
-func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[string]InvalidIndex, error) {
+// readIndexes is one read of the public indexes: every index's spec and
+// normalized definition, and what the catalog says about the ones with
+// indisvalid false.
+func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[string]string, map[string]InvalidIndex, error) {
 	const sqlIdx = `
 SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
        quote_ident(pgi.schemaname) || '.' || quote_ident(pgi.tablename) AS tbl, pgi.tablename,
@@ -364,10 +365,10 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
  ORDER BY c.relname`
 	rows, err := q.Query(ctx, sqlIdx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
-	specs := map[string]IndexSpec{}
+	specs, defs := map[string]IndexSpec{}, map[string]string{}
 	var invalid map[string]InvalidIndex
 	for rows.Next() {
 		var name, def, table, relname string
@@ -376,10 +377,11 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 		var valid, ready bool
 		var build *string
 		if err := rows.Scan(&name, &oid, &def, &relopts, &valid, &ready, &table, &relname, &build); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
+		defs[name] = normalizeDef(def)
 		specs[name] = IndexSpec{
-			DefHash:    sha256Hex(normalizeDef(def)),
+			DefHash:    sha256Hex(defs[name]),
 			RelOptions: parseRelOptions(relopts),
 		}
 		if valid {
@@ -394,7 +396,7 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 		}
 		invalid[name] = inv
 	}
-	return specs, invalid, rows.Err()
+	return specs, defs, invalid, rows.Err()
 }
 
 func parseRelOptions(opts []string) map[string]string {

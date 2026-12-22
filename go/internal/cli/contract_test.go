@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -63,6 +64,52 @@ func TestContractCLI_OK_Exit0(t *testing.T) {
 	code := contractExitCode(t, newContractRoot(srv), "contract")
 	if code != 0 {
 		t.Errorf("exit code = %d, want 0", code)
+	}
+}
+
+// TestContractCLI_RollbackAnchor (issue #693): the rollback anchor of a
+// confirmed re-embed migration is printed with its objects beside "no drift
+// findings", and the exit code stays 0.
+func TestContractCLI_RollbackAnchor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"status":"ok","mode":"warn","mode_source":"default","drifts":null,` +
+			`"rollback_anchor":{"migration_id":"m-1","detail":"rollback anchor of migration m-1: not drift","objects":["index:idx_embedding_hnsw_old","table:context_blocks.embedding_old"]}}`))
+	}))
+	defer srv.Close()
+
+	root := newContractRoot(srv)
+	var out strings.Builder
+	root.SetOut(&out)
+	if code := contractExitCode(t, root, "contract"); code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	for _, want := range []string{"rollback anchor of migration m-1: not drift", "index:idx_embedding_hnsw_old", "table:context_blocks.embedding_old", "no drift findings"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output without %q:\n%s", want, out.String())
+		}
+	}
+}
+
+// TestContractCLI_RollbackAnchorAfterTheDrifts: state.sh and test.sh show the
+// first five lines of a drift; the ten objects of an anchor must not push the
+// drift out of them.
+func TestContractCLI_RollbackAnchorAfterTheDrifts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"status":"drift","mode":"warn","mode_source":"default",` +
+			`"drifts":[{"class":"missing_object","severity":"breaking","object":"index:idx_gone","detail":"index missing"}],` +
+			`"rollback_anchor":{"migration_id":"m-1","detail":"rollback anchor of migration m-1: not drift","objects":["index:idx_embedding_hnsw_old"]}}`))
+	}))
+	defer srv.Close()
+
+	root := newContractRoot(srv)
+	var out strings.Builder
+	root.SetOut(&out)
+	if code := contractExitCode(t, root, "contract"); code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+	drift, anchor := strings.Index(out.String(), "index:idx_gone"), strings.Index(out.String(), "index:idx_embedding_hnsw_old")
+	if drift < 0 || anchor < drift {
+		t.Errorf("drift at %d, anchor at %d; want both, the drift first:\n%s", drift, anchor, out.String())
 	}
 }
 
