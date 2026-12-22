@@ -17,12 +17,14 @@
 package store_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -110,6 +112,86 @@ func TestBatchUpdateOutrunByAMover(t *testing.T) {
 			var got string
 			if err := f.pool.QueryRow(ctx, `SELECT title FROM context_blocks WHERE id = $1::uuid`, target).Scan(&got); err != nil || got != title {
 				t.Errorf("the update item was not written: title %q (%v)", got, err)
+			}
+		})
+	}
+}
+
+// TestBatchUpdateBesideAMoverAndALostScope: the scopes a run hands on are locks,
+// not places the batch writes into. The key loses the scope the block has just
+// left; the batch writes the block in the scope the key kept (issue #593,
+// point 3), and refuses it when the block is back in the lost one by the time
+// it is locked, although the read before the locks found it in the other.
+func TestBatchUpdateBesideAMoverAndALostScope(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		back bool
+	}{{"the block stays in the scope the key kept", false}, {"the block is back in the lost scope", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newP547Fixture(t)
+			ctx := testdb.HangGuard(t)
+			_, scopes, _ := pruneWritersTenant(t, f, "outrunlost", 2)
+			lost, kept := scopes[0], scopes[1]
+			target := f.block(t, lost, "outrun lost")
+			_, raw, err := store.MintKeyWithQuota(ctx, f.pool, "outrunlost", "private", []string{"private", lost, kept}, scopes, store.DefaultTenantID, "member",
+				auth.ScopeNarrowingOptional, nil, store.AuditStamp{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rctx, ar := gateAuth(t, f.pool, raw)
+			lock := func(sql string) bool {
+				return strings.Contains(sql, "pg_advisory_xact_lock(hashtext('ctx:supersedes:'")
+			}
+			h := newStagedHold(lock, func(sql string) bool {
+				return strings.Contains(sql, "SELECT scope, ") && strings.Contains(sql, "updated_at FROM context_blocks")
+			}, lock)
+			cfg, err := pgxpool.ParseConfig(f.dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ConnConfig.Tracer = h
+			bp, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(bp.Close)
+			move := func(to string) {
+				t.Helper()
+				if _, _, err := store.UpdateBlock(ctx, f.pool, target, store.UpdateBlockData{Scope: &to}, scopes); err != nil {
+					t.Fatalf("move to %s: %v", to, err)
+				}
+			}
+
+			title := "renamed by the batch"
+			done := make(chan error, 1)
+			go func() {
+				_, err := store.UpsertBlocks(rctx, bp, []store.BatchUpsert{{Update: &store.BatchUpdate{ID: target, Data: store.UpdateBlockData{Title: &title}, WriteScopes: scopes}}}, "", f.set, nil)
+				done <- err
+			}()
+			h.wait(t, 0, done)
+			move(kept)
+			close(h.release[0])
+			h.wait(t, 1, done)
+			if _, err := f.pool.Exec(ctx, `UPDATE context_api_keys SET allowed_scopes = array_remove(allowed_scopes, $2), write_scopes = array_remove(write_scopes, $2) WHERE id = $1::uuid`, ar.ApiKeyID, lost); err != nil {
+				t.Fatal(err)
+			}
+			close(h.release[1])
+			h.wait(t, 2, done)
+			if tc.back {
+				move(lost)
+			}
+			close(h.release[2])
+			err = <-done
+
+			var got string
+			if qerr := f.pool.QueryRow(ctx, `SELECT title FROM context_blocks WHERE id = $1::uuid`, target).Scan(&got); qerr != nil {
+				t.Fatal(qerr)
+			}
+			if !tc.back && (err != nil || got != title) {
+				t.Errorf("a batch into the scope its key kept: %v, title %q — want it written", err, got)
+			}
+			if tc.back && (!errors.Is(err, store.ErrRequestKeyGone) || got == title) {
+				t.Errorf("a batch into the scope its key lost: %v, title %q — want ErrRequestKeyGone and nothing written", err, got)
 			}
 		})
 	}

@@ -56,12 +56,13 @@ func (e *scopesToLockError) Is(target error) bool { return target == errSupersed
 // lock is granted, each run anew. Holding the locks of both scopes, the batch
 // keeps every mover of the block out — a scope move takes the lock of the
 // scope it moves the block from (lockSupersedesSource) — and finds the block
-// in one of them. For that the batch carries every scope a run held, the one
-// it read for the block among them, beside the one it found the block in, and
-// a run that finds the block back in a scope it holds locks it there
-// (errBackInHeldScope) instead of ending with nothing to carry. Before issue
-// #369 it carried the found scope alone: each run could hold one lock of the
-// two, and 14 of 15 000 calls beside such a mover were outrun three times.
+// in one of them. For that a run that misses the block carries every scope it
+// held, the one it read for the block among them, beside the one it found the
+// block in (batchUpdateMiss), and a run that finds the block back in a scope
+// it holds locks it there (errBackInHeldScope) instead of ending with nothing
+// to carry. Before issue #369 it carried the found scope alone: each run could
+// hold one lock of the two, and 14 of 15 000 calls beside such a mover were
+// outrun three times.
 func writeSupersedesSourceScopes(ctx context.Context, db pgxdb.Beginner, s pgxdb.Stages, fn func(tx pgx.Tx, extra []string) error) error {
 	var extra []string
 	for attempt := 1; ; attempt++ {
