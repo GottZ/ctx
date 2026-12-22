@@ -421,6 +421,10 @@ type Scheduler struct {
 	// re-audit. No LLM seam — sensitivity.Scan is pure.
 	credClassify classifyState
 
+	// blockDates is the state of the date pass (#451): in-memory like
+	// credClassify, a restart ends the run and a new one starts over.
+	blockDates datesState
+
 	// runCtx is Run's lifecycle context, published for background jobs
 	// triggered via API after boot (audit). Before Run: context.Background().
 	runCtxMu sync.Mutex
