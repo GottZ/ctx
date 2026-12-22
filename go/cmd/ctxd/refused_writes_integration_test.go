@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -38,6 +39,45 @@ func (f updateBudgetFixture) pulledIssue(number int64) *store.Block {
 		f.t.Fatalf("pulled issue: %v", err)
 	}
 	return b
+}
+
+// arrives runs create while another transaction has written the block
+// (category, title) and not committed it; it commits once create waits for it,
+// or has answered without.
+func (f updateBudgetFixture) arrives(category, title string, create func() nulSweepResult) nulSweepResult {
+	f.t.Helper()
+	ctx := context.Background()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var holder int32
+	if err := tx.QueryRow(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ($1, $2, 'x', 'private') RETURNING pg_backend_pid()`,
+		category, title).Scan(&holder); err != nil {
+		f.t.Fatal(err)
+	}
+	done := make(chan nulSweepResult, 1)
+	go func() { done <- create() }()
+	for {
+		select {
+		case r := <-done:
+			return r
+		case <-time.After(5 * time.Millisecond):
+		}
+		var waits bool
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND $1::int = ANY(pg_blocking_pids(pid)))`, holder).Scan(&waits); err != nil {
+			f.t.Fatal(err)
+		}
+		if waits {
+			break
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		f.t.Fatal(err)
+	}
+	return <-done
 }
 
 func TestRefusedWritesDoNotPassTheBudget(t *testing.T) {
@@ -70,10 +110,6 @@ func TestRefusedWritesDoNotPassTheBudget(t *testing.T) {
 	if _, err := f.pool.Exec(context.Background(), `UPDATE context_blocks SET is_archived = true, metadata = '{"provenance":{"v":1,"arm":"rw","stratum":2}}' WHERE id = $1`, derived); err != nil {
 		t.Fatal(err)
 	}
-	// The title the next comment on the issue takes is a block's already.
-	if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_blocks (category, title, content, scope) VALUES ('comment', '#41.cL1 anon', 'x', 'private')`); err != nil {
-		t.Fatal(err)
-	}
 	// p's child is c: p under c closes a cycle.
 	p := f.seed("rw parent")
 	if r := f.post("admin", "/api/store", bbItem("rw child", "parent_id", p)); !bbOK(r) {
@@ -81,6 +117,7 @@ func TestRefusedWritesDoNotPassTheBudget(t *testing.T) {
 	}
 	child, _, _ := f.block(t, "rw child")
 	projectIssues := "/api/project/" + project + "/issues"
+	comments := 0 // the numbers taken on the issue
 	// 3 items that write, then the one that is refused: identities in this order.
 	var batch []any
 	for i := range 3 {
@@ -125,8 +162,12 @@ func TestRefusedWritesDoNotPassTheBudget(t *testing.T) {
 		{"project issue POST of a milestone", func(k string) nulSweepResult {
 			return f.post(k, projectIssues, map[string]any{"title": "rw issue", "content": "x", "metadata": milestone})
 		}, "reserved_metadata", 1},
-		{"project comment POST onto a taken title", func(k string) nulSweepResult {
-			return f.post(k, projectIssues+"/"+issue.ID+"/comments", map[string]any{"content": "rw comment"})
+		{"project comment POST onto a title that arrives", func(k string) nulSweepResult {
+			// A create passes over a title that is taken: this one is not yet.
+			comments++
+			return f.arrives("comment", fmt.Sprintf("#41.cL%d anon", comments), func() nulSweepResult {
+				return f.post(k, projectIssues+"/"+issue.ID+"/comments", map[string]any{"content": "rw comment"})
+			})
 		}, "constraint", 1},
 		{"update onto an archived derivative's identity", func(k string) nulSweepResult {
 			return f.restUpdate(k, a, map[string]any{"title": "rw derivative"})
