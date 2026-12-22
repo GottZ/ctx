@@ -418,7 +418,7 @@ func writeIssueWriteError(w http.ResponseWriter, action string, err error, reqID
 
 // writeIssueStoreError maps the issue store sentinels onto HTTP statuses:
 // not-found/scope violations ⇒ uniform 404 (no oracle); a non-writable requested
-// scope ⇒ 403; transition + body cap + tag cap + class ⇒ 422; everything else ⇒ 500
+// scope ⇒ 403; transition + body, tag and block-bound cap + class ⇒ 422; everything else ⇒ 500
 // (logged, no wire detail). Shared by the manage transport and the REST W7 writes.
 // attrs go on the 500's line: the issue writes pass their write_outcome.
 func writeIssueStoreError(w http.ResponseWriter, action string, err error, reqID string, attrs ...any) {
@@ -433,6 +433,13 @@ func writeIssueStoreError(w http.ResponseWriter, action string, err error, reqID
 	// 403 provenance_protected every block write surface answers, no ERROR line.
 	if rej := provenanceRejectOr(err, nil); rej != nil {
 		writeJSONReject(w, rej)
+		return
+	}
+	// Tags or metadata over the block's bound (issue #569): the issue domain's
+	// status for a size, with the write surfaces' code.
+	var bound *store.BlockBoundError
+	if errors.As(err, &bound) {
+		writeJSONReject(w, classSizeCap.rejectStatus(http.StatusUnprocessableEntity, bound.Error()))
 		return
 	}
 	switch {

@@ -117,6 +117,12 @@ func runStageWriteGates(
 	metadata := req.Metadata
 	sens, metadata = applyWriteDetector(req.Content, reqID, sens, metadata)
 
+	// The block's bounds (issue #569), on the metadata the write stores — the
+	// detector's key included.
+	if rej := sizeCapReject(store.CheckBlockBounds(ctx, req.Tags, metadata)); rej != nil {
+		return nil, rej
+	}
+
 	// Scope gate: same formula as every block write site — literally the same
 	// function since E-M4 (resolveWriteScope), which is what lets the MCP
 	// store tool's own `scope` field reach REST's verdict without a copy.
@@ -484,14 +490,14 @@ func retypeBoundReject(err error) *writeReject {
 // update surface (REST manage update, the MCP update tool, the confirm of a
 // staged update): the I7/S3 sentinel, an identity collision (#227), a
 // re-type of a comment or an issue (#280), a sensitivity downgrade without
-// its confirm decided under the row lock (#547), a tag over the cap the store
-// refused (#569, tagCapReject) or a write conflict (#547, through
+// its confirm decided under the row lock (#547), a size the store
+// refused (#569, sizeCapReject) or a write conflict (#547, through
 // provenanceRejectOr). nil = an unexpected fault.
 func updateFailureReject(err error) *writeReject {
 	if rej := retypeBoundReject(err); rej != nil {
 		return rej
 	}
-	if rej := tagCapReject(err); rej != nil {
+	if rej := sizeCapReject(err); rej != nil {
 		return rej
 	}
 	var downgrade *store.SensitivityDowngradeError

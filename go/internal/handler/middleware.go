@@ -803,6 +803,22 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// BlockBounds puts the instance's bounds on a block's tags and metadata
+// (writes.block_tags_max_bytes, writes.block_metadata_max_bytes; issue #569)
+// into the context of every request, where the store's block writes read them
+// (store.WithBlockBounds). The settings are global-only, so the base snapshot
+// is the value whoever asks; one snapshot holds for the whole request.
+func BlockBounds(cfg ConfigStore) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writes := cfg.Snapshot().Writes //nolint:forbidigo // MT 06 OWNER: two global-only keys, read before the request has a tenant.
+			next.ServeHTTP(w, r.WithContext(store.WithBlockBounds(r.Context(), store.BlockBounds{
+				TagsBytes: writes.BlockTagsMaxBytes, MetadataBytes: writes.BlockMetadataMaxBytes,
+			})))
+		})
+	}
+}
+
 // MaxBodySize limits the request body to maxBytes. Returns 413 if exceeded.
 func MaxBodySize(maxBytes int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

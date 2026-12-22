@@ -53,7 +53,8 @@ var ErrChunkNotWritable = errors.New("store: chunk source not found")
 // comes before the memo row, the order every content writer takes them in.
 //
 // A tag over MaxTagBytes refuses the chunk before its statement
-// (ErrTagOverCap), as on every store write of tags.
+// (ErrTagOverCap), as on every store write of tags; tags or metadata over the
+// request's bounds refuse it as well (*BlockBoundError).
 func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunkIndex int, category, title, content string, tags []string, metadata map[string]any, scope string) (*Block, error) {
 	if TagOverCap(tags) {
 		return nil, ErrTagOverCap
@@ -68,6 +69,9 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 	// The guard's keys are not the caller's (stripGuardKeys, issue #238); a
 	// rewrite of the chunk keeps the stored ones (keptGuardKeysSQL).
 	metadata = stripGuardKeys(metadata)
+	if err := blockBoundsOf(ctx).check(tags, metadata); err != nil {
+		return nil, err
+	}
 
 	insertCols := "category, tags, title, content, metadata, scope, source_id, chunk_index, lifecycle_state"
 	selectVals := "$1::text, $2::text[], $3::text, $4::text, $5::jsonb, $6::text, $7::uuid, $8::int, 'chunk'"

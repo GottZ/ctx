@@ -173,6 +173,9 @@ func (s *chatStageRunner) StageUpdate(ctx context.Context, id string, category, 
 	if rej := claimReject(nil, strOrEmpty(data.Category), "", "", data.Metadata); rej != nil {
 		return nil, rej.Msg, nil
 	}
+	if rej := sizeCapReject(store.CheckBlockBounds(ctx, tags, metadata)); rej != nil {
+		return nil, rej.Msg, nil // issue #569
+	}
 
 	var ttl time.Duration
 	if s.cfg != nil {

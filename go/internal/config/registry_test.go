@@ -298,6 +298,12 @@ func TestRegistryStrictSet(t *testing.T) {
 		// A typo'd value silently falling back to 100 would present as the
 		// operator's number while the runtime admitted another.
 		"writes.batch_max_items": true,
+		// #569: the two bounds of a block decide which writes are refused, and
+		// their 0 is a switch ("no bound"). A typo'd value silently falling
+		// back to the default would present as the operator's number while the
+		// runtime held another.
+		"writes.block_tags_max_bytes":     true,
+		"writes.block_metadata_max_bytes": true,
 		// #277: the write-log horizon decides which audit rows the janitor
 		// deletes, and its 0 is a switch ("keep every row"). A typo'd value
 		// silently falling back to 0 would present as a configured horizon

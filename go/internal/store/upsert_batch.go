@@ -226,7 +226,7 @@ type BatchResult struct {
 // in 40P01. A batch that meets a cycle anyway answers the error with nothing
 // written; all-or-none holds either way.
 func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) ([]BatchResult, error) {
-	prep, err := prepareBatch(items)
+	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +270,7 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 // promises a batch its confirm would refuse on today's rows; the confirm
 // decides again.
 func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set) error {
-	prep, err := prepareBatch(items)
+	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return err
 	}
@@ -297,17 +297,18 @@ type batchPrep struct {
 
 // prepareBatch prepares every item, refusing a ParentItem that names no
 // earlier item and a parent on an update item (ErrBatchParentItem), an
-// update the store would refuse unsent (CheckUpdatePatch, no field), and a
-// tag over MaxTagBytes on either kind of item (ErrTagOverCap) — before the
-// transaction, so the items ahead of it are not written first.
-func prepareBatch(items []BatchUpsert) (batchPrep, error) {
+// update the store would refuse unsent (CheckUpdatePatch, no field, over
+// bounds), and a tag over MaxTagBytes on either kind of item
+// (ErrTagOverCap) — before the transaction, so the items ahead of it are
+// not written first.
+func prepareBatch(bounds BlockBounds, items []BatchUpsert) (batchPrep, error) {
 	p := batchPrep{times: make([][]time.Time, len(items)), updates: make([]*blockUpdate, len(items))}
 	for i, it := range items {
 		if it.Update != nil {
 			if it.ParentID != "" || it.ParentItem != nil {
 				return batchPrep{}, &BatchItemError{Index: i, Err: ErrBatchParentItem}
 			}
-			u, err := prepareUpdate(it.Update.ID, it.Update.Data, it.Update.WriteScopes)
+			u, err := prepareUpdate(bounds, it.Update.ID, it.Update.Data, it.Update.WriteScopes)
 			if err != nil {
 				return batchPrep{}, &BatchItemError{Index: i, Err: err}
 			}
@@ -596,7 +597,7 @@ func ReserveWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) e
 // of the batch may have upserted the target's identity with another type, and
 // the lock pass read it before that write (review of #389).
 func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes []time.Time, h batchHold, apiKeyID string, types *blocktype.Set) (*Block, error) {
-	u, err := prepareUpsert(it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
+	u, err := prepareUpsert(blockBoundsOf(ctx), it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
 	if err != nil {
 		return nil, err
 	}

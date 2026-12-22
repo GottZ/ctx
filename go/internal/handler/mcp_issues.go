@@ -225,6 +225,10 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 	if rej := writeConflictReject(err); rej != nil {
 		return errResultReject(rej)
 	}
+	var bound *store.BlockBoundError
+	if errors.As(err, &bound) { // tags or metadata over the block's bound (issue #569)
+		return classSizeCap.errResult(bound.Error())
+	}
 	switch {
 	case errors.Is(err, errIssueRegistryUnavailable):
 		// Pre-store class from the core (issues_core.go): no policy data wired.

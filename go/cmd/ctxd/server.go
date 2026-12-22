@@ -97,6 +97,7 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 	r.Use(handler.RequestID)
 	r.Use(handler.Logger)
 	r.Use(handler.Recovery)
+	r.Use(handler.BlockBounds(cfgStore))
 
 	// Health check (no auth, no body). blocktypeReg feeds the
 	// blocktype_registry degradation field (WF T3, design 01 §4.3).

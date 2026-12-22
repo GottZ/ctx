@@ -941,7 +941,7 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 			if rej := provenanceRejectOr(err, nil); rej != nil {
 				return errResultReject(rej), nil, nil
 			}
-			if rej := tagCapReject(err); rej != nil {
+			if rej := sizeCapReject(err); rej != nil {
 				return errResultReject(rej), nil, nil
 			}
 			// A server fault: its line names what the write left behind, as

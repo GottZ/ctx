@@ -366,10 +366,15 @@ func mcpStageUpdate(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inp
 	if rej := derivativeTargetReject(block); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
+	// The block's bounds (issue #569), a metadata_merge on the document the
+	// card pins: no card for a write the confirm would refuse.
+	data, _ := updateFieldsOf(input)
+	if rej := sizeCapReject(store.CheckUpdateBounds(ctx, block.Metadata, data)); rej != nil {
+		return errResultReject(rej), nil, nil
+	}
 
 	content := strOrEmpty(input.Content)
 	if input.Edits != nil {
-		data, _ := updateFieldsOf(input)
 		edited, err := store.ApplyContentEdits(block.Content, data.Edits)
 		if rej := contentEditReject(err); rej != nil {
 			return errResultReject(rej), nil, nil

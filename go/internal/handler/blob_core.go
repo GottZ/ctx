@@ -378,7 +378,7 @@ func executeBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, 
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return nil, blobRejection(rej) // the key was deleted while the request ran (issue #555)
 	}
-	if rej := tagCapReject(err); rej != nil {
+	if rej := sizeCapReject(err); rej != nil {
 		return nil, blobRejection(rej) // the store's own tag cap (issue #569); blobFieldGates checks it first
 	}
 	if err != nil {
