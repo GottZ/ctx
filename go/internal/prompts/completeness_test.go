@@ -58,6 +58,7 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const (
@@ -241,7 +242,7 @@ func scanModule(t *testing.T) *scan {
 
 	for _, top := range []string{"internal", "cmd", "web"} {
 		root := filepath.Join(moduleRoot, top)
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		err := testtree.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // The census of the serving vector column (harrier W1d). A vector reaches
@@ -60,7 +62,7 @@ func TestServingVectorWritesCensus(t *testing.T) {
 	var findings []string
 	seen := map[string]int{}
 	files := 0
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

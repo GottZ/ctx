@@ -6,21 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // TestRunPerimeterExit pins the CLI-level gate of design/02 §7 KW1: `-out`
 // under /tmp or in a group/other-readable directory ⇒ exit ≠ 0 — and it
 // fails BEFORE any DB connection or file creation (no empty O_EXCL corpse).
 func TestRunPerimeterExit(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := os.MkdirTemp(cwd, ".perimeter-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	base := testtree.Scratch(t)
 
 	t.Run("group bits", func(t *testing.T) {
 		if err := os.Chmod(base, 0o750); err != nil {

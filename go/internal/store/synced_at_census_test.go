@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 var syncedAtMention = regexp.MustCompile(`\bsynced_at\b`)
@@ -67,7 +69,7 @@ func TestSyncedAtIsComparedInSQLOnly(t *testing.T) {
 		t.Fatalf("module root %s has no go.mod: %v", root, err)
 	}
 	writers := 0
-	err = filepath.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
+	err = testtree.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

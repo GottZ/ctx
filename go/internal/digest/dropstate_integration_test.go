@@ -14,6 +14,7 @@ package digest_test
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/digest"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testtree"
 	"github.com/GottZ/ctx/migrations"
 )
 
@@ -188,8 +190,8 @@ func TestDropDigestState_NoGoConsumer(t *testing.T) {
 	root := filepath.Join("..", "..")
 	needles := []string{"context_digest_state", "mark_digest_dirty", "trg_digest_dirty"}
 
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
 			return err
 		}
 		body, readErr := os.ReadFile(path)

@@ -268,6 +268,10 @@ internal/testgoroutine/testgoroutine.go	TakeSettled	# testgoroutine: Testhelfer 
 internal/testrefused/hold_unix.go	hold	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
 internal/testrefused/testrefused.go	Addr	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
 internal/testrefused/testrefused.go	URL	# testrefused: Testhelfer, eine Loopback-Adresse, die bis zum Testende jede Verbindung ablehnt (gebunden, nie gelauscht, issue #632), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	Scratch	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	WalkDir	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	moduleRoot	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
+internal/testtree/testtree.go	scratchIn	# testtree: Testhelfer, ein Ordner außerhalb des Quellbaums und ein Baum-Lauf, den kommende und gehende Ordner nicht stören (issue #369), 0 Prod by design — wie testdb
 migrations/fold.go	IsFolded	# Prod iteriert Folded() (store/migrations.go:268, check.go:164); IsFolded nur in fold_test.go:84/87
 migrations/fold.go	Section	# Nur Tests lesen Migrations-SQL über Section (fold_test.go:34 + 33 Integrationstests); Runner nutzt FS
 internal/gatewaylimits/gatewaylimits.go	FieldError.Error	# W06-15: FieldError erfüllt error für Tests und %v-Logs; die Handler schreiben Field/Code/Msg einzeln (400 + param)

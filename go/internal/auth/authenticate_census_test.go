@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // authImportPath is this package's import path; a reference through it is
@@ -34,7 +36,7 @@ func TestAuthenticateCallSitesGuarded(t *testing.T) {
 	var findings []string
 	files := 0
 	parsed := map[string]bool{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testtree.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
