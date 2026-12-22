@@ -28,6 +28,10 @@ import (
 //
 //	go test -tags=integration ./internal/handler/ -run TestTenantWide -count=1 -v
 
+// twConfirmed is the confirm of a DELETE that lowers a guarded sensitivity; the
+// settings without that guard take it and ignore it.
+const twConfirmed = confirmParam + "=true"
+
 // twCase is one such setting: what an admin of a side scope sets, what the
 // owner sets beside it, and what the code that applies it reads.
 type twCase struct {
@@ -205,7 +209,7 @@ func TestTenantWideRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 			}
 			// It reads its level as before: no other row of that tenant, and not
 			// what one of them raises the value to.
-			a.setting(homed, http.MethodDelete, c.key, "", nil)
+			a.setting(homed, http.MethodDelete, c.key, "?"+twConfirmed, nil)
 			a.setting(homed, http.MethodPut, c.key, "", c.lax)
 			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
 			for _, got := range []twView{a.setting(keys["owner"], http.MethodGet, c.key, "", nil).Setting, a.listed(keys["owner"], c.key)} {
@@ -295,13 +299,13 @@ func TestTenantWideRowIsNamedAndLifted(t *testing.T) {
 			if len(hist) != 1 || hist[0].Action != "set" || hist[0].ActorLabel == nil || *hist[0].ActorLabel != "ssa-side" {
 				t.Errorf("the history at %s: %+v, want the admin's set", tn.side, hist)
 			}
-			if del := a.setting(tn.owner, http.MethodDelete, c.key, at, nil); string(del.Value) != c.lxV {
+			if del := a.setting(tn.owner, http.MethodDelete, c.key, at+"&"+twConfirmed, nil); string(del.Value) != c.lxV {
 				t.Errorf("the owner's DELETE at %s answers %s, want %s", tn.side, del.Value, c.lxV)
 			}
 			holds("the owner removed the row", c.lxV)
 			shows("the owner, its own row", tn.owner, "", c.lxV, "tenant", fmt.Sprintf(`[{"scope":"%s","value":%s,"in_effect":true}]`, tn.home, c.lxV))
 			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
-			a.setting(ssOperatorKey, http.MethodDelete, c.key, at, nil)
+			a.setting(ssOperatorKey, http.MethodDelete, c.key, at+"&"+twConfirmed, nil)
 			holds("the server-admin removed the row", c.lxV)
 		})
 	}
@@ -346,7 +350,7 @@ func TestTenantWideRowThatCannotBeRead(t *testing.T) {
 			if put := a.setting(tn.admin, http.MethodPut, c.key, "", c.strict); len(put.Warnings) != 0 || string(put.Value) != c.strictV {
 				t.Errorf("the admin's PUT over its unreadable row answers %s and warns %q", put.Value, put.Warnings)
 			}
-			a.setting(tn.owner, http.MethodDelete, c.key, "?scope="+tn.side, nil)
+			a.setting(tn.owner, http.MethodDelete, c.key, "?scope="+tn.side+"&"+twConfirmed, nil)
 			if v := a.setting(tn.owner, http.MethodGet, c.key, "", nil).Setting; v.Refused != nil || string(v.Value) != c.lxV {
 				t.Errorf("after the DELETE: %s, refused %+v; want %s", v.Value, v.Refused, c.lxV)
 			}
@@ -395,6 +399,118 @@ func TestTenantWideAuditMinDowngrade(t *testing.T) {
 	if code != http.StatusOK || string(resp.Value) != `"personal"` || !slicesContainsSubstring(resp.Warnings, "lowered credentials → personal") || !slicesContainsSubstring(resp.Warnings, tn.home+" = personal") {
 		t.Errorf("lowering the row at %s with the confirm: %d %s; want personal in effect and said", tn.side, code, body)
 	}
+}
+
+// TestSensitivityRowRemovedNeedsTheConfirm: a DELETE of a row that lowers the
+// level of its scope asks for the confirm a PUT of the lower level asks for,
+// at the own level, at a named scope and at _global, and its answer says what
+// the value fell to. One that lowers nothing asks for nothing, and none says
+// that a value was lowered while another row holds it (finding L2 of the check
+// of PR #812).
+func TestSensitivityRowRemovedNeedsTheConfirm(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn := a.tenant("ssa")
+	del := func(who, key, query string) (int, twAnswer, string) {
+		t.Helper()
+		code, body := a.do(who, http.MethodDelete, "/api/settings/"+key+query, nil)
+		var resp twAnswer
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return code, resp, body
+	}
+	refused := func(who, key, query, scope, text string) {
+		t.Helper()
+		row, _ := scopeRowValue(t, base.pool, key, scope)
+		for _, q := range []string{query, joinQuery(query, "confirm_sensitivity_downgrade=false")} {
+			if code, _, body := del(who, key, q); code != http.StatusUnprocessableEntity || !strings.Contains(body, text) || !strings.Contains(body, "?"+twConfirmed) {
+				t.Errorf("DELETE %s%s without the confirm: %d %s, want 422 with %q", key, q, code, body, text)
+			}
+		}
+		if now, _ := scopeRowValue(t, base.pool, key, scope); now != row || row == "" {
+			t.Errorf("the refused DELETE %s left %q at %s, want %q", key, now, scope, row)
+		}
+	}
+	removed := func(who, key, query, value, warning string) {
+		t.Helper()
+		code, resp, body := del(who, key, query)
+		if code != http.StatusOK || string(resp.Value) != value || (warning == "") != (len(resp.Warnings) == 0) || warning != "" && !slicesContainsSubstring(resp.Warnings, warning) {
+			t.Errorf("DELETE %s%s: %d %s, want %s in effect and the warning %q", key, query, code, body, value, warning)
+		}
+	}
+	at := "?scope=" + tn.side
+
+	// The owner's own row, then one at another scope beside it.
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	refused(tn.owner, settings.AuditMinKey, "", tn.home, "from credentials to internal")
+	refused(tn.owner, settings.AuditMinKey, "?scope="+tn.home, tn.home, "from credentials to internal")
+	removed(tn.owner, settings.AuditMinKey, "?"+twConfirmed, `"internal"`, "lowered credentials → internal")
+	a.setting(tn.admin, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "personal")
+	refused(tn.owner, settings.AuditMinKey, at, tn.side, "from credentials to internal")
+	refused(ssOperatorKey, settings.AuditMinKey, at, tn.side, "from credentials to internal")
+	removed(tn.owner, settings.AuditMinKey, at+"&"+twConfirmed, `"personal"`, "lowered credentials → personal")
+	// Another row holds the level: the confirm is about what this row protects,
+	// and nothing was lowered.
+	a.setting(tn.admin, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	refused(tn.owner, settings.AuditMinKey, "", tn.home, "from personal to internal")
+	removed(tn.owner, settings.AuditMinKey, "?"+twConfirmed, `"credentials"`, "")
+
+	// A row that cannot be read holds its scope at credentials.
+	if _, err := base.pool.Exec(context.Background(), `UPDATE context_settings SET value = '"bogus"' WHERE key = $1 AND scope = $2`, settings.AuditMinKey, tn.side); err != nil {
+		t.Fatal(err)
+	}
+	refused(tn.owner, settings.AuditMinKey, at, tn.side, "does not take effect")
+	removed(tn.owner, settings.AuditMinKey, at+"&"+twConfirmed, `"internal"`, "lowered credentials → internal")
+
+	// _global: for every tenant. A tenant's row at its level lowers nothing when
+	// it goes, and below the default a removal raises.
+	a.setting(ssOperatorKey, http.MethodPut, settings.AuditMinKey, "", "personal")
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "personal")
+	removed(tn.owner, settings.AuditMinKey, "", `"personal"`, "")
+	refused(ssOperatorKey, settings.AuditMinKey, "", store.GlobalScope, "from personal to internal")
+	removed(ssOperatorKey, settings.AuditMinKey, "?"+twConfirmed, `"internal"`, "lowered personal → internal")
+	if code, body := a.do(ssOperatorKey, http.MethodPut, "/api/settings/"+settings.AuditMinKey, map[string]any{"value": "public", "confirm_sensitivity_downgrade": true}); code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "public")
+	removed(tn.owner, settings.AuditMinKey, "", `"public"`, "")
+	removed(ssOperatorKey, settings.AuditMinKey, "", `"internal"`, "")
+
+	// The two default sensitivities carry the same guard.
+	const query, block = "pool.default_query_sensitivity", "pool.default_block_sensitivity"
+	a.setting(tn.owner, http.MethodPut, query, "", "credentials")
+	refused(tn.owner, query, "", tn.home, "from credentials to personal")
+	removed(tn.owner, query, "?"+twConfirmed, `"personal"`, "lowered credentials → personal")
+	a.setting(tn.owner, http.MethodPut, block, "", "credentials")
+	removed(tn.owner, block, "", `"credentials"`, "")
+
+	// No row: nothing to lower. A key without the guard takes the parameter as a
+	// PUT takes the field.
+	if code, _, body := del(tn.owner, settings.AuditMinKey, ""); code != http.StatusNotFound {
+		t.Errorf("a DELETE without a row: %d %s, want 404", code, body)
+	}
+	a.setting(tn.owner, http.MethodPut, "rerank.max_docs", "", 20)
+	removed(tn.owner, "rerank.max_docs", "?"+twConfirmed, "50", "")
+
+	// The parameter is a DELETE's alone and takes true or false once.
+	for _, r := range []struct{ method, query, says string }{
+		{http.MethodGet, "?" + twConfirmed, "unknown query parameter"}, {http.MethodPut, "?" + twConfirmed, "unknown query parameter"},
+		{http.MethodDelete, "?confirm_sensitivity_downgrade", "must be true or false"}, {http.MethodDelete, "?confirm_sensitivity_downgrade=1", "must be true or false"},
+		{http.MethodDelete, "?" + twConfirmed + "&" + twConfirmed, "must be true or false"},
+	} {
+		if code, body := a.do(tn.owner, r.method, "/api/settings/"+settings.AuditMinKey+r.query, map[string]any{"value": "internal"}); code != http.StatusBadRequest || !strings.Contains(body, r.says) {
+			t.Errorf("%s%s: %d %s, want 400 %q", r.method, r.query, code, body, r.says)
+		}
+	}
+}
+
+// joinQuery is query with one more parameter.
+func joinQuery(query, param string) string {
+	if query == "" {
+		return "?" + param
+	}
+	return query + "&" + param
 }
 
 // TestTenantWideFloorOfTheOperator: beside a row of the tenant the operator's

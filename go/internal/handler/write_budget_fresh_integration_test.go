@@ -534,7 +534,8 @@ func TestWriteBudgetRowOfAScopeThatMoves(t *testing.T) {
 		{"operator", http.MethodPut, budget, 5}, {"operator", http.MethodDelete, budget, 5},
 		{"admin", http.MethodPut, budget, 5}, {"admin", http.MethodDelete, budget, 5},
 		{"owner", http.MethodDelete, settings.ScopeFloorKey, `{"ssm:x":"personal"}`}, {"admin", http.MethodPut, settings.ScopeFloorKey, `{"ssm:x":"personal"}`},
-		{"admin", http.MethodDelete, settings.AuditMinKey, "personal"}, {"admin", http.MethodPut, settings.OptOutKey, true},
+		{"admin", http.MethodDelete, settings.AuditMinKey, "internal"}, {"admin", http.MethodPut, settings.OptOutKey, true},
+		{"admin", http.MethodPut, "scheduler.home_scope", "ssm"}, {"admin", http.MethodDelete, "webhook.rate_limit", 5},
 	} {
 		tn := a.tenant(fmt.Sprintf("ssm%d", i))
 		a.setting(tn.admin, http.MethodPut, c.key, "", c.value)

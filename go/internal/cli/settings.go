@@ -230,14 +230,22 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 			return runSettingsList(getClient)
 		},
 	})
-	// scopeQuery is the ?scope= of a call with --scope. The flag is sent when
-	// it was given: an empty one (an unset variable in a script) is the
-	// server's to refuse and not the caller's own row.
-	scopeQuery := func(cmd *cobra.Command) string {
+	// rowQuery is the ?scope= of a call with --scope, and the confirm of an
+	// unset (the one of a set goes in its body). The flag is sent when it was
+	// given: an empty one (an unset variable in a script) is the server's to
+	// refuse and not the caller's own row.
+	rowQuery := func(cmd *cobra.Command, confirmRemoval bool) string {
+		q := url.Values{}
 		if f := cmd.Flags().Lookup("scope"); f.Changed {
-			return "?scope=" + url.QueryEscape(f.Value.String())
+			q.Set("scope", f.Value.String())
 		}
-		return ""
+		if confirmRemoval {
+			q.Set("confirm_sensitivity_downgrade", "true")
+		}
+		if len(q) == 0 {
+			return ""
+		}
+		return "?" + q.Encode()
 	}
 	addScope := func(cmd *cobra.Command) {
 		cmd.Flags().String("scope", "",
@@ -250,7 +258,7 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 		Short: "Show one key with source and recent audit entries",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSettingsGet(getClient, args[0], scopeQuery(cmd), text)
+			return runSettingsGet(getClient, args[0], rowQuery(cmd, false), text)
 		},
 	}
 	getCmd.Flags().StringVar(&text, "text", "",
@@ -272,21 +280,24 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 			if value == "" {
 				return fmt.Errorf("usage: ctx settings set <key> <value>  (or pipe the value via stdin)")
 			}
-			return runSettingsSet(getClient, args[0], scopeQuery(cmd), value, confirmDowngrade)
+			return runSettingsSet(getClient, args[0], rowQuery(cmd, false), value, confirmDowngrade)
 		},
 	}
 	setCmd.Flags().BoolVar(&confirmDowngrade, "confirm-sensitivity-downgrade", false,
 		"Confirm LOWERING a guarded pool.default_*_sensitivity key (F3 §3.5)")
 	addScope(setCmd)
 	cmd.AddCommand(setCmd)
+	var confirmRemoval bool
 	unsetCmd := &cobra.Command{
 		Use:   "unset <key>",
 		Short: "Remove the override — the key reverts to env/default",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSettingsUnset(getClient, args[0], scopeQuery(cmd))
+			return runSettingsUnset(getClient, args[0], rowQuery(cmd, confirmRemoval))
 		},
 	}
+	unsetCmd.Flags().BoolVar(&confirmRemoval, "confirm-sensitivity-downgrade", false,
+		"Confirm removing a row that LOWERS a guarded sensitivity (pool.default_*_sensitivity, pool.llm_audit_min_sensitivity)")
 	addScope(unsetCmd)
 	cmd.AddCommand(unsetCmd)
 	return cmd
@@ -488,15 +499,19 @@ func runSettingsUnset(getClient func() (*Client, error), key, query string) erro
 	}
 	return renderOrJSON(resp, func(resp []byte) error {
 		var payload struct {
-			Key    string `json:"key"`
-			Value  any    `json:"value"`
-			Source string `json:"source"`
+			Key      string   `json:"key"`
+			Value    any      `json:"value"`
+			Source   string   `json:"source"`
+			Warnings []string `json:"warnings"`
 		}
 		if err := json.Unmarshal(resp, &payload); err != nil {
 			PrintJSON(resp)
 			return err
 		}
 		fmt.Printf("%s reverted to %v (%s)\n", payload.Key, renderCell(payload.Value), payload.Source)
+		for _, warn := range payload.Warnings {
+			Errorf("warning: %s", warn)
+		}
 		return nil
 	})
 }

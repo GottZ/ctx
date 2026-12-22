@@ -31,7 +31,9 @@ import (
 // ones in its warning, and ?scope= addresses the row at another scope of the
 // tenant, for the tenant's owner and a server-admin. A key of another tenant
 // homed in one of the scopes neither writes nor removes the row there: it
-// would set, or lift, what holds for a tenant that is not its own.
+// would set, or lift, what holds for a tenant that is not its own. The same on
+// the settings of which a row there reaches that tenant's background runs or
+// its projects' webhooks (settings.BeyondHome).
 
 // settingsLevel is what a request on /api/settings/{key} addresses.
 type settingsLevel struct {
@@ -44,9 +46,13 @@ type settingsLevel struct {
 	// tenant is the tenant that owns the named scope; "" without ?scope=.
 	tenant string
 	// owner is the tenant that has to own write still when the row is written
-	// (hold): the named scope's, and on a settings.TenantWide key the home
-	// scope's, whose row holds for the whole tenant. "" holds nothing.
+	// (hold): the named scope's, and on a settings.BeyondHome key the home
+	// scope's, whose row counts for more than its keys' requests. "" holds
+	// nothing.
 	owner string
+	// confirmed: a DELETE with ?confirm_sensitivity_downgrade=true
+	// (removalGuard).
+	confirmed bool
 }
 
 // scopeRefusedText is the 403 of a named scope the caller does not administer
@@ -54,19 +60,23 @@ type settingsLevel struct {
 // one of the caller's own tenant (an admin), so it tells nothing about it.
 const scopeRefusedText = "scope: only the owner of the tenant the scope belongs to, or a server admin, addresses the row at another scope"
 
-// foreignHomeText is the 403 of a write of a settings.TenantWide key at a home
+// foreignHomeText is the 403 of a write of a settings.BeyondHome key at a home
 // scope another tenant owns, behind the key's name.
-const foreignHomeText = ": the key's home scope belongs to another tenant, and the row there holds for all of that tenant: only its owner, its admins or a server admin write it"
+const foreignHomeText = ": the key's home scope belongs to another tenant, and the row there counts for more than the requests of keys homed there: only that tenant's owner, its admins or a server admin write it"
+
+// confirmParam is the query parameter of a DELETE that stands for the
+// confirm_sensitivity_downgrade of a PUT's body.
+const confirmParam = "confirm_sensitivity_downgrade"
 
 // level resolves what the request addresses. Without ?scope= that is
 // mutationScope and readScopes, as for every key; naming the scope the
 // request writes at anyway is the same. Any other scope is taken on the
 // settings.TenantWide keys alone, and only from a caller that administers the
 // tenant that owns it: its owner — not an admin, whose reach stays its home
-// scope — or a server-admin. A write of such a key at the request's own level
-// is refused when another tenant owns the home scope (ownTenantRow). A
-// narrowed request is a member and does not get here. ok=false means the
-// refusal has been written.
+// scope — or a server-admin. A write of a settings.BeyondHome key at the
+// request's own level is refused when another tenant owns the home scope
+// (ownTenantRow). A narrowed request is a member and does not get here.
+// ok=false means the refusal has been written.
 func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key string) (lv settingsLevel, ok bool) {
 	ar := AuthResultFromContext(r.Context())
 	lv = settingsLevel{write: mutationScope(ar), read: readScopes(ar)}
@@ -81,10 +91,20 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	if err != nil {
 		return refuse(http.StatusBadRequest, "malformed query")
 	}
+	takes := []string{"scope"}
+	if r.Method == http.MethodDelete {
+		takes = append(takes, confirmParam)
+	}
 	for _, name := range slices.Sorted(maps.Keys(query)) {
-		if name != "scope" {
-			return refuse(http.StatusBadRequest, fmt.Sprintf("unknown query parameter %q: this route takes scope only", name))
+		if !slices.Contains(takes, name) {
+			return refuse(http.StatusBadRequest, fmt.Sprintf("unknown query parameter %q: this route takes %s only", name, strings.Join(takes, " and ")))
 		}
+	}
+	if confirm, given := query[confirmParam]; given {
+		if len(confirm) != 1 || confirm[0] != "true" && confirm[0] != "false" {
+			return refuse(http.StatusBadRequest, confirmParam+" must be true or false")
+		}
+		lv.confirmed = confirm[0] == "true"
 	}
 	named, given := query["scope"]
 	if !given {
@@ -112,7 +132,7 @@ func (h *SettingsHandler) level(w http.ResponseWriter, r *http.Request, key stri
 	if !ar.IsTenantAdminOf(tenant) {
 		return refuse(http.StatusForbidden, scopeRefusedText)
 	}
-	return settingsLevel{write: scope, read: []string{store.GlobalScope, scope}, tenant: tenant, owner: tenant}, true
+	return settingsLevel{write: scope, read: []string{store.GlobalScope, scope}, tenant: tenant, owner: tenant, confirmed: lv.confirmed}, true
 }
 
 // hold is the first step of a write at lv in its transaction: the scope is
@@ -146,14 +166,16 @@ func (h *SettingsHandler) stillNamed(w http.ResponseWriter, r *http.Request, lv 
 }
 
 // ownTenantRow is the request's own level lv, unless it may not go on there:
-// it may for any read, for a setting of the scope alone, and for a write of a
-// settings.TenantWide key at _global or at a scope that no other tenant owns.
-// A key homed in a scope of another tenant (only a server-admin mints one)
-// would set or lift what holds for all of that tenant: its write budget, a
-// floor below which its blocks do not leave, its opt-out of the call archive.
-// ok=false means the refusal has been written.
+// it may for any read, for a setting that counts for the requests of the keys
+// homed there alone, and for a write of a settings.BeyondHome key at _global or
+// at a scope that no other tenant owns. A key homed in a scope of another
+// tenant (only a server-admin mints one) would set or lift what holds for all
+// of that tenant: its write budget, a floor below which its blocks do not
+// leave, its opt-out of the call archive; or take its background runs their
+// scopes, and its projects their webhooks. ok=false means the refusal has been
+// written.
 func (h *SettingsHandler) ownTenantRow(w http.ResponseWriter, r *http.Request, key string, lv settingsLevel) (_ settingsLevel, ok bool) {
-	if !settings.TenantWide(key) || r.Method == http.MethodGet || lv.write == store.GlobalScope {
+	if !settings.BeyondHome(key) || r.Method == http.MethodGet || lv.write == store.GlobalScope {
 		return lv, true
 	}
 	owner, _, owned, err := store.TenantOfScope(r.Context(), h.pool, lv.write)

@@ -88,7 +88,7 @@ func TestTenantWideKeysAreTheOnesReadPerTenant(t *testing.T) {
 		"settings/tenant_wide.go": {"TenantSettingRows(key)"}, // the settings API's view of the keys
 		// _global and one scope: that scope's own configuration.
 		"settings/reload.go":              {"LoadSettingOverridesMulti"},
-		"handler/settings.go":             {"LoadSettingOverridesMulti", "LoadSettingOverridesMulti"},
+		"handler/settings.go":             {"LoadSettingOverridesMulti", "LoadSettingOverridesMulti", "LoadSettingOverridesMulti"},
 		"handler/backfill_owner_floor.go": {"SettingScopesWithRow(settings.ScopeFloorKey)"},
 		// Not what holds for a tenant: the references to a _global secret, and
 		// the boot's lists of rows on keys that count no more.

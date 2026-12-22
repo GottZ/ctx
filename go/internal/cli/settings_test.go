@@ -151,6 +151,11 @@ func TestSettingsScopeFlag(t *testing.T) {
 		{[]string{"set", "query.rate_limit_write", "50", "--scope", "a&b=c"}, `PUT /api/settings/query.rate_limit_write?scope=a%26b%3Dc {"value":50}`},
 		{[]string{"unset", "archive.opt_out", "--scope=acme:side"}, "DELETE /api/settings/archive.opt_out?scope=acme%3Aside"},
 		{[]string{"unset", "archive.opt_out", "--scope="}, "DELETE /api/settings/archive.opt_out?scope="},
+		{[]string{"unset", "archive.opt_out"}, "DELETE /api/settings/archive.opt_out"},
+		{[]string{"unset", "pool.llm_audit_min_sensitivity", "--confirm-sensitivity-downgrade"},
+			"DELETE /api/settings/pool.llm_audit_min_sensitivity?confirm_sensitivity_downgrade=true"},
+		{[]string{"unset", "pool.llm_audit_min_sensitivity", "--confirm-sensitivity-downgrade", "--scope", "acme:side"},
+			"DELETE /api/settings/pool.llm_audit_min_sensitivity?confirm_sensitivity_downgrade=true&scope=acme%3Aside"},
 	} {
 		got = ""
 		cmd := settingsCmd(func() (*Client, error) {
