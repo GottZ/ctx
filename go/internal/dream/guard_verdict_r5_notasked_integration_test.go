@@ -4,6 +4,7 @@ package dream
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -384,6 +386,50 @@ func TestGuardVerdictR5_WaitingForAWindowHasNoEnd(t *testing.T) {
 				t.Errorf("N: %+v, want kept, clean", n)
 			}
 		})
+	}
+}
+
+// TestGuardVerdictR5_AWindowWaitCostsNoTryOfTheWholeForm (#674, #745): the
+// wait for a window is none of the tries a long pair gets on the row that
+// shows it whole. N waited longer than those for a window; the row that then
+// comes fails its first call, and N waits for that row as if it were new: not
+// asked cut, which would settle it. The same where the row is parked.
+func TestGuardVerdictR5_AWindowWaitCostsNoTryOfTheWholeForm(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvLongSeed(t, pool, gvLongText(60, "Absatz"), gvLongText(60, "Abschnitt"))
+	small, both := gvLongRouter(gvLongRow{"small", 8192}), gvLongRouter(gvLongRow{"middle", 32768}, gvLongRow{"large", 131072})
+	parked := gvLongRouter(gvLongRow{"middle", 32768}, gvLongRow{"large", 131072})
+	parked.Pool.SeedSnapshotDisabledByForTest(slices.Clone(parked.Pool.Snapshot()), map[string]string{"large-id": "eject"})
+	down := true
+	calls := gvLongSeam(t, func(string) (*llm.ChatResponse, error) {
+		if down {
+			return nil, &httpx.StatusError{Code: http.StatusBadGateway}
+		}
+		return gvLetter("A"), nil
+	})
+	pass := func(r *Router) GuardVerdictStats {
+		t.Helper()
+		gvR2Due(t, pool, gvNew)
+		return gvLongRun(t, pool, r)
+	}
+	for range guardVerdictWholeTries + 1 {
+		if st := pass(small); st.Deferred != 1 || len(*calls) != 0 {
+			t.Fatalf("premise: a wait for a window: %+v, %d calls", st, len(*calls))
+		}
+	}
+	if st := pass(parked); st.Deferred != 1 || len(*calls) != 0 {
+		t.Errorf("the large row parked: %+v, rows asked %v; want N to wait for it", st, gvLongHosts(*calls))
+	}
+	if st := pass(both); st.Deferred != 1 || !slices.Equal(gvLongHosts(*calls), []string{"large"}) {
+		t.Errorf("the large row fails once: %+v, rows asked %v; want N to wait for it", st, gvLongHosts(*calls))
+	}
+	down = false
+	if st := pass(both); st.Archived != 1 {
+		t.Errorf("the large row is back: %+v; want N archived on the whole pair", st)
+	}
+	var left bool
+	if err := pool.QueryRow(context.Background(), `SELECT metadata ?| array['guard_verdict_waits', 'guard_verdict_window_waits'] FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&left); err != nil || left {
+		t.Errorf("the written verdict leaves a count of the waits (%v)", err)
 	}
 }
 

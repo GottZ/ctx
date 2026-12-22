@@ -189,3 +189,20 @@ func TestGuardVerdictWholePairKeepsItsTags(t *testing.T) {
 		}
 	}
 }
+
+// TestGuardVerdictMeasuredFormCountsTheFloor (#745): a row that declares no
+// window counts in the measured form with the operator's floor for such rows,
+// and is left out of a call it does not hold with it; without a floor nothing
+// says it cannot hold the pair, and it is asked.
+func TestGuardVerdictMeasuredFormCountsTheFloor(t *testing.T) {
+	n, c := budgetVerdictBlock("n", budgetKinds["prose"], 1), budgetVerdictBlock("c", budgetKinds["prose"], 1)
+	n.Content, c.Content = budgetText(budgetKinds["prose"], guardVerdictContentCap), budgetText(budgetKinds["prose"], guardVerdictContentCap-1)
+	r := windowRouter(0, 393216)
+	for floor, want := range map[int]int{0: 2, 4096: 1} {
+		r.WindowFallback = floor
+		call, _, err := r.verdictCallOf(n, c, true, false, backends.SensInternal, budgetNonce)
+		if err != nil || len(call.rows) != want || call.rows[len(call.rows)-1].NumCtx != 393216 {
+			t.Errorf("a floor of %d: %d rows (%v), want %d with the declared one", floor, len(call.rows), err, want)
+		}
+	}
+}

@@ -89,8 +89,9 @@ type VerdictBlock struct {
 	// it, so it is not among the builder's inputs the call archive keeps.
 	Kept bool `json:"-"`
 	// Tries is how often a verdict on the block has been put off, counted
-	// attempts and uncounted waits together (DeferVerdict), as the pick orders
-	// by them. Not shown and not archived, like Kept.
+	// attempts and uncounted waits together (DeferVerdict), but for the waits
+	// for a window (AwaitVerdictWindow), which the pick orders by as well. Not
+	// shown and not archived, like Kept.
 	Tries int `json:"-"`
 }
 
@@ -249,7 +250,7 @@ var verdictBlocksSQL = `SELECT b.id::text, b.scope, b.type_name, b.category, b.t
 	       COALESCE(b.metadata->>'source', ''), COALESCE(b.metadata->>'source_kind', ''), COALESCE(b.metadata->>'platform', ''),
 	       COALESCE(b.metadata->>'evidence_date', ''), COALESCE(b.metadata->>'root_session_id', ''),
 	       COALESCE(b.metadata->>'part', ''), COALESCE(b.metadata->>'parts', ''),
-	       b.metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep', ` + store.GuardVerdictAttemptsSQL("b.metadata") + ` + ` + store.GuardVerdictWaitsSQL("b.metadata") + `,
+	       b.metadata->>'guard_resolution' IS NOT DISTINCT FROM 'keep', ` + store.GuardVerdictAttemptsSQL("b.metadata") + ` + greatest(` + store.GuardVerdictWaitsSQL("b.metadata") + ` - ` + store.GuardVerdictWindowWaitsSQL("b.metadata") + `, 0),
 	       COALESCE((SELECT json_agg(l ORDER BY l.at DESC) FROM (
 	           SELECT dl.source_block_id = b.id AS out, dl.relationship AS rel,
 	                  CASE WHEN dl.source_block_id = b.id THEN dl.target_block_id ELSE dl.source_block_id END::text AS other,
@@ -1256,6 +1257,19 @@ const (
 // longer waiting is left alone. reason is stored as it is: one of the
 // VerdictDeferReason codes, anything else is refused.
 func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason, counted bool) error {
+	return deferVerdict(ctx, q, blockID, base, reason, counted, false)
+}
+
+// AwaitVerdictWindow is DeferVerdict for a block one of whose pairs no row's
+// window holds (issue #745): an uncounted wait with the reason no_backend,
+// which guard_verdict_window_waits counts as well. That wait has no end, and
+// the tries after which a long pair is no longer held for the row that shows
+// it whole (VerdictBlock.Tries, #674) are not used up by it.
+func AwaitVerdictWindow(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration) error {
+	return deferVerdict(ctx, q, blockID, base, VerdictDeferNoBackend, false, true)
+}
+
+func deferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason, counted, window bool) error {
 	if !slices.Contains(store.GuardVerdictDeferCodes, string(reason)) {
 		return fmt.Errorf("guard: defer verdict: %q is no reason code", reason)
 	}
@@ -1275,11 +1289,13 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 			'guard_verdict_retry_at', to_char((now() + least($2::interval * power(2, least(greatest(a.n + a.w - 1, 0), $5::int)), $3::interval)) AT TIME ZONE 'UTC',
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
 			'guard_verdict_deferred', $4::text)
-		FROM (SELECT least(greatest(`+store.GuardVerdictAttemptsSQL("metadata")+`, 0), $6::int) + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n,
+			|| CASE WHEN $9::boolean THEN jsonb_build_object('guard_verdict_window_waits', a.ww + 1) ELSE '{}'::jsonb END
+		FROM (SELECT least(greatest(`+store.GuardVerdictWindowWaitsSQL("metadata")+`, 0), $8::int) AS ww,
+		             least(greatest(`+store.GuardVerdictAttemptsSQL("metadata")+`, 0), $6::int) + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n,
 		             least(greatest(`+store.GuardVerdictWaitsSQL("metadata")+`, 0), $8::int) + CASE WHEN $7::boolean THEN 0 ELSE 1 END AS w
 		        FROM context_blocks WHERE id = $1::uuid) a
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
-		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax); err != nil {
+		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax, window); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil
