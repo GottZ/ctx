@@ -170,8 +170,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `config.yaml` under `backups/config/` Hermes can fall back to, the newest good one) nested more than 100 deep or whose
   aliases expand to more than 100 000 values or 4 MiB of text are findings too (a real profile holds a few hundred entries
   and values), and so is what would cost a reader of the document more than its length: a number of more than 64
-  characters (text in quotes is none), more than 64 whole numbers of 2^61 - 1 or more, a list or a mapping as a key, a
-  text with more than 64 `${` that nothing closes; each as
+  characters (text in quotes is none), more than 64 whole numbers of 2^61 - 1 or more, more than 64 texts tagged `!!str`
+  or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${` that nothing closes; each as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). State Hermes keeps for itself directly in the
@@ -722,8 +722,9 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
 
 1. one of its YAML files (`config.yaml`, a manifest under `plugins/`, a skill's frontmatter, a file at the top of its home
    or in `status_phrases/`, `locales/`, `skins/` or `proxy/`, the newest good copy under `backups/config/`) holds a number of
-   more than 64 characters (put it in quotes if it is text), more than 64 whole numbers of 2^61 - 1 or more, a list or a
-   mapping as a key, a text with more than 64 `${` that nothing closes, or aliases that make more than 4 MiB of text;
+   more than 64 characters (put it in quotes if it is text), more than 64 whole numbers of 2^61 - 1 or more, more than 64
+   texts tagged `!!str` (put them in quotes) or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${`
+   that nothing closes, or aliases that make more than 4 MiB of text;
 2. its `.managed`, or an entry directly in its home, in `cache/`, `bot-desktop/`, `runtime/` or `state/`, is a FIFO, a
    device or a link into `/proc`, `/sys` or `/dev`, or a JSON file there holds more than 32 MiB: remove it (Hermes writes
    its caches again).
@@ -1267,7 +1268,7 @@ the plugin").
   loses the plugin ("Before you start").
 - **What only Hermes reads of a member profile's home.** The check looks at every file it has Hermes read, and at Hermes'
   own state by its kind ("The member-profile check"). What Hermes reads elsewhere there (its sessions and logs), a lock
-  another process keeps, what a `.env` grows to when Hermes fills in its references, and what Hermes reads of a served
+  another process keeps, what `${...}` references grow to when Hermes fills them in from the `.env`, and what Hermes reads of a served
   profile while the gateway starts, before it asks any plugin (`SOUL.md` among it), can still keep that profile's turns, or
   the gateway, waiting. It takes someone who can write that home, who can change the plugin's copy there as well; a member
   cannot. Where a gateway does not come up, `hermes ctx-discord-policy check-profile <profile>` names what the check would

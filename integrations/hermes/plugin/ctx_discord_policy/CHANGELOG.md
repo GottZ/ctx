@@ -21,10 +21,11 @@ and main (HERMES_MAIN_SHA).
   finding, whatever its name, and so is a JSON file there of more than 32 MiB. The plugin opens none of them. What Hermes
   reads elsewhere is not looked at (README, "What does not work").
 - **What of a YAML document costs its readers more than its length is a finding.** Hermes' loader, its reading of `${...}`
-  references and the check itself took time that grew with the square of some documents. Now they take time in proportion
-  to the length of every document the look passes. Named are a number of more than 64 characters (YAML 1.1 also reads
-  `1:20:30` as one), more than 64 whole numbers of 2^61 - 1 or more in one document, a list or a mapping as a key, a text
-  with more than 64 `${` that nothing closes, and more than 4 MiB of text once the aliases are written out. Measured over
+  references, its writer and the check itself took time that grew with the square of some documents. Now they take time in
+  proportion to the length of every document the look passes. Named are a number of more than 64 characters (YAML 1.1 also
+  reads `1:20:30` as one), more than 64 whole numbers of 2^61 - 1 or more in one document, more than 64 texts tagged
+  `!!str` or numbers `.nan`, a list or a mapping as a key, a text with more than 64 `${` that nothing closes, and more than
+  4 MiB of text once the aliases are written out. Measured over
   about SEARCHED forms of scalars, keys and documents, each at two lengths; 4.2.8 passed all of these. Text in quotes is no
   number, and a Discord id is far below 2^61. The bot's own `config.yaml` is read as before.
 - A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.

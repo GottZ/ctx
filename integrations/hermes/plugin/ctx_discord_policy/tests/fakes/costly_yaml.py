@@ -43,10 +43,15 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
         "KEY_NOT_ONE_VALUE"),
     "a list as a key by an alias": (lambda n: "note:\n  list: &l [1, 2]\n  keys:\n    *l : a\n" + "#" * n + "\n",
                                     "KEY_NOT_ONE_VALUE"),
+    "tagged texts": (lambda n: "note: [" + "!!str a, " * (n // 9) + "a]\n", "ODD_VALUES"),
+    "numbers that are none": (lambda n: "note:\n" + "  - .nan\n" * (n // 9), "ODD_VALUES"),
+    "numbers that are none, by a tag": (lambda n: "note: [" + "!!float .NaN, " * (n // 14) + "1]\n", "ODD_VALUES"),
     "open references": (lambda n: "note: '" + "${" * (n // 2) + "'\n", "OPEN_REFS"),
     "open references with names": (lambda n: "note: 'x ${A} " + "${A " * (n // 4) + "'\n", "OPEN_REFS"),
     "open references as a key": (lambda n: "note:\n  ? '" + "${" * (n // 2) + "'\n  : a\n", "OPEN_REFS"),
     "a text an alias repeats": (lambda n: "text: &t '" + "x" * (n // 2) + "'\nnote: [" + ", ".join(
+        ["*t"] * max(n // 8, 10_000_000 // n)) + "]\n", "TOO_MUCH_TEXT"),
+    "a block with a long text an alias repeats": (lambda n: "text: &t {k: ['" + "x" * (n // 2) + "']}\nnote: [" + ", ".join(
         ["*t"] * max(n // 8, 10_000_000 // n)) + "]\n", "TOO_MUCH_TEXT"),
 }
 
@@ -55,6 +60,7 @@ ORDINARY = {
     "Discord ids as numbers": "note:\n" + "".join(f"  {1_490_000_000_000_000_000 + i}: a\n" for i in range(500)),
     "a number at the bound": "note: 0." + "1" * 62 + "\n",
     "large numbers at the bound": "note:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 65)),
+    "a few tagged texts": "note: [" + "!!str 1, " * 40 + ".nan, " * 24 + "'.nan', '!!str a', nan, .inf]\n",
     "text of digits and colons": "note: '1" + ":00" * 5_000 + "'\nmore: !!str 1" + ":00" * 5_000 + "\n",
     "a long text of digits in quotes": 'note: "' + "9" * 20_000 + '"\n',
     "a digest": "note: 0" + "a1b2c3d4e5f60718" * 8 + "\nmore: sk-" + "0123456789abcdef" * 8 + "\n",
@@ -62,5 +68,8 @@ ORDINARY = {
     "references": "note: '" + "${A} " * 5_000 + "'\nmore: '" + "${" * 64 + "'\nlast: '" + "$ { $x $$ " * 1_000 + "'\n",
     "a text an alias repeats a few times": "text: &t '" + "x" * 20_000 + "'\nnote: [" + ", ".join(["*t"] * 50) + "]\n",
     "aliases of blocks": "a: &a {x: 1, y: [1, 2]}\nb: *a\nc: {<<: *a, z: 3}\nd: {? k : v}\n",
+    "documents that are each within the bounds": "".join(
+        "---\nnote: [" + "!!str a, " * 40 + "a]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 41))
+        for _document in range(3)),
     "a list that holds pairs": "note: [a: 1, b: [c, d], {e: [f]}]\n",
 }

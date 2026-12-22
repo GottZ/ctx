@@ -875,6 +875,8 @@ HOME_NUMBER = 64           # characters of one number: a base-60 number (YAML 1.
                            # number cost the square of their length (524 313 bytes: 8.5 s a load)
 HOME_BIG_NUMBERS = 64      # whole numbers from 2**61 - 1 on in one document: Python hashes a number to its value modulo that,
                            # so as keys they can all share one hash, and a mapping of them costs the square of their count
+HOME_ODD_VALUES = 64       # values of one document that are not equal to themselves once Hermes' writer has read them (a
+                           # text tagged ``!!str``, ``.nan``): it takes each for changed and goes through its whole list
 HOME_OPEN_REFS = 64        # ``${`` of one text after its last ``}``: Hermes' reference pattern (``\${([^}]+)}``) tries each to
                            # the end of the text
 HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts with its aliases written out: each place an alias stands
@@ -896,6 +898,7 @@ VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that
 TWO_WAYS = "read two ways"                      # a YAML file that starts with more than one byte order mark
 LONG_NUMBER = "a number too long"               # a YAML number of more than HOME_NUMBER characters
 BIG_NUMBERS = "too many large numbers"          # a YAML document, more than HOME_BIG_NUMBERS numbers of 2**61 - 1 or more
+ODD_VALUES = "too many tagged texts"            # a YAML document, more than HOME_ODD_VALUES ``!!str`` texts and ``.nan``
 KEY_NOT_ONE_VALUE = "a list or mapping as a key"    # a YAML mapping one of whose keys is a collection
 OPEN_REFS = "too many open references"          # a YAML text with more than HOME_OPEN_REFS ``${`` that nothing closes
 TOO_MUCH_TEXT = "too much text"                 # a YAML document, more than HOME_TEXT characters with its aliases expanded
@@ -909,6 +912,7 @@ def bound_text(what: str) -> str:
             TWO_WAYS: "more than one byte order mark at its start, so Hermes' readers read it two ways",
             LONG_NUMBER: f"a number of more than {HOME_NUMBER} characters",
             BIG_NUMBERS: f"more than {HOME_BIG_NUMBERS} whole numbers of 2**61 - 1 or more",
+            ODD_VALUES: f"more than {HOME_ODD_VALUES} texts tagged !!str or numbers .nan",
             KEY_NOT_ONE_VALUE: "a list or a mapping as the key of a mapping",
             OPEN_REFS: f"a text with more than {HOME_OPEN_REFS} '${{' that no '}}' closes",
             TOO_MUCH_TEXT: f"more than {HOME_TEXT} characters of text with its YAML aliases expanded"}.get(what, what)
@@ -1474,7 +1478,8 @@ def _yaml_shape(text: str) -> Optional[str]:
     counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
     anchor), :data:`TOO_MUCH_TEXT` when its texts are longer than :data:`HOME_TEXT` counted that way, and what costs the
     document's readers more than time in proportion to its length: :data:`LONG_NUMBER`, :data:`BIG_NUMBERS`,
-    :data:`KEY_NOT_ONE_VALUE`, :data:`OPEN_REFS` (:data:`HOME_NUMBER` and those after it); as either parser Hermes' loader
+    :data:`ODD_VALUES`, :data:`KEY_NOT_ONE_VALUE`, :data:`OPEN_REFS` (:data:`HOME_NUMBER` and those after it); as either
+    parser Hermes' loader
     loads with reads it (:func:`_yaml_parsers`); else None, also for text
     neither parser reads (Hermes' load fails on it too, and other findings name that). Counted from each parser's events,
     in one pass: the size of an anchored node is known when it ends. A parser that stops at an error has its events up
@@ -1506,7 +1511,7 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
     anchors: dict[Any, tuple[int, int, bool]] = {}      # (values, characters, whether a collection) of each anchored node
     stack: list[_Open] = []
     document = _Open(None, False)                       # the node of the document itself, as one item of a list
-    big = 0
+    counted = {BIG_NUMBERS: 0, ODD_VALUES: 0}
     for event in events:
         kind = type(event).__name__
         above = stack[-1] if stack else document
@@ -1523,9 +1528,10 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
             above = stack[-1] if stack else document
         elif kind == "ScalarEvent":
             what = _costly(event)
-            if what == BIG_NUMBERS:
-                big += 1
-                what = BIG_NUMBERS if big > HOME_BIG_NUMBERS else None
+            if what in counted:                      # a few cost nothing
+                counted[what] += 1
+                if counted[what] <= (HOME_BIG_NUMBERS if what == BIG_NUMBERS else HOME_ODD_VALUES):
+                    what = None
             if what is not None:
                 return what
             size, length, collection, anchor = 1, len(event.value), False, getattr(event, "anchor", None)
@@ -1539,7 +1545,7 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
             anchor = None
         else:
             if kind == "DocumentEndEvent":
-                document, big = _Open(None, False), 0
+                document, counted = _Open(None, False), dict.fromkeys(counted, 0)
             continue
         if anchor is not None:
             anchors[anchor] = (size, length, collection)
@@ -1571,20 +1577,25 @@ class _Open:
 _NUMBER = re.compile(r"[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?::[0-9_]+)*(?:\.[0-9_.]*)?(?:[eE][-+]?[0-9]+)?"
                      r"|\.[0-9_.]+(?:[eE][-+]?[0-9]+)?)")
 _NUMBER_TAGS = frozenset({"tag:yaml.org,2002:int", "tag:yaml.org,2002:float"})
+_TEXT_TAG = "tag:yaml.org,2002:str"
+_NOT_A_NUMBER = re.compile(r"[-+]?\.(?:nan|NaN|NAN)")
 _SAME_HASH = (1 << 61) - 1      # ``sys.hash_info.modulus`` of a 64-bit build
 
 
 def _costly(event: Any) -> Optional[str]:
-    """What makes the scalar of ``event`` cost its readers more than its length: :data:`LONG_NUMBER`, :data:`OPEN_REFS`, or
-    :data:`BIG_NUMBERS` for a whole number that can share its hash with others (the caller counts those). A number is one
-    by its tag (``!!int "1:20"``, whatever its style) or, written plain without a tag, by its form."""
+    """What makes the scalar of ``event`` cost its readers more than its length: :data:`LONG_NUMBER`, :data:`OPEN_REFS`, or,
+    where there are many of them (the caller counts), :data:`BIG_NUMBERS` for a whole number that can share its hash with
+    others and :data:`ODD_VALUES`. A number is one by its tag (``!!int "1:20"``, whatever its style) or, written plain
+    without a tag, by its form."""
     value = event.value
     if "$" in value and value.count("${", value.rfind("}") + 1) > HOME_OPEN_REFS:
         return OPEN_REFS
-    if len(value) < 16:
-        return None                       # shorter than any number looked for here
     tag = getattr(event, "tag", None)
     tag = None if tag is None else str(tag)
+    if tag == _TEXT_TAG or (tag in _NUMBER_TAGS or tag is None and event.implicit[0]) and _NOT_A_NUMBER.fullmatch(value):
+        return ODD_VALUES
+    if len(value) < 16:
+        return None                       # shorter than any number looked for here
     if tag not in _NUMBER_TAGS and not (tag is None and event.implicit[0] and _NUMBER.fullmatch(value)):
         return None
     if len(value) > HOME_NUMBER:

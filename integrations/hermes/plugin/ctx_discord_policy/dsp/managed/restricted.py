@@ -540,6 +540,8 @@ _COSTLY_TEXT = {
                              "put it in quotes if it is text, else write it shorter"),
     hermes_api.BIG_NUMBERS: (f"more than {hermes_api.HOME_BIG_NUMBERS} whole numbers of {hermes_api._SAME_HASH} or more",
                              "put them in quotes if they are ids, else take them out"),
+    hermes_api.ODD_VALUES: (f"more than {hermes_api.HOME_ODD_VALUES} texts tagged !!str or numbers .nan",
+                            "put the texts in quotes in place of the tag, and take the numbers out"),
     hermes_api.KEY_NOT_ONE_VALUE: ("a mapping with a list or a mapping as a key", "write each key as one text"),
     hermes_api.OPEN_REFS: (f"a text with more than {hermes_api.HOME_OPEN_REFS} '${{' that no '}}' closes",
                            "close them, or write the text without them"),

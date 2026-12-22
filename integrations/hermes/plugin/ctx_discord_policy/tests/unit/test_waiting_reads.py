@@ -80,7 +80,11 @@ def test_json_hermes_could_not_hold_is_named_and_other_large_files_are_not(world
         (home / name).parent.mkdir(exist_ok=True)
         with open(home / name, "wb") as out:                                    # sparse: no disk
             out.truncate(hermes_api.HOME_READ_BYTES + 1)
+    (home / "cache" / "linked.bin").symlink_to(home / "state.db")
     assert hermes_api.home_unreadable(home) == [(home / "cache" / "routes.json", hermes_api.TOO_MUCH)]
+    with open(home / ".managed", "wb") as out:                                  # read whole while the check runs
+        out.truncate(hermes_api.SMALL_FILE_LIMIT + 1)
+    assert hermes_api.home_unreadable(home) == [(home / ".managed", hermes_api.TOO_LARGE)]
 
 
 @pytest.mark.parametrize("name", ["config.yaml", ".managed"])

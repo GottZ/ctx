@@ -131,7 +131,10 @@ def test_a_record_of_a_file_that_was_not_there_claims_nothing_when_its_write_fai
     assert before == "missing" and apply_mod._as_it_was(world.home("fresh"), before)
     world.write("fresh", {"model": {"default": "m"}})
     assert not apply_mod._as_it_was(world.home("fresh"), before)
-    assert not apply_mod._as_it_was(world.home("fresh"), None)          # it could not be read before: not known
+    (world.home("fresh") / "config.yaml").unlink()
+    (world.home("fresh") / "config.yaml").mkdir()
+    before = apply_mod._signature(world.home("fresh"))
+    assert before is None and not apply_mod._as_it_was(world.home("fresh"), before)     # not read, before nor after
 
 
 @pytest.mark.parametrize("writes", [True, False], ids=["after it replaced the file", "before"])
