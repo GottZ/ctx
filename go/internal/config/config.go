@@ -25,7 +25,6 @@ package config
 
 import (
 	"fmt"
-	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -1661,17 +1660,6 @@ func StricterWriteLimit(a, b int) int {
 		return b
 	}
 	return a
-}
-
-// WithWriteLimit is c with query.rate_limit_write at limit from source, for
-// a reader that shows the key beside the others (the settings API). A copy: c
-// is a published generation, which its readers share.
-func (c *Config) WithWriteLimit(limit int, source string) *Config {
-	next := *c
-	next.Query.RateLimitWrite = limit
-	next.sources = maps.Clone(c.sources)
-	next.sources["query.rate_limit_write"] = source
-	return &next
 }
 
 // TenantConfig holds the per-tenant POLICY switches. Two shapes live here and

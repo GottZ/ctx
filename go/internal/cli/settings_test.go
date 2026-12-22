@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -126,5 +128,62 @@ func TestInstructionsTextAndCell(t *testing.T) {
 	offOwn.Instructions = &instructionsRow{State: "off", Custom: true, Current: v2, History: []shippedRow{v1, v2}}
 	if got := instructionsCell(offOwn); got != "(off, sends nothing; own text, 8 characters)" {
 		t.Errorf("cell of a custom text while off = %q", got)
+	}
+}
+
+// --scope names the row at another scope of the tenant on get, set and unset
+// (#597). It goes out as one query value; an empty one goes out too, so the
+// server refuses it instead of the command acting on the caller's own row.
+func TestSettingsScopeFlag(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got = strings.TrimSpace(r.Method + " " + r.RequestURI + " " + string(body))
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"get", "query.rate_limit_write"}, "GET /api/settings/query.rate_limit_write"},
+		{[]string{"get", "query.rate_limit_write", "--scope", "acme:side"}, "GET /api/settings/query.rate_limit_write?scope=acme%3Aside"},
+		{[]string{"set", "query.rate_limit_write", "50", "--scope", "a&b=c"}, `PUT /api/settings/query.rate_limit_write?scope=a%26b%3Dc {"value":50}`},
+		{[]string{"unset", "archive.opt_out", "--scope=acme:side"}, "DELETE /api/settings/archive.opt_out?scope=acme%3Aside"},
+		{[]string{"unset", "archive.opt_out", "--scope="}, "DELETE /api/settings/archive.opt_out?scope="},
+	} {
+		got = ""
+		cmd := settingsCmd(func() (*Client, error) {
+			return &Client{BaseURL: srv.URL, Key: "k", HTTPClient: srv.Client()}, nil
+		})
+		cmd.SetArgs(tc.args)
+		if err := cmd.Execute(); err != nil || got != tc.want {
+			t.Errorf("%q sent %q (%v), want %q", tc.args, got, err, tc.want)
+		}
+	}
+}
+
+// The table view of `settings get` lists the tenant's rows, the one in effect
+// marked, a floor as JSON, and names the scope of a row that does not take
+// effect.
+func TestTenantRowLines(t *testing.T) {
+	var s settingRow
+	if err := json.Unmarshal([]byte(`{"key":"pool.scope_sensitivity_floor","tenant_rows":[
+		{"scope":"acme:main","value":{},"in_effect":false},
+		{"scope":"acme:side","value":{"acme:main":"credentials"},"in_effect":true}],
+		"refused":{"scopes":["acme:x"],"settings_unread":false}}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"  tenant rows (the strictest holds for the whole tenant; --scope addresses one):",
+		"    acme:main = {}",
+		`    acme:side = {"acme:main":"credentials"}  (in effect)`,
+		"  refused:    the row at acme:x does not take effect; value and source are not what the settings hold",
+	}
+	if got := tenantRowLines(s); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if got := tenantRowLines(settingRow{Key: "rerank.enabled"}); got != nil {
+		t.Errorf("a setting of the scope alone: %q", got)
 	}
 }

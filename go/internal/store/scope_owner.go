@@ -220,8 +220,9 @@ func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, sco
 // exclusively, so they wait for this write, and one after them writes
 // nothing (issue #555). The scope's ownership row is share-locked, so a move of
 // the scope to another tenant (an UPDATE in SQL) waits for this write, and a
-// write after it writes nothing. ErrTenantOffboarding when the delete has
-// begun or the tenant does not own scope any more.
+// write after it writes nothing. ErrTenantOffboarding when the tenant's delete
+// has begun or is through, ErrScopeLeftTenant when the tenant stays and does
+// not own scope any more.
 func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) error {
 	if err := holdRequestKey(ctx, tx); err != nil {
 		return err
@@ -236,13 +237,25 @@ func HoldScopeTenant(ctx context.Context, tx pgx.Tx, tenantID, scope string) err
 		    FOR SHARE OF ts`,
 		scope, tenantID, tenantStatusOffboarding).Scan(&open)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrTenantOffboarding
+		// Which of the two it was is the tenant's own row, read after the wait.
+		err = tx.QueryRow(ctx, `SELECT status <> $2 FROM context_tenants WHERE id = $1::uuid`,
+			tenantID, tenantStatusOffboarding).Scan(&open)
+		switch {
+		case err == nil && open:
+			return ErrScopeLeftTenant
+		case err == nil || errors.Is(err, pgx.ErrNoRows):
+			return ErrTenantOffboarding
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("store: scope tenant gate: %w", err)
 	}
 	return nil
 }
+
+// ErrScopeLeftTenant: the scope a write was for stopped belonging to its
+// tenant while the write waited (HoldScopeTenant). Nothing was written.
+var ErrScopeLeftTenant = errors.New("store: the scope no longer belongs to the tenant; nothing was written")
 
 // SettingScopesWithRow reports which of scopes hold a context_settings row
 // of their own on key (unique index on key, scope). An empty scopes list

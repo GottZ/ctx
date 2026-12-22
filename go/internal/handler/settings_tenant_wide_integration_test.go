@@ -1,0 +1,415 @@
+//go:build integration
+
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/settings"
+	"github.com/GottZ/ctx/internal/store"
+)
+
+// The settings of which a row at any scope of a tenant holds for the whole
+// tenant, beside the write budget (settings_scope_integration_test.go): the
+// two sensitivity floors and archive.opt_out (follow-ups of issue #597). Every
+// key is minted through /api/manage and every request goes through the Auth
+// middleware.
+//
+//	go test -tags=integration ./internal/handler/ -run TestTenantWide -count=1 -v
+
+// twCase is one such setting: what an admin of a side scope sets, what the
+// owner sets beside it, and what the code that applies it reads.
+type twCase struct {
+	name, key    string
+	strict, lax  any    // as a PUT takes them
+	strictV, lxV string // the same in an answer
+	none         string // the value without a row
+	// holds is what the setting's readers apply to the tenant's first scope.
+	holds func() string
+}
+
+// twCases are the settings, with values for the tenant tn.
+func twCases(t *testing.T, base *tenantAPI, tn ssTenant) []twCase {
+	t.Helper()
+	ctx := context.Background()
+	return []twCase{{
+		name: "scope_floor", key: settings.ScopeFloorKey,
+		strict: `{"` + tn.home + `":"credentials"}`, lax: `{"` + tn.home + `":"internal"}`,
+		strictV: `{"` + tn.home + `":"credentials"}`, lxV: `{"` + tn.home + `":"internal"}`, none: `{}`,
+		holds: func() string {
+			f, err := settings.OwnerFloor(ctx, base.pool, base.cfg, nil, []string{tn.home})
+			if err != nil {
+				return "error"
+			}
+			b, _ := json.Marshal(f)
+			return string(b)
+		},
+	}, {
+		name: "audit_min", key: settings.AuditMinKey,
+		strict: "credentials", lax: "internal", strictV: `"credentials"`, lxV: `"internal"`, none: `"internal"`,
+		holds: func() string {
+			l, err := settings.OwnerAuditMin(ctx, base.pool, base.cfg, backends.SensPublic, tn.home)
+			if err != nil {
+				return "error"
+			}
+			return `"` + string(l) + `"`
+		},
+	}, {
+		name: "archive_opt_out", key: settings.OptOutKey,
+		strict: true, lax: false, strictV: `true`, lxV: `false`, none: `false`,
+		// The statement of the archive's writer (callarchive/record, optedOutSQL).
+		holds: func() string {
+			var out bool
+			if err := base.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_settings s
+				WHERE s.key = 'archive.opt_out' AND s.value = 'true'::jsonb
+				  AND (s.scope = '_global' OR s.scope IN (SELECT ts.scope FROM context_tenant_scopes ts WHERE ts.tenant_id = ANY($1::uuid[]))))`,
+				[]string{tn.id}).Scan(&out); err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Sprint(out)
+		},
+	}}
+}
+
+// twAnswer is what the tests read of a settings answer: GET's setting, or the
+// top level of a PUT or a DELETE.
+type twAnswer struct {
+	Setting twView `json:"setting"`
+	Audit   []struct {
+		Action     string  `json:"action"`
+		ActorLabel *string `json:"actor_label"`
+	} `json:"audit"`
+	Value    json.RawMessage `json:"value"`
+	Source   string          `json:"source"`
+	Warnings []string        `json:"warnings"`
+}
+
+type twView struct {
+	Key        string          `json:"key"`
+	Value      json.RawMessage `json:"value"`
+	Source     string          `json:"source"`
+	TenantRows json.RawMessage `json:"tenant_rows"`
+	Refused    *osRefused      `json:"refused"`
+}
+
+// setting sends a request on key that has to succeed.
+func (a *ssAPI) setting(caller, method, key, query string, value any) twAnswer {
+	a.t.Helper()
+	code, body := a.do(caller, method, "/api/settings/"+key+query, map[string]any{"value": value})
+	var resp twAnswer
+	if err := json.Unmarshal([]byte(body), &resp); err != nil || code != http.StatusOK {
+		a.t.Fatalf("%s %s%s: %d %s", method, key, query, code, body)
+	}
+	return resp
+}
+
+// listed is the view of key in GET /api/settings.
+func (a *ssAPI) listed(caller, key string) twView {
+	a.t.Helper()
+	_, body := a.do(caller, http.MethodGet, "/api/settings", nil)
+	var resp struct {
+		Settings []twView `json:"settings"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		a.t.Fatalf("GET /api/settings: %v %s", err, body)
+	}
+	i := slices.IndexFunc(resp.Settings, func(v twView) bool { return v.Key == key })
+	if i < 0 {
+		a.t.Fatalf("GET /api/settings does not list %s", key)
+	}
+	return resp.Settings[i]
+}
+
+// crossKey mints a key of tenant other with role homed at home, a scope of
+// another tenant (only a server-admin does).
+func (a *ssAPI) crossKey(base *tenantAPI, other ssTenant, home, role string) string {
+	a.t.Helper()
+	made := a.manage(ssOperatorKey, "api-key-create", map[string]any{"label": "tw-cross-" + role, "home_scope": home})
+	if _, err := base.pool.Exec(context.Background(), `UPDATE context_api_keys SET tenant_id = $2::uuid, tenant_role = $3 WHERE id = $1::uuid`,
+		made["id"], other.id, role); err != nil {
+		a.t.Fatal(err)
+	}
+	return made["api_key"].(string)
+}
+
+// TestTenantWideRowOfAKeyHomedInAnotherTenantsScope: a key of one tenant
+// homed in a scope of another one neither sets nor removes the row there,
+// which holds for that whole tenant (the rule of the write budget since #794).
+// Its other settings at that scope stay its own.
+func TestTenantWideRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn, other := a.tenant("ssa"), a.tenant("ssb")
+	const home = "ssa:memb"
+	keys := map[string]string{"owner": a.crossKey(base, other, home, "owner"), "admin": a.crossKey(base, other, home, "admin")}
+	a.manage(tn.owner, "api-key-update", map[string]any{"id": a.keyIDOf(tn.member), "tenant_role": "admin"})
+	homed := tn.member // now an admin of the scope's tenant with the same home scope
+	for _, c := range twCases(t, base, tn) {
+		t.Run(c.name, func(t *testing.T) {
+			a := &ssAPI{t: t, router: a.router}
+			before := c.holds()
+			refused := func(role, method, query, row string) {
+				t.Helper()
+				code, body := a.do(keys[role], method, "/api/settings/"+c.key+query, map[string]any{"value": c.strict, "confirm_sensitivity_downgrade": true})
+				if code != http.StatusForbidden || !strings.Contains(body, "belongs to another tenant") || strings.Contains(body, "ssa:") {
+					t.Errorf("%s%s by a key of another tenant with the role %s: %d %s, want 403 without a scope", method, query, role, code, body)
+				}
+				if v, _ := scopeRowValue(t, base.pool, c.key, home); v != row {
+					t.Errorf("%s%s by a key of another tenant with the role %s: the row at %s is %q, want %q", method, query, role, home, v, row)
+				}
+			}
+			for role := range keys {
+				refused(role, http.MethodPut, "", "")
+				refused(role, http.MethodPut, "?scope="+home, "")
+			}
+			if now := c.holds(); now != before {
+				t.Errorf("the refused writes changed what holds for the tenant from %s to %s", before, now)
+			}
+
+			// The row the tenant itself keeps there stays.
+			a.setting(homed, http.MethodPut, c.key, "", c.strict)
+			row, _ := scopeRowValue(t, base.pool, c.key, home)
+			for role := range keys {
+				refused(role, http.MethodDelete, "", row)
+				refused(role, http.MethodDelete, "?scope="+home, row)
+			}
+			if now := c.holds(); now != c.strictV {
+				t.Errorf("after the refused deletes %s holds, want %s", now, c.strictV)
+			}
+			// It reads its level as before, and no other row of that tenant.
+			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
+			if got := a.setting(keys["owner"], http.MethodGet, c.key, "", nil); strings.Contains(string(got.Setting.TenantRows), tn.side) {
+				t.Errorf("a key of another tenant reads the rows %s", got.Setting.TenantRows)
+			}
+		})
+	}
+	if code, body := a.do(keys["owner"], http.MethodPut, "/api/settings/rerank.blend_weight", map[string]any{"value": 0.6}); code != http.StatusOK {
+		t.Errorf("a setting of the scope alone: %d %s, want 200", code, body)
+	}
+}
+
+// TestTenantWideRowIsNamedAndLifted: a row an admin of a side scope sets holds
+// for the owner's scope. The owner sees the value in effect and the row that
+// sets it, its own PUT below it says so, and it removes the row with
+// ?scope=<its scope>, as a server-admin does; nobody else does.
+func TestTenantWideRowIsNamedAndLifted(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn, other := a.tenant("ssa"), a.tenant("ssb")
+	at := "?scope=" + tn.side
+	for _, c := range twCases(t, base, tn) {
+		t.Run(c.name, func(t *testing.T) {
+			a := &ssAPI{t: t, router: a.router}
+			shows := func(who, key, query, value, source, rows string) {
+				t.Helper()
+				got := a.setting(key, http.MethodGet, c.key, query, nil).Setting
+				if string(got.Value) != value || got.Source != source || string(got.TenantRows) != rows {
+					t.Errorf("GET%s by %s: %s from %s, rows %s; want %s from %s, rows %s", query, who, got.Value, got.Source, got.TenantRows, value, source, rows)
+				}
+				if query != "" {
+					return
+				}
+				if l := a.listed(key, c.key); string(l.Value) != value || l.Source != source || string(l.TenantRows) != rows {
+					t.Errorf("the list of %s: %s from %s, rows %s; want %s from %s, rows %s", who, l.Value, l.Source, l.TenantRows, value, source, rows)
+				}
+			}
+			holds := func(when, want string) {
+				t.Helper()
+				if got := c.holds(); got != want {
+					t.Errorf("%s: %s holds, want %s", when, got, want)
+				}
+			}
+			shows("the owner, no row", tn.owner, "", c.none, "default", "")
+
+			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
+			holds("the admin of a side scope set the strict value", c.strictV)
+			side := fmt.Sprintf(`{"scope":"%s","value":%s,"in_effect":true}`, tn.side, c.strictV)
+			shows("the owner", tn.owner, "", c.strictV, "tenant", "["+side+"]")
+
+			put := a.setting(tn.owner, http.MethodPut, c.key, "", c.lax)
+			said := strings.Join(put.Warnings, "\n")
+			if string(put.Value) != c.strictV || len(put.Warnings) != 1 || !strings.Contains(said, tn.side) || !strings.Contains(said, strings.Trim(c.strictV, `"`)) && !strings.Contains(said, "credentials") ||
+				!strings.Contains(said, "DELETE /api/settings/"+c.key+"?scope=") {
+				t.Errorf("the owner's PUT of %v answers %s and warns %q, want the strict value and the row at %s", c.lax, put.Value, put.Warnings, tn.side)
+			}
+			holds("the owner set the lax value beside it", c.strictV)
+			both := fmt.Sprintf(`[{"scope":"%s","value":%s,"in_effect":false},%s]`, tn.home, c.lxV, side)
+			shows("the owner, two rows", tn.owner, "", c.strictV, "tenant", both)
+			shows("the admin, two rows", tn.admin, "", c.strictV, "tenant", both)
+			shows("the server-admin", ssOperatorKey, "?scope="+tn.home, c.strictV, "tenant", both)
+			shows("the server-admin at its own level", ssOperatorKey, "", c.none, "default", "")
+			shows("the owner of another tenant", other.owner, "", c.none, "default", "")
+
+			// Named by nobody but the owner and a server-admin.
+			for _, r := range []struct{ who, key, scope string }{
+				{"the admin", tn.admin, tn.home}, {"the admin", tn.admin, other.home}, {"another tenant's owner", other.owner, tn.side},
+				{"another tenant's owner", other.owner, "ss-none"}, {"the owner", tn.owner, other.side}, {"the owner", tn.owner, "_global"},
+			} {
+				for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+					if code, body := a.do(r.key, method, "/api/settings/"+c.key+"?scope="+r.scope, map[string]any{"value": c.lax}); code != http.StatusForbidden || !strings.Contains(body, scopeRefusedText) {
+						t.Errorf("%s, %s at %s: %d %s, want the one 403", r.who, method, r.scope, code, body)
+					}
+				}
+			}
+			if code, _ := a.do(tn.member, http.MethodDelete, "/api/settings/"+c.key+at, nil); code != http.StatusForbidden {
+				t.Errorf("a member removes the row at %s: %d, want 403", tn.side, code)
+			}
+			holds("after the refused requests", c.strictV)
+
+			// Lifted by the owner, then by a server-admin.
+			hist := a.setting(tn.owner, http.MethodGet, c.key, at, nil).Audit
+			if len(hist) != 1 || hist[0].Action != "set" || hist[0].ActorLabel == nil || *hist[0].ActorLabel != "ssa-side" {
+				t.Errorf("the history at %s: %+v, want the admin's set", tn.side, hist)
+			}
+			if del := a.setting(tn.owner, http.MethodDelete, c.key, at, nil); string(del.Value) != c.lxV {
+				t.Errorf("the owner's DELETE at %s answers %s, want %s", tn.side, del.Value, c.lxV)
+			}
+			holds("the owner removed the row", c.lxV)
+			shows("the owner, its own row", tn.owner, "", c.lxV, "tenant", fmt.Sprintf(`[{"scope":"%s","value":%s,"in_effect":true}]`, tn.home, c.lxV))
+			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
+			a.setting(ssOperatorKey, http.MethodDelete, c.key, at, nil)
+			holds("the server-admin removed the row", c.lxV)
+		})
+	}
+	if code, body := a.do(tn.owner, http.MethodGet, "/api/settings/pool.default_block_sensitivity"+at, nil); code != http.StatusUnprocessableEntity {
+		t.Errorf("?scope= on a setting of the scope alone: %d %s, want 422", code, body)
+	}
+}
+
+// TestTenantWideRowThatCannotBeRead: a floor row at a side scope whose value
+// the binary cannot read stops every send of the tenant on that floor
+// (issue #758). The owner's view names the scope, its PUT says that nothing is
+// sent, and it removes the row.
+func TestTenantWideRowThatCannotBeRead(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn, other := a.tenant("ssa"), a.tenant("ssb")
+	for _, c := range twCases(t, base, tn)[:2] {
+		t.Run(c.name, func(t *testing.T) {
+			a := &ssAPI{t: t, router: a.router}
+			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
+			if _, err := base.pool.Exec(context.Background(), `UPDATE context_settings SET value = '"bogus"' WHERE key = $1 AND scope = $2`, c.key, tn.side); err != nil {
+				t.Fatal(err)
+			}
+			if err := settings.Reload(context.Background(), base.pool, base.cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.holds(); got != "error" {
+				t.Fatalf("premise: %s holds beside a row that cannot be read", got)
+			}
+			for _, v := range []twView{a.setting(tn.owner, http.MethodGet, c.key, "", nil).Setting, a.listed(tn.owner, c.key)} {
+				if v.Refused == nil || !slices.Equal(v.Refused.Scopes, []string{tn.side}) || v.TenantRows != nil {
+					t.Errorf("the owner's view: refused %+v, rows %s; want the row at %s refused and none listed", v.Refused, v.TenantRows, tn.side)
+				}
+			}
+			if v := a.setting(other.owner, http.MethodGet, c.key, "", nil).Setting; v.Refused != nil {
+				t.Errorf("another tenant's owner sees refused %+v", v.Refused)
+			}
+			if put := a.setting(tn.owner, http.MethodPut, c.key, "", c.lax); len(put.Warnings) != 1 ||
+				!strings.Contains(put.Warnings[0], "the row at "+tn.side+" does not take effect") || !strings.Contains(put.Warnings[0], "nothing is sent on it") {
+				t.Errorf("the owner's PUT beside it warns %q", put.Warnings)
+			}
+			a.setting(tn.owner, http.MethodDelete, c.key, "?scope="+tn.side, nil)
+			if v := a.setting(tn.owner, http.MethodGet, c.key, "", nil).Setting; v.Refused != nil || string(v.Value) != c.lxV {
+				t.Errorf("after the DELETE: %s, refused %+v; want %s", v.Value, v.Refused, c.lxV)
+			}
+			if got := c.holds(); got != c.lxV {
+				t.Errorf("after the DELETE %s holds, want %s", got, c.lxV)
+			}
+		})
+	}
+}
+
+// TestTenantWideAuditMinDowngrade: the confirm guard of
+// pool.llm_audit_min_sensitivity compares with the value of the level that is
+// written, named or home, and no answer says that a value was lowered while a
+// row at another scope keeps it.
+func TestTenantWideAuditMinDowngrade(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn := a.tenant("ssa")
+	put := func(query, value string, confirm bool) (int, twAnswer, string) {
+		t.Helper()
+		code, body := a.do(tn.owner, http.MethodPut, "/api/settings/"+settings.AuditMinKey+query, map[string]any{"value": value, "confirm_sensitivity_downgrade": confirm})
+		var resp twAnswer
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return code, resp, body
+	}
+	at := "?scope=" + tn.side
+	a.setting(tn.admin, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "credentials")
+
+	if code, _, body := put(at, "personal", false); code != http.StatusUnprocessableEntity || !strings.Contains(body, "confirm_sensitivity_downgrade") {
+		t.Errorf("lowering the row at %s without the confirm: %d %s, want 422", tn.side, code, body)
+	}
+	if v, _ := scopeRowValue(t, base.pool, settings.AuditMinKey, tn.side); v != `"credentials"` {
+		t.Errorf("the refused write left %s", v)
+	}
+	code, resp, body := put("", "internal", true)
+	if code != http.StatusOK || string(resp.Value) != `"credentials"` || slicesContainsSubstring(resp.Warnings, "lowered") || !slicesContainsSubstring(resp.Warnings, tn.side+" = credentials") {
+		t.Errorf("lowering the own row beside the one at %s: %d %s; want credentials in effect, nothing lowered, the row named", tn.side, code, body)
+	}
+	// Raising the own row below the other one lowers nothing and asks for nothing.
+	if code, _, body := put("", "personal", false); code != http.StatusOK {
+		t.Errorf("raising the own row below the one at %s: %d %s, want 200", tn.side, code, body)
+	}
+	code, resp, body = put(at, "internal", true)
+	if code != http.StatusOK || string(resp.Value) != `"personal"` || !slicesContainsSubstring(resp.Warnings, "lowered credentials → personal") || !slicesContainsSubstring(resp.Warnings, tn.home+" = personal") {
+		t.Errorf("lowering the row at %s with the confirm: %d %s; want personal in effect and said", tn.side, code, body)
+	}
+}
+
+// TestTenantWideFloorOfTheOperator: beside a row of the tenant the operator's
+// _global level stays the lower bound, and a warning says "stays" only of the
+// level that holds.
+func TestTenantWideFloorOfTheOperator(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn := a.tenant("ssa")
+	floor := func(levels map[string]string) string {
+		b, _ := json.Marshal(levels)
+		return string(b)
+	}
+	memb := "ssa:memb"
+	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "personal", memb: "personal"}))
+	// Of a row the levels of the tenant's own scopes count, of every one.
+	a.setting(tn.admin, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "credentials", tn.side: "internal", "ssb-none": "credentials"}))
+	put := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "internal", memb: "internal"}))
+	if want := floor(map[string]string{tn.home: "credentials", memb: "personal", tn.side: "internal"}); string(put.Value) != want {
+		t.Errorf("in effect: %s, want %s", put.Value, want)
+	}
+	if len(put.Warnings) != 2 || !strings.HasSuffix(put.Warnings[0], ": "+memb+" stays personal") || strings.Contains(put.Warnings[1], memb) ||
+		!strings.Contains(put.Warnings[1], tn.home+" stays credentials (the row at "+tn.side+"), "+tn.side+" stays internal (the row at "+tn.side+") ") {
+		t.Errorf("warnings %q; want %s held by _global, %s and %s held by the row at %s", put.Warnings, memb, tn.home, tn.side, tn.side)
+	}
+	// The own row left empty still leaves the other one in effect.
+	if w := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", "{}").Warnings; len(w) != 1 || !strings.Contains(w[0], tn.home+" stays credentials") {
+		t.Errorf("an empty floor beside it warns %q", w)
+	}
+	// A server-admin's _global value below a row of its own tenant names it.
+	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "?scope=private", floor(map[string]string{"private": "credentials"}))
+	if w := a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{"private": "internal"})).Warnings; len(w) != 1 || !strings.Contains(w[0], "private stays credentials (the row at private)") {
+		t.Errorf("a _global value beside a stricter row at the server-admin's home scope warns %q", w)
+	}
+	if v, _ := scopeRowValue(t, base.pool, settings.ScopeFloorKey, store.GlobalScope); !strings.Contains(v, "internal") {
+		t.Errorf("the _global row is %s", v)
+	}
+}
+
+// TestTenantWideOptOutOfTheOperator: archive.opt_out at _global stops the call
+// archive for every tenant, a tenant's own false included, and the view says
+// so.
+func TestTenantWideOptOutOfTheOperator(t *testing.T) {
+	a, _ := newSSAPI(t)
+	tn := a.tenant("ssa")
+	a.setting(tn.owner, http.MethodPut, settings.OptOutKey, "", false)
+	a.setting(ssOperatorKey, http.MethodPut, settings.OptOutKey, "", true)
+	got := a.setting(tn.owner, http.MethodGet, settings.OptOutKey, "", nil).Setting
+	if string(got.Value) != "true" || got.Source != "db" || string(got.TenantRows) != `[{"scope":"`+tn.home+`","value":false,"in_effect":false}]` {
+		t.Errorf("the owner sees %s from %s, rows %s; want the server-admin's true", got.Value, got.Source, got.TenantRows)
+	}
+}
