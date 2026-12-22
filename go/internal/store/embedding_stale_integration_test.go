@@ -293,7 +293,7 @@ func TestEmbeddingStale_IssueWritersKeepTheVector(t *testing.T) {
 			return err
 		}},
 		{"pull_update_comment", func(tx pgx.Tx, id string) error {
-			_, err := store.PullUpdateCommentBlock(ctx, tx, id, "pulled comment v2")
+			_, err := store.PullUpdateCommentBlock(ctx, tx, id, "pulled comment v2", false)
 			return err
 		}},
 	}

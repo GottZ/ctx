@@ -362,7 +362,7 @@ var gatewayCodeClasses = map[string]ErrClass{
 	"invalid_api_key":        ClassAuth,
 	"permission_denied":      ClassAuth,
 	"peer_instance_mismatch": ClassAuth,
-	// 400, 404, 405, 413 — request-specific
+	// 400, 404, 405, 408, 413 — request-specific
 	"upstream_rejected":          ClassBadRequest,
 	"context_length_exceeded":    ClassBadRequest,
 	"unsupported_parameter":      ClassBadRequest,
@@ -371,6 +371,7 @@ var gatewayCodeClasses = map[string]ErrClass{
 	"not_found":                  ClassBadRequest,
 	"method_not_allowed":         ClassBadRequest,
 	"request_too_large":          ClassBadRequest,
+	"request_timeout":            ClassBadRequest,
 	"invalid_json":               ClassBadRequest,
 	"missing_required_parameter": ClassBadRequest,
 	"invalid_type":               ClassBadRequest,
