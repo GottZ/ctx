@@ -11,9 +11,15 @@
 //     past the retention, keeps its sizes and outcome, and leaves a fresh
 //     one alone;
 //
+//   - TestRecordingsClearedRowTakesNoAnswer: a row the retention cleared
+//     while its request still ran takes the outcome, not the answer;
+//
 //   - TestRecordingStatementCost (opt-in, CTX_RECORD_PROBE=1): the time and
 //     the bytes one Open allocates for bodies up to 8 MiB
-//     (gateway.max_request_bytes) — the measure behind oai.recordCopyFactor.
+//     (gateway.max_request_bytes) — the measure behind oai.recordCopyFactor;
+//
+//   - TestMeasureRecordingsJanitor (opt-in, CTX_RECORD_ROWS=<n>): the cost of
+//     one retention run over n due rows.
 //
 //     go test -tags=integration -p 1 -count=1 -run 'TestRecordings' -v ./internal/llmlog/
 //     CTX_RECORD_PROBE=1 go test -tags=integration -p 1 -count=1 -run TestRecordingStatementCost -v ./internal/llmlog/
@@ -24,6 +30,8 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -211,6 +219,62 @@ func TestRecordingsJanitor(t *testing.T) {
 	}
 }
 
+// TestRecordingsClearedRowTakesNoAnswer: once the retention has cleared a row
+// that is still open, the outcome written later — by Finish, by a superseding
+// Finish, by an Insert that ends the open row — leaves its status, code and
+// the answer's size, and no body: the janitor looks for rows by their request
+// body, so an answer written then would stay for good (issue #574, point 2).
+func TestRecordingsClearedRowTakesNoAnswer(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	st := llmlog.Recordings{Pool: pool}
+	req := func(id string) llmlog.RecordedRequest {
+		return llmlog.RecordedRequest{ID: id, ConsumerID: gwiConsumer, Path: "/v1/chat/completions", Body: []byte("asked"), Complete: true}
+	}
+	finished, superseded, inserted, young := recID(t), recID(t), recID(t), recID(t)
+	for _, id := range []string{finished, superseded, inserted, young} {
+		if err := st.Open(ctx, req(id)); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+	}
+	// The time shift is the only hand edit, as in TestRecordingsJanitor.
+	if _, err := pool.Exec(ctx, `UPDATE context_llm_recordings SET created_at = now() - interval '91 days' WHERE id = ANY($1::uuid[])`,
+		[]string{finished, superseded, inserted}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := llmlog.EvictBodies(ctx, pool, 90); err != nil || n != 3 {
+		t.Fatalf("evict: %d rows, %v — want the three open rows past the retention", n, err)
+	}
+	answer := llmlog.RecordedOutcome{Status: 200, Response: []byte("the answer")}
+	for _, id := range []string{finished, superseded, young} {
+		if err := st.Finish(ctx, id, answer); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+	}
+	if err := st.Finish(ctx, superseded, llmlog.RecordedOutcome{Status: 401, Code: "invalid_api_key", Response: []byte("refusal"), Supersedes: true}); err != nil {
+		t.Fatalf("superseding finish: %v", err)
+	}
+	if err := st.Insert(ctx, req(inserted), llmlog.RecordedOutcome{Status: 503, Code: "recording_unavailable", Response: []byte("refused")}); err != nil {
+		t.Fatalf("insert over the open row: %v", err)
+	}
+	for _, w := range []struct {
+		name, id string
+		status   int16
+		bytes    int64
+	}{{"finish", finished, 200, 10}, {"superseding finish", superseded, 401, 7}, {"insert", inserted, 503, 7}} {
+		r := readRecording(t, ctx, pool, w.id)
+		if r.body != nil || r.response != nil {
+			t.Errorf("%s: the cleared row holds request %q answer %q — want neither", w.name, r.body, r.response)
+		}
+		if r.state != llmlog.RecordingDone || r.status == nil || *r.status != w.status || r.respBytes != w.bytes {
+			t.Errorf("%s: state %q status %v, %d answer bytes — want done %d, %d", w.name, r.state, r.status, r.respBytes, w.status, w.bytes)
+		}
+	}
+	if r := readRecording(t, ctx, pool, young); string(r.body) != "asked" || string(r.response) != "the answer" {
+		t.Errorf("a row inside the retention: request %q answer %q — want both", r.body, r.response)
+	}
+}
+
 func TestRecordingStatementCost(t *testing.T) {
 	if os.Getenv("CTX_RECORD_PROBE") != "1" {
 		t.Skip("opt-in probe (CTX_RECORD_PROBE=1)")
@@ -234,4 +298,78 @@ func TestRecordingStatementCost(t *testing.T) {
 		alloc := after.TotalAlloc - before.TotalAlloc
 		t.Logf("open of %d bytes: %v, allocated %d bytes = %.2f × the body", n, took, alloc, float64(alloc)/float64(n))
 	}
+}
+
+// TestMeasureRecordingsJanitor (opt-in, CTX_RECORD_ROWS=<n>) measures one
+// retention run over n due recordings — an average chat request and answer of
+// December 2026's recorded consumer, 14 390 and 717 bytes — beside a tenth of
+// them not due: how long it takes, what the gateway's own insert waits meanwhile,
+// and what a run costs once nothing is due any more (issue #574). The rows
+// are generated in the database; nothing here is a gate.
+func TestMeasureRecordingsJanitor(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("CTX_RECORD_ROWS"))
+	if n <= 0 {
+		t.Skip("opt-in measurement (CTX_RECORD_ROWS)")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	st := llmlog.Recordings{Pool: pool}
+	start := time.Now()
+	// 100 different bodies of hex text (compressible to about half, like prose).
+	if _, err := pool.Exec(ctx, `CREATE TABLE zz_keep AS SELECT i, (SELECT string_agg(md5(i::text || k::text), '')
+		FROM generate_series(1, 450) k) AS req, (SELECT string_agg(md5(k::text || i::text), '') FROM generate_series(1, 23) k) AS resp FROM generate_series(0, 99) i`); err != nil {
+		t.Fatal(err)
+	}
+	for age, rows := range map[string]int{"91 days": n, "1 day": n / 10} {
+		if _, err := pool.Exec(ctx, `INSERT INTO context_llm_recordings
+			(id, process_id, consumer_id, path, op, request_bytes, request_complete, request_body, state, finished_at, status, response_bytes, response_body, created_at)
+			SELECT gen_random_uuid(), $1::uuid, $2::uuid, '/v1/chat/completions', 'chat', 14390, true, convert_to(left(b.req, 14390), 'UTF8'), 'done', now(), 200, 717,
+			       convert_to(left(b.resp, 717), 'UTF8'), now() - $3::interval + (g || ' milliseconds')::interval
+			  FROM generate_series(1, $4::int) g JOIN zz_keep b ON b.i = g % 100`, llmlog.ProcessID, gwiConsumer, age, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE context_llm_recordings`); err != nil {
+		t.Fatal(err)
+	}
+	size := func() (s string) {
+		_ = pool.QueryRow(ctx, `SELECT pg_size_pretty(pg_total_relation_size('context_llm_recordings'))`).Scan(&s)
+		return s
+	}
+	t.Logf("MEASURE %d due and %d fresh recordings written in %v, %s", n, n/10, time.Since(start).Round(time.Second), size())
+
+	stop, waited := make(chan struct{}), make(chan []time.Duration)
+	go func() { // the gateway's hold beside the run
+		var ds []time.Duration
+		for {
+			select {
+			case <-stop:
+				waited <- ds
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			at := time.Now()
+			if err := st.Open(ctx, llmlog.RecordedRequest{ID: recID(t), ConsumerID: gwiConsumer, Path: "/v1/chat/completions", Body: bytes.Repeat([]byte("a"), 14390), Complete: true}); err != nil {
+				t.Errorf("open beside the run: %v", err)
+			}
+			ds = append(ds, time.Since(at))
+		}
+	}()
+	time.Sleep(2 * time.Second)
+	start = time.Now()
+	cleared, err := llmlog.EvictBodies(ctx, pool, 90)
+	took := time.Since(start)
+	close(stop)
+	ds := <-waited
+	if err != nil || cleared != int64(n) {
+		t.Fatalf("evict: %d rows, %v — want %d", cleared, err, n)
+	}
+	slices.Sort(ds)
+	start = time.Now()
+	if again, err := llmlog.EvictBodies(ctx, pool, 90); err != nil || again != 0 {
+		t.Fatalf("second run: %d, %v", again, err)
+	}
+	t.Logf("MEASURE retention run over %d due rows: %v; %d inserts beside it: median %v, p99 %v, slowest %v; a run with nothing due: %v; table %s",
+		n, took.Round(time.Millisecond), len(ds), ds[len(ds)/2].Round(time.Microsecond), ds[len(ds)*99/100].Round(time.Microsecond), ds[len(ds)-1].Round(time.Microsecond),
+		time.Since(start).Round(time.Millisecond), size())
 }

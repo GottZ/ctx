@@ -154,6 +154,10 @@ type streamWriter struct {
 	// when the commit writes the status, on the handler's goroutine or the
 	// timer's. nil adds none.
 	headers func() http.Header
+	// keep, of a recording consumer's stream, gets the error frame's line
+	// before it is written; undo takes it back when the write failed
+	// (record.go keepErrorFrame). nil keeps nothing.
+	keep func(line []byte) (undo func())
 
 	mu        sync.Mutex
 	state     streamState
@@ -362,7 +366,14 @@ func (s *streamWriter) errorFrame(envelope []byte) error {
 		return nil
 	}
 	line := append(append([]byte("data: "), bytes.TrimRight(envelope, "\n")...), "\n\n"...)
+	undo := func() {}
+	if s.keep != nil {
+		undo = s.keep(line)
+	}
 	err := s.writeLocked(line)
+	if err != nil {
+		undo()
+	}
 	s.state = streamEnded
 	return err
 }

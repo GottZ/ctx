@@ -220,6 +220,20 @@ func (r *Reservation) Grow(n int64) bool {
 	return true
 }
 
+// ShrinkTo returns what the reservation holds beyond n bytes; it never
+// grows. For a request that is answered and keeps only n bytes of what it
+// booked (requestRecording.endInRoute): what the rest was booked for is
+// garbage from here on, exactly as after Release.
+func (r *Reservation) ShrinkTo(n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.released || r.held <= n {
+		return
+	}
+	r.b.used.Add(n - r.held)
+	r.held = n
+}
+
 // Release returns everything the reservation holds and seals it.
 // Idempotent.
 func (r *Reservation) Release() {
