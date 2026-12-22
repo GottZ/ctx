@@ -79,6 +79,11 @@ const (
 	// way back that is lost already —, and /health says attention, since the
 	// operator counts on that way back until the cleanup.
 	ClassRollbackAnchor DriftClass = "rollback_anchor"
+	// ClassTextEncoding: the server converts the text this process sends
+	// (issue #619, encoding.go), so what it stores is not the UTF-8 the
+	// binary hashes. Param: every read and most writes work, and a boot in
+	// mode enforce that refused to start would add an outage to it.
+	ClassTextEncoding DriftClass = "text_encoding"
 )
 
 // Drift is a single finding of the bidirectional diff.

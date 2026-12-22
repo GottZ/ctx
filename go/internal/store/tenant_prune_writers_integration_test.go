@@ -316,9 +316,10 @@ type pruneWriterStats struct {
 // one when it commits, for the whole cluster (PreCommit_Notify: an object lock
 // on pg_database, object 0), so two writers that commit at once queue for the
 // length of one commit, whatever they wrote. The first form of the sample
-// (pg_blocking_pids) counted that as a lock of the prune: on a loaded host in
-// up to 183 of 1 003 samples, and of 293 waits it saw in 48 runs 288 were this
-// one; the other 5 ended before the lock was read (issue #619).
+// (pg_blocking_pids, which names a backend ahead in the queue as well) counted
+// that as a block by the prune: 4 of 84 runs on a loaded host failed on it, 41
+// of the 42 waits they counted were this one, and the other ended before its
+// lock was read (issue #619).
 const pruneHeldAgainstSQL = `WITH l AS MATERIALIZED (SELECT * FROM pg_locks)
 SELECT concat_ws(' ', w.locktype, w.mode, w.relation::regclass::text, w.classid::text, w.objid::text, w.objsubid::text),
        w.locktype = 'object' AND w.classid = 'pg_database'::regclass AND w.objid = 0
