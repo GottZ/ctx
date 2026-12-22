@@ -10,7 +10,9 @@ import (
 // §4.1a/§4.5). The handler NEVER reads a scope from the request body; it derives
 // the target scope from the authenticated role + tenant. A tenant-admin can only
 // ever address its OWN tenant namespace, an operator addresses _global — there is
-// no path to a foreign tenant scope by construction (§5.1).
+// no path to a foreign tenant scope by construction (§5.1). One key of the
+// settings API takes a scope from the URL, checked against the tenant that owns
+// it (SettingsHandler.level).
 
 // mutationScope resolves the scope a MUTATION targets: a server-admin (operator)
 // writes the server-wide _global config; a tenant-admin writes ONLY its own

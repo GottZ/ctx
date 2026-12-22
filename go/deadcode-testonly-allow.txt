@@ -247,6 +247,12 @@ internal/testdb/setup.go	newDatabase	# testdb: integration-getaggtes Container-/
 internal/testdb/setup.go	prepareDatabase	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	runPostgres	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	startContainer	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
+internal/testdb/settingwatch.go	SettingWatch.BeforeNext	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
+internal/testdb/settingwatch.go	SettingWatch.PIDs	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
+internal/testdb/settingwatch.go	SettingWatch.Take	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
+internal/testdb/settingwatch.go	SettingWatch.TraceQueryEnd	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
+internal/testdb/settingwatch.go	SettingWatch.TraceQueryStart	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
+internal/testdb/settingwatch.go	WatchSetting	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testgoroutine/testgoroutine.go	Baseline.Len	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	Baseline.New	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb
 internal/testgoroutine/testgoroutine.go	Baseline.Own	# testgoroutine: Testhelfer der Goroutinen-Pins (eigene Goroutinen eines Tests über ihre Erzeuger statt runtime.NumGoroutine, issue #369), 0 Prod by design — wie testdb

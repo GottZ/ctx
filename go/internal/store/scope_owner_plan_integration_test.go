@@ -149,3 +149,52 @@ func TestScopeOwnerConfigsReadsTheRowsByOneArraySearch(t *testing.T) {
 		})
 	}
 }
+
+// TestTenantSettingRowsReadsItsOwnRows: every write reads its key's budget
+// with TenantSettingRows (settings.ReadWriteBudget), so what the statement
+// reads must follow the tenant's scopes and not the rows other tenants keep
+// on the key: 400 tenants of 50 scopes, each with a row, in the generic plan a
+// pooled connection runs.
+func TestTenantSettingRowsReadsItsOwnRows(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	const key = "query.rate_limit_write"
+	seeds := []string{`INSERT INTO context_tenants (slug, display_name) SELECT 'tr' || lpad(i::text, 4, '0'), 'tr' FROM generate_series(1, 400) i`}
+	for b := 0; b < 400; b += 50 {
+		seeds = append(seeds, fmt.Sprintf(`INSERT INTO context_tenant_scopes (scope, tenant_id)
+			SELECT t.slug || ':' || lpad(j::text, 2, '0'), t.id FROM context_tenants t, generate_series(0, 49) j
+			 WHERE t.slug BETWEEN 'tr%04d' AND 'tr%04d'`, b+1, b+50))
+	}
+	seeds = append(seeds,
+		`INSERT INTO context_settings (key, scope, value) SELECT '`+key+`', scope, '50'::jsonb FROM context_tenant_scopes WHERE scope LIKE 'tr%'`,
+		`INSERT INTO context_settings (key, scope, value) VALUES ('`+key+`', '_global', '90')`,
+		`ANALYZE context_tenant_scopes`, `ANALYZE context_settings`)
+	for _, st := range seeds {
+		if _, err := pool.Exec(ctx, st); err != nil {
+			t.Fatalf("seed: %v\n%s", err, st)
+		}
+	}
+	var tenant string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM context_tenants WHERE slug = 'tr0042'`).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	// Its 50 scopes, the home scope of another tenant and _global, each once.
+	rows, err := store.TenantSettingRows(ctx, pool, key, tenant, "tr0007:03")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 52 || rows[0].Scope != store.GlobalScope || rows[1].Scope != "tr0007:03" || rows[2].Scope != "tr0042:00" {
+		t.Fatalf("%d rows, the first %+v; want 52 in scope order", len(rows), rows[:min(3, len(rows))])
+	}
+	for id, want := range map[string]int{"": 2, "no-uuid": 2} {
+		if rows, err := store.TenantSettingRows(ctx, pool, key, id, "tr0007:03"); err != nil || len(rows) != want {
+			t.Errorf("tenant %q: %d rows, %v; want the home scope's and the _global one", id, len(rows), err)
+		}
+	}
+	got := testdb.ExplainGeneric(t, pool, store.TenantSettingRowsSQLForTest, key, tenant, "tr0007:03", store.GlobalScope)
+	all := testdb.ExplainGeneric(t, pool, `SELECT r.key, r.scope, r.value FROM context_settings r WHERE r.key = $1 ORDER BY r.scope`, key)
+	t.Logf("the tenant's rows %s, every tenant's %s", got, all)
+	if got.Buffers*2 > all.Buffers {
+		t.Errorf("the statement reads %d buffers, every row on the key %d; want under half", got.Buffers, all.Buffers)
+	}
+}

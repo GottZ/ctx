@@ -26,19 +26,20 @@ import (
 // place the rule is applied: to stop booking single updates, the two
 // surfaces call store.UpdateBlock and store.StagePendingWrite again.
 
-// updateWriteBudget is the key's write budget of a single update, the limit
-// read from the request's snapshot (0 = no limit: nothing refused, every
-// changing update still booked); nil for an identity without a key, which
-// has no budget to book on.
-func updateWriteBudget(ctx context.Context, cfg ConfigStore, ar *auth.AuthResult) *store.WriteBudget {
+// updateWriteBudget is the key's write budget of a single update, with the
+// limit of requestWriteLimit (0 = no limit: nothing refused, every changing
+// update still booked); nil for an identity without a key, which has no
+// budget to book on. An error means that the limit could not be read: the
+// update is refused.
+func updateWriteBudget(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, ar *auth.AuthResult) (*store.WriteBudget, error) {
 	if ar.ApiKeyID == "" {
-		return nil
+		return nil, nil
 	}
-	limit := 0
-	if cfg != nil {
-		limit = cfg.SnapshotForRequest(ctx).Query.RateLimitWrite
+	limit, err := requestWriteLimit(ctx, pool, cfg, ar)
+	if err != nil {
+		return nil, err
 	}
-	return &store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}
+	return &store.WriteBudget{APIKeyID: ar.ApiKeyID, Limit: limit}, nil
 }
 
 // updateBudgetReject is the refusal of an update the budget does not fit

@@ -271,7 +271,30 @@ type SettingAudit struct {
 	ActorLabel *string         `json:"actor_label,omitempty"`
 	Via        string          `json:"via,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	// MaskActor: the entry has an actor, and nothing proves that it was no
+	// server-admin (settingAuditMaskSQL). Not on the wire: the handler masks
+	// the label for a reader below server-admin.
+	MaskActor bool `json:"-"`
 }
+
+// settingAuditMaskSQL is SettingAudit.MaskActor of the audit row a. The proof
+// that the acting key was never a server-admin's is the key's own history in
+// the same table (audit_api_keys_write, migration 160: one row for its
+// creation, or a snapshot, and one for every change of its admin bit, with
+// the state before and after): there is such a row, and every state it holds
+// says is_admin false. The history outlives the key, so a hard-deleted
+// server-admin's label stays masked, as does one whose bit was taken away
+// since, and a tenant's own deleted key keeps its name. A key deleted before
+// that migration has no history and is masked. The bit of a live key counts
+// as well.
+const settingAuditMaskSQL = `(a.api_key_id IS NOT NULL OR a.actor_label IS NOT NULL) AND (
+	            EXISTS (SELECT 1 FROM context_api_keys k WHERE k.id = a.api_key_id AND k.is_admin)
+	            OR NOT COALESCE((SELECT bool_and(COALESCE(
+	                       COALESCE(h.old_value, h.new_value) IS NOT NULL
+	                       AND (h.old_value IS NULL OR h.old_value->'is_admin' = 'false'::jsonb)
+	                       AND (h.new_value IS NULL OR h.new_value->'is_admin' = 'false'::jsonb), false))
+	                     FROM context_settings_audit h
+	                    WHERE h.entity_type = 'api_key' AND h.entity_key = a.api_key_id::text), false))`
 
 // ListSettingAudit returns the newest audit rows for one settings key.
 func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string, limit int) ([]SettingAudit, error) {
@@ -279,10 +302,11 @@ func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string
 		limit = 10
 	}
 	rows, err := pool.Query(ctx,
-		`SELECT action, old_value, new_value, actor_label, COALESCE(metadata->>'via', ''), created_at
-		 FROM context_settings_audit
-		 WHERE entity_type = 'setting' AND entity_key = $1 AND scope = $2
-		 ORDER BY created_at DESC
+		`SELECT a.action, a.old_value, a.new_value, a.actor_label, COALESCE(a.metadata->>'via', ''), a.created_at,
+		        `+settingAuditMaskSQL+`
+		 FROM context_settings_audit a
+		 WHERE a.entity_type = 'setting' AND a.entity_key = $1 AND a.scope = $2
+		 ORDER BY a.created_at DESC
 		 LIMIT $3`,
 		key, scope, limit)
 	if err != nil {
@@ -293,7 +317,7 @@ func ListSettingAudit(ctx context.Context, pool *pgxpool.Pool, key, scope string
 	var out []SettingAudit
 	for rows.Next() {
 		var a SettingAudit
-		if err := rows.Scan(&a.Action, &a.OldValue, &a.NewValue, &a.ActorLabel, &a.Via, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.Action, &a.OldValue, &a.NewValue, &a.ActorLabel, &a.Via, &a.CreatedAt, &a.MaskActor); err != nil {
 			return nil, fmt.Errorf("settings: scan audit: %w", err)
 		}
 		out = append(out, a)
