@@ -22,41 +22,45 @@ var ErrSuffix = errors.New("call archive export: target must end in " + Suffix)
 var ErrGitTree = errors.New("call archive export: target lies inside a git working tree")
 
 // CheckTarget checks the export target before anything is opened: the name
-// ends in Suffix, the directory passes the perimeter of the DB-direct tools
-// (llmlogexport.CheckExportDir: it exists, carries no group or other bits
-// and does not lie under a shared temp root), and, unless intoGitTree, no
-// directory at or above it holds a .git entry, looked up both on the path as
-// given and on the path with its symlinks resolved. A .git that cannot be
-// looked up refuses as well.
+// ends in Suffix, the directory the file would land in passes the perimeter
+// of the DB-direct tools (llmlogexport.CheckExportTarget: it exists, carries
+// no group or other bits and does not lie under a shared temp root), and,
+// unless intoGitTree, no directory at or above it holds a .git entry, looked
+// up both on the path as written (cut lexically, so a link in a working tree
+// refuses too) and at the directory the file would land in. A .git that
+// cannot be looked up refuses as well.
 func CheckTarget(path string, intoGitTree bool) error {
+	_, err := resolveTarget(path, intoGitTree)
+	return err
+}
+
+// resolveTarget is CheckTarget and the path it judged: resolved once, as an
+// open resolves it.
+func resolveTarget(path string, intoGitTree bool) (string, error) {
 	if base := filepath.Base(path); !strings.HasSuffix(base, Suffix) || base == Suffix {
-		return fmt.Errorf("%w: %s", ErrSuffix, path)
+		return "", fmt.Errorf("%w: %s", ErrSuffix, path)
 	}
-	dir := filepath.Dir(path)
-	if err := llmlogexport.CheckExportDir(dir); err != nil {
-		return err
+	target, err := llmlogexport.CheckExportTarget(path)
+	if err != nil {
+		return "", err
 	}
 	if intoGitTree {
-		return nil
+		return target, nil
 	}
-	abs, err := filepath.Abs(dir)
+	abs, err := filepath.Abs(filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrGitTree, err)
+		return "", fmt.Errorf("%w: %w", ErrGitTree, err)
 	}
-	real, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrGitTree, err)
-	}
-	for _, p := range []string{abs, real} {
+	for _, p := range []string{abs, filepath.Dir(target)} {
 		root, err := GitTreeRoot(p)
 		if err != nil {
-			return fmt.Errorf("%w: %s: %w", ErrGitTree, p, err)
+			return "", fmt.Errorf("%w: %s: %w", ErrGitTree, p, err)
 		}
 		if root != "" {
-			return fmt.Errorf("%w: %s (.git in %s)", ErrGitTree, p, root)
+			return "", fmt.Errorf("%w: %s (.git in %s)", ErrGitTree, p, root)
 		}
 	}
-	return nil
+	return target, nil
 }
 
 // GitTreeRoot is the nearest directory at or above dir (an absolute path)
@@ -84,12 +88,13 @@ func gitTreeRoot(dir string, lstat func(string) (fs.FileInfo, error)) (string, e
 	}
 }
 
-// CreateFile checks the target (CheckTarget) and creates it with
-// llmlogexport.CreateExportFile: O_CREATE|O_EXCL, mode 0600. An existing
-// file is never overwritten.
+// CreateFile checks the target (CheckTarget) and creates it, at the path the
+// check resolved, with llmlogexport.CreateExportFile: O_CREATE|O_EXCL, mode
+// 0600. An existing file is never overwritten. The file's Name is that path.
 func CreateFile(path string, intoGitTree bool) (*os.File, error) {
-	if err := CheckTarget(path, intoGitTree); err != nil {
+	target, err := resolveTarget(path, intoGitTree)
+	if err != nil {
 		return nil, err
 	}
-	return llmlogexport.CreateExportFile(path)
+	return llmlogexport.CreateExportFile(target)
 }

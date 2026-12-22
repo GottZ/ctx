@@ -323,7 +323,10 @@ func storedToolBlocks(msgs []store.ChatMessage) ([]string, bool) {
 // ("id"), the target of a staged ctx_update ("staged"."target_id"; a staged
 // ctx_store shows the model's own text and no block), and none for an error
 // ("error"). Any other form, and an id that is no uuid, is false: the
-// result's blocks are not known.
+// result's blocks are not known. The ids come back in the database's text
+// form, the key of every map of block scopes: the target of a staged update
+// is a full id as the model wrote it (store.ResolveBlockID returns one
+// verbatim), upper case included.
 func toolResultBlocks(content string) ([]string, bool) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(content), &top); err != nil {
@@ -369,10 +372,12 @@ func toolResultBlocks(content string) ([]string, bool) {
 	if !known {
 		return nil, false
 	}
-	for _, id := range ids {
-		if _, err := uuid.Parse(id); err != nil {
+	for i, id := range ids {
+		u, err := uuid.Parse(id)
+		if err != nil {
 			return nil, false
 		}
+		ids[i] = u.String()
 	}
 	return ids, true
 }
