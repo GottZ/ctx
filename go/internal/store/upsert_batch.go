@@ -381,10 +381,12 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 	if err != nil {
 		return nil, err
 	}
-	held := batchScopes(items, current, extra)
-	if err := lost.refuse(held...); err != nil {
+	// The scopes an earlier run asked for are locked and not written into: the
+	// block may have left them, or a parent's chain passes there.
+	if err := lost.refuse(batchScopes(items, current, nil)...); err != nil {
 		return nil, err
 	}
+	held := batchScopes(items, current, extra)
 	used, err := windowUsed(ctx, tx, budget)
 	if err != nil {
 		return nil, err
@@ -401,6 +403,12 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 		h, err := lockBatchItem(ctx, tx, items[i], prep.updates[i], held)
 		if err != nil {
 			return nil, &BatchItemError{Index: i, Err: err}
+		}
+		if items[i].Update != nil {
+			// The held row's scope: it may be another than the one read above.
+			if err := lost.refuse(h.from.scope); err != nil {
+				return nil, err
+			}
 		}
 		if first, dup := rows[h.rowID]; dup && h.rowID != "" {
 			return nil, &BatchItemError{Index: max(i, first), Err: &BatchSameBlockError{First: min(i, first)}}
@@ -452,7 +460,11 @@ func upsertBlocksTx(ctx context.Context, tx pgx.Tx, items []BatchUpsert, prep ba
 // with a parent is never a no-op: the link is part of its write.
 func lockBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, u *blockUpdate, held []string) (batchHold, error) {
 	if u != nil {
-		return lockBatchUpdate(ctx, tx, u, held)
+		h, err := lockBatchUpdate(ctx, tx, u, held)
+		if errors.Is(err, errBackInHeldScope) {
+			h, err = lockBatchUpdate(ctx, tx, u, held)
+		}
+		return h, err
 	}
 	var h batchHold
 	if it.Supersedes != "" {
