@@ -226,6 +226,15 @@ internal/testdb/commithold.go	CommitHold.Wait	# testdb: integration-getaggter Ha
 internal/testdb/commithold.go	CommitHold.arm	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	HoldCommitPool	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
 internal/testdb/commithold.go	WaitBlockedBy	# testdb: integration-getaggter Halter einer Transaktion an ihrem COMMIT (pgx-Tracer) für die Interleaving-Tests von #421/#428, 0 Prod
+internal/testdb/keydelete.go	KeyDeleteFiresFirst	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	LockWatcher.StartDelete	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	LockWatcher.Wait	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	NewLockWatcher	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	NewProjectHold	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	OwnConn	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	ProjectHold.Hold	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	keyDeleteTriggerOrder	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
+internal/testdb/keydelete.go	recreateForeignKeys	# testdb: integration-getaggte Halter, Wartende und Trigger-Reihenfolge für die Sperr-Tests eines Tenant-Delete gegen Projekt-Schreiber (#619), 0 Prod
 internal/testdb/explain.go	ExplainCustom	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	ExplainGeneric	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	PlanCost.String	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
