@@ -224,10 +224,13 @@ func TestDreamDecidePairWithoutRoomTakesTheGeneratingPrompt(t *testing.T) {
 // TestDecidePromptFitsWithEverySystemPromptOfItsRows: a row can pick a
 // variant of the decide prompt, so the pass counts the longest of them.
 func TestDecidePromptFitsWithEverySystemPromptOfItsRows(t *testing.T) {
+	// The variants of today are shorter than the body; this one is not.
+	decideEvalVariants["longer"] = decideEvalSystemPrompt + strings.Repeat(" More of the body.", 20)
+	t.Cleanup(func() { delete(decideEvalVariants, "longer") })
 	src, cand := budgetBlock(0, budgetKinds["quote"], 1), budgetBlock(1, budgetKinds["quote"], 1)
 	const budget = 8000
 	system, user, variants, rep := buildDecideEvalPrompt(src, cand, budgetNonce, budget)
-	if user == "" || rep.Truncated != 1 || len(variants.Systems) == 0 {
+	if user == "" || rep.Truncated != 1 || variants.Systems["longer"] == "" {
 		t.Fatalf("premise: a prompt with the candidate cut, and a variant (report %+v)", rep)
 	}
 	for name, s := range variants.Systems {
