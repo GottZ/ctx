@@ -55,6 +55,15 @@ type failedAttempt struct {
 	lo, hi int
 }
 
+// class is the attempt's failover class, as the walk classified it: over its
+// row (backends.Backend.Classify), with none over the error alone.
+func (f failedAttempt) class() backends.ErrClass {
+	if f.b == nil {
+		return backends.Classify(f.err, "")
+	}
+	return f.b.Classify(f.err)
+}
+
 // walkAnswer is the failed attempt whose answer a failed walk gives and the
 // failed attempts that answer reads (its Retry-After, the loop check), as
 // llm.WalkChain names them (#732): after the failure of a row that could
@@ -150,11 +159,7 @@ func mapAttemptFailure(last failedAttempt, failed []failedAttempt, lastClass str
 		// A row the chain build should have kept off — a code bug (K29).
 		return attemptAnswer{code: CodeInternalError, message: "The server could not complete the request.", class: "server_fault"}
 	}
-	providerClass := ""
-	if last.b != nil {
-		providerClass = last.b.ProviderClass
-	}
-	class := backends.Classify(err, providerClass)
+	class := last.class()
 	var se *httpx.StatusError
 	status := 0
 	if errors.As(err, &se) {
@@ -266,11 +271,7 @@ func contextLength(a modelalias.Alias, chain []backends.Backend) int {
 // allLoops reports whether every failed attempt was a loop (and there was one).
 func allLoops(failed []failedAttempt) bool {
 	for _, f := range failed {
-		pc := ""
-		if f.b != nil {
-			pc = f.b.ProviderClass
-		}
-		if backends.Classify(f.err, pc) != backends.ClassLoop {
+		if f.class() != backends.ClassLoop {
 			return false
 		}
 	}

@@ -446,3 +446,32 @@ func TestWalkStopClassesEndTheWalkAtTheirRow(t *testing.T) {
 		})
 	}
 }
+
+// TestWalkEndARowWithoutItsKey: issue #785. A row refused because its
+// api_key_ref did not resolve at the last reload is open, whatever the order:
+// its refusal starts a reload, and a retry may be served. A row whose lookup
+// answered that there is no key (KeyAbsent) is ruled out like one whose key
+// the backend refuses.
+func TestWalkEndARowWithoutItsKey(t *testing.T) {
+	step := func(code int, body string) ptStep {
+		return ptStep{err: fmt.Errorf("llm: %w", &httpx.StatusError{Code: code, Body: body})}
+	}
+	script := map[string]ptStep{"keyless": step(401, "no key"), "spark": step(400, "refused by spark")}
+	for _, absent := range []bool{false, true} {
+		keyless := ptChainRow("keyless", 0)
+		keyless.APIKeyRef, keyless.KeyAbsent = "cloud-key", absent
+		for _, chain := range [][]backends.Backend{{keyless, ptChainRow("spark", 1000)}, {ptChainRow("spark", 1000), keyless}} {
+			_, _, attempts, err := ptRun(t, newPTAcquirer(t), chain, ptRules, script)
+			var ee *ExhaustedError
+			switch {
+			case absent && (OverWindow(err) != 1000 || errors.As(err, &ee)):
+				t.Errorf("there is no key, chain %s first: %v, want spark's refusal at window 1000", chain[0].Name, err)
+			case !absent && (!errors.As(err, &ee) || len(ee.OpenFailures) != 1 || OverWindow(err) != 0):
+				t.Errorf("the lookup got no answer, chain %s first: %v, want the row's failure as an open one", chain[0].Name, err)
+			}
+			if !slices.ContainsFunc(attempts, func(a ChainAttempt) bool { return a.Backend == "keyless" && a.Class == "key_unresolved" }) {
+				t.Errorf("attempts %+v, want keyless as key_unresolved", attempts)
+			}
+		}
+	}
+}

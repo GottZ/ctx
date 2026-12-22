@@ -419,7 +419,7 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			return nil, nil, attempts, err
 		}
 
-		class := backends.Classify(err, b.ProviderClass)
+		class := b.Classify(err)
 		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
 		lastErr = err
 		if report != nil && class.Reports() {
@@ -1042,7 +1042,7 @@ func SealedChatFunc(call ChatFunc) ChatFunc {
 	return func(ctx context.Context, b backends.Backend, sys, usr string, opts Options, timeout time.Duration) (*ChatResponse, error) {
 		resp, err := call(ctx, b, sys, usr, opts, timeout)
 		if err != nil {
-			return resp, sealWireError(err, b.ProviderClass)
+			return resp, sealWireError(err, &b)
 		}
 		return resp, nil
 	}
@@ -1076,9 +1076,9 @@ func (e *sealedError) redacted() *llmlog.RedactedErr {
 	return &llmlog.RedactedErr{Class: e.class.String(), Status: e.status, Code: sealedErrorCode}
 }
 
-// sealWireError seals one attempt's error (see sealedError).
-func sealWireError(err error, providerClass string) error {
-	s := &sealedError{class: backends.Classify(err, providerClass)}
+// sealWireError seals the error of an attempt on b (see sealedError).
+func sealWireError(err error, b *backends.Backend) error {
+	s := &sealedError{class: b.Classify(err)}
 	var se *httpx.StatusError
 	switch {
 	case errors.Is(err, context.Canceled):
