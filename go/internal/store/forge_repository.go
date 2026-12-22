@@ -66,6 +66,29 @@ const (
 // the state it started from. Nothing was written.
 var ErrProjectSyncRunning = errors.New("store: a sync of the project is running")
 
+// The mark of a project's running sync: a SHARED SESSION advisory lock, as a
+// tenant's running delete holds one (tenantDeleteHoldSQL), from before the
+// run's row to after its end. The row alone does not say it: a ctxd that boots
+// closes every row that says "running", those of a run in another process on
+// the same database among them (NormalizeInterruptedSyncs), and that run goes
+// on. Nothing waits for the lock; a run whose process dies leaves none.
+const (
+	projectSyncHoldSQL    = `SELECT pg_advisory_lock_shared(hashtext('ctx:project-sync'), hashtext($1::uuid::text))`
+	projectSyncReleaseSQL = `SELECT pg_advisory_unlock_shared(hashtext('ctx:project-sync'), hashtext($1::uuid::text))`
+
+	// projectSyncRunningSQL: a sync of the project $1 runs, by its mark or, for
+	// one of a release before the mark, by its row.
+	projectSyncRunningSQL = `(EXISTS (SELECT 1 FROM pg_locks l WHERE ` + advisoryHeldSQL + `
+     AND l.classid = hashtext('ctx:project-sync')::oid AND l.objid = hashtext($1::uuid::text)::oid)
+  OR EXISTS (SELECT 1 FROM context_project_sync_runs WHERE project_id = $1::uuid AND status = 'running'))`
+)
+
+// HoldProjectSync takes the mark of a running sync of the project, before the
+// run's row (StartSyncRun), and returns what gives it back.
+func HoldProjectSync(ctx context.Context, pool *pgxpool.Pool, projectID string) (release func(), err error) {
+	return holdSession(ctx, pool, "store: project sync: hold", projectSyncHoldSQL, projectSyncReleaseSQL, projectID)
+}
+
 // ForgeTargetText is the target of a forge config (forgeTarget) as readable
 // text; ok=false for one that names no target.
 func ForgeTargetText(forge json.RawMessage) (target string, ok bool) {
@@ -158,14 +181,16 @@ func decideForgeHistory(ctx context.Context, tx pgx.Tx, projectID string, forge 
 		}
 		return fmt.Errorf("store: forge history: the forge config names no target")
 	}
-	// A run's row takes a key share of the project row, so none starts while
-	// this transaction holds it, and one that started before is seen here.
+	// A run takes its mark and then its row, which takes a key share of the
+	// project row: one that took the mark before this read is seen here, and
+	// one after it waits for this transaction with its row, reads its cursor
+	// after that and ends when its forge is another one now (ProjectToken).
 	var running, synced bool
 	var stored json.RawMessage
 	var cursor struct{ Repository *ForgeRepository }
 	err := tx.QueryRow(ctx, `SELECT forge, COALESCE(sync_cursor, '{}'::jsonb), `+syncedIssuesSQL+`,
-		    EXISTS (SELECT 1 FROM context_project_sync_runs r WHERE r.project_id = p.id AND r.status = 'running')
-		  FROM context_projects p WHERE id = $1::uuid`, projectID).Scan(&stored, &cursor, &synced, &running)
+		    `+projectSyncRunningSQL+`
+		  FROM context_projects WHERE id = $1::uuid`, projectID).Scan(&stored, &cursor, &synced, &running)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil // vanished: the UPDATE finds no row (404)

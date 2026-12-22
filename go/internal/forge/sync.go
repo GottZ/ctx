@@ -144,6 +144,8 @@ type SyncStatus struct {
 	firstRefused  string
 	refusedIssues map[int64]bool
 	nameless      bool
+	// release gives the mark of the running sync back (store.HoldProjectSync).
+	release func()
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -349,6 +351,14 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	m.runs[project.ID] = st
 	m.mu.Unlock()
 
+	release, err := store.HoldProjectSync(ctx, m.pool, project.ID)
+	if err != nil {
+		m.finish(project.ID, "", "start run: "+err.Error(), true, false)
+		return SyncStatus{}, err
+	}
+	m.mu.Lock()
+	st.release = release
+	m.mu.Unlock()
 	run, err := store.StartSyncRun(ctx, m.pool, project.ID)
 	if err != nil {
 		m.finish(project.ID, "", "start run: "+err.Error(), true, false)
@@ -466,40 +476,31 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		return
 	}
 
+	// Push leg (I-H): drain ctx-ahead entities back onto the forge (§4.5.3). Gated
+	// by push_enabled (§5.6, fail-closed) AND a resolved token (a write needs auth
+	// — no token ⇒ 0 wire writes). The throttle is keyed on the CREDENTIAL (forge
+	// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
+	// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
+	// pass (batch-wise, the rest drain next run).
 	if !dryRun && token != "" && m.canPush(project) {
-		if err := m.pushLeg(ctx, project, client, repo, token); err != nil {
+		key := pushThrottleKey(project.Forge, token)
+		pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
+		// The counts of a failed pass go into the run's status too: its
+		// writes happened (issue #509).
+		m.mu.Lock()
+		if st := m.runs[project.ID]; st != nil {
+			st.Pushed += pres.Pushed
+			st.PushSkipped += pres.Skipped
+			st.Conflicts += pres.Conflicts
+		}
+		m.mu.Unlock()
+		if err != nil {
 			failed(err)
 			return
 		}
 	}
 
 	m.succeed(base, project, runID)
-}
-
-// pushLeg is the run's push leg (I-H): it drains ctx-ahead entities back onto
-// the forge (§4.5.3). Its caller gates it by push_enabled (§5.6, fail-closed)
-// AND a resolved token (a write needs auth — no token ⇒ 0 wire writes). The
-// throttle is keyed on the CREDENTIAL (forge kind + PAT hash), so repos
-// sharing one PAT share the content-POST bucket (§6.1). A push wire error
-// backs off like a pull; a dry bucket just stops the pass (batch-wise, the
-// rest drain next run). A project decided over since the run began pushes
-// nothing: its mappings are another repository's (decidedOver).
-func (m *SyncManager) pushLeg(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, token string) error {
-	if err := m.decidedOver(ctx, project); err != nil {
-		return err
-	}
-	key := pushThrottleKey(project.Forge, token)
-	pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
-	// The counts of a failed pass go into the run's status too: its
-	// writes happened (issue #509).
-	m.mu.Lock()
-	if st := m.runs[project.ID]; st != nil {
-		st.Pushed += pres.Pushed
-		st.PushSkipped += pres.Skipped
-		st.Conflicts += pres.Conflicts
-	}
-	m.mu.Unlock()
-	return err
 }
 
 // succeed ends a run whose legs are done — also where the deadline passed while
@@ -610,9 +611,6 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 			}
 			relist = relistAt(relist, res.Relist)
 			un.note(res.refused)
-			if err := m.decidedOver(ctx, project); err != nil {
-				return err
-			}
 			if at := un.listed(maxSeen, since); !at.IsZero() {
 				etag, at := legCursor(firstETag, n, page.NextURL, at, un.hold(relist, page.NextURL))
 				m.commitFetchCursor(ctx, project.ID, "issues", etag, at, hold, page.NextURL == "", un.cursor(nil, page.NextURL))
@@ -665,9 +663,6 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 			return err
 		}
 		relist = relistAt(relistAt(relist, res.Relist), at)
-		if err := m.decidedOver(ctx, project); err != nil {
-			return err
-		}
 		if at := un.listed(maxSeen, since); !at.IsZero() {
 			var top map[string]time.Time
 			if !maxSeen.IsZero() {
@@ -1256,8 +1251,12 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 	statsSnapshot := SyncStatus{}
 	if st != nil {
 		statsSnapshot = *st
+		st.release = nil
 	}
 	m.mu.Unlock()
+	if statsSnapshot.release != nil {
+		defer statsSnapshot.release() // after the run's row below
+	}
 
 	if runID == "" {
 		return

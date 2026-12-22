@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,7 +127,15 @@ func (e historyEnv) patch(t *testing.T, owner, repo string, h store.ForgeHistory
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, raw, h); err != nil {
+	// A run is done for its caller (SyncManager.Status) a moment before its
+	// row and its mark say so.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		_, _, err = store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, raw, h)
+		if !errors.Is(err, store.ErrProjectSyncRunning) || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil {
 		t.Fatalf("patch to %s/%s %q: %v", owner, repo, h, err)
 	}
 }
@@ -345,20 +354,20 @@ func TestForgeHistoryOnTheWayBackFromAnEmptyRepository(t *testing.T) {
 // A's own blocks: after a "keep" that was wrong, after one no sync followed,
 // and for a project that has no record yet.
 func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
-	const a, b, sync = "r", "other", "sync"
+	const a, b, run = "r", "other", "sync"
 	step := func(repo string, h store.ForgeHistory) [2]string { return [2]string{repo, string(h)} }
 	for _, tc := range []struct {
 		name     string
 		unrecord bool
 		steps    [][2]string
 	}{
-		{"a wrong keep on the way back", false, [][2]string{step(b, "new"), {sync}, step(a, "keep"), {sync}, step(a, "new"), {sync}}},
-		{"a keep no sync followed", false, [][2]string{step(b, "keep"), step(a, "new"), {sync}}},
-		{"a keep no sync followed, and back without a word", false, [][2]string{step(b, "keep"), step(a, ""), {sync}}},
-		{"keep at the same repository first", false, [][2]string{step(a, "keep"), step(b, "new"), {sync}, step(a, "new"), {sync}}},
-		{"no record yet", true, [][2]string{step(b, "new"), {sync}, step(a, "new"), {sync}}},
-		{"no record yet, asked first", true, [][2]string{step(b, ""), {"stops"}, step(b, "new"), {sync}, step(a, "new"), {sync}}},
-		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {sync}}},
+		{"a wrong keep on the way back", false, [][2]string{step(b, "new"), {run}, step(a, "keep"), {run}, step(a, "new"), {run}}},
+		{"a keep no sync followed", false, [][2]string{step(b, "keep"), step(a, "new"), {run}}},
+		{"a keep no sync followed, and back without a word", false, [][2]string{step(b, "keep"), step(a, ""), {run}}},
+		{"keep at the same repository first", false, [][2]string{step(a, "keep"), step(b, "new"), {run}, step(a, "new"), {run}}},
+		{"no record yet", true, [][2]string{step(b, "new"), {run}, step(a, "new"), {run}}},
+		{"no record yet, asked first", true, [][2]string{step(b, ""), {"stops"}, step(b, "new"), {run}, step(a, "new"), {run}}},
+		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {run}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newHistoryEnv(t, "histways")
@@ -372,7 +381,7 @@ func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
 			}
 			for i, s := range tc.steps {
 				switch s[0] {
-				case sync:
+				case run:
 					e.syncs(t)
 				case "stops":
 					e.stops(t)
@@ -449,39 +458,38 @@ func TestForgeHistoryIsRecordedBeforeTheFirstPage(t *testing.T) {
 	e.stops(t)
 }
 
-// A ctxd that boots beside this one closes the row of a run that goes on, and a
-// PATCH can decide over the project then. The run ends at its page and does
-// not save its since over the new start.
-func TestForgeHistoryDecidedOverARunningSync(t *testing.T) {
+// A ctxd that boots beside this one closes the row of a run that goes on: the
+// run is still seen, and a decision over the state it writes waits for its
+// end.
+func TestForgeHistoryIsNotDecidedOverARunAnotherBootClosed(t *testing.T) {
 	e := newHistoryEnv(t, "histlive")
 	ctx := context.Background()
 	at := func(day int) time.Time { return time.Date(2026, 5, day, 0, 0, 0, 0, time.UTC) }
 	e.a.mu.Lock()
 	e.a.pageSize = 1
-	e.a.issues = append(e.a.issues, fakeIssue{Number: 6, Title: "Six", Updated: at(1)}, fakeIssue{Number: 7, Title: "Seven", Updated: at(2)}, fakeIssue{Number: 8, Title: "Eight", Updated: at(3)})
+	e.a.issues = append(e.a.issues, fakeIssue{Number: 6, Title: "Six", Updated: at(1)}, fakeIssue{Number: 7, Title: "Seven", Updated: at(2)})
 	e.a.mu.Unlock()
 	held := make(chan struct{})
+	let := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(let)
 	e.a.holdPage(2, held)
 	if _, err := e.m.StartSync(ctx, e.row(t), false); err != nil {
 		t.Fatal(err)
 	}
-	served := e.a.pagesServed.Load()
-	for deadline := time.Now().Add(10 * time.Second); e.a.pagesServed.Load() < served+2; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the run did not ask for its second page")
-		}
+	if _, runs, err := store.NormalizeInterruptedSyncs(ctx, e.pool); err != nil || runs != 1 {
+		t.Fatalf("the other process's boot closed %d runs, %v; want this one", runs, err)
 	}
-	if _, _, err := store.NormalizeInterruptedSyncs(ctx, e.pool); err != nil {
-		t.Fatal(err)
+	forge := json.RawMessage(`{"kind":"github","owner":"o","repo":"other","api_base":"` + fakeRowAPIBase + `"}`)
+	if _, _, err := store.UpdateProject(ctx, e.pool, e.proj.ID, nil, forge, store.ForgeHistoryNew); !errors.Is(err, store.ErrProjectSyncRunning) {
+		t.Errorf("forge_history while the run goes on: %v, want ErrProjectSyncRunning", err)
+	}
+	let()
+	if st := waitDone(t, e.m, e.proj.ID); st.LastError != "" {
+		t.Errorf("the run: %q", st.LastError)
 	}
 	e.patch(t, "o", "other", store.ForgeHistoryNew)
-	close(held)
-	if st := waitDone(t, e.m, e.proj.ID); st.LastError != errRunTargetChanged {
-		t.Errorf("the run the PATCH decided over: %q, want %q", st.LastError, errRunTargetChanged)
-	}
-	if c := decodeCursor(e.row(t).SyncCursor); !c.Issues.Since.IsZero() {
-		t.Errorf("the run saved its since %s over the new start", c.Issues.Since)
-	}
+	e.syncs(t)
+	e.wantBlock(t, 1, "", "#1 Lathe", "b one")
 }
 
 // Nothing is asked where nothing is at stake: a project that has listed a

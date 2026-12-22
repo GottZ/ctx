@@ -46,22 +46,30 @@ var ErrTenantDeleteRunning = errors.New("store: a delete of the tenant is runnin
 // holdTenantDelete takes the mark of a running delete of the tenant and
 // returns what gives it back.
 func holdTenantDelete(ctx context.Context, pool *pgxpool.Pool, tenantID string) (release func(), err error) {
+	return holdSession(ctx, pool, "store: prune tenant: hold", tenantDeleteHoldSQL, tenantDeleteReleaseSQL, tenantID)
+}
+
+// holdSession takes a session advisory lock with holdSQL for id ($1) on a
+// connection of its own, outside the pool, and returns what gives it back:
+// releaseSQL and the end of the session. what names it in an error.
+func holdSession(ctx context.Context, pool *pgxpool.Pool, what, holdSQL, releaseSQL, id string) (release func(), err error) {
 	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
 	if err != nil {
-		return nil, fmt.Errorf("store: prune tenant: hold: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	// The unlock is a statement of its own: a closed connection ends its
-	// session only when the server gets to it, and a status change right
-	// after the delete's answer would still find the mark.
+	// session only when the server gets to it, and who asks right after the
+	// holder's end (a status change after the delete's answer) would still
+	// find the mark.
 	release = func() {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, _ = conn.Exec(rctx, tenantDeleteReleaseSQL, tenantID)
+		_, _ = conn.Exec(rctx, releaseSQL, id)
 		_ = conn.Close(rctx)
 	}
-	if _, err := conn.Exec(ctx, tenantDeleteHoldSQL, tenantID); err != nil {
+	if _, err := conn.Exec(ctx, holdSQL, id); err != nil {
 		release()
-		return nil, fmt.Errorf("store: prune tenant: hold: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	return release, nil
 }
