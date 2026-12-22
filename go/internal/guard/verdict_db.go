@@ -344,7 +344,12 @@ func verdictNeighboursQuery(cond string) string {
 // rounded to four decimals, the value the block's metadata and the audit row
 // record (issue #764, point 7: rounded before the comparison, a cosine of
 // 0.93497 passed a threshold of 0.935, and one of 0.93453 missed a threshold
-// of 0.93452).
+// of 0.93452). The threshold is the one the batch compares with, a real read
+// as its decimal, six significant digits (migration 207): a finer one stood
+// between the two, and a cosine there was "clean" in the batch and a candidate
+// here. A vector without length has no cosine: NaN, which sorts above every
+// number and passes every threshold, is no candidate, as in the batch
+// (guardCheckSourceExact).
 // The eligibility is part of the nearest-neighbour statement, before its
 // LIMIT (review of #641: filtered after the limit of the neighbour query, a
 // circle of replaced or foreign-scope neighbours left N "clean" without a
@@ -406,7 +411,7 @@ func verdictCandidatesQuery(from, order, cond string) string {
 	   AND NOT ` + store.SupersededSQL("c") + `
 	 ORDER BY ` + order + `
 	 LIMIT $6) x
-	WHERE x.sim >= $7
+	WHERE x.sim >= $7::float8::real::numeric::float8 AND x.sim <> 'NaN'::float8
 	ORDER BY x.sim DESC`
 }
 

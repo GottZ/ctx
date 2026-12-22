@@ -84,7 +84,7 @@ var ErrBackendNameExists = errors.New("already exists")
 // constraint surfaces as a caller-ready error (ErrBackendNameExists).
 func CreateBackend(ctx context.Context, tx pgx.Tx, b *backends.Backend, by *string) (string, error) {
 	// The request's key first (issue #555, holdRequestKey): the row names a scope.
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, b.Scope); err != nil {
 		return "", err
 	}
 	if err := setTxActor(ctx, tx, by); err != nil {

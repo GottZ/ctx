@@ -450,7 +450,7 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 		return nil, fmt.Errorf("settings: value must be valid JSON")
 	}
 	// The request's key first (issue #555, holdRequestKey): the row names a scope.
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdRequestKey(ctx, tx, scope); err != nil {
 		return nil, err
 	}
 

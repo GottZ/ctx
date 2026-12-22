@@ -180,7 +180,7 @@ func EvictWebhookEvents(ctx context.Context, pool *pgxpool.Pool, retention time.
 // secret row and then the project row, the opposite of DeleteProject — a
 // rotation and a delete of the same project ended in a deadlock.
 func LockProjectForSecret(ctx context.Context, tx pgx.Tx, projectID string) (bool, error) {
-	if err := holdRequestKey(ctx, tx); err != nil {
+	if err := holdProjectWriterKey(ctx, tx, projectID); err != nil {
 		return false, err
 	}
 	var one int

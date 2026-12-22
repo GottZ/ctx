@@ -260,10 +260,11 @@ func TestTenantPruneBoundHoldsAfterTheTwentiethRound(t *testing.T) {
 	}
 }
 
-// An operator sets the tenant's status back to active while its delete runs
-// (tenant-update): a server run holds the tenant's gate again and writes.
-// The delete's closing round waits for that write — it takes the gate as the
-// first step did — and then does not finish over a tenant whose door is open
+// The tenant's status is set back to active while its delete runs, past
+// UpdateTenant, which refuses it (an instance of an older version, SQL): a
+// server run holds the tenant's gate again and writes.
+// The delete's closing round waits for that write — it takes the gate
+// exclusively — and then does not finish over a tenant whose door is open
 // again: the tenant row stays, and the next delete takes the run's row.
 // Before, the delete answered success beside the open write, which then
 // committed into a scope no tenant owned.
@@ -277,7 +278,7 @@ func TestTenantDeleteDoesNotFinishOverAStatusSetBack(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- store.PruneTenant(ctx, pruneHoldPool(t, f.dsn, h), tenantID, store.AuditStamp{}) }()
 	waitPruneHeld(t, h, done)
-	if _, err := store.UpdateTenant(ctx, f.pool, tenantID, "active", ""); err != nil {
+	if _, err := f.pool.Exec(ctx, `UPDATE context_tenants SET status = 'active' WHERE id = $1::uuid`, tenantID); err != nil {
 		t.Fatal(err)
 	}
 	// A run's write: the gate first, then a row in the tenant's scope.
