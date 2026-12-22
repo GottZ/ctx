@@ -142,7 +142,12 @@ func (h *ProjectIssuesHandler) writeRateBlocked(w http.ResponseWriter, r *http.R
 		return false
 	}
 	ctx := r.Context()
-	limit := h.cfg.SnapshotForRequest(ctx).Query.RateLimitWrite
+	limit, err := requestWriteLimit(ctx, h.pool, h.cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "project-issues: write budget read error", "error", err, "request_id", RequestIDFromContext(ctx))
+		writeInternal(w)
+		return true
+	}
 	if limit <= 0 {
 		return false
 	}

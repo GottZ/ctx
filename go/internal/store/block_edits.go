@@ -295,9 +295,9 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 
 // updateMetadataExpr builds the one assignment of the metadata column an
 // update makes ("" = it makes none) and appends its arguments. Exactly one
-// assignment per column is legal in SQL, so the replacement or the merge, the
-// guard_checked_at strip of a content write and the sensitivity_audit of a
-// confirmed downgrade compose into a single expression. auditArg is the index
+// assignment per column is legal in SQL, so the replacement or the merge and
+// the sensitivity_audit of a confirmed downgrade compose into a single
+// expression. auditArg is the index
 // in args of the audit entry's argument (-1 without a sensitivity): an update
 // that names a sensitivity decides the entry under its row lock
 // (sensitivityPlan) and binds NULL when there is none, which leaves the rest
@@ -306,32 +306,26 @@ func applyEditsAndDates(content string, edits []ContentEdit) (string, []time.Tim
 // The caller's document and merge carry no guard_ key (stripGuardKeys, issue
 // #238): the replacement keeps the stored guard keys on top
 // (keptGuardKeysSQL), the merge does not name them, so an update neither sets
-// nor removes one — whether the content changes or not. A content write still
-// drops guard_checked_at, which puts the block up for a check of its new
-// vector.
+// nor removes one. guard_checked_at included: a title or a content that
+// changed drops it with the vector (InvalidateEmbeddingTx, execHeld), which
+// puts the block up for a check of its new vector, and one sent with the text
+// the row already holds leaves it, as an upsert of an identical content does
+// (identicalMetadataSQL). Before, every content sent dropped it, and a block a
+// person kept came up for review again, with its LLM verdict, for the text
+// they had kept.
 //
 // The merge (issue #406) reads the column of the row the statement locked:
 // (stored || set) - removed. A NULL metadata merges as {}.
-func updateMetadataExpr(data UpdateBlockData, contentSent bool, args []any) (string, []any, int) {
+func updateMetadataExpr(data UpdateBlockData, args []any) (string, []any, int) {
 	metaExpr := ""
 	switch {
 	case data.Metadata != nil:
 		metaExpr = keptGuardKeysSQL("metadata", fmt.Sprintf("$%d::jsonb", len(args)+1))
-		if contentSent {
-			// The replacement AND the guard_checked_at strip in one expression.
-			metaExpr += " - 'guard_checked_at'"
-		}
 		args = append(args, stripGuardKeys(data.Metadata))
 	case data.MetadataMerge != nil:
 		set, drop := splitMetadataMerge(stripGuardKeys(data.MetadataMerge))
 		metaExpr = fmt.Sprintf("(COALESCE(metadata, '{}'::jsonb) || $%d::jsonb) - $%d::text[]", len(args)+1, len(args)+2)
 		args = append(args, set, drop)
-		if contentSent {
-			metaExpr = "(" + metaExpr + ") - 'guard_checked_at'"
-		}
-	case contentSent:
-		// No explicit metadata update — strip guard_checked_at from existing metadata.
-		metaExpr = "metadata - 'guard_checked_at'"
 	}
 	if data.Sensitivity == nil {
 		return metaExpr, args, -1

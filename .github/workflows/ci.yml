@@ -154,6 +154,13 @@ jobs:
       - name: nightly report script test
         run: bash .github/scripts/nightly-report.test.sh
 
+      # The cut of an integration shard into parts (job integration-tests):
+      # with its flags `go test` runs every test of a throwaway module once,
+      # a lost test turns integration-tests-complete red, and this file has a
+      # row for every part. bash and go, seconds.
+      - name: test parts script test
+        run: bash .github/scripts/test-parts.test.sh
+
       # The gates of the eval harnesses (issue #472) and of test.sh (#478):
       # the negative-case matcher, the instrumentation, and the run rules of
       # eval-cyclic.sh, eval.sh, eval-temporal.sh and test.sh — copies of the
@@ -780,6 +787,14 @@ jobs:
   # (which needs lint + unit-tests) AND every shard, and the ruleset requires
   # each check by name, so a red unit job blocks a merge and a push exactly as
   # before — the shards merely no longer idle until it is green.
+  # `handler` runs in two parts since 2026-12-22, each a job of its own with
+  # the package budget unchanged: the package had grown from 480s (nightly of
+  # 2026-11-24) to 650-883s in fourteen runs of 2026-12-22 (1374 to 1631 tests, one after
+  # the other), and that day it ran into the 15m of its budget twice in a
+  # row on one pull request without a red test (run 51002953032). `part: true` marks such a row; the cut by test names
+  # is in .github/scripts/test-parts.sh, and integration-tests-complete
+  # checks that the parts together ran every test. Its job carries the
+  # shard's name, which the ruleset requires.
   integration-tests:
     name: Integration Tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -793,7 +808,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: handler
+          - shard: handler-1
+            part: true
+            packages: "./internal/handler/..."
+            pkg_timeout: 15m
+            job_timeout: 25
+          - shard: handler-2
+            part: true
             packages: "./internal/handler/..."
             pkg_timeout: 15m
             job_timeout: 25
@@ -963,6 +984,15 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             EXTRA_FLAGS="-v -coverprofile=coverage-integration.out -covermode=atomic"
           fi
+          # A part of a shard: its -run/-skip flags, and -v in every run,
+          # because the next step reads the names of the tests from the log.
+          PART_FLAGS=()
+          if [ "${{ matrix.part }}" = "true" ]; then
+            FLAGS=$(bash ../.github/scripts/test-parts.sh flags "${{ matrix.shard }}")
+            echo "part ${{ matrix.shard }}: ${FLAGS}"
+            read -r -a PART_FLAGS <<<"$FLAGS"
+            PART_FLAGS+=(-v)
+          fi
           # -p 1: one package binary — and therefore ONE shared Postgres
           # container — at a time. The default (= NumCPU = 2 on these
           # runners) ran two clusters with concurrent bulk seeds; three
@@ -970,13 +1000,36 @@ jobs:
           # 32366043025, each mid-seed, exit=137, oom_killed=false, empty
           # ring buffer) all happened under that doubled load profile the
           # old seconds-lived containers never produced.
+          set -o pipefail
           go test \
             $EXTRA_FLAGS \
+            "${PART_FLAGS[@]}" \
             -tags=integration \
             -count=1 \
             -p 1 \
             -timeout=${{ matrix.pkg_timeout }} \
-            ${{ steps.shard.outputs.packages }}
+            ${{ steps.shard.outputs.packages }} 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+
+      # What integration-tests-complete compares: the tests this part ran and
+      # the tests the shard has. Only a part that passed leaves them.
+      - name: List the tests of the part
+        if: matrix.part
+        working-directory: go
+        run: |
+          mkdir -p "$RUNNER_TEMP/part"
+          go test -tags=integration -list . ${{ steps.shard.outputs.packages }} > "$RUNNER_TEMP/list.log"
+          bash ../.github/scripts/test-parts.sh ran "$RUNNER_TEMP/go-test.log" > "$RUNNER_TEMP/part/ran.txt"
+          bash ../.github/scripts/test-parts.sh listed "$RUNNER_TEMP/list.log" > "$RUNNER_TEMP/part/listed.txt"
+          wc -l "$RUNNER_TEMP"/part/*.txt
+
+      - name: Upload the lists of the part
+        if: matrix.part
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-tests-${{ matrix.shard }}
+          path: ${{ runner.temp }}/part/
+          if-no-files-found: error
+          overwrite: true
 
       - name: Container post-mortem (on failure)
         if: failure()
@@ -1009,6 +1062,42 @@ jobs:
           name: coverage-integration-${{ matrix.shard }}
           path: go/coverage-integration.out
           retention-days: 7
+
+  # ─── Stage 3b: a shard in parts, whole ────────────────────────────────────────
+  # One job per shard that integration-tests runs in parts, under the name the
+  # ruleset requires. Green when every part left the lists of a passed run and
+  # the parts together ran each test of the shard exactly once, compared with
+  # what `go test -list` names: a red, missing or timed-out part and a test in
+  # no part are red here (.github/scripts/test-parts.sh complete).
+  # !cancelled(): it runs when a part failed. Of a cancelled run it is skipped
+  # before its matrix expands, so the required name is never reported and the
+  # commit stays unmergeable. In a re-run a part's lists of an earlier attempt
+  # count until it leaves new ones, so `gh run rerun --failed` need not repeat
+  # a green part.
+  integration-tests-complete:
+    name: Integration Tests (${{ matrix.shard }})
+    needs: [integration-tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [handler]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the lists of the parts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: integration-tests-${{ matrix.shard }}-*
+          path: ${{ runner.temp }}/parts
+
+      - name: Every part passed and every test ran in one of them
+        run: bash .github/scripts/test-parts.sh complete "${{ matrix.shard }}" "$RUNNER_TEMP/parts"
 
   # ─── Nightly: miss rate of the guard's vector search (#783, not required) ────
   # A graph search misses a neighbour now and then, and the graph is random:
@@ -1270,6 +1359,7 @@ jobs:
       - cross-compile
       - windows-unit-tests
       - integration-tests
+      - integration-tests-complete
       - guard-index-miss-rate
       - integration-production-image-shards
       - integration-production-image
@@ -1351,7 +1441,7 @@ jobs:
     # web gates the image push like lint gates the binary build: a red
     # frontend job must not publish an image (the Dockerfile embeds web/dist,
     # so this only moves the red earlier and names it — wave PV8).
-    needs: [build, integration-tests, web]
+    needs: [build, integration-tests, integration-tests-complete, web]
     # Off-schedule gate (PV10): the nightly run is a verification pass for the
     # live tier — it must never re-push an image of an unchanged ref.
     # A push publishes from root only; a manual run only with publish_images

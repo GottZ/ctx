@@ -64,7 +64,7 @@ func refGuardStats(t *testing.T, pool *pgxpool.Pool, scopes []string) store.Guar
 			(SELECT count(*)::int FROM context_blocks WHERE scope = ANY($1::text[]) AND NOT is_archived AND guard_status = 'needs_review'
 			    AND `+store.GuardVerdictExhaustedSQL("metadata")+`),
 			(SELECT count(*)::int FROM context_blocks WHERE scope = ANY($1::text[]) AND NOT is_archived AND guard_status = 'needs_review'
-			    AND NOT (`+store.GuardVerdictExhaustedSQL("metadata")+`) AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))`, scopes,
+			    AND NOT (`+store.GuardVerdictExhaustedSQL("metadata")+`) AND NOT `+store.GuardVerdictPersonSQL("metadata")+`)`, scopes,
 	).Scan(&gs.TotalBlocks, &gs.Active, &gs.Clean, &gs.NeedsReview, &gs.NearDuplicate,
 		&gs.Unchecked, &gs.ArchivedDups, &gs.WriteLogEntries,
 		&gs.LastGuardAt, &gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
