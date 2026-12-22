@@ -154,6 +154,28 @@ func TestFitWindowCutsTheOldestResultFirst(t *testing.T) {
 	}
 }
 
+// TestFitWindowCutsTheHistorysResultsBeforeItDropsATurn: where cutting the
+// tool results of the history makes the room, every message of it stays; past
+// that the oldest turn goes, whole, and the newer one stays.
+func TestFitWindowCutsTheHistorysResultsBeforeItDropsATurn(t *testing.T) {
+	turn := func(id string) []llm.ChatMsg {
+		return []llm.ChatMsg{{Role: "user", Content: "question " + id}, toolCallMsg(id),
+			{Role: "tool", ToolCallID: id, Content: strings.Repeat(id, 1000)}, {Role: "assistant", Content: strings.Repeat("x", 300)}}
+	}
+	msgs := append([]llm.ChatMsg{{Role: "system", Content: "s"}}, append(turn("a"), turn("b")...)...)
+	msgs = append(msgs, llm.ChatMsg{Role: "user", Content: "and now?"})
+	own := len(msgs) - 1
+
+	out, rep := fitWindow(msgs, own, promptRunes(msgs)-1500)
+	if len(out) != len(msgs) || rep.Err != nil || !strings.HasSuffix(out[3].Content, cutMarker) || !strings.HasSuffix(out[7].Content, cutMarker) {
+		t.Errorf("%d of %d messages (report %+v); want all of them, both results cut", len(out), len(msgs), rep)
+	}
+	out, rep = fitWindow(msgs, own, promptRunes(msgs)-2100)
+	if len(out) != len(msgs)-4 || rep.Err != nil || out[1].Content != "question b" {
+		t.Errorf("%d of %d messages, the first %q (report %+v); want the older turn left out alone", len(out), len(msgs), out[1].Content, rep)
+	}
+}
+
 // windowServer answers one chat stream and keeps the messages it got; status
 // other than 200 refuses.
 func windowServer(t *testing.T, status int) (url string, got *[]llm.ChatMsg) {

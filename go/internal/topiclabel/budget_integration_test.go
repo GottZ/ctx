@@ -202,3 +202,31 @@ func TestClusterLabelPromptFitsTheSmallestWindow(t *testing.T) {
 		t.Errorf("%d runes in the prompt, the smallest window holds %d", runes, promptguard.RuneBudget(window))
 	}
 }
+
+// TestClusterLabelWithoutRoomOnASmallWindowIsAFailedAttempt (#745): a core
+// that has a prompt at the pipeline's ceiling and none on the window of its
+// row is not quiesced: that would take the topic out for good because of the
+// pool. It is booked like the failed call the row answered the whole prompt
+// with: stale and one attempt, so it is labelled once a row holds it.
+func TestClusterLabelWithoutRoomOnASmallWindowIsAFailedAttempt(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const scope = "w745label-small"
+	topic := w6Topic(t, pool, scope, []string{w6Block(t, pool, scope, "Verbund Speicher", "internal", 7480)})
+	chat := &fakeChat{}
+	run := func(window int) Stats {
+		return Run(context.Background(), w6Deps(pool, chat, func(d *Deps) {
+			d.Backends = backends.NewPool(nil, nil)
+			d.Backends.SeedSnapshotForTest([]backends.Backend{{ID: "row", Name: "row", Host: "http://unused", Trust: backends.TrustFull,
+				Enabled: true, NumCtx: window, Roles: []string{backends.RoleDigest}, ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}}})
+		}), []string{scope})
+	}
+	if st := run(256); chat.calls != 0 || st.Failed != 1 || st.Quiesced != 0 {
+		t.Fatalf("a window of 256 tokens: %d calls, %+v; want no call, one failed attempt", chat.calls, st)
+	}
+	if row := w6State(t, pool, topic); !row.stale || row.attempts != 1 {
+		t.Errorf("topic %+v; want it stale with one attempt", row)
+	}
+	if st := run(32768); chat.calls != 1 || st.Labeled != 1 {
+		t.Errorf("a window that holds it: %d calls, %+v; want it labelled", chat.calls, st)
+	}
+}

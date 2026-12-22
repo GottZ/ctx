@@ -528,12 +528,20 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 		WindowFallback: d.WindowFallback}.Budget(promptguard.BudgetClusterLabel)
 	system, user, prompted, rep := labelPrompt(d.Cfg.Language, nonce, core, budget)
 	if user == "" {
-		// Not one title fits the budget beside the rest of the prompt (#733):
-		// the same core builds the same prompt, so the topic is quiesced like
-		// an empty core instead of being re-selected every interval.
 		slog.Warn("topiclabel: label prompt over its budget, no call",
 			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "dropped", rep.Dropped,
 			"budget", budget, "error", rep.Err)
+		if _, atCeiling, _, _ := labelPrompt(d.Cfg.Language, nonce, core, promptguard.BudgetClusterLabel); atCeiling != "" {
+			// The core has a prompt at the pipeline's ceiling: a row's window is
+			// the reason, not the core (#745). Booked like the failed call such
+			// a row answered the whole prompt with.
+			st.Failed++
+			d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+			return 0
+		}
+		// Not one title fits the ceiling beside the rest of the prompt (#733):
+		// the same core builds the same prompt, so the topic is quiesced like
+		// an empty core instead of being re-selected every interval.
 		d.quiesce(ctx, c, st)
 		return 0
 	}

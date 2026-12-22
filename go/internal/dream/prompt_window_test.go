@@ -221,6 +221,25 @@ func TestDreamDecidePairWithoutRoomTakesTheGeneratingPrompt(t *testing.T) {
 	}
 }
 
+// TestDecidePromptFitsWithEverySystemPromptOfItsRows: a row can pick a
+// variant of the decide prompt, so the pass counts the longest of them.
+func TestDecidePromptFitsWithEverySystemPromptOfItsRows(t *testing.T) {
+	src, cand := budgetBlock(0, budgetKinds["quote"], 1), budgetBlock(1, budgetKinds["quote"], 1)
+	const budget = 8000
+	system, user, variants, rep := buildDecideEvalPrompt(src, cand, budgetNonce, budget)
+	if user == "" || rep.Truncated != 1 || len(variants.Systems) == 0 {
+		t.Fatalf("premise: a prompt with the candidate cut, and a variant (report %+v)", rep)
+	}
+	for name, s := range variants.Systems {
+		if n := budgetRunes(s, user); n > budget {
+			t.Errorf("variant %s: %d runes against %d", name, n, budget)
+		}
+	}
+	if n := budgetRunes(system, user); n > budget {
+		t.Errorf("body: %d runes against %d", n, budget)
+	}
+}
+
 // TestDreamSourceOverTheWindowIsBookedInert: a source block no row's window
 // holds beside the system prompt makes no call, and the evaluation ends
 // inert, not transient (ErrEvalNoRoom, #745 point 4).

@@ -1740,6 +1740,17 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	nonce := promptguard.NewNonce()
 	system, user, shown, rep, err := distillBuildPromptWith(group, distillSystemPrompt, nonce, budget)
 	if err != nil {
+		if budget < promptguard.BudgetDistill {
+			// A row's window and not the group is the reason where the group has
+			// a prompt at the ceiling (#745). Booked as processed it would never
+			// come back, so the tick ends and the range waits, like one whose
+			// block has no room left, until the rows hold it.
+			if _, _, _, _, ceilErr := distillBuildPromptWith(group, distillSystemPrompt, nonce, promptguard.BudgetDistill); ceilErr == nil {
+				slog.Error("scheduler: distiller has no prompt for the window of its rows, the range waits",
+					"budget", budget, "error", err)
+				return distillSkipBudget
+			}
+		}
 		slog.Error("scheduler: distiller could not build its prompt", "error", err)
 		return ""
 	}

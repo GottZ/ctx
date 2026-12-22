@@ -26,12 +26,11 @@ import (
 //	go test -tags=integration ./internal/dream/ -run TestGuardVerdictR5 -count=1 -v
 
 // gvR5Unfit gives a candidate reference lines no prompt of the verdict can
-// hold: a tag of 20 000 ChatML openers (the form of
-// TestGuardVerdictWithoutRoomMakesNoCall; tags is a text array without a cap
-// in the table).
+// hold: an origin (metadata.source) of 20 000 ChatML openers. It was a tag of
+// that length until #745; tags are cut now.
 func gvR5Unfit(t *testing.T, pool *pgxpool.Pool, id string) {
 	t.Helper()
-	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET tags = ARRAY[$2::text] WHERE id = $1::uuid`,
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET metadata = jsonb_set(metadata, '{source}', to_jsonb($2::text)) WHERE id = $1::uuid`,
 		id, budgetText(budgetKinds["openers"], 20000)); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +105,7 @@ func TestGuardVerdictR5_NoPairAskedLeavesTheBlockToAPerson(t *testing.T) {
 		t.Errorf("after the retry: %+v; want no_room again", w)
 	}
 	// Once the candidate fits, a retry gets N judged.
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET tags = '{}' WHERE id = $1::uuid`, gvOld); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata - 'source' WHERE id = $1::uuid`, gvOld); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.GuardResolve(ctx, pool, gvNew, store.GuardResolutionRetry, scopes); err != nil {
@@ -117,6 +116,62 @@ func TestGuardVerdictR5_NoPairAskedLeavesTheBlockToAPerson(t *testing.T) {
 	}
 	if n := gvRead(t, pool, gvNew); n.status != "clean" || n.verdict != guard.VerdictDistinct {
 		t.Errorf("N judged distinct: %+v; want clean, distinct", n)
+	}
+}
+
+// TestGuardVerdictR5_ASmallWindowMakesTheBlockWait (#745): where the window of
+// the dream row and not the pair is what leaves a block's pairs unasked, the
+// block waits like one no backend may see (no_backend, uncounted, with a
+// pause) and is judged once a row holds the pair. It is not left to a person:
+// a pool whose large row is out for an hour would hand every waiting block to
+// one.
+func TestGuardVerdictR5_ASmallWindowMakesTheBlockWait(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+	run := func(window int) GuardVerdictStats {
+		t.Helper()
+		st, err := RunGuardVerdicts(context.Background(), pool, windowRouter(window), blocktype.NewRegistry().Snapshot(),
+			[]string{"private"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	if st := run(1024); st.Picked != 1 || st.Deferred != 1 || *calls != 0 {
+		t.Fatalf("a window of 1 024 tokens: %+v, %d calls; want N deferred, no call", st, *calls)
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoBackend) || w.retry == "" || w.attempts != 0 {
+		t.Errorf("N's wait: %+v; want no_backend with a pause, no attempt", w)
+	}
+	if list, err := store.GuardList(context.Background(), pool, []string{"private"}, "", store.GuardListVerdictExhausted, nil, 50); err != nil || len(list) != 0 {
+		t.Errorf("guard list verdict_exhausted: %+v (%v); want none", list, err)
+	}
+	gvR2Due(t, pool, gvNew)
+	if st := run(32768); st.Picked != 1 || *calls != 1 {
+		t.Errorf("a window that holds the pair: %+v, %d calls; want N judged", st, *calls)
+	}
+	if n := gvRead(t, pool, gvNew); n.status != "clean" || n.verdict != guard.VerdictDistinct {
+		t.Errorf("N judged distinct: %+v; want clean, distinct", n)
+	}
+}
+
+// TestGuardVerdictR5_APairNoWindowHoldsIsLeftToAPerson (#745): a pair that
+// has no prompt at the verdict's ceiling either is not waiting for a larger
+// window. On a small row too the block goes to a person (no_room), as on a
+// large one; read as the window's fault it would wait for ever.
+func TestGuardVerdictR5_APairNoWindowHoldsIsLeftToAPerson(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	gvR5Unfit(t, pool, gvOld)
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+	st, err := RunGuardVerdicts(context.Background(), pool, windowRouter(8192), blocktype.NewRegistry().Snapshot(),
+		[]string{"private"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
+	if err != nil || st.Picked != 1 || st.Deferred != 0 || *calls != 0 {
+		t.Fatalf("%+v (%v), %d calls; want N picked and kept, no call", st, err, *calls)
+	}
+	if w := gvR2Waiting(t, pool, gvNew); w.deferred != string(guard.VerdictDeferNoRoom) || w.retry != "" {
+		t.Errorf("N's wait: %+v; want no_room, no pause", w)
 	}
 }
 
