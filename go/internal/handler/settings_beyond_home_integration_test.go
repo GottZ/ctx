@@ -18,7 +18,7 @@ import (
 // mints one) and the settings of which a row there counts for more than the
 // requests of keys homed there (finding L1 of the check of PR #812): the
 // configuration of a tenant's first scope is the one its background runs with,
-// and a project's webhook has no key. Every key is minted through /api/manage
+// and a project's webhook and a consumer's model key have no home. Every key is minted through /api/manage
 // and every request goes through the Auth middleware.
 //
 //	go test -tags=integration ./internal/handler/ -run TestBeyondHome -count=1 -v
@@ -40,6 +40,7 @@ var bhSettings = []struct {
 	{"dream.backoff_min", "40d", "1d"},
 	{"dream.backoff_inert_offset", 9, 1},
 	{"webhook.rate_limit", 1, 50},
+	{"pool.default_query_sensitivity", "internal", "credentials"},
 }
 
 // TestBeyondHomeRowOfAKeyHomedInAnotherTenantsScope: the key neither sets nor
@@ -78,7 +79,7 @@ func TestBeyondHomeRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 			if got := a.setting(keys["admin"], http.MethodGet, c.key, "", nil).Setting; got.Source != "tenant" || got.TenantRows != nil {
 				t.Errorf("a key of another tenant reads %s = %s from %s, rows %s; want the row at its home scope", c.key, got.Value, got.Source, got.TenantRows)
 			}
-			a.setting(own, http.MethodDelete, c.key, "", nil)
+			a.setting(own, http.MethodDelete, c.key, "?"+twConfirmed, nil)
 		}
 	}
 	if now := background(); !slices.Equal(now.ReadScopes, before.ReadScopes) || now.HomeScope != before.HomeScope {

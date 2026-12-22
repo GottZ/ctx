@@ -32,8 +32,8 @@ import (
 // tenant, for the tenant's owner and a server-admin. A key of another tenant
 // homed in one of the scopes neither writes nor removes the row there: it
 // would set, or lift, what holds for a tenant that is not its own. The same on
-// the settings of which a row there reaches that tenant's background runs or
-// its projects' webhooks (settings.BeyondHome).
+// the settings of which a row there reaches that tenant's background runs, its
+// projects' webhooks or its model keys (settings.BeyondHome).
 
 // settingsLevel is what a request on /api/settings/{key} addresses.
 type settingsLevel struct {
@@ -62,7 +62,7 @@ const scopeRefusedText = "scope: only the owner of the tenant the scope belongs 
 
 // foreignHomeText is the 403 of a write of a settings.BeyondHome key at a home
 // scope another tenant owns, behind the key's name.
-const foreignHomeText = ": the key's home scope belongs to another tenant, and the row there counts for more than the requests of keys homed there: only that tenant's owner, its admins or a server admin write it"
+const foreignHomeText = ": the key's home scope belongs to another tenant, and the row there counts for more than the requests of keys homed there: an admin of that tenant writes it"
 
 // confirmParam is the query parameter of a DELETE that stands for the
 // confirm_sensitivity_downgrade of a PUT's body.
@@ -172,8 +172,8 @@ func (h *SettingsHandler) stillNamed(w http.ResponseWriter, r *http.Request, lv 
 // tenant (only a server-admin mints one) would set or lift what holds for all
 // of that tenant: its write budget, a floor below which its blocks do not
 // leave, its opt-out of the call archive; or take its background runs their
-// scopes, and its projects their webhooks. ok=false means the refusal has been
-// written.
+// scopes, its projects their webhooks and its model keys their backends.
+// ok=false means the refusal has been written.
 func (h *SettingsHandler) ownTenantRow(w http.ResponseWriter, r *http.Request, key string, lv settingsLevel) (_ settingsLevel, ok bool) {
 	if !settings.BeyondHome(key) || r.Method == http.MethodGet || lv.write == store.GlobalScope {
 		return lv, true

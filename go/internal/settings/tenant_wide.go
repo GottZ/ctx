@@ -56,7 +56,9 @@ func TenantWideKeys() []string { return slices.Clone(tenantWideKeys) }
 //     the sensitivity audit work at, the back-off of the dream, and whether its
 //     calls about credentials are stored with their bodies;
 //   - webhook.rate_limit counts for the deliveries to the projects of the
-//     scope, which carry no key.
+//     scope, which carry no key;
+//   - pool.default_query_sensitivity counts for the model API's requests of the
+//     consumers at the scope as well, whose model keys have no home.
 //
 // They are on the list for every scope of a tenant: which one is its first
 // changes with its scopes, and a row waits there until it is.
@@ -65,7 +67,7 @@ var beyondHomeKeys = []string{
 	"scheduler.read_scopes", "scheduler.home_scope", "tenant.devmode",
 	"dream.backoff_mode", "dream.backoff_factor", "dream.backoff_grace",
 	"dream.backoff_cap", "dream.backoff_min", "dream.backoff_inert_offset",
-	"webhook.rate_limit",
+	"webhook.rate_limit", "pool.default_query_sensitivity",
 }
 
 // BeyondHome reports whether a row on key at a scope counts for more than the

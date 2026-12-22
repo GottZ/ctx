@@ -461,7 +461,44 @@ func TestSensitivityRowRemovedNeedsTheConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused(tn.owner, settings.AuditMinKey, at, tn.side, "does not take effect")
+	// Beside it nothing is sent, so another row that goes lowers nothing yet.
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "personal")
+	for _, step := range []func() []string{
+		func() []string {
+			_, resp, _ := del(tn.owner, settings.AuditMinKey, "?"+twConfirmed)
+			return resp.Warnings
+		},
+		func() []string {
+			a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "personal")
+			_, body := a.do(tn.owner, http.MethodPut, "/api/settings/"+settings.AuditMinKey, map[string]any{"value": "internal", "confirm_sensitivity_downgrade": true})
+			var resp twAnswer
+			if err := json.Unmarshal([]byte(body), &resp); err != nil {
+				t.Fatal(err)
+			}
+			return resp.Warnings
+		},
+	} {
+		if w := step(); len(w) != 1 || !strings.Contains(w[0], "the row at "+tn.side+" does not take effect") || !strings.Contains(w[0], "nothing is sent on it") {
+			t.Errorf("lowering a row beside one that cannot be read warns %q, want that row alone", w)
+		}
+	}
+	a.setting(tn.owner, http.MethodDelete, settings.AuditMinKey, "", nil)
 	removed(tn.owner, settings.AuditMinKey, at+"&"+twConfirmed, `"internal"`, "lowered credentials → internal")
+	// An unreadable one at _global: what the tenant's row leaves is not known.
+	a.setting(ssOperatorKey, http.MethodPut, settings.AuditMinKey, "", "personal")
+	a.setting(tn.owner, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	if _, err := base.pool.Exec(context.Background(), `UPDATE context_settings SET value = '"bogus"' WHERE key = $1 AND scope = '_global'`, settings.AuditMinKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Reload(context.Background(), base.pool, base.cfg); err != nil {
+		t.Fatal(err)
+	}
+	refused(tn.owner, settings.AuditMinKey, "", tn.home, "can be lower once that row is fixed")
+	removed(tn.owner, settings.AuditMinKey, "?"+twConfirmed, `"credentials"`, "the row at _global does not take effect")
+	if code, _, body := del(tn.owner, settings.AuditMinKey, ""); code != http.StatusNotFound {
+		t.Errorf("a DELETE without a row beside it: %d %s, want 404", code, body)
+	}
+	a.setting(ssOperatorKey, http.MethodDelete, settings.AuditMinKey, "?"+twConfirmed, nil)
 
 	// _global: for every tenant. A tenant's row at its level lowers nothing when
 	// it goes, and below the default a removal raises.

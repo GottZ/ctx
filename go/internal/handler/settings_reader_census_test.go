@@ -25,20 +25,25 @@ import (
 // (tenancy:"tenant-overridable") of which a row counts for more than the
 // requests of the keys homed at its scope has to be on settings.BeyondHome, or
 // a key of another tenant homed there sets it for that tenant's background
-// runs, webhooks or other keys. The test reads the module with its types and
+// runs, webhooks or model keys. The test reads the module with its types and
 // finds every read of such a setting's field of config.Config, whatever the
 // variable or the parameter is called that holds the configuration or a group
 // of it, and every call of a converter of the config package that reads some.
 //
-// A read is one of a request's own configuration when it is in this package or
-// in cmd/ctxd, in a file that takes no configuration of a named scope
-// (SnapshotForTenant, SnapshotForTenantResolved). Every other read counts as
-// one beyond the home, the background's first: its key has to be on the list,
-// and every key on the list has to have one. A read of the _global
-// configuration (Snapshot().…) is of no scope's row. A new file here that
-// takes a named scope's configuration has to say below whose it is.
+// A read is one for the request of a key at its home scope when it is in this
+// package, in a function no configuration of a named scope reaches
+// (SnapshotForTenant, SnapshotForTenantResolved; handed on as an argument or a
+// result). Every other read counts as one beyond the home, the background's
+// first: its key has to be on the list, and every key on the list has to have
+// one. cmd/ctxd is such a place: the model API takes its configuration there,
+// for a model key at the scope of its consumer, which has no home. A read of
+// the _global configuration (Snapshot().…) is of no scope's row. A new file
+// here that takes a named scope's configuration has to say below whose it is.
 //
-// A read of the settings rows themselves is TestTenantWideKeysAreTheOnesReadPerTenant's.
+// Not seen: a configuration that comes back out of a type of the standard
+// library (atomic.Pointer), one kept in a field between two functions of this
+// package, and a request of a model key served in this package. A read of the
+// settings rows themselves is TestTenantWideKeysAreTheOnesReadPerTenant's.
 func TestBeyondHomeKeysAreTheOnesReadBeyondTheHome(t *testing.T) {
 	takesNamedScope := map[string]string{
 		"internal/handler/webhook_github.go":        "the project's scope: the delivery has no key",
@@ -49,7 +54,7 @@ func TestBeyondHomeKeysAreTheOnesReadBeyondTheHome(t *testing.T) {
 	}
 	c := readSettingsReaders(t)
 	for _, file := range slices.Sorted(maps.Keys(c.named)) {
-		if c.requests(file) && takesNamedScope[file] == "" {
+		if takesNamedScope[file] == "" {
 			t.Errorf("%s takes the configuration of a named scope: whose is it, and does a setting read from it reach further than requests of keys homed there (settings.BeyondHome)?", file)
 		}
 	}
@@ -58,40 +63,40 @@ func TestBeyondHomeKeysAreTheOnesReadBeyondTheHome(t *testing.T) {
 			t.Errorf("%s takes no configuration of a named scope: the census looks in the wrong place", file)
 		}
 	}
-
-	beyond := map[string][]string{}
-	for key, files := range c.files {
-		for _, file := range slices.Sorted(maps.Keys(files)) {
-			if !c.requests(file) || c.named[file] {
-				beyond[key] = append(beyond[key], file)
-			}
-		}
+	// A read by the setting's name: the census sees no key in it.
+	if got, want := slices.Sorted(maps.Keys(c.rendered)), []string{"internal/handler/settings.go", "internal/handler/settings_scope.go"}; !slices.Equal(got, want) {
+		t.Errorf("config.RenderValue is called in %v, want the settings API's %v alone: read the field, or the census misses the setting", got, want)
 	}
 	for _, info := range config.Keys() {
-		switch files := beyond[info.Key]; {
+		switch files := slices.Sorted(maps.Keys(c.beyond[info.Key])); {
 		case info.Tenancy != "tenant-overridable" || info.Key == settings.OptOutKey: // the archive's writer reads its rows in SQL
 		case len(files) > 0 && !settings.BeyondHome(info.Key):
 			t.Errorf("%s is read in %v, for more than the requests of the keys homed at a scope: put it on the list of settings.BeyondHome, or a key of another tenant homed there sets it", info.Key, files)
 		case len(files) == 0 && settings.BeyondHome(info.Key):
 			t.Errorf("%s is on the list of settings.BeyondHome, and no code reads it beyond the requests of the keys homed at a scope", info.Key)
-		case c.files[info.Key] == nil && !c.global[info.Key]:
+		case !c.read[info.Key]:
 			t.Errorf("%s: no reader found: the census looks in the wrong place", info.Key)
 		}
 	}
 }
 
-// settingsReaders are the reads of the settings a tenant can set, by file
-// (path below the module).
+// settingsReaders are the reads of the settings a tenant can set. A file is
+// its path below the module.
 type settingsReaders struct {
-	files  map[string]map[string]bool // key → the files that read it
-	global map[string]bool            // the keys read from the _global configuration
-	named  map[string]bool            // the files that take a named scope's configuration
+	beyond   map[string]map[string]bool // key → the files that read it beyond the home
+	read     map[string]bool            // the keys read anywhere
+	named    map[string]bool            // the files of this package that take a named scope's configuration
+	rendered map[string]bool            // the files that read a setting by its name (config.RenderValue)
 }
 
-// requests reports whether file serves requests: it reads the configuration of
-// the caller's home scope unless it names another one (named).
-func (c settingsReaders) requests(file string) bool {
-	return strings.HasPrefix(file, "internal/handler/") || strings.HasPrefix(file, "cmd/ctxd/")
+// handlerFunc is a function of this package: the keys it reads, whether it
+// takes a named scope's configuration, the functions it hands a configuration
+// to and the ones it gets one from.
+type handlerFunc struct {
+	file       string
+	reads      map[string]bool
+	named      bool
+	gives, got []*types.Func
 }
 
 const modulePath = "github.com/GottZ/ctx/"
@@ -104,16 +109,28 @@ func readSettingsReaders(t *testing.T) settingsReaders {
 	if cfg == nil {
 		t.Fatal("internal/config has no type Config")
 	}
-	keyOf := map[types.Object]string{}
-	tenantFields(cfg, keyOf)
+	keyOf, groups := map[types.Object]string{}, map[types.Object]bool{}
+	tenantFields(cfg, keyOf, groups)
+	converts := settingConverters(m, conf, keyOf)
 
-	c := settingsReaders{files: map[string]map[string]bool{}, global: map[string]bool{}, named: map[string]bool{}}
-	isConfig := func(typ types.Type) bool {
+	c := settingsReaders{beyond: map[string]map[string]bool{}, read: map[string]bool{}, named: map[string]bool{}, rendered: map[string]bool{}}
+	beyond := func(key, file string) {
+		if c.beyond[key] == nil {
+			c.beyond[key] = map[string]bool{}
+		}
+		c.beyond[key][file] = true
+	}
+	// carries: a value of typ is a configuration or a group of one that holds
+	// such settings.
+	carries := func(typ types.Type) bool {
 		if tuple, ok := typ.(*types.Tuple); ok && tuple.Len() > 0 {
 			typ = tuple.At(0).Type()
 		}
-		p, ok := typ.(*types.Pointer)
-		return ok && types.Identical(p.Elem(), cfg)
+		if p, ok := typ.(*types.Pointer); ok {
+			typ = p.Elem()
+		}
+		n, ok := typ.(*types.Named)
+		return ok && groups[n.Obj()]
 	}
 	// taken is the name of the method that hands out the configuration x reads
 	// from, "" when x does not start at such a call.
@@ -123,15 +140,101 @@ func readSettingsReaders(t *testing.T) settingsReaders {
 		case *ast.SelectorExpr:
 			return taken(tp, x.X)
 		case *ast.CallExpr:
-			if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && isConfig(tp.info.TypeOf(x)) {
+			if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && carries(tp.info.TypeOf(x)) {
 				return sel.Sel.Name
 			}
 		}
 		return ""
 	}
 
-	// The converters of the config package: what each of them reads, those it
-	// calls included. The validation reads every value and hands on none.
+	own := map[*types.Func]*handlerFunc{}
+	for _, dir := range moduleDirs(t) {
+		if dir == "internal/config" {
+			continue
+		}
+		tp := m.check(t, dir)
+		for _, file := range tp.files {
+			name := dir + "/" + filepath.Base(m.fset.Position(file.Pos()).Filename)
+			for _, decl := range file.Decls {
+				// Outside this package, and in it outside a function, a read is
+				// one beyond the home.
+				var f *handlerFunc
+				if fd, ok := decl.(*ast.FuncDecl); ok && dir == "internal/handler" {
+					f = &handlerFunc{file: name, reads: map[string]bool{}}
+					own[tp.info.Defs[fd.Name].(*types.Func)] = f
+				}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					switch n := n.(type) {
+					case *ast.CallExpr:
+						if f == nil {
+							break
+						}
+						if strings.HasPrefix(taken(tp, n), "SnapshotForTenant") {
+							f.named, c.named[name] = true, true
+						}
+						fn := tp.callee(n)
+						if fn == nil || fn.Pkg() != tp.pkg {
+							break
+						}
+						if carries(tp.info.TypeOf(n)) {
+							f.got = append(f.got, fn)
+						}
+						if slices.ContainsFunc(n.Args, func(arg ast.Expr) bool { return carries(tp.info.TypeOf(arg)) }) {
+							f.gives = append(f.gives, fn)
+						}
+					case *ast.SelectorExpr:
+						if fn, ok := tp.info.Uses[n.Sel].(*types.Func); ok && fn.Pkg() == conf.pkg && fn.Name() == "RenderValue" {
+							c.rendered[name] = true
+						}
+						for key := range readBy(tp, n, keyOf, converts) {
+							c.read[key] = true
+							switch {
+							case taken(tp, n.X) == "Snapshot":
+							case f != nil:
+								f.reads[key] = true
+							default:
+								beyond(key, name)
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+
+	// A named scope's configuration goes on with the calls that hand it over.
+	for again := true; again; {
+		again = false
+		reach := func(f *handlerFunc) {
+			if f != nil && !f.named {
+				f.named, again = true, true
+			}
+		}
+		for _, f := range own {
+			if f.named {
+				for _, fn := range f.gives {
+					reach(own[fn])
+				}
+			} else if slices.ContainsFunc(f.got, func(fn *types.Func) bool { return own[fn] != nil && own[fn].named }) {
+				reach(f)
+			}
+		}
+	}
+	for _, f := range own {
+		if f.named {
+			for key := range f.reads {
+				beyond(key, f.file)
+			}
+		}
+	}
+	return c
+}
+
+// settingConverters are the functions of the config package that read settings
+// a tenant can set, with the keys, those of the functions they call included.
+// The validation reads every value and hands on none.
+func settingConverters(m *moduleTypes, conf *typedPackage, keyOf map[types.Object]string) map[*types.Func]map[string]bool {
 	converts := map[*types.Func]map[string]bool{}
 	for again := true; again; {
 		again = false
@@ -146,11 +249,15 @@ func readSettingsReaders(t *testing.T) settingsReaders {
 				}
 				fn := conf.info.Defs[fd.Name].(*types.Func)
 				ast.Inspect(fd.Body, func(n ast.Node) bool {
-					sel, ok := n.(*ast.SelectorExpr)
-					if !ok {
-						return true
+					var keys map[string]bool
+					switch n := n.(type) {
+					case *ast.SelectorExpr:
+						keys = readBy(conf, n, keyOf, converts)
+					case *ast.Ident:
+						called, _ := conf.info.Uses[n].(*types.Func)
+						keys = converts[called]
 					}
-					for key := range readBy(conf, sel, keyOf, converts) {
+					for key := range keys {
 						if converts[fn] == nil {
 							converts[fn] = map[string]bool{}
 						}
@@ -162,37 +269,7 @@ func readSettingsReaders(t *testing.T) settingsReaders {
 			}
 		}
 	}
-
-	for _, dir := range moduleDirs(t) {
-		if dir == "internal/config" {
-			continue
-		}
-		tp := m.check(t, dir)
-		for _, file := range tp.files {
-			name := dir + "/" + filepath.Base(m.fset.Position(file.Pos()).Filename)
-			ast.Inspect(file, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok && strings.HasPrefix(taken(tp, call), "SnapshotForTenant") {
-					c.named[name] = true
-				}
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				for key := range readBy(tp, sel, keyOf, converts) {
-					if taken(tp, sel.X) == "Snapshot" {
-						c.global[key] = true
-						continue
-					}
-					if c.files[key] == nil {
-						c.files[key] = map[string]bool{}
-					}
-					c.files[key][name] = true
-				}
-				return true
-			})
-		}
-	}
-	return c
+	return converts
 }
 
 // readBy are the keys sel reads: the setting's own when sel is its field, those
@@ -212,8 +289,9 @@ func readBy(tp *typedPackage, sel *ast.SelectorExpr, keyOf map[types.Object]stri
 }
 
 // tenantFields adds the fields of typ, a struct of the config package, that are
-// settings a tenant can set, those of the structs in it included.
-func tenantFields(typ types.Type, keyOf map[types.Object]string) {
+// settings a tenant can set, those of the structs in it included, to keyOf, and
+// the types that hold them to groups.
+func tenantFields(typ *types.Named, keyOf map[types.Object]string, groups map[types.Object]bool) {
 	st, ok := typ.Underlying().(*types.Struct)
 	if !ok {
 		return
@@ -222,9 +300,11 @@ func tenantFields(typ types.Type, keyOf map[types.Object]string) {
 		tag := reflect.StructTag(st.Tag(i))
 		if key := tag.Get("key"); key != "" && tag.Get("tenancy") == "tenant-overridable" {
 			keyOf[st.Field(i)] = key
+			groups[typ.Obj()] = true
 		}
-		if n, ok := st.Field(i).Type().(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == modulePath+"internal/config" {
-			tenantFields(n, keyOf)
+		if n, ok := st.Field(i).Type().(*types.Named); ok && n.Obj().Pkg() == typ.Obj().Pkg() {
+			tenantFields(n, keyOf, groups)
+			groups[typ.Obj()] = groups[typ.Obj()] || groups[n.Obj()]
 		}
 	}
 }

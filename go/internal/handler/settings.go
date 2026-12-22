@@ -681,27 +681,53 @@ func lowersSensitivity(info config.KeyInfo, raw string, own *config.Config) (fro
 	return from, to, to.Rank() < from.Rank()
 }
 
-// removalGuard is downgradeGuard for a DELETE: without the row lv addresses the
-// value at its scope is the one of the scope's other rows, the environment or
-// the default, and where that is below the value with it the removal needs the
-// confirm (settingsLevel.confirmed); refusal is the 422 text without it. before
-// and after are the configurations with and without the row, built from the
-// rows. A row that does not take effect holds the key at credentials, so
-// removing it lowers that.
-func removalGuard(r *http.Request, info config.KeyInfo, lv settingsLevel, before, after *config.Config) (refusal string) {
-	level, _ := config.RenderValue(after, info.Key)
-	from, to, lowers := lowersSensitivity(info, fmt.Sprint(level), before)
+// removal is what a DELETE at a level changes there: the configurations built
+// from the level's rows with and without the one it removes, as a PUT's
+// candidate is, and rest, the rows that stay. found is false without a row.
+type removal struct {
+	before, after *config.Config
+	rest          []store.SettingOverride
+	found         bool
+}
+
+func (h *SettingsHandler) removalOf(r *http.Request, key string, lv settingsLevel) (removal, error) {
+	rows, err := store.LoadSettingOverridesMulti(r.Context(), h.pool, lv.read)
+	if err != nil {
+		return removal{}, err
+	}
+	rm := removal{rest: slices.DeleteFunc(slices.Clone(rows), func(row store.SettingOverride) bool { return row.Key == key && row.Scope == lv.write })}
+	rm.found = len(rm.rest) < len(rows)
+	rm.before, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rows, lv.read, lv.write, false)
+	rm.after, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rm.rest, lv.read, lv.write, false)
+	return rm, nil
+}
+
+// removalGuard is downgradeGuard for a DELETE: where the level at the row's
+// scope is below the one before once the row is gone (the scope's other rows,
+// the environment or the default give it then), the removal needs the confirm
+// (settingsLevel.confirmed); refusal is the 422 text without it. A row that
+// does not take effect holds its scope at credentials, so removing it lowers
+// that, and where another such row stays, the level without this one is not
+// known.
+func removalGuard(r *http.Request, info config.KeyInfo, lv settingsLevel, rm removal) (refusal string) {
+	level, _ := config.RenderValue(rm.after, info.Key)
+	from, to, lowers := lowersSensitivity(info, fmt.Sprint(level), rm.before)
+	unknown := rm.found && rm.after.RowRefused(info.Key)
 	switch {
-	case !lowers:
+	case !lowers && !unknown:
 		return ""
 	case lv.confirmed:
 		slog.Warn("settings: confirmed sensitivity default downgrade",
 			"key", info.Key, "from", string(from), "to", string(to), "removed_at", lv.write,
 			"request_id", RequestIDFromContext(r.Context()))
 		return ""
+	case unknown:
+		return fmt.Sprintf(
+			"validation: %s: without the row at %s the level there is up to a settings row that does not take effect, and can be lower once that row is fixed — repeat with ?%s=true",
+			info.Key, lv.write, confirmParam)
 	}
 	why := ""
-	if before.RowRefused(info.Key) {
+	if rm.before.RowRefused(info.Key) {
 		why = " (held because a settings row on the key does not take effect)"
 	}
 	return fmt.Sprintf(
@@ -709,17 +735,12 @@ func removalGuard(r *http.Request, info config.KeyInfo, lv settingsLevel, before
 		info.Key, lv.write, from, why, to, confirmParam)
 }
 
-// withAndWithout are the configurations of the level lv with and without the
-// row it writes on key, built from the rows as a PUT's candidate is.
-func (h *SettingsHandler) withAndWithout(r *http.Request, key string, lv settingsLevel) (with, without *config.Config, err error) {
-	rows, err := store.LoadSettingOverridesMulti(r.Context(), h.pool, lv.read)
-	if err != nil {
-		return nil, nil, err
-	}
-	with, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rows, lv.read, lv.write, false)
-	rest := slices.DeleteFunc(slices.Clone(rows), func(row store.SettingOverride) bool { return row.Key == key && row.Scope == lv.write })
-	without, _ = settings.BuildFromRowsScoped(r.Context(), h.pool, rest, lv.read, lv.write, false)
-	return with, without, nil
+// removalWarnings says after a DELETE what the value in effect fell to, and
+// which rows that stay do not take effect. v is what holds now (inEffect).
+func (h *SettingsHandler) removalWarnings(r *http.Request, info config.KeyInfo, lv settingsLevel, rm removal, v settings.TenantView) []string {
+	level, _ := config.RenderValue(rm.after, info.Key)
+	return append(loweredInEffect(info, fmt.Sprint(level), lv, rm.before, rm.after, v),
+		h.refusedRowWarning(r, rm.after, info.Key, rm.rest, lv.read, lv.write, v.Unread)...)
 }
 
 // downgradeWarning names the value that takes effect (took) after a confirmed
@@ -745,10 +766,20 @@ func downgradeWarning(info config.KeyInfo, raw string, own, took *config.Config)
 // keeps it from holding: own is the level's generation before the write, cand
 // the candidate, v what holds after it (inEffect).
 func (h *SettingsHandler) effectWarnings(r *http.Request, info config.KeyInfo, raw string, lv settingsLevel, own, cand *config.Config, v settings.TenantView) []string {
-	took := tookEffect(info.Key, lv, cand, v)
-	out := downgradeWarning(info, raw, own, took)
-	out = append(out, heldByGlobalFloor(info.Key, raw, lv.write, cand, took)...)
+	out := loweredInEffect(info, raw, lv, own, cand, v)
+	out = append(out, heldByGlobalFloor(info.Key, raw, lv.write, cand, tookEffect(info.Key, lv, cand, v))...)
 	return append(out, h.heldByTenantRows(r, info.Key, raw, lv, v)...)
+}
+
+// loweredInEffect is downgradeWarning for what a write at lv changed in effect
+// (tookEffect). Beside a row of the tenant on a floor that cannot be read
+// nothing was lowered: nothing is sent, and v holds the scope's own value
+// (settings.TenantView.Unread); refusedRowWarning says so.
+func loweredInEffect(info config.KeyInfo, raw string, lv settingsLevel, own, cand *config.Config, v settings.TenantView) []string {
+	if settings.TenantWide(info.Key) && lv.write != store.GlobalScope && len(v.Unread) > 0 {
+		return nil
+	}
+	return downgradeWarning(info, raw, own, tookEffect(info.Key, lv, cand, v))
 }
 
 // tookEffect is the configuration that holds what a write at lv changed: the
@@ -933,15 +964,15 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// before stays nil on a key without the guard.
-	var before, after *config.Config
-	if info.Guard == "sensitivity-downgrade" {
+	guarded := info.Guard == "sensitivity-downgrade"
+	var rm removal
+	if guarded {
 		var err error
-		if before, after, err = h.withAndWithout(r, key, lv); err != nil {
+		if rm, err = h.removalOf(r, key, lv); err != nil {
 			internalError(w, r.Context(), "settings: load overrides failed", err)
 			return
 		}
-		if refusal := removalGuard(r, info, lv, before, after); refusal != "" {
+		if refusal := removalGuard(r, info, lv, rm); refusal != "" {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": refusal})
 			return
 		}
@@ -974,9 +1005,8 @@ func (h *SettingsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		"value":   renderEffective(c, info, nil), // post-revert: source is env/default
 		"source":  apiSource(c.Source(key)),
 	}
-	if before != nil {
-		level, _ := config.RenderValue(after, key)
-		if warnings := downgradeWarning(info, fmt.Sprint(level), before, tookEffect(key, lv, after, v)); warnings != nil {
+	if guarded {
+		if warnings := h.removalWarnings(r, info, lv, rm, v); len(warnings) > 0 {
 			resp["warnings"] = warnings
 		}
 	}
