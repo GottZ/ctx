@@ -11,6 +11,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -134,6 +135,61 @@ func anchorRig(t *testing.T) (*pgxpool.Pool, *ManageHandler, string) {
 		t.Fatalf("boot check: %v", err)
 	}
 	return pool, h, id
+}
+
+// blockIndexes reads the definitions of the indexes of context_blocks whose
+// names keep accepts.
+func blockIndexes(t *testing.T, pool *pgxpool.Pool, keep func(name string) bool) map[string]string {
+	t.Helper()
+	rows, err := pool.Query(context.Background(),
+		`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'context_blocks'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	defs := map[string]string{}
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			t.Fatal(err)
+		}
+		if keep(name) {
+			defs[name] = def
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return defs
+}
+
+func isAnchorIndex(name string) bool { return slices.Contains(anchorObjects, "index:"+name) }
+
+// isAnchored reports whether the confirm renames the index of that name onto
+// the anchor.
+func isAnchored(name string) bool { return isAnchorIndex(name + "_old") }
+
+// wantRollbackRefused asserts that the rollback answers 400 naming each of
+// names, and that it moved nothing: the migration is still confirmed, and the
+// serving indexes are the ones before the call.
+func wantRollbackRefused(t *testing.T, step string, pool *pgxpool.Pool, h *ManageHandler, id string, names ...string) {
+	t.Helper()
+	before := blockIndexes(t, pool, isAnchored)
+	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": step}})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("%s: rollback = %d %s; want the refusal", step, rec.Code, rec.Body.String())
+	}
+	for _, n := range names {
+		if !strings.Contains(rec.Body.String(), n) {
+			t.Errorf("%s: the refusal does not name %s: %s", step, n, rec.Body.String())
+		}
+	}
+	if st := emcMigrationStatus(t, pool, id); st != "done" {
+		t.Errorf("%s: the migration is %s after the refusal, want done", step, st)
+	}
+	if after := blockIndexes(t, pool, isAnchored); !maps.Equal(after, before) {
+		t.Errorf("%s: serving indexes after the refusal\n%q\nwant as before\n%q", step, after, before)
+	}
 }
 
 func execAll(t *testing.T, pool *pgxpool.Pool, stmts ...string) {
@@ -297,6 +353,221 @@ func TestContractRollbackAnchorBroken(t *testing.T) {
 	}
 }
 
+// TestContractRollbackAnchorIndexOnTheServingColumn: the anchor's indexes
+// dropped and built again by hand with the statements of the migrations, so
+// on the column embedding, which serves the new model, instead of
+// embedding_old. Under the anchor's names they are not what the confirm left,
+// and a rollback would leave the restored column without any of its indexes:
+// the contract finds each, the rollback refuses, and after the statements of
+// the findings it puts back the indexes from before the confirm.
+func TestContractRollbackAnchorIndexOnTheServingColumn(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	served := blockIndexes(t, pool, isAnchored)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+
+	var want, names []string
+	for name, def := range blockIndexes(t, pool, isAnchorIndex) {
+		execAll(t, pool, `DROP INDEX `+name, strings.ReplaceAll(def, "embedding_old", "embedding"))
+		want, names = append(want, "rollback_anchor index:"+name), append(names, name)
+	}
+	slices.Sort(want)
+	a := getContract(t, pool, true)
+	if len(want) != 8 || !slices.Equal(a.driftObjects(), want) {
+		t.Errorf("anchor indexes on the serving column: contract %s with %q, want drift with exactly %q", a.Status, a.driftObjects(), want)
+	}
+	wantHealthContract(t, "anchor indexes on the serving column", pool, "attention", "degraded")
+	wantRollbackRefused(t, "anchor indexes on the serving column", pool, h, id, names...)
+	if t.Failed() {
+		return // no statement to follow
+	}
+
+	for _, d := range a.Drifts {
+		_, stmts, ok := strings.Cut(d.Detail, "Drop it and build it again: ")
+		if !ok {
+			t.Fatalf("finding without its way out: %+v", d)
+		}
+		execAll(t, pool, strings.Split(stmts, "; ")...)
+	}
+	wantAnchor(t, "built again as the findings say", getContract(t, pool, true), id)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": "the way back"}}))
+	if got := blockIndexes(t, pool, isAnchored); !maps.Equal(got, served) {
+		t.Errorf("serving indexes after the rollback\n%q\nwant the ones from before the confirm\n%q", got, served)
+	}
+}
+
+// TestContractRollbackAnchorRefusesTheRollback: an object under a name the
+// rollback puts back that is not the one the confirm left. The contract names
+// it (as a finding of the anchor, or as unknown where nothing records what
+// the confirm left), and the rollback, which finds its objects by name,
+// refuses before it moves anything.
+func TestContractRollbackAnchorRefusesTheRollback(t *testing.T) {
+	const noRecord = `UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`
+	column := func(name, typ string) []string {
+		return []string{`ALTER TABLE context_blocks DROP COLUMN IF EXISTS ` + name, `ALTER TABLE context_blocks ADD COLUMN ` + name + ` ` + typ}
+	}
+	vectorColumn := append(column("embedding_old", "vector(1024)"), `ALTER TABLE context_blocks ALTER COLUMN embedding_old SET STORAGE EXTERNAL`)
+	var unknownIndexes []string
+	for _, o := range anchorObjects[:8] {
+		unknownIndexes = append(unknownIndexes, "unknown_object "+o)
+	}
+
+	for _, c := range []struct {
+		name string
+		// before runs before the confirm, change after it; rebuild then builds
+		// the anchor's indexes that are gone again, as they were.
+		before, change []string
+		rebuild        bool
+		drifts         []string
+		// objects of the anchor in the report, -1 for no anchor.
+		objects int
+		refusal string
+	}{
+		{name: "the vector column added again",
+			change: vectorColumn, rebuild: true,
+			drifts:  append([]string{"rollback_anchor table:context_blocks.embedding_old"}, unknownIndexes...),
+			objects: 1, refusal: "embedding_old"},
+		{name: "the model column added again",
+			change:  column("embed_model_old", "text"),
+			drifts:  []string{"rollback_anchor table:context_blocks.embed_model_old"},
+			objects: 9, refusal: "embed_model_old"},
+		{name: "an INVALID index",
+			change:  []string{`UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_embedding_hnsw_old'::regclass`},
+			drifts:  []string{"rollback_anchor index:idx_embedding_hnsw_old"},
+			objects: 9, refusal: "idx_embedding_hnsw_old"},
+		{name: "no record, an INVALID index",
+			change: []string{noRecord,
+				`UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_embedding_hnsw_old'::regclass`},
+			drifts:  []string{"rollback_anchor index:idx_embedding_hnsw_old"},
+			objects: 9, refusal: "idx_embedding_hnsw_old"},
+		{name: "another index on the anchor's column",
+			change: []string{`DROP INDEX idx_embedding_hnsw_old`,
+				`CREATE INDEX idx_embedding_hnsw_old ON context_blocks (created_at) WHERE embedding_old IS NOT NULL`},
+			drifts:  []string{"rollback_anchor index:idx_embedding_hnsw_old"},
+			objects: 9, refusal: "idx_embedding_hnsw_old"},
+		{name: "an index on the serving column where the confirm left none",
+			before: []string{`DROP INDEX idx_guard_pending_type`},
+			change: []string{`CREATE INDEX idx_guard_pending_type_old ON context_blocks (type_name, timezone('UTC', created_at))
+				WHERE NOT is_archived AND (metadata->>'guard_checked_at') IS NULL AND embedding IS NOT NULL
+				  AND NOT embedding_stale AND category <> 'index' AND lifecycle_state = 'knowledge'`},
+			drifts:  []string{"unknown_object index:idx_guard_pending_type_old"},
+			objects: 9, refusal: "idx_guard_pending_type_old"},
+		{name: "no record, an index on the serving column",
+			change: []string{noRecord, `DROP INDEX idx_dream_pending_old`, `CREATE INDEX idx_dream_pending_old ON context_blocks
+				(dream_checked_at ASC NULLS FIRST, quality_score ASC) WHERE NOT is_archived AND embedding IS NOT NULL`},
+			drifts:  []string{"unknown_object index:idx_dream_pending_old"},
+			objects: 9, refusal: "idx_dream_pending_old"},
+		// An older release confirmed and cleaned up; the pair was added by hand
+		// later, in the columns' own form.
+		{name: "no record, a pair of columns the confirm did not leave",
+			change: slices.Concat([]string{noRecord}, vectorColumn, column("embed_model_old", "text")), rebuild: true,
+			drifts: slices.Concat(unknownIndexes, []string{
+				"unknown_object table:context_blocks.embed_model_old", "unknown_object table:context_blocks.embedding_old"}),
+			objects: -1, refusal: "embed_model_old"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool, h, id := anchorRig(t)
+			execAll(t, pool, c.before...)
+			mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+			left := blockIndexes(t, pool, isAnchorIndex)
+			execAll(t, pool, c.change...)
+			if c.rebuild {
+				stand := blockIndexes(t, pool, isAnchorIndex)
+				for name, def := range left {
+					if _, ok := stand[name]; !ok {
+						execAll(t, pool, def)
+					}
+				}
+			}
+			a := getContract(t, pool, true)
+			if !slices.Equal(a.driftObjects(), c.drifts) {
+				t.Errorf("contract %s with %q, want drift with exactly %q", a.Status, a.driftObjects(), c.drifts)
+			}
+			switch {
+			case c.objects < 0 && a.RollbackAnchor != nil:
+				t.Errorf("anchor %+v, want none", a.RollbackAnchor)
+			case c.objects >= 0 && (a.RollbackAnchor == nil || len(a.RollbackAnchor.Objects) != c.objects):
+				t.Errorf("anchor %+v, want one of %d objects", a.RollbackAnchor, c.objects)
+			}
+			wantHealthContract(t, c.name, pool, "attention", "degraded")
+			wantRollbackRefused(t, c.name, pool, h, id, c.refusal)
+		})
+	}
+}
+
+// TestContractRollbackAnchorColumnAddedAgain: the vectors of the way back are
+// gone with the column, whatever stands under its name now. Its indexes went
+// with it and are not listed once more, and the finding ends as that of a
+// lost column does.
+func TestContractRollbackAnchorColumnAddedAgain(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old`, `ALTER TABLE context_blocks ADD COLUMN embedding_old vector(1024)`,
+		`ALTER TABLE context_blocks ALTER COLUMN embedding_old SET STORAGE EXTERNAL`)
+	a := getContract(t, pool, true)
+	if !slices.Equal(a.driftObjects(), []string{"rollback_anchor table:context_blocks.embedding_old"}) {
+		t.Fatalf("the column added again: %q, want exactly its finding", a.driftObjects())
+	}
+	if d := a.Drifts[0]; d.Severity != string(schemacontract.SeverityParam) || !strings.Contains(d.Detail, id) || !strings.Contains(d.Detail, "drop what is left of the anchor") {
+		t.Errorf("finding %+v, want severity param, migration %s and its way out", d, id)
+	}
+	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old, DROP COLUMN embed_model_old`)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}))
+	if a := getContract(t, pool, false); a.Status != schemacontract.StatusOK || a.RollbackAnchor != nil {
+		t.Errorf("after the cleanup: contract %s with %q, anchor %+v; want ok and no anchor", a.Status, a.driftObjects(), a.RollbackAnchor)
+	}
+}
+
+// TestContractRollbackAnchorKeepsTheWayBack: a finding of the contract that is
+// no reason to refuse the way back. The storage of a column changes nothing
+// the rollback restores; an optional index that is gone was optional before;
+// and without a record another definition on the anchor's column may be the
+// one the older release's confirm left.
+func TestContractRollbackAnchorKeepsTheWayBack(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change []string
+		drift  string
+	}{
+		{"the storage of a column", []string{`ALTER TABLE context_blocks ALTER COLUMN embedding_old SET STORAGE EXTENDED`},
+			"rollback_anchor table:context_blocks.embedding_old"},
+		{"an optional index gone", []string{`DROP INDEX idx_guard_pending_type_old`},
+			"rollback_anchor index:idx_guard_pending_type_old"},
+		{"no record, another definition on the anchor's column", []string{
+			`UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`, `DROP INDEX idx_dream_pending_old`,
+			`CREATE INDEX idx_dream_pending_old ON context_blocks (dream_checked_at) WHERE NOT is_archived AND embedding_old IS NOT NULL`},
+			"unknown_object index:idx_dream_pending_old"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool, h, _ := anchorRig(t)
+			mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+			execAll(t, pool, c.change...)
+			if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{c.drift}) {
+				t.Errorf("contract %q, want exactly %s", a.driftObjects(), c.drift)
+			}
+			mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": "the way back"}}))
+		})
+	}
+}
+
+// TestContractRollbackAnchorAfterARestore: a store restored from a dump
+// between the confirm and the cleanup has its anchor, with a record and
+// without one, and the way back: the restore numbers the columns anew and
+// keeps their order.
+func TestContractRollbackAnchorAfterARestore(t *testing.T) {
+	pool, h, id := anchorRig(t)
+	served := blockIndexes(t, pool, isAnchored)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+
+	restored := testdb.RestoreIntoFreshDB(t, pool, pool.Config().ConnString(), "ctx693_restored")
+	wantAnchor(t, "restored", getContract(t, restored, true), id)
+	execAll(t, restored, `UPDATE context_embed_migrations SET verify_report = verify_report - 'rollback_anchor'`)
+	wantAnchor(t, "restored, no record", getContract(t, restored, true), id)
+	mustSuccess(t, manageAdmin(t, emcHandler(restored), map[string]any{"action": "embed-migration-rollback", "data": map[string]any{"reason": "restored"}}))
+	if got := blockIndexes(t, restored, isAnchored); !maps.Equal(got, served) {
+		t.Errorf("serving indexes after the rollback\n%q\nwant the ones from before the confirm\n%q", got, served)
+	}
+}
+
 // TestContractRollbackAnchorIsWhatTheConfirmLeft: an optional index that did
 // not exist before the confirm left nothing (migration 182 builds its index
 // inline below a row threshold only). It is not missed, and an index someone
@@ -362,6 +633,13 @@ func TestContractRollbackAnchorOfAnOlderConfirmLost(t *testing.T) {
 		`ALTER TABLE context_blocks DROP COLUMN embed_model_old`)
 	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"rollback_anchor table:context_blocks.embed_model_old"}) {
 		t.Errorf("a column gone without a record: %q, want exactly its finding", a.driftObjects())
+	}
+	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old`)
+	// The state an older release's cleanup leaves, without a stamp: a column of
+	// the name that is added later is a foreign one, not half an anchor.
+	execAll(t, pool, `ALTER TABLE context_blocks ADD COLUMN embedding_old vector(1024)`)
+	if a := getContract(t, pool, true); !slices.Equal(a.driftObjects(), []string{"unknown_object table:context_blocks.embedding_old"}) || a.RollbackAnchor != nil {
+		t.Errorf("embedding_old added after an older release's cleanup: %q, anchor %+v; want exactly it as unknown and no anchor", a.driftObjects(), a.RollbackAnchor)
 	}
 	execAll(t, pool, `ALTER TABLE context_blocks DROP COLUMN embedding_old`)
 	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-cleanup"}))

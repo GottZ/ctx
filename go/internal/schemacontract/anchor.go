@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,7 +24,9 @@ import (
 // confirm records the objects it renamed (RollbackAnchor, in
 // verify_report.rollback_anchor), the cleanup stamps the record. An object the
 // confirm did not leave is unknown_object whatever its name, and one it did
-// leave that is gone or changed before the cleanup is ClassRollbackAnchor.
+// leave that is gone or changed before the cleanup is ClassRollbackAnchor. A
+// rollback finds its objects by name and asks the same question before it
+// swaps (RollbackAnchorFlaws).
 
 // anchorTable carries every object of a rollback anchor.
 const anchorTable = "context_blocks"
@@ -140,15 +143,21 @@ func foldRollbackAnchor(m Manifest, live LiveSnapshot, c *confirmedMigration, dr
 
 	var gone []string
 	for _, col := range a.Columns {
-		finding, missing := anchorColumnFinding(m, live, c.id, col)
-		if missing {
+		finding, isGone := anchorColumnFinding(m, live, c.id, col)
+		if isGone {
 			gone = append(gone, col.Name)
 		}
 		settle("table:"+anchorTable+"."+col.Name, finding)
 	}
 	for _, ix := range a.Indexes {
-		if _, stands := live.Indexes[ix.Name]; !stands && namesAny(ix.Definition, gone) {
-			continue // it went with its column, whose finding stands
+		def, stands := live.IndexDefs[ix.Name]
+		if !stands {
+			def = ix.Definition
+		}
+		if namesAny(def, gone) {
+			// It went with its column, whose finding stands. One that stands on
+			// a column added again is not the confirm's: it stays unknown_object.
+			continue
 		}
 		settle("index:"+ix.Name, anchorIndexFinding(m, live, c.id, a, ix))
 	}
@@ -164,13 +173,21 @@ func anchorLost(id string) string {
 	return "missing: the confirm of migration " + id + " left it for the rollback, and no cleanup has run"
 }
 
+// anchorEnd is how the finding of a lost column ends.
+const anchorEnd = "embed-migration rollback refuses and the way back is a new migration in the opposite direction. " +
+	"To end this finding drop what is left of the anchor, then run embed-migration cleanup"
+
 // anchorColumnFinding compares a column of the anchor with the declared
-// column it was: "" when it stands as such.
-func anchorColumnFinding(m Manifest, live LiveSnapshot, id string, col AnchorObject) (finding string, missing bool) {
+// column it was: "" when it stands as such. gone says that the column the
+// confirm left does not stand any more, and with it none of its indexes.
+func anchorColumnFinding(m Manifest, live LiveSnapshot, id string, col AnchorObject) (finding string, gone bool) {
 	lc, ok := columnOf(live.Tables[anchorTable], col.Name)
 	if !ok {
-		return anchorLost(id) + ". Its values are gone with it, so embed-migration rollback refuses and the way back is a new migration in the opposite direction. " +
-			"To end this finding drop what is left of the anchor, then run embed-migration cleanup", true
+		return anchorLost(id) + ". Its values are gone with it, so " + anchorEnd, true
+	}
+	if addedAfterConfirm(live.Tables[anchorTable], col.Name) {
+		return "not the column the confirm of migration " + id + " left for the rollback: this one was added to " + anchorTable + " after it. " +
+			"The values of before are not in it, so " + anchorEnd, true
 	}
 	if mc, declared := columnOf(m.Tables[anchorTable], col.Of); declared {
 		if diff := describeColumnDiff(mc, lc); diff != "" {
@@ -180,8 +197,25 @@ func anchorColumnFinding(m Manifest, live LiveSnapshot, id string, col AnchorObj
 	return "", false
 }
 
+// addedAfterConfirm reports whether a column of context_blocks is younger than
+// the newest confirm. The last columns a confirm adds are the empty _next pair,
+// so each column it renamed stands before embedding_next, and one dropped and
+// added again, or added by hand after an older release's cleanup, behind it.
+// PostgreSQL keeps the order of the columns (TableSpec.Columns has it), and so
+// do a dump and its restore, which number them anew. Without embedding_next, a
+// missing_object of its own, there is nothing to tell it by.
+func addedAfterConfirm(t TableSpec, name string) bool {
+	next := columnAt(t, "embedding_next")
+	return next >= 0 && columnAt(t, name) > next
+}
+
+// columnAt is the position of a column in t, -1 without one.
+func columnAt(t TableSpec, name string) int {
+	return slices.IndexFunc(t.Columns, func(c ColumnSpec) bool { return c.Name == name })
+}
+
 func columnOf(t TableSpec, name string) (ColumnSpec, bool) {
-	i := slices.IndexFunc(t.Columns, func(c ColumnSpec) bool { return c.Name == name })
+	i := columnAt(t, name)
 	if i < 0 {
 		return ColumnSpec{}, false
 	}
@@ -196,13 +230,107 @@ func anchorIndexFinding(m Manifest, live LiveSnapshot, id string, a *RollbackAnc
 		return anchorLost(id) + ". Without it embed-migration rollback refuses, or ends without " + ix.Of + ". Build it again: " + concurrentBuild(ix.Definition) +
 			"; or give up the way back with embed-migration cleanup (which refuses while an object the rollback needs is missing: then drop what is left of the anchor first)"
 	}
-	if normalizeDef(ix.Definition) != def && !m.Indexes[ix.Of].definedAs(sha256Hex(a.asDeclared(ix, def))) {
-		return "part of the rollback anchor of migration " + id + ", and not the index it left: a rollback puts " + def + " back as " + ix.Of
+	if !a.isLeft(m.Indexes[ix.Of], ix, def) {
+		return "part of the rollback anchor of migration " + id + ", and not the index it left, so embed-migration rollback refuses: it would put " + def + " back as " + ix.Of +
+			". Drop it and build it again: DROP INDEX CONCURRENTLY public." + quoteIdent(ix.Name) + "; " + concurrentBuild(ix.Definition)
 	}
-	if inv, invalid := live.InvalidIndexes[ix.Name]; invalid {
-		return "part of the rollback anchor of migration " + id + ", and a rollback puts it back as " + ix.Of + ": " + invalidIndexDrift(ix.Name, inv, false).Detail
+	return invalidAnchorIndex(live, id, ix)
+}
+
+// invalidAnchorIndex is the finding of an anchor index PostgreSQL does not
+// use, "" when it is valid.
+func invalidAnchorIndex(live LiveSnapshot, id string, ix AnchorObject) string {
+	inv, invalid := live.InvalidIndexes[ix.Name]
+	if !invalid {
+		return ""
 	}
-	return ""
+	return "part of the rollback anchor of migration " + id + ", and embed-migration rollback, which puts it back as " + ix.Of + ", refuses: " +
+		invalidIndexDrift(ix.Name, inv, false).Detail
+}
+
+// isLeft reports whether def, the definition that stands under ix.Name, is
+// what the confirm left: as recorded, or as spec declares ix.Of.
+func (a *RollbackAnchor) isLeft(spec IndexSpec, ix AnchorObject, def string) bool {
+	return normalizeDef(ix.Definition) == def || a.carries(def) && spec.definedAs(sha256Hex(a.asDeclared(ix, def)))
+}
+
+// carries reports whether an index of the definition def is on columns of the
+// anchor and on none that serves. The confirm's renames took every index of
+// the serving columns with them, so one that names a serving column was built
+// after it, and a rollback leaves it on the column it moves out of the way.
+func (a *RollbackAnchor) carries(def string) bool {
+	var left, serving []string
+	for _, c := range a.Columns {
+		left, serving = append(left, c.Name), append(serving, c.Of)
+	}
+	return namesAny(def, left) && !namesAny(def, serving)
+}
+
+// RollbackAnchorFlaws is the rollback's question before it swaps, by the
+// rules of the contract. A rollback finds its objects by name: columns and
+// indexes are the ones it puts back, each with the name it gets (Of). The
+// answer names each that stands and is not what the newest confirm left, or
+// is INVALID. Three things differ from the contract's findings:
+//
+//   - An index the confirm recorded nothing of (an older release's confirm, an
+//     optional index that did not exist) is known by its columns alone.
+//   - The storage of a column is no flaw: a rollback restores the same values.
+//   - An object that does not stand is not named: which ones a rollback cannot
+//     do without is the rollback's own list.
+func RollbackAnchorFlaws(ctx context.Context, q Querier, columns, indexes []AnchorObject) ([]string, error) {
+	c, err := readConfirmedMigration(ctx, q)
+	if err != nil || c == nil {
+		return nil, err
+	}
+	live := LiveSnapshot{Tables: map[string]TableSpec{}}
+	if err := introspectTables(ctx, q, &live); err != nil {
+		return nil, fmt.Errorf("introspect tables: %w", err)
+	}
+	if err := introspectIndexes(ctx, q, &live); err != nil {
+		return nil, fmt.Errorf("introspect indexes: %w", err)
+	}
+	return anchorFlaws(Embedded(), live, c, columns, indexes), nil
+}
+
+func anchorFlaws(m Manifest, live LiveSnapshot, c *confirmedMigration, columns, indexes []AnchorObject) []string {
+	var flaws []string
+	flaw := func(name, finding string) {
+		if finding != "" {
+			flaws = append(flaws, name+": "+finding)
+		}
+	}
+	for _, col := range columns {
+		i := columnAt(live.Tables[anchorTable], col.Name)
+		if i < 0 {
+			continue
+		}
+		if mc, declared := columnOf(m.Tables[anchorTable], col.Of); declared {
+			live.Tables[anchorTable].Columns[i].Storage = mc.Storage
+		}
+		finding, _ := anchorColumnFinding(m, live, c.id, col)
+		flaw(col.Name, finding)
+	}
+	a := &RollbackAnchor{Columns: columns}
+	if c.anchor != nil {
+		a.Indexes = c.anchor.Indexes
+	}
+	for _, ix := range indexes {
+		def, stands := live.IndexDefs[ix.Name]
+		if !stands {
+			continue
+		}
+		if i := slices.IndexFunc(a.Indexes, func(r AnchorObject) bool { return r.Name == ix.Name }); i >= 0 {
+			flaw(ix.Name, anchorIndexFinding(m, live, c.id, a, a.Indexes[i]))
+			continue
+		}
+		if !a.carries(def) {
+			flaw(ix.Name, "not an index the confirm of migration "+c.id+" can have left: a rollback would put "+def+" back as "+ix.Of+
+				", and "+ix.Of+" was on the column the rollback restores. Drop it, or build "+ix.Of+" under this name on that column")
+			continue
+		}
+		flaw(ix.Name, invalidAnchorIndex(live, c.id, ix))
+	}
+	return flaws
 }
 
 // asDeclared is the definition of an anchor index with the names a rollback
@@ -226,15 +354,16 @@ func namesAny(def string, names []string) bool {
 }
 
 // anchorFromCatalog is the anchor of a migration without a record, confirmed
-// by a release before issue #693 and not cleaned up by this one: while
-// embedding_old stands, the two _old columns, which every confirm leaves, and each index that is a declared one
-// of context_blocks under its name with _old and on those columns. Another
-// index of such a name stays unknown, and an index that is gone cannot be
-// missed. nil when embedding_old is gone: that release's cleanup dropped the
-// anchor and wrote nothing.
+// by a release before issue #693 and not cleaned up by this one: while the
+// embedding_old of its confirm stands, the two _old columns, which every
+// confirm leaves, and each index that is a declared one of context_blocks
+// under its name with _old and on those columns. Another index of such a name
+// stays unknown, and an index that is gone cannot be missed. nil when that
+// embedding_old is gone, whatever has its name since: that release's cleanup
+// dropped the anchor and wrote nothing.
 func anchorFromCatalog(m Manifest, live LiveSnapshot) *RollbackAnchor {
 	columns := []string{"embedding_old", "embed_model_old"}
-	if _, stands := columnOf(live.Tables[anchorTable], columns[0]); !stands {
+	if _, stands := columnOf(live.Tables[anchorTable], columns[0]); !stands || addedAfterConfirm(live.Tables[anchorTable], columns[0]) {
 		return nil
 	}
 	a := &RollbackAnchor{}
@@ -245,7 +374,7 @@ func anchorFromCatalog(m Manifest, live LiveSnapshot) *RollbackAnchor {
 		of, isOld := strings.CutSuffix(name, "_old")
 		spec, declared := m.Indexes[of]
 		ix := AnchorObject{Name: name, Of: of, Definition: def}
-		if isOld && declared && namesAny(def, columns) && spec.definedAs(sha256Hex(a.asDeclared(ix, def))) {
+		if isOld && declared && a.carries(def) && spec.definedAs(sha256Hex(a.asDeclared(ix, def))) {
 			a.Indexes = append(a.Indexes, ix)
 		}
 	}

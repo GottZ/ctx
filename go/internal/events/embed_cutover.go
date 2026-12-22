@@ -182,6 +182,11 @@ var (
 	// rolling back underneath it would collide with its embedding_next use.
 	ErrRollbackActiveMigration     = errors.New("embed-cutover: rollback: another non-terminal migration exists")
 	ErrRollbackOldResourcesMissing = errors.New("embed-cutover: rollback: _old resources missing — no rollback anchor (after cleanup the way back is a new migration in the opposite direction, §4.10)")
+	// ErrRollbackAnchorChanged: an object under a name the rollback puts back
+	// is not the one the confirm left (schemacontract.RollbackAnchorFlaws). Put
+	// back all the same, the serving column would lack the vectors of before or
+	// one of its indexes.
+	ErrRollbackAnchorChanged = errors.New("embed-cutover: rollback: the _old resources are not what the confirm left — refused before any write")
 	// ErrRollbackNextDataPresent: the post-confirm fresh embedding_next pair
 	// carries data (a follow-up migration wrote into it) — dropping it for
 	// the inverse rename would silently destroy that work.
@@ -1119,8 +1124,9 @@ func confirmPostCommit(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 
 // RollbackEmbedMigration is the §4.10 mirror tx (`done → rolled_back`, the
 // ONE documented terminal exception): fail-closed preflight on every _old
-// resource and on the embed rows (none enabled may stay off from_model after
-// the un-flip, review finding M1), then ONE tx — the embed rows again under
+// resource (it stands, and it is what the confirm left) and on the embed rows
+// (none enabled may stay off from_model after the un-flip, review finding
+// M1), then ONE tx — the embed rows again under
 // the confirm's lock on context_backends (N7), cache flush, fresh-_next-pair
 // drop, inverse renames (columns, HNSW, partial class), model_map un-flip,
 // CAS with the MANDATORY rollback_reason — then synchronous reload + inverse
@@ -1240,8 +1246,8 @@ func rollbackCalibrationWarning(ctx context.Context, q embedmigration.Querier, f
 
 // rollbackPreflight runs every §4.10 fail-closed precondition read-only:
 // statemachine position, no concurrent non-terminal migration, ALL _old
-// anchor resources present, the fresh _next pair empty, and the un-flip
-// target set. A refusal here has touched nothing.
+// anchor resources present and what the confirm left, the fresh _next pair
+// empty, and the un-flip target set. A refusal here has touched nothing.
 func rollbackPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string) (*cutoverRow, []cutoverTarget, error) {
 	row, err := loadCutoverRow(ctx, db, migrationID)
 	if err != nil {
@@ -1266,6 +1272,9 @@ func rollbackPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string
 	}
 	if len(missing) > 0 {
 		return nil, nil, fmt.Errorf("%w: %s", ErrRollbackOldResourcesMissing, strings.Join(missing, ", "))
+	}
+	if err := rollbackAnchorUnchanged(ctx, db); err != nil {
+		return nil, nil, err
 	}
 	// The fresh _next pair the confirm re-added must be EMPTY — data in it
 	// belongs to someone (a follow-up migration) and is never silently

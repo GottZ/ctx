@@ -27,12 +27,7 @@ import (
 // exist (cutoverOptionalIndexes) left nothing and is not in it. Runs in the
 // swap transaction, after the status CAS: the row is its own.
 func recordRollbackAnchor(ctx context.Context, tx pgx.Tx, migrationID string, renamed [][2]string) error {
-	var a schemacontract.RollbackAnchor
-	for _, r := range cutoverColumnRenames {
-		if isAnchorName(r[1]) {
-			a.Columns = append(a.Columns, schemacontract.AnchorObject{Name: r[1], Of: r[0]})
-		}
-	}
+	a := schemacontract.RollbackAnchor{Columns: anchorObjects(cutoverColumnRenames)}
 	for _, r := range renamed {
 		st, err := readRuntimeIndex(ctx, tx, r[1])
 		if err != nil {
@@ -71,6 +66,33 @@ func dropPendingIndexAtConfirm(ctx context.Context, tx pgx.Tx) error {
 		return fmt.Errorf("embed-cutover: drop %s: %w", migrationPendingIndexName, err)
 	}
 	return nil
+}
+
+// rollbackAnchorUnchanged is the rollback preflight's check that what stands
+// under the _old names is what the confirm left (ErrRollbackAnchorChanged):
+// the renames go by name alone and would put any object of the name back into
+// service. An optional index that is gone (cutoverOptionalIndexes) does not
+// refuse; missingOldResources asks for the others.
+func rollbackAnchorUnchanged(ctx context.Context, q schemacontract.Querier) error {
+	flaws, err := schemacontract.RollbackAnchorFlaws(ctx, q, anchorObjects(cutoverColumnRenames), anchorObjects(cutoverIndexRenames))
+	if err != nil {
+		return fmt.Errorf("embed-cutover: rollback: read the _old resources: %w", err)
+	}
+	if len(flaws) > 0 {
+		return fmt.Errorf("%w: %s", ErrRollbackAnchorChanged, strings.Join(flaws, "; "))
+	}
+	return nil
+}
+
+// anchorObjects are the pairs of renames that end on a name of the anchor.
+func anchorObjects(renames [][2]string) []schemacontract.AnchorObject {
+	var out []schemacontract.AnchorObject
+	for _, r := range renames {
+		if isAnchorName(r[1]) {
+			out = append(out, schemacontract.AnchorObject{Name: r[1], Of: r[0]})
+		}
+	}
+	return out
 }
 
 // isAnchorName reports whether a rename target is a name of the anchor.

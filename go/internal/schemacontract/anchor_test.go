@@ -18,7 +18,8 @@ const (
 func anchorManifest() Manifest {
 	return Manifest{
 		Tables: map[string]TableSpec{"context_blocks": {Columns: []ColumnSpec{
-			{Name: "embedding", Type: "vector(1024)", Storage: "e"}, {Name: "embed_model", Type: "text", Storage: "x"}}}},
+			{Name: "embedding", Type: "vector(1024)", Storage: "e"}, {Name: "embed_model", Type: "text", Storage: "x"},
+			{Name: "embedding_next", Type: "vector(1024)", Storage: "e"}}}},
 		Indexes: map[string]IndexSpec{"idx_pending": {DefHash: sha256Hex(anchorDefDeclared)}},
 	}
 }
@@ -27,7 +28,8 @@ func anchorLive() LiveSnapshot {
 	return LiveSnapshot{
 		Tables: map[string]TableSpec{"context_blocks": {Columns: []ColumnSpec{
 			{Name: "embedding", Type: "vector(1024)", Storage: "e"}, {Name: "embed_model", Type: "text", Storage: "x"},
-			{Name: "embedding_old", Type: "vector(1024)", Storage: "e"}, {Name: "embed_model_old", Type: "text", Storage: "x"}}}},
+			{Name: "embedding_old", Type: "vector(1024)", Storage: "e"}, {Name: "embed_model_old", Type: "text", Storage: "x"},
+			{Name: "embedding_next", Type: "vector(1024)", Storage: "e"}}}},
 		Indexes: map[string]IndexSpec{
 			"idx_pending":     {DefHash: sha256Hex(anchorDefDeclared)},
 			"idx_pending_old": {DefHash: sha256Hex(anchorDefLeft)},
@@ -47,6 +49,16 @@ func anchorRecord() *RollbackAnchor {
 func setIndex(live LiveSnapshot, name, def string) {
 	live.IndexDefs[name] = def
 	live.Indexes[name] = IndexSpec{DefHash: sha256Hex(def)}
+}
+
+// addAgain drops the column name of the live context_blocks and adds it again,
+// behind every other one.
+func addAgain(live LiveSnapshot, name string) {
+	t := live.Tables["context_blocks"]
+	i := columnAt(t, name)
+	c := t.Columns[i]
+	t.Columns = append(slices.Delete(t.Columns, i, i+1), c)
+	live.Tables["context_blocks"] = t
 }
 
 func TestFoldRollbackAnchor(t *testing.T) {
@@ -97,6 +109,36 @@ func TestFoldRollbackAnchor(t *testing.T) {
 			},
 			drifts:   []string{"rollback_anchor index:idx_pending_old"},
 			expected: whole[1:], detail: "not the index it left"},
+		{name: "the declared definition on the serving column",
+			change: func(_ *Manifest, live *LiveSnapshot, _ *confirmedMigration) {
+				setIndex(*live, "idx_pending_old", strings.Replace(anchorDefDeclared, "idx_pending", "idx_pending_old", 1))
+			},
+			drifts:   []string{"rollback_anchor index:idx_pending_old"},
+			expected: whole[1:], detail: "Drop it and build it again: DROP INDEX CONCURRENTLY public.idx_pending_old; CREATE INDEX CONCURRENTLY idx_pending_old ON public.context_blocks"},
+		{name: "the declared definition on a column of the anchor and a serving one",
+			change: func(m *Manifest, live *LiveSnapshot, c *confirmedMigration) {
+				def := func(name, vector, model string) string {
+					return "CREATE INDEX " + name + " ON public.context_blocks USING btree (created_at) WHERE ((" + vector + " IS NULL) AND (" + model + " IS NULL))"
+				}
+				m.Indexes["idx_pending"] = IndexSpec{DefHash: sha256Hex(def("idx_pending", "embedding", "embed_model"))}
+				setIndex(*live, "idx_pending", def("idx_pending", "embedding", "embed_model"))
+				setIndex(*live, "idx_pending_old", def("idx_pending_old", "embedding_old", "embed_model"))
+				c.anchor.Indexes[0].Definition = def("idx_pending_old", "embedding_old", "embed_model_old")
+			},
+			drifts:   []string{"rollback_anchor index:idx_pending_old"},
+			expected: whole[1:], detail: "not the index it left"},
+		{name: "a column added again, its index gone with it",
+			change: func(_ *Manifest, live *LiveSnapshot, _ *confirmedMigration) {
+				addAgain(*live, "embedding_old")
+				delete(live.Indexes, "idx_pending_old")
+				delete(live.IndexDefs, "idx_pending_old")
+			},
+			drifts:   []string{"rollback_anchor table:context_blocks.embedding_old"},
+			expected: whole[1:2], detail: "was added to context_blocks after it"},
+		{name: "a column added again, its index built again",
+			change:   func(_ *Manifest, live *LiveSnapshot, _ *confirmedMigration) { addAgain(*live, "embedding_old") },
+			drifts:   []string{"rollback_anchor table:context_blocks.embedding_old", "unknown_object index:idx_pending_old"},
+			expected: whole[1:2], detail: "was added to context_blocks after it"},
 		{name: "INVALID",
 			change: func(_ *Manifest, live *LiveSnapshot, _ *confirmedMigration) {
 				live.InvalidIndexes = map[string]InvalidIndex{"idx_pending_old": {Def: anchorDefLeft}}
@@ -122,6 +164,13 @@ func TestFoldRollbackAnchor(t *testing.T) {
 			},
 			drifts:   []string{"unknown_object index:idx_pending_old"},
 			expected: whole[1:]},
+		{name: "no record, the columns added after the confirm",
+			change: func(_ *Manifest, live *LiveSnapshot, c *confirmedMigration) {
+				c.anchor = nil
+				addAgain(*live, "embedding_old")
+				addAgain(*live, "embed_model_old")
+			},
+			drifts: []string{"unknown_object index:idx_pending_old", "unknown_object table:context_blocks.embed_model_old", "unknown_object table:context_blocks.embedding_old"}},
 		{name: "no record, a declared definition on the serving column",
 			change: func(_ *Manifest, live *LiveSnapshot, c *confirmedMigration) {
 				c.anchor = nil
