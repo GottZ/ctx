@@ -182,6 +182,11 @@ var (
 	// rolling back underneath it would collide with its embedding_next use.
 	ErrRollbackActiveMigration     = errors.New("embed-cutover: rollback: another non-terminal migration exists")
 	ErrRollbackOldResourcesMissing = errors.New("embed-cutover: rollback: _old resources missing — no rollback anchor (after cleanup the way back is a new migration in the opposite direction, §4.10)")
+	// ErrRollbackAnchorChanged: an object under a name the rollback puts back
+	// is not the one the confirm left (schemacontract.RollbackAnchorFlaws). Put
+	// back all the same, the serving column would lack the vectors of before or
+	// one of its indexes.
+	ErrRollbackAnchorChanged = errors.New("embed-cutover: rollback: the _old resources are not what the confirm left — refused before any write")
 	// ErrRollbackNextDataPresent: the post-confirm fresh embedding_next pair
 	// carries data (a follow-up migration wrote into it) — dropping it for
 	// the inverse rename would silently destroy that work.
@@ -425,21 +430,38 @@ var cutoverOptionalIndexes = map[string]bool{
 }
 
 // renameIndexIfPresent runs ALTER INDEX from RENAME TO to; an optional
-// index (cutoverOptionalIndexes) that does not exist is skipped.
-func renameIndexIfPresent(ctx context.Context, tx pgx.Tx, from, to string) error {
+// index (cutoverOptionalIndexes) that does not exist is skipped, which the
+// first result says.
+func renameIndexIfPresent(ctx context.Context, tx pgx.Tx, from, to string) (bool, error) {
 	if cutoverOptionalIndexes[from] {
 		_, exists, err := indexValidity(ctx, tx, from)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !exists {
-			return nil
+			return false, nil
 		}
 	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`ALTER INDEX %s RENAME TO %s`, from, to)); err != nil {
-		return fmt.Errorf("embed-cutover: rename index %s -> %s: %w", from, to, err)
+		return false, fmt.Errorf("embed-cutover: rename index %s -> %s: %w", from, to, err)
 	}
-	return nil
+	return true, nil
+}
+
+// renameIndexesAtConfirm runs cutoverIndexRenames in the confirm's direction
+// and returns the renames that put an index onto the rollback anchor.
+func renameIndexesAtConfirm(ctx context.Context, tx pgx.Tx) ([][2]string, error) {
+	var left [][2]string
+	for _, r := range cutoverIndexRenames {
+		renamed, err := renameIndexIfPresent(ctx, tx, r[0], r[1])
+		if err != nil {
+			return nil, err
+		}
+		if renamed && isAnchorName(r[1]) {
+			left = append(left, r)
+		}
+	}
+	return left, nil
 }
 
 var (
@@ -757,6 +779,7 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	// never skips the others — they are separate convergence nets; errors
 	// are joined and surfaced, the cutover itself is already committed).
 	postErr := confirmPostCommit(ctx, db, bpool, migrationID, row, res)
+	recheckSchemaContract(ctx, db, migrationID)
 	slog.Info("embed-cutover: CONFIRMED — serving space swapped",
 		"migration_id", migrationID, "to_model", row.toModel,
 		"visibility_loss", res.VisibilityLoss, "post_watermark_pending", res.PostWatermarkPending,
@@ -942,10 +965,12 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 				return fmt.Errorf("embed-cutover: rename column %s -> %s: %w", r[0], r[1], err)
 			}
 		}
-		for _, r := range cutoverIndexRenames {
-			if err := renameIndexIfPresent(ctx, tx, r[0], r[1]); err != nil {
-				return err
-			}
+		left, err := renameIndexesAtConfirm(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := dropPendingIndexAtConfirm(ctx, tx); err != nil {
+			return err
 		}
 		// Fresh dual pair (documented deviation, see function comment).
 		if _, err := tx.Exec(ctx,
@@ -988,7 +1013,9 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 			return fmt.Errorf("embed-cutover: confirm CAS (verifying at watermark %s): %w",
 				row.watermark.UTC().Format(time.RFC3339Nano), err)
 		}
-		return nil
+		// (5b) What the swap left for the rollback, for the schema contract
+		// (issue #693).
+		return recordRollbackAnchor(ctx, tx, migrationID, left)
 	})
 	return swapAliases, centroids, err
 }
@@ -1097,8 +1124,9 @@ func confirmPostCommit(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 
 // RollbackEmbedMigration is the §4.10 mirror tx (`done → rolled_back`, the
 // ONE documented terminal exception): fail-closed preflight on every _old
-// resource and on the embed rows (none enabled may stay off from_model after
-// the un-flip, review finding M1), then ONE tx — the embed rows again under
+// resource (it stands, and it is what the confirm left) and on the embed rows
+// (none enabled may stay off from_model after the un-flip, review finding
+// M1), then ONE tx — the embed rows again under
 // the confirm's lock on context_backends (N7), cache flush, fresh-_next-pair
 // drop, inverse renames (columns, HNSW, partial class), model_map un-flip,
 // CAS with the MANDATORY rollback_reason — then synchronous reload + inverse
@@ -1157,6 +1185,7 @@ func RollbackEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backen
 	slog.Warn("embed-cutover: ROLLED BACK — serving space restored",
 		"migration_id", migrationID, "from_model", row.fromModel,
 		"reason", reason, "sweep_cleared", res.SweepCleared)
+	recheckSchemaContract(ctx, db, migrationID)
 	return res, errors.Join(postErrs...)
 }
 
@@ -1217,8 +1246,8 @@ func rollbackCalibrationWarning(ctx context.Context, q embedmigration.Querier, f
 
 // rollbackPreflight runs every §4.10 fail-closed precondition read-only:
 // statemachine position, no concurrent non-terminal migration, ALL _old
-// anchor resources present, the fresh _next pair empty, and the un-flip
-// target set. A refusal here has touched nothing.
+// anchor resources present and what the confirm left, the fresh _next pair
+// empty, and the un-flip target set. A refusal here has touched nothing.
 func rollbackPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string) (*cutoverRow, []cutoverTarget, error) {
 	row, err := loadCutoverRow(ctx, db, migrationID)
 	if err != nil {
@@ -1243,6 +1272,9 @@ func rollbackPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string
 	}
 	if len(missing) > 0 {
 		return nil, nil, fmt.Errorf("%w: %s", ErrRollbackOldResourcesMissing, strings.Join(missing, ", "))
+	}
+	if err := rollbackAnchorUnchanged(ctx, db); err != nil {
+		return nil, nil, err
 	}
 	// The fresh _next pair the confirm re-added must be EMPTY — data in it
 	// belongs to someone (a follow-up migration) and is never silently
@@ -1447,6 +1479,11 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			return fmt.Errorf("%w (validated %s, now %s)", ErrRollbackTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
 		}
+		// What stands under the _old names again too: the wait for the arms'
+		// rounds is long enough to build an index by hand.
+		if err := rollbackAnchorUnchanged(ctx, tx); err != nil {
+			return err
+		}
 		// A rollback that is the first move of the pointer (a confirm by a
 		// binary before 202) binds the values of before to to_model, before
 		// the swap touches context_blocks (issue #651, point 3; the
@@ -1487,7 +1524,7 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 					continue
 				}
 			}
-			if err := renameIndexIfPresent(ctx, tx, r[1], r[0]); err != nil {
+			if _, err := renameIndexIfPresent(ctx, tx, r[1], r[0]); err != nil {
 				return err
 			}
 		}
@@ -1521,7 +1558,9 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 // only from status done (E-04-2: cleanup destroys the instant-rollback
 // path — after this, RollbackEmbedMigration refuses via its _old preflight
 // and the only way back is a NEW migration in the opposite direction,
-// §4.10). Storage returns via vacuum. The fresh embedding_next pair the
+// §4.10). It stamps the confirm's record of the anchor in the same
+// transaction (endRollbackAnchor), and drops nothing when there is no record
+// left to stamp; with the anchor gone already it only stamps. Storage returns via vacuum. The fresh embedding_next pair the
 // confirm re-added stays — it IS the §3.2b permanent dual pair for the
 // next migration.
 func CleanupEmbedMigration(ctx context.Context, db *pgxpool.Pool, migrationID string) error {
@@ -1540,7 +1579,13 @@ func CleanupEmbedMigration(ctx context.Context, db *pgxpool.Pool, migrationID st
 		return err
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("%w: %s", ErrCleanupOldResourcesMissing, strings.Join(missing, ", "))
+		// Nothing left to drop and the record of the anchor still open: this
+		// cleanup closes it. A partial anchor is refused.
+		ended, err := endLostAnchor(ctx, db, migrationID)
+		if err == nil && !ended {
+			return fmt.Errorf("%w: %s", ErrCleanupOldResourcesMissing, strings.Join(missing, ", "))
+		}
+		return err
 	}
 
 	if err := pgxdb.Write(ctx, db, pgxdb.Stages{
@@ -1571,7 +1616,15 @@ func CleanupEmbedMigration(ctx context.Context, db *pgxpool.Pool, migrationID st
 			`ALTER TABLE context_blocks DROP COLUMN embedding_old, DROP COLUMN embed_model_old`); err != nil {
 			return fmt.Errorf("embed-cutover: drop _old columns: %w", err)
 		}
-		return nil
+		// No record to stamp: the migration was cleaned up before, maybe by
+		// another operator while this call waited, and what the drops found
+		// under the names is not its anchor. The transaction puts it back.
+		ended, err := endRollbackAnchor(ctx, tx, migrationID)
+		if err == nil && !ended {
+			return fmt.Errorf("%w: the anchor of migration %s was cleaned up before, what stands under its names now is not its own and was left",
+				ErrCleanupOldResourcesMissing, migrationID)
+		}
+		return err
 	}); err != nil {
 		return err
 	}
@@ -1579,6 +1632,7 @@ func CleanupEmbedMigration(ctx context.Context, db *pgxpool.Pool, migrationID st
 		"migration_id", migrationID,
 		"dropped_indexes", strings.Join(cutoverOldIndexNames, ","),
 		"dropped_columns", strings.Join(cutoverOldColumnNames, ","))
+	recheckSchemaContract(ctx, db, migrationID)
 	return nil
 }
 

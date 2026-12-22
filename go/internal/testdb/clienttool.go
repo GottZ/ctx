@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
 )
 
@@ -48,4 +49,48 @@ func RunClientTool(t *testing.T, dsn, program string, args ...string) (int, stri
 		t.Fatalf("testdb: read %s output: %v", program, err)
 	}
 	return code, string(out)
+}
+
+// RestoreIntoFreshDB dumps the store of srcDSN with pg_dump -Fc and restores
+// it into an empty database of the same server, with TimescaleDB's pre- and
+// post-restore around pg_restore, as a database is restored from ctx's dumps.
+func RestoreIntoFreshDB(t *testing.T, src *pgxpool.Pool, srcDSN, target string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	dump := "/tmp/" + target + ".dump"
+	if code, out := RunClientTool(t, srcDSN, "pg_dump", "-Fc", "-f", dump); code != 0 {
+		t.Fatalf("pg_dump exit %d: %s", code, out)
+	}
+	if _, err := src.Exec(ctx, `DROP DATABASE IF EXISTS `+target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Exec(ctx, `CREATE DATABASE `+target); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(srcDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + target
+	dstDSN := u.String()
+	for _, sql := range []string{`CREATE EXTENSION IF NOT EXISTS timescaledb`, `SELECT timescaledb_pre_restore()`} {
+		if code, out := RunClientTool(t, dstDSN, "psql", "-v", "ON_ERROR_STOP=1", "-c", sql); code != 0 {
+			t.Fatalf("%s: exit %d: %s", sql, code, out)
+		}
+	}
+	if code, out := RunClientTool(t, dstDSN, "pg_restore", "--no-owner", dump); code != 0 {
+		t.Fatalf("pg_restore exit %d:\n%s", code, out)
+	}
+	if code, out := RunClientTool(t, dstDSN, "psql", "-v", "ON_ERROR_STOP=1", "-c", `SELECT timescaledb_post_restore()`); code != 0 {
+		t.Fatalf("post restore: exit %d: %s", code, out)
+	}
+	dst, err := pgxpool.New(ctx, dstDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cleanups run last-in first-out: the pool closes before its database
+	// is dropped.
+	t.Cleanup(func() { _, _ = src.Exec(context.Background(), `DROP DATABASE IF EXISTS `+target+` WITH (FORCE)`) })
+	t.Cleanup(dst.Close)
+	return dst
 }

@@ -75,6 +75,12 @@ type contractReportBody struct {
 	ModeSource             string             `json:"mode_source"`
 	ExcludedSnapshotTables int                `json:"excluded_snapshot_tables"`
 	Drifts                 []contractDriftRow `json:"drifts"`
+	// RollbackAnchor: the objects a confirmed re-embed migration keeps until
+	// its cleanup, expected and no drift; nil without one (issue #693).
+	RollbackAnchor *struct {
+		Detail  string   `json:"detail"`
+		Objects []string `json:"objects"`
+	} `json:"rollback_anchor"`
 }
 
 func contractCmd(getClient func() (*Client, error)) *cobra.Command {
@@ -138,7 +144,9 @@ func contractCmd(getClient func() (*Client, error)) *cobra.Command {
 
 // renderContract writes the tabular rendering design/03 §4.6 asks for:
 // status line (status/mode/mode_source), then the drift table
-// (Class/Severity/Object/Detail), then excluded_snapshot_tables.
+// (Class/Severity/Object/Detail), then excluded_snapshot_tables. The rollback
+// anchor of a confirmed re-embed migration comes last, with its objects (issue
+// #693): state.sh and test.sh show the first lines of a drift.
 func renderContract(cmd *cobra.Command, r contractReportBody) {
 	out := cmd.OutOrStdout()
 	_, _ = fmt.Fprintf(out, "Schema Contract: %s  (mode=%s source=%s)\n", r.Status, r.Mode, r.ModeSource)
@@ -147,12 +155,19 @@ func renderContract(cmd *cobra.Command, r contractReportBody) {
 
 	if len(r.Drifts) == 0 {
 		_, _ = fmt.Fprintln(out, "  no drift findings")
-		return
+	} else {
+		w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+		_, _ = fmt.Fprintln(w, "  CLASS\tSEVERITY\tOBJECT\tDETAIL")
+		for _, d := range r.Drifts {
+			_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", d.Class, d.Severity, d.Object, d.Detail)
+		}
+		_ = w.Flush()
 	}
-	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "  CLASS\tSEVERITY\tOBJECT\tDETAIL")
-	for _, d := range r.Drifts {
-		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", d.Class, d.Severity, d.Object, d.Detail)
+
+	if a := r.RollbackAnchor; a != nil {
+		_, _ = fmt.Fprintf(out, "  %s\n", a.Detail)
+		for _, o := range a.Objects {
+			_, _ = fmt.Fprintf(out, "    %s\n", o)
+		}
 	}
-	_ = w.Flush()
 }
