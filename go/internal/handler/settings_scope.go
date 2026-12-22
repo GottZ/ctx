@@ -180,17 +180,19 @@ func (h *SettingsHandler) withBudget(r *http.Request, c *config.Config, key stri
 	return c.WithWriteLimit(b.Limit, b.Source), b.Rows, nil
 }
 
-// maskServerAdmins puts auditRedactedActorLabel in place of the label of a
-// server-admin's key in a setting's history, for a reader below server-admin,
-// as GET /api/audit does (redactActor): with ?scope= a server-admin writes at
-// a tenant's scope, whose history the tenant reads.
+// maskServerAdmins puts auditRedactedActorLabel in place of the actor's label
+// in a setting's history unless the acting key is proven never to have been a
+// server-admin's (store.SettingAudit.MaskActor), for a reader below
+// server-admin, as GET /api/audit does (redactActor): with ?scope= a
+// server-admin writes at a tenant's scope, whose history the tenant reads. An
+// entry without an actor stays without one.
 func maskServerAdmins(ar *auth.AuthResult, audit []store.SettingAudit) []store.SettingAudit {
 	if ar.IsServerAdmin() {
 		return audit
 	}
 	masked := auditRedactedActorLabel
 	for i := range audit {
-		if audit[i].ByServerAdmin {
+		if audit[i].MaskActor {
 			audit[i].ActorLabel = &masked
 		}
 	}

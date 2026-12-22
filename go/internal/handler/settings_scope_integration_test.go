@@ -371,6 +371,88 @@ func TestSettingsUnknownQueryParameterIsRefused(t *testing.T) {
 	}
 }
 
+// The history of a row shows an actor's label to the tenant only where the
+// acting key is proven never to have been a server-admin's (review of PR
+// #794): the label of a server-admin's key stays masked once the key is
+// hard-deleted, lost its admin bit, or left no history of its own. A tenant's
+// own deleted key keeps its name, and an edit in SQL has no actor to mask.
+func TestTenantWriteBudgetRowHistoryMasksAGoneServerAdmin(t *testing.T) {
+	a, base := newSSAPI(t)
+	ctx := context.Background()
+	tn := a.tenant("ssa")
+	at := "?scope=" + tn.side
+	exec := func(stmt string, args ...any) {
+		t.Helper()
+		if _, err := base.pool.Exec(ctx, stmt, args...); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	// actors are the labels the owner and a server-admin read beside the write
+	// of value.
+	actors := func(value int) (owner, operator string) {
+		t.Helper()
+		read := func(key string) string {
+			_, body := a.do(key, http.MethodGet, ssBudgetPath+at, nil)
+			var resp struct {
+				Audit []struct {
+					Old   json.RawMessage `json:"old_value"`
+					New   json.RawMessage `json:"new_value"`
+					Label *string         `json:"actor_label"`
+				} `json:"audit"`
+			}
+			if err := json.Unmarshal([]byte(body), &resp); err != nil {
+				t.Fatalf("GET: %v %s", err, body)
+			}
+			for _, e := range resp.Audit {
+				// A deleted key leaves updated_by: an entry with the value
+				// unchanged and no actor.
+				if string(e.New) == fmt.Sprint(value) && string(e.Old) != string(e.New) {
+					if e.Label == nil {
+						return "nobody"
+					}
+					return *e.Label
+				}
+			}
+			t.Fatalf("no entry of the write of %d: %s", value, body)
+			return ""
+		}
+		return read(tn.owner), read(ssOperatorKey)
+	}
+
+	const gone, demoted = `DELETE FROM context_api_keys WHERE id = $1::uuid`, `UPDATE context_api_keys SET is_admin = false WHERE id = $1::uuid`
+	value := 10
+	for _, c := range []struct {
+		label string
+		then  []string
+	}{
+		{"ss-admin-live", nil},
+		{"ss-admin-deleted", []string{gone}},
+		{"ss-admin-demoted", []string{demoted}},
+		{"ss-admin-demoted-deleted", []string{demoted, gone}},
+		{"ss-admin-no-history", []string{gone, `DELETE FROM context_settings_audit WHERE entity_type = 'api_key' AND entity_key = $1::uuid::text`}},
+	} {
+		value++
+		k := a.manage(ssOperatorKey, "api-key-create", map[string]any{"label": c.label, "home_scope": "private"})
+		exec(`UPDATE context_api_keys SET is_admin = true WHERE id = $1::uuid`, k["id"])
+		a.budgetOK(k["api_key"].(string), http.MethodPut, at, value)
+		for _, stmt := range c.then {
+			exec(stmt, k["id"])
+		}
+		if owner, operator := actors(value); owner != auditRedactedActorLabel || operator != c.label {
+			t.Errorf("%s: the owner reads %q, a server-admin %q; want %q and the label", c.label, owner, operator, auditRedactedActorLabel)
+		}
+	}
+	a.budgetOK(tn.admin, http.MethodPut, "", 21)
+	exec(gone, a.keyIDOf(tn.admin))
+	if owner, operator := actors(21); owner != "ssa-side" || operator != "ssa-side" {
+		t.Errorf("the tenant's own deleted key reads %q to its owner and %q to a server-admin, want its label", owner, operator)
+	}
+	exec(`UPDATE context_settings SET value = '22' WHERE key = $1 AND scope = $2`, settings.WriteBudgetKey, tn.side)
+	if owner, operator := actors(22); owner != "nobody" || operator != "nobody" {
+		t.Errorf("an edit in SQL names %q to the owner and %q to a server-admin", owner, operator)
+	}
+}
+
 // A server-admin's write at a tenant's scope waits for a delete of the tenant
 // that has begun (its gate, held exclusively), then writes nothing: a row
 // written beside the delete would stay for the next owner of the scope name
