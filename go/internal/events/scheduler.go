@@ -396,7 +396,10 @@ type Scheduler struct {
 	// #657, round 2, finding 6 — until part B the cycle ran inside Run's
 	// select, which Wait covered).
 	migrationWg sync.WaitGroup
-	runDone     chan struct{}
+	// arms are the other goroutines Run starts: they end with its context, and
+	// Wait joins them once Run has returned.
+	arms    armGroup
+	runDone chan struct{}
 
 	// dreamCycleCancel cancels the currently-running dream cycle (nil when idle).
 	// Guarded by dreamCycleMu. SetDreamMode(Off) calls it to abort in-flight work
@@ -781,9 +784,17 @@ func (s *Scheduler) lifecycleCtx() context.Context {
 	return s.runCtx
 }
 
-// Wait blocks until Run() has fully returned (including dream cycle drain).
-func (s *Scheduler) Wait() {
+// Wait blocks until Run has returned, the running dream cycle and the
+// migration arm with it, however long they take (dream.cycle_timeout bounds
+// the cycle), and then until every other arm Run started has ended or ctx is
+// done; an arm still running then is named in the log. The arms' context ended
+// with Run's, so an arm usually needs no longer than its statement or call
+// takes to notice.
+func (s *Scheduler) Wait(ctx context.Context) {
 	<-s.runDone
+	if left := s.arms.wait(ctx); len(left) > 0 {
+		slog.Warn("scheduler: arms still running at the end of the shutdown's time, no longer waited for", "arms", left)
+	}
 }
 
 // SetDispatcher wires the process-wide dispatch admission layer (MW2). Boot
@@ -1102,11 +1113,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 	// Start pgxlisten in a separate goroutine (auto-reconnect, backlog handler).
 	listener := NewPgxlistenListener(s.startup.DSN, s.startup.ReconnectDelay, s, s.pool, s.cfg, s.backendPool, s.blocktypes, s.projectHub)
-	go func() {
+	s.arms.start("listener", func() {
 		if err := listener.Listen(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("scheduler: pgxlisten fatal error", "error", err)
 		}
-	}()
+	})
 
 	guardTicker := time.NewTicker(guardInterval)
 	defer guardTicker.Stop()
@@ -1142,12 +1153,12 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// nothing embedded them in the background. The arm runs regardless of
 	// Dream; the dream loop keeps its inline call, the tx-wrapped
 	// FOR NO KEY UPDATE SKIP LOCKED pick makes two pickers safe (Welle-49).
-	go s.runEmbedBackfillLoop(ctx)
+	s.arms.start("embed backfill", func() { s.runEmbedBackfillLoop(ctx) })
 
 	// The guard verdict (guard.verdict=llm): its own loop, because a pass
 	// walks model calls of minutes and the guard ticker above runs inline.
 	// Inert while the key is off.
-	go s.runGuardVerdictLoop(ctx)
+	s.arms.start("guard verdict", func() { s.runGuardVerdictLoop(ctx) })
 
 	// Dream runs in its own goroutine(s) as continuous loop(s).
 	// DreamParallelism workers all share the same DB; PickBlock's FOR UPDATE
@@ -1166,31 +1177,31 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 		slog.Info("scheduler: dream mode enabled (continuous)", "workers", workers)
 		for i := 0; i < workers; i++ {
-			go s.runDreamLoop(ctx)
+			s.arms.start("dream", func() { s.runDreamLoop(ctx) })
 		}
 	}
 
 	// Welle 42: daily synthesis at 03:00 local (single goroutine, idempotent
 	// timer-loop). Decoupled from runDreamLoop so a busy dream-cycle never
 	// blocks the daily-summary cadence.
-	go s.runDailySynthesis(ctx)
-	go s.runOverviewRebuild(ctx)
+	s.arms.start("daily synthesis", func() { s.runDailySynthesis(ctx) })
+	s.arms.start("overview rebuild", func() { s.runOverviewRebuild(ctx) })
 	// W6: its own goroutine next to the rebuild, not a ticker arm — a label
 	// batch is minutes of sequential inference and would block guard/digest.
-	go s.runTopicLabeling(ctx)
+	s.arms.start("topic labeling", func() { s.runTopicLabeling(ctx) })
 
 	// Achse 05 W05.2: the graph-cache rebuild job (design/05 §4.3). Own goroutine
 	// (like overview): boot-build on enable, hard interval + Dirty-Age-debounced
 	// signal rebuilds, double-buffer swap. Inert while graph_cache.enabled is
 	// false; the dirty signal (ctx_link_write) is only wired to the DB by Mig 116
 	// (W05.3), so today the hard interval + reconnect backlog drive it.
-	go s.runGraphCacheRebuild(ctx)
+	s.arms.start("graph cache", func() { s.runGraphCacheRebuild(ctx) })
 
 	// Achse 01 W01-3: the recall_check arm (design/01 §4.3). Own goroutine (no
 	// new ticker case): two cadence anchors — cheap strata on the hot interval,
 	// expensive strata on the off-peak hour — with per-run config snapshot,
 	// mid-run demand park and touch/time budget rotation.
-	go s.runRecallCheck(ctx)
+	s.arms.start("recall check", func() { s.runRecallCheck(ctx) })
 
 	// Achse A02 wave A02-5: the distiller arm (design/02 §4.8). Own goroutine
 	// for the runTopicLabeling reason — a distill run is minutes of sequential
@@ -1199,20 +1210,20 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// distill.ctx_enabled is false, which is the default for both; the startup
 	// sweep runs first regardless, because an orphaned running row hides its own
 	// watermark from the derivation.
-	go s.runDistiller(ctx)
+	s.arms.start("distiller", func() { s.runDistiller(ctx) })
 
 	// Issue #266: the block-counter reconcile. Own goroutine for the
 	// runTopicLabeling reason — one pass recounts every scope, which at the
 	// target scale is a read of the whole table, and a ticker case would hold
 	// this select (guard, digest) for its length.
-	go s.runBlockCountReconcile(ctx)
+	s.arms.start("block count reconcile", func() { s.runBlockCountReconcile(ctx) })
 	// Its fold: the delta rows the block-count triggers append are folded
 	// into the counter rows every few seconds (a ticker of its own, not a
 	// case of this select, so a slow fold never holds guard or digest).
-	go s.runBlockCountFold(ctx)
+	s.arms.start("block count fold", func() { s.runBlockCountFold(ctx) })
 	// Issue #291: the embed_excluded markers follow a registry change of a
 	// type's retrieval policy (migration 175), arm on or off.
-	go s.runEmbedExcludedReconcile(ctx)
+	s.arms.start("embed excluded reconcile", func() { s.runEmbedExcludedReconcile(ctx) })
 
 	for {
 		select {

@@ -703,7 +703,7 @@ func logLevel(t *testing.T, sink *logSink, level string) []map[string]any {
 
 type noDrain struct{}
 
-func (noDrain) Wait() {}
+func (noDrain) Wait(context.Context) {}
 
 // TestV1BootAssertPassesWithMountedGroup: with gateway.enabled=true the boot
 // assert of F-W8 lets the production router boot — only because the /v1
