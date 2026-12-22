@@ -17,7 +17,6 @@
 package store_test
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +55,7 @@ func TestBatchUpdateOutrunByAMover(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newP547Fixture(t)
-			ctx := context.Background()
+			ctx := testdb.HangGuard(t)
 			target := f.block(t, a, "outrun")
 			title := "renamed by the batch"
 			items := []store.BatchUpsert{{Update: &store.BatchUpdate{ID: target, Data: store.UpdateBlockData{Title: &title}, WriteScopes: []string{a, b, c}}}}
