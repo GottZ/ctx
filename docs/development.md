@@ -392,11 +392,12 @@ wave (default `<worktree>/.gotmp/gates/`; `/tmp` is noexec on the dev host).
 When the integration tests of one package near the shard's package budget (`go
 test -timeout`), `ci.yml` cuts the shard into parts instead of raising it: each
 part is a job with a runner, a database container and a budget of its own.
-`handler` runs as `handler-1` and `handler-2`. The cut is one `-run` pattern per
-part but the last in `.github/scripts/test-parts.sh`; a part skips what the parts
-before it run and the last one runs the rest, so a new test always has a part. The
-job `Integration Tests (handler)` is the required check: it is green when both
-parts passed and every test that `go test -list` names ran in exactly one of them.
+`handler`, `store`, `guard` and `events` run that way (`handler-1`, `handler-2`,
+…). The cut is one `-run` pattern per part but the last in
+`.github/scripts/test-parts.sh`; a part skips what the parts before it run and the
+last one runs the rest, so a new test always has a part. The job
+`Integration Tests (handler)` is the required check: it is green when every part
+passed and every test that `go test -list` names ran in exactly one of them.
 One more part is one more pattern plus its row (`part: true`) in the matrix of
 `integration-tests`; `.github/scripts/test-parts.test.sh` (lint job) fails when the
 two differ. Locally a part is

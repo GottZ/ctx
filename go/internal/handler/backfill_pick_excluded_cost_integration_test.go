@@ -38,16 +38,15 @@ func seedExcludedPickCost(t *testing.T, pool *pgxpool.Pool, from, n int) {
 			t.Fatalf("seed S: %v", err)
 		}
 	}
+	var inserts []testdb.Statement
 	for _, sign := range []int{-1, +1} {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO context_blocks (category, title, content, type_name, scope, sensitivity, created_at, updated_at)
+		inserts = append(inserts, testdb.Statement{SQL: `INSERT INTO context_blocks (category, title, content, type_name, scope, sensitivity, created_at, updated_at)
 			 SELECT 'hermes-checkpoint', 'bpx checkpoint ' || $2::int || ' ' || i, 'never embedded ' || i, 'checkpoint', $1, 'public',
 			        timestamptz '2026-01-01' + $2::int * make_interval(secs => i / 1000.0), now()
 			   FROM generate_series($3::int + 1, $4::int) i`,
-			costCaller, sign, from/2, n/2); err != nil {
-			t.Fatalf("seed checkpoint rows (%+d): %v", sign, err)
-		}
+			Args: []any{costCaller, sign, from / 2, n / 2}})
 	}
+	testdb.ExecSideBySide(t, pool, inserts)
 	if _, err := pool.Exec(ctx, `ANALYZE context_blocks`); err != nil {
 		t.Fatalf("analyze: %v", err)
 	}
