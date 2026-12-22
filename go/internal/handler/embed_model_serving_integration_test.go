@@ -39,6 +39,7 @@ import (
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 const (
@@ -196,7 +197,7 @@ func TestEmbedMigrationServingNamesTheModelOfAFreshStore(t *testing.T) {
 	t.Run("a second naming only shows: no probe, no lock, no write", func(t *testing.T) {
 		// A row on the model whose endpoint is gone, and a round of the embed
 		// arms in flight: a write would probe the row and wait for the round.
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 		round := servRoundInFlight(t, pool)
 		defer func() { _ = round.Rollback(ctx) }()
 		start := time.Now()
@@ -252,7 +253,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 	t.Run("an unregistered model", func(t *testing.T) {
 		pool, h := servSetup(t)
 		// A row on the name whose endpoint is gone: the check comes first.
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), "nobody-registered-this")
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), "nobody-registered-this")
 		refused(t, pool, h, "nobody-registered-this", http.StatusNotFound, "not registered")
 	})
 	t.Run("a model without calibration", func(t *testing.T) {
@@ -292,7 +293,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 		}
 		// A row on the model whose endpoint is gone: the stored vector is
 		// the reason, before any wire call.
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 		refused(t, pool, h, servModel, http.StatusBadRequest, "holds vectors of another model or without a model label",
 			`context_blocks.embedding holds 1 vector(s) of \"serv-other\"`, `every vector is \"serv-other\"'s`, "create --from serv-other --to serv-harrier")
 	})
@@ -360,7 +361,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 	})
 	t.Run("a row that does not answer", func(t *testing.T) {
 		pool, h := servSetup(t)
-		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
+		servSeedRow(t, pool, "row-gone", testrefused.URL(t), servModel)
 		refused(t, pool, h, servModel, http.StatusBadRequest, "does not answer it as its register row says", "row-gone")
 	})
 	t.Run("a row that answers is probed", func(t *testing.T) {
@@ -393,15 +394,6 @@ func servSeedRow(t *testing.T, pool *pgxpool.Pool, name, host, model string) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// servDeadEndpoint is the address of an embed endpoint that is gone.
-func servDeadEndpoint(t *testing.T) string {
-	t.Helper()
-	srv := httptest.NewServer(http.NotFoundHandler())
-	url := srv.URL
-	srv.Close()
-	return url
 }
 
 // servRoundInFlight opens a transaction that holds the embed arms' round lock

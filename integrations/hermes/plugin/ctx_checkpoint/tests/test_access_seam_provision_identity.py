@@ -237,7 +237,7 @@ def test_a_rotation_whose_answer_was_lost_and_whose_repeat_ctx_refused_is_repeat
 
     def refused(url, key, payload):
         if payload.get("action") == "keyset-provision":
-            raise cli._client.CtxApiError("HTTP 429: tenant key quota exceeded", status=429)
+            raise cli._client.CtxApiError("HTTP 429: tenant key quota exceeded", status=429, from_ctx=True)
         return real(url, key, payload)
 
     monkeypatch.setattr(cli, "_manage_once", lost)

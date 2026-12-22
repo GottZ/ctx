@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 func runTenantDelete(get func() (*Client, error), id string) error {
@@ -88,10 +90,7 @@ func TestTenantDeleteSaysTheDeleteGoesOnWhenTheRequestEnds(t *testing.T) {
 // a delete going on; a reverse proxy's 504 (its read timeout ran out while
 // the server worked) does.
 func TestTenantDeleteHintOnlyWhereTheDeleteMayRun(t *testing.T) {
-	gone := httptest.NewServer(http.NotFoundHandler())
-	url := gone.URL
-	gone.Close() // nothing listens there any more
-	refused := NewClientWithTimeout(Config{BaseURL: url, Key: "k"}, 5*time.Second, maxResponseSize)
+	refused := NewClientWithTimeout(Config{BaseURL: testrefused.URL(t), Key: "k"}, 5*time.Second, maxResponseSize)
 	err := runTenantDelete(func() (*Client, error) { return refused, nil }, "01a2105d-0000-7000-8000-000000000555")
 	if err == nil || strings.Contains(err.Error(), "may still be running") {
 		t.Errorf("a refused connection: %v — want an error without the hint (the server never saw the request)", err)

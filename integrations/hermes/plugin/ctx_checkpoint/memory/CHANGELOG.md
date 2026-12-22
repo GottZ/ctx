@@ -6,6 +6,81 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.1] — 2026-12-22
+
+The open review points of 0.20.0 (GottZ/ctx#600), Hermes 1.0 (GottZ/ctx#579) and the run against a
+real ctxd in CI (GottZ/ctx#599).
+
+- **The head a prompt names is the one ctx took last** (`checkpoint.py`, `ChainReceipt.published_from`;
+  `status.py`, `_published_before`). A checkpoint stamped its head after ctx's answer, and after the notice
+  about a broken head, whose receiver can hold the thread; a late answer made an earlier head count as the
+  later one. The record now keeps when the head was sent and when it was confirmed. Two spans that do not
+  overlap give the order; where they overlap and the ids differ, the id does (ctx's ids are UUIDv7: the
+  block made later has the larger one).
+- **Heads per root session and binding, in a file of their own** (`status.py`, `HEADS_FILE`,
+  `ctx_state/checkpoint-heads.state`). One root had one record, so a late outcome of binding A replaced
+  the head of binding B and B's prompt named none. A writer that did not get the lock within 2 s
+  wrote the whole outcome file from an earlier read, heads included. It now writes its outcome only; the
+  heads are written under the lock, and a checkpoint whose head is not recorded returns its receipt. What an
+  older version keeps in the outcome file stays there and is read together with the new file, the later head
+  winning: a gateway that has not restarted since the update goes on with its heads, and the ones it records
+  meanwhile are named after its restart. After a downgrade the prompt names the head from before the update.
+- **A pointer into another scope is not shown** (`known_head(scope=…)`). On `transport: rest` the record keeps
+  the scope `whoami` named: after a change to a key of another scope or tenant the earlier head, which
+  that key cannot read, is not named. A rotated key of the same scope keeps the pointer. Over MCP no
+  answer names the key's scope; there the next checkpoint replaces the head, as before.
+- **A chain lives in one scope** (`checkpoint.py`, `ChainWriter.scope`, `load_previous_head`). A profile
+  connection whose key also reads a group's write scope found the group's head under the same title and
+  continued that chain: the parent manifest and the fact keys of the group went into the profile's scope,
+  and facts the group had stored were not stored for the profile. A head of another scope is none of this
+  chain now. Over MCP the writer does not know its scope at first: where ctx lists heads of several scopes, or
+  one an access group wrote, the head is looked up again once the first part is stored, in the scope that
+  part lies in (three more reads in those sessions). A part that cannot be read then fails the checkpoint, as
+  a head that cannot does.
+- **A checkpoint works on the session it was handed under** (`provider.py`, `_Lease.config`, `.profile`,
+  `.notices`). Client, scope and category came from its snapshot, but after its waits it read the write policy
+  (`checkpoint_chain`, `checkpoint_sensitivity`, `auto_compress_extract`, `sensitivity_default`, sizes, budget)
+  and the profile tag from the instance, and its notices went to the callback of the session the instance was
+  built for since. All of these are the snapshot's now, for mirror, facts and digests too.
+- **A checkpoint of a replaced binding leaves the next binding's compaction marked** (`_pre_compress`): it
+  cleared the mark, so the session end after the next binding's compaction was digested as `end`, without the
+  manifest.
+- **A proof answered without the narrowing's echo ends the group's binding at once** (`_writing_proof`,
+  `_client_proven`). At the write client's proof it counted as a refusal that lets the store client prove the
+  group: nothing was sent through it, but the recorded status stayed `bound` until the next turn.
+- **The write limit is as old as its answer, and the base-block hook reports it too** (`narrowing.received`,
+  `base_blocks._report_write_limit`). The profile connection stamped its `whoami` answer when it reported the
+  limit, so a lower limit another reader of the key had seen meanwhile was lifted again.
+- **`hermes memory status` is not ok when `ctx_state/access` cannot be listed** (`_scan_access`), and `access
+  status` names what cannot be read.
+- **`access provision`** (`access_cli.py`): a stopped run keeps a note of its own until a `.env` line of the
+  label is written at that ctx, and the records of made keys are cleaned up per ctx server and tenant. A run
+  against another ctx loses neither any more, and a set ctx took only after a later run had looked is still
+  retired (its note was overwritten and the key stayed active for good). A 4xx
+  counts as ctx's refusal ("nothing was created") only in ctx's own form (`success: false`), the answer of a
+  proxy leaves the outcome open and keeps the note; the run without `--replace` after a rotation whose answer
+  was lost names the key in the `.env` as inactive and the new one as active, and a key of another ctx in the
+  `.env` is named as one `--replace` does not deactivate; a `.env` that cannot be replaced
+  is refused before the set is sent (every repeat made a key and deactivated the one before); after a second line
+  for the variable appeared, the message says to remove every line that sets it.
+- **One pacing state per connection Hermes opens** (`../__init__.py`, `_identity_header_of`): two profiles with the
+  same server entry and `identity_header: value_from: profile` have two connections in Hermes (its own
+  `_adopter_identity_digest`) and shared one state here, so they slowed each other down.
+- **Hermes 1.0** (GottZ/ctx#579): the root the plugin reads from `state.db` is the one Hermes' storage
+  interface gives, checked on both (`test_p5_digests.py`), with one difference on purpose: a second
+  continuation of one compacted session, which Hermes answers alone, keeps the common root, as in the running
+  process. `test_host_call_mcp.py` and `tests/e2e_real_ctx.py` run on the typed MCP store of 1.0. New
+  `tests/test_hermes_contract.py`: every name the plugin imports from Hermes, the parameters it passes and the
+  hooks it overrides are there. CI runs both suites against the reference commit and v1.0.8, and every day
+  against Hermes `main` and the latest release. On an entry with `trust: untrusted`, Hermes 1.0 asks before
+  every call, the reads included (README).
+- **A real ctxd in CI** (GottZ/ctx#599): `tests/run_real_ctxd.sh` builds ctxd, starts it in front of a throwaway
+  database and runs `tests/test_s3_real_ctxd.py`; job `real-ctxd`, on changes of the plugin and of the server
+  files it goes through, and once a day on root.
+- **Removed**: `ChainWriter._window_writes()`, which only tests called (`checkpoint.window_writes`).
+- **Tests**: each test starts without remembered `whoami` answers. A fake server on the port of an earlier
+  one got that one's answers, which made `test_a_key_of_another_server_or_profile_is_off_e4` fail now and then.
+
 ## [ctx_checkpoint 0.21.0] — 2026-12-16
 
 Hermes' prepared compaction summary (NousResearch/hermes-agent#168687).

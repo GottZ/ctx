@@ -43,6 +43,7 @@ import (
 	"github.com/GottZ/ctx/internal/keyquota"
 	"github.com/GottZ/ctx/internal/modelalias"
 	"github.com/GottZ/ctx/internal/oai"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // r5L1 is a consumer with one open chat request at a time.
@@ -572,14 +573,8 @@ func TestStreamEveryExitFreesTheSlotOnce(t *testing.T) {
 	})
 
 	t.Run("11 connect refused", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := ln.Addr().String()
-		_ = ln.Close()
 		m := r5Meter()
-		rig := newChatRig(t, []backends.Backend{wireRow("refused", "http://"+addr, 10)}, 4, 1, withStreamSettings,
+		rig := newChatRig(t, []backends.Backend{wireRow("refused", testrefused.URL(t), 10)}, 4, 1, withStreamSettings,
 			withDeps(func(d *oai.Deps) { d.Limiter = m }))
 		a := postStream(context.Background(), t, serveHTTP(t, rig.router), streamBody("chat"))
 		t.Logf("R5 11: answer %d %s", a.status, r5Code(a.raw))

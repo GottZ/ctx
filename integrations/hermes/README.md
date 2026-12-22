@@ -544,7 +544,8 @@ and manifest are deliberately small so routine recall stays cheap.
   also with memory features off, where the block used to be empty; it stays empty
   while no head is known. The compaction receipt ends with the same read path, and the
   bundled skill describes it per mode. The head is kept per root session in
-  `ctx_state/checkpoint-status.state` (512 most recent), so every process of the
+  `ctx_state/checkpoint-status.state` (512 most recent; since 0.21.1 in
+  `checkpoint-heads.state` next to it), so every process of the
   profile names it.
 - 0.10.0 (GottZ/ctx#287): a checkpoint with more parts than `max_parts` is paced over
   ctx's 60 s write windows instead of refused, so a session under

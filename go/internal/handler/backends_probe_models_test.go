@@ -15,6 +15,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // probeTestAnswer is the part of a backend-test answer these tests read —
@@ -368,10 +369,7 @@ func TestBackendTestModelsRunsWhenTheRootAnswersWithAStatus(t *testing.T) {
 		t.Errorf("plain test: %+v, want the root's verdict alone", got)
 	}
 
-	dead := httptest.NewServer(http.NotFoundHandler())
-	deadURL := dead.URL
-	dead.Close()
-	got = probeManage(t, standInPool(chatRow("dead", deadURL, backends.ProtocolOpenAI, "qwen3")), nil,
+	got = probeManage(t, standInPool(chatRow("dead", testrefused.URL(t), backends.ProtocolOpenAI, "qwen3")), nil,
 		map[string]any{"action": "backend-test", "id": "dead", "data": map[string]any{"probe": "models"}})
 	if got.Reachable || len(got.Models) != 0 || got.Checks["base_url"] != "error: unreachable" {
 		t.Errorf("dead host: %+v, want unreachable and no model request", got)
