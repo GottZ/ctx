@@ -91,7 +91,7 @@ type Others struct {
 // wait for its notifications without such a name. The name shows to every
 // role; the address, the start and the statement of a session under another
 // role are NULL or left out without pg_read_all_stats.
-const othersSQL = `SELECT pid, application_name, host(client_addr), backend_start
+const othersSQL = `SELECT pid, application_name, host(client_addr), backend_start, COALESCE(query LIKE 'listen "ctx\_%', false)
 	  FROM pg_stat_activity
 	 WHERE datname = current_database() AND pid <> pg_backend_pid()
 	   AND (application_name LIKE 'ctxd %' OR query LIKE 'listen "ctx\_%')
@@ -110,7 +110,8 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 	var name string
 	var addr *string
 	var since *time.Time
-	if _, err := pgx.ForEachRow(rows, []any{&pid, &name, &addr, &since}, func() error {
+	var listens bool
+	if _, err := pgx.ForEachRow(rows, []any{&pid, &name, &addr, &since, &listens}, func() error {
 		at := fmt.Sprintf("(pid %d", pid)
 		if addr != nil {
 			at += " at " + *addr
@@ -120,6 +121,7 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 		}
 		id, env, ok := parse(name)
 		switch {
+		case !ok && !listens: // some other client that calls itself "ctxd …"
 		case !ok:
 			if name != "" {
 				at += fmt.Sprintf(", application_name %q", name)
@@ -139,8 +141,8 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 	return o, nil
 }
 
-// parse reads a name sessionName made: its id and its environment variables. ok is
-// false for any other name.
+// parse reads a name sessionName made: its id and its environment variables.
+// ok is false for any other name.
 func parse(name string) (id string, env []string, ok bool) {
 	f := strings.Split(name, " ")
 	if len(f) < 4 || f[0] != "ctxd" || len(f[1]) != idLen || !strings.HasPrefix(f[2], "v") {

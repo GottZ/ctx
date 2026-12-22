@@ -434,8 +434,10 @@ func TestSwapSeesTheOtherInstances(t *testing.T) {
 	confirmBeforeSwapHook = nil
 	late()
 
-	// Another instance of this release without such a value, and a client that
-	// listens by hand, are no reason.
+	// Another instance of this release without such a value, a client that
+	// listens by hand, and one that calls itself something like a ctxd are no
+	// reason.
+	otherSession(t, pool, "ctxd exporter", `SELECT 1`)
 	otherSession(t, pool, "ctxd BBBB2222 v209 env=", listens)
 	otherSession(t, pool, "psql", `LISTEN ctx_block_write`)
 	if _, err := ConfirmEmbedMigration(ctx, pool, bpool(), migID); err != nil {
