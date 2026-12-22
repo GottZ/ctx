@@ -439,10 +439,6 @@ func (c *embedCall) coverScan(required backends.Sensitivity, body []byte, depth 
 func (c *embedCall) readBody() ([]byte, bool) {
 	body, spent, err := readBodyKeep(c.r.Body, c.r.ContentLength, c.recording != nil)
 	c.recording.setBody(body, err == nil)
-	if code, msg := c.d.lateBody(c.client, err); code != "" {
-		c.refuse(code, msg, true)
-		return nil, false
-	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case err == nil:
@@ -460,6 +456,8 @@ func (c *embedCall) readBody() ([]byte, bool) {
 		refuseOverloaded(c.rec, c.w)
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
+	case lateBody(c.client, err):
+		c.refuse(c.d.lateBodyRefusal())
 	case c.client.Err() != nil:
 		// The client went away while sending, or its key was revoked.
 		c.verdict()

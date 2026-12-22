@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"os"
@@ -435,10 +436,6 @@ func reasoningOff(a modelalias.Alias) bool {
 func (c *chatCall) readBody() ([]byte, bool) {
 	body, spent, err := readBodyKeep(c.r.Body, c.r.ContentLength, c.recording != nil)
 	c.recording.setBody(body, err == nil)
-	if code, msg := c.d.lateBody(c.client, err); code != "" {
-		c.refuse(code, msg, true)
-		return nil, false
-	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case err == nil:
@@ -456,6 +453,8 @@ func (c *chatCall) readBody() ([]byte, bool) {
 		refuseOverloaded(c.rec, c.w)
 	case errors.As(err, &tooLarge):
 		refuseTooLarge(c.rec, c.w, tooLarge.Limit)
+	case lateBody(c.client, err):
+		c.refuse(c.d.lateBodyRefusal())
 	case c.client.Err() != nil:
 		// The client went away while sending, or its key was revoked.
 		c.verdict()
@@ -465,21 +464,34 @@ func (c *chatCall) readBody() ([]byte, bool) {
 	return nil, false
 }
 
-// lateBody is the refusal of a body read that failed at the connection's read
-// deadline: 408 when the server's time for reading a request is over
-// (http.Server.ReadTimeout), 503 once the daemon stops (cutRead sets that
-// deadline for a recording's body). The client is there, although net/http ends
-// the request's context for such a read as for a client that left: verdict
-// would take it for gone. code "": another end of the read, or a key revoked
-// before it, which verdict answers.
-func (d Deps) lateBody(client context.Context, err error) (code, message string) {
+// lateBody reports a body read that failed because the time for it was over
+// while the request was still served: its client is there, although net/http
+// ends the request's context for such a read as for a client that left, and
+// verdict would take it for gone. A key revoked before that is verdict's.
+//
+// In the end of a chunked body (its trailer) net/http names a deadline as it
+// names a client that left, with an error of its own. That read counts as late:
+// a refusal nobody reads costs less than a client without an answer.
+func lateBody(client context.Context, err error) bool {
+	var broken net.Error // the connection's own: a reset, say
 	switch {
-	case !errors.Is(err, os.ErrDeadlineExceeded), errors.Is(context.Cause(client), auth.ErrCredentialRevoked):
-		return "", ""
-	case d.Lifecycle != nil && d.Lifecycle.Err() != nil:
-		return CodeInternalError, shutdownMessage
+	case errors.Is(context.Cause(client), auth.ErrCredentialRevoked):
+		return false
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return true
 	}
-	return CodeRequestTimeout, bodyTimeoutMessage
+	return client.Err() != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &broken)
+}
+
+// lateBodyRefusal is what the client of a late body gets: 408 when the server's
+// time for reading a request is over (http.Server.ReadTimeout), 503 once the
+// daemon stops (cutRead ends the read of a recording's body then). A retry may
+// do better.
+func (d Deps) lateBodyRefusal() (code, message string, shouldRetry bool) {
+	if d.Lifecycle != nil && d.Lifecycle.Err() != nil {
+		return CodeInternalError, shutdownMessage, true
+	}
+	return CodeRequestTimeout, bodyTimeoutMessage, true
 }
 
 // readRequestBody reads the body with what it costs on the heap: a declared

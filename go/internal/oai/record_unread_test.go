@@ -169,4 +169,7 @@ func TestRecordingArrivedBodyCountsAsWhatItIs(t *testing.T) {
 	sent.Wait()
 	u.whole(t, 3, len(small))
 	u.holds(t, 0)
+	if n := oai.UnreadTurns(u.by["b"].ConsumerID); n != 0 {
+		t.Errorf("%d bytes booked against the consumer's next bodies after all have ended, want 0", n)
+	}
 }

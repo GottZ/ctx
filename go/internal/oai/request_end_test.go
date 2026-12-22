@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -175,31 +176,30 @@ func TestEndPastTheRunsDeadline(t *testing.T) {
 // TestBodyThatArrivesTooSlowly: a client that is still sending its body when
 // the server's time for reading a request ends (http.Server.ReadTimeout) is
 // there, and gets 408 request_timeout on a connection that closes, recorded or
-// not; the row has the part that came. net/http ends the request's context for
-// such a read as for a client that left, and the route wrote nothing.
+// not — also one that has sent all of a chunked body but the end of it; the row
+// has what came. net/http ends the request's context for such a read as for a
+// client that left, and the route wrote nothing.
 func TestBodyThatArrivesTooSlowly(t *testing.T) {
 	for _, rt := range everyRoute {
-		for _, chunked := range []bool{false, true} {
+		half := rt.body[:len(rt.body)/2]
+		for _, body := range []struct {
+			name      string
+			n         int // declared; -1: chunked
+			came, end string
+		}{{"declared", len(rt.body), half, ""}, {"chunked", -1, half, ""}, {"chunked_all_but_its_end", -1, rt.body, "0\r\n"}} {
 			for _, rec := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/chunked_%v/recorded_%v", rt.name, chunked, rec), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/%s/recorded_%v", rt.name, body.name, rec), func(t *testing.T) {
 					store := newRecStore(nil)
 					rig := rt.rig(t, store)
 					ca := countedConsumer(rig)
 					ca.RecordBodies = rec
-					ln, err := net.Listen("tcp", "127.0.0.1:0")
-					if err != nil {
-						t.Fatal(err)
+					// The time counts from the connection: a client held up before
+					// its head arrives gets no answer, and then a longer time.
+					var resp *http.Response
+					err := errors.New("not asked")
+					for timeout := 200 * time.Millisecond; err != nil && timeout < 5*time.Second; timeout *= 2 {
+						resp, err = askSlowly(t, rig.router, timeout, rt.path, body.n, body.came, body.end)
 					}
-					srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: rig.router, ReadTimeout: 200 * time.Millisecond}}
-					t.Cleanup(func() { _ = srv.Config.Close() })
-					go func() { _ = srv.Config.Serve(ln) }()
-					part, n := rt.body[:len(rt.body)/2], len(rt.body)
-					if chunked {
-						n = -1
-					}
-					conn := stalledRequest(t, srv, rt.path, "", n, part)
-					_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
-					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 					if err != nil {
 						t.Fatalf("no answer: %v", err)
 					}
@@ -217,12 +217,29 @@ func TestBodyThatArrivesTooSlowly(t *testing.T) {
 						t.Fatal("the request did not end")
 					}
 					if r := store.only(t); r.out.Status != http.StatusRequestTimeout || r.out.Code != oai.CodeRequestTimeout ||
-						string(r.response) != string(answer) || string(r.body) != part || r.req.Complete {
-						t.Errorf("row status %d code %q answer %q body %q complete %v — want the client's 408 and the part that came",
+						string(r.response) != string(answer) || string(r.body) != body.came || r.req.Complete {
+						t.Errorf("row status %d code %q answer %q body %q complete %v — want the client's 408 and what came",
 							r.out.Status, r.out.Code, r.response, r.body, r.req.Complete)
 					}
 				})
 			}
 		}
 	}
+}
+
+// askSlowly sends a request whose body stops after came and end to h, served
+// with timeout for reading a request, and reads the head of the answer.
+func askSlowly(t *testing.T, h http.Handler, timeout time.Duration, path string, n int, came, end string) (*http.Response, error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: h, ReadTimeout: timeout}}
+	t.Cleanup(func() { _ = srv.Config.Close() })
+	go func() { _ = srv.Config.Serve(ln) }()
+	conn := stalledRequest(t, srv, path, "", n, came)
+	_, _ = io.WriteString(conn, end)
+	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	return http.ReadResponse(bufio.NewReader(conn), nil)
 }

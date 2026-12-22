@@ -84,6 +84,14 @@ func FillUnreadTurns(consumer string, n int64) (release func()) {
 	return func() { turns.release(n) }
 }
 
+// UnreadTurns is what consumer's bodies read for their row alone have booked
+// against each other.
+func UnreadTurns(consumer string) int64 {
+	recStats.mu.Lock()
+	defer recStats.mu.Unlock()
+	return recStats.by[consumer].unread.turns.now()
+}
+
 // SetRecordStatementLimit shortens the bound of one recording statement for a
 // test.
 func SetRecordStatementLimit(d time.Duration) (restore func()) {
