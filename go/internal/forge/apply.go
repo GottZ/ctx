@@ -544,13 +544,14 @@ type pulled struct {
 // filled the cap before it grew on the forge, or shrank to it. The block's note
 // is behind the base's where a push sent a text while a pull found the version
 // before it to be cut. Of two versions of one second, which no stamp orders, the
-// base keeps the cut one.
+// base keeps the cut one, where a pull has seen it: that is on the block as well,
+// which a push that takes a body for cut (bodyIsCut) does not write.
 func (p pulled) noteBody(m store.SyncMap, b *store.Block) (store.SyncMap, bool) {
 	base, ok := parseIssueProjection(m.BaseFields)
 	if !ok || base.Body != p.body {
 		return m, false
 	}
-	if base.BodyCut != nil && *base.BodyCut && !p.cut && orderFetch(m, p.fUpdated) == fetchSameStamp {
+	if bodyIsCut(base) && metaBool(b.Metadata, store.ForgeTruncated) && !p.cut && orderFetch(m, p.fUpdated) == fetchSameStamp {
 		return m, false
 	}
 	note := bodyCut(p.body, p.cut)
@@ -754,9 +755,9 @@ func recordAgreed(ctx context.Context, tx pgx.Tx, blockID string, p pulled, held
 // no block: a conflict and ctx-ahead (applyLocked). A conflict on an
 // unflagged row flags it anew with the fetched version and reports the
 // fetch's stamp (Relist). A conflict on a flagged row whose fetch is newer
-// than the row's observation records it (issue #509), so an older fetch
-// another instance decides on later is skipped instead of clearing the flag
-// over this one. ctx-ahead with such a fetch (a remote revert to the base,
+// than the row's observation, or of its stamp and cut (cutOfSameStamp), records
+// it (issue #509), so an older fetch another instance decides on later is
+// skipped instead of clearing the flag over this one. ctx-ahead with such a fetch (a remote revert to the base,
 // or a change outside the projection) records its stamp and reports it
 // (issue #509): a push whose PATCH is on the wire records the sent version
 // as the base after this, and a revert to the old base that landed after
@@ -823,7 +824,8 @@ func stampOf(fetched *time.Time) time.Time {
 // (idempotent, 0 new conflicts). A noop on a flagged mapping goes on to the
 // locked rows, which clear the flag (issue #509). So do a ctx-ahead and a
 // conflict on a flagged mapping whose fetch is newer than the row's
-// observation (issue #509): the locked rows record it — the flagged row
+// observation, or of its stamp and cut (cutOfSameStamp), issue #509: the locked
+// rows record it — the flagged row
 // its stamp and the forge version, so a convergence another instance read
 // before that version can no longer clear the flag over it; the ctx-ahead
 // row its stamp, and the leg lists the entity again (a remote revert to

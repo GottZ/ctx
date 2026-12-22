@@ -704,6 +704,7 @@ func TestCutBodyOfTheSameSecondIsKeptOnTheFlag(t *testing.T) {
 func TestCutBodyNoteOutlivesAnOlderFetch(t *testing.T) {
 	whole, grown := growing(store.MaxForgeBodyBytes)
 	outlives := func(t *testing.T, e cutEntity, grow func()) {
+		e.remoteEdit(t, whole) // the fetch is newer than what the mapping records
 		issues, comments := e.fetch(t), e.fetchComments(t)
 		grow()
 		e.pullAll(t)
@@ -727,6 +728,26 @@ func TestCutBodyNoteOutlivesAnOlderFetch(t *testing.T) {
 		e := cutEntity{i491Env: i491Setup(t, "cbk", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
 		outlives(t, e, func() { e.gh.editInSecond(t, 5, func(f *fakeIssue) { f.Body = grown }) })
 	})
+}
+
+// What a push takes for cut because an earlier release did not say is no note: the
+// pull of that very version corrects it.
+func TestCutBodyTakenForCutIsCorrected(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	whole, _ := growing(store.MaxForgeBodyBytes)
+	e := cutEntity{i491Env: i491Setup(t, "cba", "", fakeIssue{Title: "Crane", Body: whole}), kind: entityKindIssue, n: 5}
+	e.fromBefore(t)
+	e.edit(t, store.IssueUpdate{Title: str("Heron")})
+	if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.baseNote(t) != "true" {
+		t.Fatalf("the push of the title: %+v, body_cut %q of the base", r, e.baseNote(t))
+	}
+	e.pullAll(t)
+	e.write(t, store.UpdateBlockData{Content: str("a local text")})
+	if r := e.pushOn(t, e.pool); r.Pushed != 1 || e.onForge(t) != "a local text" {
+		t.Errorf("the push of the text: %+v, the forge holds %d bytes", r, len(e.onForge(t)))
+	}
 }
 
 // Nor does local open the push gate of a remote resolution over a cut version no

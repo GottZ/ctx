@@ -164,6 +164,9 @@ func TestARefusedIssueDoesNotStopTheProject(t *testing.T) {
 			t.Errorf("run %d: the project says %q %q, backoff %d %v", run, row.SyncStatus, lastErr, n, until)
 		}
 		last, err := store.LatestSyncRun(context.Background(), e.pool, e.proj.ID)
+		for deadline := time.Now().Add(i452Wait); err == nil && last.Status == "running" && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			last, err = store.LatestSyncRun(context.Background(), e.pool, e.proj.ID) // written after the status says that the run ended
+		}
 		if err != nil || last.Status != "error" || !strings.Contains(string(last.Stats), `"pull_failed": 1`) {
 			t.Errorf("run %d: the run's row %+v %v", run, last, err)
 		}
@@ -567,27 +570,38 @@ func TestAnUnreadableEntryWithoutANumberHoldsThePush(t *testing.T) {
 // passed, and pushes where none was.
 func TestAnUnreadableEntryDoesNotHoldALongListing(t *testing.T) {
 	for name, c := range map[string]struct {
-		field string
-		value any
-		sent  int
-	}{"without a number": {"number", "five", 0}, "with its number": {"body", 6, 1}} {
+		kind, field string
+		value       any
+		sent        int
+	}{
+		"an issue without a number": {entityKindIssue, "number", "five", 0},
+		"an issue with its number":  {entityKindIssue, "body", 6, 1},
+		"a comment without an id":   {entityKindComment, "id", "nine hundred", 0},
+	} {
 		t.Run(name, func(t *testing.T) {
 			if testing.Short() {
 				t.Skip("integration test")
 			}
 			e, box := i474mSetup(t, "uwl", 1)
+			e.gh.setCommentPages(1)
 			run := func() (SyncStatus, error) {
 				m := e.i474mMgr(e.pool, box)
 				m.pageBound = 3
 				return e.i509RunOn(m)
 			}
-			for n, body := range map[int64]string{5: "a new version", 6: "edited", 8: "edited", 9: "edited"} {
-				e.gh.edit(t, n, func(f *fakeIssue) { f.Body = body })
+			ent, last := cutEntity{i491Env: e, kind: c.kind, n: 5}, int64(16)
+			if c.kind == entityKindComment {
+				ent.n, last = 900, 916
 			}
-			for n := int64(10); n <= 12; n++ {
-				e.gh.addIssue(fakeIssue{Number: n, Updated: e.gh.issue(t, 5).Updated.Add(time.Duration(n) * time.Second), Title: "New", Body: "b"})
+			ent.remoteEdit(t, "a new version")
+			for n := last - 6; n <= last; n++ {
+				if c.kind == entityKindComment {
+					e.gh.addComment(n, 6, "c")
+				} else {
+					e.gh.addIssue(fakeIssue{Number: n, Updated: e.gh.issue(t, 5).Updated.Add(time.Duration(n) * time.Second), Title: "New", Body: "b"})
+				}
 			}
-			e.i474mEditIssue(t, 5, "a local text")
+			ent.write(t, store.UpdateBlockData{Content: str("a local text")})
 			e.i474mEditIssue(t, 7, "another local text")
 			e.gh.setEntry(func(item map[string]any) {
 				if item["body"] == "a new version" {
@@ -595,7 +609,7 @@ func TestAnUnreadableEntryDoesNotHoldALongListing(t *testing.T) {
 				}
 			})
 			sent := 0
-			for n := 0; !e.mapped(t, "issue", 12) || n < 5; n++ {
+			for n := 0; !e.mapped(t, c.kind, last) || n < 5; n++ {
 				if n == 12 {
 					t.Fatal("the listing never came to its end")
 				}
@@ -605,13 +619,13 @@ func TestAnUnreadableEntryDoesNotHoldALongListing(t *testing.T) {
 				}
 				sent += st.Pushed
 			}
-			if sent != c.sent || e.gh.issue(t, 5).Body != "a new version" {
-				t.Errorf("%d pushes, want %d; the forge holds %q", sent, c.sent, e.gh.issue(t, 5).Body)
+			if sent != c.sent || ent.onForge(t) != "a new version" {
+				t.Errorf("%d pushes, want %d; the forge holds %q", sent, c.sent, ent.onForge(t))
 			}
 			e.gh.setEntry(nil)
 			untilWhole(t, run)
-			if _, flagged, _ := e.i474mBlock(t, "issue", 5); !flagged || e.gh.issue(t, 5).Body != "a new version" || e.gh.issue(t, 7).Body != "another local text" {
-				t.Errorf("once it can be read: flagged %v, the forge holds %q and %q", flagged, e.gh.issue(t, 5).Body, e.gh.issue(t, 7).Body)
+			if _, flagged := ent.block(t); !flagged || ent.onForge(t) != "a new version" || e.gh.issue(t, 7).Body != "another local text" {
+				t.Errorf("once it can be read: flagged %v, the forge holds %q and %q", flagged, ent.onForge(t), e.gh.issue(t, 7).Body)
 			}
 		})
 	}
