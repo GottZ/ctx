@@ -195,11 +195,13 @@ func (e *rlEnv) handler(t *testing.T, crossEncoder bool, mod func(*config.Config
 	return NewQueryHandler(e.pool, config.NewStore(cfg), bpool, nil, blocktype.NewRegistry(), snapshotTestAdmitter(t))
 }
 
-// rerankAt switches the rerank stage on at blend weight w, every other rerank
-// key at its registry default (rerank.confident_threshold among them).
+// rerankAt switches the rerank stage on at blend weight w for the stub's
+// model, every other rerank key at its registry default
+// (rerank.confident_threshold among them).
 func rerankAt(w float64) func(*config.Config) {
 	return func(c *config.Config) {
 		c.Rerank = config.Defaults().Rerank
+		c.Rerank.ConfidentModel = "stub-rerank"
 		c.Rerank.Enabled = true
 		c.Rerank.MaxDocs = 50
 		c.Rerank.BlendWeight = w
@@ -285,6 +287,53 @@ func TestQueryRerankLabelReadsTheCrossEncoder(t *testing.T) {
 				t.Errorf("%d of %d sources in the synthesis prompt, want all", n, len(sy.Sources))
 			}
 		})
+	}
+}
+
+// TestQueryRerankLabelOfAModelTheThresholdIsNotFor: rerank.confident_threshold
+// is read only for the cross-encoder rerank.confident_model names (issue
+// #764). With the default there the stub's model is another one: its order
+// and its relevance stay, and the label is the fusion's on the score before
+// the reranker, on both paths — the off-topic answer whose relevance lies
+// below the threshold is confident at a query.confident_threshold below that
+// score, and an answer with a carrying source is low_confidence above it. With
+// "*" the threshold holds for every model.
+func TestQueryRerankLabelOfAModelTheThresholdIsNotFor(t *testing.T) {
+	e := newRLEnv(t)
+	with := func(model string, confident float64) *QueryHandler {
+		return e.handler(t, true, func(c *config.Config) {
+			rerankAt(0.5)(c)
+			c.Rerank.ConfidentModel = model
+			if confident > 0 {
+				c.Query.ConfidentThreshold = confident
+			}
+		})
+	}
+	def := config.Defaults().Rerank.ConfidentModel
+	e.mode.Store("offtopic")
+	ref := e.ask(t, with(def, 0), rlQuestion, false)
+	if len(ref.Sources) == 0 || ref.Sources[0].RerankScore == nil || ref.Sources[0].RerankRelevance == nil || *ref.Sources[0].RerankRelevance >= 0.06 {
+		t.Fatalf("precondition: the cross-encoder did not rank the answer below the threshold")
+	}
+	orig := ref.maxOriginal()
+	for _, c := range []struct {
+		mode, model string
+		confident   float64
+		want        string
+	}{
+		{"offtopic", def, orig - 0.0001, llm.ConfidenceConfident},
+		{"carrying", def, orig + 0.0001, llm.ConfidenceLow},
+		{"offtopic", "*", orig - 0.0001, llm.ConfidenceLow},
+		{"carrying", "*", orig + 0.0001, llm.ConfidenceConfident},
+	} {
+		e.mode.Store(c.mode)
+		h := with(c.model, c.confident)
+		for _, synthesize := range []bool{false, true} {
+			if got := e.ask(t, h, rlQuestion, synthesize); got.Confidence != c.want {
+				t.Errorf("%s, rerank.confident_model %q, query.confident_threshold %v, synthesize %v: label %q, want %q",
+					c.mode, c.model, c.confident, synthesize, got.Confidence, c.want)
+			}
+		}
 	}
 }
 

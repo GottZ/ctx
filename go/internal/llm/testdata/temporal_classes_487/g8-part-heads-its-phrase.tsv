@@ -1,0 +1,27 @@
+# Holdout of issue #487, g8-part-heads-its-phrase: a part of the day that heads its phrase before more words (point 8); written with its expectations and hashed before any rule changed (2026-12-22T15:01:28Z, sha256 of the source list 008837051fdb0f7c).
+# id, day, kind (F: a question of the class, G: a counter-case), question, expected, the answer of the rules at ba090aaa.
+# Asked at noon UTC of the day. Expected: alternatives split by " | ", the dates of one by ";": D:day, W:start..end, F:from, U:until, NONE for no rule; @H the hour of that date, no mark not judged.
+g8-001	2026-11-22	F	Has the afternoon been busy?	D:2026-11-22@15	NIL
+g8-002	2026-11-22	F	How did the morning go for the team?	D:2026-11-22@8	NIL
+g8-003	2026-11-22	F	Why was the night so noisy?	D:2026-11-22@23 | D:2026-11-21@23	NIL
+g8-004	2026-11-22	F	Will the evening be quiet?	D:2026-11-22@19	NIL
+g8-005	2026-11-22	F	Was the evening quiet at the office?	D:2026-11-22@19	NIL
+g8-006	2026-11-25	F	Was the morning busy for support?	D:2026-11-25@8	NIL
+g8-007	2026-11-25	F	Had the night been calm?	D:2026-11-25@23 | D:2026-11-24@23	NIL
+g8-008	2026-11-25	F	How did the evening end for the crew?	D:2026-11-25@19	NIL
+g8-009	2026-11-25	F	Why was the afternoon so slow at work?	D:2026-11-25@15	NIL
+g8-010	2026-11-25	F	Did the morning start well for everyone?	D:2026-11-25@8	D:2026-11-25@8
+g8-011	2026-11-25	F	Will the night be long for ops?	D:2026-11-25@23	NIL
+g8-012	2026-11-22	F	Was the afternoon very stressful for you?	D:2026-11-22@15	NIL
+g8-013	2026-11-22	F	Is the evening free for a call?	D:2026-11-22@19	NIL
+g8-014	2026-11-22	G	Was the night shift at the plant busy?	NONE	NIL
+g8-015	2026-11-22	G	How did the night shift go for the team?	NONE	NIL
+g8-016	2026-11-25	G	Why was the evening news so short?	NONE	NIL
+g8-017	2026-11-25	G	Will the morning meeting be long?	NONE	NIL
+g8-018	2026-11-25	G	Has the night train been late for days?	NONE | D:2026-11-25@23	D:2026-11-25@23
+g8-019	2026-11-22	G	Was the morning star visible at the pole?	NONE	NIL
+g8-020	2026-11-22	G	Did the afternoon session end with a vote?	NONE	NIL
+g8-021	2026-11-25	G	How did the evening class start for the kids?	NONE	NIL
+g8-022	2026-11-22	G	Is the night owl free for a call?	NONE	NIL
+g8-023	2026-11-25	G	How was the evening?	D:2026-11-25@19	D:2026-11-25@19
+g8-024	2026-11-25	G	Was the evening productive?	D:2026-11-25@19	D:2026-11-25@19
