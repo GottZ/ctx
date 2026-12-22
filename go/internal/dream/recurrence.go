@@ -49,7 +49,7 @@ Types:
     parallel — different concrete instances of one class (e.g. mautrix-signal vs mautrix-discord bridges)
     sequence — sequential phases or periodisations of one body of work (e.g. Phase 1 vs Phase 4 of a project)
     weekly / monthly / sessional — periodic reports/handovers of the same activity
-- supersedes: B explicitly replaces A. Use only when B is the newer authoritative version of the same fact AND A is wrong/obsolete (NOT just older). RARE.
+- supersedes: A explicitly replaces B. Use only when A is the newer authoritative version of the same fact AND B is wrong/obsolete (NOT just older). RARE.
 - none: A and B share temporal+title shape but treat different topics, OR they are merely topically related without a pattern.
 
 Output JSON: {"verdict":"recurrent|supersedes|none","pattern":"parallel|sequence|weekly|monthly|sessional|version-replacement|none","confidence":0.0-1.0}
@@ -57,10 +57,13 @@ Output JSON: {"verdict":"recurrent|supersedes|none","pattern":"parallel|sequence
 Confidence reflects how clearly the chosen verdict applies. When in doubt: "none".`
 
 // promptRecurrence is the identity of the recurrence classifier (E04-5).
-// Version = the date the body arrived (510ac577, Welle 38b) — it is the only
-// commit that has ever touched this text.
+// Version = the date of the last change of the body: 2026-12-21 turned the
+// supersedes line round to "A replaces B", the direction WriteLinks enforces
+// (acceptSupersedes: the source A is the newer block, the target B becomes
+// the snapshot; issue #605). The body had arrived on 2026-05-06 (510ac577,
+// Welle 38b) with the opposite wording, before the Welle-46 convention switch.
 var promptRecurrence = prompts.Register(
-	"dream.recurrenceSystemPrompt", "2026-05-06", "github.com/GottZ/ctx/internal/dream")
+	"dream.recurrenceSystemPrompt", "2026-12-21", "github.com/GottZ/ctx/internal/dream")
 
 // recurrenceVerdict is the parsed Phase-2 LLM response.
 type recurrenceVerdict struct {

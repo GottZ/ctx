@@ -132,7 +132,7 @@ var keyDescriptions = map[string]string{ //nolint:gosec // G101-Fehlalarm: Schl√
 	"query.ef_search":                                "hnsw.ef_search of the vector arm of a search, set for that search's transaction only (1-1000); 0 (default) sets nothing, the value of the database applies",
 	"query.prompt_version":                           "Selects the synthesis system prompt generation (v5.2 or v6); values outside these are rejected at config load",
 	"query.timezone":                                 "IANA timezone used to interpret temporal queries and render timestamps; empty means UTC",
-	"query.rate_limit_write":                         "Maximum write operations per API key in a 60-second window; 0 disables write rate limiting",
+	"query.rate_limit_write":                         "Maximum write operations per API key in a 60-second window; 0 disables write rate limiting. Of the values a tenant sets at its scopes the strictest holds for every key of the tenant",
 	"query.rate_limit_read":                          "Maximum read operations per API key in a 60-second window on search/graph/overview endpoints; 0 (default) disables it",
 	"digest.mode":                                    "Linear topic-map build mode: full keeps writing it, stub shrinks it to a pointer at the root map, off stops digest writes entirely",
 	"search.leave_out_never_ranked":                  "A full-text search that names no type leaves out the types query never ranks (checkpoint, system-meta, derived layers); name them in types to get them",

@@ -299,7 +299,12 @@ func mcpUpdateHandler(cfg MCPConfig) mcp.ToolHandlerFor[updateInput, any] {
 		}
 		noteToolBlock(ctx, resolvedID)
 		// Issue #519: the update is a write of the key's budget (update_budget.go).
-		block, _, err := store.UpdateBlockBooked(ctx, cfg.Pool, resolvedID, data, writableBlockScopes(ar), updateWriteBudget(ctx, cfg.Cfg, ar))
+		budget, err := updateWriteBudget(ctx, cfg.Pool, cfg.Cfg, ar)
+		if err != nil {
+			logRequestError(ctx, "mcp: update write budget read error", "error", err, "block_id", resolvedID)
+			return errResult("update failed: internal error"), nil, nil
+		}
+		block, _, err := store.UpdateBlockBooked(ctx, cfg.Pool, resolvedID, data, writableBlockScopes(ar), budget)
 		if err != nil {
 			// I7/S3: the target is a derivative — 403 class, not a 500.
 			// #227: the update would take another active block's identity —
@@ -403,7 +408,12 @@ func mcpStageUpdate(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inp
 	}
 	noteToolBlock(ctx, resolvedID)
 	// Issue #519: the stage pays its write intent in its transaction.
-	pw, err := stageWithIntent(ctx, cfg.Pool, updateWriteBudget(ctx, cfg.Cfg, ar), func(q pgxdb.Rower) (*store.PendingWrite, error) {
+	budget, err := updateWriteBudget(ctx, cfg.Pool, cfg.Cfg, ar)
+	if err != nil {
+		logRequestError(ctx, "mcp: stage update write budget read error", "error", err, "block_id", resolvedID)
+		return errResult("stage failed: could not persist the staged write"), nil, nil
+	}
+	pw, err := stageWithIntent(ctx, cfg.Pool, budget, func(q pgxdb.Rower) (*store.PendingWrite, error) {
 		return store.StagePendingWrite(ctx, q, ar.ApiKeyID, block.Scope, "update", "mcp", canonical, hash, ttl)
 	})
 	noteToolStaged(ctx, err, false)

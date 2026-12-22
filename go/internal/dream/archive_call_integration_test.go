@@ -322,9 +322,7 @@ func TestCallArchiveSkipsAnUnlistedTenantOfABackgroundRun(t *testing.T) {
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
 		t.Fatalf("guard batch: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, bOld); err != nil {
-		t.Fatal(err)
-	}
+	gvKeep(t, pool, bOld)
 
 	var calls atomic.Int64
 	answer := sglangVerdict("C")
@@ -437,6 +435,11 @@ func TestCallArchivePromptIdentityPerAttempt(t *testing.T) {
 	src := BlockInfo{ID: srcID, Title: "Quelle", Content: "Die Schwelle liegt bei 0,98.", Scope: "private", Sensitivity: backends.SensInternal}
 	cand := BlockInfo{ID: candID, Title: "Kandidat", Content: "Gemessen: Schwelle 0,98.", Scope: "private", Sensitivity: backends.SensInternal}
 
+	// Body and variant changed on one day and share its version since; the
+	// body gets another for this test, so a row says whose version it carries.
+	stamped := promptDecideEval
+	promptDecideEval.Version = "the-body"
+	t.Cleanup(func() { promptDecideEval = stamped })
 	variant, ok := prompts.LookupVariant(promptDecideEval.ID, "none-by-default")
 	if !ok || variant.Version == promptDecideEval.Version {
 		t.Fatalf("fixture: variant %+v (found %v) must have a version of its own beside the body's %s", variant, ok, promptDecideEval.Version)

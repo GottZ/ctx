@@ -387,6 +387,24 @@ paths from `runtime.Caller`; `go test` runs a test binary in its package
 directory, so relative paths work in both forms. `GOTMPDIR` and `TMPDIR` stay per
 wave (default `<worktree>/.gotmp/gates/`; `/tmp` is noexec on the dev host).
 
+#### A package in parts (CI only)
+
+When the integration tests of one package near the shard's package budget (`go
+test -timeout`), `ci.yml` cuts the shard into parts instead of raising it: each
+part is a job with a runner, a database container and a budget of its own.
+`handler` runs as `handler-1` and `handler-2`. The cut is one `-run` pattern per
+part but the last in `.github/scripts/test-parts.sh`; a part skips what the parts
+before it run and the last one runs the rest, so a new test always has a part. The
+job `Integration Tests (handler)` is the required check: it is green when both
+parts passed and every test that `go test -list` names ran in exactly one of them.
+One more part is one more pattern plus its row (`part: true`) in the matrix of
+`integration-tests`; `.github/scripts/test-parts.test.sh` (lint job) fails when the
+two differ. Locally a part is
+
+```bash
+cd go && go test -tags=integration -p 1 -count=1 $(bash ../.github/scripts/test-parts.sh flags handler-1) ./internal/handler/...
+```
+
 #### Integration packages side by side
 
 The integration step runs every selected package as its own
