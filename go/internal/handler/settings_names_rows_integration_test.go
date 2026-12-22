@@ -159,30 +159,32 @@ func TestSettingsGuestWritesNoFilteredViewBack(t *testing.T) {
 		}
 	}
 	for key, row := range rows {
-		snDo(t, f, host, http.MethodPut, "/"+key, row, http.StatusOK)
-		before, _ := scopeRowValue(t, f.pool, key, tfrOther)
-		got := snDo(t, f, guest, http.MethodGet, "/"+key, nil, http.StatusOK)
-		if b, _ := json.Marshal(got); strings.Contains(string(b), secret) {
-			t.Errorf("%s: the guest reads %s", key, b)
-		}
-		var back any
-		switch v := got["setting"].(map[string]any)["value"].(type) {
-		case map[string]any: // the floor, as a PUT takes it
-			b, _ := json.Marshal(v)
-			back = string(b)
-		case []any:
-			back = v[0]
-		default: // a single scope the guest does not know: ""
-			back = v
-		}
-		for _, method := range []string{http.MethodPut, http.MethodDelete} {
-			if rec := f.api.as(guest).do(t, method, "/api/settings/"+key, mustBody(back)); rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "tfo:") {
-				t.Errorf("%s of %s by the guest: %d %s, want 403 without a scope", method, key, rec.Code, rec.Body.String())
+		t.Run(key, func(t *testing.T) {
+			snDo(t, f, host, http.MethodPut, "/"+key, row, http.StatusOK)
+			before, _ := scopeRowValue(t, f.pool, key, tfrOther)
+			got := snDo(t, f, guest, http.MethodGet, "/"+key, nil, http.StatusOK)
+			if b, _ := json.Marshal(got); strings.Contains(string(b), secret) {
+				t.Errorf("%s: the guest reads %s", key, b)
 			}
-			if now, _ := scopeRowValue(t, f.pool, key, tfrOther); now != before {
-				t.Fatalf("%s of %s by the guest: the tenant's row is %s, want %s", method, key, now, before)
+			var back any
+			switch v := got["setting"].(map[string]any)["value"].(type) {
+			case map[string]any: // the floor, as a PUT takes it
+				b, _ := json.Marshal(v)
+				back = string(b)
+			case []any:
+				back = v[0]
+			default: // a single scope the guest does not know: ""
+				back = v
 			}
-		}
+			for _, method := range []string{http.MethodPut, http.MethodDelete} {
+				if rec := f.api.as(guest).do(t, method, "/api/settings/"+key, mustBody(back)); rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "tfo:") {
+					t.Errorf("%s of %s by the guest: %d %s, want 403 without a scope", method, key, rec.Code, rec.Body.String())
+				}
+				if now, _ := scopeRowValue(t, f.pool, key, tfrOther); now != before {
+					t.Fatalf("%s of %s by the guest: the tenant's row is %s, want %s", method, key, now, before)
+				}
+			}
+		})
 	}
 }
 
