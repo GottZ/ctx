@@ -3189,8 +3189,14 @@ type GuardConfig struct {
 	// circle at which both cost the same moves with the installation:
 	// measured ≈ 230 at 224 000 rows and ≈ 400 at 1.12 M; the default is the
 	// latter, the target line. A declared resource limit like
-	// cluster.centroid_ann_threshold, not a semantic one. 0 sends every
-	// block through the index.
+	// cluster.centroid_ann_threshold, not a semantic one.
+	//
+	// It is also the budget of the second candidate source of a block checked
+	// through the index (issue #783: the blocks of the same content or a close
+	// title, guard/secondsource.go): each of its ten probes examines at most
+	// this many rows and keeps at most a tenth of them, so the exact cosine of
+	// what it names costs at most about an exact check. 0 sends every block
+	// through the index alone.
 	ExactMaxCandidates int `key:"guard.exact_max_candidates" env:"CTX_GUARD_EXACT_MAX_CANDIDATES" default:"400" mut:"hot" parse:"strict" tenancy:"global-only"`
 	// Verdict names who gives the guard's final verdict (guard.VerdictOff |
 	// guard.VerdictLLM). off is the cosine verdict of the batch: a near

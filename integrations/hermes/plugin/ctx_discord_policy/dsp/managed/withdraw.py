@@ -42,6 +42,10 @@ INTERVAL = 30.0                            # seconds between two checks of the b
 NOTICE_LIMIT = 1900                        # characters of one direct message (Discord cuts a message at 2000)
 STOP_WAIT = 5.0                            # seconds :func:`stop` waits for a check in progress
 GOVERNED = "the running gateway governs this server itself"   # why :func:`skip` leaves a server: no one is told
+# What brings members back, in the log, the message to the operators and ``status`` (#731, point 3): the check only takes
+# out, so repairing the profile changes nothing by itself.
+BACK_IN = ("Repairing the profile does not let them in again by itself: repair it, then apply (/policy → Apply "
+           "configuration, or hermes ctx-discord-policy apply)")
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,8 @@ def lost_second_line(profile: str, root: Optional[Path] = None) -> Optional[str]
         # not hand it (too large, nested too deep, aliases expanding too far) counts as a file it cannot read
         unsafe = hermes_api.config_unreadable(home)
         if unsafe:
-            return f"its config.yaml cannot be read ({unsafe[0][1]}), more than the check reads"
+            return (f"its config.yaml is beyond what the check reads ({hermes_api.bound_text(unsafe[0][1])}): it counts "
+                    "as one that cannot be read")
         doc = hermes_api.read_config_raw(home)
     except (OSError, hermes_api.ConfigNotWritable) as exc:
         return f"its config.yaml cannot be read ({exc})"
@@ -339,9 +344,9 @@ def notice(report: WithdrawReport) -> Optional[str]:
     head = []
     if count:
         head.append(f"I took the members of {count} server{'s' if count != 1 else ''} out of Hermes' Discord "
-                    "allowlist: their member profile lost what keeps their turns narrow. To let them in again, restore "
-                    "the profile (its config.yaml; the plugin installed and enabled there), then apply (/policy → "
-                    "Apply configuration, or hermes ctx-discord-policy apply).")
+                    "allowlist: their member profile lost what keeps their turns narrow (its config.yaml gone, "
+                    "unreadable or beyond what the check reads, or the plugin not installed and enabled there). "
+                    f"{BACK_IN}.")
     if stuck:
         head.append(f"{len(stuck)} server{'s' if len(stuck) != 1 else ''} I could not take out: their members still "
                     "run in a member profile without the plugin's checks.")
@@ -422,7 +427,7 @@ def _check(base: Path) -> None:
     _tell_idle(base, report)
     for item in report.withdrawn:
         logger.warning("ctx_discord_policy: took the members of server %s out of Hermes' Discord allowlist: member "
-                       "profile %s: %s", item.guild_id, item.profile, item.reason)
+                       "profile %s: %s. %s", item.guild_id, item.profile, item.reason, BACK_IN)
     # A server left as it is is told once per reason and process (it is checked again every interval).
     with _GUARD:
         fresh = {g: why for g, why in report.skipped.items()

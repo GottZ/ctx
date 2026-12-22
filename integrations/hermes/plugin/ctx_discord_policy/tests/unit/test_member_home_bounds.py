@@ -464,7 +464,8 @@ def test_the_timer_does_not_read_a_member_config_larger_than_the_check_reads(wor
     assert withdraw.lost_second_line("members", world.root) is None
     path.write_text("# " + "x" * hermes_api.SMALL_FILE_LIMIT + "\n" + text, encoding="utf-8")
     why = withdraw.lost_second_line("members", world.root)
-    assert why == "its config.yaml cannot be read (too large), more than the check reads", why
+    assert why == (f"its config.yaml is beyond what the check reads (larger than {hermes_api.SMALL_FILE_LIMIT} bytes): it "
+                   "counts as one that cannot be read"), why
 
 
 def test_the_settings_page_reads_nothing_of_a_home_the_check_does_not_ask_hermes_about(world, monkeypatch):
@@ -733,7 +734,8 @@ def test_the_timer_hands_hermes_reader_no_config_it_would_not_end_on(world, monk
     path = world.home("members") / "config.yaml"
     path.write_text(path.read_text(encoding="utf-8") + "x: " + DEEP + "\n", encoding="utf-8")
     why = withdraw.lost_second_line("members", world.root)
-    assert why == "its config.yaml cannot be read (nested too deep), more than the check reads", why
+    assert why == (f"its config.yaml is beyond what the check reads (nested more than {hermes_api.HOME_YAML_DEPTH} deep): "
+                   "it counts as one that cannot be read"), why
     assert read == []
 
 
@@ -750,3 +752,91 @@ def test_each_guard_against_a_document_the_parser_cannot_read_holds_on_its_own(t
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_NESTED)]
     (home / "config.yaml").write_text("\tx: [[1]]\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
+
+
+# ── #731, point 2: what an apply adds does not push config.yaml over a bound of the look ───────────────────────────
+
+def _values(data) -> int:
+    """The values of ``data`` as the look counts them (each mapping, list, key and item)."""
+    if isinstance(data, dict):
+        return 1 + sum(1 + _values(v) for v in data.values())
+    return 1 + sum(map(_values, data)) if isinstance(data, list) else 1
+
+
+def _just_under(world, monkeypatch, bound: str):
+    """An unprepared member profile whose ``config.yaml`` is within every bound of the look and passes ``bound`` with
+    what the plugin writes into it."""
+    # larger than the plugin's own manifest in the home, which the lowered bounds hold for too
+    world.make_profile("members", {"personalities": {f"p{i}": "x" * 40 for i in range(1500)}}, plugin=True)
+    home = world.home("members")
+    if bound == "size":
+        monkeypatch.setattr(hermes_api, "SMALL_FILE_LIMIT", hermes_api.config_path(home).stat().st_size + 40)
+    elif bound == "values":
+        monkeypatch.setattr(hermes_api, "HOME_VALUES", _values(world.read("members")) + 2)
+    else:                                                        # the files of the home Hermes reads whole, together
+        total = sum(p.stat().st_size for p in hermes_api.home_paths(home)
+                    if p.is_file() and hermes_api.read_whole(home, p))
+        monkeypatch.setattr(hermes_api, "HOME_READ_BYTES", total + 40)
+    assert hermes_api.home_unreadable(home) == []                # within every bound as it is
+
+
+@pytest.mark.parametrize("bound, words", [("size", "is larger than"), ("values", "values once its YAML aliases"),
+                                          ("together", "is where the files Hermes reads whole pass")])
+def test_an_apply_does_not_push_a_member_config_over_a_bound_of_the_look(world, monkeypatch, bound, words):
+    """#731, point 2: the look read the file on disk, the check the prepared data. A file just under a bound that the
+    plugin's own entries push over it passed the check of the prepared profile, ``plan`` and the apply's own check, was
+    written, and the profile then failed every check (and the withdrawal's timer took its members out) until someone cut
+    the file down. Each door now looks at the file as it would be written and says so, nothing is written there, and the
+    run goes on. Red on 4.2.6: the profile could be chosen, and the file written was beyond the bound."""
+    from dsp.managed.apply import Refused
+
+    _just_under(world, monkeypatch, bound)
+    path = world.home("members") / "config.yaml"
+    before = path.read_bytes()
+    prepared = manage.check_member_profile("members", world.root, prepared=True)
+    assert not prepared.ok and "with the plugin's entries written into it" in prepared.problems[0] \
+        and words in prepared.problems[0], prepared.problems
+    with pytest.raises(Refused, match="cannot be a member profile"):
+        manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+    # a profile the store names already (chosen before it grew): plan and apply
+    monkeypatch.setattr(manage, "require_member_profile", lambda *args, **kwargs: None)
+    report = manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+    for shown in (report, manage.reconcile(BOT, root=world.root, dry_run=True)):
+        assert any("with the plugin's entries written into it" in p and "nothing written there" in p
+                   for p in shown.problems), shown.problems
+        assert not shown.checks["members"].ok
+    assert path.read_bytes() == before and "members" not in world.writes, "the file was written"
+    assert hermes_api.home_unreadable(world.home("members")) == [] and ROLE not in roles(world)
+
+
+def test_a_prepared_file_far_from_every_bound_is_not_laid_out_in_a_copy(world, monkeypatch):
+    """The copy Hermes' writer lays out (it holds what the file holds, credentials too) is made only near a bound."""
+    world.make_profile("members", {"personalities": {"p": "x" * 4000}}, plugin=True)
+    laid_out = []
+    monkeypatch.setattr(hermes_api, "config_as_written", lambda home, document: laid_out.append(home))
+    assert manage.check_member_profile("members", world.root, prepared=True).ok and laid_out == []
+
+
+def test_a_copy_a_killed_process_left_is_removed_by_the_next_layout(tmp_path, monkeypatch):
+    """The copy near a bound holds what the member profile's ``config.yaml`` holds, credentials too: one a process left
+    that was killed while it laid the file out goes with the next layout, a fresh one (another process at work) stays.
+    Hermes' writer is stood in."""
+    import types
+
+    writer = types.ModuleType("hermes_cli.config")
+    writer.atomic_config_replace = lambda path, document: path.write_text(repr(document), encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", writer)
+    monkeypatch.setattr(hermes_api, "default_root", lambda: tmp_path)
+    monkeypatch.setattr(hermes_api, "home_override", lambda home: __import__("contextlib").nullcontext())
+    base = hermes_api.plugin_data_dir()
+    for name, age in (("as-written-old", 3600), ("as-written-new", 0)):
+        (base / name).mkdir()
+        (base / name / "config.yaml").write_text("secret: x\n", encoding="utf-8")
+        os.utime(base / name, (time.time() - age, time.time() - age))
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+    assert hermes_api.config_as_written(home, {"b": 2}) == b"{'b': 2}"
+    assert sorted(p.name for p in base.glob("as-written-*")) == ["as-written-new"]
+    assert (home / "config.yaml").read_text(encoding="utf-8") == "a: 1\n"

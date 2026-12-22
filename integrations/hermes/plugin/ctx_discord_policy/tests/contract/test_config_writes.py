@@ -185,3 +185,69 @@ def test_with_the_store_and_the_ledger_lost_the_routes_hermes_loads_stay_while_t
     discord = next(pc for key, pc in cfg.platforms.items() if str(getattr(key, "value", key)) == "discord")
     assert ROLE in read_list((getattr(discord, "extra", None) or {}).get("allowed_roles"))[0]
     assert hooks.managing(root)
+
+
+# Files Hermes' writer makes larger or smaller when it lays them out anew: comments, one-space indentation, lists at the
+# column of their key, flow collections without spaces, anchors, quotes, a long line, text beyond ASCII.
+LAYOUTS = {
+    "comments": ORIGINAL,
+    "one-space indentation": "a:\n b:\n  c:\n   d:\n    e:\n     f: 1\n" + "g:\n" + "".join(f" k{i}: 1\n" for i in range(300)),
+    "lists at the key's column": "personalities:\n p:\n" + "".join(f" - {i % 10}\n" for i in range(600)),
+    "nested lists": "x:\n" + "- - - - - 1\n" * 300,
+    "lists nested by one space": "x:\n" + "".join(" " * i + "-\n" for i in range(1, 90)) + (" " * 90 + "- a\n") * 300,
+    "flow without spaces": "x: [" + ",".join("1" for _ in range(2000)) + "]\ny: {" + ",".join(f"k{i}: 1" for i in range(400)) + "}\n",
+    "anchors": "a: &a {k: 1, l: 2}\n" + "".join(f"b{i}: *a\n" for i in range(300)),
+    "quotes and escapes": "".join(f'q{i}: "\\u0001\\u0002 é ☃"\n' for i in range(300)),
+    "a long line": "personalities:\n  p: " + "word " * 4000 + "\n",
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("name", sorted(LAYOUTS))
+def test_the_file_as_it_would_be_written_is_what_hermes_writer_then_writes(root, name):
+    """#731, point 2: the look at a prepared ``config.yaml`` takes the bytes Hermes' writer would leave
+    (``hermes_api.config_as_written``), laid out in a copy, before the file is written. They are the bytes the write then
+    leaves, the file is not touched and no copy stays; and the stand-in for the file that spares the copy
+    (``prepared_unreadable``) is larger than what the writer makes of any of these (``_WRITER_GROWTH``)."""
+    import json
+
+    from dsp import hermes_api
+    from dsp.managed.reconcile import reconcile
+    from dsp.managed.desired import member_wish
+
+    home = root / "profiles" / "members"
+    path = home / "config.yaml"
+    path.write_text(LAYOUTS[name], encoding="utf-8")
+    before = path.read_bytes()
+    doc = hermes_api.read_config_raw(home)
+    assert reconcile(doc, {"lists": {}, "scalars": {}}, member_wish("members", home, {"notes"}, {"terminal"}))
+    laid_out = hermes_api.config_as_written(home, doc)
+    assert path.read_bytes() == before
+    assert not list(hermes_api.plugin_data_dir().glob("as-written-*"))
+    held = len(json.dumps(hermes_api.to_plain(doc), ensure_ascii=False).encode("utf-8"))
+    assert len(laid_out) < hermes_api._WRITER_GROWTH * (len(before) + held), (len(laid_out), len(before), held)
+    assert hermes_api.prepared_unreadable(home, doc) == []
+    hermes_api.write_config_raw(home, doc)
+    assert path.read_bytes() == laid_out
+
+
+def test_red_an_apply_does_not_push_a_member_config_over_the_size_bound(root):
+    """#731, point 2, on real Hermes: a member profile's ``config.yaml`` a few bytes under 1 MiB passes the look as it is;
+    with the plugin's entries it would not, and every later check would fail on it. The apply writes nothing there, says
+    why, lets nobody in, and the profile can still be read. Red on 4.2.6: written, beyond the bound."""
+    from dsp import hermes_api
+    from dsp.managed import restricted
+    from dsp.managed.apply import apply
+
+    home = root / "profiles" / "members"
+    path = home / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + "# " + "x" * (hermes_api.SMALL_FILE_LIMIT - len(text.encode()) - 12) + "\n", encoding="utf-8")
+    before = path.read_bytes()
+    assert hermes_api.home_unreadable(home) == []
+    assert "with the plugin's entries written into it" in restricted.check("members", root, prepared=True).problems[0]
+    for dry_run in (True, False):
+        report = apply(_desired(), root=root, start=_start(False), dry_run=dry_run)
+        assert report.admitted == [] and any("with the plugin's entries written into it" in p for p in report.problems), \
+            report.problems
+    assert path.read_bytes() == before and hermes_api.home_unreadable(home) == []
