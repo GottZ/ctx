@@ -26,6 +26,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -61,6 +62,10 @@ var (
 	ErrIssueScope = errors.New("store: issue scope not writable")
 	// ErrIssueBody — the body exceeds the persistence cap.
 	ErrIssueBody = errors.New("store: issue body exceeds cap")
+	// ErrIssueTitle — the title of an issue, or the author a comment's title is
+	// built with, is longer than MaxTagBytes. The unique index on the title
+	// refused it once the row was written, a server fault to the caller.
+	ErrIssueTitle = fmt.Errorf("store: title or author exceeds %d bytes", MaxTagBytes)
 	// ErrCommentParentRequired — a comment write carried no parent (a comment is
 	// a required-parent block; creating one orphaned is the §9.1a orphan case).
 	ErrCommentParentRequired = errors.New("store: comment requires a parent issue")
@@ -150,6 +155,38 @@ type IssueUpdate struct {
 	Metadata map[string]any
 	Status   *string
 }
+
+// checkCaps refuses an update whose body, title or tags are over their caps.
+func (u IssueUpdate) checkCaps() error {
+	switch {
+	case u.Content != nil && len(*u.Content) > maxIssueBodyBytes:
+		return ErrIssueBody
+	case u.Title != nil && len(*u.Title) > MaxTagBytes:
+		return ErrIssueTitle
+	case TagOverCap(u.Tags):
+		return ErrTagOverCap
+	}
+	return nil
+}
+
+// bounded is what the update writes into the tags and the metadata of its row,
+// over arguments it appends to args. The metadata is merged, without the
+// guard's keys (issue #238).
+func (u IssueUpdate) bounded(args []any) (boundedWrite, []any) {
+	var w boundedWrite
+	if u.Tags != nil {
+		args = append(args, u.Tags)
+		w.tags = fmt.Sprintf("$%d::text[]", len(args))
+	}
+	if u.Metadata != nil {
+		args = append(args, stripGuardKeys(u.Metadata))
+		w.metadata = fmt.Sprintf("context_blocks.metadata || $%d::jsonb", len(args))
+	}
+	return w, args
+}
+
+// commentAuthorDefault is the author of a comment that names none.
+const commentAuthorDefault = "anon"
 
 // CommentFields carries the fields of a comment create. There is deliberately
 // NO scope field: the comment ALWAYS inherits the parent issue's scope (§5.2).
@@ -249,6 +286,9 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
 	}
+	if len(f.Title) > MaxTagBytes {
+		return nil, ErrIssueTitle
+	}
 	if TagOverCap(f.Tags) {
 		return nil, ErrTagOverCap
 	}
@@ -270,6 +310,9 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	tags := f.Tags
 	if tags == nil {
 		tags = []string{}
+	}
+	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(tags, meta)); err != nil {
+		return nil, err
 	}
 	title := fmt.Sprintf("#L%d %s", seq, f.Title)
 	var status any
@@ -311,6 +354,9 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
 	}
+	if len(f.Author) > MaxTagBytes {
+		return nil, ErrIssueTitle
+	}
 	// Resolve the parent scope + title prefix + local_seq under FOR SHARE (the
 	// scope must not change between here and the child insert/PutBlockParent).
 	var parentScope, parentTitle string
@@ -334,7 +380,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	}
 	author := strings.TrimSpace(f.Author)
 	if author == "" {
-		author = "anon"
+		author = commentAuthorDefault
 	}
 	prefix := parentTitle
 	if m := issuePrefixRe.FindStringSubmatch(parentTitle); m != nil {
@@ -347,6 +393,9 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	meta["local_seq"] = seq
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author
+	}
+	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(nil, meta)); err != nil {
+		return nil, err
 	}
 	title := fmt.Sprintf("%s.cL%d %s", prefix, seq, author)
 
@@ -507,43 +556,14 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	if !scopeIn(scope, writableScopes) {
 		return nil, ErrIssueNotFound // uniform no-oracle: not writable = not found
 	}
-	if u.Content != nil && len(*u.Content) > maxIssueBodyBytes {
-		return nil, ErrIssueBody
-	}
-	if TagOverCap(u.Tags) {
-		return nil, ErrTagOverCap
+	if err := u.checkCaps(); err != nil {
+		return nil, err
 	}
 
-	set2 := setClauseBuilder{}
-	if u.Status != nil && *u.Status != curStatus {
-		if set == nil {
-			return nil, fmt.Errorf("store: update issue: type registry not available for transition check")
-		}
-		if err := set.ValidateTransition(typeName, curStatus, *u.Status); err != nil {
-			return nil, err // blocktype sentinel → handler 422
-		}
-		set2.bind("workflow_status = %s", *u.Status)
+	set2, err := issueUpdateSet(u, set, typeName, curStatus, curTitle)
+	if err != nil {
+		return nil, err
 	}
-	if u.Title != nil {
-		prefix := ""
-		if m := issueTitlePrefixRe.FindStringSubmatch(curTitle); m != nil {
-			prefix = m[1] + " "
-		}
-		set2.bind("title = %s", prefix+*u.Title)
-	}
-	if u.Content != nil {
-		set2.bind("content = %s", *u.Content)
-	}
-	if u.Tags != nil {
-		set2.bind("tags = %s", u.Tags)
-	}
-	if u.Metadata != nil {
-		set2.bind("metadata = metadata || %s::jsonb", stripGuardKeys(u.Metadata)) // issue #238
-	}
-	if len(set2.clauses) == 0 {
-		return nil, fmt.Errorf("store: update issue: no fields to update")
-	}
-	set2.addLiteral("updated_at = now()")
 
 	// The RETURNING redacts against writableScopes, the set the lookup above
 	// already checked — a subset of the caller's read scopes, so the
@@ -563,11 +583,16 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		movedCol = ", " + identityMovedCol
 		extra = append(extra, &moved)
 	}
-	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d RETURNING %s, %s, %s%s`,
-		strings.Join(set2.clauses, ", "), idIdx, issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, milestoneChangedCol, movedCol)
+	bounds := blockBoundsOf(ctx) // issue #569
+	query := fmt.Sprintf(`UPDATE context_blocks SET %s WHERE id = $%d%s RETURNING %s, %s, %s%s`,
+		strings.Join(set2.clauses, ", "), idIdx, bounds.fitsSQL(set2.bounded), issueScanColsRedacted(fmt.Sprintf("$%d", idIdx+1)), textChangedCol, milestoneChangedCol, movedCol)
 	set2.args = append(set2.args, id, writableScopes)
 	var textChanged, milestone bool
 	b, err := scanIssue(tx.QueryRow(ctx, query, set2.args...), append([]any{&textChanged, &milestone}, extra...)...)
+	if errors.Is(err, pgx.ErrNoRows) { // the lookup holds the row: only the bounds are left to refuse it
+		w, args := u.bounded([]any{id})
+		err = cmp.Or(bounds.refusal(ctx, tx, w, `id = $1`, args...), err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("store: update issue: %w", blockIdentityTaken(err))
 	}
@@ -588,12 +613,50 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	return b, nil
 }
 
+// issueUpdateSet is the SET list of UpdateIssueBlock: u's fields over an issue
+// or comment of typeName that stands at curStatus and carries curTitle.
+func issueUpdateSet(u IssueUpdate, set *blocktype.Set, typeName, curStatus, curTitle string) (setClauseBuilder, error) {
+	set2 := setClauseBuilder{}
+	if u.Status != nil && *u.Status != curStatus {
+		if set == nil {
+			return set2, fmt.Errorf("store: update issue: type registry not available for transition check")
+		}
+		if err := set.ValidateTransition(typeName, curStatus, *u.Status); err != nil {
+			return set2, err // blocktype sentinel → handler 422
+		}
+		set2.bind("workflow_status = %s", *u.Status)
+	}
+	if u.Title != nil {
+		prefix := ""
+		if m := issueTitlePrefixRe.FindStringSubmatch(curTitle); m != nil {
+			prefix = m[1] + " "
+		}
+		set2.bind("title = %s", prefix+*u.Title)
+	}
+	if u.Content != nil {
+		set2.bind("content = %s", *u.Content)
+	}
+	set2.bounded, set2.args = u.bounded(set2.args)
+	if u.Tags != nil {
+		set2.addLiteral("tags = " + set2.bounded.tags)
+	}
+	if u.Metadata != nil {
+		set2.addLiteral("metadata = " + set2.bounded.metadata)
+	}
+	if len(set2.clauses) == 0 {
+		return set2, fmt.Errorf("store: update issue: no fields to update")
+	}
+	set2.addLiteral("updated_at = now()")
+	return set2, nil
+}
+
 // setClauseBuilder assembles a parametrised SET list for the dynamic issue
 // update: bind(tmpl, arg) appends arg and rewrites the single %s in tmpl to the
 // next bind placeholder ($1, $2, …); addLiteral appends a no-argument clause.
 type setClauseBuilder struct {
 	clauses []string
 	args    []any
+	bounded boundedWrite // what the clauses write into the tags and the metadata
 }
 
 func (b *setClauseBuilder) bind(tmpl string, arg any) {

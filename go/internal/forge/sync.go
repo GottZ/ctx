@@ -346,7 +346,7 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	}
 	m.setRunID(project.ID, run.ID)
 
-	go m.runSync(withStaleSeen(context.WithoutCancel(ctx)), project, dryRun, run.ID)
+	go m.runSync(withStaleSeen(store.WithoutBlockBounds(context.WithoutCancel(ctx))), project, dryRun, run.ID)
 	return m.Status(project.ID), nil
 }
 
