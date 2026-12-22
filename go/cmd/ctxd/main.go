@@ -24,11 +24,13 @@ import (
 	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/handler"
+	"github.com/GottZ/ctx/internal/instances"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/provenance"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/toolboot"
+	"github.com/GottZ/ctx/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -586,6 +588,10 @@ func main() {
 	// CONTEXT_DB_* group is restart-only — the effective snapshot can never
 	// carry a different DSN than the one we boot with. That overlay also wants
 	// the env issues, and the report callback is where they pass by.
+	//
+	// The sessions get their name first: another instance's confirm or naming
+	// reads from it what this process is (issue #651, points 5 and 7).
+	instances.NameSessions(migrations.Latest(), config.CosineEnvOverrides())
 	var issues []config.Issue
 	sess, ok := toolboot.Open(ctx, func(found []config.Issue, aborting bool) {
 		issues = found
