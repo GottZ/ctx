@@ -12,7 +12,8 @@
 // per-scope local sequence stamped as a "#L<seq>" title prefix so the partial
 // unique index uq_context_category_title_scope (005) can never 23505 two issues
 // of the same human title. The local sequence lives in metadata.local_seq
-// (allocated under a per-scope pg_advisory_xact_lock) — NOT in a counter column:
+// (allocated under a per-scope pg_advisory_xact_lock, written by ctx alone:
+// issueCtxKeys) — NOT in a counter column:
 // the context_forge_repos.local_seq counter of design §3.5 belongs to the forge
 // wave I-F/M080, which does not ship here, and this wave adds no table/column.
 //
@@ -30,6 +31,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -147,7 +149,7 @@ type IssueFields struct {
 
 // IssueUpdate is the by-id PATCH shape (nil = leave unchanged). Title is the new
 // HUMAN title; the "#L<seq>" prefix is preserved. Metadata is JSONB-merged onto
-// the existing metadata (so local_seq/forge fields survive a partial update).
+// the existing metadata, without ctx's own keys (issueCtxKeys).
 type IssueUpdate struct {
 	Title    *string
 	Content  *string
@@ -171,7 +173,8 @@ func (u IssueUpdate) checkCaps() error {
 
 // bounded is what the update writes into the tags and the metadata of its row,
 // over arguments it appends to args. The metadata is merged, without the
-// guard's keys (issue #238).
+// guard's keys (issue #238) and without issueCtxKeys, so the row, an issue or
+// a comment, keeps its own.
 func (u IssueUpdate) bounded(args []any) (boundedWrite, []any) {
 	var w boundedWrite
 	if u.Tags != nil {
@@ -179,7 +182,7 @@ func (u IssueUpdate) bounded(args []any) (boundedWrite, []any) {
 		w.tags = fmt.Sprintf("$%d::text[]", len(args))
 	}
 	if u.Metadata != nil {
-		args = append(args, stripGuardKeys(u.Metadata))
+		args = append(args, stripIssueKeys(stripGuardKeys(u.Metadata)))
 		w.metadata = fmt.Sprintf("context_blocks.metadata || $%d::jsonb", len(args))
 	}
 	return w, args
@@ -194,6 +197,9 @@ type CommentFields struct {
 	Author   string
 	Content  string
 	Metadata map[string]any
+	// ForgeCommentID is the forge's id of a comment the pull brings, noted in
+	// the metadata; 0 for a local one.
+	ForgeCommentID int64
 }
 
 // scopeIn reports whether scope is in the allowed set.
@@ -206,23 +212,64 @@ func scopeIn(scope string, allowed []string) bool {
 	return false
 }
 
-// nextLocalSeq allocates the next per-scope (issues) or per-parent (comments)
-// local sequence under a pg_advisory_xact_lock, serialising concurrent creates
-// so two writers never pick the same number. The lock is transaction-scoped
-// (released at commit/rollback). It reads MAX(metadata.local_seq) over the
-// relevant rows INCLUDING archived ones — numbers are monotone, never reused.
-func nextLocalSeq(ctx context.Context, tx pgx.Tx, lockKey, whereClause string, whereArg any) (int, error) {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
-		return 0, fmt.Errorf("issue seq: advisory lock: %w", err)
+// maxLocalSeq is the highest number that counts: PostgreSQL's largest integer,
+// the type the numbers were counted in before their key was ctx's
+// (issueCtxKeys). ctx gave none above it, so one that is there, or one that is
+// no whole number from 1 up, is what a caller wrote then.
+const maxLocalSeq = math.MaxInt32
+
+// numbering is one sequence of numbers: a scope's issues or an issue's comments.
+type numbering struct {
+	lock            string // the name of its advisory lock
+	where           string // its rows, with $1 = arg
+	arg             any
+	category, scope string // of the block that takes the number
+	title           func(seq int) string
+}
+
+// nextLocalSeq allocates the next number of n and the title that carries it,
+// under a pg_advisory_xact_lock, serialising concurrent creates so two writers
+// never pick the same number. The lock is transaction-scoped (released at
+// commit/rollback). The number follows the highest metadata.local_seq over the
+// relevant rows, INCLUDING archived ones, without what ctx never gave
+// (maxLocalSeq).
+//
+// It is the first of that run whose title no active block has: any write may
+// store a block under category issue or comment, and two issues share a number
+// after one was moved here from another scope. Where the run has no room, the
+// highest number standing at the top, the next lower gap gives it.
+func nextLocalSeq(ctx context.Context, tx pgx.Tx, n numbering) (seq int, title string, err error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, n.lock); err != nil {
+		return 0, "", fmt.Errorf("issue seq: advisory lock: %w", err)
 	}
-	var seq int
-	q := fmt.Sprintf(`SELECT COALESCE(MAX((metadata->>'local_seq')::int), 0) + 1
-	     FROM context_blocks
-	     WHERE %s AND jsonb_typeof(metadata->'local_seq') = 'number'`, whereClause)
-	if err := tx.QueryRow(ctx, q, whereArg).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("issue seq: max: %w", err)
+	// The CASE keeps the cast from a value that is no number; OFFSET 0 has it
+	// evaluated once per row, not once per condition on v.
+	numbers := fmt.Sprintf(`SELECT v FROM (
+		SELECT CASE WHEN jsonb_typeof(metadata->'`+localSeqKey+`') = 'number' THEN (metadata->'`+localSeqKey+`')::numeric END AS v
+		  FROM context_blocks WHERE %s OFFSET 0) AS stored
+		 WHERE v BETWEEN 1 AND %d AND v = trunc(v)`, n.where, maxLocalSeq)
+	first, last := 0, maxLocalSeq // the numbers of the run
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(v), 0)::bigint + 1 FROM (`+numbers+`) AS given`, n.arg).Scan(&first); err != nil {
+		return 0, "", fmt.Errorf("issue seq: max: %w", err)
 	}
-	return seq, nil
+	for {
+		for seq := first; seq <= last; seq++ {
+			title := n.title(seq)
+			var taken bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks
+				WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived)`, n.category, title, n.scope).Scan(&taken); err != nil {
+				return 0, "", fmt.Errorf("issue seq: title: %w", err)
+			}
+			if !taken {
+				return seq, title, nil
+			}
+		}
+		if err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT v::bigint + 1, COALESCE(after::bigint - 1, %d)
+			  FROM (SELECT v, lead(v) OVER (ORDER BY v) AS after FROM (SELECT 0 AS v UNION ALL `+numbers+`) AS given) AS run
+			 WHERE v < $2 AND (after IS NULL OR after > v + 1) ORDER BY v DESC LIMIT 1`, maxLocalSeq), n.arg, first-1).Scan(&first, &last); err != nil {
+			return 0, "", fmt.Errorf("issue seq: no number is free: %w", err)
+		}
+	}
 }
 
 // issueCols is the shared RETURNING/SELECT projection for issue rows: the
@@ -297,16 +344,19 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if err := holdRequestKey(ctx, tx); err != nil {
 		return nil, err
 	}
-	seq, err := nextLocalSeq(ctx, tx, "ctx-issue-seq:"+f.Scope,
-		"scope = $1 AND type_name = '"+IssueTypeName+"'", f.Scope)
+	seq, title, err := nextLocalSeq(ctx, tx, numbering{
+		lock: "ctx-issue-seq:" + f.Scope, where: "scope = $1 AND type_name = '" + IssueTypeName + "'", arg: f.Scope,
+		category: IssueTypeName, scope: f.Scope,
+		title: func(seq int) string { return fmt.Sprintf("#L%d %s", seq, f.Title) },
+	})
 	if err != nil {
 		return nil, err
 	}
-	meta := stripGuardKeys(f.Metadata) // the guard's keys are not the caller's (issue #238)
+	meta := stripIssueKeys(stripGuardKeys(f.Metadata)) // not the caller's (issueCtxKeys, issue #238)
 	if meta == nil {
 		meta = map[string]any{}
 	}
-	meta["local_seq"] = seq
+	meta[localSeqKey] = seq
 	tags := f.Tags
 	if tags == nil {
 		tags = []string{}
@@ -314,7 +364,6 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(tags, meta)); err != nil {
 		return nil, err
 	}
-	title := fmt.Sprintf("#L%d %s", seq, f.Title)
 	var status any
 	if f.Status != "" {
 		status = f.Status
@@ -373,11 +422,6 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 		return nil, ErrLinkScopeViolation
 	}
 
-	seq, err := nextLocalSeq(ctx, tx, "ctx-comment-seq:"+parentID,
-		"parent_id = $1::uuid AND type_name = '"+CommentTypeName+"'", parentID)
-	if err != nil {
-		return nil, err
-	}
 	author := strings.TrimSpace(f.Author)
 	if author == "" {
 		author = commentAuthorDefault
@@ -386,18 +430,28 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if m := issuePrefixRe.FindStringSubmatch(parentTitle); m != nil {
 		prefix = m[1]
 	}
-	meta := stripGuardKeys(f.Metadata) // the guard's keys are not the caller's (issue #238)
+	seq, title, err := nextLocalSeq(ctx, tx, numbering{
+		lock: "ctx-comment-seq:" + parentID, where: "parent_id = $1::uuid AND type_name = '" + CommentTypeName + "'", arg: parentID,
+		category: CommentTypeName, scope: parentScope,
+		title: func(seq int) string { return fmt.Sprintf("%s.cL%d %s", prefix, seq, author) },
+	})
+	if err != nil {
+		return nil, err
+	}
+	meta := stripIssueKeys(stripGuardKeys(f.Metadata)) // not the caller's (issueCtxKeys, issue #238)
 	if meta == nil {
 		meta = map[string]any{}
 	}
-	meta["local_seq"] = seq
+	meta[localSeqKey] = seq
+	if f.ForgeCommentID != 0 {
+		meta[forgeCommentIDKey] = f.ForgeCommentID
+	}
 	if _, ok := meta["author"]; !ok {
 		meta["author"] = author
 	}
 	if err := blockBoundsOf(ctx).check(blockSizes{}, sizesOf(nil, meta)); err != nil {
 		return nil, err
 	}
-	title := fmt.Sprintf("%s.cL%d %s", prefix, seq, author)
 
 	// Insert the comment in the PARENT's scope (never the request scope), then
 	// set parent_id via PutBlockParent (re-validates the invariant, §5.2).
@@ -511,7 +565,7 @@ func ListIssues(ctx context.Context, pool *pgxpool.Pool, q IssueListQuery) ([]Wo
 // the state set is type config) so an invalid transition yields a blocktype
 // error the handler maps to 422. The block must be writable (scope ∈
 // writableScopes) — a foreign/absent id ⇒ ErrIssueNotFound (no oracle). Title
-// keeps its "#L<seq>" prefix; metadata is JSONB-merged (local_seq survives);
+// keeps its "#L<seq>" prefix; metadata is JSONB-merged (issueCtxKeys survive);
 // a title or content that now differs from the stored one invalidates the
 // vector (InvalidateEmbeddingTx: it stays searchable, marked stale, until the
 // scheduler re-embeds the block) — one sent unchanged does not (issue #236).
