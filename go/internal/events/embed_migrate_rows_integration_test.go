@@ -455,7 +455,7 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		defer resetMigrationFixture(t, pool)
 		id := start(1)
 		aborted := make(chan error, 1)
-		look := &afterQuery{match: "FOR SHARE", after: func() {
+		look := &afterQuery{match: "SELECT true FROM context_embed_migrations", after: func() {
 			go func() {
 				aborted <- embedmigration.Transition(ctx, pool, id, embedmigration.StatusRunning, embedmigration.StatusAborted, embedmigration.WithAbortReason("test"))
 			}()
@@ -476,8 +476,13 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 			t.Error("the abort neither waited nor went through")
 		}}
 		cycle(schedOn(traced(t, look)), router(embedNextPoolRow("embed-a", newSpaceServer(t, 1).url, 100)), 1)
-		if err := <-aborted; err != nil {
-			t.Fatalf("abort: %v", err)
+		select {
+		case err := <-aborted:
+			if err != nil {
+				t.Fatalf("abort: %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("the abort did not end after the round's commit, or the round never looked")
 		}
 		if n, err := embedmigration.Purge(ctx, pool, 0); err != nil || n != 1 {
 			t.Errorf("purge after the abort cleared %d (%v), want the round's vector", n, err)
