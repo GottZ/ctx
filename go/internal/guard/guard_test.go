@@ -136,6 +136,19 @@ func expectIndexPlanOff(mock pgxmock.PgxPoolIface) {
 		WillReturnResult(pgxmock.NewResult("SET", 0))
 }
 
+// expectSecondSource matches the second candidate source behind a check
+// through the index (issue #783), which names no other block here: its
+// settings, its statement with the budget and a tenth of it, their end.
+func expectSecondSource(mock pgxmock.PgxPoolIface, id string, budget int) {
+	mock.ExpectExec(`^` + regexp.QuoteMeta(secondSourceOn(budget)) + `$`).
+		WillReturnResult(pgxmock.NewResult("SET", 0))
+	mock.ExpectQuery(`^`+regexp.QuoteMeta(regexp.MustCompile(`\s+`).ReplaceAllString(secondSourceSQL, " "))+`$`).
+		WithArgs(id, pgxmock.AnyArg(), pgxmock.AnyArg(), budget, max(1, budget/guardKeysMax)).
+		WillReturnRows(mock.NewRows([]string{"id"}))
+	mock.ExpectExec(`^` + regexp.QuoteMeta(secondSourceOff) + `$`).
+		WillReturnResult(pgxmock.NewResult("SET", 0))
+}
+
 // expectGuardCheckFail makes ctx_guard_check return an error for the given id.
 func expectGuardCheckFail(mock pgxmock.PgxPoolIface, id string, sqlErr error) {
 	expectIndexPlanOn(mock)
@@ -198,11 +211,20 @@ func expectRollback(mock pgxmock.PgxPoolIface, id string) {
 }
 
 // expectFullBlockSuccess sets up the call sequence for one successfully
-// processed block (savepoint → checkBlock → applyDecision → auditFetch →
-// auditInsert → release).
+// processed block (savepoint → checkBlock → second source → applyDecision →
+// auditFetch → auditInsert → release).
 func expectFullBlockSuccess(mock pgxmock.PgxPoolIface, id string) {
+	expectBlockSuccess(mock, id, testSearch.ExactMaxCandidates)
+}
+
+// expectBlockSuccess is expectFullBlockSuccess with the second source's
+// budget; 0 has no second source.
+func expectBlockSuccess(mock pgxmock.PgxPoolIface, id string, budget int) {
 	expectSavepoint(mock, id)
 	expectGuardCheck(mock, id)
+	if budget > 0 {
+		expectSecondSource(mock, id, budget)
+	}
 	expectApplyDecisionClean(mock)
 	expectAuditFetch(mock, id)
 	expectAuditInsert(mock)
@@ -339,6 +361,7 @@ func TestRunGuardBatch_ApplyDecisionFails_RollsBack(t *testing.T) {
 	// Block A: savepoint OK, check OK, applyDecision fails → rollback.
 	expectSavepoint(mock, blockA)
 	expectGuardCheck(mock, blockA)
+	expectSecondSource(mock, blockA, testSearch.ExactMaxCandidates)
 	mock.ExpectExec(`UPDATE context_blocks SET\s+guard_status`).
 		WithArgs(anyArgs(7)...).
 		WillReturnError(errors.New("constraint violation"))
@@ -376,6 +399,7 @@ func TestRunGuardBatch_AuditLogFails_RollsBack(t *testing.T) {
 	// Block A: everything up to audit-insert succeeds, then INSERT fails.
 	expectSavepoint(mock, blockA)
 	expectGuardCheck(mock, blockA)
+	expectSecondSource(mock, blockA, testSearch.ExactMaxCandidates)
 	expectApplyDecisionClean(mock)
 	expectAuditFetch(mock, blockA)
 	mock.ExpectExec(`INSERT INTO context_write_log`).

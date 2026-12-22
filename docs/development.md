@@ -173,8 +173,8 @@ bash .github/scripts/production-image.sh packages rest
 
 A dispatch runs it on any branch (`publish_images=false` keeps the image job
 off; a branch never publishes anyway, only the current tip of root does). It
-runs the whole nightly set next to the per-PR jobs — this job, the web live
-tier, the LHCI and trend jobs, the SDK smoke:
+runs the whole nightly set next to the per-PR jobs — this job, the miss rate
+below, the web live tier, the LHCI and trend jobs, the SDK smoke:
 
 ```bash
 gh workflow run ci.yml --ref <branch> -f publish_images=false
@@ -184,6 +184,36 @@ The job is expected green. A test that is red there and green in the per-PR
 jobs is a finding about one of the differences below: run it on each image with
 the other image's setting (further down) to tell an image artefact from a
 result of the planner input.
+
+**The miss rate of the guard's vector search, every night.** What a search
+through the HNSW index finds is a rate, not a test result: the graph is random
+and cannot be seeded, and now and then one holds the duplicate out of reach of
+every search window (issue #783). The per-PR gate `TestIJRecallFilteredANN`
+therefore asserts only what does not depend on the graph (the plans, what the
+search misses without the iterative scan, that `ctx_guard_check` turns it on),
+and CI's job `guard-index-miss-rate` (schedule and `workflow_dispatch` only)
+runs `TestGuardIndexMissRate`: it grows 240 fresh graphs, each about a tenth
+the size of the gate's fixture, asks each for the duplicate through the guard's
+own index route, at the guard's window and at pgvector's default of 40, and
+fails when more graphs miss it than the baseline in the test explains (Fisher's
+exact test, one-sided, p < 0.001). With the baseline of 2 in 913 the alarm
+rings from 7 misses on: a rate of 4 % turns more than four nights in five red,
+the baseline's own rate practically none, and a rate at the upper end of its
+interval (0.8 %) about one night in 300. It also
+asserts, on every graph, that the guard's second candidate source finds the
+duplicate. The rate goes to the log and the job summary; a red job opens the
+issue below. The rate belongs to the fixture's geometry (exact ties, an island
+of identical rows), not to a store, so a red night asks what changed in the
+search: pgvector, the index's `m` and `ef_construction`, the iterative scan
+(at window 40 the duplicate lies behind a crowd of 300 nearer rows). That the
+batch sets its own window is a per-PR test
+(`TestGuardBatchEfSearchIsTransactionLocal`). A change that is meant to move
+the rate measures the baseline again (`missRateBaseline`, with at least the
+graphs it names now):
+
+```bash
+cd go && CTX_GUARD_MISS_RATE_GRAPHS=40 CTX_GUARD_MISS_RATE_WORKERS=4 go test -tags=integration -count=1 -v -timeout 60m -run '^TestGuardIndexMissRate$' ./internal/guard/
+```
 
 **A red nightly opens an issue.** The last job of `ci.yml`, `nightly-report`,
 waits for every job of a scheduled run and runs
