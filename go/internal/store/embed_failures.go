@@ -130,12 +130,14 @@ func NormalizeEmbedError(class EmbedFailureClass, raw string) string {
 //     another one's gateway would otherwise retry such a block on the wire
 //     curve forever.
 //
-// The exact JSON envelope is not load-bearing, only the presence of a token.
+// The exact JSON envelope is not load-bearing, only the presence of a token
+// in what the server wrote itself (httpx.StatusError.ErrorText): a validation
+// error that echoes the block's text is no refusal of its length (#732).
 var oversizeBodyMarkers = []string{"exceed_context_size", "context_length_exceeded"}
 
 // ClassifyEmbedError inspects an embed-wire error and returns the memo class
 // plus a normalized (ready-to-store) last_error. An *httpx.StatusError with
-// HTTP 400 whose body names one of oversizeBodyMarkers classifies as
+// HTTP 400 whose error text names one of oversizeBodyMarkers classifies as
 // EmbedFailureOversize (the Netz-Klassifikation behind the pre-wire token
 // estimate, design/04 §4.4); every other wire error — including other
 // 4xx/5xx — classifies as EmbedFailureWire. The 400-AND-substring rule is
@@ -144,7 +146,8 @@ var oversizeBodyMarkers = []string{"exceed_context_size", "context_length_exceed
 // must keep the retryable wire class, never the permanent infinity park.
 func ClassifyEmbedError(err error) (EmbedFailureClass, string) {
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {
-		if se.Code == http.StatusBadRequest && slices.ContainsFunc(oversizeBodyMarkers, func(m string) bool { return strings.Contains(se.Body, m) }) {
+		text := se.ErrorText()
+		if se.Code == http.StatusBadRequest && slices.ContainsFunc(oversizeBodyMarkers, func(m string) bool { return strings.Contains(text, m) }) {
 			msg := fmt.Sprintf("HTTP %d: %s", se.Code, se.Body)
 			return EmbedFailureOversize, NormalizeEmbedError(EmbedFailureOversize, msg)
 		}

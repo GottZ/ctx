@@ -487,13 +487,15 @@ def _fl_row(**kv):
     over it."""
     row = {"target": "http://spark:30000", "probe": "q4_batch", "backends": ["spark-chat"], "running": 0, "active": 0,
            "held": 0, "held_weight": 0, "delta": 0, "suspected": False, "since": None, "suspected_hourly": False,
-           "hourly": None, "probe_error": None, "probed_at": "2026-12-19T10:00:00Z"}
+           "hourly": None, "hourly_current": False, "probe_error": None, "probed_at": "2026-12-19T10:00:00Z"}
     row.update(kv)
     return row
 
 
 _PARTITION_OK = [{"name": "spark-chat", "limits": {"internal_reserved_slots": 4, "abort_settle_ms": {"stream": 500}}}]
 _UNMEASURED = {"running": None, "active": None, "held": None, "held_weight": None, "delta": None}
+_PASS_THROUGH = {"held": None, "held_weight": None, "delta": None,
+                 "hourly": {"hour": "2026-12-19T08:00:00Z", "engine_requests": 40, "ctx_requests": 40}}
 
 
 @pytest.mark.parametrize("fake,foreign,backends,want_rc,needle", [
@@ -509,15 +511,19 @@ _UNMEASURED = {"running": None, "active": None, "held": None, "held_weight": Non
     ("on", [_fl_row(probe_error="unreachable", **_UNMEASURED)], _PARTITION_OK, 1, "probe_error unreachable"),
     ("on", [_fl_row(probed_at=None, **_UNMEASURED)], _PARTITION_OK, 1, "no probe round has landed"),
     ("on", [_fl_row(held=None, held_weight=None, delta=None)], _PARTITION_OK, 1, "no hour is evaluated"),
-    ("on", [_fl_row(held=None, held_weight=None, delta=None,
-                    hourly={"hour": "2026-12-19T09:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 0, "PASS"),
-    ("on", [_fl_row(held=None, held_weight=None, delta=None, probed_at="2026-12-19T10:00:04.123456789Z",
-                    hourly={"hour": "2026-12-19T08:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 0, "PASS"),
-    # A failing rollup read leaves the last evaluated hour in place: one
-    # older than the hour before the last round's is no current verdict.
-    ("on", [_fl_row(held=None, held_weight=None, delta=None,
-                    hourly={"hour": "2026-12-19T07:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 1,
-     "the last evaluated hour, 2026-12-19T07:00:00Z, is older"),
+    # A pass-through target has the hourly verdict only, and it counts while
+    # the server says its hour is the newest one that could have a verdict:
+    # 08:00 is that at 10:00:04, before the read of 09:00 is due, and not
+    # half an hour later, when that read fails or 09:00 could not be compared
+    # (points 2 and 3 of the review of #742: no hour is computed here, so
+    # neither the grace nor ctxd's time zone is guessed). A server that does
+    # not say it gave no verdict either.
+    ("on", [_fl_row(probed_at="2026-12-19T10:00:04.123456789Z", hourly_current=True, **_PASS_THROUGH)], _PARTITION_OK, 0, "PASS"),
+    ("on", [_fl_row(probed_at="2026-12-19T10:30:00Z", hourly_current=False, **_PASS_THROUGH)], _PARTITION_OK, 1,
+     "the last evaluated hour, 2026-12-19T08:00:00Z, is not the newest one"),
+    ("on", [_fl_row(probed_at="2026-12-19T15:45:04+05:45", hourly_current=True, **_PASS_THROUGH)], _PARTITION_OK, 0, "PASS"),
+    ("on", [{k: v for k, v in _fl_row(**_PASS_THROUGH).items() if k != "hourly_current"}], _PARTITION_OK, 1,
+     "the last evaluated hour, 2026-12-19T08:00:00Z, is not the newest one"),
     ("on", [_fl_row(), _fl_row(target="http://spark2:30000", probe_error="timeout", **_UNMEASURED)], _PARTITION_OK, 1,
      "not measured on http://spark2:30000 (probe_error timeout;"),
     # A suspicion outranks a missing measurement: it is the finding.

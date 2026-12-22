@@ -461,28 +461,27 @@ def _unmeasured(row) -> str | None:
     it carries one (internal/handler/foreign_load.go foreignLoadRow), with
     what to do. The round check (a) has a verdict when the last round read
     the engine and the held count (delta set); the hourly check (b) when an
-    hour was evaluated (hourly set) and that hour is current: the hour before
-    the last round's, or the one before that within the grace after a
-    boundary. A failing rollup read leaves an old hour in place, so an older
-    one is no verdict. A probe error says the last round read nothing,
-    whatever an older hour said."""
+    hour was evaluated (hourly set) and the server says that hour is the
+    newest one that could have a verdict (hourly_current): an hour whose read
+    fails, or that could not be compared, leaves the older one in place. A
+    probe error says the last round read nothing, whatever an older hour
+    said."""
     if not isinstance(row, dict):
         return "not an object"
     if row.get("probe_error"):
         return f"probe_error {row['probe_error']}; fix the probe or unmark the row (metadata.foreign_load_probe)"
-    probed = _time(row.get("probed_at"))
-    if probed is None:
+    if _time(row.get("probed_at")) is None:
         return "no probe round has landed yet; run the preflight again after the next round"
     if row.get("delta") is not None:
         return None
     hourly = row.get("hourly")
-    hour = _time(hourly.get("hour")) if isinstance(hourly, dict) else None
-    if hour is None:
+    if not isinstance(hourly, dict) or _time(hourly.get("hour")) is None:
         return ("held is not known (a pass-through target) and no hour is evaluated yet; the first hour is "
                 "evaluated after the second hour boundary the probe sees")
-    if hour < probed.replace(minute=0, second=0, microsecond=0) - datetime.timedelta(hours=2):
+    if row.get("hourly_current") is not True:
         return (f"held is not known (a pass-through target) and the last evaluated hour, {hourly.get('hour')}, "
-                "is older than the hour before the last round; the hourly rollup read may be failing (ctxd log)")
+                "is not the newest one that could have a verdict (hourly_current): the read of ctx's calls may be "
+                "failing (ctxd log), or the hour after it could not be compared")
     return None
 
 

@@ -32,6 +32,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -464,9 +465,12 @@ func (h *ManageHandler) probeCandidate(ctx context.Context, req manageRequest, s
 		if prev := h.poolBackendByID(req.ID); prev != nil {
 			draft := *spec
 			draft.Scope = &prev.Scope
-			if draft.Metadata == nil {
-				// A draft without metadata leaves the row's in place, as the
-				// update does: the row's model-list rule holds (#732).
+			var keys map[string]json.RawMessage
+			_ = json.Unmarshal(req.Data, &keys)
+			if _, sent := keys["metadata"]; !sent {
+				// A draft without the key leaves the row's metadata in place,
+				// as the update does (applySpec): the row's model-list rule
+				// holds. With null it clears it there and here (#732).
 				draft.Metadata = prev.Metadata
 			}
 			spec = &draft
