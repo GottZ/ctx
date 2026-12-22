@@ -84,6 +84,8 @@ type IssuePage struct {
 	// pull requests dropped from Issues included: the since cursor follows
 	// the listing, not only what is applied (#474).
 	Listed time.Time
+	// Unread are the entries the client could not read; the others are here.
+	Unread []refusedEntity
 }
 
 // CommentRemote is the forge projection of one issue comment (pre-apply).
@@ -99,6 +101,7 @@ type CommentPage struct {
 	Comments []CommentRemote
 	ETag     string
 	NextURL  string
+	Unread   []refusedEntity // as IssuePage.Unread
 }
 
 // IssueCreate is the payload of a push-create (§4.5.2 creation case). Title is
