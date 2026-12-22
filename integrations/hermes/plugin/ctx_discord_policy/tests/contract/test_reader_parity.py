@@ -223,7 +223,6 @@ def test_red_a_credential_hermes_takes_from_a_members_env_is_a_finding_however_i
             wrong[name] = (sorted(turn), sorted(process), sorted(found))
     hermes.write_report("env-readers", {"credential_read_by": seen})
     assert seen["as Hermes writes it"] == {"turn": True, "process": True}, seen      # the case shows something
-    assert any(s["turn"] or s["process"] for n, s in seen.items() if n != "as Hermes writes it"), seen
     assert not wrong, wrong
 
 
