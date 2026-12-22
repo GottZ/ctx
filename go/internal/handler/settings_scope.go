@@ -293,8 +293,9 @@ func setsValue(row, effective any) bool {
 // the answer shows, which the text names. The stricter rows are named with
 // their value, and how to remove one. A write at _global is a default, or a
 // lower bound, the tenants' rows go before: it is warned about only with a
-// stricter row to name, and so is a value the _global one holds
-// (heldByGlobalFloor).
+// stricter row to name. On every key but the write budget the _global value
+// bounds the tenant's, so a row is named only where it is above that:
+// removing another one changes nothing, and heldByGlobalFloor names the bound.
 func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv settingsLevel, v settings.TenantView) []string {
 	ar := AuthResultFromContext(r.Context())
 	if !settings.TenantWide(key) || ar == nil {
@@ -306,8 +307,9 @@ func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv 
 	}
 	lift := fmt.Sprintf("(the tenant's owner or a server admin removes such a row with DELETE /api/settings/%s?scope=<its scope>)", key)
 	effective, _ := config.RenderValue(v.Config, key)
+	global, _ := config.RenderValue(h.cfg.Snapshot(), key) //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value, the bound of every tenant's, never in place of the caller's.
 	if floor, ok := parsed.(config.ScopeFloor); ok {
-		held := heldScopes(floor, effective.(config.ScopeFloor), v.Rows)
+		held := heldScopes(floor, global.(config.ScopeFloor), effective.(config.ScopeFloor), v.Rows)
 		if len(held) == 0 {
 			return nil
 		}
@@ -323,7 +325,7 @@ func (h *SettingsHandler) heldByTenantRows(r *http.Request, key, raw string, lv 
 	}
 	var stricter []string
 	for _, row := range v.Rows {
-		if stricterValue(row.Value, written) {
+		if stricterValue(row.Value, written) && (key == settings.WriteBudgetKey || stricterValue(row.Value, global)) {
 			stricter = append(stricter, fmt.Sprintf("%s = %v", row.Scope, row.Value))
 		}
 	}
@@ -359,14 +361,14 @@ func stricterValue(a, b any) bool {
 }
 
 // heldScopes lists the scopes whose level in effect is above the one written
-// and is the one a row of the tenant sets, with the scopes of these rows: not
-// the written row, which holds the lower level. A scope the written floor
-// leaves out is written as no floor.
-func heldScopes(written, effective config.ScopeFloor, rows []settings.TenantRow) []string {
+// and above the _global one, and is the one a row of the tenant sets, with the
+// scopes of these rows: not the written row, which holds the lower level. A
+// scope the written floor leaves out is written as no floor.
+func heldScopes(written, global, effective config.ScopeFloor, rows []settings.TenantRow) []string {
 	var held []string
 	for _, scope := range slices.Sorted(maps.Keys(effective)) {
 		level := effective[scope]
-		if level.Rank() <= written.Apply(backends.SensPublic, scope).Rank() {
+		if level.Rank() <= global.Apply(written.Apply(backends.SensPublic, scope), scope).Rank() {
 			continue
 		}
 		var by []string

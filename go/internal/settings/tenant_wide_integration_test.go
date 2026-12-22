@@ -68,9 +68,4 @@ func TestReadTenantViewFollowsTheFold(t *testing.T) {
 	if v, err := view(twGenerations{base: base}); !errors.Is(err, ErrOwnerConfigFallback) {
 		t.Errorf("a generation that did not build: %+v %v, want ErrOwnerConfigFallback", v, err)
 	}
-
-	t.Setenv(EnvDisable, "1") // the override layer off: no row is read
-	if v, err := ReadTenantView(ctx, nil, stopped, base, AuditMinKey, made.ID, home); err != nil || v.Config != base || v.Rows != nil || v.Unread != nil {
-		t.Errorf("with %s: %+v %v, want base's value", EnvDisable, v, err)
-	}
 }

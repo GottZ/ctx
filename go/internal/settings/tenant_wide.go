@@ -77,14 +77,12 @@ type TenantView struct {
 //
 // The value is the one the readers of the key apply: the folds of the two
 // floors, over every scope of the tenant, and the statement of the call
-// archive's writer. An error (a failed statement, a row's generation that did
-// not build) leaves no value to show. With the override layer switched off
-// (EnvDisable) nothing is read.
+// archive's writer. An error (a failed statement, a generation the folds could
+// not read) leaves no value to show. The rows count with the override layer
+// switched off (EnvDisable) as well: it takes the _global rows out of the
+// base, and neither the folds nor the archive's writer ask it about a tenant's.
 func ReadTenantView(ctx context.Context, pool *pgxpool.Pool, gens Generations, c *config.Config, key, tenantID, scope string) (TenantView, error) {
 	v := TenantView{Config: c}
-	if Disabled() {
-		return v, nil
-	}
 	rows, err := store.TenantSettingRows(ctx, pool, key, tenantID, scope)
 	if err != nil {
 		return v, err
@@ -157,11 +155,13 @@ func optOutView(v TenantView, rows []store.SettingOverride) TenantView {
 		tenant = tenant || on
 		v.Rows = append(v.Rows, TenantRow{Scope: row.Scope, Value: on})
 	}
+	source := v.Config.Source(OptOutKey)
 	switch {
 	case tenant:
-		v.Config = v.Config.WithValue(OptOutKey, true, config.SourceTenant)
+		source = config.SourceTenant
 	case global:
-		v.Config = v.Config.WithValue(OptOutKey, true, config.SourceSettings)
+		source = config.SourceSettings
 	}
+	v.Config = v.Config.WithValue(OptOutKey, tenant || global, source)
 	return v
 }

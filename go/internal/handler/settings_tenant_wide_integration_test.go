@@ -6,8 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -64,18 +68,35 @@ func twCases(t *testing.T, base *tenantAPI, tn ssTenant) []twCase {
 	}, {
 		name: "archive_opt_out", key: settings.OptOutKey,
 		strict: true, lax: false, strictV: `true`, lxV: `false`, none: `false`,
-		// The statement of the archive's writer (callarchive/record, optedOutSQL).
 		holds: func() string {
 			var out bool
-			if err := base.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_settings s
-				WHERE s.key = 'archive.opt_out' AND s.value = 'true'::jsonb
-				  AND (s.scope = '_global' OR s.scope IN (SELECT ts.scope FROM context_tenant_scopes ts WHERE ts.tenant_id = ANY($1::uuid[]))))`,
-				[]string{tn.id}).Scan(&out); err != nil {
+			if err := base.pool.QueryRow(ctx, twOptedOutSQL(t), []string{tn.id}).Scan(&out); err != nil {
 				t.Fatal(err)
 			}
 			return fmt.Sprint(out)
 		},
 	}}
+}
+
+// twOptedOutSQL is the statement the call archive's writer asks whether a
+// tenant opted out, taken from its source.
+func twOptedOutSQL(t *testing.T) string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "../callarchive/record/writer.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt := ""
+	ast.Inspect(file, func(n ast.Node) bool {
+		if v, ok := n.(*ast.ValueSpec); ok && v.Names[0].Name == "optedOutSQL" {
+			stmt, _ = strconv.Unquote(v.Values[0].(*ast.BasicLit).Value)
+		}
+		return stmt == ""
+	})
+	if stmt == "" {
+		t.Fatal("callarchive/record has no optedOutSQL")
+	}
+	return stmt
 }
 
 // twAnswer is what the tests read of a settings answer: GET's setting, or the
@@ -182,10 +203,18 @@ func TestTenantWideRowOfAKeyHomedInAnotherTenantsScope(t *testing.T) {
 			if now := c.holds(); now != c.strictV {
 				t.Errorf("after the refused deletes %s holds, want %s", now, c.strictV)
 			}
-			// It reads its level as before, and no other row of that tenant.
+			// It reads its level as before: no other row of that tenant, and not
+			// what one of them raises the value to.
+			a.setting(homed, http.MethodDelete, c.key, "", nil)
+			a.setting(homed, http.MethodPut, c.key, "", c.lax)
 			a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
-			if got := a.setting(keys["owner"], http.MethodGet, c.key, "", nil); strings.Contains(string(got.Setting.TenantRows), tn.side) {
-				t.Errorf("a key of another tenant reads the rows %s", got.Setting.TenantRows)
+			for _, got := range []twView{a.setting(keys["owner"], http.MethodGet, c.key, "", nil).Setting, a.listed(keys["owner"], c.key)} {
+				if string(got.Value) != c.lxV || string(got.TenantRows) != fmt.Sprintf(`[{"scope":"%s","value":%s,"in_effect":true}]`, home, c.lxV) {
+					t.Errorf("a key of another tenant reads %s and the rows %s, want its level's %s alone", got.Value, got.TenantRows, c.lxV)
+				}
+			}
+			if got := a.setting(homed, http.MethodGet, c.key, "", nil).Setting; string(got.Value) != c.strictV {
+				t.Errorf("an admin of the tenant with the same home scope reads %s, want the %s in effect", got.Value, c.strictV)
 			}
 		})
 	}
@@ -313,6 +342,10 @@ func TestTenantWideRowThatCannotBeRead(t *testing.T) {
 				!strings.Contains(put.Warnings[0], "the row at "+tn.side+" does not take effect") || !strings.Contains(put.Warnings[0], "nothing is sent on it") {
 				t.Errorf("the owner's PUT beside it warns %q", put.Warnings)
 			}
+			// Its own admin overwrites it: that write mends the row.
+			if put := a.setting(tn.admin, http.MethodPut, c.key, "", c.strict); len(put.Warnings) != 0 || string(put.Value) != c.strictV {
+				t.Errorf("the admin's PUT over its unreadable row answers %s and warns %q", put.Value, put.Warnings)
+			}
 			a.setting(tn.owner, http.MethodDelete, c.key, "?scope="+tn.side, nil)
 			if v := a.setting(tn.owner, http.MethodGet, c.key, "", nil).Setting; v.Refused != nil || string(v.Value) != c.lxV {
 				t.Errorf("after the DELETE: %s, refused %+v; want %s", v.Value, v.Refused, c.lxV)
@@ -398,18 +431,68 @@ func TestTenantWideFloorOfTheOperator(t *testing.T) {
 	if v, _ := scopeRowValue(t, base.pool, settings.ScopeFloorKey, store.GlobalScope); !strings.Contains(v, "internal") {
 		t.Errorf("the _global row is %s", v)
 	}
+
+	// Where _global holds the level as well, removing the row changes nothing:
+	// no row is named, and none is marked as the one in effect.
+	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "credentials", "ssb-none": "credentials"}))
+	if w := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", "{}").Warnings; len(w) != 1 || strings.Contains(w[0], tn.home) || strings.Contains(w[0], "ssb-none") || !strings.Contains(w[0], tn.side+" stays internal") {
+		t.Errorf("an empty floor beside the level both hold warns %q, want the one scope the row alone holds", w)
+	}
+	a.setting(ssOperatorKey, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	a.setting(tn.admin, http.MethodPut, settings.AuditMinKey, "", "credentials")
+	got := a.setting(tn.owner, http.MethodGet, settings.AuditMinKey, "", nil).Setting
+	if string(got.Value) != `"credentials"` || got.Source != "db" || string(got.TenantRows) != `[{"scope":"`+tn.side+`","value":"credentials","in_effect":false}]` {
+		t.Errorf("the level both hold: %s from %s, rows %s; want it from db and the row not in effect", got.Value, got.Source, got.TenantRows)
+	}
+	code, body := a.do(tn.owner, http.MethodPut, "/api/settings/"+settings.AuditMinKey, map[string]any{"value": "internal", "confirm_sensitivity_downgrade": true})
+	if code != http.StatusOK || !strings.Contains(body, "stays credentials") || strings.Contains(body, tn.side) {
+		t.Errorf("a value below the level both hold: %d %s; want _global named and no row", code, body)
+	}
+}
+
+// TestTenantWideWithTheOverrideLayerOff: CTX_SETTINGS_DISABLE takes the
+// _global rows out of the configuration and leaves the tenants' rows, which
+// the folds and the archive's writer go on counting; so does the view.
+func TestTenantWideWithTheOverrideLayerOff(t *testing.T) {
+	a, base := newSSAPI(t)
+	tn := a.tenant("ssa")
+	cases := twCases(t, base, tn)
+	for _, c := range cases {
+		a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
+	}
+	t.Setenv(settings.EnvDisable, "1")
+	for _, c := range cases {
+		got := a.setting(tn.owner, http.MethodGet, c.key, "", nil).Setting
+		if holds := c.holds(); string(got.Value) != holds || holds != c.strictV || got.TenantRows == nil {
+			t.Errorf("%s: the view shows %s and the rows %s, %s holds", c.name, got.Value, got.TenantRows, holds)
+		}
+	}
 }
 
 // TestTenantWideOptOutOfTheOperator: archive.opt_out at _global stops the call
 // archive for every tenant, a tenant's own false included, and the view says
 // so.
 func TestTenantWideOptOutOfTheOperator(t *testing.T) {
-	a, _ := newSSAPI(t)
+	a, base := newSSAPI(t)
 	tn := a.tenant("ssa")
 	a.setting(tn.owner, http.MethodPut, settings.OptOutKey, "", false)
 	a.setting(ssOperatorKey, http.MethodPut, settings.OptOutKey, "", true)
 	got := a.setting(tn.owner, http.MethodGet, settings.OptOutKey, "", nil).Setting
 	if string(got.Value) != "true" || got.Source != "db" || string(got.TenantRows) != `[{"scope":"`+tn.home+`","value":false,"in_effect":false}]` {
 		t.Errorf("the owner sees %s from %s, rows %s; want the server-admin's true", got.Value, got.Source, got.TenantRows)
+	}
+
+	// The writer takes the JSON true alone; the string is none (only an edit
+	// in SQL writes one).
+	a.setting(ssOperatorKey, http.MethodPut, settings.OptOutKey, "", false)
+	if _, err := base.pool.Exec(context.Background(), `UPDATE context_settings SET value = '"true"' WHERE key = $1 AND scope = $2`, settings.OptOutKey, tn.home); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Reload(context.Background(), base.pool, base.cfg); err != nil {
+		t.Fatal(err)
+	}
+	holds := twCases(t, base, tn)[2].holds()
+	if got := a.setting(tn.owner, http.MethodGet, settings.OptOutKey, "", nil).Setting; string(got.Value) != holds || holds != "false" {
+		t.Errorf("beside a row with the string: the owner sees %s, %s holds", got.Value, holds)
 	}
 }

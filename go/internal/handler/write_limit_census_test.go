@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -70,28 +71,39 @@ func TestWriteLimitHasOneReader(t *testing.T) {
 }
 
 // TestTenantWideKeysAreTheOnesReadPerTenant: a setting of which a row at one
-// scope counts for the whole tenant is on settings.TenantWideKeys, or the
-// settings API lets a key of another tenant write it and does not show the
-// owner its rows. Such a reader finds the rows of a tenant's scopes in one of
-// two ways, and both are counted here: a statement that names
-// context_settings and context_tenant_scopes, and a call of a store function
-// around one. A new one needs its key on that list and a line here.
+// scope counts for the whole tenant has to be on settings.TenantWideKeys, or
+// the settings API lets a key of another tenant write it and does not show the
+// owner its rows. The test does not know which key a reader counts; it finds
+// every place that reads the settings rows of several scopes, so a new one
+// turns it red and asks the question: a statement that names context_settings
+// and context_tenant_scopes, and a call of a store function that takes scopes,
+// with the key it is called with where it takes one.
 func TestTenantWideKeysAreTheOnesReadPerTenant(t *testing.T) {
 	want := map[string][]string{
-		"callarchive/record/writer.go": {"SQL"},                                                           // optedOutSQL
-		"settings/write_budget.go":     {"TenantSettingRows"},                                             // ReadWriteBudget
-		"settings/tenant_floor.go":     {"ConfigScopeOwnedScopes", "ScopeOwnerConfigs", "TenantScopesOf"}, // OwnerFloor, OwnerFloorEveryScope, OwnerAuditMin
-		"settings/tenant_wide.go":      {"TenantSettingRows"},                                             // ReadTenantView, the settings API's view of the keys
-		"store/scope_owner.go":         {"SQL"},                                                           // the statements of the store functions
+		// The readers of the keys on the list.
+		"callarchive/record/writer.go": {"SQL"}, // optedOutSQL: OptOutKey
+		"settings/write_budget.go":     {"TenantSettingRows(WriteBudgetKey)"},
+		"settings/tenant_floor.go": {"ConfigScopeOwnedScopes", "ScopeOwnerConfigs(AuditMinKey)", "ScopeOwnerConfigs(ScopeFloorKey)",
+			"SettingRowsForKeys", "TenantScopesOf"}, // the last two and the first: ScopeFloorKey
+		"settings/tenant_wide.go": {"TenantSettingRows(key)"}, // the settings API's view of the keys
+		// _global and one scope: that scope's own configuration.
+		"settings/reload.go":              {"LoadSettingOverridesMulti"},
+		"handler/settings.go":             {"LoadSettingOverridesMulti", "LoadSettingOverridesMulti"},
+		"handler/backfill_owner_floor.go": {"SettingScopesWithRow(settings.ScopeFloorKey)"},
+		// Not what holds for a tenant: the references to a _global secret, and
+		// the boot's lists of rows on keys that count no more.
+		"handler/sealbox.go":   {"LoadSettingOverridesMulti"},
+		"../cmd/ctxd/main.go":  {"SettingRowsForKeys", "SettingRowsForKeys", "SettingRowsForKeys"},
+		"store/scope_owner.go": {"SQL", "SQL"}, // the statements of the store functions
 	}
-	readers := []string{"ConfigScopeOwnedScopes", "ScopeOwnerConfigs", "TenantScopesOf", "TenantSettingRows"}
+	// The store functions, and the position of the key among their arguments.
+	readers := map[string]int{"ConfigScopeOwnedScopes": -1, "LoadSettingOverridesMulti": -1, "ScopeOwnerConfigs": 2, "SettingRowsForKeys": -1,
+		"SettingScopesWithRow": 2, "TenantScopesOf": -1, "TenantSettingRows": 2}
 	settingsTable, scopesTable := regexp.MustCompile(`\bcontext_settings\b`), regexp.MustCompile(`\bcontext_tenant_scopes\b`)
 	got := map[string][]string{}
 	eachSourceFile(t, func(path string, file *ast.File) {
 		add := func(what string) {
-			if !slices.Contains(got[path], what) {
-				got[path] = append(got[path], what)
-			}
+			got[path] = append(got[path], what)
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch n := n.(type) {
@@ -100,9 +112,19 @@ func TestTenantWideKeysAreTheOnesReadPerTenant(t *testing.T) {
 					add("SQL")
 				}
 			case *ast.CallExpr:
-				if sel, ok := n.Fun.(*ast.SelectorExpr); ok && slices.Contains(readers, sel.Sel.Name) {
-					add(sel.Sel.Name)
+				sel, ok := n.Fun.(*ast.SelectorExpr)
+				if !ok {
+					break
 				}
+				at, reads := readers[sel.Sel.Name]
+				if !reads {
+					break
+				}
+				what := sel.Sel.Name
+				if at >= 0 && at < len(n.Args) {
+					what += "(" + types.ExprString(n.Args[at]) + ")"
+				}
+				add(what)
 			}
 			return true
 		})

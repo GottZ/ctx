@@ -1138,7 +1138,7 @@ func (h *SettingsHandler) tenantWriteBlock(info config.KeyInfo, ws, raw string) 
 		return 0, ""
 	}
 	if v, ok := config.RenderValue(h.cfg.Snapshot(), info.Key); ok && v == true { //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value a tenant write would override (toward-off guard), never a tenant generation.
-		return http.StatusForbidden, fmt.Sprintf("%s: the server admin set it true for every tenant — only a server admin switches it back", info.Key)
+		return http.StatusForbidden, fmt.Sprintf("%s: the server admin set it true for every tenant — only a server admin switches it back, at _global", info.Key)
 	}
 	return 0, ""
 }
