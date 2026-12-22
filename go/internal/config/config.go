@@ -403,11 +403,13 @@ type DreamConfig struct {
 	// re-burns one eval call every five minutes forever.
 	// LIMIT: a serving context_backends row whose extra_body carries a
 	// numeric max_tokens outbids Options.NumPredict on the wire
-	// (applyOpenAIBodyExtras merges last-write-wins), so the retry could not
-	// take effect there. The pipeline detects that row and SKIPS the retry,
-	// returning the plain parse error — the "no behaviour change when the
-	// retry cannot take effect" side, not a silent inert booking. Tune
-	// extra_body.max_tokens on such rows instead.
+	// (applyOpenAIBodyExtras merges last-write-wins; the ollama wire sends no
+	// extra_body), and so does a max_completion_tokens in its extra_body or
+	// params, so the retry could not take effect there. The pipeline detects
+	// that row (llm.OutputCapFor) and SKIPS the retry, returning the plain
+	// parse error — the "no behaviour change when the retry cannot take
+	// effect" side, not a silent inert booking. Tune the pinned value on such
+	// rows instead.
 	// Validated by V19 (validateDream): a negative value is an ERROR — the
 	// off-semantics are <= 1, and a negative factor would render as a
 	// configured multiplier while shrinking the cap if it ever applied.
