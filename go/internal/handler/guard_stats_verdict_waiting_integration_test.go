@@ -18,9 +18,16 @@ import (
 // guardStatsAnswer is manage guard-stats as the server-admin key gets it.
 func (f *guardStatsFixture) guardStatsAnswer(t *testing.T) map[string]any {
 	t.Helper()
+	return f.guardStatsAnswerOf(t, f.adminKey())
+}
+
+// guardStatsAnswerOf is manage guard-stats as the key with the raw secret
+// raw gets it.
+func (f *guardStatsFixture) guardStatsAnswerOf(t *testing.T, raw string) map[string]any {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"guard-stats"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(context.WithValue(req.Context(), authResultKey, f.auth(f.adminKey())))
+	req = req.WithContext(context.WithValue(req.Context(), authResultKey, f.auth(raw)))
 	rec := httptest.NewRecorder()
 	f.h.HandleManage(rec, req)
 	if rec.Code != http.StatusOK {

@@ -1327,7 +1327,9 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// Independence: graph runs whether or not the reranker is on, so an A/B
 	// sweep can isolate the graph effect from the rerank effect. When graph is
 	// on but the reranker is off there is no LLM noise-filter behind the
-	// synthetic neighbors — warn once, then proceed.
+	// synthetic neighbors, and a neighbor a single topical link brings in is
+	// usually behind the answer's cut (issue #499) — one WARN per query, then
+	// proceed.
 	if graphCfg.Enabled {
 		if !rerankCfg.Enabled {
 			slog.Warn("graph expansion active without reranker noise-filter",

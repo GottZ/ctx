@@ -91,10 +91,9 @@ type GraphConfig struct {
 	// higher — recurrent links sit at ~0.96 raw confidence in practice).
 	MinConfidenceRecurrent float64
 
-	// BoostWeight: master strength of the graph contribution. For an
-	// already-present neighbor: RRFScore *= (1 + BoostWeight*min(accum,1)). For
-	// a NEW neighbor the synthetic score scales with 0.5*BoostWeight*min(accum,1)
-	// off the current minimum score. Each extra hop multiplies contributions by
+	// BoostWeight: strength of the boost for an already-present neighbor:
+	// RRFScore *= (1 + BoostWeight*min(accum,1)). The place of a NEW neighbor
+	// is NewPlacementFrac's. Each extra hop multiplies contributions by
 	// an additional BoostWeight (squared decay at hop 2).
 	BoostWeight float64
 
@@ -640,16 +639,18 @@ type accumulator struct {
 // fuseNeighbors folds the graph edges into results. PURE (no DB), so the cap /
 // weight / dedup / synth logic is fully unit-testable by constructing edges.
 //
-// Per edge: injection = typeWeight[rel] * seedRRFScore * hopDecay *
+// Per edge: injection = typeWeight[rel] * seedRealScore/topScore * hopDecay *
 // (HubDamping ? 1/sqrt(neighborDegree) : 1). Injections accumulate per neighbor
 // (capped at 1.0).
 //
 //   - Neighbor already present in results (by id):
 //     result.RRFScore *= (1 + BoostWeight * min(accum,1)). ViaGraph stays false
 //     (it was a native hit; the graph only reinforced it).
-//   - Neighbor NEW: synthScore = (min RRFScore across the current results) *
-//     0.5 * BoostWeight * min(accum,1) — deliberately low so a graph-only
-//     neighbor cannot outrank a native top hit before the reranker. Appended as
+//   - Neighbor NEW: synthScore = topScore * NewPlacementFrac * min(accum,1) —
+//     with a fraction below 1 under the native top hit, so a graph-only
+//     neighbor cannot outrank it before the reranker. At the defaults a single
+//     topical link from the top hit gives 0.30 * topScore, without a reranker
+//     usually behind the answer's cut (issue #499, docs/architecture.md). Appended as
 //     a fresh result with ViaGraph=true, RRFScoreOriginal=nil, and
 //     GraphSeedID/GraphRelationship provenance from its strongest edge. The
 //     number of NEW appends is globally capped at MaxInjected (highest
@@ -669,8 +670,8 @@ func fuseNeighborsReport(results []SearchResult, edges []graphEdge, cfg GraphCon
 		return results
 	}
 
-	// Index existing results by id, and find the current minimum score (the
-	// floor synthetic neighbors are scaled off).
+	// Index existing results by id, and find the top score (the one new
+	// neighbors are placed off).
 	idx := make(map[string]int, len(results))
 	// topScore normalises seed strength into (0,1] so the boost magnitude is
 	// independent of ctx's absolute RRF scale (~0.001–0.009). Without this the
