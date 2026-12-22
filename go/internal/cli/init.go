@@ -796,7 +796,7 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 			if want.role == backends.RoleSynthesis && res.Window != nil {
 				// The prompt budget refuses when ANY member of the chain has no
 				// window, not only its head (promptguard.ChainRuneBudget).
-				if others := windowlessChainRows(rows, row, res.Window.Fallback); len(others) > 0 {
+				if others := windowlessChainRows(c, rows, row, res.Window.Fallback); len(others) > 0 {
 					parts = append(parts, fmt.Sprintf("%s: %s (a chain row without a window)", want.label, row.Name))
 					for _, o := range others {
 						hints = append(hints, noWindowHint(o, windowAnswer{}))
@@ -821,13 +821,20 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 
 // windowlessChainRows are the serving _global synthesis rows besides head
 // that declare no window where nothing resolves one: every question walks a
-// chain they are members of, and the budget refuses the whole chain.
-func windowlessChainRows(rows []backendRow, head backendRow, fallback int) []backendRow {
+// chain they are members of, and the budget refuses the whole chain. An
+// openrouter-class row is asked for its window per request, as head is; one
+// whose probe fails is not named for it.
+func windowlessChainRows(c *Client, rows []backendRow, head backendRow, fallback int) []backendRow {
 	var out []backendRow
 	for _, r := range rows {
 		if r.ID == head.ID || r.Scope != backends.GlobalScope || !r.servingEligible() || !r.hasRole(backends.RoleSynthesis) ||
-			r.Protocol == string(backends.ProtocolAnthropic) || windowSettled(r.NumCtx, r.ProviderClass, fallback) {
+			r.Protocol == string(backends.ProtocolAnthropic) || windowSettled(r.NumCtx, "", fallback) {
 			continue
+		}
+		if r.ProviderClass == backends.ProviderOpenRouter {
+			if a, err := probeWindow(c, r.ID, nil); err != nil || a.Window.settled(r.ProviderClass) {
+				continue
+			}
 		}
 		out = append(out, r)
 	}
@@ -901,7 +908,7 @@ func noWindowHint(row backendRow, w windowAnswer) string {
 	why := ""
 	if w.Auto != nil {
 		// An openrouter-class row reads its providers' windows per request.
-		why = ", and its providers name none"
+		why = ", and no provider window was found for it"
 		if w.Auto.Reason == "off" {
 			why = ", and reading its providers' is off (pool.openrouter_window_ttl is 0)"
 		}

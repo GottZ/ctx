@@ -1021,9 +1021,10 @@ func (p *Pool) PrimaryModel(role string) string {
 			continue
 		}
 		if b.Priority > best {
-			m := b.ModelFor(role).Model
+			spec := b.ModelFor(role)
+			m := spec.Model
 			if slices.Contains(ChatRoles, role) {
-				m = b.SentChatModel(m)
+				m = b.SentChatModel(spec)
 			}
 			if m != "" {
 				best = b.Priority

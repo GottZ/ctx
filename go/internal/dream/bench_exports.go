@@ -79,15 +79,39 @@ func BenchEvalShown(source BlockInfo, candidates []BlockInfo) int {
 // Drift-Formen (parse.go:40). Rückgabe wie parseLinks: (links, format, err).
 func BenchParseLinks(raw string) ([]Link, string, error) { return parseLinks(raw) }
 
-// BenchGeneratedLinks fährt über die geparsten Links einer dream-eval-Antwort
-// die Post-Parse-Schritte der Produktion (finishGeneratedLinks) bei den
-// Schreib-Gates gates und dem Registry-Boden der Typ-only-Antworten
-// (LinkFloorDefault): die Links, die eine Zeile mit diesen Gates schriebe.
-// shown sind die Kandidaten, die der Prompt zeigt (BenchEvalShown). links
-// bleibt, wie es ist.
-func BenchGeneratedLinks(source BlockInfo, shown []BlockInfo, links []Link, gates WriteGates) []Link {
+// BenchGeneratedLinks bildet die geparsten Links einer dream-eval-Antwort auf
+// die Links ab, die eine Zeile mit den Schreib-Gates gates schriebe, jeder mit
+// dem geschriebenen Typ: die Post-Parse-Schritte der Evaluation
+// (finishGeneratedLinks, Registry-Boden LinkFloorDefault für Typ-only-
+// Antworten), danach die Prüfungen aus WriteLinks, die ein Blockpaar allein
+// entscheidet (V10 factual einer Kategorie → topical, V8 supersedes, V9
+// causal). titleSim rechnet die Titel-Ähnlichkeit, die V8 in PG liest. Scope,
+// Archiv, Typ-Policy, Zyklen und Text-Bindung hängen an der Datenbank und
+// fehlen. shown sind die Kandidaten, die der Prompt zeigt (BenchEvalShown).
+// links bleibt, wie es ist.
+func BenchGeneratedLinks(source BlockInfo, shown []BlockInfo, links []Link, gates WriteGates, titleSim func(a, b string) float64) []Link {
 	kept, _ := finishGeneratedLinks(source, shown, slices.Clone(links), LinkFloorDefault, gates)
-	return kept
+	target := make(map[string]BlockInfo, len(shown))
+	for _, c := range shown {
+		target[c.ID] = c
+	}
+	for i := range kept {
+		kept[i].Relationship = coerceCategoryFactual(kept[i].Relationship, source.Category, target[kept[i].TargetID].Category)
+	}
+	return slices.DeleteFunc(kept, func(l Link) bool {
+		t := target[l.TargetID]
+		ok := true
+		switch l.Relationship {
+		case "supersedes":
+			// UpdatedAt, das enforceSupersedesDirection liest: Gold-Blöcke
+			// nennen einen Tag, und zwei desselben Tages haben keine Ordnung
+			// (goldbench dateForDirection).
+			ok, _ = acceptSupersedes(source.Category, t.Category, source.CreatedAt, t.UpdatedAt, titleSim(source.Title, t.Title))
+		case "causal":
+			ok, _ = acceptCausal(source.CreatedAt, t.CreatedAt)
+		}
+		return !ok
+	})
 }
 
 // BenchBuildRecurrencePrompt baut System- und User-Prompt der

@@ -663,7 +663,10 @@ keep their primary score on the parsed answer, without a gate, and name next to 
 pipeline would write of the same answers at the gates (`link_score_gated`,
 `link_precision_gated`, `link_recall_gated`, `accuracy_gated`), through the post-parse steps
 of production: the confidence of a type-only link, the supersedes direction, the answer
-filter, the gate of the type as written, the hard cap.
+filter, the gate of the type as written, the hard cap, and the checks of the write that two
+blocks decide alone (a factual link of one category becomes topical, the supersedes and the
+causal rule). What the write checks in the database (scope, archive, type policy, cycles) is
+not in them.
 
 ```bash
 cd go && go build ./cmd/ctx-goldbench

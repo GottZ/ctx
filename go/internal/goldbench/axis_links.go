@@ -120,7 +120,8 @@ func axisLinks(g dream.WriteGates) axisDef {
 // link_score_gated, und auf Paar-Ebene link_precision_gated und
 // link_recall_gated neben den Werten ohne Gate, weil link_score überzählige
 // Links neben einem Gold-Link nicht bestraft (scoreLinksDecide). Eine nicht
-// parsebare Antwort schreibt nichts und zählt in allen als leer.
+// parsebare Antwort zählt wie in der Primärmetrik 0, auch bei leerem Gold,
+// und auf Paar-Ebene als leer.
 func scoreLinks(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseScore) {
 	var scores, gatedScores []float64
 	var hits, gatedHits linkHits
@@ -192,8 +193,9 @@ func scoreLinks(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseScore) {
 }
 
 // gatedLinks sind die Links, die die Produktion bei den Gates g aus der
-// Antwort schriebe (dream.BenchGeneratedLinks: Boden der Typ-only-Antwort,
-// supersedes-Richtung, Antwortfilter, Gate des geschriebenen Typs, Hard-Cap).
+// Antwort schriebe, mit dem geschriebenen Typ (dream.BenchGeneratedLinks:
+// Boden der Typ-only-Antwort, supersedes-Richtung, Antwortfilter, Gate des
+// geschriebenen Typs, Hard-Cap, die Paar-Prüfungen des Schreibens).
 // Die Richtung liest die Tage der Gold-Blöcke wie die Decide-Achse
 // (dateForDirection). Ein Fall ohne lesbare Eingabe (Antwort eines Tests von
 // Hand) hat keine Kandidaten und schriebe nichts.
@@ -206,7 +208,7 @@ func gatedLinks(r caseRun, links []dream.Link, g dream.WriteGates) []dream.Link 
 	}
 	shown := candidates[:dream.BenchEvalShown(source, candidates)]
 	dateForDirection(&source, shown)
-	return dream.BenchGeneratedLinks(source, shown, links, g)
+	return dream.BenchGeneratedLinks(source, shown, links, g, trgmSimilarity)
 }
 
 // shownLinks sind die Links einer Antwort, deren Ziel der Prompt des Falls

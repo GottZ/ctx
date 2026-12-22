@@ -191,6 +191,40 @@ func gateCase(t *testing.T, ids []string, gold map[string]string) *Case {
 	return &Case{ID: "gb-links-generated-gate", Input: rawIn, Gold: rawGold}
 }
 
+// TestScoreLinksGatedCountsTheTypeWritten: link_score_gated scores the links
+// with the type production writes, and leaves out what the write refuses for
+// the pair: a factual link of one category is topical, a causal link needs the
+// older source, a supersedes the newer one, one category and a close title.
+func TestScoreLinksGatedCountsTheTypeWritten(t *testing.T) {
+	src, dst := gateID(0), gateID(1)
+	for _, tc := range []struct {
+		name, category, title, updated, gold, answer string
+		gated, ungated                               float64
+	}{
+		{"factual of one category", "learnings", "other", "2026-10-01", "topical", "factual", 1, 0.5},
+		{"factual across categories", "projects", "other", "2026-10-01", "factual", "factual", 1, 1},
+		{"causal from the newer source", "learnings", "other", "2026-10-01", "causal", "causal", 0, 1},
+		{"causal from the older source", "learnings", "other", "2026-10-03", "causal", "causal", 1, 1},
+		{"causal of one day", "learnings", "other", "2026-10-02", "causal", "causal", 1, 1},
+		{"supersedes", "learnings", "the title", "2026-10-01", "supersedes", "supersedes", 1, 1},
+		{"supersedes of one day", "learnings", "the title", "2026-10-02", "supersedes", "supersedes", 1, 1},
+		{"supersedes under another title", "learnings", "other", "2026-10-01", "supersedes", "supersedes", 0, 1},
+		{"supersedes across categories", "projects", "the title", "2026-10-01", "supersedes", "supersedes", 0, 1},
+		{"supersedes from the older source is topical", "learnings", "the title", "2026-10-03", "topical", "supersedes", 1, 0.5},
+	} {
+		in, _ := json.Marshal(linksInput{
+			Source:     blockJSON{ID: src, Title: "the title", Category: "learnings", Updated: "2026-10-02", Content: "c"},
+			Candidates: []blockJSON{{ID: dst, Title: tc.title, Category: tc.category, Updated: tc.updated, Content: "c"}},
+		})
+		gold, _ := json.Marshal(map[string]any{"links": []map[string]string{{"target_id": dst, "type": tc.gold}}})
+		c := &Case{ID: "gb-links-written", Input: in, Gold: gold}
+		res, _ := scoreLinks(gateRun(t, c, `[{"target_id":"`+dst+`","type":"`+tc.answer+`","confidence":0.9}]`), dream.DefaultWriteGates())
+		if res.Secondary["link_score_gated"] != tc.gated || res.PrimaryScore != tc.ungated {
+			t.Errorf("%s: gated %v, ungated %v; want %v and %v", tc.name, res.Secondary["link_score_gated"], res.PrimaryScore, tc.gated, tc.ungated)
+		}
+	}
+}
+
 func gateID(n int) string { return fmt.Sprintf("019d0000-0000-7000-8000-0000000000%02d", n) }
 
 // gateRun is the run of c whose one answer is out, its request built.

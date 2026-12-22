@@ -82,7 +82,7 @@ function windowFinding(w: BackendWindowReport, providerClass: string): TestFindi
   if (w.auto ? w.auto.tokens > 0 : providerClass === 'openrouter')
     return { text: `window: per request${w.auto ? `, ${w.auto.tokens} at its best provider` : ''}`, bad: false }
   if (w.fallback > 0) return { text: `window: ${w.fallback} (pool fallback)${reported}`, bad: false }
-  const none = { off: ', pool.openrouter_window_ttl is 0', no_provider_window: ', its providers name none' }[w.auto?.reason ?? ''] ?? ''
+  const none = { off: ', pool.openrouter_window_ttl is 0', no_provider_window: ', no provider window found' }[w.auto?.reason ?? ''] ?? ''
   return { text: `window: none declared${none}${reported} — every question ends in "synthesis failed"`, bad: true }
 }
 

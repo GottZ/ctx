@@ -883,7 +883,7 @@ func TestInitBackendsStepReadsTheWindowPerRequest(t *testing.T) {
 		{"named", map[string]any{"tokens": 0, "reason": "no_discovery", "auto": map[string]any{"tokens": 122880}}, backendsServing, ""},
 		{"a server before it", map[string]any{"tokens": 0, "reason": "no_discovery"}, backendsServing, ""},
 		{"discovery off", map[string]any{"tokens": 0, "auto": map[string]any{"tokens": 0, "reason": "off"}}, backendsBroken, "pool.openrouter_window_ttl is 0"},
-		{"none named", map[string]any{"tokens": 0, "auto": map[string]any{"tokens": 0, "reason": "no_provider_window"}}, backendsBroken, "its providers name none"},
+		{"none named", map[string]any{"tokens": 0, "auto": map[string]any{"tokens": 0, "reason": "no_provider_window"}}, backendsBroken, "no provider window was found"},
 		{"none named, the fallback plans it", map[string]any{"tokens": 0, "fallback": 8192, "auto": map[string]any{"tokens": 0, "reason": "no_provider_window"}}, backendsServing, ""},
 	} {
 		m := newInitMock(t, serverAdmin, []map[string]any{
@@ -899,6 +899,37 @@ func TestInitBackendsStepReadsTheWindowPerRequest(t *testing.T) {
 		out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
 		if outcome != tc.want || !strings.Contains(out, tc.says) || (tc.says != "") != strings.Contains(out, "(no window)") {
 			t.Errorf("%s: outcome %v, want %v and %q:\n%s", tc.name, outcome, tc.want, tc.says, out)
+		}
+	}
+}
+
+// A second openrouter-class row of the chain has no window either where its
+// providers name none: the budget refuses the chain for it as for any other.
+func TestInitBackendsStepReadsTheWindowPerRequestOfAFallbackRow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		auto map[string]any
+		want backendsOutcome
+	}{
+		{"named", map[string]any{"tokens": 122880}, backendsServing},
+		{"none named", map[string]any{"tokens": 0, "reason": "no_provider_window"}, backendsBroken},
+	} {
+		m := newInitMock(t, serverAdmin, []map[string]any{
+			{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "num_ctx": 32768, "priority": 100,
+				"base_url": "http://gpu:8000", "roles": []string{"synthesis", "chat"}},
+			{"id": "id-or", "name": "chat-fallback", "scope": "_global", "enabled": true, "priority": 10, "protocol": "openai",
+				"provider_class": "openrouter", "base_url": "https://openrouter.ai/api", "roles": []string{"synthesis"}},
+			{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+				"base_url": "http://gpu:8000", "roles": []string{"embed"}},
+		})
+		m.reachable["id-chat"], m.reachable["id-embed"], m.reachable["id-or"] = true, true, true
+		m.window = map[string]any{"declared": 32768}
+		m.windowOf = map[string]map[string]any{"id-or": {"tokens": 0, "auto": tc.auto}}
+		ask, _ := scriptedAsk(nil, "")
+		var outcome backendsOutcome
+		out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+		if outcome != tc.want || (tc.want == backendsBroken) != strings.Contains(out, "chat-fallback declares no context window") {
+			t.Errorf("%s: outcome %v, want %v:\n%s", tc.name, outcome, tc.want, out)
 		}
 	}
 }

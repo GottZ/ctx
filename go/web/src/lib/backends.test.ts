@@ -381,7 +381,7 @@ describe('testFindings', () => {
     const off = { ...none, auto: { tokens: 0, reason: 'off' } }
     expect(bad(result({ window: off }), 'openrouter')[0]).toContain('pool.openrouter_window_ttl is 0')
     const dark = { ...none, auto: { tokens: 0, reason: 'no_provider_window' } }
-    expect(bad(result({ window: dark }), 'openrouter')[0]).toContain('its providers name none')
+    expect(bad(result({ window: dark }), 'openrouter')[0]).toContain('no provider window found')
     expect(texts(result({ window: { ...off, fallback: 8192 } }), 'openrouter')).toContain('window: 8192 (pool fallback)')
     expect(texts(result({ window: { ...none, fallback: 8192 } }))).toContain('window: 8192 (pool fallback)')
     expect(bad(result({ window: { ...none, fallback: 8192 } }))).toEqual([])

@@ -332,7 +332,7 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 
 		resolved := *b // copy: never mutate the pool snapshot
 		opts, think := applyModelParams(baseOpts, spec.Params, &resolved)
-		resolved.Model = b.SentChatModel(spec.Model)
+		resolved.Model = b.SentChatModel(spec)
 		resolved.Think = thinkModeOf(think)
 		// The caller's thinking stage on THIS row (its thinking.callers):
 		// rows of one chain write a stage differently, or not at all.
@@ -587,14 +587,14 @@ func StampServed(entry *llmlog.Entry, role string, served *backends.Backend) {
 }
 
 // StampServedChat is StampServed for a chat of ctx's own: the model is the one
-// the request carried (backends.SentChatModel), which a row's extra_body can
-// set. Its cost and its quality belong to that name; the model_map's was one
+// the request carried (backends.SentChatModel), which the row's extra_body or
+// the entry's params can set. Its cost and its quality belong to that name; the model_map's was one
 // its server never saw (#708). A /v1 request the gateway forwards keeps the
 // model_map's on the wire, and StampServed.
 func StampServedChat(entry *llmlog.Entry, role string, served *backends.Backend) {
 	StampServed(entry, role, served)
 	if served != nil {
-		entry.Model = served.SentChatModel(entry.Model)
+		entry.Model = served.SentChatModel(served.ModelFor(role))
 	}
 }
 

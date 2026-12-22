@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -521,14 +522,20 @@ func TestBackendTestNamesTheModelExtraBodySends(t *testing.T) {
 		t.Errorf("unserved: %+v, want qwen5 named as not served", m)
 	}
 
-	// The ollama wire sends no extra_body: the model_map's name stands.
+	// The pipelines' ollama wire sends no extra_body: the model_map's name
+	// stands. The web chat streams to the row over the openai wire and sends
+	// it: its model is the one the server does not have.
 	ollama := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
 	ollama.runCtx = 4096
 	o := chatRow("o", ollama.URL(), backends.ProtocolOllama, "qwen3")
 	o.ExtraBody = map[string]any{"model": "qwen4"}
 	got = probeManage(t, standInPool(o), nil, map[string]any{"action": "backend-test", "id": "o", "data": map[string]any{"probe": "models"}})
-	if len(got.Models) != 1 || got.Models[0].Model != "qwen3" || got.Models[0].Check != "ok" || got.Models[0].Replaces != nil {
-		t.Errorf("ollama: %+v, want the model_map's qwen3", got.Models)
+	if len(got.Models) != 2 || got.Models[0].Model != "qwen3" || got.Models[0].Check != "ok" || got.Models[0].Replaces != nil {
+		t.Fatalf("ollama: %+v, want the model_map's qwen3 for the pipelines", got.Models)
+	}
+	if m := got.Models[1]; m.Model != "qwen4" || !slices.Equal(m.Roles, []string{backends.RoleChat}) || m.Served == nil || *m.Served ||
+		!slices.Equal(m.Replaces, []string{"qwen3"}) {
+		t.Errorf("ollama: %+v, want the web chat's qwen4, not served", m)
 	}
 }
 
@@ -658,6 +665,23 @@ func TestBackendTestNamesTheWindowPerRequest(t *testing.T) {
 				}
 			}
 		})
+	}
+	// An unsaved spec has none: its key would make the discovery cache back off
+	// for a row of the pool with the same host and model.
+	backends.DefaultEndpointCache().ResetForTest()
+	var discovered atomic.Int32
+	draft := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/endpoints") {
+			discovered.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(draft.Close)
+	unsaved := probeManage(t, standInPool(), config.NewStore(&config.Config{Pool: config.PoolConfig{OpenRouterWindowTTL: 3600}}),
+		map[string]any{"action": "backend-test", "data": map[string]any{"probe": "window", "base_url": draft.URL, "protocol": "openai",
+			"provider_class": "openrouter", "model_map": map[string]any{"default": map[string]any{"model": "a/b"}}}})
+	if unsaved.Window == nil || unsaved.Window.Auto != nil || discovered.Load() != 0 {
+		t.Errorf("an unsaved spec: %+v after %d discovery requests, want none of both", unsaved.Window, discovered.Load())
 	}
 	// Any other class has no window per request.
 	generic := newModelStandIn(t, "openai", []string{"m"}, nil)

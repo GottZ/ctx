@@ -576,6 +576,23 @@ func TestWriteLinks_BoundLinkWithoutATargetText(t *testing.T) {
 	}
 }
 
+// expectLinkWrite expects the rest of a batch of one link that writes n of
+// it. A link that must not be written has its INSERT accepted all the same:
+// refused as unexpected, it would read like a link that was not written.
+func expectLinkWrite(mock pgxmock.PgxPoolIface, n int) {
+	insert := expectInsertLink(mock)
+	stale := mock.ExpectQuery(`DELETE FROM context_dream_links`).WithArgs(anyArgs(2)...)
+	stale.WillReturnRows(mock.NewRows([]string{"target_block_id", "relationship"}))
+	mock.ExpectCommit()
+	audit := mock.ExpectExec(`INSERT INTO context_write_log`).WithArgs(anyArgs(2)...)
+	audit.WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	if n == 0 {
+		insert.Maybe()
+		stale.Maybe()
+		audit.Maybe()
+	}
+}
+
 // TestWriteLinks_GatesTheTypeItWrites: a category that changed between the
 // evaluation and the write gives the link another type than the evaluation
 // gated (issue #625). The link meets the gate of the type written, in both
@@ -605,14 +622,7 @@ func TestWriteLinks_GatesTheTypeItWrites(t *testing.T) {
 			expectScopeLock(mock)
 			expectSourceFetch(mock, sourceID, "cat", tLate, tLate, "T")
 			expectTargetFetch(mock, targetID, "private", false, 1.0, tc.tgtCat, tEarly, tEarly, "T")
-			if tc.written > 0 {
-				expectInsertLink(mock)
-				expectDeleteStaleNonEmpty(mock)
-			}
-			mock.ExpectCommit()
-			if tc.written > 0 {
-				expectAuditLog(mock)
-			}
+			expectLinkWrite(mock, tc.written)
 			n, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0,
 				[]Link{{TargetID: targetID, Relationship: "factual", Confidence: 0.6, gate: tc.gate}})
 			if err != nil || n != tc.written {
@@ -660,14 +670,7 @@ func TestWriteLinks_HoldsAnEvaluatedLinkToItsGates(t *testing.T) {
 			expectScopeLock(mock)
 			expectSourceFetch(mock, sourceID, "decisions", tEarly, tEarly, "T")
 			expectTargetFetch(mock, targetID, "private", false, 1.0, "decisions", tLate, tLate, "T")
-			if tc.written > 0 {
-				expectInsertLink(mock)
-				expectDeleteStaleNonEmpty(mock)
-			}
-			mock.ExpectCommit()
-			if tc.written > 0 {
-				expectAuditLog(mock)
-			}
+			expectLinkWrite(mock, tc.written)
 			if n, err := WriteLinks(context.Background(), mock, builtinTestSet, sourceID, "private", 1.0, links); err != nil || n != tc.written {
 				t.Fatalf("written %d, err %v; want %d", n, err, tc.written)
 			}

@@ -106,7 +106,7 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 			continue
 		}
 		// The model the request asks the router for: its providers serve it.
-		eps, ok := backends.DefaultEndpointCache().Endpoints(ctx, *b, b.SentChatModel(spec.Model), ttl)
+		eps, ok := backends.DefaultEndpointCache().Endpoints(ctx, *b, b.SentChatModel(spec), ttl)
 		if !ok || len(eps) == 0 {
 			continue
 		}

@@ -87,8 +87,8 @@ type windowReport struct {
 	// Declared is the row's num_ctx (0 = none).
 	Declared int `json:"declared"`
 	backends.WindowDiscovery
-	// Auto is what a question plans an openrouter-class row with that
-	// declares none; absent for every other row.
+	// Auto is what a question plans an openrouter-class row of the pool with
+	// that declares none; absent for every other row and an unsaved spec.
 	Auto *autoWindow `json:"auto,omitempty"`
 	// Fallback is pool.external_num_ctx_fallback for the caller (0 = unset):
 	// the window a row without one is planned with.
@@ -101,17 +101,20 @@ type windowReport struct {
 // autoWindow is the window an openrouter-class row gets per request
 // (llm.AutoWindow): its best provider's, less the completion reserve. Tokens 0
 // = none, and Reason says why: off (pool.openrouter_window_ttl is 0) or
-// no_provider_window (the discovery failed or names none). Such a row refuses
+// no_provider_window (the discovery failed, or names no window above the
+// reserve). Such a row refuses
 // every question like any other without a window, unless the fallback plans it.
 type autoWindow struct {
 	Tokens int    `json:"tokens"`
 	Reason string `json:"reason,omitempty"`
 }
 
-// autoWindowOf resolves it the way a question does, nil for a row it does not
-// apply to.
+// autoWindowOf resolves it the way a question does, over the discovery cache
+// the questions share. nil for a row it does not apply to, and for an unsaved
+// spec: a wrong key in a draft would make that cache back off for the row the
+// questions use, which has the same host and model.
 func (h *ManageHandler) autoWindowOf(ctx context.Context, b *backends.Backend) *autoWindow {
-	if b.ProviderClass != backends.ProviderOpenRouter || b.NumCtx > 0 {
+	if b.ID == "" || b.ProviderClass != backends.ProviderOpenRouter || b.NumCtx > 0 {
 		return nil
 	}
 	ttl := h.openRouterTTL(ctx)
@@ -139,7 +142,7 @@ func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "probe": probeWindow, "failure": failure})
 		return
 	}
-	model := cand.SentChatModel(cand.ModelFor(backends.RoleSynthesis).Model)
+	model := cand.SentChatModel(cand.ModelFor(backends.RoleSynthesis))
 	result := map[string]any{"success": true, "probe": probeWindow, "model": model}
 	report, check := h.chatWindow(ctx, cand, model, "")
 	result["window"] = report
@@ -215,6 +218,15 @@ func (h *ManageHandler) openRouterTTL(ctx context.Context) time.Duration {
 	return time.Duration(c.Pool.OpenRouterWindowTTL) * time.Second
 }
 
+// sentModelOf is the model the calls of a chat role ask b for: the web chat's
+// stream for role chat, a pipeline's chat for the others.
+func sentModelOf(b *backends.Backend, role string, spec backends.ModelSpec) string {
+	if role == backends.RoleChat {
+		return b.SentStreamModel(spec)
+	}
+	return b.SentChatModel(spec)
+}
+
 // probeModelsOf runs probe "models" over the row: one request per model and
 // kind, in role order. checks gets "model_<m>" for every chat model, the key
 // probe "chat" writes, so the older answer shape stays complete.
@@ -236,10 +248,11 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 		default:
 			continue
 		}
-		mapped := b.ModelFor(role).Model
+		spec := b.ModelFor(role)
+		mapped := spec.Model
 		model := mapped
 		if kind == "chat" {
-			model = b.SentChatModel(mapped)
+			model = sentModelOf(b, role, spec)
 		}
 		key := kind + "\x00" + model
 		i, seen := index[key]
@@ -296,7 +309,7 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 	if !b.HasRole(backends.RoleSynthesis) {
 		return out, nil
 	}
-	model := b.SentChatModel(b.ModelFor(backends.RoleSynthesis).Model)
+	model := b.SentChatModel(b.ModelFor(backends.RoleSynthesis))
 	sent := ""
 	for _, c := range out {
 		if c.Kind == "chat" && c.Model == model {

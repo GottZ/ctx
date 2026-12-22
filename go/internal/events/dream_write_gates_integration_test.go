@@ -74,6 +74,8 @@ type wgAnswers struct {
 	recur string
 	// decideRecur is the partner's distribution over A..C.
 	decideRecur map[string]float64
+	// duringEval runs while the generating link evaluation is answered.
+	duringEval func(pool *pgxpool.Pool)
 }
 
 // wgVec is the one vector of every fixture block and of the cached keyword:
@@ -186,7 +188,7 @@ func wgChoice(content string, probs map[string]float64) string {
 }
 
 // wgFake is the OpenAI-compatible stand-in for the dream model.
-func wgFake(t *testing.T, a wgAnswers) *httptest.Server {
+func wgFake(t *testing.T, pool *pgxpool.Pool, a wgAnswers) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -229,6 +231,9 @@ func wgFake(t *testing.T, a wgAnswers) *httptest.Server {
 			}
 			fmt.Fprint(w, wgChoice(verdict, nil))
 		case strings.Contains(system, wgMarkGenEval):
+			if a.duringEval != nil {
+				a.duringEval(pool)
+			}
 			eval := a.eval
 			if eval == "" {
 				eval = "[]"
@@ -282,7 +287,7 @@ func wgCycleOn(t *testing.T, modelMap string, extraBody map[string]any, override
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 
-	srv := wgFake(t, a)
+	srv := wgFake(t, pool, a)
 	row := backends.Backend{
 		ID: "wgates-it", Name: "wgates-it", Host: srv.URL, Protocol: backends.ProtocolOpenAI,
 		Trust: backends.TrustFull, Locality: "lan",
@@ -507,6 +512,26 @@ func TestDreamLinkIsGatedAsWritten(t *testing.T) {
 	above, _ := wgCycle(t, []config.Override{{Key: "dream.min_confidence_factual", Value: "0.9"}}, answer("0.8"))
 	if l, ok := above[wgTopID]; !ok || l.rel != "topical" || math.Abs(l.raw-0.8) > 1e-6 {
 		t.Errorf("factual gate 0.9, topical 0.7: the link at 0.8 is topical above its gate, written %+v", above)
+	}
+}
+
+// TestDreamLinkIsGatedAtTheCategoryItIsWrittenWith: the candidate moves into
+// the source's category while the model answers. The evaluation gated the link
+// as factual, the write turns it into a topical one: it meets the topical
+// gate there.
+func TestDreamLinkIsGatedAtTheCategoryItIsWrittenWith(t *testing.T) {
+	move := func(pool *pgxpool.Pool) {
+		if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET category = 'decisions' WHERE id = $1::uuid`, wgFactID); err != nil {
+			t.Errorf("move the candidate: %v", err)
+		}
+	}
+	setting := []config.Override{{Key: "dream.min_confidence_factual", Value: "0.5"}}
+	for conf, want := range map[string]string{"0.6": "", "0.8": "topical"} {
+		links, _ := wgCycle(t, setting, wgAnswers{duringEval: move,
+			eval: `[{"target_id":"` + wgFactID + `","type":"factual","confidence":` + conf + `}]`})
+		if l := links[wgFactID]; l.rel != want {
+			t.Errorf("a factual link at %s to a block that became the source's sibling: %+v, want %q", conf, l, want)
+		}
 	}
 }
 

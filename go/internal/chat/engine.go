@@ -510,8 +510,8 @@ func withSessionAffinity(ctx context.Context, sessID string) context.Context {
 func hasChatModel(b *backends.Backend) bool { return b.ModelFor("chat").Model != "" }
 
 // chatModel is the model a turn's request to b carries, what its frames, the
-// stored message and the llmlog row name (backends.SentChatModel).
-func chatModel(b *backends.Backend) string { return b.SentChatModel(b.ModelFor("chat").Model) }
+// stored message and the llmlog row name (backends.SentStreamModel).
+func chatModel(b *backends.Backend) string { return b.SentStreamModel(b.ModelFor("chat")) }
 
 // queued runs a blocking acquire with the "queued" keepalive of
 // acquireQueued.

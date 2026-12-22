@@ -426,11 +426,10 @@ type DreamConfig struct {
 // config test), measured on qwen3.6; they are a property of the model that
 // serves role dream, not of the code — a model that reports its confidence
 // lower (or reads its logprobs differently) needs other values, measured
-// against the goldbench gold sets of the axes links and recurrence: on the
-// generating path from the confidences a -dump-outputs run records (those
-// two axes score the parsed answer, ungated), on the decide path by the
-// axes links-decide and recurrence-decide, which score at the gates
-// (ctx-goldbench -write-gates names other values for them).
+// against the goldbench gold sets of the axes links and recurrence at chosen
+// gates (ctx-goldbench -write-gates): on the generating path by the …_gated
+// values of those two axes, on the decide path by links-decide and
+// recurrence-decide.
 //
 // Two paths, two sets of keys, because they gate different numbers: the
 // generating prompts' SELF-REPORTED confidence (dream.min_confidence_<type>,
