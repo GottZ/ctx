@@ -65,6 +65,23 @@ func ssGraphTakes(t *testing.T, pool *pgxpool.Pool, takes bool) {
 	}
 }
 
+// ssClear archives blocks of scope and takes what is left of them out of the
+// key index, so that no case starts with the entries of the cases before it
+// behind its keys: a probe reads a random sample of about
+// guard.exact_max_candidates of them.
+func ssClear(t *testing.T, pool *pgxpool.Pool, scope string, ids ...string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, id := range ids {
+		if _, err := store.DeleteBlock(ctx, pool, id, []string{scope}); err != nil {
+			t.Fatalf("archive %s: %v", id, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `VACUUM context_blocks`); err != nil {
+		t.Fatalf("vacuum: %v", err)
+	}
+}
+
 // ssSettle runs the guard over everything that waits.
 func ssSettle(t *testing.T, own *pgxpool.Pool, set *blocktype.Set, search guard.Search) {
 	t.Helper()
@@ -155,12 +172,6 @@ func TestGuardSecondSourceFindsWhatTheGraphMisses(t *testing.T) {
 
 					v := epVec(rng)
 					orig, dup := original, c.dup
-					// A content of the case's own: the row versions of a
-					// shared one would outgrow the sample of this budget.
-					if dup.content == orig.content {
-						dup.content += " " + scope
-					}
-					orig.content += " " + scope
 					orig.scope, orig.vec = scope, v
 					dup.scope, dup.vec = scope, epNear(rng, v, 0.99)
 					ssGraphTakes(t, pool, false)
@@ -168,6 +179,8 @@ func TestGuardSecondSourceFindsWhatTheGraphMisses(t *testing.T) {
 					ssSettle(t, own, set, ssSearch)
 					ssGraphTakes(t, pool, true)
 					dupID := ssWrite(t, pool, dup)
+					// The title and the content are every case's.
+					t.Cleanup(func() { ssClear(t, pool, scope, origID, dupID) })
 
 					if r := ssIndexAnswer(t, pool, set, dupID, "knowledge"); r.Decision != "clean" || (r.MatchedID != nil && *r.MatchedID == origID) {
 						t.Fatalf("fixture: the graph alone answers %+v, want clean without the original", r)
