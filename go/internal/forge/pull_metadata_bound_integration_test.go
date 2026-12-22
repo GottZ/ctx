@@ -7,7 +7,7 @@
 // 20 971 753 bytes under a bound of 1 048 576. The pull cuts them at
 // writes.block_metadata_max_bytes and never fails over it.
 //
-//	go test -tags=integration ./internal/forge/ -run 'TestPull(Cuts|KeepsAGitHub)|TestCutFields' -count=1 -v
+//	go test -tags=integration ./internal/forge/ -run 'TestPull(Cuts|KeepsAGitHub)|TestCut|TestLocalWrites' -count=1 -v
 package forge
 
 import (
@@ -64,7 +64,7 @@ func TestPullCutsWhatItTakesIntoTheMetadata(t *testing.T) {
 	}
 	for most, issue := range map[int]fakeIssue{
 		defaultBound: {Title: "Crane", Body: "b", Labels: names(20, 1<<20), Assignees: names(3, 100)},
-		4096: {Title: "Crane", Body: "b", Labels: names(50, 100), Assignees: names(10, 30)},
+		4096:         {Title: "Crane", Body: "b", Labels: names(50, 100), Assignees: names(10, 30)},
 	} {
 		t.Run(fmt.Sprint(most), func(t *testing.T) {
 			e := i491Setup(t, "pcm", "", fakeIssue{Title: "Crane", Body: "b"})
@@ -91,7 +91,11 @@ func TestPullCutsWhatItTakesIntoTheMetadata(t *testing.T) {
 				t.Errorf("the next pull of the same version: %+v, want nothing", r)
 			}
 			// Labels that fit again come whole, and the note goes.
-			e.gh.edit(t, 5, func(f *fakeIssue) { f.Labels = []string{"bug"} })
+			e.gh.edit(t, 5, func(f *fakeIssue) {
+				if f.Labels = []string{"bug"}; most == 4096 {
+					f.Body = "with a new text"
+				}
+			})
 			if r := e.pullBounded(t, most); r.Applied != 1 {
 				t.Fatalf("the pull of fewer labels: %+v", r)
 			}
@@ -164,17 +168,17 @@ func TestPullKeepsAGitHubIssueWhole(t *testing.T) {
 		iss.Labels[i] = strings.ReplaceAll(iss.Labels[i], "l", "😀")
 	}
 	for _, most := range []int{defaultBound, 0} {
-		got, cut := capIssue(iss, most)
+		got := capIssue(iss, most)
 		a, _ := json.Marshal(iss)
 		b, _ := json.Marshal(got)
-		if len(cut) != 0 || string(a) != string(b) {
-			t.Errorf("under a bound of %d: cut %v", most, cut)
+		if len(got.Cut) != 0 || string(a) != string(b) {
+			t.Errorf("under a bound of %d: cut %v", most, got.Cut)
 		}
 	}
 	// A bound below what the keys take by themselves cuts the values and
 	// keeps the state the block's status hangs on.
-	if got, cut := capIssue(iss, 1); got.State != "closed" || len(got.Labels)+len(got.Assignees)+len(got.Milestone) != 0 || !slices.Equal(cut, []string{"milestone", "assignees", "labels"}) {
-		t.Errorf("under a bound of 1: state %q, cut %v", got.State, cut)
+	if got := capIssue(iss, 1); got.State != "closed" || len(got.Labels)+len(got.Assignees)+len(got.Milestone) != 0 || !slices.Equal(got.Cut, []string{"milestone", "assignees", "labels"}) {
+		t.Errorf("under a bound of 1: state %q, cut %v", got.State, got.Cut)
 	}
 }
 
@@ -220,5 +224,155 @@ func TestCutFieldsAreNotPushed(t *testing.T) {
 	}
 	if b, _, _ := e.held(t); slices.Contains(metaStrings(b.Metadata, "labels"), "local") {
 		t.Errorf("the local list stands after the forge's version was taken")
+	}
+}
+
+// The cut is part of what the pull compares: a longer list cut to the very
+// names the block holds is a change, and the note comes with it. A local write
+// that drops the note with the rest of the metadata does not end the cut.
+func TestCutNoteStandsWhateverNamesItLeaves(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	const most = 4096
+	whole := names(30, 100)
+	for name, change := range map[string]func(e i491Env){
+		"the forge's list grew past the bound, the names held did not change": func(e i491Env) {
+			e.edit(t, store.IssueUpdate{Metadata: map[string]any{"labels": append(slices.Clone(whole), "local")}})
+		},
+		"a local write replaced the metadata": func(e i491Env) {
+			b, _, _ := e.held(t)
+			md := b.Metadata
+			delete(md, store.ForgeTruncatedFields)
+			md["labels"] = []string{"local"}
+			if _, _, err := store.UpdateBlock(context.Background(), e.pool, e.id(t), store.UpdateBlockData{Metadata: md}, []string{e.proj.Scope}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a local write took the note off, a later one changed the list": func(e i491Env) {
+			for _, md := range []map[string]any{{store.ForgeTruncatedFields: nil}, {"labels": []string{"local"}}} {
+				if _, _, err := store.UpdateBlock(context.Background(), e.pool, e.id(t), store.UpdateBlockData{MetadataMerge: md}, []string{e.proj.Scope}); err != nil {
+					t.Fatal(err)
+				}
+				e.pushOn(t, e.pool)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := i491Setup(t, "cns", "", fakeIssue{Title: "Crane", Body: "b", Labels: whole})
+			long := append(slices.Clone(whole), strings.Repeat("x", 1000))
+			e.gh.edit(t, 5, func(f *fakeIssue) { f.Labels = long })
+			if r := e.pullBounded(t, most); r.Applied != 1 {
+				t.Fatalf("the pull of the longer list: %+v", r)
+			}
+			if b, _, _ := e.held(t); !slices.Equal(metaStrings(b.Metadata, "labels"), whole) || !slices.Equal(metaStrings(b.Metadata, store.ForgeTruncatedFields), []string{"labels"}) {
+				t.Fatalf("the block holds %d labels, noted %v", len(metaStrings(b.Metadata, "labels")), b.Metadata[store.ForgeTruncatedFields])
+			}
+			change(e)
+			e.pushOn(t, e.pool)
+			if got := e.gh.issue(t, 5).Labels; !slices.Equal(got, long) {
+				t.Errorf("the forge holds %d labels after the push, want its %d", len(got), len(long))
+			}
+			if _, flagged := e.mapping(t); !flagged {
+				t.Errorf("no flag over a changed cut list")
+			}
+		})
+	}
+}
+
+// A local write beside the pull's keys is held to the bound by itself: emptying
+// them, putting its own in their place and letting the pull write them again
+// grew the block by a bound a round, each write no larger than the one before.
+func TestLocalWritesBesideThePullKeepTheirBound(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	const most = 4096
+	e := i491Setup(t, "lwb", "", fakeIssue{Title: "Crane", Body: "b"})
+	bounded := store.WithBlockBounds(context.Background(), store.BlockBounds{MetadataBytes: most})
+	var sizes []int
+	refused := 0
+	for round := range 6 {
+		e.gh.edit(t, 5, func(f *fakeIssue) { f.Labels = names(30, 100) })
+		if r := e.pullBounded(t, most); r.Applied != 1 || r.Conflicts != 0 {
+			t.Fatalf("round %d, the pull: %+v", round, r)
+		}
+		_, _, err := store.UpdateBlock(bounded, e.pool, e.id(t), store.UpdateBlockData{MetadataMerge: map[string]any{
+			"labels": []string{}, fmt.Sprint("x", round): strings.Repeat("m", 3000)}}, []string{e.proj.Scope})
+		var bound *store.BlockBoundError
+		switch {
+		case errors.As(err, &bound):
+			refused++
+			e.edit(t, store.IssueUpdate{Metadata: map[string]any{"labels": []string{}}})
+		case err != nil:
+			t.Fatal(err)
+		}
+		e.pushOn(t, e.pool) // the forge holds the emptied list, and the next round fills it
+		_, size, _ := e.held(t)
+		sizes = append(sizes, size)
+	}
+	if last := sizes[len(sizes)-1]; last > most || refused != 5 {
+		t.Errorf("the local part grew by round to %v bytes, %d writes refused — want the first alone within %d", sizes, refused, most)
+	}
+}
+
+func TestCutFieldDiverged(t *testing.T) {
+	base := issueProjection{Title: "t", State: "open", Labels: []string{"l"}, Assignees: []string{"a"}, Milestone: "m"}
+	for field, change := range map[string]func(*issueProjection){
+		"title":     func(p *issueProjection) { p.Title = "t2" },
+		"labels":    func(p *issueProjection) { p.Labels = []string{"l", "l2"} },
+		"assignees": func(p *issueProjection) { p.Assignees = nil },
+		"state":     func(p *issueProjection) { p.State = "closed" },
+		"milestone": func(p *issueProjection) { p.Milestone = "" },
+	} {
+		pushed := field == "title" || field == "labels" || field == "assignees"
+		changed := base
+		change(&changed)
+		for side, pair := range map[string][2]issueProjection{"the base": {base, changed}, "the block": {base, changed}} {
+			b, c := pair[0], pair[1]
+			if side == "the base" {
+				b.Cut = []string{field}
+			} else {
+				c.Cut = []string{field}
+			}
+			if got := cutFieldDiverged(b, true, c); got != pushed {
+				t.Errorf("%s changed, cut in %s: %v, want %v", field, side, got, pushed)
+			}
+			same := c
+			same.Title, same.State, same.Labels, same.Assignees, same.Milestone = b.Title, b.State, b.Labels, b.Assignees, b.Milestone
+			if cutFieldDiverged(b, true, same) {
+				t.Errorf("%s unchanged, cut in %s: diverged", field, side)
+			}
+			if got := cutFieldDiverged(b, false, c); got != pushed {
+				t.Errorf("%s without a snapshot: %v, want %v", field, got, pushed)
+			}
+		}
+		if cutFieldDiverged(base, true, changed) {
+			t.Errorf("%s changed, cut in neither: diverged", field)
+		}
+	}
+}
+
+// The gate of a remote resolution does not open for a local change of a cut
+// list either.
+func TestCutListKeepsTheGateShut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	const most = 1024
+	e := i491Setup(t, "clg", "", fakeIssue{Title: "Crane", Body: "b"})
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Labels = names(50, 40) })
+	e.pullBounded(t, most)
+	e.edit(t, store.IssueUpdate{Content: str("local")})
+	e.gh.edit(t, 5, func(f *fakeIssue) { f.Body = "forge" })
+	if r := e.pullBounded(t, most); r.Conflicts != 1 {
+		t.Fatalf("the pull of both sides' change: %+v", r)
+	}
+	if r := e.resolve(t, ResolveRemote); !r.Changed {
+		t.Fatalf("resolve remote: %+v", r)
+	}
+	e.edit(t, store.IssueUpdate{Metadata: map[string]any{"labels": []string{"local"}}})
+	if _, err := e.resolverOn(e.pool).ResolveConflict(context.Background(), e.proj, e.id(t), ResolveLocal, "", store.AuditStamp{}); !errors.Is(err, ErrLocalTruncated) {
+		t.Errorf("opening the gate over a cut list: %v, want ErrLocalTruncated", err)
 	}
 }

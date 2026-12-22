@@ -62,6 +62,10 @@ var (
 	ErrIssueScope = errors.New("store: issue scope not writable")
 	// ErrIssueBody — the body exceeds the persistence cap.
 	ErrIssueBody = errors.New("store: issue body exceeds cap")
+	// ErrIssueTitle — the title of an issue, or the author a comment's title is
+	// built with, is longer than MaxTagBytes. The unique index on the title
+	// refused it once the row was written, a server fault to the caller.
+	ErrIssueTitle = fmt.Errorf("store: title or author exceeds %d bytes", MaxTagBytes)
 	// ErrCommentParentRequired — a comment write carried no parent (a comment is
 	// a required-parent block; creating one orphaned is the §9.1a orphan case).
 	ErrCommentParentRequired = errors.New("store: comment requires a parent issue")
@@ -150,6 +154,19 @@ type IssueUpdate struct {
 	Tags     []string
 	Metadata map[string]any
 	Status   *string
+}
+
+// checkCaps refuses an update whose body, title or tags are over their caps.
+func (u IssueUpdate) checkCaps() error {
+	switch {
+	case u.Content != nil && len(*u.Content) > maxIssueBodyBytes:
+		return ErrIssueBody
+	case u.Title != nil && len(*u.Title) > MaxTagBytes:
+		return ErrIssueTitle
+	case TagOverCap(u.Tags):
+		return ErrTagOverCap
+	}
+	return nil
 }
 
 // bounded is what the update writes into the tags and the metadata of its row,
@@ -269,6 +286,9 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
 	}
+	if len(f.Title) > MaxTagBytes {
+		return nil, ErrIssueTitle
+	}
 	if TagOverCap(f.Tags) {
 		return nil, ErrTagOverCap
 	}
@@ -333,6 +353,9 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	}
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
+	}
+	if len(f.Author) > MaxTagBytes {
+		return nil, ErrIssueTitle
 	}
 	// Resolve the parent scope + title prefix + local_seq under FOR SHARE (the
 	// scope must not change between here and the child insert/PutBlockParent).
@@ -533,11 +556,8 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	if !scopeIn(scope, writableScopes) {
 		return nil, ErrIssueNotFound // uniform no-oracle: not writable = not found
 	}
-	if u.Content != nil && len(*u.Content) > maxIssueBodyBytes {
-		return nil, ErrIssueBody
-	}
-	if TagOverCap(u.Tags) {
-		return nil, ErrTagOverCap
+	if err := u.checkCaps(); err != nil {
+		return nil, err
 	}
 
 	set2, err := issueUpdateSet(u, set, typeName, curStatus, curTitle)

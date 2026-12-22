@@ -23,6 +23,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -58,6 +60,7 @@ func TestBlockBoundsCountAsPostgreSQL(t *testing.T) {
 		{"guard_status": "clean", "guard_verdict": map[string]any{"a": 1.0}, "a": "b"},
 		{"sensitivity_detector": map[string]any{"kind": "jwt", "reason": "r"}, "sensitivity_audit": map[string]any{"by": ""}, "local_seq": 7.0, "author": "anon"},
 		{"sensitivity_detector": strings.Repeat("x", 400), "sensitivity_audit": strings.Repeat("x", 400), "local_seq": 1e30, "author": "anne"},
+		{"labels": []any{"bug"}, "assignees": []any{}, "milestone": "v1", "forge": map[string]any{"number": 5.0}, "forge_state": "open", "truncated": false, "truncated_fields": []any{"labels"}, "x": "local"},
 	}
 	for range 200 {
 		doc := map[string]any{}
@@ -71,12 +74,12 @@ func TestBlockBoundsCountAsPostgreSQL(t *testing.T) {
 		for k := range doc {
 			tags = append(tags, k)
 		}
-		var gotTags, gotMeta int
-		if err := pool.QueryRow(context.Background(), store.BlockSizesSQL("$1::text[]", "$2::jsonb"), tags, doc).Scan(&gotTags, &gotMeta); err != nil {
+		var got [3]int
+		if err := pool.QueryRow(context.Background(), store.BlockSizesSQL("$1::text[]", "$2::jsonb"), tags, doc).Scan(&got[0], &got[1], &got[2]); err != nil {
 			t.Fatalf("%v: %v", doc, err)
 		}
-		if tagBytes, metaBytes := store.BlockSizesOf(tags, doc); tagBytes != gotTags || metaBytes != gotMeta {
-			t.Errorf("Go counts %d bytes of tags and %d of metadata, PostgreSQL %d and %d: %v", tagBytes, metaBytes, gotTags, gotMeta, doc)
+		if want := store.BlockSizesOf(tags, doc); got != want {
+			t.Errorf("tags, metadata and its local part: Go counts %v bytes, PostgreSQL %v: %v", want, got, doc)
 		}
 	}
 }
@@ -199,44 +202,43 @@ func TestRefusedOverABoundWritesNothing(t *testing.T) {
 	}
 }
 
-// TestTakenTitleIsRefusedBeforeTheWrite: a client's update onto the title of
-// another live block is refused on the read that locks its row, not by the
-// unique index once the new version is written (review of PR #804: 30 of 1 MB,
-// 32 MB of WAL, no booking).
-func TestTakenTitleIsRefusedBeforeTheWrite(t *testing.T) {
+// TestBoundsBesideTheOtherAnswers: a derivative's row answers as one whatever
+// the write would make of its size, and a chunk that holds more than the bound
+// is ingested again as it is, not with more.
+func TestBoundsBesideTheOtherAnswers(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
-	raw := make([]byte, 100_000)
-	_, _ = crand.Read(raw)
-	upsert := func(title string, md map[string]any) *store.Block {
-		b, err := store.UpsertBlock(ctx, pool, "learnings", title, "x", nil, md, "private", false, store.SensitivityWrite{}, "")
-		if err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-		return b
+	bounded := store.WithBlockBounds(ctx, store.BlockBounds{MetadataBytes: 1000})
+	large := map[string]any{"a": strings.Repeat("m", 900)}
+	if _, err := store.UpsertBlock(ctx, pool, "learnings", "a derivative", "derived body", nil, map[string]any{derived.MetadataKey: map[string]any{
+		"v": derived.ContractVersion, "stratum": int(derived.StratumDerived), "arm": "bba"}, "b": strings.Repeat("m", 900)},
+		"private", true, store.SensitivityWrite{Value: backends.SensInternal, Derived: true}, derived.TypeCatalog); err != nil {
+		t.Fatalf("derivative: %v", err)
 	}
-	block, holder := upsert("taken a", nil), upsert("taken b", nil)
-	taken := "taken b"
-	size := func() (n int64) {
-		if err := pool.QueryRow(ctx, `SELECT pg_total_relation_size('context_blocks')`).Scan(&n); err != nil {
-			t.Fatalf("size: %v", err)
-		}
-		return n
+	if _, err := store.UpsertBlock(bounded, pool, "learnings", "a derivative", "derived body", nil, large, "private", false, store.SensitivityWrite{}, ""); !errors.Is(err, store.ErrProvenanceProtected) {
+		t.Errorf("a write over the bound onto a derivative: %v, want ErrProvenanceProtected", err)
 	}
-	before := size()
-	for range 5 {
-		_, _, err := store.UpdateBlockBooked(ctx, pool, block.ID, store.UpdateBlockData{Title: &taken, Metadata: map[string]any{"a": hex.EncodeToString(raw)}},
-			[]string{"private"}, &store.WriteBudget{APIKeyID: "00000000-0000-0000-0000-000000000000"})
-		var refused *store.BlockIdentityTakenError
-		if !errors.As(err, &refused) || refused.ConflictID != holder.ID {
-			t.Fatalf("%v, want the refusal that names %s", err, holder.ID)
-		}
+
+	var src string
+	if err := pool.QueryRow(ctx, `INSERT INTO context_sources (file_path, file_hash, scope) VALUES ('b.md', 'b', 'private') RETURNING id::text`).Scan(&src); err != nil {
+		t.Fatalf("source: %v", err)
 	}
-	if grown := size() - before; grown > 200_000 {
-		t.Errorf("5 refused updates of 200 KB grew the relation by %d", grown)
+	chunk := func(ctx context.Context, n int) error {
+		_, err := store.InsertChunk(ctx, pool, src, 0, "learnings", "a chunk", "text", nil, map[string]any{"a": strings.Repeat("m", n)}, "private")
+		return err
+	}
+	if err := chunk(ctx, 2000); err != nil {
+		t.Fatalf("chunk: %v", err)
+	}
+	if err := chunk(bounded, 2000); err != nil {
+		t.Errorf("the same chunk again, over the bound: %v", err)
+	}
+	var bound *store.BlockBoundError
+	if err := chunk(bounded, 2001); !errors.As(err, &bound) {
+		t.Errorf("a larger one: %v, want the bound's refusal", err)
 	}
 }
 

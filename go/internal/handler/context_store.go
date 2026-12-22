@@ -386,6 +386,9 @@ func blockSizeLimit(category, title, content string, tags []string) string {
 // entry limit and answered 500).
 var tagOverCapMsg = fmt.Sprintf("Tag exceeds %d bytes", store.MaxTagBytes)
 
+// issueTitleCapMsg is the refusal of store.ErrIssueTitle on the issue verbs.
+var issueTitleCapMsg = fmt.Sprintf("title or author exceeds %d bytes", store.MaxTagBytes)
+
 // sizeCapReject maps the store's own size refusals of a write (issue #569)
 // onto the answer of the gates, 413 size_cap: a tag over the cap that no gate
 // checked (store.ErrTagOverCap, a confirm card staged before the cap), and

@@ -602,8 +602,8 @@ booking run in the update's transaction under the key's lock (the lock a batch t
 two updates at the edge of the window get exactly what is left, and an update that does
 not fit writes nothing and answers `isError: true`, code `rate_limit`, `Rate limit
 exceeded: max <n> writes per 60 seconds`. An update whose fields already hold what it
-sends costs nothing, and so does one refused for a block's bounds or for a title another
-block has; a refusal that only the written row can give (an issue's milestone) costs one
+sends costs nothing, and so does one refused for a block's bounds; a refusal that only
+the written row can give (a title another block has, an issue's milestone) costs one
 write ([api](api.md#the-write-budget-of-a-single-update)). A staged update pays at stage time, in the stage's transaction, as
 every staged write does; its `confirm` books nothing.
 

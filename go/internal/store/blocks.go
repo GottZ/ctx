@@ -1959,8 +1959,7 @@ const blockIdentityIndex = "uq_context_category_title_scope"
 type BlockIdentityTakenError struct {
 	ConflictID string
 	// refusedKey is the DETAIL of the 23505, PostgreSQL's own statement of the
-	// key it refused ("Key (category, title, scope)=(…) already exists."), ""
-	// when the holder was read before the statement (blockUpdate.charge).
+	// key it refused ("Key (category, title, scope)=(…) already exists.").
 	refusedKey string
 }
 
@@ -2145,9 +2144,7 @@ func updateBlock(ctx context.Context, pool *pgxpool.Pool, id string, data Update
 	}
 	var taken *BlockIdentityTakenError
 	if errors.As(err, &taken) {
-		if taken.ConflictID == "" {
-			taken.ConflictID = blockIdentityHolder(ctx, pool, id, data, writeScopes, taken.refusedKey)
-		}
+		taken.ConflictID = blockIdentityHolder(ctx, pool, id, data, writeScopes, taken.refusedKey)
 		return nil, false, taken
 	}
 	if err != nil {

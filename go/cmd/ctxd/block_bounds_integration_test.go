@@ -219,8 +219,8 @@ func TestBlockBoundsOnEveryWritePath(t *testing.T) {
 		// An issue comment takes metadata, no tags.
 		// Its author is stored in the metadata as well.
 		over := map[string]any{"a": bbPad(bbMetaMax)}
-		if r := f.manage(k, "issue-comment-create", "", map[string]any{"parent_id": issueID, "content": "bb whole comment", "author": bbPad(bbMetaMax)}); bbNotRefused(r, metaKey) != "" {
-			t.Errorf("manage issue-comment-create, an author over the bound: %s — %d %s", bbNotRefused(r, metaKey), r.status, bbShort(r.answer))
+		if r := f.manage(k, "issue-comment-create", "", map[string]any{"parent_id": issueID, "content": "bb whole comment", "author": bbPad(1500), "metadata": map[string]any{"a": bbPad(bbMetaMax - 1500)}}); bbNotRefused(r, metaKey) != "" {
+			t.Errorf("manage issue-comment-create, an author that takes the metadata over the bound: %s — %d %s", bbNotRefused(r, metaKey), r.status, bbShort(r.answer))
 		}
 		if r := f.manage(k, "issue-comment-create", "", map[string]any{"parent_id": issueID, "content": "bb whole comment", "metadata": over}); bbNotRefused(r, metaKey) != "" {
 			t.Errorf("manage issue-comment-create: %s — %d %s", bbNotRefused(r, metaKey), r.status, bbShort(r.answer))

@@ -272,16 +272,22 @@ func UpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, 
 // naming one target, two blocks declaring each other), which a check of one
 // item at a time cannot see. The staged MCP batch runs it, so a card never
 // promises a batch its confirm would refuse on today's rows; the confirm
-// decides again. It spends nothing of budget: a batch that no longer fits is
-// refused before its first write (refuseSpentBudget), and a refusal after it is
-// booked as UpsertBlocks books one (BookRefusedWrites). nil: neither.
+// decides again. It spends nothing of budget: a batch whose card would not fit
+// it — every item, as ReserveWriteIntents counts them — is refused before its
+// first write, and a refusal after it is booked as UpsertBlocks books one
+// (BookRefusedWrites). nil: neither.
 func CheckUpsertBlocks(ctx context.Context, pool *pgxpool.Pool, items []BatchUpsert, apiKeyID string, types *blocktype.Set, budget *WriteBudget) error {
 	prep, err := prepareBatch(blockBoundsOf(ctx), items)
 	if err != nil {
 		return err
 	}
 	err = writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: check block batch"), func(tx pgx.Tx, extra []string) error {
-		if _, err := upsertBlocksTx(ctx, tx, items, prep, apiKeyID, types, extra, budget); err != nil {
+		if budget != nil {
+			if err := budget.check(ctx, tx, len(items)); err != nil {
+				return err
+			}
+		}
+		if _, err := upsertBlocksTx(ctx, tx, items, prep, apiKeyID, types, extra, nil); err != nil {
 			return err
 		}
 		return pgxdb.ErrRollback

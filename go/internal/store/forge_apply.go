@@ -28,6 +28,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -57,8 +59,12 @@ func CapForgeBody(s string) (string, bool) {
 
 // ForgeTruncatedFields is the metadata key of a pulled issue that names the
 // fields CapForgeMeta cut, absent when it cut none. The push never sends such
-// a field (forge.touchesCut): the forge's list would lose what ctx cut.
+// a field (forge.cutFieldDiverged): the forge's list would lose what ctx cut.
 const ForgeTruncatedFields = "truncated_fields"
+
+// forgeMetadataKeys are the metadata keys the pull of an issue writes, sorted
+// (forgeIssueMeta).
+var forgeMetadataKeys = slices.Sorted(maps.Keys(forgeIssueMeta(ForgeIssueContent{TruncatedFields: []string{""}})))
 
 // CapForgeMeta cuts the values a pull takes from the forge into the metadata
 // of an issue's block, and its title, which no other cap holds, and names what
@@ -73,7 +79,7 @@ const ForgeTruncatedFields = "truncated_fields"
 // this order; a list keeps what comes before the first name that does not fit.
 // The empty document and a state of GitHub's stay whatever the bound is, about
 // 200 bytes: the status of the block hangs on the state. What local writes
-// keep in the same block is held by their own bound, not by this one.
+// keep in the same block is held to the bound by itself (BlockBounds.check).
 //
 // A title is cut at MaxTagBytes, the most an index entry of it takes: above,
 // the unique index refused the block and the pull stood still. GitHub's titles

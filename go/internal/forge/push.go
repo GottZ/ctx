@@ -141,7 +141,7 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 
 	base, baseOK := parseIssueProjection(c.BaseFields)
 	patch, conflict := diffIssue(base, baseOK, ctxProj, truncated)
-	if conflict || cutFieldDiverged(c.Block.Metadata, base, baseOK, ctxProj) {
+	if conflict || cutFieldDiverged(base, baseOK, ctxProj) {
 		if err := store.FlagPushConflict(ctx, p.pool, c.Block.ID, p.clock()); err != nil {
 			return false, err
 		}
@@ -565,12 +565,12 @@ func diffIssue(base issueProjection, baseOK bool, ctx issueProjection, truncated
 }
 
 // cutFieldDiverged says whether the block differs from base (baseOK=false: no
-// snapshot to tell) in a field the pull stored cut (store.CapForgeMeta) — the
-// rule of the truncated body, for the title and the two lists: PATCHed, the
+// snapshot to tell) in a field one of the two holds cut (store.CapForgeMeta) —
+// the rule of the truncated body, for the title and the two lists: PATCHed, the
 // forge would lose what ctx cut, so the mapping is flagged instead. An
 // unchanged one is in no PATCH.
-func cutFieldDiverged(meta map[string]any, base issueProjection, baseOK bool, ctx issueProjection) bool {
-	return slices.ContainsFunc(metaStrings(meta, store.ForgeTruncatedFields), func(field string) bool {
+func cutFieldDiverged(base issueProjection, baseOK bool, ctx issueProjection) bool {
+	return slices.ContainsFunc(slices.Concat(base.Cut, ctx.Cut), func(field string) bool {
 		switch field {
 		case "title":
 			return !baseOK || ctx.Title != base.Title

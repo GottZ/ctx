@@ -188,7 +188,7 @@ func projectSide(pol issueTypePolicy, kind string, b *store.Block, baseFields js
 func localTruncated(meta map[string]any, basis, ctx json.RawMessage) bool {
 	b, ok := parseIssueProjection(basis)
 	c, _ := parseIssueProjection(ctx)
-	return metaBool(meta, "truncated") && (!ok || b.Body != c.Body) || cutFieldDiverged(meta, b, ok, c)
+	return metaBool(meta, "truncated") && (!ok || b.Body != c.Body) || cutFieldDiverged(b, ok, c)
 }
 
 // cellName names the matrix cell of block, base and forge.

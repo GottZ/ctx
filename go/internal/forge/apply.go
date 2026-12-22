@@ -169,7 +169,10 @@ func (p issueTypePolicy) keepsStatus(cur *store.Block, remoteState string) bool 
 // base without a snapshot (a legacy row, or a base the push recorded as
 // unknown) yields to metadata.forge_state, the state the last base write
 // left on the block, and a block without either keeps the terminal-set rule.
+//
+// The fields the base records as cut count as cut in the block (withCutOf).
 func (p issueTypePolicy) ctxIssueBase(b *store.Block, baseFields json.RawMessage) ([]byte, string) {
+	b = withCutOf(b, baseFields)
 	if !p.registryOK || b.WorkflowStatus == "" || slices.Contains(p.states, b.WorkflowStatus) {
 		return CtxIssueBase(b, p.terminalSet, p.registryOK)
 	}
@@ -210,8 +213,7 @@ func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, iss
 			continue // no forge identity — defensive (the client never yields this)
 		}
 		m, exists := maps[iss.Number]
-		iss, cut := capIssue(iss, most)
-		r, err := a.applyIssue(ctx, project, pol, writable, iss, cut, m, exists)
+		r, err := a.applyIssue(ctx, project, pol, writable, capIssue(iss, most), m, exists)
 		if err != nil {
 			return res, err // mid-page failure ⇒ page aborts, cursor un-advanced
 		}
@@ -224,24 +226,23 @@ func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, iss
 }
 
 // capIssue cuts what iss puts into its block beside the body (which
-// ForgeIssueBase caps) and names the fields it cut (store.CapForgeMeta).
-func capIssue(iss IssueRemote, most int) (IssueRemote, []string) {
+// ForgeIssueBase caps) and notes the fields it cut (store.CapForgeMeta).
+func capIssue(iss IssueRemote, most int) IssueRemote {
 	c := store.ForgeIssueContent{Number: iss.Number, Title: iss.Title, ForgeState: iss.State,
 		Labels: iss.Labels, Assignees: iss.Assignees, Milestone: iss.Milestone}
 	store.CapForgeMeta(&c, most)
-	iss.Title, iss.State, iss.Labels, iss.Assignees, iss.Milestone = c.Title, c.ForgeState, c.Labels, c.Assignees, c.Milestone
-	return iss, c.TruncatedFields
+	iss.Title, iss.State, iss.Labels, iss.Assignees, iss.Milestone, iss.Cut = c.Title, c.ForgeState, c.Labels, c.Assignees, c.Milestone, c.TruncatedFields
+	return iss
 }
 
-// applyIssue applies one fetched issue, capped (capIssue); cut are the fields
-// the cap shortened.
+// applyIssue applies one fetched issue, capped (capIssue).
 func (a *Applier) applyIssue(ctx context.Context, project store.ProjectRow, pol issueTypePolicy,
-	writable []string, iss IssueRemote, cut []string, m store.SyncMap, exists bool) (ApplyResult, error) {
+	writable []string, iss IssueRemote, m store.SyncMap, exists bool) (ApplyResult, error) {
 
 	forgeFields, forgeH, cappedBody, truncated := ForgeIssueBase(iss)
 	fUpdated := iss.UpdatedAt
 	content := store.ForgeIssueContent{
-		Number: iss.Number, Title: iss.Title, Body: cappedBody, Truncated: truncated, TruncatedFields: cut,
+		Number: iss.Number, Title: iss.Title, Body: cappedBody, Truncated: truncated, TruncatedFields: iss.Cut,
 		ForgeState: iss.State, Labels: iss.Labels, Assignees: iss.Assignees,
 		Milestone: iss.Milestone, WorkflowStatus: pol.workflowStatusFor(iss.State),
 	}

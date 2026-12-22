@@ -106,3 +106,25 @@ func TestCheckUpdateBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestLocalPartOfAPulledBlock: over the bound, the keys the forge pull writes
+// do not make room for a caller's: both parts keep the bound by themselves.
+func TestLocalPartOfAPulledBlock(t *testing.T) {
+	pad := func(n int) string { return strings.Repeat("m", n) }
+	bounds := BlockBounds{MetadataBytes: 100}
+	for _, c := range []struct {
+		name          string
+		stored, after map[string]any
+		refused       bool
+	}{
+		{"pulled and local within the bound together", nil, map[string]any{"labels": []any{pad(30)}, "x": pad(30)}, false},
+		{"the pulled part gives way to a first local one", map[string]any{"labels": []any{pad(80)}}, map[string]any{"labels": []any{}, "x": pad(70)}, false},
+		{"and to a second", map[string]any{"labels": []any{pad(80)}, "x": pad(70)}, map[string]any{"labels": []any{}, "x": pad(70), "y": pad(60)}, true},
+		{"a local part over the bound shrinks", map[string]any{"labels": []any{pad(80)}, "x": pad(150)}, map[string]any{"labels": []any{pad(80)}, "x": pad(140)}, false},
+		{"over the bound, unchanged", map[string]any{"labels": []any{pad(80)}, "x": pad(150)}, map[string]any{"labels": []any{pad(80)}, "x": pad(150)}, false},
+	} {
+		if err := bounds.check(sizesOf(nil, c.stored), sizesOf(nil, c.after)); (err != nil) != c.refused {
+			t.Errorf("%s: %v, want refused %v", c.name, err, c.refused)
+		}
+	}
+}

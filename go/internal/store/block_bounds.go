@@ -72,23 +72,40 @@ func (e *BlockBoundError) Error() string {
 	return fmt.Sprintf("%s: the block would hold %d bytes, at most %d are allowed (%s)", e.Field, e.Bytes, e.Max, e.Setting)
 }
 
-// blockSizes is what the tags and the metadata of a block take of its bounds.
-type blockSizes struct{ tags, metadata int }
+// blockSizes is what the tags and the metadata of a block take of its bounds;
+// local is the metadata without the keys the forge pull writes.
+type blockSizes struct{ tags, metadata, local int }
 
 func sizesOf(tags []string, metadata map[string]any) blockSizes {
-	return blockSizes{tags: jsonbTextBytes(tags), metadata: jsonbTextBytes(countedMetadata(metadata))}
+	counted := countedMetadata(metadata)
+	n := blockSizes{tags: jsonbTextBytes(tags), metadata: jsonbTextBytes(counted)}
+	for _, k := range forgeMetadataKeys {
+		delete(counted, k) // countedMetadata made the map
+	}
+	n.local = jsonbTextBytes(counted)
+	return n
 }
 
 // check refuses a write that leaves a block (after) with tags or metadata over
 // their bound, unless they take no more than they did before it (stored, zero
 // for a new block): a block over a bound — stored before it existed, or before
 // it was lowered — can be stored again as it is and made smaller step by step.
+//
+// The metadata over its bound holds the same for its local part: the pull
+// writes its keys anew up to the bound (CapForgeMeta), so a local write that
+// emptied them and put its own in their place, round after round, grew the
+// block without an end, each write no larger than the one before. What the
+// keys of a caller take stays within the bound, what the pull's take within
+// the bound again.
 func (b BlockBounds) check(stored, after blockSizes) error {
 	if over(b.TagsBytes, stored.tags, after.tags) {
 		return &BlockBoundError{Field: "tags", Setting: "writes.block_tags_max_bytes", Bytes: after.tags, Max: b.TagsBytes}
 	}
 	if over(b.MetadataBytes, stored.metadata, after.metadata) {
 		return &BlockBoundError{Field: "metadata", Setting: "writes.block_metadata_max_bytes", Bytes: after.metadata, Max: b.MetadataBytes}
+	}
+	if over(b.MetadataBytes, stored.local, after.local) {
+		return &BlockBoundError{Field: "metadata", Setting: "writes.block_metadata_max_bytes", Bytes: after.local, Max: b.MetadataBytes}
 	}
 	return nil
 }
@@ -108,15 +125,18 @@ type boundedWrite struct{ tags, metadata string }
 // its latest version, so two writers of one block are decided one after the
 // other, each on what the one before it left.
 func (b BlockBounds) fitsSQL(w boundedWrite) string {
-	fits := func(most int, after, stored string) string {
-		return fmt.Sprintf("\n\t\t  AND (%s <= %d OR %s <= %s)", after, most, after, stored)
-	}
 	sql := ""
 	if b.TagsBytes > 0 && w.tags != "" {
-		sql += fits(b.TagsBytes, tagsBytesSQL(w.tags), tagsBytesSQL("context_blocks.tags"))
+		after := tagsBytesSQL(w.tags)
+		sql += fmt.Sprintf("\n\t\t  AND (%s <= %d OR %s <= %s)", after, b.TagsBytes, after, tagsBytesSQL("context_blocks.tags"))
 	}
 	if b.MetadataBytes > 0 && w.metadata != "" {
-		sql += fits(b.MetadataBytes, metadataBytesSQL(w.metadata), metadataBytesSQL("context_blocks.metadata"))
+		// Within the bound the local part is, too: only a document over it
+		// is counted a second time.
+		after, local := metadataBytesSQL(w.metadata, uncountedKeySQL), metadataBytesSQL(w.metadata, uncountedLocalKeySQL)
+		sql += fmt.Sprintf("\n\t\t  AND (%s <= %d OR (%s <= %s AND %s <= GREATEST(%d, %s)))", after, b.MetadataBytes,
+			after, metadataBytesSQL("context_blocks.metadata", uncountedKeySQL),
+			local, b.MetadataBytes, metadataBytesSQL("context_blocks.metadata", uncountedLocalKeySQL))
 	}
 	return sql
 }
@@ -126,30 +146,34 @@ func (b BlockBounds) fitsSQL(w boundedWrite) string {
 // fit it, nil for one that does, pgx.ErrNoRows without such a row.
 func (b BlockBounds) refusal(ctx context.Context, q pgxdb.Rower, w boundedWrite, where string, args ...any) error {
 	var stored, after blockSizes
-	tags, metadata := "0", "0"
-	if w.tags != "" {
-		tags = tagsBytesSQL(w.tags)
+	if w.tags == "" {
+		w.tags = "context_blocks.tags"
 	}
-	if w.metadata != "" {
-		metadata = metadataBytesSQL(w.metadata)
+	if w.metadata == "" {
+		w.metadata = "context_blocks.metadata"
 	}
-	if err := q.QueryRow(ctx, `SELECT `+tagsBytesSQL("context_blocks.tags")+`, `+metadataBytesSQL("context_blocks.metadata")+`,
-		       `+tags+`, `+metadata+`
-		  FROM context_blocks WHERE `+where, args...).Scan(&stored.tags, &stored.metadata, &after.tags, &after.metadata); err != nil {
+	if err := q.QueryRow(ctx, `SELECT `+blockSizesSQL("context_blocks.tags", "context_blocks.metadata")+`,
+		       `+blockSizesSQL(w.tags, w.metadata)+`
+		  FROM context_blocks WHERE `+where, args...).Scan(&stored.tags, &stored.metadata, &stored.local, &after.tags, &after.metadata, &after.local); err != nil {
 		return err //nolint:wrapcheck // the callers test it for pgx.ErrNoRows and label it
 	}
 	return b.check(stored, after)
 }
 
-// tagsBytesSQL and metadataBytesSQL are blockSizes in SQL: the bytes of the
-// JSON text of the tags expression or the metadata document, an empty list or
+// blockSizesSQL is sizesOf in SQL, as three columns: the bytes of the JSON text
+// of the tags expression and of the metadata document, an empty list or
 // object ("[]", "{}") as nothing.
+func blockSizesSQL(tags, metadata string) string {
+	return tagsBytesSQL(tags) + `, ` + metadataBytesSQL(metadata, uncountedKeySQL) + `, ` + metadataBytesSQL(metadata, uncountedLocalKeySQL)
+}
+
 func tagsBytesSQL(tags string) string {
 	return `COALESCE(NULLIF(octet_length(to_jsonb(` + tags + `)::text), 2), 0)`
 }
 
-func metadataBytesSQL(doc string) string {
-	return `COALESCE((SELECT NULLIF(octet_length((d.m - ARRAY(SELECT k FROM jsonb_object_keys(d.m) AS k WHERE ` + uncountedKeySQL + `))::text), 2)
+// metadataBytesSQL counts doc without the keys k for which uncounted holds.
+func metadataBytesSQL(doc, uncounted string) string {
+	return `COALESCE((SELECT NULLIF(octet_length((d.m - ARRAY(SELECT k FROM jsonb_object_keys(d.m) AS k WHERE ` + uncounted + `))::text), 2)
 		FROM (SELECT ` + doc + ` AS m OFFSET 0) AS d WHERE jsonb_typeof(d.m) = 'object'), 0)`
 }
 
@@ -162,8 +186,9 @@ func metadataBytesSQL(doc string) string {
 // value is no longer than that: the caller did not send it. A longer one is a
 // caller's, who may write these keys too, and counts.
 //
-// The forge pull's keys are not here: what it writes counts for the local
-// writes after it, and is bounded where it comes from (CapForgeMeta).
+// The forge pull's keys are not here (forgeMetadataKeys): what it writes counts
+// for the local writes after it, and is bounded where it comes from
+// (CapForgeMeta).
 var ownMetadataKeys = []struct {
 	key     string
 	longest any
@@ -183,6 +208,9 @@ var uncountedKeySQL = func() string {
 	}
 	return sql
 }()
+
+// uncountedLocalKeySQL is uncountedKeySQL and the keys the forge pull writes.
+var uncountedLocalKeySQL = uncountedKeySQL + ` OR k = ANY('{` + strings.Join(forgeMetadataKeys, ",") + `}')`
 
 // uncountedKey says whether the key k of a metadata document, with the value
 // v, is ctx's own and does not count: a key of the guard, which no caller can

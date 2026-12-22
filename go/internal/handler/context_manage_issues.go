@@ -459,6 +459,8 @@ func writeIssueStoreError(w http.ResponseWriter, action string, err error, reqID
 		writeBadRequest(w, "comment requires a parent_id")
 	case errors.Is(err, store.ErrIssueBody):
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": "body exceeds 50 KB cap"})
+	case errors.Is(err, store.ErrIssueTitle):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": issueTitleCapMsg})
 	case errors.Is(err, store.ErrTagOverCap):
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": tagOverCapMsg})
 	case errors.Is(err, store.ErrReservedMetadata):
