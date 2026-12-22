@@ -39,6 +39,28 @@ const (
    AND l.classid = hashtext('ctx:tenant-delete')::oid AND l.objid = hashtext($1::uuid::text)::oid)`
 )
 
+// pruneTurnSQL is the turn of a tenant-delete's transaction: every one that
+// takes rows takes it first, exclusively, one lock for the database. Two
+// deletes at once whose tenants' keys wrote into each other's scopes want the
+// same rows — the one drains a scope table by table, the other takes its keys
+// out of them in the order of its statements and of its foreign keys —, and
+// each held some and waited for the other's (40P01 in 12 of 56 forced rounds,
+// issue #619). With the turn the steps of two deletes alternate and never
+// overlap, whatever they take. Nobody else asks for it, and who waits for it
+// holds nothing yet, so it joins no cycle; it goes with its transaction, not
+// with the delete, so a second delete of the same tenant runs beside the first
+// as before and an instance that dies leaves none.
+const pruneTurnSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:tenant-delete-turn'), 0)`
+
+// takePruneTurn takes the turn (pruneTurnSQL), the first statement of a
+// transaction of the prune.
+func takePruneTurn(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, pruneTurnSQL); err != nil {
+		return fmt.Errorf("tenant-delete turn: %w", err)
+	}
+	return nil
+}
+
 // ErrTenantDeleteRunning: the tenant's status was to leave 'offboarding'
 // while a delete of the tenant runs (UpdateTenant). Nothing was written.
 var ErrTenantDeleteRunning = errors.New("store: a delete of the tenant is running; its status stays offboarding until that delete has ended")

@@ -43,8 +43,10 @@ const projectTenantStatusSQL = `SELECT p.scope::text, t.status
 //     mark reads the tenant offboarding here and writes nothing.
 //
 // The key step of ANOTHER tenant's delete, which removes the key that created
-// the project, waits for neither gate: it takes the project row before the
-// secret rows itself (detachKeyRefs).
+// the project or set its secrets, waits for neither gate: it takes the project
+// rows, then the secret rows in id order (detachKeyRefs), and so does every
+// caller here; the one that takes both of a project's secrets (DeleteProject)
+// locks them in that order first.
 //
 // A project that is gone is not refused: the caller's row lock finds no row
 // either.
@@ -55,6 +57,25 @@ func holdProjectWriter(ctx context.Context, tx pgx.Tx, projectID string) error {
 			return err
 		}
 	}
+	return holdProjectGates(ctx, tx, projectID, key, isRequest)
+}
+
+// HoldProjectTenant is holdProjectWriter's second gate alone, the first step
+// of every other transaction that takes more than one row of a project: its
+// row and the mappings (LockProjectForCursor, RecordForgeRepository), an
+// issue's block with its mapping or the blocks it names (forge.Applier,
+// forge.Pusher). The tenant's delete takes the same rows in its own order —
+// the blocks as it finds them, their mappings by the cascade, the project at
+// the end —, and without the gate the two met in a deadlock (issue #619). A
+// sync of a tenant whose delete has begun writes nothing more
+// (ErrTenantOffboarding); one of a suspended tenant ends as it began.
+func HoldProjectTenant(ctx context.Context, tx pgx.Tx, projectID string) error {
+	return holdProjectGates(ctx, tx, projectID, RequestKey{}, false)
+}
+
+// holdProjectGates takes, in one round trip, the gate of key when the caller
+// is a request, and the gate of the project's tenant.
+func holdProjectGates(ctx context.Context, tx pgx.Tx, projectID string, key RequestKey, isRequest bool) error {
 	b := &pgx.Batch{}
 	if isRequest {
 		queueKeyGate(b, key)

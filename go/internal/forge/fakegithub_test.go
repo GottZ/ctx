@@ -72,6 +72,8 @@ type fakeGitHub struct {
 	moved       map[int64]string      // removed issues a PATCH is redirected for (301), by number
 	entry       func(map[string]any)  // changes an entry of a listing before it is served (setEntry)
 	repository  string                // the answer to GET /repos/o/r; "" is a 404 (setRepository)
+	repoAsks    int                   // GET /repos/o/r so far
+	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
 
 // fakeStampAnswer is what a write's answer carries as updated_at.
@@ -419,10 +421,22 @@ func (f *fakeGitHub) setRepository(body string) {
 	f.mu.Unlock()
 }
 
+// failRepository makes GET /repos/o/r fail with status; 0 ends it.
+func (f *fakeGitHub) failRepository(status int) {
+	f.mu.Lock()
+	f.repoStatus = status
+	f.mu.Unlock()
+}
+
 func (f *fakeGitHub) serveRepository(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	body := f.repository
+	body, status := f.repository, f.repoStatus
+	f.repoAsks++
 	f.mu.Unlock()
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
 	if body == "" {
 		http.NotFound(w, r)
 		return

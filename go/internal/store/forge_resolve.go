@@ -336,8 +336,13 @@ func ResetForgeStamps(ctx context.Context, tx pgx.Tx, projectID, scope, blockID 
 // LockProjectForCursor locks the project row FOR NO KEY UPDATE inside the
 // caller's transaction, before the block and mapping rows it takes next (a
 // project delete takes the project row and then its mappings, so the project
-// row comes first here too), and answers whether it exists.
+// row comes first here too), and answers whether it exists. The gate of the
+// project's tenant comes before it (HoldProjectTenant): the tenant's delete
+// takes the blocks and their mappings before the project row.
 func LockProjectForCursor(ctx context.Context, tx pgx.Tx, projectID string) (bool, error) {
+	if err := HoldProjectTenant(ctx, tx, projectID); err != nil {
+		return false, err
+	}
 	var one int
 	err := tx.QueryRow(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR NO KEY UPDATE`, projectID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {

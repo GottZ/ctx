@@ -6,7 +6,9 @@
 // the sync before its first listing, until a PATCH says with forge_history
 // what it is: before, its issues were written onto the blocks of the old
 // one's issues with the same numbers, its older issues never came, and the
-// push sent the old one's edits to it. store.ForgeRepository has the design.
+// push sent the old one's edits to it. One that took over the name of the old
+// one stops it in the same way, without a PATCH. store.ForgeRepository has the
+// design.
 //
 //	go test -tags=integration ./internal/forge/ -run 'TestForgeHistory' -count=1 -v
 package forge
@@ -16,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -127,14 +130,7 @@ func (e historyEnv) patch(t *testing.T, owner, repo string, h store.ForgeHistory
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A run is done for its caller (SyncManager.Status) a moment before its
-	// row and its mark say so.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		_, _, err = store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, raw, h)
-		if !errors.Is(err, store.ErrProjectSyncRunning) || time.Now().After(deadline) {
-			break
-		}
-	}
+	_, _, err = store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, raw, h)
 	if err != nil {
 		t.Fatalf("patch to %s/%s %q: %v", owner, repo, h, err)
 	}
@@ -351,8 +347,9 @@ func TestForgeHistoryOnTheWayBackFromAnEmptyRepository(t *testing.T) {
 
 // Whatever a PATCH said on the way, no issue number of the repository the
 // project syncs with has two mappings, and the way back to A with "new" ends at
-// A's own blocks: after a "keep" that was wrong, after one no sync followed,
-// and for a project that has no record yet.
+// A's own blocks: after a "keep" that was wrong and after one no sync followed.
+// A project that left A before a sync had A's identity gets blocks of its own
+// for A's issues (apart): the name does not say that it is the same repository.
 func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
 	const a, b, run = "r", "other", "sync"
 	step := func(repo string, h store.ForgeHistory) [2]string { return [2]string{repo, string(h)} }
@@ -360,14 +357,15 @@ func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
 		name     string
 		unrecord bool
 		steps    [][2]string
+		apart    bool
 	}{
-		{"a wrong keep on the way back", false, [][2]string{step(b, "new"), {run}, step(a, "keep"), {run}, step(a, "new"), {run}}},
-		{"a keep no sync followed", false, [][2]string{step(b, "keep"), step(a, "new"), {run}}},
-		{"a keep no sync followed, and back without a word", false, [][2]string{step(b, "keep"), step(a, ""), {run}}},
-		{"keep at the same repository first", false, [][2]string{step(a, "keep"), step(b, "new"), {run}, step(a, "new"), {run}}},
-		{"no record yet", true, [][2]string{step(b, "new"), {run}, step(a, "new"), {run}}},
-		{"no record yet, asked first", true, [][2]string{step(b, ""), {"stops"}, step(b, "new"), {run}, step(a, "new"), {run}}},
-		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {run}}},
+		{"a wrong keep on the way back", false, [][2]string{step(b, "new"), {run}, step(a, "keep"), {run}, step(a, "new"), {run}}, false},
+		{"a keep no sync followed", false, [][2]string{step(b, "keep"), step(a, "new"), {run}}, false},
+		{"a keep no sync followed, and back without a word", false, [][2]string{step(b, "keep"), step(a, ""), {run}}, false},
+		{"keep at the same repository first", false, [][2]string{step(a, "keep"), step(b, "new"), {run}, step(a, "new"), {run}}, false},
+		{"no record yet", true, [][2]string{step(b, "new"), {run}, step(a, "new"), {run}}, true},
+		{"no record yet, asked first", true, [][2]string{step(b, ""), {"stops"}, step(b, "new"), {run}, step(a, "new"), {run}}, true},
+		{"no record yet, back after the question", true, [][2]string{step(b, ""), {"stops"}, step(a, "new"), {run}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newHistoryEnv(t, "histways")
@@ -395,6 +393,17 @@ func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
 					t.Fatalf("after step %d %v: %d numbers with two mappings (%v)", i+1, s, twice, err)
 				}
 			}
+			if tc.apart {
+				for id, body := range map[string]string{one: "a one", five: "a five"} {
+					if b := getBlock(t, e.pool, e.proj.Scope, id); b == nil || b.Content != body {
+						t.Errorf("a first block: %+v, want it with %q", b, body)
+					}
+				}
+				if id, _, _ := e.blockOf(t, 1); id == one {
+					t.Errorf("the first block of #1 is mapped again, and nothing said that it is the same repository")
+				}
+				return
+			}
 			e.wantBlock(t, 1, one, "#1 Crane", "a one")
 			e.wantBlock(t, 5, five, "#5 Quay", "a five")
 		})
@@ -417,26 +426,262 @@ func TestForgeHistoryWithoutAnIdentity(t *testing.T) {
 	e.wantBlock(t, 1, "", "#1 Lathe", "b one")
 }
 
-// A repository that was deleted and created again under its old name is the
-// same target and another repository: "new" keeps its issues off the old
-// one's blocks.
-func TestForgeHistoryNewForARepositoryCreatedAgain(t *testing.T) {
-	e := newHistoryEnv(t, "histagain")
-	one, _, _ := e.blockOf(t, 1)
+// pushes makes the project's runs push to A: a token, push_enabled, and the
+// production push pass.
+func (e historyEnv) pushes(t *testing.T) {
+	t.Helper()
+	e.m.newForge = func(string) Forge { return e.a.syncClient() }
+	e.m.throttle = NewThrottle()
+	e.m.SetPush(e.pusher().PushProject)
+	e.i474Token(t, e.m)
+	if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET push_enabled = true WHERE id = $1::uuid`, e.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// takeName lets another repository answer under A's name, as after a delete
+// or a rename and a new one: an issue #1 newer than everything A had, and an
+// older #5.
+func (e historyEnv) takeName() {
 	e.a.mu.Lock()
-	e.a.issues, e.a.comments = []fakeIssue{{Number: 1, Title: "Plan", Body: "a new one", Updated: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)}}, nil
+	e.a.issues = []fakeIssue{
+		{Number: 1, Title: "Plan", Body: "a new one", Updated: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)},
+		{Number: 5, Title: "Five", Body: "another five", Updated: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	e.a.comments = nil
 	e.a.mu.Unlock()
 	e.a.setRepository(`{"id":99,"created_at":"2026-03-31T00:00:00Z"}`)
+}
 
+// A repository that took the name of the one the project synced with is the
+// same target: no PATCH says so, and before, the run wrote its #1 onto the
+// block of the old #1 and sent it the local edit of the old #5. Now every run
+// stops before its first listing and its first write, and says so on the
+// project, until a PATCH of the same forge says what it is.
+func TestForgeHistoryOfARepositoryThatTookTheName(t *testing.T) {
+	const edited = "a five, edited here"
+	setup := func(t *testing.T) (e historyEnv, one, five string) {
+		t.Helper()
+		e = newHistoryEnv(t, "histtaken")
+		e.pushes(t)
+		one, _, _ = e.blockOf(t, 1)
+		five, _, _ = e.blockOf(t, 5)
+		body := edited
+		e.edit(t, store.IssueUpdate{Content: &body})
+		e.takeName()
+		pages, comments := e.a.pagesServed.Load(), e.a.commentPages.Load()
+		for range 2 {
+			e.stops(t)
+		}
+		if p, c := e.a.pagesServed.Load()-pages, e.a.commentPages.Load()-comments; p != 0 || c != 0 {
+			t.Errorf("the stopped runs listed %d pages of issues and %d of comments, want none", p, c)
+		}
+		e.wantBlock(t, 1, one, "#1 Crane", "a one")
+		e.wantBlock(t, 5, five, "#5 Quay", edited)
+		if p := e.a.landed(); len(p) != 0 {
+			t.Fatalf("the runs sent %+v to the repository that took the name", p)
+		}
+		return e, one, five
+	}
+	t.Run("another repository", func(t *testing.T) {
+		e, one, five := setup(t)
+		e.patch(t, "o", "r", store.ForgeHistoryNew)
+		e.syncs(t)
+		e.wantBlock(t, 1, "", "#1 Plan", "a new one")
+		e.wantBlock(t, 5, "", "#5 Five", "another five")
+		for id, body := range map[string]string{one: "a one", five: edited} {
+			if b := getBlock(t, e.pool, e.proj.Scope, id); b == nil || b.Content != body {
+				t.Errorf("a block of the old repository: %+v, want it with %q", b, body)
+			}
+		}
+		if p := e.a.landed(); len(p) != 0 {
+			t.Errorf("the run after it sent %+v of the old repository's issues", p)
+		}
+	})
+	t.Run("the same issues", func(t *testing.T) {
+		e, one, five := setup(t)
+		e.a.mu.Lock()
+		e.a.issues[1].Body, e.a.issues[1].Title = "a five", "Quay"
+		e.a.mu.Unlock()
+		e.patch(t, "o", "r", store.ForgeHistoryKeep)
+		e.syncs(t)
+		e.syncs(t)
+		e.wantBlock(t, 1, one, "#1 Plan", "a new one")
+		e.wantBlock(t, 5, five, "#5 Quay", edited)
+		if p := e.a.landed(); len(p) != 1 || p[0].Number != 5 {
+			t.Errorf("the runs after \"keep\" sent %+v, want the edit of #5", p)
+		}
+		if c := decodeCursor(e.row(t).SyncCursor); c.Repository == nil || c.Repository.ID != "99 2026-03-31T00:00:00Z" || c.Repository.Was != "" {
+			t.Errorf("repository after \"keep\": %+v, want the one found", c.Repository)
+		}
+	})
+}
+
+// A project that has only drafts so far does not send them to a repository
+// that took the name either; a PATCH to another target takes them along, they
+// are the project's.
+func TestForgeHistoryKeepsDraftsFromARepositoryThatTookTheName(t *testing.T) {
+	e := newHistoryEnv(t, "histdraft")
+	e.pushes(t)
+	if _, err := e.pool.Exec(context.Background(), `DELETE FROM context_blocks WHERE scope = $1`, e.proj.Scope); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalIssue(t, e.pool, e.row(t), 1, "drafted here", "for A")
+	e.takeName()
+	e.stops(t)
+	issues := func() int {
+		e.a.mu.Lock()
+		defer e.a.mu.Unlock()
+		return len(e.a.issues)
+	}
+	if n := issues(); n != 2 {
+		t.Fatalf("the run created the draft at the repository that took the name: %d issues, want its two", n)
+	}
 	e.patch(t, "o", "r", store.ForgeHistoryNew)
 	e.syncs(t)
-	if b := getBlock(t, e.pool, e.proj.Scope, one); b == nil || b.Content != "a one" {
-		t.Errorf("the old repository's #1 after the new one's sync: %+v", b)
+	if n := issues(); n != 3 {
+		t.Errorf("after \"new\": %d issues at the forge, want its two and the draft", n)
 	}
+}
+
+// The identity costs one request a run, and a run whose forge does not give it
+// this time neither pulls nor pushes: nothing says that the repository is the
+// recorded one.
+func TestForgeHistoryAsksOnceARun(t *testing.T) {
+	e := newHistoryEnv(t, "histonce")
+	e.pushes(t)
+	asks := func() (repository, all int) {
+		e.a.mu.Lock()
+		defer e.a.mu.Unlock()
+		return e.a.repoAsks, len(e.a.auths)
+	}
+	for range 3 {
+		r0, a0 := asks()
+		e.syncs(t)
+		r1, a1 := asks()
+		if r1-r0 != 1 || a1-a0 != 3 {
+			t.Errorf("a run with nothing to push made %d requests, %d for the identity — want 3 (issues, comments, identity) and 1", a1-a0, r1-r0)
+		}
+	}
+	body := "a five, edited here"
+	e.edit(t, store.IssueUpdate{Content: &body})
+	e.a.setRepository("") // a 404
+	pages := e.a.pagesServed.Load()
+	if st := syncRow(t, e.m, e.row(t)); !st.BackoffSet || st.LastError != errRepositoryUnknown.msg || e.a.pagesServed.Load() != pages || len(e.a.landed()) != 0 {
+		t.Errorf("a run without the identity: %q, backoff %v, %d listings, sent %+v — want it ended before all of them",
+			st.LastError, st.BackoffSet, e.a.pagesServed.Load()-pages, e.a.landed())
+	}
+	e.a.setRepository(repositoryA)
+	e.syncs(t)
+	if p := e.a.landed(); len(p) != 1 {
+		t.Errorf("the next run sent %+v, want the edit", p)
+	}
+}
+
+// A first sync whose forge fails to say what the repository is — down, or
+// failing — records none and lists none: an identity left out for that would
+// let a repository that takes the name pass as this one later.
+func TestForgeHistoryOfAFirstSyncTheForgeFails(t *testing.T) {
+	e := newHistoryEnv(t, "histfail")
+	ctx := context.Background()
+	if _, err := e.pool.Exec(ctx, `DELETE FROM context_blocks WHERE scope = $1`, e.proj.Scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = '{}' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.a.failRepository(http.StatusBadGateway)
+	pages := e.a.pagesServed.Load()
+	if st := syncRow(t, e.m, e.row(t)); !st.BackoffSet || e.a.pagesServed.Load() != pages || decodeCursor(e.row(t).SyncCursor).Repository != nil {
+		t.Errorf("first sync with a failing forge: %q, backoff %v, %d listings, cursor %s — want it ended before the listing and nothing recorded",
+			st.LastError, st.BackoffSet, e.a.pagesServed.Load()-pages, e.row(t).SyncCursor)
+	}
+	e.a.failRepository(0)
+	e.syncs(t)
+	e.takeName()
+	e.stops(t)
+}
+
+// "new" back to a name whose repository gave no identity when the project
+// synced with it: a repository created again under it has one, and neither its
+// issues go onto the old blocks nor their edits to it.
+func TestForgeHistoryNewToANameSyncedWithoutAnIdentity(t *testing.T) {
+	e := newHistoryEnv(t, "histnameless")
+	ctx := context.Background()
+	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = '{}' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.a.setRepository("")
+	e.syncs(t)
+	one, _, _ := e.blockOf(t, 1)
+	five, _, _ := e.blockOf(t, 5)
+	e.patch(t, "o", "other", store.ForgeHistoryNew)
+	e.syncs(t)
+	e.takeName()
+	e.patch(t, "o", "r", store.ForgeHistoryNew)
+	if _, err := e.pool.Exec(ctx, `UPDATE context_blocks SET content = 'edited here', updated_at = now() WHERE id = $1::uuid`, five); err != nil {
+		t.Fatal(err)
+	}
+	e.pushes(t)
+	e.syncs(t)
 	e.wantBlock(t, 1, "", "#1 Plan", "a new one")
-	if id, _, _ := e.blockOf(t, 1); id == one {
-		t.Errorf("the new repository's #1 is the old one's block")
+	for id, body := range map[string]string{one: "a one", five: "edited here"} {
+		if b := getBlock(t, e.pool, e.proj.Scope, id); b == nil || b.Content != body {
+			t.Errorf("a block of the first repository: %+v, want it with %q", b, body)
+		}
 	}
+	if p := e.a.landed(); len(p) != 0 {
+		t.Errorf("sent to the repository created again: %+v", p)
+	}
+}
+
+// A project without a record whose stored forge no sync reads: nothing tells
+// what its issues came from, so the sync after the PATCH asks, instead of
+// writing the other repository's issues onto its blocks.
+func TestForgeHistoryOfAProjectWithoutARecordAndAnUnreadForge(t *testing.T) {
+	for name, forge := range map[string]string{
+		"no owner":              `{"owner": ""}`,
+		"an api_base on http":   `{"api_base": "http://ghe.example.com/api/v3"}`,
+		"an unread api_base":    `{"api_base": "http://%zz"}`,
+		"a key in two writings": `{"OWNER": "p"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newHistoryEnv(t, "histunread")
+			one, _, _ := e.blockOf(t, 1)
+			five, _, _ := e.blockOf(t, 5)
+			if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET sync_cursor = sync_cursor - 'repository', forge = forge || $2::jsonb WHERE id = $1::uuid`, e.proj.ID, forge); err != nil {
+				t.Fatal(err)
+			}
+			e.patch(t, "o", "other", "")
+			e.stops(t)
+			e.wantBlock(t, 1, one, "#1 Crane", "a one")
+			e.wantBlock(t, 5, five, "#5 Quay", "a five")
+			e.patch(t, "o", "r", store.ForgeHistoryKeep)
+			e.syncs(t)
+			e.wantBlock(t, 5, five, "#5 Quay", "a five")
+			e.patch(t, "o", "other", store.ForgeHistoryNew)
+			e.syncs(t)
+			e.wantBlock(t, 1, "", "#1 Lathe", "b one")
+			e.wantBlock(t, 5, "", "#5 Forge", "b five")
+		})
+	}
+}
+
+// Without a record, a cursor and no mapped issue: the listing of the other
+// repository starts at its first issue, not where the old one's ended.
+func TestForgeHistoryWithoutARecordAndAMappedIssueStartsAtTheFirstIssue(t *testing.T) {
+	e := newHistoryEnv(t, "histnorec")
+	ctx := context.Background()
+	if _, err := e.pool.Exec(ctx, `DELETE FROM context_blocks WHERE scope = $1`, e.proj.Scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = sync_cursor - 'repository' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.patch(t, "o", "other", "")
+	e.syncs(t)
+	e.wantBlock(t, 1, "", "#1 Lathe", "b one")
+	e.wantBlock(t, 5, "", "#5 Forge", "b five")
 }
 
 // A first sync that is cut after a page it applied has recorded its

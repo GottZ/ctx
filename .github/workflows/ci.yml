@@ -856,7 +856,10 @@ jobs:
             pkg_timeout: 15m
             job_timeout: 25
           - shard: heavy
-            packages: "./internal/overview/... ./internal/rrf/... ./internal/dream/..."
+            # forge since 2026-12-23: rest took 20.5 min of its 25 that day, this
+            # shard 7.5, and forge grew by the matrix of a project's writers
+            # beside a tenant delete (137s before it).
+            packages: "./internal/overview/... ./internal/rrf/... ./internal/dream/... ./internal/forge/..."
             pkg_timeout: 15m
             job_timeout: 25
           - shard: events-1
@@ -976,7 +979,7 @@ jobs:
           if [ -n "${{ matrix.packages }}" ]; then
             PKGS="${{ matrix.packages }}"
           else
-            PKGS=$(go list -tags=integration ./... | grep -vE '/internal/(handler|store|overview|guard|events|rrf|dream|distillsource|oai)(/|$)' | tr '\n' ' ')
+            PKGS=$(go list -tags=integration ./... | grep -vE '/internal/(handler|store|overview|guard|events|rrf|dream|forge|distillsource|oai)(/|$)' | tr '\n' ' ')
           fi
           echo "Shard '${{ matrix.shard }}' packages: ${PKGS}"
           echo "packages=${PKGS}" >> "$GITHUB_OUTPUT"

@@ -59,7 +59,7 @@ func TestPatchForgeHistory(t *testing.T) {
 	}
 	mapped := func() (has bool) {
 		t.Helper()
-		has, err := store.HasSyncedIssues(ctx, pool, p.ID)
+		has, _, err := store.HasSyncedIssues(ctx, pool, p.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

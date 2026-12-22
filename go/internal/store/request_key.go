@@ -46,6 +46,13 @@ func WithRequestKey(ctx context.Context, key RequestKey) context.Context {
 	return context.WithValue(ctx, requestKeyCtx{}, key)
 }
 
+// WithoutRequestKey returns ctx for a run a request started and that goes on
+// after it (a forge sync): the server's own, whose writes ask for the tenant
+// they write for (HoldProjectTenant), not for the key that started it.
+func WithoutRequestKey(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestKeyCtx{}, nil)
+}
+
 // requestKey is the key WithRequestKey put into ctx; ok false for none.
 func requestKey(ctx context.Context) (RequestKey, bool) {
 	k, ok := ctx.Value(requestKeyCtx{}).(RequestKey)

@@ -53,17 +53,20 @@ const pruneKeysGoingSQL = `ARRAY(SELECT id FROM context_api_keys WHERE tenant_id
 // projects the keys that go created, locked and then written, before the
 // secrets they created or rotated, locked and then written. Each write is a
 // statement of its own after its lock, so it reads what the writer it waited
-// for left. Sorted, so two deletes that meet lock the rows in one order.
-var detachKeyRefsSQL = []string{
-	`SELECT 1 FROM context_projects WHERE created_by = ANY(` + pruneKeysGoingSQL + `) ORDER BY id FOR NO KEY UPDATE`,
-	`UPDATE context_projects SET created_by = NULL WHERE created_by = ANY(` + pruneKeysGoingSQL + `)`,
-	`SELECT 1 FROM context_secrets WHERE created_by = ANY(` + pruneKeysGoingSQL + `) OR rotated_by = ANY(` + pruneKeysGoingSQL + `) ORDER BY id FOR NO KEY UPDATE`,
-	`WITH going AS (SELECT ` + pruneKeysGoingSQL + ` AS ids)
+// for left, and writes the rows the lock answered ($3) alone: one that names a
+// going key only since then would be taken out of order. Sorted: a writer that
+// takes several of them takes them in id order too (DeleteProject, both
+// secrets of its project).
+var detachKeyRefsSQL = []struct{ lock, write string }{
+	{`SELECT id::text FROM context_projects WHERE created_by = ANY(` + pruneKeysGoingSQL + `) ORDER BY id FOR NO KEY UPDATE`,
+		`UPDATE context_projects SET created_by = NULL WHERE id = ANY($3::uuid[]) AND created_by = ANY(` + pruneKeysGoingSQL + `)`},
+	{`SELECT id::text FROM context_secrets WHERE created_by = ANY(` + pruneKeysGoingSQL + `) OR rotated_by = ANY(` + pruneKeysGoingSQL + `) ORDER BY id FOR NO KEY UPDATE`,
+		`WITH going AS (SELECT ` + pruneKeysGoingSQL + ` AS ids)
 UPDATE context_secrets s
    SET created_by = CASE WHEN s.created_by = ANY(going.ids) THEN NULL ELSE s.created_by END,
        rotated_by = CASE WHEN s.rotated_by = ANY(going.ids) THEN NULL ELSE s.rotated_by END
   FROM going
- WHERE s.created_by = ANY(going.ids) OR s.rotated_by = ANY(going.ids)`,
+ WHERE s.id = ANY($3::uuid[])`},
 }
 
 // detachKeyRefs does, for the projects and the sealed secrets, what the
@@ -77,8 +80,12 @@ UPDATE context_secrets s
 // the two apart; a project of another tenant whose creator's key goes — a
 // server-admin's key provisions projects for others — had nothing.
 func detachKeyRefs(ctx context.Context, tx pgx.Tx, tenantID string, scopes []string) error {
-	for _, sql := range detachKeyRefsSQL {
-		if _, err := tx.Exec(ctx, sql, scopes, tenantID); err != nil {
+	for _, s := range detachKeyRefsSQL {
+		ids, err := collectStrings(ctx, tx, s.lock, scopes, tenantID)
+		if err == nil && len(ids) > 0 {
+			_, err = tx.Exec(ctx, s.write, scopes, tenantID, ids)
+		}
+		if err != nil {
 			return fmt.Errorf("key references: %w", err)
 		}
 	}
@@ -169,6 +176,9 @@ func pruneTenantKeys(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 	stamp.Via = ViaOffboarding
 	if len(scopes) > 0 {
 		if err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
 			// The gates first, as of every request write (holdRequestKey).
 			if err := lockRequestKeysExclusive(ctx, tx, pruneKeyStripGatesSQL, scopes, tenantID); err != nil {
 				return err
@@ -185,6 +195,9 @@ func pruneTenantKeys(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 		}
 	}
 	if err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if err := takePruneTurn(ctx, tx); err != nil {
+			return err
+		}
 		if err := stampAudit(ctx, tx, stamp); err != nil {
 			return err
 		}
@@ -193,8 +206,11 @@ func pruneTenantKeys(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 		return err
 	}
 	return pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		// The gates first: the first lock of this transaction, as of every
-		// request write (holdRequestKey).
+		if err := takePruneTurn(ctx, tx); err != nil {
+			return err
+		}
+		// The gates next, before any row, as of every request write
+		// (holdRequestKey).
 		if err := lockRequestKeysExclusive(ctx, tx, pruneKeyDeleteGatesSQL, scopes, tenantID); err != nil {
 			return err
 		}

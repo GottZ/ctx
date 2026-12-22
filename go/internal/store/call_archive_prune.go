@@ -55,8 +55,9 @@ const (
 
 // archivePass runs the pass sql (archiveDrainHead, a condition over args,
 // archiveDrainTail) to its end and returns how many rows it deleted; 0 on a
-// schema before migration 204, which has no archive.
-func archivePass(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (total int64, err error) {
+// schema before migration 204, which has no archive. first, nil for nothing, is
+// the first step of every batch's transaction.
+func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Context, pgx.Tx) error, sql string, args ...any) (total int64, err error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
 		return 0, err
@@ -104,11 +105,18 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, sql string, args ...an
 		// Planned for each batch: the bounds keep the plan on the chunks of
 		// the batch's span, and a plan kept for every value (PostgreSQL's
 		// after five runs of a prepared statement) reads all of them.
-		tag, err := conn.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
-		if err != nil {
+		if err := pgxdb.Write(ctx, conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if first != nil {
+				if err := first(ctx, tx); err != nil {
+					return err
+				}
+			}
+			tag, err := tx.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
+			total += tag.RowsAffected()
+			return err
+		}); err != nil {
 			return total, err
 		}
-		total += tag.RowsAffected()
 	}
 }
 
@@ -127,7 +135,7 @@ const pruneCallArchiveSQL = archiveDrainHead + `a.scopes && $1::text[]
 // pass; the closing rounds sweep it once more
 // anyway (pruneScopeSweeps).
 func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
-	if _, err := archivePass(ctx, pool, pruneCallArchiveSQL, scopes, tenantID); err != nil {
+	if _, err := archivePass(ctx, pool, takePruneTurn, pruneCallArchiveSQL, scopes, tenantID); err != nil {
 		return fmt.Errorf("store: prune context_call_archive: %w", err)
 	}
 	return nil
@@ -174,7 +182,7 @@ const purgeCallArchiveSQL = archiveDrainHead + `a.scopes @> ARRAY[$1::text]
 // (HoldArchiveScopes), which the purge took exclusively before this pass
 // (waitArchiveScope).
 func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
-	return archivePass(ctx, pool, purgeCallArchiveSQL, scope, asOf, unfiltered)
+	return archivePass(ctx, pool, nil, purgeCallArchiveSQL, scope, asOf, unfiltered)
 }
 
 // ClearCallArchive deletes every call archive row that names one of scopes
@@ -207,7 +215,7 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 	if err := waitArchiveTenants(ctx, pool, scopes); err != nil {
 		return 0, err
 	}
-	return archivePass(ctx, pool, clearCallArchiveSQL, scopes)
+	return archivePass(ctx, pool, nil, clearCallArchiveSQL, scopes)
 }
 
 // The archive gate of a tenant (#751 point 2): an advisory lock per tenant

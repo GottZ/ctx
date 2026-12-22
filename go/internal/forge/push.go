@@ -352,7 +352,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 			// Rare: created open but bucket dry before the close. Finalise at the
 			// created (open) state — the next run's field-diff pushes the close.
 			openFields, openH := issueBaseWithState(ctxProj, "open")
-			if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, openH, openFields, stamp); err != nil {
+			if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, openH, openFields, stamp); err != nil {
 				return false, err
 			}
 			res.Pushed++
@@ -369,7 +369,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 		}
 	}
 	noteNoStamp(c.Block.ID, "issue create", stamp)
-	if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, ctxH, ctxFields, stamp); err != nil {
+	if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp); err != nil {
 		return false, err
 	}
 	res.Pushed++
@@ -478,6 +478,9 @@ type pushRecord struct {
 // (store.AdvancePushBase).
 func (r *pushRecord) advance(sent bool) func(context.Context, pgx.Tx) error {
 	return func(ctx context.Context, tx pgx.Tx) error {
+		if err := store.HoldProjectTenant(ctx, tx, r.projectID); err != nil {
+			return err
+		}
 		var err error
 		r.moved, r.hold, err = store.AdvancePushBase(ctx, tx, r.blockID, r.listed, r.ctxH, r.ctxFields, r.stamp, sent, r.projected)
 		return err

@@ -508,21 +508,46 @@ func ListSyncRuns(ctx context.Context, pool *pgxpool.Pool, projectID string, lim
 // 'error' + last_error='interrupted', and close every open run row (status=
 // 'running') as 'interrupted'. Idempotent (a clean boot matches 0 rows). Called
 // once after migrations, before the router serves. Returns (projects, runs)
-// normalised for the boot log.
+// normalised for the boot log. Each row in a statement of its own: another
+// ctxd on the database may be deleting a tenant, whose projects take their run
+// rows along in another order (issue #619).
 func NormalizeInterruptedSyncs(ctx context.Context, pool *pgxpool.Pool) (projects int, runs int, err error) {
-	pt, err := pool.Exec(ctx,
+	projects, err = eachRow(ctx, pool,
+		`SELECT id::text FROM context_projects WHERE sync_status = 'running'`,
 		`UPDATE context_projects
 		    SET sync_status = 'error', last_error = 'interrupted'
-		  WHERE sync_status = 'running'`)
+		  WHERE id = $1::uuid AND sync_status = 'running'`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: normalize interrupted projects: %w", err)
 	}
-	rt, err := pool.Exec(ctx,
+	runs, err = eachRow(ctx, pool,
+		`SELECT id::text FROM context_project_sync_runs WHERE status = 'running'`,
 		`UPDATE context_project_sync_runs
 		    SET status = 'interrupted', finished_at = now(), error = COALESCE(error, 'interrupted')
-		  WHERE status = 'running'`)
+		  WHERE id = $1::uuid AND status = 'running'`)
 	if err != nil {
-		return int(pt.RowsAffected()), 0, fmt.Errorf("store: normalize interrupted runs: %w", err)
+		return projects, runs, fmt.Errorf("store: normalize interrupted runs: %w", err)
 	}
-	return int(pt.RowsAffected()), int(rt.RowsAffected()), nil
+	return projects, runs, nil
+}
+
+// eachRow runs write for each id read answers, one statement a row, and counts
+// the rows written.
+func eachRow(ctx context.Context, pool *pgxpool.Pool, read, write string) (n int, err error) {
+	rows, err := pool.Query(ctx, read)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		tag, err := pool.Exec(ctx, write, id)
+		if err != nil {
+			return n, err
+		}
+		n += int(tag.RowsAffected())
+	}
+	return n, nil
 }

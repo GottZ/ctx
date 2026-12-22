@@ -591,14 +591,28 @@ func drainBatched(ctx context.Context, pool *pgxpool.Pool, sql string, args ...a
 // still writes after it is the closing rounds' (pruneTenantClose).
 func pruneDrain(ctx context.Context, pool *pgxpool.Pool, sql string, scopes []string, tenantID string) error {
 	for {
-		tag, err := pool.Exec(ctx, sql, scopes, pruneBatchSize, tenantID)
+		n, err := pruneStep(ctx, pool, sql, scopes, pruneBatchSize, tenantID)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() < pruneBatchSize {
+		if n < pruneBatchSize {
 			return nil
 		}
 	}
+}
+
+// pruneStep runs one statement of the prune in its turn (pruneTurnSQL), a
+// transaction of its own, and returns the rows it took.
+func pruneStep(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (n int64, err error) {
+	err = pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if err := takePruneTurn(ctx, tx); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, sql, args...)
+		n = tag.RowsAffected()
+		return err
+	})
+	return n, err
 }
 
 // pruneScopeDeletes lists the scope-carried data tables drained after the
@@ -748,6 +762,12 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // deleted from one never assigned once the tenant row is gone; the writer's
 // key, or its run's tenant, is the mark.
 //
+// TWO DELETES (issue #619): the transactions of all running deletes take turns
+// (pruneTurnSQL), of two tenants or of one: each takes its turn before any
+// gate or row, so two deletes never each hold what the other waits for. A
+// step of one waits for a step of the other, the longest of them the key step
+// of a tenant with a large access log.
+//
 // SECOND DELETE (issue #555): two deletes of one tenant can run side by side
 // (an operator repeats one whose client gave up, or two instances get the
 // same request), and each reads the tenant's scope names at its start. Once
@@ -832,11 +852,16 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	if err := pruneTenantKeys(ctx, pool, tenantID, scopes, stamp); err != nil {
 		return fmt.Errorf("store: prune tenant keys: %w", err)
 	}
+	// Before the blocks, the mappings of other tenants' projects onto them
+	// (pruneForeignMaps).
 	// 1-2: the dream links and the blocks, per scope and batch under the
 	// scope's supersedes lock (pruneScopeBlocks); 3-5: the other scope-carried
 	// tables in FK order (skip if the tenant owns no scope — nothing
 	// scope-discriminated can belong to it then).
 	if len(scopes) > 0 {
+		if err := pruneForeignMaps(ctx, pool, tenantID, scopes); err != nil {
+			return err
+		}
 		if err := pruneScopeBlocks(ctx, pool, tenantID, scopes); err != nil {
 			return err
 		}
@@ -864,6 +889,9 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	stamp.Via = ViaOffboarding
 	if len(scopes) > 0 {
 		if err := pgxdb.Write(ctx, pool, pgxdb.At("store: prune sweeps"), func(tx pgx.Tx) error {
+			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
 			if err := stampAudit(ctx, tx, stamp); err != nil {
 				return err
 			}
@@ -878,7 +906,7 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	// (FK scope -> context_tenant_scopes is NO ACTION), so it MUST go before BOTH the
 	// tenant row delete (step 8) and the scope teardown. context_project_sync_runs
 	// (079) AND context_project_sync_map (080, I-F) both CASCADE off context_projects.
-	if _, err := pool.Exec(ctx, `DELETE FROM context_projects WHERE tenant_id = $1::uuid`, tenantID); err != nil {
+	if _, err := pruneStep(ctx, pool, `DELETE FROM context_projects WHERE tenant_id = $1::uuid`, tenantID); err != nil {
 		return fmt.Errorf("store: prune tenant projects: %w", err)
 	}
 	// 8: the closing rounds over the scopes, then the tenant row in the round

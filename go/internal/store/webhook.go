@@ -155,16 +155,20 @@ func DrainPendingWebhookEvents(ctx context.Context, pool *pgxpool.Pool, limit in
 // EvictWebhookEvents deletes processed deliveries older than retention (the
 // Janitor arm; Config webhook.retention, default 14d). retention<=0 is a no-op
 // (kept forever — operator opt-out, same convention as llmlog/webchat retention).
-// The DELETE is driven by idx_webhook_done (received_at partial WHERE processed_at
-// IS NOT NULL) — never a Seq-Scan. Returns the number of rows evicted.
+// The rows are found by idx_webhook_done (received_at partial WHERE processed_at
+// IS NOT NULL) — never a Seq-Scan. Returns the number of rows evicted. A row
+// somebody holds is left to him: only the delete of its project or its tenant
+// takes one, and takes a project's rows in another order (issue #619).
 func EvictWebhookEvents(ctx context.Context, pool *pgxpool.Pool, retention time.Duration) (int, error) {
 	if retention <= 0 {
 		return 0, nil
 	}
 	tag, err := pool.Exec(ctx,
-		`DELETE FROM context_webhook_events
-		  WHERE processed_at IS NOT NULL
-		    AND received_at < now() - make_interval(secs => $1::double precision)`, retention.Seconds())
+		`DELETE FROM context_webhook_events WHERE id IN (
+		   SELECT id FROM context_webhook_events
+		    WHERE processed_at IS NOT NULL
+		      AND received_at < now() - make_interval(secs => $1::double precision)
+		      FOR UPDATE SKIP LOCKED)`, retention.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("webhook: evict: %w", err)
 	}

@@ -21,24 +21,70 @@ import (
 // the prune read at its start may belong to another tenant by now.
 const pruneLinksSQL = `DELETE FROM context_dream_links WHERE ctid IN (SELECT ctid FROM context_dream_links WHERE scope = ANY($1::text[]) AND scope IN (SELECT ts.scope FROM context_tenant_scopes ts WHERE ts.tenant_id = $3::uuid) LIMIT $2)`
 
-// prunePickSQL picks and locks up to $2 blocks of the scopes $1 the tenant
-// $3 still owns (idx_context_scope) — the blocks a batch deletes
-// (pruneBlockBatch).
-const prunePickSQL = `SELECT id::text FROM context_blocks WHERE scope = ANY($1::text[]) AND scope IN (SELECT ts.scope FROM context_tenant_scopes ts WHERE ts.tenant_id = $3::uuid) LIMIT $2 FOR UPDATE`
+// prunePickSQL picks up to $2 blocks of the scopes $1 the tenant $3 still owns
+// (idx_context_scope) — the blocks a batch deletes (pruneBlockBatch). It locks
+// none: as it finds them is no order.
+const prunePickSQL = `SELECT id::text FROM context_blocks WHERE scope = ANY($1::text[]) AND scope IN (SELECT ts.scope FROM context_tenant_scopes ts WHERE ts.tenant_id = $3::uuid) LIMIT $2`
+
+// pruneLockSQL locks the picked blocks $3 that still lie in the scopes $1 the
+// tenant $2 owns, in id order: the order of the writers that take several
+// blocks of a scope without its supersedes lock (LockPulledBlock, the
+// embed-exclusion reconcile; issue #619).
+const pruneLockSQL = `SELECT id::text FROM context_blocks WHERE id = ANY($3::uuid[]) AND scope IN ` + pruneOwnedSQL + ` ORDER BY id FOR UPDATE`
 
 // pruneChildrenSQL locks the children of one level of a batch's closure that
 // lie in the tenant's scopes $2 — the rows the parent_id cascade deletes with
 // the level (idx on parent_id, migration 172). The level's blocks are the
 // tenant's (prunePickSQL), so this needs no owner test of its own.
-const pruneChildrenSQL = `SELECT id::text FROM context_blocks WHERE parent_id = ANY($1::uuid[]) AND scope = ANY($2::text[]) FOR UPDATE`
+const pruneChildrenSQL = `SELECT id::text FROM context_blocks WHERE parent_id = ANY($1::uuid[]) AND scope = ANY($2::text[]) ORDER BY id FOR UPDATE`
 
 // pruneForeignChildrenSQL reads the children of the closure $1 that lie
 // OUTSIDE the tenant's scopes $2, with their scope.
 const pruneForeignChildrenSQL = `SELECT id::text, scope FROM context_blocks WHERE parent_id = ANY($1::uuid[]) AND NOT scope = ANY($2::text[]) ORDER BY id`
 
 // pruneDetachSQL detaches those children from the parent the batch deletes:
-// the cascade must not take a row of another scope (issue #547).
-const pruneDetachSQL = `UPDATE context_blocks SET parent_id = NULL WHERE id = ANY($1::uuid[]) AND parent_id = ANY($2::uuid[])`
+// the cascade must not take a row of another scope (issue #547). They are
+// locked first, in id order, as a pull of that scope takes them.
+var pruneDetachSQL = []string{
+	`SELECT 1 FROM context_blocks WHERE id = ANY($1::uuid[]) AND parent_id = ANY($2::uuid[]) ORDER BY id FOR NO KEY UPDATE`,
+	`UPDATE context_blocks SET parent_id = NULL WHERE id = ANY($1::uuid[]) AND parent_id = ANY($2::uuid[])`,
+}
+
+// The mappings of other tenants' projects onto blocks in the tenant's scopes:
+// an issue somebody moved out of its project's scope keeps its mapping, and
+// goes with the block by the cascade. pruneForeignProjectsSQL locks those
+// projects, in id order; pruneForeignMapsSQL deletes the mappings of the
+// projects $3.
+const (
+	pruneForeignProjectsSQL = `SELECT p.id::text FROM context_projects p
+ WHERE p.tenant_id <> $2::uuid AND EXISTS (SELECT 1 FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id
+        WHERE m.project_id = p.id AND b.scope IN ` + pruneOwnedSQL + `)
+ ORDER BY p.id FOR UPDATE OF p`
+	pruneForeignMapsSQL = `DELETE FROM context_project_sync_map m USING context_blocks b
+ WHERE m.project_id = ANY($3::uuid[]) AND b.id = m.block_id AND b.scope IN ` + pruneOwnedSQL
+)
+
+// pruneForeignMaps takes the tenant's blocks out of the projects of other
+// tenants, before a batch deletes one. Those projects' writers do not hold the
+// tenant's gate but their own tenant's, and take the project row before its
+// mappings: so does this, in a transaction that holds no block. The cascade of
+// a batch held the blocks and took the mappings one by one, and met a stamp
+// reset or a project delete in a deadlock (issue #619). No mapping onto one of
+// the blocks comes after it: a move into one of the scopes names it, and the
+// key step has refused those.
+func pruneForeignMaps(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("store: prune mappings of other projects"), func(tx pgx.Tx) error {
+		if err := takePruneTurn(ctx, tx); err != nil {
+			return err
+		}
+		projects, err := collectStrings(ctx, tx, pruneForeignProjectsSQL, scopes, tenantID)
+		if err != nil || len(projects) == 0 {
+			return err
+		}
+		_, err = tx.Exec(ctx, pruneForeignMapsSQL, scopes, tenantID, projects)
+		return err
+	})
+}
 
 // pruneClosureLinksSQL deletes the dream links that name a block of the
 // closure, whatever scope the link carries (their foreign keys are NO
@@ -122,6 +168,9 @@ func pruneScopeBatch(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 	var n int64
 	var more bool
 	err := writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: prune batch"), func(tx pgx.Tx, extra []string) error {
+		if err := takePruneTurn(ctx, tx); err != nil {
+			return err
+		}
 		var err error
 		n, more, err = pruneBatchTx(ctx, tx, tenantID, scopes, blockScopes, extra)
 		return err
@@ -151,14 +200,13 @@ func pruneBatchTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes, block
 	} else if n > 0 {
 		return n, true, nil
 	}
-	n, err := pruneBlockBatch(ctx, tx, tenantID, scopes, blockScopes, held)
-	return n, n >= pruneBatchSize, err
+	return pruneBlockBatch(ctx, tx, tenantID, scopes, blockScopes, held)
 }
 
 // pruneBlockBatch deletes up to pruneBatchSize blocks of blockScopes and
 // everything below them in the tenant's scopes (issue #547, review round 1):
 //
-//  1. the blocks, picked and locked FOR UPDATE;
+//  1. the blocks, picked, then locked FOR UPDATE in id order;
 //  2. their closure in the tenant's scopes, one level per statement, each
 //     locked FOR UPDATE before the next is read — the scope purge's
 //     discipline (lockPurgeClosure): a new child needs the key-share lock of
@@ -177,11 +225,18 @@ func pruneBatchTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes, block
 //  5. the blocks — the cascade takes the rest of the closure;
 //  6. the call archive's rows that show a block of the closure.
 //
-// It returns the blocks of step 1 (0 ends the pass).
-func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, blockScopes, held []string) (int64, error) {
-	ids, err := collectStrings(ctx, tx, prunePickSQL, blockScopes, pruneBatchSize, tenantID)
+// It returns the blocks it deleted of step 1, and whether that picked a full
+// batch, after which there may be more: one that went between the pick and its
+// lock is no end of the pass.
+func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, blockScopes, held []string) (int64, bool, error) {
+	picked, err := collectStrings(ctx, tx, prunePickSQL, blockScopes, pruneBatchSize, tenantID)
+	if err != nil || len(picked) == 0 {
+		return 0, false, err
+	}
+	more := len(picked) >= pruneBatchSize
+	ids, err := collectStrings(ctx, tx, pruneLockSQL, blockScopes, tenantID, picked)
 	if err != nil || len(ids) == 0 {
-		return 0, err
+		return 0, more, err
 	}
 	closure := slices.Clone(ids)
 	seen := make(map[string]struct{}, len(ids))
@@ -191,7 +246,7 @@ func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, bl
 	for level := ids; len(level) > 0; {
 		kids, err := collectStrings(ctx, tx, pruneChildrenSQL, level, scopes)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		level = nil
 		for _, k := range kids {
@@ -203,22 +258,22 @@ func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, bl
 		closure = append(closure, level...)
 	}
 	if err := pruneDetachForeignChildren(ctx, tx, closure, scopes, held); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if _, err := tx.Exec(ctx, pruneClosureLinksSQL, closure); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	tag, err := tx.Exec(ctx, pruneBlocksSQL, ids)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	// 6. the call archive's rows that show a block of the closure, whatever
 	// scope they name — a block moved in from another tenant's scope since
 	// it was recorded included (deleteArchiveOfBlocks).
 	if _, err := deleteArchiveOfBlocks(ctx, tx, closure); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return tag.RowsAffected(), nil
+	return tag.RowsAffected(), more, nil
 }
 
 // pruneDetachForeignChildren is step 3 of pruneBlockBatch: the children of
@@ -244,8 +299,12 @@ func pruneDetachForeignChildren(ctx context.Context, tx pgx.Tx, closure, scopes,
 	if len(missing) > 0 {
 		return &scopesToLockError{scopes: missing}
 	}
-	_, err = tx.Exec(ctx, pruneDetachSQL, detach, closure)
-	return err
+	for _, sql := range pruneDetachSQL {
+		if _, err := tx.Exec(ctx, sql, detach, closure); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // pruneTenantClose is the prune's last step (issue #547): closing rounds over
@@ -265,7 +324,10 @@ func pruneTenantClose(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 	for round := 1; ; round++ {
 		var left int64
 		err := writeSupersedesSourceScopes(ctx, pool, pgxdb.At("store: prune closing round"), func(tx pgx.Tx, extra []string) error {
-			// The run tenant's gate first, exclusively: a run's write that
+			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
+			// Then the run tenant's gate, exclusively: a run's write that
 			// holds it commits before this round reads, and one that asks
 			// after it finds the tenant row gone or the round's rows deleted.
 			// The wait after the first step (awaitRunTenantWrites) leaves a

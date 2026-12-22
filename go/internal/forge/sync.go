@@ -366,7 +366,7 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	}
 	m.setRunID(project.ID, run.ID)
 
-	go m.runSync(withStaleSeen(store.WithoutBlockBounds(context.WithoutCancel(ctx))), project, dryRun, run.ID)
+	go m.runSync(withStaleSeen(store.WithoutBlockBounds(store.WithoutRequestKey(context.WithoutCancel(ctx)))), project, dryRun, run.ID)
 	return m.Status(project.ID), nil
 }
 
@@ -1228,11 +1228,39 @@ func (m *SyncManager) addPageStats(projectID string, page IssuePage) {
 	m.mu.Unlock()
 }
 
-// finish records the terminal run state in memory AND the DB run row.
+// finish ends a run: its row, then its mark (store.HoldProjectSync), then its
+// concurrency slot, and only then the state its callers read as done
+// (Status, a second StartSync). A caller that sees the run done finds nothing
+// of it left: a PATCH with forge_history is not refused over it, and the next
+// run gets its slot. Before, the run read as done first, and for the round
+// trips of the row and the mark such a PATCH answered 409 (issue #619).
 func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSet bool) {
-	// Release the global concurrency slot acquired in StartSync (1:1 with a started
-	// run; the gate-refusal paths never reach finish). Non-blocking so a defensive
-	// stray finish can never deadlock.
+	m.mu.Lock()
+	var ended SyncStatus
+	st := m.runs[projectID]
+	if st != nil {
+		ended = *st
+		st.release = nil
+	}
+	m.mu.Unlock()
+
+	if runID != "" {
+		dbStatus := "done"
+		if aborted || errMsg != "" {
+			dbStatus = "error"
+		}
+		stats, _ := json.Marshal(map[string]int{
+			"fetched": ended.Fetched, "prs_skipped": ended.PRsSkipped,
+			"pages": ended.Pages, "applied": ended.Applied,
+			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "conflicts": ended.Conflicts,
+		})
+		_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
+	}
+	if ended.release != nil {
+		ended.release()
+	}
+	// The slot StartSync took, 1:1 with a started run (a gate's refusal never
+	// reaches finish). Non-blocking, so a stray finish cannot hang.
 	if m.sem != nil {
 		select {
 		case <-m.sem:
@@ -1240,7 +1268,6 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		}
 	}
 	m.mu.Lock()
-	st := m.runs[projectID]
 	if st != nil {
 		st.Running = false
 		st.FinishedAt = m.clock()
@@ -1248,29 +1275,7 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		st.BackoffSet = backoffSet
 		st.LastError = errMsg
 	}
-	statsSnapshot := SyncStatus{}
-	if st != nil {
-		statsSnapshot = *st
-		st.release = nil
-	}
 	m.mu.Unlock()
-	if statsSnapshot.release != nil {
-		defer statsSnapshot.release() // after the run's row below
-	}
-
-	if runID == "" {
-		return
-	}
-	dbStatus := "done"
-	if aborted || errMsg != "" {
-		dbStatus = "error"
-	}
-	stats, _ := json.Marshal(map[string]int{
-		"fetched": statsSnapshot.Fetched, "prs_skipped": statsSnapshot.PRsSkipped,
-		"pages": statsSnapshot.Pages, "applied": statsSnapshot.Applied,
-		"pushed": statsSnapshot.Pushed, "push_skipped": statsSnapshot.PushSkipped, "pull_skipped": statsSnapshot.PullSkipped, "pull_failed": statsSnapshot.PullFailed, "conflicts": statsSnapshot.Conflicts,
-	})
-	_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 }
 
 // errRunTargetChanged is the run's last_error when the project's forge

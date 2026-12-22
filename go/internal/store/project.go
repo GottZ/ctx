@@ -409,11 +409,19 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 
 			// Drain the project-scoped credentials by their deterministic names BEFORE
 			// the register-delete (order is cosmetic — different table, no FK — but keeps
-			// the drain readable next to the row it belongs to).
-			if _, err := tx.Exec(ctx,
+			// the drain readable next to the row it belongs to). Both rows are locked
+			// first, in id order, the order of the key step of another tenant's delete
+			// whose key set them (detachKeyRefs). The delete alone takes them as its
+			// plan reads them, and the two sides each held one secret and waited for
+			// the other (40P01, issue #619).
+			names := []string{WebhookSecretName(id), ForgeTokenSecretName(id)}
+			for _, sql := range []string{
+				`SELECT 1 FROM context_secrets WHERE scope = $1 AND name = ANY($2::text[]) ORDER BY id FOR UPDATE`,
 				`DELETE FROM context_secrets WHERE scope = $1 AND name = ANY($2::text[])`,
-				scope, []string{WebhookSecretName(id), ForgeTokenSecretName(id)}); err != nil {
-				return fmt.Errorf("store: delete project secrets: %w", err)
+			} {
+				if _, err := tx.Exec(ctx, sql, scope, names); err != nil {
+					return fmt.Errorf("store: delete project secrets: %w", err)
+				}
 			}
 
 			tag, err := tx.Exec(ctx, `DELETE FROM context_projects WHERE id = $1::uuid`, id)
