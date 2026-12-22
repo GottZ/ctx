@@ -176,6 +176,7 @@ func TestGuardBatchBesideASwapEndsBeforeItsSecondPick(t *testing.T) {
 	emInsert(t, pool, id(0), "m", vec(0, 0), at, true)         // the neighbour of 1
 	emInsert(t, pool, id(1), "m", vec(0, 0.3), at, false)      // flagged against 0, which is held: deferred
 	emInsert(t, pool, id(2), "m", vec(2, 0), at.Add(1), false) // the second pick
+	emInsert(t, pool, id(3), "m", vec(2, 1), at, true)         // its nearest, held by nobody: without the look it gets its verdict
 	hold, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
