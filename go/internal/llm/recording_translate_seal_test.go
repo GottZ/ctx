@@ -117,7 +117,7 @@ func TestRecordingTranslateSealsBackendAnswers(t *testing.T) {
 // the backend's body.
 func TestSealedErrorKeepsWhatTheWalkReads(t *testing.T) {
 	orig := fmt.Errorf("llm: %w", &httpx.StatusError{Code: http.StatusTooManyRequests, Body: "slow down: password=Tr0ub4dor", RetryAfter: 240 * time.Second})
-	err := sealWireError(orig, "")
+	err := sealWireError(orig, &backends.Backend{})
 	if got := retryAfterOf(err); got != 240*time.Second {
 		t.Errorf("Retry-After of the sealed 429: %s, want 4m0s (the cooldown reads it)", got)
 	}
@@ -131,7 +131,7 @@ func TestSealedErrorKeepsWhatTheWalkReads(t *testing.T) {
 	if !errors.As(err, &se) || se.Body != "" || se.Code != http.StatusTooManyRequests {
 		t.Errorf("the status error the sealed one reaches: %+v, want status 429 and no body", se)
 	}
-	deadline := sealWireError(fmt.Errorf("llm: request failed: %w", context.DeadlineExceeded), "")
+	deadline := sealWireError(fmt.Errorf("llm: request failed: %w", context.DeadlineExceeded), &backends.Backend{})
 	if !errors.Is(deadline, context.DeadlineExceeded) || backends.Classify(deadline, "") != backends.ClassTimeout {
 		t.Errorf("a sealed deadline: %v (%s), want a timeout that is still context.DeadlineExceeded", deadline, backends.Classify(deadline, ""))
 	}
