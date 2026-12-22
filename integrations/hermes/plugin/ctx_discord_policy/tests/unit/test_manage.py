@@ -546,6 +546,26 @@ def test_the_hooks_count_the_configuration_as_managed_while_it_holds_the_plugins
     assert not hooks.managing(world.root)
 
 
+def test_a_configuration_that_cannot_be_read_counts_as_managed_where_the_plugin_was_set_up(world):
+    """With the ledger lost and no server configured, only ``config.yaml`` says whether the plugin's routes stand: one that
+    does not parse said no. Red before. A Hermes the plugin was never set up in is left alone, its file broken or not."""
+    import shutil
+
+    from dsp.policy import hooks
+    from dsp.store import ops
+
+    admitted(world)
+    (hermes_api.plugin_data_dir(world.root) / "managed.json").unlink()
+    ops.set_state(manage.store(world.root), BOT, GUILD, "unbound", by=OP)
+    path = hermes_api.config_path(world.root)
+    path.write_text("a: [\n", encoding="utf-8")
+    assert hooks.managing(world.root)
+    shutil.rmtree(hermes_api.plugin_data_dir(world.root))
+    assert not hooks.managing(world.root)
+    path.unlink()
+    assert not hooks.managing(world.root)
+
+
 @pytest.mark.parametrize("action, where", [("uninstall", "file"), ("apply", "file"), ("apply", "environment")])
 def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_holds_an_entry_the_plugin_did_not_write(
         world, action, where):

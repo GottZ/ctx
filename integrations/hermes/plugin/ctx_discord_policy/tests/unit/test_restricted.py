@@ -2100,8 +2100,7 @@ def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_h
 
 
 def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
-    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot); a folder that cannot be listed
-    is given itself."""
+    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot)."""
     home = tmp_path / "members"
     (home / "weixin" / "accounts").mkdir(parents=True)
     for name in ("a.json", ".hidden.json", "b.txt"):

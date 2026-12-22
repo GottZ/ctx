@@ -92,7 +92,8 @@ def managing(root: Any) -> bool:
     """Whether the plugin manages Hermes' configuration: a configured server; routes or member roles the ledger
     says it wrote, or a server whose admission Hermes' configuration may still hold; or, read from the default
     profile's ``config.yaml`` itself (a lost ledger), routes of the plugin or a member role the store knows in
-    Discord's allowlist. A policy store or ledger that cannot be read counts as managing: closed, not open."""
+    Discord's allowlist. A policy store or ledger that cannot be read counts as managing: closed, not open; so does a
+    ``config.yaml`` that cannot be read, where the plugin was ever set up (it has a store or a ledger)."""
     try:
         if manage.configured_guilds(root):
             return True
@@ -105,10 +106,15 @@ def managing(root: Any) -> bool:
         from ..managed.docpath import read_list
         from ..managed.reconcile import own_routes
 
-        data = ledger.load(hermes_api.plugin_data_dir(root))
+        folder = hermes_api.plugin_data_dir(root)
+        data = ledger.load(folder)
         if data.get("routes") or ledger.let_in(data) or owned_roles(data):
             return True
-        document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False) or {}
+        document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False)
+        if document is None:
+            if _stat(hermes_api.config_path(root)) is not None:
+                return any(_stat(folder / name) is not None for name in (manage.STORE_NAME, ledger.FILENAME))
+            document = {}
         if own_routes(document):
             return True
         known = manage.member_roles(root)

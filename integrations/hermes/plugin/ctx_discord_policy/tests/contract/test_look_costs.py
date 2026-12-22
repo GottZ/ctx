@@ -9,13 +9,18 @@ speed (``tests/fakes/text_cost.py``).
 
 from __future__ import annotations
 
+import tracemalloc
+import warnings
 from contextlib import suppress
 
 import pytest
 from fakes import text_cost
 from fakes.costly_yaml import COSTLY, ORDINARY, REFUSED
+from fakes.yaml_forms import FORMS
 
 from contract.test_without_plugin import _forget_plugin_modules
+
+pytestmark = pytest.mark.filterwarnings("ignore")      # what Hermes' loader says of a document made for it to say it
 
 
 @pytest.fixture
@@ -53,11 +58,13 @@ def _written(api, home):
     return write
 
 
-# (form, which reader, the shorter of the two lengths): one for each cause that holds every supported Hermes (many tagged
-# texts cost the writer of 1.0.6 and newer, not that of 0.23.2)
-GAPS = [("base 60", "loaded", 16_000), ("base 60 with the tag that is none", "loaded", 16_000),
+# (form, which reader, the shorter of the two lengths): one for each cause of time that holds every supported Hermes (many
+# tagged texts and an anchored list cost the writer of 1.0.6 and newer, not that of 0.23.2:
+# :func:`test_red_an_anchored_list_costs_hermes_writer_the_square_of_its_length`)
+GAPS = [("tag lines", "loaded", 24_000), ("base 60", "loaded", 16_000), ("base 60 with the tag that is none", "loaded", 16_000),
         ("base 60 in a block with its tag", "loaded", 16_000), ("keys of one hash", "loaded", 32_000),
-        ("merge keys", "written", 1_200), ("folded lines", "written", 10_000), ("open references", "viewed", 500), ("a text an alias repeats", "viewed", 8_000)]
+        ("merge keys", "written", 1_500), ("folded lines", "written", 10_000), ("open references", "viewed", 500),
+        ("a text an alias repeats", "viewed", 24_000)]
 
 
 @pytest.mark.parametrize("form, reader, length", GAPS, ids=[gap[0] for gap in GAPS])
@@ -77,6 +84,73 @@ def test_red_a_costly_document_costs_hermes_more_than_its_length_and_the_look_na
     named = api._yaml_shape(make(length * text_cost.FACTOR))
     assert named is not None
     assert named == getattr(api, what)
+
+
+def test_red_an_anchored_list_costs_hermes_writer_the_square_of_its_length(api, hermes, tmp_path):
+    """Hermes' writer copies each anchored block before it merges it, and ruamel's copy of a list copies the marks of all its
+    entries once for each: 12 KB took more than 30 s, with the configuration lock held in an apply. Compared with the same
+    list without the anchor. Not on 0.23.2, whose writer copies nothing. Red on 4.2.8: the look passes it."""
+    make, what = COSTLY["an anchored list"]
+    if hermes.ref != "v0.23.2":
+        write, document = _written(api, tmp_path), make(2_400)
+        write(document.replace("&n ", ""))         # imports and caches
+        plain = min(text_cost._seconds(write, document.replace("&n ", "")) for _ in range(3))
+        assert text_cost._seconds(write, document) > 6 * plain
+    assert api._yaml_shape(make(2_400)) == getattr(api, what)
+
+
+@pytest.mark.parametrize("form", ["one anchor name again and again", "numbers with an exponent and no dot"])
+def test_red_what_hermes_loader_warns_about_it_warns_about_once_for_each(api, form):
+    """A warning of several lines with a piece of the file for each value, in the log and kept in memory: 25 to 34 MB for
+    256 KB. Red on 4.2.8: the look passes it."""
+    make, what = COSTLY[form]
+    counts = []
+    for length in (400, 4_000):
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            _loaded(make(length))
+        counts.append((len(said), sum(len(str(w.message)) for w in said)))
+    assert counts[1][0] >= 9 * counts[0][0] and counts[1][1] > 20 * 4_000, counts
+    assert api._yaml_shape(make(4_000)) == getattr(api, what)
+
+
+def test_red_a_prefix_is_written_out_in_hermes_memory_at_each_tag(api):
+    """What a ``%TAG`` line stands for is in the text once and in the loader's memory with every node tagged with it. Red on
+    4.2.8: the look passes it."""
+    peaks = []
+    for length in (4_000, 32_000):
+        document = "%TAG !p! " + "x" * (length // 2) + "\n---\nnote: [a" + ", !p!x []" * (length // 18) + "]\n"
+        tracemalloc.start()
+        with suppress(Exception):                  # no such tag: refused once all of it is in memory
+            _loaded(document)
+        peaks.append(tracemalloc.get_traced_memory()[1])
+        tracemalloc.stop()
+    assert peaks[1] > 24 * peaks[0], peaks         # eight times the length
+    assert api._yaml_shape("%TAG !p! " + "x" * 64_000 + "\n---\nnote: [a" + ", !p!x []" * 7_000 + "]\n") == api.TOO_MUCH_TEXT
+
+
+@pytest.mark.parametrize("form", sorted(FORMS))
+def test_no_form_the_look_passes_costs_hermes_more_than_its_length(api, tmp_path, form):
+    """The search of the unit suite, asked of Hermes' own readers: over what YAML's grammar allows, a form the look does not
+    name costs none of them more than its length. Its C parser is asked where something stands outside of the document's
+    values, its writer about blocks and what is written at a node; each over lengths by how fast it is, since a cost that
+    grows with the square shows sooner in Python than in C."""
+    make, group = FORMS[form], form.split(":")[0]
+    if api._yaml_shape(make(12_000)) is not None:
+        return
+
+    def tolerant(work):
+        def run(text):
+            with suppress(Exception):
+                work(text)
+        return run
+    parse = api._yaml_parsers()[0][1]
+    outside, blocks = group in ("before", "one long, many small"), group in ("nodes", "one block") or group.startswith("blocks")
+    for name, work, length, asked in (("C parser", lambda text: sum(1 for _event in parse(text)), 16_000, outside),
+                                      ("loader", _loaded, 3_000, True),
+                                      ("writer", _written(api, tmp_path), 400, outside or blocks)):
+        if asked and text_cost.growth(tolerant(work), make, length=length) > text_cost.LINE:
+            assert api._yaml_shape(make(length * text_cost.FACTOR)) is not None, name      # named by then: a bound is a number
 
 
 # What Hermes' readers of a configuration look for in its texts: references, credentials, YAML's own signs
@@ -111,9 +185,11 @@ def test_what_hermes_loader_refuses_costs_nothing_and_is_passed(api, form):
     assert api._yaml_shape(REFUSED[form]) is None
 
 
-@pytest.mark.parametrize("form", sorted(name for name, (_make, what) in COSTLY.items() if what not in ("TOO_MUCH_TEXT", "COMMENTS")))
+@pytest.mark.parametrize("form", sorted(name for name, (_make, what) in COSTLY.items()
+                                        if what not in ("TOO_MUCH_TEXT", "COMMENTS", "DIRECTIVES")))
 def test_both_parsers_of_hermes_loader_show_the_look_a_costly_scalar(api, form):
-    """The look reads the parsers' events: a tag in any spelling, a base-60 number in any style. (Comments are in none.)"""
+    """The look reads the parsers' events: a tag in any spelling, a base-60 number in any style. (Comments and
+    directives are in none.)"""
     make, what = COSTLY[form]
     for name, parse in api._yaml_parsers():
         assert api._shape_of(parse(make(20_000))) == getattr(api, what), name

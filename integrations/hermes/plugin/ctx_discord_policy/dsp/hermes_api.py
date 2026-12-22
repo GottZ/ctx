@@ -888,8 +888,12 @@ HOME_NUMBER = 64           # characters of one number: a base-60 number (YAML 1.
 HOME_NUMBER_KEYS = 1_000   # keys of one document that are numbers, aliases expanded: Python's hash of a number is the number (modulo
                            # 2**61 - 1), so numbers can be chosen to meet in one place of a mapping, which then costs the
                            # square of their count; the hash of a text cannot (it is salted)
-HOME_TAGGED = 64           # values of one document written with a tag, or ``.nan``, aliases expanded: Hermes' writer takes
-                           # a text tagged ``!!str`` and a number that is none for changed, and goes through its whole list
+HOME_TAGGED = 64           # values of one document written with a tag (``!`` alone too), or ``.nan``, aliases expanded: Hermes'
+                           # writer takes a text tagged ``!!str`` and a number that is none for changed, and goes through
+                           # its whole list
+HOME_COPIED = HOME_VALUES  # values Hermes' writer copies for the anchored blocks (``&name``) of one document: what each holds,
+                           # so a value once for each anchored block around it, and a list in one as many times as it has
+                           # entries (12 KB of one anchored list: more than 30 s an apply, with the configuration lock held)
 HOME_MERGES = 64           # merge keys (``<<``) of one document: the comment-preserving reader looks for each among all the
                            # others that merge the same block
 HOME_OPEN_REFS = 64        # ``${`` of one text after its last ``}``: Hermes' reference pattern (``\${([^}]+)}``) tries each to
@@ -898,14 +902,22 @@ HOME_FOLDED = 1_000        # lines of one document's folded texts (``>``): Herme
                            # copies the whole text for each
 HOME_COMMENTS = 2_000      # comment lines in a row (Hermes' example configuration has 300): the comment-preserving reader joins
                            # them one by one, and copies what it has for each
-HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts with its aliases written out: each place an alias stands
-                               # is expanded, searched and written as a text of its own
+# What no event of a parser says, or only once it is paid for, and what a reader says about a value: the parsers read every
+# directive before their first event, a tag stands in the events with the prefix its directive gives it written out, and the
+# loader warns about single values, each time with several lines and a piece of the file, in the log and kept in memory.
+HOME_DIRECTIVES = 64       # lines of one text that start with ``%`` (YAML's directives): the C parser compares each ``%TAG``
+                           # with all before it (1 MB of them: 37 s a load); no file Hermes writes has one
+HOME_WARNED = 64           # values of one document the loader warns about: an anchor name used again (``&a``), and a number with
+                           # an exponent and no dot (``1e5``); 256 KB of either wrote 25 to 34 MB a load
+HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts and tags with its aliases and the prefixes of its ``%TAG``
+                               # lines written out: each place one stands is expanded, searched and written as a text of its
+                               # own (256 KB of one long prefix and the lists tagged with it took the loader 3.5 GB)
 # The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
 # the others there (references, scripts, assets) it does not open, so their size is no bound.
 SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
 
 # What :func:`home_unreadable` says beside the kind of a file that is no regular file.
-UNLISTED = "a folder the check cannot list"     # a folder of LEFT_CORE_FOLDERS
+UNLISTED = "a folder the check cannot list"     # one Hermes opens files in by their names
 TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
 TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
 LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
@@ -921,9 +933,12 @@ LIST_AS_KEY = "a list as a key"
 TAGGED = "too many tagged values"
 TAGGED_BLOCK = "a block tagged as one value"
 MERGES = "too many merge keys"
+COPIED = "anchored blocks that hold too much"
 OPEN_REFS = "too many open references"
 FOLDED = "folded texts of too many lines"
 COMMENTS = "too many comment lines in a row"
+DIRECTIVES = "too many lines that start with %"
+WARNED = "too many values its loader warns about"
 TOO_MUCH_TEXT = "too much text"
 # What a YAML document costs its readers more than its length by (:func:`_yaml_shape`): what it holds, and the remedy.
 COSTLY = {
@@ -936,12 +951,17 @@ COSTLY = {
              "put the texts in quotes in place of the tag, and take the numbers out"),
     TAGGED_BLOCK: ("a block with the tag of one value (!!int, !!str)", "write the value itself"),
     MERGES: (f"more than {HOME_MERGES} merge keys (<<)", "write the settings out where they belong"),
+    COPIED: (f"blocks with an anchor (&name) that come to more than {HOME_COPIED} values, a list in one counted once for "
+             "each of its entries (about 300 entries at most)", "write such lists and blocks without an anchor"),
     OPEN_REFS: (f"a text with more than {HOME_OPEN_REFS} '${{' that no '}}' closes",
                 "close them, or write the text without them"),
     FOLDED: (f"folded texts ('>') of more than {HOME_FOLDED} lines", "write them as blocks of lines ('|')"),
     COMMENTS: (f"more than {HOME_COMMENTS} comment lines in a row", "take some of them out"),
-    TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases are expanded",
-                    "write it without such aliases"),
+    DIRECTIVES: (f"more than {HOME_DIRECTIVES} lines that start with '%' (YAML directives)", "take them out"),
+    WARNED: (f"more than {HOME_WARNED} anchors named like another (&name) or numbers with an exponent and no dot (1e5)",
+             "give each anchor a name of its own, and write such numbers with a dot (1.0e5)"),
+    TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases and %TAG lines are written out",
+                    "write it without such aliases and lines"),
 }
 
 
@@ -966,10 +986,12 @@ class HomeTooLarge(RuntimeError):
 
 
 class _Budget:
-    """The entries a look at one home may still list (:data:`HOME_ENTRIES`)."""
+    """The entries a look at one home may still list (:data:`HOME_ENTRIES`), and the folders it could not list
+    (``unlisted``)."""
 
     def __init__(self, entries: Optional[int] = None) -> None:
         self.left = HOME_ENTRIES if entries is None else entries
+        self.unlisted: list[Path] = []
 
     def take(self, top: Path) -> None:
         self.left -= 1
@@ -980,8 +1002,8 @@ class _Budget:
 def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]:
     """``(name, whether it is a folder, links followed)`` of each entry of ``folder``, each one taken from ``budget``
     (``top``: the folder the finding names); what was listed until a listing fails, [] where it cannot be listed (not
-    there, no folder, not allowed), as Hermes' own walk passes such a folder over. An entry that cannot be looked at
-    counts as no folder (a file whose look fails later)."""
+    there, no folder, not allowed). One that is there and cannot be listed is noted in ``budget.unlisted``. An entry that
+    cannot be looked at counts as no folder (a file whose look fails later)."""
     found: list[tuple[str, bool]] = []
     try:
         with os.scandir(folder) as entries:
@@ -993,21 +1015,19 @@ def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]
                     is_dir = False
                 found.append((entry.name, is_dir))
     except OSError:
-        pass
+        if os.path.isdir(folder):
+            budget.unlisted.append(folder)
     return found
 
 
 def left_core_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
     """The files of ``home`` Hermes' left-core reading may open (:data:`LEFT_CORE_FILES`, and each ``*.json`` of
     :data:`LEFT_CORE_FOLDERS` whose name Hermes takes as an account: not starting with a dot), whether they exist or
-    not. A folder of :data:`LEFT_CORE_FOLDERS` that is there and cannot be listed is given itself
-    (:func:`left_core_unreadable` names it): Hermes opens an account's file in it by its name, which a process that may
-    search the folder but not list it can do, so what is there cannot be looked at. Each entry listed is taken from
-    ``budget`` (a new one of :data:`HOME_ENTRIES` without): raises :class:`HomeTooLarge` beyond it."""
+    not. Each entry listed is taken from ``budget`` (a new one of :data:`HOME_ENTRIES` without): raises
+    :class:`HomeTooLarge` beyond it."""
     home = Path(home)
     budget = budget if budget is not None else _Budget()
     paths = [home / name for name in LEFT_CORE_FILES]
-    paths += [home / name for name in LEFT_CORE_FOLDERS if _unlisted(home / name)]
     for name in LEFT_CORE_FOLDERS:
         folder = home / name
         paths += sorted(folder / entry for entry, _is_dir in _listing(folder, budget, folder)
@@ -1015,15 +1035,12 @@ def left_core_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
     return paths
 
 
-def _unlisted(folder: Path) -> bool:
-    """Whether ``folder`` is there, a folder, and cannot be listed by this process."""
-    try:
-        if not stat.S_ISDIR(os.stat(folder).st_mode):
-            return False
-        with os.scandir(folder):
-            return False
-    except OSError:
-        return os.path.isdir(folder)
+def _named_in(budget: _Budget, skills: Optional[Path] = None) -> list[tuple[Path, str]]:
+    """``(folder, UNLISTED)`` of each folder ``budget``'s look could not list: Hermes opens files in it by their names, which
+    a process that may search a folder but not list it can do, so what is there cannot be looked at. Not of ``skills`` and
+    the folders below: Hermes knows a skill only by its walk, which passes over a folder it cannot list as the look does,
+    and a member's turn has no way to name one (every skill is disabled there, and so are the tools that take a name)."""
+    return [(folder, UNLISTED) for folder in budget.unlisted if skills not in (folder, *folder.parents)]
 
 
 # Files of a member profile's home the rest of the member-profile check has Hermes open, beside those of
@@ -1085,18 +1102,18 @@ def _yaml_name(name: str) -> bool:
     return name.lower().endswith(YAML_SUFFIXES)
 
 
-def home_paths(home: Path) -> list[Path]:
+def home_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
     """Every file of ``home`` the member-profile check has Hermes open, or opens itself with a blocking read:
     :func:`left_core_paths`, :data:`HOME_FILES`, :data:`HOME_READ_FILES`, ``plugin.yaml`` and ``plugin.yml`` of each
     folder under ``plugins/``,
     the YAML files Hermes reads in a member's turn (:func:`_home_yaml`), the copies of ``config.yaml`` it opens
     (:func:`_copies_read`), and every file under ``skills/``, walked as
     Hermes walks it, links followed, every path a link makes counted (each
-    path Hermes' walk can take is one of these; a folder that cannot be listed is passed over, as Hermes' walk passes it
-    over). Without recursion. Raises :class:`HomeTooLarge` where the entries listed exceed :data:`HOME_ENTRIES`, a
-    folder is more than :data:`HOME_DEPTH` below ``skills/``, or a link under ``skills/`` leads to a folder it is in."""
+    path Hermes' walk can take is one of these). A folder that cannot be listed is noted in ``budget`` (a new one of
+    :data:`HOME_ENTRIES` without). Without recursion. Raises :class:`HomeTooLarge` where the entries listed exceed
+    :data:`HOME_ENTRIES`, a folder is more than :data:`HOME_DEPTH` below ``skills/``, or a link under ``skills/`` leads to a folder it is in."""
     home = Path(home)
-    budget = _Budget()
+    budget = budget if budget is not None else _Budget()
     paths = left_core_paths(home, budget) + [home / name for name in HOME_FILES + HOME_READ_FILES]
     plugins = home / "plugins"
     folders = sorted(name for name, is_dir in _listing(plugins, budget, plugins) if is_dir)
@@ -1273,7 +1290,8 @@ _WRITER_GROWTH = 4
 def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
-    :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
+    :data:`TOO_DEEP`, :data:`LOOP`), else of each folder it cannot list (:func:`_named_in`: :data:`UNLISTED`), and of each
+    file of :func:`home_paths` that is no regular file
     (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
     place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
     :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else of each entry of Hermes' own state it could not read to an end
@@ -1281,8 +1299,9 @@ def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple
     YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter). ``config``: the content
     ``config.yaml`` is about to have, looked at in the place of the file's (:func:`prepared_unreadable`)."""
     home = Path(home)
+    budget = _Budget()
     try:
-        paths = home_paths(home)
+        paths = home_paths(home, budget)
     except HomeTooLarge as exc:
         return [(exc.path, exc.what)]
 
@@ -1291,8 +1310,8 @@ def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple
     ours = config_path(home)
     if config is not None and len(config) > SMALL_FILE_LIMIT:
         return [(ours, TOO_LARGE)]
-    return _unreadable([p for p in paths if config is None or p != ours], whole) or _state_unreadable(home) \
-        or _beyond(paths, whole, ours, home / "plugins", home, config)
+    return _named_in(budget, home / "skills") + _unreadable([p for p in paths if config is None or p != ours], whole) \
+        or _state_unreadable(home) or _beyond(paths, whole, ours, home / "plugins", home, config)
 
 
 def _state_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -1300,19 +1319,18 @@ def _state_unreadable(home: Path) -> list[tuple[Path, str]]:
     end if it opened it: a FIFO or a device (a link followed), a link into :data:`_VIRTUAL_ROOTS`, and a ``*.json``
     larger than all Hermes may read whole of a home (:data:`HOME_READ_BYTES`; Hermes reads its JSON whole). A folder is
     none, nor is a socket (an open of one fails at once; Hermes keeps some at the top). Each entry's kind comes from the
-    listing; only links and ``*.json`` are looked at one by one. Of the first :data:`HOME_ENTRIES` entries of each folder:
-    these folders grow with use, so many entries are no finding."""
+    listing; only links and ``*.json`` are looked at one by one. Every entry is looked at: these folders grow with use, so
+    many entries are no finding (100 000 take about 0.2 s). One of these folders that is there and cannot be listed is
+    :data:`UNLISTED`: Hermes opens what it keeps there by its name."""
     out: list[tuple[Path, str]] = []
     for name in STATE_FOLDERS:
         folder = home / name
         try:
             with os.scandir(folder) as entries:
-                for _, entry in zip(range(HOME_ENTRIES), entries):
-                    what = _state_kind(entry)
-                    if what is not None:
-                        out.append((folder / entry.name, what))
+                out += [(folder / entry.name, what) for entry in entries if (what := _state_kind(entry)) is not None]
         except OSError:
-            continue                      # not there, or not listed: nothing to say about it
+            if os.path.isdir(folder):
+                out.append((folder, UNLISTED))
     return sorted(out)
 
 
@@ -1384,35 +1402,32 @@ def read_whole(home: Path, path: Path) -> bool:
 def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
     """``(path, what it is)`` of each file of ``home`` Hermes' left-core reading opens (:func:`left_core_paths`) that
     is there but no regular file (a link is followed, as Hermes follows it), is larger than :data:`SMALL_FILE_LIMIT`
-    (Hermes reads each whole), or cannot be looked at; or the folder of saved logins when it holds more than
-    :data:`HOME_ENTRIES`. Hermes opens these files without such a check: a FIFO without a writer stalls its reading,
+    (Hermes reads each whole); or the folder of saved logins when it holds more than :data:`HOME_ENTRIES` or cannot be
+    listed (:data:`UNLISTED`). Hermes opens these files without such a check: a FIFO without a writer stalls its reading,
     and :func:`left_core_installs` with it (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and
     cron/jobs.json), a device is read without end. Asked before :func:`left_core_installs`, so that a check never waits
     on the home."""
+    budget = _Budget()
     try:
-        paths = left_core_paths(home)
+        paths = left_core_paths(home, budget)
     except HomeTooLarge as exc:
         return [(exc.path, exc.what)]
-    return _unreadable(paths, lambda _path: True)
+    return _named_in(budget) + _unreadable(paths, lambda _path: True)
 
 
 def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
     """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed), or for which
     ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT`. One that cannot be looked
     at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails there too,
-    and nothing waits. A folder of :data:`LEFT_CORE_FOLDERS` among ``paths`` is :data:`UNLISTED`."""
+    and nothing waits."""
     out: list[tuple[Path, str]] = []
     for path in paths:
         try:
             info = os.stat(path)
         except OSError:
             continue
-        mode = info.st_mode
-        if stat.S_ISDIR(mode) and any(path.parts[-len(Path(f).parts):] == Path(f).parts for f in LEFT_CORE_FOLDERS) \
-                and _unlisted(path):
-            out.append((path, UNLISTED))
-        elif not stat.S_ISREG(mode):
-            out.append((path, _kind(mode)))
+        if not stat.S_ISREG(info.st_mode):
+            out.append((path, _kind(info.st_mode)))
         elif info.st_size > SMALL_FILE_LIMIT and whole(path):
             out.append((path, TOO_LARGE))
         elif whole(path) and _virtual(path):
@@ -1535,9 +1550,12 @@ def _yaml_shape(text: str) -> Optional[str]:
     neither parser reads (Hermes' load fails on it too, and other findings name that). Counted from each parser's events,
     in one pass: the size of an anchored node is known when it ends. A parser that stops at an error has its events up
     to there counted: Hermes' C loader builds the nesting it reads before the error ends its load. Comments are in no
-    event: their lines are counted in ``text`` (:func:`_comment_lines`)."""
+    event, and directives are read before the first: the lines of both are counted in ``text``, before a parser gets it
+    (:func:`_comment_lines`, :func:`_directive_lines`)."""
     if text.count("#") > HOME_COMMENTS and _comment_lines(text) > HOME_COMMENTS:
         return COMMENTS
+    if text.count("%") > HOME_DIRECTIVES and _directive_lines(text) > HOME_DIRECTIVES:
+        return DIRECTIVES
     read = False
     for name, parse in _yaml_parsers():
         # The pure reader refuses a whole text with one character YAML calls not printable before its first event (the
@@ -1573,6 +1591,12 @@ def _comment_lines(text: str) -> int:
     return most
 
 
+def _directive_lines(text: str) -> int:
+    """The lines of ``text`` a parser can take for a directive: those that start with ``%`` (a line within a text in quotes
+    counts as one: which it is only a parse tells)."""
+    return sum(line.startswith("%") for line in text.splitlines())
+
+
 def _shape_of(events: Iterable[Any]) -> Optional[str]:
     """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
     within the bounds)."""
@@ -1580,24 +1604,36 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
     stack: list[_Node] = []
     document = _Node(None, "document")              # what holds the document's own node
     folded = 0                                      # lines of the document's folded texts; an alias is written as one
+    names: set[Any] = set()                         # the document's anchor names
+    warned = 0                                      # what the loader warns about: once where it stands, not for an alias of it
     for event in events:
         kind = type(event).__name__
         above = stack[-1] if stack else document
+        tag, anchor = _tag(event), getattr(event, "anchor", None)
+        if anchor is not None and kind != "AliasEvent":
+            warned += anchor in names
+            if warned > HOME_WARNED:
+                return WARNED
+            names.add(anchor)
         if kind in ("MappingStartEvent", "SequenceStartEvent"):
             if len(stack) >= HOME_YAML_DEPTH:
                 return TOO_NESTED
-            if _tag(event) in _VALUE_TAGS:
+            if tag in _VALUE_TAGS:
                 return TAGGED_BLOCK           # a loader takes the value of its key ``=`` (YAML 1.1) for the block
             if kind == "SequenceStartEvent" and above.key_next():
                 return LIST_AS_KEY            # a tuple to Python, whose hash is made of its items'
-            stack.append(_Node(getattr(event, "anchor", None), "mapping" if kind == "MappingStartEvent" else "list"))
+            stack.append(_Node(anchor, "mapping" if kind == "MappingStartEvent" else "list", text=len(tag or "")))
             continue
         if kind in ("MappingEndEvent", "SequenceEndEvent"):
             node = stack.pop()
             node.values += 1
+            if node.kind == "list":
+                node.squares += node.nodes ** 2
+            if node.anchor is not None:
+                node.copied += node.values + node.squares
             above = stack[-1] if stack else document
         elif kind == "ScalarEvent":
-            tag, value = _tag(event), event.value
+            value = event.value
             plain = tag is None and bool(event.implicit[0])           # what it is, its form says
             if "$" in value and value.count("${", value.rfind("}") + 1) > HOME_OPEN_REFS:
                 return OPEN_REFS
@@ -1607,20 +1643,25 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
                 folded += event.end_mark.line - event.start_mark.line
                 if folded > HOME_FOLDED:
                     return FOLDED
+            if plain and _NO_DOT.fullmatch(value):
+                warned += 1
+                if warned > HOME_WARNED:
+                    return WARNED
             what = "merge" if value == "<<" or tag == _MERGE_TAG else \
                 "number" if plain and _NUMBER.fullmatch(value) else "value"         # one with a tag counts among those
-            node = _Node(getattr(event, "anchor", None), what, values=1, text=len(value),
-                         tagged=tag is not None or plain and value in _NOT_A_NUMBER)
+            node = _Node(anchor, what, values=1, text=len(value) + len(tag or ""),
+                         tagged=getattr(event, "tag", None) is not None or plain and value in _NOT_A_NUMBER)
         elif kind == "AliasEvent":
-            name = getattr(event, "anchor", None)
-            if any(open_.anchor is not None and open_.anchor == name for open_ in stack):
+            if any(open_.anchor is not None and open_.anchor == anchor for open_ in stack):
                 return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
-            node = anchors.get(name) or _Node(None, "value", values=1)
+            node = anchors.get(anchor) or _Node(None, "value", values=1)
             if node.kind == "list" and above.key_next():
                 return LIST_AS_KEY
         else:
             if kind == "DocumentEndEvent":
-                document, folded = _Node(None, "document"), 0
+                if document.copied > HOME_COPIED:       # asked last: blocks that expand too far are named as that
+                    return COPIED
+                document, folded, names, warned = _Node(None, "document"), 0, set(), 0
             continue
         if kind != "AliasEvent" and node.anchor is not None:
             anchors[node.anchor] = node
@@ -1631,6 +1672,8 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
         above.tagged += node.tagged
         above.odd_keys += node.odd_keys + (key and node.kind == "number")
         above.merges += node.merges + (key and node.kind == "merge")
+        above.squares += node.squares
+        above.copied += node.copied if kind != "AliasEvent" else 0          # the writer copies the block, not each alias
         for count, bound, what in ((above.values, HOME_VALUES, TOO_MANY_VALUES), (above.text, HOME_TEXT, TOO_MUCH_TEXT),
                                    (above.tagged, HOME_TAGGED, TAGGED), (above.odd_keys, HOME_NUMBER_KEYS, NUMBER_KEYS),
                                    (above.merges, HOME_MERGES, MERGES)):
@@ -1642,14 +1685,15 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
 class _Node:
     """A node of a YAML document while its events are counted (:func:`_shape_of`): what it is (``kind``: a ``mapping``, a
     ``list``, a plain ``number``, a ``merge`` key's ``<<``, any other ``value``), what it holds, aliases expanded
-    (``values``, characters of ``text``, ``tagged`` values, keys that are numbers, ``odd_keys``, and ``merges``), and how
-    many ``nodes`` stand directly in it so far."""
-    __slots__ = ("anchor", "kind", "values", "text", "tagged", "nodes", "odd_keys", "merges")
+    (``values``, characters of ``text``, its tags' among them, ``tagged`` values, keys that are numbers, ``odd_keys``,
+    ``merges``, the ``squares`` of its lists' lengths, and what Hermes' writer has ``copied`` for the anchored blocks in it:
+    :data:`HOME_COPIED`), and how many ``nodes`` stand directly in it so far."""
+    __slots__ = ("anchor", "kind", "values", "text", "tagged", "nodes", "odd_keys", "merges", "squares", "copied")
 
     def __init__(self, anchor: Any, kind: str, *, values: int = 0, text: int = 0, tagged: int = 0) -> None:
         self.anchor, self.kind = anchor, kind
         self.values, self.text, self.tagged = values, text, int(tagged)
-        self.nodes = self.odd_keys = self.merges = 0
+        self.nodes = self.odd_keys = self.merges = self.squares = self.copied = 0
 
     def key_next(self) -> bool:
         """Whether the next node in it is a key (keys and values take turns)."""
@@ -1671,6 +1715,7 @@ _VALUE_TAGS = _NUMBER_TAGS | {_YAML_TAG + name for name in ("str", "bool", "null
 _NUMBER = re.compile(r"(?=[-+.0-9])[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0o[0-7_]+|[0-9_]+(?::[0-9_]+)*(?:\.[0-9_]*)?"
                      r"(?:[eE][-+]?[0-9]+)?|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)")
 _NOT_A_NUMBER = frozenset({".nan", ".NaN", ".NAN"})
+_NO_DOT = re.compile(r"[-+]?[0-9][0-9_]*[eE][-+]?[0-9]+")          # a float whose loader warns that YAML 1.1 wants a dot in it
 
 
 # Hermes' readers of a home's YAML files do not drop the same byte order marks at the start of a file: one decodes it as
@@ -2208,11 +2253,12 @@ def bundle_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The names a member could type as ``/<bundle>`` in the profile whose home is ``home``: every ``*.yaml`` and
     ``*.yml`` in :func:`bundles_dir`, under its ``name:`` and its file stem (Hermes slugifies the name, falling back
     to the stem). Read with ``hermes_yaml.safe_load`` (published plugin API). ``frozenset()`` without the folder;
-    None when a file cannot be read or parsed (the caller fails closed)."""
+    None when the folder cannot be listed or a file cannot be read or parsed (the caller fails closed)."""
     folder = bundles_dir(home)
     try:
         if not stat.S_ISDIR(os.stat(folder).st_mode):
             return frozenset()
+        os.listdir(folder)                 # a glob over a folder that cannot be listed finds nothing and says nothing
     except (FileNotFoundError, NotADirectoryError):
         return frozenset()
     except OSError:

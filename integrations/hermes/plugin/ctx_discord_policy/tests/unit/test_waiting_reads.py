@@ -73,18 +73,70 @@ def test_a_socket_and_a_busy_state_folder_are_no_finding(world, monkeypatch):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.bind("gateway.sock")
         assert hermes_api.home_unreadable(home) == []
-    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 200)
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 200)                        # no bound here: each entry is looked at
     (home / "cache").mkdir()
+    for n in range(300):
+        (home / "cache" / f"f{n}").touch()
+    assert hermes_api.home_unreadable(home) == []
     fifos = [home / "cache" / f"q{n}" for n in range(9)]
     for path in fifos:
         os.mkfifo(path)
-    for n in range(300):
-        (home / "cache" / f"f{n}").touch()
-        if n == 190:                                                            # 200 entries: each is looked at
-            assert hermes_api.home_unreadable(home) == [(path, "a FIFO") for path in fifos]
-    for path in fifos:
-        path.unlink()
-    assert hermes_api.home_unreadable(home) == []
+    assert hermes_api.home_unreadable(home) == [(path, "a FIFO") for path in fifos]
+
+
+# Folders of a profile's home Hermes opens files in by their names: its state, the YAML of a turn, saved logins, plugins.
+NAMED_IN = [*hermes_api.STATE_FOLDERS, *hermes_api.HOME_YAML_FOLDERS, *hermes_api.LEFT_CORE_FOLDERS, hermes_api.CONFIG_COPIES,
+            "plugins", "plugins/platforms"]
+
+
+@pytest.mark.parametrize("name", NAMED_IN, ids=lambda name: name or "the home")
+def test_a_folder_the_check_cannot_list_is_named_wherever_hermes_opens_a_file_by_its_name(world, monkeypatch, name):
+    """A process may search a folder it cannot list (mode 0300), and Hermes opens what it keeps there by a name it knows: a
+    FIFO there is waited on, and the look, which lists, saw nothing (the independent check of 4.2.9: a state folder).
+    Red before for each but ``weixin/accounts``. Simulated: root lists everything."""
+    home = world.home("members")
+    folder = home / name if name else home
+    folder.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(folder / "known.yaml")
+    real = os.scandir
+
+    def scandir(path="."):
+        if Path(path) == folder:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert hermes_api.home_unreadable(home) == [(folder, hermes_api.UNLISTED)]
+    text, = restricted.home_blocked(home)
+    assert text.startswith(f"{folder} is a folder the check cannot list: Hermes opens a file in it by its name"), text
+    assert text.endswith("let the gateway's user list the folder, or remove it"), text
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may list any folder")
+@pytest.mark.parametrize("name", ["cache", "skins", "backups/config"])
+def test_a_folder_that_may_be_searched_and_not_listed_is_named_on_a_real_file_system(world, name):
+    folder = world.home("members") / name
+    folder.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(folder / "known.json")
+    folder.chmod(0o300)
+    try:
+        assert os.path.exists(folder / "known.json")                            # by its name it is there
+        assert hermes_api.home_unreadable(world.home("members")) == [(folder, hermes_api.UNLISTED)]
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_folder_of_bundles_that_cannot_be_listed_is_none_without_bundles(tmp_path, monkeypatch):
+    """``HERMES_BUNDLES_DIR`` may name any folder; a glob over one that cannot be listed finds nothing and says nothing."""
+    monkeypatch.setenv("HERMES_BUNDLES_DIR", str(tmp_path / "bundles"))
+    assert hermes_api.bundle_names(tmp_path) == frozenset()
+    (tmp_path / "bundles").mkdir()
+    assert hermes_api.bundle_names(tmp_path) == frozenset()
+
+    def refuse(path=".", *args):
+        raise PermissionError(13, "Permission denied", str(path))
+    monkeypatch.setattr(os, "scandir", refuse)
+    monkeypatch.setattr(os, "listdir", refuse)
+    assert hermes_api.bundle_names(tmp_path) is None
 
 
 def test_json_hermes_could_not_hold_is_named_and_other_large_files_are_not(world):

@@ -69,8 +69,24 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "folded texts": (lambda n: "note:\n" + "  - >\n    a\n    b\n    c\n    d\n" * (n // 30), "FOLDED"),
     "comment lines": (lambda n: "note:\n  a: 1\n" + "  # x\n" * (n // 6) + "  b: 1\n", "COMMENTS"),
     "comment lines with empty ones": (lambda n: "note: [a,\x85" + "\t#\x85\x85" * (n // 4) + "  b]\n", "COMMENTS"),
-    "a text an alias repeats": (lambda n: "text: &t '" + "x" * (n // 2) + "'\nnote: [" + ", ".join(
-        ["*t"] * max(n // 8, 10_000_000 // n)) + "]\n", "TOO_MUCH_TEXT"),
+    "tag lines": (lambda n: "".join(f"%TAG !{i:x}! x\n" for i in range(n // 14)) + "---\nnote: 1\n", "DIRECTIVES"),
+    "tag lines of a second document": (lambda n: "a: 1\n...\n" + "".join(f"%TAG !{i:x}! x\r" for i in range(n // 14))
+                                       + "--- {note: 1}\n", "DIRECTIVES"),
+    "lines of an unknown directive": (lambda n: "%A b\n" * (n // 5) + "---\nnote: 1\n", "DIRECTIVES"),
+    "a prefix written out at each tag": (lambda n: "%TAG !p! " + "x" * (n // 2) + "\n---\nnote: [a" + ", !p!x []" * max(
+        n // 18, 10_000_000 // n) + "]\n", "TOO_MUCH_TEXT"),
+    "one anchor name again and again": (_items("&a x"), "WARNED"),
+    "one anchor name on blocks": (_items("&a []", "&a {}"), "WARNED"),
+    "numbers with an exponent and no dot": (_items("1e5"), "WARNED"),
+    "texts with the tag that is none": (lambda n: "note:\n" + "  - !\n" * (n // 6), "TAGGED"),
+    "an anchored list": (lambda n: "note: &n [a" + ", a" * (n // 3) + "]\n", "COPIED"),
+    "a list in an anchored block": (lambda n: "note: &n\n  list:\n" + "    - a\n" * (n // 8), "COPIED"),
+    "anchored blocks in each other": (lambda n: "note: " + "".join(f"&n{i} [" for i in range(90)) + "{" + ", ".join(
+        f"k{i}: a" for i in range(max(n // 10, 700))) + "}" + "]" * 90 + "\n", "COPIED"),
+    "a list an alias repeats in anchored blocks": (lambda n: "list: &l [" + ", ".join(["a"] * 300) + "]\n" + "".join(
+        f"note{i}: &n{i} [*l]\n" for i in range(5)) + "# " + "x" * n + "\n", "COPIED"),
+    "a text an alias repeats": (lambda n: "text: &t '" + "x" * (n // 10 * 9) + "'\nnote: [" + ", ".join(
+        ["*t"] * (n // 40)) + "]\n", "TOO_MUCH_TEXT"),
     "a block with a long text an alias repeats": (lambda n: "text: &t {k: ['" + "x" * (n // 2) + "']}\nnote: [" + ", ".join(
         ["*t"] * max(n // 8, 10_000_000 // n)) + "]\n", "TOO_MUCH_TEXT"),
 }
@@ -83,7 +99,7 @@ ORDINARY = {
     "one text as a key of many by an alias": "key: &k name\nnote: [a" + ", {*k : 1}" * 1500 + "]\n",
     "many texts as keys": "note:\n" + "".join(f"  k{i}: {i}\n" for i in range(5000)),
     "a number at the bound": "note: 0." + "1" * 62 + "\n",
-    "a few tagged values": "note: [" + "!!int 1, " * 40 + ".nan, " * 24 + "'.nan', '!!str a', nan, .inf, ! a]\n",
+    "a few tagged values": "note: [" + "!!int 1, " * 39 + ".nan, " * 24 + "'.nan', '!!str a', nan, .inf, ! a]\n",
     "a few merges": "a: &a {x: 1}\nnote:\n" + "".join(f"  k{i}: {{<<: *a, y: 2}}\n" for i in range(64)),
     "text of digits and colons": "note: '1" + ":00" * 5_000 + "'\nmore: !!str 1" + ":00" * 5_000 + "\n",
     "a long text of digits in quotes": 'note: "' + "9" * 20_000 + '"\n',
@@ -92,6 +108,11 @@ ORDINARY = {
     "an address": "note: 2001:0db8:0000:0000:0000:ff00:0042:8329/64:2001:0db8:0000:0000:0000:ff00:0042:8330/64\n",
     "references": "note: '" + "${A} " * 5_000 + "'\nmore: '" + "${" * 64 + "'\nlast: '" + "$ { $x $$ " * 1_000 + "'\n",
     "a text an alias repeats a few times": "text: &t '" + "x" * 20_000 + "'\nnote: [" + ", ".join(["*t"] * 50) + "]\n",
+    "directives": "%YAML 1.1\n" + "".join(f"%TAG !{i}! tag:yaml.org,2002:\n" for i in range(63)) + "---\nnote: !7!str a\n",
+    "lines of percent signs": "note: |\n" + "  %a\n" * 3_000 + "more: '100 %'\n",
+    "a few anchor names again": "note: [&a 1" + ", &a 2" * 40 + ", 1e5, -1E-3" * 12 + ", *a]\nmore: [" + ", ".join(["1.0e5"] * 900) + "]\n",
+    "anchored blocks": "a: &a [" + ", ".join(["x"] * 300) + "]\n" + "".join(
+        f"b{i}: &b{i} {{x: 1, y: [1, 2]}}\n" for i in range(300)) + "c: [*a, *a, *b1]\nd: *a\nl: [" + ", ".join(["x"] * 3_000) + "]\n",
     "aliases of blocks": "a: &a {x: 1, y: [1, 2]}\nb: *a\nc: {<<: *a, z: 3}\nd: {? k : v}\n",
     "documents that are each within the bounds": "".join(
         "---\nnote: [a" + ", !!str a" * 40 + "]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 700))

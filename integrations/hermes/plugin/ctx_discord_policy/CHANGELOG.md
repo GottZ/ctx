@@ -19,18 +19,32 @@ and main (0f69cbb382cc).
   an apply and a release, those it only asks about too, also with a `config.yaml` that does not parse.
 - **State Hermes keeps for itself is looked at by its kind.** An entry directly in a member profile's home, or in its
   `cache/`, `bot-desktop/`, `runtime/` and `state/`, that is a FIFO, a device or a link into `/proc`, `/sys` or `/dev` is a
-  finding, whatever its name (among the first 10 000 entries of each folder; a link to `/dev/null` is none), and so is a
-  JSON file there of more than 32 MiB. The plugin opens none of them. What Hermes reads elsewhere is not looked at (README,
-  "What does not work").
+  finding, whatever its name (a link to `/dev/null` is none), and so is a JSON file there of more than 32 MiB. The plugin
+  opens none of them. What Hermes reads elsewhere is not looked at (README, "What does not work").
+- **A folder of a member profile's home the check cannot list is a finding** where Hermes opens files in it by names it
+  knows: what is there cannot be looked at, and a process may open a file by its name in a folder it cannot list. 4.2.5 had
+  that for the saved Weixin logins; it holds for the home itself, the four folders above, the folders of Hermes' YAML files,
+  `plugins/` and `backups/config/` now. A folder of skill bundles that cannot be listed (`HERMES_BUNDLES_DIR`) no longer
+  counts as one without bundles.
 - **What was found to cost the readers of a YAML document more than its length is a finding.** Hermes' loader, its reading
   of `${...}` references, its reader and writer that keep comments, and the check itself took time that grew with the
   square of some documents. Named are a number of more than 64 characters (YAML 1.1 also reads `1:20:30` as one), more than
   1 000 keys that are numbers, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
   merge keys, a block with the tag of one value, a text with more than 64 `${` that nothing closes, folded texts (`>`) of
   more than 1 000 lines, more than 2 000 comment lines in a row, and more than 4 MiB of text once the aliases are written
-  out. Searched for over about 5 900 forms of scalars, keys and documents, each at two
-  lengths, and by an independent reader; 4.2.8 passed all of these. Text in quotes is no number. The bot's own
-  `config.yaml` is read as before.
+  out. Text in quotes is no number.
+- **So is what a YAML document costs outside of its values.** A parser reads the directives of a document before the plugin
+  sees anything of it, writes the prefix of a `%TAG` line out at each tag, and Hermes' loader writes several lines to the
+  log about single values. Named are more than 64 lines that start with `%`, tags that come to more than 4 MiB of text with
+  the texts, and more than 64 anchors named like another or numbers with an exponent and no dot (`1e5`). And Hermes' writer
+  copies each block that has an anchor before it changes it, a list in one once for each of its entries: blocks with an
+  anchor may come to 100 000 values that way, which is one list of about 300 entries.
+- The two points above were searched for over about 5 900 forms of scalars, keys and documents and about 5 200 more made from
+  YAML's grammar, each at two lengths, a part of them up to the 1 MiB the check lets a file have, and by independent
+  readers; 4.2.8 passed all of what is named. It is a search, not a proof. The bot's own `config.yaml` is read as before.
+- **Where the policy cannot be read, a profile counts as one for members.** Its tools and its answers stay checked then; a
+  turn without a sender got every tool, and an answer went out as the model wrote it. And with the plugin's record lost, a
+  `config.yaml` of the bot that cannot be read no longer counts as one without the plugin's routes.
 - A finding shows a path shortened where its keys are very long. Every finding below such a key held it in full, and the
   check of one file could take gigabytes of memory.
 - A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
@@ -71,6 +85,9 @@ either way.
 
 ### Tests
 
+- The search for documents a reader takes too long over is a test: 173 forms made from YAML's grammar
+  (`tests/fakes/yaml_forms.py`), each through the look and Hermes' own readers. A form that costs more than its length and
+  that the look does not name turns it red.
 - The search for text a reader takes too long over (`tests/fakes/text_cost.py`, 4.2.8) also uses texts in which every piece
   is another one: a list in the place of a table in the check for references passed before.
 - `tests/unit/test_look_costs.py` and `tests/contract/test_look_costs.py`: the costly documents, ordinary ones beside them,

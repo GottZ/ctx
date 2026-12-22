@@ -569,10 +569,10 @@ def test_a_skill_frontmatter_whose_aliases_expand_is_a_finding_and_hermes_skill_
 def test_many_aliases_of_a_part_under_the_bound_are_counted_without_expanding_them(tmp_path):
     """Twenty aliases of a part of 49 000 values: a million values expanded, counted from the parser's events in one
     pass (the review's mutant without the reuse of a counted part survived the earlier tests); the part and one alias
-    of it, 98 000 values, pass."""
+    of it, 98 000 values, pass (a mapping: a list as long costs Hermes' writer far more, ``HOME_COPIED``)."""
     home = tmp_path / "members"
     home.mkdir()
-    part = "p: &p [" + ", ".join(["x"] * 49_000) + "]\n"
+    part = "p: &p {" + ", ".join(f"k{i}: x" for i in range(24_500)) + "}\n"
     (home / "config.yaml").write_text(part + "q: [" + ", ".join(["*p"] * 20) + "]\n", encoding="utf-8")
     started = time.monotonic()
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_MANY_VALUES)]

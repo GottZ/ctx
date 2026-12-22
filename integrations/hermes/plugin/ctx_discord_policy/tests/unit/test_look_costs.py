@@ -4,17 +4,21 @@ point 2).
 The check reads a profile's ``config.yaml`` about forty times (Hermes' left-core reading, its resolver, its view of the
 file, the plugin's own copy) and runs in the gateway, for a member's message, at most every ten seconds; a scalar that
 costs the square of its length costs that each time. The class, by what costs it: a number written long (base 60 among
-them), keys that share a hash, a text Hermes' reference pattern tries again and again, and text an alias repeats. Without
-Hermes here: PyYAML's two parsers and its loader stand in for ruamel's, which build the same values; the contract suite
+them), keys that share a hash, a text Hermes' reference pattern tries again and again, text an alias or a tag's prefix
+repeats, a block Hermes' writer copies for its anchor; and what no event of a parser shows: comments and directives, which
+are read before the first one, and what a loader says about single values. Without Hermes here: PyYAML's two parsers and its loader stand in for ruamel's, which build the same values; the contract suite
 measures Hermes' own readers over the same documents.
 """
 
 from __future__ import annotations
 
 import time
+from contextlib import suppress
 
 import pytest
+from fakes import text_cost
 from fakes.costly_yaml import COSTLY, ORDINARY, REFUSED
+from fakes.yaml_forms import FORMS
 from unit.test_manage import world  # noqa: F401  (fixture)
 from unit.test_reader_parity import _place
 
@@ -40,7 +44,7 @@ def test_a_costly_document_is_named_wherever_hermes_reads_yaml_of_the_home(tmp_p
     make, what = COSTLY[form]
     path = _put(tmp_path / "members", where, make(20_000))
     found = hermes_api.home_unreadable(tmp_path / "members")
-    if where == "SKILL.md" and "\n---\n" in make(20_000):
+    if where == "SKILL.md" and "\n---\n" in make(20_000) and what != "DIRECTIVES":
         assert found == []                 # the document's own marker ends the frontmatter: Hermes parses what is before it
         return
     assert [where_ for where_, _what in found] == [path]
@@ -135,8 +139,35 @@ def test_the_look_itself_costs_time_that_grows_with_the_document():
                  "many short numbers": lambda n: "note: [" + "1:20, " * (n // 6) + "1]\n"}
     for form, make in documents.items():
         assert seconds(make(160_000)) < 64 * max(seconds(make(10_000)), 1e-3), form
-    aliases = "a: &a [" + ", ".join(["x"] * 100) + "]\nb: [" + ", ".join(["*a"] * 900) + "]\n"
+    aliases = "a: &a {" + ", ".join(f"k{i}: x" for i in range(50)) + "}\nb: [" + ", ".join(["*a"] * 900) + "]\n"
     assert hermes_api._yaml_shape(aliases) is None and seconds(aliases) < 0.5
+
+
+@pytest.mark.parametrize("form", sorted(FORMS))
+def test_no_form_the_look_passes_costs_it_or_a_loader_more_than_its_length(form):
+    """The search for the next one: over what YAML's grammar allows (``fakes/yaml_forms.py``), the look names a form, or its
+    own work and a loader's grow no faster than the document. The C parser is fast, so a cost that grows with the square
+    shows only over long documents (tag lines: 0.02 s at 16 KB, 1.7 s at 256 KB): it is measured there, the rest shorter.
+    The contract suite asks Hermes' own loader and writer. Red on 4.2.8: ``%TAG lines``."""
+    make = FORMS[form]
+    assert text_cost.growth(hermes_api._yaml_shape, make, length=2_000) <= text_cost.LINE
+    if hermes_api._yaml_shape(make(2_000 * text_cost.FACTOR)) is None:
+        for name, parse in hermes_api._yaml_parsers():
+            def read(text, parse=parse):
+                with suppress(Exception):
+                    for _event in parse(text):
+                        pass
+            if name == "C" and text_cost.growth(read, make, length=16_000) > text_cost.LINE:
+                assert hermes_api._yaml_shape(make(16_000 * text_cost.FACTOR)) is not None       # named by then
+
+
+def test_what_the_look_counts_of_a_tag_is_what_the_parser_writes_out():
+    """A ``%TAG`` prefix stands in the text once and in each node's tag again: 256 KB made 3.5 GB in Hermes' loader."""
+    head = "%TAG !p! " + "x" * 50_000 + "\n---\n"
+    most = hermes_api.HOME_TEXT // 50_001
+    for node, name in (("[]", "list"), ("{}", "map"), ("{x: []}", "map of a list")):
+        assert hermes_api._yaml_shape(head + "note: [a" + f", !p!x {node}" * (most - 1) + "]\n") is None, name
+        assert hermes_api._yaml_shape(head + "note: [a" + f", !p!x {node}" * (most + 1) + "]\n") == hermes_api.TOO_MUCH_TEXT, name
 
 
 def test_a_check_that_takes_longer_than_it_is_reused_for_is_reused_all_the_same(world, monkeypatch):

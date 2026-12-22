@@ -7,11 +7,14 @@ configuration ledger, the per-message facts).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import hermes_api
+
+logger = logging.getLogger("ctx_discord_policy")
 
 
 @dataclass(frozen=True)
@@ -28,13 +31,16 @@ class Instance:
 
     def is_member_profile(self) -> bool:
         """Whether this profile runs members' turns: the policy names it (general or per server), or the running
-        gateway still routes members here until it restarts (``manage.serves_members``)."""
+        gateway still routes members here until it restarts (``manage.serves_members``). Where that cannot be read, every
+        profile but the default one counts: a member's tools and answer stay checked."""
         from . import manage
 
         try:
             return manage.serves_members(self.profile, self.root)
         except Exception:
-            return False
+            logger.warning("ctx_discord_policy: whether profile %r is a member profile cannot be read", self.profile,
+                           exc_info=True)
+            return not self.is_bot_profile
 
     @classmethod
     def from_ctx(cls, ctx: Any) -> "Instance":
