@@ -31,11 +31,13 @@ import (
 )
 
 // scaleTxTimer records the duration of every transaction of its pool, from
-// its BEGIN to its COMMIT or ROLLBACK.
+// its BEGIN to the answer of its COMMIT or ROLLBACK: the commit's flush is part
+// of the time its locks are held.
 type scaleTxTimer struct {
-	mu    sync.Mutex
-	begun map[*pgx.Conn]time.Time
-	durs  []time.Duration
+	mu     sync.Mutex
+	begun  map[*pgx.Conn]time.Time
+	ending map[*pgx.Conn]bool
+	durs   []time.Duration
 }
 
 func (s *scaleTxTimer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
@@ -46,15 +48,20 @@ func (s *scaleTxTimer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pg
 	case strings.HasPrefix(sql, "begin"):
 		s.begun[conn] = time.Now()
 	case strings.HasPrefix(sql, "commit"), strings.HasPrefix(sql, "rollback"):
-		if t0, ok := s.begun[conn]; ok {
-			s.durs = append(s.durs, time.Since(t0))
-			delete(s.begun, conn)
-		}
+		s.ending[conn] = true
 	}
 	return ctx
 }
 
-func (s *scaleTxTimer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (s *scaleTxTimer) TraceQueryEnd(_ context.Context, conn *pgx.Conn, _ pgx.TraceQueryEndData) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t0, ok := s.begun[conn]; ok && s.ending[conn] {
+		s.durs = append(s.durs, time.Since(t0))
+		delete(s.begun, conn)
+	}
+	delete(s.ending, conn)
+}
 
 func scaleStats(d []time.Duration) (maxD, p99 time.Duration) {
 	if len(d) == 0 {
@@ -119,7 +126,7 @@ func TestTenantPruneAtScale(t *testing.T) {
 	go func() { time.Sleep(10 * time.Second); close(stop) }()
 	writer(stop, "p547-other-s", false, &alone)
 
-	timer := &scaleTxTimer{begun: map[*pgx.Conn]time.Time{}}
+	timer := &scaleTxTimer{begun: map[*pgx.Conn]time.Time{}, ending: map[*pgx.Conn]bool{}}
 	cfg, err := pgxpool.ParseConfig(f.dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -144,6 +151,9 @@ func TestTenantPruneAtScale(t *testing.T) {
 	wg.Wait()
 	if pruneErr != nil {
 		t.Fatalf("prune: %v", pruneErr)
+	}
+	if len(same) == 0 || len(other) == 0 {
+		t.Errorf("no overlap: %d and %d writer calls ended beside a prune of %s — a sample of the prune alone", len(same), len(other), took.Round(time.Millisecond))
 	}
 	txMax, txP99 := scaleStats(timer.durs)
 	sameMax, sameP99 := scaleStats(same)
