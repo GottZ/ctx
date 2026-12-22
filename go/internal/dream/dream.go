@@ -1163,7 +1163,7 @@ func searchByKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, typeSe
 		// whole type decision. T40b: nil grant set — dream-cycle is an
 		// internal, scope-only retrieval pass (no per-tenant grantee identity),
 		// so the block-grant OR-arm is a no-op here.
-		results, _, err := rrf.Search(ctx, pool, kwEmbedding, kw, kw, scopes, nil, nil, MaxCandidatesPerKeyword, "", "", candidateTypes, nil, nil, nil, nil, nil, rrf.SelectorPolicy{})
+		results, _, err := rrf.Search(ctx, pool, kwEmbedding, kw, kw, scopes, nil, nil, MaxCandidatesPerKeyword, "", "", candidateTypes, nil, nil, nil, nil, nil, rrf.SelectorPolicy{EfSearch: r.EfSearch})
 		if err != nil {
 			slog.Debug("dream: rrf search failed", "keyword", kw, "error", err)
 			continue

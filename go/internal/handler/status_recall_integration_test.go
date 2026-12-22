@@ -149,6 +149,9 @@ func TestStatusRecallSection(t *testing.T) {
 	if all.RecallAvg == nil || *all.RecallAvg != 0.85 {
 		t.Errorf("(all,*,75) recall_avg = %v, want 0.85", all.RecallAvg)
 	}
+	if large.QuerySource != "mixed" || all.QuerySource != "loo" {
+		t.Errorf("query_source = %q and %q, want mixed and loo (which vectors the reading asked)", large.QuerySource, all.QuerySource)
+	}
 
 	inv := got[key{"small", "work", 10}]
 	if inv.Valid {

@@ -76,6 +76,9 @@ func TestRegistryStrictSet(t *testing.T) {
 		"query.rate_limit_write": true,
 		"query.rate_limit_read":  true,
 		"query.timezone":         true,
+		// #694: read as its default, a typo would run as "not set" and leave
+		// the search at the depth the operator was raising.
+		"query.ef_search": true,
 
 		"scheduler.llmlog_retention_days": true,
 		// F4-W6 (G33) read cap: a malformed limit is an operator typo worth

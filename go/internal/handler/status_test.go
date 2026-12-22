@@ -356,7 +356,7 @@ func TestStatusGoldenKeys(t *testing.T) {
 	}
 	assertKeys(t, "recall.strata row", rss[0], []string{
 		"stratum", "scope", "k", "recall_avg", "recall_min", "n_queries",
-		"valid", "age_ms", "scope_changed",
+		"query_source", "valid", "age_ms", "scope_changed",
 	})
 
 	// W04-7 (design/04 §7 / §5 Bruchpfad 9): the embed_migration section wire
@@ -547,7 +547,7 @@ func TestChannelProbeRowGoldenKeys(t *testing.T) {
 // c.pool.
 func TestChannelProbeIfDueDefaultOffNeverInvoked(t *testing.T) {
 	c := &StatusCollector{}
-	c.channelProbeRun = func(context.Context, *pgxpool.Pool, string, []string, []string) *probeRow {
+	c.channelProbeRun = func(context.Context, *pgxpool.Pool, string, []string, []string, int) *probeRow {
 		t.Fatal("channelProbeRun must never be called while status.channel_probe_interval <= 0")
 		return nil
 	}
@@ -573,7 +573,7 @@ func probeEmbedPool(bs []backends.Backend, disabledBy map[string]string) (*Statu
 	}
 	var seen []string
 	c := &StatusCollector{backendPool: bp}
-	c.channelProbeRun = func(_ context.Context, _ *pgxpool.Pool, embedModel string, _, _ []string) *probeRow {
+	c.channelProbeRun = func(_ context.Context, _ *pgxpool.Pool, embedModel string, _, _ []string, _ int) *probeRow {
 		seen = append(seen, embedModel)
 		return &probeRow{MeasuredAt: time.Now().UTC()}
 	}
