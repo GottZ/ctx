@@ -6,8 +6,9 @@
 
 import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
-import type { BackendListItem, BackendView, SecretMeta, SettingView } from './api/types'
+import type { BackendListItem, BackendTestResult, BackendView, SecretMeta, SettingView } from './api/types'
 import {
+  asksPlaintextConfirm,
   backendDiff,
   createSpec,
   draftFromBackend,
@@ -20,6 +21,7 @@ import {
   secretUsage,
   sortBackends,
   splitSecretRefs,
+  testFindings,
   trustRank,
 } from './backends'
 
@@ -284,5 +286,95 @@ describe('secretUsage', () => {
     ]
     const u = secretUsage(secrets, [], settings)
     expect(u.dangling).toEqual([])
+  })
+})
+
+// The refusal of handler/backends_plaintext.go (plaintextModelKeyRefusal): the
+// dialog opens the confirm on it and on nothing else.
+describe('asksPlaintextConfirm', () => {
+  const refusal =
+    'base_url is plain http:// and the secret named by api_key_ref holds a ctx model key (ctxm_) — every call would ' +
+    'carry the key unencrypted; requires confirm_plaintext_credential:true (or an https:// base_url)'
+
+  it('knows the refusal by the field it names', () => {
+    expect(asksPlaintextConfirm(new ApiError(400, 'bad_request', refusal))).toBe(true)
+  })
+
+  it('leaves every other failure alone', () => {
+    expect(asksPlaintextConfirm(new ApiError(400, 'bad_request', 'requires confirm_trust_elevation:true'))).toBe(false)
+    expect(asksPlaintextConfirm(new ApiError(502, 'internal', refusal))).toBe(false)
+    expect(asksPlaintextConfirm(new Error('network'))).toBe(false)
+  })
+})
+
+describe('testFindings', () => {
+  function result(p: Partial<BackendTestResult>): BackendTestResult {
+    return { success: true, reachable: true, latency_ms: 5, checks: { base_url: 'ok' }, ...p }
+  }
+  const texts = (t: BackendTestResult, cls = 'generic'): string[] => testFindings(t, cls).map((f) => f.text)
+  const bad = (t: BackendTestResult, cls = 'generic'): string[] =>
+    testFindings(t, cls)
+      .filter((f) => f.bad)
+      .map((f) => f.text)
+
+  it('shows the checks alone where no model was probed', () => {
+    const t = result({ checks: { base_url: 'error: status 404', auth: 'ok' }, models: null })
+    expect(testFindings(t, 'generic')).toEqual([
+      { text: 'base_url: error: status 404', bad: true },
+      { text: 'auth: ok', bad: false },
+    ])
+  })
+
+  it('names each model once, with its kind, and the window', () => {
+    const t = result({
+      checks: { base_url: 'ok', model_qwen3: 'ok' },
+      models: [
+        { model: 'qwen3', kind: 'chat', roles: ['synthesis'], check: 'ok' },
+        { model: 'harrier', kind: 'embed', roles: ['embed'], check: 'error: timeout' },
+      ],
+      window: { declared: 16384, tokens: 24576, fallback: 0 },
+    })
+    expect(texts(t)).toEqual([
+      'base_url: ok',
+      'chat qwen3: ok',
+      'embed harrier: error: timeout',
+      'window: 16384, its server runs 24576',
+    ])
+    expect(bad(t)).toEqual(['embed harrier: error: timeout'])
+  })
+
+  it('names a model the server does not serve, with what it serves', () => {
+    const t = result({
+      checks: { base_url: 'ok', model_qwen5: 'error: bad_request' },
+      models: [
+        {
+          model: 'qwen5',
+          replaces: ['qwen3'],
+          kind: 'chat',
+          roles: ['synthesis'],
+          check: 'error: bad_request',
+          served: false,
+          served_models: ['harrier', 'qwen4'],
+        },
+      ],
+    })
+    expect(bad(t)).toEqual(['chat qwen5 (extra_body, not qwen3): not served — it serves harrier, qwen4'])
+  })
+
+  it('calls a failed request of a listed model by its class', () => {
+    const t = result({ models: [{ model: 'm', kind: 'chat', roles: [], check: 'error: auth', served: true }] })
+    expect(bad(t)).toEqual(['chat m: error: auth'])
+  })
+
+  it('marks a chat row without a window, unless something resolves one', () => {
+    const none = { declared: 0, tokens: 0, reason: 'no_field', fallback: 0 }
+    expect(bad(result({ window: none }))).toEqual([
+      'window: none declared — every question ends in "synthesis failed"',
+    ])
+    expect(bad(result({ window: { ...none, tokens: 4096 } }))[0]).toContain('its server runs 4096')
+    expect(texts(result({ window: none }), 'openrouter')).toContain('window: per request')
+    expect(bad(result({ window: none }), 'openrouter')).toEqual([])
+    expect(texts(result({ window: { ...none, fallback: 8192 } }))).toContain('window: 8192 (pool fallback)')
+    expect(bad(result({ window: { ...none, fallback: 8192 } }))).toEqual([])
   })
 })

@@ -19,7 +19,13 @@ package handler
 // with the window its server runs instead of without one. On the ollama wire a
 // model Ollama has not loaded names no window; the probe then sends the
 // one-token chat a first call would send (Ollama loads the model with the
-// window it runs without a num_ctx) and reads again.
+// window it runs without a num_ctx) and reads again. A server that has none of
+// the paths a window is read from (404) is sent the same chat before anybody
+// is asked for the window: a base_url with a wrong path answers 404 to it as
+// well, and the answer then names that (reasonNoAPI, #708).
+//
+// Both name the model a chat request carries: extra_body.model, where a row on
+// the openai wire sets one, is merged over the model_map's (sentChatModel).
 //
 // Cost: one completion token per chat model per probe, on a metered backend
 // too — the same as probe "chat". Every request is admitted (dispatch, I-D1).
@@ -54,7 +60,12 @@ const servedModelsCap = 20
 
 // modelCheck is the outcome of one model's request.
 type modelCheck struct {
+	// Model is the name the request carried.
 	Model string `json:"model"`
+	// Replaces are the row's model_map names that extra_body.model replaced
+	// on the wire (sentChatModel); absent where the request carried the
+	// model_map's own.
+	Replaces []string `json:"replaces,omitempty"`
 	// Kind is chat or embed: the request that was sent.
 	Kind string `json:"kind"`
 	// Roles are the row's roles this model serves.
@@ -99,7 +110,7 @@ func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "probe": probeWindow, "failure": failure})
 		return
 	}
-	model := cand.ModelFor(backends.RoleSynthesis).Model
+	model := sentChatModel(cand, cand.ModelFor(backends.RoleSynthesis).Model)
 	result := map[string]any{"success": true, "probe": probeWindow, "model": model}
 	report, check := h.chatWindow(ctx, cand, model, "")
 	result["window"] = report
@@ -109,10 +120,32 @@ func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, result)
 }
 
+// reasonNoAPI is the window reason of a base_url that answered 404 to every
+// request, the one-token chat included: no window given by hand makes a row
+// with this base_url answer a question.
+const reasonNoAPI = "no_api"
+
+// sentChatModel is the model a chat request of b carries for the model_map's
+// model: on the openai wire the row's extra_body is merged over the request's
+// own fields (llm.applyOpenAIBodyExtras), its model included, so the row's
+// calls ask the server for that one. The anthropic wire refuses the key at
+// the write, and the ollama wire sends no extra_body.
+func sentChatModel(b *backends.Backend, model string) string {
+	if b.Protocol != backends.ProtocolOpenAI {
+		return model
+	}
+	if m, ok := b.ExtraBody["model"].(string); ok && m != "" {
+		return m
+	}
+	return model
+}
+
 // chatWindow reads the window of model on b. check is the outcome of a chat
 // already sent for model ("" = none): on the ollama wire a model that is not
 // loaded is loaded by the one-token chat when none was sent, and its outcome
-// is returned.
+// is returned. So is the outcome of the chat that tells a server without a
+// window endpoint from a base_url with a wrong path — sent only where the
+// window would have to be given by hand.
 func (h *ManageHandler) chatWindow(ctx context.Context, b *backends.Backend, model, check string) (windowReport, string) {
 	report := windowReport{Declared: b.NumCtx, Fallback: h.windowFallback(ctx)}
 	report.WindowDiscovery = backends.DiscoverWindow(ctx, b, model)
@@ -120,6 +153,18 @@ func (h *ManageHandler) chatWindow(ctx context.Context, b *backends.Backend, mod
 		check = admittedChatCheck(ctx, h.admitter, b, model, ollamaLoadTimeout, loadChat)
 		if check == "ok" {
 			report.WindowDiscovery = backends.DiscoverWindow(ctx, b, model)
+		}
+	}
+	if report.Reason == backends.ReasonNoEndpoint && report.Declared == 0 && report.Fallback == 0 && check == "" {
+		var sendErr error
+		check = admittedChatCheck(ctx, h.admitter, b, model, probeChatTimeout, func(ctx context.Context, b backends.Backend) (any, error) {
+			out, err := chatProbe(ctx, b)
+			sendErr = err
+			return out, err
+		})
+		var status *httpx.StatusError
+		if errors.As(sendErr, &status) && status.Code == http.StatusNotFound {
+			report.Reason = reasonNoAPI
 		}
 	}
 	if report.Reason == "not_listed" || report.Reason == "not_served" {
@@ -176,14 +221,22 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 		default:
 			continue
 		}
-		model := b.ModelFor(role).Model
-		key := kind + "\x00" + model
-		if i, seen := index[key]; seen {
-			out[i].Roles = append(out[i].Roles, role)
-			continue
+		mapped := b.ModelFor(role).Model
+		model := mapped
+		if kind == "chat" {
+			model = sentChatModel(b, mapped)
 		}
-		index[key] = len(out)
-		out = append(out, modelCheck{Model: model, Kind: kind, Roles: []string{role}})
+		key := kind + "\x00" + model
+		i, seen := index[key]
+		if !seen {
+			i = len(out)
+			index[key] = i
+			out = append(out, modelCheck{Model: model, Kind: kind})
+		}
+		out[i].Roles = append(out[i].Roles, role)
+		if mapped != model && !slices.Contains(out[i].Replaces, mapped) {
+			out[i].Replaces = append(out[i].Replaces, mapped)
+		}
 	}
 	var served []string
 	listRead := false
@@ -228,7 +281,7 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 	if !b.HasRole(backends.RoleSynthesis) {
 		return out, nil
 	}
-	model := b.ModelFor(backends.RoleSynthesis).Model
+	model := sentChatModel(b, b.ModelFor(backends.RoleSynthesis).Model)
 	sent := ""
 	for _, c := range out {
 		if c.Kind == "chat" && c.Model == model {

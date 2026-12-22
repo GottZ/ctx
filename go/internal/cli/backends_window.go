@@ -44,11 +44,16 @@ type windowProbeAnswer struct {
 	Window  windowAnswer `json:"window"`
 }
 
-// windowProbeRefusal is the server's refusal of the window probe itself: a
-// 400 with the reason backend-create gives the same row (B24 — a ctx model key
-// on a plain http:// base_url without confirm_plaintext_credential). Nothing
-// was sent to the row's server, and a window given by hand does not get past
-// it: the create refuses the row the same way.
+// plaintextConfirmField is the payload field that confirms a ctx model key
+// on a plain http:// base_url (B24). The server's refusal names it.
+const plaintextConfirmField = "confirm_plaintext_credential"
+
+// windowProbeRefusal is the server's refusal of the window probe itself: the
+// 400 backend-create gives the same row (B24 — a ctx model key on a plain
+// http:// base_url without plaintextConfirmField, which its text names).
+// Nothing was sent to the row's server, and a window given by hand does not
+// get past it: the create refuses the row the same way. Any other 400 — a
+// proxy's in front of ctxd — says nothing about the row (#708).
 type windowProbeRefusal struct{ reason string }
 
 func (e windowProbeRefusal) Error() string { return e.reason }
@@ -63,7 +68,7 @@ func (e windowProbeRefusal) Error() string { return e.reason }
 func probeWindow(c *Client, id string, spec map[string]any) (windowProbeAnswer, error) {
 	data := map[string]any{"probe": "window"}
 	for _, k := range []string{"base_url", "protocol", "provider_class", "model_map", "api_key_ref", "scope", "name",
-		"extra_headers", "confirm_plaintext_credential"} {
+		"extra_headers", plaintextConfirmField} {
 		if v, ok := spec[k]; ok {
 			data[k] = v
 		}
@@ -77,12 +82,15 @@ func probeWindow(c *Client, id string, spec map[string]any) (windowProbeAnswer, 
 		return windowProbeAnswer{}, err
 	}
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
-		if status == http.StatusBadRequest && err.Error() != "id required" {
+		if status == http.StatusBadRequest && strings.Contains(err.Error(), plaintextConfirmField) {
 			return windowProbeAnswer{}, windowProbeRefusal{reason: err.Error()}
 		}
-		// A server before #701 treats the unknown probe as a plain backend-test
-		// without an id ("id required").
-		return windowProbeAnswer{}, fmt.Errorf("the server cannot read the window of a backend (%w) — an older ctxd than this CLI", err)
+		if err.Error() == "id required" {
+			// A server before #701 treats the unknown probe as a plain
+			// backend-test without an id.
+			return windowProbeAnswer{}, fmt.Errorf("the server cannot read the window of a backend (%w) — an older ctxd than this CLI", err)
+		}
+		return windowProbeAnswer{}, fmt.Errorf("the window probe was answered with HTTP %d: %w", status, err)
 	}
 	var out windowProbeAnswer
 	if err := json.Unmarshal(resp, &out); err != nil {
@@ -115,6 +123,12 @@ func describeWindowGap(model string, a windowProbeAnswer) string {
 		why = "this protocol has no window discovery"
 	case windowEndpointsMissing:
 		why = "it has no endpoint that names a window (404)"
+		if a.Check != "" && a.Check != "ok" {
+			why += ", and the chat request for " + model + " failed too (" + a.Check + ")"
+		}
+	case windowNoAPI:
+		why = "it answers 404 to every request, the chat for " + model + " included: the path of the base URL is wrong " +
+			"(it ends before /v1, for ollama before /api), or the server knows no " + model
 	case "":
 		why = "it named none for " + model
 	default:
@@ -135,6 +149,26 @@ func describeWindowGap(model string, a windowProbeAnswer) string {
 // where the window is read (/v1/models and /props on the openai wire): it
 // serves no discovery, which says nothing about whether it serves the model.
 const windowEndpointsMissing = "http_status_404"
+
+// windowNoAPI is the window reason of a base URL that answers 404 to the
+// chat request as well (handler reasonNoAPI): with this base URL the row
+// answers nothing, whatever window is given for it.
+const windowNoAPI = "no_api"
+
+// windowAskable reports whether a server that named no window leaves only the
+// window open: it answered about the model, or has no path that names a
+// window and did not fail the chat request that went with the probe (a server
+// before #708 sends none). A window for a row that answers nothing is no
+// repair; the model probe after it names what is wrong.
+func windowAskable(a windowProbeAnswer) bool {
+	switch a.Window.Reason {
+	case "no_field", "not_listed", "no_discovery":
+		return true
+	case windowEndpointsMissing:
+		return a.Check == "" || a.Check == "ok"
+	}
+	return false
+}
 
 // windowSettled reports whether a chat row needs no window from the
 // operator: it declares one, its class resolves one per request (openrouter
@@ -199,13 +233,12 @@ func declareChatWindow(c *Client, ask backendsAsk, row backendRow) bool {
 	switch {
 	case windowSettled(0, row.ProviderClass, a.Window.Fallback):
 		return true
-	case a.Window.Tokens == 0 && a.Window.Reason != "no_field" && a.Window.Reason != "not_listed" &&
-		a.Window.Reason != "no_discovery" && a.Window.Reason != windowEndpointsMissing:
+	case a.Window.Tokens == 0 && !windowAskable(a):
 		// The server did not answer about the model (unreachable, a model it
-		// does not serve or cannot load): the probe after this names that, and
-		// a window for a row that answers nothing is no repair. A server
-		// without the endpoints that name a window (404) is asked by hand,
-		// as a first seed asks it (#704 review).
+		// does not serve or cannot load, a base URL with a wrong path): the
+		// probe after this names that. A server without the endpoints that
+		// name a window (404) is asked by hand, as a first seed asks it (#704
+		// review).
 		return false
 	}
 	model := a.Model
