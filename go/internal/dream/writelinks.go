@@ -124,6 +124,20 @@ var errUnregisteredSourceType = errors.New("dream: source type not registered")
 // block is picked again soon in its new scope.
 var ErrSourceLeftScope = errors.New("dream: write links: the source left the scope it was picked in")
 
+// ErrTargetsRewritten: the target of every link the batch could have written
+// holds another title or content than the cycle read (issue #452). The batch
+// writes nothing. The model did find relations of the source's text, so the
+// cycle is booked as a completed one that is not inert.
+var ErrTargetsRewritten = errors.New("dream: write links: the targets were rewritten since the cycle read them")
+
+// readAnotherText reports whether a link of the batch is a verdict on another
+// text than holds, the one the source holds (issue #452).
+func readAnotherText(links []Link, holds store.TextVersion) bool {
+	return slices.ContainsFunc(links, func(l Link) bool {
+		return l.Read != (LinkRead{}) && l.Read.Source != holds
+	})
+}
+
 // WriteLinks persists dream links to the database within a transaction.
 // Enforces same-scope rule: only creates links between blocks of the same scope.
 // Checks is_archived on target blocks (Race condition mitigation V6).
@@ -156,6 +170,21 @@ var ErrSourceLeftScope = errors.New("dream: write links: the source left the sco
 // carries only what the cycle confirmed (the eval's answer is filtered to the
 // candidates its prompt shows, a recurrent link is the recurrence confirm's
 // own verdict). A caller that evaluated every target passes none.
+//
+// A link that names the texts its verdict was given on (Link.Read, issue #452)
+// lands only while both blocks hold them. A source with another title or
+// content writes nothing and answers store.ErrTextChanged. A target with
+// another one loses its link of this batch and is kept from the sweep like an
+// unevaluated one: the cycle has no verdict on the text it holds, so its
+// existing link and its lifecycle stay as they are. When such drops leave
+// nothing to write, the answer is ErrTargetsRewritten, not (0, nil). Both texts are
+// read without a row lock: a write of either that commits after the read
+// leaves what it leaves when it comes after the batch. Only the reconcile
+// writes a target row, so it compares the text again under its lock
+// (store.ReconcileSupersedesVerdicts); a target rewritten in between rolls the
+// batch back with store.ErrTextChanged. A target the model found no link to is
+// not in links; the caller names it in unevaluated when its text changed
+// (rewrittenCandidates).
 //
 // The supersedes side-effect (snapshot marking, restore, pointer moves) runs
 // once at the END of the transaction over every target whose supersedes state
@@ -233,12 +262,12 @@ func WriteLinks(ctx context.Context, pool interface {
 		// created_at) — kept in the SELECT for column-stability but discarded.
 		var srcCategory string
 		var srcUpdatedAt, srcCreatedAt time.Time
-		var srcTitle, srcTypeName, srcScope string
+		var srcTitle, srcTypeName, srcScope, srcContentHash string
 		var srcArchived bool
 		srcErr := tx.QueryRow(ctx,
-			`SELECT category, updated_at, created_at, title, type_name, scope, is_archived FROM context_blocks WHERE id = $1`,
+			`SELECT category, updated_at, created_at, title, type_name, scope, is_archived, content_hash FROM context_blocks WHERE id = $1`,
 			sourceID,
-		).Scan(&srcCategory, &srcUpdatedAt, &srcCreatedAt, &srcTitle, &srcTypeName, &srcScope, &srcArchived)
+		).Scan(&srcCategory, &srcUpdatedAt, &srcCreatedAt, &srcTitle, &srcTypeName, &srcScope, &srcArchived, &srcContentHash)
 		_ = srcUpdatedAt
 
 		// Issue #284: sourceScope is the scope the cycle picked the block in,
@@ -261,6 +290,9 @@ func WriteLinks(ctx context.Context, pool interface {
 				"source", sourceID, "picked_scope", sourceScope, "scope", srcScope, "archived", srcArchived)
 			return ErrSourceLeftScope
 		}
+		if srcErr == nil && readAnotherText(links, store.TextVersion{Title: srcTitle, ContentHash: srcContentHash}) {
+			return fmt.Errorf("dream: write links: source: %w", store.ErrTextChanged)
+		}
 
 		// WF T8 (§4.4 #20): resolve the SOURCE type's link-class policy. An
 		// unregistered source type (incl. a vanished source row — the ignored
@@ -282,6 +314,10 @@ func WriteLinks(ctx context.Context, pool interface {
 
 		keptTargets := make([]string, 0, len(links))
 		var supersedesTargets []string
+		// Targets whose text is not the one the verdict was given on, and the
+		// texts of the others, which the reconcile compares again.
+		var rewritten []string
+		readText := map[string]store.TextVersion{}
 		for _, link := range links {
 			// Fetch target block scope + archived status + metadata for structural checks.
 			// updated_at is no longer consulted (Welle 46: supersedes/causal use
@@ -289,17 +325,17 @@ func WriteLinks(ctx context.Context, pool interface {
 			var targetScope string
 			var targetArchived bool
 			var targetQuality float64
-			var targetCategory, targetTypeName string
+			var targetCategory, targetTypeName, targetContentHash string
 			var targetUpdatedAt, targetCreatedAt time.Time
 			var targetTitle string
 			var previousRelationship *string
 			err := tx.QueryRow(ctx,
-				`SELECT scope, is_archived, quality_score, category, updated_at, created_at, title, type_name,
+				`SELECT scope, is_archived, quality_score, category, updated_at, created_at, title, type_name, content_hash,
 				        (SELECT relationship FROM context_dream_links
 				          WHERE source_block_id = $2::uuid AND target_block_id = $1::uuid)
 				 FROM context_blocks WHERE id = $1`,
 				link.TargetID, sourceID,
-			).Scan(&targetScope, &targetArchived, &targetQuality, &targetCategory, &targetUpdatedAt, &targetCreatedAt, &targetTitle, &targetTypeName, &previousRelationship)
+			).Scan(&targetScope, &targetArchived, &targetQuality, &targetCategory, &targetUpdatedAt, &targetCreatedAt, &targetTitle, &targetTypeName, &targetContentHash, &previousRelationship)
 			if err != nil {
 				slog.Warn("dream: target block not found", "target_id", link.TargetID)
 				continue
@@ -318,6 +354,17 @@ func WriteLinks(ctx context.Context, pool interface {
 				slog.Debug("dream: link rejected", "src", sourceID, "tgt", link.TargetID,
 					"reason", "target type not dream-linkable", "type_name", targetTypeName)
 				continue
+			}
+
+			// Issue #452: the verdict was given on the text the cycle read.
+			if link.Read != (LinkRead{}) {
+				if holds := (store.TextVersion{Title: targetTitle, ContentHash: targetContentHash}); holds != link.Read.Target {
+					slog.Info("dream: link not written — the target's title or content changed since the cycle read it",
+						"src", sourceID, "tgt", link.TargetID, "class", link.Relationship)
+					rewritten = append(rewritten, link.TargetID)
+					continue
+				}
+				readText[link.TargetID] = link.Read.Target
 			}
 
 			// V10: factual same-category coerce → topical.
@@ -453,16 +500,19 @@ func WriteLinks(ctx context.Context, pool interface {
 		// Replace-Semantik: only when at least one link was successfully written.
 		// 0-written cycles preserve old links (LLM stochastic empty/all-filtered must
 		// not be destructive — see Pessimist M1). The targets the cycle did not
-		// evaluate are kept beside the written ones (unevaluated).
+		// evaluate, or evaluated on a text they no longer hold, are kept beside
+		// the written ones (unevaluated, rewritten).
 		if written > 0 {
-			staleTargets, err := replaceStaleLinks(ctx, tx, sourceID, slices.Concat(keptTargets, unevaluated))
+			staleTargets, err := replaceStaleLinks(ctx, tx, sourceID, slices.Concat(keptTargets, unevaluated, rewritten))
 			if err != nil {
 				return err
 			}
 			supersedesTargets = append(supersedesTargets, staleTargets...)
+		} else if len(rewritten) > 0 {
+			return ErrTargetsRewritten
 		}
 
-		_, err := store.ReconcileSupersedesTargets(ctx, tx, supersedesTargets, sourceID)
+		_, err := store.ReconcileSupersedesVerdicts(ctx, tx, supersedesTargets, sourceID, readText)
 		return err
 	})
 	if errors.Is(err, errUnregisteredSourceType) {
@@ -484,7 +534,7 @@ func WriteLinks(ctx context.Context, pool interface {
 		}
 		auditLinks := make([]auditLink, 0, written)
 		for _, l := range links {
-			auditLinks = append(auditLinks, auditLink(l))
+			auditLinks = append(auditLinks, auditLink{TargetID: l.TargetID, Relationship: l.Relationship, Confidence: l.Confidence, Floored: l.Floored})
 		}
 		meta, _ := json.Marshal(map[string]any{
 			"source":        "dream_v1",

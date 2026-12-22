@@ -434,7 +434,7 @@ func chatStreamAnthropic(ctx context.Context, b backends.Backend, model string,
 		httpx.StreamEnded(resp.Body)
 	}
 	if err == nil && outputLimitWithoutText(opts, res.FinishReason, res.Content, len(res.ToolCalls)) {
-		return nil, errOutputLimitNoText(req.MaxTokens, effort, res.CompletionTokens)
+		return nil, errOutputLimitNoText(outputCap(opts, &b), effort, res.CompletionTokens)
 	}
 	return res, err
 }

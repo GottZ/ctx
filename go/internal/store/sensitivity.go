@@ -214,10 +214,17 @@ func ApplyAuditVerdict(ctx context.Context, pool *pgxpool.Pool, id string, sens 
 // MarkAuditAttempt stamps a no-verdict attempt (parse failure): the block
 // stays at the credentials default with source='default', the timestamp
 // keeps it out of the pick set for the retry cooldown.
-func MarkAuditAttempt(ctx context.Context, pool *pgxpool.Pool, id string) error {
+//
+// The attempt is about the title and content the classifier was asked about,
+// so it is bound to their digests as a verdict is (ApplyAuditVerdict; issue
+// #452): a text written while the classifier answered was in no attempt, gets
+// no stamp and stays in the pick set. A text written after the stamp clears it
+// (InvalidateEmbeddingTx).
+func MarkAuditAttempt(ctx context.Context, pool *pgxpool.Pool, id, contentMD5, titleMD5 string) error {
 	_, err := pool.Exec(ctx,
 		`UPDATE context_blocks SET sensitivity_audited_at = now()
-		  WHERE id = $1 AND sensitivity_source = 'default'`, id)
+		  WHERE id = $1 AND sensitivity_source = 'default' AND md5(content) = $2 AND md5(title) = $3`,
+		id, contentMD5, titleMD5)
 	if err != nil {
 		return fmt.Errorf("store: mark audit attempt: %w", err)
 	}
