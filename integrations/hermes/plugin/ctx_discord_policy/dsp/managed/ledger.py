@@ -87,7 +87,11 @@ def load(directory: Path) -> dict[str, Any]:
 
 
 def save(directory: Path, data: dict[str, Any]) -> None:
-    _write_atomic(Path(directory) / FILENAME, data)
+    path = Path(directory) / FILENAME
+    try:
+        _write_atomic(path, data)
+    except OSError as exc:
+        raise LedgerNotSaved(f"{path} cannot be saved ({exc})", reason=f"cannot be saved ({exc.strerror or exc})") from exc
 
 
 class LedgerError(RuntimeError):
@@ -96,6 +100,16 @@ class LedgerError(RuntimeError):
     def __init__(self, message: str, *, reason: str = "") -> None:
         super().__init__(message)
         self.reason = reason or message
+
+    def add(self, note: str) -> None:
+        """``note`` after both texts."""
+        self.args = (str(self) + note,)
+        self.reason += note
+
+
+class LedgerNotSaved(LedgerError):
+    """The ledger could not be written (a full disk). The one on disk still holds: an intent comes before each write of
+    Hermes' configuration, so the next run goes on from there and nothing has to be restored."""
 
 
 def file_entry(ledger: dict[str, Any], profile: str) -> dict[str, Any]:
