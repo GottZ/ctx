@@ -185,6 +185,10 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrReuseModelMismatch),
 		errors.Is(err, embedmigration.ErrReuseAfterRollback),
 		errors.Is(err, embedmigration.ErrReuseRequiresAborted),
+		errors.Is(err, embedmigration.ErrReuseUnreferenced),
+		errors.Is(err, embedmigration.ErrReuseOtherSpace),
+		errors.Is(err, embedmigration.ErrMigrationSinceChecks),
+		errors.Is(err, embedmigration.ErrOlderArm),
 		errors.Is(err, embedmigration.ErrDiskCheckFailed),
 		errors.Is(err, embedmigration.ErrDiskInsufficient),
 		errors.Is(err, embedmigration.ErrTransitionNotAllowed),
@@ -195,6 +199,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmVerifyReportMissing),
 		errors.Is(err, events.ErrConfirmVerifyNotGreen),
 		errors.Is(err, events.ErrConfirmWatermarkMissing),
+		errors.Is(err, events.ErrConfirmUnreferenced),
 		errors.Is(err, events.ErrConfirmNoFlipTarget),
 		errors.Is(err, events.ErrConfirmEmbedKeyNotFlippable),
 		errors.Is(err, events.ErrConfirmEmbedNextForeign),
@@ -271,6 +276,11 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 				createBeforeLockHook()
 			}
 			return nil
+		},
+		// The space reference every row is held to before it stores (issue
+		// #650), from the row the probe tested.
+		Reference: func(ctx context.Context, text string) ([]float32, error) {
+			return h.referenceEmbed(ctx, d.ToBackend, d.FromModel, firstProbe(probes), text)
 		},
 		// Under the insert's lock on context_backends (PR #638 review): the
 		// enabled _global embed rows embed with from_model, or prove their

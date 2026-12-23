@@ -61,7 +61,9 @@ const (
 
 // migrateEmbedServer serves the ollama /api/embed wire shape and records
 // (model, input) per request — the model recording is the wire-side proof
-// that the worker resolved via the embed_next model_map key.
+// that the worker resolved via the embed_next model_map key. The call that
+// holds the row to the migration's space reference is not recorded: the tests
+// that count calls are about the blocks'.
 type migrateEmbedServer struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
@@ -87,9 +89,11 @@ func newMigrateEmbedServer(t *testing.T) *migrateEmbedServer {
 			Input string `json:"input"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		es.mu.Lock()
-		es.reqs = append(es.reqs, struct{ Model, Input string }{req.Model, req.Input})
-		es.mu.Unlock()
+		if !asksReference(req.Input) {
+			es.mu.Lock()
+			es.reqs = append(es.reqs, struct{ Model, Input string }{req.Model, req.Input})
+			es.mu.Unlock()
+		}
 		switch {
 		case strings.Contains(req.Input, migOversizeWireMarker):
 			w.WriteHeader(http.StatusBadRequest)
@@ -171,7 +175,34 @@ func seedMigrationRow(t *testing.T, pool *pgxpool.Pool, status string) string {
 	if err := pool.QueryRow(context.Background(), sql, migFromModel, migToModel, status).Scan(&id); err != nil {
 		t.Fatalf("seed migration row: %v", err)
 	}
+	seedReference(t, pool, id, migReferenceVec())
 	return id
+}
+
+// migReferenceVec is the one vector newMigrateEmbedServer answers with: the
+// space reference of a migration whose rows are on it.
+func migReferenceVec() []float32 {
+	vec := make([]float32, embed.TargetDims)
+	for i := range vec {
+		vec[i] = float32((i % 2) * 2)
+	}
+	return vec
+}
+
+// asksReference reports whether input is the text of the space reference: the
+// arm's check of a row, before the row stores.
+func asksReference(input string) bool {
+	return strings.Contains(input, embedmigration.ReferenceText)
+}
+
+// seedReference writes the space reference of migration id, as its create does
+// from to_backend's answer.
+func seedReference(t *testing.T, pool *pgxpool.Pool, id string, vec []float32) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `UPDATE context_embed_migrations SET reference_text = $2, reference_vector = $3 WHERE id = $1::uuid`,
+		id, embedmigration.ReferenceText, pgvec.NewVector(vec)); err != nil {
+		t.Fatalf("seed the space reference: %v", err)
+	}
 }
 
 // seedMigratableBlock inserts a block that already carries an OLD-space

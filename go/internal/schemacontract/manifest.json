@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 210,
-    "migration_count": 98,
-    "migration_chain_sha256": "fd0e9d9f6018d0318e847c6aa0c1763475a3eb416477cec8452f56823d9f9cbb",
+    "migration_max": 211,
+    "migration_count": 99,
+    "migration_chain_sha256": "5eb4f442941b3f62df1290e700b9504fa1ffaa30102aac6d891af6a366558f34",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1888,6 +1888,24 @@
           "name": "finished_at",
           "type": "timestamp with time zone",
           "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "reference_text",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "reference_vector",
+          "type": "vector(1024)",
+          "not_null": false,
+          "storage": "e"
+        },
+        {
+          "name": "referenced_count",
+          "type": "bigint",
+          "not_null": true,
           "storage": "p"
         }
       ],

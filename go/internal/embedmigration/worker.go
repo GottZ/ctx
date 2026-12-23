@@ -77,11 +77,15 @@ func Active(ctx context.Context, q Querier) (*Migration, error) {
 // re-pending via InvalidateEmbeddingTx). Deliberately NOT a CAS on status: counter
 // deltas are valid regardless of concurrent pause/abort transitions — a
 // block that WAS migrated stays counted (the Transition CAS protects the
-// status column, nothing else, §4.1).
+// status column, nothing else, §4.1). migrated goes into referenced_count too
+// (migration 211): the arm stores only what it held to the migration's space
+// reference. A release before 211 writes migrated_count alone, and that is how
+// ReadReference sees that one stored vectors beside it.
 func ApplyCycleDelta(ctx context.Context, q Querier, id string, migrated, failed, skipped int64, cursor *time.Time) error {
 	_, err := q.Exec(ctx,
 		`UPDATE context_embed_migrations
 		 SET migrated_count    = migrated_count + $2,
+		     referenced_count  = referenced_count + $2,
 		     failed_count      = failed_count + $3,
 		     skipped_count     = skipped_count + $4,
 		     cursor_created_at = $5

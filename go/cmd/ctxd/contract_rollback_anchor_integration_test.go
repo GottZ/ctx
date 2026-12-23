@@ -86,8 +86,8 @@ func confirmedMigration693(t *testing.T, pool *pgxpool.Pool) string {
 	}
 
 	var id string
-	if err := pool.QueryRow(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, verify_started_at, verify_report)
-		VALUES ('boot-embed', 'boot-embed-next', 'boot-embed', 'verifying', now(), '{"result":"green"}') RETURNING id::text`).Scan(&id); err != nil {
+	if err := pool.QueryRow(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, verify_started_at, verify_report, reference_text, reference_vector)
+		VALUES ('boot-embed', 'boot-embed-next', 'boot-embed', 'verifying', now(), '{"result":"green"}', 'text', array_fill(1::real, ARRAY[1024])::vector) RETURNING id::text`).Scan(&id); err != nil {
 		t.Fatalf("migration: %v", err)
 	}
 	if _, err := events.ConfirmEmbedMigration(ctx, pool, backends.NewPool(pool, nil), id); err != nil {

@@ -37,7 +37,7 @@ func wayBack210(t *testing.T) string {
 
 // TestMigration210WayBack: the statements of docs/operations.md take a database
 // from 210 to the schema a database at 209 has, counters included, and the next
-// start of this release takes it to 210 again.
+// start takes it to 210 again.
 func TestMigration210WayBack(t *testing.T) {
 	ctx := context.Background()
 	schema := func(pool *pgxpool.Pool) string {
@@ -82,7 +82,7 @@ func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string
 		}
 	}
 	write(1, 100)
-	if err := store.RunMigrations(ctx, pool); err != nil {
+	if err := store.RunMigrationsUpTo(ctx, pool, 210); err != nil {
 		t.Fatal(err)
 	}
 	write(101, 150)

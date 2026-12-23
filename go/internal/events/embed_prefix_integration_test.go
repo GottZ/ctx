@@ -268,6 +268,7 @@ func TestEmbedPrefixMigrationEndToEnd(t *testing.T) {
 	// start.
 	migID, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: prefixFromModel, ToModel: prefixToModel, ToBackend: prefixBackend,
+		Reference: func(context.Context, string) ([]float32, error) { return migReferenceVec(), nil },
 	}, func() (uint64, error) { return 1 << 40, nil })
 	if err != nil {
 		t.Fatalf("create on a lan target: %v", err)
@@ -357,6 +358,7 @@ func TestEmbedPrefixGuardStaleSnapshot(t *testing.T) {
 	seedOldSpaceBlock(t, pool, "guarded", time.Hour)
 	migID, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: prefixFromModel, ToModel: prefixToModel, ToBackend: prefixBackend,
+		Reference: func(context.Context, string) ([]float32, error) { return migReferenceVec(), nil },
 	}, func() (uint64, error) { return 1 << 40, nil })
 	if err != nil {
 		t.Fatalf("create: %v", err)
