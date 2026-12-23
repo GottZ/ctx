@@ -43,6 +43,7 @@ listed above (of ``_pending`` only the names its code refers to, :func:`_left_co
 from __future__ import annotations
 
 import bisect
+import codecs
 import contextlib
 import copy
 import errno
@@ -922,8 +923,8 @@ HOME_REFS = 64             # ``${`` of one document's texts, aliases written out
                            # profile may carry one only as a provider's key, address or header
 HOME_FOLDED = 1_000        # lines of one document's folded texts (``>``): Hermes' writer marks each line's end in the text, and
                            # copies the whole text for each
-HOME_COMMENTS = 2_000      # comment lines in a row (Hermes' example configuration has 300): the comment-preserving reader joins
-                           # them one by one, and copies what it has for each
+HOME_COMMENTS = 5_000      # comment lines in a row (Hermes' example configuration, all of it commented out, has 2 400): the
+                           # comment-preserving reader joins them one by one, and copies what it has for each
 # What no event of a parser says, or only once it is paid for, and what a reader says about a value: the parsers read every
 # directive before their first event, a tag stands in the events with the prefix its directive gives it written out, and the
 # loader warns about single values, each time with several lines and a piece of the file, in the log and kept in memory.
@@ -936,7 +937,8 @@ HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts and tags wit
                                # own (256 KB of one long prefix and the lists tagged with it took the loader 3.5 GB). This
                                # and HOME_VALUES hold for the documents of a home together: a turn reads many of them
 HOME_ENV_NAMES = 1_000     # names a home's ``.env`` and ``.op.env`` set, together: Hermes copies the names so far for each
-                           # (2 000 names: 3.8 s a check); its own example file has about 200, most of them comments
+                           # (2 000 names: 3.8 s a check); its own example file has 140
+HOME_ENV_LINES = 5_000     # lines of the two together: Hermes reads each about thirty times a check
 # The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
 # the others there (references, scripts, assets) it does not open, so their size is no bound.
 SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
@@ -967,6 +969,7 @@ WARNED = "too many values its loader warns about"
 TOO_MUCH_TEXT = "too much text"
 ENV_NAMES = "too many names"
 ENV_TEXT = "references that grow too far"
+ENV_SPACES = "too many spaces in a row"
 # What a YAML document costs its readers more than its length by (:func:`_yaml_shape`): what it holds, and the remedy.
 COSTLY = {
     LONG_NUMBER: (f"a number of more than {HOME_NUMBER} characters (YAML also reads 1:20:30 as one)",
@@ -990,7 +993,9 @@ COSTLY = {
              "give each anchor a name of its own, and write such numbers with a dot (1.0e5)"),
     TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases and %TAG lines are written out, with "
                     "the YAML files of the home before it", "write it without such aliases and lines"),
-    ENV_NAMES: (f"more than {HOME_ENV_NAMES} names, .env and .op.env together", "take out what the profile does not need"),
+    ENV_NAMES: (f"more than {HOME_ENV_NAMES} names or {HOME_ENV_LINES} lines, .env and .op.env together",
+                "take out what the profile does not need"),
+    ENV_SPACES: ("a row of spaces that Hermes' parser of the .env takes too long over", "take the spaces out"),
     ENV_TEXT: (f"${{...}} references that come to more than {HOME_TEXT} characters once Hermes fills them in from the .env",
                "write the values out where they are needed"),
 }
@@ -1545,46 +1550,74 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
 
 
 def _env_shape(home: Path) -> tuple[Path, Optional[str], int]:
-    """``(file, finding, the longest value)`` of what ``home``'s ``.env`` and ``.op.env`` set, each ``${...}`` in a value filled
-    in from the lines before it, or from the environment, as Hermes fills it in
-    (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``):
-    :data:`ENV_NAMES`, or :data:`ENV_TEXT` where the values come to more than :data:`HOME_TEXT` characters together (each
-    line may name the one before it twice: 30 short lines were a gigabyte). Counted, never written out. A value over
-    several lines is one of its name; a file that cannot be read is another finding's (``restricted.env_check``)."""
+    """``(file, finding, the longest value)`` of what ``home``'s ``.env`` and ``.op.env`` set (read in that order, the second
+    for what the first leaves unset): :data:`ENV_NAMES`, :data:`ENV_SPACES`, or :data:`ENV_TEXT` where the values come to
+    more than :data:`HOME_TEXT` characters together, each ``${...}`` filled in from the lines before it or from the
+    environment, as Hermes fills it in (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``; each line may name the
+    one before it twice: 30 short lines are gigabytes). Counted, never written out, over the values Hermes' own parser gives
+    as they are written (:func:`_env_assignments`): what a quote, an escape or an odd line end makes of a file is Hermes' to
+    say. That parser is asked once the file has no form it takes too long over."""
     sizes: dict[str, int] = {}
-    names = total = 0
+    names = lines = total = 0
     path = home / ".env"
     for path in (home / ".env", home / ".op.env"):
         try:
-            text = read_small(path).decode("utf-8-sig", errors="replace")
+            text = _env_text(read_small(path))
         except (OSError, ValueError):
-            continue
-        name = quote = ""
-        for line in text.splitlines():
-            if not quote and line.lstrip().startswith("#"):
-                continue
-            found = None if quote else _ENV_LINE.match(line)
-            value, before = line, sizes.get(name, 0)
-            if found is not None:
-                name, value, before = found[1].strip("'\""), found[2], 0
-                names += 1
-                quote = value.lstrip()[:1]
-                quote = quote if quote in ("'", '"', "`") and quote not in value.lstrip()[1:] else ""
-            elif quote and quote in line:
-                quote = ""
-            grown = len(value) + sum(sizes.get(other, len(os.environ.get(other, "")))
-                                     for other in map(str.strip, _ENV_NAMED.findall(value)))
-            total += grown
-            sizes[name] = max(before + grown, sizes.get(name, 0))
+            continue                      # not there, or another finding's (``restricted.env_check``)
+        lines += len(text.splitlines())
+        if lines > HOME_ENV_LINES:
+            return path, ENV_NAMES, 0
+        if sum(len(run) ** 2 for run in _ENV_SPACES.findall(text)) > HOME_TEXT:
+            return path, ENV_SPACES, 0
+        for name, value in _env_assignments(path, text):
+            names += 1
             if names > HOME_ENV_NAMES:
                 return path, ENV_NAMES, 0
+            if value is None:
+                continue
+            if value.count("${") * len(value) > HOME_TEXT:          # its pattern tries each to the end of the value
+                return path, ENV_TEXT, 0
+            size = len(value) + sum(max(sizes.get(other, 0), len(os.environ.get(other, "")))
+                                    for other in _ENV_NAMED.findall(value))
+            total += size
+            sizes[name] = max(size, sizes.get(name, 0))
             if total > HOME_TEXT:
                 return path, ENV_TEXT, 0
     return path, None, max(sizes.values(), default=0)
 
 
-_ENV_LINE = re.compile(r"\s*(?:export\s+)?([^\s=#]+)\s*=(.*)")
-_ENV_NAMED = re.compile(r"\$\{([^}:]*)")
+def _env_text(data: bytes) -> str:
+    """``data`` of a ``.env`` as Hermes decodes it (``hermes_cli/dotenv_parser.py:decode_dotenv_bytes``; 0.23.2 knows no
+    UTF-16 and keeps a NUL, which only makes its text have fewer runs of spaces)."""
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        with contextlib.suppress(UnicodeDecodeError):
+            return data.decode("utf-16").replace("\0", "")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.removeprefix(codecs.BOM_UTF8).decode("latin-1")
+    return text.replace("\0", "")
+
+
+def _env_assignments(path: Path, text: str) -> list[tuple[str, Optional[str]]]:
+    """``(name, value as written)`` of each line of the ``.env`` at ``path`` that sets one, by Hermes' own parser
+    (:func:`dotenv_loaded_values` names it). Without Hermes (the plugin's unit tests) by one that reads a file as people
+    write it, from ``text``. Nothing where that parser fails: Hermes reads nothing of the file either, and
+    ``restricted.env_check`` names it."""
+    try:
+        from hermes_cli.env_loader import _parse_dotenv_file
+    except ImportError:
+        return [(found[1], next(value for value in found.groups()[1:] if value is not None)) for found in _ENV_LINE.finditer(text)]
+    try:
+        return list(_parse_dotenv_file(path))
+    except Exception:
+        return []
+
+
+_ENV_LINE = re.compile(r"""^[ \t]*(?:export[ \t]+)?([^\s=#]+)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)'|([^\r\n]*))""", re.MULTILINE)
+_ENV_NAMED = re.compile(r"\$\{([^}:]*)(?::-[^}]*)?\}")          # as python-dotenv has it
+_ENV_SPACES = re.compile(r"[^\S\r\n]{2,}")
 
 
 def _yaml_parsers() -> list[tuple[str, Any]]:

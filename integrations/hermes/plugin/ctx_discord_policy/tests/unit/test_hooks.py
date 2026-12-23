@@ -300,7 +300,8 @@ def test_where_the_policy_cannot_be_read_every_turn_but_an_operators_is_held_to_
     for profile in (members, owner):                                            # nobody can say which of them is one
         for actor in (MEMBER, ""):
             turn(world, actor)
-            assert hooks.make_pre_tool_call(profile)(tool_name="terminal", args={})["action"] == "block"
+            for tool in ("terminal", "policy_channel_history"):
+                assert hooks.make_pre_tool_call(profile)(tool_name=tool, args={})["action"] == "block"
             out = hooks.make_transform_llm_output(profile)(**says)
             assert out and "/srv" not in out and "@everyone" not in out
         turn(world, MEMBER)

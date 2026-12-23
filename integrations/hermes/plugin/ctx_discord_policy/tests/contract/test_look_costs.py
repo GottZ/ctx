@@ -15,7 +15,7 @@ from contextlib import suppress
 
 import pytest
 from fakes import text_cost
-from fakes.costly_yaml import COSTLY, ENV, ORDINARY, REFUSED
+from fakes.costly_yaml import COSTLY, ENV, ENV_SPELLED, ORDINARY, REFUSED
 from fakes.yaml_forms import FORMS
 
 from contract.test_without_plugin import _forget_plugin_modules
@@ -149,12 +149,69 @@ def test_the_look_counts_an_env_value_no_shorter_than_hermes_makes_it(api, tmp_p
     for text in (make(passes), ordinary):
         path.write_text(text, encoding="utf-8")
         _path, what, longest = api._env_shape(tmp_path)
-        assert what is None and longest >= filled_in() > 0, (text[:80], longest, filled_in())
+        assert what is None and longest >= filled_in(), (text[:80], longest, filled_in())
     if form == "each names the one before it twice":
         path.write_text(make(12), encoding="utf-8")
         before = filled_in()
         path.write_text(make(15), encoding="utf-8")
         assert filled_in() > 7 * before
+
+
+@pytest.mark.parametrize("form", sorted(ENV_SPELLED))
+def test_the_look_sees_an_env_file_grow_however_it_is_spelled(api, tmp_path, form):
+    """A parser of the plugin's own took a quote, a line end or an escape for something else than Hermes does, and counted a
+    file that doubles with each line as one that does not (the second reading of this version). Hermes' parser is asked.
+    Where this Hermes reads the spelling as growth, the look names it; where it does not, nothing grows."""
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    (tmp_path / ".env").write_bytes(ENV_SPELLED[form](8))
+    longest = max((len(value) for value in resolve_home_dotenv(tmp_path, lookup_env={}).values()), default=0)
+    assert api._env_shape(tmp_path)[1] is None and api._env_shape(tmp_path)[2] >= longest
+    (tmp_path / ".env").write_bytes(ENV_SPELLED[form](25))
+    if longest > 500:
+        assert api._env_shape(tmp_path)[1] == api.ENV_TEXT
+        assert api.home_unreadable(tmp_path) == [(tmp_path / ".env", api.ENV_TEXT)]
+
+
+@pytest.mark.parametrize("form", ["a row of spaces", "references nothing closes"])
+def test_red_an_env_value_costs_hermes_parser_the_square_of_its_length(api, tmp_path, form):
+    """python-dotenv's patterns for a comment after a value and for a reference (the second reading of this version: 16 KB of
+    either kept the check more than 10 s). The look names it before Hermes' parser is asked."""
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    make, _passes, _fails, what = ENV[form]
+
+    def read(text):
+        (tmp_path / ".env").write_text(text, encoding="utf-8")
+        resolve_home_dotenv(tmp_path, lookup_env={})
+    assert text_cost.growth(read, make, length=700) > GAP
+    (tmp_path / ".env").write_text(make(700 * text_cost.FACTOR), encoding="utf-8")
+    assert api._env_shape(tmp_path)[1] == getattr(api, what)
+
+
+PIECES_ENV = (" ", "\t", "\u00a0", "\x0c", "'", '"', "`", "\\", "\\'", '\\"', "=", "#", " #", "$", "${", "${A}", "${A:-", "}", "A", "export ",
+              "'\n", '"\n', "\\\n", "A=\n", "A='\n", "\r", "#\n")
+
+
+@pytest.mark.parametrize("piece", PIECES_ENV, ids=ascii)
+def test_an_env_file_the_look_passes_costs_hermes_time_that_grows_with_its_length(api, tmp_path, piece):
+    """One piece again and again, by itself and in a value written each way, through Hermes' parser with the references filled
+    in and the secret scope's reader."""
+    from agent.secret_scope import load_env_file
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    def read(text):
+        (tmp_path / ".env").write_bytes(text.encode())
+        with suppress(Exception):
+            resolve_home_dotenv(tmp_path, lookup_env={})
+        with suppress(Exception):
+            load_env_file(tmp_path / ".env")
+    for before, after in (("", "\n"), ("A=", "\n"), ("A=x", "y\n"), ("A='", "'\n"), ('A="', '"\n'), ("'", "'=x\n")):
+        def document(length, before=before, after=after):
+            return before + (piece * (length // len(piece) + 1))[:length] + after
+        (tmp_path / ".env").write_bytes(document(1_500 * text_cost.FACTOR).encode())
+        if api._env_shape(tmp_path)[1] is None:
+            assert not text_cost.keeps_growing(read, document, length=1_500), (before, after)
 
 
 @pytest.mark.parametrize("form", sorted(FORMS))

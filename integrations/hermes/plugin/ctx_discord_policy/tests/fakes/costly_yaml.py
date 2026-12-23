@@ -74,10 +74,10 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
                                     "REFS"),
     "folded lines": (lambda n: "note: >\n \U0001f600\n" + " a\n" * (n // 3), "FOLDED"),
     "folded texts": (lambda n: "note:\n" + "  - >\n    a\n    b\n    c\n    d\n" * (n // 30), "FOLDED"),
-    "comment lines": (lambda n: "note:\n  a: 1\n" + "  # x\n" * (n // 6) + "  b: 1\n", "COMMENTS"),
-    "comment lines with empty ones": (lambda n: "note: [a,\x85" + "\t#\x85\x85" * (n // 4) + "  b]\n", "COMMENTS"),
+    "comment lines": (lambda n: "note:\n  a: 1\n" + "#\n" * (n // 2) + "  b: 1\n", "COMMENTS"),
+    "comment lines with empty ones": (lambda n: "note: [a,\x85" + "#\x85\x85" * (n // 3) + "  b]\n", "COMMENTS"),
     "tag lines": (lambda n: "".join(f"%TAG !{i:x}! x\n" for i in range(n // 14)) + "---\nnote: 1\n", "DIRECTIVES"),
-    "tag lines of a second document": (lambda n: "a: 1\n...\n" + "".join(f"%TAG !{i:x}! x\r" for i in range(n // 14))
+    "tag lines of a second document": (lambda n: "a: 1\n...\n" + "".join(f"%TAG !{i:x}! x\x85" for i in range(n // 14))
                                        + "--- {note: 1}\n", "DIRECTIVES"),
     "lines of an unknown directive": (lambda n: "%A b\n" * (n // 5) + "---\nnote: 1\n", "DIRECTIVES"),
     "a prefix written out at each tag": (lambda n: "%TAG !p! " + "x" * (n // 2) + "\n---\nnote: [a" + ", !p!x []" * max(
@@ -85,9 +85,15 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "one anchor name again and again": (_items("&a x"), "WARNED"),
     "one anchor name on blocks": (_items("&a []", "&a {}"), "WARNED"),
     "numbers with an exponent and no dot": (_items("1e5"), "WARNED"),
+    "numbers with an exponent and no dot, in capitals": (_items("-1E+5"), "WARNED"),
+    "a prefix written out at each tagged text": (lambda n: "%TAG !p! " + "x" * 200_000 + "\n---\nnote: [a" + ", !p!x a" * 50 + "]\n",
+                                                 "TOO_MUCH_TEXT"),
     "texts with the tag that is none": (lambda n: "note:\n" + "  - !\n" * (n // 6), "TAGGED"),
     "an anchored list": (lambda n: "note: &n [a" + ", a" * (n // 3) + "]\n", "COPIED"),
-    "comments in an anchored list": (lambda n: "note: &n\n" + "  # x\n" * 1_900 + "  - a\n" * max(n // 6, 60), "COPIED"),
+    "comments in an anchored list": (lambda n: "note: &n\n" + "  # x\n" * 1_900 + "  - a\n" * 60 + "more: " + "x" * n + "\n",
+                                     "COPIED"),
+    "comments before a list in an anchored block": (lambda n: "note: &n\n  list:\n" + "  # x\n" * 1_900 + "    - a\n" * 60
+                                                    + "more: " + "x" * n + "\n", "COPIED"),
     "comments in anchored blocks in each other": (lambda n: "note: " + "".join(
         f"&n{i} {{k: " for i in range(90)) + "[a" + "\n # x" * 1_900 + "\n ]" + "}" * 90 + "\nmore: " + "x" * n + "\n", "COPIED"),
     "comments after an anchored list": (lambda n: "note: &n [" + ", ".join(["a"] * 200) + "]   # x\n" + "# x\n" * 1_900 + "more: "
@@ -129,11 +135,11 @@ ORDINARY = {
         + "".join(f"\n  # x{i}\n  - x{i}   # y" for i in range(150)) + "\nsame: *l\nmerged: {<<: [{a: 1}, {b: 2}]}\n",
     "aliases of blocks": "a: &a {x: 1, y: [1, 2]}\nb: *a\nc: {<<: *a, z: 3}\nd: {? k : v}\n",
     "documents that are each within the bounds": "".join(
-        "---\nnote: [a" + ", !!str a" * 40 + "]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 700))
+        "---\nnote: [a" + ", !!str a" * 40 + "]\nnames: [" + ", ".join(f"&x{i} a" for i in range(40)) + "]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 700))
         + "a: &a {x: 1}\nmerged:\n" + "".join(f"  k{i}: {{<<: *a}}\n" for i in range(40)) + "folded: >\n" + "  a\n" * 700
         for _document in range(3)),
     "folded texts at the bound": "note: >\n" + "  a b c\n" * 499 + "more: >-\n" + "  a\n" * 499 + "last: |\n" + "  a\n" * 3_000,
-    "comments": "# x\n" * 2_000 + "k: 1   # y\n" + "# z\n" * 2_000 + "l: '#'\n",
+    "comments": "# x\n" * 5_000 + "k: 1   # y\n" + "# z\n" * 5_000 + "l: '#'\n",
     "a list that holds pairs": "note: [a: 1, b: [c, d], {e: [f]}]\n",
 }
 # What Hermes' loader refuses: no cost, and no finding of the look (a template's braces are a mapping whose key is one).
@@ -142,10 +148,30 @@ REFUSED = {"a mapping as a key": "note: {{ topic }}\n"}
 # form -> (an ``.env`` of so many lines, a number the look passes, one it does not, the finding)
 ENV = {
     "names": (lambda n: "".join(f"K{i}=v\n" for i in range(n)), 1_000, 1_001, "ENV_NAMES"),
+    "comments": (lambda n: "# x\n" * n, 5_000, 5_001, "ENV_NAMES"),
+    "a row of spaces": (lambda n: "A=x" + " " * n + "y\n", 1_500, 3_000, "ENV_SPACES"),
+    "many rows of spaces": (lambda n: "A=x\n" + "B=" + ("x" + "\u00a0\t" * 40) * n + "\n", 100, 800, "ENV_SPACES"),
+    "references nothing closes": (lambda n: "A=" + "${" * n + "\n", 1_000, 2_000, "ENV_TEXT"),
     "each names the one before it twice": (lambda n: "A0=" + "x" * 50 + "\n" + "".join(
         f"export A{i} = \"${{A{i - 1}}} ${{A{i - 1}:-y}}\"\n" for i in range(1, n)), 15, 30, "ENV_TEXT"),
     "one name in itself": (lambda n: "A=" + "x" * 50 + "\n" + "A=${A}${A}\n" * n, 14, 30, "ENV_TEXT"),
     "over several lines": (lambda n: "A=" + "x" * 1_000 + "\nB='\n" + "${A}\n" * n + "'\nC=" + "${B}" * n + "\n", 40, 100, "ENV_TEXT"),
     "one long value many times": (lambda n: "A=" + "x" * 100_000 + "\n" + "".join(f"B{i}=${{A}}\n" for i in range(n)), 30, 60,
                                   "ENV_TEXT"),
+}
+# What an odd spelling makes of a file only Hermes' own parser says: form -> an ``.env`` in which so many lines double a value
+_DOUBLED = "A=${A}${A}\n"
+ENV_SPELLED: dict[str, Callable[[int], bytes]] = {
+    "after a backtick": lambda n: ("A=xxxx\nQ=`\n" + _DOUBLED * n).encode(),
+    "after a quote nothing closes": lambda n: ("A=xxxx\nQ=\"\n" + _DOUBLED * n).encode(),
+    "after an escaped quote": lambda n: ("A=xxxx\nQ=\"\\\"\nX=${A}${A}\"\n" + _DOUBLED * n).encode(),
+    "a form feed in a value": lambda n: ("A=xxxx\n" + "B=x\x0cX=${A}${A}\nA=${B}\n" * n).encode(),
+    "a line separator in a value": lambda n: ("A=xxxx\n" + "B=x\u2028X=${A}${A}\nA=${B}\n" * n).encode(),
+    "a name in quotes": lambda n: ("'A B'=xxxx\n" + "'A B'=${A B}${A B}\n" * n).encode(),
+    "a name with an equal sign": lambda n: ("'A=B'=xxxx\n" + "'A=B'=${A=B}${A=B}\n" * n).encode(),
+    "a name in double quotes": lambda n: ("\"A\"=xxxx\n" + "\"A\"=${\"A\"}${\"A\"}\n" * n).encode(),
+    "in UTF-16": lambda n: ("A=xxxx\n" + _DOUBLED * n).encode("utf-16"),
+    "a NUL in the reference": lambda n: ("A=xxxx\n" + "A=$\0{A}$\0{A}\n" * n).encode(),
+    "carriage returns": lambda n: ("A=xxxx\r" + "A=${A}${A}\r" * n).encode(),
+    "a default that names it": lambda n: ("A=xxxx\n" + "A=${B:-}${A:-${A}}${A}\n" * n).encode(),
 }

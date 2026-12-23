@@ -531,9 +531,9 @@ def make_pre_gateway_dispatch(instance: Instance):
 
 
 def runs_as_member(instance: Instance, turn: Any) -> bool:
-    """Whether a turn is held to a member's tools, and its answer goes through the filter: every turn of a member profile.
-    Where the policy cannot be read, so that nobody can say which profile is one, every turn but an operator's: a turn
-    Hermes let run past the time limit of ``pre_llm_call`` has no other check."""
+    """Whether a turn is a member's to the hooks, and its answer goes through the filter: every turn of a member profile.
+    Where the policy cannot be read, so that nobody can say which profile is one, every turn but an operator's, which then
+    gets no tool at all: a turn Hermes let run past the time limit of ``pre_llm_call`` has no other check."""
     member = instance.is_member_profile()
     return not (turn.actor_id and _is_operator(instance.root, turn.actor_id)) if member is None else member
 
@@ -592,7 +592,10 @@ def make_pre_tool_call(instance: Instance):
             turn = identity.current()
             if not turn.is_discord:
                 return None
-            if runs_as_member(instance, turn):
+            member = instance.is_member_profile()
+            if member is None and runs_as_member(instance, turn):
+                return {"action": "block", "message": BLOCK_NOT_OPERATOR}       # nobody can say whether it is one
+            if member:
                 from .. import tools
 
                 return None if tools.allowed(str(tool_name or ""), args) else {"action": "block",

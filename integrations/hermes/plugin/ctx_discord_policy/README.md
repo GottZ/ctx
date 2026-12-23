@@ -175,7 +175,7 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   and values), and so is what was found to cost a reader of the document more than its length: a number of more than 64
   characters (text in quotes is none), more than 1 000 keys that are numbers (put ids in quotes), a list as a key, more
   than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64 merge keys (`<<`) or blocks merged by them, a block
-  with the tag of one value, more than 64 `${` with the aliases written out, folded texts (`>`) of more than 1 000 lines, more than 2 000 comment
+  with the tag of one value, more than 64 `${` with the aliases written out, folded texts (`>`) of more than 1 000 lines, more than 5 000 comment
   lines in a row, more than 64 lines that start with `%` (YAML directives), more than 64 anchors named like another (`&a`)
   or numbers with an exponent and no dot (`1e5`), and blocks with an anchor that come to more than 100 000 values and comment
   lines, a list in one counted once for each of its entries (an anchored list of up to about 300 entries passes); values,
@@ -186,9 +186,10 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   home, in `cache/`, `bot-desktop/`, `runtime/` and `state/` is looked at by its kind only: a FIFO, a device, a link into
   `/proc`, `/sys` or `/dev` (but `/dev/null`) there is a finding whatever its name, and a JSON file of more than 32 MiB. So
   is a folder of the home the check looks into and cannot list: Hermes opens files there by names it knows, and what is in it
-  cannot be looked at. The `.env` and `.op.env` may set 1 000 names together, and their values may come to 4 MiB with their
+  cannot be looked at. The `.env` and `.op.env` may set 1 000 names in 5 000 lines together, and their values may come to 4 MiB with their
   `${...}` references filled in (Hermes fills them in from the lines before, so a few lines can grow without end), as may the
-  references of `config.yaml` with the longest value of the `.env`. The
+  references of `config.yaml` with the longest value of the `.env`; a row of more than 2 000 spaces is named too (Hermes'
+  parser of the file takes the square of it). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. An Apply, `plan` and the choice of a
   profile look at `config.yaml` as it would be written, the plugin's own entries in it: a file they would push over one
@@ -737,7 +738,7 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
    more than 64 characters (put it in quotes if it is text), more than 1 000 keys that are numbers (put ids in quotes), a
    list as a key, more than 64 values with a tag (`!!str`: put the texts in quotes) or numbers `.nan`, more than 64 merge
    keys (`<<`) or blocks merged by them, a block with the tag of one value, more than 64 `${`, folded texts (`>`) of
-   more than 1 000 lines (write them as `|`), more than 2 000 comment lines in a row, more than 64 lines that start with `%`
+   more than 1 000 lines (write them as `|`), more than 5 000 comment lines in a row, more than 64 lines that start with `%`
    (no file Hermes writes has one), more than 64 anchors named like another (`&a`: give each its own name) or numbers with an
    exponent and no dot (write `1e5` as `1.0e5`), a list with an anchor (`&name`), or in a block with one, of more than about
    300 entries (write it without the anchor), or aliases that make more than 4 MiB of text;
@@ -747,7 +748,8 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
 3. the account the gateway runs under cannot list its home, one of those four folders, `plugins/`, `backups/config/`,
    `weixin/accounts/`, `skills/` or a folder below it, or a folder of its YAML files: let it list the folder, or remove the
    folder;
-4. its `.env` and `.op.env` set more than 1 000 names, or `${...}` references in them grow to more than 4 MiB.
+4. its `.env` and `.op.env` set more than 1 000 names or have more than 5 000 lines, `${...}` references in them grow to more
+   than 4 MiB, or a value holds a row of more than 2 000 spaces.
 
 The choice of a profile and `plan` also name a feature that left Hermes' core where the profile uses it for another reason
 than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for what an old or

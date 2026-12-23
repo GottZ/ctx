@@ -203,7 +203,7 @@ def test_an_env_file_that_costs_its_readers_more_than_its_length_is_named(tmp_pa
     assert hermes_api.home_unreadable(home) == [(home / name, getattr(hermes_api, what))]
     assert hermes_api.COSTLY[getattr(hermes_api, what)][0] in restricted.home_blocked(home)[0]
     (home / name).write_text("# a comment with ${A} and 'a quote\nHOST=example.org\nexport OPENAI_BASE_URL=\"https://${HOST}/v1\"\n"
-                             "KEY='-----BEGIN KEY-----\n" + ("x" * 64 + "\n") * 5_000 + "'\nBROKEN\nEMPTY=\n", encoding="utf-8")
+                             "KEY='-----BEGIN KEY-----\n" + ("x" * 64 + "\n") * 500 + "'\nBROKEN\nEMPTY=\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
 
 

@@ -32,7 +32,7 @@ and main (0f69cbb382cc).
   square of some documents. Named are a number of more than 64 characters (YAML 1.1 also reads `1:20:30` as one), more than
   1 000 keys that are numbers, a list as a key, more than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64
   merge keys or blocks merged by them, a block with the tag of one value, more than 64 `${` in a document, folded texts (`>`) of
-  more than 1 000 lines, more than 2 000 comment lines in a row, and more than 4 MiB of text once the aliases are written
+  more than 1 000 lines, more than 5 000 comment lines in a row, and more than 4 MiB of text once the aliases are written
   out. Text in quotes is no number.
 - **So is what a YAML document costs outside of its values.** A parser reads the directives of a document before the plugin
   sees anything of it, writes the prefix of a `%TAG` line out at each tag, and Hermes' loader writes several lines to the
@@ -41,18 +41,20 @@ and main (0f69cbb382cc).
   copies each block that has an anchor before it changes it, a list in one, and the comments in it, once for each of its
   entries: blocks with an anchor may come to 100 000 values and comment lines that way, which is one list of about 300
   entries. Values, text and warnings are counted over all YAML files of a home that Hermes reads, together.
-- **The `.env` of a member profile is bounded by what it comes to**, not only by its size: 1 000 names, and 4 MiB once Hermes
-  has filled in its `${...}` references. Each line may name the one before it twice, so thirty short lines could take the
-  gateway's memory; until now the README named that as not looked at.
+- **The `.env` of a member profile is bounded by what it comes to**, not only by its size: 1 000 names in 5 000 lines, and 4
+  MiB once Hermes has filled in its `${...}` references, counted over the values Hermes' own parser gives. Each line may name
+  the one before it twice, so thirty short lines could take the gateway's memory; until now the README named that as not
+  looked at. What that parser takes the square of a value for, a long row of spaces and references nothing closes, is a
+  finding before it is asked.
 - The two points above were searched for over about 5 900 forms of scalars, keys and documents and about 5 200 more made from
   YAML's grammar, each at two lengths, a part of them up to the 1 MiB the check lets a file have, and by independent
-  readers, the last of whom found the comments in an anchored block, the blocks of one merge key, the files counted one by one
-  and the `.env`; 4.2.8 passed all of what is named. It is a search, not a proof. The bot's own `config.yaml` is read as before.
+  readers, the last two of whom found the comments in an anchored block, the blocks of one merge key, the files counted one by
+  one and the `.env`; 4.2.8 passed all of what is named. It is a search, not a proof. The bot's own `config.yaml` is read as before.
 - **Where the policy cannot be read, every turn but an operator's is held to a member's rules** in each profile but the bot's
-  own. A damaged `policy.json` reads as an empty one, so no profile counted as one for members: a turn without a sender got
-  every tool, and an answer went out as the model wrote it, where the hook before the turn had not ended it already. And with
-  the plugin's record lost, a `config.yaml` of the bot that cannot be read no longer counts as one without the plugin's
-  routes.
+  own, and gets no tool. A damaged `policy.json` reads as an empty one, so no profile counted as one for members: a turn
+  without a sender got every tool, and an answer went out as the model wrote it, where the hook before the turn had not ended
+  it already. And with the plugin's record lost, a `config.yaml` of the bot that cannot be read no longer counts as one
+  without the plugin's routes.
 - A finding shows a path shortened where its keys are very long. Every finding below such a key held it in full, and the
   check of one file could take gigabytes of memory.
 - A check that takes longer than its result is reused for (10 seconds) no longer runs anew for every message.
