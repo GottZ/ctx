@@ -49,16 +49,18 @@ const recallLatestScanLimit = 64
 // runRecallCheck is the recall_check goroutine (design/01 §4.3). No new ticker
 // case in Run(): it owns its cadence. Two anchors tracked as explicit next-run
 // times so a hot interval/offpeak_hour change takes effect on the next
-// iteration (the config snapshot is re-read every loop). No boot run — the
-// first cheap run lands one interval after start, the first expensive run at
-// the next off-peak boundary.
+// iteration (the config snapshot is re-read every loop). Both go on across a
+// restart where the last run left them, which its rows say (recallResume, issue
+// #838): the cheap run is due one interval after the last one, the expensive
+// stratum is the one that did not have the last turn. The expensive run itself
+// waits for the off-peak boundary.
 func (s *Scheduler) runRecallCheck(ctx context.Context) {
 	defer guardPanic("recall check")
 
-	var expensiveCursor uint64
+	lastRun, expensiveCursor := s.recallResume(ctx)
 	rc := s.cfg.Snapshot().RecallCheck //nolint:forbidigo // MT 06 background: recall_check is global-only (one shared HNSW index + one buffer pool, §3.2) — never tenant-scoped.
 	now := time.Now()
-	nextCheap := now.Add(recallInterval(rc.Interval))
+	nextCheap := lastRun.Add(recallInterval(rc.Interval))
 	nextOffpeak := nextHourBoundary(now, rc.OffpeakHour)
 
 	for {
@@ -95,6 +97,32 @@ func (s *Scheduler) runRecallCheck(ctx context.Context) {
 			// Woke early (config shortened a horizon); loop recomputes the wait.
 		}
 	}
+}
+
+// recallResume reads where the arm stands: when its last run was, the zero time
+// if there was none, and the position of the rotation over the expensive strata.
+// There are two of them at most, large before all (recall.ResolveStrata), so the
+// one measured last says whose turn it is. A position that began at large after
+// every start left all unmeasured where a restart lies between two off-peak
+// runs. When the rows cannot be read the arm counts from now.
+func (s *Scheduler) recallResume(ctx context.Context) (lastRun time.Time, cursor uint64) {
+	var age *float64
+	var expensive *string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT (SELECT EXTRACT(EPOCH FROM clock_timestamp() - ran_at)::float8
+		          FROM context_recall_runs ORDER BY ran_at DESC LIMIT 1),
+		       (SELECT stratum FROM context_recall_runs
+		         WHERE stratum IN ('large', 'all') ORDER BY ran_at DESC LIMIT 1)`).Scan(&age, &expensive); err != nil {
+		slog.Warn("scheduler: the last recall check cannot be read, its interval counts from the start", "error", err)
+		return time.Now(), 0
+	}
+	if age != nil {
+		lastRun = time.Now().Add(-time.Duration(max(*age, 0) * float64(time.Second)))
+	}
+	if expensive != nil && *expensive == "large" {
+		cursor = 1
+	}
+	return lastRun, cursor
 }
 
 // recallInterval clamps a non-positive interval to the 24h default.

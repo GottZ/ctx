@@ -19,8 +19,8 @@ func TestWaitHotIntervalAppliesALoweredInterval(t *testing.T) {
 		iv.Store(int64(10 * time.Millisecond))
 	}()
 	start := time.Now()
-	if !waitHotInterval(context.Background(), start, func() time.Duration { return time.Duration(iv.Load()) },
-		20*time.Millisecond, 0) {
+	if _, ok := waitHotInterval(context.Background(), start, func() time.Duration { return time.Duration(iv.Load()) },
+		20*time.Millisecond, 0, nil); !ok {
 		t.Fatal("wait reported a cancelled context")
 	}
 	if took := time.Since(start); took > 2*time.Second {
@@ -29,19 +29,26 @@ func TestWaitHotIntervalAppliesALoweredInterval(t *testing.T) {
 }
 
 // TestWaitHotIntervalCapAndCancel: maxWait bounds the wait below the interval,
-// an interval switched to 0 ends it, a cancelled context reports false.
+// an interval switched to 0 ends it, a kick ends it and says so, a cancelled
+// context reports false.
 func TestWaitHotIntervalCapAndCancel(t *testing.T) {
+	every := func(d time.Duration) func() time.Duration { return func() time.Duration { return d } }
 	start := time.Now()
-	if !waitHotInterval(context.Background(), start, func() time.Duration { return time.Hour },
-		10*time.Millisecond, 30*time.Millisecond) || time.Since(start) > 2*time.Second {
-		t.Fatalf("capped wait: took %v", time.Since(start))
+	if woken, ok := waitHotInterval(context.Background(), start, every(time.Hour),
+		10*time.Millisecond, 30*time.Millisecond, nil); woken || !ok || time.Since(start) > 2*time.Second {
+		t.Fatalf("capped wait: %t, %t, took %v", woken, ok, time.Since(start))
 	}
-	if !waitHotInterval(context.Background(), time.Now(), func() time.Duration { return 0 }, time.Hour, 0) {
+	if woken, ok := waitHotInterval(context.Background(), time.Now(), every(0), time.Hour, 0, nil); woken || !ok {
 		t.Fatal("an interval of 0 must end the wait")
+	}
+	kick := make(chan struct{}, 1)
+	kick <- struct{}{}
+	if woken, ok := waitHotInterval(context.Background(), time.Now(), every(time.Hour), time.Hour, 0, kick); !woken || !ok {
+		t.Fatal("a kick must end the wait and be reported")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if waitHotInterval(ctx, time.Now(), func() time.Duration { return time.Hour }, time.Hour, 0) {
+	if _, ok := waitHotInterval(ctx, time.Now(), every(time.Hour), time.Hour, 0, nil); ok {
 		t.Fatal("a cancelled context must report false")
 	}
 }

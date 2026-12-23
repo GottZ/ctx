@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 213,
-    "migration_count": 101,
-    "migration_chain_sha256": "4fc540830bd6770165d4d5a997b099580da63ea9ff1de982fac2ceced2e8599b",
+    "migration_max": 214,
+    "migration_count": 102,
+    "migration_chain_sha256": "0917deb7de5cb858e64b303e596da211004d138431406bd5a785593be316c532",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -305,6 +305,29 @@
           "type": "character varying(64)",
           "not_null": false,
           "storage": "x"
+        }
+      ],
+      "row_security": false
+    },
+    "context_arm_runs": {
+      "columns": [
+        {
+          "name": "arm",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "last_run_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "turns",
+          "type": "bigint",
+          "not_null": true,
+          "storage": "p"
         }
       ],
       "row_security": false
@@ -5705,6 +5728,9 @@
     },
     "context_api_keys_pkey": {
       "def_hash": "d19ac3c2a02116d73b0238d92977cdc4ea4b902f09e42f006451ccf8fe127b76"
+    },
+    "context_arm_runs_pkey": {
+      "def_hash": "bf6898b565d750bafbea0c2ad328cf6cb916c02151348bf009e91a56a951f916"
     },
     "context_backends_pkey": {
       "def_hash": "32395fc19fe2783fbd4c251fef7203ee1cfdeeed11a7319adc2a3aa5d7728474"
