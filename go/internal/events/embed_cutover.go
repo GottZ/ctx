@@ -1759,6 +1759,7 @@ func copyInfinityMemosToBackfill(ctx context.Context, db *pgxpool.Pool, migratio
 			return copied, nil
 		}
 		last = ids[len(ids)-1]
+		var parked int64
 		err = pgxdb.Write(ctx, db, pgxdb.Stages{}, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, ids); err != nil {
 				return err
@@ -1774,12 +1775,13 @@ func copyInfinityMemosToBackfill(ctx context.Context, db *pgxpool.Pool, migratio
 				               last_class      = EXCLUDED.last_class,
 				               next_attempt_at = 'infinity'`,
 				migrationID, ids)
-			copied += tag.RowsAffected()
+			parked = tag.RowsAffected()
 			return err
 		})
 		if err != nil {
 			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
 		}
+		copied += parked
 	}
 }
 

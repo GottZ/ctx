@@ -198,4 +198,10 @@ func TestStatusDBEmbedBacklogCountsParked(t *testing.T) {
 	if got := queryEmbedBacklog(ctx, pool); got == nil || *got != 5 {
 		t.Errorf("on the index of migration 175 EmbedBacklog = %v, want 5", got)
 	}
+	if _, err := pool.Exec(ctx, `DROP INDEX idx_blocks_embed_parked`); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryEmbedBacklog(ctx, pool); got == nil || *got != 5 {
+		t.Errorf("before idx_blocks_embed_parked is built EmbedBacklog = %v, want 5: the block of a type that is never embedded is none", got)
+	}
 }

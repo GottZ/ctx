@@ -85,6 +85,15 @@ var UnembeddedSensIndexMarkedReady = `(EXISTS (SELECT 1 FROM pg_index
 		  AND pg_get_indexdef(indexrelid) IN ('` + pendingSensIndex.def + `', '` + pendingSensIndex.was + `'))
 		AND ` + parkedIndexReady + `)`
 
+// UnembeddedSensIndexHoldsParked holds while idx_embedding_pending_sens has the
+// definition of migration 175, which leaves the never-embedded blocks out and
+// holds the parked ones: a count of both reads it alone (the /status backlog
+// before a start has built idx_blocks_embed_parked, or where
+// contract.build_indexes is off).
+var UnembeddedSensIndexHoldsParked = `EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_embedding_pending_sens') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = '` + pendingSensIndex.was + `')`
+
 // parkedIndexReady holds while idx_blocks_embed_parked stands.
 var parkedIndexReady = `EXISTS (SELECT 1 FROM pg_index
 		WHERE indexrelid = to_regclass('public.idx_blocks_embed_parked') AND indisvalid AND indisready

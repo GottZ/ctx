@@ -3746,7 +3746,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_embedding_pending_sens
     WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded;
 ```
 
-An index that still had its old definition (the daemon had not come to it) stays as it is. The `_next` twins of a re-embed migration under way go with the column when they have the new predicate; the older release's verify builds them again.
+If one of the two builds is interrupted, start the older release all the same: it drops what is left of the build and builds the index itself. An index that still had its old definition (the daemon had not come to it) stays as it is. The `_next` twins of a re-embed migration under way go with the column when they have the new predicate; the older release's verify builds them again.
 
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 

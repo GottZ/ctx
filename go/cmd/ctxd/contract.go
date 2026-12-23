@@ -108,14 +108,22 @@ const (
 // settleIndexes runs store.SettleIndexes until nothing is left to do, and has
 // the contract checked again after each attempt that changed an index. Before
 // it, the marks of the parked blocks (store.SettleEmbedParked), which the
-// indexes of the backfill's pick are built on.
+// indexes of the backfill's pick are built on, and once more behind a change of
+// an index: a mark without a park is looked for on idx_blocks_embed_parked alone.
 func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
-	for pause := settleRetryFirst; ; pause = min(2*pause, settleRetryMax) {
-		marked, merr := store.SettleEmbedParked(ctx, pool)
+	mark := func() error {
+		marked, err := store.SettleEmbedParked(ctx, pool)
 		if marked > 0 {
 			slog.Info("embed_parked settled", "blocks", marked)
 		}
+		return err
+	}
+	for pause := settleRetryFirst; ; pause = min(2*pause, settleRetryMax) {
+		merr := mark()
 		changed, err := store.SettleIndexes(ctx, pool, build, 0)
+		if changed > 0 {
+			merr = mark()
+		}
 		if ctx.Err() != nil {
 			return
 		}

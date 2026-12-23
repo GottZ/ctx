@@ -219,6 +219,18 @@ func TestSettleIndexesMarksTheParkedBlocks(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(title, ','), '') FROM context_blocks WHERE embed_parked`).Scan(&marked); err != nil || marked != "parked" {
 		t.Errorf("marked %q, %v; want the parked block", marked, err)
 	}
+
+	// A mark without a park while the index it is looked for on is missing: the
+	// start builds the index and then takes the mark.
+	for _, s := range []string{`UPDATE context_blocks SET embed_parked = true WHERE title = 'free'`, `DROP INDEX idx_blocks_embed_parked`} {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settleIndexes(ctx, pool, true)
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(title, ','), '') FROM context_blocks WHERE embed_parked`).Scan(&marked); err != nil || marked != "parked" {
+		t.Errorf("after the index was built again marked %q, %v; want the parked block alone", marked, err)
+	}
 }
 
 // TestSchemaContractBoot_Warn_TheIndexesOfAMigrationAreNoError: the first start
