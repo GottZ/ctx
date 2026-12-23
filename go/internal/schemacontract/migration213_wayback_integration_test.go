@@ -67,6 +67,9 @@ func TestMigration213WayBack(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if _, err := pool.Exec(ctx, wayBack214(t)); err != nil {
+				t.Fatalf("way back of 214, which comes first: %v", err)
+			}
 			if _, err := pool.Exec(ctx, wayBack); err != nil {
 				t.Fatalf("way back: %v", err)
 			}

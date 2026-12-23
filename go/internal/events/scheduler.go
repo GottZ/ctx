@@ -1378,17 +1378,33 @@ func timeUntilNextDailySynthesis(now time.Time) time.Duration {
 // design 07-graph-overview.md). Own goroutine — never in a ticker arm (Louvain
 // takes seconds-minutes and would block guard/digest). Liveness (B-W1): each
 // run is bounded by graph_overview.rebuild_timeout + the max_nodes cap, and
-// defers to active queries (demand interruption, guard/dream pattern). The
-// tenant cursor is the round-robin foundation for the per-tenant rebuild
-// (one tenant per tick, runDreamLoop pattern) — the tenant's scope filter is
-// threaded into the rebuild in B-W6; until then the run stays global.
-// LLM-free, so no VRAM/OOM concern. Interval is hot-reloadable; an initial
-// build runs only when the tables were never populated (fresh deploy), not on
-// every restart.
+// defers to active queries (demand interruption, guard/dream pattern). One
+// tenant per interval, the one whose last attempt is longest ago
+// (overviewTenantInLine). LLM-free, so no VRAM/OOM concern. Interval is
+// hot-reloadable, and it counts from the last run, whichever process ran it
+// (armTurns, issue #838): a restart neither starts it over nor runs one early.
+// An initial build of every tenant runs only when the tables were never
+// populated (fresh deploy).
 func (s *Scheduler) runOverviewRebuild(ctx context.Context) {
 	defer guardPanic("overview rebuild")
 
-	var tenantCursor uint64 // round-robin position over the tenant list (B-W1 foundation)
+	turns := armTurns{
+		s: s, arm: "overview rebuild", began: time.Now(),
+		interval: func() time.Duration {
+			interval := s.cfg.Snapshot().GraphOverview.RebuildInterval //nolint:forbidigo // MT 06 background: overview-rebuild cadence is a server-global policy knob; the per-tenant loop (B-W6) rotates WHICH tenant rebuilds per tick, the cadence itself stays Snapshot() (§4.4).
+			if interval <= 0 {
+				interval = 6 * time.Hour
+			}
+			return interval
+		},
+		// The journal has the runs of every release, so the first start with
+		// the arm's row waits as every later one.
+		journal: func(ctx context.Context) (time.Duration, bool, error) { return overview.LastRun(ctx, s.pool) },
+		// Before the turn is taken, not after: a process that ends while it
+		// waits for the queries has not had its turn.
+		yield: s.yieldOverview,
+		kick:  s.overviewKick,
+	}
 
 	// S2-Startup-Sweep (design/04 §4.10 Punkt 3). Genau HIER und nicht in Run():
 	// dies ist der Arm, der das Journal fuehrt, und ein Sweep ausserhalb davon
@@ -1409,33 +1425,28 @@ func (s *Scheduler) runOverviewRebuild(ctx context.Context) {
 		// and it would take the base lock while later partition runs take
 		// partition locks (the B-W4 non-exclusion note). Per-tenant boot keeps
 		// per-scope meta (088) consistent from the first build. Single-tenant:
-		// the list has one entry — exactly one run, today's behaviour.
+		// the list has one entry — exactly one run, today's behaviour. Together
+		// they are one turn of the arm.
+		s.yieldOverview(ctx)
+		turns.begin(ctx)
 		for _, bt := range s.overviewTenants(ctx) {
 			s.yieldThenRebuildOverview(ctx, bt)
 			if ctx.Err() != nil {
 				return
 			}
 		}
+		turns.done(ctx)
 	}
 
-	for {
-		interval := s.cfg.Snapshot().GraphOverview.RebuildInterval //nolint:forbidigo // MT 06 background: overview-rebuild cadence is a server-global policy knob; the per-tenant loop (B-W6) rotates WHICH tenant rebuilds per tick, the cadence itself stays Snapshot() (§4.4).
-		if interval <= 0 {
-			interval = 6 * time.Hour
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(interval):
-		case <-s.overviewKick:
-			// Manual trigger (overview-rebuild-start). Deliberately the SAME
-			// code path as the interval arm — tenant rotation, yield-on-demand
-			// and the run journal see no difference; only the wait is skipped.
-			// time.After re-arms on the next iteration, so a kick also resets
-			// the cadence instead of stacking an extra interval run.
-			slog.Info("scheduler: overview rebuild kicked manually")
-		}
-		s.yieldThenRebuildOverview(ctx, s.nextOverviewTenant(ctx, &tenantCursor))
+	for turns.next(ctx) {
+		// A manual trigger (overview-rebuild-start) comes out of next as well:
+		// the SAME code path as the interval — tenant order, yield-on-demand
+		// and the run journal see no difference; only the wait is skipped. The
+		// interval counts from its run, so a kick resets the cadence instead of
+		// stacking an extra run. next has waited for the queries; a second wait
+		// here would be one with the turn already taken.
+		s.rebuildOverviewOnce(ctx, s.overviewTenantInLine(ctx, turns.round))
+		turns.done(ctx)
 	}
 }
 
@@ -1468,6 +1479,36 @@ func (s *Scheduler) overviewTenants(ctx context.Context) []backgroundTenant {
 		tenants = []backgroundTenant{{scope: store.GlobalScope}}
 	}
 	return tenants
+}
+
+// overviewTenantInLine is the tenant whose partition waits longest for a rebuild
+// attempt, one that never had one first. It is read, not counted in the process:
+// a round that began at the first tenant after every start never came to the
+// others where the starts are closer together than the round is long (issue
+// #838).
+//
+// round is the position in the list to take when that cannot be told: the read
+// failed, or the default tenant owns no scope and its pass is the unbounded one.
+// Such a pass has no attempt of its own on record once the journal is purged, and
+// a tenant without one would come first every time.
+func (s *Scheduler) overviewTenantInLine(ctx context.Context, round uint64) backgroundTenant {
+	tenants := s.overviewTenants(ctx)
+	if len(tenants) == 1 {
+		return tenants[0]
+	}
+	partitions := make([][]string, len(tenants))
+	for i := range tenants {
+		if tenants[i].owned == nil {
+			return tenants[round%uint64(len(tenants))]
+		}
+		partitions[i] = tenants[i].owned
+	}
+	i, err := overview.LongestWaiting(ctx, s.pool, partitions)
+	if err != nil {
+		slog.Warn("scheduler: the last overview rebuild per tenant cannot be read, the next in the list is taken", "error", err)
+		return tenants[round%uint64(len(tenants))]
+	}
+	return tenants[i]
 }
 
 // nextOverviewTenant advances the round-robin cursor over the authoritative
@@ -1507,15 +1548,21 @@ func (s *Scheduler) nextDreamTenant(ctx context.Context, cursor *uint64) backgro
 // a whole interval), then runs one rebuild. Sustained query load defers
 // indefinitely — interactive work outranks background compute by design.
 func (s *Scheduler) yieldThenRebuildOverview(ctx context.Context, bt backgroundTenant) {
-	for s.interactiveDemand() > 0 {
-		slog.Debug("scheduler: overview rebuild deferred, interactive demand", "count", s.interactiveDemand())
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(overviewYieldWait):
-		}
+	s.yieldOverview(ctx)
+	if ctx.Err() != nil {
+		return
 	}
 	s.rebuildOverviewOnce(ctx, bt)
+}
+
+// yieldOverview waits until no query is active, or ctx has ended.
+func (s *Scheduler) yieldOverview(ctx context.Context) {
+	for s.interactiveDemand() > 0 {
+		slog.Debug("scheduler: overview rebuild deferred, interactive demand", "count", s.interactiveDemand())
+		if !sleepUnlessDone(ctx, overviewYieldWait) {
+			return
+		}
+	}
 }
 
 // overviewNeverBuilt reports whether the overview has never been computed —
@@ -2093,19 +2140,17 @@ func (s *Scheduler) runEmbedCacheEviction(ctx context.Context) {
 		})
 }
 
-// runSixHourJanitorLoop runs the housekeeping bundle every
-// embedCacheEvictInterval until ctx ends. One goroutine, so one bundle at a time
-// per process: a tick that comes while the bundle still works is dropped.
+// runSixHourJanitorLoop runs the housekeeping bundle when its last run, by
+// whichever process, is embedCacheEvictInterval ago (armTurns, issue #838), until
+// ctx ends. One goroutine, so one bundle at a time per process.
 func (s *Scheduler) runSixHourJanitorLoop(ctx context.Context) {
-	ticker := time.NewTicker(embedCacheEvictInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.runSixHourJanitor(ctx)
-		}
+	turns := armTurns{
+		s: s, arm: "six-hour janitor", began: time.Now(),
+		interval: func() time.Duration { return embedCacheEvictInterval },
+	}
+	for turns.next(ctx) {
+		s.runSixHourJanitor(ctx)
+		turns.done(ctx)
 	}
 }
 
