@@ -3791,15 +3791,16 @@ COMMIT;
 
 **Locks and duration.** The file holds `EXCLUSIVE` on `context_blocks` (its writers wait, its readers do not) and `ACCESS EXCLUSIVE` on `context_project_sync_map` to its commit, and reads and writes no row. What follows in the running daemon holds a writer for one page of marks and a reader for the swap at most. Measured on the production image (`TestMigration213LockWindow`, `CTX_M213_STORES=12600,1000000`):
 
-| mappings | the file | longest wait of a writer, a reader beside it | the marks | the indexes | longest wait of a writer beside both |
-|---:|---:|---:|---:|---:|---:|
-| 12 600 | 83 ms | 32 ms, 45 ms | 1.0 s | 0.4 s | 18 ms |
+| mappings | the file | longest wait of a writer, a reader beside it | the marks | the look at each later start | the three indexes | longest wait of a writer, a reader beside the marks |
+|---:|---:|---:|---:|---:|---:|---:|
+| 12 600 | 83 ms | 32 ms, 45 ms | 1.0 s | 25 ms | 0.1 s | 18 ms, 17 ms |
+| 1 000 000 | 41 ms | 33 ms, 33 ms | 39 s | 7.5 s | 1.2 s | 0.3 s, 14 ms |
 
 Each wait for a lock ends after 3 s (`lock_timeout`, `55P03`): beside a transaction that has written `context_blocks` or read the mappings and lasts longer, a `pg_dump` for one, the file fails with nothing changed, and the next start tries again.
 
-**Locks of a writer since.** A write of a mapped block takes the block, then a lock of the project's mappings (`pg_advisory_xact_lock_shared`, one per project and transaction), then the mapping. A write of many mappings of a project (a stamp reset of the whole project, `forge_history: new`, a project delete) takes that lock alone, so the two wait for each other in turn and in no deadlock.
+**Locks of a writer since.** A write of a mapped block takes the block, then a lock of the project's mappings (`pg_advisory_xact_lock_shared`, one per project and transaction), then the mapping. A pull takes them in that order too, before it reads the mapping. A write of many mappings of a project (a stamp reset of the whole project, `forge_history: new`, a project delete) takes that lock alone, so the two wait for each other in turn and in no deadlock.
 
-**Rolling deploy.** An instance of an older release beside this schema writes blocks and bases as before, and the column stays right, because the triggers keep it; a write of either release is pushed by either. Its contract finds `idx_sync_map_conflict` of another definition (`attention` in `/health`), which it does not touch. It does not take the lock of the project's mappings for itself alone: a stamp reset of a whole project or a project delete that it runs beside a guard resolution of several of the project's issues can end one of the two with `40P01`.
+**Rolling deploy.** An instance of an older release beside this schema writes blocks and bases as before, and the column stays right, because the triggers keep it; a write of either release is pushed by either. Its contract finds `idx_sync_map_conflict` of another definition (`attention` in `/health`), which it does not touch. It does not know the lock of the project's mappings: a stamp reset of a whole project, `forge_history: new` or a project delete, beside a pull of an issue the older release runs or a guard resolution of several issues, can end one of the two with `40P01`; the pull puts such an issue behind the push gate and decides on it again at the next run.
 
 **Way back** (`TestMigration213WayBack`). To take the schema back to 212, stop every instance of a release that embeds 213, then run this with `psql -v ON_ERROR_STOP=1`. Nothing is lost: what is to be pushed follows from the blocks and the bases, which stay. An index `idx_sync_map_conflict_new` the daemon had not put in its place yet goes too:
 

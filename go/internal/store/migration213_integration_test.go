@@ -691,6 +691,49 @@ func TestWriterOfSeveralBlocksBesideAProjectsMappings(t *testing.T) {
 	}
 }
 
+// TestPushCreateBesideAProjectsMappings: the finalize of a created issue writes
+// blocks and the mapping itself. With the mapping first it held it when its rename
+// came to the lock of the project's mappings, and a stamp reset that had that lock
+// waited for the mapping.
+func TestPushCreateBesideAProjectsMappings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	_, p := m213Project(t, pool, "m213f")
+	id := m213Pulled(t, pool, p, "a draft", 0)
+	m212Exec(t, pool, `UPDATE context_project_sync_map SET forge_updated_at = now()`)
+	watch := testdb.NewLockWatcher(t, pool)
+	reset, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reset.Rollback(ctx) }()
+	// Where a reset stands between its lock and its first mapping.
+	if _, err := reset.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:sync-map'), hashtext($1::uuid::text))`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- store.FinalizePushCreateIssue(ctx, pool, p.ID, id, 7, "sent", nil, nil, func(*store.Block) string { return "sent" })
+	}()
+	watch.Wait(t, 1)
+	if _, _, _, err := store.ResetForgeStamps(ctx, reset, p.ID, p.Scope, ""); err != nil {
+		t.Fatalf("the reset: %v", err)
+	}
+	if err := reset.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the finalize: %v", err)
+	}
+	wantAheadInStep(t, pool, "after both")
+	if saysAhead(t, pool, id) {
+		t.Error("the created issue is still to be sent")
+	}
+}
+
 // TestPushCandidatesReadNoMappingInSync: what a push reads to find its
 // candidates, and the gated and flagged ones, does not grow with the mappings of
 // the project that are in sync.

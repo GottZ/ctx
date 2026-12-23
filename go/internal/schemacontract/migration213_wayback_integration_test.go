@@ -23,18 +23,7 @@ import (
 // them, until the daemon has the marks set.
 func TestMigration213WayBack(t *testing.T) {
 	ctx := context.Background()
-	doc, err := os.ReadFile("../../../docs/operations.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, section, _ := strings.Cut(string(doc), "\n### Migration 213")
-	section, _, _ = strings.Cut(section, "\n### ")
-	_, wayBack, _ := strings.Cut(section, "**Way back**")
-	_, wayBack, found := strings.Cut(wayBack, "```sql\n")
-	wayBack, _, ended := strings.Cut(wayBack, "\n```")
-	if !found || !ended || !strings.Contains(wayBack, "DELETE FROM _migrations WHERE version = 213;") {
-		t.Fatal("docs/operations.md has no way back of migration 213")
-	}
+	wayBack := wayBack213(t)
 	schema := func(pool *pgxpool.Pool) string {
 		t.Helper()
 		live, err := Introspect(ctx, pool)
@@ -110,4 +99,22 @@ func TestMigration213WayBack(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wayBack213 is the way back of migration 213 in docs/operations.md.
+func wayBack213(t *testing.T) string {
+	t.Helper()
+	doc, err := os.ReadFile("../../../docs/operations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(doc), "\n### Migration 213")
+	section, _, _ = strings.Cut(section, "\n### ")
+	_, wayBack, _ := strings.Cut(section, "**Way back**")
+	_, wayBack, found := strings.Cut(wayBack, "```sql\n")
+	wayBack, _, ended := strings.Cut(wayBack, "\n```")
+	if !found || !ended || !strings.Contains(wayBack, "DELETE FROM _migrations WHERE version = 213;") {
+		t.Fatal("docs/operations.md has no way back of migration 213")
+	}
+	return wayBack
 }

@@ -16,9 +16,11 @@ import (
 const syncMapAheadPage = 1000
 
 // wrongAheadSQL are the next $2 mappings behind block $1 whose mark is not what
-// block and base say (migration 213, context_sync_map_ahead).
+// block and base say (migration 213, context_sync_map_ahead). The key bounds both
+// tables: a merge join reads the one it does not bound from its start, so each
+// page read every block before it.
 const wrongAheadSQL = `SELECT m.block_id FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id
-	 WHERE m.block_id > $1 AND m.ahead <> (NOT b.is_archived AND (m.forge_id = 0 OR ` + aheadOfBaseSQL + `))
+	 WHERE m.block_id > $1 AND b.id > $1 AND m.ahead <> (NOT b.is_archived AND (m.forge_id = 0 OR ` + aheadOfBaseSQL + `))
 	 ORDER BY m.block_id LIMIT $2`
 
 // SettleSyncMapAhead brings context_project_sync_map.ahead to what the blocks
@@ -61,6 +63,19 @@ func SettleSyncMapAhead(ctx context.Context, pool *pgxpool.Pool) (changed int64,
 		return changed, fmt.Errorf("store: %d mappings whose mark is not what their block says are held by another transaction", held)
 	}
 	return changed, nil
+}
+
+// shareSyncMaps takes the lock of the mappings of blockID's project as a write of
+// the block does (trg_block_sync_ahead): shared, and nothing for a block without a
+// mapping. A transaction that locks or writes a mapping and then a mapped block
+// takes it before the mapping. Without it the block's trigger would ask for the
+// lock with the mapping in hand, which whoever has the lock alone waits for.
+func shareSyncMaps(ctx context.Context, tx pgxdb.Execer, blockID string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:sync-map'), hashtext(project_id::text))
+		FROM context_project_sync_map WHERE block_id = $1::uuid`, blockID); err != nil {
+		return fmt.Errorf("store: share sync maps: %w", err)
+	}
+	return nil
 }
 
 // lockSyncMaps keeps the writers of the project's blocks away from its mappings
