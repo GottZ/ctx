@@ -239,7 +239,7 @@ func (f *tfrFixture) afProbe(t *testing.T, p *probeWire, cs *config.Store) error
 	t.Helper()
 	h := NewManageHandler(f.pool, cs, nil, backends.NewPool(f.pool, nil), nil, nil, nil, nil)
 	h.SetAdmitter(snapshotTestAdmitter(t))
-	probes, err := h.endpointProbes(context.Background(), emcBackendName, emcFromModel, emcToModel, storedWhole, nil)
+	probes, err := h.endpointProbes(context.Background(), emcBackendName, emcFromModel, emcToModel, storedOrText, nil)
 	t.Logf("probes %d, error %v", len(probes), err)
 	return err
 }

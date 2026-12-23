@@ -92,8 +92,7 @@ type SyncStatePatch struct {
 	SyncEnabled  *bool
 	LastError    *string
 	ClearError   bool
-	BackoffUntil *time.Time
-	ClearBackoff bool
+	ClearBackoff bool // a backoff is set by FailProjectSync
 	SetLastSync  bool // stamp last_sync_at = now()
 }
 
@@ -110,12 +109,6 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 	} else if p.LastError != nil {
 		errArg = *p.LastError
 	}
-	var backoffArg any
-	if p.ClearBackoff {
-		backoffArg = nil
-	} else if p.BackoffUntil != nil {
-		backoffArg = *p.BackoffUntil
-	}
 	// COALESCE keeps unset scalar fields; error/backoff are set explicitly when
 	// their Clear/value flags fire, else left as-is via the $flag guards.
 	_, err := pool.Exec(ctx,
@@ -123,17 +116,38 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 		    sync_status   = COALESCE($2, sync_status),
 		    sync_enabled  = COALESCE($3, sync_enabled),
 		    last_error    = CASE WHEN $4 THEN $5 ELSE last_error END,
-		    backoff_until = CASE WHEN $6 THEN $7 ELSE backoff_until END,
-		    last_sync_at  = CASE WHEN $8 THEN now() ELSE last_sync_at END
+		    backoff_until = CASE WHEN $6 THEN NULL ELSE backoff_until END,
+		    last_sync_at  = CASE WHEN $7 THEN now() ELSE last_sync_at END
 		  WHERE id = $1::uuid`,
 		id, p.SyncStatus, p.SyncEnabled,
 		p.ClearError || p.LastError != nil, errArg,
-		p.ClearBackoff || p.BackoffUntil != nil, backoffArg,
+		p.ClearBackoff,
 		p.SetLastSync)
 	if err != nil {
 		return fmt.Errorf("store: set sync state: %w", err)
 	}
 	return nil
+}
+
+// FailProjectSync records a sync run that failed at forge, the config it was
+// started with: sync_status error and lastError, and with the backoff until its
+// count, backoffN. The backoff is about that forge, so it is written only while
+// the project still names it, which the UPDATE judges on the row it locks: a PATCH
+// that set forge while the run was under way ended the backoff, and the run
+// put the wait of the old target on the new one (issue #509). backedOff says
+// that it was written.
+func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, forge json.RawMessage, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
+	err = pool.QueryRow(ctx, `
+		UPDATE context_projects
+		   SET sync_status = 'error', last_error = $2,
+		       backoff_until = CASE WHEN forge = $3::jsonb THEN $4::timestamptz ELSE backoff_until END,
+		       sync_cursor = CASE WHEN forge = $3::jsonb THEN sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE sync_cursor END
+		 WHERE id = $1::uuid
+		RETURNING forge = $3::jsonb`, id, lastError, string(forge), until, backoffN).Scan(&backedOff)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("store: fail project sync: %w", err)
+	}
+	return backedOff, nil
 }
 
 // SetProjectSyncCursor persists the forge-side progress cursor (ETag/since;

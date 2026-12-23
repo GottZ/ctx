@@ -27,11 +27,6 @@ import (
 // beyond that threshold or another prefix fails it; the arm then pauses, and
 // the confirm refuses.
 
-// AnchorWindow is how many of the oldest blocks the anchor lookups read
-// before they look at the whole table: the arm migrates the oldest blocks
-// first, so the stored vectors of a running migration lie among them.
-const AnchorWindow = 20000
-
 // The lookups read their candidates (id, sensitivity, scope — no text) in
 // pages, oldest first: candidatePage at first, each further page
 // candidatePageGrowth times larger up to candidatePageMax. The SQL keeps to
@@ -78,14 +73,13 @@ type Anchor struct {
 	Vec  []float32
 }
 
-// anchorWindowFrom picks stored vectors of $1 among the AnchorWindow oldest
-// blocks; anchorWholeFrom among all, oldest first (it stops at the first
-// ones, so it is cheap while anchors exist — whole is for a caller that knows
-// they do: the migration counted a stored vector, or it is verified).
+// anchorFrom picks stored vectors of $1 among all blocks, oldest first: the
+// lookup stops at the first ones, and where none is stored it reads the table
+// once per configuration. A lookup that kept to the oldest blocks saved a quarter
+// of that at 200 000 blocks and missed every stored block behind its bound (issue
+// #536).
 var (
-	anchorWindowFrom = `(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id
-		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
-	anchorWholeFrom = `context_blocks b
+	anchorFrom = `context_blocks b
 		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
 	// anchorFit keeps a candidate to the sensitivities the trust admits ($3)
 	// and to a text the checks can send (anchorMaxBytes).
@@ -155,10 +149,8 @@ func admittedOnPage(ctx context.Context, q Querier, stmt string, args []any,
 // FindAnchor returns the oldest stored block of toModel whose block row b may
 // see — b's trust admits the block's sensitivity after floor (the scope's
 // sensitivity floor the arm applies when it sends the block): the space check
-// sends a block's text only where the arm would send it. It looks at the
-// window first, with whole at the whole table when the window has none the
-// row admits; it reads the text and the vector of that one block only. nil
-// when there is none.
+// sends a block's text only where the arm would send it. It reads the text and
+// the vector of that one block only. nil when there is none.
 //
 // The text is judged by the read that supplies it (review of #644): that
 // read takes the block's sensitivity and scope with its text and vector and
@@ -167,19 +159,14 @@ func admittedOnPage(ctx context.Context, q Querier, stmt string, args []any,
 // that changed so — or lost its vector — between the lookup and the read is
 // passed over, and the lookup runs again; anchorRereads such blocks in a row
 // are an error (the check is not made this time).
-func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *backends.Backend,
+func FindAnchor(ctx context.Context, q Querier, toModel string, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) (*Anchor, error) {
 	skip := []string{}
 	notSkipped := ` AND NOT (b.id::text = ANY($2))` + anchorFit
 	for range anchorRereads {
-		id, err := admittedAnchor(ctx, q, anchorWindowFrom+notSkipped, toModel, skip, b, floor)
-		if err != nil || (id == "" && !whole) {
+		id, err := admittedAnchor(ctx, q, anchorFrom+notSkipped, toModel, skip, b, floor)
+		if err != nil || id == "" {
 			return nil, err
-		}
-		if id == "" {
-			if id, err = admittedAnchor(ctx, q, anchorWholeFrom+notSkipped, toModel, skip, b, floor); err != nil || id == "" {
-				return nil, err
-			}
 		}
 		a, err := readAnchor(ctx, q, id, toModel, b, floor)
 		if err != nil || a != nil {

@@ -358,3 +358,42 @@ func TestListComments_IssueNumber(t *testing.T) {
 		t.Fatalf("comment mapping wrong: %+v", page.Comments[0])
 	}
 }
+
+// Issue #509: a secondary limit GitHub answers with 403 and neither header is a
+// rate limit by its body, on a read and on a write; any other 403 is the
+// refusal of the token. The bodies are those GitHub's clients test for.
+func TestASecondaryLimitWithoutHeadersIsARateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		limited    bool
+	}{
+		{"message", `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`, true},
+		{"url", `{"message":"Slow down.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api?apiVersion=2022-11-28#about-secondary-rate-limits"}`, true},
+		{"abuse limit", `{"message":"You have triggered an abuse detection mechanism.","documentation_url":"https://developer.github.com/v3/#abuse-rate-limits"}`, true},
+		{"token", `{"message":"Resource not accessible by personal access token","documentation_url":"https://docs.github.com/rest/issues/issues#update-an-issue"}`, false},
+		{"no json", `<html>secondary rate limit</html>`, false},
+		{"empty", ``, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-RateLimit-Remaining", "4000")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			repo := RepoRef{Owner: "o", Repo: "r", APIBase: srv.URL}
+			c := newTestClient(srv, "pat")
+			_, read := c.ListIssuesSince(context.Background(), repo, time.Time{}, "")
+			_, _, write := c.CreateComment(context.Background(), repo, 5, "text")
+			for what, err := range map[string]error{"read": read, "write": write} {
+				var limited *RateLimitError
+				if errors.As(err, &limited) != tc.limited || err == nil {
+					t.Errorf("%s: %v (rate limit: %v), want a rate limit: %v", what, err, !tc.limited, tc.limited)
+				}
+			}
+			if writeRefused(write) == tc.limited {
+				t.Errorf("the write counts as refused: %v", !tc.limited)
+			}
+		})
+	}
+}

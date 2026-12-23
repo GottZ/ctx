@@ -220,7 +220,7 @@ func (a *Applier) ApplyIssues(ctx context.Context, project store.ProjectRow, iss
 		}
 		m, exists := maps[iss.Number]
 		r, err := a.applyIssue(ctx, project, pol, writable, capIssue(iss, most), m, exists)
-		if err := res.add(r, refusedEntity{entityKindIssue, iss.Number, iss.UpdatedAt, err}); err != nil {
+		if err := res.add(r, refusedEntity{kind: entityKindIssue, id: iss.Number, at: iss.UpdatedAt, err: err}); err != nil {
 			return res, err // mid-page failure ⇒ page aborts, cursor un-advanced
 		}
 	}
@@ -233,9 +233,14 @@ type refusedEntity struct {
 	id   int64     // its forge number or id
 	at   time.Time // its forge updated_at
 	err  error
+
+	draft string // the block of one the push creates, which has no number yet
 }
 
 func (r refusedEntity) String() string {
+	if r.draft != "" {
+		return fmt.Sprintf("the new %s of block %s", r.kind, r.draft)
+	}
 	if r.kind == entityKindIssue {
 		return fmt.Sprintf("issue #%d", r.id)
 	}
@@ -987,7 +992,7 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 		}
 		m, exists := cmaps[c.ID]
 		r, err := a.applyComment(ctx, project, writable, c, parent.BlockID, m, exists)
-		if err := res.add(r, refusedEntity{entityKindComment, c.ID, c.UpdatedAt, err}); err != nil {
+		if err := res.add(r, refusedEntity{kind: entityKindComment, id: c.ID, at: c.UpdatedAt, err: err}); err != nil {
 			return res, err
 		}
 	}

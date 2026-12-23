@@ -65,6 +65,7 @@ func (c *githubClient) repository(ctx context.Context, repo RepoRef) (r ghReposi
 		return ghRepository{}, errNoRepository
 	}
 	r.identity = fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339))
+	c.ids.Store(repoURL(repo), r.ID)
 	return r, nil
 }
 
