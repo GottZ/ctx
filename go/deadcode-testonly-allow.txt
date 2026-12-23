@@ -263,6 +263,7 @@ internal/testdb/setup.go	newDatabase	# testdb: integration-getaggtes Container-/
 internal/testdb/setup.go	prepareDatabase	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	runPostgres	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	startContainer	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
+internal/testdb/setup.go	wantSyncMapMarks	# testdb: Prüfung jeder Test-DB am Testende auf eine Zuordnung, die ahead ist und es nicht sagt (Migration 213, issue #509), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.BeforeNext	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.PIDs	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.Take	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
