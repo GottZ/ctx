@@ -36,8 +36,10 @@ const EmbedExcludedReconcileBatch = 1000
 //     builds it (embedExcludedPendingIndexReadySQL) the reconcile sends
 //     markEmbedExcludedBefore193SQL instead: the scope's range of
 //     idx_embedding_pending_scope_sens (scope, sensitivity, created_at, id)
-//     from the keyset cursor ($3, $4, $5) on, which holds every pending block
-//     of the scope, so each of its statements reads the scope's pending
+//     from the keyset cursor ($3, $4, $5) on while that index has the
+//     definition of migration 175, and since 212, which leaves parked blocks
+//     out of it, what other index holds the scope's pending blocks, with a
+//     sort. Each of its statements reads the scope's pending
 //     blocks of every other name and checks the name on the heap — linear in
 //     them (a scope whose sensitivity floor keeps its blocks pending for
 //     good, a long embedding backlog). created_at is NOT NULL since
@@ -202,9 +204,8 @@ var (
 	// or idx_embedding_pending and read the whole scope or every pending block
 	// of the table (972 and 884 buffers on the cost pin, 1-2 on the range).
 	// embedExcludedMarkLeftBefore193SQL is the check while the index of 193
-	// does not stand: its pending half reads the scope's range of
-	// idx_embedding_pending_scope_sens, every pending block of the scope when
-	// none of the name is left.
+	// does not stand: its pending half reads every pending block of the scope
+	// when none of the name is left.
 	embedExcludedMarkLeftSQL = `SELECT EXISTS (SELECT 1 FROM (
 		              SELECT id FROM context_blocks
 		               WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded
@@ -331,7 +332,8 @@ const embedExcludedPendingIndexReadySQL = `SELECT EXISTS (SELECT 1 FROM pg_index
 // every path of its selection besides its index range in key order (the
 // name's and scope's range of idx_embedding_pending_type_scope, of
 // idx_embedding_stale_type_scope or of idx_blocks_embed_excluded, or, before
-// 193, the scope's range of idx_embedding_pending_scope_sens) needs a sort, and with sorts off the planner
+// 193, the scope's range of idx_embedding_pending_scope_sens as migration 175
+// built it) needs a sort, and with sorts off the planner
 // takes a path without a disabled node whenever one exists (PostgreSQL 18
 // compares the count of disabled nodes before the cost; the guard pick does
 // the same, guard.guardPickNoSort). The sort of the batch's own rows for the

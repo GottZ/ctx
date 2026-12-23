@@ -26,7 +26,7 @@
 -- LOCK ORDER OF A WRITER. The trigger updates the block after the memo. A
 -- transaction that parks or releases therefore holds the block's row before it
 -- writes the memo, the order of the backfill and of every content change; the
--- release takes both without waiting (store.ReleaseBackfillMemos).
+-- release takes both and skips what is held (store.ReleaseBackfillMemos).
 --
 -- (2) Three indexes:
 --

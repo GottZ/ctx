@@ -1732,24 +1732,27 @@ func sweepForeignServingVectors(ctx context.Context, db *pgxpool.Pool, wantModel
 func copyInfinityMemosToBackfill(ctx context.Context, db *pgxpool.Pool, migrationID string) (copied int64, err error) {
 	last := uuid.Nil
 	for {
-		n := 0
-		err := pgxdb.Write(ctx, db, pgxdb.Stages{}, func(tx pgx.Tx) error {
-			rows, err := tx.Query(ctx,
-				`WITH page AS MATERIALIZED (
-				   SELECT block_id FROM context_embed_failures
-				    WHERE migration_id = $1::uuid AND next_attempt_at = 'infinity' AND block_id > $2
-				    ORDER BY block_id LIMIT $3)
-				 SELECT b.id FROM context_blocks b WHERE b.id IN (SELECT block_id FROM page) ORDER BY b.id FOR NO KEY UPDATE`,
-				migrationID, last, memoCopyPage)
-			if err != nil {
+		rows, err := db.Query(ctx,
+			`SELECT block_id FROM context_embed_failures
+			  WHERE migration_id = $1::uuid AND next_attempt_at = 'infinity' AND block_id > $2
+			  ORDER BY block_id LIMIT $3`,
+			migrationID, last, memoCopyPage)
+		if err != nil {
+			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
+		}
+		if len(ids) == 0 {
+			return copied, nil
+		}
+		last = ids[len(ids)-1]
+		err = pgxdb.Write(ctx, db, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, ids); err != nil {
 				return err
 			}
-			ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
-			if err != nil || len(ids) == 0 {
-				return err
-			}
-			n, last = len(ids), ids[len(ids)-1]
-			_, err = tx.Exec(ctx,
+			tag, err := tx.Exec(ctx,
 				`INSERT INTO context_embed_failures
 				     (block_id, migration_id, attempts, last_error, last_class, next_attempt_at, first_seen)
 				 SELECT block_id, NULL, attempts, last_error, last_class, 'infinity', first_seen
@@ -1760,15 +1763,12 @@ func copyInfinityMemosToBackfill(ctx context.Context, db *pgxpool.Pool, migratio
 				               last_class      = EXCLUDED.last_class,
 				               next_attempt_at = 'infinity'`,
 				migrationID, ids)
+			copied += tag.RowsAffected()
 			return err
 		})
 		if err != nil {
 			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
 		}
-		if n == 0 {
-			return copied, nil
-		}
-		copied += int64(n)
 	}
 }
 

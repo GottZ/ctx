@@ -105,8 +105,62 @@ func TestCutoverParksInBlockOrder(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding = array_fill(1::real, ARRAY[1024])::vector, embed_model = 'another' WHERE id = ANY(ARRAY(SELECT id FROM context_blocks LIMIT 10))`); err != nil {
 		t.Fatal(err)
 	}
-	if cleared, err := sweepForeignServingVectors(ctx, pool, "m212"); err != nil || cleared != 10 {
-		t.Fatalf("swept %d, %v; want 10", cleared, err)
+	// Beside a content change that takes one of the blocks after the sweep's
+	// first statement and its memo next: the advisory lock holds the second
+	// statement back until the change has the block.
+	if err := pool.QueryRow(ctx, `SELECT min(id::text) FROM context_blocks WHERE embed_model = 'another'`).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Release()
+	for _, s := range []string{
+		`SELECT pg_advisory_lock(212)`,
+		`CREATE FUNCTION m212_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(212); RETURN NULL; END $$`,
+		`CREATE TRIGGER m212_hold BEFORE DELETE ON context_embed_failures FOR EACH STATEMENT EXECUTE FUNCTION m212_hold()`,
+	} {
+		if _, err := gate.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waiting := func(kind string) {
+		t.Helper()
+		for deadline, waits := time.Now().Add(10*time.Second), false; !waits; time.Sleep(10 * time.Millisecond) {
+			if err := gate.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = ANY(string_to_array($1, ',')))`, kind).Scan(&waits); err != nil {
+				t.Fatal(err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("nobody waits for a lock of %s", kind)
+			}
+		}
+	}
+	go func() {
+		n, err := sweepForeignServingVectors(ctx, pool, "m212")
+		done <- result{n, err}
+	}()
+	waiting("advisory")
+	change, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = change.Rollback(ctx) }()
+	if _, err := change.Exec(ctx, `UPDATE context_blocks SET content = 'changed' WHERE id = $1`, held); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.Exec(ctx, `SELECT pg_advisory_unlock(212)`); err != nil {
+		t.Fatal(err)
+	}
+	waiting("transactionid,tuple")
+	if err := store.InvalidateEmbeddingTx(ctx, change, held); err != nil {
+		t.Errorf("the content change beside the sweep: %v", err)
+	}
+	if err := change.Commit(ctx); err != nil {
+		t.Errorf("the content change beside the sweep: %v", err)
+	}
+	if r := <-done; r.err != nil || r.n != 10 {
+		t.Fatalf("swept %d, %v; want 10", r.n, r.err)
 	}
 	if parked, wrong := parkedInStep(t, pool); parked != n-10 || wrong != 0 {
 		t.Errorf("after the sweep %d blocks are marked, %d wrongly; want %d and 0", parked, wrong, n-10)

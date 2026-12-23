@@ -672,10 +672,15 @@ type BackfillReleaseResult struct {
 // releasing the memo of a block it changes), is skipped and stays in
 // Remaining. The block's row is taken because the release of a parked memo
 // writes it (embed_parked, by the trigger of migration 212), and that write
-// must not wait with the memo in hand. The release never waits on a row lock,
-// so it cannot be part of a wait cycle: not with the backfill and the content
-// writers, which take a block's row before its memo row, nor with a batch
-// writer that holds the memo of one block while it waits for the next block.
+// must not wait with the memo in hand. So the release waits for no row it finds
+// held: not for one of the backfill and the content writers, which take a
+// block's row before its memo row, nor for one of a batch writer that holds the
+// memo of one block while it waits for the next block. One wait is left that
+// SKIP LOCKED does not cover: PostgreSQL follows a row that was updated since
+// the statement's snapshot to its newest version and waits for who holds that
+// one. Twelve sessions on twelve blocks brought a 40P01 out of it once in more
+// than 200 000 releases; nothing is released then, and the same confirm can be
+// sent again.
 func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRelease) (BackfillReleaseResult, error) {
 	sel, err := r.selection()
 	if err != nil {
