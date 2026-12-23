@@ -23,7 +23,7 @@ import (
 // same issues under a new identity.
 var errOtherRepository = &configError{"forge: forge names another repository than the one this project's issues were synced with; nothing is pulled or pushed: " +
 	"set forge again with PATCH /api/project/{id} and forge_history \"new\" (another repository, one created again under the old name, or one this project synced with before: start at its first issue, the blocks synced so far stay as they are) " +
-	"or \"keep\" (the same issues under the same numbers, after an import); the forge it was synced with, set again without forge_history, goes on"}
+	"or \"keep\" (the same issues under the same numbers, after an import); where forge was changed by mistake, set the one before again without forge_history"}
 
 // errRepositoryUnknown ends a run whose forge answers without a repository,
 // where there is one to compare it with; errRepositoryUnanswered one whose
