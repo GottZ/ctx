@@ -71,8 +71,7 @@ const EmbedPendingPredicate = `(embedding IS NULL OR embedding_stale) AND NOT is
 const UnembeddedPendingPredicate = `embedding IS NULL AND NOT embed_excluded AND NOT embed_parked`
 
 // ParkedUnembeddedPredicate is what UnembeddedPendingPredicate leaves out of
-// the blocks without a vector for their park, on idx_blocks_embed_parked (with
-// NOT is_archived).
+// the blocks without a vector for their park, on idx_blocks_embed_parked.
 const ParkedUnembeddedPredicate = `embed_parked AND embedding IS NULL AND NOT embed_excluded`
 
 // UnembeddedSensIndexMarkedReady holds while idx_embedding_pending_sens leaves
@@ -84,9 +83,12 @@ const ParkedUnembeddedPredicate = `embed_parked AND embedding IS NULL AND NOT em
 var UnembeddedSensIndexMarkedReady = `(EXISTS (SELECT 1 FROM pg_index
 		WHERE indexrelid = to_regclass('public.idx_embedding_pending_sens') AND indisvalid AND indisready
 		  AND pg_get_indexdef(indexrelid) IN ('` + pendingSensIndex.def + `', '` + pendingSensIndex.was + `'))
-		AND EXISTS (SELECT 1 FROM pg_index
+		AND ` + parkedIndexReady + `)`
+
+// parkedIndexReady holds while idx_blocks_embed_parked stands.
+var parkedIndexReady = `EXISTS (SELECT 1 FROM pg_index
 		WHERE indexrelid = to_regclass('public.idx_blocks_embed_parked') AND indisvalid AND indisready
-		  AND pg_get_indexdef(indexrelid) = '` + parkedIndex.def + `'))`
+		  AND pg_get_indexdef(indexrelid) = '` + parkedIndex.def + `')`
 
 // The partial indexes the stale branches of PendingPickSQL read (migration
 // 173, WHERE embedding_stale AND NOT is_archived), one per branch shape like

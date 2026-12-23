@@ -73,7 +73,7 @@ var (
 		def: `CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded) AND (NOT embed_parked))`,
 		was: `CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`}
 	parkedIndex = schemaIndex{name: "idx_blocks_embed_parked",
-		def: `CREATE INDEX idx_blocks_embed_parked ON public.context_blocks USING btree (scope, id) WHERE (embed_parked AND (NOT is_archived))`}
+		def: `CREATE INDEX idx_blocks_embed_parked ON public.context_blocks USING btree (scope, id) WHERE embed_parked`}
 )
 
 // leftOutIndexes are the indexes a file before 210 leaves unbuilt at or above

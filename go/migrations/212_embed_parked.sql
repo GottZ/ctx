@@ -18,6 +18,11 @@
 -- fires only where a memo becomes or ceases to be a park (its WHEN), so a
 -- backoff costs nothing.
 --
+-- The blocks that are parked before this file are marked by the daemon once it
+-- is up, page by page (store.SettleEmbedParked), and not here: ADD COLUMN holds
+-- ACCESS EXCLUSIVE to the commit, and 1 000 marks under it held every reader for
+-- 0.3 s. A parked block without its mark is only read by the pick as before.
+--
 -- LOCK ORDER OF A WRITER. The trigger updates the block after the memo. A
 -- transaction that parks or releases therefore holds the block's row before it
 -- writes the memo, the order of the backfill and of every content change; the
@@ -30,24 +35,22 @@
 --       WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded
 --         AND NOT embed_parked                        the last condition is new
 --   idx_blocks_embed_parked          (scope, id)
---       WHERE embed_parked AND NOT is_archived
+--       WHERE embed_parked
 --
 -- The third one is what a tenant's release and the backlog of /status read. The
 -- indexes of the stale blocks keep their definition: whoever parks a block
 -- drops its stale marker, so a parked block is in them only if it was stale at
 -- the moment a re-embed migration was confirmed and does not fit the new model.
 --
--- THIS FILE BUILDS THEM ONLY IN AN EMPTY STORE. ADD COLUMN holds ACCESS
--- EXCLUSIVE to the commit, and a build under it would hold every reader. On a
--- store with blocks the daemon builds them once it is up, CONCURRENTLY, each of
+-- THIS FILE BUILDS THEM ONLY IN AN EMPTY STORE, for the same lock. On a store
+-- with blocks the daemon builds them once it is up, CONCURRENTLY, each of
 -- the first two beside the index of its name, whose place it then takes
 -- (internal/store/schema_indexes.go). Until then every statement runs on the
 -- indexes it had, at its cost before this file.
 --
 -- LOCKS AND DURATION. ACCESS EXCLUSIVE on context_blocks from the first
 -- statement to the commit, SHARE ROW EXCLUSIVE on context_embed_failures. No row
--- is rewritten for the column; the blocks that are parked now are marked, one
--- update each. `SET LOCAL lock_timeout = '3s'` (house pattern) bounds each wait
+-- is read or written: 10 ms at any size. `SET LOCAL lock_timeout = '3s'` (house pattern) bounds each wait
 -- for a lock: behind a transaction that has read or written context_blocks and
 -- lasts longer (a dump reads it) the file fails with 55P03, nothing changed,
 -- and the next start tries again.
@@ -84,11 +87,14 @@ BEGIN
     IF TG_OP <> 'DELETE' THEN
         v_is := NEW.migration_id IS NULL AND NEW.next_attempt_at = 'infinity';
     END IF;
+    -- The updates name the block alone: with the mark in the condition one would
+    -- pass over a row whose mark another transaction is about to change, instead
+    -- of waiting for it (store.SettleEmbedParked).
     IF v_was AND NOT (v_is AND NEW.block_id = OLD.block_id) THEN
-        UPDATE context_blocks SET embed_parked = false WHERE id = OLD.block_id AND embed_parked;
+        UPDATE context_blocks SET embed_parked = false WHERE id = OLD.block_id;
     END IF;
     IF v_is THEN
-        UPDATE context_blocks SET embed_parked = true WHERE id = NEW.block_id AND NOT embed_parked;
+        UPDATE context_blocks SET embed_parked = true WHERE id = NEW.block_id;
     END IF;
     RETURN NULL;
 END;
@@ -111,12 +117,6 @@ CREATE OR REPLACE TRIGGER trg_embed_failure_parked_trunc
     AFTER TRUNCATE ON context_embed_failures FOR EACH STATEMENT
     EXECUTE FUNCTION context_embed_failures_parked();
 
--- The blocks parked before this file. The lock of CREATE TRIGGER above lets no
--- memo be written between this read and the triggers.
-UPDATE context_blocks b SET embed_parked = true
-  FROM context_embed_failures f
- WHERE f.block_id = b.id AND f.migration_id IS NULL AND f.next_attempt_at = 'infinity' AND NOT b.embed_parked;
-
 -- (2) The indexes, in an empty store.
 DO $do$
 BEGIN
@@ -130,6 +130,6 @@ BEGIN
     CREATE INDEX idx_embedding_pending_sens ON public.context_blocks (sensitivity, created_at, id)
         WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
     CREATE INDEX IF NOT EXISTS idx_blocks_embed_parked ON public.context_blocks (scope, id)
-        WHERE embed_parked AND NOT is_archived;
+        WHERE embed_parked;
 END
 $do$;

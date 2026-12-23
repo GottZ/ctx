@@ -102,9 +102,15 @@ const (
 )
 
 // settleIndexes runs store.SettleIndexes until nothing is left to do, and has
-// the contract checked again after each attempt that changed an index.
+// the contract checked again after each attempt that changed an index. Before
+// it, the marks of the parked blocks (store.SettleEmbedParked), which the
+// indexes of the backfill's pick are built on.
 func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 	for pause := settleRetryFirst; ; pause = min(2*pause, settleRetryMax) {
+		marked, merr := store.SettleEmbedParked(ctx, pool)
+		if marked > 0 {
+			slog.Info("embed_parked settled", "blocks", marked)
+		}
 		changed, err := store.SettleIndexes(ctx, pool, build, 0)
 		if ctx.Err() != nil {
 			return
@@ -114,11 +120,16 @@ func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 				slog.Error("contract: re-check after an index change failed", "error", err)
 			}
 		}
-		if err == nil {
+		if err == nil && merr == nil {
 			return
 		}
-		slog.Warn("the schema's indexes are not all as this release reads them; a statement without its index runs in its form without it, at its cost",
-			"error", err, "retry_in", pause.String())
+		if merr != nil {
+			slog.Warn("embed_parked is not settled; the backfill reads a parked block without its mark, and none marked without a park", "error", merr, "retry_in", pause.String())
+		}
+		if err != nil {
+			slog.Warn("the schema's indexes are not all as this release reads them; a statement without its index runs in its form without it, at its cost",
+				"error", err, "retry_in", pause.String())
+		}
 		select {
 		case <-ctx.Done():
 			return

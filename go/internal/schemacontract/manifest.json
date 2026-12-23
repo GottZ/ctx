@@ -3,7 +3,7 @@
   "generated_against": {
     "migration_max": 212,
     "migration_count": 100,
-    "migration_chain_sha256": "554fbc26176f1b55772d4d16c8916689ef27667a3c5bc621a1e80c1989e7cfde",
+    "migration_chain_sha256": "8684c2bc25da1c9b81cb9e735bcdc0f0d7ff80acfb3997e01061bea64f6b5fdd",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -6020,7 +6020,7 @@
       "def_hash": "928f8b4ee5bec68fb51d5e7b6747d0ce772c542c03507a12163b45b29420fcf5"
     },
     "idx_blocks_embed_parked": {
-      "def_hash": "b325266245365353184b3e4a3c4cb398d5afeaeade95d1406850713cdc28f9e0"
+      "def_hash": "a2ccf2a2fb33914016ca8039c23902039eb053e226a0e728d102b22efc663205"
     },
     "idx_blocks_guard_keys": {
       "def_hash": "43d06c8b3d1448753ba6b168c1f363d7e01d38b4cf9a507fbb6638e005ab40a1",
@@ -6689,7 +6689,7 @@
       "src_hash": "9d26418f2f8cc8ba4e662c06c91901c1a91e7ca83d8d687f96a03717b9221278"
     },
     "context_embed_failures_parked()": {
-      "src_hash": "ab22ee38e17f17d538c0fee6196d228b9370de2e6b421e8e4a574e175aec7aaf"
+      "src_hash": "e314cb3c5dc6b76a5646265688c3025f27811575c55d796b973380ea8c9ae1df"
     },
     "context_tenant_scopes_embed_excluded()": {
       "src_hash": "be4660e871031a914ac9a9d689a476508dcfaac1f9c5fdba260584127010e7a5"

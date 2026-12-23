@@ -12,3 +12,7 @@ func LeftOutIndexesForTest() [][2]string {
 
 // BlockIdentityDefForTest is the definition of the identity's index.
 var BlockIdentityDefForTest = blockIdentity.def
+
+// EmbedParkedPageForTest is the number of blocks one transaction of
+// SettleEmbedParked holds.
+const EmbedParkedPageForTest = embedParkedPage
