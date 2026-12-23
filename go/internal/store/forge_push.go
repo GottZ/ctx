@@ -50,8 +50,8 @@ type IssuePushCandidate struct {
 }
 
 // CommentPushCandidate is one ctx-ahead comment mapping. ParentForgeID is the
-// parent issue's forge number (0 = the parent is itself an unpushed draft — the
-// comment waits for a later run, after the issue create writes the number).
+// parent issue's forge number (0 = none: only for a comment that has its own
+// number already, a drafted one is not listed then).
 type CommentPushCandidate struct {
 	ForgeID       int64
 	BaseHash      string
@@ -101,6 +101,11 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 // the parent block's issue mapping (0 = parent not pushed yet). Run AFTER the
 // issue leg so a freshly written parent number is visible (§4.5.2 issue-first).
 // Of the project's scope alone, as the issues.
+//
+// A drafted comment whose issue has no number yet, or stands behind the push
+// gate, is not listed: the push sends none of them, and as the first in the order
+// they took the places of the comments behind them, all of a run's from limit on
+// (issue #509).
 func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]CommentPushCandidate, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
@@ -113,6 +118,7 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND m.ahead AND NOT m.conflict
 		   AND NOT b.is_archived
 		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
+		   AND (m.forge_id > 0 OR pm.forge_id > 0 AND NOT pm.synced_at = 'infinity'::timestamptz)
 		 ORDER BY m.forge_id ASC
 		 LIMIT $2`, projectID, limit)
 	if err != nil {

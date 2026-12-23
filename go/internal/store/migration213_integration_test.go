@@ -13,8 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -583,14 +587,15 @@ func TestSyncMapAheadBesideAWriter(t *testing.T) {
 	const unmapIt = `DELETE FROM context_project_sync_map WHERE block_id = $1::uuid`
 	for _, c := range []struct {
 		name, before, first string
-		second              []string // in one transaction
+		second              [][]string // the statements of each transaction
 		waits               bool
 	}{
-		{"the base while the block's write is open", edit, edit, []string{base}, true},
-		{"the block while the base's write is open", edit, base, []string{edit}, true},
-		{"a new mapping while the block's write is open", unmapIt, edit, []string{mapIt}, false},
-		{"a new mapping and its base while the block's write is open", unmapIt, edit, []string{mapIt, base}, false},
-		{"the block while a new mapping is open", unmapIt, mapIt, []string{edit}, true},
+		{"the base while the block's write is open", edit, edit, [][]string{{base}}, true},
+		{"the block while the base's write is open", edit, base, [][]string{{edit}}, true},
+		{"a new mapping while the block's write is open", unmapIt, edit, [][]string{{mapIt}}, false},
+		{"a new mapping and its base while the block's write is open", unmapIt, edit, [][]string{{mapIt, base}}, false},
+		{"a new mapping, then its base, while the block's write is open", unmapIt, edit, [][]string{{mapIt}, {base}}, false},
+		{"the block while a new mapping is open", unmapIt, mapIt, [][]string{{edit}}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			id := m213Pulled(t, pool, p, t.Name(), 7)
@@ -609,14 +614,18 @@ func TestSyncMapAheadBesideAWriter(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				done <- pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-					for _, sql := range c.second {
-						if _, err := tx.Exec(ctx, sql, id); err != nil {
-							return err
+				var errs []error
+				for _, stmts := range c.second {
+					errs = append(errs, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+						for _, sql := range stmts {
+							if _, err := tx.Exec(ctx, sql, id); err != nil {
+								return err
+							}
 						}
-					}
-					return nil
-				})
+						return nil
+					}))
+				}
+				done <- errors.Join(errs...)
 			}()
 			if c.waits {
 				watch.Wait(t, 1)
@@ -640,6 +649,91 @@ func TestSyncMapAheadBesideAWriter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSyncMapAheadUnderRandomWriters: transactions of one to four random writes
+// of a few blocks and their mappings, some rolled back to a savepoint, side by
+// side. They take the rows in no order, so some end in a deadlock and count for
+// nothing. At no time is a mapping ahead without saying so.
+func TestSyncMapAheadUnderRandomWriters(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	_, p := m213Project(t, pool, "m213r")
+	var ids []string
+	for i := range 6 {
+		ids = append(ids, m213Pulled(t, pool, p, fmt.Sprintf("issue %d", i), int64(i+1)))
+	}
+	writes := []string{
+		`UPDATE context_blocks SET content = content || '.', updated_at = clock_timestamp() WHERE id = $1::uuid`,
+		`UPDATE context_blocks SET is_archived = NOT is_archived WHERE id = $1::uuid`,
+		`SELECT 1 FROM context_blocks WHERE id = $1::uuid FOR NO KEY UPDATE`,
+		`UPDATE context_project_sync_map SET synced_at = (SELECT updated_at FROM context_blocks WHERE id = $1::uuid) WHERE block_id = $1::uuid`,
+		`UPDATE context_project_sync_map SET synced_at = CASE WHEN synced_at = 'infinity' THEN '-infinity' ELSE 'infinity' END::timestamptz WHERE block_id = $1::uuid`,
+		`UPDATE context_project_sync_map SET ahead = false WHERE block_id = $1::uuid`,
+		`DELETE FROM context_project_sync_map WHERE block_id = $1::uuid`,
+		`INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, synced_at)
+		   SELECT p.id, 'issue', 7, b.id, 'base', b.updated_at FROM context_blocks b JOIN context_projects p ON p.scope = b.scope WHERE b.id = $1::uuid ON CONFLICT DO NOTHING`,
+	}
+	// A deadlock is looked for at once: after the default second it holds up
+	// every other writer of these few rows.
+	quick := testdb.WithSessionSettings(t, pool, map[string]string{"deadlock_timeout": "2ms"})
+	var committed, deadlocks atomic.Int64
+	var wg sync.WaitGroup
+	end := time.Now().Add(3 * time.Second)
+	for w := range 8 {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(w), 213))
+			for time.Now().Before(end) {
+				err := pgx.BeginFunc(ctx, quick, func(tx pgx.Tx) error {
+					id := ids[r.IntN(len(ids))]
+					for range 1 + r.IntN(4) {
+						if r.IntN(4) == 0 {
+							id = ids[r.IntN(len(ids))]
+						}
+						sub, err := tx.Begin(ctx)
+						if err != nil {
+							return err
+						}
+						if _, err := sub.Exec(ctx, writes[r.IntN(len(writes))], id); err != nil {
+							return err
+						}
+						if r.IntN(5) == 0 {
+							err = sub.Rollback(ctx)
+						} else {
+							err = sub.Commit(ctx)
+						}
+						if err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				switch {
+				case err == nil:
+					committed.Add(1)
+				case pgxdb.SerializationConflict(err):
+					deadlocks.Add(1)
+				default:
+					t.Errorf("a writer: %v", err)
+					return
+				}
+			}
+		})
+	}
+	// In every snapshot: a later write may put a mark right that was lost.
+	looks := 0
+	for ; time.Now().Before(end); looks++ {
+		var lost int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id WHERE NOT m.ahead AND (`+aheadTruth+`)`).Scan(&lost); err != nil || lost != 0 {
+			t.Errorf("look %d: %d mappings are ahead and do not say so, %v", looks, lost, err)
+			break
+		}
+	}
+	wg.Wait()
+	t.Logf("%d transactions, %d deadlocks, %d looks", committed.Load(), deadlocks.Load(), looks)
 }
 
 // TestWriterOfSeveralBlocksBesideAProjectsMappings: a transaction that writes two
@@ -812,6 +906,66 @@ func TestPushCreateBesideAProjectsMappings(t *testing.T) {
 			}
 			wantAheadInStep(t, pool, "after both")
 		})
+	}
+}
+
+// TestDraftedCommentsThatWaitTakeNoPlace: the drafted comments of an issue without
+// a number and of one behind the push gate are not listed, and one that can be
+// sent comes in the first place although it is the last draft.
+func TestDraftedCommentsThatWaitTakeNoPlace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	_, p := m213Project(t, pool, "m213c")
+	comment := func(parent, body string) (id string) {
+		t.Helper()
+		if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			c, err := store.InsertCommentBlock(ctx, tx, parent, store.CommentFields{Content: body}, []string{p.Scope})
+			if err != nil {
+				return err
+			}
+			id = c.ID
+			return store.InsertSyncMap(ctx, tx, store.SyncMap{ProjectID: p.ID, EntityKind: "comment", BlockID: c.ID, BaseHash: "base"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	draft, gated, sent := m213Pulled(t, pool, p, "a draft", 0), m213Pulled(t, pool, p, "gone", 7), m213Pulled(t, pool, p, "sent", 8)
+	if err := store.GateMissingEntity(ctx, pool, gated, "base", nil); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		comment(draft, "waits for the number")
+		comment(gated, "waits for a pull")
+	}
+	want := comment(sent, "can be sent")
+	list := func(when string, limit int, want ...string) {
+		t.Helper()
+		got, err := store.ListCommentPushCandidates(ctx, pool, p.ID, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, c := range got {
+			if c.ParentForgeID == 0 {
+				t.Errorf("%s: a comment without the number of its issue is listed: %q", when, c.Content)
+			}
+			ids = append(ids, c.BlockID)
+		}
+		if len(want) > 0 && !slices.Equal(ids, want) {
+			t.Errorf("%s: listed %v, want %v", when, ids, want)
+		}
+	}
+	list("with two that wait of each", 1, want)
+	if err := store.FinalizePushCreateIssue(ctx, pool, p.ID, draft, 9, "sent", nil, nil, func(*store.Block) string { return "sent" }); err != nil {
+		t.Fatal(err)
+	}
+	m212Exec(t, pool, `UPDATE context_project_sync_map SET synced_at = '-infinity' WHERE synced_at = 'infinity'`)
+	if got, err := store.ListCommentPushCandidates(ctx, pool, p.ID, 10); err != nil || len(got) != 5 {
+		t.Errorf("with a number and the gate open %d are listed, %v; want all 5", len(got), err)
 	}
 }
 

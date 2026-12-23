@@ -34,8 +34,9 @@ const wrongAheadSQL = `SELECT m.block_id FROM context_project_sync_map m JOIN co
 //
 // It computes no mark itself: a write of the column has the mapping's trigger
 // compute it, under the row's lock and from the block as it is by then. A
-// mapping somebody holds is passed over, so this waits for nobody with a page of
-// them in hand, and the error says that asking again later does the rest.
+// mapping somebody holds is passed over, and one whose block somebody holds stays
+// at ahead, so this waits for nobody with a page of them in hand, and the error
+// says that asking again later does the rest.
 func SettleSyncMapAhead(ctx context.Context, pool *pgxpool.Pool) (changed int64, err error) {
 	held := int64(0)
 	for last := uuid.Nil; ; {
@@ -50,13 +51,15 @@ func SettleSyncMapAhead(ctx context.Context, pool *pgxpool.Pool) (changed int64,
 		if len(ids) == 0 {
 			break
 		}
-		tag, err := pool.Exec(ctx, `UPDATE context_project_sync_map SET ahead = true WHERE block_id = ANY(ARRAY(
-			SELECT block_id FROM context_project_sync_map WHERE block_id = ANY($1) ORDER BY block_id FOR NO KEY UPDATE SKIP LOCKED))`, ids)
-		if err != nil {
+		var n int64
+		if err := pool.QueryRow(ctx, `WITH marked AS (UPDATE context_project_sync_map SET ahead = true WHERE block_id = ANY(ARRAY(
+				SELECT block_id FROM context_project_sync_map WHERE block_id = ANY($1) ORDER BY block_id FOR NO KEY UPDATE SKIP LOCKED))
+			RETURNING old.ahead <> new.ahead AS changed)
+			SELECT count(*) FILTER (WHERE changed) FROM marked`, ids).Scan(&n); err != nil {
 			return changed, fmt.Errorf("store: marking mappings: %w", err)
 		}
-		changed += tag.RowsAffected()
-		held += int64(len(ids)) - tag.RowsAffected()
+		changed += n
+		held += int64(len(ids)) - n
 		last = ids[len(ids)-1]
 	}
 	if held > 0 {

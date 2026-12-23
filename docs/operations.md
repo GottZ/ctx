@@ -3756,7 +3756,7 @@ A push of a project lists the mappings whose block was written since its last ba
 
 | Part | Meaning |
 |---|---|
-| `context_project_sync_map.ahead` | false exactly while there is nothing of the block to push: it is archived, or the mapping is no draft and its `synced_at` is the block's `updated_at` or `infinity`. The triggers `trg_sync_map_ahead` and `trg_block_sync_ahead` compute it for every writer; a value written by hand is computed over |
+| `context_project_sync_map.ahead` | false exactly while there is nothing of the block to push: it is archived, or the mapping is no draft and its `synced_at` is the block's `updated_at` or `infinity`. The triggers `trg_sync_map_ahead` and `trg_block_sync_ahead` compute it for every writer; a value written by hand is computed over. It goes to false only with the block's lock in hand, and stays at true where somebody else has it: that costs a push one look, and the next start puts it right |
 | `idx_sync_map_ahead (project_id, entity_kind, forge_id, block_id) WHERE ahead AND NOT conflict` | what a push lists |
 | `idx_sync_map_gated (project_id, block_id) WHERE synced_at = 'infinity'` | the count and the list behind the push gate |
 | `idx_sync_map_conflict` | the key is `(project_id, block_id)`, the predicate `conflict` as before |

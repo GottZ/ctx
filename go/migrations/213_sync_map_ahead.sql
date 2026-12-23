@@ -24,18 +24,17 @@
 -- and is not costs it one look.
 --
 -- A mapping that is ahead and does not say so would never be pushed. What rules
--- it out: a writer of the block updates the mapping whatever the mark says, so
--- one that meets a writer of the mapping waits for it and has the mark computed
--- after it; and a writer of the mapping that meets an uncommitted write of the
--- block computes it from the block as it was, before that writer's trigger does
--- from the block as it is. Only a mapping that is new or moves to another block
--- is not there for that writer until it is committed. So its trigger takes the
--- block, without waiting; one it cannot have is taken for ahead, and the setting
--- ctx.sync_map_unseen keeps the block for the rest of the transaction, so a later
--- write of the mapping in it asks the same way again. (A writer of the block in
--- REPEATABLE READ whose snapshot is older than the mapping does not see it either;
--- ctxd has none, pgxdb.Write is READ COMMITTED.) The type of a block does not
--- matter: a mapped block whose type was changed is pushed as before.
+-- it out: a writer of the block updates the mapping whatever the mark says, so it
+-- holds the mapping to its commit, or waits for whoever does and has the mark
+-- computed after it. The one case left is a mapping that was not there when the
+-- writer looked: it is made while the block's write is open. So the mark goes to
+-- false only with the block's lock in hand, which nobody waits for: a new
+-- mapping, one of another block and one that says ahead stay at true where the
+-- block is somebody else's just then. One that says false was there for every
+-- open write of its block. (A writer of the block in REPEATABLE READ whose
+-- snapshot is older than the mapping does not see it either; ctxd has none,
+-- pgxdb.Write is READ COMMITTED.) The type of a block does not matter: a mapped
+-- block whose type was changed is pushed as before.
 --
 -- The column starts at true. The daemon has the marks computed once it is up,
 -- page by page (store.SettleSyncMapAhead), and not this file: until then a push
@@ -120,19 +119,13 @@ SET jit = off AS $$
 DECLARE
     v_updated  TIMESTAMPTZ;
     v_archived BOOLEAN;
-    v_unseen   TEXT := COALESCE(current_setting('ctx.sync_map_unseen', true), '');
 BEGIN
-    IF TG_OP = 'INSERT' OR NEW.block_id IS DISTINCT FROM OLD.block_id OR position(NEW.block_id::text IN v_unseen) > 0 THEN
-        SELECT updated_at, is_archived INTO v_updated, v_archived
-          FROM context_blocks WHERE id = NEW.block_id FOR NO KEY UPDATE SKIP LOCKED;
-        IF NOT FOUND THEN
-            PERFORM set_config('ctx.sync_map_unseen', v_unseen || ' ' || NEW.block_id, true);
-            NEW.ahead := true;
-            RETURN NEW;
-        END IF;
-    ELSE
+    IF TG_OP = 'UPDATE' AND NOT OLD.ahead AND NEW.block_id = OLD.block_id THEN
         SELECT updated_at, is_archived INTO v_updated, v_archived
           FROM context_blocks WHERE id = NEW.block_id;
+    ELSE
+        SELECT updated_at, is_archived INTO v_updated, v_archived
+          FROM context_blocks WHERE id = NEW.block_id FOR NO KEY UPDATE SKIP LOCKED;
     END IF;
     NEW.ahead := NOT FOUND OR (NOT v_archived
         AND (NEW.forge_id = 0 OR (NEW.synced_at <> v_updated AND NEW.synced_at <> 'infinity')));
