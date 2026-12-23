@@ -617,7 +617,8 @@ func pruneStep(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any)
 
 // pruneProjects deletes the tenant's projects, each in a transaction of its own
 // (lockSyncMaps): a block of theirs that was moved to another tenant's scope is
-// written there meanwhile.
+// written there meanwhile. The statement at the end takes one made since they were
+// listed.
 func pruneProjects(ctx context.Context, pool *pgxpool.Pool, tenantID string) error {
 	rows, err := pool.Query(ctx, `SELECT id::text FROM context_projects WHERE tenant_id = $1::uuid ORDER BY id`, tenantID)
 	if err != nil {
@@ -644,7 +645,8 @@ func pruneProjects(ctx context.Context, pool *pgxpool.Pool, tenantID string) err
 			return err
 		}
 	}
-	return nil
+	_, err = pruneStep(ctx, pool, `DELETE FROM context_projects WHERE tenant_id = $1::uuid`, tenantID)
+	return err
 }
 
 // pruneScopeDeletes lists the scope-carried data tables drained after the
