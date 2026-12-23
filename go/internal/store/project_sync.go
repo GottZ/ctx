@@ -173,7 +173,7 @@ func MergeProjectSyncCursor(ctx context.Context, pool *pgxpool.Pool, id string, 
 // TX-bound so the seal (PutSecret) and the ref update commit atomically.
 func SetProjectToken(ctx context.Context, tx pgx.Tx, id, secretName string) error {
 	_, err := tx.Exec(ctx,
-		`UPDATE context_projects SET token_secret = $2 WHERE id = $1::uuid`, id, secretName)
+		`UPDATE context_projects SET token_secret = $2, backoff_until = NULL WHERE id = $1::uuid`, id, secretName)
 	if err != nil {
 		return fmt.Errorf("store: set project token ref: %w", err)
 	}
@@ -292,6 +292,21 @@ func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID, forgeH string, a
 		if _, err := db.Exec(ctx, `UPDATE context_project_sync_map SET `+set+` AND block_id = $1::uuid AND base_hash <> $2`, blockID, forgeH, at); err != nil {
 			return fmt.Errorf("store: gate sync map: %w", err)
 		}
+	}
+	return nil
+}
+
+// GateMissingEntity puts the mapping of blockID behind the push gate over an
+// entity the push found missing on the forge. A row another writer moved since
+// the push listed it, off base or off stamp, is left alone: a pull that took the
+// entity in once more decides over it, and gated after that nothing would open
+// it.
+func GateMissingEntity(ctx context.Context, db pgxdb.Execer, blockID, base string, stamp *time.Time) error {
+	if _, err := db.Exec(ctx, `
+		UPDATE context_project_sync_map SET synced_at = 'infinity'::timestamptz
+		 WHERE block_id = $1::uuid AND NOT conflict AND base_hash = $2 AND forge_updated_at IS NOT DISTINCT FROM $3::timestamptz`,
+		blockID, base, stamp); err != nil {
+		return fmt.Errorf("store: gate missing entity: %w", err)
 	}
 	return nil
 }

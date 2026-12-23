@@ -45,7 +45,8 @@ type IssuePushCandidate struct {
 	ForgeID    int64
 	BaseHash   string
 	BaseFields json.RawMessage
-	Block      Block // ID, Title, Content, Metadata, Scope, WorkflowStatus
+	ForgeStamp *time.Time // the mapping's forge_updated_at
+	Block      Block      // ID, Title, Content, Metadata, Scope, WorkflowStatus
 }
 
 // CommentPushCandidate is one ctx-ahead comment mapping. ParentForgeID is the
@@ -55,6 +56,7 @@ type CommentPushCandidate struct {
 	ForgeID       int64
 	BaseHash      string
 	BaseFields    json.RawMessage
+	ForgeStamp    *time.Time
 	BlockID       string
 	Content       string
 	Metadata      map[string]any
@@ -68,7 +70,7 @@ type CommentPushCandidate struct {
 // is not the project's to send.
 func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]IssuePushCandidate, error) {
 	rows, err := pool.Query(ctx, `
-		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields',
+		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
 		       b.id::text, b.title, b.content, b.metadata, b.scope, COALESCE(b.workflow_status,'')
 		  FROM context_project_sync_map m
 		  JOIN context_projects p ON p.id = m.project_id
@@ -85,7 +87,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 	var out []IssuePushCandidate
 	for rows.Next() {
 		var c IssuePushCandidate
-		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields,
+		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp,
 			&c.Block.ID, &c.Block.Title, &c.Block.Content, &c.Block.Metadata, &c.Block.Scope, &c.Block.WorkflowStatus); err != nil {
 			return nil, fmt.Errorf("store: scan issue push candidate: %w", err)
 		}
@@ -101,7 +103,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 // Of the project's scope alone, as the issues.
 func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]CommentPushCandidate, error) {
 	rows, err := pool.Query(ctx, `
-		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields',
+		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
 		       b.id::text, b.content, b.metadata, COALESCE(pm.forge_id, 0)
 		  FROM context_project_sync_map m
 		  JOIN context_projects p ON p.id = m.project_id
@@ -120,7 +122,7 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 	var out []CommentPushCandidate
 	for rows.Next() {
 		var c CommentPushCandidate
-		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields,
+		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp,
 			&c.BlockID, &c.Content, &c.Metadata, &c.ParentForgeID); err != nil {
 			return nil, fmt.Errorf("store: scan comment push candidate: %w", err)
 		}

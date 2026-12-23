@@ -109,7 +109,7 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 		if req.Response != nil {
 			status = req.Response.StatusCode
 		}
-		return &configError{fmt.Sprintf("forge: the forge answered a %s with redirect status %d, which would repeat it as a GET without its body; not followed (check forge.api_base, owner and repo)", via[0].Method, status)}
+		return redirectedWrite{&configError{fmt.Sprintf("forge: the forge answered a %s with redirect status %d, which would repeat it as a GET without its body; not followed (check forge.api_base, owner and repo)", via[0].Method, status)}}
 	}
 	return nil
 }
@@ -136,6 +136,13 @@ func errRedirectNotFollowed(status int) error {
 	return &configError{fmt.Sprintf("forge: redirect status %d not followed: the forge client follows a redirect only within the origin of the api_base", status)}
 }
 
+// redirectedWrite is the error of a write the forge answered with a redirect
+// that is not followed because it would not be that write any more
+// (checkRedirect): GitHub's answer for an issue that was transferred.
+type redirectedWrite struct{ *configError }
+
+func (e redirectedWrite) Unwrap() error { return e.configError }
+
 // withoutURL is err as an error of the forge client: net/http's *url.Error
 // names the request URL — owner, repository, the since window, on a next page
 // the query the forge chose — and the URL never enters an error surface
@@ -145,6 +152,10 @@ func errRedirectNotFollowed(status int) error {
 // and keeps the cause for errors.Is and errors.As. A configError (a refused
 // hop, which checkRedirect returns through it) comes back as itself.
 func withoutURL(what string, err error) error {
+	var rw redirectedWrite
+	if errors.As(err, &rw) {
+		return rw
+	}
 	var ce *configError
 	if errors.As(err, &ce) {
 		return ce
@@ -236,6 +247,28 @@ type statusError int
 
 func (e statusError) Error() string { return fmt.Sprintf("forge: unexpected status %d", int(e)) }
 
+// writeStatusError is statusError of a write.
+type writeStatusError int
+
+func (e writeStatusError) Error() string {
+	return fmt.Sprintf("forge: unexpected write status %d", int(e))
+}
+
+// writeRefused says whether err is the forge's refusal of a write, as against a
+// forge that failed, was not reached or limits the rate.
+func writeRefused(err error) bool {
+	var limited *RateLimitError
+	var failed *transportFailure
+	var asked statusError
+	if errors.As(err, &limited) || errors.As(err, &failed) || errors.As(err, &asked) && asked >= 500 {
+		return false // also of the question about the entity that followed it (patchEntity)
+	}
+	var redirected redirectedWrite
+	var status writeStatusError
+	return errors.As(err, &redirected) ||
+		errors.As(err, &status) && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooEarly
+}
+
 // isRateLimited reports whether resp is a GitHub rate-limit rejection: a 429, or
 // a 403 whose remaining budget is 0 or which carries a Retry-After (secondary
 // limit). A plain 403 (permissions) is NOT rate limiting.
@@ -297,7 +330,7 @@ func (c *githubClient) doWrite(ctx context.Context, method, url string, payload 
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
 		return nil, errRedirectNotFollowed(resp.StatusCode)
 	case resp.StatusCode >= 400:
-		return nil, fmt.Errorf("forge: unexpected write status %d", resp.StatusCode)
+		return nil, writeStatusError(resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, bodyCap))
 }
@@ -323,8 +356,7 @@ func (c *githubClient) CreateIssue(ctx context.Context, repo RepoRef, in IssueCr
 }
 
 func (c *githubClient) UpdateIssue(ctx context.Context, repo RepoRef, number int64, p IssuePatch) (*time.Time, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d", apiBase(repo), repo.Owner, repo.Repo, number)
-	raw, err := c.doWrite(ctx, http.MethodPatch, url, p)
+	raw, err := c.patchEntity(ctx, repo, fmt.Sprintf("issues/%d", number), p)
 	if err != nil {
 		return nil, err
 	}
@@ -350,13 +382,44 @@ func (c *githubClient) CreateComment(ctx context.Context, repo RepoRef, issueNum
 }
 
 func (c *githubClient) UpdateComment(ctx context.Context, repo RepoRef, commentID int64, body string) (*time.Time, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", apiBase(repo), repo.Owner, repo.Repo, commentID)
-	raw, err := c.doWrite(ctx, http.MethodPatch, url, map[string]string{"body": body})
+	raw, err := c.patchEntity(ctx, repo, fmt.Sprintf("issues/comments/%d", commentID), map[string]string{"body": body})
 	if err != nil {
 		return nil, err
 	}
 	return answerStamp(raw), nil
 }
+
+// patchEntity PATCHes the issue or comment at path below the repository. The
+// answers GitHub gives for one that was deleted (404, 410) or transferred (301)
+// are also those for a token that may not write and for a repository that is gone
+// or renamed: only where the repository says that it does not hold the entity
+// is the error leftRepository, about that entity alone.
+func (c *githubClient) patchEntity(ctx context.Context, repo RepoRef, path string, payload any) ([]byte, error) {
+	raw, err := c.doWrite(ctx, http.MethodPatch, repoURL(repo)+"/"+path, payload)
+	var status writeStatusError
+	var redirected redirectedWrite
+	if gone := errors.As(err, &status) && (status == http.StatusNotFound || status == http.StatusGone); !gone && !errors.As(err, &redirected) {
+		return raw, err
+	}
+	repository, holds, askErr := c.repositoryHolds(ctx, repo, path)
+	switch {
+	case askErr != nil:
+		return nil, errors.Join(err, askErr)
+	case holds:
+		return nil, err
+	}
+	return nil, &leftRepository{repository: repository, err: err}
+}
+
+// leftRepository is the error of a write of an issue or a comment that the
+// repository, of the identity RepositoryID gives it, does not hold any more.
+type leftRepository struct {
+	repository string
+	err        error
+}
+
+func (e *leftRepository) Error() string { return "forge: not in the repository any more: " + e.err.Error() }
+func (e *leftRepository) Unwrap() error { return e.err }
 
 // answerStamp reads the updated_at of a write's answer: GitHub answers a
 // POST or PATCH with the issue or comment the write left, its updated_at

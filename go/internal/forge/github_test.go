@@ -241,8 +241,8 @@ func TestRepositoryID(t *testing.T) {
 		fails, none, cut   bool
 	}{
 		{name: "id and created_at", answer: `{"id":71,"created_at":"2020-01-02T03:04:05Z","full_name":"o/r"}`, want: "71 2020-01-02T03:04:05Z"},
-		{name: "no created_at", answer: `{"id":71}`},
-		{name: "no id", answer: `{"created_at":"2020-01-02T03:04:05Z"}`},
+		{name: "no created_at", answer: `{"id":71}`, fails: true, none: true},
+		{name: "no id", answer: `{"created_at":"2020-01-02T03:04:05Z"}`, fails: true, none: true},
 		{name: "not served", status: http.StatusNotFound, fails: true, none: true},
 		{name: "no JSON", answer: `<html>`, fails: true, none: true},
 		{name: "no body", fails: true, none: true},
