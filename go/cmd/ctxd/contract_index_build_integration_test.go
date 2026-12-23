@@ -195,3 +195,27 @@ func TestSchemaContractBoot_Enforce_StartsWhileALeftoverIsReindexed(t *testing.T
 		t.Fatalf("exit code after the repair = %d, want 0\noutput:\n%s", exitCode, out)
 	}
 }
+
+// TestSettleIndexesMarksTheParkedBlocks: the step a start runs in the
+// background marks what is parked without its mark (migration 212, issue #536),
+// also where it builds no index.
+func TestSettleIndexesMarksTheParkedBlocks(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, s := range []string{
+		`INSERT INTO context_blocks (category, title, content, scope) VALUES ('c', 'parked', 'x', 'private'), ('c', 'free', 'x', 'private')`,
+		`ALTER TABLE context_embed_failures DISABLE TRIGGER USER`,
+		`INSERT INTO context_embed_failures (block_id, last_error, last_class, next_attempt_at) SELECT id, 'x', 'oversize', 'infinity' FROM context_blocks WHERE title = 'parked'`,
+		`ALTER TABLE context_embed_failures ENABLE TRIGGER USER`,
+	} {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settleIndexes(ctx, pool, false)
+	var marked string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(title, ','), '') FROM context_blocks WHERE embed_parked`).Scan(&marked); err != nil || marked != "parked" {
+		t.Errorf("marked %q, %v; want the parked block", marked, err)
+	}
+}
