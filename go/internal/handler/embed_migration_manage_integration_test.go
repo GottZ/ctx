@@ -122,6 +122,10 @@ func emcEmbedEndpoint(t *testing.T, routes bool) *httptest.Server {
 	return srv
 }
 
+// emcReferenceSQL is the vector emcEmbedEndpoint answers to_model's name with: the
+// space reference of a migration this row was created for.
+const emcReferenceSQL = `(SELECT array_agg(((i * 2 * 7919) % 13 - 6)::real ORDER BY i) FROM generate_series(0, 1023) i)::vector`
+
 func emcSeedBackendAt(t *testing.T, pool *pgxpool.Pool, host string) {
 	t.Helper()
 	ctx := context.Background()
@@ -397,7 +401,7 @@ func TestEmbedMigrationControl_ConfirmRollback(t *testing.T) {
 	if err := pool.QueryRow(ctx,
 		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status,
 		        total_blocks, verify_started_at, verify_report, reference_text, reference_vector)
-		 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb, 'text', array_fill(1::real, ARRAY[1024])::vector) RETURNING id::text`,
+		 VALUES ($1, $2, $3, 'verifying', 0, now(), $4::jsonb, 'text', `+emcReferenceSQL+`) RETURNING id::text`,
 		emcFromModel, emcToModel, emcBackendName,
 		`{"result":"green","to_model":"`+emcToModel+`","completeness":{"result":"green","visibility_loss":0}}`,
 	).Scan(&id); err != nil {

@@ -37,12 +37,13 @@ type recordingsReader struct {
 
 var recordingsReaders = map[string]recordingsReader{
 	// The writer (Open, Finish, Insert) and the retention janitor's statement
-	// (evictRecordingBodies, run by EvictBodies) — no SELECT anywhere.
-	"internal/llmlog/recordings.go": {4, "writes: open, finish, insert; the retention janitor NULLs the bodies"},
+	// (evictRecordingBodies, run by EvictBodies) with its condition
+	// (recordingBodyHeld) — no SELECT of a body anywhere.
+	"internal/llmlog/recordings.go": {5, "writes: open, finish, insert; the retention janitor NULLs the bodies"},
 	// The janitor's presence probe (EvictBodies: no table before migration
 	// 197), a catalog lookup, and the name it hands evictByDay, which reads the
-	// oldest created_at under it and no body.
-	"internal/llmlog/llmlog.go": {2, "the janitor: to_regclass presence probe, the oldest created_at"},
+	// created_at of the oldest row with a body under it and no body.
+	"internal/llmlog/llmlog.go": {2, "the janitor: to_regclass presence probe, the created_at of the oldest body"},
 	// Text only: the refusal of record_bodies without its confirmation names
 	// the table (recordConfirmRefusal) — no statement.
 	"internal/handler/model_consumers.go": {1, "text: the confirmation refusal names the table"},

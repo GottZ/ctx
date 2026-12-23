@@ -45,6 +45,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/clustersql"
 )
 
 // fallbackLastResort is the terminal rung of the cascade. Deliberately a bare
@@ -176,6 +178,12 @@ var fallbackLabelExpr = `btrim(left(COALESCE(
 // legitimate reason for a new attempt. Without it a topic that failed three
 // times stays unlabelled FOREVER, even after its content changed completely.
 //
+// An attempt whose name was refused leaves its input and how often it was refused
+// in label_title_hash (clustersql.RefusedLabelMark). While the core is the one of
+// that attempt a name is still owed, whatever label_core_hash says; with the same
+// titles as well it is no new input, and the attempts start again behind its
+// refusals instead of at 0 (issue #536).
+//
 // Declared as a VAR so the W5 gates can patch it and prove each guard red.
 // Production never writes to it.
 var fallbackLabelTemplate = `
@@ -184,11 +192,15 @@ UPDATE graph_cluster_topic t
        label_source   = CASE WHEN t.label_source IN ('none','fallback') THEN 'fallback' ELSE t.label_source END,
        label_built_at = CASE WHEN t.label_source IN ('none','fallback') THEN now() ELSE t.label_built_at END,
        label_stale    = f.drifted,
-       label_attempts = CASE WHEN f.drifted THEN 0 ELSE t.label_attempts END
+       label_attempts = CASE WHEN f.drifted THEN 0 ELSE t.label_attempts END + f.refusals
   FROM (
     SELECT n.topic_id,
            o.label_core_hash IS DISTINCT FROM n.core_hash
-             OR o.label_title_hash IS NOT NULL AND o.label_title_hash IS DISTINCT FROM seen.titles AS drifted,
+             OR o.label_title_hash IS NOT NULL
+                AND CASE WHEN starts_with(o.label_title_hash, '` + clustersql.RefusedLabelMark + `') THEN split_part(o.label_title_hash, ':', 3) = n.core_hash
+                         ELSE o.label_title_hash IS DISTINCT FROM seen.titles END AS drifted,
+           CASE WHEN o.label_title_hash = '` + clustersql.RefusedLabelMark + `' || split_part(o.label_title_hash, ':', 2) || ':' || n.core_hash || ':' || seen.titles
+                THEN split_part(o.label_title_hash, ':', 2)::int ELSE 0 END AS refusals,
            ` + fallbackLabelExpr + ` AS fallback_label
       FROM graph_cluster_node n
       JOIN graph_cluster_topic o ON o.topic_id = n.topic_id

@@ -633,8 +633,8 @@ type BackfillReleaseResult struct {
 // block the backend still cannot take is parked again on the same row. That row
 // is what bounds a tenant reader's repeat: an oversize memo that such a release
 // took before is released again only once its hold has passed,
-// Hold * 2^(releases-1) after first_seen, at most HoldCap. The attempts say
-// nothing about it: a block that failed on the wire before it was parked has
+// Hold * 2^(releases-1) after first_seen, at most HoldCap. The attempts of a memo
+// written since migration 210 (memoReleasesSQL) say nothing about it: a block that failed on the wire before it was parked has
 // several of them and was never released (issue #536).
 // Without the bound a tenant-admin that released its blocks in a loop while
 // they kept not fitting held one turn of the background arm in every round
@@ -719,7 +719,7 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 		page += `DELETE FROM context_embed_failures d USING page
 		 WHERE d.block_id = page.block_id AND d.migration_id IS NULL`
 	} else {
-		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now(), releases = u.releases + 1
+		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now(), releases = ` + memoReleasesSQL("u") + ` + 1
 		  FROM page WHERE u.block_id = page.block_id AND u.migration_id IS NULL`
 	}
 	// The count and the page decide eligibility at ONE instant (issue #536):
@@ -748,6 +748,18 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 	}
 	res.Remaining = max(res.Counted-res.Released, 0)
 	return res, nil
+}
+
+// memoReleasesSQL is how often a tenant has released the memo m (an alias of
+// context_embed_failures). The column counts since migration 210; a memo from
+// before it starts at 0, though its hold may run. For such a one its attempts
+// answer as they did then: every release led to one attempt more, so there were
+// no more releases than attempts - 1. A memo that failed on the wire before it
+// was parked is taken for a released one with that, as it was before 210: held at
+// most backoff_cap from first_seen, and its next release writes the count down
+// (issue #536). A database without the row of 210 has no such memo to tell.
+func memoReleasesSQL(m string) string {
+	return `(CASE WHEN ` + m + `.releases = 0 AND ` + m + `.first_seen < (SELECT applied_at FROM _migrations WHERE version = 210) THEN ` + m + `.attempts - 1 ELSE ` + m + `.releases END)`
 }
 
 // releaseSelection is the SQL of r's memos: memo, the condition on the memo
@@ -807,7 +819,7 @@ func (s *releaseSelection) source(cond string, locked bool) string {
 		CROSS JOIN LATERAL (` + blocks + `
 		  OFFSET 0) p
 		CROSS JOIN LATERAL (
-		  SELECT f.block_id, f.last_class, f.releases, f.first_seen FROM context_embed_failures f` + block + `
+		  SELECT f.block_id, f.last_class, f.attempts, f.releases, f.first_seen FROM context_embed_failures f` + block + `
 		   WHERE f.block_id = p.id AND ` + cond + `
 		   LIMIT 1` + lock + `) f
 		WHERE ts.tenant_id = ` + s.tenant + `::uuid`
@@ -852,9 +864,10 @@ func (r BackfillRelease) selection() (releaseSelection, error) {
 			// up to a ceiling make_interval and first_seen + hold can carry.
 			capSecs = backfillReleaseHoldCeiling.Seconds()
 		}
-		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(f.releases, 31) - 1), ` + sel.add(capSecs) + `::float8))`
+		releases := memoReleasesSQL("f")
+		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(` + releases + `, 31) - 1), ` + sel.add(capSecs) + `::float8))`
 		sel.holdEnd = `f.first_seen + ` + hold
-		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR f.releases = 0 OR ` + sel.holdEnd + ` <= now())`
+		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR ` + releases + ` = 0 OR ` + sel.holdEnd + ` <= now())`
 	}
 	return sel, nil
 }

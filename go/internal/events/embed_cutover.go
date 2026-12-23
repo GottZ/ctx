@@ -1266,6 +1266,18 @@ func rollbackCalibrationWarning(ctx context.Context, q embedmigration.Querier, f
 	return "", nil
 }
 
+// noActiveMigration refuses the rollback beside a migration that is not at its
+// end (ErrRollbackActiveMigration): the swap drops the _next columns it writes.
+// The preflight asks it, and the swap again under its lock on context_backends,
+// which a create takes before its insert (issue #536).
+func noActiveMigration(ctx context.Context, q embedmigration.Querier) error {
+	active, err := embedmigration.Active(ctx, q)
+	if err == nil && active != nil {
+		err = fmt.Errorf("%w (id %s, status %s)", ErrRollbackActiveMigration, active.ID, active.Status)
+	}
+	return err
+}
+
 // rollbackPreflight runs every §4.10 fail-closed precondition read-only:
 // statemachine position, no concurrent non-terminal migration, ALL _old
 // anchor resources present and what the confirm left, the fresh _next pair
@@ -1281,12 +1293,8 @@ func rollbackPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string
 	if err := requireNewestConfirmed(ctx, db, migrationID); err != nil {
 		return nil, nil, err
 	}
-	active, err := embedmigration.Active(ctx, db)
-	if err != nil {
+	if err := noActiveMigration(ctx, db); err != nil {
 		return nil, nil, err
-	}
-	if active != nil {
-		return nil, nil, fmt.Errorf("%w (id %s, status %s)", ErrRollbackActiveMigration, active.ID, active.Status)
 	}
 	missing, err := missingOldResources(ctx, db)
 	if err != nil {
@@ -1505,6 +1513,9 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 		// waits for the commit. Taken before the cache flush and the catalog
 		// writes on context_blocks, in the confirm's order.
 		if err := lockSwapTables(ctx, tx); err != nil {
+			return err
+		}
+		if err := noActiveMigration(ctx, tx); err != nil {
 			return err
 		}
 		again, err := rollbackEmbedRows(ctx, tx, row.fromModel, row.toModel)

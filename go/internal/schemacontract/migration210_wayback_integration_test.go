@@ -65,15 +65,20 @@ func TestMigration210WayBack(t *testing.T) {
 	}
 	want := schema(testdb.SetupTestDBUpTo(t, 209))
 
-	for _, unfinished := range []bool{false, true} {
-		t.Run(map[bool]string{false: "after the drops", true: "beside unfinished old indexes"}[unfinished], func(t *testing.T) {
-			testWayBack210(t, schema, want, unfinished)
-		})
+	for name, c := range map[string]struct{ unfinished, others bool }{
+		"after the drops":                          {},
+		"beside unfinished old indexes":            {unfinished: true},
+		"beside other indexes under the new names": {others: true},
+	} {
+		t.Run(name, func(t *testing.T) { testWayBack210(t, schema, want, c.unfinished, c.others) })
 	}
 }
 
-func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string, unfinished bool) {
+// others are indexes of an operator that hold two of the names of migration 210:
+// the file leaves them alone, and so has its way back to.
+func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string, unfinished, others bool) {
 	ctx := context.Background()
+	operators := []string{"idx_embedding_stale_type_scope", "idx_blobs_scope_updated"}
 	pool := testdb.SetupTestDBUpTo(t, 209)
 	write := func(from, to int) {
 		t.Helper()
@@ -83,6 +88,11 @@ func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string
 		}
 	}
 	write(1, 100)
+	if others {
+		if _, err := pool.Exec(ctx, `CREATE INDEX `+operators[0]+` ON context_blocks (type_name); CREATE INDEX `+operators[1]+` ON context_blobs (scope)`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := store.RunMigrationsUpTo(ctx, pool, 210); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +114,13 @@ func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string
 	}
 	if _, err := pool.Exec(ctx, wayBack210(t)); err != nil {
 		t.Fatalf("way back: %v", err)
+	}
+	if others {
+		for _, name := range operators {
+			if _, err := pool.Exec(ctx, `DROP INDEX `+name); err != nil {
+				t.Errorf("the way back took an index that is not migration 210's: %v", err)
+			}
+		}
 	}
 	if got := schema(pool); got != want {
 		g, w := strings.Split(got, "\n"), strings.Split(want, "\n")

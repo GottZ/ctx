@@ -134,6 +134,29 @@ func TestEmbedRollbackEmbedRows(t *testing.T) {
 	})
 }
 
+// TestRollbackLooksForAnActiveMigrationInItsSwap: a migration created between the
+// preflight and the swap, which waits for the embed arms' rounds in between, refuses
+// the rollback: the swap drops the columns the new migration writes.
+func TestRollbackLooksForAnActiveMigrationInItsSwap(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	migID := seedConfirmReady(t, pool, 0)
+	if _, err := ConfirmEmbedMigration(ctx, pool, backends.NewPool(pool, nil), migID); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	defer func() { rollbackBeforeSwapHook = nil }()
+	rollbackBeforeSwapHook = func() {
+		if _, err := pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend)
+			SELECT to_model, from_model, to_backend FROM context_embed_migrations WHERE id = $1::uuid`, migID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := RollbackEmbedMigration(ctx, pool, backends.NewPool(pool, nil), migID, "test"); !errors.Is(err, ErrRollbackActiveMigration) {
+		t.Fatalf("rollback beside a migration created since its preflight: %v, want ErrRollbackActiveMigration", err)
+	}
+	assertNotRolledBack(t, pool, migID)
+}
+
 // TestRollbackReadsTheAnchorAgainInItsSwap: an index of the anchor built
 // again on the serving column between the preflight and the swap, which waits
 // for the embed arms' rounds in between, refuses the rollback before the swap

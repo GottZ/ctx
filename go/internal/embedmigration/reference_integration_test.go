@@ -191,6 +191,47 @@ func TestCreateRefusesAfterAMigrationEndedMeanwhile(t *testing.T) {
 	}
 }
 
+// The abort of the active migration is written and not committed while the create
+// reads the newest migration under its locks, and commits before the insert looks
+// for an active one: the create must not go through beside the vectors the aborted
+// migration left.
+func TestCreateWaitsForAnAbortInFlight(t *testing.T) {
+	ctx := context.Background()
+	pool, p := referenceFixture(t)
+	first, err := embedmigration.Create(ctx, pool, p, abundantDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = abort.Rollback(ctx) }()
+	second := p
+	second.Reference = testReference(2)
+	second.UnderLock = func(ctx context.Context, _ pgx.Tx) error {
+		seedLeftoverNextBlock(t, pool, "reference-in-flight", "ref-model") // the first one's, stored before its abort
+		return embedmigration.Transition(ctx, abort, first, embedmigration.StatusPending, embedmigration.StatusAborted, embedmigration.WithAbortReason("test"))
+	}
+	done := make(chan struct{})
+	var createErr error
+	go func() {
+		defer close(done)
+		_, createErr = embedmigration.Create(ctx, pool, second, abundantDisk)
+	}()
+	testdb.WaitBlockedBy(t, pool, abort.Conn().PgConn().PID(), done, "the create", "")
+	if err := abort.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if !errors.Is(createErr, embedmigration.ErrMigrationSinceChecks) {
+		t.Errorf("create beside an abort in flight: %v, want ErrMigrationSinceChecks", createErr)
+	}
+	if n := migrations(t, pool); n != 1 {
+		t.Errorf("migrations = %d, want 1", n)
+	}
+}
+
 // The re-embed arm of a release before 211 goes on to the end of its cycle
 // after an abort and counts at the aborted migration: a create beside such a
 // ctxd would take its vectors for none.

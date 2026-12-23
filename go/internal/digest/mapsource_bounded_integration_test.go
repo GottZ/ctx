@@ -8,7 +8,6 @@ package digest
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"strconv"
 	"strings"
@@ -187,39 +186,22 @@ func TestMapSourceCostIsTheMaps(t *testing.T) {
 		t.Skip("integration test")
 	}
 	const lines = 40
-	ctx := context.Background()
 	read := func(n int) map[string]int64 {
 		pool := testdb.SetupTestDB(t)
 		boundedSeed(t, pool, n)
 		args := sourceArgs(t, pool, []string{"mb-a", "mb-b"}, boundedTypes, lines)
 		got := map[string]int64{}
 		for _, rpc := range testdb.RandomPageCosts {
-			for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-				conn, err := testdb.WithRandomPageCost(t, pool, rpc).Acquire(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := conn.Exec(ctx, `SET plan_cache_mode = `+mode); err != nil {
-					t.Fatal(err)
-				}
-				var raw []byte
-				if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+mapSourceQuery, args...).Scan(&raw); err != nil {
-					t.Fatal(err)
-				}
-				conn.Release()
-				var doc []struct {
-					Plan struct {
-						Hit  int64 `json:"Shared Hit Blocks"`
-						Read int64 `json:"Shared Read Blocks"`
-					} `json:"Plan"`
-				}
-				if err := json.Unmarshal(raw, &doc); err != nil {
-					t.Fatal(err)
-				}
+			p := testdb.WithRandomPageCost(t, pool, rpc)
+			// The generic plan is the prepared statement's: an EXPLAIN with its
+			// parameters bound plans them in, whatever plan_cache_mode says.
+			for mode, c := range map[string]testdb.PlanCost{
+				"custom": testdb.ExplainCustom(t, p, mapSourceQuery, args...), "generic": testdb.ExplainGeneric(t, p, mapSourceQuery, args...),
+			} {
 				key := rpc + "/" + mode
-				got[key] = doc[0].Plan.Hit + doc[0].Plan.Read
-				if !strings.Contains(string(raw), `"uq_blocks_identity"`) || strings.Contains(string(raw), "Seq Scan") {
-					t.Errorf("%d blocks, %s: the source does not read the identity's index alone:\n%s", n, key, raw)
+				got[key] = c.Buffers
+				if !strings.Contains(c.Plan, `"uq_blocks_identity"`) || strings.Contains(c.Plan, "Seq Scan") {
+					t.Errorf("%d blocks, %s: the source does not read the identity's index alone:\n%s", n, key, c.Plan)
 				}
 			}
 		}

@@ -226,7 +226,7 @@ func TestDreamCooldownRestampLeavesAReplacedTextDue(t *testing.T) {
 	restamped, done := make(chan error, 1), make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _, err := dream.RestampBackoff(context.Background(), rig.pool, []string{lvScope}, rig.set.DreamLinkableTypes(), lvBackoff)
+		_, _, err := dream.RestampBackoff(context.Background(), rig.pool, []string{lvScope}, rig.set.DreamLinkableTypes(), lvBackoff, dream.ClaimTTL(0))
 		restamped <- err
 	}()
 	testdb.WaitBlockedBy(t, rig.pool, pid, done, "the restamp", "")
@@ -263,7 +263,7 @@ func TestDreamCooldownRestampLeavesALaterClaimAlone(t *testing.T) {
 	restamped, done := make(chan error, 1), make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _, err := dream.RestampBackoff(ctx, rig.pool, []string{lvScope}, rig.set.DreamLinkableTypes(), lvBackoff)
+		_, _, err := dream.RestampBackoff(ctx, rig.pool, []string{lvScope}, rig.set.DreamLinkableTypes(), lvBackoff, dream.ClaimTTL(0))
 		restamped <- err
 	}()
 	testdb.WaitBlockedBy(t, rig.pool, tx.Conn().PgConn().PID(), done, "the restamp", "")

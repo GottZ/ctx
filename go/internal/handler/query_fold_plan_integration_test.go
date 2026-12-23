@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -114,8 +115,8 @@ func TestAggregateOverFetchProbeReadsTheCounters(t *testing.T) {
 				if strings.Contains(plan, " context_blocks") || !strings.Contains(plan, "context_block_counts") {
 					t.Errorf("execution %d: the probe does not ask the counters alone:\n%s", i, plan)
 				}
-				if m := planBuffers.FindStringSubmatch(plan); m == nil || len(m[1]) > 1 {
-					t.Errorf("execution %d: the probe reads %v shared buffers, want fewer than ten:\n%s", i, m, plan)
+				if n, ok := rootBuffers(plan); !ok || n >= 10 {
+					t.Errorf("execution %d: the probe reads %d shared buffers (reported: %v), want fewer than ten:\n%s", i, n, ok, plan)
 				}
 				if i == 7 {
 					t.Logf("execution 7:\n%s", plan)
@@ -128,8 +129,32 @@ func TestAggregateOverFetchProbeReadsTheCounters(t *testing.T) {
 	}
 }
 
-// planBuffers finds the shared buffers of a plan's root node.
-var planBuffers = regexp.MustCompile(`Buffers: shared hit=(\d+)`)
+// planBuffers finds the shared buffers of a plan's root node: those found in the
+// cache and those read, either absent where it is zero.
+var planBuffers = regexp.MustCompile(`Buffers: shared(?: hit=(\d+))?(?: read=(\d+))?`)
+
+// rootBuffers is the sum of the two, and whether the plan reports them.
+func rootBuffers(plan string) (n int, ok bool) {
+	m := planBuffers.FindStringSubmatch(plan)
+	if m == nil {
+		return 0, false
+	}
+	hit, _ := strconv.Atoi(m[1])
+	read, _ := strconv.Atoi(m[2])
+	return hit + read, true
+}
+
+// TestRootBuffersCountsReads: a plan that reads its pages from the disk is no
+// cheap one.
+func TestRootBuffersCountsReads(t *testing.T) {
+	for plan, want := range map[string]int{
+		"Result\n  Buffers: shared hit=4 read=1000\n": 1004, "Result\n  Buffers: shared read=12\n": 12, "Result\n  Buffers: shared hit=7 dirtied=1\n": 7,
+	} {
+		if n, ok := rootBuffers(plan); !ok || n != want {
+			t.Errorf("%q: %d buffers (%v), want %d", plan, n, ok, want)
+		}
+	}
+}
 
 // TestAggregateOverFetchProbeWithoutDescriptionCache: the probe still answers
 // on a pool whose connection string turns pgx's description cache off. The probe
