@@ -230,6 +230,9 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 		// ctx's index, so no advice to drop it.
 		inv, invalid := live.InvalidIndexes[name]
 		if diff := describeIndexDiff(spec, liveI); diff != "" {
+			if diff == otherIndexDef {
+				diff += otherIndexAdvice(name, live.IndexDefs[name])
+			}
 			if invalid {
 				diff += "; " + invalidState(inv)
 			}
@@ -270,6 +273,23 @@ func onHypertable(live LiveSnapshot, table string) bool {
 	return false
 }
 
+// otherIndexDef is describeIndexDiff's finding for an index that shares no more
+// than the name with the declared one.
+const otherIndexDef = "indexdef hash differs"
+
+// otherIndexAdvice says what stands under the name and what gives the name back
+// to the declared index (issue #536). It renames and drops nothing: the index is
+// not ctx's.
+func otherIndexAdvice(name, def string) string {
+	s := fmt.Sprintf(": another index holds the name (%s), and the statements that read the declared one run without it. "+
+		"Rename it (ALTER INDEX public.%s RENAME TO <another name>). A running ctxd then builds the declared one where it is one of those it keeps "+
+		"(contract.build_indexes, within an hour)", def, quoteIdent(name))
+	if file := migrationBuilding(name); file != "" {
+		s += "; any other is built by hand, by the statement in " + file
+	}
+	return s
+}
+
 func describeIndexDiff(spec, liveI IndexSpec) string {
 	var parts []string
 	// Reloptions compared field-by-field FIRST so a pure parameter change
@@ -295,7 +315,7 @@ func describeIndexDiff(spec, liveI IndexSpec) string {
 		}
 	}
 	if !spec.definedAs(liveI.DefHash) && len(parts) == 0 {
-		parts = append(parts, "indexdef hash differs")
+		parts = append(parts, otherIndexDef)
 	}
 	return strings.Join(parts, "; ")
 }

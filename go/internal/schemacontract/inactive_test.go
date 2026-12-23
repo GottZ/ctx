@@ -125,6 +125,30 @@ func TestDiff_UnvalidatedNotNull(t *testing.T) {
 	}
 }
 
+// TestDiff_AnotherIndexUnderADeclaredName: the finding says what stands there
+// and how the declared index comes back; a parameter of the declared one that was
+// tuned is no other index.
+func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
+	const name = "idx_embedding_pending_sens"
+	m := Manifest{Indexes: map[string]IndexSpec{name: {DefHash: "a"}}}
+	live := LiveSnapshot{Indexes: map[string]IndexSpec{name: {DefHash: "b"}},
+		IndexDefs: map[string]string{name: "CREATE INDEX " + name + " ON context_blocks (sensitivity)"}}
+	drifts := Diff(m, live)
+	if len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || drifts[0].Severity != SeverityParam {
+		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
+	}
+	for _, want := range []string{live.IndexDefs[name], "ALTER INDEX public." + name + " RENAME TO", "contract.build_indexes", "by the statement in "} {
+		if !strings.Contains(drifts[0].Detail, want) {
+			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)
+		}
+	}
+	tuned := map[string]string{"ef_construction": "64"}
+	live.Indexes[name] = IndexSpec{DefHash: "b", RelOptions: tuned}
+	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "RENAME") {
+		t.Errorf("drifts %+v, want the parameter alone", drifts)
+	}
+}
+
 // TestMigrationBuilding: the runbook pointer of an invalid index is the
 // migration of the highest version that builds it by name.
 func TestMigrationBuilding(t *testing.T) {
