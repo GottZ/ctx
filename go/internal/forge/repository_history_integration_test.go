@@ -78,7 +78,6 @@ func (f repoRoutes) ListCommentsSince(ctx context.Context, repo RepoRef, since t
 }
 
 const (
-	repositoryA = `{"id":71,"created_at":"2020-01-02T03:04:05Z"}`
 	repositoryB = `{"id":72,"created_at":"2024-01-02T03:04:05Z"}`
 )
 
@@ -411,26 +410,47 @@ func TestForgeHistoryWaysBackEndAtTheFirstBlocks(t *testing.T) {
 	}
 }
 
-// A forge that does not say what the repository is syncs as before while the
-// target stands, and asks once it changed.
+// A forge that does not say what the repository is ends every run before its
+// listing and its push, also of a project that has no identity to compare: one
+// that never synced with this record, and one of a release that went on without
+// (issue #509). Before, the run went on: another repository that answers to the
+// name so got the project's edits.
 func TestForgeHistoryWithoutAnIdentity(t *testing.T) {
-	e := newHistoryEnv(t, "histnoid")
-	e.a.setRepository("<html>blocked</html>")
-	e.b.setRepository("")
-	if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET sync_cursor = sync_cursor - 'repository' WHERE id = $1::uuid`, e.proj.ID); err != nil {
-		t.Fatal(err)
-	}
-	e.syncs(t)
-	e.syncs(t)
-	one, _, _ := e.blockOf(t, 1)
-	e.patch(t, "o", "other", store.ForgeHistoryNew)
-	e.syncs(t)
-	e.wantBlock(t, 1, "", "#1 Lathe", "b one")
-	// The way back: the name alone does not say that it is the same one.
-	e.patch(t, "o", "r", store.ForgeHistoryNew)
-	e.syncs(t)
-	if id, _, _ := e.blockOf(t, 1); id == one {
-		t.Error("the first block of #1 is mapped again by the repository's name alone")
+	for name, answer := range map[string]func(*fakeGitHub){
+		"401":           func(f *fakeGitHub) { f.failRepository(http.StatusUnauthorized) },
+		"403":           func(f *fakeGitHub) { f.failRepository(http.StatusForbidden) },
+		"404":           func(f *fakeGitHub) { f.setRepository("") },
+		"451":           func(f *fakeGitHub) { f.failRepository(http.StatusUnavailableForLegalReasons) },
+		"no JSON":       func(f *fakeGitHub) { f.setRepository("<html>blocked</html>") },
+		"no created_at": func(f *fakeGitHub) { f.setRepository(`{"id":71}`) },
+	} {
+		for _, cursor := range []string{`sync_cursor - 'repository'`, `jsonb_set(sync_cursor, '{repository,id}', '""')`} {
+			t.Run(name+"/"+cursor, func(t *testing.T) {
+				e := newHistoryEnv(t, "histnoid")
+				e.pushes(t)
+				body := "a five, edited here"
+				e.edit(t, store.IssueUpdate{Content: &body})
+				if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET sync_cursor = `+cursor+` WHERE id = $1::uuid`, e.proj.ID); err != nil {
+					t.Fatal(err)
+				}
+				e.takeName()
+				answer(e.a)
+				pages, comments, before := e.a.pagesServed.Load(), e.a.commentPages.Load(), decodeCursor(e.row(t).SyncCursor).Repository
+				st := syncRow(t, e.m, e.row(t))
+				if !st.BackoffSet || st.LastError != errRepositoryUnknown.msg {
+					t.Errorf("the run: %q, backoff %v, want it ended with the question unanswered", st.LastError, st.BackoffSet)
+				}
+				if e.a.pagesServed.Load() != pages || e.a.commentPages.Load() != comments {
+					t.Error("the run listed a repository nobody named")
+				}
+				if sent := e.a.landed(); len(sent) != 0 {
+					t.Errorf("SENT TO A REPOSITORY NOBODY NAMED: %+v", sent)
+				}
+				if after := decodeCursor(e.row(t).SyncCursor).Repository; (after == nil) != (before == nil) || after != nil && *after != *before {
+					t.Errorf("the run recorded %+v over %+v", after, before)
+				}
+			})
+		}
 	}
 }
 
@@ -611,16 +631,15 @@ func TestForgeHistoryOfAFirstSyncTheForgeFails(t *testing.T) {
 }
 
 // "new" back to a name whose repository gave no identity when the project
-// synced with it: a repository created again under it has one, and neither its
-// issues go onto the old blocks nor their edits to it.
+// synced with it, on a release that went on without: a repository created again
+// under it has one, and neither its issues go onto the old blocks nor their
+// edits to it.
 func TestForgeHistoryNewToANameSyncedWithoutAnIdentity(t *testing.T) {
 	e := newHistoryEnv(t, "histnameless")
 	ctx := context.Background()
-	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = '{}' WHERE id = $1::uuid`, e.proj.ID); err != nil {
+	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = jsonb_set(sync_cursor, '{repository,id}', '""') WHERE id = $1::uuid`, e.proj.ID); err != nil {
 		t.Fatal(err)
 	}
-	e.a.setRepository("")
-	e.syncs(t)
 	one, _, _ := e.blockOf(t, 1)
 	five, _, _ := e.blockOf(t, 5)
 	e.patch(t, "o", "other", store.ForgeHistoryNew)

@@ -112,9 +112,12 @@ type fakePatch struct {
 	Fields map[string]json.RawMessage
 }
 
+// repositoryA is the repository a fake answers for unless a test says otherwise.
+const repositoryA = `{"id":71,"created_at":"2020-01-02T03:04:05Z"}`
+
 func newFakeGitHub(t *testing.T, pageSize int, link func(next string) []string, issues ...fakeIssue) *fakeGitHub {
 	t.Helper()
-	f := &fakeGitHub{pageSize: pageSize, link: link, issues: issues}
+	f := &fakeGitHub{pageSize: pageSize, link: link, issues: issues, repository: repositoryA}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	f.http = dialGuardedClient(t, f.srv, &f.foreignDials)
