@@ -2100,8 +2100,7 @@ def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_h
 
 
 def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
-    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot); a folder that cannot be listed
-    is given itself."""
+    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot)."""
     home = tmp_path / "members"
     (home / "weixin" / "accounts").mkdir(parents=True)
     for name in ("a.json", ".hidden.json", "b.txt"):
@@ -2120,23 +2119,62 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_apply_writes_the_
     """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
     Hermes, which installs the plugin at its next start (executed on 1.0.5). From 4.2.5 on an apply writes the plugin's
     list there before it decides anything and asks Hermes again (#730): the finding names the list and says so; for
-    the choice of a member profile (``row_replaced``) it is no finding."""
+    the choice of a member profile (``as_written``: the file an apply writes) it is none where that row was the only
+    reason."""
     home = world.home("members")
     config = world.read("members")
     config["platform_toolsets"] = {"discord": row}
     world.write("members", config)
     module = _left_core_module(monkeypatch)
-    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify"
+    # as Hermes, by the files of the home it is asked about: a toolset in the row, or a login
+    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify" and (
+        "spot" in (home_ / "config.yaml").read_text(encoding="utf-8") or (home_ / "auth.json").is_file())
+    if not named:
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+    written = {**config, "platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp"]}}
     problems = restricted.left_core_problems(home)
     assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
     if named:
         assert problems[0].endswith(f"; its config.yaml's platform_toolsets.discord names {named}: apply writes the "
                                     "plugin's own list there first and asks Hermes again before it lets members in"), \
             problems
-        assert restricted.left_core_problems(home, row_replaced=True) == []
+        assert restricted.left_core_problems(home, as_written=written) == []
+        # and a login beside it (#738, point 3): a finding still, as the apply's check of the written file will say; it was
+        # none here through 4.2.8, so the choice, ``plan`` and ``/policy`` passed what the apply then kept out
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+        still = restricted.left_core_problems(home, as_written=written)
+        assert len(still) == 1 and still[0].endswith("and Hermes counts the profile as using it even then"), still
+        assert not list(hermes_api.plugin_data_dir(world.root).glob("as-written-*"))          # nothing is left behind
+        monkeypatch.setattr(hermes_api, "left_core_installs_as_written", lambda *_a: (_ for _ in ()).throw(OSError("no")))
+        assert restricted.left_core_problems(home, as_written=written) == problems            # not asked: it stays
     else:
         assert "apply writes" not in problems[0], problems
-        assert restricted.left_core_problems(home, row_replaced=True) == problems
+        assert restricted.left_core_problems(home, as_written=written) == problems
+
+
+def test_the_choice_and_the_dry_run_judge_the_discord_row_as_the_apply_will(world, monkeypatch):
+    """#738, point 3: a profile whose Discord row names ``spotify`` and that has a Spotify login too. The apply writes its
+    own row, asks Hermes about the written home and keeps the server out; the choice of the profile and the dry run
+    (``plan``, the preview of ``/policy``) passed it. All three name it now, and none does without the login. Red on
+    4.2.8: the choice and the dry run find nothing."""
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda feature, home, process_env=False: feature.plugin == "spotify" and (
+        "spotify" in (home / "config.yaml").read_text(encoding="utf-8") or (home / "auth.json").is_file())
+
+    def verdicts():
+        config = world.read("members")
+        config["platform_toolsets"] = {"discord": ["spotify"]}
+        world.write("members", config)
+        found = [restricted.check("members", world.root, prepared=True).problems]
+        for dry_run in (True, False):
+            try:
+                found.append(apply(desired(), root=world.root, now=world.now, dry_run=dry_run).checks["members"].problems)
+            except Refused as refused:
+                found.append(tuple(refused.problems))
+        return ["'spotify' plugin" in "; ".join(problems) for problems in found]
+    assert verdicts() == [False, False, False]
+    (world.home("members") / "auth.json").write_text("{}", encoding="utf-8")
+    assert verdicts() == [True, True, True]
 
 
 # The same question for the whole check: beside the left-core reading, Hermes' toolset resolver (credentials in .env

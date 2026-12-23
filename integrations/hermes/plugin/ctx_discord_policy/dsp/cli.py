@@ -328,7 +328,13 @@ def _uninstall(args: argparse.Namespace) -> int:
 
 
 def _release(args: argparse.Namespace) -> int:
-    return _run(lambda: manage.release(root=_root(), dry_run=args.dry_run), "")
+    left: list[str] = []
+
+    def release() -> apply_mod.Report:
+        report = manage.release(root=_root(), dry_run=args.dry_run)
+        left.extend(report.problems)
+        return report
+    return _run(release, "") or (1 if left else 0)       # a profile that was not given back is no success for a script
 
 
 def _export(args: argparse.Namespace) -> int:

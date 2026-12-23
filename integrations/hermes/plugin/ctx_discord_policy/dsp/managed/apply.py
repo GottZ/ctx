@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -49,14 +50,13 @@ from .. import __version__, hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
-from . import workspace
-from .desired import (PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, Desired, FileWish, Server, default_wish, is_own_route,
-                      member_wish, members_route_name, owner_wish, route_name, routes, scheme_parts)
+from . import prepare, workspace
+from .desired import (Desired, FileWish, Server, default_wish, is_own_route, members_route_name, owner_wish, route_name,
+                      routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
-                         defaults_to_turn_off, home_blocked, prepared_blocked, toolsets_off_form_problem,
-                         toolsets_to_disable)
+                         home_blocked)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -97,6 +97,8 @@ class Report:
     # the plugin did not write, or DISCORD_ALLOWED_ROLES): server -> those roles. From the file, not the ledger.
     allowlisted: dict[str, list[str]] = field(default_factory=dict)
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
+    # routes the run wanted and left out or as they were, since their profile could not be prepared: their names
+    unwritten_routes: list[str] = field(default_factory=list)
     # the plugin version installed beside the running code when it differs from the running one (:func:`version_note`)
     installed_version: Optional[str] = None
     restart_needed: bool = False
@@ -291,37 +293,6 @@ def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCh
     return problems
 
 
-def _member_wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
-    """The member profile's wish (``member_wish``) for its file as read (``doc``): its skills, and the toolsets
-    Hermes could give a member's Discord turn but the plugin's (``restricted.toolsets_to_disable``). Where Hermes
-    cannot say which those are, the entries the plugin wrote before stay (``entry``, the profile's ledger record), and
-    the check reports it. Raises ``ValueError`` for an ``agent.disabled_toolsets`` the plugin cannot add to."""
-    plain = hermes_api.to_plain(doc)
-    problem = toolsets_off_form_problem(plain)
-    if problem:
-        raise ValueError(problem)
-    off = toolsets_to_disable(home, plain)
-    if off is None:
-        off = frozenset(((entry.get("lists") or {}).get(TOOLSETS_OFF_KEY) or {}).get("added") or ())
-    return member_wish(profile, home, hermes_api.skill_names(home) or (), off, plugins_off(home, entry))
-
-
-def plugins_off(home: Path, entry: dict) -> frozenset[str]:
-    """The plugins the member profile's ``plugins.disabled`` gets (``member_wish``): those Hermes' default installer
-    put there that are no quiet platform plugin (``restricted.defaults_to_turn_off``), and those the plugin named there
-    before whose folder is still in the profile's plugins folder (a later Hermes catalog that no longer makes one a
-    default does not turn it on again here; turning a plugin off is never wrong in a member profile)."""
-    before = ((entry.get("lists") or {}).get(PLUGINS_OFF_KEY) or {}).get("added") or ()
-    kept = set()
-    for name in before:
-        try:
-            if isinstance(name, str) and (Path(home) / "plugins" / name).exists():
-                kept.add(name)
-        except (OSError, ValueError):
-            kept.add(name)           # cannot be looked at: stays turned off
-    return defaults_to_turn_off(home) | frozenset(kept)
-
-
 def configuration_lock(root: Optional[Path] = None):
     """The plugin's configuration lock (threads and processes): held by every run that writes Hermes'
     configuration or the ledger, and by the settings writer. Not reentrant."""
@@ -368,19 +339,56 @@ def write_default(root: Optional[Path], edit: Callable[[Any], list[Change]], *, 
                    "nothing written. Run the action again once the other writer is done"])
 
 
-def _signature(root: Path) -> Optional[str]:
-    """A hash of the default profile's ``config.yaml`` as it is now; None when it is missing or unreadable."""
+def _signature(home: Path) -> Optional[str]:
+    """A hash of ``config.yaml`` of ``home`` as it is now, ``"missing"`` without one; None when it cannot be read."""
     try:
-        return hashlib.sha256(hermes_api.config_path(root).read_bytes()).hexdigest()
+        return hashlib.sha256(hermes_api.read_small(hermes_api.config_path(home), limit=sys.maxsize)).hexdigest()
+    except FileNotFoundError:
+        return "missing"
     except OSError:
         return None
 
 
-def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
-          start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
-          check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False,
-          hand_over: tuple[str, ...] = (), open_admission: bool = False) -> Report:
-    """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
+def _as_it_was(home: Path, before: Optional[str]) -> bool:
+    """Whether ``config.yaml`` of ``home`` is the file it was (``before``: its :func:`_signature` before a write of
+    Hermes' that raised). Such an error does not mean that nothing was written: where a rename cannot be used (another
+    device, a file mounted by itself, a busy one) Hermes' writer copies the new content over the file in place, and what
+    follows the copy can still raise (``utils/files.py:_copy_fallback``, the same on 0.23.2, 1.0.6 to 1.0.8 and main:
+    the copy itself, which then leaves a part of it, and the removal of its temporary file). A file that cannot be read
+    is not known to be the one it was."""
+    return before is not None and _signature(home) == before
+
+
+def apply(desired: Desired, *, dry_run: bool = False, **options: Any) -> Report:
+    """:func:`_apply`, the run itself (its keywords are this function's); a refusal or a failed write that ends it after
+    a profile's file was written names that profile. The member profiles are written before anything is decided (#730),
+    so a refusal no longer means that nothing was written, whatever raises it (#738)."""
+    report = Report(dry_run=dry_run)
+    try:
+        return _apply(desired, report, dry_run=dry_run, **options)
+    except Refused as exc:
+        if report.written:
+            exc.problems[-1:] = [exc.problems[-1] + _written_note(report.written)]
+            exc.args = ("; ".join(exc.problems),)
+        raise
+    except (hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable, ledger_mod.LedgerError) as exc:
+        if report.written:
+            exc.args = (str(exc) + _written_note(report.written),)
+        raise
+
+
+def _written_note(profiles: list[str]) -> str:
+    """What the end of a run adds that wrote ``profiles`` and then was refused or failed."""
+    one = len(profiles) == 1
+    return (f" (written before that, and left so: the config.yaml of profile{'' if one else 's'} "
+            f"{', '.join(repr(p) for p in profiles)}; what the plugin sets there only narrows)")
+
+
+def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry_run: bool = False,
+           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
+           check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False,
+           hand_over: tuple[str, ...] = (), open_admission: bool = False) -> Report:
+    """Bring Hermes' configuration to ``desired``, telling in ``report`` what the run did. ``check`` overrides the member-profile check of a profile
     that is not prepared in this run (tests); a prepared profile is checked as it will be written. Every check
     takes the operator's ``member_profile_keys`` from ``desired.unlocked``.
     ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it).
@@ -391,7 +399,6 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     removals. ``open_admission``: the caller accepts that (``uninstall --yes``, which names it among its findings)."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
-    report = Report(dry_run=dry_run)
     installed = installed_version()
     if installed is not None and installed != __version__:
         # An update after this process loaded the plugin (the gateway, before its restart): the run goes ahead, so an
@@ -461,16 +468,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 continue
             try:
                 path_exists = hermes_api.config_path(home).is_file()
-                doc = hermes_api.read_config_raw(home)
-                entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
-                wish = _member_wish(profile, home, doc, entry) if is_member else owner_wishes[profile]
-                changes = reconcile(doc, entry, wish)
-                if is_member and changes:
-                    # the look the checks take of the home, on the file as it would be written: what the plugin adds must
-                    # not push it over a bound of that look, or the profile fails every check from then on
-                    beyond = prepared_blocked(home, doc)
-                    if beyond:
-                        raise ValueError("; ".join(beyond))
+                if is_member:
+                    ready = prepare.member(profile, home, ledger_mod.file_entry(work, profile))
+                    doc, entry, wish, changes = ready.doc, ready.entry, ready.wish, ready.changes
+                else:
+                    doc = hermes_api.read_config_raw(home)
+                    entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
+                    wish = owner_wishes[profile]
+                    changes = reconcile(doc, entry, wish)
             except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
                 # docpath.Conflict is a ValueError; anything else (a failure of Hermes' reader or resolver) is named
                 why = (f"config.yaml cannot be prepared: {hermes_api.shown(exc)}"
@@ -560,6 +565,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             planned.remove(item)
             home = hermes_api.profile_home(profile, root)
             replaced_now = False
+            before = _signature(home)
             try:
                 hermes_api.write_config_raw(home, doc)
                 replaced_now = True
@@ -572,8 +578,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 report.problems.append(f"profile {profile!r}: {why}; the servers that use it are not let in and no "
                                        "new route leads there")
                 checks[profile] = ProfileCheck(profile, (why,))
-                if not replaced_now:
-                    failed.append(profile)  # written but not read back as written: the ledger keeps its claim
+                if not replaced_now and _as_it_was(home, before):
+                    # nothing was written there: the ledger claims nothing, and the report counts no change (one written
+                    # but not read back as written, or left changed by a write that raised, keeps both)
+                    failed.append(profile)
+                    report.changes = [c for c in report.changes if c.profile != profile or c.key == "workspace"]
                 continue
             report.written.append(profile)
             try:
@@ -585,12 +594,12 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             # this run left it): the ledger claims nothing this run did not write there; a file replaced that does not
             # read back keeps the claim, as after a failed write of step 5
             for profile in failed:
-                before = (led.get("files") or {}).get(profile)
+                recorded = (led.get("files") or {}).get(profile)
                 for ledger in (work, early_work):
-                    if before is None:
+                    if recorded is None:
                         ledger["files"].pop(profile, None)
                     else:
-                        ledger["files"][profile] = copy.deepcopy(before)
+                        ledger["files"][profile] = copy.deepcopy(recorded)
             on_disk = ledger_mod.intent(led, early_work)
             ledger_mod.save(data_dir, on_disk)
 
@@ -705,6 +714,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     kept.append(dict(current_routes[entry["name"]]))
                 report.problems.append(f"route {entry['name']} into profile {entry['profile']!r} is not written: "
                                        "that profile could not be prepared")
+                report.unwritten_routes.append(entry["name"])
             default.routes = kept
         refusals = []
         for entry in default.routes or []:
@@ -730,7 +740,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         try:
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
         except docpath.Conflict as exc:
-            raise Refused([f"default profile: {exc}"]) from exc
+            raise Refused([f"default profile: {exc}; the default profile is not written"]) from exc
         opens = None if open_admission or open_before else _opening(default_doc, admission_env)
         if opens:
             raise Refused([_OPENS.format(why=opens) + "; the default profile is not written. Add a user allowlist "
@@ -782,12 +792,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         # 5. write in order (operator profiles, default; the member profiles were written in step 1b), read each back
         replaced: set[str] = set()
         writing = ""
+        before = None
         try:
             for profile, doc, wish, changes in planned:
                 home = hermes_api.profile_home(profile, root)
                 if not any(c.key != "workspace" for c in changes):
                     continue
-                writing = profile
+                writing, before = profile, _signature(home)
                 hermes_api.write_config_raw(home, doc)
                 replaced.add(profile)
                 problems = verify(hermes_api.read_config_raw(home), wish)
@@ -795,9 +806,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     raise Refused([f"{profile}: config.yaml does not read back as written: {'; '.join(problems)}"])
                 report.written.append(profile)
         except Exception as failure:
-            if "default" not in replaced:
-                # Admission lives in the default profile's file only, and that file is as it was (one atomic
-                # replace): so is which servers' members it lets in.
+            if "default" not in replaced and (writing != "default" or _as_it_was(root, before)):
+                # Admission lives in the default profile's file only, and that file is as it was: so is which servers'
+                # members it lets in. Where the failed write left it changed (:func:`_as_it_was`), the intent stands: the
+                # servers let in before and those this run was to let in, which the withdrawal's timer then watches.
                 intent["let_in"] = sorted(ledger_mod.let_in(led))
                 with contextlib.suppress(Exception):
                     ledger_mod.save(data_dir, intent)
@@ -1186,13 +1198,25 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
             if not hermes_api.profile_exists(profile, root):
                 work["files"].pop(profile, None)
                 continue
-            doc = hermes_api.read_config_raw(home)
+            recorded = copy.deepcopy(ledger_mod.file_entry(work, profile))
             entry = ledger_mod.file_entry(work, profile)
-            changes = reconcile(doc, entry, FileWish(profile))
+            writing, before = False, None
+            try:
+                doc = hermes_api.read_config_raw(home)
+                changes = reconcile(doc, entry, FileWish(profile))
+                if changes and not dry_run:
+                    writing, before = True, _signature(home)
+                    hermes_api.write_config_raw(home, doc)
+                    report.written.append(profile)
+            except (hermes_api.ConfigNotWritable, ValueError) as exc:      # docpath.Conflict is a ValueError
+                # one profile that cannot be read or written keeps its record, for the next release; the others go on
+                work["files"][profile] = recorded
+                left = "the file was changed all the same, in full or in part" \
+                    if writing and not _as_it_was(home, before) else "what the plugin wrote there stays"
+                report.problems.append(f"profile {profile!r}: {hermes_api.shown(exc)}; {left}, run release again once that "
+                                       "is fixed")
+                continue
             report.changes += changes
-            if changes and not dry_run:
-                hermes_api.write_config_raw(home, doc)
-                report.written.append(profile)
             # the working directory goes after the file that names it
             record = entry.get("workspace")
             if record:

@@ -92,7 +92,8 @@ def managing(root: Any) -> bool:
     """Whether the plugin manages Hermes' configuration: a configured server; routes or member roles the ledger
     says it wrote, or a server whose admission Hermes' configuration may still hold; or, read from the default
     profile's ``config.yaml`` itself (a lost ledger), routes of the plugin or a member role the store knows in
-    Discord's allowlist. A policy store or ledger that cannot be read counts as managing: closed, not open."""
+    Discord's allowlist. A policy store or ledger that cannot be read counts as managing: closed, not open; so does a
+    ``config.yaml`` that cannot be read, where the plugin was ever set up (it has a store or a ledger)."""
     try:
         if manage.configured_guilds(root):
             return True
@@ -105,10 +106,15 @@ def managing(root: Any) -> bool:
         from ..managed.docpath import read_list
         from ..managed.reconcile import own_routes
 
-        data = ledger.load(hermes_api.plugin_data_dir(root))
+        folder = hermes_api.plugin_data_dir(root)
+        data = ledger.load(folder)
         if data.get("routes") or ledger.let_in(data) or owned_roles(data):
             return True
-        document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False) or {}
+        document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False)
+        if document is None:
+            if not hermes_api.config_is_empty(root):
+                return any(_stat(folder / name) is not None for name in (manage.STORE_NAME, ledger.FILENAME))
+            document = {}
         if own_routes(document):
             return True
         known = manage.member_roles(root)
@@ -224,18 +230,18 @@ def check_inputs(name: str, root: Any) -> Any:
 def member_profile_ok(name: str, root: Any) -> bool:
     """A member profile (the policy names it, or the running gateway still routes members there until it
     restarts: ``manage.serves_members``) whose check passes now, with the operator's ``member_profile_keys``.
-    The result is reused while :func:`check_inputs` is unchanged, for at most :data:`CHECK_TTL` seconds: a change of
-    the profile is seen by the next message."""
-    now = time.monotonic()
+    The result is reused while :func:`check_inputs` is unchanged, for at most :data:`CHECK_TTL` seconds from when the check
+    was done: a change of the profile is seen by the next message, one made while the check ran too (the inputs are
+    signed before it), and a check that takes longer than that is reused all the same, not run anew for every message."""
     inputs = check_inputs(name, root)
     cached = _CHECKS.get(name)
-    if cached is not None and now - cached[0] < CHECK_TTL and cached[1] == inputs:
+    if cached is not None and time.monotonic() - cached[0] < CHECK_TTL and cached[1] == inputs:
         return cached[2]
     ok = manage.serves_members(name, root) and manage.check_member_profile(name, root).ok
     if not ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
                        name)
-    _CHECKS[name] = (now, inputs, ok)
+    _CHECKS[name] = (time.monotonic(), inputs, ok)
     return ok
 
 
@@ -524,12 +530,20 @@ def make_pre_gateway_dispatch(instance: Instance):
     return on_pre_gateway_dispatch
 
 
+def runs_as_member(instance: Instance, turn: Any) -> bool:
+    """Whether a turn is a member's to the hooks, and its answer goes through the filter: every turn of a member profile.
+    Where the policy cannot be read, so that nobody can say which profile is one, every turn but an operator's, which then
+    gets no tool at all: a turn Hermes let run past the time limit of ``pre_llm_call`` has no other check."""
+    member = instance.is_member_profile()
+    return not (turn.actor_id and _is_operator(instance.root, turn.actor_id)) if member is None else member
+
+
 def make_pre_llm_call(instance: Instance):
     def on_pre_llm_call(*, platform: str = "", user_message: Any = None, **_: Any) -> Optional[dict]:
         turn = identity.current(platform)
         if not turn.is_discord:
             return None
-        member = instance.is_member_profile()
+        member = runs_as_member(instance, turn)
         if member and turn.actor_id and not _is_operator(instance.root, turn.actor_id):
             refused = member_turn_refusal(instance, user_message, guild_id=turn.guild_id or None)
             if refused is not None:
@@ -578,7 +592,10 @@ def make_pre_tool_call(instance: Instance):
             turn = identity.current()
             if not turn.is_discord:
                 return None
-            if instance.is_member_profile():
+            member = instance.is_member_profile()
+            if member is None and runs_as_member(instance, turn):
+                return {"action": "block", "message": BLOCK_NOT_OPERATOR}       # nobody can say whether it is one
+            if member:
                 from .. import tools
 
                 return None if tools.allowed(str(tool_name or ""), args) else {"action": "block",
@@ -597,7 +614,7 @@ def make_transform_llm_output(instance: Instance):
     def on_transform_llm_output(*, response_text: str = "", platform: str = "", **_: Any) -> Optional[str]:
         try:
             turn = identity.current(platform)
-            if not turn.is_discord or not instance.is_member_profile():
+            if not turn.is_discord or not runs_as_member(instance, turn):
                 return None
             clean = answer.member_answer(str(response_text or ""), turn.actor_id)
             return clean if clean and clean != response_text else None

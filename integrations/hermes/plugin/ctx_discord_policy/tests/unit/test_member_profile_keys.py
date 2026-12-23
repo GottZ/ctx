@@ -372,8 +372,8 @@ def test_every_check_outside_the_allowlist_names_the_operators_entries():
                 doors.append((rel, fn, name.split(".")[-1]))
     assert not offenders, offenders
     assert sorted(set(doors)) == [("manage.py", "check_member_profile", "check"),
-                                  ("managed/apply.py", "apply", "check_profile"),
-                                  ("managed/apply.py", "apply", "check_with_config"),
+                                  ("managed/apply.py", "_apply", "check_profile"),
+                                  ("managed/apply.py", "_apply", "check_with_config"),
                                   ("managed/apply.py", "check_of", "check_profile")], doors
 
 

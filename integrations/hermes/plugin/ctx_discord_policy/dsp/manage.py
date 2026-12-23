@@ -201,15 +201,12 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
     write time against the gateway's start), and the former targets of such routes a run replaced or took out
     since the gateway started (``retired``). Hermes reads routes when the gateway starts, so a member profile
     changed in the store, in ``/policy`` or on the settings page keeps its members until the restart either way.
-    Empty when the ledger cannot be read."""
+    Raises ``LedgerError`` when the ledger cannot be read."""
     from .managed import ledger as ledger_mod
     from .managed.liveness import gateway_start, routed_profiles
 
     base = root or hermes_api.default_root()
-    try:
-        led = ledger_mod.load(hermes_api.plugin_data_dir(base))
-    except ledger_mod.LedgerError:
-        return frozenset()
+    led = ledger_mod.load(hermes_api.plugin_data_dir(base))
     if not led.get("routes") and not led.get("retired"):
         return frozenset()
     names = routed_profiles(led, gateway_start(base), follows_config=capabilities.probe().routes_follow_config)
@@ -220,8 +217,14 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
 def serves_members(name: str, root: Optional[Path] = None) -> bool:
     """Whether profile ``name`` is a member profile now: named by the policy store, or still routed to by the
     running gateway (:func:`routed_member_profiles`). The runtime hook and the profile's own copy of the plugin
-    ask this, so a choice made in the store reaches running members the same way from every place."""
-    return name in member_profiles(root) or name in routed_member_profiles(root)
+    ask this, so a choice made in the store reaches running members the same way from every place. Raises where neither
+    names it and one of them cannot be read (a store that is damaged reads as an empty one: ``PolicyStore.read``)."""
+    if name in member_profiles(root) or name in routed_member_profiles(root):
+        return True
+    snapshot = store(root).read()
+    if snapshot.state not in (OK, "missing"):
+        raise StoreError(f"the policy store is {snapshot.state}")
+    return False
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:

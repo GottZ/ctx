@@ -39,6 +39,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
 from .. import config, manage
+from ..managed.desired import route_name
 from ..store import ops
 from ..store.file import CORRUPT, DOWNGRADE, ConflictError, Snapshot, StoreError
 from ..store.schema import HARD_PROMPT_LIMIT, SchemaError, snowflake
@@ -1102,11 +1103,26 @@ async def _act_ok(ctx: Ctx) -> None:
     if report is None:
         return
     binding.drafts.drop(draft.token)
-    notice = ("✅ Hermes' configuration has the routes of this server and the operators' admin lists. Next step: "
-              "restart the gateway, then press **Finish activation**.")
+    missing = _unwritten_routes(report, ctx.guild_id)
+    if missing:
+        # A member profile that cannot be written does not end the run (the removals are written), and its routes are
+        # not written then: the server is pending without them, and Finish would not let anyone in.
+        notice = ("⚠️ The server is recorded as pending, but Hermes' configuration does not have its routes yet "
+                  f"({', '.join(missing)}). Next step: fix what is named below, then press **Apply configuration** on the "
+                  "status page; after that restart the gateway, then press **Finish activation**.")
+    else:
+        notice = ("✅ Hermes' configuration has the routes of this server and the operators' admin lists. Next step: "
+                  "restart the gateway, then press **Finish activation**.")
     if report.problems:
         notice += "\n⚠️ " + "; ".join(clean(p, 200, escape=False) for p in report.problems)
     await ctx.show_page("home", notice=notice)
+
+
+def _unwritten_routes(report: Any, guild_id: Any) -> list[str]:
+    """The routes server ``guild_id`` needs that the run of ``report`` wanted and did not write
+    (``apply.Report.unwritten_routes``): its own, and the catch-all route."""
+    own = route_name("server", str(guild_id), "")
+    return [name for name in report.unwritten_routes if name.startswith(own) or name == route_name("catch-all")]
 
 
 def _admission_notice(ctx: Ctx, report: Any) -> str:
@@ -1227,6 +1243,10 @@ async def _cfg_apply(ctx: Ctx) -> None:
         notice = f"✅ Hermes' configuration written ({written} entr{'ies' if written != 1 else 'y'})."
         if report.restart_needed:
             notice += " Some of them take effect after the next gateway restart."
+        if report.problems:
+            # what the run did not do: it goes on past a profile it could not write and a route it left out
+            notice = notice.replace("✅", "⚠️", 1) + "\n⚠️ Not done: " + "; ".join(
+                clean(p, 200, escape=False) for p in report.problems)
         if report.installed_version:
             notice += "\n⚠️ " + clean(report.notes[0], 300, escape=False)
         await ctx.show_page("status", notice=notice)
