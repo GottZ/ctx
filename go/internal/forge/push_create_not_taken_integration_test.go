@@ -173,3 +173,25 @@ func (f beforeComment) CreateComment(ctx context.Context, repo RepoRef, issue in
 	f.before()
 	return f.Forge.CreateComment(ctx, repo, issue, body)
 }
+
+// A write the forge redirects into another repository of its origin is not sent
+// there (issue #509): the issue was transferred, and goes behind the gate as one
+// GitHub answers for with 301.
+func TestAPushFollowsNoRedirectIntoAnotherRepository(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			e, m := notTakenEnv(t, "prr")
+			_, _, five, _ := readMapping(t, e.pool, e.proj.ID, entityKindIssue, 5)
+			seedLocalComment(t, e.pool, e.proj, five, "#5.cL1", "a new one")
+			e.gh.remove(t, 5, "/repos/o/elsewhere/issues/1")
+			e.gh.removeComment(77)
+			e.gh.setMovedStatus(code)
+			if st, err := e.i509RunOn(m); err == nil || st.Aborted || st.Pushed != 2 || st.PushFailed != 2 || e.gatedCount(t) != 2 {
+				t.Errorf("the run: %+v %v, %d gated, want the issue and its old comment gated and the others pushed", st, err, e.gatedCount(t))
+			}
+			if got := e.gh.elsewhereWrites(); len(got) != 0 {
+				t.Errorf("SENT TO ANOTHER REPOSITORY: %v", got)
+			}
+		})
+	}
+}

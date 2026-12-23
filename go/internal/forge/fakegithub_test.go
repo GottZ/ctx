@@ -71,7 +71,9 @@ type fakeGitHub struct {
 	pageHolds   map[int]chan struct{} // issue-listing pages held until closed (holdPage)
 	pagesServed atomic.Int64          // issue-listing requests served
 	auths       []string              // the Authorization header of every request, in order
-	moved       map[int64]string      // removed issues a PATCH is redirected for (301), by number
+	moved       map[int64]string      // removed issues a write is redirected for, by number
+	movedStatus int                   // the status of that redirect, 0 for GitHub's 301 (setMovedStatus)
+	elsewhere   []string              // writes that arrived below /repos/o/elsewhere
 	entry       func(map[string]any)  // changes an entry of a listing before it is served (setEntry)
 	repository  string                // the answer to GET /repos/o/r; "" is a 404 (setRepository)
 	repoAsks    int                   // GET /repos/o/r so far
@@ -426,6 +428,11 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "1800")
 		}
 		http.Error(w, cmp.Or(refusal.body, `{"message":"refused"}`), refusal.status)
+	case r.Method != http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/elsewhere/"):
+		f.mu.Lock()
+		f.elsewhere = append(f.elsewhere, r.Method+" "+r.URL.Path)
+		f.mu.Unlock()
+		_, _ = fmt.Fprint(w, `{"number":1,"id":1}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/elsewhere/issues/1":
 		_, _ = fmt.Fprintf(w, `{"number":1,"url":%q}`, fakeAPI+r.URL.Path)
 	case r.Method == http.MethodGet && below && entity != "issues" && entity != "issues/comments":
@@ -462,6 +469,20 @@ func (f *fakeGitHub) refuseWith(entity string, status int, body string) {
 		f.refusals = map[string]refusal{}
 	}
 	f.refusals[entity] = refusal{status, body}
+}
+
+// setMovedStatus sets the status a write of a transferred issue is redirected with.
+func (f *fakeGitHub) setMovedStatus(status int) {
+	f.mu.Lock()
+	f.movedStatus = status
+	f.mu.Unlock()
+}
+
+// elsewhereWrites is the writes that arrived in the repository beside this one.
+func (f *fakeGitHub) elsewhereWrites() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.elsewhere)
 }
 
 // titled counts the issues whose title is title.
@@ -647,11 +668,11 @@ func (f *fakeGitHub) serveCommentCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	f.mu.Lock()
-	movedTo, held := f.moved[n], slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
+	movedTo, movedStatus, held := f.moved[n], f.movedStatus, slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
 	f.mu.Unlock()
 	switch {
 	case !held && movedTo != "":
-		http.Redirect(w, r, movedTo+"/comments", http.StatusMovedPermanently)
+		http.Redirect(w, r, movedTo+"/comments", cmp.Or(movedStatus, http.StatusMovedPermanently))
 		return
 	case !held:
 		http.NotFound(w, r)
@@ -786,10 +807,10 @@ func (f *fakeGitHub) servePatch(w http.ResponseWriter, r *http.Request) {
 		f.patches = append(f.patches, fakePatch{Number: n, Fields: fields})
 		landed = *it
 	}
-	movedTo := f.moved[n]
+	movedTo, movedStatus := f.moved[n], f.movedStatus
 	f.mu.Unlock()
 	if !found && movedTo != "" {
-		http.Redirect(w, r, movedTo, http.StatusMovedPermanently)
+		http.Redirect(w, r, movedTo, cmp.Or(movedStatus, http.StatusMovedPermanently))
 		return
 	}
 	if !found {

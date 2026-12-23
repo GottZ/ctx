@@ -108,21 +108,104 @@ func TestForgeRedirectStaysOnOrigin(t *testing.T) {
 func TestForgeRedirectWithinOriginFollowed(t *testing.T) {
 	var api *forgeSink
 	api = newForgeSink(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/repos/") {
+		switch {
+		case r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{"id":1,"created_at":"2020-01-02T03:04:05Z"}`)
+		case strings.HasPrefix(r.URL.Path, "/repos/"):
 			http.Redirect(w, r, api.srv.URL+"/repositories/1/issues", http.StatusTemporaryRedirect)
-			return
+		default:
+			_, _ = io.WriteString(w, `{"number":9}`)
 		}
-		_, _ = io.WriteString(w, `{"number":9}`)
 	})
 	c := newTestClient(api.srv, "pat-459")
-	n, _, err := c.CreateIssue(context.Background(), RepoRef{Owner: "o", Repo: "r", APIBase: api.srv.URL},
-		IssueCreate{Title: "t", Body: forgeIssueMarker})
+	repo := RepoRef{Owner: "o", Repo: "r", APIBase: api.srv.URL}
+	if _, err := c.RepositoryID(context.Background(), repo); err != nil { // as every run asks
+		t.Fatal(err)
+	}
+	n, _, err := c.CreateIssue(context.Background(), repo, IssueCreate{Title: "t", Body: forgeIssueMarker})
 	if err != nil || n != 9 {
 		t.Fatalf("CreateIssue through a same-origin 307 = %d, %v; want 9", n, err)
 	}
 	log := api.log()
 	if !strings.Contains(log, "POST /repositories/1/issues authorization=\"Bearer pat-459\"") || strings.Count(log, forgeIssueMarker) != 2 {
 		t.Fatalf("the same-origin 307 was not re-sent with token and body: %s", log)
+	}
+}
+
+// TestForgeWriteStaysInItsRepository: a write follows a redirect only to the
+// same entity of the same repository (issue #509). A 307 or 308 keeps the body,
+// and one to another repository of the origin delivered the issue's text there
+// and counted as pushed.
+func TestForgeWriteStaysInItsRepository(t *testing.T) {
+	body := forgeIssueMarker
+	writes := map[string]struct {
+		path string
+		do   func(c *githubClient, repo RepoRef) error
+	}{
+		"issue update": {"issues/5", func(c *githubClient, repo RepoRef) error {
+			_, err := c.UpdateIssue(context.Background(), repo, 5, IssuePatch{Body: &body})
+			return err
+		}},
+		"comment update": {"issues/comments/77", func(c *githubClient, repo RepoRef) error {
+			_, err := c.UpdateComment(context.Background(), repo, 77, body)
+			return err
+		}},
+		"issue create": {"issues", func(c *githubClient, repo RepoRef) error {
+			_, _, err := c.CreateIssue(context.Background(), repo, IssueCreate{Title: "t", Body: body})
+			return err
+		}},
+		"comment create": {"issues/5/comments", func(c *githubClient, repo RepoRef) error {
+			_, _, err := c.CreateComment(context.Background(), repo, 5, body)
+			return err
+		}},
+	}
+	for name, write := range writes {
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			for to, follow := range map[string]bool{
+				"/api/v3/repositories/71/" + write.path:           true, // the repository, renamed
+				"/api/v3/repositories/72/" + write.path:           false,
+				"/api/v3/repos/o/elsewhere/" + write.path:         false,
+				"/api/v3/repositories/71/issues/6":                false,
+				"/repositories/71/" + write.path:                  false,
+				"/api/v3/repositories/71/../72/" + write.path:     false,
+				"/api/v3/repositories/71/" + write.path + "?to=72": false,
+			} {
+				t.Run(fmt.Sprintf("%s %d to %s", name, code, to), func(t *testing.T) {
+					var landed []string
+					api := newForgeSink(t, func(w http.ResponseWriter, r *http.Request) {
+						switch {
+						case r.Method == http.MethodGet:
+							_, _ = io.WriteString(w, `{"id":71,"created_at":"2020-01-02T03:04:05Z"}`)
+						case r.URL.Path == "/api/v3/repos/o/r/"+write.path:
+							w.Header().Set("Location", to)
+							w.WriteHeader(code)
+						default:
+							landed = append(landed, r.URL.RequestURI())
+							_, _ = io.WriteString(w, `{"number":9,"id":9}`)
+						}
+					})
+					c := newTestClient(api.srv, "pat")
+					repo := RepoRef{Owner: "o", Repo: "r", APIBase: api.srv.URL + "/api/v3"}
+					if _, err := c.RepositoryID(context.Background(), repo); err != nil {
+						t.Fatal(err)
+					}
+					err := write.do(c, repo)
+					if follow != (len(landed) == 1) || follow != (err == nil) {
+						t.Errorf("SENT TO %v: %v, want it followed: %v", landed, err, follow)
+					}
+					if !follow && !writeRefused(err) {
+						t.Errorf("%v is no refusal of a write", err)
+					}
+				})
+			}
+		}
+	}
+	// Without the repository's number no redirect is known to stay in it.
+	api := newForgeSink(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/repositories/71/issues", http.StatusTemporaryRedirect)
+	})
+	if _, _, err := newTestClient(api.srv, "pat").CreateIssue(context.Background(), RepoRef{Owner: "o", Repo: "r", APIBase: api.srv.URL}, IssueCreate{Body: body}); err == nil || api.hits() != 1 {
+		t.Errorf("a client that never asked for the repository: %v, %s", err, api.log())
 	}
 }
 
