@@ -262,6 +262,58 @@ func TestOverviewArmServesEveryTenantAcrossRestarts(t *testing.T) {
 	}
 }
 
+// TestOverviewArmBesideAnUnboundedPass: a default tenant that owns no scope runs
+// the pass over all of them, which leaves nothing on record once the journal is
+// purged. It must not come first for good.
+func TestOverviewArmBesideAnUnboundedPass(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	stampBlock(t, pool, "00000000-0000-4000-8000-000000000838", "private", "a block")
+	stampBlock(t, pool, "00000000-0000-4000-8000-000000000839", "work", "another")
+	turns := func() int {
+		return queryInt(t, pool, `SELECT COALESCE(max(turns), 0) FROM context_arm_runs WHERE arm = 'overview rebuild'`)
+	}
+	start := func() (stop func()) {
+		s := overviewScheduler(t, pool)
+		cfg := config.Defaults()
+		cfg.GraphOverview.Enabled, cfg.GraphOverview.RebuildInterval, cfg.GraphOverview.RunRetention = true, time.Hour, time.Minute
+		s.cfg = config.NewStore(cfg)
+		s.backgroundTenantsFn = func(context.Context) []backgroundTenant {
+			return []backgroundTenant{{scope: "_global"}, {scope: "private", owned: []string{"private"}}, {scope: "work", owned: []string{"work"}}}
+		}
+		return startArm(t, s.runOverviewRebuild)
+	}
+	stop := start()
+	if !within(armRuns, func() bool { return len(overviewRuns(t, pool)) == 3 }) {
+		t.Fatal("no boot build")
+	}
+	time.Sleep(armStands) // the turn of the boot build ends
+	stop()
+	served := map[string]int{}
+	for n := range 6 {
+		elapse(t, pool, 61*time.Minute)
+		stop := start()
+		if !within(armRuns, func() bool { return turns() == n+2 }) {
+			t.Fatalf("restart %d: no turn", n)
+		}
+		var last string
+		if !within(armRuns, func() bool {
+			return pool.QueryRow(context.Background(), `
+				SELECT array_to_string(scope_set, '+') FROM graph_overview_run
+				 WHERE outcome <> 'running' AND started_at > now() - interval '30 minutes'`).Scan(&last) == nil
+		}) {
+			t.Fatalf("restart %d: no run", n)
+		}
+		served[last]++
+		stop()
+	}
+	for _, tenant := range []string{"", "private", "work"} {
+		if served[tenant] != 2 {
+			t.Errorf("six turns served %v, want each of the three twice", served)
+			break
+		}
+	}
+}
+
 // TestOverviewArmSwitchedOffTakesOneTurn: a rebuild that is switched off opens no
 // journal row, which must not make the arm due over and over.
 func TestOverviewArmSwitchedOffTakesOneTurn(t *testing.T) {

@@ -1443,8 +1443,9 @@ func (s *Scheduler) runOverviewRebuild(ctx context.Context) {
 		// the SAME code path as the interval — tenant order, yield-on-demand
 		// and the run journal see no difference; only the wait is skipped. The
 		// interval counts from its run, so a kick resets the cadence instead of
-		// stacking an extra run.
-		s.yieldThenRebuildOverview(ctx, s.overviewTenantInLine(ctx, turns.round))
+		// stacking an extra run. next has waited for the queries; a second wait
+		// here would be one with the turn already taken.
+		s.rebuildOverviewOnce(ctx, s.overviewTenantInLine(ctx, turns.round))
 		turns.done(ctx)
 	}
 }
@@ -1484,7 +1485,12 @@ func (s *Scheduler) overviewTenants(ctx context.Context) []backgroundTenant {
 // attempt, one that never had one first. It is read, not counted in the process:
 // a round that began at the first tenant after every start never came to the
 // others where the starts are closer together than the round is long (issue
-// #838). round is the position to take when it cannot be read.
+// #838).
+//
+// round is the position in the list to take when that cannot be told: the read
+// failed, or the default tenant owns no scope and its pass is the unbounded one.
+// Such a pass has no attempt of its own on record once the journal is purged, and
+// a tenant without one would come first every time.
 func (s *Scheduler) overviewTenantInLine(ctx context.Context, round uint64) backgroundTenant {
 	tenants := s.overviewTenants(ctx)
 	if len(tenants) == 1 {
@@ -1492,6 +1498,9 @@ func (s *Scheduler) overviewTenantInLine(ctx context.Context, round uint64) back
 	}
 	partitions := make([][]string, len(tenants))
 	for i := range tenants {
+		if tenants[i].owned == nil {
+			return tenants[round%uint64(len(tenants))]
+		}
 		partitions[i] = tenants[i].owned
 	}
 	i, err := overview.LongestWaiting(ctx, s.pool, partitions)

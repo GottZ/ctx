@@ -3839,7 +3839,7 @@ Five background arms counted their interval from the start of ctxd: the overview
 
 The table has one row per arm: `last_run_at`, the end of the last run (its beginning while it is under way), and `turns`, how many there were.
 
-**Which tenant.** The overview still rebuilds one tenant per interval. It takes the one whose last attempt is longest ago, by the journal and `graph_overview_meta`; a tenant that never had one comes first. The labeling goes round the tenants by `turns`. Before, both rounds began at the first tenant after every start. The expensive strata of the recall check (`large`, `all`) take turns by their rows in the same way.
+**Which tenant.** The overview still rebuilds one tenant per interval. It takes the one whose last attempt is longest ago, by the journal and `graph_overview_meta`; a tenant that never had one comes first. When the default tenant owns no scope, its pass is the one over all of them, and the overview goes round the tenants by `turns`. So does the labeling, always. Before, both rounds began at the first tenant after every start. The expensive strata of the recall check (`large`, `all`) take turns by their rows in the same way.
 
 **Several instances.** They share the row. An arm that is due in all of them runs in the one that raises `turns` first; the others wait for the next interval. Before, each instance ran it on its own clock. The recall check still does: each instance measures, as it does at the off-peak hour.
 

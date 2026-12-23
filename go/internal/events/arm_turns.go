@@ -104,14 +104,15 @@ func (a *armTurns) next(ctx context.Context) bool {
 			a.begin(ctx)
 			return ctx.Err() == nil
 		}
-		seen := last.Turns
 		if err != nil {
-			seen = noTurn
+			a.runWithoutTurn()
+			return true
 		}
-		if a.take(ctx, seen) {
+		if a.take(ctx, last) {
 			return ctx.Err() == nil
 		}
-		// Another instance took the turn: its run counts now.
+		// Another instance took the turn, or its run has ended since: that run
+		// counts now.
 	}
 	return false
 }
@@ -155,37 +156,33 @@ func (a *armTurns) own() time.Time {
 	return a.ended
 }
 
-// noTurn is the count of an arm whose row says nothing: a run without a turn.
-const noTurn = -1
-
-// take takes the turn after the seen ones (noTurn: none) and reports whether the
-// arm is to run: not when another instance took it.
-func (a *armTurns) take(ctx context.Context, seen int64) bool {
-	a.turn = 0
-	if seen != noTurn {
-		taken, err := store.TakeArmTurn(ctx, a.s.pool, a.arm, seen)
-		switch {
-		case err != nil:
-			slog.Warn("scheduler: the turn of an arm cannot be written, it runs without", "arm", a.arm, "error", err)
-		case !taken:
-			return false
-		default:
-			a.turn = seen + 1
-		}
-	}
-	if a.turn > 0 {
-		a.round = uint64(seen)
-	} else {
-		a.round++
+// take takes the turn after the seen run and reports whether the arm is to run:
+// not when another instance moved the row.
+func (a *armTurns) take(ctx context.Context, seen store.ArmRun) bool {
+	taken, err := store.TakeArmTurn(ctx, a.s.pool, a.arm, seen)
+	switch {
+	case err != nil:
+		slog.Warn("scheduler: the turn of an arm cannot be written, it runs without", "arm", a.arm, "error", err)
+		a.runWithoutTurn()
+	case !taken:
+		return false
+	default:
+		a.turn, a.round = seen.Turns+1, uint64(seen.Turns)
 	}
 	return true
+}
+
+// runWithoutTurn is a run the row knows nothing of.
+func (a *armTurns) runWithoutTurn() {
+	a.turn = 0
+	a.round++
 }
 
 // begin takes a turn whether the arm is due or not.
 func (a *armTurns) begin(ctx context.Context) {
 	last, err := store.LastArmRun(ctx, a.s.pool, a.arm)
-	if err != nil || !a.take(ctx, last.Turns) {
-		a.take(ctx, noTurn)
+	if err != nil || !a.take(ctx, last) {
+		a.runWithoutTurn()
 	}
 }
 

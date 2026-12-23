@@ -58,7 +58,7 @@ func TestArmTurnsAJournalFromTheFuture(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), armStands)
 	defer cancel()
-	if taken, err := store.TakeArmTurn(ctx, pool, "probe", 0); err != nil || !taken {
+	if taken, err := store.TakeArmTurn(ctx, pool, "probe", store.ArmRun{}); err != nil || !taken {
 		t.Fatal(taken, err)
 	}
 	a := armTurns{
@@ -67,6 +67,29 @@ func TestArmTurnsAJournalFromTheFuture(t *testing.T) {
 	}
 	if a.next(ctx) {
 		t.Error("the arm runs beside the turn that was just taken")
+	}
+}
+
+// TestArmTurnsARunThatEndsWhileAnotherWaits: an instance that found the arm due
+// during a run longer than the interval does not start one when that run has
+// ended meanwhile: the interval counts from the end.
+func TestArmTurnsARunThatEndsWhileAnotherWaits(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	s := dfScheduler(pool, &config.Config{}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), armStands)
+	defer cancel()
+	long := armTurns{s: s, arm: "probe", began: time.Now(), interval: every(time.Hour)}
+	if !long.next(ctx) {
+		t.Fatal("the first run does not start")
+	}
+	elapse(t, pool, 2*time.Hour)
+	waits := 0
+	other := armTurns{s: s, arm: "probe", began: time.Now(), interval: every(time.Hour), yield: func(ctx context.Context) {
+		waits++
+		long.done(ctx)
+	}}
+	if other.next(ctx) || waits != 1 {
+		t.Errorf("after %d waits: a second run beside one that has just ended", waits)
 	}
 }
 
