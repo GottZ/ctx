@@ -2137,8 +2137,11 @@ func blockIdentityHolder(ctx context.Context, pool *pgxpool.Pool, id string, dat
 	).Scan(&holder, &category, &title, &scope); err != nil {
 		return ""
 	}
-	if !strings.Contains(refusedKey, "=("+scope+", "+category+", "+title+")") &&
-		!strings.Contains(refusedKey, "=("+category+", "+title+", "+scope+")") { // legacyBlockIdentityIndex
+	// With the columns of the index that refused (blockIdentityIndex or
+	// legacyBlockIdentityIndex): the values alone also match an identity that
+	// has them in other columns.
+	if !strings.Contains(refusedKey, "(scope, category, title)=("+scope+", "+category+", "+title+")") &&
+		!strings.Contains(refusedKey, "(category, title, scope)=("+category+", "+title+", "+scope+")") {
 		return ""
 	}
 	return holder
