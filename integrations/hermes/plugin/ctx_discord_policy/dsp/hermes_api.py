@@ -1546,7 +1546,8 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
 
 def _env_shape(home: Path) -> tuple[Path, Optional[str], int]:
     """``(file, finding, the longest value)`` of what ``home``'s ``.env`` and ``.op.env`` set, each ``${...}`` in a value filled
-    in from the lines before it as Hermes fills it in (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``):
+    in from the lines before it, or from the environment, as Hermes fills it in
+    (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``):
     :data:`ENV_NAMES`, or :data:`ENV_TEXT` where the values come to more than :data:`HOME_TEXT` characters together (each
     line may name the one before it twice: 30 short lines were a gigabyte). Counted, never written out. A value over
     several lines is one of its name; a file that cannot be read is another finding's (``restricted.env_check``)."""
@@ -1571,7 +1572,8 @@ def _env_shape(home: Path) -> tuple[Path, Optional[str], int]:
                 quote = quote if quote in ("'", '"', "`") and quote not in value.lstrip()[1:] else ""
             elif quote and quote in line:
                 quote = ""
-            grown = len(value) + sum(sizes.get(other.strip(), 0) for other in _ENV_NAMED.findall(value))
+            grown = len(value) + sum(sizes.get(other, len(os.environ.get(other, "")))
+                                     for other in map(str.strip, _ENV_NAMED.findall(value)))
             total += grown
             sizes[name] = max(before + grown, sizes.get(name, 0))
             if names > HOME_ENV_NAMES:

@@ -17,7 +17,7 @@ from contextlib import suppress
 
 import pytest
 from fakes import text_cost
-from fakes.costly_yaml import COSTLY, ORDINARY, REFUSED
+from fakes.costly_yaml import COSTLY, ENV, ORDINARY, REFUSED
 from fakes.yaml_forms import FORMS
 from unit.test_manage import world  # noqa: F401  (fixture)
 from unit.test_reader_parity import _place
@@ -186,17 +186,6 @@ def test_what_the_files_of_a_home_come_to_is_counted_together(tmp_path):
             (folder / f"p{number}.yaml").write_text(form, encoding="utf-8")
             found.append(hermes_api.home_unreadable(tmp_path / "members"))
         assert found[0] == found[1] == [] and found[-1][0][1] == getattr(hermes_api, what), (what, found)
-
-
-ENV = {
-    "names": (lambda n: "".join(f"K{i}=v\n" for i in range(n)), 1_000, 1_001, "ENV_NAMES"),
-    "each names the one before it twice": (lambda n: "A0=" + "x" * 50 + "\n" + "".join(
-        f"export A{i} = \"${{A{i - 1}}} ${{A{i - 1}:-y}}\"\n" for i in range(1, n)), 15, 30, "ENV_TEXT"),
-    "one name in itself": (lambda n: "A=" + "x" * 50 + "\n" + "A=${A}${A}\n" * n, 14, 30, "ENV_TEXT"),
-    "over several lines": (lambda n: "A=" + "x" * 1_000 + "\nB='\n" + "${A}\n" * n + "'\nC=" + "${B}" * n + "\n", 40, 100, "ENV_TEXT"),
-    "one long value many times": (lambda n: "A=" + "x" * 100_000 + "\n" + "".join(f"B{i}=${{A}}\n" for i in range(n)), 30, 60,
-                                  "ENV_TEXT"),
-}
 
 
 @pytest.mark.parametrize("name", [".env", ".op.env"])

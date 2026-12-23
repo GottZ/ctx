@@ -1,4 +1,5 @@
-"""YAML documents that cost their readers more than time in proportion to their length, and ordinary ones beside them.
+"""YAML documents that cost their readers more than time in proportion to their length, ordinary ones beside them, and ``.env``
+files alike.
 Used by the unit suite and, with Hermes' own readers, by the contract suite."""
 
 from __future__ import annotations
@@ -137,3 +138,14 @@ ORDINARY = {
 }
 # What Hermes' loader refuses: no cost, and no finding of the look (a template's braces are a mapping whose key is one).
 REFUSED = {"a mapping as a key": "note: {{ topic }}\n"}
+
+# form -> (an ``.env`` of so many lines, a number the look passes, one it does not, the finding)
+ENV = {
+    "names": (lambda n: "".join(f"K{i}=v\n" for i in range(n)), 1_000, 1_001, "ENV_NAMES"),
+    "each names the one before it twice": (lambda n: "A0=" + "x" * 50 + "\n" + "".join(
+        f"export A{i} = \"${{A{i - 1}}} ${{A{i - 1}:-y}}\"\n" for i in range(1, n)), 15, 30, "ENV_TEXT"),
+    "one name in itself": (lambda n: "A=" + "x" * 50 + "\n" + "A=${A}${A}\n" * n, 14, 30, "ENV_TEXT"),
+    "over several lines": (lambda n: "A=" + "x" * 1_000 + "\nB='\n" + "${A}\n" * n + "'\nC=" + "${B}" * n + "\n", 40, 100, "ENV_TEXT"),
+    "one long value many times": (lambda n: "A=" + "x" * 100_000 + "\n" + "".join(f"B{i}=${{A}}\n" for i in range(n)), 30, 60,
+                                  "ENV_TEXT"),
+}

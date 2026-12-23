@@ -15,7 +15,7 @@ from contextlib import suppress
 
 import pytest
 from fakes import text_cost
-from fakes.costly_yaml import COSTLY, ORDINARY, REFUSED
+from fakes.costly_yaml import COSTLY, ENV, ORDINARY, REFUSED
 from fakes.yaml_forms import FORMS
 
 from contract.test_without_plugin import _forget_plugin_modules
@@ -59,7 +59,7 @@ def _written(api, home):
 
 
 # (form, which reader, the shorter of the two lengths): one for each cause of time that holds every supported Hermes (many
-# tagged texts and an anchored list cost the writer of 1.0.6 and newer, not that of 0.23.2:
+# tagged texts cost the writer of 1.0.6 and newer, not that of 0.23.2; an anchored list that of 1.0.8 and newer:
 # :func:`test_red_an_anchored_list_costs_hermes_writer_the_square_of_its_length`)
 GAPS = [("tag lines", "loaded", 24_000), ("base 60", "loaded", 16_000), ("base 60 with the tag that is none", "loaded", 16_000),
         ("base 60 in a block with its tag", "loaded", 16_000), ("keys of one hash", "loaded", 32_000),
@@ -92,9 +92,9 @@ def test_red_a_costly_document_costs_hermes_more_than_its_length_and_the_look_na
 def test_red_an_anchored_list_costs_hermes_writer_the_square_of_its_length(api, hermes, tmp_path):
     """Hermes' writer copies each anchored block before it merges it, and ruamel's copy of a list copies the marks of all its
     entries once for each: 12 KB took 26 s, with the configuration lock held in an apply. Compared with the same
-    list without the anchor. Not on 0.23.2, whose writer copies nothing. Red on 4.2.8: the look passes it."""
+    list without the anchor. Not before 1.0.8, whose writer is the first to copy. Red on 4.2.8: the look passes it."""
     make, what = COSTLY["an anchored list"]
-    if hermes.ref != "v0.23.2":
+    if "deepcopy(current)" in (hermes.src / "utils" / "files.py").read_text(encoding="utf-8"):
         write, document = _written(api, tmp_path), make(2_400)
         write(document.replace("&n ", ""))         # imports and caches
         plain = min(text_cost._seconds(write, document.replace("&n ", "")) for _ in range(3))
@@ -130,6 +130,31 @@ def test_red_a_prefix_is_written_out_in_hermes_memory_at_each_tag(api):
         tracemalloc.stop()
     assert peaks[1] > 24 * peaks[0], peaks         # eight times the length
     assert api._yaml_shape("%TAG !p! " + "x" * 64_000 + "\n---\nnote: [a" + ", !p!x []" * 7_000 + "]\n") == api.TOO_MUCH_TEXT
+
+
+@pytest.mark.parametrize("form", sorted(ENV))
+def test_the_look_counts_an_env_value_no_shorter_than_hermes_makes_it(api, tmp_path, monkeypatch, form):
+    """What ``${...}`` in a ``.env`` comes to is counted, not built: against Hermes' own reader of the file, over the files the
+    look passes and a few people write. Hermes fills a value in from the lines before it, so each line can double it (the
+    gap: 21 short lines are 100 MB)."""
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    def filled_in():
+        return max((len(value) for value in resolve_home_dotenv(tmp_path, lookup_env={"PATH": "p" * 300}).values()), default=0)
+    monkeypatch.setenv("PATH", "p" * 300)
+    path = tmp_path / ".env"
+    make, passes, _fails, _what = ENV[form]
+    ordinary = ("HOST=example.org\nexport BASE=https://${HOST}/v1\nOPENAI_BASE_URL=\"${BASE}\"\nX='${BASE}'\nY=${NOPE:-none}\n"
+                "K='a\n${BASE}\nB=${BASE}'\nZ=${K}${K}\nA=1\nA=${A}${A}\nP=${PATH}${PATH}\n")
+    for text in (make(passes), ordinary):
+        path.write_text(text, encoding="utf-8")
+        _path, what, longest = api._env_shape(tmp_path)
+        assert what is None and longest >= filled_in() > 0, (text[:80], longest, filled_in())
+    if form == "each names the one before it twice":
+        path.write_text(make(12), encoding="utf-8")
+        before = filled_in()
+        path.write_text(make(15), encoding="utf-8")
+        assert filled_in() > 7 * before
 
 
 @pytest.mark.parametrize("form", sorted(FORMS))
@@ -191,8 +216,8 @@ def test_what_hermes_loader_refuses_costs_nothing_and_is_passed(api, form):
 @pytest.mark.parametrize("form", sorted(name for name, (_make, what) in COSTLY.items()
                                         if what not in ("TOO_MUCH_TEXT", "COMMENTS", "DIRECTIVES")))
 def test_both_parsers_of_hermes_loader_show_the_look_a_costly_scalar(api, form):
-    """The look reads the parsers' events: a tag in any spelling, a base-60 number in any style. (Comments and
-    directives are in none.)"""
+    """The look reads the parsers' events: a tag in any spelling, a base-60 number in any style, and where a block starts and
+    ends, for the comments in it. (Rows of comments, and directives, are in none.)"""
     make, what = COSTLY[form]
     for name, parse in api._yaml_parsers():
-        assert api._shape_of(parse(make(20_000))) == getattr(api, what), name
+        assert api._shape_of(parse(make(20_000)), text=make(20_000)) == getattr(api, what), name
