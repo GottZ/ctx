@@ -112,7 +112,7 @@ def managing(root: Any) -> bool:
             return True
         document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False)
         if document is None:
-            if _stat(hermes_api.config_path(root)) is not None:
+            if not hermes_api.config_is_empty(root):
                 return any(_stat(folder / name) is not None for name in (manage.STORE_NAME, ledger.FILENAME))
             document = {}
         if own_routes(document):
@@ -530,12 +530,20 @@ def make_pre_gateway_dispatch(instance: Instance):
     return on_pre_gateway_dispatch
 
 
+def runs_as_member(instance: Instance, turn: Any) -> bool:
+    """Whether a turn is held to a member's tools, and its answer goes through the filter: every turn of a member profile.
+    Where the policy cannot be read, so that nobody can say which profile is one, every turn but an operator's: a turn
+    Hermes let run past the time limit of ``pre_llm_call`` has no other check."""
+    member = instance.is_member_profile()
+    return not (turn.actor_id and _is_operator(instance.root, turn.actor_id)) if member is None else member
+
+
 def make_pre_llm_call(instance: Instance):
     def on_pre_llm_call(*, platform: str = "", user_message: Any = None, **_: Any) -> Optional[dict]:
         turn = identity.current(platform)
         if not turn.is_discord:
             return None
-        member = instance.is_member_profile()
+        member = runs_as_member(instance, turn)
         if member and turn.actor_id and not _is_operator(instance.root, turn.actor_id):
             refused = member_turn_refusal(instance, user_message, guild_id=turn.guild_id or None)
             if refused is not None:
@@ -584,7 +592,7 @@ def make_pre_tool_call(instance: Instance):
             turn = identity.current()
             if not turn.is_discord:
                 return None
-            if instance.is_member_profile():
+            if runs_as_member(instance, turn):
                 from .. import tools
 
                 return None if tools.allowed(str(tool_name or ""), args) else {"action": "block",
@@ -603,7 +611,7 @@ def make_transform_llm_output(instance: Instance):
     def on_transform_llm_output(*, response_text: str = "", platform: str = "", **_: Any) -> Optional[str]:
         try:
             turn = identity.current(platform)
-            if not turn.is_discord or not instance.is_member_profile():
+            if not turn.is_discord or not runs_as_member(instance, turn):
                 return None
             clean = answer.member_answer(str(response_text or ""), turn.actor_id)
             return clean if clean and clean != response_text else None

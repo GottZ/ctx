@@ -42,6 +42,7 @@ listed above (of ``_pending`` only the names its code refers to, :func:`_left_co
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import copy
 import errno
@@ -391,6 +392,18 @@ def read_config_plain(home: os.PathLike | str, *, distinct: bool = True) -> Opti
     the closed side: ``hooks.holds_stream``, which would let the profile's answers stream past the filter if it read
     nothing, and ``tools._named_for_discord``; the check refuses the profile whatever they answer."""
     return _read_plain(home, distinct)[0]
+
+
+def config_is_empty(home: os.PathLike | str) -> bool:
+    """Whether ``config.yaml`` of ``home`` is not there, or holds nothing but comments: it reads as no mapping
+    (:func:`read_yaml_cached` answers None), and nothing about it is unknown."""
+    try:
+        text = read_small(config_path(home), limit=_WHOLE_FILE).decode("utf-8-sig")
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    return all(not line.strip() or line.lstrip().startswith("#") for line in text.splitlines())
 
 
 MISSING_CONFIG = "missing"
@@ -897,13 +910,16 @@ HOME_NUMBER_KEYS = 1_000   # keys of one document that are numbers, aliases expa
 HOME_TAGGED = 64           # values of one document written with a tag (``!`` alone too), or ``.nan``, aliases expanded: Hermes'
                            # writer takes a text tagged ``!!str`` and a number that is none for changed, and goes through
                            # its whole list
-HOME_COPIED = HOME_VALUES  # values Hermes' writer copies for the anchored blocks (``&name``) of one document: what each holds,
-                           # so a value once for each anchored block around it, and a list in one as many times as it has
-                           # entries (12 KB of one anchored list: 26 s a write, with the configuration lock held)
-HOME_MERGES = 64           # merge keys (``<<``) of one document: the comment-preserving reader looks for each among all the
-                           # others that merge the same block
-HOME_OPEN_REFS = 64        # ``${`` of one text after its last ``}``: Hermes' reference pattern (``\${([^}]+)}``) tries each to
-                           # the end of the text
+HOME_COPIED = HOME_VALUES  # what Hermes' writer copies for the anchored blocks (``&name``) of one document: the values and
+                           # comment lines each holds, so one once for each anchored block around it, and of a list in one
+                           # its entries and comment lines once for each entry (12 KB of one anchored list: 26 s a write,
+                           # with the configuration lock held)
+HOME_MERGES = 64           # merge keys (``<<``) of one document, and the blocks a list under one names: the comment-preserving
+                           # reader looks for each among all the others that merge the same block
+HOME_REFS = 64             # ``${`` of one document's texts, aliases written out: Hermes' reference pattern (``\${([^}]+)}``)
+                           # tries one that nothing closes to the end of the text, warns in the log about each it cannot fill
+                           # in, each time it reads the file, and writes a value of the ``.env`` out for the others; a member
+                           # profile may carry one only as a provider's key, address or header
 HOME_FOLDED = 1_000        # lines of one document's folded texts (``>``): Hermes' writer marks each line's end in the text, and
                            # copies the whole text for each
 HOME_COMMENTS = 2_000      # comment lines in a row (Hermes' example configuration has 300): the comment-preserving reader joins
@@ -913,11 +929,14 @@ HOME_COMMENTS = 2_000      # comment lines in a row (Hermes' example configurati
 # loader warns about single values, each time with several lines and a piece of the file, in the log and kept in memory.
 HOME_DIRECTIVES = 64       # lines of one text that start with ``%`` (YAML's directives): the C parser compares each ``%TAG``
                            # with all before it (1 MB of them: 37 s a load); no file Hermes writes has one
-HOME_WARNED = 64           # values of one document the loader warns about: an anchor name used again (``&a``), and a number with
+HOME_WARNED = 64           # values of a home's documents together the loader warns about: an anchor name used again (``&a``), and a number with
                            # an exponent and no dot (``1e5``); 256 KB of either wrote 25 to 34 MB a load
 HOME_TEXT = HOME_YAML_BYTES    # characters of one document's texts and tags with its aliases and the prefixes of its ``%TAG``
                                # lines written out: each place one stands is expanded, searched and written as a text of its
-                               # own (256 KB of one long prefix and the lists tagged with it took the loader 3.5 GB)
+                               # own (256 KB of one long prefix and the lists tagged with it took the loader 3.5 GB). This
+                               # and HOME_VALUES hold for the documents of a home together: a turn reads many of them
+HOME_ENV_NAMES = 1_000     # names a home's ``.env`` and ``.op.env`` set, together: Hermes copies the names so far for each
+                           # (2 000 names: 3.8 s a check); its own example file has about 200, most of them comments
 # The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
 # the others there (references, scripts, assets) it does not open, so their size is no bound.
 SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
@@ -940,12 +959,14 @@ TAGGED = "too many tagged values"
 TAGGED_BLOCK = "a block tagged as one value"
 MERGES = "too many merge keys"
 COPIED = "anchored blocks that hold too much"
-OPEN_REFS = "too many open references"
+REFS = "too many references"
 FOLDED = "folded texts of too many lines"
 COMMENTS = "too many comment lines in a row"
 DIRECTIVES = "too many lines that start with %"
 WARNED = "too many values its loader warns about"
 TOO_MUCH_TEXT = "too much text"
+ENV_NAMES = "too many names"
+ENV_TEXT = "references that grow too far"
 # What a YAML document costs its readers more than its length by (:func:`_yaml_shape`): what it holds, and the remedy.
 COSTLY = {
     LONG_NUMBER: (f"a number of more than {HOME_NUMBER} characters (YAML also reads 1:20:30 as one)",
@@ -956,18 +977,22 @@ COSTLY = {
     TAGGED: (f"more than {HOME_TAGGED} values with a tag (!!str) or numbers .nan",
              "put the texts in quotes in place of the tag, and take the numbers out"),
     TAGGED_BLOCK: ("a block with the tag of one value (!!int, !!str)", "write the value itself"),
-    MERGES: (f"more than {HOME_MERGES} merge keys (<<)", "write the settings out where they belong"),
-    COPIED: (f"blocks with an anchor (&name) that come to more than {HOME_COPIED} values, a list in one counted once for "
-             "each of its entries (about 300 entries at most)", "write such lists and blocks without an anchor"),
-    OPEN_REFS: (f"a text with more than {HOME_OPEN_REFS} '${{' that no '}}' closes",
-                "close them, or write the text without them"),
+    MERGES: (f"more than {HOME_MERGES} merge keys (<<) or blocks merged by them", "write the settings out where they belong"),
+    COPIED: (f"blocks with an anchor (&name) that come to more than {HOME_COPIED} values and comment lines, a list in one "
+             "counted once for each of its entries (about 300 entries at most)",
+             "write such lists and blocks without an anchor"),
+    REFS: (f"more than {HOME_REFS} '${{' (references), its YAML aliases written out", "write the texts without them"),
     FOLDED: (f"folded texts ('>') of more than {HOME_FOLDED} lines", "write them as blocks of lines ('|')"),
     COMMENTS: (f"more than {HOME_COMMENTS} comment lines in a row", "take some of them out"),
     DIRECTIVES: (f"more than {HOME_DIRECTIVES} lines that start with '%' (YAML directives)", "take them out"),
-    WARNED: (f"more than {HOME_WARNED} anchors named like another (&name) or numbers with an exponent and no dot (1e5)",
+    WARNED: (f"more than {HOME_WARNED} anchors named like another (&name) or numbers with an exponent and no dot (1e5), with "
+             "the YAML files of the home before it",
              "give each anchor a name of its own, and write such numbers with a dot (1.0e5)"),
-    TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases and %TAG lines are written out",
-                    "write it without such aliases and lines"),
+    TOO_MUCH_TEXT: (f"more than {HOME_TEXT} characters of text once its YAML aliases and %TAG lines are written out, with "
+                    "the YAML files of the home before it", "write it without such aliases and lines"),
+    ENV_NAMES: (f"more than {HOME_ENV_NAMES} names, .env and .op.env together", "take out what the profile does not need"),
+    ENV_TEXT: (f"${{...}} references that come to more than {HOME_TEXT} characters once Hermes fills them in from the .env",
+               "write the values out where they are needed"),
 }
 
 
@@ -998,6 +1023,9 @@ class _Budget:
     def __init__(self, entries: Optional[int] = None) -> None:
         self.left = HOME_ENTRIES if entries is None else entries
         self.unlisted: list[Path] = []
+
+    def named(self) -> list[tuple[Path, str]]:
+        return [(folder, UNLISTED) for folder in self.unlisted]
 
     def take(self, top: Path) -> None:
         self.left -= 1
@@ -1039,14 +1067,6 @@ def left_core_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
         paths += sorted(folder / entry for entry, _is_dir in _listing(folder, budget, folder)
                         if entry.endswith(".json") and not entry.startswith("."))
     return paths
-
-
-def _named_in(budget: _Budget, skills: Optional[Path] = None) -> list[tuple[Path, str]]:
-    """``(folder, UNLISTED)`` of each folder ``budget``'s look could not list: Hermes opens files in it by their names, which
-    a process that may search a folder but not list it can do, so what is there cannot be looked at. Not of ``skills`` and
-    the folders below: Hermes knows a skill only by its walk, which passes over a folder it cannot list as the look does,
-    and a member's turn has no way to name one (every skill is disabled there, and so are the tools that take a name)."""
-    return [(folder, UNLISTED) for folder in budget.unlisted if skills not in (folder, *folder.parents)]
 
 
 # Files of a member profile's home the rest of the member-profile check has Hermes open, beside those of
@@ -1296,7 +1316,8 @@ _WRITER_GROWTH = 4
 def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
-    :data:`TOO_DEEP`, :data:`LOOP`), else of each folder it cannot list (:func:`_named_in`: :data:`UNLISTED`), and of each
+    :data:`TOO_DEEP`, :data:`LOOP`), else of each folder it cannot list (:data:`UNLISTED`: Hermes opens files in it by their
+    names, which a process that may search a folder but not list it can do, so what is there cannot be looked at), and of each
     file of :func:`home_paths` that is no regular file
     (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
     place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
@@ -1316,7 +1337,7 @@ def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple
     ours = config_path(home)
     if config is not None and len(config) > SMALL_FILE_LIMIT:
         return [(ours, TOO_LARGE)]
-    return _named_in(budget, home / "skills") + _unreadable([p for p in paths if config is None or p != ours], whole) \
+    return budget.named() + _unreadable([p for p in paths if config is None or p != ours], whole) \
         or _state_unreadable(home) or _beyond(paths, whole, ours, home / "plugins", home, config)
 
 
@@ -1378,7 +1399,7 @@ def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
 
     def whole(path: Path) -> bool:
         return path.name in SKILL_INDEX_FILES
-    return _unreadable(files, whole) or _beyond(files, whole, None, None)
+    return budget.named() + _unreadable(files, whole) or _beyond(files, whole, None, None)
 
 
 def _skill_roots(home: Path) -> Optional[list[Path]]:
@@ -1418,7 +1439,7 @@ def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
         paths = left_core_paths(home, budget)
     except HomeTooLarge as exc:
         return [(exc.path, exc.what)]
-    return _named_in(budget) + _unreadable(paths, lambda _path: True)
+    return budget.named() + _unreadable(paths, lambda _path: True)
 
 
 def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
@@ -1464,9 +1485,12 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
     frontmatter of each of :data:`SKILL_INDEX_FILES`, read as Hermes reads it
     (``agent/skill_utils.py:parse_frontmatter``); the YAML parsed together is bounded by :data:`HOME_YAML_BYTES`. Each
     document is read without blocking, made into the text Hermes' readers make of it (a file they read two ways is
-    :data:`TWO_WAYS`), and parsed by both parsers Hermes' loader loads with, events only (:func:`_yaml_shape`): nothing is built, so neither deep nesting nor an alias costs more than the text, and what
-    one parser reads where the other stops is counted as Hermes would load it. ``content``: read in the place of
-    ``config``'s. ``[]`` when none is."""
+    :data:`TWO_WAYS`), and parsed by both parsers Hermes' loader loads with, events only (:func:`_yaml_shape`): nothing is
+    built, so neither deep nesting nor an alias costs more than the text, and what
+    one parser reads where the other stops is counted as Hermes would load it. What they come to is counted together
+    (:class:`_Spent`): many files each within a bound cost a turn as one beyond it does. With ``home`` also what its ``.env``
+    and ``.op.env`` cost (:func:`_env_shape`), and the references of ``config`` with the longest value they can stand for.
+    ``content``: read in the place of ``config``'s. ``[]`` when none is."""
     total = 0
     for path in paths:
         if content is not None and path == config:
@@ -1482,7 +1506,11 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
                 total += info.st_size
                 if total > HOME_READ_BYTES:
                     return [(path, TOO_MUCH)]
-    parsed = 0
+    parsed, spent, longest = 0, _Spent(), 0
+    if home is not None:
+        path, what, longest = _env_shape(home)
+        if what is not None:
+            return [(path, what)]
     for path in paths:
         if path == config or (plugins is not None and path.name in MANIFESTS and plugins in path.parents) \
                 or (home is not None and _home_yaml_file(home, path)):
@@ -1508,10 +1536,53 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
         parsed += len(text)
         if parsed > HOME_YAML_BYTES:
             return [(path, TOO_MUCH)]
-        what = _yaml_shape(text)
+        what = _yaml_shape(text, spent)
+        if what is None and path == config and spent.refs * longest > HOME_TEXT:
+            what = ENV_TEXT
         if what is not None:
             return [(path, what)]
     return []
+
+
+def _env_shape(home: Path) -> tuple[Path, Optional[str], int]:
+    """``(file, finding, the longest value)`` of what ``home``'s ``.env`` and ``.op.env`` set, each ``${...}`` in a value filled
+    in from the lines before it as Hermes fills it in (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``):
+    :data:`ENV_NAMES`, or :data:`ENV_TEXT` where the values come to more than :data:`HOME_TEXT` characters together (each
+    line may name the one before it twice: 30 short lines were a gigabyte). Counted, never written out. A value over
+    several lines is one of its name; a file that cannot be read is another finding's (``restricted.env_check``)."""
+    sizes: dict[str, int] = {}
+    names = total = 0
+    path = home / ".env"
+    for path in (home / ".env", home / ".op.env"):
+        try:
+            text = read_small(path).decode("utf-8-sig", errors="replace")
+        except (OSError, ValueError):
+            continue
+        name = quote = ""
+        for line in text.splitlines():
+            if not quote and line.lstrip().startswith("#"):
+                continue
+            found = None if quote else _ENV_LINE.match(line)
+            value, before = line, sizes.get(name, 0)
+            if found is not None:
+                name, value, before = found[1].strip("'\""), found[2], 0
+                names += 1
+                quote = value.lstrip()[:1]
+                quote = quote if quote in ("'", '"', "`") and quote not in value.lstrip()[1:] else ""
+            elif quote and quote in line:
+                quote = ""
+            grown = len(value) + sum(sizes.get(other.strip(), 0) for other in _ENV_NAMED.findall(value))
+            total += grown
+            sizes[name] = max(before + grown, sizes.get(name, 0))
+            if names > HOME_ENV_NAMES:
+                return path, ENV_NAMES, 0
+            if total > HOME_TEXT:
+                return path, ENV_TEXT, 0
+    return path, None, max(sizes.values(), default=0)
+
+
+_ENV_LINE = re.compile(r"\s*(?:export\s+)?([^\s=#]+)\s*=(.*)")
+_ENV_NAMED = re.compile(r"\$\{([^}:]*)")
 
 
 def _yaml_parsers() -> list[tuple[str, Any]]:
@@ -1545,7 +1616,22 @@ def _yaml_parsers() -> list[tuple[str, Any]]:
         + [("pure", lambda text: parse(text, True))]
 
 
-def _yaml_shape(text: str) -> Optional[str]:
+class _Spent:
+    """What the YAML documents of one home come to together (:func:`_beyond`): ``values`` and characters of ``text`` with the
+    aliases written out, what the loader has ``warned`` about, and the most ``refs`` of one document."""
+    __slots__ = ("values", "text", "warned", "refs")
+
+    def __init__(self) -> None:
+        self.values = self.text = self.warned = self.refs = 0
+
+    def most_of(self, others: Iterable["_Spent"]) -> "_Spent":
+        """This, holding the most of each that any of ``others`` came to."""
+        for name in self.__slots__:
+            setattr(self, name, max(getattr(other, name) for other in others))
+        return self
+
+
+def _yaml_shape(text: str, spent: Optional[_Spent] = None) -> Optional[str]:
     """:data:`TOO_NESTED` when a collection of the YAML ``text`` is nested deeper than :data:`HOME_YAML_DEPTH`,
     :data:`TOO_MANY_VALUES` when a document holds more than :data:`HOME_VALUES` values once what its aliases repeat is
     counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
@@ -1557,25 +1643,28 @@ def _yaml_shape(text: str) -> Optional[str]:
     in one pass: the size of an anchored node is known when it ends. A parser that stops at an error has its events up
     to there counted: Hermes' C loader builds the nesting it reads before the error ends its load. Comments are in no
     event, and directives are read before the first: the lines of both are counted in ``text``, before a parser gets it
-    (:func:`_comment_lines`, :func:`_directive_lines`)."""
+    (:func:`_comment_lines`, :func:`_directive_lines`). ``spent``: what the documents before it came to, which is added to."""
+    spent = spent if spent is not None else _Spent()
     if text.count("#") > HOME_COMMENTS and _comment_lines(text) > HOME_COMMENTS:
         return COMMENTS
     if text.count("%") > HOME_DIRECTIVES and _directive_lines(text) > HOME_DIRECTIVES:
         return DIRECTIVES
-    read = False
+    read: list[_Spent] = []
     for name, parse in _yaml_parsers():
         # The pure reader refuses a whole text with one character YAML calls not printable before its first event (the
         # second review of 4.2.4): such characters are read as spaces for it, which changes no collection; the C parser
         # reads the text as Hermes hands it over.
         source = text if name == "C" else _NOT_PRINTABLE.sub(" ", text)
+        mine = _Spent().most_of([spent])
         try:
-            what = _shape_of(parse(source))
+            what = _shape_of(parse(source), mine, text)
         except Exception:
             continue
-        read = True
+        read.append(mine)
         if what is not None:
             return what
     if read:
+        spent.most_of(read)
         return None
     # No parser read the whole text: closed by the count of what can open a collection, which bounds the nesting (a
     # text neither parser reads holds no real profile's settings).
@@ -1603,22 +1692,44 @@ def _directive_lines(text: str) -> int:
     return sum(line.startswith("%") for line in text.splitlines())
 
 
-def _shape_of(events: Iterable[Any]) -> Optional[str]:
-    """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
-    within the bounds)."""
+def _with_places(events: Iterable[Any]) -> Iterator[tuple[Any, int, int]]:
+    """``(event, where the one before it ends, where the next one starts)``, as places in the text; raises where ``events``
+    does, once the event before that is given."""
+    def place(event: Any, mark: str) -> int:
+        return getattr(getattr(event, mark, None), "index", None) or 0
+    events = iter(events)
+    event, before = next(events, None), 0
+    while event is not None:
+        try:
+            after = next(events, None)
+        except Exception:
+            yield event, before, place(event, "end_mark")
+            raise
+        yield event, before, place(event, "end_mark") if after is None else place(after, "start_mark")
+        event, before = after, place(event, "end_mark")
+
+
+_COMMENT = re.compile("#[^\n\r\x85\u2028\u2029]*")          # to the end of its line
+
+
+def _shape_of(events: Iterable[Any], spent: Optional[_Spent] = None, text: str = "") -> Optional[str]:
+    """:func:`_yaml_shape` of one parser's ``events``, added to ``spent``; raises where the parser does (what it counted until
+    then was within the bounds). ``text``: the document, for the comments, which are in no event: one with a ``#`` in a text
+    counts as one."""
+    spent = spent if spent is not None else _Spent()
     anchors: dict[Any, _Node] = {}
     stack: list[_Node] = []
     document = _Node(None, "document")              # what holds the document's own node
     folded = 0                                      # lines of the document's folded texts; an alias is written as one
     names: set[Any] = set()                         # the document's anchor names
-    warned = 0                                      # what the loader warns about: once where it stands, not for an alias of it
-    for event in events:
+    comments: Optional[list[int]] = None            # where each comment starts, looked for once a block has an anchor
+    for event, before, after in _with_places(events):
         kind = type(event).__name__
         above = stack[-1] if stack else document
         tag, anchor = _tag(event), getattr(event, "anchor", None)
         if anchor is not None and kind != "AliasEvent":
-            warned += anchor in names
-            if warned > HOME_WARNED:
+            spent.warned += anchor in names         # once where it stands, not for an alias of it
+            if spent.warned > HOME_WARNED:
                 return WARNED
             names.add(anchor)
         if kind in ("MappingStartEvent", "SequenceStartEvent"):
@@ -1628,21 +1739,22 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
                 return TAGGED_BLOCK           # a loader takes the value of its key ``=`` (YAML 1.1) for the block
             if kind == "SequenceStartEvent" and above.key_next():
                 return LIST_AS_KEY            # a tuple to Python, whose hash is made of its items'
-            stack.append(_Node(anchor, "mapping" if kind == "MappingStartEvent" else "list", text=len(tag or "")))
+            stack.append(_Node(anchor, "mapping" if kind == "MappingStartEvent" else "list", text=len(tag or ""),
+                               start=before, copies=above.copies or anchor is not None))
             continue
         if kind in ("MappingEndEvent", "SequenceEndEvent"):
             node = stack.pop()
             node.values += 1
-            if node.kind == "list":
-                node.squares += node.nodes ** 2
-            if node.anchor is not None:
-                node.copied += node.values + node.squares
+            if node.copies:                   # it is in an anchored block, or is one
+                if comments is None:
+                    comments = [found.start() for found in _COMMENT.finditer(text)]
+                held = bisect.bisect_left(comments, after) - bisect.bisect_left(comments, node.start)
+                node.squares += node.nodes * (node.nodes + held) if node.kind == "list" else 0
+                node.copied += node.values + node.squares + held if node.anchor is not None else 0
             above = stack[-1] if stack else document
         elif kind == "ScalarEvent":
             value = event.value
             plain = tag is None and bool(event.implicit[0])           # what it is, its form says
-            if "$" in value and value.count("${", value.rfind("}") + 1) > HOME_OPEN_REFS:
-                return OPEN_REFS
             if len(value) > HOME_NUMBER and (tag in _NUMBER_TAGS or plain and _NUMBER.fullmatch(value)):
                 return LONG_NUMBER
             if event.style == ">":
@@ -1650,12 +1762,12 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
                 if folded > HOME_FOLDED:
                     return FOLDED
             if plain and _NO_DOT.fullmatch(value):
-                warned += 1
-                if warned > HOME_WARNED:
+                spent.warned += 1
+                if spent.warned > HOME_WARNED:
                     return WARNED
             what = "merge" if value == "<<" or tag == _MERGE_TAG else \
                 "number" if plain and _NUMBER.fullmatch(value) else "value"         # one with a tag counts among those
-            node = _Node(anchor, what, values=1, text=len(value) + len(tag or ""),
+            node = _Node(anchor, what, values=1, text=len(value) + len(tag or ""), refs=value.count("${"),
                          tagged=getattr(event, "tag", None) is not None or plain and value in _NOT_A_NUMBER)
         elif kind == "AliasEvent":
             if any(open_.anchor is not None and open_.anchor == anchor for open_ in stack):
@@ -1667,20 +1779,26 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
             if kind == "DocumentEndEvent":
                 if document.copied > HOME_COPIED:       # asked last: blocks that expand too far are named as that
                     return COPIED
-                document, folded, names, warned = _Node(None, "document"), 0, set(), 0
+                spent.values += document.values
+                spent.text += document.text
+                spent.refs = max(spent.refs, document.refs)
+                document, folded, names = _Node(None, "document"), 0, set()
             continue
         if kind != "AliasEvent" and node.anchor is not None:
             anchors[node.anchor] = node
-        key = above.key_next()
+        key, merged = above.key_next(), above.merging
+        above.merging = key and node.kind == "merge"
         above.nodes += 1
         above.values += node.values
         above.text += node.text
+        above.refs += node.refs
         above.tagged += node.tagged
         above.odd_keys += node.odd_keys + (key and node.kind == "number")
-        above.merges += node.merges + (key and node.kind == "merge")
+        above.merges += node.merges + above.merging + (node.nodes if merged and node.kind == "list" else 0)
         above.squares += node.squares
         above.copied += node.copied if kind != "AliasEvent" else 0          # the writer copies the block, not each alias
-        for count, bound, what in ((above.values, HOME_VALUES, TOO_MANY_VALUES), (above.text, HOME_TEXT, TOO_MUCH_TEXT),
+        for count, bound, what in ((spent.values + above.values, HOME_VALUES, TOO_MANY_VALUES),
+                                   (spent.text + above.text, HOME_TEXT, TOO_MUCH_TEXT), (above.refs, HOME_REFS, REFS),
                                    (above.tagged, HOME_TAGGED, TAGGED), (above.odd_keys, HOME_NUMBER_KEYS, NUMBER_KEYS),
                                    (above.merges, HOME_MERGES, MERGES)):
             if count > bound:
@@ -1691,15 +1809,19 @@ def _shape_of(events: Iterable[Any]) -> Optional[str]:
 class _Node:
     """A node of a YAML document while its events are counted (:func:`_shape_of`): what it is (``kind``: a ``mapping``, a
     ``list``, a plain ``number``, a ``merge`` key's ``<<``, any other ``value``), what it holds, aliases expanded
-    (``values``, characters of ``text``, its tags' among them, ``tagged`` values, keys that are numbers, ``odd_keys``,
-    ``merges``, the ``squares`` of its lists' lengths, and what Hermes' writer has ``copied`` for the anchored blocks in it:
-    :data:`HOME_COPIED`), and how many ``nodes`` stand directly in it so far."""
-    __slots__ = ("anchor", "kind", "values", "text", "tagged", "nodes", "odd_keys", "merges", "squares", "copied")
+    (``values``, characters of ``text``, its tags' among them, ``refs``, ``tagged`` values, keys that are numbers,
+    ``odd_keys``, and ``merges``), and how many ``nodes`` stand directly in it so far, the last a merge key (``merging``).
+    Of a block that Hermes' writer ``copies``, since it or one around it has an anchor: where it starts, what its lists cost
+    (``squares``) and what is ``copied`` for the anchored blocks in it (:data:`HOME_COPIED`)."""
+    __slots__ = ("anchor", "kind", "values", "text", "refs", "tagged", "nodes", "odd_keys", "merges", "merging", "start",
+                 "copies", "squares", "copied")
 
-    def __init__(self, anchor: Any, kind: str, *, values: int = 0, text: int = 0, tagged: int = 0) -> None:
-        self.anchor, self.kind = anchor, kind
-        self.values, self.text, self.tagged = values, text, int(tagged)
+    def __init__(self, anchor: Any, kind: str, *, values: int = 0, text: int = 0, refs: int = 0, tagged: int = 0,
+                 start: int = 0, copies: bool = False) -> None:
+        self.anchor, self.kind, self.start, self.copies = anchor, kind, start, copies
+        self.values, self.text, self.refs, self.tagged = values, text, refs, int(tagged)
         self.nodes = self.odd_keys = self.merges = self.squares = self.copied = 0
+        self.merging = False
 
     def key_next(self) -> bool:
         """Whether the next node in it is a key (keys and values take turns)."""

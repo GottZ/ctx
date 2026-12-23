@@ -62,9 +62,15 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "numbers that are none, by a tag": (_items("!!float 'nan'"), "TAGGED"),
     "merge keys": (lambda n: "block: &a {x: 1}\nnote: [a" + ", {<<: *a}" * (n // 11) + "]\n", "MERGES"),
     "merge keys by an alias": (lambda n: "block: &a {x: 1}\nkey: &m <<\nnote: [a" + ", {*m : *a}" * (n // 11) + "]\n", "MERGES"),
-    "open references": (lambda n: "note: '" + "${" * (n // 2) + "'\n", "OPEN_REFS"),
-    "open references with names": (lambda n: "note: 'x ${A} " + "${A " * (n // 4) + "'\n", "OPEN_REFS"),
-    "open references as a key": (lambda n: "note:\n  ? '" + "${" * (n // 2) + "'\n  : a\n", "OPEN_REFS"),
+    "many blocks merged by one key": (lambda n: "block: &a {x: 1}\nnote:\n  <<: [*a" + ", *a" * (n // 4) + "]\n", "MERGES"),
+    "many blocks merged by an alias": (lambda n: "block: &a {x: 1}\nlist: &l [*a" + ", *a" * (n // 4) + "]\nnote:\n  <<: *l\n",
+                                       "MERGES"),
+    "open references": (lambda n: "note: '" + "${" * (n // 2) + "'\n", "REFS"),
+    "open references with names": (lambda n: "note: 'x ${A} " + "${A " * (n // 4) + "'\n", "REFS"),
+    "open references as a key": (lambda n: "note:\n  ? '" + "${" * (n // 2) + "'\n  : a\n", "REFS"),
+    "references": (lambda n: "note: '" + "${A}" * (n // 4) + "'\n", "REFS"),
+    "references an alias repeats": (lambda n: "text: &t '" + "${env:A}" * 40 + "'\nnote: [" + ", ".join(["*t"] * (n // 4)) + "]\n",
+                                    "REFS"),
     "folded lines": (lambda n: "note: >\n \U0001f600\n" + " a\n" * (n // 3), "FOLDED"),
     "folded texts": (lambda n: "note:\n" + "  - >\n    a\n    b\n    c\n    d\n" * (n // 30), "FOLDED"),
     "comment lines": (lambda n: "note:\n  a: 1\n" + "  # x\n" * (n // 6) + "  b: 1\n", "COMMENTS"),
@@ -80,6 +86,11 @@ COSTLY: dict[str, tuple[Callable[[int], str], str]] = {
     "numbers with an exponent and no dot": (_items("1e5"), "WARNED"),
     "texts with the tag that is none": (lambda n: "note:\n" + "  - !\n" * (n // 6), "TAGGED"),
     "an anchored list": (lambda n: "note: &n [a" + ", a" * (n // 3) + "]\n", "COPIED"),
+    "comments in an anchored list": (lambda n: "note: &n\n" + "  # x\n" * 1_900 + "  - a\n" * max(n // 6, 60), "COPIED"),
+    "comments in anchored blocks in each other": (lambda n: "note: " + "".join(
+        f"&n{i} {{k: " for i in range(90)) + "[a" + "\n # x" * 1_900 + "\n ]" + "}" * 90 + "\nmore: " + "x" * n + "\n", "COPIED"),
+    "comments after an anchored list": (lambda n: "note: &n [" + ", ".join(["a"] * 200) + "]   # x\n" + "# x\n" * 1_900 + "more: "
+                                        + "x" * n + "\n", "COPIED"),
     "a list in an anchored block": (lambda n: "note: &n\n  list:\n" + "    - a\n" * (n // 8), "COPIED"),
     "anchored blocks in each other": (lambda n: "note: " + "".join(f"&n{i} [" for i in range(90)) + "{" + ", ".join(
         f"k{i}: a" for i in range(max(n // 10, 700))) + "}" + "]" * 90 + "\n", "COPIED"),
@@ -106,13 +117,15 @@ ORDINARY = {
     "a digest": "note: 0" + "a1b2c3d4e5f60718" * 8 + "\nmore: sk-" + "0123456789abcdef" * 8 + "\n",
     "lines": "note: " + "_" * 80 + "\nmore: " + "-" * 80 + "\nlast: " + "." * 80 + "\n",
     "an address": "note: 2001:0db8:0000:0000:0000:ff00:0042:8329/64:2001:0db8:0000:0000:0000:ff00:0042:8330/64\n",
-    "references": "note: '" + "${A} " * 5_000 + "'\nmore: '" + "${" * 64 + "'\nlast: '" + "$ { $x $$ " * 1_000 + "'\n",
+    "references": "note: '" + "${A} " * 30 + "'\nmore: ['" + "${" * 34 + "', '" + "$ { $x $$ " * 1_000 + "']\n",
     "a text an alias repeats a few times": "text: &t '" + "x" * 20_000 + "'\nnote: [" + ", ".join(["*t"] * 50) + "]\n",
     "directives": "%YAML 1.1\n" + "".join(f"%TAG !{i}! tag:yaml.org,2002:\n" for i in range(63)) + "---\nnote: !7!str a\n",
     "lines of percent signs": "note: |\n" + "  %a\n" * 3_000 + "more: '100 %'\n",
     "a few anchor names again": "note: [&a 1" + ", &a 2" * 40 + ", 1e5, -1E-3" * 12 + ", *a]\nmore: [" + ", ".join(["1.0e5"] * 900) + "]\n",
     "anchored blocks": "a: &a [" + ", ".join(["x"] * 300) + "]\n" + "".join(
         f"b{i}: &b{i} {{x: 1, y: [1, 2]}}\n" for i in range(300)) + "c: [*a, *a, *b1]\nd: *a\nl: [" + ", ".join(["x"] * 3_000) + "]\n",
+    "a commented file with an anchored list": "".join(f"# about k{i}\n# more about it\nk{i}: {i}\n" for i in range(900)) + "list: &l"
+        + "".join(f"\n  # x{i}\n  - x{i}   # y" for i in range(150)) + "\nsame: *l\nmerged: {<<: [{a: 1}, {b: 2}]}\n",
     "aliases of blocks": "a: &a {x: 1, y: [1, 2]}\nb: *a\nc: {<<: *a, z: 3}\nd: {? k : v}\n",
     "documents that are each within the bounds": "".join(
         "---\nnote: [a" + ", !!str a" * 40 + "]\nmore:\n" + "".join(f"  {PRIME * i}: a\n" for i in range(1, 700))

@@ -279,24 +279,36 @@ def test_a_failing_tool_check_blocks(world, monkeypatch):
     assert hooks.make_pre_tool_call(instance(world))(tool_name="terminal", args={})["action"] == "block"
 
 
-def test_where_the_policy_cannot_be_read_a_profile_counts_as_one_for_members(world, monkeypatch):
-    """The tools and the answer of a turn stay checked: a turn Hermes let run past the time limit of ``pre_llm_call`` has no
-    other check. Red before: the answer went out as the model wrote it, and a turn without a sender got every tool. Not in
-    the default profile, where no member's turn runs."""
+@pytest.mark.parametrize("how", ["damaged", "empty", "a newer schema", "a folder", "a ledger that does not parse"])
+def test_where_the_policy_cannot_be_read_every_turn_but_an_operators_is_held_to_a_members_rules(world, how):
+    """A turn Hermes let run past the time limit of ``pre_llm_call`` has no other check. Red before: a damaged store reads as
+    an empty one, so no profile was a member profile, the answer went out as the model wrote it, and a turn without a
+    sender got every tool. Not in the default profile, where no member's turn runs."""
     configure(world)
-
-    def refuse(name, root):
-        raise PermissionError(13, "Permission denied")
-    monkeypatch.setattr(manage, "serves_members", refuse)
-    members = instance(world, "members")
-    assert members.is_member_profile() and not instance(world).is_member_profile()
-    for actor in (MEMBER, ""):
-        turn(world, actor)
-        assert hooks.make_pre_tool_call(members)(tool_name="terminal", args={})["action"] == "block"
-        out = hooks.make_transform_llm_output(members)(response_text="MEDIA:/srv/x.txt for @everyone", platform="discord")
-        assert out and "/srv" not in out and "@everyone" not in out
-    turn(world, OP)
-    assert hooks.make_transform_llm_output(instance(world))(response_text="MEDIA:/srv/x.txt", platform="discord") is None
+    path, ledger_path = manage.store_path(world.root), hermes_api.plugin_data_dir(world.root) / "managed.json"
+    if how == "a folder":
+        path.unlink()
+        path.mkdir()
+    elif how == "a ledger that does not parse":
+        path.unlink()                                                           # the policy names no profile any more
+        ledger_path.write_text("{damaged", encoding="utf-8")
+    else:
+        path.write_text({"damaged": "{damaged", "empty": "", "a newer schema": '{"schema": 99}'}[how], encoding="utf-8")
+    members, owner = instance(world, "members"), instance(world, "owner")
+    assert members.is_member_profile() is None and instance(world).is_member_profile() is False
+    says = {"response_text": "MEDIA:/srv/x.txt for @everyone", "platform": "discord"}
+    for profile in (members, owner):                                            # nobody can say which of them is one
+        for actor in (MEMBER, ""):
+            turn(world, actor)
+            assert hooks.make_pre_tool_call(profile)(tool_name="terminal", args={})["action"] == "block"
+            out = hooks.make_transform_llm_output(profile)(**says)
+            assert out and "/srv" not in out and "@everyone" not in out
+        turn(world, MEMBER)
+        assert hooks.make_pre_llm_call(profile)(platform="discord", user_message="hello")["action"] == "block"
+    for profile in (owner, instance(world)):                                    # an operator repairs it
+        turn(world, OP)
+        assert hooks.make_transform_llm_output(profile)(**says) is None
+        assert hooks.make_pre_tool_call(profile)(tool_name="terminal", args={}) is None
 
 
 # ── transform_llm_output ─────────────────────────────────────────────────────────────────────────────

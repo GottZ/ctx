@@ -560,6 +560,10 @@ def test_a_configuration_that_cannot_be_read_counts_as_managed_where_the_plugin_
     path = hermes_api.config_path(world.root)
     path.write_text("a: [\n", encoding="utf-8")
     assert hooks.managing(world.root)
+    for nothing in ("", "# only a comment\n\n"):                                # read, and it holds none
+        path.write_text(nothing, encoding="utf-8")
+        assert not hooks.managing(world.root)
+    path.write_text("a: [\n", encoding="utf-8")
     shutil.rmtree(hermes_api.plugin_data_dir(world.root))
     assert not hooks.managing(world.root)
     path.unlink()

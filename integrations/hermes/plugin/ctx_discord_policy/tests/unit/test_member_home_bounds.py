@@ -20,6 +20,7 @@ import threading
 import time
 
 import pytest
+import yaml
 from fakes.managed_world import member_profile_config
 from unit.test_manage import BOT, GUILD, OP, ROLE, roles, world  # noqa: F401  (fixture)
 
@@ -276,9 +277,9 @@ def test_every_path_a_link_makes_is_counted_and_each_entry_listed_once(tmp_path,
     assert hermes_api.home_unreadable(home) == [(home / "skills", hermes_api.TOO_MANY)]
 
 
-def test_a_folder_that_vanishes_or_cannot_be_listed_while_it_is_walked_is_passed_over(tmp_path, monkeypatch):
-    """As Hermes' walk passes over a folder it cannot list (gone meanwhile, or not allowed), so does the look: no
-    error, no finding from it."""
+def test_a_folder_that_vanishes_while_it_is_walked_is_passed_over_and_one_that_cannot_be_listed_is_named(tmp_path, monkeypatch):
+    """As Hermes' walk passes over a folder that is gone meanwhile, so does the look: no error, no finding. One that is there
+    and cannot be listed Hermes' walk passes over too, but it also opens files of ``skills/`` by names it keeps."""
     home = tmp_path / "members"
     (home / "skills" / "gone").mkdir(parents=True)
     (home / "skills" / "kept" / "notes").mkdir(parents=True)
@@ -287,12 +288,13 @@ def test_a_folder_that_vanishes_or_cannot_be_listed_while_it_is_walked_is_passed
 
     def scandir(path="."):
         if str(path).endswith("gone"):
+            os.rmdir(path)
             raise FileNotFoundError(2, "No such file or directory", str(path))
         if str(path).endswith("kept"):
             raise PermissionError(13, "Permission denied", str(path))
         return real(path)
     monkeypatch.setattr(os, "scandir", scandir)
-    assert hermes_api.home_unreadable(home) == []
+    assert hermes_api.home_unreadable(home) == [(home / "skills" / "kept", hermes_api.UNLISTED)]
     assert all("notes" not in str(p) for p in hermes_api.home_paths(home))
 
 
@@ -772,7 +774,8 @@ def _just_under(world, monkeypatch, bound: str):
     if bound == "size":
         monkeypatch.setattr(hermes_api, "SMALL_FILE_LIMIT", hermes_api.config_path(home).stat().st_size + 40)
     elif bound == "values":
-        monkeypatch.setattr(hermes_api, "HOME_VALUES", _values(world.read("members")) + 2)
+        manifests = sum(_values(yaml.safe_load(path.read_text(encoding="utf-8"))) for path in (home / "plugins").glob("*/plugin.yaml"))
+        monkeypatch.setattr(hermes_api, "HOME_VALUES", _values(world.read("members")) + manifests + 2)     # counted together
     else:                                                        # the files of the home Hermes reads whole, together
         total = sum(p.stat().st_size for p in hermes_api.home_paths(home)
                     if p.is_file() and hermes_api.read_whole(home, p))

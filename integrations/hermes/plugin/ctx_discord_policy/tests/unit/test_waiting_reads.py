@@ -86,13 +86,14 @@ def test_a_socket_and_a_busy_state_folder_are_no_finding(world, monkeypatch):
 
 # Folders of a profile's home Hermes opens files in by their names: its state, the YAML of a turn, saved logins, plugins.
 NAMED_IN = [*hermes_api.STATE_FOLDERS, *hermes_api.HOME_YAML_FOLDERS, *hermes_api.LEFT_CORE_FOLDERS, hermes_api.CONFIG_COPIES,
-            "plugins", "plugins/platforms"]
+            "plugins", "plugins/platforms", "skills", "skills/.hub", "skills/notes"]
 
 
 @pytest.mark.parametrize("name", NAMED_IN, ids=lambda name: name or "the home")
 def test_a_folder_the_check_cannot_list_is_named_wherever_hermes_opens_a_file_by_its_name(world, monkeypatch, name):
     """A process may search a folder it cannot list (mode 0300), and Hermes opens what it keeps there by a name it knows: a
-    FIFO there is waited on, and the look, which lists, saw nothing (the independent check of 4.2.9: a state folder).
+    FIFO there is waited on, and the look, which lists, saw nothing (the independent check of 4.2.9: a state folder; the
+    reading of its fix: ``skills/.curator_state`` and ``skills/.hub/lock.json``, which name skills by their paths).
     Red before for each but ``weixin/accounts``. Simulated: root lists everything."""
     home = world.home("members")
     folder = home / name if name else home

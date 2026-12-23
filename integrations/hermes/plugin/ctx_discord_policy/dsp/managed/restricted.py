@@ -515,8 +515,8 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
                 f"in C, ends the whole process on such a document on Python 3.11 to 3.13 when it reads the profile's "
                 f"home{reading}, so the profile cannot be checked; " + _remedy(path, "write it flatter"))
     if what == hermes_api.TOO_MANY_VALUES:
-        return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
-                f"alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
+        return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded, with the YAML "
+                f"files of the home before it (or an alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
                 "profile cannot be checked; " + _remedy(path, "write it without such aliases"))
     if what in hermes_api.COSTLY:
         holds, remedy = hermes_api.COSTLY[what]

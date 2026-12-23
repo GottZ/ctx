@@ -135,7 +135,7 @@ def test_the_look_itself_costs_time_that_grows_with_the_document():
     documents = {**{form: make for form, (make, _what) in COSTLY.items()},
                  "nearly a number": lambda n: "note: 1" + ":00" * (n // 3) + "x\n",
                  "nearly a float": lambda n: "note: 1" + "_1" * (n // 2) + ".1e\n",
-                 "closed references": lambda n: "note: '" + "${A}" * (n // 4) + "'\n",
+                 "a list with an anchor and comments": lambda n: "a: &a\n" + "  - x # y\n" * 200 + "b: " + "x # " * (n // 4) + "\n",
                  "many short numbers": lambda n: "note: [" + "1:20, " * (n // 6) + "1]\n"}
     for form, make in documents.items():
         assert seconds(make(160_000)) < 64 * max(seconds(make(10_000)), 1e-3), form
@@ -168,6 +168,65 @@ def test_what_the_look_counts_of_a_tag_is_what_the_parser_writes_out():
     for node, name in (("[]", "list"), ("{}", "map"), ("{x: []}", "map of a list")):
         assert hermes_api._yaml_shape(head + "note: [a" + f", !p!x {node}" * (most - 1) + "]\n") is None, name
         assert hermes_api._yaml_shape(head + "note: [a" + f", !p!x {node}" * (most + 1) + "]\n") == hermes_api.TOO_MUCH_TEXT, name
+
+
+def test_what_the_files_of_a_home_come_to_is_counted_together(tmp_path):
+    """Each file within the bounds and a turn's work many times one of them (the reading of this version: 320 files of status
+    phrases, 740 KB with aliases written out in each, 17 s in every turn). Red before: no finding."""
+    folder = tmp_path / "members" / "status_phrases"
+    folder.mkdir(parents=True)
+    for form, what in (("x: &x '" + "x" * 500 + "'\ny: &y [" + ", ".join(["*x"] * 50) + "]\nz: [" + ", ".join(["*y"] * 80) + "]\n",
+                        "TOO_MUCH_TEXT"),
+                       ("y: &y [" + ", ".join(["x"] * 100) + "]\nz: [" + ", ".join(["*y"] * 300) + "]\n", "TOO_MANY_VALUES"),
+                       ("z: [" + ", ".join(["1e5"] * 30) + "]\n", "WARNED")):
+        for path in folder.iterdir():
+            path.unlink()
+        found = []
+        for number in range(5):
+            (folder / f"p{number}.yaml").write_text(form, encoding="utf-8")
+            found.append(hermes_api.home_unreadable(tmp_path / "members"))
+        assert found[0] == found[1] == [] and found[-1][0][1] == getattr(hermes_api, what), (what, found)
+
+
+ENV = {
+    "names": (lambda n: "".join(f"K{i}=v\n" for i in range(n)), 1_000, 1_001, "ENV_NAMES"),
+    "each names the one before it twice": (lambda n: "A0=" + "x" * 50 + "\n" + "".join(
+        f"export A{i} = \"${{A{i - 1}}} ${{A{i - 1}:-y}}\"\n" for i in range(1, n)), 15, 30, "ENV_TEXT"),
+    "one name in itself": (lambda n: "A=" + "x" * 50 + "\n" + "A=${A}${A}\n" * n, 14, 30, "ENV_TEXT"),
+    "over several lines": (lambda n: "A=" + "x" * 1_000 + "\nB='\n" + "${A}\n" * n + "'\nC=" + "${B}" * n + "\n", 40, 100, "ENV_TEXT"),
+    "one long value many times": (lambda n: "A=" + "x" * 100_000 + "\n" + "".join(f"B{i}=${{A}}\n" for i in range(n)), 30, 60,
+                                  "ENV_TEXT"),
+}
+
+
+@pytest.mark.parametrize("name", [".env", ".op.env"])
+@pytest.mark.parametrize("form", sorted(ENV))
+def test_an_env_file_that_costs_its_readers_more_than_its_length_is_named(tmp_path, form, name):
+    """Hermes reads a profile's ``.env`` about thirty times a check, copies the names so far for each name, and fills in
+    ``${...}`` from the lines before (the reading of this version; what references grow to was named as not covered). Red
+    before: no finding. A file as people write one is none."""
+    make, passes, fails, what = ENV[form]
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / name).write_text(make(passes), encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    (home / name).write_text(make(fails), encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / name, getattr(hermes_api, what))]
+    assert hermes_api.COSTLY[getattr(hermes_api, what)][0] in restricted.home_blocked(home)[0]
+    (home / name).write_text("# a comment with ${A} and 'a quote\nHOST=example.org\nexport OPENAI_BASE_URL=\"https://${HOST}/v1\"\n"
+                             "KEY='-----BEGIN KEY-----\n" + ("x" * 64 + "\n") * 5_000 + "'\nBROKEN\nEMPTY=\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_reference_counts_with_the_longest_value_it_can_stand_for(tmp_path):
+    """Two thousand references of 540 bytes to one long value took the check 4 GB. Sixty-four are the most of a document."""
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / "config.yaml").write_text("k: ['${A}'" + ", '${A}'" * 40 + "]\n", encoding="utf-8")
+    (home / ".env").write_text("A=" + "x" * 90_000 + "\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    (home / ".env").write_text("A=" + "x" * 110_000 + "\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.ENV_TEXT)]
 
 
 def test_a_check_that_takes_longer_than_it_is_reused_for_is_reused_all_the_same(world, monkeypatch):

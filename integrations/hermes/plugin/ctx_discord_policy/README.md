@@ -174,18 +174,21 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   profile holds a few hundred entries
   and values), and so is what was found to cost a reader of the document more than its length: a number of more than 64
   characters (text in quotes is none), more than 1 000 keys that are numbers (put ids in quotes), a list as a key, more
-  than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64 merge keys (`<<`), a block with the tag of one value,
-  a text with more than 64 `${` that nothing closes, folded texts (`>`) of more than 1 000 lines, more than 2 000 comment
+  than 64 values with a tag (`!!str`) or numbers `.nan`, more than 64 merge keys (`<<`) or blocks merged by them, a block
+  with the tag of one value, more than 64 `${` with the aliases written out, folded texts (`>`) of more than 1 000 lines, more than 2 000 comment
   lines in a row, more than 64 lines that start with `%` (YAML directives), more than 64 anchors named like another (`&a`)
-  or numbers with an exponent and no dot (`1e5`), and blocks with an anchor that come to more than 100 000 values, a list in
-  one counted once for each of its entries (an anchored list of up to about 300 entries passes); each as
+  or numbers with an exponent and no dot (`1e5`), and blocks with an anchor that come to more than 100 000 values and comment
+  lines, a list in one counted once for each of its entries (an anchored list of up to about 300 entries passes); values,
+  text and what the loader warns about are counted over all these files of the home together; each as
   either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). State Hermes keeps for itself directly in the
   home, in `cache/`, `bot-desktop/`, `runtime/` and `state/` is looked at by its kind only: a FIFO, a device, a link into
   `/proc`, `/sys` or `/dev` (but `/dev/null`) there is a finding whatever its name, and a JSON file of more than 32 MiB. So
-  is a folder of the home the check cannot list, where Hermes opens files by names it knows (each folder named here but
-  `skills/`, whose folders Hermes passes over as well where it cannot list them): what is in it cannot be looked at. The
+  is a folder of the home the check looks into and cannot list: Hermes opens files there by names it knows, and what is in it
+  cannot be looked at. The `.env` and `.op.env` may set 1 000 names together, and their values may come to 4 MiB with their
+  `${...}` references filled in (Hermes fills them in from the lines before, so a few lines can grow without end), as may the
+  references of `config.yaml` with the longest value of the `.env`. The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. An Apply, `plan` and the choice of a
   profile look at `config.yaml` as it would be written, the plugin's own entries in it: a file they would push over one
@@ -733,7 +736,7 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
    or in `status_phrases/`, `locales/`, `skins/` or `proxy/`, the newest good copy under `backups/config/`) holds a number of
    more than 64 characters (put it in quotes if it is text), more than 1 000 keys that are numbers (put ids in quotes), a
    list as a key, more than 64 values with a tag (`!!str`: put the texts in quotes) or numbers `.nan`, more than 64 merge
-   keys (`<<`), a block with the tag of one value, a text with more than 64 `${` that nothing closes, folded texts (`>`) of
+   keys (`<<`) or blocks merged by them, a block with the tag of one value, more than 64 `${`, folded texts (`>`) of
    more than 1 000 lines (write them as `|`), more than 2 000 comment lines in a row, more than 64 lines that start with `%`
    (no file Hermes writes has one), more than 64 anchors named like another (`&a`: give each its own name) or numbers with an
    exponent and no dot (write `1e5` as `1.0e5`), a list with an anchor (`&name`), or in a block with one, of more than about
@@ -742,7 +745,9 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
    device or a link into `/proc`, `/sys` or `/dev` (a link to `/dev/null` passes), or a JSON file there holds more than 32
    MiB: remove it (Hermes writes its caches again);
 3. the account the gateway runs under cannot list its home, one of those four folders, `plugins/`, `backups/config/`,
-   `weixin/accounts/` or a folder of its YAML files: let it list the folder, or remove the folder.
+   `weixin/accounts/`, `skills/` or a folder below it, or a folder of its YAML files: let it list the folder, or remove the
+   folder;
+4. its `.env` and `.op.env` set more than 1 000 names, or `${...}` references in them grow to more than 4 MiB.
 
 The choice of a profile and `plan` also name a feature that left Hermes' core where the profile uses it for another reason
 than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for what an old or
@@ -1283,7 +1288,7 @@ the plugin").
   loses the plugin ("Before you start").
 - **What only Hermes reads of a member profile's home.** The check looks at every file it has Hermes read, and at Hermes'
   own state by its kind ("The member-profile check"). What Hermes reads elsewhere there (its sessions and logs), a lock
-  another process keeps, what `${...}` references grow to when Hermes fills them in from the `.env`, and what Hermes reads of a served
+  another process keeps, and what Hermes reads of a served
   profile while the gateway starts, before it asks any plugin (`SOUL.md` among it), can still keep that profile's turns, or
   the gateway, waiting. It takes someone who can write that home, who can change the plugin's copy there as well; a member
   cannot. Where a gateway does not come up, `hermes ctx-discord-policy check-profile <profile>` names what the check would
