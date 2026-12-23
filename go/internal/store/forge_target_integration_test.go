@@ -56,7 +56,7 @@ func TestATokenSetHoldsTheProjectAgainstAPatchOfItsTarget(t *testing.T) {
 	done := make(chan result, 1)
 	go func() {
 		_, dropped, err := store.UpdateProject(ctx, pool, p.ID, nil,
-			json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"https://b.example.com/api/v3"}`))
+			json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"https://b.example.com/api/v3"}`), "")
 		done <- result{dropped, err}
 	}()
 	waited := false

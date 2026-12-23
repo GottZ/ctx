@@ -653,12 +653,20 @@ func noteCandidatesCapped(entry *llmlog.Entry, capped int) {
 // silent zero-link cycle: the model answered, nothing survived, and the block
 // went into the inert back-off anyway.
 //
-// Observability only: the caller still returns (valid, nil) in that case; no
-// cooldown, retry or error path changes here. Whether a fully dropped parse
-// should instead become a transient error is a separate decision that needs
-// the rate this counter measures — the transient path has no attempt counter,
-// so a backend answering deterministically with hallucinated ids would re-burn
-// one eval on the same block every five minutes forever.
+// Observability only: the caller still returns (valid, nil) in that case, and
+// the block is booked as after an empty answer, with commentary behind the
+// JSON or without (issue #619). The transient cooldown was the alternative.
+// Against it: the transient path has no attempt counter, so a model that
+// repeats its answer would have the block evaluated every five minutes for
+// good. And the answers are verdicts, no failures: 287 of the 293 links of the
+// recorded answers that lost every link stood below their gate, 6 named no
+// UUID (#603). On the reference instance 84 of 11 478 generated answers lost
+// every link (2026-08-19 to 2026-12-22); the next eval of such a block, eight
+// days later at the median, kept a link in 62 % of them, against 74 % after an
+// answer that named none — nothing that sets these blocks apart. A model that
+// keeps answering with ids the prompt did not show would be the case for the
+// other booking; links_dropped_invalid = links_parsed on many of its rows is
+// the sign.
 //
 // Split out for the reachability reason capHit documents: the llmlog entry
 // is function-local, so the stamp is only testable as its own function.

@@ -346,16 +346,16 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	if err != nil {
 		return false, err
 	}
+	res.Pushed++ // it is at the forge, whatever becomes of the rest
 	// New issues are created open; reconcile a closed ctx state so forge == ctx.
 	if ctxProj.State == "closed" {
 		if !allow() {
 			// Rare: created open but bucket dry before the close. Finalise at the
 			// created (open) state — the next run's field-diff pushes the close.
 			openFields, openH := issueBaseWithState(ctxProj, "open")
-			if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, openH, openFields, stamp, projected); err != nil {
+			if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, openH, openFields, stamp, projected); err != nil {
 				return false, err
 			}
-			res.Pushed++
 			res.Throttled = true
 			return false, nil
 		}
@@ -369,10 +369,9 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 		}
 	}
 	noteNoStamp(c.Block.ID, "issue create", stamp)
-	if err := store.FinalizePushCreateIssue(ctx, p.pool, c.Block.ID, number, ctxH, ctxFields, stamp, projected); err != nil {
+	if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp, projected); err != nil {
 		return false, err
 	}
-	res.Pushed++
 	return true, nil
 }
 
@@ -415,11 +414,11 @@ func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge
 		if err != nil {
 			return false, err
 		}
+		res.Pushed++
 		noteNoStamp(c.BlockID, "comment create", created)
-		if err := store.FinalizePushCreateComment(ctx, p.pool, c.BlockID, id, ctxH, ctxFields, created, projected); err != nil {
+		if err := store.FinalizePushCreateComment(ctx, p.pool, projectID, c.BlockID, id, ctxH, ctxFields, created, projected); err != nil {
 			return false, err
 		}
-		res.Pushed++
 		return true, nil
 	}
 
@@ -478,6 +477,9 @@ type pushRecord struct {
 // (store.AdvancePushBase).
 func (r *pushRecord) advance(sent bool) func(context.Context, pgx.Tx) error {
 	return func(ctx context.Context, tx pgx.Tx) error {
+		if err := store.HoldProjectTenant(ctx, tx, r.projectID); err != nil {
+			return err
+		}
 		var err error
 		r.moved, r.hold, err = store.AdvancePushBase(ctx, tx, r.blockID, r.listed, r.ctxH, r.ctxFields, r.stamp, sent, r.projected)
 		return err

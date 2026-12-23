@@ -39,6 +39,28 @@ const (
    AND l.classid = hashtext('ctx:tenant-delete')::oid AND l.objid = hashtext($1::uuid::text)::oid)`
 )
 
+// pruneTurnSQL is the turn of a tenant-delete's transaction: every one that
+// takes rows takes it first, exclusively, one lock for the database. Two
+// deletes at once whose tenants' keys wrote into each other's scopes want the
+// same rows — the one drains a scope table by table, the other takes its keys
+// out of them in the order of its statements and of its foreign keys —, and
+// each held some and waited for the other's (40P01 in 12 of 56 forced rounds,
+// issue #619). With the turn the steps of two deletes alternate and never
+// overlap, whatever they take. Nobody else asks for it, and who waits for it
+// holds nothing yet, so it joins no cycle; it goes with its transaction, not
+// with the delete, so a second delete of the same tenant runs beside the first
+// as before and an instance that dies leaves none.
+const pruneTurnSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:tenant-delete-turn'), 0)`
+
+// takePruneTurn takes the turn (pruneTurnSQL), the first statement of a
+// transaction of the prune.
+func takePruneTurn(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, pruneTurnSQL); err != nil {
+		return fmt.Errorf("tenant-delete turn: %w", err)
+	}
+	return nil
+}
+
 // ErrTenantDeleteRunning: the tenant's status was to leave 'offboarding'
 // while a delete of the tenant runs (UpdateTenant). Nothing was written.
 var ErrTenantDeleteRunning = errors.New("store: a delete of the tenant is running; its status stays offboarding until that delete has ended")
@@ -46,22 +68,30 @@ var ErrTenantDeleteRunning = errors.New("store: a delete of the tenant is runnin
 // holdTenantDelete takes the mark of a running delete of the tenant and
 // returns what gives it back.
 func holdTenantDelete(ctx context.Context, pool *pgxpool.Pool, tenantID string) (release func(), err error) {
+	return holdSession(ctx, pool, "store: prune tenant: hold", tenantDeleteHoldSQL, tenantDeleteReleaseSQL, tenantID)
+}
+
+// holdSession takes a session advisory lock with holdSQL for id ($1) on a
+// connection of its own, outside the pool, and returns what gives it back:
+// releaseSQL and the end of the session. what names it in an error.
+func holdSession(ctx context.Context, pool *pgxpool.Pool, what, holdSQL, releaseSQL, id string) (release func(), err error) {
 	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
 	if err != nil {
-		return nil, fmt.Errorf("store: prune tenant: hold: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	// The unlock is a statement of its own: a closed connection ends its
-	// session only when the server gets to it, and a status change right
-	// after the delete's answer would still find the mark.
+	// session only when the server gets to it, and who asks right after the
+	// holder's end (a status change after the delete's answer) would still
+	// find the mark.
 	release = func() {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, _ = conn.Exec(rctx, tenantDeleteReleaseSQL, tenantID)
+		_, _ = conn.Exec(rctx, releaseSQL, id)
 		_ = conn.Close(rctx)
 	}
-	if _, err := conn.Exec(ctx, tenantDeleteHoldSQL, tenantID); err != nil {
+	if _, err := conn.Exec(ctx, holdSQL, id); err != nil {
 		release()
-		return nil, fmt.Errorf("store: prune tenant: hold: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	return release, nil
 }

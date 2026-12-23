@@ -213,7 +213,7 @@ func TenantSettingRows(ctx context.Context, db pgxdb.Querier, key, tenantID, sco
 // HoldScopeTenant is the first step of a request's write into a scope the
 // caller may write because tenantID owns it: the request's key
 // (holdRequestKey), then the tenant's gate (runTenantLockSQL, shared), in the
-// order holdProjectTenant's callers take the two, and then that the tenant
+// order holdProjectWriter takes the two, and then that the tenant
 // still owns scope. The key's gate alone does not hold a server-admin's write
 // against the tenant's delete, whose key step does not wait for that key: the
 // delete, once it has marked the tenant offboarding, and each of its closing

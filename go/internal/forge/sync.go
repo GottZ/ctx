@@ -144,6 +144,8 @@ type SyncStatus struct {
 	firstRefused  string
 	refusedIssues map[int64]bool
 	nameless      bool
+	// release gives the mark of the running sync back (store.HoldProjectSync).
+	release func()
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -248,9 +250,13 @@ func (m *SyncManager) SetPush(fn PushFunc) { m.push = fn }
 // The token is for the forge target of project, the row the caller read: when
 // a PATCH changed the target since (store.UpdateProject drops a token then),
 // nothing is written and the answer is store.ErrForgeTargetChanged. The
-// transaction takes the request's gate and the project row
-// (store.LockForgeTarget) before the secret row, the order of every writer
-// of the token (store.dropsForgeToken, store.DeleteProject).
+// transaction takes its gates and the project row (store.LockForgeTarget)
+// before the secret row, the order of every writer of the token
+// (store.dropsForgeToken, store.DeleteProject). The secret and its audit row
+// name the key that set the token (store.RequestActor). Before issue #619
+// they named the key that had created the project: a set by another admin was
+// recorded as the creator's, and once a tenant-delete had removed the
+// creator's key the caller was refused as if its own were gone.
 func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, plaintext string) error {
 	if plaintext == "" {
 		return fmt.Errorf("token is required")
@@ -268,18 +274,11 @@ func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, pl
 		if err := store.LockForgeTarget(ctx, tx, project.ID, project.Forge); err != nil {
 			return err
 		}
-		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, nzp(project.CreatedBy)); err != nil {
+		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, store.RequestActor(ctx)); err != nil {
 			return fmt.Errorf("persist token: %w", err)
 		}
 		return store.SetProjectToken(ctx, tx, project.ID, name)
 	})
-}
-
-func nzp(s *string) *string {
-	if s == nil || *s == "" {
-		return nil
-	}
-	return s
 }
 
 // Status returns the in-memory run status for a project (copy). Missing = zero.
@@ -352,6 +351,14 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	m.runs[project.ID] = st
 	m.mu.Unlock()
 
+	release, err := store.HoldProjectSync(ctx, m.pool, project.ID)
+	if err != nil {
+		m.finish(project.ID, "", "start run: "+err.Error(), true, false)
+		return SyncStatus{}, err
+	}
+	m.mu.Lock()
+	st.release = release
+	m.mu.Unlock()
 	run, err := store.StartSyncRun(ctx, m.pool, project.ID)
 	if err != nil {
 		m.finish(project.ID, "", "start run: "+err.Error(), true, false)
@@ -359,7 +366,7 @@ func (m *SyncManager) StartSync(ctx context.Context, project store.ProjectRow, d
 	}
 	m.setRunID(project.ID, run.ID)
 
-	go m.runSync(withStaleSeen(store.WithoutBlockBounds(context.WithoutCancel(ctx))), project, dryRun, run.ID)
+	go m.runSync(withStaleSeen(store.WithoutBlockBounds(store.WithoutRequestKey(context.WithoutCancel(ctx)))), project, dryRun, run.ID)
 	return m.Status(project.ID), nil
 }
 
@@ -393,7 +400,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	if c, ok := m.setPendingHolds(ctx, project.ID); ok {
 		project.SyncCursor = c
 	}
-	etag, since, backoffN := readCursor(project.SyncCursor)
+	_, _, backoffN := readCursor(project.SyncCursor)
 	// failed ends the run on err; a run its deadline cut is no failure at
 	// the forge and ends as truncated.
 	failed := func(err error) {
@@ -423,6 +430,11 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		return
 	}
 	client := m.newForge(token)
+	if project.SyncCursor, err = m.checkRepository(ctx, project, client, repo, dryRun); err != nil {
+		failed(err)
+		return
+	}
+	etag, since, _ := readCursor(project.SyncCursor)
 
 	// Issue leg: fetch + 3-way apply per page, committing the etag/since cursor
 	// AFTER each successful page apply (I-G — I-F left the durable advance to us).
@@ -1216,11 +1228,39 @@ func (m *SyncManager) addPageStats(projectID string, page IssuePage) {
 	m.mu.Unlock()
 }
 
-// finish records the terminal run state in memory AND the DB run row.
+// finish ends a run: its row, then its mark (store.HoldProjectSync), then its
+// concurrency slot, and only then the state its callers read as done
+// (Status, a second StartSync). A caller that sees the run done finds nothing
+// of it left: a PATCH with forge_history is not refused over it, and the next
+// run gets its slot. Before, the run read as done first, and for the round
+// trips of the row and the mark such a PATCH answered 409 (issue #619).
 func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSet bool) {
-	// Release the global concurrency slot acquired in StartSync (1:1 with a started
-	// run; the gate-refusal paths never reach finish). Non-blocking so a defensive
-	// stray finish can never deadlock.
+	m.mu.Lock()
+	var ended SyncStatus
+	st := m.runs[projectID]
+	if st != nil {
+		ended = *st
+		st.release = nil
+	}
+	m.mu.Unlock()
+
+	if runID != "" {
+		dbStatus := "done"
+		if aborted || errMsg != "" {
+			dbStatus = "error"
+		}
+		stats, _ := json.Marshal(map[string]int{
+			"fetched": ended.Fetched, "prs_skipped": ended.PRsSkipped,
+			"pages": ended.Pages, "applied": ended.Applied,
+			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "conflicts": ended.Conflicts,
+		})
+		_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
+	}
+	if ended.release != nil {
+		ended.release()
+	}
+	// The slot StartSync took, 1:1 with a started run (a gate's refusal never
+	// reaches finish). Non-blocking, so a stray finish cannot hang.
 	if m.sem != nil {
 		select {
 		case <-m.sem:
@@ -1228,7 +1268,6 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		}
 	}
 	m.mu.Lock()
-	st := m.runs[projectID]
 	if st != nil {
 		st.Running = false
 		st.FinishedAt = m.clock()
@@ -1236,25 +1275,7 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		st.BackoffSet = backoffSet
 		st.LastError = errMsg
 	}
-	statsSnapshot := SyncStatus{}
-	if st != nil {
-		statsSnapshot = *st
-	}
 	m.mu.Unlock()
-
-	if runID == "" {
-		return
-	}
-	dbStatus := "done"
-	if aborted || errMsg != "" {
-		dbStatus = "error"
-	}
-	stats, _ := json.Marshal(map[string]int{
-		"fetched": statsSnapshot.Fetched, "prs_skipped": statsSnapshot.PRsSkipped,
-		"pages": statsSnapshot.Pages, "applied": statsSnapshot.Applied,
-		"pushed": statsSnapshot.Pushed, "push_skipped": statsSnapshot.PushSkipped, "pull_skipped": statsSnapshot.PullSkipped, "pull_failed": statsSnapshot.PullFailed, "conflicts": statsSnapshot.Conflicts,
-	})
-	_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 }
 
 // errRunTargetChanged is the run's last_error when the project's forge
@@ -1437,6 +1458,9 @@ type cursor struct {
 	UnwrittenComments time.Time `json:"unwritten_comments,omitzero"`
 	UnnamedIssues     time.Time `json:"unnamed_issues,omitzero"`
 	UnnamedComments   time.Time `json:"unnamed_comments,omitzero"`
+	// Repository is what the legs and the mappings were built against
+	// (checkRepository, issue #619).
+	Repository *store.ForgeRepository `json:"repository,omitempty"`
 }
 
 // legCursorJSON is one leg's cursor: the ETag and since the next run asks
