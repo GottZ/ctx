@@ -75,6 +75,11 @@
 -- start tries again: beside a transaction that has written context_blocks or read
 -- the mappings and lasts longer, as a dump does.
 --
+-- An autovacuum of the mappings gives way to whoever has waited a second for the
+-- table, which the loop never does. So the first statement waits for it, in SHARE
+-- UPDATE EXCLUSIVE mode: a vacuum takes that too, and no reader and no writer
+-- does. It keeps the next vacuum out to the commit.
+--
 -- WAY BACK: docs/operations.md, "Migration 213".
 --
 -- One column, two functions, two triggers, two indexes more, one redefined.
@@ -82,6 +87,8 @@
 -- =============================================================================
 
 SET LOCAL lock_timeout = '3s';
+
+LOCK TABLE context_project_sync_map IN SHARE UPDATE EXCLUSIVE MODE;
 
 DO $do$
 DECLARE

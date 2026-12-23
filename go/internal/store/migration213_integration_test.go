@@ -311,6 +311,45 @@ func TestMigration213BesideAPull(t *testing.T) {
 	wantAheadInStep(t, pool, "after both")
 }
 
+// TestMigration213BesideAnAutovacuum: an autovacuum of the mappings gives way to
+// the start after PostgreSQL's deadlock_timeout of a second. Without the file's
+// first lock no wait of it was that long, and every start failed with 55P03 until
+// the vacuum was done.
+func TestMigration213BesideAnAutovacuum(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDBUpTo(t, 212)
+	ctx := context.Background()
+	seedSyncMaps(t, pool, "m213v", "4000")
+	// One page, then a pause: it runs for as long as the test does.
+	syncMapExec(t, pool,
+		`ALTER TABLE context_project_sync_map SET (autovacuum_vacuum_cost_delay = 100, autovacuum_vacuum_cost_limit = 1, autovacuum_vacuum_threshold = 1, autovacuum_vacuum_scale_factor = 0, autovacuum_analyze_threshold = 1000000000)`,
+		`ALTER SYSTEM SET autovacuum_naptime = '1s'`, `SELECT pg_reload_conf()`,
+		`UPDATE context_project_sync_map SET metadata = metadata || '{"written": true}'`)
+	defer syncMapExec(t, pool, `ALTER SYSTEM RESET autovacuum_naptime`, `SELECT pg_reload_conf()`)
+	running := func() (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker'
+			AND query LIKE '%context_project_sync_map%' AND datname = current_database()`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for end := time.Now().Add(time.Minute); running() == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no autovacuum of the mappings came")
+		}
+	}
+	start := time.Now()
+	if err := store.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("the start beside the autovacuum: %v after %s", err, time.Since(start).Round(time.Millisecond))
+	}
+	if took := time.Since(start); took < 900*time.Millisecond {
+		t.Errorf("the start took %s: it did not meet the autovacuum", took)
+	}
+}
+
 // m213Pulled makes an issue of the project with a mapping in sync, as a pull
 // does: both in one transaction.
 func m213Pulled(t *testing.T, pool *pgxpool.Pool, p store.ProjectRow, title string, number int64) string {
