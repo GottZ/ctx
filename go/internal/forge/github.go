@@ -2,8 +2,8 @@
 // If-None-Match (304 ⇒ ErrNotModified, 0 writes), a `since` updated-at fetch
 // window, strict Link-header pagination, PR filtering (the issues listing returns
 // pull requests too — only the pull_request field distinguishes them), and
-// rate-limit respect (403 + Retry-After / x-ratelimit-remaining:0 ⇒ RateLimitError,
-// never a conflict). Outbound dials pass the §5.7 SSRF guard (internal/ssrfguard).
+// rate-limit respect (403 + Retry-After / x-ratelimit-remaining:0 / a body that
+// names a secondary limit ⇒ RateLimitError, never a conflict). Outbound dials pass the §5.7 SSRF guard (internal/ssrfguard).
 package forge
 
 import (
@@ -270,19 +270,40 @@ func writeRefused(err error) bool {
 }
 
 // isRateLimited reports whether resp is a GitHub rate-limit rejection: a 429, or
-// a 403 whose remaining budget is 0 or which carries a Retry-After (secondary
-// limit). A plain 403 (permissions) is NOT rate limiting.
+// a 403 whose remaining budget is 0, which carries a Retry-After, or whose body
+// names a secondary limit. A plain 403 (permissions) is NOT rate limiting. It
+// reads the body of a 403 without either header, which nothing else reads.
 func isRateLimited(resp *http.Response) bool {
-	if resp.StatusCode == http.StatusTooManyRequests {
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return true
+	case resp.StatusCode != http.StatusForbidden:
+		return false
+	case resp.Header.Get("Retry-After") != "", resp.Header.Get("X-RateLimit-Remaining") == "0":
 		return true
 	}
-	if resp.StatusCode != http.StatusForbidden {
+	return namesSecondaryLimit(resp.Body)
+}
+
+// namesSecondaryLimit says whether the body of a 403 is that of a secondary rate
+// limit. GitHub answers one with 403 or 429 "and an error message that indicates
+// that you exceeded a secondary rate limit", and documents the wait for an
+// answer with neither a Retry-After nor a remaining budget of 0: at least a
+// minute, then exponentially longer (REST API, "Rate limits for the REST API"),
+// which is expBackoff. The message has no documented wording, so the body is read
+// as GitHub's own clients read it: by the documentation_url (go-github; the
+// older anchor is that of the abuse limits, as an older GitHub Enterprise Server
+// calls them) or by the words "secondary rate" in the message (octokit).
+func namesSecondaryLimit(body io.Reader) bool {
+	var said struct {
+		Message string `json:"message"`
+		URL     string `json:"documentation_url"`
+	}
+	if json.NewDecoder(io.LimitReader(body, bodyCap)).Decode(&said) != nil {
 		return false
 	}
-	if resp.Header.Get("Retry-After") != "" {
-		return true
-	}
-	return resp.Header.Get("X-RateLimit-Remaining") == "0"
+	return strings.HasSuffix(said.URL, "secondary-rate-limits") || strings.HasSuffix(said.URL, "#abuse-rate-limits") ||
+		strings.Contains(strings.ToLower(said.Message), "secondary rate")
 }
 
 func rateLimitFrom(resp *http.Response) *RateLimitError {

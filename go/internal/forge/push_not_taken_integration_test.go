@@ -170,6 +170,10 @@ func TestPushEndsAtARefusalOfTheWholeRepository(t *testing.T) {
 	}{
 		{"404 for an issue the token may read", false, func(_ *testing.T, e i491Env) { e.gh.refuse("issues/5", http.StatusNotFound) }},
 		{"403", false, func(_ *testing.T, e i491Env) { e.gh.refuse("issues/5", http.StatusForbidden) }},
+		// #509: a secondary limit without a header was read as the token's.
+		{"403 of a secondary limit", true, func(_ *testing.T, e i491Env) {
+			e.gh.refuseWith("issues/5", http.StatusForbidden, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`)
+		}},
 		{"issues switched off", false, func(t *testing.T, e i491Env) {
 			e.gh.setRepository(strings.Replace(repositoryA, "{", `{"has_issues":false,`, 1))
 			e.gh.remove(t, 5, "")
