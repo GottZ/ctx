@@ -86,12 +86,10 @@ func scanFlagged(row pgx.Row) (FlaggedSyncMap, error) {
 
 // ListFlaggedSyncMaps returns up to limit flagged mappings of a project whose
 // block is live in scope, in block id order after afterBlockID ("" for the
-// first page). The partial index idx_sync_map_conflict (project_id) WHERE
-// conflict holds only the flagged rows, so a page reads the project's
-// flagged rows and sorts them, not the project's mappings: its cost grows
-// with the count of flagged rows of the project, not with the mappings
-// (a keyset index on (project_id, block_id) WHERE conflict would need a
-// migration).
+// first page). A page reads its own rows of idx_sync_map_conflict (project_id,
+// block_id) WHERE conflict; until the daemon has that index in the place of the
+// one on project_id alone (migration 213) it reads and sorts the flagged ones of
+// the project.
 func ListFlaggedSyncMaps(ctx context.Context, pool *pgxpool.Pool, projectID, scope, afterBlockID string, limit int) ([]FlaggedSyncMap, error) {
 	return listSyncMaps(ctx, pool, `m.conflict`, projectID, scope, afterBlockID, limit)
 }
@@ -100,10 +98,8 @@ func ListFlaggedSyncMaps(ctx context.Context, pool *pgxpool.Pool, projectID, sco
 // gate of a remote resolution (synced_at 'infinity', issue #509) whose block
 // is live in scope, in block id order after afterBlockID — the rows the push
 // leaves alone until a pull decided over their entity, which an entity the
-// forge no longer lists never gets. No index holds the gate, so a page reads
-// the project's mappings through the primary key and filters them: its cost
-// grows with the mappings of the project (a partial index on (project_id,
-// block_id) WHERE synced_at = 'infinity' would need a migration).
+// forge no longer lists never gets. A page reads its own rows of
+// idx_sync_map_gated (migration 213).
 func ListGatedSyncMaps(ctx context.Context, pool *pgxpool.Pool, projectID, scope, afterBlockID string, limit int) ([]FlaggedSyncMap, error) {
 	return listSyncMaps(ctx, pool, `m.synced_at = 'infinity'::timestamptz`, projectID, scope, afterBlockID, limit)
 }
@@ -243,9 +239,8 @@ func OpenPullGate(ctx context.Context, tx pgx.Tx, blockID string) (opened bool, 
 // live in scope — the rows ListGatedSyncMaps pages through — for the
 // forge-sync-status surfaces beside ConflictCount. An archived block's
 // mapping is not counted: the push lists no archived block, so archiving is
-// the other way out of a gate whose entity left the forge. No index holds
-// the gate: the count reads the project's mappings through the primary key
-// (a partial index WHERE synced_at = 'infinity' would need a migration).
+// the other way out of a gate whose entity left the forge. It reads the gated
+// ones on idx_sync_map_gated (migration 213), and their blocks.
 func GatedCount(ctx context.Context, pool *pgxpool.Pool, projectID, scope string) (int, error) {
 	var n int
 	if err := pool.QueryRow(ctx, `
@@ -305,6 +300,9 @@ func ResetForgeStamps(ctx context.Context, tx pgx.Tx, projectID, scope, blockID 
 		}
 		block, kinds = blockID, []string{kind}
 	} else {
+		if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+			return false, 0, nil, err
+		}
 		// One index probe per kind on the mapping's primary key
 		// (project_id, entity_kind, …), not a scan of the project's rows.
 		var issues, comments bool

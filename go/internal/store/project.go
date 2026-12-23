@@ -425,6 +425,10 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 				}
 			}
 
+			// The mappings go with the row, by the cascade.
+			if err := lockSyncMaps(ctx, tx, id); err != nil {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `DELETE FROM context_projects WHERE id = $1::uuid`, id)
 			if err != nil {
 				return fmt.Errorf("store: delete project: %w", err)

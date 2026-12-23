@@ -75,6 +75,9 @@ func TestMigration212WayBack(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if _, err := pool.Exec(ctx, wayBack213(t)); err != nil {
+				t.Fatalf("way back of 213, which comes first: %v", err)
+			}
 			// As psql sends it: the transaction, then each statement by itself.
 			tx, after, _ := strings.Cut(wayBack, "COMMIT;")
 			for _, sql := range append([]string{tx + "COMMIT;"}, strings.SplitAfter(after, ";")...) {

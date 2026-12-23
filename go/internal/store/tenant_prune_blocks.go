@@ -53,14 +53,13 @@ var pruneDetachSQL = []string{
 
 // The mappings of other tenants' projects onto blocks in the tenant's scopes:
 // an issue somebody moved out of its project's scope keeps its mapping, and
-// goes with the block by the cascade. pruneForeignProjectsSQL locks those
-// projects, in id order; pruneForeignMapsSQL deletes the mappings of the
-// projects $3.
+// goes with the block by the cascade. pruneForeignProjectsSQL names those
+// projects; pruneForeignMapsSQL deletes the mappings of the projects $3.
 const (
 	pruneForeignProjectsSQL = `SELECT p.id::text FROM context_projects p
  WHERE p.tenant_id <> $2::uuid AND EXISTS (SELECT 1 FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id
         WHERE m.project_id = p.id AND b.scope IN ` + pruneOwnedSQL + `)
- ORDER BY p.id FOR UPDATE OF p`
+ ORDER BY p.id`
 	pruneForeignMapsSQL = `DELETE FROM context_project_sync_map m USING context_blocks b
  WHERE m.project_id = ANY($3::uuid[]) AND b.id = m.block_id AND b.scope IN ` + pruneOwnedSQL
 )
@@ -73,26 +72,42 @@ const (
 // reset or a project delete in a deadlock (issue #619). It takes the scopes'
 // supersedes locks first, as a batch does: a scope purge holds the blocks and
 // takes their mappings by the cascade in the order of its own plan, and the two
-// met in a deadlock (issue #509). Only a move into one of the scopes makes such
+// met in a deadlock (issue #509). One transaction per project (lockSyncMaps).
+// Only a move into one of the scopes makes such
 // a mapping later, and the key step has taken the scopes from every key that
 // named one then; one of a key minted since goes by the cascade.
 func pruneForeignMaps(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
-	return pgxdb.Write(ctx, pool, pgxdb.At("store: prune mappings of other projects"), func(tx pgx.Tx) error {
-		if err := takePruneTurn(ctx, tx); err != nil {
-			return err
-		}
-		for _, scope := range sortedScopes(scopes) {
-			if err := LockSupersedesScope(ctx, tx, scope); err != nil {
+	rows, err := pool.Query(ctx, pruneForeignProjectsSQL, scopes, tenantID)
+	if err != nil {
+		return fmt.Errorf("store: projects of other tenants: %w", err)
+	}
+	projects, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("store: projects of other tenants: %w", err)
+	}
+	for _, id := range projects {
+		if err := pgxdb.Write(ctx, pool, pgxdb.At("store: prune mappings of other projects"), func(tx pgx.Tx) error {
+			if err := takePruneTurn(ctx, tx); err != nil {
 				return err
 			}
-		}
-		projects, err := collectStrings(ctx, tx, pruneForeignProjectsSQL, scopes, tenantID)
-		if err != nil || len(projects) == 0 {
+			for _, scope := range sortedScopes(scopes) {
+				if err := LockSupersedesScope(ctx, tx, scope); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id); err != nil {
+				return err
+			}
+			if err := lockSyncMaps(ctx, tx, id); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, pruneForeignMapsSQL, scopes, tenantID, []string{id})
+			return err
+		}); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, pruneForeignMapsSQL, scopes, tenantID, projects)
-		return err
-	})
+	}
+	return nil
 }
 
 // pruneClosureLinksSQL deletes the dream links that name a block of the

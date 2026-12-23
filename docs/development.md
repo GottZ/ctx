@@ -1495,7 +1495,10 @@ batch was the one ended). `LOCK TABLE context_blocks IN SHARE MODE` as the file'
 enough. `TestMigrationsTakeContextBlocksFirst` (`go/migrations/lock_order_test.go`) refuses a file
 from 117 on that breaks the rule. A lock on `context_blocks` inside an `IF` or a loop does not count
 as the first one, since it may not be taken. The test does not see `DROP INDEX`, `ALTER INDEX` and
-`REINDEX`, which name no table, nor a statement built from a variable. Decide the size with
+`REINDEX`, which name no table, nor a statement built from a variable. Where writers of the second
+table take the two in either order, no order of the file is safe: 213 takes both in a loop, waits
+for the second for a tenth of `deadlock_timeout` at most and gives both back before it tries again;
+such a file is named in `lockOrderTries` of the test. Decide the size with
 `ctx_migration_rows(<table>::regclass, <threshold>)` (migration 191), not with
 `pg_class.reltuples`, the live-row counter or the file size: each can trail the table — the
 estimate of the last `ANALYZE` a table that grew since, a `VACUUM`'s extrapolation all three

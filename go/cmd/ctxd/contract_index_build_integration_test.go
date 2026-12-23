@@ -268,3 +268,29 @@ func TestSchemaContractBoot_Warn_TheIndexesOfAMigrationAreNoError(t *testing.T) 
 		}
 	}
 }
+
+// TestSettleIndexesComputesTheMarksOfTheMappings: a start has the marks of
+// migration 213 computed, also where it builds no index: the one the file left at
+// true goes, and one a write past the triggers left at false comes back, or its
+// block would never be pushed.
+func TestSettleIndexesComputesTheMarksOfTheMappings(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO context_tenant_scopes (scope, tenant_id) SELECT 'm213', id FROM context_tenants ORDER BY created_at LIMIT 1;
+		INSERT INTO context_projects (tenant_id, scope, identity) SELECT tenant_id, scope, 'manual:m213' FROM context_tenant_scopes WHERE scope = 'm213';
+		INSERT INTO context_blocks (category, title, content, scope, type_name) VALUES ('c', 'in sync', 'x', 'm213', 'issue'), ('c', 'written', 'x', 'm213', 'issue');
+		SET session_replication_role = replica;
+		INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, synced_at, ahead)
+		  SELECT p.id, 'issue', 1, b.id, 'base', CASE b.title WHEN 'written' THEN '-infinity' ELSE b.updated_at END, b.title <> 'written'
+		    FROM context_blocks b JOIN context_projects p ON p.scope = b.scope;
+		SET session_replication_role = origin`); err != nil {
+		t.Fatal(err)
+	}
+	settleIndexes(ctx, pool, false)
+	var ahead string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(b.title, ','), '') FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id WHERE m.ahead`).Scan(&ahead); err != nil || ahead != "written" {
+		t.Errorf("ahead: %q, %v; want the written one alone", ahead, err)
+	}
+}

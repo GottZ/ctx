@@ -146,6 +146,9 @@ func RecordForgeRepository(ctx context.Context, pool *pgxpool.Pool, projectID st
 		if r.ID == "" {
 			return nil // the name does not say that it is that repository
 		}
+		if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map SET entity_kind = split_part(entity_kind, '@', 1)
 			  WHERE project_id = $1::uuid AND entity_kind IN ('issue' || $2, 'comment' || $2)
 			    AND NOT `+syncedIssuesSQL, projectID, asideKey(r.ID)); err != nil {
@@ -285,6 +288,9 @@ const asideUnknown = "@unknown"
 // Drafts (forge_id 0) stay: they are the project's and are created at the
 // forge it syncs with — but a drafted comment goes aside with its issue.
 func setSyncMapsAside(ctx context.Context, tx pgx.Tx, projectID, key string) error {
+	if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map
 		    SET synced_at = '-infinity'::timestamptz
 		  WHERE project_id = $1::uuid AND entity_kind IN ('issue', 'comment') AND synced_at = 'infinity'::timestamptz`, projectID); err != nil {

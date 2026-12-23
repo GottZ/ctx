@@ -378,8 +378,13 @@ func baseFieldsMeta(fields json.RawMessage) string {
 // row first (LockPulledBlock, after the targets of its references below its
 // id, issue #503), then this one — the order of every writer of
 // both (AdvancePushBase, FinalizePushCreateIssue's rename aside, which runs
-// on a forge_id 0 row no pull reads). ok=false: the block has no mapping row.
+// on a forge_id 0 row no pull reads). Between the two the lock of the project's
+// mappings (shareSyncMaps): the pull may write the block after this. ok=false: the
+// block has no mapping row.
 func LockSyncMap(ctx context.Context, tx pgx.Tx, blockID string) (SyncMap, bool, error) {
+	if err := shareSyncMaps(ctx, tx, blockID); err != nil {
+		return SyncMap{}, false, err
+	}
 	var m SyncMap
 	err := tx.QueryRow(ctx,
 		`SELECT project_id::text, entity_kind, forge_id, block_id::text, base_hash, conflict, forge_updated_at,

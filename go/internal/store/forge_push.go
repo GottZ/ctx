@@ -50,8 +50,8 @@ type IssuePushCandidate struct {
 }
 
 // CommentPushCandidate is one ctx-ahead comment mapping. ParentForgeID is the
-// parent issue's forge number (0 = the parent is itself an unpushed draft — the
-// comment waits for a later run, after the issue create writes the number).
+// parent issue's forge number (0 = none: only for a comment that has its own
+// number already, a drafted one is not listed then).
 type CommentPushCandidate struct {
 	ForgeID       int64
 	BaseHash      string
@@ -75,7 +75,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 		  FROM context_project_sync_map m
 		  JOIN context_projects p ON p.id = m.project_id
 		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
-		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND NOT m.conflict
+		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND m.ahead AND NOT m.conflict
 		   AND NOT b.is_archived
 		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
 		 ORDER BY m.forge_id ASC
@@ -101,6 +101,11 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 // the parent block's issue mapping (0 = parent not pushed yet). Run AFTER the
 // issue leg so a freshly written parent number is visible (§4.5.2 issue-first).
 // Of the project's scope alone, as the issues.
+//
+// A drafted comment whose issue has no number yet, or stands behind the push
+// gate, is not listed: the push sends none of them, and as the first in the order
+// they took the places of the comments behind them, all of a run's from limit on
+// (issue #509).
 func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]CommentPushCandidate, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
@@ -110,9 +115,10 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
 		  LEFT JOIN context_project_sync_map pm
 		         ON pm.block_id = b.parent_id AND pm.project_id = m.project_id AND pm.entity_kind = 'issue'
-		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND NOT m.conflict
+		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND m.ahead AND NOT m.conflict
 		   AND NOT b.is_archived
 		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
+		   AND (m.forge_id > 0 OR pm.forge_id > 0 AND NOT pm.synced_at = 'infinity'::timestamptz)
 		 ORDER BY m.forge_id ASC
 		 LIMIT $2`, projectID, limit)
 	if err != nil {
@@ -143,9 +149,9 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // every block whose title the rename changed has its vector invalidated in this
 // transaction (InvalidateEmbeddingTx, issue #236): kept searchable, marked
 // stale until the backfill embeds the new title. Locks: the gate of the
-// project's tenant (pushCreated.finalize), the issue row, its mapping, the
-// comment rows (the cascade), then their backfill memos — block before memo,
-// the backfill's order.
+// project's tenant (pushCreated.finalize), the issue row and its mapping, the
+// comment rows (the cascade) and theirs, then their backfill memos — block
+// before memo, the backfill's order.
 //
 // The GitHub POST happened BEFORE this Tx (a wire create can not roll back). If it
 // fails, the number is recorded without it (pushCreated.finalize), and where the
@@ -170,6 +176,9 @@ func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID 
 			_, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create: %w", err)
+			}
+			if err := shareSyncMaps(ctx, tx, blockID); err != nil {
+				return err
 			}
 			// The rename below gives the row this transaction's now(), so its
 			// time here is of no account.
@@ -619,6 +628,9 @@ func HasPendingHolds(ctx context.Context, pool *pgxpool.Pool, projectID string) 
 // a resolution and a stamp reset — sets the holds (HoldFetchCursor) and
 // drops the marks (DropPendingHolds) in the same transaction.
 func LockPendingHolds(ctx context.Context, tx pgx.Tx, projectID string) ([]PendingHold, error) {
+	if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT block_id::text, entity_kind, (metadata->>'hold_pending')::timestamptz
 		  FROM context_project_sync_map WHERE `+pendingHoldsWhere+`
