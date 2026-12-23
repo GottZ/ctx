@@ -70,14 +70,21 @@ const (
 // tenant's gate but their own tenant's, and take the project row before its
 // mappings: so does this, in a transaction that holds no block. The cascade of
 // a batch held the blocks and took the mappings one by one, and met a stamp
-// reset or a project delete in a deadlock (issue #619). Only a move into one of
-// the scopes makes such a mapping later, and the key step has taken the scopes
-// from every key that named one then; one of a key minted since goes by the
-// cascade.
+// reset or a project delete in a deadlock (issue #619). It takes the scopes'
+// supersedes locks first, as a batch does: a scope purge holds the blocks and
+// takes their mappings by the cascade in the order of its own plan, and the two
+// met in a deadlock (issue #509). Only a move into one of the scopes makes such
+// a mapping later, and the key step has taken the scopes from every key that
+// named one then; one of a key minted since goes by the cascade.
 func pruneForeignMaps(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string) error {
 	return pgxdb.Write(ctx, pool, pgxdb.At("store: prune mappings of other projects"), func(tx pgx.Tx) error {
 		if err := takePruneTurn(ctx, tx); err != nil {
 			return err
+		}
+		for _, scope := range sortedScopes(scopes) {
+			if err := LockSupersedesScope(ctx, tx, scope); err != nil {
+				return err
+			}
 		}
 		projects, err := collectStrings(ctx, tx, pruneForeignProjectsSQL, scopes, tenantID)
 		if err != nil || len(projects) == 0 {
