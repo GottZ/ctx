@@ -415,10 +415,10 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 				// What failed besides the deadline is named nowhere else.
 				slog.Warn("forge: a step of the sync run failed after its deadline passed", "project", project.ID, "error", err)
 			}
-			m.truncated(base, project.ID, runID, backoffN, errRunDeadline(m.runDeadline()))
+			m.truncated(base, project, runID, backoffN, errRunDeadline(m.runDeadline()))
 			return
 		}
-		m.handleWireError(base, project.ID, runID, backoffN, err)
+		m.handleWireError(base, project, runID, backoffN, err)
 	}
 
 	token, err := m.resolveToken(ctx, project)
@@ -432,7 +432,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	}
 	repo, err := repoRefFromForge(project.Forge)
 	if err != nil {
-		m.configRefused(base, project.ID, runID, backoffN, err)
+		m.configRefused(base, project, runID, backoffN, err)
 		return
 	}
 	client := m.newForge(token)
@@ -478,7 +478,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		}
 	}
 	if bounded != nil {
-		m.truncated(base, project.ID, runID, backoffN, bounded)
+		m.truncated(base, project, runID, backoffN, bounded)
 		return
 	}
 
@@ -1149,16 +1149,16 @@ func (m *SyncManager) noteAdvanced(projectID string, since, at time.Time) {
 // every such run went through handleWireError: a first sync that needs
 // several runs stood at backoff_n 6 and a backoff of 32 min when it was
 // done, although every run moved on.
-func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, backoffN int, err error) {
+func (m *SyncManager) truncated(ctx context.Context, project store.ProjectRow, runID string, backoffN int, err error) {
 	m.mu.Lock()
-	st := m.runs[projectID]
+	st := m.runs[project.ID]
 	advanced := st != nil && (st.advanced || st.Applied > 0 || st.Pushed > 0)
 	m.mu.Unlock()
 	if !advanced {
-		m.handleWireError(ctx, projectID, runID, backoffN, err)
+		m.handleWireError(ctx, project, runID, backoffN, err)
 		return
 	}
-	m.endAnswered(ctx, projectID, runID, sanitizeErr(err))
+	m.endAnswered(ctx, project.ID, runID, sanitizeErr(err))
 }
 
 // endAnswered ends a run that did not finish, but whose forge answered: its
@@ -1178,9 +1178,9 @@ func (m *SyncManager) endAnswered(ctx context.Context, projectID, runID, msg str
 // it, and a backoff would hold back the pulls of the webhook inbox for a push
 // that only somebody's change of the token or the repository can mend (issue
 // #509).
-func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID string, backoffN int, err error) {
+func (m *SyncManager) handleWireError(ctx context.Context, project store.ProjectRow, runID string, backoffN int, err error) {
 	if writeRefused(err) {
-		m.endAnswered(ctx, projectID, runID, sanitizeErr(err))
+		m.endAnswered(ctx, project.ID, runID, sanitizeErr(err))
 		return
 	}
 	var rl *RateLimitError
@@ -1191,7 +1191,7 @@ func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID stri
 	default:
 		until = m.clock().Add(expBackoff(backoffN))
 	}
-	m.failRun(ctx, projectID, runID, backoffN, sanitizeErr(err), until)
+	m.failRun(ctx, project, runID, backoffN, sanitizeErr(err), until)
 }
 
 // configRefused ends a run whose stored forge config the run refuses
@@ -1208,20 +1208,21 @@ func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID stri
 // error" for the refusals that are no configError (no owner or repo, an
 // unreadable config). A PATCH that sets forge right lets the next run clear
 // the state, as a run that syncs does.
-func (m *SyncManager) configRefused(ctx context.Context, projectID, runID string, backoffN int, err error) {
-	m.failRun(ctx, projectID, runID, backoffN, err.Error(), m.clock().Add(expBackoff(backoffN)))
+func (m *SyncManager) configRefused(ctx context.Context, project store.ProjectRow, runID string, backoffN int, err error) {
+	m.failRun(ctx, project, runID, backoffN, err.Error(), m.clock().Add(expBackoff(backoffN)))
 }
 
 // failRun stamps a run that failed on the project — sync_status error, msg in
 // last_error, backoff_until, backoff_n one more — and finishes it as a clean
-// abort with the backoff set.
-func (m *SyncManager) failRun(ctx context.Context, projectID, runID string, backoffN int, msg string, until time.Time) {
-	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
-		SyncStatus: strptr("error"), LastError: &msg, BackoffUntil: &until,
-	})
-	_ = store.MergeProjectSyncCursor(ctx, m.pool, projectID,
-		json.RawMessage(fmt.Sprintf(`{"backoff_n":%d}`, backoffN+1)))
-	m.finish(projectID, runID, msg, true, true)
+// abort with the backoff set. The backoff is the forge's the run went to: a
+// PATCH of forge meanwhile ended it, and this run sets none on the new target
+// (store.FailProjectSync, issue #509).
+func (m *SyncManager) failRun(ctx context.Context, project store.ProjectRow, runID string, backoffN int, msg string, until time.Time) {
+	held, err := store.FailProjectSync(ctx, m.pool, project.ID, project.Forge, msg, until, backoffN+1)
+	if err != nil {
+		slog.Warn("forge: the failed sync run is not recorded on its project", "project", project.ID, "error", err)
+	}
+	m.finish(project.ID, runID, msg, true, held)
 }
 
 // expBackoff = min(base * 2^n, cap). n is the count of prior consecutive failures.
