@@ -231,4 +231,8 @@ func (r Recordings) Insert(ctx context.Context, q RecordedRequest, o RecordedOut
 const evictRecordingBodies = `UPDATE context_llm_recordings
 	SET request_body = NULL, response_body = NULL
 	WHERE created_at >= $1 AND created_at < $2
-	  AND request_body IS NOT NULL`
+	  AND ` + recordingBodyHeld
+
+// recordingBodyHeld is the condition of a recording the retention has not
+// cleared (evictRecordingBodies).
+const recordingBodyHeld = `request_body IS NOT NULL`
