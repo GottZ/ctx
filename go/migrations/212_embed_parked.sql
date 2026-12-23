@@ -50,7 +50,8 @@
 --
 -- LOCKS AND DURATION. ACCESS EXCLUSIVE on context_blocks from the first
 -- statement to the commit, SHARE ROW EXCLUSIVE on context_embed_failures. No row
--- is read or written: 10 ms at any size. `SET LOCAL lock_timeout = '3s'` (house pattern) bounds each wait
+-- is read or written: 29 ms at 12 600 blocks and 59 ms at 1 000 000 for the whole
+-- file. `SET LOCAL lock_timeout = '3s'` (house pattern) bounds each wait
 -- for a lock: behind a transaction that has read or written context_blocks and
 -- lasts longer (a dump reads it) the file fails with 55P03, nothing changed,
 -- and the next start tries again.
@@ -117,18 +118,28 @@ CREATE OR REPLACE TRIGGER trg_embed_failure_parked_trunc
     AFTER TRUNCATE ON context_embed_failures FOR EACH STATEMENT
     EXECUTE FUNCTION context_embed_failures_parked();
 
--- (2) The indexes, in an empty store.
+-- (2) The indexes, in an empty store. An index of one of the two names with
+-- another definition than that of migration 175 is left alone, as the daemon
+-- leaves it, which then says so.
 DO $do$
+DECLARE
+    v_name TEXT;
+    v_cols TEXT;
+    v_def  TEXT;
 BEGIN
     IF EXISTS (SELECT 1 FROM context_blocks) THEN
         RETURN;
     END IF;
-    DROP INDEX IF EXISTS public.idx_embedding_pending_scope_sens;
-    CREATE INDEX idx_embedding_pending_scope_sens ON public.context_blocks (scope, sensitivity, created_at, id)
-        WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
-    DROP INDEX IF EXISTS public.idx_embedding_pending_sens;
-    CREATE INDEX idx_embedding_pending_sens ON public.context_blocks (sensitivity, created_at, id)
-        WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
+    FOR v_name, v_cols IN VALUES ('idx_embedding_pending_scope_sens', 'scope, sensitivity, created_at, id'),
+                                 ('idx_embedding_pending_sens', 'sensitivity, created_at, id') LOOP
+        SELECT pg_get_indexdef(to_regclass('public.' || v_name)) INTO v_def;
+        IF v_def = format('CREATE INDEX %s ON public.context_blocks USING btree (%s) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))', v_name, v_cols) THEN
+            EXECUTE format('DROP INDEX public.%I', v_name);
+        ELSIF v_def IS NOT NULL THEN
+            CONTINUE;
+        END IF;
+        EXECUTE format('CREATE INDEX %I ON public.context_blocks (%s) WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked', v_name, v_cols);
+    END LOOP;
     CREATE INDEX IF NOT EXISTS idx_blocks_embed_parked ON public.context_blocks (scope, id)
         WHERE embed_parked;
 END

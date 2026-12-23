@@ -3667,7 +3667,14 @@ A block the backfill cannot embed is *parked*: its memo has `next_attempt_at = '
 | `idx_embedding_pending_scope_sens`, `idx_embedding_pending_sens` | keys as before, the predicate ends in `AND NOT embed_parked` |
 | `idx_blocks_embed_parked (scope, id) WHERE embed_parked` | what a tenant's release and `embed_backlog` in `/api/status` read; the backlog counts parked blocks as before |
 
-TABLE
+**What it changes.** Measured on the production image with 1 000 000 blocks, on a host with other work (`TestParkedBlocksMeasure`):
+
+| parked blocks | a pick that finds nothing, before | since 212 | parked again in a release round, before | since 212 |
+|---:|---:|---:|---:|---:|
+| 10 000 | 71 848 buffers, 0.3 to 0.4 s | 290 buffers, 4 ms | 1 701 in 120 s | all 10 000 in 101 s |
+| 100 000 | 812 176 buffers, 2.8 to 4.0 s | 140 buffers, 5 ms | 1 722 in 120 s | 10 362 in 120 s |
+
+A pick in the middle of such a round reads no more than one outside of it, so the round grows with its blocks and no longer with their square. A release writes each block next to its memo now: 10 000 page by page took 3.8 s instead of 1.0 s, 100 000 took 90 s instead of 72 s.
 
 **What the daemon does after the start.** The file adds the column and the triggers and touches no block: `ADD COLUMN` holds `ACCESS EXCLUSIVE` to the commit, and 1 000 marks under it held every reader for 0.3 s. Once it is up, the daemon marks the blocks that are parked already, page by page (`store.SettleEmbedParked`, one line `embed_parked settled`), and looks at each start whether every mark is its memo's. Then it builds the indexes, `CONCURRENTLY` and in the background; the file builds them itself only in an empty store ([Migration 210](#migration-210-the-identity-of-a-block-is-compared-by-bytes-and-serves-the-topic-map-and-the-block-counts-know-the-type), *An index an earlier migration left out*). The two of a taken name are built beside the old one as `<name>_new` and then put in its place, under `ACCESS EXCLUSIVE` for the moment of a drop and a rename, tried three times with a wait of 200 ms each. Until all of it is done every statement runs on the indexes it had, at its cost before this release, and `/health` reads `degraded`. With `contract.build_indexes` off nothing is built and that stays so; by hand, each statement by itself:
 
@@ -3687,9 +3694,17 @@ ALTER INDEX idx_embedding_pending_sens_new RENAME TO idx_embedding_pending_sens;
 COMMIT;
 ```
 
-**A re-embed migration under way** keeps its vectors and its status. The two `_next` twins it may have built have the old predicate; the verify, or the index repair of a green verdict, builds them again.
+**A re-embed migration under way** keeps its vectors and its status. The two `_next` twins it may have built have the old predicate; the verify, or the index repair of a green verdict, builds them again. A rollback of a migration that was confirmed before this upgrade brings the two indexes of before back under their names; the next start replaces them, and `/health` reads `degraded` until then.
 
-LOCKS
+**Locks and duration.** The file holds `ACCESS EXCLUSIVE` on `context_blocks` and `SHARE ROW EXCLUSIVE` on `context_embed_failures` to its commit, and reads and writes no row. What follows in the running daemon holds neither a reader nor a writer for longer than one row or one swap. Measured on the production image, 1.5 KB of heap a row (`TestMigration212LockWindow`, `CTX_M212_STORES=12600:24,1000000:10000,1000000:100000`):
+
+| blocks, parked | the file | longest wait of a reader, a writer beside it | the marks | the indexes | longest wait of a reader beside both |
+|---:|---:|---:|---:|---:|---:|
+| 12 600, 24 | 29 ms | 13 ms, 7 ms | 19 ms | 0.5 s | 3 ms |
+| 1 000 000, 10 000 | 40 ms | 13 ms, 51 ms | 4.8 s | 49 s | 27 ms |
+| 1 000 000, 100 000 | 59 ms | 24 ms, 91 ms | 37 s | 55 s | 189 ms |
+
+Each wait for a lock ends after 3 s (`lock_timeout`, `55P03`): behind a transaction that has read or written `context_blocks` and lasts longer, a `pg_dump` for one, the file fails with nothing changed, and the next start tries again. Readers and writers that come in behind the waiting file wait those 3 s at most. The swap of an index waits 200 ms and is tried again after a minute, then at growing intervals up to an hour.
 
 **Rolling deploy.** An instance of an older release beside this schema parks, releases and embeds as before, and the column stays right, because the trigger keeps it. Its pick does not name the column, so it cannot use the two new indexes: it reads the pending blocks of the store through `idx_embedding_pending`, those of never-embedded types included, as before migration 171. A release it runs takes the memo before the block; beside a content change of the same block one of the two can end with `40P01`.
 

@@ -68,7 +68,7 @@ func TestMigration175(t *testing.T) {
 			return fmt.Sprint(v)
 		}
 		before := read()
-		if err := store.RunMigrations(ctx, pool); err != nil {
+		if err := store.RunMigrationsUpTo(ctx, pool, 211); err != nil {
 			t.Fatalf("run migrations: %v", err)
 		}
 		if after := read(); before != after {
@@ -83,7 +83,7 @@ func TestMigration175(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := store.RunMigrations(ctx, pool); err != nil {
+		if err := store.RunMigrationsUpTo(ctx, pool, 211); err != nil {
 			t.Fatalf("run migrations: %v", err)
 		}
 		var def string
