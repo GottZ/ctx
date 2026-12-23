@@ -148,10 +148,11 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // the backfill's order.
 //
 // The GitHub POST happened BEFORE this Tx (a wire create can not roll back). If it
-// fails, the number is recorded without it (pushCreated.finalize); only where the
-// database takes nothing any more, or the process ends between the two, the forge
-// issue exists without a local number and a re-run would create a duplicate — the
-// documented dual-write window (v1; §4.5.3).
+// fails, the number is recorded without it (pushCreated.finalize), and where the
+// connection is lost with it, on another one (RecordPushCreate). Where the
+// answer to the POST is lost, the database takes nothing any more, or the process
+// ends between the two, the forge issue exists without a local number and a
+// re-run creates a duplicate — the documented dual-write window (v1; §4.5.3).
 //
 // forgeUpdatedAt is the forge's updated_at the create's answer carried (nil:
 // none it could read): the mapping's forge stamp, as a pull records it
@@ -205,8 +206,8 @@ func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID 
 					return fmt.Errorf("store: finalize push create: %w", err)
 				}
 			}
-			// The forge state the create left (open, or closed after the
-			// follow-up PATCH), issue #491.
+			// The forge state the create left, open: a close is a push of its
+			// own (issue #491).
 			return StampForgeState(ctx, tx, blockID, ctxFields)
 		})
 }
@@ -226,7 +227,8 @@ type pushCreated struct {
 // record writes the mapping: forge_id 0→id, base := the version sent, keyed on
 // block_id (the per-block unique index), so the change of the primary key is a
 // plain UPDATE. holds says that the block is still at that version, at its
-// updated_at (nil: the transaction's now()); it stays a push candidate else.
+// updated_at (nil: the transaction's now()); it stays a push candidate else. A
+// mapping that has another number by now is left alone.
 func (c pushCreated) record(ctx context.Context, db pgxdb.Execer, holds bool, at *time.Time) error {
 	if _, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map
@@ -234,7 +236,7 @@ func (c pushCreated) record(ctx context.Context, db pgxdb.Execer, holds bool, at
 		       conflict = false, conflict_at = NULL,
 		       metadata = metadata || $4::jsonb,
 		       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
-		 WHERE block_id = $1::uuid AND entity_kind = $8`,
+		 WHERE block_id = $1::uuid AND entity_kind = $8 AND forge_id IN (0, $2)`,
 		c.blockID, c.forgeID, c.hash, baseFieldsMeta(c.fields), c.stamp, holds, at, c.kind); err != nil {
 		return fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
 	}
@@ -268,6 +270,14 @@ func (c pushCreated) finalize(ctx context.Context, db pushDB, projectID string, 
 	return nil
 }
 
+// RecordPushCreate writes the mapping of an entity (kind issue or comment) the
+// forge created for a draft and whose finalize failed, as finalize does where
+// the connection still stands: the push calls it on another connection. A mapping
+// that has its number already is written once more to the same end.
+func RecordPushCreate(ctx context.Context, db pgxdb.Execer, kind, blockID string, forgeID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time) error {
+	return pushCreated{kind, blockID, forgeID, ctxHash, ctxFields, forgeUpdatedAt}.record(ctx, db, false, nil)
+}
+
 // renamedBlockIDs runs a title UPDATE that returns (id, title changed) per row
 // and answers the ids whose title it changed.
 func renamedBlockIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]string, error) {
@@ -293,9 +303,9 @@ func renamedBlockIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([
 
 // FinalizePushCreateComment closes a comment push-create: forge_id 0→id, base :=
 // ctxH + snapshot, and the forge's updated_at of the create's answer as the
-// forge stamp (nil keeps the row's, issue #509). No title rename (the comment
-// title was already cascaded to "#<nr>.cL<n>" when its parent issue was
-// pushed). Keyed on block_id. The block as it is once locked decides whether the
+// forge stamp (nil keeps the row's, issue #509). No title rename (the finalize of
+// the parent issue cascades the comment titles to "#<nr>.cL<n>"; where that
+// failed they keep their "#L<seq>.cL<n>"). Keyed on block_id. The block as it is once locked decides whether the
 // comment stays a push candidate, as for an issue.
 func FinalizePushCreateComment(ctx context.Context, db pushDB, projectID, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
 	c := pushCreated{"comment", blockID, commentID, ctxHash, ctxFields, forgeUpdatedAt}

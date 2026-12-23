@@ -408,11 +408,13 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 		noteNoStamp(c.Block.ID, "issue create", stamp)
 		return store.FinalizePushCreateIssue(ctx, conn, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp, projected)
 	})
-	if err != nil && number == 0 {
+	switch {
+	case err != nil && number == 0:
 		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, draft: c.Block.ID, err: err}, store.SyncMap{BlockID: c.Block.ID}, res)
-	}
-	if err != nil || !cont || !closed || number == 0 {
-		return cont, err
+	case err != nil:
+		return false, p.recordCreated(ctx, err, entityKindIssue, c.Block.ID, number, ctxH, ctxFields, stamp)
+	case !cont || !closed || number == 0:
+		return cont, nil
 	}
 	created := *c
 	created.ForgeID, created.BaseHash, created.BaseFields, created.ForgeStamp = number, ctxH, ctxFields, stamp
@@ -448,6 +450,17 @@ func (p *Pusher) create(ctx context.Context, blockID, listedBase string, allow f
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// recordCreated records the number of an entity the forge created and whose
+// finalize failed with err, and answers err. The finalize did so already where
+// only its transaction failed; where the connection that held the push lock is
+// gone, nothing on it did, and the next run would create the entity again. That
+// session's lock went with it, so nothing is waited for.
+func (p *Pusher) recordCreated(ctx context.Context, err error, kind, blockID string, number int64, ctxH string, ctxFields []byte, stamp *time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pushUnlockGrace)
+	defer cancel()
+	return errors.Join(err, store.RecordPushCreate(ctx, p.pool, kind, blockID, number, ctxH, ctxFields, stamp))
 }
 
 // pushComment pushes one candidate comment (create or body-update).
@@ -522,8 +535,8 @@ func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, cl
 		return true, nil
 	}
 	var id int64
+	var created *time.Time
 	cont, err := p.create(ctx, c.BlockID, c.BaseHash, allow, res, func(ctx context.Context, conn *pgx.Conn) error {
-		var created *time.Time
 		var err error
 		if id, created, err = client.CreateComment(ctx, repo, c.ParentForgeID, body); err != nil {
 			return err
@@ -532,10 +545,13 @@ func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, cl
 		noteNoStamp(c.BlockID, "comment create", created)
 		return store.FinalizePushCreateComment(ctx, conn, project.ID, c.BlockID, id, ctxH, ctxFields, created, projected)
 	})
-	if err != nil && id == 0 {
+	switch {
+	case err != nil && id == 0:
 		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, draft: c.BlockID, err: err}, issue, res)
+	case err != nil:
+		return false, p.recordCreated(ctx, err, entityKindComment, c.BlockID, id, ctxH, ctxFields, created)
 	}
-	return cont, err
+	return cont, nil
 }
 
 // pushRecord is the record of one candidate's push section: the advance

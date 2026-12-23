@@ -10,6 +10,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 )
 
 // The close of a closed draft is refused: every run whose close failed created
@@ -77,6 +78,47 @@ func TestTwoInstancesCreateADraftOnce(t *testing.T) {
 			}
 			if n, _, _ := mapByBlock(t, e.pool, id); n == 0 {
 				t.Error("the block is still a draft")
+			}
+		})
+	}
+}
+
+// The session that holds the push lock ends while the POST is on the wire, and the
+// finalize on it with it: the number is recorded on another connection.
+func TestADraftWhosePushSessionEndsIsCreatedOnce(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{entityKindIssue, entityKindComment} {
+		t.Run(kind, func(t *testing.T) {
+			e := i491Setup(t, "pts", "", fakeIssue{Title: "Crane", Body: "five"})
+			var id string
+			if kind == entityKindIssue {
+				id = seedLocalIssue(t, e.pool, e.proj, 1, "Kettle", "draft body")
+			} else {
+				id = seedLocalComment(t, e.pool, e.proj, e.id(t), "#5.cL1", "draft body")
+			}
+			const held = ` FROM pg_locks WHERE locktype = 'advisory' AND classid = hashtext('ctx:forge-push')::oid
+				AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+			_, err := NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject(ctx, e.proj, afterCreate{e.gh.client(), func() {
+				var ended int
+				if err := e.pool.QueryRow(ctx, `SELECT count(pg_terminate_backend(pid))`+held).Scan(&ended); err != nil || ended != 1 {
+					t.Errorf("%d push sessions ended: %v", ended, err)
+				}
+				for left := 1; left > 0; time.Sleep(time.Millisecond) {
+					if err := e.pool.QueryRow(ctx, `SELECT count(*)`+held).Scan(&left); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}}, e.gh.repo(), alwaysAllow)
+			if err == nil {
+				t.Error("the push whose session ended reports no error")
+			}
+			if n, _, _ := mapByBlock(t, e.pool, id); n == 0 {
+				t.Error("the number is not recorded")
+			}
+			e.pushOn(t, e.pool)
+			if n := e.gh.titled("Kettle") + len(e.gh.posted("draft body")); n != 1 {
+				t.Errorf("%d COPIES of the draft at the forge", n)
 			}
 		})
 	}
