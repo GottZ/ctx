@@ -261,7 +261,7 @@ func writeRefused(err error) bool {
 	var failed *transportFailure
 	var asked statusError
 	if errors.As(err, &limited) || errors.As(err, &failed) || errors.As(err, &asked) && asked >= 500 {
-		return false // also of the question about the entity that followed it (patchEntity)
+		return false // also of the question about the entity that followed it (writeEntity)
 	}
 	var redirected redirectedWrite
 	var status writeStatusError
@@ -356,7 +356,8 @@ func (c *githubClient) CreateIssue(ctx context.Context, repo RepoRef, in IssueCr
 }
 
 func (c *githubClient) UpdateIssue(ctx context.Context, repo RepoRef, number int64, p IssuePatch) (*time.Time, error) {
-	raw, err := c.patchEntity(ctx, repo, fmt.Sprintf("issues/%d", number), p)
+	issue := fmt.Sprintf("issues/%d", number)
+	raw, err := c.writeEntity(ctx, repo, http.MethodPatch, issue, issue, p)
 	if err != nil {
 		return nil, err
 	}
@@ -364,8 +365,8 @@ func (c *githubClient) UpdateIssue(ctx context.Context, repo RepoRef, number int
 }
 
 func (c *githubClient) CreateComment(ctx context.Context, repo RepoRef, issueNumber int64, body string) (int64, *time.Time, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", apiBase(repo), repo.Owner, repo.Repo, issueNumber)
-	raw, err := c.doWrite(ctx, http.MethodPost, url, map[string]string{"body": body})
+	issue := fmt.Sprintf("issues/%d", issueNumber)
+	raw, err := c.writeEntity(ctx, repo, http.MethodPost, issue+"/comments", issue, map[string]string{"body": body})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -382,26 +383,28 @@ func (c *githubClient) CreateComment(ctx context.Context, repo RepoRef, issueNum
 }
 
 func (c *githubClient) UpdateComment(ctx context.Context, repo RepoRef, commentID int64, body string) (*time.Time, error) {
-	raw, err := c.patchEntity(ctx, repo, fmt.Sprintf("issues/comments/%d", commentID), map[string]string{"body": body})
+	comment := fmt.Sprintf("issues/comments/%d", commentID)
+	raw, err := c.writeEntity(ctx, repo, http.MethodPatch, comment, comment, map[string]string{"body": body})
 	if err != nil {
 		return nil, err
 	}
 	return answerStamp(raw), nil
 }
 
-// patchEntity PATCHes the issue or comment at path below the repository. The
+// writeEntity sends a write that needs entity, an issue or a comment below the
+// repository: a PATCH of it, or the POST of a comment below its issue. The
 // answers GitHub gives for one that was deleted (404, 410) or transferred (301)
 // are also those for a token that may not write and for a repository that is gone
 // or renamed: only where the repository says that it does not hold the entity
 // is the error leftRepository, about that entity alone.
-func (c *githubClient) patchEntity(ctx context.Context, repo RepoRef, path string, payload any) ([]byte, error) {
-	raw, err := c.doWrite(ctx, http.MethodPatch, repoURL(repo)+"/"+path, payload)
+func (c *githubClient) writeEntity(ctx context.Context, repo RepoRef, method, path, entity string, payload any) ([]byte, error) {
+	raw, err := c.doWrite(ctx, method, repoURL(repo)+"/"+path, payload)
 	var status writeStatusError
 	var redirected redirectedWrite
 	if gone := errors.As(err, &status) && (status == http.StatusNotFound || status == http.StatusGone); !gone && !errors.As(err, &redirected) {
 		return raw, err
 	}
-	repository, holds, askErr := c.repositoryHolds(ctx, repo, path)
+	repository, holds, askErr := c.repositoryHolds(ctx, repo, entity)
 	switch {
 	case askErr != nil:
 		return nil, errors.Join(err, askErr)

@@ -1118,7 +1118,7 @@ func (m *SyncManager) refusedText(projectID string, earlier bool) string {
 		said = append(said, "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again")
 	}
 	if st != nil && st.PushFailed > 0 {
-		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the others were pushed (one the repository no longer holds is listed as gated and not sent again: archive its block, or keep the local version once it is back; one the forge refuses is tried again by every sync; the log names each with the reason)", st.PushFailed, st.firstUnsent))
+		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the others were pushed (one the repository no longer holds is listed as gated and not sent again, and a new comment waits with its issue: archive its block, or keep the local version once it is back; one the forge refuses is tried again by every sync until its block is changed or archived; the log names each with the reason)", st.PushFailed, st.firstUnsent))
 	}
 	return strings.Join(said, "; ")
 }
