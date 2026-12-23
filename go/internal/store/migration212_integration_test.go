@@ -190,8 +190,9 @@ func TestMigration212(t *testing.T) {
 		wantIndexes212(t, pool)
 	})
 
-	// A name another index holds is left alone, and so is one another table's
-	// change took away between the build and the swap.
+	// A name another index holds is left alone, and so are two that changed
+	// between the build of the successor and the swap: the confirm of a re-embed
+	// migration renames the columns they stand on.
 	t.Run("another index of the name stays", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 211)
 		m210Seed(t, pool, 50)
@@ -204,6 +205,14 @@ func TestMigration212(t *testing.T) {
 		}
 		m212Exec(t, pool, `DROP INDEX idx_embedding_pending_sens`)
 		settle(t, pool, true, 1)
+		wantIndexes212(t, pool)
+
+		m212Exec(t, pool, `CREATE INDEX idx_embedding_pending_sens_new ON context_blocks (sensitivity, created_at, id)
+			WHERE embedding_next IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked`)
+		if err := store.SwapPendingSensIndexForTest(ctx, pool); err == nil || !strings.Contains(err.Error(), "changed meanwhile") {
+			t.Errorf("the swap over changed indexes: %v; want it refused", err)
+		}
+		m212Exec(t, pool, `DROP INDEX idx_embedding_pending_sens_new`)
 		wantIndexes212(t, pool)
 	})
 }

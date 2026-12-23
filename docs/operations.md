@@ -3701,7 +3701,7 @@ COMMIT;
 | blocks, parked | the file | longest wait of a reader, a writer beside it | the marks | the indexes | longest wait of a reader beside both |
 |---:|---:|---:|---:|---:|---:|
 | 12 600, 24 | 29 ms | 13 ms, 7 ms | 19 ms | 0.5 s | 3 ms |
-| 1 000 000, 10 000 | 40 ms | 13 ms, 51 ms | 4.8 s | 49 s | 27 ms |
+| 1 000 000, 10 000 | 19 ms | 17 ms, 13 ms | 3.9 s | 39 s | 11 ms |
 | 1 000 000, 100 000 | 59 ms | 24 ms, 91 ms | 37 s | 55 s | 189 ms |
 
 Each wait for a lock ends after 3 s (`lock_timeout`, `55P03`): behind a transaction that has read or written `context_blocks` and lasts longer, a `pg_dump` for one, the file fails with nothing changed, and the next start tries again. Readers and writers that come in behind the waiting file wait those 3 s at most. The swap of an index waits 200 ms and is tried again after a minute, then at growing intervals up to an hour.

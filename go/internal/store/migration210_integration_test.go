@@ -371,8 +371,13 @@ func TestSettleIndexes(t *testing.T) {
 	if n, err := store.SettleIndexes(ctx, pool, true, 0); n != 0 || err == nil {
 		t.Errorf("beside another instance's builds: %d, %v; want nothing built and an error", n, err)
 	}
-	time.AfterFunc(300*time.Millisecond, func() { _, _ = other.Exec(ctx, `SELECT pg_advisory_unlock_all()`) })
+	unlocked := make(chan struct{})
+	time.AfterFunc(300*time.Millisecond, func() {
+		defer close(unlocked)
+		_, _ = other.Exec(ctx, `SELECT pg_advisory_unlock_all()`)
+	})
 	n, err := store.SettleIndexes(ctx, pool, true, time.Minute)
+	<-unlocked
 	defer other.Release()
 	if n != len(left)-1 {
 		t.Errorf("built %d, want %d", n, len(left)-1)

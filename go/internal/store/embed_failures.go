@@ -775,7 +775,9 @@ func (s *releaseSelection) add(v any) string {
 // of the class is a park, their pending blocks on the backfill pick's index
 // ranges (the unembedded ones on idx_embedding_pending_scope_sens, the stale
 // ones on idx_embedding_stale_scope_sens), and each block's regular memo by its
-// block id; the memo is read in a subquery of one row per block (a block has
+// block id. The OFFSET 0 keeps the blocks a range per scope: flattened into a
+// join, the parked ones of every tenant were hashed against the scopes with a
+// scan of the table. The memo is read in a subquery of one row per block (a block has
 // at most one regular memo, idx_embed_failures_backfill), which keeps the
 // probe a probe — joined, the planner hashed the whole memo table.
 func (s *releaseSelection) source(cond string, locked bool) string {
@@ -802,7 +804,8 @@ func (s *releaseSelection) source(cond string, locked bool) string {
 		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived AND NOT b.embed_parked`
 	}
 	return `context_tenant_scopes ts
-		CROSS JOIN LATERAL (` + blocks + `) p
+		CROSS JOIN LATERAL (` + blocks + `
+		  OFFSET 0) p
 		CROSS JOIN LATERAL (
 		  SELECT f.block_id, f.last_class, f.releases, f.first_seen FROM context_embed_failures f` + block + `
 		   WHERE f.block_id = p.id AND ` + cond + `
