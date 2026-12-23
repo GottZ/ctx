@@ -222,9 +222,8 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 }
 
 // checkMigrationRow checks one configuration: against the migration's
-// reference, then against the oldest stored block it may see among the
-// oldest blocks — a document of the store's own, longer than the reference's
-// text. Without such a block the reference alone decides.
+// reference, then against the oldest stored block it may see — a document of
+// the store's own, longer than the reference's text. Without such a block the reference alone decides.
 func (s *Scheduler) checkMigrationRow(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
 	ref *embedmigration.Reference, b *backends.Backend, model string) (rowSpaceVerdict, string) {
 	vec, err := s.embedOn(ctx, router, *b, nil, nil, backends.SensPublic, ref.Text)
@@ -236,7 +235,7 @@ func (s *Scheduler) checkMigrationRow(ctx context.Context, router *dream.Router,
 			"(from %.3f on is one space) — fix or disarm the row and resume; if to_backend itself has changed since the create, abort the migration, purge and create it again",
 			b.Name, model, cos, backends.EmbedEquivalenceThreshold)
 	}
-	a, err := embedmigration.FindAnchor(ctx, s.pool, mig.ToModel, false, b, router.FloorSens)
+	a, err := embedmigration.FindAnchor(ctx, s.pool, mig.ToModel, b, router.FloorSens)
 	if err != nil {
 		return rowSpaceUnmade, "stored block: " + err.Error()
 	}
