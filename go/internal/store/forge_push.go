@@ -63,13 +63,16 @@ type CommentPushCandidate struct {
 
 // ListIssuePushCandidates returns up to `limit` ctx-ahead issue mappings for a
 // project, forge_id ASC (drafts first). conflict rows are excluded (a conflict is
-// the user's domain — 0 wire writes, §4.5.2).
+// the user's domain — 0 wire writes, §4.5.2), and so is a block that was moved
+// out of the project's scope: the pull writes none, and what another scope holds
+// is not the project's to send.
 func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]IssuePushCandidate, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields',
 		       b.id::text, b.title, b.content, b.metadata, b.scope, COALESCE(b.workflow_status,'')
 		  FROM context_project_sync_map m
-		  JOIN context_blocks b ON b.id = m.block_id
+		  JOIN context_projects p ON p.id = m.project_id
+		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
 		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND NOT m.conflict
 		   AND NOT b.is_archived
 		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
@@ -95,12 +98,14 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 // project, forge_id ASC. It resolves each comment's parent issue forge number via
 // the parent block's issue mapping (0 = parent not pushed yet). Run AFTER the
 // issue leg so a freshly written parent number is visible (§4.5.2 issue-first).
+// Of the project's scope alone, as the issues.
 func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]CommentPushCandidate, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields',
 		       b.id::text, b.content, b.metadata, COALESCE(pm.forge_id, 0)
 		  FROM context_project_sync_map m
-		  JOIN context_blocks b ON b.id = m.block_id
+		  JOIN context_projects p ON p.id = m.project_id
+		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
 		  LEFT JOIN context_project_sync_map pm
 		         ON pm.block_id = b.parent_id AND pm.project_id = m.project_id AND pm.entity_kind = 'issue'
 		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND NOT m.conflict
@@ -135,7 +140,8 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // "#5" to the authoritative number. The title is part of the embed input, so
 // every block whose title the rename changed has its vector invalidated in this
 // transaction (InvalidateEmbeddingTx, issue #236): kept searchable, marked
-// stale until the backfill embeds the new title. Locks: the issue row, the
+// stale until the backfill embeds the new title. Locks: the gate of the
+// project's tenant (pushCreated.finalize), the issue row, its mapping, the
 // comment rows (the cascade), then their backfill memos — block before memo,
 // the backfill's order.
 //
@@ -151,27 +157,19 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // ctxHash (project) once it is locked here, since a write committed meanwhile
 // or since the create left a state behind that is still to be sent, stays a push
 // candidate (synced_at -infinity), as in AdvancePushBase (issue #452).
-func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
-	return pgxdb.Write(ctx, pool,
+func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
+	c := pushCreated{"issue", blockID, number, ctxHash, ctxFields, forgeUpdatedAt}
+	return c.finalize(ctx, pool, projectID,
 		pgxdb.Stages{Begin: "store: finalize push create begin", Commit: "store: finalize push create commit"},
 		func(tx pgx.Tx) error {
-			// The rename below gives the row this transaction's now(), so its
-			// time here is of no account.
 			_, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create: %w", err)
 			}
-			// Mapping: forge_id 0→number, base := ctxH (+ snapshot). Keyed on block_id
-			// (the per-block unique index) so the PK forge_id change is a plain UPDATE.
-			if _, err := tx.Exec(ctx, `
-			UPDATE context_project_sync_map
-			   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN now() ELSE '-infinity' END,
-			       conflict = false, conflict_at = NULL,
-			       metadata = metadata || $4::jsonb,
-			       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
-			 WHERE block_id = $1::uuid AND entity_kind = 'issue'`,
-				blockID, number, ctxHash, baseFieldsMeta(ctxFields), forgeUpdatedAt, holds); err != nil {
-				return fmt.Errorf("store: finalize push create mapping: %w", err)
+			// The rename below gives the row this transaction's now(), so its
+			// time here is of no account.
+			if err := c.record(ctx, tx, holds, nil); err != nil {
+				return err
 			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
 			// passed as text to avoid an int→text concat encode).
@@ -187,11 +185,13 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, blockID st
 			// Comment-title cascade — ONE UPDATE over all comments of this issue. Comment
 			// base_hash is title-INDEPENDENT (projection {body}, §3.6), so only the titles
 			// cascade; the "defensiv base rewrite" of §4.5.2 is a no-op for comments by
-			// construction (the issue's own base was rewritten above).
+			// construction (the issue's own base was rewritten above). A comment
+			// moved out of the issue's scope is not the project's to write.
 			cascaded, err := renamedBlockIDs(ctx, tx, `
 			UPDATE context_blocks
 			   SET title = regexp_replace(title, '^#L?\d+', $2), updated_at = now()
-			 WHERE parent_id = $1::uuid AND type_name = 'comment'
+			 WHERE id = ANY(ARRAY(SELECT c.id FROM context_blocks c JOIN context_blocks i ON i.id = c.parent_id AND i.scope = c.scope
+			                       WHERE c.parent_id = $1::uuid AND c.type_name = 'comment' ORDER BY c.id FOR NO KEY UPDATE OF c))
 			RETURNING id::text, old.title IS DISTINCT FROM new.title`, blockID, newPrefix)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create comment cascade: %w", err)
@@ -205,6 +205,54 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, blockID st
 			// follow-up PATCH), issue #491.
 			return StampForgeState(ctx, tx, blockID, ctxFields)
 		})
+}
+
+// pushCreated is what a push knows of an issue or a comment the forge has just
+// created for a draft: the block, the forge's id, the version sent and the
+// forge's stamp.
+type pushCreated struct {
+	kind    string
+	blockID string
+	forgeID int64
+	hash    string
+	fields  json.RawMessage
+	stamp   *time.Time
+}
+
+// record writes the mapping: forge_id 0→id, base := the version sent, keyed on
+// block_id (the per-block unique index), so the change of the primary key is a
+// plain UPDATE. holds says that the block is still at that version, at its
+// updated_at (nil: the transaction's now()); it stays a push candidate else.
+func (c pushCreated) record(ctx context.Context, db pgxdb.Execer, holds bool, at *time.Time) error {
+	if _, err := db.Exec(ctx, `
+		UPDATE context_project_sync_map
+		   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN COALESCE($7::timestamptz, now()) ELSE '-infinity' END,
+		       conflict = false, conflict_at = NULL,
+		       metadata = metadata || $4::jsonb,
+		       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
+		 WHERE block_id = $1::uuid AND entity_kind = $8`,
+		c.blockID, c.forgeID, c.hash, baseFieldsMeta(c.fields), c.stamp, holds, at, c.kind); err != nil {
+		return fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
+	}
+	return nil
+}
+
+// finalize runs fn behind the gate of the project's tenant (HoldProjectTenant).
+// A tenant whose delete has begun gets the mapping alone, one row in a
+// statement of its own, and the answer is still ErrTenantOffboarding: the
+// create is at the forge by then, and a draft that stayed one would be created
+// there again once the tenant's status is set back.
+func (c pushCreated) finalize(ctx context.Context, pool *pgxpool.Pool, projectID string, s pgxdb.Stages, fn func(tx pgx.Tx) error) error {
+	err := pgxdb.Write(ctx, pool, s, func(tx pgx.Tx) error {
+		if err := HoldProjectTenant(ctx, tx, projectID); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+	if errors.Is(err, ErrTenantOffboarding) {
+		return errors.Join(err, c.record(ctx, pool, false, nil))
+	}
+	return err
 }
 
 // renamedBlockIDs runs a title UPDATE that returns (id, title changed) per row
@@ -236,23 +284,14 @@ func renamedBlockIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([
 // title was already cascaded to "#<nr>.cL<n>" when its parent issue was
 // pushed). Keyed on block_id. The block as it is once locked decides whether the
 // comment stays a push candidate, as for an issue.
-func FinalizePushCreateComment(ctx context.Context, pool *pgxpool.Pool, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
-	return pgxdb.Write(ctx, pool, pgxdb.At("store: finalize push create comment"), func(tx pgx.Tx) error {
+func FinalizePushCreateComment(ctx context.Context, pool *pgxpool.Pool, projectID, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
+	c := pushCreated{"comment", blockID, commentID, ctxHash, ctxFields, forgeUpdatedAt}
+	return c.finalize(ctx, pool, projectID, pgxdb.At("store: finalize push create comment"), func(tx pgx.Tx) error {
 		at, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
 		if err != nil {
 			return fmt.Errorf("store: finalize push create comment: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `
-		UPDATE context_project_sync_map
-		   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN $7::timestamptz ELSE '-infinity' END,
-		       conflict = false, conflict_at = NULL,
-		       metadata = metadata || $4::jsonb,
-		       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
-		 WHERE block_id = $1::uuid AND entity_kind = 'comment'`,
-			blockID, commentID, ctxHash, baseFieldsMeta(ctxFields), forgeUpdatedAt, holds, at); err != nil {
-			return fmt.Errorf("store: finalize push create comment: %w", err)
-		}
-		return nil
+		return c.record(ctx, tx, holds, &at)
 	})
 }
 

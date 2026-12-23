@@ -476,7 +476,7 @@ func TestALostScopeRefusesOnlyTheWritesThatNameIt(t *testing.T) {
 	}
 	forge := json.RawMessage(`{"kind":"github","owner":"o","repo":"other"}`)
 	project := func(scope string) error {
-		_, _, err := store.UpdateProject(rctx, f.pool, projects[scope], nil, forge)
+		_, _, err := store.UpdateProject(rctx, f.pool, projects[scope], nil, forge, "")
 		return err
 	}
 	drop := func(scope string) error {

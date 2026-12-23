@@ -68,6 +68,7 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 	breaking := breakingDrifts(report)
 	switch report.Mode {
 	case schemacontract.ModeEnforce:
+		logContractParamDrifts(report) // before the exit: a finding can be why the check could not run (text_encoding)
 		if report.Status == schemacontract.StatusUnchecked || len(breaking) > 0 {
 			logContractBreakingDrifts(breaking, report.Status)
 			slog.Error("contract: enforce mode — refusing to start",

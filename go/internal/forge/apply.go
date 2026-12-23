@@ -613,6 +613,16 @@ func (a *Applier) holdRefused(ctx context.Context, m store.SyncMap, p pulled, er
 	return err
 }
 
+// lockPulled is store.LockPulledBlock behind the gate of the project's tenant,
+// whose delete takes the block, its mapping and the blocks it names in an
+// order of its own.
+func lockPulled(ctx context.Context, tx pgx.Tx, m store.SyncMap, writable, targets []string) (*store.Block, error) {
+	if err := store.HoldProjectTenant(ctx, tx, m.ProjectID); err != nil {
+		return nil, err
+	}
+	return store.LockPulledBlock(ctx, tx, m.BlockID, writable, targets)
+}
+
 // applyLocked carries out the matrix decision on block, the page read's, made
 // without locks (read), in one transaction. A decision that writes
 // nothing ends on the read (endsOnRead): noop on an unflagged mapping,
@@ -692,7 +702,7 @@ func (a *Applier) applyLocked(ctx context.Context, writable []string, m store.Sy
 	var wrote *store.Block // the block a pull wrote, nil for every other decision
 	if err := pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		res, wrote = ApplyResult{}, nil
-		cur, err := store.LockPulledBlock(ctx, tx, m.BlockID, writable, targets)
+		cur, err := lockPulled(ctx, tx, m, writable, targets)
 		if errors.Is(err, store.ErrIssueNotFound) {
 			return nil // archived/vanished since the read — skip, as the read does
 		}
@@ -911,6 +921,9 @@ func (a *Applier) pullCreateIssue(ctx context.Context, project store.ProjectRow,
 func (a *Applier) pullCreate(ctx context.Context, m store.SyncMap, insert func(tx pgx.Tx) (*store.Block, error)) (now store.SyncMap, known bool, err error) {
 	var wrote *store.Block
 	err = pgxdb.Write(ctx, a.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if err := store.HoldProjectTenant(ctx, tx, m.ProjectID); err != nil {
+			return err
+		}
 		now, known, err = store.LockForgeEntity(ctx, tx, m.ProjectID, m.EntityKind, m.ForgeID)
 		if err != nil || known {
 			return err

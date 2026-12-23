@@ -458,8 +458,11 @@ room for it, **measured right before that start**, not once per run:
   and results as they happen. `explain` prints what would start right now.
 - `go/gates_test.sh` checks the slot arithmetic for every bound, the start order,
   the ledger (foreign reservations, dead entries, two simultaneous decisions) and
-  the step end to end with a fake `go` — no test container, about half a minute; the
-  `selfcheck` step runs it whenever `go/gates.sh` or the test changes.
+  the step end to end with a fake `go` — no test container, about half a minute; and
+  the warning about a package that takes longer under `-race` than CI allows, whose
+  limits it reads from the unit job in `ci.yml` by name (`PKG_TIMEOUT_PUSH`,
+  `PKG_TIMEOUT_NIGHTLY`). The `selfcheck` step runs it whenever `go/gates.sh`, the
+  test or `ci.yml` changes.
 
 | Variable | Default | Meaning |
 |---|---|---|

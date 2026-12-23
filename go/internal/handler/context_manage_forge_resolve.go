@@ -170,6 +170,9 @@ func (h *ManageHandler) handleForgeConflictResolve(w http.ResponseWriter, r *htt
 // refusal of the resolver leaves the mapping as it was; only the 500 logs,
 // and its cause stays in the log.
 func writeForgeResolveError(w http.ResponseWriter, r *http.Request, projectID string, res forge.ResolveResult, err error) {
+	if refuseTenantOffboarding(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, forge.ErrConflictNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": forgeNoMappingError})
@@ -229,6 +232,9 @@ func (h *ManageHandler) handleForgeStampReset(w http.ResponseWriter, r *http.Req
 		return
 	}
 	res, err := h.forgeResolver.ResetStamps(r.Context(), *row, d.BlockID, auditStamp(r, ar))
+	if refuseTenantOffboarding(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, forge.ErrConflictNotFound) && d.BlockID == "":
 		projectNotFound(w) // the project row went between the load and the lock

@@ -609,8 +609,9 @@ const tenantDeleteIncompleteMsg = "delete tenant failed: the tenant is offboardi
 // tenantOffboardingMsg answers a write that was to add something to a tenant
 // whose delete has begun (store.ErrTenantOffboarding, issues #555, #593): a
 // scope, a project or the re-init of one, a project-provision re-run, a key, a
-// model consumer or its reactivation — and a write to one of its projects'
-// forge token: a forge PATCH, a project delete, forge-token-set (issue #619).
+// model consumer or its reactivation — and a write to the sealed secrets of
+// one of its projects: a forge PATCH, a project delete, forge-token-set, the
+// webhook secret's rotation or deactivation (issue #619).
 const tenantOffboardingMsg = "the tenant is being deleted; it takes nothing new"
 
 // tenantDeleteRunningMsg answers a tenant-update that names a status other

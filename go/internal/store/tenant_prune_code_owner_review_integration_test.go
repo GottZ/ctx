@@ -26,13 +26,14 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// keyStepHold stops a prune right before the first statement of its key step:
-// it has marked the tenant offboarding and read its scope names.
+// keyStepHold stops a prune right before the first statement of its key step,
+// its turn (issue #619): it has marked the tenant offboarding and read its
+// scope names, and holds nothing another delete waits for.
 func keyStepHold() *pruneHold {
-	return newPruneHold(func(sql string) bool {
-		return strings.Contains(sql, "hashtext(id::text) AS h FROM context_api_keys")
-	})
+	return newPruneHold(isPruneTurn)
 }
+
+func isPruneTurn(sql string) bool { return strings.Contains(sql, "ctx:tenant-delete-turn") }
 
 func TestSecondTenantDeleteLeavesTheNextOwnersKeys(t *testing.T) {
 	f := newP547Fixture(t)

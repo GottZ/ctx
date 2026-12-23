@@ -278,7 +278,10 @@ func CreateProject(ctx context.Context, pool *pgxpool.Pool, p CreateProjectParam
 // admin had set sent to a host of their choice, or used on another
 // repository. A token is set only with forge-token-set (and a fresh
 // project-provision), so a write here never carries a new one.
-func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayName *string, forge json.RawMessage) (row *ProjectRow, tokenDropped bool, err error) {
+//
+// history, with a forge value only, decides over the project's sync state
+// (ForgeHistory): ErrProjectSyncRunning while a sync of the project runs.
+func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayName *string, forge json.RawMessage, history ForgeHistory) (row *ProjectRow, tokenDropped bool, err error) {
 	var forgeArg any
 	if len(forge) > 0 {
 		forgeArg = string(forge)
@@ -294,6 +297,9 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 			if forgeArg != nil {
 				var err error
 				if drop, err = dropsForgeToken(ctx, tx, id, forge); err != nil {
+					return err
+				}
+				if err := decideForgeHistory(ctx, tx, id, forge, history); err != nil {
 					return err
 				}
 			}
@@ -315,9 +321,9 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 
 // dropsForgeToken decides, under the project's row lock, whether writing
 // forge drops the project's token (UpdateProject), and deletes the sealed
-// secret when it does. It takes the request's gate (holdRequestKey), the
-// project tenant's gate (holdProjectTenant: a tenant whose delete has begun
-// is ErrTenantOffboarding), then the project row, then the secret row — the
+// secret when it does. It takes the request's gate and the project tenant's
+// gate (holdProjectWriter: a tenant whose delete has begun is
+// ErrTenantOffboarding), then the project row, then the secret row — the
 // order of every writer of the token (forge.SyncManager.SetToken through
 // LockForgeTarget, DeleteProject):
 // a token set or a delete that meets this write queues on the project row
@@ -327,10 +333,7 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 // behind it met this write in a deadlock.
 func dropsForgeToken(ctx context.Context, tx pgx.Tx, id string, forge json.RawMessage) (bool, error) {
 	name := ForgeTokenSecretName(id)
-	if err := holdProjectWriterKey(ctx, tx, id); err != nil {
-		return false, err
-	}
-	if err := holdProjectTenant(ctx, tx, id); err != nil {
+	if err := holdProjectWriter(ctx, tx, id); err != nil {
 		return false, err
 	}
 	var scope string
@@ -376,17 +379,14 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 		func(tx pgx.Tx) error {
 			// Resolve the scope the credentials live in (the project's own scope). A
 			// vanished/malformed id ⇒ nothing to delete (idempotent, no oracle).
-			// The request's gate, the project tenant's gate (holdProjectTenant:
+			// The request's gate, the project tenant's gate (holdProjectWriter:
 			// a tenant whose delete has begun is ErrTenantOffboarding), then the
 			// project row, then the secrets: the order of every writer of the
 			// forge token (LockForgeTarget, dropsForgeToken). A token set this
 			// delete meets commits first, and the drain below sees its secret;
 			// before, the drain ran before a first token's secret was visible
 			// and left it behind.
-			if err := holdProjectWriterKey(ctx, tx, id); err != nil {
-				return err
-			}
-			if err := holdProjectTenant(ctx, tx, id); err != nil {
+			if err := holdProjectWriter(ctx, tx, id); err != nil {
 				if pgxdb.MalformedUUID(err) {
 					return commitThenStop(ctx, tx) // malformed id → no row
 				}
@@ -409,11 +409,19 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 
 			// Drain the project-scoped credentials by their deterministic names BEFORE
 			// the register-delete (order is cosmetic — different table, no FK — but keeps
-			// the drain readable next to the row it belongs to).
-			if _, err := tx.Exec(ctx,
+			// the drain readable next to the row it belongs to). Both rows are locked
+			// first, in id order, the order of the key step of another tenant's delete
+			// whose key set them (detachKeyRefs). The delete alone takes them as its
+			// plan reads them, and the two sides each held one secret and waited for
+			// the other (40P01, issue #619).
+			names := []string{WebhookSecretName(id), ForgeTokenSecretName(id)}
+			for _, sql := range []string{
+				`SELECT 1 FROM context_secrets WHERE scope = $1 AND name = ANY($2::text[]) ORDER BY id FOR UPDATE`,
 				`DELETE FROM context_secrets WHERE scope = $1 AND name = ANY($2::text[])`,
-				scope, []string{WebhookSecretName(id), ForgeTokenSecretName(id)}); err != nil {
-				return fmt.Errorf("store: delete project secrets: %w", err)
+			} {
+				if _, err := tx.Exec(ctx, sql, scope, names); err != nil {
+					return fmt.Errorf("store: delete project secrets: %w", err)
+				}
 			}
 
 			tag, err := tx.Exec(ctx, `DELETE FROM context_projects WHERE id = $1::uuid`, id)

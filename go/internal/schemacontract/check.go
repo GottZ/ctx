@@ -65,6 +65,16 @@ func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedM
 		ModeSource:  DefaultModeSource,
 	}
 
+	// Before the introspection: a connection whose server converts the text
+	// can fail there (a function body with a character the client's encoding
+	// has none for), and the finding says why.
+	encoding, err := checkTextEncoding(ctx, pool)
+	report.Drifts = encoding
+	if err != nil {
+		report.Status = StatusUnchecked
+		return report, fmt.Errorf("text encoding: %w", err)
+	}
+
 	live, err := Introspect(ctx, pool)
 	if err != nil {
 		report.Status = StatusUnchecked
@@ -113,6 +123,7 @@ func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedM
 		return report, fmt.Errorf("guc probes: %w", err)
 	}
 	drifts = append(drifts, gucDrifts...)
+	drifts = append(drifts, encoding...)
 
 	sortDrifts(drifts)
 	report.Drifts = drifts
