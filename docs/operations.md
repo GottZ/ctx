@@ -3791,10 +3791,10 @@ COMMIT;
 
 **Locks and duration.** The file holds `EXCLUSIVE` on `context_blocks` (its writers wait, its readers do not) and `ACCESS EXCLUSIVE` on `context_project_sync_map` to its commit, and reads and writes no row. What follows in the running daemon holds a writer for one page of marks and a reader for the swap at most. Measured on the production image (`TestMigration213LockWindow`, `CTX_M213_STORES=12600,1000000`):
 
-| mappings | the file | longest wait of a writer, a reader beside it | the marks | the look at each later start | the three indexes | longest wait of a writer, a reader beside the marks |
+| mappings | the file | longest wait of a writer of a mapped block, of a reader beside it | the marks | the look at each later start | the three indexes | longest wait of a writer, a reader beside the marks |
 |---:|---:|---:|---:|---:|---:|---:|
-| 12 600 | 23 to 83 ms | 32 ms, 45 ms | 0.4 to 1.0 s | 16 ms | 0.1 s | 18 ms, 17 ms |
-| 1 000 000 | 36 ms | 49 ms, 12 ms | 50 s | 5.8 s | 1.2 s | 0.4 s, 14 ms |
+| 12 600 | 18 to 83 ms | 27 ms, 9 ms | 0.4 to 1.0 s | 26 ms | 0.1 s | 9 ms, 3 ms |
+| 1 000 000 | 36 to 46 ms | 57 ms, 16 ms | 37 to 50 s | 6.3 s | 1.2 s | 171 ms, 10 ms |
 
 The file does not wait for the mappings with `context_blocks` in hand for longer than 100 ms: it gives both back and tries again, so a pull of an instance that still runs goes through, whichever of the two it has first. After 3 s in all it gives up (`55P03`): beside a transaction that has written `context_blocks` or read the mappings and lasts longer, a `pg_dump` for one, it fails with nothing changed, and the next start tries again.
 
