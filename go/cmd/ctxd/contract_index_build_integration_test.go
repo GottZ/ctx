@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -217,5 +218,41 @@ func TestSettleIndexesMarksTheParkedBlocks(t *testing.T) {
 	var marked string
 	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(title, ','), '') FROM context_blocks WHERE embed_parked`).Scan(&marked); err != nil || marked != "parked" {
 		t.Errorf("marked %q, %v; want the parked block", marked, err)
+	}
+}
+
+// TestSchemaContractBoot_Warn_TheIndexesOfAMigrationAreNoError: the first start
+// on a store with blocks finds the indexes migration 212 leaves to the daemon
+// missing or of the definition before. It builds them, so it logs no error and
+// tells nobody to rename one. With contract.build_indexes off the missing one
+// stays an error.
+func TestSchemaContractBoot_Warn_TheIndexesOfAMigrationAreNoError(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 211)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope) VALUES ('c', 't', 'x', 'private')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RunMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BackfillChecksums(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	const missing = "index:idx_blocks_embed_parked"
+
+	out, exitCode := runContractBootHelper(t, dsn, schemacontract.ModeWarn)
+	if exitCode != 0 || !strings.Contains(out, "breaking drift") || !strings.Contains(out, missing) {
+		t.Errorf("exit code %d, want 0 and %s as a breaking drift while nothing is built:\n%s", exitCode, missing, out)
+	}
+
+	t.Setenv(contractBootHelperBuildEnv, "1")
+	out, exitCode = runContractBootHelper(t, dsn, schemacontract.ModeWarn)
+	if exitCode != 0 || strings.Contains(out, "ERROR") || strings.Contains(out, "breaking drift") || strings.Contains(out, "RENAME") {
+		t.Errorf("exit code %d, want 0, no error and no advice to rename:\n%s", exitCode, out)
+	}
+	for _, want := range []string{"is built now", "idx_blocks_embed_parked", "Nothing to rename or build"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
 	}
 }

@@ -330,6 +330,12 @@ func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (
 	return built, err
 }
 
+// SettlesIndex reports whether a start builds the index name where it is missing
+// (SettleIndexes).
+func SettlesIndex(name string) bool {
+	return slices.ContainsFunc(leftOutIndexes, func(x schemaIndex) bool { return x.name == name })
+}
+
 // leftOutStand reports whether every index of leftOutIndexes stands valid. It
 // compares the definitions, not the names alone: a valid index of another
 // definition under one of the names serves no statement of this release, and

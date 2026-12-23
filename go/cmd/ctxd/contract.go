@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -77,6 +78,9 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 			os.Exit(1)
 		}
 	case schemacontract.ModeWarn:
+		if build {
+			breaking = logIndexesBuiltNow(breaking)
+		}
 		logContractBreakingDrifts(breaking, report.Status)
 		logContractParamDrifts(report)
 	case schemacontract.ModeOff:
@@ -136,6 +140,23 @@ func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 		case <-time.After(pause):
 		}
 	}
+}
+
+// logIndexesBuiltNow logs the missing indexes of breaking that settleIndexes,
+// just started, builds, and returns the rest: the first start on a release whose
+// migration leaves an index to the daemon is no error. Should a build not come
+// about, settleIndexes warns and tries again, and /health reads degraded for as
+// long.
+func logIndexesBuiltNow(breaking []schemacontract.Drift) (rest []schemacontract.Drift) {
+	for _, d := range breaking {
+		name, index := strings.CutPrefix(d.Object, "index:")
+		if d.Class != schemacontract.ClassMissingObject || !index || !store.SettlesIndex(name) {
+			rest = append(rest, d)
+			continue
+		}
+		slog.Info("contract: an index is missing and is built now, beside the running readers and writers", "index", name)
+	}
+	return rest
 }
 
 // breakingDrifts filters report.Drifts down to SeverityBreaking entries —

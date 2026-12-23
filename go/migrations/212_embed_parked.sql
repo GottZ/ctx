@@ -28,14 +28,13 @@
 -- writes the memo, the order of the backfill and of every content change; the
 -- release takes both and skips what is held (store.ReleaseBackfillMemos).
 --
--- (2) Three indexes:
+-- (2) Three indexes. The last condition of the first two is new:
 --
---   idx_embedding_pending_scope_sens (scope, sensitivity, created_at, id)
---   idx_embedding_pending_sens       (sensitivity, created_at, id)
---       WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded
---         AND NOT embed_parked                        the last condition is new
---   idx_blocks_embed_parked          (scope, id)
---       WHERE embed_parked
+--   CREATE INDEX idx_embedding_pending_scope_sens ON context_blocks (scope, sensitivity, created_at, id)
+--       WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
+--   CREATE INDEX idx_embedding_pending_sens ON context_blocks (sensitivity, created_at, id)
+--       WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
+--   CREATE INDEX idx_blocks_embed_parked ON context_blocks (scope, id) WHERE embed_parked;
 --
 -- The third one is what a tenant's release and the backlog of /status read. The
 -- indexes of the stale blocks keep their definition: whoever parks a block
