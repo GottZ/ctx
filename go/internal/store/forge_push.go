@@ -147,9 +147,11 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // comment rows (the cascade), then their backfill memos — block before memo,
 // the backfill's order.
 //
-// The GitHub POST happened BEFORE this Tx (a wire create can not roll back); if
-// this commit fails the forge issue exists without a local number and a re-run
-// would create a duplicate — the documented dual-write window (v1; §4.5.3).
+// The GitHub POST happened BEFORE this Tx (a wire create can not roll back). If it
+// fails, the number is recorded without it (pushCreated.finalize); only where the
+// database takes nothing any more, or the process ends between the two, the forge
+// issue exists without a local number and a re-run would create a duplicate — the
+// documented dual-write window (v1; §4.5.3).
 //
 // forgeUpdatedAt is the forge's updated_at the create's answer carried (nil:
 // none it could read): the mapping's forge stamp, as a pull records it
@@ -159,9 +161,9 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // ctxHash (project) once it is locked here, since a write committed meanwhile
 // or since the create left a state behind that is still to be sent, stays a push
 // candidate (synced_at -infinity), as in AdvancePushBase (issue #452).
-func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
+func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
 	c := pushCreated{"issue", blockID, number, ctxHash, ctxFields, forgeUpdatedAt}
-	return c.finalize(ctx, pool, projectID,
+	return c.finalize(ctx, db, projectID,
 		pgxdb.Stages{Begin: "store: finalize push create begin", Commit: "store: finalize push create commit"},
 		func(tx pgx.Tx) error {
 			_, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
@@ -239,22 +241,31 @@ func (c pushCreated) record(ctx context.Context, db pgxdb.Execer, holds bool, at
 	return nil
 }
 
+// pushDB is what a finalize writes on: the connection that holds the push lock
+// of the entity, with no transaction open, or a pool.
+type pushDB interface {
+	pgxdb.Beginner
+	pgxdb.Execer
+}
+
 // finalize runs fn behind the gate of the project's tenant (HoldProjectTenant).
-// A tenant whose delete has begun gets the mapping alone, one row in a
-// statement of its own, and the answer is still ErrTenantOffboarding: the
-// create is at the forge by then, and a draft that stayed one would be created
-// there again once the tenant's status is set back.
-func (c pushCreated) finalize(ctx context.Context, pool *pgxpool.Pool, projectID string, s pgxdb.Stages, fn func(tx pgx.Tx) error) error {
-	err := pgxdb.Write(ctx, pool, s, func(tx pgx.Tx) error {
+// Where that fails the mapping is written alone, one row in a statement of its
+// own, and the answer is still the error: the create is at the forge by then,
+// and a draft that stayed one is created there again by the next push. A tenant
+// whose delete has begun is one case (ErrTenantOffboarding: its status can be set
+// back), a rename the identity's index does not take another (issue #509). The
+// block stays a push candidate, and the next push finds it in sync.
+func (c pushCreated) finalize(ctx context.Context, db pushDB, projectID string, s pgxdb.Stages, fn func(tx pgx.Tx) error) error {
+	err := pgxdb.Write(ctx, db, s, func(tx pgx.Tx) error {
 		if err := HoldProjectTenant(ctx, tx, projectID); err != nil {
 			return err
 		}
 		return fn(tx)
 	})
-	if errors.Is(err, ErrTenantOffboarding) {
-		return errors.Join(err, c.record(ctx, pool, false, nil))
+	if err != nil {
+		return errors.Join(err, c.record(ctx, db, false, nil))
 	}
-	return err
+	return nil
 }
 
 // renamedBlockIDs runs a title UPDATE that returns (id, title changed) per row
@@ -286,9 +297,9 @@ func renamedBlockIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([
 // title was already cascaded to "#<nr>.cL<n>" when its parent issue was
 // pushed). Keyed on block_id. The block as it is once locked decides whether the
 // comment stays a push candidate, as for an issue.
-func FinalizePushCreateComment(ctx context.Context, pool *pgxpool.Pool, projectID, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
+func FinalizePushCreateComment(ctx context.Context, db pushDB, projectID, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
 	c := pushCreated{"comment", blockID, commentID, ctxHash, ctxFields, forgeUpdatedAt}
-	return c.finalize(ctx, pool, projectID, pgxdb.At("store: finalize push create comment"), func(tx pgx.Tx) error {
+	return c.finalize(ctx, db, projectID, pgxdb.At("store: finalize push create comment"), func(tx pgx.Tx) error {
 		at, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
 		if err != nil {
 			return fmt.Errorf("store: finalize push create comment: %w", err)
