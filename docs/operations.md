@@ -3748,6 +3748,76 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_embedding_pending_sens
 
 If one of the two builds is interrupted, start the older release all the same: it drops what is left of the build and builds the index itself. An index that still had its old definition (the daemon had not come to it) stays as it is. The `_next` twins of a re-embed migration under way go with the column when they have the new predicate; the older release's verify builds them again.
 
+### Migration 213: a push reads the mappings that are ahead, not every one of the project
+
+Issue #509. One column on `context_project_sync_map`, a trigger there and one on `context_blocks` that keep it, two indexes more and one with another key. Nothing has to be done before or after the upgrade.
+
+A push of a project lists the mappings whose block was written since its last base: the block's `updated_at` is another than the mapping's `synced_at`. The two stand in two tables, so every run read every mapping of the project and its block, also when there was nothing to send. The count and the list of the mappings behind the push gate (`synced_at = 'infinity'`) read them all as well, and each page of the flagged ones read and sorted all flagged ones.
+
+| Part | Meaning |
+|---|---|
+| `context_project_sync_map.ahead` | false exactly while there is nothing of the block to push: it is archived, or the mapping is no draft and its `synced_at` is the block's `updated_at` or `infinity`. The triggers `trg_sync_map_ahead` and `trg_block_sync_ahead` compute it for every writer; a value written by hand is computed over |
+| `idx_sync_map_ahead (project_id, entity_kind, forge_id, block_id) WHERE ahead AND NOT conflict` | what a push lists |
+| `idx_sync_map_gated (project_id, block_id) WHERE synced_at = 'infinity'` | the count and the list behind the push gate |
+| `idx_sync_map_conflict` | the key is `(project_id, block_id)`, the predicate `conflict` as before |
+
+**What it changes.** Measured on the production image, a fifth of the mappings issues, 200 gated and 200 flagged (`TestSyncMapReadsMeasure`):
+
+| | 100 000 mappings, before | since 213 | 1 000 000 mappings, before | since 213 |
+|---|---:|---:|---:|---:|
+| both candidate lists, nothing to send | 822 444 buffers, 0.4 s | 62 buffers, 2 ms | 7 381 917 buffers, 4.7 s | 68 buffers, 2 ms |
+| both, with 600 local writes to list | 413 204 buffers, 0.3 s | 5 016 buffers, 6 ms | 4 131 200 buffers, 2.8 s | 5 012 buffers, 8 ms |
+| the count of the gated | 6 789 buffers, 16 ms | 1 111 buffers, 1 ms | 59 731 buffers, 81 ms | 1 122 buffers, 2 ms |
+| the first 50 of the gated | 254 buffers, 1 ms | 295 buffers, 1 ms | 66 285 buffers, 261 ms | 305 buffers, 1 ms |
+| the first 50 of the flagged | 928 buffers, 2 ms | 302 buffers, 1 ms | 935 buffers, 2 ms | 297 buffers, 1 ms |
+
+A write of a mapped block writes its mapping too: 0.66 ms instead of 0.56 ms for the bare `UPDATE`. For a block without a mapping the difference is below the noise.
+
+**What the daemon does after the start.** The file adds the column at `true` and writes no mapping. Once it is up, the daemon has the marks computed, page by page (`store.SettleSyncMapAhead`, one line `the marks of the forge mappings settled`), and looks at each start whether every mark is right; until then a push reads every mapping, as before. Then it builds the indexes, `CONCURRENTLY` and in the background; the file builds them itself only where nothing is mapped. `idx_sync_map_conflict` is built beside the old one as `idx_sync_map_conflict_new` and then put in its place, as [Migration 212](#migration-212-a-parked-block-leaves-the-indexes-the-backfill-picks-from) does with its two. Until all of it is done `/health` reads `degraded`. In a store with mappings the first start logs `contract: an index is missing and is built now` for `idx_sync_map_ahead` and `idx_sync_map_gated`, a `contract: param drift` at `WARN` for `idx_sync_map_conflict`, whose detail says that there is nothing to rename, and then `missing index built` for each of the three. In one without mappings none of these lines comes. With `contract.build_indexes` off nothing is built and that stays so, and in `contract.mode` `enforce` such a start is refused for the two that are missing; by hand, each statement by itself:
+
+```sql
+CREATE INDEX CONCURRENTLY idx_sync_map_ahead ON context_project_sync_map (project_id, entity_kind, forge_id, block_id)
+    WHERE ahead AND NOT conflict;
+CREATE INDEX CONCURRENTLY idx_sync_map_gated ON context_project_sync_map (project_id, block_id)
+    WHERE synced_at = 'infinity';
+CREATE INDEX CONCURRENTLY idx_sync_map_conflict_new ON context_project_sync_map (project_id, block_id)
+    WHERE conflict;
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+DROP INDEX idx_sync_map_conflict;
+ALTER INDEX idx_sync_map_conflict_new RENAME TO idx_sync_map_conflict;
+COMMIT;
+```
+
+**Locks and duration.** The file holds `EXCLUSIVE` on `context_blocks` (its writers wait, its readers do not) and `ACCESS EXCLUSIVE` on `context_project_sync_map` to its commit, and reads and writes no row. What follows in the running daemon holds a writer for one page of marks and a reader for the swap at most. Measured on the production image (`TestMigration213LockWindow`, `CTX_M213_STORES=12600,1000000`):
+
+| mappings | the file | longest wait of a writer, a reader beside it | the marks | the indexes | longest wait of a writer beside both |
+|---:|---:|---:|---:|---:|---:|
+| 12 600 | 83 ms | 32 ms, 45 ms | 1.0 s | 0.4 s | 18 ms |
+
+Each wait for a lock ends after 3 s (`lock_timeout`, `55P03`): beside a transaction that has written `context_blocks` or read the mappings and lasts longer, a `pg_dump` for one, the file fails with nothing changed, and the next start tries again.
+
+**Locks of a writer since.** A write of a mapped block takes the block, then a lock of the project's mappings (`pg_advisory_xact_lock_shared`, one per project and transaction), then the mapping. A write of many mappings of a project (a stamp reset of the whole project, `forge_history: new`, a project delete) takes that lock alone, so the two wait for each other in turn and in no deadlock.
+
+**Rolling deploy.** An instance of an older release beside this schema writes blocks and bases as before, and the column stays right, because the triggers keep it; a write of either release is pushed by either. Its contract finds `idx_sync_map_conflict` of another definition (`attention` in `/health`), which it does not touch. It does not take the lock of the project's mappings for itself alone: a stamp reset of a whole project or a project delete that it runs beside a guard resolution of several of the project's issues can end one of the two with `40P01`.
+
+**Way back** (`TestMigration213WayBack`). To take the schema back to 212, stop every instance of a release that embeds 213, then run this with `psql -v ON_ERROR_STOP=1`. Nothing is lost: what is to be pushed follows from the blocks and the bases, which stay. An index `idx_sync_map_conflict_new` the daemon had not put in its place yet goes too:
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+DROP TRIGGER IF EXISTS trg_block_sync_ahead ON context_blocks;
+DROP TRIGGER IF EXISTS trg_sync_map_ahead ON context_project_sync_map;
+DROP FUNCTION IF EXISTS context_blocks_sync_ahead();
+DROP FUNCTION IF EXISTS context_sync_map_ahead();
+-- The index of the candidates goes with the column.
+ALTER TABLE context_project_sync_map DROP COLUMN IF EXISTS ahead;
+DROP INDEX IF EXISTS idx_sync_map_gated, idx_sync_map_conflict, idx_sync_map_conflict_new;
+CREATE INDEX idx_sync_map_conflict ON context_project_sync_map (project_id) WHERE conflict;
+DELETE FROM _migrations WHERE version = 213;
+COMMIT;
+```
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.

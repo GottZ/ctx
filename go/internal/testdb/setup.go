@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -440,6 +441,7 @@ func newDatabase(t *testing.T, template, strategy string, maxVersion int) (*pgxp
 		t.Fatalf("testdb: connect pool for %s: %v", name, err)
 	}
 	t.Cleanup(func() {
+		wantSyncMapMarks(t, dsn)
 		pool.Close()
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer dropCancel()
@@ -457,6 +459,27 @@ func newDatabase(t *testing.T, template, strategy string, maxVersion int) (*pgxp
 		}
 	}
 	return pool, dsn
+}
+
+// wantSyncMapMarks fails a test that leaves a forge mapping whose block was
+// written since its base and that does not say so (context_project_sync_map.ahead,
+// migration 213): no push would ever send that write. Asked of every test's
+// database, so whatever a test has write a block or a mapping is held to it. A
+// database without the column, or one that no longer answers, has nothing to say.
+func wantSyncMapMarks(t *testing.T, dsn string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var lost int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM context_project_sync_map m JOIN context_blocks b ON b.id = m.block_id
+		WHERE NOT m.ahead AND NOT b.is_archived AND (m.forge_id = 0 OR b.updated_at <> m.synced_at AND m.synced_at <> 'infinity')`).Scan(&lost); err == nil && lost > 0 {
+		t.Errorf("testdb: %d forge mappings are ahead of their base and do not say so (context_project_sync_map.ahead)", lost)
+	}
 }
 
 // dsnForDB rewrites the container's admin DSN to point at the given database.

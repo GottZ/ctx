@@ -75,7 +75,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 		  FROM context_project_sync_map m
 		  JOIN context_projects p ON p.id = m.project_id
 		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
-		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND NOT m.conflict
+		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND m.ahead AND NOT m.conflict
 		   AND NOT b.is_archived
 		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
 		 ORDER BY m.forge_id ASC
@@ -110,7 +110,7 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
 		  LEFT JOIN context_project_sync_map pm
 		         ON pm.block_id = b.parent_id AND pm.project_id = m.project_id AND pm.entity_kind = 'issue'
-		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND NOT m.conflict
+		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND m.ahead AND NOT m.conflict
 		   AND NOT b.is_archived
 		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
 		 ORDER BY m.forge_id ASC
@@ -143,9 +143,9 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // every block whose title the rename changed has its vector invalidated in this
 // transaction (InvalidateEmbeddingTx, issue #236): kept searchable, marked
 // stale until the backfill embeds the new title. Locks: the gate of the
-// project's tenant (pushCreated.finalize), the issue row, its mapping, the
-// comment rows (the cascade), then their backfill memos — block before memo,
-// the backfill's order.
+// project's tenant (pushCreated.finalize), the issue row and its mapping, the
+// comment rows (the cascade) and theirs, then their backfill memos — block
+// before memo, the backfill's order.
 //
 // The GitHub POST happened BEFORE this Tx (a wire create can not roll back); if
 // this commit fails the forge issue exists without a local number and a re-run
@@ -167,11 +167,6 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID,
 			_, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create: %w", err)
-			}
-			// The rename below gives the row this transaction's now(), so its
-			// time here is of no account.
-			if err := c.record(ctx, tx, holds, nil); err != nil {
-				return err
 			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
 			// passed as text to avoid an int→text concat encode).
@@ -197,6 +192,12 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID,
 			RETURNING id::text, old.title IS DISTINCT FROM new.title`, blockID, newPrefix)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create comment cascade: %w", err)
+			}
+			// Behind the blocks: their writes take the mappings, this one's
+			// among them (trg_block_sync_ahead). The rename gave the row this
+			// transaction's now(), so its time at the lock is of no account.
+			if err := c.record(ctx, tx, holds, nil); err != nil {
+				return err
 			}
 			for _, id := range append(renamed, cascaded...) {
 				if err := InvalidateEmbeddingTx(ctx, tx, id); err != nil {
@@ -598,6 +599,9 @@ func HasPendingHolds(ctx context.Context, pool *pgxpool.Pool, projectID string) 
 // a resolution and a stamp reset — sets the holds (HoldFetchCursor) and
 // drops the marks (DropPendingHolds) in the same transaction.
 func LockPendingHolds(ctx context.Context, tx pgx.Tx, projectID string) ([]PendingHold, error) {
+	if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT block_id::text, entity_kind, (metadata->>'hold_pending')::timestamptz
 		  FROM context_project_sync_map WHERE `+pendingHoldsWhere+`

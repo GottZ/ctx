@@ -110,6 +110,8 @@ const (
 // it, the marks of the parked blocks (store.SettleEmbedParked), which the
 // indexes of the backfill's pick are built on, and once more behind a change of
 // an index: a mark without a park is looked for on idx_blocks_embed_parked alone.
+// The marks of the forge mappings (store.SettleSyncMapAhead) come first of all,
+// so idx_sync_map_ahead is built over what is left to push.
 func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 	mark := func() error {
 		marked, err := store.SettleEmbedParked(ctx, pool)
@@ -118,7 +120,17 @@ func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 		}
 		return err
 	}
+	aheadSettled := false
 	for pause := settleRetryFirst; ; pause = min(2*pause, settleRetryMax) {
+		if !aheadSettled {
+			marked, err := store.SettleSyncMapAhead(ctx, pool)
+			if marked > 0 {
+				slog.Info("the marks of the forge mappings settled", "mappings", marked)
+			}
+			if aheadSettled = err == nil; !aheadSettled && ctx.Err() == nil {
+				slog.Warn("the marks of the forge mappings are not settled; a push reads a mapping in sync that says it is ahead, and sends none that wrongly says it is not", "error", err, "retry_in", pause.String())
+			}
+		}
 		merr := mark()
 		changed, err := store.SettleIndexes(ctx, pool, build, 0)
 		if changed > 0 {
@@ -132,7 +144,7 @@ func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 				slog.Error("contract: re-check after an index change failed", "error", err)
 			}
 		}
-		if err == nil && merr == nil {
+		if err == nil && merr == nil && aheadSettled {
 			return
 		}
 		if merr != nil {

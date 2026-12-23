@@ -27,6 +27,11 @@
 // the order of its own plan. The supersedes lock of the scope keeps the two
 // apart, the delete's step on the mappings among them (issue #509).
 //
+// A write of a mapped block takes the mapping behind it (migration 213). One that
+// writes several has them in the order of its plan, and the delete of another
+// tenant, which takes the mappings without the blocks (pruneForeignMaps), keeps
+// it off with the lock of the project's mappings (store.lockSyncMaps).
+//
 // The embed-exclusion reconcile is no writer of a project, but takes its
 // issues' blocks without a gate, in id order; the delete takes them so too.
 //
@@ -228,6 +233,16 @@ func newMatrixEnv(t *testing.T, first string) *matrixEnv {
 			_, err := store.ReconcileEmbedExcluded(ctx, pool)
 			return err
 		}, 0},
+		// A write of a mapped block takes its mapping (trg_block_sync_ahead), and
+		// this one writes all three in one transaction.
+		{"guard resolution of the issues", []string{holdIssue, holdMapping}, "flagged", func(ctx context.Context, r matrixRound) error {
+			var ids []string
+			if err := pool.QueryRow(ctx, `SELECT COALESCE(array_agg(block_id::text ORDER BY forge_id), '{}') FROM context_project_sync_map WHERE project_id = $1::uuid`, r.p.ID).Scan(&ids); err != nil || len(ids) == 0 {
+				return err // none: the delete took them
+			}
+			_, _, err := store.GuardResolveBatch(ctx, pool, ids, "keep", []string{r.p.Scope, r.slug + "x:main"})
+			return err
+		}, 0},
 		{"sync: a pulled issue that names others", []string{holdIssue}, "family", func(ctx context.Context, r matrixRound) error {
 			_, err := applier.ApplyIssues(ctx, r.p, []IssueRemote{{Number: 12, Title: "two", State: "open", Body: "see #11 and #13", UpdatedAt: time.Now()}})
 			return err
@@ -358,8 +373,8 @@ func (e *matrixEnv) seedIssues(t *testing.T, p store.ProjectRow, kind string, la
 		if draft {
 			number = 0
 		}
-		if _, err := e.pool.Exec(ctx, `INSERT INTO context_blocks (id, category, title, content, scope, type_name, type_source, workflow_status, metadata)
-			  VALUES ($1::uuid, 'issue', $2, 'body', $3, 'issue', 'manual', 'backlog', jsonb_build_object('n', $4::text))`,
+		if _, err := e.pool.Exec(ctx, `INSERT INTO context_blocks (id, category, title, content, scope, type_name, type_source, workflow_status, guard_status, metadata)
+			  VALUES ($1::uuid, 'issue', $2, 'body', $3, 'issue', 'manual', 'backlog', 'possible_duplicate', jsonb_build_object('n', $4::text))`,
 			id, fmt.Sprintf("#%d issue %d", number, n), p.Scope, strconv.Itoa(n)); err != nil {
 			t.Fatal(err)
 		}

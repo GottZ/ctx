@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 212,
-    "migration_count": 100,
-    "migration_chain_sha256": "da2d1b0e1ca2bd5165d2f29502c44a21b18c932e32befec299d10723e6392550",
+    "migration_max": 213,
+    "migration_count": 101,
+    "migration_chain_sha256": "aa3dde61479643d83e7529c56dba33f8c4090fd916f378583fac592c946d929b",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -3603,6 +3603,12 @@
           "type": "jsonb",
           "not_null": true,
           "storage": "x"
+        },
+        {
+          "name": "ahead",
+          "type": "boolean",
+          "not_null": true,
+          "storage": "p"
         }
       ],
       "row_security": false
@@ -6428,8 +6434,14 @@
     "idx_struct_links_scope_created": {
       "def_hash": "5a80b67e7dfb6fd6297d65fd8467a0da4fcf16c590a81f25c5a7781b52d3f7bd"
     },
+    "idx_sync_map_ahead": {
+      "def_hash": "1577f43f0d3074896543ecd720d080a8b4b9b8f344655a626ae8c3f02c5712e7"
+    },
     "idx_sync_map_conflict": {
-      "def_hash": "ead3550985cfc85e5d7d471840bf12b8adfe9e331452d25c7e962564b3f16af7"
+      "def_hash": "72dd0fe0c1d641da009ec4507301385df10aa070241b310245659f4fd55a78b8"
+    },
+    "idx_sync_map_gated": {
+      "def_hash": "847e763a8c0a4d10da19c565e10186fbb1edbab8922fd928d0a08b6755421b7c"
     },
     "idx_sync_runs_project": {
       "def_hash": "1de9371b0379bbc955fa10744c398c82140e4520e7bfc11daede078c97f61384"
@@ -6688,8 +6700,14 @@
     "context_blocks_retype()": {
       "src_hash": "9d26418f2f8cc8ba4e662c06c91901c1a91e7ca83d8d687f96a03717b9221278"
     },
+    "context_blocks_sync_ahead()": {
+      "src_hash": "3e88fce916942e576dcb19339d8b252d3cfcd024fe42634796af87f4d4b5e0b4"
+    },
     "context_embed_failures_parked()": {
       "src_hash": "e314cb3c5dc6b76a5646265688c3025f27811575c55d796b973380ea8c9ae1df"
+    },
+    "context_sync_map_ahead()": {
+      "src_hash": "701bc8d0debe53eabf9f59353e0e7d500d16e638c57bd3ba3c9a88eecfff765e"
     },
     "context_tenant_scopes_embed_excluded()": {
       "src_hash": "be4660e871031a914ac9a9d689a476508dcfaac1f9c5fdba260584127010e7a5"
@@ -6838,6 +6856,9 @@
     "context_blocks.trg_block_retype": {
       "def_hash": "0da2d78c0902ef152a6e9d813b17879bd8e39ab5e55b0da39119f9d0ef25eb09"
     },
+    "context_blocks.trg_block_sync_ahead": {
+      "def_hash": "771c4e7ac906c7d023fba67654d054d5e6a821e4db953834dddc6c3d5c943086"
+    },
     "context_blocks.trg_block_visattr_write": {
       "def_hash": "0ef673e7cc61c93db7f694cd51463169caf5ded2bf368a0b19069ff55be551b5"
     },
@@ -6958,6 +6979,9 @@
     },
     "context_model_keys.trg_model_keys_identity": {
       "def_hash": "49864b0ed0b881ae9bfe237c31cb821c5d003b03faec250c1e20195f6665a873"
+    },
+    "context_project_sync_map.trg_sync_map_ahead": {
+      "def_hash": "fb4853537a1015a75aa41168d6376b882f978a51e189909f64cf05d03cf2a19a"
     },
     "context_secrets.trg_secrets_audit": {
       "def_hash": "e2a7cc38641a5f9928702777f76a2d2e2cd15cf0c760f83a2fa2ac57323207a1"

@@ -55,6 +55,13 @@ func (x schemaIndex) buildSQL() string {
 	return strings.Replace(stmt, " INDEX ", " INDEX CONCURRENTLY ", 1)
 }
 
+// table is the table of x.
+func (x schemaIndex) table() string {
+	_, on, _ := strings.Cut(x.def, " ON ")
+	table, _, _ := strings.Cut(on, " ")
+	return table
+}
+
 // is reports whether def is the definition of x, whatever its storage parameters:
 // an index an operator gave a fillfactor serves the same statements, and is no
 // other one to rename (the contract reports the parameter).
@@ -90,11 +97,25 @@ var (
 		def: `CREATE INDEX idx_blocks_embed_parked ON public.context_blocks USING btree (scope, id) WHERE embed_parked`}
 )
 
+// The indexes of a project's mappings since migration 213: what a push lists,
+// what stands behind the push gate, and the flagged ones, which earlier releases
+// had on the project alone.
+var (
+	syncMapAheadIndex = schemaIndex{name: "idx_sync_map_ahead",
+		def: `CREATE INDEX idx_sync_map_ahead ON public.context_project_sync_map USING btree (project_id, entity_kind, forge_id, block_id) WHERE (ahead AND (NOT conflict))`}
+	syncMapGatedIndex = schemaIndex{name: "idx_sync_map_gated",
+		def: `CREATE INDEX idx_sync_map_gated ON public.context_project_sync_map USING btree (project_id, block_id) WHERE (synced_at = 'infinity'::timestamp with time zone)`}
+	syncMapConflictIndex = schemaIndex{name: "idx_sync_map_conflict",
+		def: `CREATE INDEX idx_sync_map_conflict ON public.context_project_sync_map USING btree (project_id, block_id) WHERE conflict`,
+		was: `CREATE INDEX idx_sync_map_conflict ON public.context_project_sync_map USING btree (project_id) WHERE conflict`}
+)
+
 // leftOutIndexes are the indexes a file before 210 leaves unbuilt at or above
 // its row threshold (171-208), the two of 210 that are no more than a shorter
-// way to an answer, and the three of 212, which that file builds in an empty
-// store only. SettleIndexes builds what is missing of them, one
-// after the other in this order. None is unique: while a unique index is built
+// way to an answer, the three of 212, which that file builds in an empty store
+// only, and the three of 213, which that file builds where nothing is mapped.
+// SettleIndexes builds what is missing of them, one after the other in this
+// order. None is unique: while a unique index is built
 // or dropped CONCURRENTLY, PostgreSQL maintains it but takes it for no ON
 // CONFLICT target, and of two first stores of one identity one failed with
 // 23505.
@@ -102,6 +123,9 @@ var leftOutIndexes = []schemaIndex{
 	parkedIndex,
 	pendingScopeSensIndex,
 	pendingSensIndex,
+	syncMapAheadIndex,
+	syncMapGatedIndex,
+	syncMapConflictIndex,
 	{name: "idx_embedding_pending_type_scope", def: `CREATE INDEX idx_embedding_pending_type_scope ON public.context_blocks USING btree (type_name, scope, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`},
 	{name: "idx_embedding_stale_scope_sens", def: `CREATE INDEX idx_embedding_stale_scope_sens ON public.context_blocks USING btree (scope, sensitivity, created_at, id) WHERE (embedding_stale AND (NOT is_archived))`},
 	{name: "idx_embedding_stale_sens", def: `CREATE INDEX idx_embedding_stale_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE (embedding_stale AND (NOT is_archived))`},
@@ -473,11 +497,11 @@ func replaceIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (bool, err
 
 // swapIndex drops the index of x's earlier definition and gives next its name,
 // under the same bound as the drop of a retired index. It looks at both again
-// under the lock: the confirm of a re-embed migration renames the columns of
-// context_blocks and with them what the two are about.
+// under the lock of their table: the confirm of a re-embed migration renames the
+// columns of context_blocks and with them what the two are about.
 func swapIndex(ctx context.Context, conn *pgx.Conn, x, next schemaIndex) error {
 	return pgxdb.Write(ctx, conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'; LOCK TABLE public.context_blocks IN ACCESS EXCLUSIVE MODE`, retiredLockTimeout.Milliseconds())); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'; LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, retiredLockTimeout.Milliseconds(), x.table())); err != nil {
 			return err
 		}
 		old, err := readIndexState(ctx, tx, x.name)

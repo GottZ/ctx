@@ -615,6 +615,38 @@ func pruneStep(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any)
 	return n, err
 }
 
+// pruneProjects deletes the tenant's projects, each in a transaction of its own
+// (lockSyncMaps): a block of theirs that was moved to another tenant's scope is
+// written there meanwhile.
+func pruneProjects(ctx context.Context, pool *pgxpool.Pool, tenantID string) error {
+	rows, err := pool.Query(ctx, `SELECT id::text FROM context_projects WHERE tenant_id = $1::uuid ORDER BY id`, tenantID)
+	if err != nil {
+		return err
+	}
+	projects, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, id := range projects {
+		if err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if err := takePruneTurn(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id); err != nil {
+				return err
+			}
+			if err := lockSyncMaps(ctx, tx, id); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `DELETE FROM context_projects WHERE id = $1::uuid AND tenant_id = $2::uuid`, id, tenantID)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // pruneScopeDeletes lists the scope-carried data tables drained after the
 // dream links and the blocks (pruneScopeBlocks), IN FK ORDER. Each statement
 // is fully static (no string interpolation → no gosec G201). $1 = the
@@ -906,7 +938,7 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	// (FK scope -> context_tenant_scopes is NO ACTION), so it MUST go before BOTH the
 	// tenant row delete (step 8) and the scope teardown. context_project_sync_runs
 	// (079) AND context_project_sync_map (080, I-F) both CASCADE off context_projects.
-	if _, err := pruneStep(ctx, pool, `DELETE FROM context_projects WHERE tenant_id = $1::uuid`, tenantID); err != nil {
+	if err := pruneProjects(ctx, pool, tenantID); err != nil {
 		return fmt.Errorf("store: prune tenant projects: %w", err)
 	}
 	// 8: the closing rounds over the scopes, then the tenant row in the round
