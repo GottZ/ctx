@@ -73,7 +73,7 @@ func TestEmbedBackfillArm_WiredIntoRun_Integration(t *testing.T) {
 	seedPendingBlock(t, pool, "run-wiring-pending", time.Hour)
 
 	runCtx, stop := context.WithCancel(ctx)
-	defer func() { stop(); s.Wait() }()
+	defer func() { stop(); s.Wait(ctx) }()
 	go s.Run(runCtx)
 
 	deadline := time.Now().Add(30 * time.Second)

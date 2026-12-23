@@ -128,7 +128,7 @@ func TestDistillBlockingArm(t *testing.T) {
 	}
 
 	runCtx, stop := context.WithCancel(ctx)
-	defer func() { stop(); s.Wait() }()
+	defer func() { stop(); s.Wait(ctx) }()
 	go s.Run(runCtx)
 
 	// The sweep is the first thing runDistiller does, so it lands long before the
