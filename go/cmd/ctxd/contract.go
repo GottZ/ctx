@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -77,6 +78,9 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 			os.Exit(1)
 		}
 	case schemacontract.ModeWarn:
+		if build {
+			breaking = logIndexesBuiltNow(breaking)
+		}
 		logContractBreakingDrifts(breaking, report.Status)
 		logContractParamDrifts(report)
 	case schemacontract.ModeOff:
@@ -102,10 +106,24 @@ const (
 )
 
 // settleIndexes runs store.SettleIndexes until nothing is left to do, and has
-// the contract checked again after each attempt that changed an index.
+// the contract checked again after each attempt that changed an index. Before
+// it, the marks of the parked blocks (store.SettleEmbedParked), which the
+// indexes of the backfill's pick are built on, and once more behind a change of
+// an index: a mark without a park is looked for on idx_blocks_embed_parked alone.
 func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
+	mark := func() error {
+		marked, err := store.SettleEmbedParked(ctx, pool)
+		if marked > 0 {
+			slog.Info("embed_parked settled", "blocks", marked)
+		}
+		return err
+	}
 	for pause := settleRetryFirst; ; pause = min(2*pause, settleRetryMax) {
+		merr := mark()
 		changed, err := store.SettleIndexes(ctx, pool, build, 0)
+		if changed > 0 {
+			merr = mark()
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -114,17 +132,39 @@ func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 				slog.Error("contract: re-check after an index change failed", "error", err)
 			}
 		}
-		if err == nil {
+		if err == nil && merr == nil {
 			return
 		}
-		slog.Warn("the schema's indexes are not all as this release reads them; a statement without its index runs in its form without it, at its cost",
-			"error", err, "retry_in", pause.String())
+		if merr != nil {
+			slog.Warn("embed_parked is not settled; the backfill reads a parked block without its mark, and none marked without a park", "error", merr, "retry_in", pause.String())
+		}
+		if err != nil {
+			slog.Warn("the schema's indexes are not all as this release reads them; a statement without its index runs in its form without it, at its cost",
+				"error", err, "retry_in", pause.String())
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(pause):
 		}
 	}
+}
+
+// logIndexesBuiltNow logs the missing indexes of breaking that settleIndexes,
+// just started, builds, and returns the rest: the first start on a release whose
+// migration leaves an index to the daemon is no error. Should a build not come
+// about, settleIndexes warns and tries again, and /health reads degraded for as
+// long.
+func logIndexesBuiltNow(breaking []schemacontract.Drift) (rest []schemacontract.Drift) {
+	for _, d := range breaking {
+		name, index := strings.CutPrefix(d.Object, "index:")
+		if d.Class != schemacontract.ClassMissingObject || !index || !store.SettlesIndex(name) {
+			rest = append(rest, d)
+			continue
+		}
+		slog.Info("contract: an index is missing and is built now, beside the running readers and writers", "index", name)
+	}
+	return rest
 }
 
 // breakingDrifts filters report.Drifts down to SeverityBreaking entries —

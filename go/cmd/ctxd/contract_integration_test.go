@@ -35,6 +35,10 @@ const contractBootHelperEnv = "CTX_TEST_CONTRACT_BOOT_HELPER"
 // *pgxpool.Pool across the process boundary.
 const contractBootHelperDSNEnv = "CTX_TEST_CONTRACT_BOOT_DSN"
 
+// contractBootHelperBuildEnv, when set, boots the helper with
+// contract.build_indexes on.
+const contractBootHelperBuildEnv = "CTX_TEST_CONTRACT_BOOT_BUILD"
+
 // TestSchemaContractBootHelperProcess is not a test: it is the child body
 // of the G1 Helper-Process probe (pattern:
 // cmd/ctxd/overviewworker_priority_linux_test.go's
@@ -61,7 +65,7 @@ func TestSchemaContractBootHelperProcess(t *testing.T) {
 	}
 	defer pool.Close()
 
-	cfgStore := config.NewStore(&config.Config{})
+	cfgStore := config.NewStore(&config.Config{Contract: config.ContractConfig{BuildIndexes: os.Getenv(contractBootHelperBuildEnv) != ""}})
 	schemaContractBoot(ctx, pool, cfgStore)
 	fmt.Println("schemaContractBoot returned") // unreachable on the enforce+breaking exit path
 	os.Exit(0)

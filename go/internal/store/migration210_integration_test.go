@@ -189,7 +189,7 @@ func TestMigration210(t *testing.T) {
 		if _, err := snap.Exec(ctx, `SELECT (SELECT count(*) FROM context_blocks), (SELECT count(*) FROM context_blobs)`); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RunMigrations(ctx, pool); err != nil {
+		if err := store.RunMigrationsUpTo(ctx, pool, 210); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
 		// Both identities stand, both valid: an ON CONFLICT takes either.
@@ -202,7 +202,7 @@ func TestMigration210(t *testing.T) {
 		if len(got) != len(m210Built)+len(m210Retired) {
 			t.Errorf("%d indexes stand, want the new ones and the retired ones, whose drop the reader holds up: %v", len(got), got)
 		}
-		if n, err := store.SettleIndexes(ctx, pool, true, 0); n != 0 || err == nil {
+		if n, err := store.SettleIndexes(ctx, pool, false, 0); n != 0 || err == nil {
 			t.Errorf("the daemon's step beside the reader: %d, %v; want nothing done and an error that says so", n, err)
 		}
 		if err := snap.Rollback(ctx); err != nil {
@@ -279,7 +279,7 @@ func TestMigration210(t *testing.T) {
 		if got := readIndexes(t, pool, m210Built...); !got["uq_blocks_identity"].valid || got["idx_embedding_stale_type_scope"].valid {
 			t.Errorf("after the file: %v; want the identity built again and the other unfinished one left to the daemon", got)
 		}
-		settle(t, pool, true, 1)
+		settle(t, pool, true, 1+len(m212Indexes))
 		wantMigrated210(t, pool)
 
 		pool = testdb.SetupTestDBUpTo(t, 209)
@@ -303,7 +303,7 @@ func TestMigration210(t *testing.T) {
 		if _, err := pool.Exec(ctx, store.BlockIdentityDefForTest); err != nil {
 			t.Fatal(err)
 		}
-		settle(t, pool, true, 1)
+		settle(t, pool, true, 1+len(m212Indexes))
 		wantMigrated210(t, pool)
 	})
 
@@ -371,8 +371,13 @@ func TestSettleIndexes(t *testing.T) {
 	if n, err := store.SettleIndexes(ctx, pool, true, 0); n != 0 || err == nil {
 		t.Errorf("beside another instance's builds: %d, %v; want nothing built and an error", n, err)
 	}
-	time.AfterFunc(300*time.Millisecond, func() { _, _ = other.Exec(ctx, `SELECT pg_advisory_unlock_all()`) })
+	unlocked := make(chan struct{})
+	time.AfterFunc(300*time.Millisecond, func() {
+		defer close(unlocked)
+		_, _ = other.Exec(ctx, `SELECT pg_advisory_unlock_all()`)
+	})
 	n, err := store.SettleIndexes(ctx, pool, true, time.Minute)
+	<-unlocked
 	defer other.Release()
 	if n != len(left)-1 {
 		t.Errorf("built %d, want %d", n, len(left)-1)

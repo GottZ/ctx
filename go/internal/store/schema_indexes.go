@@ -41,6 +41,10 @@ type schemaIndex struct {
 	// then build is the statement, and restored that other form, which an index
 	// has that pg_restore built.
 	def, build, restored string
+	// was is the definition an earlier release gave the name; "" for none. The
+	// daemon builds def beside it and puts it in its place (replaceIndex), and
+	// what reads the index runs on either.
+	was string
 }
 
 func (x schemaIndex) buildSQL() string {
@@ -59,6 +63,12 @@ func (x schemaIndex) is(def string) bool {
 	return def == storageParams.ReplaceAllString(x.def, "") || x.restored != "" && def == storageParams.ReplaceAllString(x.restored, "")
 }
 
+// wasBefore reports whether def is the definition an earlier release gave the
+// name, whatever its storage parameters.
+func (x schemaIndex) wasBefore(def string) bool {
+	return x.was != "" && storageParams.ReplaceAllString(def, "") == x.was
+}
+
 // storageParams is the WITH clause of pg_get_indexdef: behind the columns, before
 // the predicate.
 var storageParams = regexp.MustCompile(` WITH \([^)]*\)`)
@@ -67,16 +77,31 @@ var storageParams = regexp.MustCompile(` WITH \([^)]*\)`)
 // builds itself.
 var blockIdentity = schemaIndex{name: blockIdentityIndex, def: `CREATE UNIQUE INDEX uq_blocks_identity ON public.context_blocks USING btree (scope, category COLLATE "C", title COLLATE "C") INCLUDE (type_name, id) WHERE (NOT is_archived)`}
 
+// The two indexes the backfill picks unembedded blocks from, without the parked
+// ones since migration 212, and the index of the parked ones.
+var (
+	pendingScopeSensIndex = schemaIndex{name: "idx_embedding_pending_scope_sens",
+		def: `CREATE INDEX idx_embedding_pending_scope_sens ON public.context_blocks USING btree (scope, sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded) AND (NOT embed_parked))`,
+		was: `CREATE INDEX idx_embedding_pending_scope_sens ON public.context_blocks USING btree (scope, sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`}
+	pendingSensIndex = schemaIndex{name: "idx_embedding_pending_sens",
+		def: `CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded) AND (NOT embed_parked))`,
+		was: `CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`}
+	parkedIndex = schemaIndex{name: "idx_blocks_embed_parked",
+		def: `CREATE INDEX idx_blocks_embed_parked ON public.context_blocks USING btree (scope, id) WHERE embed_parked`}
+)
+
 // leftOutIndexes are the indexes a file before 210 leaves unbuilt at or above
-// its row threshold (171-208), and the two of 210 that are no more than a
-// shorter way to an answer. SettleIndexes builds what is missing of them, one
+// its row threshold (171-208), the two of 210 that are no more than a shorter
+// way to an answer, and the three of 212, which that file builds in an empty
+// store only. SettleIndexes builds what is missing of them, one
 // after the other in this order. None is unique: while a unique index is built
 // or dropped CONCURRENTLY, PostgreSQL maintains it but takes it for no ON
 // CONFLICT target, and of two first stores of one identity one failed with
 // 23505.
 var leftOutIndexes = []schemaIndex{
-	{name: "idx_embedding_pending_scope_sens", def: `CREATE INDEX idx_embedding_pending_scope_sens ON public.context_blocks USING btree (scope, sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`},
-	{name: "idx_embedding_pending_sens", def: `CREATE INDEX idx_embedding_pending_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`},
+	parkedIndex,
+	pendingScopeSensIndex,
+	pendingSensIndex,
 	{name: "idx_embedding_pending_type_scope", def: `CREATE INDEX idx_embedding_pending_type_scope ON public.context_blocks USING btree (type_name, scope, id) WHERE ((embedding IS NULL) AND (NOT is_archived) AND (NOT embed_excluded))`},
 	{name: "idx_embedding_stale_scope_sens", def: `CREATE INDEX idx_embedding_stale_scope_sens ON public.context_blocks USING btree (scope, sensitivity, created_at, id) WHERE (embedding_stale AND (NOT is_archived))`},
 	{name: "idx_embedding_stale_sens", def: `CREATE INDEX idx_embedding_stale_sens ON public.context_blocks USING btree (sensitivity, created_at, id) WHERE (embedding_stale AND (NOT is_archived))`},
@@ -305,6 +330,12 @@ func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (
 	return built, err
 }
 
+// SettlesIndex reports whether a start builds the index name where it is missing
+// (SettleIndexes).
+func SettlesIndex(name string) bool {
+	return slices.ContainsFunc(leftOutIndexes, func(x schemaIndex) bool { return x.name == name })
+}
+
 // leftOutStand reports whether every index of leftOutIndexes stands valid. It
 // compares the definitions, not the names alone: a valid index of another
 // definition under one of the names serves no statement of this release, and
@@ -387,7 +418,10 @@ func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (built bool
 		if s.valid && x.is(s.def) {
 			return false, nil
 		}
-		if !x.is(s.def) {
+		if s.valid && x.wasBefore(s.def) {
+			return replaceIndex(ctx, conn, x)
+		}
+		if !x.is(s.def) && !x.wasBefore(s.def) {
 			return false, fmt.Errorf("the name is held by something else, %q: rename that, and it is built at the next attempt", s.def)
 		}
 		// An operator's own build looks the same until it is done.
@@ -413,4 +447,51 @@ func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (built bool
 		return false, err
 	}
 	return true, nil
+}
+
+// replaceIndex builds x beside the index of its earlier definition (x.was),
+// which goes on serving the reads, and then puts it in that one's place. What a
+// swap that did not come about leaves is the finished successor, and the next
+// attempt only swaps.
+func replaceIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (bool, error) {
+	next := schemaIndex{name: x.name + "_new"}
+	next.def = strings.Replace(x.def, " INDEX "+x.name+" ON ", " INDEX "+next.name+" ON ", 1)
+	if _, err := ensureIndex(ctx, conn, next); err != nil {
+		return false, fmt.Errorf("its successor %s: %w", next.name, err)
+	}
+	for try := 1; ; try++ {
+		err := swapIndex(ctx, conn, x, next)
+		if err == nil {
+			return true, nil
+		}
+		if sqlState(err) != "55P03" || try == retiredAttempts || ctx.Err() != nil {
+			return false, fmt.Errorf("putting %s in its place: %w", next.name, err)
+		}
+		time.Sleep(retiredPause)
+	}
+}
+
+// swapIndex drops the index of x's earlier definition and gives next its name,
+// under the same bound as the drop of a retired index. It looks at both again
+// under the lock: the confirm of a re-embed migration renames the columns of
+// context_blocks and with them what the two are about.
+func swapIndex(ctx context.Context, conn *pgx.Conn, x, next schemaIndex) error {
+	return pgxdb.Write(ctx, conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'; LOCK TABLE public.context_blocks IN ACCESS EXCLUSIVE MODE`, retiredLockTimeout.Milliseconds())); err != nil {
+			return err
+		}
+		old, err := readIndexState(ctx, tx, x.name)
+		if err != nil {
+			return err
+		}
+		built, err := readIndexState(ctx, tx, next.name)
+		if err != nil {
+			return err
+		}
+		if !x.wasBefore(old.def) || !built.valid || !next.is(built.def) {
+			return fmt.Errorf("the indexes changed meanwhile: %q, %q", old.def, built.def)
+		}
+		_, err = tx.Exec(ctx, fmt.Sprintf(`DROP INDEX public.%s; ALTER INDEX public.%s RENAME TO %s`, x.name, next.name, x.name))
+		return err
+	})
 }

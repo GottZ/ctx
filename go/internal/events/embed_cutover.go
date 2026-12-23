@@ -13,6 +13,7 @@ import (
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -1712,8 +1713,12 @@ func sweepForeignServingVectors(ctx context.Context, db *pgxpool.Pool, wantModel
 		return 0, fmt.Errorf("embed-cutover: sweep iterate: %w", err)
 	}
 	if len(ids) > 0 {
+		// The blocks' rows before their memos: the delete of a parked one
+		// writes the block (migration 212).
 		if _, err := db.Exec(ctx,
-			`DELETE FROM context_embed_failures WHERE migration_id IS NULL AND block_id::text = ANY($1)`,
+			`WITH held AS MATERIALIZED (
+			   SELECT id FROM context_blocks WHERE id = ANY($1::text[]::uuid[]) ORDER BY id FOR NO KEY UPDATE)
+			 DELETE FROM context_embed_failures f USING held WHERE f.migration_id IS NULL AND f.block_id = held.id`,
 			ids); err != nil {
 			return int64(len(ids)), fmt.Errorf("embed-cutover: sweep memo delete: %w", err)
 		}
@@ -1731,23 +1736,58 @@ func sweepForeignServingVectors(ctx context.Context, db *pgxpool.Pool, wantModel
 // forever against the same structural limit. COPY, not move: the
 // migration-scoped originals stay as that migration's bookkeeping (§5
 // Bruchpfad 10 keeps the copied rows deliberately persistent + visible).
-func copyInfinityMemosToBackfill(ctx context.Context, db *pgxpool.Pool, migrationID string) (int64, error) {
-	tag, err := db.Exec(ctx,
-		`INSERT INTO context_embed_failures
-		     (block_id, migration_id, attempts, last_error, last_class, next_attempt_at, first_seen)
-		 SELECT block_id, NULL, attempts, last_error, last_class, 'infinity', first_seen
-		   FROM context_embed_failures
-		  WHERE migration_id = $1::uuid AND next_attempt_at = 'infinity'
-		 ON CONFLICT (block_id) WHERE migration_id IS NULL
-		 DO UPDATE SET last_error      = EXCLUDED.last_error,
-		               last_class      = EXCLUDED.last_class,
-		               next_attempt_at = 'infinity'`,
-		migrationID)
-	if err != nil {
-		return 0, fmt.Errorf("embed-cutover: memo copy: %w", err)
+//
+// Page by page, each a transaction: a park writes the block's row as well
+// (embed_parked, migration 212), and the page takes its rows first, in id
+// order, before the memos. A block the arm embeds is waited for.
+func copyInfinityMemosToBackfill(ctx context.Context, db *pgxpool.Pool, migrationID string) (copied int64, err error) {
+	last := uuid.Nil
+	for {
+		rows, err := db.Query(ctx,
+			`SELECT block_id FROM context_embed_failures
+			  WHERE migration_id = $1::uuid AND next_attempt_at = 'infinity' AND block_id > $2
+			  ORDER BY block_id LIMIT $3`,
+			migrationID, last, memoCopyPage)
+		if err != nil {
+			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
+		}
+		if len(ids) == 0 {
+			return copied, nil
+		}
+		last = ids[len(ids)-1]
+		var parked int64
+		err = pgxdb.Write(ctx, db, pgxdb.Stages{}, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_blocks WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, ids); err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx,
+				`INSERT INTO context_embed_failures
+				     (block_id, migration_id, attempts, last_error, last_class, next_attempt_at, first_seen)
+				 SELECT block_id, NULL, attempts, last_error, last_class, 'infinity', first_seen
+				   FROM context_embed_failures
+				  WHERE migration_id = $1::uuid AND next_attempt_at = 'infinity' AND block_id = ANY($2)
+				 ON CONFLICT (block_id) WHERE migration_id IS NULL
+				 DO UPDATE SET last_error      = EXCLUDED.last_error,
+				               last_class      = EXCLUDED.last_class,
+				               next_attempt_at = 'infinity'`,
+				migrationID, ids)
+			parked = tag.RowsAffected()
+			return err
+		})
+		if err != nil {
+			return copied, fmt.Errorf("embed-cutover: memo copy: %w", err)
+		}
+		copied += parked
 	}
-	return tag.RowsAffected(), nil
 }
+
+// memoCopyPage is the number of blocks one transaction of the memo copy holds.
+// A fixed bound, not a policy, like store.BackfillReleaseMaxLimit.
+const memoCopyPage = 1000
 
 // countPostSwapPending quantifies the Nach-Watermark-Transiente (§4.8
 // Restmengen): live blocks whose serving column is NULL after the swap and

@@ -244,7 +244,20 @@ func anchorIndexFinding(m Manifest, live LiveSnapshot, id string, a *RollbackAnc
 // isLeft reports whether def, the definition that stands under ix.Name, is
 // what the confirm left: as recorded, or as spec declares ix.Of.
 func (a *RollbackAnchor) isLeft(spec IndexSpec, ix AnchorObject, def string) bool {
-	return normalizeDef(ix.Definition) == def || a.carries(def) && spec.definedAs(sha256Hex(a.asDeclared(ix, def)))
+	return normalizeDef(ix.Definition) == def || a.carries(def) && a.declares(spec, ix, def)
+}
+
+// declares reports whether spec is def with the names a rollback gives back.
+func (a *RollbackAnchor) declares(spec IndexSpec, ix AnchorObject, def string) bool {
+	return spec.definedAs(sha256Hex(a.asDeclared(ix, def))) || spec.definedAs(sha256Hex(a.asDeclared(ix, sinceParked(def))))
+}
+
+// sinceParked is def with the condition migration 212 gave the two indexes of
+// the backfill's pick. A confirm before it left them without, and a rollback
+// puts them back so: the next start gives them the condition again
+// (store.SettleIndexes).
+func sinceParked(def string) string {
+	return strings.Replace(def, "(NOT embed_excluded))", "(NOT embed_excluded) AND (NOT embed_parked))", 1)
 }
 
 // carries reports whether an index of the definition def is on columns of the
@@ -332,7 +345,8 @@ func anchorFlaws(m Manifest, live LiveSnapshot, c *confirmedMigration, columns, 
 			ix = a.Indexes[i]
 		} else {
 			ix.Definition = twin
-			same = storageParamsRe.ReplaceAllLiteralString(def, "") == storageParamsRe.ReplaceAllLiteralString(twin, "")
+			plain := func(def string) string { return storageParamsRe.ReplaceAllLiteralString(def, "") }
+			same = plain(def) == plain(twin) || plain(sinceParked(def)) == plain(twin)
 		}
 		if same {
 			ix.Definition = def
@@ -397,7 +411,7 @@ func anchorFromCatalog(m Manifest, live LiveSnapshot) *RollbackAnchor {
 		of, isOld := strings.CutSuffix(name, "_old")
 		spec, declared := m.Indexes[of]
 		ix := AnchorObject{Name: name, Of: of, Definition: def}
-		if isOld && declared && a.carries(def) && spec.definedAs(sha256Hex(a.asDeclared(ix, def))) {
+		if isOld && declared && a.carries(def) && a.declares(spec, ix, def) {
 			a.Indexes = append(a.Indexes, ix)
 		}
 	}

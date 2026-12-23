@@ -85,7 +85,7 @@ func TestBackfillPickExcludedTypeCost(t *testing.T) {
 			}
 			t.Errorf("embed_backlog at %d checkpoint rows = %s, want 1 (S)", n, got)
 		}
-		c := testdb.ExplainCustom(t, pool, embedBacklogSQL(true, true), embedBacklogCap+1)
+		c := testdb.ExplainCustom(t, pool, embedBacklogSQL(true, true, false), embedBacklogCap+1)
 		t.Logf("backlog count at %d checkpoint rows: %v", n, c)
 		backlog = append(backlog, c)
 	}
