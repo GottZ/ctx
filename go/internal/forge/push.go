@@ -183,14 +183,16 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 //   - The repository does not hold it any more (leftRepository): it was deleted,
 //     or its issue transferred. Its mapping goes behind the push gate
 //     (store.GateSyncMap), so no later run sends it again: gated counts it, the
-//     gated list shows it, a pull that lists it once more opens the gate, and
-//     archiving the block ends it. Only while the repository is the one the run
+//     gated list shows it, and a pull that lists it once more opens the gate.
+//     One that is back as it was is not listed (its updated_at lies behind the
+//     cursor): a local resolution opens the gate then. Archiving the block ends
+//     it. Only while the repository is the one the run
 //     was started with: under a name another one has taken no entity is found.
 //   - The forge refuses what is sent (400, 413, 422): it stays a candidate, and
 //     every run tries it until the block or the forge's rule has changed.
 //
 // Any other error is the run's: the forge is down or limits the rate, or the
-// token may not write.
+// token may not write (SyncManager.handleWireError tells the two apart).
 func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, blockID string, res *PushResult) error {
 	var left *leftRepository
 	var status writeStatusError

@@ -173,7 +173,7 @@ func MergeProjectSyncCursor(ctx context.Context, pool *pgxpool.Pool, id string, 
 // TX-bound so the seal (PutSecret) and the ref update commit atomically.
 func SetProjectToken(ctx context.Context, tx pgx.Tx, id, secretName string) error {
 	_, err := tx.Exec(ctx,
-		`UPDATE context_projects SET token_secret = $2 WHERE id = $1::uuid`, id, secretName)
+		`UPDATE context_projects SET token_secret = $2, backoff_until = NULL WHERE id = $1::uuid`, id, secretName)
 	if err != nil {
 		return fmt.Errorf("store: set project token ref: %w", err)
 	}

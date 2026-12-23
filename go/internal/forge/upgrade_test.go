@@ -198,7 +198,7 @@ func TestForgeWriteRedirectThatTurnsIntoAGetRefused(t *testing.T) {
 					}
 				}
 			}
-			if code != http.StatusTemporaryRedirect && code != http.StatusPermanentRedirect && strings.Contains(log, "GET /moved") {
+			if code != http.StatusTemporaryRedirect && code != http.StatusPermanentRedirect && strings.Contains(log, "GET /moved/") { // GET /moved is the question about the repository (patchEntity)
 				t.Fatalf("the %d write was repeated as a GET: %s", code, log)
 			}
 		})

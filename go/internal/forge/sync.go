@@ -1118,7 +1118,7 @@ func (m *SyncManager) refusedText(projectID string, earlier bool) string {
 		said = append(said, "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again")
 	}
 	if st != nil && st.PushFailed > 0 {
-		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the others were pushed (one the repository no longer holds is listed as gated and not sent again: archive its block; one the forge refuses is tried again by every sync; the log names each with the reason)", st.PushFailed, st.firstUnsent))
+		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the others were pushed (one the repository no longer holds is listed as gated and not sent again: archive its block, or keep the local version once it is back; one the forge refuses is tried again by every sync; the log names each with the reason)", st.PushFailed, st.firstUnsent))
 	}
 	return strings.Join(said, "; ")
 }
@@ -1158,7 +1158,12 @@ func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, ba
 		m.handleWireError(ctx, projectID, runID, backoffN, err)
 		return
 	}
-	msg := sanitizeErr(err)
+	m.endAnswered(ctx, projectID, runID, sanitizeErr(err))
+}
+
+// endAnswered ends a run that did not finish, but whose forge answered: its
+// text stands on the project, and there is nothing to back off from.
+func (m *SyncManager) endAnswered(ctx context.Context, projectID, runID, msg string) {
 	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
 		SyncStatus: strptr("error"), LastError: &msg, ClearBackoff: true,
 	})
@@ -1168,8 +1173,16 @@ func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, ba
 
 // handleWireError stamps backoff_until (Retry-After if the forge gave one, else
 // exponential cap 1h) + last_error, bumps backoff_n, and finishes the run as a
-// clean abort (NEVER a conflict, §4.5.3).
+// clean abort (NEVER a conflict, §4.5.3). A write the forge refuses for the
+// token or the repository (a 4xx, a redirect) is an answer: the pull ran before
+// it, and a backoff would hold back the pulls of the webhook inbox for a push
+// that only somebody's change of the token or the repository can mend (issue
+// #509).
 func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID string, backoffN int, err error) {
+	if writeRefused(err) {
+		m.endAnswered(ctx, projectID, runID, sanitizeErr(err))
+		return
+	}
 	var rl *RateLimitError
 	var until time.Time
 	switch {

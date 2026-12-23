@@ -117,22 +117,52 @@ func TestPushGoesOnWithAnEntityThatCameBack(t *testing.T) {
 	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 || e.gh.issue(t, 5).Body != "edited here" || e.gatedCount(t) != 0 {
 		t.Errorf("the run with it back: %+v %v, the forge holds %q", st, err, e.gh.issue(t, 5).Body)
 	}
+
+	// Back as it was, no listing names it: the local version is kept by hand.
+	e.edit(t, store.IssueUpdate{Content: str("edited again")})
+	five = e.gh.issue(t, 5)
+	e.gh.edit(t, 6, func(it *fakeIssue) { it.Body = "newer than five" })
+	e.gh.remove(t, 5, "")
+	if st, err := e.i509RunOn(m); err == nil || st.PushFailed != 1 {
+		t.Fatalf("the run without it: %+v %v", st, err)
+	}
+	e.gh.addIssue(five)
+	if r := e.resolve(t, ResolveLocal); !r.Changed || r.Basis != "gate" {
+		t.Fatalf("keeping the local version: %+v", r)
+	}
+	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 || e.gh.issue(t, 5).Body != "edited again" {
+		t.Errorf("the run after it: %+v %v, the forge holds %q", st, err, e.gh.issue(t, 5).Body)
+	}
 }
 
 // A refusal that is not about the entity ends the push as before, and nothing
-// goes behind the gate: the token may not write, or the repository is not there
-// any more.
+// goes behind the gate: the token may not write, the repository's issues are
+// switched off, or the forge failed. Only the last is one to back off from: the
+// webhook inbox waits for a backoff, and the pull does not depend on the token's
+// right to write.
 func TestPushEndsAtARefusalOfTheWholeRepository(t *testing.T) {
-	for name, do := range map[string]func(e i491Env){
-		"404 for an issue the token may read": func(e i491Env) { e.gh.refuse("issues/5", http.StatusNotFound) },
-		"403":                                 func(e i491Env) { e.gh.refuse("issues/5", http.StatusForbidden) },
-		"502":                                 func(e i491Env) { e.gh.refuse("issues/5", http.StatusBadGateway) },
+	for _, tc := range []struct {
+		name    string
+		backoff bool
+		do      func(t *testing.T, e i491Env)
+	}{
+		{"404 for an issue the token may read", false, func(_ *testing.T, e i491Env) { e.gh.refuse("issues/5", http.StatusNotFound) }},
+		{"403", false, func(_ *testing.T, e i491Env) { e.gh.refuse("issues/5", http.StatusForbidden) }},
+		{"issues switched off", false, func(t *testing.T, e i491Env) {
+			e.gh.setRepository(strings.Replace(repositoryA, "{", `{"has_issues":false,`, 1))
+			e.gh.remove(t, 5, "")
+		}},
+		{"502", true, func(_ *testing.T, e i491Env) { e.gh.refuse("issues/5", http.StatusBadGateway) }},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			e, m := notTakenEnv(t, "pnr")
-			do(e)
-			if st, err := e.i509RunOn(m); err == nil || !st.BackoffSet || st.Pushed != 0 || st.PushFailed != 0 || e.gatedCount(t) != 0 {
-				t.Errorf("the run: %+v %v, %d gated, want it ended with a backoff at the first", st, err, e.gatedCount(t))
+			tc.do(t, e)
+			for range 2 {
+				st, err := e.i509RunOn(m)
+				n, until, _ := e.i474Backoff(t)
+				if err == nil || !st.Aborted || st.BackoffSet != tc.backoff || (until != nil) != tc.backoff || (n > 0) != tc.backoff || st.Pushed != 0 || st.PushFailed != 0 || e.gatedCount(t) != 0 {
+					t.Errorf("the run: %+v %v, %d gated, backoff_n %d until %v; want it ended at the first, with a backoff: %v", st, err, e.gatedCount(t), n, until, tc.backoff)
+				}
 			}
 		})
 	}
@@ -147,6 +177,7 @@ func TestAPushOfAnotherRepositorySendsAndGatesNothing(t *testing.T) {
 			e, m := notTakenEnv(t, "pna")
 			e.gh.setCommentPages(100)
 			asks := e.gh.repoAsks
+			e.gh.seam(func() { t.Error("a PATCH was sent before the question") }, nil)
 			e.gh.commentHold = func(int) { // the last listing of the pull
 				if now == "" {
 					e.gh.remove(t, 5, "")

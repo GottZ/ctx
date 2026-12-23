@@ -23,6 +23,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -136,6 +137,29 @@ func TestWebhookInboxWaitsForTheBackoff_Integration(t *testing.T) {
 	}
 	if ft.hits[limited.ID] != 1 {
 		t.Errorf("after the backoff: %d syncs for the three deliveries, want 1", ft.hits[limited.ID])
+	}
+
+	// Another forge and another token end the backoff: what failed is mended.
+	for i, mend := range []func() error{
+		func() error {
+			_, _, err := store.UpdateProject(ctx, pool, limited.ID, nil, json.RawMessage(`{"kind":"github","owner":"w13lim","repo":"other"}`), "")
+			return err
+		},
+		func() error {
+			return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return store.SetProjectToken(ctx, tx, limited.ID, "forge.token.x") })
+		},
+	} {
+		backoff("30 minutes")
+		deliver(limited, "mended-"+string(rune('a'+i)))
+		drain()
+		if err := mend(); err != nil {
+			t.Fatal(err)
+		}
+		before := ft.hits[limited.ID]
+		drain()
+		if before != i+1 || ft.hits[limited.ID] != i+2 {
+			t.Errorf("mended %d: %d syncs before and %d after it, want %d and %d", i, before, ft.hits[limited.ID], i+1, i+2)
+		}
 	}
 }
 

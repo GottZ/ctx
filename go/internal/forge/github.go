@@ -254,6 +254,21 @@ func (e writeStatusError) Error() string {
 	return fmt.Sprintf("forge: unexpected write status %d", int(e))
 }
 
+// writeRefused says whether err is the forge's refusal of a write, as against a
+// forge that failed, was not reached or limits the rate.
+func writeRefused(err error) bool {
+	var limited *RateLimitError
+	var failed *transportFailure
+	var asked statusError
+	if errors.As(err, &limited) || errors.As(err, &failed) || errors.As(err, &asked) && asked >= 500 {
+		return false // also of the question about the entity that followed it (patchEntity)
+	}
+	var redirected redirectedWrite
+	var status writeStatusError
+	return errors.As(err, &redirected) ||
+		errors.As(err, &status) && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooEarly
+}
+
 // isRateLimited reports whether resp is a GitHub rate-limit rejection: a 429, or
 // a 403 whose remaining budget is 0 or which carries a Retry-After (secondary
 // limit). A plain 403 (permissions) is NOT rate limiting.

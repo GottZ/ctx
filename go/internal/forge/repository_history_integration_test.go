@@ -253,10 +253,9 @@ func TestForgeHistoryOfAnotherRepositoryStopsUntilItIsDecided(t *testing.T) {
 	if reset(five) || !reset(bOne) {
 		t.Errorf("a stamp reset finds the mapping of the old repository's issue, or not the new one's")
 	}
-	proj := enablePush(e.row(t))
 	push := func(gh *fakeGitHub) {
 		t.Helper()
-		if _, err := e.pusher().PushProject(ctx, proj, gh.client(), gh.repo(), alwaysAllow); err != nil {
+		if _, err := e.pusher().PushProject(ctx, enablePush(e.row(t)), gh.client(), gh.repo(), alwaysAllow); err != nil {
 			t.Fatalf("push: %v", err)
 		}
 	}

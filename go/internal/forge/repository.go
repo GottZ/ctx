@@ -42,35 +42,45 @@ var (
 // without one of the two is no repository's (errNoRepository). A restored copy
 // of a server gives its repositories the identities of the original.
 func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, error) {
-	id, _, err := c.repository(ctx, repo)
-	return id, err
+	r, err := c.repository(ctx, repo)
+	return r.identity, err
 }
 
-// repository is the repository's identity (RepositoryID) and its URL as the
-// forge writes it.
-func (c *githubClient) repository(ctx context.Context, repo RepoRef) (id, self string, err error) {
-	var r struct {
-		ID        int64     `json:"id"`
-		CreatedAt time.Time `json:"created_at"`
-		URL       string    `json:"url"`
-	}
+// ghRepository is what the client reads of a repository: its identity
+// (RepositoryID), its URL as the forge writes it, and whether its issues are
+// switched on (nil: not said).
+type ghRepository struct {
+	ID        int64     `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	URL       string    `json:"url"`
+	HasIssues *bool     `json:"has_issues"`
+	identity  string
+}
+
+func (c *githubClient) repository(ctx context.Context, repo RepoRef) (r ghRepository, err error) {
 	if err := c.getJSON(ctx, repoURL(repo), &r); err != nil {
-		return "", "", err
+		return ghRepository{}, err
 	}
 	if r.ID <= 0 || r.CreatedAt.IsZero() {
-		return "", "", errNoRepository
+		return ghRepository{}, errNoRepository
 	}
-	return fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339)), r.URL, nil
+	r.identity = fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339))
+	return r, nil
 }
 
 // repositoryHolds asks whether the repository, of identity id, still holds the
 // issue or comment at path below it: not once it was deleted, and not once it
 // was transferred, for which the forge answers with the one it became, below
-// another repository's URL. Where the answers name no URLs it counts as held.
+// another repository's URL. Where the answers name no URLs it counts as held, and
+// so does every one of a repository whose issues are switched off: they are back
+// as they were once it is switched on again.
 func (c *githubClient) repositoryHolds(ctx context.Context, repo RepoRef, path string) (id string, holds bool, err error) {
-	id, self, err := c.repository(ctx, repo)
+	r, err := c.repository(ctx, repo)
 	if err != nil {
 		return "", false, err
+	}
+	if r.HasIssues != nil && !*r.HasIssues {
+		return r.identity, true, nil
 	}
 	var entity struct {
 		URL string `json:"url"`
@@ -78,11 +88,11 @@ func (c *githubClient) repositoryHolds(ctx context.Context, repo RepoRef, path s
 	var status statusError
 	switch err := c.getJSON(ctx, repoURL(repo)+"/"+path, &entity); {
 	case errors.As(err, &status) && (status == http.StatusNotFound || status == http.StatusGone):
-		return id, false, nil
+		return r.identity, false, nil
 	case err != nil:
 		return "", false, err
 	}
-	return id, self == "" || entity.URL == "" || strings.HasPrefix(entity.URL, self+"/"), nil
+	return r.identity, r.URL == "" || entity.URL == "" || strings.HasPrefix(entity.URL, r.URL+"/"), nil
 }
 
 // repoURL is the API path of repo.
