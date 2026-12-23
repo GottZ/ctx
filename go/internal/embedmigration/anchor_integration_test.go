@@ -81,7 +81,7 @@ func TestFindAnchorJudgesTheTextItReads(t *testing.T) {
 			t.Errorf("raise the sensitivity: %v", err)
 		}
 	}}
-	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, true, row, nil)
+	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, row, nil)
 	if err != nil {
 		t.Fatalf("FindAnchor: %v", err)
 	}
@@ -113,8 +113,7 @@ func floorTest(s backends.Sensitivity, scope string) backends.Sensitivity {
 // T2: the lookups read the 32 oldest candidates the trust admits before
 // the scope floor and stopped there. When those are in a scope whose floor
 // the row's trust does not admit, a block it may see behind them was never
-// reached — in the window and in the whole table, which read the same 32
-// again — and the row's check paused after 20 cycles though one exists.
+// reached, and the row's check paused after 20 cycles though one exists.
 func TestFindAnchorGoesOnPastTheBlocksAFloorRejects(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -127,16 +126,15 @@ func TestFindAnchorGoesOnPastTheBlocksAFloorRejects(t *testing.T) {
 	}
 	admitted := insertStoredBlock(t, pool, "admitted", "public", "shared", time.Minute)
 	pub := &backends.Backend{Name: "embed-public", Trust: backends.TrustPublic}
-	for _, whole := range []bool{false, true} {
-		a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, whole, pub, floorTest)
-		if err != nil {
-			t.Fatalf("FindAnchor(whole=%t): %v", whole, err)
-		}
-		if a == nil || a.BlockID != admitted {
-			t.Errorf("FindAnchor(whole=%t) = %v, want %s behind %d blocks the floor rejects", whole, a, admitted, behind)
-		}
+	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, pub, floorTest)
+	if err != nil {
+		t.Fatalf("FindAnchor: %v", err)
+	}
+	if a == nil || a.BlockID != admitted {
+		t.Errorf("FindAnchor = %v, want %s behind %d blocks the floor rejects", a, admitted, behind)
 	}
 }
+
 
 // Issue #650 point 7: the read of the text took a block that grew between the
 // lookup and the read — the lookup holds a block to 8 192 bytes of title and
@@ -156,7 +154,7 @@ func TestTheAnchorReadHoldsTheSizeTheLookupHeld(t *testing.T) {
 			t.Errorf("grow the block: %v", err)
 		}
 	}}
-	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, true, full, nil)
+	a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, full, nil)
 	if err != nil {
 		t.Fatalf("FindAnchor: %v", err)
 	}
@@ -182,7 +180,7 @@ func TestTheAnchorReadNamesTheBlocksScope(t *testing.T) {
 	ctx := context.Background()
 	id := insertStoredBlock(t, pool, "anchor-scoped", "internal", "anchor-scope-x", time.Hour)
 	full := &backends.Backend{Name: "embed-full", Trust: backends.TrustFull}
-	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, true, full, nil)
+	a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, full, nil)
 	if err != nil || a == nil || a.BlockID != id || a.Scope != "anchor-scope-x" {
 		t.Errorf("FindAnchor = %+v, %v; want block %s in scope anchor-scope-x", a, err, id)
 	}

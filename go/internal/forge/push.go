@@ -143,7 +143,7 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 	ctxProj, _ := parseIssueProjection(ctxFields)
 
 	if c.ForgeID == 0 {
-		return p.createIssue(ctx, project, client, repo, allow, c, ctxProj, ctxH, ctxFields, projected, res)
+		return p.createIssue(ctx, project, client, repo, pol, allow, c, ctxProj, ctxH, ctxFields, projected, res)
 	}
 
 	truncated := metaBool(c.Block.Metadata, store.ForgeTruncated) || baseCut
@@ -170,31 +170,36 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 		return err
 	}, rec.advance(true))
 	if err = rec.settle(ctx, p.pool, res, err); err != nil {
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, id: c.ForgeID, err: err}, rec, c.ForgeStamp, res)
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, id: c.ForgeID, err: err},
+			store.SyncMap{BlockID: c.Block.ID, BaseHash: c.BaseHash, ForgeUpdatedAt: c.ForgeStamp}, res)
 	}
 	return cont, nil
 }
 
-// notTaken decides about r, an issue or a comment whose PATCH failed; rec and
-// stamp are its mapping as the push listed it. nil where
-// that is about r alone, and the pass goes on with the next candidate (issue
-// #509). Before, one such entity ended the push of every run, and nothing behind
-// it in the listing was sent any more.
+// notTaken decides about r, an issue or a comment whose PATCH or create failed;
+// needs is the mapping, as the push read it, of the entity the write needs: r's
+// own, or for a new comment its issue's. nil where that is about r alone, and
+// the pass goes on with the next candidate (issue #509). Before, one such entity
+// ended the push of every run, and nothing behind it in the listing was sent any
+// more; what is new stands ahead of every edit there.
 //
-//   - The repository does not hold it any more (leftRepository): it was deleted,
-//     or its issue transferred. Its mapping goes behind the push gate
+//   - The repository does not hold the entity any more (leftRepository): it was
+//     deleted, or its issue transferred. Its mapping goes behind the push gate
 //     (store.GateMissingEntity), so no later run sends it again: gated counts it, the
 //     gated list shows it, and a pull that lists it once more opens the gate.
 //     One that is back as it was is not listed (its updated_at lies behind the
 //     cursor): a local resolution opens the gate then. Archiving the block ends
-//     it. Only while the repository is the one the run
+//     it. A new comment waits while its issue is behind the gate (pushComment).
+//     Only while the repository is the one the run
 //     was started with: under a name another one has taken no entity is found.
 //   - The forge refuses what is sent (400, 413, 422): it stays a candidate, and
-//     every run tries it until the block or the forge's rule has changed.
+//     every run tries it until the block or the forge's rule has changed, or the
+//     block is archived.
 //
 // Any other error is the run's: the forge is down or limits the rate, or the
-// token may not write (SyncManager.handleWireError tells the two apart).
-func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, rec pushRecord, stamp *time.Time, res *PushResult) error {
+// token may not write (SyncManager.handleWireError tells the two apart). So is
+// the 404, 410 or redirect of a new issue, which needs the repository alone.
+func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, needs store.SyncMap, res *PushResult) error {
 	var left *leftRepository
 	var status writeStatusError
 	switch {
@@ -204,14 +209,14 @@ func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refus
 		} else if run.ID != left.repository {
 			return errOtherRepository
 		}
-		if err := store.GateMissingEntity(ctx, p.pool, rec.blockID, rec.listed, stamp); err != nil {
+		if err := store.GateMissingEntity(ctx, p.pool, needs.BlockID, needs.BaseHash, needs.ForgeUpdatedAt); err != nil {
 			return err
 		}
 	case errors.As(r.err, &status) && (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity):
 	default:
 		return r.err
 	}
-	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "block", rec.blockID, "error", r.err)
+	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "mapping_of_block", needs.BlockID, "error", r.err)
 	if res.Failed++; res.Failed == 1 {
 		res.firstFailed = r.String()
 	}
@@ -257,6 +262,22 @@ const pushUnlockGrace = 5 * time.Second
 // push recorded a newer version, and the advance would be lost for a write
 // the forge holds.
 func (p *Pusher) section(ctx context.Context, blockID, listedBase string, listedCut bool, wire func(context.Context) error, record func(context.Context, pgx.Tx) error) (store.PushSkip, error) {
+	return p.underPushLock(ctx, blockID, listedBase, listedCut, func(ctx context.Context, conn *pgx.Conn) error {
+		if wire != nil {
+			if err := wire(ctx); err != nil {
+				return err
+			}
+		}
+		return pgxdb.Write(ctx, conn, pgxdb.Stages{Begin: "forge: push record begin", Commit: "forge: push record commit"}, func(tx pgx.Tx) error {
+			return record(ctx, tx)
+		})
+	})
+}
+
+// underPushLock runs fn under the entity's push lock, on the connection that
+// holds it and a context without the run's deadline, or answers why it did not
+// (section has the rules).
+func (p *Pusher) underPushLock(ctx context.Context, blockID, listedBase string, listedCut bool, fn func(context.Context, *pgx.Conn) error) (store.PushSkip, error) {
 	conn, err := p.pool.Acquire(ctx)
 	if err != nil {
 		return "", fmt.Errorf("forge: push section: acquire a connection: %w", err)
@@ -275,15 +296,7 @@ func (p *Pusher) section(ctx context.Context, blockID, listedBase string, listed
 	if err != nil || skip != "" {
 		return skip, err
 	}
-	wctx := context.WithoutCancel(ctx)
-	if wire != nil {
-		if err := wire(wctx); err != nil {
-			return "", err
-		}
-	}
-	return "", pgxdb.Write(wctx, conn.Conn(), pgxdb.Stages{Begin: "forge: push record begin", Commit: "forge: push record commit"}, func(tx pgx.Tx) error {
-		return record(wctx, tx)
-	})
+	return "", fn(context.WithoutCancel(ctx), conn.Conn())
 }
 
 // noteSkip counts an entity a section left to the next run, in the
@@ -368,61 +381,86 @@ func noteNoStamp(blockID, write string, stamp *time.Time) {
 	}
 }
 
-// createIssue POSTs a new forge issue from a local draft, then finalises the
-// mapping/rename/cascade. A ctx state of "closed" is reconciled with a follow-up
-// PATCH so forge == ctx before the base is written (both content-POSTs throttled).
-func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef,
+// createIssue POSTs a new forge issue from a local draft and finalizes the
+// mapping, the rename and the cascade. The forge creates every issue open: a
+// draft that is closed is recorded as the open issue it is there, and its close
+// goes out behind that as any other edit (pushIssue). A close the forge refuses
+// is then the refusal of an edit; before, the number was recorded after the
+// close alone, and every run whose close failed created the issue once more
+// (issue #509).
+func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
 	allow func() bool, c *store.IssuePushCandidate, ctxProj issueProjection, ctxH string, ctxFields []byte, projected store.PushProjection, res *PushResult) (bool, error) {
 
-	// A run whose deadline passed starts no create (issue #474): the check
-	// comes before the token is spent and the context detached, so a batch
-	// stops at the first create after the deadline instead of sending them
-	// all.
+	closed := ctxProj.State == "closed"
+	if closed {
+		ctxFields, ctxH = issueBaseWithState(ctxProj, "open")
+	}
+	var number int64
+	var stamp *time.Time
+	cont, err := p.create(ctx, c.Block.ID, c.BaseHash, allow, res, func(ctx context.Context, conn *pgx.Conn) error {
+		var err error
+		if number, stamp, err = client.CreateIssue(ctx, repo, IssueCreate{
+			Title: ctxProj.Title, Body: ctxProj.Body, Labels: ctxProj.Labels, Assignees: ctxProj.Assignees,
+		}); err != nil {
+			return err
+		}
+		res.Pushed++ // it is at the forge, whatever becomes of the rest
+		noteNoStamp(c.Block.ID, "issue create", stamp)
+		return store.FinalizePushCreateIssue(ctx, conn, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp, projected)
+	})
+	switch {
+	case err != nil && number == 0:
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, draft: c.Block.ID, err: err}, store.SyncMap{BlockID: c.Block.ID}, res)
+	case err != nil:
+		return false, p.recordCreated(ctx, err, entityKindIssue, c.Block.ID, number, ctxH, ctxFields, stamp)
+	case !cont || !closed || number == 0:
+		return cont, nil
+	}
+	created := *c
+	created.ForgeID, created.BaseHash, created.BaseFields, created.ForgeStamp = number, ctxH, ctxFields, stamp
+	pushed := res.Pushed
+	cont, err = p.pushIssue(ctx, project, client, repo, pol, allow, &created, res)
+	res.Pushed = pushed // one entity
+	return cont, err
+}
+
+// create sends one draft: post POSTs it and finalizes its mapping on the
+// connection it is given, both under the entity's push lock, as an edit is sent
+// (section). A draft another instance's push creates now, or created since this
+// one listed it, is left alone; without the lock both sent it (issue #509).
+//
+// A run whose deadline passed starts no create (issue #474): the check comes
+// before the token is spent, so a batch stops at the first create after the
+// deadline instead of sending them all. The POST and the finalize run outside
+// the deadline: a POST cut on the wire may still create the entity, and a
+// finalize the deadline failed after it leaves it without its local number.
+func (p *Pusher) create(ctx context.Context, blockID, listedBase string, allow func() bool, res *PushResult, post func(context.Context, *pgx.Conn) error) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if !allow() {
+	skip, err := p.underPushLock(ctx, blockID, listedBase, false, func(ctx context.Context, conn *pgx.Conn) error {
+		if !allow() {
+			return errThrottled
+		}
+		return post(ctx, conn)
+	})
+	noteSkip(res, blockID, skip)
+	if errors.Is(err, errThrottled) {
 		res.Throttled = true
 		return false, nil
 	}
-	// The POST, the close and the finalize run outside the run's deadline
-	// (issue #474): a POST cut on the wire may still create the issue, and a
-	// finalize the deadline failed after it leaves the forge issue without
-	// its local number — the next run would create it again.
-	ctx = context.WithoutCancel(ctx)
-	number, stamp, err := client.CreateIssue(ctx, repo, IssueCreate{
-		Title: ctxProj.Title, Body: ctxProj.Body, Labels: ctxProj.Labels, Assignees: ctxProj.Assignees,
-	})
-	if err != nil {
-		return false, err
-	}
-	res.Pushed++ // it is at the forge, whatever becomes of the rest
-	// New issues are created open; reconcile a closed ctx state so forge == ctx.
-	if ctxProj.State == "closed" {
-		if !allow() {
-			// Rare: created open but bucket dry before the close. Finalise at the
-			// created (open) state — the next run's field-diff pushes the close.
-			openFields, openH := issueBaseWithState(ctxProj, "open")
-			if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, openH, openFields, stamp, projected); err != nil {
-				return false, err
-			}
-			res.Throttled = true
-			return false, nil
-		}
-		st := "closed"
-		closed, err := client.UpdateIssue(ctx, repo, number, IssuePatch{State: &st})
-		if err != nil {
-			return false, err
-		}
-		if closed != nil {
-			stamp = closed // the version the close left is the one finalised
-		}
-	}
-	noteNoStamp(c.Block.ID, "issue create", stamp)
-	if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp, projected); err != nil {
-		return false, err
-	}
-	return true, nil
+	return err == nil, err
+}
+
+// recordCreated records the number of an entity the forge created and whose
+// finalize failed with err, and answers err. The finalize did so already where
+// only its transaction failed; where the connection that held the push lock is
+// gone, nothing on it did, and the next run would create the entity again. That
+// session's lock went with it, so nothing is waited for.
+func (p *Pusher) recordCreated(ctx context.Context, err error, kind, blockID string, number int64, ctxH string, ctxFields []byte, stamp *time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pushUnlockGrace)
+	defer cancel()
+	return errors.Join(err, store.RecordPushCreate(ctx, p.pool, kind, blockID, number, ctxH, ctxFields, stamp))
 }
 
 // pushComment pushes one candidate comment (create or body-update).
@@ -452,24 +490,7 @@ func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, clie
 		if c.ParentForgeID == 0 {
 			return true, nil // parent issue not pushed yet — this comment waits
 		}
-		if err := ctx.Err(); err != nil {
-			return false, err // as in createIssue (issue #474)
-		}
-		if !allow() {
-			res.Throttled = true
-			return false, nil
-		}
-		ctx := context.WithoutCancel(ctx) // as in createIssue (issue #474)
-		id, created, err := client.CreateComment(ctx, repo, c.ParentForgeID, body)
-		if err != nil {
-			return false, err
-		}
-		res.Pushed++
-		noteNoStamp(c.BlockID, "comment create", created)
-		if err := store.FinalizePushCreateComment(ctx, p.pool, project.ID, c.BlockID, id, ctxH, ctxFields, created, projected); err != nil {
-			return false, err
-		}
-		return true, nil
+		return p.createComment(ctx, project, client, repo, allow, c, body, ctxH, ctxFields, projected, res)
 	}
 
 	// forge_id>0: the comment projection is its body, so ctxH != base ⇒ the body
@@ -490,7 +511,45 @@ func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, clie
 		return err
 	}, rec.advance(true))
 	if err = rec.settle(ctx, p.pool, res, err); err != nil {
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, id: c.ForgeID, err: err}, rec, c.ForgeStamp, res)
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, id: c.ForgeID, err: err},
+			store.SyncMap{BlockID: c.BlockID, BaseHash: c.BaseHash, ForgeUpdatedAt: c.ForgeStamp}, res)
+	}
+	return cont, nil
+}
+
+// createComment POSTs a new comment to the issue of its parent block and finalizes
+// its mapping. A comment waits while that issue is behind the push gate: the
+// repository did not hold it when a push asked last, and a pull that lists it
+// once more opens the gate, or a pull has to decide over it first. The mapping of
+// the issue is read here and not taken from the listing: another comment of this
+// pass can have put it there.
+func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, allow func() bool,
+	c *store.CommentPushCandidate, body, ctxH string, ctxFields []byte, projected store.PushProjection, res *PushResult) (bool, error) {
+
+	issues, err := store.GetSyncMapsByForge(ctx, p.pool, project.ID, entityKindIssue, []int64{c.ParentForgeID})
+	if err != nil {
+		return false, err
+	}
+	issue, mapped := issues[c.ParentForgeID]
+	if !mapped || issue.PullGate {
+		return true, nil
+	}
+	var id int64
+	var created *time.Time
+	cont, err := p.create(ctx, c.BlockID, c.BaseHash, allow, res, func(ctx context.Context, conn *pgx.Conn) error {
+		var err error
+		if id, created, err = client.CreateComment(ctx, repo, c.ParentForgeID, body); err != nil {
+			return err
+		}
+		res.Pushed++
+		noteNoStamp(c.BlockID, "comment create", created)
+		return store.FinalizePushCreateComment(ctx, conn, project.ID, c.BlockID, id, ctxH, ctxFields, created, projected)
+	})
+	switch {
+	case err != nil && id == 0:
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, draft: c.BlockID, err: err}, issue, res)
+	case err != nil:
+		return false, p.recordCreated(ctx, err, entityKindComment, c.BlockID, id, ctxH, ctxFields, created)
 	}
 	return cont, nil
 }
@@ -642,8 +701,8 @@ func cutFieldDiverged(base issueProjection, baseOK bool, ctx issueProjection) bo
 	})
 }
 
-// issueBaseWithState re-projects a ctx issue projection with a forced state (used
-// only for the rare create-then-throttled-before-close path).
+// issueBaseWithState re-projects a ctx issue projection with a forced state: the
+// open issue the forge creates for a closed draft.
 func issueBaseWithState(p issueProjection, state string) ([]byte, string) {
 	p.State = state
 	return issueProjectionJSON(p)

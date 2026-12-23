@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -70,13 +71,21 @@ type fakeGitHub struct {
 	pageHolds   map[int]chan struct{} // issue-listing pages held until closed (holdPage)
 	pagesServed atomic.Int64          // issue-listing requests served
 	auths       []string              // the Authorization header of every request, in order
-	moved       map[int64]string      // removed issues a PATCH is redirected for (301), by number
+	moved       map[int64]string      // removed issues a write is redirected for, by number
+	movedStatus int                   // the status of that redirect, 0 for GitHub's 301 (setMovedStatus)
+	elsewhere   []string              // writes that arrived below /repos/o/elsewhere
 	entry       func(map[string]any)  // changes an entry of a listing before it is served (setEntry)
 	repository  string                // the answer to GET /repos/o/r; "" is a 404 (setRepository)
 	repoAsks    int                   // GET /repos/o/r so far
-	refusals    map[string]int        // the status a PATCH of issues/<n> or issues/comments/<id> is refused with (refuse)
+	refusals    map[string]refusal    // the answer to a write of an entity that is refused (refuse)
 	afterLook   func()                // one-shot seam of the next GET of one entity, before its answer leaves
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
+}
+
+// refusal is the answer to a write the fake refuses; body "" is GitHub's form of one.
+type refusal struct {
+	status int
+	body   string
 }
 
 // fakeStampAnswer is what a write's answer carries as updated_at.
@@ -407,7 +416,7 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	refusal := f.refusals[entity]
 	f.mu.Unlock()
 	switch {
-	case r.Method == http.MethodPatch && refusal != 0:
+	case r.Method != http.MethodGet && refusal.status != 0:
 		f.mu.Lock()
 		before := f.before
 		f.before = nil
@@ -415,10 +424,15 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		if before != nil {
 			before()
 		}
-		if refusal == http.StatusTooManyRequests {
+		if refusal.status == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "1800")
 		}
-		http.Error(w, `{"message":"refused"}`, refusal)
+		http.Error(w, cmp.Or(refusal.body, `{"message":"refused"}`), refusal.status)
+	case r.Method != http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/elsewhere/"):
+		f.mu.Lock()
+		f.elsewhere = append(f.elsewhere, r.Method+" "+r.URL.Path)
+		f.mu.Unlock()
+		_, _ = fmt.Fprint(w, `{"number":1,"id":1}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/elsewhere/issues/1":
 		_, _ = fmt.Fprintf(w, `{"number":1,"url":%q}`, fakeAPI+r.URL.Path)
 	case r.Method == http.MethodGet && below && entity != "issues" && entity != "issues/comments":
@@ -443,15 +457,56 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// refuse makes a PATCH of entity, issues/<n> or issues/comments/<id>, fail with
-// status, 0 for no longer.
-func (f *fakeGitHub) refuse(entity string, status int) {
+// refuse makes a write of entity fail with status, 0 for no longer: a PATCH of
+// issues/<n> or issues/comments/<id>, a POST to issues or issues/<n>/comments.
+func (f *fakeGitHub) refuse(entity string, status int) { f.refuseWith(entity, status, "") }
+
+// refuseWith is refuse with the body of the answer.
+func (f *fakeGitHub) refuseWith(entity string, status int, body string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.refusals == nil {
-		f.refusals = map[string]int{}
+		f.refusals = map[string]refusal{}
 	}
-	f.refusals[entity] = status
+	f.refusals[entity] = refusal{status, body}
+}
+
+// setMovedStatus sets the status a write of a transferred issue is redirected with.
+func (f *fakeGitHub) setMovedStatus(status int) {
+	f.mu.Lock()
+	f.movedStatus = status
+	f.mu.Unlock()
+}
+
+// elsewhereWrites is the writes that arrived in the repository beside this one.
+func (f *fakeGitHub) elsewhereWrites() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.elsewhere)
+}
+
+// titled counts the issues whose title is title.
+func (f *fakeGitHub) titled(title string) (n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, it := range f.issues {
+		if it.Title == title {
+			n++
+		}
+	}
+	return n
+}
+
+// posted is the comments whose body is body.
+func (f *fakeGitHub) posted(body string) (on []fakeComment) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.comments {
+		if c.Body == body {
+			on = append(on, c)
+		}
+	}
+	return on
 }
 
 // removeComment deletes comment id.
@@ -598,7 +653,7 @@ func (f *fakeGitHub) writeListing(w http.ResponseWriter, r *http.Request, items 
 }
 
 // serveCommentCreate creates a comment on the issue the path names, under
-// the next comment id.
+// the next comment id. An issue that was removed answers as its PATCH does.
 func (f *fakeGitHub) serveCommentCreate(w http.ResponseWriter, r *http.Request) {
 	n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/issues/"), "/comments"), 10, 64)
 	if err != nil {
@@ -610,6 +665,17 @@ func (f *fakeGitHub) serveCommentCreate(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	movedTo, movedStatus, held := f.moved[n], f.movedStatus, slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
+	f.mu.Unlock()
+	switch {
+	case !held && movedTo != "":
+		http.Redirect(w, r, movedTo+"/comments", cmp.Or(movedStatus, http.StatusMovedPermanently))
+		return
+	case !held:
+		http.NotFound(w, r)
 		return
 	}
 	f.mu.Lock()
@@ -741,10 +807,10 @@ func (f *fakeGitHub) servePatch(w http.ResponseWriter, r *http.Request) {
 		f.patches = append(f.patches, fakePatch{Number: n, Fields: fields})
 		landed = *it
 	}
-	movedTo := f.moved[n]
+	movedTo, movedStatus := f.moved[n], f.movedStatus
 	f.mu.Unlock()
 	if !found && movedTo != "" {
-		http.Redirect(w, r, movedTo, http.StatusMovedPermanently)
+		http.Redirect(w, r, movedTo, cmp.Or(movedStatus, http.StatusMovedPermanently))
 		return
 	}
 	if !found {

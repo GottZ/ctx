@@ -1,0 +1,67 @@
+//go:build integration
+
+// The backoff of a sync is the forge's it ran against (issue #509).
+//
+//	go test -tags=integration ./internal/forge/ -run TestABackoffIsOfTheForgeTheRunWentTo -count=1 -v
+package forge
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/GottZ/ctx/internal/store"
+)
+
+// limitedListing runs meanwhile and answers the issue listing with a rate limit.
+type limitedListing struct {
+	Forge
+	meanwhile func()
+}
+
+func (f limitedListing) ListIssuesSince(context.Context, RepoRef, time.Time, string) (IssuePage, error) {
+	f.meanwhile()
+	return IssuePage{}, &RateLimitError{Message: "github rate limit", RetryAfter: 2 * time.Hour}
+}
+
+func TestABackoffIsOfTheForgeTheRunWentTo(t *testing.T) {
+	name := "renamed here"
+	for _, tc := range []struct {
+		name    string
+		patch   func(e i491Env) error
+		backoff bool
+	}{
+		{"nothing changed", func(i491Env) error { return nil }, true},
+		{"the project got another name", func(e i491Env) error {
+			_, _, err := store.UpdateProject(context.Background(), e.pool, e.proj.ID, &name, nil, "")
+			return err
+		}, true},
+		{"forge names another repository", func(e i491Env) error {
+			_, _, err := store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, []byte(`{"kind":"github","owner":"o","repo":"r2","api_base":"https://ghe.example.com"}`), "")
+			return err
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, m := notTakenEnv(t, "pot")
+			inner := m.newForge
+			m.newForge = func(token string) Forge {
+				return limitedListing{inner(token), func() {
+					if err := tc.patch(e); err != nil {
+						t.Errorf("the PATCH: %v", err)
+					}
+				}}
+			}
+			st, err := e.i509RunOn(m)
+			n, until, last := e.i474Backoff(t)
+			if err == nil || !st.Aborted || last != "rate limited" {
+				t.Errorf("the run: %+v %v, last_error %q", st, err, last)
+			}
+			if (until != nil) != tc.backoff || (n == 1) != tc.backoff || st.BackoffSet != tc.backoff {
+				t.Errorf("the project waits until %v (backoff_n %d, the run says %v), want a backoff: %v", until, n, st.BackoffSet, tc.backoff)
+			}
+			if until != nil && time.Until(*until) < time.Hour {
+				t.Errorf("the backoff ends at %v, want the two hours the forge named", until)
+			}
+		})
+	}
+}

@@ -204,6 +204,26 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 	}
 
+	// Issue #536: the lookup of a stored block kept to the 20 000 oldest blocks,
+	// and a row was checked against none behind them.
+	t.Run("a_stored_block_behind_many_older_ones_is_found", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope, is_archived, created_at)
+			SELECT 'learnings', 'older ' || n, 'older', 'shared', true, now() - interval '1 day' FROM generate_series(1, 20000) n`); err != nil {
+			t.Fatal(err)
+		}
+		id := start(4)
+		a, moved := newSpaceServer(t, 1), newSpaceServer(t, 1)
+		s := newSched()
+		cycle(s, router(embedNextPoolRow("embed-a", a.url, 100)), 2)
+		cycle(s, router(embedNextPoolRow("embed-a", moved.url, 100)), 2)
+		if got := moved.calls.Load(); got != 4 {
+			t.Errorf("calls of the row at its new address = %d, want 4: the reference, the stored block, two blocks", got)
+		}
+		stored("after both cycles", 4)
+		running(id)
+	})
+
 	t.Run("a_row_that_moved_is_checked_and_stores", func(t *testing.T) {
 		defer resetMigrationFixture(t, pool)
 		id := start(4)

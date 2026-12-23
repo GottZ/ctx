@@ -269,7 +269,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		// row is written.
 		Probe: func(ctx context.Context) error {
 			var perr error
-			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedWindow, nil)
+			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedAny, nil)
 			if err := probeRefusal(probes, perr, d.SameWeights); err != nil {
 				return err
 			}
@@ -487,9 +487,9 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		if !probe {
 			break
 		}
-		look := storedWindow
+		look := storedAny
 		if v.MigratedCount > 0 {
-			look = storedWhole
+			look = storedOrText
 		}
 		// A migration the confirm refuses for its reference (none, or vectors
 		// beside it) is probed without one.
@@ -757,7 +757,7 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		if err != nil {
 			return nil, err
 		}
-		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedWhole, ref)
+		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedOrText, ref)
 	})
 	opts := []events.ConfirmOption{probe}
 	d := parseEmbedMigrationData(req)

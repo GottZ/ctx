@@ -397,7 +397,7 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 			}
 			h := NewManageHandler(f.pool, cs, nil, backends.NewPool(f.pool, nil), nil, nil, nil, nil)
 			h.SetAdmitter(snapshotTestAdmitter(t))
-			probes, err := h.endpointProbes(ctx, emcBackendName, emcFromModel, emcToModel, storedWhole, nil)
+			probes, err := h.endpointProbes(ctx, emcBackendName, emcFromModel, emcToModel, storedOrText, nil)
 			t.Logf("probes %d, error %v", len(probes), err)
 			if p.got(tfrTitle) {
 				t.Errorf("the probe embedded %q on a row that takes public only, whose tenant floored its scope to internal", tfrTitle)

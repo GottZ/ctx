@@ -2,8 +2,8 @@
 // If-None-Match (304 ⇒ ErrNotModified, 0 writes), a `since` updated-at fetch
 // window, strict Link-header pagination, PR filtering (the issues listing returns
 // pull requests too — only the pull_request field distinguishes them), and
-// rate-limit respect (403 + Retry-After / x-ratelimit-remaining:0 ⇒ RateLimitError,
-// never a conflict). Outbound dials pass the §5.7 SSRF guard (internal/ssrfguard).
+// rate-limit respect (403 + Retry-After / x-ratelimit-remaining:0 / a body that
+// names a secondary limit ⇒ RateLimitError, never a conflict). Outbound dials pass the §5.7 SSRF guard (internal/ssrfguard).
 package forge
 
 import (
@@ -16,8 +16,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/httpx"
@@ -39,6 +41,7 @@ const (
 type githubClient struct {
 	http  *http.Client
 	token string
+	ids   sync.Map // the number of every repository asked for (repository), by its repoURL
 }
 
 // NewGitHubClient builds the production pull client with the SSRF-guarded
@@ -61,7 +64,9 @@ func apiBase(repo RepoRef) string {
 }
 
 // send issues req through a copy of c.http that follows a redirect only within
-// the origin of req (checkRedirect, #459, #474). net/http alone keeps the
+// the origin of req (checkRedirect, #459, #474), a write only to one of the
+// URLs in same, the other names of what it writes (writeTargets, #509).
+// net/http alone keeps the
 // PAT on a redirect to the same host name on another port or to a subdomain,
 // and re-sends a write's body (the issue text) on 307/308 to any host.
 // GitHub's own redirects — a renamed or transferred repository answers 301
@@ -70,9 +75,17 @@ func apiBase(repo RepoRef) string {
 // 3xx, which do and doWrite turn into an error. The rule sits here, not on
 // the client NewGitHubClient builds, so it holds for every client this type
 // is given.
-func (c *githubClient) send(req *http.Request) (*http.Response, error) {
+func (c *githubClient) send(req *http.Request, same ...string) (*http.Response, error) {
 	hc := *c.http
-	hc.CheckRedirect = checkRedirect
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkRedirect(req, via); err != nil {
+			return err
+		}
+		if via[0].Method != http.MethodGet && !slices.ContainsFunc(same, func(target string) bool { return samePath(target, req.URL) }) {
+			return redirectedWrite{&configError{fmt.Sprintf("forge: the forge redirected a %s with status %d out of the repository it was for, or to another entity; not followed (check forge.api_base, owner and repo)", via[0].Method, req.Response.StatusCode)}}
+		}
+		return nil
+	}
 	return hc.Do(req) //nolint:gosec // G704: url = base(api.github.com or PATCH-validated api_base) + owner/repo; SSRF enforced dial-time (internal/ssrfguard), every hop held to the origin of the request.
 }
 
@@ -96,7 +109,7 @@ func (c *githubClient) send(req *http.Request) (*http.Response, error) {
 // Location, without the body, and a GET of the moved issue answers 200 — the
 // write "succeeded" without happening, and the push leg advanced its base.
 // 307 and 308 keep method and body (GitHub's answer to a write on a renamed
-// repository) and stay followed.
+// repository) and stay followed where they lead to the same entity (send).
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if err := httpx.SameOriginRedirect(req, via); err != nil {
 		return err
@@ -261,7 +274,7 @@ func writeRefused(err error) bool {
 	var failed *transportFailure
 	var asked statusError
 	if errors.As(err, &limited) || errors.As(err, &failed) || errors.As(err, &asked) && asked >= 500 {
-		return false // also of the question about the entity that followed it (patchEntity)
+		return false // also of the question about the entity that followed it (writeEntity)
 	}
 	var redirected redirectedWrite
 	var status writeStatusError
@@ -270,19 +283,40 @@ func writeRefused(err error) bool {
 }
 
 // isRateLimited reports whether resp is a GitHub rate-limit rejection: a 429, or
-// a 403 whose remaining budget is 0 or which carries a Retry-After (secondary
-// limit). A plain 403 (permissions) is NOT rate limiting.
+// a 403 whose remaining budget is 0, which carries a Retry-After, or whose body
+// names a secondary limit. A plain 403 (permissions) is NOT rate limiting. It
+// reads the body of a 403 without either header, which nothing else reads.
 func isRateLimited(resp *http.Response) bool {
-	if resp.StatusCode == http.StatusTooManyRequests {
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return true
+	case resp.StatusCode != http.StatusForbidden:
+		return false
+	case resp.Header.Get("Retry-After") != "", resp.Header.Get("X-RateLimit-Remaining") == "0":
 		return true
 	}
-	if resp.StatusCode != http.StatusForbidden {
+	return namesSecondaryLimit(resp.Body)
+}
+
+// namesSecondaryLimit says whether the body of a 403 is that of a secondary rate
+// limit. GitHub answers one with 403 or 429 "and an error message that indicates
+// that you exceeded a secondary rate limit", and documents the wait for an
+// answer with neither a Retry-After nor a remaining budget of 0: at least a
+// minute, then exponentially longer (REST API, "Rate limits for the REST API"),
+// which is expBackoff. The message has no documented wording, so the body is read
+// as GitHub's own clients read it: by the documentation_url (go-github; the
+// older anchor is that of the abuse limits, as an older GitHub Enterprise Server
+// calls them) or by the words "secondary rate" in the message (octokit).
+func namesSecondaryLimit(body io.Reader) bool {
+	var said struct {
+		Message string `json:"message"`
+		URL     string `json:"documentation_url"`
+	}
+	if json.NewDecoder(io.LimitReader(body, bodyCap)).Decode(&said) != nil {
 		return false
 	}
-	if resp.Header.Get("Retry-After") != "" {
-		return true
-	}
-	return resp.Header.Get("X-RateLimit-Remaining") == "0"
+	return strings.HasSuffix(said.URL, "secondary-rate-limits") || strings.HasSuffix(said.URL, "#abuse-rate-limits") ||
+		strings.Contains(strings.ToLower(said.Message), "secondary rate")
 }
 
 func rateLimitFrom(resp *http.Response) *RateLimitError {
@@ -300,16 +334,41 @@ func rateLimitFrom(resp *http.Response) *RateLimitError {
 	return rl
 }
 
-// doWrite issues one POST/PATCH with a JSON body + conditional/auth headers and
+// writeTargets is the URL of what path names below repo, and behind it the one
+// GitHub redirects a write on a renamed or transferred repository to:
+// /repositories/<number>/<path>. The number is the one the forge gave repo when
+// the run asked which repository it is (RepositoryID), so a write that follows
+// the redirect still lands in that repository. Every other redirect leads
+// somewhere else, the issue's text with it: a forge that sent one had the edit of
+// issue 5 land in another repository of the same origin, and it counted as
+// pushed (issue #509). Such a write is refused as one GitHub answers with 301,
+// and the push asks the repository for the entity.
+func (c *githubClient) writeTargets(repo RepoRef, path string) []string {
+	targets := []string{repoURL(repo) + "/" + path}
+	if id, ok := c.ids.Load(repoURL(repo)); ok {
+		targets = append(targets, fmt.Sprintf("%s/repositories/%d/%s", apiBase(repo), id, path))
+	}
+	return targets
+}
+
+// samePath says whether u, on the origin of target already, names what target
+// does.
+func samePath(target string, u *url.URL) bool {
+	t, err := url.Parse(target)
+	return err == nil && t.EscapedPath() == u.EscapedPath() && u.RawQuery == ""
+}
+
+// doWrite issues one POST/PATCH of path below repo with a JSON body + conditional/auth headers and
 // maps the forge rate-limit semantics (§4.5.3) onto RateLimitError (never a
 // conflict). It returns the decoded body for the caller (create needs the new
 // number/id). The URL/token never enter an error surface (§5.4 leak-scan line).
-func (c *githubClient) doWrite(ctx context.Context, method, url string, payload any) ([]byte, error) {
+func (c *githubClient) doWrite(ctx context.Context, repo RepoRef, method, path string, payload any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("forge: marshal write payload: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body)) //nolint:gosec // G107: url = base(api.github.com or PATCH-validated api_base) + owner/repo; SSRF enforced dial-time (internal/ssrfguard).
+	targets := c.writeTargets(repo, path)
+	req, err := http.NewRequestWithContext(ctx, method, targets[0], bytes.NewReader(body)) //nolint:gosec // G107: url = base(api.github.com or PATCH-validated api_base) + owner/repo; SSRF enforced dial-time (internal/ssrfguard).
 	if err != nil {
 		return nil, withoutURL("forge: build write request", err)
 	}
@@ -319,7 +378,7 @@ func (c *githubClient) doWrite(ctx context.Context, method, url string, payload 
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.send(req)
+	resp, err := c.send(req, targets...)
 	if err != nil {
 		return nil, withoutURL("forge: write request failed", err)
 	}
@@ -338,8 +397,7 @@ func (c *githubClient) doWrite(ctx context.Context, method, url string, payload 
 // ── push (Welle I-H) ─────────────────────────────────────────────────────────.
 
 func (c *githubClient) CreateIssue(ctx context.Context, repo RepoRef, in IssueCreate) (int64, *time.Time, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/issues", apiBase(repo), repo.Owner, repo.Repo)
-	raw, err := c.doWrite(ctx, http.MethodPost, url, in)
+	raw, err := c.doWrite(ctx, repo, http.MethodPost, "issues", in)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -356,7 +414,8 @@ func (c *githubClient) CreateIssue(ctx context.Context, repo RepoRef, in IssueCr
 }
 
 func (c *githubClient) UpdateIssue(ctx context.Context, repo RepoRef, number int64, p IssuePatch) (*time.Time, error) {
-	raw, err := c.patchEntity(ctx, repo, fmt.Sprintf("issues/%d", number), p)
+	issue := fmt.Sprintf("issues/%d", number)
+	raw, err := c.writeEntity(ctx, repo, http.MethodPatch, issue, issue, p)
 	if err != nil {
 		return nil, err
 	}
@@ -364,8 +423,8 @@ func (c *githubClient) UpdateIssue(ctx context.Context, repo RepoRef, number int
 }
 
 func (c *githubClient) CreateComment(ctx context.Context, repo RepoRef, issueNumber int64, body string) (int64, *time.Time, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", apiBase(repo), repo.Owner, repo.Repo, issueNumber)
-	raw, err := c.doWrite(ctx, http.MethodPost, url, map[string]string{"body": body})
+	issue := fmt.Sprintf("issues/%d", issueNumber)
+	raw, err := c.writeEntity(ctx, repo, http.MethodPost, issue+"/comments", issue, map[string]string{"body": body})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -382,26 +441,28 @@ func (c *githubClient) CreateComment(ctx context.Context, repo RepoRef, issueNum
 }
 
 func (c *githubClient) UpdateComment(ctx context.Context, repo RepoRef, commentID int64, body string) (*time.Time, error) {
-	raw, err := c.patchEntity(ctx, repo, fmt.Sprintf("issues/comments/%d", commentID), map[string]string{"body": body})
+	comment := fmt.Sprintf("issues/comments/%d", commentID)
+	raw, err := c.writeEntity(ctx, repo, http.MethodPatch, comment, comment, map[string]string{"body": body})
 	if err != nil {
 		return nil, err
 	}
 	return answerStamp(raw), nil
 }
 
-// patchEntity PATCHes the issue or comment at path below the repository. The
+// writeEntity sends a write that needs entity, an issue or a comment below the
+// repository: a PATCH of it, or the POST of a comment below its issue. The
 // answers GitHub gives for one that was deleted (404, 410) or transferred (301)
 // are also those for a token that may not write and for a repository that is gone
 // or renamed: only where the repository says that it does not hold the entity
 // is the error leftRepository, about that entity alone.
-func (c *githubClient) patchEntity(ctx context.Context, repo RepoRef, path string, payload any) ([]byte, error) {
-	raw, err := c.doWrite(ctx, http.MethodPatch, repoURL(repo)+"/"+path, payload)
+func (c *githubClient) writeEntity(ctx context.Context, repo RepoRef, method, path, entity string, payload any) ([]byte, error) {
+	raw, err := c.doWrite(ctx, repo, method, path, payload)
 	var status writeStatusError
 	var redirected redirectedWrite
 	if gone := errors.As(err, &status) && (status == http.StatusNotFound || status == http.StatusGone); !gone && !errors.As(err, &redirected) {
 		return raw, err
 	}
-	repository, holds, askErr := c.repositoryHolds(ctx, repo, path)
+	repository, holds, askErr := c.repositoryHolds(ctx, repo, entity)
 	switch {
 	case askErr != nil:
 		return nil, errors.Join(err, askErr)
