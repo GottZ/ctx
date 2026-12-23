@@ -92,9 +92,16 @@ func CountWebhookEventsSince(ctx context.Context, pool *pgxpool.Pool, projectID 
 // one pending event. That distinct set IS the debounce: N events of one project
 // in a batch collapse to ONE returned project id ⇒ one sync trigger (§4.4). The
 // events are marked done before the trigger fires (they are non-authoritative
-// triggers, §5.3; a lost trigger is re-driven by the next delivery or the
-// periodic sync, and syncs are idempotent), so the row locks are released
+// triggers, §5.3; a lost trigger is re-driven by the next delivery or a sync
+// somebody starts, and syncs are idempotent), so the row locks are released
 // promptly rather than held across StartSync's goroutine launch.
+//
+// The deliveries of a project whose last sync failed stay pending until its
+// backoff_until has passed (issue #509), and then start one sync together. Each
+// started one before, whose first request went into the forge's rate limit again,
+// for every project that shares the token. A sync somebody starts does not wait,
+// and another forge or another token of the project ends the backoff
+// (UpdateProject, SetProjectToken).
 func DrainPendingWebhookEvents(ctx context.Context, pool *pgxpool.Pool, limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 100
@@ -104,8 +111,9 @@ func DrainPendingWebhookEvents(ctx context.Context, pool *pgxpool.Pool, limit in
 		pgxdb.Stages{Begin: "webhook: drain begin", Commit: "webhook: drain commit"},
 		func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx,
-				`SELECT id, project_id::text FROM context_webhook_events
+				`SELECT id, project_id::text FROM context_webhook_events e
 				  WHERE processed_at IS NULL
+				    AND NOT EXISTS (SELECT 1 FROM context_projects p WHERE p.id = e.project_id AND p.backoff_until > now())
 				  ORDER BY received_at
 				  LIMIT $1
 				  FOR UPDATE SKIP LOCKED`, limit)

@@ -22,6 +22,11 @@
 //     of its scope may be the parent of the project's issues: it lets them go
 //     in id order, as a pull takes them.
 //
+// A scope purge is no writer of a project either and holds no gate, but it is
+// the other delete that takes blocks and, by the cascade, their mappings, in
+// the order of its own plan. The supersedes lock of the scope keeps the two
+// apart, the delete's step on the mappings among them (issue #509).
+//
 // The embed-exclusion reconcile is no writer of a project, but takes its
 // issues' blocks without a gate, in id order; the delete takes them so too.
 //
@@ -149,6 +154,21 @@ func newMatrixEnv(t *testing.T, first string) *matrixEnv {
 		_, _, err := store.UpdateProject(ctx, pool, r.p.ID, nil, lockOrderForge(base), h)
 		return err
 	}
+	purge := func(ctx context.Context, r matrixRound) error {
+		scope := r.p.Scope
+		if r.deleted != r.p.TenantID {
+			scope = r.slug + "x:main"
+		}
+		var n int64
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_blocks WHERE scope = $1`, scope).Scan(&n); err != nil {
+			return err
+		}
+		_, err := store.PurgeScope(ctx, pool, store.PurgeQuery{Scope: scope, AllTenants: true, ConfirmBlocks: &n, Stamp: stamp})
+		if errors.Is(err, store.ErrPurgeScopeNotFound) || errors.Is(err, store.ErrPurgeConfirmMismatch) {
+			return nil // the delete took the scope, or some of its blocks
+		}
+		return err
+	}
 	provision := func(ctx context.Context, slug, identity, by string) error {
 		_, err := store.ProvisionProject(ctx, pool, store.ProvisionParams{Slug: slug, DisplayName: slug, Scope: slug + ":main", Identity: identity, CreatedBy: by})
 		return err
@@ -203,6 +223,7 @@ func newMatrixEnv(t *testing.T, first string) *matrixEnv {
 			_, err := store.DeleteProject(ctx, pool, r.p.ID)
 			return err
 		}, 3},
+		{"purge of the scope the issues lie in", []string{holdMapping, holdIssue}, "flagged", purge, 0},
 		{"embed-exclusion reconcile", []string{holdIssue}, "marked", func(ctx context.Context, _ matrixRound) error {
 			_, err := store.ReconcileEmbedExcluded(ctx, pool)
 			return err

@@ -308,7 +308,8 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 				`UPDATE context_projects
 				    SET display_name = COALESCE($2, display_name),
 				        forge        = COALESCE($3::jsonb, forge),
-				        token_secret = CASE WHEN $4 THEN NULL ELSE token_secret END
+				        token_secret = CASE WHEN $4 THEN NULL ELSE token_secret END,
+				        backoff_until = CASE WHEN $3::jsonb IS NULL THEN backoff_until END
 				  WHERE id = $1::uuid
 				 RETURNING `+projectSelect, id, dnArg, forgeArg, drop))
 			tokenDropped = drop && row != nil

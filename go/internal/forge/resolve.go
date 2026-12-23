@@ -325,9 +325,8 @@ func (r *Resolver) list(ctx context.Context, project store.ProjectRow, after str
 // and the audit row of every resolution. Before, an entity the forge no
 // longer lists — deleted, or transferred to another repository — kept its
 // gate for good: no pull decides over it, and a resolution answered
-// changed:false; archiving its block is the way out. Opened, its push gets
-// the forge's answer for any mapping of a gone entity (404, or a refused
-// 301) and fails the push leg on every run. The resolution runs under the
+// changed:false; archiving its block is the way out. Opened, the next push
+// finds it gone and gates it again (Pusher.notTaken). The resolution runs under the
 // locks of the sync, in their order: the entity's push lock (tried — a push
 // on the wire is not waited for, ErrPushInFlight), then the project row (the
 // cursor: remote holds the leg, local sets a hold a push advance left

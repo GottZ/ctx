@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 	"slices"
 	"sync"
 	"time"
@@ -128,6 +129,7 @@ type SyncStatus struct {
 	PushSkipped int       `json:"push_skipped"` // I-H: entities the push left to the next run (another instance's push held them, wrote them since the listing, or a pull flagged them since)
 	PullSkipped int       `json:"pull_skipped"` // I-G: fetched entities not written — older than the forge observation their mapping records, with content other than the recorded base (a WARN names each)
 	PullFailed  int       `json:"pull_failed"`  // I-G: fetched entities the pull could not take in — unreadable, or refused by the database (a WARN names them, last_error the first); tried again by every run until they are
+	PushFailed  int       `json:"push_failed"`  // I-H: entities the forge did not take — gone from the repository, or refused as sent (a WARN names each, last_error the first); the push went on behind them
 	Conflicts   int       `json:"conflicts"`    // I-G pull + I-H push (truncated data-loss guard)
 	Aborted     bool      `json:"aborted"`
 	BackoffSet  bool      `json:"backoff_set"`
@@ -142,6 +144,7 @@ type SyncStatus struct {
 	// on a pull request. nameless: one of them carried no number or id the
 	// client could read (canPush).
 	firstRefused  string
+	firstUnsent   string // the first of PushFailed
 	refusedIssues map[int64]bool
 	nameless      bool
 	// release gives the mark of the running sync back (store.HoldProjectSync).
@@ -402,9 +405,12 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	}
 	_, _, backoffN := readCursor(project.SyncCursor)
 	// failed ends the run on err; a run its deadline cut is no failure at
-	// the forge and ends as truncated.
+	// the forge and ends as truncated. A rate limit is one, also where the last
+	// write of the push was answered with it after the deadline: the time it
+	// names is kept (issue #509).
 	failed := func(err error) {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var limited *RateLimitError
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.As(err, &limited) {
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				// What failed besides the deadline is named nowhere else.
 				slog.Warn("forge: a step of the sync run failed after its deadline passed", "project", project.ID, "error", err)
@@ -476,31 +482,35 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 		return
 	}
 
-	// Push leg (I-H): drain ctx-ahead entities back onto the forge (§4.5.3). Gated
-	// by push_enabled (§5.6, fail-closed) AND a resolved token (a write needs auth
-	// — no token ⇒ 0 wire writes). The throttle is keyed on the CREDENTIAL (forge
-	// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
-	// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
-	// pass (batch-wise, the rest drain next run).
 	if !dryRun && token != "" && m.canPush(project) {
-		key := pushThrottleKey(project.Forge, token)
-		pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
-		// The counts of a failed pass go into the run's status too: its
-		// writes happened (issue #509).
-		m.mu.Lock()
-		if st := m.runs[project.ID]; st != nil {
-			st.Pushed += pres.Pushed
-			st.PushSkipped += pres.Skipped
-			st.Conflicts += pres.Conflicts
-		}
-		m.mu.Unlock()
-		if err != nil {
+		if err := m.pushLeg(ctx, project, client, repo, token); err != nil {
 			failed(err)
 			return
 		}
 	}
 
 	m.succeed(base, project, runID)
+}
+
+// pushLeg (I-H) drains ctx-ahead entities back onto the forge (§4.5.3). Gated
+// by push_enabled (§5.6, fail-closed) AND a resolved token (a write needs auth
+// — no token ⇒ 0 wire writes). The throttle is keyed on the CREDENTIAL (forge
+// kind + PAT hash), so repos sharing one PAT share the content-POST bucket
+// (§6.1). A push wire error backs off like a pull; a dry bucket just stops the
+// pass (batch-wise, the rest drain next run). The counts of a failed pass go
+// into the run's status too: its writes happened (issue #509).
+func (m *SyncManager) pushLeg(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, token string) error {
+	key := pushThrottleKey(project.Forge, token)
+	pres, err := m.push(ctx, project, client, repo, func() bool { return m.throttle.Allow(key) })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.runs[project.ID]; st != nil {
+		st.Pushed += pres.Pushed
+		st.PushSkipped += pres.Skipped
+		st.PushFailed, st.firstUnsent = pres.Failed, pres.firstFailed
+		st.Conflicts += pres.Conflicts
+	}
+	return err
 }
 
 // succeed ends a run whose legs are done — also where the deadline passed while
@@ -1093,19 +1103,24 @@ func (m *SyncManager) canPush(project store.ProjectRow) bool {
 }
 
 // refusedText is the run's last_error for the entities the pull could not take
-// in, "" for none. earlier says that the run went on with a listing an earlier
-// one left at such an entity (unwritten), which it did not see itself.
+// in and those the forge did not take from the push, "" for none. earlier says
+// that the run went on with a listing an earlier one left at such an entity
+// (unwritten), which it did not see itself.
 func (m *SyncManager) refusedText(projectID string, earlier bool) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.runs[projectID]
-	if st == nil || st.PullFailed == 0 {
-		if earlier {
-			return "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again"
-		}
-		return ""
+	var said []string
+	switch {
+	case st != nil && st.PullFailed > 0:
+		said = append(said, fmt.Sprintf("forge: the pull could not take in %d of the forge's issues and comments, the first: %s; the others were pulled, and every sync tries these again (the log names them with the reason)", st.PullFailed, st.firstRefused))
+	case earlier:
+		said = append(said, "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again")
 	}
-	return fmt.Sprintf("forge: the pull could not take in %d of the forge's issues and comments, the first: %s; the others were pulled, and every sync tries these again (the log names them with the reason)", st.PullFailed, st.firstRefused)
+	if st != nil && st.PushFailed > 0 {
+		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the others were pushed (one the repository no longer holds is listed as gated and not sent again: archive its block, or keep the local version once it is back; one the forge refuses is tried again by every sync; the log names each with the reason)", st.PushFailed, st.firstUnsent))
+	}
+	return strings.Join(said, "; ")
 }
 
 // noteAdvanced records that a leg saved a fetch cursor at past since, the
@@ -1143,7 +1158,12 @@ func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, ba
 		m.handleWireError(ctx, projectID, runID, backoffN, err)
 		return
 	}
-	msg := sanitizeErr(err)
+	m.endAnswered(ctx, projectID, runID, sanitizeErr(err))
+}
+
+// endAnswered ends a run that did not finish, but whose forge answered: its
+// text stands on the project, and there is nothing to back off from.
+func (m *SyncManager) endAnswered(ctx context.Context, projectID, runID, msg string) {
 	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
 		SyncStatus: strptr("error"), LastError: &msg, ClearBackoff: true,
 	})
@@ -1153,8 +1173,16 @@ func (m *SyncManager) truncated(ctx context.Context, projectID, runID string, ba
 
 // handleWireError stamps backoff_until (Retry-After if the forge gave one, else
 // exponential cap 1h) + last_error, bumps backoff_n, and finishes the run as a
-// clean abort (NEVER a conflict, §4.5.3).
+// clean abort (NEVER a conflict, §4.5.3). A write the forge refuses for the
+// token or the repository (a 4xx, a redirect) is an answer: the pull ran before
+// it, and a backoff would hold back the pulls of the webhook inbox for a push
+// that only somebody's change of the token or the repository can mend (issue
+// #509).
 func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID string, backoffN int, err error) {
+	if writeRefused(err) {
+		m.endAnswered(ctx, projectID, runID, sanitizeErr(err))
+		return
+	}
 	var rl *RateLimitError
 	var until time.Time
 	switch {
@@ -1252,7 +1280,7 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		stats, _ := json.Marshal(map[string]int{
 			"fetched": ended.Fetched, "prs_skipped": ended.PRsSkipped,
 			"pages": ended.Pages, "applied": ended.Applied,
-			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "conflicts": ended.Conflicts,
+			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "push_failed": ended.PushFailed, "conflicts": ended.Conflicts,
 		})
 		_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 	}

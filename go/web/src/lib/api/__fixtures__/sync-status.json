@@ -41,6 +41,7 @@
     "prs_skipped": 0,
     "pull_failed": 0,
     "pull_skipped": 0,
+    "push_failed": 0,
     "push_skipped": 0,
     "pushed": 0,
     "running": false
