@@ -42,6 +42,30 @@ func TagOverCap(tags []string) bool {
 // before the cap, a caller added later) meets this instead of the index's 54000.
 var ErrTagOverCap = fmt.Errorf("store: a tag exceeds %d bytes", MaxTagBytes)
 
+// btreeEntryBytes is the most an entry of a B-tree index takes: a third of an
+// 8 kB page (BTMaxItemSize), the maximum the 54000 of a longer one names.
+const btreeEntryBytes = 2704
+
+// MaxTitleBytes is what an entry of the identity's index (blockIdentityIndex)
+// has left for a title, in bytes of UTF-8, beside the longest scope, category
+// and type: the rest of the entry is its header (8), the scope (varchar(50), 4
+// bytes a character at most), the category (varchar(100)), the type's name (50
+// ASCII characters, blocktype's nameFormat) and the id (16), each with its length
+// word and the padding before it, and the padding of the whole. PostgreSQL
+// compresses a long value of an entry, so a longer title may still fit; the
+// limit counts without that, as MaxTagBytes does. TestTitleCapIsTheIndexs holds
+// it to the index.
+const MaxTitleBytes = btreeEntryBytes - 8 - (3 + 4 + 4*50) - (3 + 4 + 4*100) - (3 + 4) - (1 + 50) - 16 - 7
+
+// ErrTitleOverCap is the store's own refusal of a title over MaxTitleBytes, for
+// every statement that writes a caller's title: prepareUpsert, prepareUpdate and
+// InsertChunk. The request gates refuse at 500 bytes; this is for the writers
+// behind no gate. A title the index refuses is a server error of the write, and
+// one that got into the table while no such index stood fails the start that
+// builds it (issue #536, nameLongTitles). The issue verbs and the pull of a forge
+// hold their titles to MaxTagBytes, which fits beside their short category.
+var ErrTitleOverCap = fmt.Errorf("store: the title exceeds %d bytes", MaxTitleBytes)
+
 // MaxContentEdits is the most edits one update may carry. The edits apply
 // while the update holds the block's row lock and a pooled connection, and
 // each one scans and copies the content once, so the count bounds that hold

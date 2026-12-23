@@ -3520,6 +3520,8 @@ CREATE UNIQUE INDEX uq_blocks_identity
     WHERE NOT is_archived;
 ```
 
+**A title too long for the index.** An entry of `uq_blocks_identity` takes 2 704 bytes, and it holds the type and the id beside the three columns. Beside a short scope and category a title of about 2 660 bytes that does not compress went into the old index and does not fit the new one, and the file fails with `54000`. The start then names the blocks with a title over the limit (issue #536): shorten theirs and start again. The surfaces refuse a title over 500 bytes, and the store one over 2 001, what is left beside the longest scope, category and type.
+
 **Rolling deploy.** An instance of an older release beside this schema stores, reads and counts as before, with two exceptions. Its fold of the block counters and its repair of a drift name the key without the type and fail with a `WARN`; the counts stay right, and an instance of this release folds for it. And it knows the index of the identity by its old name, so an update that gives a block the category and title of another one answers `500` there instead of the `409`.
 
 **Way back** (`TestMigration210WayBack`). An older binary runs on this schema, with the exceptions above for as long as it runs alone. To take the schema back to 209, stop every instance of a release that embeds 210, then run this with `psql -v ON_ERROR_STOP=1`; it builds the two old indexes under the lock, 0.2 s at 12 600 blocks:

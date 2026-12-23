@@ -281,7 +281,7 @@ func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (
 				_, err = conn.Exec(ctx, guardKeysStatistics)
 			}
 			if err != nil {
-				errs = append(errs, fmt.Errorf("the index %s: %w", x.name, err))
+				errs = append(errs, fmt.Errorf("the index %s: %w", x.name, nameLongTitles(ctx, conn, err)))
 				if ctx.Err() != nil {
 					break
 				}

@@ -977,12 +977,15 @@ type upsertStatement struct {
 // contentTimes is temporalExtraction(content), which the caller computes
 // before it opens the write's transaction: on a large content it takes
 // milliseconds, and inside the transaction it would extend the hold of the
-// rows it locked. A tag over MaxTagBytes refuses the write here
-// (ErrTagOverCap), for every caller; bounds are held by the statement and
+// rows it locked. A tag over MaxTagBytes and a title over MaxTitleBytes refuse
+// the write here (ErrTagOverCap, ErrTitleOverCap), for every caller; bounds are held by the statement and
 // by execHeld.
 func prepareUpsert(bounds BlockBounds, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
 	if TagOverCap(tags) {
 		return upsertStatement{}, ErrTagOverCap
+	}
+	if len(title) > MaxTitleBytes {
+		return upsertStatement{}, ErrTitleOverCap
 	}
 	if tags == nil {
 		tags = []string{}
@@ -2316,6 +2319,9 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	}
 	if TagOverCap(data.Tags) {
 		return blockUpdate{}, ErrTagOverCap
+	}
+	if data.Title != nil && len(*data.Title) > MaxTitleBytes {
+		return blockUpdate{}, ErrTitleOverCap
 	}
 	u := blockUpdate{id: id, data: data, writeScopes: writeScopes, bounds: bounds}
 	args := []any{}
