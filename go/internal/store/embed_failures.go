@@ -710,7 +710,7 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 		page += `DELETE FROM context_embed_failures d USING page
 		 WHERE d.block_id = page.block_id AND d.migration_id IS NULL`
 	} else {
-		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now(), releases = u.releases + 1
+		page += `UPDATE context_embed_failures u SET next_attempt_at = now(), first_seen = now(), releases = ` + memoReleasesSQL("u") + ` + 1
 		  FROM page WHERE u.block_id = page.block_id AND u.migration_id IS NULL`
 	}
 	// The count and the page decide eligibility at ONE instant (issue #536):
@@ -739,6 +739,17 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 	}
 	res.Remaining = max(res.Counted-res.Released, 0)
 	return res, nil
+}
+
+// memoReleasesSQL is how often a tenant has released the memo m (an alias of
+// context_embed_failures). The column counts since migration 210; a memo from
+// before it starts at 0, though its hold may run. For such a one its attempts
+// answer as they did then: every release led to one attempt more, so there were
+// no more releases than attempts - 1. That holds a memo that failed on the wire
+// before it was parked, too, at most until backoff_cap after the upgrade
+// (issue #536). A database without the row of 210 has no such memo to tell.
+func memoReleasesSQL(m string) string {
+	return `(CASE WHEN ` + m + `.releases = 0 AND ` + m + `.first_seen < (SELECT applied_at FROM _migrations WHERE version = 210) THEN ` + m + `.attempts - 1 ELSE ` + m + `.releases END)`
 }
 
 // releaseSelection is the SQL of r's memos: memo, the condition on the memo
@@ -788,7 +799,7 @@ func (s *releaseSelection) source(cond string, locked bool) string {
 		  SELECT b.id FROM context_blocks b
 		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived) p
 		CROSS JOIN LATERAL (
-		  SELECT f.block_id, f.last_class, f.releases, f.first_seen FROM context_embed_failures f
+		  SELECT f.block_id, f.last_class, f.attempts, f.releases, f.first_seen FROM context_embed_failures f
 		   WHERE f.block_id = p.id AND ` + cond + `
 		   LIMIT 1` + lateralLock + `) f
 		WHERE ts.tenant_id = ` + s.tenant + `::uuid`
@@ -832,9 +843,10 @@ func (r BackfillRelease) selection() (releaseSelection, error) {
 			// up to a ceiling make_interval and first_seen + hold can carry.
 			capSecs = backfillReleaseHoldCeiling.Seconds()
 		}
-		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(f.releases, 31) - 1), ` + sel.add(capSecs) + `::float8))`
+		releases := memoReleasesSQL("f")
+		hold := `make_interval(secs => least(` + sel.add(r.Hold.Seconds()) + `::float8 * power(2, least(` + releases + `, 31) - 1), ` + sel.add(capSecs) + `::float8))`
 		sel.holdEnd = `f.first_seen + ` + hold
-		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR f.releases = 0 OR ` + sel.holdEnd + ` <= now())`
+		sel.eligible = `(f.last_class <> '` + string(EmbedFailureOversize) + `' OR ` + releases + ` = 0 OR ` + sel.holdEnd + ` <= now())`
 	}
 	return sel, nil
 }
