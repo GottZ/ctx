@@ -38,7 +38,8 @@ func (h *ManageHandler) handleDreamBackoffRestamp(w http.ResponseWriter, r *http
 	reqID := RequestIDFromContext(ctx)
 	scopes := append([]string{ar.HomeScope}, ar.AllowedScopes...)
 	linkable := h.dreamLinkableTypes(ctx)
-	restamped, skippedTransient, err := dream.RestampBackoff(ctx, h.pool, scopes, linkable, h.cfg.Snapshot().DreamBackoff()) //nolint:forbidigo // MT 06 BLIND: dream back-off is a server-global scheduler policy (the dream loop is process-wide), not tenant-scoped — same marker as handleDreamStats.
+	cfg := h.cfg.Snapshot() //nolint:forbidigo // MT 06 BLIND: dream back-off is a server-global scheduler policy (the dream loop is process-wide), not tenant-scoped — same marker as handleDreamStats.
+	restamped, skippedTransient, err := dream.RestampBackoff(ctx, h.pool, scopes, linkable, cfg.DreamBackoff(), dream.ClaimTTL(cfg.Dream.CycleTimeout))
 	if err != nil {
 		logRequestError(ctx, "manage: dream-backoff-restamp failed", "error", err, "request_id", reqID)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
