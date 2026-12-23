@@ -346,6 +346,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	if err != nil {
 		return false, err
 	}
+	res.Pushed++ // it is at the forge, whatever becomes of the rest
 	// New issues are created open; reconcile a closed ctx state so forge == ctx.
 	if ctxProj.State == "closed" {
 		if !allow() {
@@ -355,7 +356,6 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 			if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, openH, openFields, stamp, projected); err != nil {
 				return false, err
 			}
-			res.Pushed++
 			res.Throttled = true
 			return false, nil
 		}
@@ -372,7 +372,6 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	if err := store.FinalizePushCreateIssue(ctx, p.pool, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp, projected); err != nil {
 		return false, err
 	}
-	res.Pushed++
 	return true, nil
 }
 
@@ -415,11 +414,11 @@ func (p *Pusher) pushComment(ctx context.Context, projectID string, client Forge
 		if err != nil {
 			return false, err
 		}
+		res.Pushed++
 		noteNoStamp(c.BlockID, "comment create", created)
 		if err := store.FinalizePushCreateComment(ctx, p.pool, projectID, c.BlockID, id, ctxH, ctxFields, created, projected); err != nil {
 			return false, err
 		}
-		res.Pushed++
 		return true, nil
 	}
 

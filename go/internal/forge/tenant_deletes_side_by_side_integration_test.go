@@ -125,8 +125,8 @@ func (e *matrixEnv) deleteBoth(t *testing.T, a, b matrixRound, hold string) erro
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }() // a round that stops early lets the row go
 	if tag, err := tx.Exec(ctx, hold, b.p.Scope); err != nil || tag.RowsAffected() != 1 {
-		_ = tx.Rollback(ctx)
 		t.Fatalf("hold: %v, %v", tag, err)
 	}
 	var since time.Time

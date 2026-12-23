@@ -509,7 +509,7 @@ func NormalizeInterruptedSyncs(ctx context.Context, pool *pgxpool.Pool) (project
 		    SET sync_status = 'error', last_error = 'interrupted'
 		  WHERE id = $1::uuid AND sync_status = 'running'`)
 	if err != nil {
-		return 0, 0, fmt.Errorf("store: normalize interrupted projects: %w", err)
+		return projects, 0, fmt.Errorf("store: normalize interrupted projects: %w", err)
 	}
 	runs, err = eachRow(ctx, pool,
 		`SELECT id::text FROM context_project_sync_runs WHERE status = 'running'`,

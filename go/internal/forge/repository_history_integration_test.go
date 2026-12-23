@@ -422,9 +422,16 @@ func TestForgeHistoryWithoutAnIdentity(t *testing.T) {
 	}
 	e.syncs(t)
 	e.syncs(t)
+	one, _, _ := e.blockOf(t, 1)
 	e.patch(t, "o", "other", store.ForgeHistoryNew)
 	e.syncs(t)
 	e.wantBlock(t, 1, "", "#1 Lathe", "b one")
+	// The way back: the name alone does not say that it is the same one.
+	e.patch(t, "o", "r", store.ForgeHistoryNew)
+	e.syncs(t)
+	if id, _, _ := e.blockOf(t, 1); id == one {
+		t.Error("the first block of #1 is mapped again by the repository's name alone")
+	}
 }
 
 // pushes makes the project's runs push to A: a token, push_enabled, and the

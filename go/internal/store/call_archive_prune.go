@@ -105,6 +105,7 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Con
 		// Planned for each batch: the bounds keep the plan on the chunks of
 		// the batch's span, and a plan kept for every value (PostgreSQL's
 		// after five runs of a prepared statement) reads all of them.
+		var n int64
 		if err := pgxdb.Write(ctx, conn, pgxdb.Stages{}, func(tx pgx.Tx) error {
 			if first != nil {
 				if err := first(ctx, tx); err != nil {
@@ -112,11 +113,12 @@ func archivePass(ctx context.Context, pool *pgxpool.Pool, first func(context.Con
 				}
 			}
 			tag, err := tx.Exec(ctx, archiveBatchSQL, pgx.QueryExecModeCacheDescribe, ids, ats, ats[0], ats[len(ats)-1])
-			total += tag.RowsAffected()
+			n = tag.RowsAffected()
 			return err
 		}); err != nil {
 			return total, err
 		}
+		total += n
 	}
 }
 

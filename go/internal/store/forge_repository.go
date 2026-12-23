@@ -131,9 +131,9 @@ func HasSyncedIssues(ctx context.Context, q pgxdb.Rower, projectID string) (sync
 
 // RecordForgeRepository records r in sync_cursor, before a sync lists it.
 // fresh drops everything else the cursor holds but the backoff counter: the
-// listing starts at the repository's first issue. The mappings set aside for r
-// are taken up again when no issue is mapped now — after a decision for
-// "new", or on the way back from a repository that gave none; without them
+// listing starts at the repository's first issue. The mappings set aside for
+// r's identity are taken up again when no issue is mapped now — after a decision
+// for "new", or on the way back from a repository that gave none; without them
 // the listing would create a second block for each of their issues.
 func RecordForgeRepository(ctx context.Context, pool *pgxpool.Pool, projectID string, r ForgeRepository, fresh bool) error {
 	return pgxdb.Write(ctx, pool, pgxdb.At("store: forge repository"), func(tx pgx.Tx) error {
@@ -143,16 +143,12 @@ func RecordForgeRepository(ctx context.Context, pool *pgxpool.Pool, projectID st
 		if err := setForgeRepository(ctx, tx, projectID, r, fresh); err != nil {
 			return err
 		}
-		// By the identity, or by the target where the forge gives none. What was
-		// set aside by its target, before a sync had an identity, is not taken
-		// up by one that has: the name does not say that it is that repository.
-		of := r.ID
-		if of == "" {
-			of = r.Target
+		if r.ID == "" {
+			return nil // the name does not say that it is that repository
 		}
 		if _, err := tx.Exec(ctx, `UPDATE context_project_sync_map SET entity_kind = split_part(entity_kind, '@', 1)
 			  WHERE project_id = $1::uuid AND entity_kind IN ('issue' || $2, 'comment' || $2)
-			    AND NOT `+syncedIssuesSQL, projectID, asideKey(of)); err != nil {
+			    AND NOT `+syncedIssuesSQL, projectID, asideKey(r.ID)); err != nil {
 			return fmt.Errorf("store: take sync maps up: %w", err)
 		}
 		return nil
@@ -220,7 +216,7 @@ func decideForgeHistory(ctx context.Context, tx pgx.Tx, projectID string, forge 
 	}
 	now := ForgeRepository{Target: target}
 	if h == ForgeHistoryNew {
-		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(built, target)); err != nil {
+		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(built)); err != nil {
 			return err
 		}
 	} else if synced {
@@ -254,28 +250,22 @@ func (r *ForgeRepository) Identity() string {
 }
 
 // asideKey is what a mapping's entity_kind carries behind "issue" or
-// "comment" while the project syncs with another repository than of, its
-// identity or, without one, its target.
-func asideKey(of string) string {
-	sum := sha256.Sum256([]byte(of))
+// "comment" while the project syncs with another repository than the one of
+// identity.
+func asideKey(identity string) string {
+	sum := sha256.Sum256([]byte(identity))
 	return "@" + hex.EncodeToString(sum[:8])
 }
 
 // asideFor is the key of the mappings built against built when a PATCH says
-// "new" about target: a later sync of that repository takes them up again, by
-// its identity. Without one it is known by its target alone, and a sync takes
-// them up by that only where the forge still gives none (RecordForgeRepository).
-// "new" about the very target they are of says that another repository has it,
-// and nothing tells a later sync which of the two it is at: none takes them up;
-// nor where nothing tells what they are of.
-func asideFor(built *ForgeRepository, target string) string {
-	switch {
-	case built.Identity() != "":
-		return asideKey(built.Identity())
-	case built.Target == "", built.Target == target:
-		return asideUnknown
+// "new": a later sync of that repository takes them up again, by its identity.
+// Where no sync had it nothing tells that repository from one that took its
+// name, and none takes them up.
+func asideFor(built *ForgeRepository) string {
+	if id := built.Identity(); id != "" {
+		return asideKey(id)
 	}
-	return asideKey(built.Target)
+	return asideUnknown
 }
 
 // asideUnknown is the key no sync takes a mapping up by.

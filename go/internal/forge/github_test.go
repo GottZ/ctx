@@ -238,7 +238,7 @@ func TestRepositoryID(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer, want string
 		status             int
-		fails, none        bool
+		fails, none, cut   bool
 	}{
 		{name: "id and created_at", answer: `{"id":71,"created_at":"2020-01-02T03:04:05Z","full_name":"o/r"}`, want: "71 2020-01-02T03:04:05Z"},
 		{name: "no created_at", answer: `{"id":71}`},
@@ -247,7 +247,7 @@ func TestRepositoryID(t *testing.T) {
 		{name: "no JSON", answer: `<html>`, fails: true, none: true},
 		{name: "no body", fails: true, none: true},
 		{name: "a created_at that is no time", answer: `{"id":71,"created_at":""}`, fails: true, none: true},
-		{name: "a body cut short", answer: `{"id":71,`, fails: true},
+		{name: "a connection that breaks", answer: `{"id":71,`, cut: true, fails: true},
 		{name: "a timeout of the forge", status: http.StatusRequestTimeout, fails: true},
 		{name: "a server error", status: http.StatusBadGateway, fails: true},
 	} {
@@ -257,6 +257,9 @@ func TestRepositoryID(t *testing.T) {
 				case "/repos/o/old":
 					http.Redirect(w, r, "/repositories/71", http.StatusMovedPermanently)
 				case "/repositories/71", "/repos/o/r":
+					if tc.cut {
+						w.Header().Set("Content-Length", "100")
+					}
 					if tc.status != 0 {
 						w.WriteHeader(tc.status)
 					}

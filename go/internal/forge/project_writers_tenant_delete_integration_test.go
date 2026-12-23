@@ -490,8 +490,8 @@ func (e *matrixEnv) round(t *testing.T, r matrixRound, w matrixWriter, hold stri
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }() // a round that stops early lets the row go
 	if tag, err := tx.Exec(ctx, hold, r.p.ID, r.goingID); err != nil || tag.RowsAffected() != 1 {
-		_ = tx.Rollback(ctx)
 		t.Fatalf("hold: %v, %v", tag, err)
 	}
 	var since time.Time
@@ -654,6 +654,7 @@ func TestAKeyStepWritesOnlyTheSecretsItLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	if tag, err := tx.Exec(ctx, holdToken, other.p.ID, q.goingID); err != nil || tag.RowsAffected() != 1 {
 		t.Fatalf("hold: %v %v", tag, err)
 	}

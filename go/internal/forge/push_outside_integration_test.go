@@ -96,18 +96,17 @@ func TestADraftCreatedWhileItsTenantGoesIsNotCreatedTwice(t *testing.T) {
 		}
 	}
 	f := &recordingForge{fakeForge: &fakeForge{}, during: func() { status("offboarding") }}
-	push := func() error {
-		_, err := e.pusher().PushProject(ctx, enablePush(e.proj), f, RepoRef{Owner: "o", Repo: "r"}, alwaysAllow)
-		return err
+	push := func() (PushResult, error) {
+		return e.pusher().PushProject(ctx, enablePush(e.proj), f, RepoRef{Owner: "o", Repo: "r"}, alwaysAllow)
 	}
 	for range 2 { // the issue, then its comment
-		if err := push(); !errors.Is(err, store.ErrTenantOffboarding) {
-			t.Errorf("the push whose tenant went: %v, want ErrTenantOffboarding", err)
+		if res, err := push(); !errors.Is(err, store.ErrTenantOffboarding) || res.Pushed != 1 {
+			t.Errorf("the push whose tenant went: %+v %v, want ErrTenantOffboarding and the create counted", res, err)
 		}
 		status("active")
 	}
 	f.during = nil
-	if err := push(); err != nil {
+	if _, err := push(); err != nil {
 		t.Errorf("the push after the status was set back: %v", err)
 	}
 	if !slices.Equal(f.sent, []string{"create drafted", "comment a comment"}) {

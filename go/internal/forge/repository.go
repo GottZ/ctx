@@ -51,13 +51,14 @@ func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, 
 		ID        int64     `json:"id"`
 		CreatedAt time.Time `json:"created_at"`
 	}
-	// The body first, then what it says: a connection that breaks is no answer.
-	var body json.RawMessage
-	var syntax *json.SyntaxError
-	if err := json.NewDecoder(resp.Body).Decode(&body); errors.Is(err, io.EOF) || errors.As(err, &syntax) {
-		return "", errNoRepository
-	} else if err != nil {
+	// The body first, then what it says: one that breaks off or does not end is
+	// no answer.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
+	switch {
+	case err != nil:
 		return "", withoutURL("forge: read repository", err)
+	case len(body) > bodyCap:
+		return "", fmt.Errorf("forge: read repository: more than %d bytes", bodyCap)
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return "", errNoRepository
