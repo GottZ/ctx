@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -138,8 +137,6 @@ func TestMigration213LockWindow(t *testing.T) {
 			beside := func(what string, step func() error) {
 				t.Helper()
 				stop := make(chan struct{})
-				end := sync.OnceFunc(func() { close(stop) })
-				defer end() // a step that fails leaves no worker behind
 				var fails atomic.Int64
 				reads, writes := make(chan time.Duration, 1), make(chan time.Duration, 1)
 				go func() {
@@ -150,13 +147,16 @@ func TestMigration213LockWindow(t *testing.T) {
 				}()
 				time.Sleep(200 * time.Millisecond)
 				start := time.Now()
-				if err := step(); err != nil {
+				err := step()
+				took := time.Since(start)
+				// Both have ended before a step that failed ends the test.
+				close(stop)
+				wrote, read := <-writes, <-reads
+				if err != nil {
 					t.Fatalf("%s: %v", what, err)
 				}
-				took := time.Since(start)
-				end()
 				t.Logf("MEASURE mappings=%s, %s: took %s, a writer waited at most %s, a reader %s, %d statements failed",
-					rows, what, took.Round(time.Millisecond), (<-writes).Round(time.Millisecond), (<-reads).Round(time.Millisecond), fails.Load())
+					rows, what, took.Round(time.Millisecond), wrote.Round(time.Millisecond), read.Round(time.Millisecond), fails.Load())
 			}
 			beside("the start", func() error { return store.RunMigrations(ctx, pool) })
 			beside("the daemon's marks", func() error {
