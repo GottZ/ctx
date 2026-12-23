@@ -137,17 +137,13 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 // put the wait of the old target on the new one (issue #509). backedOff says
 // that it was written.
 func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, forge json.RawMessage, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
-	var ranAt any
-	if len(forge) > 0 {
-		ranAt = string(forge)
-	}
 	err = pool.QueryRow(ctx, `
 		UPDATE context_projects
 		   SET sync_status = 'error', last_error = $2,
-		       backoff_until = CASE WHEN forge IS NOT DISTINCT FROM $3::jsonb THEN $4::timestamptz ELSE backoff_until END,
-		       sync_cursor = CASE WHEN forge IS NOT DISTINCT FROM $3::jsonb THEN sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE sync_cursor END
+		       backoff_until = CASE WHEN forge = $3::jsonb THEN $4::timestamptz ELSE backoff_until END,
+		       sync_cursor = CASE WHEN forge = $3::jsonb THEN sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE sync_cursor END
 		 WHERE id = $1::uuid
-		RETURNING forge IS NOT DISTINCT FROM $3::jsonb`, id, lastError, ranAt, until, backoffN).Scan(&backedOff)
+		RETURNING forge = $3::jsonb`, id, lastError, string(forge), until, backoffN).Scan(&backedOff)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, fmt.Errorf("store: fail project sync: %w", err)
 	}

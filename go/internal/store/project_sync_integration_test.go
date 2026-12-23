@@ -100,16 +100,15 @@ func TestForgeSync_StateRoundTrip(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("set state: %v", err)
 	}
-	// A failed run's backoff is that of the forge it ran at, none among them
-	// (issue #509).
+	// A failed run's backoff is that of the forge it ran at (issue #509).
 	for _, ran := range []struct {
-		forge string
+		forge json.RawMessage
 		held  bool
-	}{{`{"kind":"github","owner":"a","repo":"other"}`, false}, {"", true}} {
-		held, err := store.FailProjectSync(ctx, pool, proj.ID, json.RawMessage(ran.forge), msg, until, 2)
+	}{{json.RawMessage(`{"kind":"github","owner":"a","repo":"other"}`), false}, {proj.Forge, true}} {
+		held, err := store.FailProjectSync(ctx, pool, proj.ID, ran.forge, msg, until, 2)
 		got, _ := store.GetProjectByID(ctx, pool, proj.ID)
 		if err != nil || held != ran.held || (got.BackoffUntil != nil) != ran.held || strings.Contains(string(got.SyncCursor), "backoff_n") != ran.held {
-			t.Fatalf("a run that failed at %q: %v %v, %+v, want its backoff kept: %v", ran.forge, held, err, got, ran.held)
+			t.Fatalf("a run that failed at %s: %v %v, %+v, want its backoff kept: %v", ran.forge, held, err, got, ran.held)
 		}
 	}
 	got, _ := store.GetProjectByID(ctx, pool, proj.ID)
