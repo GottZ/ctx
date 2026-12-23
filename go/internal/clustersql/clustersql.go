@@ -212,3 +212,9 @@ var MembershipQuery = `
 	FROM graph_cluster_member m
 	WHERE m.block_id = ANY($1::uuid[])
 	  AND ` + MemberOf("m", "$2")
+
+// RefusedLabelMark before a graph_cluster_topic.label_title_hash says that the
+// topic's anchor is the input of an attempt whose name was refused, not that of
+// the name it has (topiclabel). The rebuild keeps such a topic stale and its
+// attempts counted until the core or a title changes (overview).
+const RefusedLabelMark = "refused:"

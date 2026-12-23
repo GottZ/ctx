@@ -45,6 +45,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/clustersql"
 )
 
 // fallbackLastResort is the terminal rung of the cascade. Deliberately a bare
@@ -176,6 +178,11 @@ var fallbackLabelExpr = `btrim(left(COALESCE(
 // legitimate reason for a new attempt. Without it a topic that failed three
 // times stays unlabelled FOREVER, even after its content changed completely.
 //
+// An attempt whose name was refused leaves its input as the anchor, marked
+// (clustersql.RefusedLabelMark). The topic then stays stale, for a name is still owed,
+// but the same input is no drift and gives no new attempts: it did with every
+// rebuild before (issue #536).
+//
 // Declared as a VAR so the W5 gates can patch it and prove each guard red.
 // Production never writes to it.
 var fallbackLabelTemplate = `
@@ -183,12 +190,13 @@ UPDATE graph_cluster_topic t
    SET label          = CASE WHEN t.label_source IN ('none','fallback') THEN f.fallback_label ELSE t.label END,
        label_source   = CASE WHEN t.label_source IN ('none','fallback') THEN 'fallback' ELSE t.label_source END,
        label_built_at = CASE WHEN t.label_source IN ('none','fallback') THEN now() ELSE t.label_built_at END,
-       label_stale    = f.drifted,
+       label_stale    = f.drifted OR f.refused,
        label_attempts = CASE WHEN f.drifted THEN 0 ELSE t.label_attempts END
   FROM (
     SELECT n.topic_id,
            o.label_core_hash IS DISTINCT FROM n.core_hash
-             OR o.label_title_hash IS NOT NULL AND o.label_title_hash IS DISTINCT FROM seen.titles AS drifted,
+             OR o.label_title_hash IS NOT NULL AND replace(o.label_title_hash, '` + clustersql.RefusedLabelMark + `', '') IS DISTINCT FROM seen.titles AS drifted,
+           starts_with(COALESCE(o.label_title_hash, ''), '` + clustersql.RefusedLabelMark + `') AS refused,
            ` + fallbackLabelExpr + ` AS fallback_label
       FROM graph_cluster_node n
       JOIN graph_cluster_topic o ON o.topic_id = n.topic_id
