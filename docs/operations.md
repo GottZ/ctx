@@ -3793,8 +3793,8 @@ COMMIT;
 
 | mappings | the file | longest wait of a writer, a reader beside it | the marks | the look at each later start | the three indexes | longest wait of a writer, a reader beside the marks |
 |---:|---:|---:|---:|---:|---:|---:|
-| 12 600 | 83 ms | 32 ms, 45 ms | 1.0 s | 25 ms | 0.1 s | 18 ms, 17 ms |
-| 1 000 000 | 41 ms | 33 ms, 33 ms | 39 s | 7.5 s | 1.2 s | 0.3 s, 14 ms |
+| 12 600 | 23 to 83 ms | 32 ms, 45 ms | 0.4 to 1.0 s | 16 ms | 0.1 s | 18 ms, 17 ms |
+| 1 000 000 | 36 ms | 49 ms, 12 ms | 50 s | 5.8 s | 1.2 s | 0.4 s, 14 ms |
 
 The file does not wait for the mappings with `context_blocks` in hand for longer than 100 ms: it gives both back and tries again, so a pull of an instance that still runs goes through, whichever of the two it has first. After 3 s in all it gives up (`55P03`): beside a transaction that has written `context_blocks` or read the mappings and lasts longer, a `pg_dump` for one, it fails with nothing changed, and the next start tries again.
 
