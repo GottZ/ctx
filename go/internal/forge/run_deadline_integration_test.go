@@ -17,6 +17,7 @@ package forge
 
 import (
 	"context"
+	"net/http"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -259,6 +260,35 @@ func pushWriteOnTheWireAtTheDeadline(t *testing.T, deadline time.Duration) (reac
 	}
 	if got := len(e.gh.landed()); got != 1 {
 		t.Errorf("PATCHes landed after the next run: %d — the advance of the first was lost and the edit went out again", got)
+	}
+	return true
+}
+
+// A rate limit the forge answers the last write of a push with after the
+// deadline is the forge's word all the same: the run backs off for as long as it
+// says (issue #509). Before, the run ended as one its deadline cut, and one that
+// had moved on cleared the backoff.
+func TestARateLimitAfterTheDeadlineBacksOff(t *testing.T) {
+	meetsDeadline(t, 2*time.Second, rateLimitAfterTheDeadline)
+}
+
+func rateLimitAfterTheDeadline(t *testing.T, deadline time.Duration) (reached bool) {
+	e := i491Setup(t, "rdl", "", fakeIssue{Title: "Crane", Body: "forge body"})
+	e.edit(t, store.IssueUpdate{Content: str("local edit")})
+	m := e.i509Mgr(e.pool)
+	e.i474Token(t, m)
+	m.SetPush(NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject)
+	m.SetRunTimeout(deadline)
+	start := time.Now()
+	e.gh.refuse("issues/5", http.StatusTooManyRequests)
+	e.gh.seam(func() { reached = true; time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond))) }, nil)
+	st, err := e.i509RunOn(m)
+	if !reached {
+		return false
+	}
+	n, until, lastErr := e.i474Backoff(t)
+	if err == nil || !st.BackoffSet || n != 1 || until == nil || time.Until(*until) < 25*time.Minute || lastErr != "rate limited" {
+		t.Errorf("the run: %+v %v; backoff_n %d until %v, last_error %q, want the half hour the forge named", st, err, n, until, lastErr)
 	}
 	return true
 }

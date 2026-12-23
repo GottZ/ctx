@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"net/url"
 	"sort"
 	"strconv"
@@ -73,6 +74,7 @@ type fakeGitHub struct {
 	entry       func(map[string]any)  // changes an entry of a listing before it is served (setEntry)
 	repository  string                // the answer to GET /repos/o/r; "" is a 404 (setRepository)
 	repoAsks    int                   // GET /repos/o/r so far
+	refusals    map[string]int        // the status a PATCH of issues/<n> or issues/comments/<id> is refused with (refuse)
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
 
@@ -113,7 +115,10 @@ type fakePatch struct {
 }
 
 // repositoryA is the repository a fake answers for unless a test says otherwise.
-const repositoryA = `{"id":71,"created_at":"2020-01-02T03:04:05Z"}`
+const (
+	repositoryA = `{"id":71,"created_at":"2020-01-02T03:04:05Z","url":"` + fakeAPI + `/repos/o/r"}`
+	fakeAPI     = "https://api.fake.test" // in the url fields of its answers
+)
 
 func newFakeGitHub(t *testing.T, pageSize int, link func(next string) []string, issues ...fakeIssue) *fakeGitHub {
 	t.Helper()
@@ -396,7 +401,27 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.auths = append(f.auths, r.Header.Get("Authorization"))
 	f.mu.Unlock()
+	entity, below := strings.CutPrefix(r.URL.Path, "/repos/o/r/")
+	f.mu.Lock()
+	refusal := f.refusals[entity]
+	f.mu.Unlock()
 	switch {
+	case r.Method == http.MethodPatch && refusal != 0:
+		f.mu.Lock()
+		before := f.before
+		f.before = nil
+		f.mu.Unlock()
+		if before != nil {
+			before()
+		}
+		if refusal == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1800")
+		}
+		http.Error(w, `{"message":"refused"}`, refusal)
+	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/elsewhere/issues/1":
+		_, _ = fmt.Fprintf(w, `{"number":1,"url":%q}`, fakeAPI+r.URL.Path)
+	case r.Method == http.MethodGet && below && entity != "issues" && entity != "issues/comments":
+		f.serveEntity(w, r, entity)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
 		f.serveRepository(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/comments":
@@ -412,6 +437,47 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		f.serveCommentCreate(w, r)
 	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/"):
 		f.servePatch(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// refuse makes a PATCH of entity, issues/<n> or issues/comments/<id>, fail with
+// status, 0 for no longer.
+func (f *fakeGitHub) refuse(entity string, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refusals == nil {
+		f.refusals = map[string]int{}
+	}
+	f.refusals[entity] = status
+}
+
+// removeComment deletes comment id.
+func (f *fakeGitHub) removeComment(id int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.comments = slices.DeleteFunc(f.comments, func(c fakeComment) bool { return c.ID == id })
+}
+
+// serveEntity answers for one issue or comment, for one that was transferred
+// with the redirect to what it became.
+func (f *fakeGitHub) serveEntity(w http.ResponseWriter, r *http.Request, entity string) {
+	f.mu.Lock()
+	held, movedTo := false, ""
+	if id, comment := strings.CutPrefix(entity, "issues/comments/"); comment {
+		held = slices.ContainsFunc(f.comments, func(c fakeComment) bool { return strconv.FormatInt(c.ID, 10) == id })
+	} else {
+		n, _ := strconv.ParseInt(strings.TrimPrefix(entity, "issues/"), 10, 64)
+		held = slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
+		movedTo = f.moved[n]
+	}
+	f.mu.Unlock()
+	switch {
+	case held:
+		_, _ = fmt.Fprintf(w, `{"url":%q}`, fakeAPI+r.URL.Path)
+	case movedTo != "":
+		http.Redirect(w, r, movedTo, http.StatusMovedPermanently)
 	default:
 		http.NotFound(w, r)
 	}

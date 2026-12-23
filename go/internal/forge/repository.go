@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/store"
@@ -40,31 +42,75 @@ var (
 // without one of the two is no repository's (errNoRepository). A restored copy
 // of a server gives its repositories the identities of the original.
 func (c *githubClient) RepositoryID(ctx context.Context, repo RepoRef) (string, error) {
-	resp, err := c.do(ctx, fmt.Sprintf("%s/repos/%s/%s", apiBase(repo), url.PathEscape(repo.Owner), url.PathEscape(repo.Repo)), "")
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
+	id, _, err := c.repository(ctx, repo)
+	return id, err
+}
+
+// repository is the repository's identity (RepositoryID) and its URL as the
+// forge writes it.
+func (c *githubClient) repository(ctx context.Context, repo RepoRef) (id, self string, err error) {
 	var r struct {
 		ID        int64     `json:"id"`
 		CreatedAt time.Time `json:"created_at"`
+		URL       string    `json:"url"`
 	}
+	if err := c.getJSON(ctx, repoURL(repo), &r); err != nil {
+		return "", "", err
+	}
+	if r.ID <= 0 || r.CreatedAt.IsZero() {
+		return "", "", errNoRepository
+	}
+	return fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339)), r.URL, nil
+}
+
+// repositoryHolds asks whether the repository, of identity id, still holds the
+// issue or comment at path below it: not once it was deleted, and not once it
+// was transferred, for which the forge answers with the one it became, below
+// another repository's URL. Where the answers name no URLs it counts as held.
+func (c *githubClient) repositoryHolds(ctx context.Context, repo RepoRef, path string) (id string, holds bool, err error) {
+	id, self, err := c.repository(ctx, repo)
+	if err != nil {
+		return "", false, err
+	}
+	var entity struct {
+		URL string `json:"url"`
+	}
+	var status statusError
+	switch err := c.getJSON(ctx, repoURL(repo)+"/"+path, &entity); {
+	case errors.As(err, &status) && (status == http.StatusNotFound || status == http.StatusGone):
+		return id, false, nil
+	case err != nil:
+		return "", false, err
+	}
+	return id, self == "" || entity.URL == "" || strings.HasPrefix(entity.URL, self+"/"), nil
+}
+
+// repoURL is the API path of repo.
+func repoURL(repo RepoRef) string {
+	return fmt.Sprintf("%s/repos/%s/%s", apiBase(repo), url.PathEscape(repo.Owner), url.PathEscape(repo.Repo))
+}
+
+// getJSON reads the one object at url into out; an answer that is none is
+// errNoRepository.
+func (c *githubClient) getJSON(ctx context.Context, url string, out any) error {
+	resp, err := c.do(ctx, url, "")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
 	// The body first, then what it says: one that breaks off or does not end is
 	// no answer.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
 	switch {
 	case err != nil:
-		return "", withoutURL("forge: read repository", err)
+		return withoutURL("forge: read repository", err)
 	case len(body) > bodyCap:
-		return "", fmt.Errorf("forge: read repository: more than %d bytes", bodyCap)
+		return fmt.Errorf("forge: read repository: more than %d bytes", bodyCap)
 	}
-	if err := json.Unmarshal(body, &r); err != nil {
-		return "", errNoRepository
+	if err := json.Unmarshal(body, out); err != nil {
+		return errNoRepository
 	}
-	if r.ID <= 0 || r.CreatedAt.IsZero() {
-		return "", errNoRepository
-	}
-	return fmt.Sprintf("%d %s", r.ID, r.CreatedAt.UTC().Format(time.RFC3339)), nil
+	return nil
 }
 
 // repositoryID asks the forge for the identity of repo. Without one the run
@@ -192,4 +238,57 @@ func (m *SyncManager) checkRepository(ctx context.Context, project store.Project
 		return nil, err
 	}
 	return store.ProjectSyncCursor(ctx, m.pool, project.ID)
+}
+
+// askedForge is the client of a push that asks the forge once more which
+// repository it is, ahead of the first write of the pass. The run asked at its
+// start, and its pull can take hours: another repository that took the name
+// meanwhile got what the push sent (issue #509). A pass that sends nothing asks
+// nothing.
+type askedForge struct {
+	Forge
+	same func() error
+}
+
+func askedBeforeAWrite(ctx context.Context, client Forge, repo RepoRef, project store.ProjectRow) Forge {
+	run := decodeCursor(project.SyncCursor).Repository
+	if run == nil || run.ID == "" {
+		return client // called without a run
+	}
+	return askedForge{client, sync.OnceValue(func() error {
+		id, err := repositoryID(ctx, client, repo, project.ID)
+		if err == nil && id != run.ID {
+			slog.Warn("forge: another repository took the name while the sync ran; it ends before it pushes", "project", project.ID, "recorded", run.ID, "found", id)
+			err = errOtherRepository
+		}
+		return err
+	})}
+}
+
+func (f askedForge) CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (int64, *time.Time, error) {
+	if err := f.same(); err != nil {
+		return 0, nil, err
+	}
+	return f.Forge.CreateIssue(ctx, repo, c)
+}
+
+func (f askedForge) UpdateIssue(ctx context.Context, repo RepoRef, number int64, p IssuePatch) (*time.Time, error) {
+	if err := f.same(); err != nil {
+		return nil, err
+	}
+	return f.Forge.UpdateIssue(ctx, repo, number, p)
+}
+
+func (f askedForge) CreateComment(ctx context.Context, repo RepoRef, issueNumber int64, body string) (int64, *time.Time, error) {
+	if err := f.same(); err != nil {
+		return 0, nil, err
+	}
+	return f.Forge.CreateComment(ctx, repo, issueNumber, body)
+}
+
+func (f askedForge) UpdateComment(ctx context.Context, repo RepoRef, commentID int64, body string) (*time.Time, error) {
+	if err := f.same(); err != nil {
+		return nil, err
+	}
+	return f.Forge.UpdateComment(ctx, repo, commentID, body)
 }
