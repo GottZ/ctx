@@ -282,8 +282,8 @@ const otherIndexDef = "indexdef hash differs"
 // not ctx's.
 func otherIndexAdvice(name, def string) string {
 	s := fmt.Sprintf(": another index holds the name (%s), and the statements that read the declared one run without it. "+
-		"Rename it (ALTER INDEX public.%s RENAME TO <another name>). A running ctxd then builds the declared one where it is one of those it keeps "+
-		"(contract.build_indexes, within an hour)", def, quoteIdent(name))
+		"Rename it (ALTER INDEX public.%s RENAME TO <another name>). ctxd then builds the declared one where it is one of those it keeps "+
+		"(contract.build_indexes): within an hour while its log still names the index, else with its next start", def, quoteIdent(name))
 	if file := migrationBuilding(name); file != "" {
 		s += "; any other is built by hand, by the statement in " + file
 	}

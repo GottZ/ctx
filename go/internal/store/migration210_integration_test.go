@@ -395,6 +395,11 @@ func TestSettleIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	settle(t, pool, true, 1)
+	// One with another fillfactor is still that index.
+	if _, err := pool.Exec(ctx, `ALTER INDEX `+left[2][0]+` SET (fillfactor = 80)`); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, pool, true, 0)
 	if r := readIndexes(t, pool, left[1][0])[left[1][0]]; !r.valid || r.def != left[1][1] {
 		t.Errorf("%s after its name was free: valid=%v %s", left[1][0], r.valid, r.def)
 	}

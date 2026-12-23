@@ -108,6 +108,32 @@ func TestStoreRefusesATitleOverTheCap(t *testing.T) {
 	}
 }
 
+// TestALongTitleThatOutgrowsTheIndexIsRefused: a title from before the cap that
+// still fits is written without being sent, by a longer category or by the guard's
+// keep of a block that was archived. The answer is the cap's, not a server error.
+func TestALongTitleThatOutgrowsTheIndexIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	insert := func(title string, archived bool) (id string) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `INSERT INTO context_blocks (scope, category, title, content, is_archived, guard_status)
+			VALUES ('s', 'c', $1, 'x', $2, CASE WHEN $2 THEN $3 END) RETURNING id::text`, title, archived, store.GuardStatusArchivedVerdict).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	category := strings.Repeat("category ", 11)
+	if _, _, err := store.UpdateBlock(ctx, pool, insert(tagCapHex(2640), false), store.UpdateBlockData{Category: &category}, []string{"s"}); !errors.Is(err, store.ErrTitleOverCap) {
+		t.Errorf("a longer category: %v, want ErrTitleOverCap", err)
+	}
+	if _, err := store.GuardResolve(ctx, pool, insert(tagCapHex(2690), true), "keep", []string{"s"}); !errors.Is(err, store.ErrTitleOverCap) {
+		t.Errorf("the keep of an archived block: %v, want ErrTitleOverCap", err)
+	}
+}
+
 // TestMigrateNamesTheBlockWithTheLongTitle: the identity before migration 210 took
 // a title the one of 210 does not. The start fails with the block's id, and goes
 // through once its title is shorter.

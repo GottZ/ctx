@@ -2082,6 +2082,15 @@ func blockIdentityViolation(err error) (refusedKey string, ok bool) {
 	return "", false
 }
 
+// titleOverIndex reports the 54000 of the identity's index: the entry of a live
+// block is too long for it. The writers that send a title refuse one before
+// (ErrTitleOverCap); this is for a title from before the index that becomes live
+// again or gets a longer category or scope.
+func titleOverIndex(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "54000" && pgErr.ConstraintName == blockIdentityIndex
+}
+
 // blockIdentityTaken turns the 23505 of blockIdentityIndex into
 // *BlockIdentityTakenError and passes any other error unchanged (issue #275).
 // It serves the writers that build the identity themselves — the issue verbs
@@ -2787,6 +2796,9 @@ func blockUpdateError(err error) error {
 	}
 	if refusedKey, ok := blockIdentityViolation(err); ok {
 		return &BlockIdentityTakenError{refusedKey: refusedKey}
+	}
+	if titleOverIndex(err) {
+		return ErrTitleOverCap
 	}
 	if retypeBound(err) {
 		return ErrRetypeBound
@@ -4041,6 +4053,9 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 		}
 		if pgxdb.UniqueViolation(err) {
 			return ErrGuardKeepTwin
+		}
+		if titleOverIndex(err) {
+			return ErrTitleOverCap
 		}
 		if err != nil {
 			return err

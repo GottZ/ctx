@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -50,10 +51,17 @@ func (x schemaIndex) buildSQL() string {
 	return strings.Replace(stmt, " INDEX ", " INDEX CONCURRENTLY ", 1)
 }
 
-// is reports whether def is the definition of x.
+// is reports whether def is the definition of x, whatever its storage parameters:
+// an index an operator gave a fillfactor serves the same statements, and is no
+// other one to rename (the contract reports the parameter).
 func (x schemaIndex) is(def string) bool {
-	return def == x.def || x.restored != "" && def == x.restored
+	def = storageParams.ReplaceAllString(def, "")
+	return def == storageParams.ReplaceAllString(x.def, "") || x.restored != "" && def == storageParams.ReplaceAllString(x.restored, "")
 }
+
+// storageParams is the WITH clause of pg_get_indexdef: behind the columns, before
+// the predicate.
+var storageParams = regexp.MustCompile(` WITH \([^)]*\)`)
 
 // blockIdentity is the index behind blockIdentityIndex, which migration 210
 // builds itself.
