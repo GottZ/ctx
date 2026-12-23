@@ -67,12 +67,19 @@ func SettleSyncMapAhead(ctx context.Context, pool *pgxpool.Pool) (changed int64,
 
 // shareSyncMaps takes the lock of the mappings of blockID's project as a write of
 // the block does (trg_block_sync_ahead): shared, and nothing for a block without a
-// mapping. A transaction that locks or writes a mapping and then a mapped block
-// takes it before the mapping. Without it the block's trigger would ask for the
-// lock with the mapping in hand, which whoever has the lock alone waits for.
+// mapping. A transaction that writes a mapping and its block takes it behind the
+// block and before the mapping: the block's trigger would ask for it with the
+// mapping in hand, which whoever has the lock alone waits for.
+//
+// The project row comes before it, FOR KEY SHARE. Such a transaction writes the
+// mapping twice, once by the trigger, and at the second write of a row
+// PostgreSQL checks its foreign keys again, whatever changed: it would ask for
+// the project row with the lock in hand, and a project delete holds that row and
+// waits for the lock.
 func shareSyncMaps(ctx context.Context, tx pgxdb.Execer, blockID string) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:sync-map'), hashtext(project_id::text))
-		FROM context_project_sync_map WHERE block_id = $1::uuid`, blockID); err != nil {
+	if _, err := tx.Exec(ctx, `WITH held AS (SELECT p.id FROM context_projects p JOIN context_project_sync_map m ON m.project_id = p.id
+			WHERE m.block_id = $1::uuid FOR KEY SHARE OF p)
+		SELECT pg_advisory_xact_lock_shared(hashtext('ctx:sync-map'), hashtext(id::text)) FROM held`, blockID); err != nil {
 		return fmt.Errorf("store: share sync maps: %w", err)
 	}
 	return nil

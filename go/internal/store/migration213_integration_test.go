@@ -266,6 +266,47 @@ func TestMigration213(t *testing.T) {
 	})
 }
 
+// TestMigration213BesideAPull: a pull of a new issue reads the mappings and then
+// writes a block, against the order the file takes the two tables in. The file
+// lets it through, and neither ends with 40P01 (an instance of an older release
+// pulls while this one starts).
+func TestMigration213BesideAPull(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDBUpTo(t, 212)
+	ctx := context.Background()
+	_, p := m213Project(t, pool, "m213")
+	pull, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pull.Rollback(ctx) }()
+	if _, _, err := store.LockForgeEntity(ctx, pull, p.ID, "issue", 5); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- store.RunMigrations(ctx, pool) }()
+	testdb.NewLockWatcher(t, pool).Wait(t, 1)
+	b, err := store.InsertIssueBlock(ctx, pull, store.IssueFields{Scope: p.Scope, Title: "pulled", Content: "x"}, []string{p.Scope})
+	if err != nil {
+		t.Fatalf("the pull: %v", err)
+	}
+	if err := store.InsertSyncMap(ctx, pull, store.SyncMap{ProjectID: p.ID, EntityKind: "issue", ForgeID: 5, BlockID: b.ID, BaseHash: "base"}); err != nil {
+		t.Fatalf("the pull: %v", err)
+	}
+	if err := pull.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the start: %v", err)
+	}
+	if _, err := store.SettleSyncMapAhead(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	wantAheadInStep(t, pool, "after both")
+}
+
 // m213Pulled makes an issue of the project with a mapping in sync, as a pull
 // does: both in one transaction.
 func m213Pulled(t *testing.T, pool *pgxpool.Pool, p store.ProjectRow, title string, number int64) string {
@@ -539,14 +580,17 @@ func TestSyncMapAheadBesideAWriter(t *testing.T) {
 	const base = `UPDATE context_project_sync_map SET synced_at = (SELECT updated_at FROM context_blocks WHERE id = $1::uuid) WHERE block_id = $1::uuid`
 	const mapIt = `INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, synced_at)
 		SELECT p.id, 'issue', 7, b.id, 'base', b.updated_at FROM context_blocks b JOIN context_projects p ON p.scope = b.scope WHERE b.id = $1::uuid`
+	const unmapIt = `DELETE FROM context_project_sync_map WHERE block_id = $1::uuid`
 	for _, c := range []struct {
-		name, before, first, second string
-		waits                       bool
+		name, before, first string
+		second              []string // in one transaction
+		waits               bool
 	}{
-		{"the base while the block's write is open", edit, edit, base, true},
-		{"the block while the base's write is open", edit, base, edit, true},
-		{"a new mapping while the block's write is open", `DELETE FROM context_project_sync_map WHERE block_id = $1::uuid`, edit, mapIt, false},
-		{"the block while a new mapping is open", `DELETE FROM context_project_sync_map WHERE block_id = $1::uuid`, mapIt, edit, true},
+		{"the base while the block's write is open", edit, edit, []string{base}, true},
+		{"the block while the base's write is open", edit, base, []string{edit}, true},
+		{"a new mapping while the block's write is open", unmapIt, edit, []string{mapIt}, false},
+		{"a new mapping and its base while the block's write is open", unmapIt, edit, []string{mapIt, base}, false},
+		{"the block while a new mapping is open", unmapIt, mapIt, []string{edit}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			id := m213Pulled(t, pool, p, t.Name(), 7)
@@ -564,7 +608,16 @@ func TestSyncMapAheadBesideAWriter(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
-			go func() { _, err := pool.Exec(ctx, c.second, id); done <- err }()
+			go func() {
+				done <- pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+					for _, sql := range c.second {
+						if _, err := tx.Exec(ctx, sql, id); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}()
 			if c.waits {
 				watch.Wait(t, 1)
 			} else if err := <-done; err != nil {
@@ -692,45 +745,73 @@ func TestWriterOfSeveralBlocksBesideAProjectsMappings(t *testing.T) {
 }
 
 // TestPushCreateBesideAProjectsMappings: the finalize of a created issue writes
-// blocks and the mapping itself. With the mapping first it held it when its rename
-// came to the lock of the project's mappings, and a stamp reset that had that lock
-// waited for the mapping.
+// its mapping twice, once by the trigger of the rename. It has the project row
+// and the lock of the project's mappings before the first, or it met whoever has
+// one of them and waits for the other: after the POST, so the draft would be
+// created a second time.
 func TestPushCreateBesideAProjectsMappings(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
-	_, p := m213Project(t, pool, "m213f")
-	id := m213Pulled(t, pool, p, "a draft", 0)
-	m212Exec(t, pool, `UPDATE context_project_sync_map SET forge_updated_at = now()`)
-	watch := testdb.NewLockWatcher(t, pool)
-	reset, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = reset.Rollback(ctx) }()
-	// Where a reset stands between its lock and its first mapping.
-	if _, err := reset.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:sync-map'), hashtext($1::uuid::text))`, p.ID); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- store.FinalizePushCreateIssue(ctx, pool, p.ID, id, 7, "sent", nil, nil, func(*store.Block) string { return "sent" })
-	}()
-	watch.Wait(t, 1)
-	if _, _, _, err := store.ResetForgeStamps(ctx, reset, p.ID, p.Scope, ""); err != nil {
-		t.Fatalf("the reset: %v", err)
-	}
-	if err := reset.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("the finalize: %v", err)
-	}
-	wantAheadInStep(t, pool, "after both")
-	if saysAhead(t, pool, id) {
-		t.Error("the created issue is still to be sent")
+	for i, w := range []struct {
+		name  string
+		write func(p store.ProjectRow) error
+	}{
+		{"a stamp reset", func(p store.ProjectRow) error {
+			return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				if _, err := store.LockProjectForCursor(ctx, tx, p.ID); err != nil {
+					return err
+				}
+				_, _, _, err := store.ResetForgeStamps(ctx, tx, p.ID, p.Scope, "")
+				return err
+			})
+		}},
+		{"another repository", func(p store.ProjectRow) error {
+			_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, json.RawMessage(`{"type":"github","owner":"o","repo":"next"}`), store.ForgeHistoryNew)
+			return err
+		}},
+		{"the project's delete", func(p store.ProjectRow) error {
+			_, err := store.DeleteProject(ctx, pool, p.ID)
+			return err
+		}},
+	} {
+		t.Run(w.name, func(t *testing.T) {
+			_, p := m213Project(t, pool, fmt.Sprintf("m213f%d", i))
+			if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, json.RawMessage(`{"type":"github","owner":"o","repo":"first"}`), ""); err != nil {
+				t.Fatal(err)
+			}
+			id := m213Pulled(t, pool, p, "a draft", 0)
+			m212Exec(t, pool, `UPDATE context_project_sync_map SET forge_updated_at = now()`)
+			watch := testdb.NewLockWatcher(t, pool)
+			// The finalize stands at its mapping with everything it took before.
+			held, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = held.Rollback(ctx) }()
+			if _, err := held.Exec(ctx, `SELECT 1 FROM context_project_sync_map WHERE block_id = $1::uuid FOR NO KEY UPDATE`, id); err != nil {
+				t.Fatal(err)
+			}
+			created, wrote := make(chan error, 1), make(chan error, 1)
+			go func() {
+				created <- store.FinalizePushCreateIssue(ctx, pool, p.ID, id, 7, "sent", nil, nil, func(*store.Block) string { return "sent" })
+			}()
+			watch.Wait(t, 1)
+			go func() { wrote <- w.write(p) }()
+			watch.Wait(t, 2)
+			if err := held.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-created; err != nil {
+				t.Fatalf("the finalize: %v", err)
+			}
+			if err := <-wrote; err != nil {
+				t.Fatalf("%s: %v", w.name, err)
+			}
+			wantAheadInStep(t, pool, "after both")
+		})
 	}
 }
 

@@ -111,7 +111,8 @@ const (
 // indexes of the backfill's pick are built on, and once more behind a change of
 // an index: a mark without a park is looked for on idx_blocks_embed_parked alone.
 // The marks of the forge mappings (store.SettleSyncMapAhead) come first of all,
-// so idx_sync_map_ahead is built over what is left to push.
+// so idx_sync_map_ahead is built over what is left to push. (In mode enforce it
+// stands by then, over every mapping, and they leave it.)
 func settleIndexes(ctx context.Context, pool *pgxpool.Pool, build bool) {
 	mark := func() error {
 		marked, err := store.SettleEmbedParked(ctx, pool)

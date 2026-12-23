@@ -29,9 +29,13 @@
 -- after it; and a writer of the mapping that meets an uncommitted write of the
 -- block computes it from the block as it was, before that writer's trigger does
 -- from the block as it is. Only a mapping that is new or moves to another block
--- is not there for that writer yet, so its trigger takes the block first, and one
--- it cannot have at once is taken for ahead. The type of a block does not matter:
--- a mapped block whose type was changed is pushed as before.
+-- is not there for that writer until it is committed. So its trigger takes the
+-- block, without waiting; one it cannot have is taken for ahead, and the setting
+-- ctx.sync_map_unseen keeps the block for the rest of the transaction, so a later
+-- write of the mapping in it asks the same way again. (A writer of the block in
+-- REPEATABLE READ whose snapshot is older than the mapping does not see it either;
+-- ctxd has none, pgxdb.Write is READ COMMITTED.) The type of a block does not
+-- matter: a mapped block whose type was changed is pushed as before.
 --
 -- The column starts at true. The daemon has the marks computed once it is up,
 -- page by page (store.SettleSyncMapAhead), and not this file: until then a push
@@ -58,16 +62,19 @@
 -- them once it is up, CONCURRENTLY, the third beside the index of its name, whose
 -- place it then takes (internal/store/schema_indexes.go).
 --
--- LOCKS AND DURATION. context_blocks in EXCLUSIVE mode from the first statement
--- to the commit: its writers and whoever locks a row of it wait, readers do not.
--- The mode that waits for a row lock is on purpose: a push advance locks the
--- block, writes the mapping and then the block, and a file that let it lock and
--- not write would wait for it at the mapping while it waits for the file. Then
--- ACCESS EXCLUSIVE on context_project_sync_map. No row is read or written:
--- durations in docs/operations.md. `SET LOCAL lock_timeout = '3s'` (house
--- pattern) bounds each wait for a lock: beside a transaction that has written
--- context_blocks or read the mappings and lasts longer (a dump reads them) the
--- file fails with 55P03, nothing changed, and the next start tries again.
+-- LOCKS AND DURATION. context_blocks in EXCLUSIVE mode, then
+-- context_project_sync_map in ACCESS EXCLUSIVE, both to the commit: the writers of
+-- a block and whoever locks a row of it wait, its readers do not. The mode that
+-- waits for a row lock is on purpose: a push advance locks the block, writes the
+-- mapping and then the block. No order of the two suits every writer: that advance
+-- has the blocks first, and a pull of a new issue reads the mappings and then
+-- writes a block. So the file never waits for the second with the first in hand
+-- for longer than 100 ms, a tenth of what PostgreSQL gives a wait before it looks
+-- for a deadlock, but gives both back and tries again. No row is read or
+-- written: durations in docs/operations.md. After 3 s in all, the lock_timeout of
+-- the house pattern, the file fails with 55P03, nothing changed, and the next
+-- start tries again: beside a transaction that has written context_blocks or read
+-- the mappings and lasts longer, as a dump does.
 --
 -- WAY BACK: docs/operations.md, "Migration 213".
 --
@@ -77,7 +84,28 @@
 
 SET LOCAL lock_timeout = '3s';
 
-LOCK TABLE context_blocks IN EXCLUSIVE MODE;
+DO $do$
+DECLARE
+    v_until TIMESTAMPTZ := clock_timestamp() + interval '3 seconds';
+    v_left  INT;
+BEGIN
+    LOOP
+        v_left := greatest(1, extract(epoch FROM v_until - clock_timestamp()) * 1000)::int;
+        BEGIN
+            PERFORM set_config('lock_timeout', v_left || 'ms', true);
+            LOCK TABLE context_blocks IN EXCLUSIVE MODE;
+            PERFORM set_config('lock_timeout', least(v_left, 100) || 'ms', true);
+            LOCK TABLE context_project_sync_map IN ACCESS EXCLUSIVE MODE;
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            IF clock_timestamp() >= v_until THEN
+                RAISE;
+            END IF;
+        END;
+        PERFORM pg_sleep(0.05); -- for those that waited behind the two
+    END LOOP;
+END
+$do$;
 
 -- (1) The column, and the triggers that keep it.
 ALTER TABLE context_project_sync_map ADD COLUMN IF NOT EXISTS ahead BOOLEAN NOT NULL DEFAULT true;
@@ -92,10 +120,16 @@ SET jit = off AS $$
 DECLARE
     v_updated  TIMESTAMPTZ;
     v_archived BOOLEAN;
+    v_unseen   TEXT := COALESCE(current_setting('ctx.sync_map_unseen', true), '');
 BEGIN
-    IF TG_OP = 'INSERT' OR NEW.block_id IS DISTINCT FROM OLD.block_id THEN
+    IF TG_OP = 'INSERT' OR NEW.block_id IS DISTINCT FROM OLD.block_id OR position(NEW.block_id::text IN v_unseen) > 0 THEN
         SELECT updated_at, is_archived INTO v_updated, v_archived
           FROM context_blocks WHERE id = NEW.block_id FOR NO KEY UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            PERFORM set_config('ctx.sync_map_unseen', v_unseen || ' ' || NEW.block_id, true);
+            NEW.ahead := true;
+            RETURN NEW;
+        END IF;
     ELSE
         SELECT updated_at, is_archived INTO v_updated, v_archived
           FROM context_blocks WHERE id = NEW.block_id;

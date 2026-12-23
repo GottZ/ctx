@@ -168,6 +168,14 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID,
 			if err != nil {
 				return fmt.Errorf("store: finalize push create: %w", err)
 			}
+			if err := shareSyncMaps(ctx, tx, blockID); err != nil {
+				return err
+			}
+			// The rename below gives the row this transaction's now(), so its
+			// time here is of no account.
+			if err := c.record(ctx, tx, holds, nil); err != nil {
+				return err
+			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
 			// passed as text to avoid an int→text concat encode).
 			newPrefix := fmt.Sprintf("#%d", number)
@@ -192,12 +200,6 @@ func FinalizePushCreateIssue(ctx context.Context, pool *pgxpool.Pool, projectID,
 			RETURNING id::text, old.title IS DISTINCT FROM new.title`, blockID, newPrefix)
 			if err != nil {
 				return fmt.Errorf("store: finalize push create comment cascade: %w", err)
-			}
-			// Behind the blocks: their writes take the mappings, this one's
-			// among them (trg_block_sync_ahead). The rename gave the row this
-			// transaction's now(), so its time at the lock is of no account.
-			if err := c.record(ctx, tx, holds, nil); err != nil {
-				return err
 			}
 			for _, id := range append(renamed, cascaded...) {
 				if err := InvalidateEmbeddingTx(ctx, tx, id); err != nil {
