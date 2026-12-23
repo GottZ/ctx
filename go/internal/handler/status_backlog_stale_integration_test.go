@@ -5,6 +5,7 @@ package handler
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -155,5 +156,52 @@ func TestStatusDBEmbedBacklogStaleNeverEmbedded(t *testing.T) {
 	}
 	if *got != 1 {
 		t.Errorf("EmbedBacklog = %d, want 1 (the stale block of the embeddable type; the pick never returns the two of the never-embedded type)", *got)
+	}
+}
+
+// TestStatusDBEmbedBacklogCountsParked: a parked block has no vector and stays
+// backlog, though it left the index of the pick (migration 212, issue #536), on
+// the indexes of the release before as well.
+func TestStatusDBEmbedBacklogCountsParked(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	for i := range 5 {
+		b, err := store.UpsertBlock(ctx, pool, "learnings", "backlog212 "+string(rune('a'+i)), "text", nil, nil, "private", true, store.SensitivityWrite{}, "knowledge")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 3 {
+			if err := store.RecordEmbedFailure(ctx, pool, b.ID, store.EmbedFailureOversize, "oversize: x", time.Minute, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A block of a type that is never embedded is none, parked or not.
+	b, err := store.UpsertBlock(ctx, pool, "learnings", "backlog212 never", "text", nil, nil, "private", true, store.SensitivityWrite{}, "checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO context_embed_failures (block_id, last_error, last_class, next_attempt_at) VALUES ($1, 'ops', 'wire', 'infinity')`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryEmbedBacklog(ctx, pool); got == nil || *got != 5 {
+		t.Errorf("EmbedBacklog = %v, want 5 (2 pending, 3 parked)", got)
+	}
+	for _, s := range []string{
+		`DROP INDEX idx_embedding_pending_sens`,
+		`CREATE INDEX idx_embedding_pending_sens ON context_blocks (sensitivity, created_at, id) WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded`,
+	} {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := queryEmbedBacklog(ctx, pool); got == nil || *got != 5 {
+		t.Errorf("on the index of migration 175 EmbedBacklog = %v, want 5", got)
+	}
+	if _, err := pool.Exec(ctx, `DROP INDEX idx_blocks_embed_parked`); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryEmbedBacklog(ctx, pool); got == nil || *got != 5 {
+		t.Errorf("before idx_blocks_embed_parked is built EmbedBacklog = %v, want 5: the block of a type that is never embedded is none", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -153,6 +154,9 @@ func testWayBack210(t *testing.T, schema func(*pgxpool.Pool) string, want string
 		t.Fatalf("210 again: %v", err)
 	}
 	if err := store.BackfillChecksums(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SettleIndexes(ctx, pool, true, time.Minute); err != nil { // migration 212's
 		t.Fatal(err)
 	}
 	report, err := Check(ctx, pool)

@@ -230,8 +230,10 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 		// ctx's index, so no advice to drop it.
 		inv, invalid := live.InvalidIndexes[name]
 		if diff := describeIndexDiff(spec, liveI); diff != "" {
-			if diff == otherIndexDef {
-				diff += otherIndexAdvice(name, live.IndexDefs[name])
+			if def := live.IndexDefs[name]; diff == otherIndexDef && spec.definedAs(sha256Hex(sinceParked(def))) {
+				diff += supersededIndex
+			} else if diff == otherIndexDef {
+				diff += otherIndexAdvice(name, def)
 			}
 			if invalid {
 				diff += "; " + invalidState(inv)
@@ -276,6 +278,11 @@ func onHypertable(live LiveSnapshot, table string) bool {
 // otherIndexDef is describeIndexDiff's finding for an index that shares no more
 // than the name with the declared one.
 const otherIndexDef = "indexdef hash differs"
+
+// supersededIndex is the finding for an index of the backfill's pick as a release
+// before migration 212 built it, which ctxd replaces itself.
+const supersededIndex = ": the definition of a release before migration 212, on which every statement runs meanwhile. Nothing to rename or build: " +
+	"ctxd builds the declared one beside it and puts it in its place, within minutes of a start while contract.build_indexes is on (docs/operations.md, \"Migration 212\")"
 
 // otherIndexAdvice says what stands under the name and what gives the name back
 // to the declared index (issue #536). It renames and drops nothing: the index is

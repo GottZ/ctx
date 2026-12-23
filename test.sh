@@ -428,8 +428,9 @@ T="T07 SCHEMA_INTEGRITY"
 # context_call_archive hinzu → 74 Tabellen, context_blocks-Spalten
 # unverändert; 209 fügt context_api_keys.client_ref hinzu → 74 Tabellen,
 # context_blocks-Spalten unverändert).
+# 212 fügt context_blocks.embed_parked hinzu → 46 Spalten.
 T07_EXPECT_TABLES=74
-T07_EXPECT_COLUMNS=45
+T07_EXPECT_COLUMNS=46
 
 t07_count_fallback() {
   local reason="$1"
