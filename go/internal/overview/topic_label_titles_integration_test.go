@@ -100,7 +100,8 @@ func TestTopicLabelTitles(t *testing.T) {
 // TestTopicLabelRefusedNameWaitsForAnotherInput (issue #536): a name the
 // screening refused three times is not asked for again by the next rebuild of
 // the same core with the same titles, and is by one with another title. A call
-// that failed says nothing of the input: the next rebuild tries again.
+// that failed says nothing of the input: the next rebuild gives its attempt back,
+// also beside a refusal of the same input.
 func TestTopicLabelRefusedNameWaitsForAnotherInput(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -153,6 +154,13 @@ func TestTopicLabelRefusedNameWaitsForAnotherInput(t *testing.T) {
 		if a := i452AnchorOf(t, pool, topic); !a.stale {
 			t.Errorf("%s: a topic whose name was refused is not stale: %+v", what, a)
 		}
+		rename("a title before an outage, " + what)
+		step(what+", refused once", 1, 1)
+		failure = errors.New("the backend is down")
+		step(what+", then failed calls", 4, 2) // with the refusal the three attempts
+		failure = nil
+		step(what+", the backend is back", 4, 2) // the refusal counts, the failures do not
+		step(what+", refused three times by now", 4, 0)
 		rename("another title, " + what)
 		step(what+", another title", 1, 1)
 

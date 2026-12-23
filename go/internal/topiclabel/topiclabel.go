@@ -340,21 +340,27 @@ UPDATE graph_cluster_topic
    AND EXISTS (SELECT 1 FROM core)`
 
 // refuseSQL records an attempt whose answer was refused (failSQL's guards and
-// parameters) with the input it was made of, as writeSQL records a name's: $4 and
-// $5 are the blocks and the titles, and clustersql.RefusedLabelMark says that this
-// is not the input of the name the topic has. The same input gives the same kind of answer
-// again, so W5 must not take it for a new one with every rebuild (issue #536).
-// failSQL records none: a backend that is down says nothing of the input, and
-// the next rebuild gives the topic its attempts back.
+// parameters) with the input it was made of, the core and the titles ($4 and $5,
+// the blocks and their titles), and how often that input was refused
+// (clustersql.RefusedLabelMark). The same input gives the same kind of answer
+// again, and the rebuild took each stale topic for one with a new input: it gave a
+// refused name three attempts more every time (issue #536). It gives the attempts
+// back but for the refusals now. What failSQL counts is given back: a backend that
+// is down says nothing of the input.
 const refuseSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
    WHERE scope = $3 AND topic_id = $1::uuid AND core_hash = $2
-     FOR SHARE)
-UPDATE graph_cluster_topic
+     FOR SHARE), shown AS (
+  SELECT ':' || $2 || ':' || md5(string_agg(md5(u.title), '' ORDER BY u.id)) AS input
+    FROM unnest($4::uuid[], $5::text[]) AS u(id, title))
+UPDATE graph_cluster_topic t
    SET label_attempts = label_attempts + 1,
-       label_core_hash = $2, label_title_blocks = $4::uuid[],
-       label_title_hash = '` + clustersql.RefusedLabelMark + `' || (SELECT md5(string_agg(md5(u.title), '' ORDER BY u.id)) FROM unnest($4::uuid[], $5::text[]) AS u(id, title))
+       label_title_blocks = $4::uuid[],
+       label_title_hash = '` + clustersql.RefusedLabelMark + `' || (1 +
+         CASE WHEN t.label_title_hash = '` + clustersql.RefusedLabelMark + `' || split_part(t.label_title_hash, ':', 2) || shown.input
+              THEN split_part(t.label_title_hash, ':', 2)::int ELSE 0 END) || shown.input
+  FROM shown
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 

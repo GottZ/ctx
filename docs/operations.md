@@ -3846,7 +3846,15 @@ UPDATE graph_cluster_topic SET label_stale = true
 
 Re-arming automatically was rejected on purpose: it would widen the label selection from one narrow index range to two, permanently, to serve a rare and deliberate transition.
 
-A discarded label costs one attempt and leaves the fallback standing. A **preempted** call does not: the background lease preempt and a dead context mean the system took the slot back, not that the model failed, and counting them would let three busy ticks lock a topic out until its core happens to drift. Rejections are **counted, never silent**: `rejected_shape`, `rejected_scan` and `rejected_echo` appear both in the arm log and in `/api/status` under `cluster_map.labeling`. Neither the rejected name nor the matched fragment is ever published — the echo gate logs a fingerprint (length plus a short hash), because the fragment it matched is by definition the string suspected of carrying substance out of a credentials-classified title.
+A discarded label costs one attempt and leaves the fallback standing. After three refusals of one input (the core's blocks and their titles) the topic is not asked for again until its core or one of the titles changes; a rebuild gives back the attempts of calls that failed, not those of refused answers (issue #536). To ask again with another model, take the refusals back:
+
+```sql
+UPDATE graph_cluster_topic
+   SET label_attempts = 0, label_title_hash = regexp_replace(label_title_hash, '^refused:[0-9]+', 'refused:0')
+ WHERE label_title_hash LIKE 'refused:%' AND retired_at IS NULL;
+```
+
+A **preempted** call does not: the background lease preempt and a dead context mean the system took the slot back, not that the model failed, and counting them would let three busy ticks lock a topic out until its core happens to drift. Rejections are **counted, never silent**: `rejected_shape`, `rejected_scan` and `rejected_echo` appear both in the arm log and in `/api/status` under `cluster_map.labeling`. Neither the rejected name nor the matched fragment is ever published — the echo gate logs a fingerprint (length plus a short hash), because the fragment it matched is by definition the string suspected of carrying substance out of a credentials-classified title.
 
 The prompt carries **titles only, never content** (12–24 of them, capped by `CTX_GRAPH_OVERVIEW_LABEL_PROMPT_MAX_TITLES`), plus the topic's top tags and categories, all inside one nonce-guarded block with a fresh nonce per prompt. The answer contract is a single JSON object with exactly the key `label`; validation is purely structural (non-empty, at most 120 characters, no control markers) — **no confidence is read and none is asked for**, because the project's own measurement says a model's self-assessment is unusable as a gate. The label language follows `CTX_DREAM_LANGUAGE`: one language knob per corpus, not two. The **root map's own scaffolding** — its headings, coverage wording, freeze clauses, footer and number formatting — reads the same key, so the labels and the sentences around them can no longer disagree; empty or a `de*` tag keeps the frozen German map, every other tag renders it in English.
 
