@@ -3655,6 +3655,68 @@ COMMIT;
 
 Vectors and counters of a migration stay, and the older release goes on with it (`resume` when it is paused). Its reference is gone: confirm it there before the next upgrade.
 
+### Migration 212: a parked block leaves the indexes the backfill picks from
+
+Issue #536, point 9. One column on `context_blocks`, a trigger on `context_embed_failures` that keeps it, one index more and two with another predicate. Nothing has to be done before or after the upgrade.
+
+A block the backfill cannot embed is *parked*: its memo has `next_attempt_at = 'infinity'` until the block's text changes or an operator releases it (`embed-backfill-release`). It stayed in the partial indexes the pick reads, so every pick of its class read it and its memo again to leave it out, and a release round in which many blocks are parked again was quadratic.
+
+| Part | Meaning |
+|---|---|
+| `context_blocks.embed_parked` | true exactly while the block has such a memo. The triggers `trg_embed_failure_parked_*` write it, whoever writes the memo; never write it by hand |
+| `idx_embedding_pending_scope_sens`, `idx_embedding_pending_sens` | keys as before, the predicate ends in `AND NOT embed_parked` |
+| `idx_blocks_embed_parked (scope, id) WHERE embed_parked AND NOT is_archived` | what a tenant's release and `embed_backlog` in `/api/status` read; the backlog counts parked blocks as before |
+
+TABLE
+
+**Who builds the indexes.** The file only in an empty store: `ADD COLUMN` holds `ACCESS EXCLUSIVE` to the commit, and a build under it would hold every reader. On a store with blocks the daemon builds them once it is up, `CONCURRENTLY` and in the background ([Migration 210](#migration-210-the-identity-of-a-block-is-compared-by-bytes-and-serves-the-topic-map-and-the-block-counts-know-the-type), *An index an earlier migration left out*). The two of a taken name are built beside the old one as `<name>_new` and then put in its place, under `ACCESS EXCLUSIVE` for the moment of a drop and a rename, tried three times with a wait of 200 ms each. Until then every statement runs on the indexes it had, at its cost before this release, and `/health` reads `degraded`. With `contract.build_indexes` off nothing is built and that stays so; by hand, each statement by itself:
+
+```sql
+CREATE INDEX CONCURRENTLY idx_blocks_embed_parked ON context_blocks (scope, id)
+    WHERE embed_parked AND NOT is_archived;
+CREATE INDEX CONCURRENTLY idx_embedding_pending_scope_sens_new ON context_blocks (scope, sensitivity, created_at, id)
+    WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
+CREATE INDEX CONCURRENTLY idx_embedding_pending_sens_new ON context_blocks (sensitivity, created_at, id)
+    WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded AND NOT embed_parked;
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+DROP INDEX idx_embedding_pending_scope_sens;
+ALTER INDEX idx_embedding_pending_scope_sens_new RENAME TO idx_embedding_pending_scope_sens;
+DROP INDEX idx_embedding_pending_sens;
+ALTER INDEX idx_embedding_pending_sens_new RENAME TO idx_embedding_pending_sens;
+COMMIT;
+```
+
+**A re-embed migration under way** keeps its vectors and its status. The two `_next` twins it may have built have the old predicate; the verify, or the index repair of a green verdict, builds them again.
+
+LOCKS
+
+**Rolling deploy.** An instance of an older release beside this schema parks, releases and embeds as before, and the column stays right, because the trigger keeps it. Its pick does not name the column, so it cannot use the two new indexes: it reads the pending blocks of the store through `idx_embedding_pending`, those of never-embedded types included, as before migration 171. A release it runs takes the memo before the block; beside a content change of the same block one of the two can end with `40P01`.
+
+**Way back** (`TestMigration212WayBack`). To take the schema back to 211, stop every instance of a release that embeds 212, then run this with `psql -v ON_ERROR_STOP=1`. No parked block is lost, the memo is what parks it:
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+-- The two indexes and that of the parked blocks go with the column.
+ALTER TABLE context_blocks DROP COLUMN IF EXISTS embed_parked;
+DROP TRIGGER IF EXISTS trg_embed_failure_parked_ins ON context_embed_failures;
+DROP TRIGGER IF EXISTS trg_embed_failure_parked_upd ON context_embed_failures;
+DROP TRIGGER IF EXISTS trg_embed_failure_parked_del ON context_embed_failures;
+DROP TRIGGER IF EXISTS trg_embed_failure_parked_trunc ON context_embed_failures;
+DROP FUNCTION IF EXISTS context_embed_failures_parked();
+DELETE FROM _migrations WHERE version = 212;
+COMMIT;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_embedding_pending_scope_sens
+    ON context_blocks (scope, sensitivity, created_at, id)
+    WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_embedding_pending_sens
+    ON context_blocks (sensitivity, created_at, id)
+    WHERE embedding IS NULL AND NOT is_archived AND NOT embed_excluded;
+```
+
+An index that still had its old definition (the daemon had not come to it) stays as it is. The `_next` twins of a re-embed migration under way go with the column when they have the new predicate; the older release's verify builds them again.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.

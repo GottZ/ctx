@@ -532,7 +532,8 @@ func queryEmbedBacklog(ctx context.Context, pool *pgxpool.Pool) *int {
 // embedBacklogSQL is the backlog count of queryEmbedBacklog, $1 the cap plus
 // one. markedReady (store.UnembeddedSensIndexMarkedReady): the unembedded set
 // leaves out the blocks of a type that is never embedded (issue #291) and is
-// read in the order of idx_embedding_pending_sens, which holds none of them;
+// read in the order of idx_embedding_pending_sens, which holds none of them,
+// and the parked ones, which are backlog as before, on idx_blocks_embed_parked;
 // without it the count is the one before migration 175, which counts them.
 func embedBacklogSQL(staleReady, markedReady bool) string {
 	unembedded := `
@@ -544,6 +545,10 @@ func embedBacklogSQL(staleReady, markedReady bool) string {
 			(SELECT 1 FROM context_blocks
 			  WHERE ` + store.UnembeddedPendingPredicate + ` AND NOT is_archived
 			  ORDER BY sensitivity, created_at, id
+			  LIMIT $1)
+			UNION ALL
+			(SELECT 1 FROM context_blocks
+			  WHERE ` + store.ParkedUnembeddedPredicate + ` AND NOT is_archived
 			  LIMIT $1)`
 	}
 	// The stale set keeps the type predicate of the pick's stale branches

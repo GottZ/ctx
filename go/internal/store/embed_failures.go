@@ -658,20 +658,24 @@ type BackfillReleaseResult struct {
 // page as well.
 //
 // The count and the page of a tenant reader's class release start at the
-// tenant's own scopes and read their pending blocks on the index ranges the
-// backfill pick reads (unembedded, stale), a memo probe per block: their cost
-// grows with the tenant's pending blocks, not with the other tenants' memos.
-// A block that is not pending holds no memo that keeps it out of the pick.
+// tenant's own scopes. A release of the oversize class reads their parked
+// blocks (idx_blocks_embed_parked, migration 212), which every memo of that
+// class it can take belongs to; one of the wire class reads their pending
+// blocks as well, on the index ranges the backfill pick reads (unembedded,
+// stale), a memo probe per block. The cost grows with the tenant's parked or
+// pending blocks, not with the other tenants' memos. A block that is not
+// pending holds no memo that keeps it out of the pick.
 //
-// Locks: memo rows only, and none it would have to wait for — the page is
-// taken FOR UPDATE SKIP LOCKED, so a memo another transaction holds (the
-// backfill writing its verdict on a block it holds, a content writer
-// releasing the memo of a block it changes) is skipped and stays in
-// Remaining. The release never waits on a row lock, so it cannot be part of
-// a wait cycle: not with the backfill and the content writers, which take a
-// block's row before its memo row, nor with a batch writer that holds the
-// memo of one block while it waits for the next block. It reads the block
-// rows of the reader rule without a lock.
+// Locks: the memo rows and their blocks, and none it would have to wait for —
+// the page is taken SKIP LOCKED, so a memo another transaction holds, or whose
+// block one holds (the backfill writing its verdict, a content writer
+// releasing the memo of a block it changes), is skipped and stays in
+// Remaining. The block's row is taken because the release of a parked memo
+// writes it (embed_parked, by the trigger of migration 212), and that write
+// must not wait with the memo in hand. The release never waits on a row lock,
+// so it cannot be part of a wait cycle: not with the backfill and the content
+// writers, which take a block's row before its memo row, nor with a batch
+// writer that holds the memo of one block while it waits for the next block.
 func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRelease) (BackfillReleaseResult, error) {
 	sel, err := r.selection()
 	if err != nil {
@@ -749,6 +753,7 @@ func ReleaseBackfillMemos(ctx context.Context, pool *pgxpool.Pool, r BackfillRel
 type releaseSelection struct {
 	memo, eligible, holdEnd string
 	tenant                  string // placeholder of the tenant id, "" = read the memo table
+	parked                  bool   // every memo the class can give is a park
 	args                    []any
 }
 
@@ -759,38 +764,44 @@ func (s *releaseSelection) add(v any) string {
 }
 
 // source is the FROM and WHERE of a statement over the memos that meet cond,
-// f being the memo row; locked, the memo rows are taken FOR UPDATE SKIP
+// f being the memo row; locked, the memo rows and their blocks are taken SKIP
 // LOCKED. A tenant reader's class release starts at the tenant's scopes and
-// reads their pending blocks on the backfill pick's index ranges (the
-// unembedded ones on idx_embedding_pending_scope_sens, the stale ones on
-// idx_embedding_stale_scope_sens), and each block's regular memo by its
+// reads their parked blocks (idx_blocks_embed_parked) and, unless every memo
+// of the class is a park, their pending blocks on the backfill pick's index
+// ranges (the unembedded ones on idx_embedding_pending_scope_sens, the stale
+// ones on idx_embedding_stale_scope_sens), and each block's regular memo by its
 // block id; the memo is read in a subquery of one row per block (a block has
 // at most one regular memo, idx_embed_failures_backfill), which keeps the
 // probe a probe — joined, the planner hashed the whole memo table.
 func (s *releaseSelection) source(cond string, locked bool) string {
-	lock := ""
+	block, lock := "", ""
 	if locked {
+		block = ` JOIN context_blocks h ON h.id = f.block_id`
 		lock = `
-		 FOR UPDATE OF f SKIP LOCKED`
+		 FOR UPDATE OF f SKIP LOCKED FOR NO KEY UPDATE OF h SKIP LOCKED`
 	}
 	if s.tenant == "" {
-		return `context_embed_failures f WHERE ` + cond + lock
+		return `context_embed_failures f` + block + ` WHERE ` + cond + lock
 	}
-	lateralLock := ""
-	if locked {
-		lateralLock = ` FOR UPDATE SKIP LOCKED`
-	}
-	return `context_tenant_scopes ts
-		CROSS JOIN LATERAL (
+	blocks := `
 		  SELECT b.id FROM context_blocks b
-		   WHERE b.scope = ts.scope AND b.embedding IS NULL AND NOT b.is_archived AND NOT b.embed_excluded
+		   WHERE b.scope = ts.scope AND b.embed_parked AND NOT b.is_archived
+		     AND (b.embedding IS NULL AND NOT b.embed_excluded OR b.embedding IS NOT NULL AND b.embedding_stale)`
+	if !s.parked {
+		blocks += `
 		  UNION ALL
 		  SELECT b.id FROM context_blocks b
-		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived) p
+		   WHERE b.scope = ts.scope AND b.embedding IS NULL AND NOT b.is_archived AND NOT b.embed_excluded AND NOT b.embed_parked
+		  UNION ALL
+		  SELECT b.id FROM context_blocks b
+		   WHERE b.scope = ts.scope AND b.embedding_stale AND b.embedding IS NOT NULL AND NOT b.is_archived AND NOT b.embed_parked`
+	}
+	return `context_tenant_scopes ts
+		CROSS JOIN LATERAL (` + blocks + `) p
 		CROSS JOIN LATERAL (
-		  SELECT f.block_id, f.last_class, f.releases, f.first_seen FROM context_embed_failures f
+		  SELECT f.block_id, f.last_class, f.releases, f.first_seen FROM context_embed_failures f` + block + `
 		   WHERE f.block_id = p.id AND ` + cond + `
-		   LIMIT 1` + lateralLock + `) f
+		   LIMIT 1` + lock + `) f
 		WHERE ts.tenant_id = ` + s.tenant + `::uuid`
 }
 
@@ -822,6 +833,7 @@ func (r BackfillRelease) selection() (releaseSelection, error) {
 		sel.memo = `f.last_class = ` + sel.add(string(r.Class))
 	default:
 		sel.tenant = sel.add(r.TenantID)
+		sel.parked = isInfinityClass(r.Class)
 		sel.memo = `f.last_class = ` + sel.add(string(r.Class))
 	}
 	sel.memo = `f.migration_id IS NULL AND f.next_attempt_at > now() AND ` + sel.memo
