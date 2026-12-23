@@ -377,7 +377,7 @@ func TestEmbedPrefixGuardStaleSnapshot(t *testing.T) {
 	if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "register") {
 		t.Errorf("status %q, last_error %v — want paused by the register guard", st.Status, st.LastErr)
 	}
-	if n := len(srv.recorded()); n != 0 {
+	if n := srv.wire.Load(); n != 0 {
 		t.Errorf("wire calls = %d, want 0", n)
 	}
 	if n := countNextEmbedded(t, pool); n != 0 {

@@ -65,7 +65,7 @@ func TestEmptyWindow_ComputeBackoffStatsNoLevels(t *testing.T) {
 
 func TestEmptyWindow_RestampBackoffZeroRows(t *testing.T) {
 	bc := BackoffConfig{Mode: "exp", Factor: 1.6, MinHours: 12, CapHours: 1080, InertOffset: 7}
-	restamped, skipped, err := RestampBackoff(context.Background(), nil, []string{}, []string{"knowledge"}, bc)
+	restamped, skipped, err := RestampBackoff(context.Background(), nil, []string{}, []string{"knowledge"}, bc, ClaimTTL(0))
 	if err != nil {
 		t.Fatalf("RestampBackoff(empty window) error = %v", err)
 	}

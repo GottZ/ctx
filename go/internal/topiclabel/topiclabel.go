@@ -47,6 +47,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/clustersql"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/visibility"
@@ -326,7 +327,8 @@ UPDATE graph_cluster_topic
 // = the core_hash the selection read, $3 = the topic's scope): the attempt is
 // one at the core the prompt was made of. A rebuild that persisted another
 // core has reset label_attempts for it (W5), and counted unbound a failure
-// over the old core would take one of the new core's three tries.
+// over the old core would take one of the new core's three tries. An attempt
+// that ended with an answer is refuseSQL's.
 const failSQL = `
 WITH core AS (
   SELECT 1 FROM graph_cluster_node
@@ -334,6 +336,31 @@ WITH core AS (
      FOR SHARE)
 UPDATE graph_cluster_topic
    SET label_attempts = label_attempts + 1
+ WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
+   AND EXISTS (SELECT 1 FROM core)`
+
+// refuseSQL records an attempt whose answer was refused (failSQL's guards and
+// parameters) with the input it was made of, the core and the titles ($4 and $5,
+// the blocks and their titles), and how often that input was refused
+// (clustersql.RefusedLabelMark). The same input gives the same kind of answer
+// again, and the rebuild took each stale topic for one with a new input: it gave a
+// refused name three attempts more every time (issue #536). It gives the attempts
+// back but for the refusals now. What failSQL counts is given back: a backend that
+// is down says nothing of the input.
+const refuseSQL = `
+WITH core AS (
+  SELECT 1 FROM graph_cluster_node
+   WHERE scope = $3 AND topic_id = $1::uuid AND core_hash = $2
+     FOR SHARE), shown AS (
+  SELECT ':' || $2 || ':' || md5(string_agg(md5(u.title), '' ORDER BY u.id)) AS input
+    FROM unnest($4::uuid[], $5::text[]) AS u(id, title))
+UPDATE graph_cluster_topic t
+   SET label_attempts = label_attempts + 1,
+       label_title_blocks = $4::uuid[],
+       label_title_hash = '` + clustersql.RefusedLabelMark + `' || (1 +
+         CASE WHEN t.label_title_hash = '` + clustersql.RefusedLabelMark + `' || split_part(t.label_title_hash, ':', 2) || shown.input
+              THEN split_part(t.label_title_hash, ':', 2)::int ELSE 0 END) || shown.input
+  FROM shown
  WHERE topic_id = $1::uuid AND label_source <> 'manual' AND retired_at IS NULL
    AND EXISTS (SELECT 1 FROM core)`
 
@@ -636,15 +663,15 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	case rejectScan:
 		st.RejectedScan++
 		st.Failed++
-		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+		d.exec(ctx, c, "refused attempt", refuseSQL, c.topicID, c.coreHash, c.scope, shown, core.Titles)
 	case rejectEcho:
 		st.RejectedEcho++
 		st.Failed++
-		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+		d.exec(ctx, c, "refused attempt", refuseSQL, c.topicID, c.coreHash, c.scope, shown, core.Titles)
 	default:
 		st.RejectedShape++
 		st.Failed++
-		d.exec(ctx, c, "failed attempt", failSQL, c.topicID, c.coreHash, c.scope)
+		d.exec(ctx, c, "refused attempt", refuseSQL, c.topicID, c.coreHash, c.scope, shown, core.Titles)
 	}
 	return took
 }

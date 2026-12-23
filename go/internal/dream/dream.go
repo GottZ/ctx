@@ -233,11 +233,12 @@ const pickClaimGrace = 1 * time.Minute
 // CooldownTransientMinutes itself stays what it is for the explicit error
 // paths (keyword generation exhausted, eval failure, temporal failure): those
 // are post-cycle retry delays, not claims.
-func PickClaimTTL(r *Router) time.Duration {
-	if claim := CycleTimeoutFor(r) + pickClaimGrace; claim > CooldownTransientMinutes*time.Minute {
-		return claim
-	}
-	return CooldownTransientMinutes * time.Minute
+func PickClaimTTL(r *Router) time.Duration { return ClaimTTL(CycleTimeoutFor(r)) }
+
+// ClaimTTL is PickClaimTTL for a caller that holds the configured
+// dream.cycle_timeout (0: the package default) and no router.
+func ClaimTTL(cycle time.Duration) time.Duration {
+	return max(CycleTimeoutOf(cycle)+pickClaimGrace, CooldownTransientMinutes*time.Minute)
 }
 
 // CycleTimeoutFor is CycleTimeoutOf for callers that hold the cycle's router:
@@ -973,10 +974,16 @@ func ComputeBackoffStats(ctx context.Context, pool *pgxpool.Pool, scopes, linkab
 // govern the corpus for up to the old cap. Called by the manage action
 // dream-backoff-restamp right after a dream.backoff_* save.
 //
-// Transient claim stamps (an in-flight worker claim or a transient-error
-// retry, both minutes-scale) are recognized by their sub-hour span — the
-// curve's floor is 1h, SetDreamCooldownMinutes writes 5m — and left alone:
-// restamping a live claim would let a sibling worker pick the same block.
+// Two kinds of stamps are no booking under a policy and are left alone. The
+// retry after a transient error lies minutes after the check it was written with:
+// a span below an hour, the curve's floor. A worker's claim (PickBlock) ends at
+// most claim (PickClaimTTL) from now, whatever dream_checked_at says: the pick
+// leaves that at the block's last cycle, days ago for a block that was dreamed
+// before, so its span says nothing (issue #536). Restamping a live claim would
+// let a sibling worker pick the same block. A booking that falls due within claim
+// is left alone with them: the block is due in minutes either way. A claim
+// written before dream.cycle_timeout was lowered can end later than claim.
+//
 // A new stamp landing in the past simply makes the block eligible now; the
 // scheduler pulls it on its normal cadence. A stamp that changed since the
 // statement read it is left alone: a title or content write cleared it (issue
@@ -984,14 +991,15 @@ func ComputeBackoffStats(ctx context.Context, pool *pgxpool.Pool, scopes, linkab
 // non-nil empty scopes
 // (windowClosed) restamps nothing and runs no statement; nil keeps the
 // unchanged statement.
-func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []string, bc BackoffConfig) (restamped, skippedTransient int64, err error) {
+func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []string, bc BackoffConfig, claim time.Duration) (restamped, skippedTransient int64, err error) {
 	if windowClosed(scopes) {
 		return 0, 0, nil
 	}
 	off := bc.InertOffset
 	row := pool.QueryRow(ctx,
 		`WITH eligible AS (
-			SELECT id, dream_cooldown_until, (dream_cooldown_until - dream_checked_at) < interval '1 hour' AS transient
+			SELECT id, dream_cooldown_until, (dream_cooldown_until - dream_checked_at) < interval '1 hour'
+			       OR dream_cooldown_until BETWEEN now() AND now() + ($11 * interval '1 second') AS transient
 			FROM context_blocks
 			WHERE dream_checked_at IS NOT NULL
 			  AND dream_cooldown_until IS NOT NULL
@@ -1013,7 +1021,7 @@ func RestampBackoff(ctx context.Context, pool *pgxpool.Pool, scopes, linkable []
 		)
 		SELECT (SELECT count(*) FROM upd), (SELECT count(*) FROM eligible WHERE transient)`,
 		scopes, linkable, bc.MinHours, bc.Factor, bc.Grace, bc.CapHours, bc.Mode,
-		off, float64(CooldownInertDays), float64(CooldownActiveDays),
+		off, float64(CooldownInertDays), float64(CooldownActiveDays), int(math.Ceil(claim.Seconds())),
 	)
 	if err := row.Scan(&restamped, &skippedTransient); err != nil {
 		return 0, 0, fmt.Errorf("dream: backoff restamp: %w", err)

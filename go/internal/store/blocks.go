@@ -977,12 +977,15 @@ type upsertStatement struct {
 // contentTimes is temporalExtraction(content), which the caller computes
 // before it opens the write's transaction: on a large content it takes
 // milliseconds, and inside the transaction it would extend the hold of the
-// rows it locked. A tag over MaxTagBytes refuses the write here
-// (ErrTagOverCap), for every caller; bounds are held by the statement and
+// rows it locked. A tag over MaxTagBytes and a title over MaxTitleBytes refuse
+// the write here (ErrTagOverCap, ErrTitleOverCap), for every caller; bounds are held by the statement and
 // by execHeld.
 func prepareUpsert(bounds BlockBounds, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
 	if TagOverCap(tags) {
 		return upsertStatement{}, ErrTagOverCap
+	}
+	if len(title) > MaxTitleBytes {
+		return upsertStatement{}, ErrTitleOverCap
 	}
 	if tags == nil {
 		tags = []string{}
@@ -2079,6 +2082,15 @@ func blockIdentityViolation(err error) (refusedKey string, ok bool) {
 	return "", false
 }
 
+// titleOverIndex reports the 54000 of the identity's index: the entry of a live
+// block is too long for it. The writers that send a title refuse one before
+// (ErrTitleOverCap); this is for a title from before the index that becomes live
+// again or gets a longer category or scope.
+func titleOverIndex(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "54000" && pgErr.ConstraintName == blockIdentityIndex
+}
+
 // blockIdentityTaken turns the 23505 of blockIdentityIndex into
 // *BlockIdentityTakenError and passes any other error unchanged (issue #275).
 // It serves the writers that build the identity themselves — the issue verbs
@@ -2137,8 +2149,11 @@ func blockIdentityHolder(ctx context.Context, pool *pgxpool.Pool, id string, dat
 	).Scan(&holder, &category, &title, &scope); err != nil {
 		return ""
 	}
-	if !strings.Contains(refusedKey, "=("+scope+", "+category+", "+title+")") &&
-		!strings.Contains(refusedKey, "=("+category+", "+title+", "+scope+")") { // legacyBlockIdentityIndex
+	// With the columns of the index that refused (blockIdentityIndex or
+	// legacyBlockIdentityIndex): the values alone also match an identity that
+	// has them in other columns.
+	if !strings.Contains(refusedKey, "(scope, category, title)=("+scope+", "+category+", "+title+")") &&
+		!strings.Contains(refusedKey, "(category, title, scope)=("+category+", "+title+", "+scope+")") {
 		return ""
 	}
 	return holder
@@ -2313,6 +2328,9 @@ func prepareUpdate(bounds BlockBounds, id string, data UpdateBlockData, writeSco
 	}
 	if TagOverCap(data.Tags) {
 		return blockUpdate{}, ErrTagOverCap
+	}
+	if data.Title != nil && len(*data.Title) > MaxTitleBytes {
+		return blockUpdate{}, ErrTitleOverCap
 	}
 	u := blockUpdate{id: id, data: data, writeScopes: writeScopes, bounds: bounds}
 	args := []any{}
@@ -2778,6 +2796,9 @@ func blockUpdateError(err error) error {
 	}
 	if refusedKey, ok := blockIdentityViolation(err); ok {
 		return &BlockIdentityTakenError{refusedKey: refusedKey}
+	}
+	if titleOverIndex(err) {
+		return ErrTitleOverCap
 	}
 	if retypeBound(err) {
 		return ErrRetypeBound
@@ -4032,6 +4053,9 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 		}
 		if pgxdb.UniqueViolation(err) {
 			return ErrGuardKeepTwin
+		}
+		if titleOverIndex(err) {
+			return ErrTitleOverCap
 		}
 		if err != nil {
 			return err

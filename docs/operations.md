@@ -1522,7 +1522,7 @@ Then arm the row (step 1) and run `create`: its `endpoint_probe` must say `disti
 
 A configuration is checked in the first cycle that sees it, one or two embed calls per configuration and instance; a restart checks again. When a check could not be made (the row does not answer), the row's blocks wait and the check is made again in each cycle after it served one; after 20 such cycles, five minutes, the migration pauses with the reason. A check that fails pauses it at once (*model guard: backend … answers … in another space than the migration's …* or *… embeds block … at cosine …*), and nothing the row answered is stored. Fix or disarm the row and `resume`: every row that was not checked is checked again at once. When `to_backend` itself serves another model than at the create, abort the migration, purge and create it again. No row waits for another: the first vectors come from whichever checked row serves. A round that is on the wire while its migration is aborted stores nothing.
 
-The confirm refuses a migration whose vectors were not all held to its reference (*nothing shows that the migration's vectors are in one space …*), and checks every row that supplies the vectors once more: each `endpoint_probes` entry carries `stored_block` and `stored_cosine` (against the stored vector) and, for rows other than `to_backend`, `target_cosine` (against `to_backend`'s vector of the same block, when `to_backend` may see it; a row whose trust admits none of the stored blocks, or whose stored block `to_backend` may not see — that vector can be the row's own —, embeds the text of the reference beside `to_backend` instead — `target_cosine` without `stored_block`, or beside it — since the confirm flips it and after the swap it embeds the blocks its trust admits into the serving column); a row in another space refuses (*a row that supplies the migration's vectors embeds a block the migration stored in another space …*). The probes count rows that are `enabled`, also those a disable profile or a cooldown keeps out of the chain: such a row that does not answer refuses `create` and the confirm, and `status --probe` reports it as `endpoint_probe_error` in an answer that stays `200` — disarm it or set `enabled=false` while it is down.
+The confirm refuses a migration whose vectors were not all held to its reference (*nothing shows that the migration's vectors are in one space …*), and checks every row that supplies the vectors once more: each `endpoint_probes` entry carries `stored_block` and `stored_cosine` (against the stored vector) and, for rows other than `to_backend`, `target_cosine` (against `to_backend`'s vector of the same block, when `to_backend` may see it; a row whose trust admits none of the stored blocks, or whose stored block `to_backend` may not see — that vector can be the row's own —, embeds the text of the reference beside `to_backend` instead — `target_cosine` without `stored_block`, or beside it — since the confirm flips it and after the swap it embeds the blocks its trust admits into the serving column), and `reference_cosine` (the text of the reference against the vector stored with it at the create: it also holds `to_backend` where that may see no stored block and is the only row); a row in another space refuses (*a row that supplies the migration's vectors embeds a block the migration stored in another space …*, *… answers in another space than the migration's space reference …*). That is one embed call per row more. The probes count rows that are `enabled`, also those a disable profile or a cooldown keeps out of the chain: such a row that does not answer refuses `create` and the confirm, and `status --probe` reports it as `endpoint_probe_error` in an answer that stays `200` — disarm it or set `enabled=false` while it is down.
 
 ### Giving the embedding gateway to others
 
@@ -3494,7 +3494,7 @@ Issues #525, #536, #452, #619 and the open point of #569. Three indexes, two ret
 | the notification `ctx_block_write` carries `map` | every stamp of the dream and every embedding counted as a write for the background digest | only a write that can change a line of a map does, a delete included, which notified nobody before ([what starts the digest](#the-linear-topic-map-is-capped-at-256-kib)) |
 | `idx_embedding_stale_type_scope (type_name, scope, id)` | the reconcile of `embed_excluded` read every stale block of a scope for those of one type | it reads those of the type |
 | `idx_blobs_scope_updated (scope, updated_at DESC, id DESC)` on `context_blobs` | a page of the blob list read and sorted every blob of the read scopes | it reads a page per scope |
-| `context_embed_failures.releases` | the hold of a tenant's repeated release was read off the failures | off the releases |
+| `context_embed_failures.releases` | the hold of a tenant's repeated release was read off the failures | off the releases; a memo from before the upgrade keeps its hold by its failures until its next release, which counts on from there |
 | `graph_cluster_topic.label_title_blocks`, `label_title_hash` | a topic was named anew only when its core became another set of blocks | also when a block whose title the model saw is renamed |
 | `idx_blocks_dream_keywords_pending` dropped | no statement read it, and it took every write of `dream_keywords` out of HOT | |
 
@@ -3510,7 +3510,7 @@ Issues #525, #536, #452, #619 and the open point of #569. Three indexes, two ret
 
 The time is linear in the blocks. Each wait for a lock ends after 3 s (`lock_timeout`, `55P03`): behind a transaction that has written `context_blocks`, or that has only read `context_block_counts`, `context_block_count_deltas`, `context_embed_failures` or `graph_cluster_topic`, which get a column or another key. A dump reads them all, so do not start the upgrade beside one. The file then fails with nothing changed, and the next start tries again.
 
-**An index an earlier migration left out.** The migrations 171 to 208 build nothing on a table at or above their row threshold and only warn. Since this release a start builds what is missing of their indexes itself, `CONCURRENTLY`, one after the other, in the background of the running daemon (`store.SettleIndexes`, issue #536). One line per index says so (`missing index built`). What does not come about (behind a transaction older than five minutes, beside a re-embed migration's own build, or while another instance is at it) is a `WARN` and is tried again after a minute, then at growing intervals up to an hour. In contract mode `enforce` the start builds them before it would refuse, and waits up to an hour for another instance that does. Until an index stands, the statements that read it run in their form without it, `/health` reads `degraded` and `/api/status` counts the drift. The runbooks of those migrations still work and are not needed. **An index you drop on purpose comes back with the next start** unless `contract.build_indexes` is off (`CTX_CONTRACT_BUILD_INDEXES=false`, global-only, read at the start): set that first where a "way back" above says to drop an index while the release keeps running. `uq_blocks_identity` is the one index that does not come back by itself.
+**An index an earlier migration left out.** The migrations 171 to 208 build nothing on a table at or above their row threshold and only warn. Since this release a start builds what is missing of their indexes itself, `CONCURRENTLY`, one after the other, in the background of the running daemon (`store.SettleIndexes`, issue #536). One line per index says so (`missing index built`). What does not come about (behind a transaction older than five minutes, beside a re-embed migration's own build, or while another instance is at it) is a `WARN` and is tried again after a minute, then at growing intervals up to an hour. In contract mode `enforce` the start builds them before it would refuse, and waits up to an hour for another instance that does. Until an index stands, the statements that read it run in their form without it, `/health` reads `degraded` and `/api/status` counts the drift. The same holds where another index has the name of one of them: the `WARN` and the finding in `GET /api/contract` show what stands there; rename it (`ALTER INDEX … RENAME TO …`), and the next attempt builds the missing one. The runbooks of those migrations still work and are not needed. **An index you drop on purpose comes back with the next start** unless `contract.build_indexes` is off (`CTX_CONTRACT_BUILD_INDEXES=false`, global-only, read at the start): set that first where a "way back" above says to drop an index while the release keeps running. `uq_blocks_identity` is the one index that does not come back by itself.
 
 **If the name is taken.** An index of one of the three names with another definition is left alone with a `WARNING`, and `/health` reads `degraded` until it is renamed. The daemon then builds `idx_embedding_stale_type_scope` and `idx_blobs_scope_updated` itself. While the name of the identity is taken, the old identity stays and stores go on; build the new one with every writer stopped or for as long as they may wait (the table above), and the daemon drops the old one:
 
@@ -3519,6 +3519,8 @@ CREATE UNIQUE INDEX uq_blocks_identity
     ON context_blocks (scope, category COLLATE "C", title COLLATE "C") INCLUDE (type_name, id)
     WHERE NOT is_archived;
 ```
+
+**A title too long for the index.** An entry of `uq_blocks_identity` takes 2 704 bytes, and it holds the type and the id beside the three columns. Beside a short scope and category a title of about 2 660 bytes that does not compress went into the old index and does not fit the new one, and the file fails with `54000`. The start then names the blocks with a title over the limit (issue #536): shorten theirs and start again. The surfaces refuse a title over 500 bytes, and the store one over 2 001, what is left beside the longest scope, category and type.
 
 **Rolling deploy.** An instance of an older release beside this schema stores, reads and counts as before, with two exceptions. Its fold of the block counters and its repair of a drift name the key without the type and fail with a `WARN`; the counts stay right, and an instance of this release folds for it. And it knows the index of the identity by its old name, so an update that gives a block the category and title of another one answers `500` there instead of the `409`.
 
@@ -3611,9 +3613,23 @@ $$;
 ALTER TABLE context_embed_failures DROP COLUMN IF EXISTS releases;
 ALTER TABLE graph_cluster_topic DROP COLUMN IF EXISTS label_title_blocks, DROP COLUMN IF EXISTS label_title_hash;
 
-DROP INDEX IF EXISTS uq_blocks_identity;
-DROP INDEX IF EXISTS idx_embedding_stale_type_scope;
-DROP INDEX IF EXISTS idx_blobs_scope_updated;
+-- The three indexes of 210, finished or not. An index of another definition
+-- under one of the names is not the migration's: the upgrade left it, and so does
+-- this.
+DO $$
+DECLARE
+    v_ix regclass;
+BEGIN
+    FOR v_ix IN SELECT indexrelid::regclass FROM pg_index
+                 WHERE indexrelid IN (to_regclass('public.uq_blocks_identity'), to_regclass('public.idx_embedding_stale_type_scope'),
+                                      to_regclass('public.idx_blobs_scope_updated'))
+                   AND pg_get_indexdef(indexrelid) IN (
+        'CREATE UNIQUE INDEX uq_blocks_identity ON public.context_blocks USING btree (scope, category COLLATE "C", title COLLATE "C") INCLUDE (type_name, id) WHERE (NOT is_archived)',
+        'CREATE INDEX idx_embedding_stale_type_scope ON public.context_blocks USING btree (type_name, scope, id) WHERE (embedding_stale AND (NOT is_archived))',
+        'CREATE INDEX idx_blobs_scope_updated ON public.context_blobs USING btree (scope, updated_at DESC, id DESC)') LOOP
+        EXECUTE format('DROP INDEX %s', v_ix);
+    END LOOP;
+END $$;
 
 DELETE FROM _migrations WHERE version = 210;
 COMMIT;
@@ -3830,7 +3846,15 @@ UPDATE graph_cluster_topic SET label_stale = true
 
 Re-arming automatically was rejected on purpose: it would widen the label selection from one narrow index range to two, permanently, to serve a rare and deliberate transition.
 
-A discarded label costs one attempt and leaves the fallback standing. A **preempted** call does not: the background lease preempt and a dead context mean the system took the slot back, not that the model failed, and counting them would let three busy ticks lock a topic out until its core happens to drift. Rejections are **counted, never silent**: `rejected_shape`, `rejected_scan` and `rejected_echo` appear both in the arm log and in `/api/status` under `cluster_map.labeling`. Neither the rejected name nor the matched fragment is ever published — the echo gate logs a fingerprint (length plus a short hash), because the fragment it matched is by definition the string suspected of carrying substance out of a credentials-classified title.
+A discarded label costs one attempt and leaves the fallback standing. After three refusals of one input (the core's blocks and their titles) the topic is not asked for again until its core or one of the titles changes; a rebuild gives back the attempts of calls that failed, not those of refused answers (issue #536). To ask again with another model, take the refusals back:
+
+```sql
+UPDATE graph_cluster_topic
+   SET label_attempts = 0, label_title_hash = regexp_replace(label_title_hash, '^refused:[0-9]+', 'refused:0')
+ WHERE label_title_hash LIKE 'refused:%' AND retired_at IS NULL;
+```
+
+A **preempted** call does not: the background lease preempt and a dead context mean the system took the slot back, not that the model failed, and counting them would let three busy ticks lock a topic out until its core happens to drift. Rejections are **counted, never silent**: `rejected_shape`, `rejected_scan` and `rejected_echo` appear both in the arm log and in `/api/status` under `cluster_map.labeling`. Neither the rejected name nor the matched fragment is ever published — the echo gate logs a fingerprint (length plus a short hash), because the fragment it matched is by definition the string suspected of carrying substance out of a credentials-classified title.
 
 The prompt carries **titles only, never content** (12–24 of them, capped by `CTX_GRAPH_OVERVIEW_LABEL_PROMPT_MAX_TITLES`), plus the topic's top tags and categories, all inside one nonce-guarded block with a fresh nonce per prompt. The answer contract is a single JSON object with exactly the key `label`; validation is purely structural (non-empty, at most 120 characters, no control markers) — **no confidence is read and none is asked for**, because the project's own measurement says a model's self-assessment is unusable as a gate. The label language follows `CTX_DREAM_LANGUAGE`: one language knob per corpus, not two. The **root map's own scaffolding** — its headings, coverage wording, freeze clauses, footer and number formatting — reads the same key, so the labels and the sentences around them can no longer disagree; empty or a `de*` tag keeps the frozen German map, every other tag renders it in English.
 

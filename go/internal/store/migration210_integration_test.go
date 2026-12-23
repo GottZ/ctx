@@ -386,6 +386,23 @@ func TestSettleIndexes(t *testing.T) {
 			t.Errorf("%s: valid=%v %s", x[0], r.valid, r.def)
 		}
 	}
+	// Every name is held by a valid index now, one of them by another one: the
+	// next pass says so again, and builds once the name is free.
+	if n, err := store.SettleIndexes(ctx, pool, true, 0); n != 0 || err == nil || !strings.Contains(err.Error(), left[1][0]) {
+		t.Errorf("with one name held by another index: %d, %v; want nothing built and an error naming %s", n, err, left[1][0])
+	}
+	if _, err := pool.Exec(ctx, `ALTER INDEX `+left[1][0]+` RENAME TO somebody_elses`); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, pool, true, 1)
+	// One with another fillfactor is still that index.
+	if _, err := pool.Exec(ctx, `ALTER INDEX `+left[2][0]+` SET (fillfactor = 80)`); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, pool, true, 0)
+	if r := readIndexes(t, pool, left[1][0])[left[1][0]]; !r.valid || r.def != left[1][1] {
+		t.Errorf("%s after its name was free: valid=%v %s", left[1][0], r.valid, r.def)
+	}
 	var target int
 	if err := pool.QueryRow(ctx, `SELECT attstattarget FROM pg_attribute WHERE attrelid = 'idx_blocks_guard_keys'::regclass AND attnum = 1`).Scan(&target); err != nil || target != 0 {
 		t.Errorf("statistics target of the guard keys = %d, %v; want 0 as migration 208 sets it", target, err)

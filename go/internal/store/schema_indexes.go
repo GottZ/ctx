@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -50,10 +51,17 @@ func (x schemaIndex) buildSQL() string {
 	return strings.Replace(stmt, " INDEX ", " INDEX CONCURRENTLY ", 1)
 }
 
-// is reports whether def is the definition of x.
+// is reports whether def is the definition of x, whatever its storage parameters:
+// an index an operator gave a fillfactor serves the same statements, and is no
+// other one to rename (the contract reports the parameter).
 func (x schemaIndex) is(def string) bool {
-	return def == x.def || x.restored != "" && def == x.restored
+	def = storageParams.ReplaceAllString(def, "")
+	return def == storageParams.ReplaceAllString(x.def, "") || x.restored != "" && def == storageParams.ReplaceAllString(x.restored, "")
 }
+
+// storageParams is the WITH clause of pg_get_indexdef: behind the columns, before
+// the predicate.
+var storageParams = regexp.MustCompile(` WITH \([^)]*\)`)
 
 // blockIdentity is the index behind blockIdentityIndex, which migration 210
 // builds itself.
@@ -268,18 +276,9 @@ func dropRetiredIndex(ctx context.Context, pool *pgxpool.Pool, x retiredIndex) e
 // buildLeftOut is the second half of SettleIndexes. The steady state is one
 // catalog read.
 func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (built int, err error) {
-	names := make([]string, len(leftOutIndexes))
-	for i, x := range leftOutIndexes {
-		names[i] = x.name
-	}
-	var standing int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'public' AND i.indisvalid AND c.relname = ANY($1::text[])`, names).Scan(&standing); err != nil {
-		return 0, fmt.Errorf("looking for missing indexes: %w", err)
-	}
-	if standing == len(names) {
-		return 0, nil
+	stand, err := leftOutStand(ctx, pool)
+	if err != nil || stand {
+		return 0, err
 	}
 	err = withSettleLock(ctx, pool, wait, func(conn *pgx.Conn) error {
 		var errs []error
@@ -290,7 +289,7 @@ func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (
 				_, err = conn.Exec(ctx, guardKeysStatistics)
 			}
 			if err != nil {
-				errs = append(errs, fmt.Errorf("the index %s: %w", x.name, err))
+				errs = append(errs, fmt.Errorf("the index %s: %w", x.name, nameLongTitles(ctx, conn, err)))
 				if ctx.Err() != nil {
 					break
 				}
@@ -304,6 +303,30 @@ func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (
 		return errors.Join(errs...)
 	})
 	return built, err
+}
+
+// leftOutStand reports whether every index of leftOutIndexes stands valid. It
+// compares the definitions, not the names alone: a valid index of another
+// definition under one of the names serves no statement of this release, and
+// with every name held nobody would have said so again after the start
+// (issue #536).
+func leftOutStand(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	names := make([]string, len(leftOutIndexes))
+	for i, x := range leftOutIndexes {
+		names[i] = x.name
+	}
+	rows, err := pool.Query(ctx, `SELECT c.relname::text, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND i.indisvalid AND c.relname = ANY($1::text[])`, names)
+	if err != nil {
+		return false, fmt.Errorf("looking for missing indexes: %w", err)
+	}
+	defs := make(map[string]string, len(names))
+	var name, def string
+	if _, err := pgx.ForEachRow(rows, []any{&name, &def}, func() error { defs[name] = def; return nil }); err != nil {
+		return false, fmt.Errorf("looking for missing indexes: %w", err)
+	}
+	return !slices.ContainsFunc(leftOutIndexes, func(x schemaIndex) bool { return !x.is(defs[x.name]) }), nil
 }
 
 // withSettleLock runs fn on a connection that holds the locks of an index
@@ -365,7 +388,7 @@ func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (built bool
 			return false, nil
 		}
 		if !x.is(s.def) {
-			return false, fmt.Errorf("the name is held by something else: %q", s.def)
+			return false, fmt.Errorf("the name is held by something else, %q: rename that, and it is built at the next attempt", s.def)
 		}
 		// An operator's own build looks the same until it is done.
 		var building bool

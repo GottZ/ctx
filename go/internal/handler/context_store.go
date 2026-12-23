@@ -391,7 +391,8 @@ var issueTitleCapMsg = fmt.Sprintf("title or author exceeds %d bytes", store.Max
 
 // sizeCapReject maps the store's own size refusals of a write (issue #569)
 // onto the answer of the gates, 413 size_cap: a tag over the cap that no gate
-// checked (store.ErrTagOverCap, a confirm card staged before the cap), and
+// checked (store.ErrTagOverCap, a confirm card staged before the cap), a title
+// over the index's (store.ErrTitleOverCap, the same), and
 // tags or metadata over the block's bounds (store.BlockBoundError). nil = err
 // is neither.
 func sizeCapReject(err error) *writeReject {
@@ -399,6 +400,8 @@ func sizeCapReject(err error) *writeReject {
 	switch {
 	case errors.Is(err, store.ErrTagOverCap):
 		return classSizeCap.reject(tagOverCapMsg)
+	case errors.Is(err, store.ErrTitleOverCap):
+		return classSizeCap.reject(fmt.Sprintf("Title exceeds %d bytes", store.MaxTitleBytes))
 	case errors.As(err, &bound):
 		return classSizeCap.reject(bound.Error())
 	}

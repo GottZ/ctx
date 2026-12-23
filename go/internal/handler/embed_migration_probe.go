@@ -49,7 +49,10 @@ const endpointProbeTimeout = 60 * time.Second
 // (EndpointProbe.StoredCosine, harrier wave 1c) — the arm stored what
 // earlier configurations answered, and a row that fails this would mix a
 // second space in.
-func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string, stored storedLook) ([]*embedmigration.EndpointProbe, error) {
+//
+// ref is the migration's space reference, nil before there is one: every row
+// also embeds its text (probeReference, issue #536).
+func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string, stored storedLook, ref *embedmigration.Reference) ([]*embedmigration.EndpointProbe, error) {
 	if h.backendPool == nil {
 		return nil, errors.New("embed-migration: endpoint probe: no backend pool")
 	}
@@ -86,6 +89,11 @@ func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel
 		p, err := h.probeRow(ctx, rows[i], fromModel, toModel)
 		if err != nil {
 			return nil, err
+		}
+		if ref != nil {
+			if err := h.probeReference(ctx, p, rows[i], ref); err != nil {
+				return nil, err
+			}
 		}
 		if stored != storedNone {
 			var target *backends.Backend
@@ -178,6 +186,24 @@ func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.
 		return nil
 	}
 	return h.probeSpaceCheckText(ctx, p, b, *target)
+}
+
+// probeReference embeds the text of the migration's space reference on row, as
+// the arm embeds a block, and records the cosine against the vector stored with
+// it (EndpointProbe.ReferenceCosine). The text is no block's content, so every
+// trust admits it.
+func (h *ManageHandler) probeReference(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, ref *embedmigration.Reference) error {
+	b := row
+	b.Model = row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	defer cancel()
+	vec, err := h.admittedDocumentEmbed(pctx, b, ref.Text)
+	if err != nil {
+		return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the migration's space reference: %w", row.Name, err)
+	}
+	c := ref.Cosine(vec)
+	p.ReferenceCosine = &c
+	return nil
 }
 
 // probeSpaceCheckText embeds the text of a migration's space reference
