@@ -3510,7 +3510,7 @@ Issues #525, #536, #452, #619 and the open point of #569. Three indexes, two ret
 
 The time is linear in the blocks. Each wait for a lock ends after 3 s (`lock_timeout`, `55P03`): behind a transaction that has written `context_blocks`, or that has only read `context_block_counts`, `context_block_count_deltas`, `context_embed_failures` or `graph_cluster_topic`, which get a column or another key. A dump reads them all, so do not start the upgrade beside one. The file then fails with nothing changed, and the next start tries again.
 
-**An index an earlier migration left out.** The migrations 171 to 208 build nothing on a table at or above their row threshold and only warn. Since this release a start builds what is missing of their indexes itself, `CONCURRENTLY`, one after the other, in the background of the running daemon (`store.SettleIndexes`, issue #536). One line per index says so (`missing index built`). What does not come about (behind a transaction older than five minutes, beside a re-embed migration's own build, or while another instance is at it) is a `WARN` and is tried again after a minute, then at growing intervals up to an hour. In contract mode `enforce` the start builds them before it would refuse, and waits up to an hour for another instance that does. Until an index stands, the statements that read it run in their form without it, `/health` reads `degraded` and `/api/status` counts the drift. The runbooks of those migrations still work and are not needed. **An index you drop on purpose comes back with the next start** unless `contract.build_indexes` is off (`CTX_CONTRACT_BUILD_INDEXES=false`, global-only, read at the start): set that first where a "way back" above says to drop an index while the release keeps running. `uq_blocks_identity` is the one index that does not come back by itself.
+**An index an earlier migration left out.** The migrations 171 to 208 build nothing on a table at or above their row threshold and only warn. Since this release a start builds what is missing of their indexes itself, `CONCURRENTLY`, one after the other, in the background of the running daemon (`store.SettleIndexes`, issue #536). One line per index says so (`missing index built`). What does not come about (behind a transaction older than five minutes, beside a re-embed migration's own build, or while another instance is at it) is a `WARN` and is tried again after a minute, then at growing intervals up to an hour. In contract mode `enforce` the start builds them before it would refuse, and waits up to an hour for another instance that does. Until an index stands, the statements that read it run in their form without it, `/health` reads `degraded` and `/api/status` counts the drift. The same holds where another index has the name of one of them: the `WARN` and the finding in `GET /api/contract` show what stands there; rename it (`ALTER INDEX … RENAME TO …`), and the next attempt builds the missing one. The runbooks of those migrations still work and are not needed. **An index you drop on purpose comes back with the next start** unless `contract.build_indexes` is off (`CTX_CONTRACT_BUILD_INDEXES=false`, global-only, read at the start): set that first where a "way back" above says to drop an index while the release keeps running. `uq_blocks_identity` is the one index that does not come back by itself.
 
 **If the name is taken.** An index of one of the three names with another definition is left alone with a `WARNING`, and `/health` reads `degraded` until it is renamed. The daemon then builds `idx_embedding_stale_type_scope` and `idx_blobs_scope_updated` itself. While the name of the identity is taken, the old identity stays and stores go on; build the new one with every writer stopped or for as long as they may wait (the table above), and the daemon drops the old one:
 
@@ -3611,9 +3611,23 @@ $$;
 ALTER TABLE context_embed_failures DROP COLUMN IF EXISTS releases;
 ALTER TABLE graph_cluster_topic DROP COLUMN IF EXISTS label_title_blocks, DROP COLUMN IF EXISTS label_title_hash;
 
-DROP INDEX IF EXISTS uq_blocks_identity;
-DROP INDEX IF EXISTS idx_embedding_stale_type_scope;
-DROP INDEX IF EXISTS idx_blobs_scope_updated;
+-- The three indexes of 210, finished or not. An index of another definition
+-- under one of the names is not the migration's: the upgrade left it, and so does
+-- this.
+DO $$
+DECLARE
+    v_ix regclass;
+BEGIN
+    FOR v_ix IN SELECT indexrelid::regclass FROM pg_index
+                 WHERE indexrelid IN (to_regclass('public.uq_blocks_identity'), to_regclass('public.idx_embedding_stale_type_scope'),
+                                      to_regclass('public.idx_blobs_scope_updated'))
+                   AND pg_get_indexdef(indexrelid) IN (
+        'CREATE UNIQUE INDEX uq_blocks_identity ON public.context_blocks USING btree (scope, category COLLATE "C", title COLLATE "C") INCLUDE (type_name, id) WHERE (NOT is_archived)',
+        'CREATE INDEX idx_embedding_stale_type_scope ON public.context_blocks USING btree (type_name, scope, id) WHERE (embedding_stale AND (NOT is_archived))',
+        'CREATE INDEX idx_blobs_scope_updated ON public.context_blobs USING btree (scope, updated_at DESC, id DESC)') LOOP
+        EXECUTE format('DROP INDEX %s', v_ix);
+    END LOOP;
+END $$;
 
 DELETE FROM _migrations WHERE version = 210;
 COMMIT;
