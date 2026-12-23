@@ -92,6 +92,7 @@ func (a *armTurns) next(ctx context.Context) bool {
 			if !kicked {
 				continue
 			}
+			slog.Info("scheduler: " + a.arm + " kicked manually")
 		}
 		if a.yield != nil {
 			a.yield(ctx)
