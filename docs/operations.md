@@ -3654,7 +3654,7 @@ Issue #650, point 1. Three columns on `context_embed_migrations`. **Confirm or a
 
 **An instance of an older release beside a migration of this one.** Its arm knows no reference. `create` and the confirm refuse while one is connected (*another ctxd of a release before migration 211 is connected to this database …*, naming it); stop it first, and send the confirm to an instance of this release, since an older one does not ask. One that is started while a migration runs counts what it stores in `migrated_count` alone: the arm pauses the migration and the confirm refuses it (*a ctxd of a release before migration 211 stored vectors …*, with their number), and the way on is to stop that instance and `abort`, `purge` and `create` again. What such an instance stored and could not count (killed in between, or its write of the counters failed) is not seen.
 
-**Known limit: a stored vector carries no mark of who checked it.** The evidence is the two counters of the migration, not a mark on each vector. So it does not show which vectors an older instance stored, only how many it counted, and the only way on is to purge them all. It is reachable in one way: a ctxd of a release before 211 is started while a migration of this release runs. The rule that excludes it is this one: **no older instance beside a running migration.** `create` and the confirm hold to it on their own, they refuse while they see one connected. They do not see one that has already ended, or one of a release before v5.103.67 that connects as another database role (PostgreSQL shows a session's statement to its own role and to `pg_read_all_stats` only). A migration beside which such an instance ran is aborted, purged and created again, also when the counters say nothing (issue #838).
+**Known limit: a stored vector carries no mark of who checked it.** The evidence is the two counters of the migration, not a mark on each vector. So it does not show which vectors an older instance stored, only how many it counted, and the only way on is to purge them all. It is reachable while a ctxd of a release before 211 runs beside a migration of this release. The rule that excludes it is this one: **no older instance beside a running migration.** `create` and the confirm hold to it on their own, they refuse while they see one connected. They do not see one that was started after the `create` and has ended before the confirm. Of a release before v5.103.67 they also do not see one that connects as another database role, one whose listener is just reconnecting, and any at all with `track_activities` off: such a release is told by the statement of its listener's session. A migration beside which such an instance ran is aborted, purged and created again, also when the counters say nothing (issue #838).
 
 **Locks and duration.** `ACCESS EXCLUSIVE` on `context_embed_migrations` until the file commits: under 10 ms on the production image, whatever the store holds. The table has one row per migration ever created, no row is rewritten, and no other table is locked. Behind a transaction that has read the table and lasts longer than 3 s — a round of the migration arm on another instance over its wire call, a `pg_dump` — the file fails (`lock_timeout`, `55P03`), nothing is changed, and the next start tries again; readers of the table wait behind it for those 3 s at most.
 
@@ -3827,7 +3827,7 @@ COMMIT;
 
 Issue #838. One new table, `context_arm_runs`. Nothing has to be done before or after the upgrade.
 
-Four background arms counted their interval from the start of ctxd: the overview rebuild with its root map, the topic labeling, the six-hour janitor and the block-count reconcile. An installation that is deployed several times a day never reached the first and the third. The interval now counts from the last run, whichever process ran it. After a restart an arm waits for the rest of its interval, or runs at once when it is overdue.
+Five background arms counted their interval from the start of ctxd: the overview rebuild with its root map, the topic labeling, the six-hour janitor, the block-count reconcile and the cheap run of the recall check. An installation that is deployed several times a day never reached the first and the third. The interval now counts from the last run, whichever process ran it. After a restart an arm waits for the rest of its interval, or runs at once when it is overdue.
 
 | Arm | Interval | Where its last run stands |
 |---|---|---|
@@ -3835,19 +3835,21 @@ Four background arms counted their interval from the start of ctxd: the overview
 | topic labeling | `graph_overview.label_interval` (1 h) | `context_arm_runs` |
 | six-hour janitor | 6 h | `context_arm_runs` |
 | block-count reconcile | `scheduler.block_count_reconcile_interval` (24 h) | `context_arm_runs`; the first pass a store ever has comes an hour after the boot |
-| recall check, cheap strata | `recall_check.interval` (24 h) | `context_recall_runs` |
+| recall check, cheap strata | `recall_check.interval` (24 h) | `context_recall_runs`, and `context_arm_runs` for one that wrote no row |
 
 The table has one row per arm: `last_run_at`, the end of the last run (its beginning while it is under way), and `turns`, how many there were.
 
 **Which tenant.** The overview still rebuilds one tenant per interval. It takes the one whose last attempt is longest ago, by the journal and `graph_overview_meta`; a tenant that never had one comes first. The labeling goes round the tenants by `turns`. Before, both rounds began at the first tenant after every start. The expensive strata of the recall check (`large`, `all`) take turns by their rows in the same way.
 
-**Several instances.** They share the row. An arm that is due in all of them runs in the one that raises `turns` first; the others wait for the next interval. Before, each instance ran it on its own clock.
+**Several instances.** They share the row. An arm that is due in all of them runs in the one that raises `turns` first; the others wait for the next interval. Before, each instance ran it on its own clock. The recall check still does: each instance measures, as it does at the off-peak hour.
 
-**A run that is cut short counts from its beginning**, so a run that takes the process down with it is not repeated at every start. What a deploy interrupts comes back an interval later. The overview waits for active queries before it takes its turn; a deploy during that wait costs it nothing.
+**A run that is cut short counts from its beginning**, so a run that takes the process down with it is not repeated at every start. What a deploy interrupts comes back with the next turn: an interval later, and with several tenants when that tenant's turn comes round again. The overview waits for active queries before it takes its turn; a deploy during that wait costs it nothing.
 
-**When the row cannot be read or written** the arm runs by the clock of its process, as before this release, and says so with a `WARN`.
+**When the row cannot be read** the interval counts from the start of the process. When it can be read and not written, an arm that is overdue runs and then counts from that run, in this process only. Both say so with a `WARN`.
 
-**The first start.** The table is empty. The overview goes by its journal. The labeling and the janitor run once right after the start, the block-count reconcile an hour later. After a data-only restore into an emptied schema the rows are those of the dump: an arm that has to run again at once is made due with `DELETE FROM context_arm_runs WHERE arm = '<arm>'` and a restart.
+**The first start.** The table is empty. The overview goes by its journal, the recall check by its rows. The labeling and the janitor run once right after the start, the block-count reconcile an hour later.
+
+**An arm that has to run now**, after a restore for one: `ctx manage overview-rebuild-start` and `ctx manage stats-reconcile` run those two. The janitor and the labeling run at the next start after `DELETE FROM context_arm_runs WHERE arm IN ('six-hour janitor', 'topic labeling')`.
 
 **Locks and duration.** `CREATE TABLE` of a new table: no existing table is read or locked, a few milliseconds whatever the store holds.
 

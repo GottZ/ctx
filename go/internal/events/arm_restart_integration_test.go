@@ -141,14 +141,15 @@ func TestOverviewArmGoesOnAcrossARestart(t *testing.T) {
 	}
 	stop()
 
-	// Restarted just before it is due: it waits for the rest.
-	elapse(t, pool, 10*time.Minute-3*time.Second)
+	// Restarted just before it is due: it waits for the rest. The seconds hold
+	// what the test itself took since the run.
+	elapse(t, pool, 10*time.Minute-8*time.Second)
 	stop = startArm(t, overviewScheduler(t, pool, "private").runOverviewRebuild)
 	if within(armStands, func() bool { return runs() != 1 }) {
-		t.Fatal("a restart 3 seconds before the arm is due runs it at once")
+		t.Fatal("a restart 8 seconds before the arm is due runs it at once")
 	}
 	if !within(armRuns, func() bool { return runs() == 2 }) {
-		t.Fatal("restarted 3 seconds before it is due, the arm does not run: its interval counts from the start of the process")
+		t.Fatal("restarted 8 seconds before it is due, the arm does not run: its interval counts from the start of the process")
 	}
 	stop()
 
@@ -175,6 +176,55 @@ func TestOverviewArmGoesOnAcrossARestart(t *testing.T) {
 		t.Fatalf("%d runs after a kick, want 4", runs())
 	}
 	stop()
+
+	// The journal alone says that it is not due: the first start of this
+	// release on a store an older one served.
+	if _, err := pool.Exec(context.Background(), `DELETE FROM context_arm_runs`); err != nil {
+		t.Fatal(err)
+	}
+	stop = startArm(t, overviewScheduler(t, pool, "private").runOverviewRebuild)
+	if within(armStands, func() bool { return runs() != 4 }) {
+		t.Fatal("without its row the arm runs beside a journal that has a run of just now")
+	}
+	stop()
+}
+
+// TestOverviewArmHasNotHadItsTurnWhileItWaits: a restart while the arm waits for
+// the queries costs it no turn, whether the interval or a kick had woken it.
+func TestOverviewArmHasNotHadItsTurnWhileItWaits(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	stampBlock(t, pool, "00000000-0000-4000-8000-000000000838", "private", "a block")
+	runs := func() int { return len(overviewRuns(t, pool)) }
+	stop := startArm(t, overviewScheduler(t, pool, "private").runOverviewRebuild)
+	if !within(armRuns, func() bool { return runs() == 1 }) {
+		t.Fatal("no boot build")
+	}
+	stop()
+	for n, kick := range []bool{false, true} {
+		elapse(t, pool, 58*time.Minute)
+		if !kick {
+			elapse(t, pool, 10*time.Minute)
+		}
+		busy, _ := schedulerWithDemand(t, 1)
+		s := overviewScheduler(t, pool, "private")
+		s.SetDispatcher(busy.dispatcher)
+		if kick {
+			s.KickOverviewRebuild()
+		}
+		stop := startArm(t, s.runOverviewRebuild)
+		if within(armStands, func() bool { return runs() != n+1 }) {
+			t.Fatal("the rebuild runs beside a query")
+		}
+		stop()
+		if kick {
+			elapse(t, pool, 10*time.Minute)
+		}
+		stop = startArm(t, overviewScheduler(t, pool, "private").runOverviewRebuild)
+		if !within(armRuns, func() bool { return runs() == n+2 }) {
+			t.Fatalf("kicked: %t: overdue after a restart in the wait for the queries, the arm does not run", kick)
+		}
+		stop()
+	}
 }
 
 // TestOverviewArmServesEveryTenantAcrossRestarts: a process that lives for one
@@ -391,6 +441,13 @@ func TestRecallCheckGoesOnAcrossARestart(t *testing.T) {
 	s, stop = start()
 	if !within(armRuns, ran(s)) {
 		t.Fatal("restarted after its interval, the check does not run")
+	}
+	stop()
+
+	// That run found nothing to measure and wrote no row. It ran all the same.
+	s, stop = start()
+	if within(armStands, ran(s)) {
+		t.Fatal("a run that wrote no row is repeated at the next start")
 	}
 	stop()
 }

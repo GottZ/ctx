@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/recall"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -48,6 +49,24 @@ func TestArmTurnsOneOfSeveralInstancesRuns(t *testing.T) {
 		}
 		stop()
 		wg.Wait()
+	}
+}
+
+// TestArmTurnsAJournalFromTheFuture: a journal row of before the clock was set
+// back does not hide the turn another instance has taken.
+func TestArmTurnsAJournalFromTheFuture(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), armStands)
+	defer cancel()
+	if taken, err := store.TakeArmTurn(ctx, pool, "probe", 0); err != nil || !taken {
+		t.Fatal(taken, err)
+	}
+	a := armTurns{
+		s: dfScheduler(pool, &config.Config{}, nil), arm: "probe", began: time.Now().Add(-2 * time.Hour), interval: every(time.Hour),
+		journal: func(context.Context) (time.Duration, bool, error) { return -time.Hour, true, nil },
+	}
+	if a.next(ctx) {
+		t.Error("the arm runs beside the turn that was just taken")
 	}
 }
 
@@ -151,7 +170,10 @@ func TestRecallResume(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	s := dfScheduler(pool, &config.Config{}, nil)
 	ctx := context.Background()
-	if last, cursor := s.recallResume(ctx); !last.IsZero() || cursor != 0 {
+	resume := func() (time.Time, uint64) {
+		return s.recallResume(ctx, &armTurns{s: s, arm: "recall check", journal: func(ctx context.Context) (time.Duration, bool, error) { return recall.LastRun(ctx, pool) }})
+	}
+	if last, cursor := resume(); !last.IsZero() || cursor != 0 {
 		t.Errorf("without a run: %v, %d", last, cursor)
 	}
 	for i, tc := range []struct {
@@ -163,7 +185,7 @@ func TestRecallResume(t *testing.T) {
 			VALUES (now() - make_interval(mins => $1), gen_random_uuid(), $2, 1, 10, 1, 'loo', 0, 'off', true)`, 60-i, tc.stratum); err != nil {
 			t.Fatal(err)
 		}
-		last, cursor := s.recallResume(ctx)
+		last, cursor := resume()
 		if age := time.Since(last); cursor != tc.cursor || age < 59*time.Minute-time.Duration(i)*time.Minute || age > 62*time.Minute {
 			t.Errorf("after %s: %s ago, cursor %d; want cursor %d", tc.stratum, age, cursor, tc.cursor)
 		}

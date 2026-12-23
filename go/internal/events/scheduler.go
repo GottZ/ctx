@@ -1427,6 +1427,7 @@ func (s *Scheduler) runOverviewRebuild(ctx context.Context) {
 		// per-scope meta (088) consistent from the first build. Single-tenant:
 		// the list has one entry — exactly one run, today's behaviour. Together
 		// they are one turn of the arm.
+		s.yieldOverview(ctx)
 		turns.begin(ctx)
 		for _, bt := range s.overviewTenants(ctx) {
 			s.yieldThenRebuildOverview(ctx, bt)

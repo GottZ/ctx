@@ -21,8 +21,8 @@ var armPoll = time.Minute
 // before.
 //
 // The last run stands in context_arm_runs (migration 214). It is bookkeeping: an
-// arm whose row cannot be read or written runs by this process's own clock, as
-// it did before the row existed.
+// arm whose row cannot be read counts from the start of its process, and one
+// whose row cannot be written runs all the same.
 //
 //	for turns.next(ctx) {
 //		// one run
@@ -42,7 +42,7 @@ type armTurns struct {
 	// journal is another record of the arm's runs, nil if there is none: how
 	// long ago the last one was, false when it has none. The younger one counts.
 	journal func(context.Context) (time.Duration, bool, error)
-	// yield waits, before a due turn is taken, for what the run stands behind.
+	// yield waits, before a turn is taken, for what the run stands behind.
 	yield func(context.Context)
 	kick  <-chan struct{} // a run ahead of the interval; nil = never
 
@@ -83,22 +83,25 @@ func (a *armTurns) next(ctx context.Context) bool {
 			due = time.Since(from) >= min(a.firstDelay, iv)
 			most = a.firstDelay
 		}
+		kicked := false
 		if !due {
-			kicked, ok := waitHotInterval(ctx, from, a.interval, armPoll, most, a.kick)
-			if !ok {
+			var ok bool
+			if kicked, ok = waitHotInterval(ctx, from, a.interval, armPoll, most, a.kick); !ok {
 				return false
 			}
 			if !kicked {
 				continue
 			}
-			a.begin(ctx)
-			return ctx.Err() == nil
 		}
 		if a.yield != nil {
 			a.yield(ctx)
 			if ctx.Err() != nil {
 				return false
 			}
+		}
+		if kicked {
+			a.begin(ctx)
+			return ctx.Err() == nil
 		}
 		seen := last.Turns
 		if err != nil {
@@ -130,7 +133,7 @@ func (a *armTurns) last(ctx context.Context) (store.ArmRun, bool, error) {
 		if err != nil {
 			return r, false, err
 		}
-		if ok {
+		if ok && (age >= 0 || !ran) {
 			younger(age)
 		}
 	}

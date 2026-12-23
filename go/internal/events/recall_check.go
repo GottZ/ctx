@@ -50,14 +50,19 @@ const recallLatestScanLimit = 64
 // case in Run(): it owns its cadence. Two anchors tracked as explicit next-run
 // times so a hot interval/offpeak_hour change takes effect on the next
 // iteration (the config snapshot is re-read every loop). Both go on across a
-// restart where the last run left them, which its rows say (recallResume, issue
-// #838): the cheap run is due one interval after the last one, the expensive
-// stratum is the one that did not have the last turn. The expensive run itself
-// waits for the off-peak boundary.
+// restart where the last run left them (recallResume, issue #838): the cheap run
+// is due one interval after the last one, the expensive stratum is the one that
+// did not have the last turn. The expensive run itself waits for the off-peak
+// boundary. Each run takes a turn of the arm before it starts: its own rows come
+// after the measurement, so one that ends its process would be due at every start.
 func (s *Scheduler) runRecallCheck(ctx context.Context) {
 	defer guardPanic("recall check")
 
-	lastRun, expensiveCursor := s.recallResume(ctx)
+	turns := armTurns{
+		s: s, arm: "recall check", began: time.Now(),
+		journal: func(ctx context.Context) (time.Duration, bool, error) { return recall.LastRun(ctx, s.pool) },
+	}
+	lastRun, expensiveCursor := s.recallResume(ctx, &turns)
 	rc := s.cfg.Snapshot().RecallCheck //nolint:forbidigo // MT 06 background: recall_check is global-only (one shared HNSW index + one buffer pool, §3.2) — never tenant-scoped.
 	now := time.Now()
 	nextCheap := lastRun.Add(recallInterval(rc.Interval))
@@ -87,11 +92,15 @@ func (s *Scheduler) runRecallCheck(ctx context.Context) {
 			// The off-peak run measures the cheap strata AND one rotated
 			// expensive stratum (§6.2): it subsumes a due cheap run, so both
 			// clocks advance.
+			turns.begin(ctx)
 			s.recallCheckOnce(ctx, true, &expensiveCursor, s.interactiveDemand)
+			turns.done(ctx)
 			nextOffpeak = nextHourBoundary(now, rc.OffpeakHour)
 			nextCheap = now.Add(recallInterval(rc.Interval))
 		case cheapDue:
+			turns.begin(ctx)
 			s.recallCheckOnce(ctx, false, &expensiveCursor, s.interactiveDemand)
+			turns.done(ctx)
 			nextCheap = now.Add(recallInterval(rc.Interval))
 		default:
 			// Woke early (config shortened a horizon); loop recomputes the wait.
@@ -104,22 +113,21 @@ func (s *Scheduler) runRecallCheck(ctx context.Context) {
 // There are two of them at most, large before all (recall.ResolveStrata), so the
 // one measured last says whose turn it is. A position that began at large after
 // every start left all unmeasured where a restart lies between two off-peak
-// runs. When the rows cannot be read the arm counts from now.
-func (s *Scheduler) recallResume(ctx context.Context) (lastRun time.Time, cursor uint64) {
-	var age *float64
-	var expensive *string
-	if err := s.pool.QueryRow(ctx, `
-		SELECT (SELECT EXTRACT(EPOCH FROM clock_timestamp() - ran_at)::float8
-		          FROM context_recall_runs ORDER BY ran_at DESC LIMIT 1),
-		       (SELECT stratum FROM context_recall_runs
-		         WHERE stratum IN ('large', 'all') ORDER BY ran_at DESC LIMIT 1)`).Scan(&age, &expensive); err != nil {
+// runs. What cannot be read counts from now.
+func (s *Scheduler) recallResume(ctx context.Context, turns *armTurns) (lastRun time.Time, cursor uint64) {
+	last, ran, err := turns.last(ctx)
+	switch {
+	case err != nil:
 		slog.Warn("scheduler: the last recall check cannot be read, its interval counts from the start", "error", err)
-		return time.Now(), 0
+		lastRun = time.Now()
+	case ran:
+		lastRun = time.Now().Add(-last.Age)
 	}
-	if age != nil {
-		lastRun = time.Now().Add(-time.Duration(max(*age, 0) * float64(time.Second)))
+	stratum, err := recall.LastStratum(ctx, s.pool, "large", "all")
+	if err != nil {
+		slog.Warn("scheduler: the expensive stratum measured last cannot be read, the rotation begins anew", "error", err)
 	}
-	if expensive != nil && *expensive == "large" {
+	if stratum == "large" {
 		cursor = 1
 	}
 	return lastRun, cursor

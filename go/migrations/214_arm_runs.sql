@@ -6,14 +6,17 @@
 -- What. One row per background arm whose interval is long against the life of a
 -- process: when its last run ended, or began when it has not ended, and how many
 -- turns it has had. The overview rebuild, the topic labeling, the six-hour
--- janitor and the block-count reconcile read it (internal/events/arm_turns.go).
+-- janitor, the block-count reconcile and the recall check read it
+-- (internal/events/arm_turns.go).
 --
 -- Why. They counted their interval from the start of ctxd. An installation that
 -- is deployed more often than every six hours never reached the overview rebuild
 -- and the janitor: the root map of one stood for a day on 2026-12-22. Three of
--- the four leave nothing behind that says when they last ran. The overview has
--- its journal (graph_overview_run), which is read as well; it cannot hand a turn
--- to one of several instances that find it due in the same moment.
+-- the five leave nothing behind that says when they last ran. The overview has
+-- its journal (graph_overview_run) and the recall check its rows
+-- (context_recall_runs), which are read as well. The journal cannot hand a turn
+-- to one of several instances that find it due in the same moment, and the rows
+-- come after a measurement, so they do not show one its process did not survive.
 --
 -- turns decides who runs: an instance that finds the arm due writes its row only
 -- if turns is what it read (store.TakeArmTurn), so of several one gets the turn.
@@ -22,7 +25,7 @@
 -- row names a tenant or a scope: a tenant's delete has nothing to do here.
 --
 -- The table starts empty. An arm without a row has never run, as far as this
--- table knows, and is due: the first start after this file runs the four
+-- table knows, and is due unless its journal or its rows say otherwise
 -- (docs/operations.md, "Migration 214").
 --
 -- Cost and locks. CREATE TABLE of a new table: nothing that exists is read or
