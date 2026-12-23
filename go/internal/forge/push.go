@@ -170,19 +170,20 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 		return err
 	}, rec.advance(true))
 	if err = rec.settle(ctx, p.pool, res, err); err != nil {
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, id: c.ForgeID, err: err}, c.Block.ID, res)
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, id: c.ForgeID, err: err}, rec, c.ForgeStamp, res)
 	}
 	return cont, nil
 }
 
-// notTaken decides about r, an issue or a comment whose PATCH failed: nil where
+// notTaken decides about r, an issue or a comment whose PATCH failed; rec and
+// stamp are its mapping as the push listed it. nil where
 // that is about r alone, and the pass goes on with the next candidate (issue
 // #509). Before, one such entity ended the push of every run, and nothing behind
 // it in the listing was sent any more.
 //
 //   - The repository does not hold it any more (leftRepository): it was deleted,
 //     or its issue transferred. Its mapping goes behind the push gate
-//     (store.GateSyncMap), so no later run sends it again: gated counts it, the
+//     (store.GateMissingEntity), so no later run sends it again: gated counts it, the
 //     gated list shows it, and a pull that lists it once more opens the gate.
 //     One that is back as it was is not listed (its updated_at lies behind the
 //     cursor): a local resolution opens the gate then. Archiving the block ends
@@ -193,7 +194,7 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 //
 // Any other error is the run's: the forge is down or limits the rate, or the
 // token may not write (SyncManager.handleWireError tells the two apart).
-func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, blockID string, res *PushResult) error {
+func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, rec pushRecord, stamp *time.Time, res *PushResult) error {
 	var left *leftRepository
 	var status writeStatusError
 	switch {
@@ -203,14 +204,14 @@ func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refus
 		} else if run.ID != left.repository {
 			return errOtherRepository
 		}
-		if err := store.GateSyncMap(ctx, p.pool, blockID, "", nil); err != nil {
+		if err := store.GateMissingEntity(ctx, p.pool, rec.blockID, rec.listed, stamp); err != nil {
 			return err
 		}
 	case errors.As(r.err, &status) && (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity):
 	default:
 		return r.err
 	}
-	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "block", blockID, "error", r.err)
+	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "block", rec.blockID, "error", r.err)
 	if res.Failed++; res.Failed == 1 {
 		res.firstFailed = r.String()
 	}
@@ -489,7 +490,7 @@ func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, clie
 		return err
 	}, rec.advance(true))
 	if err = rec.settle(ctx, p.pool, res, err); err != nil {
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, id: c.ForgeID, err: err}, c.BlockID, res)
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, id: c.ForgeID, err: err}, rec, c.ForgeStamp, res)
 	}
 	return cont, nil
 }

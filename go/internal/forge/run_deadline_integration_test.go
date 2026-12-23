@@ -279,9 +279,10 @@ func rateLimitAfterTheDeadline(t *testing.T, deadline time.Duration) (reached bo
 	e.i474Token(t, m)
 	m.SetPush(NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject)
 	m.SetRunTimeout(deadline)
-	start := time.Now()
 	e.gh.refuse("issues/5", http.StatusTooManyRequests)
-	e.gh.seam(func() { reached = true; time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond))) }, nil)
+	// The run's time started before this request: a whole deadline from here
+	// ends after it.
+	e.gh.seam(func() { reached = true; time.Sleep(deadline + 100*time.Millisecond) }, nil)
 	st, err := e.i509RunOn(m)
 	if !reached {
 		return false

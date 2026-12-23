@@ -135,6 +135,28 @@ func TestPushGoesOnWithAnEntityThatCameBack(t *testing.T) {
 	}
 }
 
+// The entity comes back between the forge's answer and the gate, and another
+// instance's pull takes it in: the gate stays open, for no pull would open it.
+func TestPushGoesOnAndGatesNothingAPullTookInMeanwhile(t *testing.T) {
+	e, m := notTakenEnv(t, "pgm")
+	five := e.gh.issue(t, 5)
+	e.gh.remove(t, 5, "")
+	other := e.otherInstance(t)
+	e.gh.afterLook = func() {
+		e.gh.addIssue(five)
+		e.gh.edit(t, 5, func(*fakeIssue) {})
+		if r, err := e.applier(other).ApplyIssues(context.Background(), e.proj, e.fetch(t)); err != nil || r.Conflicts != 0 {
+			t.Errorf("the other instance's pull: %+v %v", r, err)
+		}
+	}
+	if st, err := e.i509RunOn(m); err == nil || st.PushFailed != 1 || e.gatedCount(t) != 0 {
+		t.Errorf("the run: %+v %v, %d gated, want the mapping left alone", st, err, e.gatedCount(t))
+	}
+	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 || e.gh.issue(t, 5).Body != "edited here" {
+		t.Errorf("the run after it: %+v %v, the forge holds %q", st, err, e.gh.issue(t, 5).Body)
+	}
+}
+
 // A refusal that is not about the entity ends the push as before, and nothing
 // goes behind the gate: the token may not write, the repository's issues are
 // switched off, or the forge failed. Only the last is one to back off from: the

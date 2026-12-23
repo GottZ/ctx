@@ -75,6 +75,7 @@ type fakeGitHub struct {
 	repository  string                // the answer to GET /repos/o/r; "" is a 404 (setRepository)
 	repoAsks    int                   // GET /repos/o/r so far
 	refusals    map[string]int        // the status a PATCH of issues/<n> or issues/comments/<id> is refused with (refuse)
+	afterLook   func()                // one-shot seam of the next GET of one entity, before its answer leaves
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
 
@@ -472,7 +473,12 @@ func (f *fakeGitHub) serveEntity(w http.ResponseWriter, r *http.Request, entity 
 		held = slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
 		movedTo = f.moved[n]
 	}
+	after := f.afterLook
+	f.afterLook = nil
 	f.mu.Unlock()
+	if after != nil {
+		after()
+	}
 	switch {
 	case held:
 		_, _ = fmt.Fprintf(w, `{"url":%q}`, fakeAPI+r.URL.Path)
