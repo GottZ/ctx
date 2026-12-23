@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,13 +138,15 @@ func TestMigration213LockWindow(t *testing.T) {
 			beside := func(what string, step func() error) {
 				t.Helper()
 				stop := make(chan struct{})
+				end := sync.OnceFunc(func() { close(stop) })
+				defer end() // a step that fails leaves no worker behind
 				var fails atomic.Int64
 				reads, writes := make(chan time.Duration, 1), make(chan time.Duration, 1)
 				go func() {
 					reads <- longestWait(ctx, pool, stop, `SELECT count(*) FROM context_project_sync_map WHERE project_id = '`+project+`' AND conflict AND $1::int >= 0`, &fails)
 				}()
 				go func() {
-					writes <- longestWait(ctx, pool, stop, `UPDATE context_blocks SET content = content || $1::int, updated_at = now() WHERE id = (SELECT id FROM context_blocks WHERE scope LIKE 'm213m%' ORDER BY id DESC LIMIT 1)`, &fails)
+					writes <- longestWait(ctx, pool, stop, `UPDATE context_blocks SET content = content || $1::int, updated_at = now() WHERE id = (SELECT id FROM context_blocks WHERE scope = 'm213m' ORDER BY id DESC LIMIT 1)`, &fails)
 				}()
 				time.Sleep(200 * time.Millisecond)
 				start := time.Now()
@@ -151,7 +154,7 @@ func TestMigration213LockWindow(t *testing.T) {
 					t.Fatalf("%s: %v", what, err)
 				}
 				took := time.Since(start)
-				close(stop)
+				end()
 				t.Logf("MEASURE mappings=%s, %s: took %s, a writer waited at most %s, a reader %s, %d statements failed",
 					rows, what, took.Round(time.Millisecond), (<-writes).Round(time.Millisecond), (<-reads).Round(time.Millisecond), fails.Load())
 			}
