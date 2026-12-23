@@ -376,10 +376,13 @@ func (m migrationRow) ended() bool {
 	return m.status == string(StatusDone) || m.status == string(StatusAborted) || m.status == string(StatusRolledBack)
 }
 
-// newestMigration reads the migration created last.
-func newestMigration(ctx context.Context, q Querier) (m migrationRow, err error) {
-	err = q.QueryRow(ctx, `SELECT id::text, status, migrated_count - referenced_count FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`).
-		Scan(&m.id, &m.status, &m.beside)
+// newestMigrationSQL reads the migration created last.
+const newestMigrationSQL = `SELECT id::text, status, migrated_count - referenced_count FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`
+
+// newestMigration reads the migration created last by sql: newestMigrationSQL,
+// with FOR SHARE behind it in the insert's transaction (newestUnchanged).
+func newestMigration(ctx context.Context, q Querier, sql string) (m migrationRow, err error) {
+	err = q.QueryRow(ctx, sql).Scan(&m.id, &m.status, &m.beside)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return m, fmt.Errorf("embedmigration: create: read the last migration: %w", err)
 	}
@@ -391,12 +394,15 @@ func newestMigration(ctx context.Context, q Querier) (m migrationRow, err error)
 // newest migration is still the one they read, in the status they read and
 // with no vector counted beside its reference since — otherwise it may have
 // left some (ErrMigrationSinceChecks). An active one is the unique index's to
-// refuse.
+// refuse. The row is read FOR SHARE: a plain read answers "active" beside an
+// abort that is written and not committed, and once that committed the unique
+// index let the insert through (issue #536). An abort in flight is waited for,
+// and a later one waits for the insert, which the index then refuses.
 func newestUnchanged(ctx context.Context, tx pgx.Tx, read migrationRow) error {
 	if err := refuseOlderArms(ctx, tx); err != nil {
 		return err
 	}
-	now, err := newestMigration(ctx, tx)
+	now, err := newestMigration(ctx, tx, newestMigrationSQL+` FOR SHARE`)
 	if err == nil && now != read && now.ended() {
 		return ErrMigrationSinceChecks
 	}
@@ -406,7 +412,7 @@ func newestUnchanged(ctx context.Context, tx pgx.Tx, read migrationRow) error {
 // leftoversAndReference are the steps 5 and 5a of Create, with the newest
 // migration they were judged by.
 func leftoversAndReference(ctx context.Context, q Querier, p CreateParams) (newest migrationRow, ref *Reference, err error) {
-	if newest, err = newestMigration(ctx, q); err != nil {
+	if newest, err = newestMigration(ctx, q, newestMigrationSQL); err != nil {
 		return newest, nil, err
 	}
 	left, err := validateNoLeftoverNextData(ctx, q, p, newest)
