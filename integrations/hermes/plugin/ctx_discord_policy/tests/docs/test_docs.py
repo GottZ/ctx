@@ -272,11 +272,13 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     texts = {
         "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.9": _readme_section("Upgrading from 4.2.9"),
         "README Upgrading from 4.2.8": _readme_section("Upgrading from 4.2.8"),
         "README Upgrading from 4.2.6": _readme_section("Upgrading from 4.2.6"),
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.10": changelog[changelog.index("## 4.2.10"):changelog.index("\n## ", changelog.index("## 4.2.10"))],
         "CHANGELOG 4.2.9": changelog[changelog.index("## 4.2.9"):changelog.index("\n## ", changelog.index("## 4.2.9"))],
         "CHANGELOG 4.2.8": changelog[changelog.index("## 4.2.8"):changelog.index("\n## ", changelog.index("## 4.2.8"))],
         "CHANGELOG 4.2.7": changelog[changelog.index("## 4.2.7"):changelog.index("\n## ", changelog.index("## 4.2.7"))],

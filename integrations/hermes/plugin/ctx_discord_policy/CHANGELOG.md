@@ -2,6 +2,35 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.10
+
+What the review of 4.2.9 left open (#738). None of it needs a member of a server: each point takes a damaged file, a full
+disk or someone who edits the files on the host. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway,
+then apply.
+
+### Security
+
+- **A profile nobody can say is for members holds its answers until they are filtered.** Hermes asks for that once, when it
+  loads a profile's plugins, and the plugin took "the policy cannot be read" for "no", and a `config.yaml` that is there and
+  cannot be read for one without its Discord row. A member profile whose Discord row was edited by hand, loaded while the
+  policy was damaged, was not held. The hold is also what makes Hermes withhold an answer whose filter fails or takes longer
+  than `plugins.hook_callback_timeout`; without it the text goes out as the model wrote it. A contract test runs a filter
+  past that limit. The price: an operators' profile loaded in such a moment answers in one piece until the gateway restarts.
+
+### Fixed
+
+- **A full disk no longer ends an apply with a bare error of the system.** The plugin's record of what it wrote
+  (`managed.json`) could not be saved, and nothing said which profiles were written before. The error names them now, on the
+  command line, in `/policy` and on the settings page, and so does `release`. `/policy` and the settings page called every
+  error of that record one of a file that cannot be read, with the advice to restore it from a backup and "nothing is
+  changed"; for one that cannot be saved neither holds.
+- With the default profile's `config.yaml` among the files written, the text no longer says that what the plugin writes there
+  only narrows, and a refused run whose removals were written says so also where the record could not be saved after them.
+- A damaged policy is one traceback in the log for each tool call, not two.
+- README: what the look allows of spaces in a `.env` is a sum over the file. One row of more than 2 048 is named, and so are
+  five of 1 000.
+
 ## 4.2.9
 
 What was left of #738, the list of points the checks of 4.2.5 to 4.2.8 did not settle. A member of a server reaches none of

@@ -995,7 +995,7 @@ COSTLY = {
                     "the YAML files of the home before it", "write it without such aliases and lines"),
     ENV_NAMES: (f"more than {HOME_ENV_NAMES} names or {HOME_ENV_LINES} lines, .env and .op.env together",
                 "take out what the profile does not need"),
-    ENV_SPACES: ("a row of spaces that Hermes' parser of the .env takes too long over", "take the spaces out"),
+    ENV_SPACES: ("long rows of spaces that Hermes' parser of the .env takes too long over", "take the spaces out"),
     ENV_TEXT: (f"${{...}} references that come to more than {HOME_TEXT} characters once Hermes fills them in from the .env",
                "write the values out where they are needed"),
 }
