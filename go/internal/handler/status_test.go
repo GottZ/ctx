@@ -471,7 +471,7 @@ func TestStatusGoldenKeys(t *testing.T) {
 	// design's struct literal — embed_backlog/channel_probe are PRESENT keys
 	// even though this fixture's values are null (no omitempty on either).
 	assertKeys(t, "db", top["db"], []string{
-		"migrations_applied", "migrations_max", "contract", "contract_drifts",
+		"migrations_applied", "migrations_max", "contract", "contract_drifts", "contract_notes",
 		"extensions", "server_gucs", "relations", "hnsw", "embed_backlog", "channel_probe",
 	})
 	var dbTop map[string]json.RawMessage

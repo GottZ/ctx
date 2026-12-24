@@ -41,7 +41,8 @@ const (
 	// this class entirely (counted separately, never silently).
 	ClassUnknownObject DriftClass = "unknown_object"
 	// ClassUnknownActiveObject: present live, not declared — active code in
-	// the write path (trigger, function, rule, policy). Always breaking.
+	// the write path (trigger, function, aggregate, rule, policy). Always
+	// breaking.
 	// The *_snapshot_* exception never applies here (design/03 §4.4).
 	ClassUnknownActiveObject DriftClass = "unknown_active_object"
 	// ClassDefinitionDrift: present in both, definitions differ (indexdef,
@@ -85,6 +86,12 @@ const (
 	// conversion also keeps the check from reading the schema, the report is
 	// unchecked beside it, which ends a boot in mode enforce as ever.
 	ClassTextEncoding DriftClass = "text_encoding"
+	// ClassUndeclaredExtension: an extension is installed that the Manifest
+	// does not declare. The class of a Note, never of a Drift: operators
+	// install extensions on purpose, pg_stat_statements for one. What it
+	// creates in public is another matter: Introspect leaves its tables and
+	// functions out, not its rules or the indexes on its tables.
+	ClassUndeclaredExtension DriftClass = "undeclared_extension"
 )
 
 // Drift is a single finding of the bidirectional diff.
@@ -93,6 +100,14 @@ type Drift struct {
 	Severity Severity   `json:"severity"`
 	Object   string     `json:"object"` // e.g. "index:idx_embedding_hnsw", "table:context_blocks.embed_status"
 	Detail   string     `json:"detail"` // e.g. "reloptions ef_construction: manifest=128 live=64"
+}
+
+// Note is a finding that is no drift: it is named in the Report and changes
+// neither its Status nor /health, and no boot ends for it.
+type Note struct {
+	Class  DriftClass `json:"class"`
+	Object string     `json:"object"` // e.g. "extension:pageinspect"
+	Detail string     `json:"detail"`
 }
 
 // Report status values (design/03 §4.1/§4.6). "off" is a W03-3
@@ -125,6 +140,9 @@ type Report struct {
 	ModeSource             string    `json:"mode_source"`
 	ExcludedSnapshotTables int       `json:"excluded_snapshot_tables"`
 	Drifts                 []Drift   `json:"drifts"`
+	// Notes are the findings that are no drift; Status can be ok with them.
+	// nil when there are none, and when the check could not run.
+	Notes []Note `json:"notes"`
 	// RollbackAnchor names the objects a confirmed re-embed migration keeps
 	// for its rollback until its cleanup (issue #693). They are expected: no
 	// entry of Drifts, and Status can be ok with them. nil when no confirmed
@@ -281,6 +299,10 @@ type LiveSnapshot struct {
 	// Policies are fully qualified "table.polname" identifiers of every
 	// pg_policy row on a public table. Always unknown_active_object.
 	Policies []string
+	// Aggregates are the "proname(identity_arguments)" of every aggregate of
+	// public that belongs to no extension. The contract expects none, as it
+	// expects no policy: always unknown_active_object.
+	Aggregates []string
 	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes,
 	// less the operatorParams: the text their DefHash is taken from, which the
 	// comparison of a rollback anchor needs (anchor.go).

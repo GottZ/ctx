@@ -118,8 +118,8 @@ class FakeCtxServer:
             raise self.fail_with
         if tool == "search":
             self.searches.append(call)
-            query = call["arguments"].get("query", "")
-            results = [{"id": bid, "title": title} for title, bid in self.heads.items() if title == query]
+            title = call["arguments"].get("title", "")
+            results = [{"id": bid, "title": title} for bid in (self.heads.get(title),) if bid]
             return {"ok": True, "result": json.dumps({"results": results})}
         if tool == "store":
             self.stores.append(call)

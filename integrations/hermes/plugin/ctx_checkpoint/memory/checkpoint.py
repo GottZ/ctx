@@ -50,7 +50,7 @@ from .client import (
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.21.3"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
+PLUGIN_VERSION = "0.21.4"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
 UPSTREAM_REF = "GottZ/ctx integrations/hermes/plugin/ctx_checkpoint 0.4.3 @ 38fdb74 (MPL-2.0)"
 
 CATEGORY_CHECKPOINT = "compaction-checkpoints"
@@ -2131,7 +2131,8 @@ class ChainWriter:
         ``_load_previous_manifest_id`` plus the P4 dedupe keys and, 0.10.0, the checkpoint id the
         head was published for, from the same read).
 
-        Searches the head by title and reads it. ``(None, [], "")`` = no head yet. A head without a
+        Searches the head by its exact title (``exact_title`` of both clients: by ctx's ``title`` where the server
+        has it, GottZ/ctx#343) and reads it. ``(None, [], "")`` = no head yet. A head without a
         valid ``latest_manifest_id`` (its metadata replaced outside the plugin: an update replaces
         the whole object) is no usable head either (#289; it raised before and blocked every later
         checkpoint of the root): it is logged, ``run.invalid_head`` names it, and the new head is
@@ -2145,10 +2146,10 @@ class ChainWriter:
         from a head of another scope is dropped again (:meth:`_own_fact_hashes`).
 
         Narrowed to heads by their tag (every head carries ``checkpoint-head``) and to the
-        ``checkpoint`` type. Parts and manifests share that type, and a ctx server before
-        GottZ/ctx#342 refuses the type over MCP (the client then searches without it), so without
-        the tag source parts that talk about checkpoints or headings could rank ahead of the head
-        and push it out of the result window, silently starting a new chain (0.6.1).
+        ``checkpoint`` type. A server that knows no ``title`` ranks the title as text; parts and manifests
+        share the type, and a ctx server before GottZ/ctx#342 refuses the type over MCP (the client then
+        searches without it), so without the tag source parts that talk about checkpoints or headings could
+        rank ahead of the head there and push it out of the result window, silently starting a new chain (0.6.1).
 
         With ``root_session_id`` (the lookup under the 0.6.0 title) a head whose metadata
         names another root counts as no head: under that title ``team/alice:1`` and
@@ -2165,6 +2166,7 @@ class ChainWriter:
             run,
             self.client.search,
             text=head_title,
+            exact_title=True,
             category=self.category,
             types=[CHECKPOINT_TYPE],
             **({"tags": ["checkpoint-head"]} if tagged else {}),

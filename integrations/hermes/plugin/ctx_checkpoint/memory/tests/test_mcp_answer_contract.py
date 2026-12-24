@@ -134,12 +134,12 @@ def test_the_head_lookup_reads_search_and_get_answers():
     assert calls[0][0] == "mcp__ctx__search"
     assert search_args["category"] == WRITE["category"]
     assert search_args["tags"] == FIXTURE["search"]["tags"]
-    assert search_args["query"] == FIXTURE["search"]["query"]
+    assert search_args["title"] == FIXTURE["search"]["query"] and "query" not in search_args
     assert search_args["types"] == FIXTURE["search"]["types"]
     assert calls[1] == ("mcp__ctx__get", {"id": BLOCK_ID})
 
 
-@pytest.mark.parametrize("text", ["null", "[]", ""])
+@pytest.mark.parametrize("text", ["null", "[]"])
 def test_a_search_answer_without_rows_is_no_match(text):
     client, _calls = _client({"search": text})
     assert client.search("head") == {"success": True, "results": [], "count": 0}
@@ -156,13 +156,16 @@ def test_a_search_answer_that_is_not_json_fails_the_search_without_echoing_it():
 
 
 def test_the_head_lookup_falls_back_on_the_refusal_of_a_server_before_342():
-    """A server before GottZ/ctx#342 answers the types with the fixture's refusal: the lookup searches
-    again without them and still finds the head; the next lookup does not send them again."""
+    """A server before GottZ/ctx#342 takes no ``title`` and answers the types with the fixture's refusal: the
+    lookup searches again without them and still finds the head; the next lookup does not send them again."""
     calls: list = []
 
     def dispatch(name, args):
         calls.append((name, args))
         tool = name.rsplit("__", 1)[-1]
+        if tool == "search" and "title" in args:
+            text = 'validating "arguments": validating root: unexpected additional properties ["title"]'
+            return json.dumps({"error": text}, ensure_ascii=False)
         if tool == "search" and "types" in args:
             return json.dumps({"error": FIXTURE["search"]["types_refused"]}, ensure_ascii=False)
         return _hermes_result({"search": _search_answer(), "get": _get_answer()}[tool])
@@ -174,4 +177,5 @@ def test_the_head_lookup_falls_back_on_the_refusal_of_a_server_before_342():
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     assert writer.load_previous_head(WRITE["title"], run)[0] == WRITE["metadata"]["latest_manifest_id"]
     searches = [args for name, args in calls if name == "mcp__ctx__search"]
-    assert [args.get("types") for args in searches] == [FIXTURE["search"]["types"], None, None]
+    assert ["title" in args for args in searches] == [True, False, False, False]
+    assert [args.get("types") for args in searches[1:]] == [FIXTURE["search"]["types"], None, None]

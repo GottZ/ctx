@@ -183,6 +183,25 @@ func TestSchemaContractBoot_Warn_LogsButBoots(t *testing.T) {
 	}
 }
 
+// TestSchemaContractBoot_LogsEachNoteOnce: the start names an extension ctx does
+// not declare in one INFO line, in every mode, and none of them ends for it.
+func TestSchemaContractBoot_LogsEachNoteOnce(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	if _, err := pool.Exec(context.Background(), `CREATE EXTENSION pageinspect VERSION '1.13'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{schemacontract.ModeWarn, schemacontract.ModeEnforce, schemacontract.ModeOff} {
+		out, exitCode := runContractBootHelper(t, dsn, mode)
+		if exitCode != 0 || !strings.Contains(out, "schemaContractBoot returned") {
+			t.Errorf("mode %s: exit code %d, want a start\noutput:\n%s", mode, exitCode, out)
+		}
+		const line = `INFO contract: note class=undeclared_extension object=extension:pageinspect detail="version 1.13 installed, not declared by ctx"`
+		if n := strings.Count(out, line); n != 1 || strings.Count(out, "contract: note") != 1 {
+			t.Errorf("mode %s: the note's line stands %d times, want once and no other note\noutput:\n%s", mode, n, out)
+		}
+	}
+}
+
 // TestSchemaContractBoot_RecheckTicker_FlipsWithoutRestart is design/03 §7
 // W03-3 Gate 3's re-check probe: boot on a clean (drift-free) database
 // stores an ok report; a drift is THEN induced at the running

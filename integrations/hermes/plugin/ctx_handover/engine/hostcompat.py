@@ -919,6 +919,25 @@ MCP_SERVER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 """Names ``grant_mcp_server`` accepts (an ``mcp_servers`` key; no wildcard, no path, no whitespace)."""
 
 
+def mcp_tool_arguments(server: str, tool: str) -> frozenset[str] | None:
+    """The arguments the tool ``tool`` of the ``mcp_servers`` entry ``server`` declares in the schema Hermes registered
+    it with (``tools.registry``), when that schema is closed (``additionalProperties: false``); None when it is open or
+    no tool has that name (Hermes shortens one over 64 characters, which is not followed here). ``ctx.call_mcp`` checks
+    no arguments: what the server refuses is an error answer, and after three of them in a row Hermes pauses the entry
+    for a minute. Hermes keeps the schema when the server is updated, until it registers the tools again."""
+    name = f"mcp__{re.sub(r'[^A-Za-z0-9_]', '_', server)}__{tool}"
+    try:
+        from tools.registry import registry
+
+        parameters = registry.get_entry(name).schema["parameters"]
+        lists_all = not any(key in parameters for key in ("anyOf", "oneOf", "allOf", "$ref", "patternProperties"))
+        if parameters.get("additionalProperties") is not False or not lists_all:
+            return None
+        return frozenset(parameters.get("properties", {}))
+    except Exception:
+        return None
+
+
 def _mcp_allowlist_of(config: object) -> list[str]:
     """``plugins.entries.ctx_handover.mcp_allowlist`` as the core reads it (``hermes_cli/plugins_context.py:365-373``:
     a list, anything else counts as empty)."""

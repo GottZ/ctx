@@ -75,6 +75,8 @@ type contractReportBody struct {
 	ModeSource             string             `json:"mode_source"`
 	ExcludedSnapshotTables int                `json:"excluded_snapshot_tables"`
 	Drifts                 []contractDriftRow `json:"drifts"`
+	// Notes: findings that are no drift; the exit code stays as Status says.
+	Notes []contractDriftRow `json:"notes"`
 	// RollbackAnchor: the objects a confirmed re-embed migration keeps until
 	// its cleanup, expected and no drift; nil without one (issue #693).
 	RollbackAnchor *struct {
@@ -144,7 +146,7 @@ func contractCmd(getClient func() (*Client, error)) *cobra.Command {
 
 // renderContract writes the tabular rendering design/03 §4.6 asks for:
 // status line (status/mode/mode_source), then the drift table
-// (Class/Severity/Object/Detail), then excluded_snapshot_tables. The rollback
+// (Class/Severity/Object/Detail), then the notes, a line each. The rollback
 // anchor of a confirmed re-embed migration comes last, with its objects (issue
 // #693): state.sh and test.sh show the first lines of a drift.
 func renderContract(cmd *cobra.Command, r contractReportBody) {
@@ -162,6 +164,10 @@ func renderContract(cmd *cobra.Command, r contractReportBody) {
 			_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", d.Class, d.Severity, d.Object, d.Detail)
 		}
 		_ = w.Flush()
+	}
+
+	for _, n := range r.Notes {
+		_, _ = fmt.Fprintf(out, "  note, no drift: %s  %s  %s\n", n.Class, n.Object, n.Detail)
 	}
 
 	if a := r.RollbackAnchor; a != nil {
