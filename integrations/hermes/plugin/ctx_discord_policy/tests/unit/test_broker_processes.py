@@ -830,17 +830,22 @@ def test_nothing_is_started_on_a_disk_that_is_nearly_full(make, disk):
     world.until("up", 20)
     assert world.ask("one")["text"] == "heard 1"
     world.until("asleep", 20)
+    reserve, end = world.folder / "reserve", time.monotonic() + 10
+    assert reserve.stat().st_blocks * 512 >= 118 << 20
     disk.has(117)
+    while reserve.exists() and time.monotonic() < end:  # nobody runs that could take it: the gateway has that now
+        time.sleep(0.05)
+    assert not reserve.exists() and world.status()["state"] == "asleep"
     said = world.ask("two")
     assert "not available" in said["text"] and said["seconds"] < 2
     status = world.status()
     assert status["state"] == "held" and "117 MiB left, and a start needs 118" in status["why"] and status["starts"] == 1
-    assert "Its folder has" in status["why"] and not (world.folder / "reserve").exists()       # the gateway has that now
+    assert "Its folder has" in status["why"] and not reserve.exists()
     disk.has(236)
     world.until("up", 20, starts=2)
-    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and (world.folder / "reserve").exists()
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and reserve.exists()
     world.broker.close(10)
-    assert not (world.folder / "reserve").exists()
+    assert not reserve.exists()
 
 
 def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
