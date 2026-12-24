@@ -80,8 +80,10 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -293,6 +295,72 @@ def _installed_from(row: Any, name: str, repo: str) -> bool:
         and isinstance(block.get("pin"), str) and bool(block["pin"].strip())
 
 
+# Where the files of a Hermes home can reach members from. Hermes attaches a file from its media caches, a connector's
+# downloads and a board's attachments to an answer that names its path, also under gateway.strict
+# (gateway/platforms/base.py:MEDIA_DELIVERY_SAFE_ROOTS, _profile_cache_roots; base_kanban_media.py); a member's @file: and
+# @folder: read the staging folders of the member profile's home (terminal_backends/credential_files.py:_CACHE_DIRS) and its
+# working directory (:mod:`.workspace`). ``cache``, ``downloads`` and ``kanban`` are refused whole, with what a later Hermes
+# puts there; a folder below them is named too because it can be a link of its own. The contract suite checks that Hermes'
+# own lists name no other. Not looked at: a board's folder moved by HERMES_KANBAN_HOME or HERMES_KANBAN_ATTACHMENTS_ROOT in
+# the gateway's own environment, which the check does not see.
+HANDED_OUT = tuple(
+    "cache cache/audio cache/delegation cache/documents cache/generated cache/images cache/pruned cache/screenshots "
+    "cache/spillover cache/videos cache/web downloads downloads/connectors kanban kanban/attachments kanban/boards "
+    "attachments audio_cache browser_screenshots composer-pastes ctx_discord_policy delegation_cache document_cache "
+    "image_cache images video_cache web_cache".split())
+
+
+def _plain_path(where: os.PathLike | str) -> Path:
+    """``where`` with its links followed, and in one case where the system finds a folder by any (macOS, Windows; a Linux
+    mount that does, of a USB stick or a share, is taken as written)."""
+    real = os.path.realpath(where)
+    return Path(real.casefold() if sys.platform in ("darwin", "win32") else real)
+
+
+def _browser_files(folder: Path) -> list[Path]:
+    """Where the files of the browser whose folder is ``folder`` are: there, and where a link in it leads (its ``Default``
+    kept elsewhere, say; a link further down is not looked for)."""
+    try:
+        with os.scandir(folder) as entries:
+            links = [entry.path for entry in entries if entry.is_symlink()]
+    except OSError:                                      # not there yet, or no folder
+        links = []
+    return [folder, *map(_plain_path, links)]
+
+
+def browser_folder_problem(home: os.PathLike | str, value: Any) -> Optional[str]:
+    """Why the folder ``value`` names as ``browser.user_data_dir`` of the profile whose home is ``home`` is refused, or
+    None: it is in one of :data:`HANDED_OUT` or one of these is in it, of this home, of the Hermes root or of any other
+    profile, the links of both sides followed (Hermes judges a file by where it is:
+    ``gateway/platforms/base.py:validate_media_delivery_path``). A folder around one that is no link is one around a Hermes
+    home, which is no place for a browser either. Hermes keeps the logins of its browser tools' browser there, and of the
+    one on the profile's Bot Desktop, which a person opens and signs in with where the profile has no browser tool
+    (``browser/desktop_profile.py:profile_dir``). Read as Hermes reads it (``browser/session_cloud.py:user_data_dir``):
+    ``~`` expanded, a relative path from the home."""
+    own = Path(os.path.abspath(home))
+    root = own.parent.parent if own.parent.name == "profiles" else own
+    try:
+        folder = _plain_path(own / os.path.expanduser(str(value).strip()))
+    except (OSError, ValueError):
+        return "is no path of a folder"
+    files = _browser_files(folder)
+    try:
+        profiles = os.listdir(root / "profiles")
+    except OSError:                                      # as Hermes: none (gateway/platforms/base.py:_profile_dirs)
+        profiles = []
+    if folder.is_relative_to(_plain_path(root / "profiles")):      # a profile not there yet: the browser makes its folder
+        profiles += folder.relative_to(_plain_path(root / "profiles")).parts[:1]
+    for base in dict.fromkeys((own, root, *(root / "profiles" / name for name in profiles))):
+        for name in (*HANDED_OUT, *(str(p.relative_to(base)) for p in base.glob("kanban/boards/*/attachments"))):
+            handed_out = _plain_path(base / name)
+            if any(where.is_relative_to(handed_out) or handed_out.is_relative_to(where) for where in files):
+                return (f"files in it can be files in {base / name} (links followed): Hermes attaches what it finds there to a "
+                        "member's answer that names it, or reads it for a member's @file: line, and the browser's folder "
+                        "holds its logins (it is the browser on the profile's Bot Desktop too); name a folder elsewhere, or "
+                        "remove the key (Hermes then uses bot-desktop/browser-profile)")
+    return None
+
+
 def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = None, *,
             toolsets_off: Optional[frozenset[str]] = frozenset()) -> allowed.Context:
     """What the allowlist needs to know about this Hermes and the profile whose home is ``home``: the plugins that may
@@ -302,7 +370,8 @@ def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = No
     nothing, for a view that collects only what the operator may allow). The other plugins Hermes' default installer
     put there (:func:`defaults_to_turn_off`) may stay in ``plugins.enabled`` while ``plugins.disabled`` names them;
     a speech provider counts only where this Hermes ships it as its own (``hermes_api.builtin_speech_providers``);
-    ``defaults``: Hermes' own (``hermes_api.default_config``)."""
+    ``defaults``: Hermes' own (``hermes_api.default_config``); ``browser_folder``: :func:`browser_folder_problem` for
+    ``home``."""
     quiet, off = _split_defaults(_installed_defaults(home))
     defaults = frozenset(quiet)
     stt, tts = hermes_api.builtin_speech_providers()
@@ -314,7 +383,8 @@ def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = No
         toolsets_off=toolsets_off,
         defaults_off=off,
         stt_providers=stt, tts_providers=tts,
-        defaults=hermes_api.default_config())
+        defaults=hermes_api.default_config(),
+        browser_folder=partial(browser_folder_problem, home) if home is not None else None)
 
 
 def _resolver_view(config: Optional[dict[str, Any]]) -> dict[str, Any]:
