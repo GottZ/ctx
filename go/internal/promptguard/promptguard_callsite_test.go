@@ -35,8 +35,8 @@
 package promptguard
 
 import (
-	"maps"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
