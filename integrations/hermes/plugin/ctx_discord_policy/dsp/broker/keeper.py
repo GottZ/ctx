@@ -36,6 +36,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import shutil
 import signal
 import stat
@@ -59,7 +60,7 @@ _NOT_SHOWN = FileNotFoundError, ProcessLookupError, PermissionError
 POSIX = os.name == "posix"
 LOOK = 0.5                                                          # seconds between two looks at the processes and
 WEIGH = 5.0                                                         # the free space, and at least at the whole folder
-OTHERS_FIRST = 4                                                    # looks: see Room
+OTHERS_FIRST = 8                                                    # looks: see Room
 BLOCK = 4096                                                        # the least a file with something in it takes
 
 
@@ -240,15 +241,22 @@ class Keeper:
     def watch_disk(self) -> None:
         """End it when the disk runs full: where it may be the reason (:class:`Room`), and in any case where less is left
         than has to be (``member_disk_free_mb``). Weighs nothing itself, as that can be made to take long. Nobody knows here who
-        filled it, another program or another member profile."""
-        looks = 0
-        while not self.gone.wait(LOOK):
+        filled it, another program or another member profile.
+
+        Not at regular times: somebody who waits for the end of a look would fill the disk between two of them and make
+        room again, over and over, and be seen by nobody but those who find it full. One that wrote most of it when the disk
+        was seen to be short, and once before, however long ago, is that one."""
+        looks = seen = 0
+        while not self.gone.wait(random.uniform(0, LOOK)):
             free = _free(self.orders["places"][0])
             size, files = self.disk.short(free)
             full = nearly_full(free, self.disk.least)
-            looks = looks + 1 if size or files or full else 0
+            if not (size or files or full):
+                looks = 0
+                continue
+            looks, seen = looks + 1, seen + 1
             # Not at the first look: if it is its folder that grew, that is said, and what is done about it is another.
-            if looks > OTHERS_FIRST or looks > 1 and self.disk.wrote_most(free):
+            if looks > OTHERS_FIRST or seen > 1 and self.disk.wrote_most(free):
                 if full:
                     return self._too_much(f"the disk is nearly full: {full}")
                 what = f"{size >> 20} MiB" if size else f"{files} files"
@@ -431,9 +439,11 @@ class Log:
 
     def begin(self) -> None:
         regain(os.path.realpath(os.path.dirname(self.path)))
+        fresh = self.path + ".new"                                  # first: where there is none to be had, nothing changes
+        fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
         if os.path.exists(self.path):
             os.replace(self.path, self.path + ".1")
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.replace(fresh, self.path)
         os.dup2(fd, 2)                                              # an error of this process belongs there as well
         os.close(fd)
         self.size = 0

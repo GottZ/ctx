@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from dsp.broker import confine, keeper, launch, second_hermes
+from dsp.broker import confine, keeper, launch, main, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
 from dsp.broker.turns import FULL, Turn, Turns
@@ -294,6 +294,48 @@ sys.stderr.write("its own")
     assert (tmp_path / "log").read_bytes() == b"c" * 96 + b"lastits own"
     assert (tmp_path / "log.1").read_bytes() == b"b" * 20
     assert (tmp_path / "log").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_log_that_cannot_be_begun_anew_stays_where_it_is(tmp_path, monkeypatch):
+    """No file can be opened any more, say. It was put aside for one that did not come, and grew on under that name."""
+    path = tmp_path / "log"
+    path.write_text("what was said")
+
+    def none_left(*args, **how):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(keeper.os, "open", none_left)
+    with pytest.raises(OSError):
+        keeper.Log(str(path), 100)
+    assert [p.name for p in tmp_path.iterdir()] == ["log"] and path.read_text() == "what was said"
+
+
+@pytest.mark.parametrize("begun", [False, True])
+def test_the_brokers_own_log_is_bounded_though_no_file_can_be_opened(tmp_path, begun):
+    """It is emptied where it is: that takes no other file. And what is written after that begins at its beginning."""
+    path = tmp_path / "log"
+
+    def writes():
+        os.dup2(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 2)
+        this = SimpleNamespace(settings=Settings(member_log_mb=1), log=path)
+        if begun:
+            os.write(2, bytes(600_000))
+            main.Broker._bound_log(this)
+            assert os.fstat(2).st_size == 0 and (tmp_path / "log.1").stat().st_size == 600_000
+
+        def none_left(*args):
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        main.Log = none_left
+        found = []
+        for _ in range(3):
+            os.write(2, bytes(600_000))
+            main.Broker._bound_log(this)
+            found.append(os.fstat(2).st_size)
+        os.write(2, bytes(100))
+        return [*found, os.fstat(2).st_size, path.stat().st_size]
+
+    assert _in_a_child(writes) == [0, 0, 0, 100, 100]
 
 
 def test_the_memory_it_gets(monkeypatch):
@@ -669,9 +711,10 @@ def _watched(monkeypatch, what, orders, **patches) -> tuple:
 
 
 @pytest.mark.parametrize("left,wrote,looks", [
-    ([200] * 9, 350, 2), ([200] * 9, 349, 5), ([200] * 4 + [800] * 4, 0, 0), ([300] * 9, 900, 0), ([200, 300] * 5, 900, 0),
-    ([117] * 9, 0, 5), ([117] * 9, 900, 2)],
-    ids=["it wrote that", "it did not", "another one had it", "there is room", "for a moment", "nearly full", "by it"])
+    ([200] * 15, 350, 2), ([200] * 15, 349, 9), ([200] * 8 + [800] * 4, 0, 0), ([300] * 9, 900, 0),
+    ([200, 300] * 15, 349, 0), ([200, 300, 300, 200] * 5, 900, 4), ([117] * 15, 0, 9), ([117] * 15, 900, 2)],
+    ids=["it wrote that", "it did not", "another one had it", "there is room", "others, for moments", "it, for moments",
+         "nearly full", "by it"])
 def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, looks):
     """At the second look where it wrote most of what went, and else when no other one's end has given the room back."""
     mib, seen = 1 << 20, iter(left)
@@ -695,7 +738,7 @@ def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, lo
 
 def test_one_that_has_no_part_in_it_and_no_more_than_it_may_is_ended_on_a_full_disk(monkeypatch):
     """The gateway needs what is left, whatever a folder may hold."""
-    left = iter([300] + [117] * 9)
+    left = iter([300] + [117] * 15)
 
     def free(place):
         if (now := next(left, None)) is None:
@@ -1095,6 +1138,38 @@ async def test_a_start_that_got_no_processor_says_nothing_about_its_folder(tmp_p
     with pytest.raises(second_hermes.StartFailed, match="not up after 50 s") as failed:
         await second._until_up(life)
     assert failed.value.of_the_folder is blamed
+
+
+@pytest.mark.parametrize("up", [False, True])
+async def test_what_was_missing_for_a_moment_of_a_start_counts_after_it(tmp_path, monkeypatch, up):
+    """The disk was full when it wrote, and has room again when somebody asks why it ended. Not once it was up."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    left, life = [300, 100, 300, 300, 300], Scripted()
+    monkeypatch.setattr(second_hermes, "_free", lambda _: ((left.pop(0) if len(left) > 1 else left[0]) * MIB, None, None))
+    monkeypatch.setattr(second_hermes, "processes_left", lambda: 99)
+    monkeypatch.setattr(second_hermes, "listens", lambda *_: True)
+    life.pid, life.port, life.started, life.exit, life.why = os.getpid(), 1, time.monotonic(), 1, "it ended by itself"
+    asked = []
+
+    async def ask(*args, **kwargs):
+        asked.append(1)
+        if len(asked) < 4:
+            raise second_hermes.NoAnswer("not yet")
+        if up:
+            return 200, {}
+        raise second_hermes.Ended("it ended by itself")
+
+    async def pause(seconds):
+        pass
+
+    life.ask, life.pause = ask, pause
+    life.watch, life.limits, life.killed = SimpleNamespace(replaced=False), {}, lambda: False
+    if up:
+        await second._until_up(life)
+    else:
+        with pytest.raises(second_hermes.StartFailed):
+            await second._until_up(life)
+    assert ("nearly full: it has 100 MiB left" in second._elsewhere()) is not up
 
 
 def test_the_fewest_processes_left_in_any_group_count(tmp_path):
@@ -1550,6 +1625,8 @@ def _confined_with(abi: int, folder: Path, port: int) -> dict:
     door.bind(f"socket-{abi}")
     door.listen()
     out, into = os.pipe()
+    shut, open_one = (socket.create_server(("127.0.0.1", 0)) for _ in range(2))
+    other = shut.getsockname()[1]
     if not (child := os.fork()):
         done = {}
 
@@ -1562,13 +1639,15 @@ def _confined_with(abi: int, folder: Path, port: int) -> dict:
 
         try:
             confine.landlock_abi = lambda: abi
-            assert confine.landlock([*confine.SYSTEM_READS, sys.prefix, sys.base_prefix], [], port) == abi
+            assert confine.landlock([*confine.SYSTEM_READS, sys.prefix, sys.base_prefix], [], port, (), [other]) == abi
             can("read", lambda: open(files["read"]).close())
             can("change", lambda: open(files["change"], "a").close())
             can("empty", lambda: os.truncate(files["empty"], 0))
             can("port", lambda: socket.socket().bind(("127.0.0.1", a_free_port())))
             can("end", lambda: os.kill(os.getppid(), 0))
             can("socket", lambda: socket.socket(socket.AF_UNIX).connect(f"socket-{abi}"))
+            can("connect", lambda: socket.create_connection(("127.0.0.1", other)))
+            can("connect elsewhere", lambda: socket.create_connection(open_one.getsockname()))
             can("its own port", lambda: socket.socket().bind(("127.0.0.1", port)))
             can("some port", lambda: socket.socket().bind(("127.0.0.1", 0)))
             os.write(into, json.dumps(done).encode())
@@ -1577,7 +1656,8 @@ def _confined_with(abi: int, folder: Path, port: int) -> dict:
     os.close(into)
     os.waitpid(child, 0)
     os.chdir(away)
-    door.close()
+    for one in (door, shut, open_one):
+        one.close()
     with os.fdopen(out) as said:
         return json.loads(said.read())
 
@@ -1590,8 +1670,8 @@ def test_what_it_says_is_left_open_is_that_and_nothing_else(tmp_path, abi):
         pytest.skip(f"this kernel has version {confine.landlock_abi()}")
     can = _confined_with(abi, tmp_path, a_free_port())
     says = " ".join(confine.missing(abi, True, True))
-    assert can.pop("its own port") is True and can.pop("some port") is True
-    assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says,
+    assert can.pop("its own port") is True and can.pop("some port") is True and can.pop("connect elsewhere") is True
+    assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says, "connect": "connections other" in says,
                    "end": "end processes" in says, "socket": "local sockets" in says}
     assert second_hermes.confined({"open": confine.missing(abi, True, True)}) == (abi >= 9)
 

@@ -21,6 +21,9 @@ import pytest
 pytest.importorskip("aiohttp")
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 
+from dsp.broker.confine import landlock_abi  # noqa: E402
+from dsp.broker.launch import Broker  # noqa: E402
+from dsp.broker.second_hermes import Member  # noqa: E402
 from dsp.broker.settings import Settings  # noqa: E402
 from fakes.broker_world import KEY, World, _children, below, gone, processes  # noqa: E402
 
@@ -367,6 +370,46 @@ def test_who_takes_its_port_costs_no_conversation(make, thief, when):
         (world.home / "start").unlink()
     assert _port_of(world.until("up", 20, starts=2 if when == "between two" else 3)["pid"]) != port
     assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and heard() == "in\n"
+
+
+REACHES = """
+import json, socket
+
+def reaches(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), 5).close()
+        return True
+    except PermissionError:
+        return False
+
+print(json.dumps([reaches(port) for port in PORTS]), flush=True)
+"""
+
+
+@pytest.mark.skipif(landlock_abi() < 4, reason="Landlock says nothing about ports before that, and the state says so")
+def test_no_second_hermes_reaches_the_broker_or_another_one(tmp_path):
+    """With enough connections to either, held where nobody counts them, one member profile kept all of them from being
+    answered. It reaches what else listens on the machine, as its model may."""
+    members = [Member(name=name, folder=tmp_path / name, key=f"{KEY}-{name}", path=FAKE, code=(str(TESTS),)) for name in "ab"]
+    broker = Broker(port=0, folder=tmp_path, settings=QUICK, members=members)
+    broker.start()
+    try:
+        end = time.monotonic() + 20
+        while {m["state"] for m in broker.status().get("members", {}).values()} != {"up"} and time.monotonic() < end:
+            time.sleep(0.05)
+        pids = {name: said["pid"] for name, said in broker.status()["members"].items()}
+        with socket.create_server(("127.0.0.1", 0)) as model:
+            ports = [broker.port, _port_of(pids["b"]), _port_of(pids["a"]), model.getsockname()[1]]
+            link = http.client.HTTPConnection("127.0.0.1", broker.port, timeout=25)
+            link.request("POST", "/v1/chat/completions", json.dumps({"messages": [
+                {"role": "user", "content": f"DO {REACHES.replace('PORTS', json.dumps(ports))}"}]}), {
+                    "Authorization": f"Bearer {members[0].key}", "Content-Type": "application/json",
+                    "X-Hermes-Session-Id": "s"})
+            assert b"heard 1" in link.getresponse().read()
+            link.close()
+        assert json.loads((tmp_path / "a" / "run" / "hermes" / "did").read_text()) == [False, False, True, True]
+    finally:
+        broker.close(10)
 
 
 def test_it_has_the_same_port_after_every_start(world):

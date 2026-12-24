@@ -509,8 +509,11 @@ class SecondHermes:
 
     def __init__(self, member: Member, settings: Settings, changed: Callable[[], None] = lambda: None,
                  on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1,
-                 top: Optional[Path] = None, reserve: Optional[Reserve] = None) -> None:
-        """``top``: the plugin's folder for all of them, where the member's lies in it."""
+                 top: Optional[Path] = None, reserve: Optional[Reserve] = None,
+                 shut: Callable[[], Iterable[int]] = tuple) -> None:
+        """``top``: the plugin's folder for all of them, where the member's lies in it. ``shut``: the ports of the broker and
+        of all of them, asked for before each start."""
+        self.shut, self._short = shut, ""               # _short: what was seen to be missing while it started
         self.reserve = reserve or Reserve(None, settings.disk_free())
         self.port = Port()
         self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
@@ -664,7 +667,7 @@ class SecondHermes:
             self._held.clear()
 
     async def _begin(self, room: Space) -> Life:
-        self.starts += 1
+        self.starts, self._short = self.starts + 1, ""
         try:
             port, member, settings = self.port.take(), self.member, self.settings
         except OSError as exc:
@@ -692,6 +695,7 @@ class SecondHermes:
                                                                  str(Path(sys.executable).resolve().parent),
                                                                  *member.code])],
                 "writes": [*confine.SYSTEM_WRITES, str(self.run)], "port": port, "keep_out": list(member.keep_out),
+                "shut": sorted({number for number in self.shut() if number not in (0, port)}),
                 "python": {"cwd": str(self.run / "home"), "path": list(member.code), "environ": {
                     "PYTHONPATH": os.pathsep.join(member.code), "PYTHONUNBUFFERED": "1",
                     "PYTHONPYCACHEPREFIX": str(self.run / "pycache")}},
@@ -748,6 +752,7 @@ class SecondHermes:
         stands = Watch(life.pid, self.settings.member_start_seconds)
         most = PATIENCE * self.settings.member_start_seconds
         while True:
+            self._short = self._short or self._scarce()
             asked_at = time.monotonic()
             try:
                 status, _ = await life.ask("GET", "/health", with_key=False)
@@ -755,6 +760,7 @@ class SecondHermes:
                     status, said = await life.ask("GET", "/health/detailed")    # can say so
                     life.watch.replaced = said.get("pid") != life.pid
                 if status == 200 and not life.watch.replaced:
+                    self._short = ""
                     return
             except (NoAnswer, ProcessLookupError):
                 pass
@@ -994,20 +1000,27 @@ class SecondHermes:
         """Where one after the other answered nobody, and a new folder was not tried: it may be the reason or not."""
         if self.trial or self.fruitless < self.settings.member_lives_before_new_folder:
             return ""
-        return (f". {self.fruitless} in a row answered nobody, and no reason for it was seen outside of its folder. If "
-                f"something in {self.run} is the reason, only the operator can mend that. {self._by_hand()}, with the "
-                "gateway stopped")
+        return (f". {self.fruitless} in a row answered nobody, and no reason for it was seen outside of its folder. There can "
+                "be one all the same, as a disk that is full for moments, or a Hermes that was updated only in part; then it "
+                f"goes on once that is gone. If something in {self.run} is the reason, only the operator can mend that. "
+                f"{self._by_hand()}, with the gateway stopped")
 
     def _elsewhere(self, life: Optional[Life] = None) -> str:
         """Why it says nothing about its folder that one failed just now, in words: something that every start needs and
-        that lies outside of the folder is missing. Empty where none of that is seen; there may be more."""
+        that lies outside of the folder is missing, or was while it started. Empty where none of that is seen; there may be
+        more."""
+        if short := self._short or self._scarce():
+            return short
+        # Not where it is on its way out, ended for something else: then it is its own that has the port.
+        if self.port.number and (life is None or life.exit is not None) and self.port.lost():
+            return "another process has its port"
+        return ""
+
+    def _scarce(self) -> str:
         if full := nearly_full(_free(str(self.folder)), self.settings.disk_free()):
             return f"the disk is nearly full: {full}"
         if (left := processes_left()) < PROCESSES:
             return f"no more than {left} processes can be started here"
-        # Not where it is on its way out, ended for something else: then it is its own that has the port.
-        if self.port.number and (life is None or life.exit is not None) and self.port.lost():
-            return "another process has its port"
         return ""
 
     def _size(self) -> str:

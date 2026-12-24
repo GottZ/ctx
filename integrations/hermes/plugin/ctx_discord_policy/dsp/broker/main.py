@@ -61,7 +61,7 @@ class Broker:
         self._written: dict[str, Any] = {}
         self.reserve = Reserve(log.parent, settings.disk_free())
         self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent,
-                                             self.reserve) for m in members}
+                                             self.reserve, self._ports) for m in members}
         self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
@@ -69,6 +69,10 @@ class Broker:
         async def settle(life: Any) -> None:
             await self.turns.settle(self.helpers[name], life)
         return settle
+
+    def _ports(self) -> list[int]:
+        """Where no second Hermes has anything to look for, but at its own. All are kept from the start on."""
+        return [self.port, *(second.port.number for second in self.helpers.values())]
 
     def open_to_us(self) -> None:
         """Before anything here is opened, and now and then: a second Hermes that could close these files to this user
@@ -110,12 +114,18 @@ class Broker:
 
     def _bound_log(self) -> None:
         """This process' own log is its standard error. A full one is put aside and a new one begun; nothing is copied, as
-        every member profile's answers wait here meanwhile."""
+        every member profile's answers wait here meanwhile. Where no file can be opened any more, which is when most is
+        written into it, the full one is emptied: else it would fill the disk."""
         try:
-            if os.fstat(2).st_size > self.settings.member_log_mb * (1 << 20) / 2:
+            if os.fstat(2).st_size <= self.settings.member_log_mb * (1 << 20) / 2:
+                return
+            try:
                 Log(str(self.log), 0)
+            except OSError as exc:
+                os.ftruncate(2, 0)
+                logger.warning("%s cannot be begun anew, and was emptied: %s", self.log, exc)
         except OSError:
-            logger.warning("%s cannot be begun anew", self.log, exc_info=True)
+            logger.warning("%s cannot be bounded", self.log, exc_info=True)
 
     def _write_status(self) -> None:
         """What ``status`` and ``/policy`` can show without asking this process. No key, no message. A profile that is

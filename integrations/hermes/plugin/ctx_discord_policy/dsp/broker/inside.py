@@ -46,7 +46,7 @@ def main() -> None:
     done["landlock"] = 0
     try:
         done["landlock"] = confine.landlock(orders["reads"], orders["writes"], orders["port"],
-                                            orders.get("for_sockets", ()))
+                                            orders.get("for_sockets", ()), orders["shut"])
     except OSError as exc:
         done["landlock_error"] = str(exc)
     done["filtered"] = confine.refuse_calls()

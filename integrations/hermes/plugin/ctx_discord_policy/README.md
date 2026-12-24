@@ -1183,7 +1183,7 @@ What there will be on your machine then:
   |---|---|
   | 5.13 | read, change or delete other files: not the Hermes root with your configuration and keys |
   | 6.2 | empty other files |
-  | 6.7 | open a port of its choice, such as another program's (together with the filter below) |
+  | 6.7 | open a port of its choice, such as another program's, and connect to the plugin's process or to the second Hermes of another member profile (together with the filter below) |
   | 6.12 | end processes of the gateway's user, the gateway among them |
   | 7.1 | use local sockets of other programs |
 
@@ -1198,9 +1198,9 @@ What there will be on your machine then:
 
   The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
   same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or
-  Windows. On no kernel are its connections limited: it has to reach its model, and so it also reaches programs that
+  Windows. On no kernel are its other connections limited: it has to reach its model, and so it also reaches programs that
   listen on this machine, and could use up the ports the system gives out for connections: one that a program only
-  waits on stays without an open file, and is not counted. Nor is it kept from the names of your files, from changing
+  waits on, or has mapped into its memory, stays without an open file, and is not counted. Nor is it kept from the names of your files, from changing
   their times, from locks (`flock`) on files it may read, which make another program wait that asks for the same lock,
   from other things the system gives to a user as a whole (memory for pipes, what `epoll` watches), or from the command
   lines of other processes. Do not pass a key to a program on its command line. Python code that makes a
@@ -1222,8 +1222,8 @@ What there will be on your machine then:
   have (`member_disk_free_mb`, `member_disk_free_files`). With less than that left, every second Hermes is ended and none
   is started. There are also ways to keep a file
   on the disk where nobody finds it. So when less space is left than a second Hermes may take, and more than that went
-  since it started, it is ended as well, whoever used it; the one that wrote most of it last goes first. Both can end
-  one that had no part in it. The answer it was working on is lost, and the member is asked to try again. The
+  since it started, it is ended as well, whoever used it; the one that wrote most of it last goes first, also where
+  the disk was full only for moments and that was seen twice. Both can end one that had no part in it. The answer it was working on is lost, and the member is asked to try again. The
   conversations are not: its folder stays, and it goes on in it.
 
   A program that writes as fast as the disk takes it can fill the last gigabyte before anybody has looked. For that the
@@ -1258,21 +1258,24 @@ What there will be on your machine then:
   With `member_new_folders` the plugin does the last of these by itself, for as many folders as you say (one that you
   remove counts no more): where the folder grew too large, and where three in a row answered nobody
   (`member_lives_before_new_folder`). In the second case the new folder is on trial: if it does no better, the old one comes
-  back. An end counts only where nobody else is seen to be the reason: not where a signal, the plugin's own limits,
-  the disk, the number of processes, the processor or its port had a part in it. A reason elsewhere that nobody sees can
-  still cost a profile its conversations then; the old ones are in `set-aside`. Each new folder can grow as large as the
-  limit says, so each takes more of the disk; where that has less than twice what a start needs, no new one is begun.
+  back. An end counts only where nothing outside of the folder is seen to be the reason: not where a signal, one of the
+  plugin's own limits, a full disk, the number of processes, the processor or its port is seen to have had a part in it.
+  What is not seen can still cost a profile its conversations then, and another member profile can be behind it: it can
+  fill a disk with little room for moments that fall between two looks. The old conversations are in `set-aside`. Each
+  new folder can grow as large as the limit says, so each takes more of the disk; where that has less than twice what a
+  start needs, no new one is begun.
 
   `set-aside` has to stay on the same disk; what was laid aside can be moved anywhere. To take a folder back, stop the
   gateway and swap `run`, `runs.json` and `run.limit.json` in the member profile's folder with those in
   `set-aside/<time>`, and remove `run.on-trial` there if it exists: that ends the trial of what you just swapped out.
   Remove `why.json` in `set-aside/<time>` too: it was about the folder you took back. One that had grown too large needs a
   larger `member_folder_mb` or `member_folder_files` first, else it is held or laid aside again.
-- **What one member profile can do to another.** Code that runs in its second Hermes can fill the disk, take the
-  processor, or open connections to another second Hermes until that has more than it may and is ended. This costs the
-  other profile answers, again and again, and holds it for as long as the disk is full, which can be until you make
-  room. It does not cost it a conversation: none begins again without you. With `member_new_folders` above 0 that holds
-  for all that is named here, and not for what nobody thought of.
+- **What one member profile can do to another.** Code that runs in its second Hermes can fill the disk or take the
+  processor. This costs the other profile answers, again and again, and holds it for as long as the disk is full, which
+  can be until you make room. On kernels before 6.7, or on a processor without the filter, it can also open connections
+  to another second Hermes, until that has more than it may and is ended, or to the plugin's process, until that can
+  take no more: then no member profile gets answers, until its own second Hermes ends. None of this costs another profile
+  a conversation: none begins again without you. With `member_new_folders` above 0 that is not certain (above).
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
