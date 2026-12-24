@@ -215,7 +215,7 @@ func UpdateBlobBlockRef(ctx context.Context, pool *pgxpool.Pool, id, contextBloc
 	bm := &BlobMeta{}
 	// In a bracket, so that a request that ends in its commit learns of it
 	// (pgxdb.WithAwaitedCommit).
-	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "begin", Commit: "commit"}, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
 			`UPDATE context_blobs
 			SET context_block_id = NULLIF($2, '')::uuid

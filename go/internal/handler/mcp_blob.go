@@ -234,15 +234,17 @@ func mcpBlobLinkHandler(cfg MCPConfig) mcp.ToolHandlerFor[blobLinkInput, any] {
 		}
 
 		reqID := RequestIDFromContext(ctx)
-		logID, rej := meterBlobWrite(ctx, cfg.Pool, cfg.Cfg, ar, reqID)
+		intent, rej := meterBlobWrite(ctx, cfg.Pool, cfg.Cfg, ar, reqID)
 		if rej != nil {
 			return errResultReject(rej), nil, nil
 		}
+		defer intent.settle(ctx, cfg.Pool, reqID)
 		if rej := blobBlockRefGate(ctx, cfg.Pool, ar, input.ContextBlockID, reqID); rej != nil {
 			return errResultReject(rej), nil, nil
 		}
 
 		blob, err := store.UpdateBlobBlockRef(ctx, cfg.Pool, input.ID, input.ContextBlockID, writableBlockScopes(ar))
+		intent.ended(err)
 		if err != nil {
 			noteToolStatement(ctx, err)
 			logRequestError(ctx, "mcp blob_link: update error", "error", err, "write_outcome", statementOutcome(err), "request_id", reqID)
@@ -260,7 +262,7 @@ func mcpBlobLinkHandler(cfg MCPConfig) mcp.ToolHandlerFor[blobLinkInput, any] {
 		go func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if logErr := store.AttributeAccessBlob(bgCtx, cfg.Pool, logID, blob.ID); logErr != nil {
+			if logErr := store.AttributeAccessBlob(bgCtx, cfg.Pool, intent.logID, blob.ID); logErr != nil {
 				slog.Error("mcp blob_link: write attribution error", "error", logErr, "request_id", reqID)
 			}
 		}()
@@ -286,10 +288,12 @@ func mcpStageBlobLink(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, i
 		ttl = cfg.Cfg.SnapshotForRequest(ctx).Writes.ConfirmTTL
 	}
 
-	if _, rej := meterBlobWrite(ctx, cfg.Pool, cfg.Cfg, ar, reqID); rej != nil {
+	intent, rej := meterBlobWrite(ctx, cfg.Pool, cfg.Cfg, ar, reqID)
+	if rej != nil {
 		return errResultReject(rej), nil, nil
 	}
-	// The logID is deliberately dropped, as on the blob_store stage arm: at
+	defer intent.settle(ctx, cfg.Pool, reqID)
+	// The intent stays unattributed, as on the blob_store stage arm: at
 	// stage time the write has not happened, so there is nothing to attribute
 	// the booked row to. Charging at INTENT is why executeConfirm books nothing.
 	if rej := blobBlockRefGate(ctx, cfg.Pool, ar, input.ContextBlockID, reqID); rej != nil {
@@ -326,6 +330,7 @@ func mcpStageBlobLink(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, i
 
 	noteToolBlob(ctx, blobID)
 	pw, err := store.StagePendingWrite(ctx, cfg.Pool, ar.ApiKeyID, scope, store.OpBlobLink, "mcp", canonical, hash, ttl)
+	intent.ended(err)
 	noteToolStaged(ctx, err)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return errResultReject(rej), nil, nil // the key was deleted while the request ran (issue #555)
@@ -410,18 +415,19 @@ func mcpStageBlobStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, 
 			len(in.Data), stageMax)), nil, nil
 	}
 
-	writeScope, _, rej := blobWriteGate(ctx, cfg.Pool, cfg.Cfg, ar, in, reqID)
+	writeScope, intent, rej := blobWriteGate(ctx, cfg.Pool, cfg.Cfg, ar, in, reqID)
 	if rej != nil {
 		return errResultReject(rej), nil, nil
 	}
+	defer intent.settle(ctx, cfg.Pool, reqID)
 	// The A1 gate at STAGE time, in the direct path's order (D1-M2: a staged
 	// card is a promise the confirm will succeed). executeConfirm runs it again
 	// on the un-consumed row, because a read right can shrink in between.
 	if rej := blobBlockRefGate(ctx, cfg.Pool, ar, in.ContextBlockID, reqID); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
-	// blobWriteGate booked the write INTENT (the logID above is deliberately
-	// dropped): at stage time no blob exists, and an unconfirmed stage may
+	// blobWriteGate booked the write INTENT, which stays unattributed: at
+	// stage time no blob exists, and an unconfirmed stage may
 	// never produce one, so there is nothing to attribute the row to. Charging
 	// at intent — not at confirm — is the same semantics the block stage path
 	// carries, and it is why executeConfirm books nothing: a confirmed write is
@@ -456,6 +462,7 @@ func mcpStageBlobStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, 
 	}
 
 	pw, err := store.StagePendingWrite(ctx, cfg.Pool, ar.ApiKeyID, writeScope, store.OpBlobStore, "mcp", canonical, hash, ttl)
+	intent.ended(err)
 	noteToolStaged(ctx, err)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return errResultReject(rej), nil, nil // the key was deleted while the request ran (issue #555)
