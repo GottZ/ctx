@@ -40,14 +40,48 @@ CtxCheckpointMemoryProvider = _MODULE.CtxCheckpointMemoryProvider
 CtxCheckpointError = _MODULE.CtxCheckpointError
 mcp_tool_name = sys.modules[f"{_SPEC.name}.memory.mcp_client"].mcp_tool_name
 
-_STORE_ANSWERS = json.loads(
+_ANSWERS = json.loads(
     (Path(__file__).resolve().parents[1] / "memory" / "tests" / "mcp_answers.json").read_text(encoding="utf-8")
-)["store"]
+)
+_STORE_ANSWERS = _ANSWERS["store"]
 ENTRY_TOOL_TIMEOUT_S = 30.0  # the entry's own tool timeout (Hermes' default is 300 s)
 TOOLS = ("search", "get", "store", "query")
+# The arguments the tools declared in ctx releases, read from their tags; the last one is the newest.
+RELEASES = json.loads(
+    (Path(__file__).resolve().parents[1] / "memory" / "tests" / "mcp_arguments.json").read_text(encoding="utf-8")
+)["releases"]
+NEWEST = list(RELEASES)[-1]
+BEFORE_FIELDS = "v5.70.0"
+_ARGUMENT_TYPES = {
+    "limit": {"type": "integer"},
+    "metadata": {"type": "object"},
+    "synthesize": {"type": "boolean"},
+    "include_content": {"type": "boolean"},
+    **{n: {"type": "array", "items": {"type": "string"}} for n in ("tags", "types", "types_exclude", "fields")},
+}
 
 
 SCOPE = "private"
+
+
+def _hermes_refuses_undeclared() -> bool:
+    """Whether the running Hermes checks a closed schema itself (since v0.23.2)."""
+    return importlib.util.find_spec("tools.arg_validation") is not None
+
+
+def _hermes_tool_schema(release: str, tool: str) -> dict:
+    """A ctx tool as Hermes registers it, through Hermes' own conversion: ctx closes its schemas
+    (``additionalProperties: false``), and since v0.23.2 Hermes refuses an argument they do not declare itself,
+    before the call reaches ctx (``tools/arg_validation.py``). A fixture with an open schema does not show that."""
+    try:
+        from tools.mcp.schema import _convert_mcp_schema
+    except ImportError:
+        from tools.mcp_tool_schema import _convert_mcp_schema
+    declared = {name: dict(_ARGUMENT_TYPES.get(name, {"type": "string"})) for name in RELEASES[release][tool]}
+    schema = {"type": "object", "properties": declared, "additionalProperties": False}
+    return _convert_mcp_schema(
+        "ctx", types.SimpleNamespace(name=tool, description=f"ctx {tool}", inputSchema=schema, input_schema=schema)
+    )
 
 
 class TinyCtx:
@@ -56,12 +90,17 @@ class TinyCtx:
 
     def __init__(self) -> None:
         self.blocks: dict[tuple[str, str], dict] = {}
-        self.takes_fields = True  # False: a ctx before 5.71.0, whose get has no ``fields``
+        self.release = NEWEST
+        self.leaves_out_checkpoints = False  # search.leave_out_never_ranked: of a text search without types
         self.counter = 0
         self.calls: list[tuple[str, dict]] = []
 
     def answer(self, tool: str, args: dict) -> tuple[bool, str]:
         self.calls.append((tool, dict(args)))
+        unknown = [name for name in args if name not in RELEASES[self.release][tool]]
+        if unknown:  # the go-sdk's schema validation
+            names = " ".join(f'"{name}"' for name in unknown)
+            return True, f'validating "arguments": validating root: unexpected additional properties [{names}]'
         if tool == "store":
             key = (args["category"], args["title"])
             stored = self.blocks.get(key)
@@ -74,16 +113,20 @@ class TinyCtx:
             stored.update(incoming, title=args["title"], category=args["category"])
             return False, _STORE_ANSWERS["stored"].format(title=args["title"], id=stored["id"], category=key[0])
         if tool == "search":
+            if self.release in ("v5.35.0", "v5.52.0") and "checkpoint" in (args.get("types") or []):
+                return True, _ANSWERS["search"]["types_refused"]
+            if self.leaves_out_checkpoints and args.get("query") and not args.get("types"):
+                return False, "null"
             tags = set(args.get("tags") or [])
             rows = [
                 {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint", "scope": SCOPE}
                 for b in self.blocks.values()
-                if args["query"] in b["title"] and tags <= set(b.get("tags") or [])
+                if args.get("title", b["title"]) == b["title"]
+                and args.get("query", "") in b["title"]
+                and tags <= set(b.get("tags") or [])
             ]
             return False, json.dumps(rows[: int(args.get("limit") or 10)])
         if tool == "get":
-            if "fields" in args and not self.takes_fields:  # the go-sdk's schema validation
-                return True, 'validating "arguments": validating root: unexpected additional properties ["fields"]'
             for b in self.blocks.values():
                 if b["id"] == args["id"]:
                     keys = ("id", "title", "category", "content", "metadata", "scope")
@@ -94,6 +137,8 @@ class TinyCtx:
                         text = text.replace(char, f"\\u{ord(char):04x}")
                     return False, text
             return True, "block not found"
+        if tool == "query" and args.get("synthesize") is False:
+            return False, json.dumps({"confidence": "", "sources": []})
         return True, f"unknown tool {tool}"
 
     def heads(self) -> list[dict]:
@@ -167,7 +212,9 @@ def _hermes_mcp_runtime() -> types.SimpleNamespace:
 @pytest.fixture
 def hermes_mcp(monkeypatch):
     """Hermes' MCP loop with one connected server entry ``ctx`` (the stand-in session), fresh breaker
-    state, and the entry's tools in Hermes' tool registry with the handlers Hermes registers."""
+    state, and the entry's tools in Hermes' tool registry with the handlers and the closed schemas Hermes
+    registers. ``serve(release)``: the entry is a ctx of that release from then on. ``ctx.release`` alone is a ctx
+    updated under a running Hermes, which keeps the schemas."""
     runtime = _hermes_mcp_runtime()
     for owner, name in runtime.breaker:
         monkeypatch.setattr(owner, name, {})
@@ -179,18 +226,23 @@ def hermes_mcp(monkeypatch):
     monkeypatch.setitem(runtime.servers, "ctx", server)
     from tools.registry import registry
 
-    names = []
-    for tool in TOOLS:  # as Hermes registers an entry's tools
-        name = mcp_tool_name("ctx", tool)
-        handler = runtime.make_handler("ctx", tool, ENTRY_TOOL_TIMEOUT_S, native_images=True)
-        schema = {"name": name, "description": f"ctx {tool}", "parameters": {"type": "object", "properties": {}}}
-        registry.register(name=name, toolset="mcp-ctx", schema=schema, handler=handler)
-        names.append(name)
+    names = [mcp_tool_name("ctx", tool) for tool in TOOLS]
+
+    def serve(release: str) -> None:
+        ctx.release = release
+        for name, tool in zip(names, TOOLS, strict=True):  # as Hermes registers an entry's tools
+            handler = runtime.make_handler("ctx", tool, ENTRY_TOOL_TIMEOUT_S, native_images=True)
+            schema = _hermes_tool_schema(release, tool)
+            assert schema["name"] == name
+            registry.deregister(name)
+            registry.register(name=name, toolset="mcp-ctx", schema=schema, handler=handler)
+
+    serve(NEWEST)
     # The first call of a process loads what Hermes' client needs (Hermes 1.0: 1.6 to 2.3 s on a busy host,
     # measured), more than the checkpoint's calls have here: spend that before the test.
     registry.dispatch(mcp_tool_name("ctx", "search"), {"query": "warm-up"})
     ctx.calls.clear()
-    yield types.SimpleNamespace(server=server, session=session, ctx=ctx, runtime=runtime)
+    yield types.SimpleNamespace(server=server, session=session, ctx=ctx, runtime=runtime, serve=serve)
     for name in names:
         registry.deregister(name)
     if not loop_was_running:
@@ -549,14 +601,103 @@ def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_disp
     assert dispatched and set(dispatched) == {"store"}
 
 
-@pytest.mark.parametrize("takes_fields", [True, False], ids=["ctx", "a ctx before 5.71.0"])
+@pytest.mark.parametrize("release", list(RELEASES))
 @pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
-def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolated_hermes_home, granted, takes_fields):
+@pytest.mark.parametrize("readable", [True, False], ids=["schema read", "refusal read"])
+def test_every_ctx_release_continues_the_chain(
+    hermes_mcp, _isolated_hermes_home, monkeypatch, granted, release, readable
+):
+    """The checkpoints of a root on every kind of ctx, through Hermes' own argument check (the dispatch) and through
+    ``call_mcp``, which has none: one head, each manifest names the one before it, also from the next process, and a
+    recall gets an answer. An older ctx takes no ``title`` (5.103.85), no ``fields`` (5.71.0), no ``synthesize``
+    (5.36.0) and no ``types`` (5.8.0); before 0.21.4 the plugin knew only ctx's own refusal, so without the grant the
+    second checkpoint failed on ctx before 5.71.0 and the first one before 5.8.0. The plugin leaves out a ``title`` the
+    registered schema does not declare; where it cannot read that (``refusal read``), it reads the refusal."""
+    if not readable:
+        monkeypatch.setattr(_MODULE, "_declared_arguments", lambda name: None)
+    hermes_mcp.serve(release)
+    _write_config(_isolated_hermes_home, granted=granted)
+    provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+    receipts, messages = [], []
+    for turn in ("first", "second", "third"):
+        messages = [*messages, *_turns(turn)]
+        if turn == "third":  # another process: nothing of the chain in memory
+            provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+        provider.on_pre_compress(messages, require_checkpoint=True)
+        receipts.append(provider._last_chain_receipt)
+    assert [r.parent_manifest_id for r in receipts] == [None, receipts[0].manifest_id, receipts[1].manifest_id]
+    assert len(hermes_mcp.ctx.heads()) == 1 and len({r.head_id for r in receipts}) == 1
+    if "types_exclude" in RELEASES[release]["search"]:
+        recalled = provider._client.query("plans", synthesize=False, types_exclude=["checkpoint"])
+        assert recalled["success"] is True and recalled["sources"] is not None
+    if release == NEWEST:
+        searches = [args for tool, args in hermes_mcp.ctx.calls if tool == "search"]
+        assert searches and all("title" in args and "query" not in args for args in searches)
+
+
+@pytest.mark.parametrize("release", list(RELEASES))
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_an_older_ctx_costs_no_strike_of_hermes_breaker(hermes_mcp, _isolated_hermes_home, granted, release):
+    """Hermes pauses an entry for a minute after three error answers in a row, whoever got them. The agent got two;
+    the first checkpoint still passes: a ``title`` the registered schema does not declare is not sent. The ``types``
+    ctx refuses before 5.53.0 are one error answer, as before this version: there the agent got one."""
+    from tools.registry import registry
+
+    hermes_mcp.serve(release)
+    _write_config(_isolated_hermes_home, granted=granted)
+    provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+    for _ in range(1 if release in ("v5.7.0", "v5.35.0", "v5.52.0") else 2):
+        answer = registry.dispatch(mcp_tool_name("ctx", "get"), {"id": "019f7000-0000-7000-8000-00000000dead"})
+        assert "block not found" in answer
+    provider.on_pre_compress(_turns("first"), require_checkpoint=True)
+    assert len(hermes_mcp.ctx.heads()) == 1
+    takes_title = "title" in RELEASES[release]["search"]
+    assert all(("title" in args) == takes_title for tool, args in hermes_mcp.ctx.calls if tool == "search")
+
+
+@pytest.mark.parametrize("release", list(RELEASES)[:-1])
+def test_a_schema_hermes_kept_from_before_an_update_costs_no_chain(hermes_mcp, _isolated_hermes_home, release):
+    """ctx is updated under a running Hermes, which keeps the schemas of its first connection. Through ``call_mcp`` the
+    calls reach ctx: the head is found, also by a server that leaves checkpoints out of a text search without types,
+    and ``fields`` is asked for, so a part over 64 KB costs no checkpoint on a Hermes before 1.1.0 either."""
+    hermes_mcp.serve(release)
+    hermes_mcp.ctx.release, hermes_mcp.ctx.leaves_out_checkpoints = NEWEST, True
+    _write_config(_isolated_hermes_home, granted=True)
+    page = "".join(f'<li class="row"><a href="/p/{i}">Item {i}</a></li>\n' for i in range(3000))
+    messages, receipts = [{"role": "user", "content": page}, {"role": "assistant", "content": "ok"}], []
+    for turn in ("first", "second", "third"):
+        provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)  # nothing of the chain in memory
+        messages = [*messages, *_turns(turn)]
+        provider.on_pre_compress(messages, require_checkpoint=True)
+        receipts.append(provider._last_chain_receipt)
+    assert [r.parent_manifest_id for r in receipts] == [None, receipts[0].manifest_id, receipts[1].manifest_id]
+
+
+def test_only_a_closed_schema_says_what_a_tool_does_not_take(hermes_mcp):
+    """An open schema, or one whose root sends the reader elsewhere, promises nothing: the call goes out."""
+    from tools.registry import registry
+
+    name = mcp_tool_name("ctx", "search")
+    parameters = registry.get_entry(name).schema["parameters"]
+    assert _MODULE._declared_arguments(name) == set(RELEASES[NEWEST]["search"])
+    assert _MODULE._declared_arguments(mcp_tool_name("ctx", "no_such_tool")) is None
+    for change in ({"additionalProperties": True}, {"additionalProperties": None}, {"anyOf": [{}]}):
+        kept = dict(parameters)
+        parameters.update(change)
+        assert _MODULE._declared_arguments(name) is None, change
+        parameters.clear()
+        parameters.update(kept)
+
+
+@pytest.mark.parametrize("release", [NEWEST, BEFORE_FIELDS], ids=["ctx", "a ctx before 5.71.0"])
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolated_hermes_home, granted, release):
     """From the second checkpoint of a root on the first part is asked for its scope. Pasted HTML is escaped
     by Go and once more by Hermes' envelope: the whole block is longer than what call_mcp hands over before Hermes
     1.1.0, its scope is not. An older ctx answers whole blocks only: the checkpoint fails where Hermes cuts the
     part, and passes where the part arrives whole (README)."""
-    hermes_mcp.ctx.takes_fields = takes_fields
+    hermes_mcp.serve(release)
+    takes_fields = release == NEWEST
     _write_config(_isolated_hermes_home, granted=granted)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
     page = "".join(f'<li class="row"><a href="/p/{i}">Item {i}</a></li>\n' for i in range(3000))
@@ -577,7 +718,8 @@ def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolate
     third = provider._last_chain_receipt
     assert (second.parent_manifest_id, third.parent_manifest_id) == (first.manifest_id, second.manifest_id)
     asked = [args for tool, args in hermes_mcp.ctx.calls if tool == "get" and "fields" in args]
-    assert len(asked) == (2 if takes_fields else 1), "an older ctx refuses the argument once per connection"
+    refused = 0 if _hermes_refuses_undeclared() and not granted else 1  # by Hermes the call does not reach ctx
+    assert len(asked) == (2 if takes_fields else refused), "an older ctx refuses the argument once per connection"
 
 
 def test_the_largest_head_and_manifest_reads_pass_call_mcp_whole():

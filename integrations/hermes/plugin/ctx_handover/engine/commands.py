@@ -2776,6 +2776,7 @@ class EngineBackend:
         stored = 0
         result: dict[str, Any] = {"server": server}
         category = str(settings.get("ctx_category") or "handover")
+        heads = ctxrecords.head_category(config, hostcompat.state_db_path().parent)
         if not ctxrecords.allowed(config, server):
             result["error"] = (
                 f"recording in {server} is not allowed yet; run /handover setup to allow it (or set ctx_persist: off)"
@@ -2784,11 +2785,11 @@ class EngineBackend:
             # the profile's one background flusher (``Runtime.flush_in_background``, thread ``ctxh-outbox``, one at a
             # time, M29); each row is claimed in the ledger before it is sent, so no other flush sends it again
             self._started().flush_in_background(
-                lambda led: ctxrecords.flush(led, call_mcp, server, category, time.time())
+                lambda led: ctxrecords.flush(led, call_mcp, server, category, time.time(), checkpoint_category=heads)
             )
             result["flushing"] = True
         elif callable(call_mcp):
-            stored = ctxrecords.flush(ledger, call_mcp, server, category, time.time())
+            stored = ctxrecords.flush(ledger, call_mcp, server, category, time.time(), checkpoint_category=heads)
         return {**result, "stored": stored, "pending": ctxrecords.pending(ledger)}
 
     def grant_ctx(self, server: str) -> None:
