@@ -93,6 +93,8 @@ def test_a_reading_that_runs_out_of_memory_fails_whoever_caught_the_error(ask, h
     body = {"swallowed": "try:\n    x = bytearray(3 << 30)\nexcept MemoryError:\n    pass",
             "raised": "x = bytearray(3 << 30)",
             "little by little": "x = []\nwhile True:\n    x.append(bytearray(1 << 20))"}[how]
+    if how != "little by little" and sys.version_info < (3, 12):
+        body = "x = [bytearray(1 << 20) for _ in range(400)]\n" + body      # no watch there: near the limit counts
     before = rss()
     answer = ask(body, megabytes=512)
     assert not answer.check.ok and "it needed more than 512 MiB of memory" in answer.unfinished, answer.unfinished

@@ -124,7 +124,9 @@ class _OutOfMemory:
         os._exit(0)
 
     def look(self) -> None:
-        """Python 3.11 has no such watch: a check that came near its limit counts as one that ran into it."""
+        """Python 3.11 has no such watch: a check that came near its limit counts as one that ran into it. What that leaves is
+        one allocation of more than a quarter of the limit, refused and passed over; the look at a home lets Hermes read
+        nothing that asks for one (``hermes_api.home_unreadable``)."""
         most = None if self.watching else _most_used()
         if most is not None and most >= self.megabytes * 3 // 4:
             self.end()

@@ -64,11 +64,15 @@ def _examine(order: dict[str, Any], stage: Callable[[str], None]) -> dict[str, A
     return answer
 
 
+# A MemoryError is let through everywhere here: the process ends with it (:mod:`.worker`), and its caller names the limit.
+
 def _guarded(name: str, ask: Callable[[], ProfileCheck]) -> ProfileCheck:
     """A check that ends in an error counts as failed for that profile: whoever asks about several goes on with the
     others, and an apply can still take members out."""
     try:
         return ask()
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001 -- fail closed for the profile
         return failed_check(name, exc)
 
@@ -94,6 +98,8 @@ def prepared(name: str, root: Optional[Path], record: dict[str, Any], *, unlocke
     home = hermes_api.profile_home(name, root)
     try:
         blocked = restricted.home_blocked(home)
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001
         blocked = [f"its home cannot be looked at ({type(exc).__name__}: {hermes_api.shown(exc)})"]
     if blocked:
@@ -105,11 +111,15 @@ def prepared(name: str, root: Optional[Path], record: dict[str, Any], *, unlocke
             raise ValueError("it changed while the plugin read it; run the action again")
     except (hermes_api.ConfigNotWritable, ValueError, OSError) as exc:     # docpath.Conflict is a ValueError
         return beyond(ProfileCheck(name, (f"config.yaml cannot be prepared: {hermes_api.shown(exc)}",)))
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001 -- a failure of Hermes' reader or resolver is named
         return beyond(ProfileCheck(name, (f"config.yaml cannot be prepared ({type(exc).__name__}: "
                                           f"{hermes_api.shown(exc)})",)))
     try:
         state = workspace.inspect(home)[0]
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return beyond(ProfileCheck(name, (f"its working directory cannot be looked at ({type(exc).__name__}: "
                                           f"{hermes_api.shown(exc)})",)))
@@ -139,6 +149,8 @@ def _settle(name: str, root: Path, record: dict[str, Any], wanted: dict[str, Any
             problems = verify(hermes_api.read_config_raw(home), ready.wish)
             if problems:
                 raise ValueError(f"config.yaml does not read back as written: {'; '.join(problems)}")
+    except MemoryError:
+        raise
     except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
         out["why"] = f"{type(exc).__name__}: {hermes_api.shown(exc)}" if not isinstance(
             exc, (hermes_api.ConfigNotWritable, ValueError, OSError)) else hermes_api.shown(exc)
