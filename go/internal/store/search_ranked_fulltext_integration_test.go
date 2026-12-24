@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -46,19 +45,24 @@ func rankedWord(share int) string { return fmt.Sprintf("anteil%d", share) }
 // rest in small scopes of 50 blocks each ("klein0", "klein1", ...). The vectors
 // come from a pool of 800 texts and not from the write trigger, and the two
 // indexes are built over the filled table, so a store of a million blocks takes
-// minutes.
-func rankedStore(n int) func(ctx context.Context, pool *pgxpool.Pool) error {
+// minutes. words bounds the vocabulary of the texts; 0 leaves it as large as
+// they are varied.
+func rankedStore(n, words int) func(ctx context.Context, pool *pgxpool.Pool) error {
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
 		conn, err := pool.Acquire(ctx)
 		if err != nil {
 			return err
 		}
 		defer conn.Release()
+		word := `substr(md5((art * 1000000 + i * 977 + j)::text), 1, 5)`
+		if words > 0 {
+			word = fmt.Sprintf(`(i * 977 + j * 31) %% %d`, words)
+		}
 		shares := strings.Trim(strings.ReplaceAll(fmt.Sprint(rankedShares), " ", ","), "[]")
 		for _, sql := range []string{
 			`CREATE EXTENSION IF NOT EXISTS pageinspect`,
 			`CREATE TEMP TABLE texte AS SELECT art, i, to_tsvector('german', t) AS de, to_tsvector('english', t) AS en FROM (
-				SELECT art, i, (SELECT string_agg('w' || substr(md5((art * 1000000 + i * 977 + j)::text), 1, 5), ' ') FROM generate_series(1, 250 * (art + 1)) j)
+				SELECT art, i, (SELECT string_agg('w' || ` + word + `, ' ') FROM generate_series(1, 250 * (art + 1)) j)
 					|| (SELECT COALESCE(string_agg(repeat(' anteil' || p, 1 + (i % 7 = 0)::int), ''), '') FROM unnest(ARRAY[` + shares + `]) p WHERE i % 100 < p) AS t
 				  FROM generate_series(0, 799) i, generate_series(0, 1) art) x`,
 			`CREATE UNIQUE INDEX ON texte (art, i)`,
@@ -114,6 +118,7 @@ func rankedFill(t *testing.T, pool *pgxpool.Pool, pages int) (de, en int) {
 // rankedCost is what one search read, and how.
 type rankedCost struct {
 	buffers, entries, rechecked, lossy int64
+	walked                             []string // full-text indexes read without a word
 	ms, planMs                         float64
 	plan                               string
 }
@@ -224,6 +229,9 @@ func rankedParse(t *testing.T, raw []byte) rankedCost {
 	walk = func(n map[string]any) {
 		if n["Node Type"] == "Bitmap Index Scan" {
 			c.entries += num(n, "Actual Rows")
+			if name, _ := n["Index Name"].(string); n["Index Cond"] == nil && (name == ftDe || name == ftEn) {
+				c.walked = append(c.walked, name)
+			}
 		}
 		c.rechecked += num(n, "Rows Removed by Index Recheck")
 		c.lossy += num(n, "Lossy Heap Blocks")
@@ -239,6 +247,12 @@ func rankedParse(t *testing.T, raw []byte) rankedCost {
 func rankedSearch(set *blocktype.Set, word string, scopes ...string) store.SearchBlocksParams {
 	return store.SearchBlocksParams{Query: word, ReadScopes: scopes, Limit: store.SearchDefaultLimit, Compact: true,
 		TypesExclude: store.SearchTypesExclude(set, true, word, nil, nil)}
+}
+
+// rankedTypes is rankedSearch for a caller that names the ranked type instead of
+// leaving the others out.
+func rankedTypes(word string, scopes ...string) store.SearchBlocksParams {
+	return store.SearchBlocksParams{Query: word, ReadScopes: scopes, Limit: store.SearchDefaultLimit, Compact: true, Types: []string{"knowledge"}}
 }
 
 func rankedRegistry(t *testing.T, pool *pgxpool.Pool) *blocktype.Set {
@@ -257,14 +271,16 @@ func rankedRegistry(t *testing.T, pool *pgxpool.Pool) *blocktype.Set {
 // yardstick is the statement's generic plan beside empty lists: it knows no
 // frequency and goes over the two full-text indexes for every word.
 //
-// A word in every ranked block is the one the planner takes for more rows than
-// the store has (it adds up the rows of both indexes). It may read the table
-// then: each ranked block tested once and ranked once, twice the yardstick.
+// The planner counts a block that both indexes hold twice, so it leaves them for
+// a word in more than half of the blocks it would test otherwise: a word in
+// every block, or, for a search that names its type, one in half of the blocks
+// of the type. Each ranked block is then tested once and those with the word
+// ranked, at most two and a half times the yardstick.
 func TestSearchRankedFullTextFrequentWord(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000))
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000, 0))
 	set := rankedRegistry(t, pool)
 	words := map[string]int{rankedWord(5) + " " + rankedWord(50): 5}
 	for _, s := range rankedShares {
@@ -273,7 +289,7 @@ func TestSearchRankedFullTextFrequentWord(t *testing.T) {
 	yard := map[string]int64{}
 	for word := range words {
 		c := rankedExplain(t, pool, map[string]string{"random_page_cost": "1.1"}, true, rankedSearch(set, word, "private"))
-		if c.way() != "context_ts_de+context_ts_en" {
+		if c.way() != "context_blocks_pkey+context_ts_de+context_ts_en" {
 			t.Fatalf("%s: the yardstick goes over %s", word, c.way())
 		}
 		yard[word] = c.buffers
@@ -282,21 +298,67 @@ func TestSearchRankedFullTextFrequentWord(t *testing.T) {
 		de, en := rankedFill(t, pool, pages)
 		for word, share := range words {
 			for _, plan := range rrPlans {
-				got := rankedExplain(t, pool, map[string]string{"random_page_cost": plan.rpc}, plan.generic, rankedSearch(set, word, "private"))
-				bound := yard[word] + yard[word]/10 + int64(de+en) + 32
-				if share == 100 {
-					bound = 2*yard[word] + int64(de+en)
-				}
-				name := fmt.Sprintf("%s beside %d+%d pages, %s", word, de, en, rrPlanName(plan.rpc, plan.generic))
-				t.Logf("%s: %d buffers over %s (%.1f ms), yardstick %d", name, got.buffers, got.way(), got.ms, yard[word])
-				if got.buffers > bound {
-					t.Errorf("%s: %d buffers over %s, more than %d: it reads the vectors of blocks without the word", name, got.buffers, got.way(), bound)
-				}
-				if strings.Contains(got.plan, `"Gather`) {
-					t.Errorf("%s: parallel workers for %.1f ms", name, got.ms)
+				for form, p := range map[string]store.SearchBlocksParams{"types left out": rankedSearch(set, word, "private"), "type named": rankedTypes(word, "private")} {
+					got := rankedExplain(t, pool, map[string]string{"random_page_cost": plan.rpc}, plan.generic, p)
+					bound := yard[word] + yard[word]/10 + int64(de+en) + 32
+					if share == 100 || share >= 50 && len(p.Types) > 0 {
+						bound = yard[word]*5/2 + int64(de+en)
+					}
+					name := fmt.Sprintf("%s beside %d+%d pages, %s, %s", word, de, en, form, rrPlanName(plan.rpc, plan.generic))
+					t.Logf("%s: %d buffers over %s (%.1f ms), yardstick %d", name, got.buffers, got.way(), got.ms, yard[word])
+					if got.buffers > bound {
+						t.Errorf("%s: %d buffers over %s, more than %d: it reads the vectors of blocks without the word", name, got.buffers, got.way(), bound)
+					}
+					if strings.Contains(got.plan, `"Gather`) {
+						t.Errorf("%s: parallel workers for %.1f ms", name, got.ms)
+					}
 				}
 			}
 		}
+	}
+}
+
+// TestSearchRankedFullTextSmallVocabulary: the planner takes a full-text index
+// by a word alone, never to walk it from end to end for the ranked blocks. In a
+// store of 600 different words that walk is short, and it looked cheaper than
+// the word's own entries for a word in most of the blocks.
+func TestSearchRankedFullTextSmallVocabulary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-600-words", rankedStore(8000, 600))
+	set := rankedRegistry(t, pool)
+	for _, share := range []int{50, 80, 100} {
+		for _, plan := range rrPlans {
+			for _, p := range []store.SearchBlocksParams{rankedSearch(set, rankedWord(share), "private"), rankedTypes(rankedWord(share), "private")} {
+				got := rankedExplain(t, pool, map[string]string{"random_page_cost": plan.rpc}, plan.generic, p)
+				name := fmt.Sprintf("%s, types %v, %s", p.Query, p.Types, rrPlanName(plan.rpc, plan.generic))
+				t.Logf("%s: %d buffers over %s (%.1f ms)", name, got.buffers, got.way(), got.ms)
+				if len(got.walked) > 0 {
+					t.Errorf("%s: walks %v from end to end, %d buffers", name, got.walked, got.buffers)
+				}
+			}
+		}
+	}
+}
+
+// TestSearchRankedFullTextNotCompiled: the higher costs do not have the
+// statement compiled, which takes longer than most searches run.
+func TestSearchRankedFullTextNotCompiled(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000, 0))
+	var able bool
+	if err := pool.QueryRow(context.Background(), `SELECT pg_jit_available()`).Scan(&able); err != nil {
+		t.Fatal(err)
+	}
+	if !able {
+		t.Skip("this server cannot compile a statement")
+	}
+	got := rankedExplain(t, pool, map[string]string{"jit": "on", "jit_above_cost": "0"}, false, rankedSearch(rankedRegistry(t, pool), rankedWord(50), "private"))
+	if strings.Contains(got.plan, `"JIT"`) {
+		t.Errorf("the search is compiled:\n%s", got.plan)
 	}
 }
 
@@ -308,7 +370,7 @@ func TestSearchRankedFullTextSmallScope(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000))
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000, 0))
 	set := rankedRegistry(t, pool)
 	var held int64
 	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM context_blocks WHERE scope = 'klein0'`).Scan(&held); err != nil {
@@ -330,7 +392,7 @@ func TestSearchRankedFullTextBitmapMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000))
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000, 0))
 	set := rankedRegistry(t, pool)
 	if pages := unrankedHeapPages(t, pool); pages < 1200 {
 		t.Fatalf("fixture: %d heap pages fit into the smallest work_mem", pages)
@@ -363,14 +425,25 @@ func rankedMixed(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
+	_, err = pool.Exec(ctx, `INSERT INTO graph_cluster_topic (topic_id, scope, label, label_source, label_built_at, label_stale)
+			VALUES ('`+rankedTopic+`', 'private', 'segel', 'fallback', now(), false);
+		INSERT INTO graph_cluster_node (cluster_id, scope, size, repr_block_id, repr_title, repr_quality, category_counts, topic_id)
+			VALUES ('019e6000-0000-7000-9000-00000000c001', 'private', 300, '019e6000-0000-7000-9000-00000000c001', 'segel', 1, '{}', '`+rankedTopic+`');
+		INSERT INTO graph_cluster_member (block_id, cluster_id, scope)
+			SELECT id, '019e6000-0000-7000-9000-00000000c001', 'private' FROM context_blocks WHERE scope = 'private' ORDER BY id LIMIT 300`)
+	if err != nil {
+		return err
+	}
 	_, err = pool.Exec(ctx, `VACUUM ANALYZE context_blocks`)
 	return err
 }
 
+const rankedTopic = "019e6000-0000-7000-9000-000000000001"
+
 // TestSearchRankedFullTextSameAnswer: the search answers, row for row, column
-// for column and in the same order, what its statement answers on a connection
-// with the server's own settings, which is what it was before. 600 random
-// searches over every filter.
+// for column and in the same order, what the statement before it answers on a
+// connection with the server's own settings. 600 random searches over every
+// filter.
 func TestSearchRankedFullTextSameAnswer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -425,13 +498,20 @@ func TestSearchRankedFullTextSameAnswer(t *testing.T) {
 		if !store.SearchRanksOverIndexesForTest(p) {
 			t.Fatalf("%+v is not a search over the ranked types", p)
 		}
+		if now(15) {
+			topic := rankedTopic
+			p.Cluster = &topic
+		}
 		sql, args := store.SearchBlocksSQLForTest(p)
+		if sql = store.RankedStatementBeforeForTest(sql, false); sql == "" {
+			t.Fatalf("%+v: no statement to compare with", p)
+		}
 		want, err := store.RunSearchBlocksForTest(ctx, pool, set, sql, args, p.Compact)
 		if err != nil {
 			t.Fatalf("%+v: %v", p, err)
 		}
 		got, more, err := store.SearchBlocksPage(ctx, pool, set, p.Query, p.ReadScopes, p.Category, "", p.Tags, p.TagsAll, p.Limit, p.Compact, nil,
-			p.GrantedBlockIDs, p.Types, p.TypesExclude, nil, p.Sensitivity)
+			p.GrantedBlockIDs, p.Types, p.TypesExclude, p.Cluster, p.Sensitivity)
 		if err != nil || more {
 			t.Fatalf("%+v: more %t, %v", p, more, err)
 		}
@@ -451,9 +531,45 @@ func TestSearchRankedFullTextSameAnswer(t *testing.T) {
 	}
 }
 
+// rankedInterrupt traces the statements and calls do once: when the statement
+// that contains at starts, or when it has ended.
+type rankedInterrupt struct {
+	reviewTracer
+	at  string
+	end bool
+	do  func()
+}
+
+type rankedInterruptKey struct{}
+
+func (r *rankedInterrupt) TraceQueryStart(ctx context.Context, c *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if r.do != nil && strings.Contains(d.SQL, r.at) {
+		if r.end {
+			ctx = context.WithValue(ctx, rankedInterruptKey{}, true)
+		} else {
+			r.fire()
+		}
+	}
+	return r.reviewTracer.TraceQueryStart(ctx, c, d)
+}
+
+func (r *rankedInterrupt) TraceQueryEnd(ctx context.Context, c *pgx.Conn, d pgx.TraceQueryEndData) {
+	if r.do != nil && ctx.Value(rankedInterruptKey{}) != nil {
+		r.fire()
+	}
+	r.reviewTracer.TraceQueryEnd(ctx, c, d)
+}
+
+func (r *rankedInterrupt) fire() {
+	do := r.do
+	r.do = nil
+	do()
+}
+
 // TestSearchRankedFullTextSettingsEnd: the settings end with the search, also
-// with one that is given up in the middle, and a search that is not over the
-// ranked types runs without them.
+// with one that is given up or panics on the way, on the same connection where
+// it lives on, and a search that is not over the ranked types runs without
+// them.
 func TestSearchRankedFullTextSettingsEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -463,21 +579,20 @@ func TestSearchRankedFullTextSettingsEnd(t *testing.T) {
 	set := rankedRegistry(t, db)
 	cfg := db.Config()
 	cfg.MaxConns = 1
-	tracer := &reviewTracer{}
+	tracer := &rankedInterrupt{}
 	cfg.ConnConfig.Tracer = tracer
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	changed := func() (out []string) {
+	state := func() (pid int, changed []string) {
 		t.Helper()
-		if err := pool.QueryRow(ctx, `SELECT COALESCE(array_agg(name || ' = ' || setting ORDER BY name), '{}') FROM pg_settings WHERE source = 'session'`).Scan(&out); err != nil {
+		if err := pool.QueryRow(ctx, `SELECT pg_backend_pid(), COALESCE((SELECT array_agg(name || ' = ' || setting ORDER BY name) FROM pg_settings WHERE source = 'session'), '{}')`).Scan(&pid, &changed); err != nil {
 			t.Fatal(err)
 		}
-		return out
+		return pid, changed
 	}
-	before := changed()
 	search := func(ctx context.Context, p store.SearchBlocksParams) error {
 		_, _, err := store.SearchBlocksPage(ctx, pool, set, p.Query, p.ReadScopes, "", "", nil, nil, 10, true, nil, nil, p.Types, p.TypesExclude, nil, nil)
 		return err
@@ -485,16 +600,50 @@ func TestSearchRankedFullTextSettingsEnd(t *testing.T) {
 	if err := search(ctx, rankedSearch(set, "segel1", "private")); err != nil {
 		t.Fatal(err)
 	}
-	if after := changed(); !reflect.DeepEqual(after, before) {
-		t.Errorf("settings after a search: %v, before it: %v", after, before)
+	_, want := state()
+	if len(want) > 0 {
+		t.Errorf("settings after a search: %v", want)
 	}
-	for i := 0; i < 20; i++ {
-		short, cancel := context.WithTimeout(ctx, time.Duration(i)*100*time.Microsecond)
-		_ = search(short, rankedSearch(set, "segel1 segel2", "private"))
-		cancel()
-		if after := changed(); !reflect.DeepEqual(after, before) {
-			t.Fatalf("settings after a search given up after %d00 µs: %v, before it: %v", i, after, before)
+	for _, c := range []struct {
+		at          string
+		end, panics bool
+		sameConn    bool // the search is given up between two statements
+	}{
+		{at: "cpu_tuple_cost"},
+		{at: "cpu_tuple_cost", end: true, sameConn: true},
+		{at: "plainto_tsquery"},
+		{at: "plainto_tsquery", end: true},
+		{at: "cpu_tuple_cost", end: true, panics: true, sameConn: true},
+		{at: "plainto_tsquery", panics: true},
+	} {
+		name := fmt.Sprintf("given up at %q, ended %t, panic %t", c.at, c.end, c.panics)
+		before, _ := state()
+		short, cancel := context.WithCancel(ctx)
+		tracer.at, tracer.end, tracer.do = c.at, c.end, func() {
+			if c.panics {
+				panic(name)
+			}
+			cancel()
 		}
+		func() {
+			defer func() { _ = recover() }()
+			_ = search(short, rankedSearch(set, "segel1", "private"))
+		}()
+		cancel()
+		if tracer.do != nil {
+			t.Fatalf("%s: the search never came by", name)
+		}
+		after, changed := state()
+		if len(changed) > 0 {
+			t.Errorf("%s: %v outlives the search", name, changed)
+		}
+		if c.sameConn && after != before {
+			t.Errorf("%s: another connection, so nothing is shown", name)
+		}
+	}
+	tracer.take()
+	if err := search(ctx, rankedSearch(set, "segel1 segel2", "private")); err != nil {
+		t.Fatal(err)
 	}
 	planned := 0
 	for _, st := range tracer.take() {
@@ -525,8 +674,8 @@ func TestSearchRankedFullTextSettingsEnd(t *testing.T) {
 }
 
 // TestSearchRankedFullTextMeasure prints the table of docs/operations.md for
-// the store sizes of CTX_RANKED_MEASURE: what the statement read under the
-// server's settings, and what the search reads.
+// the store sizes of CTX_RANKED_MEASURE: what the statement before read under
+// the server's settings, and what the search reads.
 func TestSearchRankedFullTextMeasure(t *testing.T) {
 	sizes := os.Getenv("CTX_RANKED_MEASURE")
 	if testing.Short() || sizes == "" {
@@ -537,7 +686,7 @@ func TestSearchRankedFullTextMeasure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pool := testdb.SetupSeededTestDB(t, "h1-ranked-"+size, rankedStore(n))
+		pool := testdb.SetupSeededTestDB(t, "h1-ranked-"+size, rankedStore(n, 0))
 		set := rankedRegistry(t, pool)
 		for _, pages := range []int{0, 64, 124, 440} {
 			de, en := rankedFill(t, pool, pages)
@@ -551,7 +700,7 @@ func TestSearchRankedFullTextMeasure(t *testing.T) {
 						p := rankedSearch(set, rankedWord(share), scope)
 						now := rankedExplain(t, pool, settings, plan.generic, p)
 						sql, args := store.SearchBlocksSQLForTest(p)
-						was := rankedExplainBare(t, pool, settings, plan.generic, sql, args)
+						was := rankedExplainBare(t, pool, settings, plan.generic, store.RankedStatementBeforeForTest(sql, false), args)
 						t.Logf("MEASURE blocks=%s lists=%d+%d scope=%s share=%d %s: before %d buffers %.1f ms %s, now %d buffers %.1f ms %s (planned in %.1f ms)", size, de, en, scope, share,
 							rrPlanName(plan.rpc, plan.generic), was.buffers, was.ms, was.way(), now.buffers, now.ms, now.way(), now.planMs)
 					}
