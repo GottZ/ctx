@@ -51,8 +51,8 @@ type MCPConfig struct {
 //
 // The SDK handler is wrapped in the /mcp keepalive (mcp_keepalive.go), which
 // only the query tool arms: every other request passes through unchanged. The
-// outer wrapper hands the request context to the query tool, which ends its
-// delegation with it (mcp_cancel.go).
+// outer wrapper hands the request context to the read tools, whose calls end
+// with it (mcp_cancel.go).
 func NewMCPHandler(cfg MCPConfig) http.Handler {
 	return withMCPRequestContext(withMCPKeepalive(newMCPSDKHandler(cfg)))
 }
@@ -535,7 +535,16 @@ func (cfg MCPConfig) mcpTypeSnapshot(ctx context.Context) *blocktype.Set {
 	if cfg.Blocktypes == nil {
 		return nil
 	}
-	return cfg.Blocktypes.SnapshotForRequest(ctx)
+	return cfg.Blocktypes.SnapshotForRequest(sharedBuildContext(ctx))
+}
+
+// mcpConfigSnapshot is the per-call config view of the read tools; nil in
+// tests without config wiring.
+func (cfg MCPConfig) mcpConfigSnapshot(ctx context.Context) *config.Config {
+	if cfg.Cfg == nil {
+		return nil
+	}
+	return cfg.Cfg.SnapshotForRequest(sharedBuildContext(ctx))
 }
 
 // mcpQuerySource is the part of /api/query's source DTO (sourceResponse,
@@ -706,11 +715,9 @@ func mcpQueryHandler(cfg MCPConfig) mcp.ToolHandlerFor[queryInput, any] {
 		if input.Question == "" {
 			return errResult("question is required"), nil, nil
 		}
-		// A client that disconnects ends the call, and with it the delegated
-		// pipeline below (mcp_cancel.go): no backend call and no quota for an
-		// answer nobody receives.
-		ctx, release := mcpRequestBoundContext(ctx)
-		defer release()
+		// A client that disconnects ends ctx (withClientBound), and with it the
+		// delegated pipeline below: no backend call and no quota for an answer
+		// nobody receives.
 		// From here on the call can run for minutes (backfill, embedding,
 		// rerank, synthesis) while the SDK holds the whole answer back. Keep
 		// the /mcp response alive until this handler returns; stop runs
@@ -1022,10 +1029,7 @@ func mcpSearchHandler(cfg MCPConfig) mcp.ToolHandlerFor[searchInput, any] {
 		// reads as off, the fail-closed direction for a dark feature.
 		//
 		// The same snapshot names the types the read record books (#345).
-		var snap *config.Config
-		if cfg.Cfg != nil {
-			snap = cfg.Cfg.SnapshotForRequest(ctx)
-		}
+		snap := cfg.mcpConfigSnapshot(ctx)
 		facetEnabled := snap != nil && snap.ClusterOps.FacetEnabled
 		// search.leave_out_never_ranked out of the same snapshot (#342); no
 		// config wiring reads as off, the behaviour before the key.
@@ -1177,10 +1181,7 @@ func mcpRecentHandler(cfg MCPConfig) mcp.ToolHandlerFor[recentInput, any] {
 				Content: []mcp.Content{textContent("No blocks found.")},
 			}, nil, nil
 		}
-		var snap *config.Config
-		if cfg.Cfg != nil {
-			snap = cfg.Cfg.SnapshotForRequest(ctx)
-		}
+		snap := cfg.mcpConfigSnapshot(ctx)
 		store.RecordBlockReads(cfg.Pool, ar.ApiKeyID, store.ActionMCPRecent, readLogIDs(snap, previews))
 
 		var sb strings.Builder
@@ -1251,8 +1252,12 @@ func resolveGrants(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult)
 			logRequestError(ctx, "block grant set exceeds the per-request bound — read refused", "error", err)
 			return nil, err
 		}
-		// fail-closed for grant visibility: proceed scope-only, never crash the read
-		slog.Warn("mcp: resolve granted block ids failed — scope-only visibility", "error", err)
+		// fail-closed for grant visibility: proceed scope-only, never crash the
+		// read. A lookup cut off with its caller is no failure of the lookup:
+		// the read that follows ends on the same context and writes the line.
+		if ctx.Err() == nil {
+			slog.Warn("mcp: resolve granted block ids failed — scope-only visibility", "error", err)
+		}
 		return []string{}, nil
 	}
 	return grants, nil
