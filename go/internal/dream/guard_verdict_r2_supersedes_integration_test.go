@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
 
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -135,6 +137,15 @@ func TestGuardVerdictR2_B8_NoDeadlockWithADreamBatch(t *testing.T) {
 	}
 }
 
+// gvReplaces makes N the source of a supersedes link to id.
+func gvReplaces(t *testing.T, pool *pgxpool.Pool, id string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, scope)
+		VALUES ($1::uuid, $2::uuid, 'supersedes', 0.95, 0.95, 'private')`, gvNew, id); err != nil {
+		t.Error(err)
+	}
+}
+
 // TestGuardVerdictR2_ABarredArchiveJudgesTheOthers: the pass ends at the
 // candidate whose verdict archives the block. Where that archive is barred the
 // block stays, and it was written clean with no word on its other candidates:
@@ -158,12 +169,7 @@ func TestGuardVerdictR2_ABarredArchiveJudgesTheOthers(t *testing.T) {
 			gvInsert(t, pool, x, "private", "Etwas anderes", "Ein Text ohne Bezug.", gvVec(9), time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
 			gvR2Batch(t, pool)
 			gvKeep(t, pool, gvOther, x)
-			replace := func() {
-				if _, err := pool.Exec(ctx, `INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, scope)
-					VALUES ($1::uuid, $2::uuid, 'supersedes', 0.95, 0.95, 'private')`, gvNew, x); err != nil {
-					t.Error(err)
-				}
-			}
+			replace := func() { gvReplaces(t, pool, x) }
 			if during == "" {
 				replace()
 			}
@@ -219,10 +225,7 @@ func TestGuardVerdictR2_AnArchiveBarredAtTheWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, scope)
-		VALUES ($1::uuid, $2::uuid, 'supersedes', 0.95, 0.95, 'private')`, gvNew, gvOld); err != nil {
-		t.Fatal(err)
-	}
+	gvReplaces(t, pool, gvOld)
 	for _, unasked := range []bool{true, false} {
 		archived, err := guard.ApplyVerdict(ctx, pool, blocktype.NewRegistry().Snapshot(), guard.VerdictPlan{
 			BlockID: gvNew, Block: bl[gvNew].State(), ContentHash: bl[gvNew].ContentHash, Unasked: unasked,
@@ -233,4 +236,75 @@ func TestGuardVerdictR2_AnArchiveBarredAtTheWrite(t *testing.T) {
 			t.Errorf("candidates left out %t: archived %t, %v", unasked, archived, err)
 		}
 	}
+}
+
+// TestGuardVerdictR2_ABlockThatReplacesAnotherWaitsForEveryCandidate: such a
+// block is judged against all its candidates, so one that cannot be asked holds
+// it back as it holds every block that stays, and a type that is flagged and not
+// archived is settled at its first candidate as before.
+func TestGuardVerdictR2_ABlockThatReplacesAnotherWaitsForEveryCandidate(t *testing.T) {
+	const x = "019f0000-0000-7000-8000-0000000000a5" // no candidate of N
+	seed := func(t *testing.T, candidates func(*testing.T, *pgxpool.Pool)) *pgxpool.Pool {
+		t.Helper()
+		pool := testdb.SetupTestDB(t)
+		candidates(t, pool)
+		gvInsert(t, pool, x, "private", "Etwas anderes", "Ein Text ohne Bezug.", gvVec(9), time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+		gvReplaces(t, pool, x)
+		return pool
+	}
+	waits := func(t *testing.T, pool *pgxpool.Pool, st GuardVerdictStats, calls, want int, reason guard.VerdictDeferReason) {
+		t.Helper()
+		if n, w := gvRead(t, pool, gvNew), gvR2Waiting(t, pool, gvNew); st.Deferred != 1 || calls != want || n.status != "needs_review" || n.verdict != "" || w.deferred != string(reason) {
+			t.Errorf("%+v, %d calls, N %+v, its wait %+v; want it unjudged after %d calls, %s", st, calls, n, w, want, reason)
+		}
+	}
+
+	// The text of one candidate settles no block that stays: the window of the
+	// other one is looked at before a model is asked.
+	t.Run("the same text beside a candidate no window holds", func(t *testing.T) {
+		pool := seed(t, gvR5TwoCandidates)
+		gvKeepWrite(t, pool, "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", "Messung Guard  qwen")
+		calls := gvLongSeam(t, gvSays("F"))
+		waits(t, pool, gvLongRun(t, pool, windowRouter(8192)), len(*calls), 0, guard.VerdictDeferNoBackend)
+		gvR2Due(t, pool, gvNew)
+		if st := gvLongRun(t, pool, windowRouter(393216)); st.Kept != 1 || len(*calls) != 1 {
+			t.Errorf("a window that holds both: %+v, %d calls; want N judged against the other candidate", st, len(*calls))
+		}
+		if n := gvRead(t, pool, gvNew); n.archived || n.status != "clean" {
+			t.Errorf("N: %+v, want it live and clean", n)
+		}
+	})
+	t.Run("the row is lost behind the archive verdict", func(t *testing.T) {
+		pool := seed(t, gvR5LastCandidateLarge)
+		r := windowRouter(393216)
+		calls := gvLongSeam(t, func(string) (*llm.ChatResponse, error) {
+			r.Pool.SeedSnapshotForTest(slices.Clone(windowRouter(8192).Pool.Snapshot()))
+			return gvLetter("A"), nil
+		})
+		st := gvLongRun(t, pool, r)
+		waits(t, pool, st, len(*calls), 2, guard.VerdictDeferNoBackend)
+	})
+	t.Run("the call behind the archive verdict fails", func(t *testing.T) {
+		pool := seed(t, gvR5TwoCandidates)
+		calls := gvR2Seam(t, func(i int, _ string) (*llm.ChatResponse, error) {
+			if i > 2 {
+				return nil, errors.New("connection reset by peer")
+			}
+			return gvLetter("A"), nil // both orders of the first pair
+		})
+		st := gvRun(t, pool)
+		waits(t, pool, st, *calls, 3, guard.VerdictDeferBackend)
+	})
+	t.Run("a type that is flagged", func(t *testing.T) {
+		pool := seed(t, gvR5TwoCandidates)
+		if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET type_name = 'issue', category = 'issue' WHERE id = ANY($1::uuid[])`, []string{gvOld, gvOther, gvNew}); err != nil {
+			t.Fatal(err)
+		}
+		gvKeepWrite(t, pool, "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", "Messung Guard  qwen")
+		calls := gvLongSeam(t, gvSays("C"))
+		st := gvLongRun(t, pool, windowRouter(8192))
+		if n := gvRead(t, pool, gvNew); len(*calls) != 0 || n.archived || n.status != "possible_duplicate" {
+			t.Errorf("%+v, %d calls, N %+v; want it flagged without a call", st, len(*calls), n)
+		}
+	})
 }

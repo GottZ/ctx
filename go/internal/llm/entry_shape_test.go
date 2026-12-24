@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,8 +90,19 @@ func TestChatWalkTellsWhatEachRowGot(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
+	var asked atomic.Int64
+	crash := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if asked.Add(1) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(crash.Close)
 	var chain []backends.Backend
-	for name, host := range map[string]string{"a": answers(http.StatusServiceUnavailable), "b": gone.URL, "c": answers(http.StatusOK)} {
+	for name, host := range map[string]string{
+		"a": answers(http.StatusServiceUnavailable), "b": gone.URL, "c": crash.URL, "d": answers(http.StatusOK),
+	} {
 		chain = append(chain, backends.Backend{
 			ID: name, Name: name, Host: host, Protocol: backends.ProtocolOpenAI,
 			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}},
@@ -98,12 +110,17 @@ func TestChatWalkTellsWhatEachRowGot(t *testing.T) {
 	}
 	slices.SortFunc(chain, func(a, b backends.Backend) int { return strings.Compare(a.Name, b.Name) })
 	_, _, attempts, err := ChatChain(context.Background(), chain, backends.RoleDigest, "s", "u", Options{}, "", 5*time.Second, nil, testAdmission(t, dispatch.ClassBackground))
-	if err != nil || len(attempts) != 3 {
+	if err != nil || len(attempts) != 4 {
 		t.Fatalf("%d attempts, %v", len(attempts), err)
 	}
-	for i, want := range []ChainAttempt{{Sent: true, Status: http.StatusServiceUnavailable}, {}, {Sent: true}} {
-		if a := attempts[i]; a.Sent != want.Sent || a.Status != want.Status {
-			t.Errorf("attempt %d: sent %t, status %d; want %t, %d", i, a.Sent, a.Status, want.Sent, want.Status)
+	for i, want := range []ChainAttempt{
+		{Sent: true, Status: http.StatusServiceUnavailable},
+		{},
+		{Sent: true, Dropped: true, Status: http.StatusServiceUnavailable},
+		{Sent: true},
+	} {
+		if a := attempts[i]; a.Sent != want.Sent || a.Dropped != want.Dropped || a.Status != want.Status {
+			t.Errorf("attempt %d: sent %t, dropped %t, status %d; want %t, %t, %d", i, a.Sent, a.Dropped, a.Status, want.Sent, want.Dropped, want.Status)
 		}
 	}
 	raw, err := json.Marshal(attempts[0])

@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"net/http/httptrace"
 	"slices"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -372,12 +372,8 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			}
 			callCtx = callarchive.WithAttempt(runCtx, att)
 		}
-		var sent atomic.Bool
-		callCtx = httptrace.WithClientTrace(callCtx, &httptrace.ClientTrace{WroteRequest: func(w httptrace.WroteRequestInfo) {
-			if w.Err == nil {
-				sent.Store(true)
-			}
-		}})
+		var asked askTrace
+		callCtx = httptrace.WithClientTrace(callCtx, asked.trace())
 
 		start := time.Now()
 		resp, err := func() (*ChatResponse, error) {
@@ -394,8 +390,9 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		elapsed := time.Since(start)
 		attempt := ChainAttempt{
 			Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant,
-			Sent: sent.Load(), Status: statusOf(err),
+			Status: statusOf(err),
 		}
+		attempt.Sent, attempt.Dropped = asked.read()
 
 		if err == nil {
 			attempts = append(attempts, attempt)
@@ -793,6 +790,36 @@ func embedWireEntry(pipeline, role string, required backends.Sensitivity,
 	StampServed(&entry, role, served)
 	applyDispatchTelemetry(&entry, chain, class)
 	return entry
+}
+
+// askTrace follows the requests of one attempt: httpx.DoRetryOnce makes a
+// second one where the first ended without an answer.
+type askTrace struct {
+	mu                         sync.Mutex // the write loop of a connection reports from its own goroutine
+	written, answered, dropped bool
+}
+
+func (a *askTrace) trace() *httptrace.ClientTrace {
+	with := func(f func()) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		f()
+	}
+	return &httptrace.ClientTrace{
+		// The next request begins.
+		GetConn: func(string) {
+			with(func() { a.written, a.answered, a.dropped = false, false, a.dropped || a.written && !a.answered })
+		},
+		WroteRequest:         func(w httptrace.WroteRequestInfo) { with(func() { a.written = a.written || w.Err == nil }) },
+		GotFirstResponseByte: func() { with(func() { a.answered = true }) },
+	}
+}
+
+// read is what the attempt's record says of them (llmlog.WireAttempt).
+func (a *askTrace) read() (sent, dropped bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.written, a.dropped
 }
 
 // statusOf is the HTTP status err stands for, 0 for an error that is none.

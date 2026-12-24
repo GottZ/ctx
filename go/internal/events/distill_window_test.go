@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -415,7 +416,19 @@ func TestDistillBooksWhatOneOfItsRowsRead(t *testing.T) {
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
 	host := map[string]string{"refused": gone.URL}
-	for _, status := range []int{401, 404, 429, 503, 500, 502, distillTestHangUp} {
+	// A server the prompt takes down: it hangs up, and answers the next request
+	// that it is loading.
+	var asked atomic.Int64
+	crash := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if asked.Add(1)%2 == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(crash.Close)
+	host["crash"] = crash.URL
+	for _, status := range []int{307, 401, 404, 429, 503, 500, 502, distillTestHangUp} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			if status == distillTestHangUp {
@@ -426,7 +439,7 @@ func TestDistillBooksWhatOneOfItsRowsRead(t *testing.T) {
 		t.Cleanup(srv.Close)
 		host[strconv.Itoa(status)] = srv.URL
 	}
-	read := map[string]bool{"500": true, "502": true, strconv.Itoa(distillTestHangUp): true}
+	read := map[string]bool{"500": true, "502": true, strconv.Itoa(distillTestHangUp): true, "crash": true}
 	for first := range host {
 		for second := range host {
 			p := backends.NewPool(nil, nil)

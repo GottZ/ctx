@@ -419,11 +419,11 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 			bars = guard.VerdictNotArchivedKept
 			continue
 		}
-		replaces, err := guard.VerdictReplaces(ctx, pool, n.ID)
+		barred, err := guard.VerdictArchiveBarred(ctx, pool, set, n)
 		if err != nil {
 			return err
 		}
-		if !replaces {
+		if !barred {
 			plan.Unasked = i < len(cands)-1
 			break
 		}
@@ -445,7 +445,8 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 // ceiling at some sensitivity: a neighbour can raise the pair's. Where a
 // shortcut settles n without a model no window matters: n is archived, or, if
 // a person kept it, put up for that person, whom the wait would keep it from
-// for a link at most (judgeCandidates).
+// for a link at most (judgeCandidates). It does not settle an n that replaces
+// another block, which stays and is judged against the others.
 func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, n *guard.VerdictBlock,
 	near []guard.VerdictNeighbour, cands []guard.VerdictNeighbour, blocks map[string]*guard.VerdictBlock, efSearch int,
 ) (candidate string, err error) {
@@ -461,8 +462,20 @@ func candidateWithoutWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, 
 		}
 		if guard.VerdictShortcut(n, cb) != "" {
 			linked, err := guard.VerdictPairLinked(ctx, pool, n.ID, c.ID)
-			if err != nil || !linked {
+			if err != nil {
 				return "", err
+			}
+			barred := false
+			if !linked && !n.Kept {
+				if barred, err = guard.VerdictArchiveBarred(ctx, pool, set, n); err != nil {
+					return "", err
+				}
+			}
+			if barred {
+				continue
+			}
+			if !linked {
+				return "", nil
 			}
 		}
 		cnear, err := guard.VerdictNeighbours(ctx, pool, set, c.ID, guardVerdictNeighbours+1, efSearch)

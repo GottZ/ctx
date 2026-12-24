@@ -100,16 +100,17 @@ var distillTurnedAwayClasses = map[string]bool{
 // distillTurnedAway reports whether no row a failed call went to can have shown
 // its prompt to a model, so that asking again can end otherwise. Each attempt is
 // judged by itself, whatever ended the others: its request was never written, or
-// the answer turned it away. A 404 (no such model) and a 503 (the engine is
-// loading or full) are such answers too. Any other end can come from the prompt
-// itself: a timeout, a server fault, a request refused for what it holds, a
-// connection that broke or a proxy that gave up while the model ran. Such a call
-// would end the same on every retry and is booked, or its range would be asked
-// for ever.
+// the answer turned it away. A 404 (no such model), a 503 (the engine is loading
+// or full) and a redirect (a call follows none) are such answers too. Any other
+// end can come from the prompt itself: a timeout, a server fault, a request
+// refused for what it holds, a connection that broke (whatever the attempt's
+// second request got, the 503 of an engine that starts again for one), or a
+// proxy that gave up while the model ran. Such a call would end the same on
+// every retry and is booked, or its range would be asked for ever.
 func distillTurnedAway(attempts []llm.ChainAttempt) bool {
 	return !slices.ContainsFunc(attempts, func(a llm.ChainAttempt) bool {
-		return a.Sent && !distillTurnedAwayClasses[a.Class] &&
-			a.Status != http.StatusNotFound && a.Status != http.StatusServiceUnavailable
+		return a.Dropped || a.Sent && !distillTurnedAwayClasses[a.Class] &&
+			a.Status != http.StatusNotFound && a.Status != http.StatusServiceUnavailable && a.Status/100 != 3
 	})
 }
 

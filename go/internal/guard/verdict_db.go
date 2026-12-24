@@ -913,13 +913,17 @@ func keepInstead(plan VerdictPlan, why string) VerdictPlan {
 const verdictSupersedesSourceSQL = `SELECT EXISTS (SELECT 1 FROM context_dream_links
 	WHERE source_block_id = $1::uuid AND relationship = 'supersedes')`
 
-// VerdictReplaces reports whether id is the source of a supersedes link: the
-// block replaces another one and is never archived (ApplyVerdict).
-func VerdictReplaces(ctx context.Context, q pgxdb.Rower, id string) (replaces bool, err error) {
-	if err := q.QueryRow(ctx, verdictSupersedesSourceSQL, id).Scan(&replaces); err != nil {
+// VerdictArchiveBarred reports whether a supersedes link from n bars its archive
+// (applyVerdictArchive): n replaces another block. A block of a flag-mode type
+// is flagged and not archived, so nothing bars it.
+func VerdictArchiveBarred(ctx context.Context, q pgxdb.Rower, set *blocktype.Set, n *VerdictBlock) (barred bool, err error) {
+	if set.GuardMode(n.TypeName) == blocktype.GuardModeFlag {
+		return false, nil
+	}
+	if err := q.QueryRow(ctx, verdictSupersedesSourceSQL, n.ID).Scan(&barred); err != nil {
 		return false, fmt.Errorf("guard: verdict: supersedes source: %w", err)
 	}
-	return replaces, nil
+	return barred, nil
 }
 
 // applyVerdictArchive archives N against the archiving pair's candidate.
