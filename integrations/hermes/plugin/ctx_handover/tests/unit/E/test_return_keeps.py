@@ -33,6 +33,7 @@ from ctx_handover.tests.unit.E._support import make_cfg
 
 KEY = "-----BEGIN PRIVATE KEY-----\nMIIEfake\n-----END PRIVATE KEY-----\n"
 MINE = "only here\n"
+ENV = ".env"
 
 
 def _item(kind: ItemKind, source: Path) -> PlanItem:
@@ -401,7 +402,7 @@ def test_git_what_this_machine_held_back_stays_staged(repo):
     repo.go()
     repo.rb.write("w.txt", "edited there\n")
     assert repo.back() == repo.a
-    assert repo.ra.path(".env").read_text() == "TOKEN=2\n"
+    assert repo.ra.path(ENV).read_text() == "TOKEN=2\n"
     assert repo.ra.out("show", ":.env") == "TOKEN=1"
 
 
@@ -564,7 +565,7 @@ def test_git_own_changes_of_a_file_this_machine_held_back_are_never_replaced(rep
     repo.rb.run("add", "-f", ".env")
     repo.rb.commit("env there")
     assert repo.back() != repo.a
-    assert repo.ra.path(".env").read_text() == "TOKEN=only here\n"
+    assert repo.ra.path(ENV).read_text() == "TOKEN=only here\n"
     assert repo.ra.path("w.txt").read_text() == MINE
 
 
@@ -796,7 +797,7 @@ def test_git_return_that_died_anywhere_is_repeated_and_loses_nothing(repo, monke
     assert again.dests()[0][1] == str(repo.a)
     for rel in ("u.txt", "w.txt", "s.txt", "sub/d.txt"):
         assert repo.ra.path(rel).read_text() == MINE, rel
-    assert repo.ra.path(".env").read_text() == "TOKEN=only here\n"
+    assert repo.ra.path(ENV).read_text() == "TOKEN=only here\n"
     assert repo.ra.out("show", ":.env") == "TOKEN=staged here"
     assert repo.ra.out("show", ":s.txt") == "staged here"
     assert repo.ra.path("clean.txt").read_text() == "edited there\n" and not repo.ra.path("gone.txt").exists()
