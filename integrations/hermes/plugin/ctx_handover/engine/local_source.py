@@ -835,6 +835,7 @@ class LocalSource:
         states = ctx.get("pack_states") or {}
         peer_id = job.peer.peer_id if job.peer is not None else (ack.root_id and "bundle") or "local"
         dests = {item_id: dest for item_id, dest, _mode in ack.dests}
+        bare = {item_id for item_id, _dest, mode in ack.dests if mode is DestMode.NO_CHECKOUT}
         rows = []
         for item in final.plan.items if final else ():
             if item.item_id in dests and item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
@@ -845,7 +846,10 @@ class LocalSource:
                         remote_path=dests[item.item_id],
                         direction="out",
                         repo_identity=(item.git.root_commits[0] if item.git and item.git.root_commits else None),
-                        state=states.get(item.item_id),
+                        # nothing that comes back from there says what became of the files (``materialize.assess``)
+                        state={**(states.get(item.item_id) or {}), "not_checked_out": True}
+                        if item.item_id in bare
+                        else states.get(item.item_id),
                         last_job_id=job.job_id,
                     )
                 )

@@ -50,6 +50,7 @@ from .contracts import BlockSource
 from .errors import (
     BadRequest,
     ConflictError,
+    HandoverError,
     InsufficientStorage,
     PayloadTooLarge,
     PolicyDenied,
@@ -1216,6 +1217,7 @@ def _refuse_obstructions(
 
 
 _PLAIN = (b"100644", b"100755")
+_GITLINK = b"160000"
 _Entry = tuple[bytes, bytes]
 """``(mode, object id)`` of an index or tree entry; zeros: no such path."""
 
@@ -1280,6 +1282,34 @@ def _index_info(
         git.run([*where, "update-index", "-z", "--index-info"], cwd=cwd, spec=spec, env_extra=env, input=lines)
 
 
+def _refuse_never_arrived(
+    git: Git, q: Path, item: _Item, worktree_tree: str, back: Mapping[bytes, _Change], env: dict | None
+) -> None:
+    """``ConflictError`` where the other machine cannot say what became of files because it never had them: a repository
+    with a name that is not valid there arrives without its files (``DestMode.NO_CHECKOUT``: no index, no work tree),
+    and of names that differ only in case one file is there for both. ``back``: what the pack changes here."""
+    empty = git.out([*_bare(q), "hash-object", "-t", "tree", "--stdin"], cwd=None, spec=RECEIVED, input=b"")
+    if item.index_tree == empty and worktree_tree != empty:
+        there = _rev(git, _bare(q), None, RECEIVED, f"{item.head_commit}^{{tree}}") if item.head_commit else None
+        if there != empty and (there is not None or item.worktree_tree == empty):
+            raise ConflictError(
+                "the repository was never checked out on the other machine, so what is missing in it was not deleted",
+                kind="dirty",
+            )
+    touched = {os.fsdecode(p) for p, c in back.items() if c.status != b"A"}
+    if touched:
+        args = [*_bare(q), "ls-tree", "-r", "-z", "--name-only", "--full-tree", worktree_tree]
+        proc = git.run(args, cwd=None, spec=RECEIVED, env_extra=env)
+        folded = Counter(_fold(p) for p in proc.stdout.split(b"\x00") if p)
+        twins = sorted(p for p in touched if folded[_fold(os.fsencode(p))] > 1)
+        if twins:
+            raise ConflictError(
+                "names that differ only in upper and lower case came back changed; the other machine may have had one "
+                f"file for both ({twins[0]!r})",
+                kind="case_collision",
+            )
+
+
 def _spare(
     git: Git,
     q: Path,
@@ -1315,6 +1345,7 @@ def _spare(
         return _changes(git, listing, cwd=None, spec=RECEIVED, env=env)
 
     back = diff(worktree_tree, item.worktree_tree)
+    _refuse_never_arrived(git, q, item, worktree_tree, back, env)
     lost = [p for p, c in back.items() if c.status == b"D"]
     held = item.held | left.stashed
     if not lost and not held and not left.unnamed_stash:
@@ -1406,7 +1437,7 @@ def _private_changes(
     """The files of ``changes`` that the step replaces or deletes and that are not what should lie here (what this
     machine handed over, or its last commit): held back then, or changed where git does not look. Asked as the forward
     step will ask, with an index of its own."""
-    entries = {p: c.old for p, c in changes.items() if c.status != b"A" and c.old[0] != b"160000"}
+    entries = {p: c.old for p, c in changes.items() if c.status != b"A" and c.old[0] != _GITLINK}
     if not entries:
         return []
     spec = _wt_spec(repo)
@@ -1417,6 +1448,19 @@ def _private_changes(
         proc = git.run(["diff-files", "-z", "--name-only"], cwd=repo, spec=spec, env_extra=env)
     root = os.fsencode(repo)
     return [p for p in proc.stdout.split(b"\x00") if p and os.path.lexists(os.path.join(root, p))]
+
+
+def _refuse_filled_folder(repo: Path, path: bytes) -> None:
+    """A submodule's folder arrives empty at the other machine; what took its place there says nothing about the files,
+    the changes and the history that lie in it here, and git would remove them with it."""
+    folder = os.path.join(os.fsencode(repo), path)
+    if not os.path.islink(folder) and os.path.isdir(folder) and os.listdir(folder):
+        raise ConflictError(
+            "a file or link is on its way to where the destination has a submodule with files "
+            f"({display_path(path)!r})",
+            kind="dirty",
+            path=str(repo),
+        )
 
 
 def _same_here(git: Git, repo: Path, new: Mapping[bytes, _Entry]) -> dict[bytes, bool]:
@@ -1460,6 +1504,9 @@ def _leave_own(
         return _changes(git, listing, cwd=None, spec=RECEIVED, env=env)
 
     changes = diff(base)
+    for path, change in changes.items():
+        if change.old[0] == _GITLINK and change.new[0] not in (_GITLINK, b"000000"):
+            _refuse_filled_folder(repo, path)
     private = _private_changes(git, repo, changes, env=env, scratch=tmp)
     beside = _same_here(git, repo, {p: c.new for p, c in changes.items() if c.status == b"A"}) if tmp else {}
     stays = {p for p, same in beside.items() if same}
@@ -2141,20 +2188,31 @@ def commit(
     received = parse_item(item_pack)
     item = _applied(received, state)
     repo = state.dest
-    if resume:  # the step began in a process that died: a lock left now is that process's git, killed mid-way
-        refuse_orphaned_lock(git, repo)
-    _open_existing(git, repo)
     scratch = Path(tmp or state.tmp or (Path(state.qdir).parent if state.qdir is not None else repo.parent))
-    peer = _peer_filters(git, state, item, repo)
-    if not state.proven:
-        if resume:
-            _step_back(git, state, item_pack, repo, scratch / "resume", peer)
-        raise prepared_by_older(repo)
     if resume:
-        if _post_state(git, state, item, repo, scratch / "resume", peer):
-            _tail(git, repo, received)
-            return repo
-        _step_back(git, state, item_pack, repo, scratch / "resume", peer)
+        try:
+            # the step began in a process that died: a lock left now is that process's git, killed mid-way
+            refuse_orphaned_lock(git, repo)
+            _open_existing(git, repo)
+            peer = _peer_filters(git, state, item, repo)
+            if state.proven and _post_state(git, state, item, repo, scratch / "resume", peer):
+                _tail(git, repo, received)
+                return repo
+            _step_back(git, state, item_pack, repo, scratch / "resume", peer)
+        except Exception as exc:
+            details = exc.details if isinstance(exc, HandoverError) else {}
+            if details.get("needs_attention") and "lock" not in details:
+                raise
+            untouched = False
+            with contextlib.suppress(Exception):  # it died before it changed anything, and git is busy here now
+                untouched = _pre_state(git, state, repo, scratch / "resume")
+            if untouched:
+                raise
+            raise half_done(state, exc) from exc
+    if not state.proven:
+        raise prepared_by_older(repo)
+    _open_existing(git, repo)
+    peer = _peer_filters(git, state, item, repo)
     h_now, ref_now = head_info(git, repo)
     if state.mode is DestMode.UPDATE:
         clean, why = GitProbe(git, profile="received").status_clean(str(repo))
@@ -2234,6 +2292,28 @@ def commit(
     return repo
 
 
+def half_done(state: GitApplyState, cause: BaseException | None = None) -> ConflictError:
+    """The step is half done and cannot be undone now: what was uncommitted here lies in its own object folder only."""
+    text = str(getattr(cause, "message", None) or cause or "it did not end")
+    details = getattr(cause, "details", None) or {}
+    how = ""
+    if state.out_state is not None and state.tmp is not None:
+        tree = state.out_state.worktree_tree
+        how = (
+            f"; the files as they were before are in {_out_objects(state.tmp)}. To get them back, end what git is "
+            f"doing there, then run: GIT_ALTERNATE_OBJECT_DIRECTORIES={_out_objects(state.tmp)} git -C {state.dest} "
+            f"checkout {tree} -- ."
+        )
+    return ConflictError(
+        f"an interrupted handover left the repository {state.dest} half updated, and it cannot be undone now: {text}"
+        f"{how}",
+        kind="index_lock" if "lock" in details else "half_done",
+        needs_attention=True,
+        path=str(state.dest),
+        **({"lock": details["lock"]} if "lock" in details else {}),
+    )
+
+
 def _step_back(git: Git, state: GitApplyState, item_pack: dict, repo: Path, scratch: Path, peer: Sequence[str]) -> None:
     """Undo what a forward step that stopped somewhere did. One that only read a tree into the index left the prepared
     state, except for what is staged outside the handover (``GitApplyState.staged``)."""
@@ -2311,6 +2391,31 @@ def _foreign(
     # a large file as it was here before the step is not in the way: the step left it alone, and so does the inverse
     trees = ((item.worktree_tree, True), (base, False))
     return {p for p in found if not any(_is_part_of(git, repo, t, p, spec, alt, lfs=lfs) for t, lfs in trees)}
+
+
+def _save_originals(git: Git, repo: Path, state: GitApplyState, foreign: set[bytes]) -> list[tuple[str, Path]]:
+    """Files somebody changed since the step stay, and what they were before was not committed: it is written beside the
+    step's objects as plain files. ``(name, where)`` of each."""
+    if not foreign or state.out_state is None or state.tmp is None:
+        return []
+    spec, alt = _wt_spec(repo), _alt_env(state)
+    base = state.h0 or git.out(["hash-object", "-t", "tree", "--stdin"], cwd=repo, spec=spec, input=b"")
+    args = ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options", base, state.out_state.worktree_tree]
+    held = {pathspec_path(s) for s in state.out_state.exclude_pathspecs}
+    saved = []
+    for path, change in sorted(_changes(git, args, cwd=repo, spec=spec, env=alt).items()):
+        if path not in foreign or path in held or change.new[0] not in (*_PLAIN, _LINK_MODE):
+            continue
+        target = Path(state.tmp) / "before" / os.fsdecode(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob = git.iter_z(
+            ["cat-file", "blob", "--end-of-options", change.new[1]], cwd=repo, spec=spec, sep=None, env_extra=alt
+        )
+        with open(target, "wb") as fh:
+            for chunk in blob:
+                fh.write(chunk)
+        saved.append((display_path(path), target))
+    return saved
 
 
 def _reset(
@@ -2456,10 +2561,12 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
     item = _applied(parse_item(item_pack), state) if item_pack is not None else None
     current = _current_refs(git, repo)
     _refuse_moved(git, repo, state, item, current)
+    saved: list[tuple[str, Path]] = []
     if state.mode is DestMode.RETURN and partial and item is not None:
         out = state.out_state
         assert out is not None  # noqa: S101 - return states carry it
         foreign = _foreign(git, repo, state, item, out.worktree_tree, spec, alt)
+        saved = _save_originals(git, repo, state, foreign)
         kept = _keep_changed(git, repo, state.added_paths, spec, alt)
         _release_added(git, repo, state, kept, spec, alt)
         _reset(git, repo, state, out.worktree_tree, foreign, spec, alt)
@@ -2517,6 +2624,17 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
     for n in reversed(range(max(0, len(entries) - state.stash_before))):
         if entries[n] in ours:
             git.run(["stash", "drop", "-q", f"stash@{{{n}}}"], cwd=repo, spec=spec)
+    if saved:
+        name, where = saved[0]
+        more = f" and {len(saved) - 1} more" if saved[1:] else ""
+        raise ConflictError(
+            f"{name}{more} in {repo} was changed after the handover was interrupted; it stays, everything else is as "
+            f"it was, and the file from before is {where}",
+            kind="changed_since_handover",
+            needs_attention=True,
+            path=str(repo),
+            count=len(saved),
+        )
 
 
 def _remove_empty_parents(repo: Path, rels: Sequence[str]) -> None:

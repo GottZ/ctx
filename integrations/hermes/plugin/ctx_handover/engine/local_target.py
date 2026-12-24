@@ -1260,7 +1260,7 @@ class LocalTarget:
                 )
             self._step_event(job, "done", name, "rollback", undo_result if isinstance(undo_result, dict) else None)
         if not attention:
-            self._cleanup(job, discard_session=True)
+            attention = self._cleanup(job, discard_session=True)
         last_error = dict(failure or {"code": "import_failed", "message": "finishing the handover failed"})
         if attention:
             last_error["needs_attention"] = attention
@@ -1345,7 +1345,8 @@ class LocalTarget:
         self._cleanup(job, discard_session=False)
         return to_wire(ack)
 
-    def _cleanup(self, job: JobContext, *, discard_session: bool) -> None:
+    def _cleanup(self, job: JobContext, *, discard_session: bool) -> list[dict]:
+        """Returns what needs a person (``{"step", "error"}``): the staging has the only copy of a file, and stays."""
         ctx = self._ctx(job.job_id)
         if discard_session and ctx.get("prepared") is not None:
             try:
@@ -1354,19 +1355,23 @@ class LocalTarget:
                 pass
         if discard_session:
             self._discard_planned(ctx)
+        attention: list[dict] = []
         try:
             if discard_session:
                 self._txn(job, restore=True).discard()
-        except HandoverError:
-            pass
-        staging = self.data_dir / "staging" / job.job_id
-        shutil.rmtree(staging, ignore_errors=True)
+        except HandoverError as exc:
+            if exc.details.get("needs_attention") is True:
+                attention.append({"step": "discard", "error": error_dict(exc)})
+                self.ledger.event(job.job_id, Role.TARGET, "needs_attention", attention[0], epoch=self._epoch(job))
+        if not attention:
+            shutil.rmtree(self.data_dir / "staging" / job.job_id, ignore_errors=True)
         release = getattr(self.store, "release_job", None)
         if callable(release):
             try:
                 release(job.job_id, keep=not discard_session)
             except HandoverError:
                 pass
+        return attention
 
     def _discard_planned(self, ctx: dict) -> None:
         """Remove the sessions an interrupted import wrote (review M8): the ids journaled as free before the import
@@ -1449,7 +1454,10 @@ class LocalTarget:
     def _abort_locked(self, job: JobContext, state: str, reason: str, final_state: str) -> None:
         if state != "aborting":
             self._go(job, state, "aborting", abort_reason=reason)
-        self._cleanup(job, discard_session=True)
+        attention = self._cleanup(job, discard_session=True)
+        if attention:
+            error = {**attention[0]["error"], "needs_attention": attention}
+            self.ledger.job_update(job.job_id, Role.TARGET, last_error=error)
         self._go(job, "aborting", final_state)
 
     def op_status(self, job: JobContext, op_id: str) -> OpStatus:

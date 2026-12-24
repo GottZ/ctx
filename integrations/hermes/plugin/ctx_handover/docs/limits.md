@@ -148,6 +148,11 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     to that file. A file it took out of the repository and kept (`git rm --cached`) stays as an untracked one; the
     repository then counts as changed here until you ignore, commit or delete that file, and a later handover into it
     goes to a new folder. Branches, tags and stash entries are never deleted.
+  - *What never arrived there.* A repository with one name that is not valid on the other machine (a control character;
+    on Windows `<>:"|?*`, `aux.txt` and others) arrives without any of its files: only the history. When it comes back it
+    goes to a new folder. Without git only that file is missing there; it stays here and is named ("its name may not
+    have been accepted there"), also when it was really deleted there. Of names that differ only in upper and lower case
+    the other machine may have had one file for both: a repository in which one of them changed goes to a new folder.
   - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
     travel (`.env`, an ignored folder), nothing arrives for it.
   - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its
@@ -158,7 +163,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     message names the files with uncommitted changes that were replaced here. The same holds when the list cannot be
     read.
   - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
-    folder with uncommitted files; without git, a file has the place of a folder or the reverse; the other machine sends
+    folder with uncommitted files, or anything the place of a submodule that has files here; without git, a file has the
+    place of a folder or the reverse; the other machine sends
     a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
     replace changes here that were not handed over; the branch checked out there has other commits here.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
@@ -169,9 +175,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     Update the machine that gets a project back first. Until then, hand back with `--no-workspace` and copy the files
     yourself when something in the project is on the secrets list, over `max_file_mb` or ignored only on this machine.
 - **After an interrupted return** a file that holds something neither machine sent (you edited it since, or it never was
-  part of the handover) is left alone, the rest goes back to what it was, and the handover ends with that file named or
-  with a new folder. A branch you committed to in the meantime stops the clean-up (`needs_attention`) before it changes
-  anything.
+  part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
+  committed, the handover ends marked `needs_attention` and the message says where that version lies. The same mark, and
+  nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
+  folder of such a handover stays until `/handover gc --job`.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
   final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)

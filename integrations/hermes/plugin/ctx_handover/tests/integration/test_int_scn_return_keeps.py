@@ -72,3 +72,35 @@ def test_int_a_file_the_server_does_not_send_back_stays_on_the_laptop(online, gi
     assert (dest / "edit.txt").read_text() == "edited on the laptop\n"
     assert (dest / "w.txt").read_text().startswith("-----BEGIN") and (dest / "big.txt").stat().st_size > 1_000_000
     assert "as this machine has it" in warnings and "w.txt" in warnings and "big.txt" in warnings
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
+def test_int_a_name_the_server_does_not_take_deletes_nothing_on_the_laptop(online, git):
+    """One name with a control character (an umlaut read as Latin-1 once): the server leaves the file out, or checks the
+    whole repository out not at all. Nothing of that was deleted there."""
+    server, laptop, _listener, peer = online
+    origin = laptop.home / "proj"
+    if git:
+        repo = RepoBuilder.init(origin)
+        repo.write("w.txt", "committed\n")
+        repo.commit_all("one")
+    else:
+        origin.mkdir()
+    names = ("w.txt", "new.txt", "\u00c3\u0084nderung.txt")
+    for name in names:
+        (origin / name).write_text(MINE)
+    sid = session_in(laptop, origin, "Names")
+    there = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), confirm=lambda q: "yes")
+    assert there.rc == 0, there.why()
+    said = "\n".join(there.row["result"]["ack"]["warnings"])
+    assert "not put here" in said or "not checked out" in said
+    tip = arrival(server, there.job_id)["session_id"]
+    sb = builder(server)
+    sb.user(tip, "work on")
+    sb.assistant(tip, "done")
+    back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip), confirm=lambda q: "yes")
+    assert back.rc == 0, back.why()
+    for name in names:
+        assert (origin / name).read_text() == MINE, ascii(name)
+    said = "\n".join(back.row["result"]["ack"]["warnings"])
+    assert "may not have been accepted there" in said or list(laptop.home.rglob("proj-handover-*"))

@@ -40,11 +40,13 @@ from .gitops import (
     dec_path,
     enc_path,
     kept_warnings,
+    may_not_have_arrived,
     object_manifest,
     open_partial,
     prepared_by_older,
     put_stream,
     read_json_object,
+    refused_warnings,
     sha256_file,
     undo_failed,
     write_object_to,
@@ -411,11 +413,14 @@ def pack_tree(
     *,
     cfg: PolicyConfig,
     dropped: list[NotTransferred] | None = None,
+    packed: dict[str, list] | None = None,
 ) -> str:
     """Stream every file of ``entries`` into ``store`` and return the object id of the tree manifest. Each file is
     opened and judged once more as what it is then (``policy.open_source_file``): one that is gone (``missing``), cannot
     be opened (``unreadable``) or is no longer what the scan allowed (``special``, ``secret``, ``hermes`` …) is left out
-    of the manifest and appended to ``dropped`` (when given) — the caller reports it and does not count it."""
+    of the manifest and appended to ``dropped`` (when given) — the caller reports it and does not count it. ``packed``
+    (when given) takes the fingerprint of every file and link as it was packed: a file saved while the others are read
+    is not what the other machine gets."""
     root = Path(root)
     policy_cache = SourceCheckCache()  # its own, not the scan's: this looks again
 
@@ -425,7 +430,10 @@ def pack_tree(
 
     def docs() -> Iterator[dict]:
         for e in entries:
+            key = fp_key(entry_rel_bytes(e))
             if e.type != "file":
+                if packed is not None and e.type == "symlink":
+                    packed[key] = ["symlink", 0, 0, e.target]
                 yield _entry_doc(e)
                 continue
             path = _join(root, entry_rel_bytes(e))
@@ -443,6 +451,8 @@ def pack_tree(
             with os.fdopen(fd, "rb") as fh:
                 st = os.fstat(fh.fileno())
                 m = put_stream(store, fh, media=FILE_MEDIA, cancelled=cancelled)
+            if packed is not None:
+                packed[key] = _fp_file(m.size, st.st_mtime_ns, m.sha256)
             yield _entry_doc(TreeEntry(e.path, "file", e.mode, m.size, st.st_mtime_ns, m.object_id, None, e.raw))
 
     m = put_stream(store, _ManifestReader(docs()), media=TREE_MEDIA, cancelled=cancelled)
@@ -688,6 +698,7 @@ def prepare_fresh(
         skipped=tuple(skipped),
         fingerprint={"v": FP_VERSION, "files": fp},
         fallback=Path(fallback) if fallback is not None else None,
+        warnings=tuple(refused_warnings(Path(dest) if dest is not None else partial, skipped)),
     )
 
 
@@ -773,7 +784,8 @@ def prepare_update(
     (``.<name>.ctxh-<tag>``); replaced and removed files get backup slots under ``staging``.
 
     A recorded file the tree does not hold is removed only when the sender deleted it: ``left`` (``gitops.read_left``)
-    says all it still has and does not name it. Otherwise — also without ``left`` — the file stays as it is, belongs
+    says all it still has and does not name it, and the name is one every machine takes (else it may never have arrived
+    there: ``gitops.may_not_have_arrived``). Otherwise — also without ``left`` — the file stays as it is, belongs
     to the new fingerprint and is named in ``warnings``. A folder where the tree has a file or link is not replaced
     either (``ConflictError``): what is in it would go with it.
 
@@ -818,12 +830,17 @@ def prepare_update(
     arrives = {fold_key(os.fsdecode(c.rel), rules) for c in checked}
     gone: list[bytes] = []
     kept: list[tuple[str, str | None]] = []
-    for key in sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"}):
+    lost = sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"})
+    handed = {key: os.fsdecode(_key_bytes(key)) for key in recorded} if lost else {}
+    doubtful = may_not_have_arrived({handed[key] for key in lost}, handed.values())
+    for key in lost:
         rel = _key_bytes(key)
         if fold_key(os.fsdecode(rel), rules) in arrives:
             continue  # one file here, its name comes back in other letters: replaced below
         shown = _name_fields(rel)[0]
         why = "refused" if shown[:300] in refused else left.why(rel)
+        if why is None and os.fsdecode(rel) in doubtful:
+            why = "name"
         if why is None and left.complete:
             gone.append(rel)
         else:
@@ -905,7 +922,7 @@ def prepare_update(
         expect=tuple(expect),
         created_dirs=tuple(created),
         staged_meta=tuple(staged_meta),
-        warnings=tuple(kept_warnings(dest, kept)),
+        warnings=(*refused_warnings(dest, skipped), *kept_warnings(dest, kept)),
     )
 
 
@@ -1064,22 +1081,22 @@ def commit(state: TreeApplyState) -> dict:
         raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
-    for final, _ in pending:
-        try:
-            st = os.lstat(final)
-        except FileNotFoundError:
-            raise ConflictError(
-                "a file at the destination was removed while the handover was in progress",
-                kind="foreign",
-                path=str(final)[:300],
-            ) from None
-        if (st.st_size, st.st_mtime_ns, st.st_ino) != expected.get(final):
-            raise _changed(final)
     backed = dict(state.backups)
-    for temp, final in state.staged:  # free at PREPARE: still free (or the staged file itself), before any change
-        if final not in backed and os.path.lexists(temp) and os.path.lexists(final) and not _same_file(temp, final):
-            raise _appeared(final)
-    try:
+    try:  # from here on every refusal undoes what an earlier run of this step did: only the backups hold those files
+        for final, _ in pending:
+            try:
+                st = os.lstat(final)
+            except FileNotFoundError:
+                raise ConflictError(
+                    "a file at the destination was removed while the handover was in progress",
+                    kind="foreign",
+                    path=str(final)[:300],
+                ) from None
+            if (st.st_size, st.st_mtime_ns, st.st_ino) != expected.get(final):
+                raise _changed(final)
+        for temp, final in state.staged:  # free at PREPARE: still free (or the staged file itself), before any change
+            if final not in backed and os.path.lexists(temp) and os.path.lexists(final) and not _same_file(temp, final):
+                raise _appeared(final)
         for final, backup in pending:
             _move(final, backup, expected[final])
         for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
@@ -1161,35 +1178,20 @@ def drop_staged(dest: Path, tag: str) -> list[Path]:
 
 
 def discard(state: TreeApplyState) -> None:
-    """Drop a prepared, uncommitted item (partial or staged files and created directories)."""
+    """Drop a prepared, uncommitted item (partial or staged files and created directories). A file that lies in its
+    backup only goes back first (``ConflictError`` with ``needs_attention`` when it cannot)."""
     if state.mode is DestMode.FRESH:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
         return
+    if any(os.path.lexists(backup) for _, backup in state.backups):
+        _undo_update(state)
     for temp, _ in state.staged:
         with contextlib.suppress(OSError):
             os.unlink(temp)
     for d in sorted(state.created_dirs, key=lambda p: -len(p.parts)):
         with contextlib.suppress(OSError):
             d.rmdir()
-
-
-def fingerprint(root: Path, entries: Sequence[TreeEntry]) -> dict:
-    """Fingerprint of the files of ``entries`` as they are now under ``root`` (``{"v", "files": {key: [type, size,
-    mtime_ns, sha256 | link target]}}``) — recorded at retire (out-state) and after a commit (in-state)."""
-    files: dict[str, list] = {}
-    for e in entries:
-        rel = entry_rel_bytes(e)
-        path = _join(Path(root), rel)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            files[fp_key(rel)] = ["symlink", 0, 0, os.fsdecode(os.readlink(path))]
-        elif stat.S_ISREG(st.st_mode):
-            files[fp_key(rel)] = _fp_file(st.st_size, st.st_mtime_ns, sha256_file(path))
-    return {"v": FP_VERSION, "files": files}
 
 
 def manifest_sha256(store: BlockSource, object_id: str) -> str:

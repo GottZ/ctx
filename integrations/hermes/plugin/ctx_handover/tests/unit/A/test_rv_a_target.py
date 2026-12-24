@@ -10,6 +10,7 @@ import dataclasses
 
 import pytest
 
+from ctx_handover.engine.errors import ConflictError
 from ctx_handover.engine.model import OpState, Role
 from ctx_handover.tests.fakes.apis_fake import SimulatedCrash
 from ctx_handover.tests.unit.A import standins
@@ -63,6 +64,33 @@ def test_rv_a_workspace_warnings_reach_the_commit_ack(env):  # noqa: F811
     st = env.wait(env.target.start_commit(env.job))
     assert st.state is OpState.DONE, st.error
     assert any("went to a new folder" in w for w in st.result["warnings"])
+
+
+@pytest.mark.parametrize("ends", ["commit", "abort"])
+def test_rv_a_the_staging_stays_while_it_has_the_only_copy_of_a_file(env, ends):  # noqa: F811
+    """The workspace transaction cannot put back what it moved aside. Until 0.1.8 the staging went all the same."""
+
+    class HoldingTxn(WorkspaceTxn):
+        def discard(self) -> None:
+            raise ConflictError("the file from before is in the staging", needs_attention=True, kind="foreign")
+
+        def commit_steps(self):
+            def fails() -> None:
+                raise ConflictError("a file at the destination changed", kind="foreign")
+
+            return [("c1:w0", fails, lambda *_: None)]
+
+    env.target.ports.materialize.WorkspaceTxn = HoldingTxn
+    env.prepared()
+    staging = env.target.data_dir / "staging" / env.job.job_id
+    assert staging.is_dir()
+    if ends == "commit":
+        assert env.wait(env.target.start_commit(env.job)).state is OpState.FAILED
+    else:
+        env.target.abort(env.job, "cancelled")
+    row = env.ledger.job(env.job.job_id, Role.TARGET)
+    assert row["state"] == "aborted" and staging.is_dir()
+    assert [a["step"] for a in row["last_error"]["needs_attention"]] == ["discard"]
 
 
 def test_rv_a_m8_sessions_of_an_interrupted_import_are_discarded_on_abort(env):  # noqa: F811

@@ -25,6 +25,7 @@ from ctx_handover.engine.jsonutil import from_wire, loads_bounded
 from ctx_handover.engine.ledger import Ledger
 from ctx_handover.engine.local_source import LocalSource
 from ctx_handover.engine.model import (
+    CommitAck,
     DestMode,
     FinalPlan,
     HermesPaths,
@@ -288,6 +289,31 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
             scope.manifests([foreign.object_id])
     finally:
         dst_ledger.close()
+
+
+@pytest.mark.parametrize("mode", [DestMode.FRESH, DestMode.NO_CHECKOUT])
+def test_l2_source_remembers_a_repository_that_was_not_checked_out_there(mk, mode):
+    """The answer of the receiving machine says so in every version: what comes back from there cannot say what was
+    deleted (``materialize.assess``)."""
+    env = mk(remote_driven=True)
+    job = env.job()
+    plan = env.plan(job)
+    env.source.lock(job, env.ref, plan.revision)
+    assert env.source.start_pack(job, env.final(plan)).state is OpState.DONE
+    repo = next(i for i in plan.items if i.kind is ItemKind.GIT_REPO)
+    ack = CommitAck(
+        session_id="n",
+        root_id="n",
+        title="T",
+        dests=((repo.item_id, "/there/proj", mode),),
+        path_map=(),
+        model=None,
+        offline_capable=False,
+        warnings=(),
+        committed_at=1.0,
+    )
+    (row,) = env.source._out_rows(job, ack)
+    assert row.state["index_tree"] and row.state.get("not_checked_out", False) is (mode is DestMode.NO_CHECKOUT)
 
 
 def test_l2_source_remote_hints_never_add(mk):

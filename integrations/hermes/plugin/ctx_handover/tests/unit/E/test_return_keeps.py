@@ -8,6 +8,7 @@ deleted, whatever the reason: too large, held back by the policy, ignored there,
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import os
 import shutil
@@ -27,9 +28,10 @@ from ctx_handover.engine.model import (
     PlanItem,
     TargetDecision,
 )
+from ctx_handover.engine.paths import PlatformRules
 from ctx_handover.tests.fakes.git_fake import DirBlockStore
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
-from ctx_handover.tests.unit.E._support import make_cfg
+from ctx_handover.tests.unit.E._support import env_facts, make_cfg
 
 KEY = "-----BEGIN PRIVATE KEY-----\nMIIEfake\n-----END PRIVATE KEY-----\n"
 MINE = "only here\n"
@@ -91,13 +93,16 @@ class Trip:
             workspace_root=str(self.root),
         )
 
-    def go(self, *, cfg=None) -> materialize.PackedItem:
+    def go(self, *, cfg=None, rules=None) -> materialize.PackedItem:
+        """``rules``: B's machine (what names it takes)."""
         out = self.pack(self.a, cfg=cfg)
         txn = self.txn()
+        txn.rules = rules or txn.rules
         txn.prepare_item(
             _item(self.kind, self.a), TargetDecision("w0", str(self.b), DestMode.FRESH, "workspace-root"), out.doc
         )
         self.commit(txn)
+        self.warnings = list(txn.warnings)
         self.row = MapRow(str(self.a), "peer", str(self.b), "out", state=out.state)
         self.row_b = MapRow(str(self.b), "peer", str(self.a), "in", state=txn.map_states()["w0"])
         return out
@@ -217,6 +222,136 @@ def test_a_secret_released_on_the_way_there_survives_the_way_back(kind, name, re
     assert (t.a / name).read_text() == "TOKEN=only here\n"
     assert (t.a / "w.txt").read_text() == "edited there\n"
     assert t.named(name)
+
+
+# -- what never arrived there --------------------------------------------------------------------------------------
+
+THERE = {
+    "control": ("\u00c3\u0084nderung.txt", None),  # an umlaut read as Latin-1 once: no machine takes U+0084
+    "windows": ("a:b.txt", PlatformRules(windows=True, case_insensitive=True)),
+    "case": ("Foo.txt", PlatformRules(windows=False, case_insensitive=True)),
+}
+
+
+@pytest.mark.parametrize("older", [False, True])
+@pytest.mark.parametrize("commits", [0, 1])
+@pytest.mark.parametrize("kind", [ItemKind.FILE_TREE, ItemKind.GIT_REPO], ids=["folder", "repo"])
+@pytest.mark.parametrize("case", THERE)
+def test_what_the_other_machine_never_had_is_not_deleted(trip, case, kind, commits, older):
+    """One name B does not take: it leaves the file out, or does not check the repository out at all, or has one file
+    for two names. What does not come back from there was not deleted there."""
+    name, rules = THERE[case]
+    names = [name, "ok.txt", "sub/deep.txt", *(["foo.txt"] if case == "case" else [])]
+    t = trip(kind)
+    (t.a / "sub").mkdir(parents=True)
+    if kind is ItemKind.GIT_REPO:
+        t.ra = RepoBuilder.init(t.a)
+        for rel in names if commits else ():
+            t.ra.write(rel, f"{rel} committed\n")
+        if commits:
+            t.ra.commit_all("one")
+    for rel in names:
+        (t.a / rel).write_text(f"{rel} of today\n")
+    before = tree_digest(t.a)
+    t.go(rules=rules)
+    if kind is ItemKind.FILE_TREE:
+        assert any("not put here" in w for w in t.warnings), "the way there says so already"
+    where = t.back(doc=_older if older else None)
+    assert tree_digest(t.a) == before
+    if kind is ItemKind.FILE_TREE:
+        assert where == t.a and any("may not have been accepted there" in w for w in t.warnings), t.warnings
+    elif case != "case":
+        assert where != t.a
+
+
+def test_git_one_file_for_two_names_does_not_replace_either(trip):
+    """A file system without upper and lower case holds one of ``Foo.txt`` and ``foo.txt``; git reads it for both."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for rel in ("Foo.txt", "foo.txt", "ok.txt"):
+        t.ra.write(rel, f"{rel}\n")
+    t.ra.commit_all("one")
+    t.go()
+    (t.b / "Foo.txt").write_text("foo.txt\n")
+    before = tree_digest(t.a)
+    assert t.back() != t.a
+    assert tree_digest(t.a) == before
+
+
+def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(git, trip, user_home, handover_root):
+    """Also when somebody checked it out by hand there since: it has the last commit then, not what was uncommitted
+    here. This machine knows from the answer of the handover, whatever version the other one runs."""
+    t = trip(ItemKind.GIT_REPO)
+    RepoBuilder.init(t.a).write("w.txt", MINE)
+    out = t.pack(t.a)
+    facts = env_facts(user_home, workspace_root=handover_root)
+
+    def assess(state) -> materialize.Assessment:
+        return materialize.assess(
+            dataclasses.replace(_item(t.kind, t.b), git=GitProbe(git).info(str(t.a), t.cfg)),
+            str(t.a),
+            git=git,
+            probe=GitProbe(git),
+            out_row=MapRow(str(t.a), "peer", str(t.b), "out", state=state),
+            tree_fingerprint=None,
+            target_facts=facts,
+            fallback=lambda d: d + "-new",
+            tmp=t.tmp / "assess",
+            cfg=t.cfg,
+            recorded=True,
+            local_choice=False,
+        )
+
+    assert assess(out.state).mode is DestMode.RETURN
+    bare = assess({**out.state, "not_checked_out": True})
+    assert bare.mode is DestMode.FRESH and bare.conflict.fallback_dest == f"{t.a}-new"
+
+
+@pytest.mark.parametrize("by", ["file", "link", "files", "gone"])
+def test_git_a_submodule_with_work_in_it_is_not_removed(trip, by):
+    """Its folder arrives empty there. Whatever takes its place there says nothing about what lies in it here."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    t.ra.write("w.txt", MINE)
+    inner = RepoBuilder.init(t.a / "sub")
+    inner.write("in.txt", "one\n")
+    inner.commit_all("inner")
+    t.ra.add("sub", "w.txt")
+    t.ra.commit("sub")
+    inner.write("in.txt", "uncommitted in the submodule\n")
+    inner.write("new.txt", "untracked\n")
+    t.go()
+    (t.b / "sub").rmdir()
+    if by == "file":
+        (t.b / "sub").write_text("a file\n")
+    elif by == "link":
+        os.symlink("w.txt", t.b / "sub")
+    elif by == "files":
+        (t.b / "sub").mkdir()
+        (t.b / "sub" / "z.txt").write_text("z\n")
+    before = tree_digest(t.a / "sub", exclude=())
+    where = t.back()
+    assert (where == t.a) == (by in ("files", "gone"))
+    assert {k: v for k, v in tree_digest(t.a / "sub", exclude=()).items() if k != b"z.txt"} == before
+
+
+def test_folder_a_file_saved_while_the_folder_is_packed_is_not_replaced(folder, monkeypatch):
+    """What travelled is the version before: the folder is not as it was handed over, so the copy goes elsewhere."""
+    from ctx_handover.engine import filetree
+
+    real = filetree.pack_tree
+
+    def pack(*a, **kw):
+        manifest = real(*a, **kw)
+        (folder.a / "w.txt").write_text("saved while it was packed\n")
+        return manifest
+
+    shutil.rmtree(folder.b)
+    with monkeypatch.context() as m:
+        m.setattr(filetree, "pack_tree", pack)
+        folder.go()
+    assert folder.back() != folder.a
+    assert (folder.a / "w.txt").read_text() == "saved while it was packed\n"
 
 
 # -- a folder without git ---------------------------------------------------------------------------------------
@@ -875,8 +1010,9 @@ def test_git_a_refused_return_changes_nothing(repo, committed, user_home):
     assert _view(repo.ra) == before and repo.ra.path("w.txt").read_text() == "work of today\n"
 
 
+@pytest.mark.parametrize("uncommitted", [False, True])
 @pytest.mark.parametrize("nth", [5, 99])
-def test_git_a_file_changed_after_the_interruption_is_not_overwritten(repo, monkeypatch, nth):
+def test_git_a_file_changed_after_the_interruption_is_not_overwritten(repo, monkeypatch, nth, uncommitted):
     repo.rb.write("clean.txt", "edited there\n")
     repo.rb.write("w.txt", "edited there too\n")
     repo.rb.remove("gone.txt")
@@ -889,12 +1025,112 @@ def test_git_a_file_changed_after_the_interruption_is_not_overwritten(repo, monk
         except _Dies:
             pass
     repo.ra.write("clean.txt", "typed here since\n")
-    repo.ra.write("gone.txt", "written again since\n")
-    with pytest.raises(gitops.ConflictError, match="changed while"):
+    if uncommitted:
+        repo.ra.write("gone.txt", "written again since\n")
+    with pytest.raises(gitops.ConflictError, match="is as it was" if uncommitted else "changed while") as got:
         repo.commit(_resumed(repo, snap, txn.staging))
     assert repo.ra.path("clean.txt").read_text() == "typed here since\n"
-    assert repo.ra.path("gone.txt").read_text() == "written again since\n"
+    assert repo.ra.path("gone.txt").read_text() == ("written again since\n" if uncommitted else MINE)
+    if uncommitted:  # its version from before was not committed: the staging has it, and stays
+        assert got.value.details["needs_attention"] is True and got.value.details["count"] == 1
+        assert Path(got.value.message.rpartition(" is ")[2]).read_text() == MINE
+    else:
+        assert "needs_attention" not in got.value.details
     assert repo.ra.path("w.txt").read_text() == MINE, "the rest is as it was"
+
+
+@pytest.mark.parametrize("nth", [1, 4, 6, 7])
+def test_git_a_merge_begun_since_an_interruption_keeps_the_staging(repo, monkeypatch, nth):
+    """Nothing can be undone while git merges, and the uncommitted files of this machine lie in the staging only."""
+    repo.rb.write("w.txt", "edited there\n")
+    repo.rb.write("u.txt", "edited there\n")
+    txn = repo.prepare_back()
+    snap = txn.snapshot()
+    with monkeypatch.context() as m:
+        _dies_at(m, repo.a, nth)
+        with pytest.raises(_Dies):
+            repo.commit(txn)
+    merging = repo.a / ".git" / "MERGE_HEAD"
+    merging.write_text(repo.ra.head() + "\n")
+    again = _resumed(repo, snap, txn.staging)
+    with pytest.raises(gitops.ConflictError) as got:
+        repo.commit(again)
+    if repo.ra.path("w.txt").read_text() == MINE:  # it had not changed a file yet
+        return
+    assert nth > 1 and got.value.details["needs_attention"] is True
+    with pytest.raises(gitops.ConflictError) as kept:
+        again.discard()
+    assert kept.value.details["needs_attention"] is True and txn.staging.exists()
+    merging.unlink()
+    command = got.value.message.rpartition("then run: ")[2]
+    name, _, args = command.partition(" git -C ")
+    var, _, where = name.partition("=")
+    dest, _, tree = args.partition(" checkout ")
+    repo.ra.run("checkout", tree.partition(" ")[0], "--", ".", env_extra={var: where})
+    assert dest == str(repo.a)
+    for rel in ("w.txt", "u.txt", "s.txt", "new.txt"):
+        assert repo.ra.path(rel).read_text() == MINE, rel
+
+
+@pytest.mark.parametrize("since", ["created", "edited", "removed"])
+def test_folder_a_resumed_step_that_refuses_puts_everything_back_first(folder, monkeypatch, since):
+    """The step died with a file in its backup, and somebody made, edited or deleted another one that is on the list.
+    The backup was the only copy, and the staging goes when the job ends."""
+    from ctx_handover.engine import filetree
+
+    (folder.b / "gone.txt").unlink()
+    for rel in ("u.txt", "w.txt", "new.txt"):
+        (folder.b / rel).write_text("edited there\n")
+    txn = folder.prepare_back()
+    snap = txn.snapshot()
+    real = filetree._move
+
+    def move(*args):
+        real(*args)
+        raise _Dies
+
+    with monkeypatch.context() as m:
+        m.setattr(filetree, "_move", move)
+        with pytest.raises(_Dies):
+            folder.commit(txn)
+    away = [rel for rel in ("gone.txt", "u.txt", "w.txt") if not (folder.a / rel).exists()]
+    assert len(away) == 1
+    other = next(rel for rel in ("w.txt", "u.txt") if rel not in away)
+    if since == "created":
+        (folder.a / "new.txt").write_text("typed here\n")
+    elif since == "edited":
+        (folder.a / other).write_text("typed here\n")
+    else:
+        (folder.a / other).unlink()
+    again = _resumed(folder, snap, txn.staging)
+    with pytest.raises(gitops.ConflictError) as got:
+        folder.commit(again)
+    assert "needs_attention" not in got.value.details
+    again.discard()
+    shutil.rmtree(txn.staging)
+    assert (folder.a / away[0]).read_text() == MINE
+    texts = {(folder.a / rel).read_text() for rel in ("new.txt", other) if (folder.a / rel).exists()}
+    assert since == "removed" or "typed here\n" in texts
+
+
+def test_folder_the_staging_is_not_given_up_while_it_has_the_only_copy(folder, monkeypatch):
+    """The job ends without another try of the step: what lies in a backup goes back, or the staging stays."""
+    from ctx_handover.engine import filetree
+
+    (folder.b / "w.txt").write_text("edited there\n")
+    txn = folder.prepare_back()
+    snap = txn.snapshot()
+    with monkeypatch.context() as m:
+        m.setattr(filetree, "_swap_in", lambda *a: (_ for _ in ()).throw(_Dies()))
+        with pytest.raises(_Dies):
+            folder.commit(txn)
+    (folder.a / "w.txt").write_text("typed here since\n")
+    with pytest.raises(gitops.ConflictError) as got:
+        _resumed(folder, snap, txn.staging).discard()
+    assert got.value.details["needs_attention"] is True
+    (folder.a / "w.txt").unlink()
+    _resumed(folder, snap, txn.staging).discard()
+    assert (folder.a / "w.txt").read_text() == MINE
 
 
 def test_git_a_half_written_file_is_no_change_of_the_user(repo, monkeypatch):
@@ -1138,6 +1374,19 @@ def test_the_list_names_everything_that_is_there_and_was_not_sent(repo):
         b"inner": "nested_repo",
     }
     assert left.why(b"build/a/b.o") == "ignored" and left.why(b"gone.txt") is None and left.why(b"w.txt") is None
+
+
+def test_a_name_in_another_unicode_form_is_the_same_name():
+    left = gitops.LeftOut({"u\u0308ber/a.txt".encode(): "size"}, True)
+    assert left.why("\u00fcber/a.txt".encode()) == "size" and left.why(b"uber/a.txt") is None
+
+
+def test_git_a_pipe_in_place_of_a_tracked_file_is_left_out(repo):
+    """``git add`` fails on it: the handover ended with an internal error."""
+    repo.rb.remove("w.txt")
+    os.mkfifo(repo.rb.path("w.txt"))
+    assert repo.back() == repo.a
+    assert repo.ra.path("w.txt").read_text() == MINE and repo.named("w.txt")
 
 
 def test_a_folder_that_cannot_be_read_is_on_the_list(repo, monkeypatch):

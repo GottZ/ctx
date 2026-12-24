@@ -54,7 +54,7 @@ from pathlib import Path
 
 from . import filetree, gitapply, gitpack, pathmap
 from .contracts import BlockSink
-from .errors import BadRequest, ConflictError, InsufficientStorage, PayloadTooLarge, PolicyDenied
+from .errors import BadRequest, ConflictError, HandoverError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
     DOC_LIST_CAP,
     Git,
@@ -291,6 +291,8 @@ def assess(
         roots = set(probe.root_commits(str(d)))
         theirs = set(item.git.root_commits) if item.git else set()
         out_state = git_state_of(out_row.state) if out_row is not None and out_row.direction == "out" else None
+        if out_state is not None and (out_row.state or {}).get("not_checked_out"):
+            return conflict("dirty", "its files were never put in place on the other machine")
         if not (roots & theirs) and out_state is None:
             return conflict("foreign", "a different repository is at the destination")
         if out_state is not None:
@@ -948,6 +950,11 @@ class WorkspaceTxn:
                 return Path(cand)
         return None
 
+    @staticmethod
+    def _half_done(p: _Prepared) -> str:
+        """The record of a git update/return step that began and neither ended nor was undone."""
+        return f"c1:{p.item_id}:forward"
+
     def _forward(self, p: _Prepared) -> Callable[[], None]:
         def run() -> None:
             final: Path | None = None
@@ -960,17 +967,22 @@ class WorkspaceTxn:
                             "the copy the handover had prepared is gone", kind="partial_missing", path=str(partial)
                         )
             if final is None and p.kind == "git":
-                marker = f"c1:{p.item_id}:forward"
-                final = Path(
-                    gitapply.commit(
-                        self.git,
-                        p.state,
-                        p.pack_item,
-                        mark=lambda: self._steps.put(marker, {}),
-                        resume=self._steps.get(marker) is not None,
-                        tmp=self.staging / "git-tmp" / p.item_id,
+                marker = self._half_done(p)
+                try:
+                    final = Path(
+                        gitapply.commit(
+                            self.git,
+                            p.state,
+                            p.pack_item,
+                            mark=lambda: self._steps.put(marker, {}),
+                            resume=self._steps.get(marker) is not None,
+                            tmp=self.staging / "git-tmp" / p.item_id,
+                        )
                     )
-                )
+                except HandoverError as exc:
+                    if not exc.details.get("needs_attention"):  # nothing of the step is left in the repository
+                        self._steps.drop(marker)
+                    raise
             elif final is None and p.kind == "tree":
                 final = Path(filetree.commit(p.state)["dest"])
             elif final is None:
@@ -1027,6 +1039,7 @@ class WorkspaceTxn:
                 interrupted = self._steps.get(marker) is not None
                 self._steps.put(marker, {})
                 gitapply.rollback(self.git, replace(p.state, dest=final), p.pack_item, partial=interrupted)
+                self._steps.drop(self._half_done(p))
             elif p.kind == "tree":
                 filetree.rollback(replace(p.state, dest=final))
             else:
@@ -1238,11 +1251,15 @@ class WorkspaceTxn:
 
     def discard(self) -> None:
         """Drop everything prepared and not committed (partials, staged files, quarantines, created parents) — also
-        what a PREPARE that was cut short left without a snapshot naming it (``_drop_recorded``)."""
+        what a PREPARE that was cut short left without a snapshot naming it (``_drop_recorded``). ``ConflictError``
+        (``needs_attention``) while the staging holds the only copy of a file of the destination: the caller keeps
+        it."""
         for p in reversed(self.items):
             if p.committed:
                 continue
             if p.kind == "git":
+                if self._steps.get(self._half_done(p)) is not None:
+                    raise gitapply.half_done(p.state)
                 gitapply.discard(self.git, p.state)
             elif p.kind == "tree":
                 filetree.discard(p.state)
@@ -1396,7 +1413,8 @@ def pack_plan_item(
             root, IgnoreMatcher.for_tree(root, tuple(extra_ignore)), cfg, cancelled, names=names
         )
         dropped: list[NotTransferred] = []
-        manifest = filetree.pack_tree(entries, root, store, cancelled, cfg=cfg, dropped=dropped)
+        packed: dict[str, list] = {}
+        manifest = filetree.pack_tree(entries, root, store, cancelled, cfg=cfg, dropped=dropped, packed=packed)
         if dropped:  # gone or changed since the scan: reported, not counted
             gone = {n.path: n.why for n in dropped}
             names |= {filetree.entry_rel_bytes(e): gone[e.path] for e in entries if e.type == "file" and e.path in gone}
@@ -1419,7 +1437,7 @@ def pack_plan_item(
             "case_collisions": pairs,
             "ntfs_invalid": invalid,
         }
-        state = map_state_of(filetree.fingerprint(root, entries))
+        state = map_state_of({"v": filetree.FP_VERSION, "files": packed})
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))
     if item.kind is ItemKind.EXTRA_FILE:
         path, cache = Path(item.source_path), cache or SourceCheckCache()

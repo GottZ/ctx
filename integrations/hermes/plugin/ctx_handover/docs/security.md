@@ -129,7 +129,7 @@ environment.
 outside it, in a repository returning to the folder this machine handed it away from, a `--dest`/`--map` typed here,
 and a folder the same peer delivered into here before (a later handover from that peer may write there again), never
 over uncommitted local work except an unchanged copy this plugin handed away earlier (there it deletes only what the
-sending machine deleted, see [Limits](limits.md)), and the session's cache files
+sending machine had and deleted, see [Limits](limits.md)), and the session's cache files
 under HERMES_HOME; on the source — ends, archives, hides and renames the handed-over session, pauses its
 goal/heartbeat/loop and blocks new turns on it (each blocked message leaves a placeholder that `/handover reclaim`
 rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY` (at the first pairing or,

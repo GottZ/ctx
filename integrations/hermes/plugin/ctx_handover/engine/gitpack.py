@@ -260,6 +260,8 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
         except OSError:
             continue
         if not stat.S_ISREG(st.st_mode):
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                out.skip(rec, "special")  # git fails on a pipe or socket in place of a tracked file
             continue
 
         def judge(proven_only: bool, path: Path = path) -> str | None:

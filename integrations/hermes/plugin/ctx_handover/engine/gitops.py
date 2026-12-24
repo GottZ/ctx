@@ -38,6 +38,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -58,8 +60,8 @@ from .jsonutil import OBJECT_BLOCK_SIZE, canonical_bytes, check_object_manifest,
 from .jsonutil import object_id as _object_id
 from .jsonutil import object_manifest as _split_object
 from .ledger import held_lock
-from .model import GitInfo, GitState, ObjectManifest
-from .paths import PlatformRules, check_rel, collisions, strip_url_userinfo
+from .model import GitInfo, GitState, NotTransferred, ObjectManifest
+from .paths import PlatformRules, check_rel, collisions, fold_key, strip_url_userinfo
 from .policy import PolicyConfig, is_denied_name
 
 MIN_GIT = (2, 38)
@@ -1994,11 +1996,17 @@ class LeftOut:
         """Paths of a stash entry the sender held back: what it took out of the work tree is still there."""
         self.unnamed_stash = not complete and "stash_secret" in self.shown.values()
         """An older sender held back a stash entry and does not say which paths it is about."""
+        self._composed = {self._nfc(name): why for name, why in self.names.items()}
+
+    @staticmethod
+    def _nfc(rel: bytes) -> str:
+        """Some file systems store a name in another Unicode form than it was written in (HFS+)."""
+        return unicodedata.normalize("NFC", os.fsdecode(rel))
 
     def why(self, rel: bytes) -> str | None:
         """The reason ``rel`` or a folder above it was not sent, None when the list does not name it."""
         while rel:
-            why = self.names.get(rel) or self.shown.get(display_path(rel))
+            why = self.names.get(rel) or self.shown.get(display_path(rel)) or self._composed.get(self._nfc(rel))
             if why is not None:
                 return why
             rel = rel.rpartition(b"/")[0]
@@ -2037,6 +2045,25 @@ def add_unsent(
             elif rel not in sent:
                 plain = child.is_file(follow_symlinks=False) or child.is_symlink()
                 names[rel] = "changed" if plain else "special"
+
+
+def may_not_have_arrived(lost: Collection[str], names: Iterable[str]) -> set[str]:
+    """The names among ``lost`` that not every machine takes: invalid somewhere (``paths.check_rel`` with the Windows
+    rules: control characters, reserved names …), or equal to another one of ``names`` but for upper and lower case.
+    The machine they were sent to may have left them out; that they do not come back says nothing."""
+    if not lost:
+        return set()
+    folded = Counter(fold_key(name, _CASE_FOLDING) for name in names)
+    found = set()
+    for name in lost:
+        try:
+            check_rel(name, _NTFS)
+        except PolicyDenied:
+            found.add(name)
+        else:
+            if folded[fold_key(name, _CASE_FOLDING)] > 1:
+                found.add(name)
+    return found
 
 
 def put_left(store: BlockSink, names: Mapping[bytes, str]) -> str | None:
@@ -2082,10 +2109,18 @@ _WHY_LEFT = {
     "changed": "changed while it was read",
     "unwatched": "git there is told not to look at its changes",
     "stash": "in a stash entry that was held back",
+    "name": "its name may not have been accepted there",
     "refused": "not accepted here",
 }
 _KEPT_LINE = 450
 """Names of one warning line (characters): the report cuts a warning at 600."""
+
+
+def refused_warnings(dest: str | os.PathLike, skipped: Iterable[NotTransferred]) -> list[str]:
+    """What arrived and was not put in place, for the person who will miss it there."""
+    names = [n.path for n in skipped]
+    shown = ", ".join(repr(name[:200]) for name in names[:5]) + (f" and {len(names) - 5} more" if names[5:] else "")
+    return [f"{dest}: not put here, this machine does not accept the name or kind: {shown}"] if names else []
 
 
 def kept_warnings(dest: str | os.PathLike, kept: Iterable[tuple[str, str | None]]) -> list[str]:

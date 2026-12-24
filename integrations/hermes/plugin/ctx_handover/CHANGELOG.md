@@ -12,23 +12,32 @@ there:
   the uncommitted changes of a tracked file went back to the last commit when the other machine held its changes back.
   The pack now lists what is still there and was not sent. Such a file stays as it was, staged content included, and the
   final message names it ("kept here, the other machine did not send it").
+- **What never arrived there was not deleted there.** One file name the other machine does not take (a control character,
+  a name Windows forbids, two names that differ only in case) leaves a file out there, or a whole repository without its
+  files. The way back then deleted those files here. A folder without git keeps such a file now and names it; a
+  repository that was never checked out there comes back into a new folder. The way there says what it left out.
 - **Works with an older sender too.** Without that list (0.1.8 and older) nothing is taken for deleted unless git itself
   or the older lists prove it; the message says which files that left here. An older *receiving* machine still deletes:
   see [Limits](docs/limits.md).
-- **A return that fails or is interrupted takes nothing with it.** Undoing a half-done step reset every tracked file to
-  the state of the handover, also a tracked `.env` with changes of its own that had never been part of it, and whatever
-  you had typed since a crash. Such files are left alone now, and so are a stash entry and a commit made in the
-  meantime. When what arrives would replace changes here that the other machine never got, or held back, the project goes
+- **A return that fails or is interrupted.** Undoing a half-done step reset every tracked file to the state of the
+  handover, also a tracked `.env` with changes of its own that had never been part of it, and whatever you had typed
+  since a crash. Such files are left alone now, and so are a stash entry and a commit made in the meantime. As long as
+  the plugin's staging folder has the only copy of a file of yours (you changed it, or started a `git merge`, before the
+  step could be undone), that folder is kept, and the message says where the file is; before, it was deleted. When what arrives would replace changes here that the other machine never got, or held back, the project goes
   to a new folder instead of failing or replacing them.
 - Without git, a project in which a file has taken the place of a folder, or a folder that of a file, goes to a new
   folder; the handover failed.
 - A return no longer puts the other machine's files on a branch that has other commits here: the project goes to a new
   folder.
 - `git gc` no longer fails after an undone return.
+- **A submodule with work in it** is no longer removed when a file or link has its place on the other machine.
+- **A file saved while a folder without git is packed** counts as changed since the handover. The way back replaced it with
+  the version before.
 - **What is staged of a file you did not send** (`git add -f .env`) is still staged after the way back.
 - **Credentials under a second name:** a hard link that was there only while the file was opened was not noticed. The
   open file is compared with the credential files the plugin knows, whatever its number of names.
-- Packing a repository ends also while a program keeps writing new secret files into it.
+- Packing a repository ends also while a program keeps writing new secret files into it, and no longer fails when a pipe or
+  socket has the place of a tracked file.
 - A handover that 0.1.8 or older prepared here and that is resumed after the update is stopped instead of finished: hand
   over again.
 
