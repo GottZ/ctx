@@ -136,15 +136,16 @@ func TestContractHandler_Anon403(t *testing.T) {
 // /health shows as attention and degraded. The admin's report says how old it is
 // and why it does not count.
 func TestContract_AStaleReportIsUnchecked(t *testing.T) {
-	schemacontract.RecheckingEvery(time.Minute)
 	t.Cleanup(func() { schemacontract.RecheckingEvery(0) })
 	for _, tc := range []struct {
-		age            time.Duration
+		age, pause     time.Duration
 		status, health string
 	}{
-		{30 * time.Second, "ok", "ok"},
-		{10 * time.Minute, "unchecked", "attention"},
+		{30 * time.Second, time.Minute, "ok", "ok"},
+		{10 * time.Minute, time.Millisecond, "unchecked", "attention"},
 	} {
+		schemacontract.RecheckingEvery(tc.pause)
+		time.Sleep(20 * time.Millisecond) // more than three of the short pause
 		seedReport(t, schemacontract.Report{Status: schemacontract.StatusOK, Mode: schemacontract.ModeWarn, CheckedAt: time.Now().Add(-tc.age)})
 		var got struct {
 			Status     string `json:"status"`

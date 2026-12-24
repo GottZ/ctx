@@ -12,7 +12,7 @@ import (
 // the operator's decision to live with an old one.
 func TestLatestReport_AgeAndStale(t *testing.T) {
 	before := latestReport.Load()
-	t.Cleanup(func() { latestReport.Store(before); RecheckingEvery(0) })
+	t.Cleanup(func() { latestReport.Store(before); recheckEvery.Store(nil) })
 	found := []Drift{{Class: ClassUnknownObject, Severity: SeverityParam, Object: "table:x"}}
 	for _, tc := range []struct {
 		what        string
@@ -31,7 +31,7 @@ func TestLatestReport_AgeAndStale(t *testing.T) {
 		{"no re-check is due", 24 * time.Hour, 0, 0, StatusOK, StatusOK, ""},
 		{"a clock that was set back", -time.Hour, 0, time.Minute, StatusOK, StatusOK, ""},
 	} {
-		RecheckingEvery(tc.pause)
+		recheckEvery.Store(&cadence{pause: tc.pause, since: time.Now().Add(-48 * time.Hour)})
 		StoreReport(Report{Status: tc.status, CheckedAt: time.Now().Add(-tc.age), Drifts: found, took: tc.took})
 		got, ok := LatestReport()
 		if !ok || got.Status != tc.want || (got.Stale == "") != (tc.stale == "") || !strings.Contains(got.Stale, tc.stale) {
@@ -43,5 +43,22 @@ func TestLatestReport_AgeAndStale(t *testing.T) {
 		if len(got.Drifts) != 1 {
 			t.Errorf("%s: what the check found is gone: %+v", tc.what, got.Drifts)
 		}
+	}
+
+	// contract.recheck_interval turned on, or shortened, over an old report: the
+	// first re-check on the new pause is only beginning.
+	StoreReport(Report{Status: StatusOK, CheckedAt: time.Now().Add(-10 * time.Hour)})
+	for _, was := range []time.Duration{0, 24 * time.Hour} {
+		recheckEvery.Store(&cadence{pause: was, since: time.Now().Add(-48 * time.Hour)})
+		RecheckingEvery(time.Minute)
+		RecheckingEvery(time.Minute)
+		if got, _ := LatestReport(); got.Status != StatusOK {
+			t.Errorf("a pause of %s until now: status %s (%s), want ok", was, got.Status, got.Stale)
+		}
+	}
+	recheckEvery.Load().since = time.Now().Add(-4 * time.Minute)
+	RecheckingEvery(time.Minute) // says the same pause again
+	if got, _ := LatestReport(); got.Status != StatusUnchecked {
+		t.Errorf("four minutes on the new pause: status %s, want unchecked", got.Status)
 	}
 }

@@ -40,15 +40,23 @@ func LatestReport() (Report, bool) {
 	return p.at(time.Now()), true
 }
 
-// recheckEvery is the pause between two re-checks, 0 while none are due.
-var recheckEvery atomic.Int64
+// recheckEvery is the pause between two re-checks and since when it is that; nil
+// or a pause of 0 while none are due.
+var recheckEvery atomic.Pointer[cadence]
+
+type cadence struct {
+	pause time.Duration
+	since time.Time
+}
 
 // RecheckingEvery says that the next re-check begins this long after the last
 // one ended; 0 that none is due. The re-check ticker says it before each pause
-// and before each check, so a report is judged by the pause it was left with
-// and not by a setting that changed meanwhile.
+// and before each check. Another pause than before counts from now on: a report
+// from a time when none was due, or a longer one, is old and not overdue.
 func RecheckingEvery(pause time.Duration) {
-	recheckEvery.Store(int64(pause))
+	if c := recheckEvery.Load(); c == nil || c.pause != pause {
+		recheckEvery.Store(&cadence{pause: pause, since: time.Now()})
+	}
 }
 
 // staleAfter is how many re-checks a report outlives before it counts as
@@ -65,12 +73,12 @@ const staleAfter = 3
 func (r Report) at(now time.Time) Report {
 	age := max(0, now.Sub(r.CheckedAt))
 	r.AgeSeconds = int64(age / time.Second)
-	pause := time.Duration(recheckEvery.Load())
-	if pause <= 0 || age/staleAfter <= pause+r.took {
+	c := recheckEvery.Load()
+	if c == nil || c.pause <= 0 || min(age, now.Sub(c.since))/staleAfter <= c.pause+r.took {
 		return r
 	}
 	r.Status = StatusUnchecked
-	r.Stale = fmt.Sprintf("this is what the schema was %s ago; a re-check is due every %s", age.Round(time.Second), pause)
+	r.Stale = fmt.Sprintf("this is what the schema was %s ago; a re-check is due every %s", age.Round(time.Second), c.pause)
 	flightMu.Lock()
 	defer flightMu.Unlock()
 	if inFlight != nil {

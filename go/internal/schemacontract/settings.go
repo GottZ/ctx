@@ -19,15 +19,12 @@ import (
 // constants of every built-in kind), at the values the manifest is generated
 // under.
 //
-// search_path changes it too and stays the session's own, since it decides which
-// tables the statements of ctx find, so what the contract reads through it is
-// what they meet. Only pg_catalog comes first, as it does unless a path names it
-// later: pgcrypto brings functions to public that PostgreSQL has as well, and a
-// default on one of those would read qualified.
+// search_path changes it too and stays the session's own: it decides which
+// tables and functions the statements of ctx find, so what the contract reads
+// through it is what they meet.
 const fixedSettings = `SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, MDY'; SET LOCAL IntervalStyle = 'postgres';
 SET LOCAL extra_float_digits = 1; SET LOCAL bytea_output = 'hex';
-SET LOCAL quote_all_identifiers = off; SET LOCAL standard_conforming_strings = on;
-SELECT set_config('search_path', concat_ws(', ', 'pg_catalog', NULLIF(current_setting('search_path'), '')), true)`
+SET LOCAL quote_all_identifiers = off; SET LOCAL standard_conforming_strings = on`
 
 // underFixedSettings runs read under fixedSettings and gives the session its
 // own back. On a pool that is a transaction of its own, READ COMMITTED whatever

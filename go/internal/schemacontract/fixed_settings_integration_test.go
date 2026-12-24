@@ -5,6 +5,7 @@ package schemacontract
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,17 +63,19 @@ func TestCheck_ReadsTheSameUnderEverySession(t *testing.T) {
 
 // TestIntrospect_ConstantsOfEveryKind reads objects whose definitions hold a
 // constant each of the settings prints differently, more kinds than ctx has: a
-// migration may bring the next one.
+// migration may bring the next one. They stand on a table of ctx, since on
+// another one no definition is read.
 func TestIntrospect_ConstantsOfEveryKind(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
+	before := len(Embedded().Tables["context_sources"].Columns)
 	execAll(t, pool, `CREATE FUNCTION zz_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`, `
-		CREATE TABLE zz_forms (id int,
-			at timestamptz DEFAULT '2020-01-02 03:04:05+00', long interval DEFAULT '1 day 02:03:04',
-			third float8 DEFAULT '0.30000000000000004'::float8, raw bytea DEFAULT '\x00ff', path text DEFAULT 'a\b')`,
-		`CREATE INDEX zz_forms_at ON zz_forms (id) WHERE at > '2020-01-02 03:04:05+00'`,
-		`CREATE TRIGGER zz_forms_at AFTER INSERT ON zz_forms FOR EACH ROW WHEN (NEW.at > '2020-01-02 03:04:05+00') EXECUTE FUNCTION zz_fn()`,
-		`CREATE RULE zz_forms_at AS ON DELETE TO zz_forms WHERE OLD.at > '2020-01-02 03:04:05+00' DO ALSO NOTHING`)
+		ALTER TABLE context_sources
+			ADD zz_at timestamptz DEFAULT '2020-01-02 03:04:05+00', ADD zz_long interval DEFAULT '1 day 02:03:04',
+			ADD zz_third float8 DEFAULT '0.30000000000000004'::float8, ADD zz_raw bytea DEFAULT '\x00ff', ADD zz_path text DEFAULT 'a\b'`,
+		`CREATE INDEX zz_forms_at ON context_sources (id) WHERE zz_at > '2020-01-02 03:04:05+00'`,
+		`CREATE TRIGGER zz_forms_at AFTER INSERT ON context_sources FOR EACH ROW WHEN (NEW.zz_at > '2020-01-02 03:04:05+00') EXECUTE FUNCTION zz_fn()`,
+		`CREATE RULE zz_forms_at AS ON DELETE TO context_sources WHERE OLD.zz_at > '2020-01-02 03:04:05+00' DO ALSO NOTHING`)
 	read := func(q Querier) LiveSnapshot {
 		live, err := Introspect(ctx, q)
 		if err != nil {
@@ -81,8 +84,9 @@ func TestIntrospect_ConstantsOfEveryKind(t *testing.T) {
 		return live
 	}
 	want := read(pool)
-	if got := len(want.Tables["zz_forms"].Columns); got != 6 {
-		t.Fatalf("%d columns read, want 6", got)
+	added := want.Tables["context_sources"].Columns[before:]
+	if len(added) != 5 || slices.ContainsFunc(added, func(c ColumnSpec) bool { return c.Default == "" }) {
+		t.Fatalf("read of the added columns: %+v, want five with their defaults", added)
 	}
 	for _, s := range otherPrints {
 		other := testdb.WithSessionSettings(t, pool, map[string]string{s.name: s.value})
@@ -141,6 +145,11 @@ func TestCheck_TheSearchPathStaysTheSessions(t *testing.T) {
 	report := mustCheck(t, testdb.WithSessionSettings(t, pool, map[string]string{"search_path": "zz, public"}))
 	if report.Status != StatusDrift || findDrift(report.Drifts, "constraint:context_dream_links.context_dream_links_source_block_id_fkey") == nil {
 		t.Errorf("status %s with %d drifts, want the foreign keys onto the hidden table among them", report.Status, len(report.Drifts))
+	}
+	// The same for a function of PostgreSQL's, when a path names its schema last.
+	execAll(t, pool, `CREATE SCHEMA zy`, `CREATE FUNCTION zy.length(text) RETURNS int LANGUAGE sql AS 'SELECT 1'`)
+	if report := mustCheck(t, testdb.WithSessionSettings(t, pool, map[string]string{"search_path": "zy, public, pg_catalog"})); report.Status != StatusDrift {
+		t.Errorf("status %s under a length() that is not PostgreSQL's, want drift", report.Status)
 	}
 	reportHolds(t, testdb.WithSessionSettings(t, pool, map[string]string{"search_path": "zz_none, public"}), "a path that hides nothing", nil, nil)
 }

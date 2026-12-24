@@ -239,7 +239,10 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 			if generated {
 				cs.GeneratedExprHash = sha256Hex(normalizeDef(*expr))
 			} else {
-				cs.Default = *expr
+				// pgcrypto brings functions to public that PostgreSQL has as well.
+				// Under a search_path that names pg_catalog behind public a default
+				// on PostgreSQL's own is written qualified, and is the same.
+				cs.Default = strings.ReplaceAll(*expr, "pg_catalog.", "")
 			}
 		}
 		cols[table] = append(cols[table], cs)
