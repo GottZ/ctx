@@ -38,7 +38,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestParseCPUAgainstTheBase is the gate at 256 KiB per form (the effect is
@@ -89,45 +88,55 @@ func TestParseCPUIsLinearInASharedPrefix(t *testing.T) {
 }
 
 // gatePrefixForms holds the prefix forms to a cost that is linear in the
-// prefix: one parse of a body takes as long as cpuPrefixParts parses of the
+// prefix: one parse of a body costs as much as cpuPrefixParts parses of the
 // same form at a cpuPrefixParts-th of its size. Both sides read as many bytes
-// of the same kind with the same code, one right after the other, so the
-// machine and what else runs on it weigh on both alike. A linear cost comes
-// to 1, one quadratic in the prefix to cpuPrefixParts, and a form fails where
-// it is nearer to the second: above the square root. Measured with one
-// measurement per form and size: 0.49 to 2.03 on a quiet host, 0.19 to 3.27
-// beside ten busy loops on the test's own two cores.
+// of the same kind with the same code, so the machine weighs on both alike,
+// and what counts is the processor time of the thread (threadCPU), so a wait
+// for the processor does not count. A linear cost comes to 1, one quadratic
+// in the prefix to cpuPrefixParts, and a form fails where it is nearer to the
+// second: above the square root. Measured on two cores: 0.52 to 1.92, beside
+// eight busy loops on the same two 0.52 to 1.81 (by the wall clock 0.09 to
+// 6.80 there); 23 and more with a scan of the rest at every invalid byte.
 //
 // Until 2026-12-24 the gate took the time at 256 KiB against the one at 64 KiB
 // (4 linear, 16 quadratic, at most 8), and against the base parse's (at most 2
-// or 4), which let it find a quadratic cost too small to show between those
-// two sizes. How two different programs compare is a property of the
-// processor, though: on the forms of invalid bytes the parse took 0.85 to
-// 1.30 × the base parse on the runners of thirty nights, and 2.02 to 2.54 ×
+// or 4). How two different programs compare is a property of the processor,
+// though: with two top-level keys of raw surrogates the chat parse took 0.88
+// to 1.18 × the base parse on the runners of thirty nights, and 2.53 or 2.54 ×
 // in each of three passes on the one that turned the gate red, with the cost
-// growing 4.0 × for 4 × the body. A quadratic cost with a small factor shows
-// at the largest body instead.
+// growing 4.0 × for 4 × the body. And on a busy core the smaller parse ran
+// between two turns of other processes while the larger one waited for some
+// (14 to 18 × for 4 × the body).
+//
+// The bound against the base parse also found a quadratic cost with a small
+// factor, which shows at the largest body now, and a dear but linear one,
+// which this gate does not judge: TestParseCPUAgainstTheBase,
+// TestEmbedInputCPUAgainstTheBase and the two route tests of a shared invalid
+// prefix find it where it is in the decoder or on the forms they have, and
+// nothing finds one that is only on raw surrogates or stray continuation
+// bytes.
 //
 // The first form over the bound ends the gate: a cost that is not linear
 // takes minutes on the forms after it.
 func gatePrefixForms(t *testing.T, forms func(size int) []cpuForm, parse func(f cpuForm) string) {
 	t.Helper()
+	runtime.LockOSThread() // threadCPU is this thread's
+	defer runtime.UnlockOSThread()
 	for _, size := range cpuPrefixSizes() {
 		parts := forms(size / cpuPrefixParts)
 		for i, whole := range forms(size) {
 			part := parts[i]
 			runtime.GC() // what the form before left behind is not marked during this one
 			gateForm(t, fmt.Sprintf("%s@%d", whole.name, len(whole.body)), func(pass int) []string {
-				t0 := time.Now()
+				c0 := threadCPU(t)
 				answer := parse(whole)
-				one := time.Since(t0)
-				t0 = time.Now()
+				c1 := threadCPU(t)
 				for range cpuPrefixParts {
 					if a := parse(part); a != answer {
 						t.Fatalf("form %s: the parse answers %q at %d B and %q at %d B", whole.name, answer, len(whole.body), a, len(part.body))
 					}
 				}
-				all := time.Since(t0)
+				one, all := c1-c0, threadCPU(t)-c1
 				ratio := float64(one) / float64(max(all, 1))
 				t.Logf("CPU prefix form=%s bytes=%d/%d answer=%s one=%v parts=%v ratio=%.2f pass=%d", whole.name, len(whole.body), len(part.body), answer, one, all, ratio, pass)
 				if limit := math.Sqrt(cpuPrefixParts); ratio > limit {

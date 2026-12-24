@@ -64,8 +64,9 @@ const cpuGrowthMax = 8
 // forms needed the third pass (hardening 4). A cost that is not linear goes
 // over in each pass: the quadratic copy (growth 12.4–23.1 under that load,
 // Delta-Review 4), and a backslash scan over a 32nd of the rest at every
-// invalid byte — growth 5.6–6.4 from 64 to 256 KiB, 36 × the linear cost at
-// 8 MiB (gatePrefixForms) — stayed red in every run.
+// invalid byte — growth 5.6–6.4 from 64 to 256 KiB, 25 to 36 × the linear
+// cost at 8 MiB (gatePrefixForms) — stayed red in 10 of 10 runs quiet and
+// loaded alike.
 const cpuPasses = 3
 
 // cpuPrefixParts is how many parses of a small body the gate of the prefix
