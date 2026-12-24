@@ -76,6 +76,44 @@ class ConfigNotWritable(RuntimeError):
     file: whether anything was changed the file itself says (``apply._as_it_was``)."""
 
 
+# ── one check, one look ──────────────────────────────────────────────────────────────────────────────
+
+_LOOKS: Optional[dict[tuple[str, ...], Any]] = None
+
+
+@contextlib.contextmanager
+def looking_once() -> Iterator[None]:
+    """Within the block what :func:`once` marks is asked for once: the look at a home (:func:`home_unreadable`), the list of
+    its skills (:func:`skill_names`), what Hermes ships. One check asks for each up to five times, and with thousands of skills
+    nothing else takes as long. For the checker's process (``dsp.managed.examine``), where a change meanwhile is seen by the
+    next check."""
+    global _LOOKS
+    _LOOKS = {}
+    try:
+        yield
+    finally:
+        _LOOKS = None
+
+
+def look_again() -> None:
+    """Forget what :func:`looking_once` keeps: the home was written."""
+    if _LOOKS is not None:
+        _LOOKS.clear()
+
+
+def once(look: Any) -> Any:
+    @functools.wraps(look)
+    def taken(*args: Any, **options: Any) -> Any:
+        if _LOOKS is None or options:
+            return look(*args, **options)
+        key = (look.__name__, *map(str, args))
+        if key not in _LOOKS:
+            _LOOKS[key] = look(*args)
+        return _LOOKS[key]
+
+    return taken
+
+
 # ── homes and profiles ───────────────────────────────────────────────────────────────────────────────
 
 def default_root() -> Path:
@@ -611,6 +649,7 @@ def hermes_available() -> bool:
     return True
 
 
+@once
 def platform_names() -> frozenset[str]:
     """Every name the running Hermes takes as a platform (as ``Platform(key)`` compares keys: stripped, lower case),
     read anew on each call: ``gateway.config.Platform``'s members, the bundled platform plugins its ``_missing_``
@@ -713,6 +752,7 @@ def _left_core_platform_names() -> set[str]:
     return names
 
 
+@once
 def platform_env_names() -> frozenset[str]:
     """The ``.env`` names Hermes takes as a platform adapter's setting or credential, whatever category its own list
     files them under (``hermes_cli.config.OPTIONAL_ENV_VARS`` files ``RAFT_PROFILE`` under ``setting``, and the names of
@@ -1326,42 +1366,7 @@ def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path
 _WRITER_GROWTH = 4
 
 
-_LOOKS: Optional[dict[tuple[str, str], Any]] = None
-
-
-@contextlib.contextmanager
-def looking_once() -> Iterator[None]:
-    """Within the block the look at a home (:func:`home_unreadable`) and the list of its skills (:func:`skill_names`) are
-    taken once each: one check asks for them up to five times, and with thousands of skills nothing else takes as long. For
-    the checker's process (``dsp.managed.examine``), where a change meanwhile is seen by the next check."""
-    global _LOOKS
-    _LOOKS = {}
-    try:
-        yield
-    finally:
-        _LOOKS = None
-
-
-def look_again() -> None:
-    """Forget what :func:`looking_once` keeps: the home was written."""
-    if _LOOKS is not None:
-        _LOOKS.clear()
-
-
-def _once(look: Any) -> Any:
-    @functools.wraps(look)
-    def taken(home: os.PathLike | str, **options: Any) -> Any:
-        if _LOOKS is None or options:
-            return look(home, **options)
-        key = look.__name__, str(home)
-        if key not in _LOOKS:
-            _LOOKS[key] = look(home)
-        return _LOOKS[key]
-
-    return taken
-
-
-@_once
+@once
 def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
@@ -2456,7 +2461,7 @@ def managed_env_values() -> Optional[dict[str, str]]:
         return None
 
 
-@_once
+@once
 def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The names of every skill Hermes finds for the profile whose home is ``home``, disabled ones included: what a
     member could load by typing ``/<skill>`` unless the profile disables it for Discord. The names Hermes' catalog

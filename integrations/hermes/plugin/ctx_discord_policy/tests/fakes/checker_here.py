@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 
+ANEW = 1e6                   # seconds: every file counts as written just now
+
+
 class Here:
     asked: list = []                     # the profile of every check that ran, since :func:`install`
     before: Any = None                   # called with the question before each check (a slow one, a change meanwhile)
@@ -38,6 +41,8 @@ class Here:
 
     @staticmethod
     def _examine(examine: Any, seen: Any, hermes_api: Any, asked: Any, order: Any) -> dict:
+        if seen.TICK >= ANEW:                 # no answer is used again: what the check looked at is not asked for
+            return examine.examine(order)
         with seen.noting([str(Path(asked.root) / "plugin-data" / hermes_api.PLUGIN)]) as notes:
             answer = examine.examine(order)
         answer["seen"] = notes.seen().plain()
@@ -52,7 +57,7 @@ def install(monkeypatch: Any) -> None:
     signature shows. The tests about answers used again set ``seen.TICK`` themselves."""
     from dsp.managed import checker, seen
 
-    monkeypatch.setattr(seen, "TICK", 1e6)
+    monkeypatch.setattr(seen, "TICK", ANEW)
     checker.forget()
     monkeypatch.setattr(Here, "asked", [])
     monkeypatch.setattr(Here, "before", None)

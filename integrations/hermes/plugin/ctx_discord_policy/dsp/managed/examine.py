@@ -137,17 +137,17 @@ def prepared(name: str, root: Optional[Path], record: dict[str, Any], *, unlocke
 
 
 def _settle(name: str, root: Path, record: dict[str, Any], wanted: dict[str, Any]) -> dict[str, Any]:
-    """The preparation the caller claimed (``wanted``: the ``file`` it was made from and the ``record`` after it; ``check``:
-    whether the profile is to be checked again after it) written
+    """The preparation the caller claimed (``wanted``: the ``file`` it was made from and the ``record`` after it; ``write``:
+    whether it changes the file; ``check``: whether the profile is to be checked again after it) written
     into the profile: ``why`` it was not, ``tried`` where Hermes' writer was asked, ``replaced`` where it returned, a ``note``
     about Hermes' good copy of the file."""
     out: dict[str, Any] = {"why": None, "tried": False, "replaced": False, "note": None}
     home = hermes_api.profile_home(name, root)
     try:
-        ready = prepare.member(name, home, record)
-        if file_hash(home) != wanted["file"] or jsonable(ready.entry) != jsonable(wanted["record"]):
+        ready = prepare.member(name, home, record) if wanted["write"] else None
+        if file_hash(home) != wanted["file"] or ready is not None and jsonable(ready.entry) != jsonable(wanted["record"]):
             raise ValueError(CHANGED)
-        if ready.changes:
+        if ready is not None:
             out["tried"] = True
             hermes_api.write_config_raw(home, ready.doc)
             hermes_api.look_again()

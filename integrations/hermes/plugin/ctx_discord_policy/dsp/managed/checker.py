@@ -324,7 +324,9 @@ def _fly(flights: list[Flight]) -> None:
             try:
                 answer, process = _answer(flight, process)
             except Exception as exc:  # noqa: BLE001 -- whatever happened here, the profile has not passed
-                process = None                     # it was ended, or never began
+                if process is not None:
+                    process.end()                  # the one the row had before; one started for this check is ended already
+                process = None
                 logger.exception("ctx_discord_policy: the check of profile %r failed", flight.question.profile)
                 answer = _not_finished(flight.question, f"it could not be run ({type(exc).__name__}: {exc})", "",
                                        now() - flight.began)

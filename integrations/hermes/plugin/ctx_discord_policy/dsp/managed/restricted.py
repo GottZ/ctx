@@ -104,6 +104,7 @@ class ProfileCheck:
         return not self.problems
 
 
+@hermes_api.once
 def bundled_platform_plugins() -> frozenset[str]:
     """The entries of ``plugins.enabled`` that name a platform adapter Hermes ships (``platforms/<name>`` with a
     manifest, ``hermes_api.plugin_manifest``: ``plugin.yaml``, else ``plugin.yml``, in Hermes' bundled plugins folder

@@ -478,7 +478,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
                 continue
             home = hermes_api.profile_home(profile, root)
             changes, entry = list(ready.changes), copy.deepcopy(ready.record)
-            settle[profile] = {"file": ready.file, "record": ready.record, "check": bool(ready.changes) or ready.workspace}
+            settle[profile] = {"file": ready.file, "record": ready.record, "write": bool(ready.changes),
+                               "check": bool(ready.changes) or ready.workspace}
             if ready.workspace:
                 # The working directory comes before the file that names it and before anything is decided: a run
                 # that writes creates it now, claimed in the ledger first. One that cannot be created leaves the
