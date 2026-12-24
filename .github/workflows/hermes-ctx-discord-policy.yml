@@ -11,7 +11,7 @@
 #     admission, routing, authorization, toolsets, media, command and approval rules on the configuration the
 #     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded. A job runs one part of the
 #     suite (tests/contract/parts.json lists the test files of each; every file is in exactly one);
-#   - a second Hermes for members' turns (dsp/broker, not switched on yet) as real processes, a job of its own: it
+#   - a second Hermes for members' turns (dsp/broker, dsp/second; off by default) as real processes, a job of its own: it
 #     starts Hermes about ten times;
 #   - the settings page: the committed desktop/plugin.js is what tools/assemble_ui.py builds from ui/, and
 #     the component tests (jsdom, React) pass. Node is a test dependency only; users install no Node.

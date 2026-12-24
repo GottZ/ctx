@@ -1165,18 +1165,72 @@ Hermes root whatever `gateway.strict` says; the only other switch, its host feat
 hosted scope alone, not by a setting of a profile). Until then only the loaded plugin holds those back ("Without
 the plugin").
 
-## Members' turns in a process of their own (not switched on yet)
+## Members' turns in a second Hermes (off unless you switch it on)
 
-This version carries the first half of a change to how members' turns run. **Nothing starts it: no hook, no command, no
-setting and no page of this version uses it, and none of the processes, ports or files below exist on your machine.**
-It is described here because its code is in the plugin (`dsp/broker/`) and you can read it.
-
-Today a member's turn runs inside the gateway. Whoever can write a member profile's files on the host can hold the whole
+By default a member's turn runs inside the gateway. Whoever can write a member profile's files on the host can hold the whole
 gateway up with a file that keeps its reader waiting, and the member-profile check has to name each such file in
-advance. Once this is switched on, members' turns run in a second Hermes, one for each member profile, with a time
-limit on every answer. What goes wrong in it costs that process, and the gateway does not read its files.
+advance. With this switched on for a member profile, its members' turns run in a second Hermes with a folder of its own
+and a time limit on every answer. What goes wrong in it costs that process, and the gateway does not read its files.
 
-What there will be on your machine then:
+**It is new, it is off, and parts of it are missing** (below). While `member_second_hermes` is empty none of the processes,
+ports, profiles or files of this section exist on your machine, and members' turns run as they always did.
+
+To switch it on for the member profile `members`:
+
+1. `hermes config set plugins.entries.ctx_discord_policy.settings.member_second_hermes members` (several: separated by
+   commas).
+2. `hermes ctx-discord-policy check-profile members` until it says `ready`. It names what is missing: a Hermes that cannot
+   do it, a `.env` beside Hermes' code, a login the profile uses.
+3. `hermes ctx-discord-policy apply`, then restart the gateway, then `apply` again if a server is still pending.
+
+From the moment the setting is written until that restart the members of the profile are told to try again later: once a
+profile is named there, no turn of theirs runs in the gateway.
+
+To switch it off, empty the setting, apply and restart; until the restart those members are told to try again later. Your member profile is as you left it: the plugin changes nothing
+in it for this. The conversations members had meanwhile stay in the second Hermes' folder.
+
+What happens then:
+
+- **Your member profile holds the settings, and nobody's turn runs in it.** The plugin makes a second profile,
+  `members-front`, and members' routes lead there. It holds the plugin and the address Hermes' proxy mode
+  (`gateway.proxy_url`) sends its messages to, a port of 127.0.0.1 in the gateway. It has no key of a provider and no
+  login, and because Hermes gives such a profile the default profile's logins, it names a model at an address where there
+  is none. Do not edit it: a front that is not what the plugin wrote lets nobody through, and the gateway writes it again
+  when the bot connects and every half minute.
+- **From your member profile the second Hermes gets** its `model`, its providers and fallbacks, `agent`, `auxiliary`,
+  `compression` and the like, `SOUL.md`, and the keys in its `.env`, with the administrator's settings (`/etc/hermes`)
+  over them. A key written into `config.yaml` itself is handed over like one in `.env`, and so is an address with a
+  password in it. A change counts from the next message on; the plugin's process is then started anew for all profiles,
+  and answers being worked on are lost.
+- **The checks are the same**: the profile's check, the servers you let in, `@` references and skill commands, what is
+  taken out of an answer. The guidance of the server and what a message quotes reach the model as before. Where Hermes
+  joins messages of several people into one turn, nobody's quoted messages are added and the answer pings nobody.
+- **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
+  front in which the plugin is not loaded. The member is told to try again later. One case is left: where `config.yaml`
+  and `.env` of the front are both deleted while the gateway runs and has not loaded the plugin there yet, a message
+  within the next half minute would run as in any profile without a configuration, with a login of the default profile.
+  An administrator's managed settings (`/etc/hermes`) that name a model lie over the front's: there only the plugin's
+  copy in the front keeps a command or a picture from that model.
+
+Not there yet:
+
+- the tool for the channel's recent messages (`policy_channel_history`);
+- images, documents and voice messages: they are taken off the message before Hermes has a model look at them, and the
+  answering model is told that something was attached. The text of a text file, which Hermes quotes in the message,
+  arrives;
+- commands, but for `/new`, `/reset`, `/stop`, `/help`, `/commands` and `/whoami`: others can ask a model in the gateway,
+  so members of such a profile cannot use them, whatever `group_user_allowed_commands` says;
+- logins (OAuth, `auth.json`): the profile needs an API key;
+- `/policy` and the settings page do not show the state; `hermes ctx-discord-policy status` does, with every profile
+  that is held and every folder that was laid aside, and the operators get a direct message when a profile is held
+  (`notify_operators`);
+- the members' conversations begin anew when you switch it on, and again when you switch it off.
+
+You need Hermes 0.23.2 or newer, about 0.5 GB of memory for each profile, 236 MB of free disk for the first start of each
+and 118 MB more that are kept for the gateway, and room for `member_processes` (300) times the profiles, besides the
+gateway's own, under the container's limit of processes (`pids_limit`). `status` says where one of these does not hold.
+
+What there is on your machine then:
 
 - **Background processes that stay.** One small process of the plugin (about 50 MB), and for each member profile one
   second Hermes (300 to 450 MB) with a small process that watches it. They are started by the gateway and end with it,
@@ -1184,16 +1238,19 @@ What there will be on your machine then:
   not certain for programs that keep starting others faster than they can be ended.) A second Hermes nobody writes to
   for 30 minutes ends (`member_idle_minutes`, 0 keeps it) and starts with the next message, which then waits for the
   start.
-- **Local ports.** One port of 127.0.0.1 for the plugin, and another for each second Hermes. The gateway opens the first
-  one itself and keeps it as long as it runs, so that a member profile's key and messages reach no other program there;
-  while the plugin's process is not running, callers are turned away. If another program has the port when the gateway
+- **Local ports.** Two ports of 127.0.0.1 for the plugin, and another for each second Hermes. The gateway opens both
+  itself and keeps them as long as it runs, so that a member profile's key and messages reach no other program there;
+  while the plugin's process is not running, callers are turned away. The first one, which the front's messages go to, is
+  chosen once and stands in `plugin-data/ctx_discord_policy/second_hermes.json`. Before each message the plugin asks
+  whether it is the gateway that answers there. If another program has the port when the gateway
   starts, members get no answers until it is free. Without a key both ports say that they are alive, and nothing else.
   Nothing listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
   that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
   Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
   language, time zone, certificates and proxy (with the password, if the proxy's address holds one). It does not read
-  the settings an administrator made for all of the machine's Hermes (`/etc/hermes`), and no `AGENTS.md` from outside of
+  the settings an administrator made for all of the machine's Hermes (`/etc/hermes`; the plugin puts them into its
+  configuration), and no `AGENTS.md` from outside of
   its folder. A `.env` in the folder of Hermes' own code would reach every Hermes on the machine, and there is no switch
   for it: with one there the second Hermes does not run, and the state names the file. Move its lines to the `.env` of
   your Hermes root.

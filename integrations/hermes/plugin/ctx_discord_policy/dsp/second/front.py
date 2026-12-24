@@ -1,0 +1,220 @@
+"""The front of a member profile: a Hermes profile whose every file the plugin writes, and nobody else.
+
+It holds the relay's address and key and the plugin itself, no provider key and no login. That is not enough: Hermes gives
+a profile without a key those of the default profile's logins. So the front names a model all the same, at an address of the
+relay's where there is none, and turns off what Hermes would ask a model for beside the turn (:data:`NOTHING_HERE`). The
+relay's address stands in ``config.yaml`` and in ``.env`` (Hermes takes either): with one of the files gone the message still
+goes to the relay, and there it gets no answer.
+
+:func:`problems` compares what is there with what the plugin writes, byte for byte: no rule about contents, nothing of it
+is parsed. A front that differs lets nobody through until it is written again (:func:`write`): by an apply, and by the
+gateway itself when the bot connects and every half minute after that (:func:`mend`), as ``hermes update`` rewrites the
+configuration of every profile.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import stat
+from pathlib import Path
+from typing import Any
+
+from .. import hermes_api
+from ..managed import allowed, workspace
+from ..managed.desired import PLUGIN
+from . import profiles
+
+logger = logging.getLogger("ctx_discord_policy")
+
+HEAD = "# Written by the plugin ctx_discord_policy, for nobody else to edit: "
+MARKER = Path(workspace.DIRNAME) / "front"           # a file that says whose the folder is, whatever became of the others
+NO_MODEL = "none-in-this-profile"
+# What Hermes asks a model for by itself, beside a turn: none of it happens in a front.
+NOTHING_HERE: dict[str, Any] = {
+    "agent.image_input_mode": "native",                 # else another model describes the picture first
+    "stt.enabled": False,
+    "compression.enabled": False,
+    "curator.enabled": False,
+    "auxiliary.title_generation.enabled": False,
+}
+# What Hermes would take a model's login or a second configuration from. The plugin writes none of them.
+NOT_HERE = ("auth.json", ".op.env", "gateway.json")
+
+
+def home(profile: str, root: Any) -> Path:
+    return hermes_api.profile_home(profiles.front_name(profile), Path(root))
+
+
+def wanted(profile: str, root: Any, record: profiles.Record) -> dict[str, bytes]:
+    """The front's files. ``record`` has a port and a key for ``profile``."""
+    config: dict[str, Any] = {}
+    nowhere = {"provider": "custom", "default": NO_MODEL, "base_url": f"{profiles.url(record)}/{NO_MODEL}/v1",
+               "api_key": NO_MODEL}
+    values = {**allowed.required_values(workspace.path(home(profile, root))), **NOTHING_HERE, "model": nowhere}
+    version = hermes_api.config_version()
+    if version is not None:                             # else the next ``hermes update`` migrates the file
+        values["_config_version"] = version
+    for key, value in values.items():
+        *above, last = key.split(".")
+        at = config
+        for part in above:
+            at = at.setdefault(part, {})
+        at[last] = value
+    config.setdefault("plugins", {})["enabled"] = [PLUGIN]
+    config.setdefault("gateway", {})["proxy_url"] = profiles.url(record)
+    head = f"{HEAD}members' turns of profile {profile} pass through here.\n"
+    return {"config.yaml": (head + json.dumps(config, indent=1) + "\n").encode(),
+            ".env": (head + f"GATEWAY_PROXY_URL={profiles.url(record)}\n"
+                            f"GATEWAY_PROXY_KEY={record.keys[profile]}\n").encode()}
+
+
+def is_one(folder: Path) -> bool:
+    """Whether the profile at ``folder`` is a front the plugin made, for whichever profile and whether or not it is
+    switched on now."""
+    return folder.name.endswith(profiles.SUFFIX) and (folder / MARKER).is_file()
+
+
+def problems(profile: str, root: Any) -> list[str]:
+    """Why members of ``profile`` may not be let in through its front now."""
+    folder, again = home(profile, root), "the gateway or an operator's apply writes it again"
+    try:
+        record = profiles.load(root)
+    except profiles.RecordError as exc:
+        return [str(exc)]
+    if not record.port or profile not in record.keys:
+        return [f"its front {folder.name!r} has not been set up; an operator's apply does that"]
+    try:
+        found = os.lstat(folder)
+        if not stat.S_ISDIR(found.st_mode):
+            return [f"{folder} is no folder of its own; remove it, then {again}"]
+        if os.name == "posix" and (found.st_uid != os.geteuid() or found.st_mode & 0o077):
+            return [f"{folder} belongs to somebody else or is open to others; {again}"]
+        for name, content in wanted(profile, root, record).items():
+            try:
+                same = hermes_api.read_small(folder / name) == content
+            except (OSError, ValueError):
+                same = False
+            if not same:
+                return [f"{folder / name} is not what the plugin wrote there (missing or changed); {again}"]
+        for name in NOT_HERE:
+            if os.path.lexists(folder / name):
+                return [f"{folder / name} is there, and the plugin did not write it: a front has no login and no other "
+                        "configuration; move it away"]
+        if not _plugin_there(folder, root):
+            return [f"{folder / 'plugins' / PLUGIN} is not the plugin as the bot's profile has it; {again}"]
+    except OSError as exc:
+        return [f"its front cannot be looked at ({hermes_api.shown(exc)}); {again}"]
+    return []
+
+
+def unlike(profile: str, root: Any) -> list[str]:
+    """The paths :func:`write` would write."""
+    folder = home(profile, root)
+    out = []
+    try:
+        record = profiles.load(root)
+        if profile in record.keys and record.port:
+            files = wanted(profile, root, record)
+        else:
+            files = {"config.yaml": b"", ".env": b""}
+        for name, content in files.items():
+            try:
+                same = hermes_api.read_small(folder / name) == content
+            except (OSError, ValueError):
+                same = False
+            if not same:
+                out.append(name)
+    except profiles.RecordError:
+        return ["config.yaml", ".env"]
+    if not _plugin_there(folder, root):
+        out.append(f"plugins/{PLUGIN}")
+    return out
+
+
+def write(profile: str, root: Any) -> list[str]:
+    """Create the front, or make it again what the plugin wants; the paths it wrote. Raises ``OSError`` or ``ValueError``,
+    and :class:`.profiles.RecordError`. A profile of that name the plugin did not make is left alone."""
+    folder = home(profile, root)
+    if os.path.lexists(folder) and not is_one(folder) and any(_listed(folder)):
+        raise ValueError(f"there is a profile {folder.name!r} that this plugin did not make, and members of {profile!r} "
+                         "need one of that name; rename or remove it")
+    record = profiles.ensure(root, (profile,))
+    (folder / MARKER).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        os.chmod(folder, 0o700)
+    changed = unlike(profile, root)
+    (folder / MARKER).touch(mode=0o600)                 # first: a run that ends here has made a front
+    for name, content in wanted(profile, root, record).items():
+        if name in changed:
+            _put(folder / name, content)
+    if workspace.inspect(folder)[0] == workspace.MISSING:
+        workspace.create(folder)
+    if not _plugin_there(folder, root):
+        _place_plugin(folder / "plugins" / PLUGIN, _source(root))
+    return changed
+
+
+def mend(root: Any) -> None:
+    """What an apply set up and something else has changed since is written again. Nothing is set up here that no apply did,
+    and a folder that is no front of the plugin's is left alone."""
+    for profile in profiles.chosen(root):
+        if profile not in profiles.load(root).keys or not unlike(profile, root):
+            continue
+        folder = home(profile, root)
+        try:
+            changed = write(profile, root)
+            logger.warning("ctx_discord_policy: %s was not what the plugin had written there (%s) and has been written again",
+                           folder, ", ".join(changed))
+        except (OSError, ValueError, profiles.RecordError) as exc:
+            logger.warning("ctx_discord_policy: %s is not what the plugin had written there, and it cannot be written again: "
+                           "%s", folder, exc)
+
+
+def _listed(folder: Path) -> list[str]:
+    try:
+        return os.listdir(folder)
+    except NotADirectoryError:
+        return [folder.name]
+
+
+def _put(file: Path, content: bytes) -> None:
+    fresh = file.with_name(file.name + ".new")
+    fresh.unlink(missing_ok=True)
+    handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(handle, "wb") as out:
+        out.write(content)
+    os.replace(fresh, file)
+
+
+def _source(root: Any) -> Path:
+    """The plugin as the bot's profile has it installed; where that is not under the Hermes root, this code's folder."""
+    installed = Path(root) / "plugins" / PLUGIN
+    return installed if (installed / "plugin.yaml").is_file() else Path(__file__).resolve().parents[2]
+
+
+def _plugin_there(folder: Path, root: Any) -> bool:
+    place, source = folder / "plugins" / PLUGIN, _source(root)
+    try:
+        return place.resolve(strict=True) == source.resolve() or (os.name != "posix" and hermes_api.read_small(
+            place / "plugin.yaml") == hermes_api.read_small(source / "plugin.yaml"))
+    except (OSError, ValueError, RuntimeError):         # RuntimeError: a loop of links, on Python 3.12 and older
+        return False
+
+
+def _place_plugin(place: Path, source: Path) -> None:
+    """A link to the bot profile's copy: one install, one version, and no update that forgets the front."""
+    place.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if place.is_symlink() or place.is_file():
+        place.unlink()
+    elif place.is_dir():
+        shutil.rmtree(place)
+    try:
+        place.symlink_to(source.resolve(), target_is_directory=True)
+    except OSError:
+        if os.name == "posix":
+            raise
+        # Windows without the right to make links
+        shutil.copytree(source, place, ignore=shutil.ignore_patterns("__pycache__", "tests"))
