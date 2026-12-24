@@ -50,7 +50,7 @@ from .client import (
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.21.2"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
+PLUGIN_VERSION = "0.21.3"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
 UPSTREAM_REF = "GottZ/ctx integrations/hermes/plugin/ctx_checkpoint 0.4.3 @ 38fdb74 (MPL-2.0)"
 
 CATEGORY_CHECKPOINT = "compaction-checkpoints"
@@ -2225,8 +2225,8 @@ class ChainWriter:
 
     def _scope_named(self, what: str, run: _ChainRun, block_id: str) -> str | None:
         """The scope ctx names for a block of the chain (``""``: it names none); ``None`` when ctx shows this key
-        no such block. Only that key is asked for: Hermes hands a plugin at most 64 KB of an answer
-        (``call_mcp``), and a part whose text JSON escapes twice is longer."""
+        no such block. Only that key is asked for: before Hermes 1.1.0 ``call_mcp`` cuts every answer over
+        64 KB, and a part whose text JSON escapes twice is longer."""
         try:
             block = self._call(what, run, self.client.get_block, block_id=block_id, fields=["scope"])
         except CtxCheckpointError as exc:

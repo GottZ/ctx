@@ -326,8 +326,10 @@ the plugin and runs over either transport.
   lists a head, ctx is asked for the part's scope and the search repeated (two more reads per checkpoint after
   the first of a root; where the search misses the head, two searches and two reads more, for the manifest this
   process wrote last too). A scope that cannot be read fails the checkpoint, as a head that cannot does. Only
-  the scope is asked for (`get` with `fields`, ctx 5.71.0 on). An older ctx answers the whole part: through
-  `call_mcp` (the `mcp_allowlist` grant) one longer than Hermes' 64 KB cap fails the checkpoint there.
+  the scope is asked for (`get` with `fields`, ctx 5.71.0 on). An older ctx answers the whole part: a Hermes
+  before 1.1.0 cuts one longer than 64 KB on its way through `call_mcp` (the `mcp_allowlist` grant), and the
+  checkpoint fails there; since 1.1.0 Hermes hands it over whole. An answer Hermes cut, in `call_mcp` or in its MCP
+  client, is never read as a whole one: the call fails.
   What 0.21.0 took over from another scope is dropped at the root's next checkpoint, as far as the key still
   reads the other head: the fact keys that head names (a fact both stored may be stored once more, under the
   title it has; when that head cannot be read, the chain starts its list of fact keys anew). The

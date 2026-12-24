@@ -76,11 +76,16 @@ filter holds as for the dispatch; 0.17.0). Hermes builds that call's handler wit
 the caller's timeout (``hermes_cli/plugins_context.py`` ``call_mcp``) and cancels the call on
 its MCP loop when it runs out (``_run_on_mcp_loop``: ``tools/mcp/runtime.py`` since Hermes 1.0.0,
 ``tools/mcp/loop.py`` in 0.23.6, ``tools/mcp_tool_loop.py`` before), which releases the RPC lock.
-Its envelope (``{"ok", "result"|"error", …}``) is read as the dispatch's answer; an answer Hermes
-cut at its 64 KB plugin cap fails the call. A refused grant (``PermissionError``,
-raised before any transport work) sends that call and every later one of the checkpoint through
-the dispatch, as without a grant; the next checkpoint asks again (``forget_host_refusal``,
-GottZ/ctx#289).
+Its envelope (``{"ok", "result"|"error", …}``) is read as the dispatch's answer. A refused grant
+(``PermissionError``, raised before any transport work) sends that call and every later one of the
+checkpoint through the dispatch, as without a grant; the next checkpoint asks again
+(``forget_host_refusal``, GottZ/ctx#289).
+
+An answer Hermes cut is never read as a whole one, on either way and without a length kept here
+(0.21.3). ``call_mcp`` marks what it cut (``truncated``): before Hermes 1.1.0 every answer over
+64 KB, since then only a text that is no JSON. Hermes' MCP client cuts a longer text of any tool in
+the middle and says so only in the text (``_truncate_mcp_text_result``); the JSON of a search, a
+get and a retrieval-only query no longer parses after that, and each of them fails the call.
 """
 
 from __future__ import annotations
@@ -556,7 +561,7 @@ class McpClient:
         if not isinstance(envelope, dict):
             return envelope
         if envelope.get("truncated"):
-            raise CtxApiError(f"mcp {tool}: the answer is longer than Hermes hands a plugin (64 KB); not read")
+            raise CtxApiError(f"mcp {tool}: Hermes cut the answer, it is too long for call_mcp; not read")
         if envelope.get("ok") is False:
             return {"error": envelope.get("error")}
         return {key: envelope[key] for key in ("result", "structuredContent") if key in envelope}
@@ -659,10 +664,15 @@ class McpClient:
         return remaining
 
     def _rows(self, payload: Any, body: str) -> list[dict[str, Any]]:
-        """The rows of a search answer."""
+        """The rows of a search answer. ctx answers every search as JSON (``null`` or ``[]`` when nothing
+        matches), so a text that does not parse is no answer without rows: Hermes cut it (see the module
+        docstring), and the chain would start anew beside the head it names."""
         results = self._as_json(body)
         if results is None and isinstance(payload, list):
             results = payload
+        if results is None and body.strip() not in ("", "null"):
+            # The text is not echoed: it can carry block content.
+            raise CtxApiError(f"mcp search: the answer is not JSON, it was cut on the way ({len(body)} chars)")
         if isinstance(results, dict) and isinstance(results.get("results"), list):
             results = results["results"]
         if not isinstance(results, list):
