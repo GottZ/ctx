@@ -143,3 +143,49 @@ func TestCheck_TheSearchPathStaysTheSessions(t *testing.T) {
 	}
 	reportHolds(t, testdb.WithSessionSettings(t, pool, map[string]string{"search_path": "zz_none, public"}), "a path that hides nothing", nil, nil)
 }
+
+// TestCheck_ALeftoverIsReadAgainUnderTheSameSettings: the second read of the
+// indexes, which confirms the leftover of an aborted build, finds the index of
+// the first and not another one.
+func TestCheck_ALeftoverIsReadAgainUnderTheSameSettings(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	execAll(t, pool, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_temporal_source_time'::regclass`)
+	reads := countSecondReads(t, nil)
+	reportHolds(t, testdb.WithSessionSettings(t, pool, map[string]string{"TimeZone": "Europe/Berlin"}), "a leftover",
+		map[string]string{"index:idx_temporal_source_time": "inactive_object/breaking"}, nil)
+	if *reads == 0 {
+		t.Error("no second read: it is not under test")
+	}
+}
+
+// TestRollbackAnchorFlaws_UnderAnotherSession: a rollback asks in its own
+// transaction whether what stands is what the confirm left, and the confirm may
+// have written its record under other settings.
+func TestRollbackAnchorFlaws_UnderAnotherSession(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	hnsw := Embedded().Indexes["idx_embedding_hnsw"].Def
+	execAll(t, pool, `ALTER TABLE context_blocks RENAME embedding TO embedding_old`, `ALTER TABLE context_blocks RENAME embedding_next TO embedding`,
+		`ALTER INDEX idx_embedding_hnsw RENAME TO idx_embedding_hnsw_old`, `DROP INDEX idx_embedding_pending_sens`, hnsw,
+		`INSERT INTO context_embed_models (model_key, family, native_dims, stored_dims) VALUES ('e3-from', 'f', 1024, 1024), ('e3-to', 'f', 1024, 1024)`,
+		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, finished_at, verify_report)
+		 SELECT 'e3-from', 'e3-to', 'b', 'done', now(), jsonb_build_object('rollback_anchor', jsonb_build_object(
+		        'columns', '[{"name": "embedding_old", "of": "embedding"}]'::jsonb,
+		        'indexes', jsonb_build_array(jsonb_build_object('name', 'idx_embedding_hnsw_old', 'of', 'idx_embedding_hnsw',
+		            'definition', pg_get_indexdef('idx_embedding_hnsw_old'::regclass)))))`)
+	columns := []AnchorObject{{Name: "embedding_old", Of: "embedding"}}
+	indexes := []AnchorObject{{Name: "idx_embedding_hnsw_old", Of: "idx_embedding_hnsw"}}
+	for _, s := range []map[string]string{nil, {"quote_all_identifiers": "on"}, {"TimeZone": "Europe/Berlin"}} {
+		tx, err := testdb.WithSessionSettings(t, pool, s).Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flaws, err := RollbackAnchorFlaws(ctx, tx, columns, indexes)
+		if err != nil || len(flaws) != 0 {
+			t.Errorf("%v: flaws %+v (%v), want none", s, flaws, err)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -59,8 +59,8 @@ func underFixedSettings(ctx context.Context, q Querier, read func(Querier) error
 // statements of ctx do, with what to say about it. The contract no longer
 // stumbles over them, so it names them.
 var sessionSettings = []struct{ name, want, consequence string }{
-	{"quote_all_identifiers", "off", "ctx reads the definition of an index before it sends a statement that needs it, finds every definition quoted and none its own, " +
-		"so those statements run without their indexes and the daemon builds none that is missing"},
+	{"quote_all_identifiers", "off", "ctx reads the definition of an index before it sends a statement that needs it and does not recognize a quoted one, " +
+		"so those statements run without their indexes, and the daemon warns that something else has their names"},
 	{"standard_conforming_strings", "on", "a backslash in a string of a statement of ctx is an escape, so a pattern matches what it should not and a statement with ESCAPE '\\' fails"},
 }
 

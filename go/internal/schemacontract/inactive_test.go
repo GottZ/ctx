@@ -147,7 +147,7 @@ func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 		}
 	}
 	tuned := map[string]string{"ef_construction": "64"}
-	live.Indexes[name] = IndexSpec{DefHash: "b", RelOptions: tuned}
+	live.Indexes[name] = IndexSpec{DefHash: "b", Def: strings.Replace(spec.Def, ") WHERE", ") WITH (ef_construction='64') WHERE", 1), RelOptions: tuned}
 	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "RENAME") {
 		t.Errorf("drifts %+v, want the parameter alone", drifts)
 	}
