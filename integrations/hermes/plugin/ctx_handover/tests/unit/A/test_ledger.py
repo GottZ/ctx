@@ -19,7 +19,7 @@ from ctx_handover.engine.errors import (
     JobConflict,
     NotFound,
 )
-from ctx_handover.engine.ledger import Fenced, Ledger
+from ctx_handover.engine.ledger import Fenced, Ledger, folder_number
 from ctx_handover.engine.model import (
     GateAuth,
     GateMode,
@@ -549,6 +549,21 @@ def test_ledger_suggestions_outbox_pull_log(led, clock):
 
     led.pull_log_put("01JZJ000000000000000000000", "I1", ["w0", "x1"])
     assert led.pull_log(5)[0]["items"] == ["w0", "x1"]
+
+
+def test_ledger_a_folder_made_anew_has_a_number_of_its_own(tmp_path):
+    """Also where the file system gives it the inode of the one that was deleted a moment ago (ext4)."""
+    folder, seen = tmp_path / "proj", set()
+    for _ in range(20):
+        folder.mkdir()
+        number = folder_number(folder)
+        if "." not in number:
+            pytest.skip("this file system says neither the generation nor when a folder was made")
+        assert number == folder_number(str(folder)) and number not in seen
+        seen.add(number)
+        moved = folder.rename(tmp_path / "moved")
+        assert folder_number(moved) == number and folder_number(folder) is None
+        moved.rmdir()
 
 
 def test_ledger_workspace_map(led):

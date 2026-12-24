@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -233,13 +234,33 @@ def _dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
-def folder_number(path: str | os.PathLike) -> int | None:
-    """What tells a folder from another one that takes its place under the same name (its inode); None: not there. Kept
-    in the ``state`` of a ``workspace_map`` row."""
+def folder_number(path: str | os.PathLike) -> str | None:
+    """What tells a folder from another one that takes its place under the same name: its inode, and what tells that
+    from an earlier use of the same number (ext4 gives it to the next folder at once): the generation on Linux, the time
+    it was made elsewhere, where the file system has one. None: not there. Kept in the ``state`` of a map row."""
     try:
-        return os.stat(path).st_ino or None
+        st = os.stat(path)
+        again = getattr(st, "st_birthtime", None)
+        if again is None:
+            again = _generation(path)
     except OSError:
         return None
+    return f"{st.st_ino}" if again is None else f"{st.st_ino}.{again}"
+
+
+def _generation(path: str | os.PathLike) -> int | None:
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    getversion = 2 << 30 | struct.calcsize("l") << 16 | ord("v") << 8 | 1  # FS_IOC_GETVERSION
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        return struct.unpack_from("I", fcntl.ioctl(fd, getversion, bytes(struct.calcsize("l"))))[0]
+    except OSError:  # a file system without one
+        return None
+    finally:
+        os.close(fd)
 
 
 def _loads(text: str | None) -> object:
@@ -1493,7 +1514,7 @@ class Ledger:
             self._map(r) for r in self._q("SELECT * FROM workspace_map WHERE local_path=? ORDER BY at", (local_path,))
         ]
 
-    def map_folders(self) -> list[tuple[MapRow, int | None]]:
+    def map_folders(self) -> list[tuple[MapRow, str | None]]:
         """Every row, oldest first, with the ``inode`` of its folder (``folder_number``). Without ``state``: that of one
         large folder takes a hundred megabytes."""
         return [

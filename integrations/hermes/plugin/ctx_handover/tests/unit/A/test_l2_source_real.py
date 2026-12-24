@@ -22,7 +22,7 @@ from ctx_handover.engine.errors import NotFound, PolicyDenied, SessionBusy
 from ctx_handover.engine.gitops import Git
 from ctx_handover.engine.ids import ulid
 from ctx_handover.engine.jsonutil import from_wire, loads_bounded
-from ctx_handover.engine.ledger import Ledger
+from ctx_handover.engine.ledger import Ledger, folder_number
 from ctx_handover.engine.local_source import LocalSource
 from ctx_handover.engine.model import (
     CommitAck,
@@ -245,7 +245,7 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     capsule = env.source.start_export(job).result
     came, root = ulid(), env.repo.root
     state = {"head": "0" * 40, "index_tree": "1" * 40, "worktree_tree": "1" * 40, "checked_out": False}
-    state["inode"] = root.stat().st_ino
+    state["inode"] = folder_number(root)
     env.ledger.map_put(MapRow(str(root), env.peer.peer_id, "/there", "in", state=state, last_job_id=came))
     pack = env.source.start_pack(job, env.final(plan)).result
     make_session.user(env.sid, "typed while the transfer ran")
@@ -321,7 +321,7 @@ def test_l2_source_remembers_a_repository_that_was_not_checked_out_there(mk, mod
     )
     (row,) = env.source._out_rows(job, ack)
     assert row.state["index_tree"] and row.state["checked_out"] is (mode is not DestMode.NO_CHECKOUT)
-    assert row.state["inode"] == Path(repo.source_path).stat().st_ino
+    assert row.state["inode"] == folder_number(repo.source_path)
 
 
 def test_l2_source_says_whether_the_files_were_ever_here(mk):
@@ -361,7 +361,7 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
             repo.run("rm", "-q", "-r", "--cached", ".")
 
     # moved after it came: the folder itself is known, or nobody knows
-    row(ulid(), {**state, "checked_out": False, "inode": repo.root.stat().st_ino})
+    row(ulid(), {**state, "checked_out": False, "inode": folder_number(repo.root)})
     moved = repo.root.rename(repo.root.parent / "moved")
     assert ask(str(moved)) is False
     row(ulid(), {**state, "checked_out": False})
@@ -383,7 +383,7 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     for folder in (one, two):
         folder.mkdir()
 
-    def row(path, direction: str, remote: str, inode: int | None) -> str:
+    def row(path, direction: str, remote: str, inode: str | None) -> str:
         job, state = ulid(), {"tree": {"v": 1, "files": {}}}
         state = state if inode is None else {**state, "inode": inode}
         env.ledger.map_put(MapRow(str(path), "peer", remote, direction, state=state, last_job_id=job))
@@ -392,16 +392,16 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     assert ask(str(one)) is None
     old = row(one, "in", "/a", None)
     assert ask(str(one)) is None
-    new = row(one, "out", "/b", one.stat().st_ino)
-    second = row(two, "in", "/a", two.stat().st_ino)
+    new = row(one, "out", "/b", folder_number(one))
+    second = row(two, "in", "/a", folder_number(two))
     assert ask(str(one)) == sorted([old, new]) and ask(str(two)) == [second]
     third = ulid()
-    env.ledger.map_put(MapRow(str(two), "other", "/a", "out", state={"inode": two.stat().st_ino}, last_job_id=third))
+    env.ledger.map_put(MapRow(str(two), "other", "/a", "out", state={"inode": folder_number(two)}, last_job_id=third))
     assert ask(str(two)) == [second] and env.source._copy_of(str(two), None) == sorted([second, third])
-    one.rmdir()
+    one.rename(home / "before")
     two.rename(one)
     assert ask(str(one)) == sorted([old, second]), "the older row may be about it, the newer one is not"
-    row(one, "in", "/a", 1)
+    row(one, "in", "/a", "1")
     assert ask(str(one)) == [second] and ask(str(two)) is None
     keep = home / "keep"
     one.rename(keep)
