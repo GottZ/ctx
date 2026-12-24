@@ -61,6 +61,7 @@ func manifestFromLiveSnapshot(live LiveSnapshot, migMax int) Manifest {
 		Extensions:       extensions,
 		Tables:           live.Tables,
 		Indexes:          live.Indexes,
+		Constraints:      live.Constraints,
 		Functions:        live.Functions,
 		Triggers:         live.Triggers,
 		Rules:            live.Rules,
