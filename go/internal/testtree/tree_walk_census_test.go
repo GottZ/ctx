@@ -18,7 +18,7 @@ var ownTreeWalks = map[string]string{
 }
 
 // TestTestsWalkTheSourceTreeWithWalkDir: a test that walks the module's
-// source tree does it with WalkDir. Six walks in five test files were passed
+// source tree does it with WalkDir. Seven walks in five test files were passed
 // over when the censuses moved to it (#828) and stayed red whenever a
 // directory was removed under them. Read are the calls as they are written in
 // _test.go files: filepath.WalkDir, filepath.Walk and fs.WalkDir.
