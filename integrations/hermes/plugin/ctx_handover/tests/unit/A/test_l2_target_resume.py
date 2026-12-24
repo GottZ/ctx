@@ -178,7 +178,10 @@ def _end_state(home: Home, job_id: str) -> dict:
     repo = RepoBuilder(dest)
     hook_dir = home.hermes_home / "hook_outputs" / tip
     hook_files = {p.name: p.read_bytes() for p in sorted(hook_dir.iterdir())} if hook_dir.is_dir() else {}
-    rows = [(r.direction, r.remote_path, r.state, r.repo_identity) for r in ledger.map_by_local(str(dest))]
+    rows = [
+        (r.direction, r.remote_path, {**r.state, "inode": r.state["inode"] == dest.stat().st_ino}, r.repo_identity)
+        for r in ledger.map_by_local(str(dest))
+    ]
     marks = session_marks(home.db(), tip)
     return {
         "target_state": ledger.job(job_id, Role.TARGET)["state"],
