@@ -772,8 +772,9 @@ def test_the_browser_keys_hermes_reads_in_its_browser_tools_are_allowed_one_by_o
                          ids=["empty", "null", "brave", "unknown", "empty_list", "list", "empty_mapping", "mapping", "true"])
 def test_the_choice_of_a_browser_is_no_finding_and_opens_nothing_beside_it(value):
     """``browser.real_profile_browser`` (Hermes main ccf7a54a5d31): Hermes takes a name it knows, refuses one it does not
-    and reads anything that is no text as the system's browser, each time only while ``use_real_profile`` is on and a
-    browser tool runs. Red on 4.2.11: every value was a finding, Hermes' own default included."""
+    and reads anything that is no text as the system's browser: in a session only while ``use_real_profile`` is on and a
+    browser tool runs, else for the operator's own command line, Desktop app and dashboard. Red on 4.2.11: every value
+    was a finding, Hermes' own default included."""
     assert findings(base(browser={"real_profile_browser": value}), context=CTX) == []
     found = findings(base(browser={"real_profile_browser": value, "allow_private_urls": True}), context=CTX)
     assert paths(found) == [("browser.allow_private_urls", LOCKED)]

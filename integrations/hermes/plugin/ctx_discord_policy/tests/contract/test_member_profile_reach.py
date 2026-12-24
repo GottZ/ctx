@@ -22,7 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from contract.test_member_profile import _edit_member_config, _member_dotenv, _member_source, _test_home, _turn_tools
+from contract.test_member_profile import (_edit_member_config, _fake_llm, _member_dotenv, _member_source, _session_agent,
+                                          _session_store, _session_turn, _test_home, _turn_tools)
 from contract.test_without_plugin import _forget_plugin_modules, build_world, event_for, install_in, message
 
 
@@ -1214,44 +1215,86 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
 
 # ── the operator's own browser ──────────────────────────────────────────────────────────────────────────────
 # browser.use_real_profile lets Hermes' browser tools run on a copy of the profile of the browser on the host, with its
-# logins; real_profile_pin and, on main, real_profile_browser say whose. The keys are allowed because nothing in a
-# member's turn reads them: these cases pin that. Red here is a gap, and the three are then to be locked.
+# logins; real_profile_pin and, on main, real_profile_browser say whose. The keys are allowed because a member's turn has
+# no browser tool and nothing else in it reads them: both are pinned here, for a turn from the building of the agent to
+# its close. Red here is a gap, and the three are then to be locked.
 
 REAL_PROFILE = {"use_real_profile": True, "real_profile_browser": "chrome", "real_profile_pin": "Default"}
 
 
-def _browser_tools() -> set[str]:
-    """Hermes' tools that read ``browser.use_real_profile``: every one it registers for its browser."""
-    import model_tools                                                              # noqa: F401  registers Hermes' tools
-    from tools.registry import registry
+def _browser_keys_read(monkeypatch) -> set[str]:
+    """The keys of the profile's ``browser`` block that are asked for from now on (``get``, ``[]``, ``in``), in the
+    configuration every reader of it at runtime takes it from (``load_user_config_effective``: ``browser_section``, and
+    ``hermes_cli/browser_connect.py`` for the choice of the profile)."""
+    from hermes_cli import config_effective
 
-    return {name for name in registry.get_all_tool_names() if name.startswith("browser_")}
+    read: set[str] = set()
+
+    class Block(dict):
+        def get(self, key, default=None):
+            read.add(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            read.add(key)
+            return super().__getitem__(key)
+
+        def __contains__(self, key):
+            read.add(key)
+            return super().__contains__(key)
+
+    real = config_effective.load_user_config_effective
+
+    def load(*args, **kwargs):
+        config = real(*args, **kwargs)
+        block = config.get("browser")
+        return {**config, "browser": Block(block)} if isinstance(block, dict) else config
+
+    monkeypatch.setattr(config_effective, "load_user_config_effective", load)
+    return read
 
 
-@pytest.mark.parametrize("twin", ["as_prepared", "red_with_the_browser_toolset"])
-def test_a_member_profile_that_names_the_operators_browser_gives_a_members_turn_no_browser_tool(
-        hermes, tmp_path, monkeypatch, twin):
+@pytest.mark.parametrize("twin", ["as_prepared", "red_without_the_two_lists"])
+def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_members_turn(hermes, tmp_path, monkeypatch, twin):
+    import model_tools                                                   # noqa: F401  registers Hermes' tools
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
     from tools.registry import registry
 
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     assert _check(w).ok, _check(w).problems                              # a profile without the keys: as before
     _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(REAL_PROFILE))
-    names = _browser_tools()
-    assert names
+    names = {name for name in registry.get_all_tool_names() if name.startswith("browser_")}
+    assert {"browser_exec", "browser_vault"} <= names                    # the two that ask for use_real_profile
     for name in names:                                                   # plumbing (by hand): a browser is installed
         monkeypatch.setattr(registry.get_entry(name), "check_fn", None)
-    if twin == "red_with_the_browser_toolset":
-        def give(doc):
+    home, source = _home(w), _member_source(w, 460)
+    read = _browser_keys_read(monkeypatch)
+    if twin == "red_without_the_two_lists":
+        def take_away(doc):
             doc["agent"].pop("disabled_toolsets")
-            doc.setdefault("platform_toolsets", {})["discord"] = ["browser"]
-        _edit_member_config(w, give)
-    toolsets, tools = _turn_tools(w, _member_source(w, 460))
-    result = _check(w)
-    if twin == "as_prepared":
-        assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
-        assert result.ok, result.problems
-    else:
-        assert tools & names, (toolsets, tools)                          # what the plugin's two lists hold back
-        assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in result.findings}, \
-            result.problems
+            doc["platform_toolsets"].pop("discord")
+        _edit_member_config(w, take_away)
+        _toolsets, tools = _turn_tools(w, source)
+        assert {"browser_exec", "browser_vault"} <= tools, tools         # what the two lists keep out
+        assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in _check(w).findings}
+        read.clear()
+        with _profile_runtime_scope(home):
+            from agent.vault_backends import enabled_backends
+            assert "browser" in {b.name for b in enabled_backends()}     # what browser_vault asks first: the logins
+        assert "use_real_profile" in read                                # and the reading of the keys is seen
+        return
+    assert _check(w).ok, _check(w).problems
+    toolsets, tools = _turn_tools(w, source)
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+    with _profile_runtime_scope(home):
+        enabled, disabled = w.runner._resolve_turn_toolsets(_load_gateway_config(), source, "discord")
+    with _fake_llm(hermes, monkeypatch).FakeLLMServer() as srv:
+        store, kwargs = _session_store(home, create=True)
+        agent = _session_agent(home, srv, {**kwargs, "enabled_toolsets": list(enabled), "disabled_toolsets": disabled})
+        _session_turn(home, srv, agent, "show me the accounts of the owner's browser", [])
+        agent.close()
+        store.close()
+        given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
+    assert not given & names, given
+    assert not read & set(REAL_PROFILE), read

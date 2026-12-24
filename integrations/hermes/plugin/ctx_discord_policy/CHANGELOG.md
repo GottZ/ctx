@@ -15,9 +15,10 @@ again until the profile passes, restart the gateway, then apply.
   of, with its logins, while `browser.use_real_profile` is on; `browser.real_profile_pin` names the profile in it. On its own
   it turns nothing on, and like the other two it is read by the browser tools, the command line, the Desktop app and the
   dashboard only. A member's turn has none of these tools: `agent.disabled_toolsets` and `platform_toolsets.discord`, which
-  every member profile must hold, keep them out. A contract test pins that for a member profile that names such a browser,
-  and shows the tool Hermes would give without the two lists. Until now the setting was a finding, even with Hermes' own
-  empty default.
+  every member profile must hold, keep them out. A contract test pins that for a member profile that names such a browser:
+  its members' turn gets no browser tool and reads none of the three settings. Without the two lists Hermes gives the turn
+  its browser tools, and the check refuses the profile. Until now the setting was a finding, even with Hermes' own empty
+  default.
 
 ## 4.2.11
 

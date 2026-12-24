@@ -460,9 +460,10 @@ RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_rea
                 "tools/code_execution_tool.py:703; tools/file_tools.py:63")
 # browser: key by key since the review of 4.2.3 (lines at Hermes main 6e1207a8890). Hermes reads the block in its
 # browser tools' sessions (browser/session_cloud.py:browser_section,browser_cfg; browser/session_cdp.py:108-126), the
-# CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. One key is
-# read beside them, by the gateway's private-address guard: allow_private_urls (locked below), so a key Hermes adds
-# here is a finding until it is read. camofox is the block of a browser engine that left Hermes' core for a plugin.
+# CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. Two keys are
+# read beside them: allow_private_urls by the gateway's private-address guard (locked below), and headed at the end of
+# each turn, to leave a visible window open (there is none). So a key Hermes adds here is a finding until it is read.
+# camofox is the block of a browser engine that left Hermes' core for a plugin.
 # cdp_url, use_gateway and cloud_provider are also read when an agent or the gateway starts in the profile, to decide
 # whether the home uses Camofox (hermes_cli/left_core_migration/feature_use.py:camofox_in_use): cdp_url (or
 # BROWSER_CDP_URL) and a truthy use_gateway only say it does not, and stay allowed; cloud_provider: camofox says it
@@ -470,8 +471,8 @@ RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_rea
 # (migrate.py:_predates_split, _pending), so that value is refused (as CAMOFOX_URL in the profile's .env is locked).
 # use_real_profile runs those browser tools on a copy of the profile of the browser on the host, with its logins;
 # real_profile_pin and real_profile_browser (Hermes main ccf7a54a5d31, after 1.1.0) only say whose. All three are read by
-# the browser tools, the CLI, the Desktop app and the dashboard, by nothing that runs in a member's turn, which has no
-# browser tool (tests/contract/test_member_profile_reach.py pins that): were it to get one, these three belong locked.
+# the browser tools, the CLI, the Desktop app and the dashboard. A member's turn has no browser tool, and nothing else in
+# it reads them: tests/contract/test_member_profile_reach.py pins both; should it turn red, these three belong locked.
 RULES += _rules(ALLOWED, "browser.cloud_provider", f"{_N} unless camofox: the provider of a browser tool the member's "
                 "turn does not have", "browser/session_cloud.py:browser_cfg; "
                 "hermes_cli/left_core_migration/feature_use.py:camofox_in_use", refuse=_browser_provider)
