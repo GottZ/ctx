@@ -178,14 +178,14 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 	page, order := `SELECT * FROM named WHERE `+strings.Join(filter, " AND "), "updated_at DESC, id DESC"
 	if p.Query != "" {
 		query := bind(p.Query)
-		page = fmt.Sprintf(`SELECT *, GREATEST(ts_rank_cd(ts_de, plainto_tsquery('german', %[1]s)), ts_rank_cd(ts_en, plainto_tsquery('english', %[1]s))) AS search_rank FROM (
+		page = fmt.Sprintf(`SELECT %[3]s, GREATEST(ts_rank_cd(ts_de, plainto_tsquery('german', %[1]s)), ts_rank_cd(ts_en, plainto_tsquery('english', %[1]s))) AS search_rank FROM (
 		SELECT *, to_tsvector('german', body) AS ts_de, to_tsvector('english', body) AS ts_en FROM (
 			SELECT *, coalesce(title::text, '') || ' ' || content AS body FROM (
 				%[2]s
 				OFFSET 0) AS kept
 			OFFSET 0) AS texts
 		OFFSET 0) AS vectors
-	 WHERE ts_de @@ plainto_tsquery('german', %[1]s) OR ts_en @@ plainto_tsquery('english', %[1]s)`, query, page)
+	 WHERE ts_de @@ plainto_tsquery('german', %[1]s) OR ts_en @@ plainto_tsquery('english', %[1]s)`, query, page, pageCols)
 		order = "search_rank DESC, id DESC"
 	}
 	return fmt.Sprintf(`WITH own AS MATERIALIZED (
