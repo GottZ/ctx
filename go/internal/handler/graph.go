@@ -259,8 +259,9 @@ func (h *GraphHandler) HandleAll(w http.ResponseWriter, r *http.Request) {
 	// Best effort, same bucket as ego (focus "" = load-all in the metadata).
 	if err := store.LogGraphAccess(ctx, h.pool, authResult.ApiKeyID, "", 0, params.Limit, len(result.Nodes), len(result.StructEdges)); err != nil {
 		logRequestError(ctx, "graph: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
-	readOver() // its row counts from here on
 
 	// C2 (§4.2, Linse 2 / B5): /api/graph/all is the SECOND fetch site, not an
 	// afterthought — its limit defaults to the CEILING (parseAllParams), so 1500
@@ -335,8 +336,9 @@ func (h *GraphHandler) HandleEgo(w http.ResponseWriter, r *http.Request) {
 	// Best effort: a failed audit insert must not fail a completed read.
 	if err := store.LogGraphAccess(ctx, h.pool, authResult.ApiKeyID, result.Focus, params.Hops, params.Limit, len(result.Nodes), len(result.StructEdges)); err != nil {
 		logRequestError(ctx, "graph: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
-	readOver() // its row counts from here on
 
 	// C2 (§4.2): the annotation runs on BOTH arms — the SQL path above and the
 	// snapshot path inside EgoGraphCached. A filled clusters[] on one arm and an

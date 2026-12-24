@@ -160,8 +160,9 @@ func (h *GraphClusterHandler) HandleCluster(w http.ResponseWriter, r *http.Reque
 	// audit insert must not fail a completed read.
 	if err := store.LogGraphClusterAccess(ctx, h.pool, authResult.ApiKeyID, len(result.Members), len(result.Neighbors)); err != nil {
 		logRequestError(ctx, "cluster: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
-	readOver() // its row counts from here on
 
 	writeJSON(w, http.StatusOK, buildClusterResponse(result, params, elapsedMs))
 }

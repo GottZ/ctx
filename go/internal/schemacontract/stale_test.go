@@ -45,6 +45,38 @@ func TestLatestReport_AgeAndStale(t *testing.T) {
 		}
 	}
 
+	// The wall clock is set while a report stands: how old that is says the clock
+	// that runs on.
+	recheckEvery.Store(&cadence{pause: time.Minute, since: time.Now().Add(-48 * time.Hour)})
+	for what, tc := range map[string]struct {
+		set, age time.Duration
+		want     string
+	}{
+		"set back over a check that hangs": {-time.Hour, 10 * time.Minute, StatusUnchecked},
+		"set forward":                      {time.Hour, 10 * time.Second, StatusOK},
+	} {
+		StoreReport(Report{Status: StatusOK, CheckedAt: time.Now().Add(-tc.age - tc.set).UTC(), read: time.Now().Add(-tc.age)})
+		if got, _ := LatestReport(); got.Status != tc.want || got.AgeSeconds != int64(tc.age/time.Second) {
+			t.Errorf("the clock %s: status %s, age %d s; want %s, %s", what, got.Status, got.AgeSeconds, tc.want, tc.age)
+		}
+	}
+
+	// A check that waited behind a lock says nothing about how long the next takes;
+	// two that took as long do.
+	for what, tc := range map[string]struct {
+		before time.Duration
+		want   string
+	}{
+		"waited":                  {time.Second, StatusUnchecked},
+		"takes that long":         {10 * time.Minute, StatusOK},
+		"is the first of its own": {0, StatusOK},
+	} {
+		StoreReport(Report{Status: StatusOK, read: time.Now().Add(-5 * time.Minute), took: 10 * time.Minute, tookBefore: tc.before})
+		if got, _ := LatestReport(); got.Status != tc.want {
+			t.Errorf("a check that %s: status %s five minutes later, want %s", what, got.Status, tc.want)
+		}
+	}
+
 	// contract.recheck_interval turned on, or shortened, over an old report: the
 	// first re-check on the new pause is only beginning.
 	StoreReport(Report{Status: StatusOK, CheckedAt: time.Now().Add(-10 * time.Hour)})

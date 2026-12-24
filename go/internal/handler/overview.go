@@ -155,8 +155,9 @@ func (h *GraphOverviewHandler) HandleOverview(w http.ResponseWriter, r *http.Req
 	// path here: an empty map is a legitimate 200 (overview has no focus block).
 	if err := store.LogGraphOverviewAccess(ctx, h.pool, authResult.ApiKeyID, len(result.Nodes), len(result.Edges)); err != nil {
 		logRequestError(ctx, "overview: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
-	readOver() // its row counts from here on
 
 	writeJSON(w, http.StatusOK, buildOverviewResponse(result, params, elapsedMs))
 }

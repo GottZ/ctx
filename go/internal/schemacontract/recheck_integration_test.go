@@ -67,6 +67,67 @@ func TestRunCheckSingleFlight_ModeSourceDBOff(t *testing.T) {
 	}
 }
 
+// TestRunCheckSingleFlight_WhatItsAgeCountsBy: a check hands its report a time of
+// the clock that nobody sets, and how long the check before it took.
+func TestRunCheckSingleFlight_WhatItsAgeCountsBy(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	before := latestReport.Load()
+	t.Cleanup(func() { latestReport.Store(before) })
+	StoreReport(Report{Status: StatusOK, took: time.Hour})
+	report, err := RunCheckSingleFlight(context.Background(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.read.String(), " m=") || !report.read.After(report.CheckedAt) {
+		t.Errorf("read %s, checked_at %s: want the end of the check, with its monotonic reading, behind its begin", report.read, report.CheckedAt)
+	}
+	if report.took <= 0 || report.tookBefore != time.Hour {
+		t.Errorf("took %s, the one before %s; want its own and the stored one's", report.took, report.tookBefore)
+	}
+}
+
+// TestLatestReport_AfterACheckThatWaited: a check behind a lock reads the schema
+// once the lock is gone, so its report is of now, however long it waited, and no
+// re-check is overdue. Counted from the begin of the check, an ok of this moment
+// read as unchecked until the next one.
+func TestLatestReport_AfterACheckThatWaited(t *testing.T) {
+	t.Setenv(EnvContractMode, "")
+	ctx, cancel := context.WithTimeout(context.Background(), testdb.CommitHoldBound)
+	defer cancel()
+	pool := testdb.SetupTestDB(t)
+	stored, every := latestReport.Load(), recheckEvery.Load()
+	t.Cleanup(func() { latestReport.Store(stored); recheckEvery.Store(every) })
+	first, err := RunCheckSingleFlight(ctx, pool)
+	if err != nil || first.Status != StatusOK {
+		t.Fatalf("first check: status=%s err=%v, want ok", first.Status, err)
+	}
+	const pause = time.Second
+	recheckEvery.Store(&cadence{pause: pause, since: time.Now().Add(-time.Hour)})
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	checked := runCheckAsync(ctx, pool)
+	time.Sleep(staleAfter*(pause+first.took) + pause) // a report does not live that long
+	if got, _ := LatestReport(); got.Status != StatusUnchecked {
+		t.Fatalf("behind the lock: status %s, want unchecked: not the case under test", got.Status)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if own := <-checked; own.err != nil || own.report.Status != StatusOK {
+		t.Fatalf("the check that waited: status=%s err=%v, want ok", own.report.Status, own.err)
+	}
+	if got, _ := LatestReport(); got.Status != StatusOK || got.Stale != "" || time.Duration(got.AgeSeconds)*time.Second >= got.took {
+		t.Errorf("once the lock is gone: status %s, age %d s after a check of %s, stale %q; want ok, of now", got.Status, got.AgeSeconds, got.took, got.Stale)
+	}
+}
+
 // TestRunCheckSingleFlight_EnvOverridesDBEnforce is the integration cousin
 // of TestResolveMode_EnvAlwaysWins's most adversarial cell: a DB row says
 // enforce, but CTX_CONTRACT_MODE=off is set — the report must resolve to
