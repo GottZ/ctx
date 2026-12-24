@@ -58,7 +58,7 @@ from .errors import (
 )
 from .ids import ULID_RE
 from .jsonutil import canonical_bytes, from_wire, sha256_hex, to_wire
-from .ledger import STALE_OWNER_S, TERMINAL, Ledger, private_dir, process_owner
+from .ledger import STALE_OWNER_S, TERMINAL, Ledger, folder_number, private_dir, process_owner
 from .model import (
     CapsuleInfo,
     CommitAck,
@@ -89,7 +89,7 @@ from .model import (
     SessionRef,
 )
 from .ops import JobLock, OpRunner, object_closure
-from .policy import PolicyConfig
+from .policy import PolicyConfig, SourceCheckCache
 
 LOCK_WAIT_S = 20
 """Longest a ``lock`` call waits for a running turn's lease (route ``source/lock`` stays below the request timeout,
@@ -727,10 +727,12 @@ class LocalSource:
             and not (item.item_id in decisions and decisions[item.item_id].mode is DestMode.SKIP)
         ]
         items, states = [], {}
+        cache = SourceCheckCache()
         for item in todo:
             if job.cancelled():
                 raise Cancelled("cancelled")
             decision = decisions.get(item.item_id)
+            arrived = self.ledger.map_in(item.source_path, job.peer.peer_id) if job.peer is not None else None
             packed = p.materialize.pack_plan_item(
                 item,
                 git=self.git,
@@ -743,6 +745,10 @@ class LocalSource:
                 extra_ignore=tuple(job.options.extra_ignore),
                 hermes_home=self.hermes.home,
                 cancelled=job.cancelled,
+                cache=cache,
+                since=arrived.at if arrived is not None else None,
+                checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
+                copy_of=self._copy_of(item.source_path, job.peer.peer_id if job.peer is not None else None),
             )
             items.append(dict(packed.doc))
             if packed.state is not None:
@@ -824,6 +830,39 @@ class LocalSource:
         self._sync_state(job)
         return PrepareResult(outcome=PrepareOutcome.OK)
 
+    def _checked_out(self, source_path: str) -> bool | None:
+        """Were the files of this repository ever put in place here, and where it came from? None when nobody knows."""
+        rows = [r for r in self.ledger.map_by_local(source_path) if r.direction == "in"]
+        if not rows:  # made here, or moved here after it came
+            came = [(r, n) for r, n in self.ledger.map_folders() if r.direction == "in"]
+            here = folder_number(source_path)
+            paths = [r.local_path for r, n in came if n is not None and n == here]
+            if not paths:  # an older row does not know its folder: one that is gone from its place may be this one
+                return None if any(n is None and not os.path.lexists(r.local_path) for r, n in came) else True
+            rows = [r for r in self.ledger.map_by_local(paths[-1]) if r.direction == "in"]
+        state = rows[-1].state or {}
+        if "checked_out" in state:
+            said = state["checked_out"]
+        else:
+            ack: object = None  # a plugin before 0.1.9 wrote the row: what it answered then is in the journal
+            for event in self.ledger.events(rows[-1].last_job_id, Role.TARGET):
+                kept = (event["data"] or {}).get("ctx")
+                ack = kept.get("ack", ack) if isinstance(kept, dict) else ack
+            said = self.ports.materialize.older_in_state(rows[-1], ack)
+        if said is False and self.ports.gitops.GitProbe(self.git).holds(source_path, str(state.get("head"))):
+            return True  # somebody checked it out since
+        return said
+
+    def _copy_of(self, source_path: str, peer_id: str | None) -> list[str] | None:
+        """The handovers with this peer (None: with anybody) that this folder took part in, going by the folder itself
+        (its inode, kept in the rows): somebody may have put another copy, or a new clone, in the place of the one a row
+        is about. A row of an older plugin does not know its folder and may be about it. None when no row can tell."""
+        here, rows = folder_number(source_path), self.ledger.map_folders()
+        if here is None or not any(n for r, n in rows if r.local_path == source_path):
+            return None
+        same = [r for r, n in rows if n == here or (n is None and r.local_path == source_path)]
+        return sorted({r.last_job_id for r in same if peer_id in (None, r.peer_id)})
+
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
         """r3: workspace-map ``out`` rows incl. the outgoing git state / tree fingerprint per item (R4, §9.8)."""
         ctx = self._ctx(job.job_id)
@@ -831,9 +870,16 @@ class LocalSource:
         states = ctx.get("pack_states") or {}
         peer_id = job.peer.peer_id if job.peer is not None else (ack.root_id and "bundle") or "local"
         dests = {item_id: dest for item_id, dest, _mode in ack.dests}
+        modes = {item_id: mode for item_id, _dest, mode in ack.dests}
         rows = []
         for item in final.plan.items if final else ():
             if item.item_id in dests and item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
+                state = states.get(item.item_id)
+                if state is not None:
+                    state = {**state, "inode": folder_number(item.source_path)}
+                if item.kind is ItemKind.GIT_REPO and state is not None:
+                    # without its files there, nothing that comes back says what became of them (``materialize.assess``)
+                    state = {**state, "checked_out": modes[item.item_id] is not DestMode.NO_CHECKOUT}
                 rows.append(
                     MapRow(
                         local_path=item.source_path,
@@ -841,7 +887,7 @@ class LocalSource:
                         remote_path=dests[item.item_id],
                         direction="out",
                         repo_identity=(item.git.root_commits[0] if item.git and item.git.root_commits else None),
-                        state=states.get(item.item_id),
+                        state=state,
                         last_job_id=job.job_id,
                     )
                 )

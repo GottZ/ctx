@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -231,6 +232,35 @@ class Fenced(InvalidState):
 
 def _dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def folder_number(path: str | os.PathLike) -> str | None:
+    """What tells a folder from another one that takes its place under the same name: its inode, and what tells that
+    from an earlier use of the same number (ext4 gives it to the next folder at once): the generation on Linux, the time
+    it was made elsewhere, where the file system has one. None: not there. Kept in the ``state`` of a map row."""
+    try:
+        st = os.stat(path)
+        again = getattr(st, "st_birthtime", None)
+        if again is None:
+            again = _generation(path)
+    except OSError:
+        return None
+    return f"{st.st_ino}" if again is None else f"{st.st_ino}.{again}"
+
+
+def _generation(path: str | os.PathLike) -> int | None:
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    getversion = 2 << 30 | struct.calcsize("l") << 16 | ord("v") << 8 | 1  # FS_IOC_GETVERSION
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        return struct.unpack_from("I", fcntl.ioctl(fd, getversion, bytes(struct.calcsize("l"))))[0]
+    except OSError:  # a file system without one
+        return None
+    finally:
+        os.close(fd)
 
 
 def _loads(text: str | None) -> object:
@@ -1015,14 +1045,18 @@ class Ledger:
 
     def compact_terminal(self, older_than_s: float, *, ops_older_than_s: float = OPS_KEEP_S) -> int:
         """Janitor: journals of terminal jobs older than ``older_than_s`` shrink to their last event; ``ops`` rows of
-        terminal jobs older than ``ops_older_than_s`` go (DESIGN §3.1, SK §5). Returns deleted events."""
+        terminal jobs older than ``ops_older_than_s`` go (DESIGN §3.1, SK §5). Returns deleted events. The journal of a
+        job marked ``needs_attention`` stays until ``gc`` takes the job: only it says where the files in its staging
+        folder belong (``materialize.backup_origins``)."""
         now = self.now()
         deleted = 0
         with self._w() as c:
-            for r in c.execute("SELECT job_id, role, state, updated_at FROM jobs").fetchall():
+            for r in c.execute("SELECT job_id, role, state, updated_at, last_error FROM jobs").fetchall():
                 if r["state"] not in TERMINAL[Role(r["role"])]:
                     continue
-                if r["updated_at"] < now - float(older_than_s):
+                error = _loads(r["last_error"])
+                marked = isinstance(error, dict) and error.get("needs_attention")
+                if r["updated_at"] < now - float(older_than_s) and not marked:
                     last = c.execute(
                         "SELECT MAX(seq) FROM job_events WHERE job_id=? AND role=?", (r["job_id"], r["role"])
                     ).fetchone()[0]
@@ -1413,6 +1447,7 @@ class Ledger:
             repo_identity=row["repo_identity"],
             state=_loads(row["state"]),  # type: ignore[arg-type]
             last_job_id=row["last_job_id"],
+            at=row["at"],
         )
 
     def map_put(self, row: MapRow) -> None:
@@ -1446,20 +1481,24 @@ class Ledger:
         )
         return None if row is None else self._map(row)
 
-    def map_out(self, local_path: str, peer_id: str) -> MapRow | None:
+    def _map_at(self, local_path: str, peer_id: str, direction: str, remote_path: str | None) -> MapRow | None:
         row = self._q1(
-            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction='out' ORDER BY at DESC",
-            (local_path, peer_id),
+            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction=?"
+            " AND remote_path=COALESCE(?, remote_path) ORDER BY at DESC",
+            (local_path, peer_id, direction, remote_path),
         )
         return None if row is None else self._map(row)
 
-    def map_in(self, local_path: str, peer_id: str) -> MapRow | None:
-        """This host's ``in`` row for a destination it received into from ``peer_id`` (tree fingerprint, §9.6)."""
-        row = self._q1(
-            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction='in' ORDER BY at DESC",
-            (local_path, peer_id),
-        )
-        return None if row is None else self._map(row)
+    def map_out(self, local_path: str, peer_id: str, remote_path: str | None = None) -> MapRow | None:
+        """The last row that says ``local_path`` was handed to ``peer_id``; with ``remote_path`` only into that folder
+        there. One folder can have been handed over more than once, each time into another folder there: what comes
+        back from one says nothing about what went into another."""
+        return self._map_at(local_path, peer_id, "out", remote_path)
+
+    def map_in(self, local_path: str, peer_id: str, remote_path: str | None = None) -> MapRow | None:
+        """This host's ``in`` row for a destination it received into from ``peer_id`` (tree fingerprint, §9.6); with
+        ``remote_path`` only what came from that folder there."""
+        return self._map_at(local_path, peer_id, "in", remote_path)
 
     def map_find(self, peer_id: str, remote_path: str, direction: str) -> MapRow | None:
         """The row of ``direction`` that maps ``remote_path`` on ``peer_id`` to a local path (``pathmap`` lookup,
@@ -1473,6 +1512,17 @@ class Ledger:
     def map_by_local(self, local_path: str) -> list[MapRow]:
         return [
             self._map(r) for r in self._q("SELECT * FROM workspace_map WHERE local_path=? ORDER BY at", (local_path,))
+        ]
+
+    def map_folders(self) -> list[tuple[MapRow, str | None]]:
+        """Every row, oldest first, with the ``inode`` of its folder (``folder_number``). Without ``state``: that of one
+        large folder takes a hundred megabytes."""
+        return [
+            (self._map({**dict(r), "state": None}), r["inode"])
+            for r in self._q(
+                "SELECT local_path, peer_id, remote_path, direction, repo_identity, last_job_id, at,"
+                " json_extract(state, '$.inode') AS inode FROM workspace_map ORDER BY at"
+            )
         ]
 
     # -- objects / blocks ----------------------------------------------------------------------------------------

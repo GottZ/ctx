@@ -38,7 +38,9 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import unicodedata
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO
@@ -54,12 +56,12 @@ from .errors import (
     PayloadTooLarge,
     PolicyDenied,
 )
-from .jsonutil import OBJECT_BLOCK_SIZE, check_object_manifest, loads_bounded, object_manifest_doc
+from .jsonutil import OBJECT_BLOCK_SIZE, canonical_bytes, check_object_manifest, loads_bounded, object_manifest_doc
 from .jsonutil import object_id as _object_id
 from .jsonutil import object_manifest as _split_object
 from .ledger import held_lock
-from .model import GitInfo, GitState, ObjectManifest
-from .paths import PlatformRules, check_rel, collisions, strip_url_userinfo
+from .model import GitInfo, GitState, NotTransferred, ObjectManifest
+from .paths import PlatformRules, check_rel, collisions, fold_key, strip_url_userinfo
 from .policy import PolicyConfig, is_denied_name
 
 MIN_GIT = (2, 38)
@@ -275,6 +277,16 @@ def partial_exists(path: str | os.PathLike, dest: str | os.PathLike | None = Non
         kind="partial_exists",
         path=os.fspath(path),
         **({"dest": os.fspath(dest)} if dest is not None else {}),
+    )
+
+
+def prepared_by_older(path: str | os.PathLike) -> ConflictError:
+    """A step prepared by a plugin before 0.1.9 that has not finished: what it would delete was never checked."""
+    return ConflictError(
+        "this handover was prepared by an older version of ctx_handover, which could delete files here that the other "
+        "machine only did not send; nothing was changed, hand over again",
+        kind="prepared_by_older",
+        path=str(path),
     )
 
 
@@ -1134,6 +1146,7 @@ def compute_state(
     cancelled: Callable[[], bool] = _never,
     profile: str = "source",
     filter_names: Sequence[str] = (),
+    alternates: Sequence[Path] = (),
 ) -> StateWork:
     """Index tree and work-tree tree of the repository at ``root`` without touching it (DESIGN §9.3 4–5).
 
@@ -1147,7 +1160,8 @@ def compute_state(
     drivers). A target recomputing a destination that may hold received files passes the filter names the
     received tree introduced (``source``, stays comparable to a state recorded in the source profile) or
     ``profile="received"`` (no driver of the user runs at all); a received ``.gitattributes`` then picks none of
-    the user's drivers."""
+    the user's drivers. ``alternates``: more object directories the index may name objects of (a step that stopped in
+    the middle left a tree there that the repository does not hold)."""
     root = Path(root)
     _, common = git_dirs(git, root)
     head, branch = head_info(git, root)
@@ -1167,42 +1181,13 @@ def compute_state(
         shutil.copy2(src_index, idx1)
     extra = {
         "GIT_OBJECT_DIRECTORY": str(objdir),
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects"),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(map(str, (common / "objects", *alternates))),
     }
     spec = _state_spec(root, profile, filter_names)
     excluded_paths = [pathspec_path(s) for s in exclude_pathspecs]
     if excluded_paths:
-        ps = _write_pathspec_file(scratch / "reset.ps", (b":(literal)" + p for p in excluded_paths))
-        if head is not None:
-            # must succeed (rc 0 also for paths that match nothing): a failed reset would ship the staged denied
-            # file in the index tree
-            git.run(
-                ["reset", "-q", "--pathspec-from-file=" + str(ps), "--pathspec-file-nul", head],
-                cwd=root,
-                spec=spec,
-                env_extra={**extra, "GIT_INDEX_FILE": str(idx1)},
-                cancelled=cancelled,
-            )
-        else:
-            # git refuses to drop a staged file that has been edited (-f) or whose folder is a file by now (-r), and
-            # passes over one marked skip-worktree (--sparse); only the index copy is touched
-            git.run(
-                [
-                    "rm",
-                    "-q",
-                    "--cached",
-                    "-f",
-                    "-r",
-                    "--sparse",
-                    "--ignore-unmatch",
-                    "--pathspec-from-file=" + str(ps),
-                    "--pathspec-file-nul",
-                ],
-                cwd=root,
-                spec=spec,
-                env_extra={**extra, "GIT_INDEX_FILE": str(idx1)},
-                cancelled=cancelled,
-            )
+        env = {**extra, "GIT_INDEX_FILE": str(idx1)}
+        _to_head(git, root, head, excluded_paths, scratch, spec=spec, env=env, cancelled=cancelled)
     unmerged = _unmerged_paths(git, root, idx1, extra, spec)
     if unmerged:
         if not force:
@@ -1254,6 +1239,59 @@ def compute_state(
     )
 
 
+def _to_head(
+    git: Git,
+    root: Path,
+    head: str | None,
+    paths: Iterable[bytes],
+    scratch: Path,
+    *,
+    spec: GitEnvSpec,
+    env: dict[str, str],
+    cancelled: Callable[[], bool],
+) -> None:
+    """Put ``paths`` in the index copy ``env`` names back to what the last commit has."""
+    ps = _write_pathspec_file(scratch / "reset.ps", (b":(literal)" + p for p in paths))
+    named = ["--pathspec-from-file=" + str(ps), "--pathspec-file-nul"]
+    if head is not None:
+        # must succeed (rc 0 also for paths that match nothing): a failed reset would ship the staged denied file in the
+        # index tree
+        args = ["reset", "-q", *named, head]
+    else:
+        # git refuses to drop a staged file that has been edited (-f) or whose folder is a file by now (-r), and passes
+        # over one marked skip-worktree (--sparse); only the index copy is touched
+        args = ["rm", "-q", "--cached", "-f", "-r", "--sparse", "--ignore-unmatch", *named]
+    git.run(args, cwd=root, spec=spec, env_extra=env, cancelled=cancelled)
+
+
+def leave_out(
+    git: Git,
+    root: Path,
+    work: StateWork,
+    exclude_pathspecs: Sequence[str],
+    objdir: Path,
+    scratch: Path,
+    *,
+    cancelled: Callable[[], bool] = _never,
+) -> StateWork:
+    """``work`` (of ``compute_state`` with the same ``objdir`` and ``scratch``, source profile) without the changes of
+    the paths ``exclude_pathspecs`` name too. The work tree is not read again: what git read stands, less these."""
+    _, common = git_dirs(git, root)
+    extra = {
+        "GIT_OBJECT_DIRECTORY": str(objdir),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects"),
+    }
+    spec = _state_spec(root, "source", ())
+    paths = [pathspec_path(s) for s in exclude_pathspecs]
+    trees = []
+    for index in ("index.i", "index.w"):
+        env = {**extra, "GIT_INDEX_FILE": str(scratch / index)}
+        _to_head(git, root, work.head, paths, scratch, spec=spec, env=env, cancelled=cancelled)
+        trees.append(git.out(["write-tree"], cwd=root, spec=spec, env_extra=env, cancelled=cancelled))
+    listed = tuple(sorted({*work.exclude_pathspecs, *exclude_pathspecs}))
+    return replace(work, index_tree=trees[0], worktree_tree=trees[1], exclude_pathspecs=listed)
+
+
 def nested_repositories(
     git: Git, root: Path, *, cancelled: Callable[[], bool] = _never, spec: GitEnvSpec | None = None
 ) -> list[bytes]:
@@ -1295,11 +1333,12 @@ def worktree_state(
     *,
     profile: str = "source",
     filter_names: Sequence[str] = (),
+    alternates: Sequence[Path] = (),
 ) -> GitState:
     """``(HEAD, index tree, work-tree tree)`` of the repository at ``root`` with the recorded exclusions, computed
     in a temporary index and object directory under ``tmp`` (deleted afterwards). Read-only for the repository;
-    used by the source's prepare re-check (§9.3 step 8) and the return-mode check (§9.5). ``profile`` and
-    ``filter_names`` as in ``compute_state`` (M22)."""
+    used by the source's prepare re-check (§9.3 step 8) and the return-mode check (§9.5). ``profile``,
+    ``filter_names`` (M22) and ``alternates`` as in ``compute_state``."""
     _state_spec(Path(root), profile, filter_names)  # an unknown profile is refused before anything is created
     tmp = Path(tmp)
     tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1314,6 +1353,7 @@ def worktree_state(
             force=True,
             profile=profile,
             filter_names=filter_names,
+            alternates=alternates,
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1511,6 +1551,11 @@ class GitProbe:
             first = proc.stdout.split(b"\x00", 1)[0]
             return False, "uncommitted changes: " + display_path(first)[:200]
         return True, ""
+
+    def holds(self, root: str, commit: str) -> bool:
+        """Is every file of ``commit`` in the index and on the disk (its last commit put in place, by whoever)?"""
+        proc = self._run(root, ["diff-index", "--diff-filter=D", "--name-only", "-z", commit, "--"])
+        return is_sha(commit) and proc.returncode == 0 and not proc.stdout
 
     def root_commits(self, root: str) -> tuple[str, ...]:
         """Up to 16 root commits reachable from any ref (repository identity, DESIGN §9.5)."""
@@ -1931,6 +1976,234 @@ def dec_path(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------
+# What a machine still has but did not send (pack document ``left``)
+# ---------------------------------------------------------------------------------------------------------
+
+LEFT_KIND = "ctxh.left"
+DOC_LIST_CAP = 1000
+"""Most ``excluded``/``skipped`` entries a file-tree pack item lists (the rest is counted in a warning)."""
+
+
+class LeftOut:
+    """What the machine that packed a folder still has in it and did not send — too large, held back by the policy,
+    ignored, no regular file, unreadable, a repository of its own, changed while it was read. ``names`` maps raw paths
+    (``/``-separated, relative to the folder) to the reason; the name of a folder stands for everything in it.
+
+    ``complete``: the list says all of it, so a path that is neither here nor in the pack is gone there. Only then may
+    the receiver take a missing path for deleted. ``shown`` holds names as plugins before 0.1.9 list them, for people
+    (``display_path``)."""
+
+    def __init__(self, names: Mapping[bytes, str], complete: bool, shown: Mapping[str, str] | None = None):
+        self.names = dict(names)
+        self.complete = complete
+        self.shown = dict(shown or {})
+        self.stashed = {name for name, why in self.names.items() if why == "stash"}
+        """Paths of a stash entry the sender held back: what it took out of the work tree is still there."""
+        self.unnamed_stash = not complete and "stash_secret" in self.shown.values()
+        """An older sender held back a stash entry and does not say which paths it is about."""
+        self._composed = {self._nfc(name): why for name, why in self.names.items()}
+
+    @staticmethod
+    def _nfc(rel: bytes) -> str:
+        """Some file systems store a name in another Unicode form than it was written in (HFS+)."""
+        return unicodedata.normalize("NFC", os.fsdecode(rel))
+
+    def why(self, rel: bytes) -> str | None:
+        """The reason ``rel`` or a folder above it was not sent, None when the list does not name it."""
+        while rel:
+            why = self.names.get(rel) or self.shown.get(display_path(rel)) or self._composed.get(self._nfc(rel))
+            if why is not None:
+                return why
+            rel = rel.rpartition(b"/")[0]
+        return self.names.get(b".") or self.shown.get(".")
+
+
+def add_unsent(
+    root: Path, sent: Collection[bytes], names: dict[bytes, str], cancelled: Callable[[], bool] = _never
+) -> None:
+    """Complete ``names`` (``LeftOut``) from the disk: every file, link or other thing under ``root`` that is neither
+    in ``sent`` nor named yet, so that what no list names is not there. Named folders and a repository's ``.git`` are
+    not entered, nor is a folder that travels as one entry (a submodule)."""
+    base = os.fsencode(root)
+    stack = [b""]
+    while stack:
+        if cancelled():
+            raise Cancelled("cancelled while reading the folder")
+        rel_dir = stack.pop()
+        try:
+            with os.scandir(os.path.join(base, rel_dir) if rel_dir else base) as it:
+                children = [(c.name, c.is_dir(follow_symlinks=False), c) for c in it]
+        except FileNotFoundError:
+            continue
+        except OSError:
+            names.setdefault(rel_dir or b".", "unreadable")
+            continue
+        for name, is_dir, child in children:
+            rel = rel_dir + b"/" + name if rel_dir else name
+            if rel in names or (not rel_dir and name == b".git"):
+                continue
+            if is_dir:
+                if rel in sent:
+                    names[rel] = "nested_repo"
+                else:
+                    stack.append(rel)
+            elif rel not in sent:
+                plain = child.is_file(follow_symlinks=False) or child.is_symlink()
+                names[rel] = "changed" if plain else "special"
+
+
+def valid_everywhere(name: str) -> bool:
+    """Does every machine take this name (``paths.check_rel`` with the rules of Windows without long paths: control
+    characters, reserved names, more than 260 characters …)?"""
+    try:
+        check_rel(name, _STRICTEST)
+    except PolicyDenied:
+        return False
+    return True
+
+
+def _with_parents(name: str) -> Iterator[str]:
+    while name:
+        yield name
+        name = name.rpartition("/")[0]
+
+
+def one_file_for_two(some: Iterable[str], names: Iterable[str]) -> set[str]:
+    """Those of ``some`` (files and links of a tree, all of them in ``names``) that a file system without upper and
+    lower case cannot keep beside another one: the same name in other letters, or a file ``build`` beside a folder
+    ``Build``. Two folders are no collision: the files of both have their place in the one that is there."""
+    files = Counter(fold_key(name, _CASE_FOLDING) for name in names)
+    folders = {fold_key(up, _CASE_FOLDING) for name in names for up in _with_parents(name.rpartition("/")[0])}
+    found = set()
+    for name in some:
+        key = fold_key(name, _CASE_FOLDING)
+        above = (fold_key(up, _CASE_FOLDING) for up in _with_parents(name.rpartition("/")[0]))
+        if files[key] > 1 or key in folders or any(files[up] for up in above):
+            found.add(name)
+    return found
+
+
+def may_not_have_arrived(
+    lost: Collection[str], names: Iterable[str], folders: Iterable[str] = (), arrived: Iterable[str] = ()
+) -> set[str]:
+    """The names among ``lost`` that not every machine takes, or keeps as they are. The machine they were sent to may
+    have left them out, or have them under another name; that they do not come back says nothing. That is a name that is
+
+    * invalid somewhere (``valid_everywhere``),
+    * equal to another one but for upper and lower case, or in a folder that is. ``names`` and ``folders`` are what was
+      sent or lies here; of a file ``build`` and a folder ``Build`` only one has a place there, and two such folders
+      become one,
+    * equal to one of ``arrived`` but for the Unicode form: some file systems store another one (HFS+)."""
+    if not lost:
+        return set()
+    spelled: dict[str, set[str]] = {}
+    for name in {*names, *folders}:
+        for part in _with_parents(name):
+            known = spelled.setdefault(fold_key(part, _CASE_FOLDING), set())
+            if part in known:
+                break  # and everything above it
+            known.add(part)
+    composed = {unicodedata.normalize("NFC", name) for name in arrived}
+    return {
+        name
+        for name in lost
+        if not valid_everywhere(name)
+        or unicodedata.normalize("NFC", name) in composed
+        or any(len(spelled[fold_key(part, _CASE_FOLDING)]) > 1 for part in _with_parents(name))
+    }
+
+
+def put_left(store: BlockSink, names: Mapping[bytes, str]) -> str | None:
+    """Store ``names`` for the pack item's ``left`` field and return the object id; None when the list is larger than
+    a receiver reads (it then deletes nothing without other proof)."""
+    listed = [[enc_path(os.fsdecode(name)), why] for name, why in sorted(names.items())]
+    data = canonical_bytes({"kind": LEFT_KIND, "v": 1, "names": listed})
+    return put_bytes(store, data, "application/json").object_id if len(data) <= OBJECT_JSON_CAP else None
+
+
+def read_left(store: BlockSource, item_pack: Mapping) -> LeftOut:
+    """What the sender of a pack item left out. Without a readable ``left`` list (a plugin before 0.1.9) the lists for
+    people stand in: a folder's are complete while neither was cut (``DOC_LIST_CAP``); a repository's never are, they
+    do not name what git ignores."""
+    oid = item_pack.get("left")
+    if is_sha(oid):
+        try:
+            doc = read_json_object(store, oid)
+            if isinstance(doc, dict) and doc.get("kind") == LEFT_KIND and doc.get("v") == 1:
+                return LeftOut({os.fsencode(dec_path(name)): str(why) for name, why in doc["names"]}, True)
+        except (HandoverError, ValueError, TypeError, KeyError, AttributeError):
+            pass  # unreadable is unknown: nothing counts as deleted
+    lists = [item_pack.get(key) for key in ("excluded", "skipped")]
+    known = [e for part in lists if isinstance(part, list) for e in part if isinstance(e, dict)]
+    whole = item_pack.get("kind") == "file_tree" and "left" not in item_pack
+    return LeftOut(
+        {},
+        whole and all(isinstance(part, list) and len(part) < DOC_LIST_CAP for part in lists),
+        {str(e.get("path")): str(e.get("why")) for e in known},
+    )
+
+
+_WHY_LEFT = {
+    "size": "too large",
+    "special": "no regular file",
+    "unreadable": "unreadable",
+    "secret": "held back as a possible secret",
+    "hermes": "held back, it may be a credential of Hermes",
+    "ignored": "ignored there",
+    "nested_repo": "inside a repository of its own",
+    "symlink": "a link that does not travel",
+    "missing": "changed while it was read",
+    "changed": "changed while it was read",
+    "unwatched": "git there is told not to look at its changes",
+    "stash": "in a stash entry that was held back",
+    "name": "its name may not have been accepted there",
+    "refused": "not accepted here",
+}
+_KEPT_LINE = 450
+"""Names of one warning line (characters): the report cuts a warning at 600."""
+
+
+def refused_warnings(dest: str | os.PathLike, skipped: Iterable[NotTransferred]) -> list[str]:
+    """What arrived and was not put in place, for the person who will miss it there."""
+    names = [n.path for n in skipped]
+    shown = ", ".join(repr(name[:200]) for name in names[:5]) + (f" and {len(names) - 5} more" if names[5:] else "")
+    return [f"{dest}: not put here, this machine does not accept the name or kind: {shown}"] if names else []
+
+
+def kept_warnings(dest: str | os.PathLike, kept: Iterable[tuple[str, str | None]]) -> list[str]:
+    """The lines that name what a receiver left as it was although the pack does not hold it: ``(name, reason)``, the
+    reason None where the sender did not say whether it still has the file, ``"own"`` and ``"replaced"`` of
+    ``gitapply``."""
+    known, unknown, own, replaced = [], [], [], []
+    for name, why in kept:
+        if why is None:
+            unknown.append(name)
+        elif why == "own":
+            own.append(name)
+        elif why == "replaced":
+            replaced.append(name)
+        else:
+            known.append(f"{name} ({_WHY_LEFT.get(why, why)})")
+    out: list[str] = []
+    for names, head in (
+        (known, "kept here, the other machine did not send it"),
+        (unknown, "kept here, the other machine did not send it and did not say that it deleted it"),
+        (own, "kept here as this machine has it, the other machine still has the version from before"),
+        (replaced, "replaced here, uncommitted changes may be in a stash entry the other machine held back"),
+    ):
+        line = ""
+        for name in names[:DOC_LIST_CAP]:
+            if line and len(line) + len(name) > _KEPT_LINE:
+                out.append(f"{dest}: {head}: {line}")
+                line = ""
+            line += (", " if line else "") + name
+        if line:
+            more = f" and {len(names) - DOC_LIST_CAP} more" if len(names) > DOC_LIST_CAP else ""
+            out.append(f"{dest}: {head}: {line}{more}")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------
 # Name facts of a packed tree (pack document ``case_collisions`` / ``ntfs_invalid``, DESIGN §9.1, §9.4)
 # ---------------------------------------------------------------------------------------------------------
 
@@ -1938,6 +2211,7 @@ NAME_REPORT_CAP = 1000
 """Most entries per name list in a pack-document item; the rest is counted in a warning."""
 _CASE_FOLDING = PlatformRules(windows=False, case_insensitive=True)
 _NTFS = PlatformRules(windows=True, case_insensitive=True, long_paths=True)
+_STRICTEST = PlatformRules(windows=True, case_insensitive=True, long_paths=False)
 
 
 def name_report(rels: Iterable[str], *, cap: int = NAME_REPORT_CAP) -> tuple[list[list[str]], list[str], list[str]]:

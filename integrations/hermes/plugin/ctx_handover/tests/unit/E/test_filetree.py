@@ -11,6 +11,7 @@ import pytest
 
 from ctx_handover.engine import filetree, gitops
 from ctx_handover.engine.errors import ConflictError, PayloadTooLarge
+from ctx_handover.engine.gitops import LeftOut
 from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.jsonutil import canonical_bytes
 from ctx_handover.engine.model import DestMode
@@ -183,7 +184,7 @@ def test_filetree_update_only_if_fingerprint_matches(user_home, cfg, store, hand
     assert tree_digest(dest, exclude=()) == before
     (dest / "sub" / "c.txt").write_text("c\n")
     os.utime(dest / "sub" / "c.txt", ns=(1, 1))
-    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk")
+    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk", left=LeftOut({}, True))
     assert state.mode is DestMode.UPDATE
     filetree.commit(state)
     assert (dest / "a.txt").read_text() == "a2\n" and (dest / "new.txt").exists() and not (dest / "b.txt").exists()
@@ -196,7 +197,7 @@ def test_filetree_update_rechecks_before_replace(user_home, cfg, store, handover
     (root / "a.txt").write_text("a2\n")
     (root / "b.txt").write_text("b2\n")
     _, _, mid = _pack(root, cfg, store)
-    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk")
+    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk", left=LeftOut({}, True))
     (dest / "b.txt").write_text("typed after prepare\n")
     with pytest.raises(ConflictError):
         filetree.commit(state)
@@ -214,7 +215,7 @@ def test_filetree_update_rollback_restores_backups(user_home, cfg, store, handov
     (root / "deeper").mkdir()
     (root / "deeper" / "d.txt").write_text("d\n")
     _, _, mid = _pack(root, cfg, store)
-    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk")
+    state = filetree.prepare_update(store, mid, dest, fp, LINUX, tmp_path / "bk", left=LeftOut({}, True))
     filetree.commit(state)
     assert (dest / "deeper" / "d.txt").exists() and not (dest / "sub" / "c.txt").exists()
     filetree.rollback(state)

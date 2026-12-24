@@ -19,7 +19,7 @@ from ctx_handover.engine.errors import (
     JobConflict,
     NotFound,
 )
-from ctx_handover.engine.ledger import Fenced, Ledger
+from ctx_handover.engine.ledger import Fenced, Ledger, folder_number
 from ctx_handover.engine.model import (
     GateAuth,
     GateMode,
@@ -310,6 +310,19 @@ def test_ledger_compact_terminal_and_purge_job(led, clock):
     assert len(evs) == 1 and evs[0]["state"] == "done"
     assert led.op_by_id("op1") is None  # ops of terminal jobs go after 7 days
 
+    # a job that waits for a person keeps its journal: it says where the files in the staging folder belong
+    led.create_job("01JZM000000000000000000000", Role.TARGET, Mode.PULL, None, {})
+    e = led.claim_owner("01JZM000000000000000000000", Role.TARGET, "A", 60)
+    led.event("01JZM000000000000000000000", Role.TARGET, "ctx", {"ctx": {"ws_snapshot": {}}}, epoch=e)
+    error = {"code": "conflict", "message": "m", "needs_attention": [{"step": "c1:w0"}]}
+    led.job_update("01JZM000000000000000000000", Role.TARGET, last_error=error)
+    led.transition("01JZM000000000000000000000", Role.TARGET, "*", "aborted", {}, epoch=e)
+    clock.advance(31 * 86400)
+    kept = len(led.events("01JZM000000000000000000000", Role.TARGET))
+    led.compact_terminal(30 * 86400)
+    assert kept > 1 and len(led.events("01JZM000000000000000000000", Role.TARGET)) == kept
+    led.purge_job("01JZM000000000000000000000")
+
     led.create_job("01JZK000000000000000000000", Role.CONDUCTOR, Mode.PUSH, None, {})
     with pytest.raises(InvalidState):
         led.purge_job("01JZK000000000000000000000")
@@ -538,6 +551,21 @@ def test_ledger_suggestions_outbox_pull_log(led, clock):
     assert led.pull_log(5)[0]["items"] == ["w0", "x1"]
 
 
+def test_ledger_a_folder_made_anew_has_a_number_of_its_own(tmp_path):
+    """Also where the file system gives it the inode of the one that was deleted a moment ago (ext4)."""
+    folder, seen = tmp_path / "proj", set()
+    for _ in range(20):
+        folder.mkdir()
+        number = folder_number(folder)
+        if "." not in number:
+            pytest.skip("this file system says neither the generation nor when a folder was made")
+        assert number == folder_number(str(folder)) and number not in seen
+        seen.add(number)
+        moved = folder.rename(tmp_path / "moved")
+        assert folder_number(moved) == number and folder_number(folder) is None
+        moved.rmdir()
+
+
 def test_ledger_workspace_map(led):
     led.map_put(MapRow("/home/u/app", "I1", "/srv/app", "in", "rid", None, "01JZJ100000000000000000000"))
     led.map_put(MapRow("/srv/app", "I1", "/home/u/app", "out", "rid", {"head": "h"}, "01JZJ200000000000000000000"))
@@ -545,6 +573,13 @@ def test_ledger_workspace_map(led):
     assert led.map_out("/srv/app", "I1").state == {"head": "h"}
     assert led.map_out("/home/u/app", "I1") is None
     assert {r.direction for r in led.map_by_local("/srv/app")} == {"out"}
+    # handed over once more, into another folder there: each row speaks for its own folder
+    led.map_put(MapRow("/srv/app", "I1", "/home/u/app-2", "out", "rid", {"head": "i"}, "01JZJ300000000000000000000"))
+    assert led.map_out("/srv/app", "I1", "/home/u/app").state == {"head": "h"}
+    assert led.map_out("/srv/app", "I1", "/home/u/app-2").state == {"head": "i"}
+    assert led.map_out("/srv/app", "I1", "/home/u/other") is None
+    assert led.map_in("/home/u/app", "I1", "/srv/app") is not None
+    assert led.map_in("/home/u/app", "I1", "/srv/other") is None
 
 
 def test_ledger_objects_blocks_gc(led, clock):

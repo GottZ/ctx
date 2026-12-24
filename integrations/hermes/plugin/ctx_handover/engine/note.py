@@ -397,20 +397,24 @@ def _item_details(item: PlanItem, decision: TargetDecision) -> str:
             branch = _branch(git.branch) if git.branch else "detached"
             head = _name(git.head, 64)[:7] if git.head else ""
             parts.append(f"branch {branch} @ {head}" if head else f"branch {branch}")
-        if git.dirty:
-            parts.append("uncommitted changes restored")
-        if git.untracked_count:
-            parts.append(f"{int(git.untracked_count)} untracked files")
+        if decision.mode is not DestMode.NO_CHECKOUT:
+            if git.dirty:
+                parts.append("uncommitted changes restored")
+            if git.untracked_count:
+                parts.append(f"{int(git.untracked_count)} untracked files")
+        elif git.dirty or git.untracked_count:
+            parts.append("its uncommitted changes and untracked files are only on the previous machine")
     mode_text = {
         DestMode.UPDATE: "updated in place",
         DestMode.RETURN: "returned to its original place",
         DestMode.SKIP: "skipped",
-        DestMode.NO_CHECKOUT: "objects only, not checked out (names invalid here)",
+        DestMode.NO_CHECKOUT: "only the history is here and no files, because this machine does not accept some names",
     }.get(decision.mode)
     if mode_text:
         parts.append(mode_text)
     if decision.conflict is not None:
         parts.append(f"fresh copy, the first choice had a conflict ({_name(decision.conflict.kind, 32)})")
+    parts.extend(one_line(w, PATH_CAP) for w in decision.warnings)
     return ", ".join(parts)
 
 

@@ -36,12 +36,17 @@ from pathlib import Path
 from .contracts import BlockSink, BlockSource
 from .errors import BadRequest, BlockCorrupt, ConflictError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
+    LeftOut,
     dec_path,
     enc_path,
+    kept_warnings,
+    may_not_have_arrived,
     object_manifest,
     open_partial,
+    prepared_by_older,
     put_stream,
     read_json_object,
+    refused_warnings,
     sha256_file,
     undo_failed,
     write_object_to,
@@ -100,6 +105,10 @@ class TreeApplyState:
     created_dirs: tuple[Path, ...] = ()
     fallback: Path | None = None
     staged_meta: tuple[tuple[int, int, int, str], ...] = ()
+    warnings: tuple[str, ...] = ()
+    proven: bool = True
+    """``removed`` holds only what the sender deleted. False: a snapshot of a version before 0.1.9, which took every
+    file the pack did not hold for deleted."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -244,16 +253,28 @@ def links_through_left_out(
 
 
 def scan(
-    root: Path, matcher: IgnoreMatcher, cfg: PolicyConfig, cancelled: Callable[[], bool] = _never
+    root: Path,
+    matcher: IgnoreMatcher,
+    cfg: PolicyConfig,
+    cancelled: Callable[[], bool] = _never,
+    *,
+    names: dict[bytes, str] | None = None,
 ) -> tuple[list[TreeEntry], list[NotTransferred]]:
     """Walk ``root`` (DESIGN §9.6): ignored entries pruned (one report per pruned directory or file), denied and
     special files reported, symlinks recorded as links (only relative targets inside the tree; a link whose target
     leads through a link left out goes too, reported ``symlink`` — ``links_through_left_out``, L3-F27), at most
-    ``cfg.max_files`` entries (``PolicyDenied(reason=max_files)`` beyond). Entries are sorted by raw name."""
+    ``cfg.max_files`` entries (``PolicyDenied(reason=max_files)`` beyond). Entries are sorted by raw name. ``names``
+    (when given) takes the raw name and the reason of everything left out (``gitops.LeftOut``)."""
     root = Path(root)
     base = os.fsencode(root)
     entries: list[TreeEntry] = []
     left: list[NotTransferred] = []
+    raw_left: dict[bytes, str] = names if names is not None else {}
+
+    def leave(rel: bytes, why: str) -> None:
+        left.append(NotTransferred(_name_fields(rel)[0], why))
+        raw_left[rel] = why
+
     gone_links: set[str] = set()
     stack: list[bytes] = [b""]
     policy_cache = SourceCheckCache()  # one scan, one cache (never across scans)
@@ -268,7 +289,7 @@ def scan(
             with os.scandir(full_dir) as it:
                 children = sorted(it, key=lambda e: e.name)
         except OSError:
-            left.append(NotTransferred(_name_fields(rel_dir)[0] or ".", "unreadable"))
+            leave(rel_dir or b".", "unreadable")
             continue
         subdirs: list[bytes] = []
         for child in children:
@@ -278,37 +299,37 @@ def scan(
             try:
                 st = child.stat(follow_symlinks=False)
             except OSError:
-                left.append(NotTransferred(shown, "missing"))
+                leave(rel, "missing")
                 continue
             is_dir = stat.S_ISDIR(st.st_mode)
             if matcher.ignored(text, is_dir):
-                left.append(NotTransferred(shown, "ignored"))
+                leave(rel, "ignored")
                 if stat.S_ISLNK(st.st_mode):
                     gone_links.add(text)
                 continue
             path = _join(root, rel)
             if stat.S_ISLNK(st.st_mode):
                 if is_denied_name(text, case_insensitive=cfg.case_insensitive):
-                    left.append(NotTransferred(shown, "secret"))
+                    leave(rel, "secret")
                     gone_links.add(text)
                     continue
                 try:
                     target = os.readlink(path)
                     target.encode("utf-8")
                 except (OSError, UnicodeEncodeError):
-                    left.append(NotTransferred(shown, "symlink"))
+                    leave(rel, "symlink")
                     gone_links.add(text)
                     continue
                 entry = TreeEntry(shown, "symlink", "120000", 0, st.st_mtime_ns, None, target, raw)
                 if not check_tree_entry({**entry.__dict__, "path": text}).allowed:
-                    left.append(NotTransferred(shown, "symlink"))
+                    leave(rel, "symlink")
                     gone_links.add(text)
                     continue
                 entries.append(entry)
             elif is_dir or stat.S_ISREG(st.st_mode):
                 verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache)
                 if not verdict.allowed:
-                    left.append(NotTransferred(shown, verdict.reason or "special"))
+                    leave(rel, verdict.reason or "special")
                     continue
                 if is_dir:
                     entries.append(TreeEntry(shown, "dir", "040755", 0, st.st_mtime_ns, None, None, raw))
@@ -316,7 +337,7 @@ def scan(
                 else:
                     entries.append(TreeEntry(shown, "file", _mode_of(st), st.st_size, st.st_mtime_ns, None, None, raw))
             else:
-                left.append(NotTransferred(shown, "special"))
+                leave(rel, "special")
             if len(entries) > cfg.max_files:
                 raise PolicyDenied(
                     f"the folder holds more than {cfg.max_files} files and folders (max_files setting)",
@@ -335,7 +356,9 @@ def scan(
         )
         if chained:
             drop = {id(e) for p, e in linked.items() if fold_key(p, rules) in chained}
-            left.extend(NotTransferred(e.path, "symlink") for e in entries if id(e) in drop)
+            for e in entries:
+                if id(e) in drop:
+                    leave(entry_rel_bytes(e), "symlink")
             entries = [e for e in entries if id(e) not in drop]
     entries.sort(key=entry_rel_bytes)
     return entries, left
@@ -390,11 +413,14 @@ def pack_tree(
     *,
     cfg: PolicyConfig,
     dropped: list[NotTransferred] | None = None,
+    packed: dict[str, list] | None = None,
 ) -> str:
     """Stream every file of ``entries`` into ``store`` and return the object id of the tree manifest. Each file is
     opened and judged once more as what it is then (``policy.open_source_file``): one that is gone (``missing``), cannot
     be opened (``unreadable``) or is no longer what the scan allowed (``special``, ``secret``, ``hermes`` …) is left out
-    of the manifest and appended to ``dropped`` (when given) — the caller reports it and does not count it."""
+    of the manifest and appended to ``dropped`` (when given) — the caller reports it and does not count it. ``packed``
+    (when given) takes the fingerprint of every file and link as it was packed: a file saved while the others are read
+    is not what the other machine gets."""
     root = Path(root)
     policy_cache = SourceCheckCache()  # its own, not the scan's: this looks again
 
@@ -404,7 +430,10 @@ def pack_tree(
 
     def docs() -> Iterator[dict]:
         for e in entries:
+            key = fp_key(entry_rel_bytes(e))
             if e.type != "file":
+                if packed is not None and e.type == "symlink":
+                    packed[key] = ["symlink", 0, 0, e.target]
                 yield _entry_doc(e)
                 continue
             path = _join(root, entry_rel_bytes(e))
@@ -422,6 +451,8 @@ def pack_tree(
             with os.fdopen(fd, "rb") as fh:
                 st = os.fstat(fh.fileno())
                 m = put_stream(store, fh, media=FILE_MEDIA, cancelled=cancelled)
+            if packed is not None:
+                packed[key] = _fp_file(m.size, st.st_mtime_ns, m.sha256)
             yield _entry_doc(TreeEntry(e.path, "file", e.mode, m.size, st.st_mtime_ns, m.object_id, None, e.raw))
 
     m = put_stream(store, _ManifestReader(docs()), media=TREE_MEDIA, cancelled=cancelled)
@@ -667,6 +698,7 @@ def prepare_fresh(
         skipped=tuple(skipped),
         fingerprint={"v": FP_VERSION, "files": fp},
         fallback=Path(fallback) if fallback is not None else None,
+        warnings=tuple(refused_warnings(Path(dest) if dest is not None else partial, skipped)),
     )
 
 
@@ -727,6 +759,41 @@ def matches_fingerprint(
     return True, ""
 
 
+def touched_ns(root: Path, key: str) -> int:
+    """When the file or link ``key`` (of a fingerprint) below ``root`` last changed in any way (ctime)."""
+    return os.lstat(_join(root, _key_bytes(key))).st_ctime_ns
+
+
+def _folders(root: Path) -> Iterator[str]:
+    """Every folder below ``root``, also an empty one (a fingerprint knows files and links only)."""
+    base = os.fsencode(root)
+    stack = [b""]
+    while stack:
+        rel_dir = stack.pop()
+        with os.scandir(os.path.join(base, rel_dir) if rel_dir else base) as it:
+            found = [os.path.join(rel_dir, c.name) for c in it if c.is_dir(follow_symlinks=False)]
+        stack.extend(found)
+        yield from (os.fsdecode(rel) for rel in found)
+
+
+def _left_out_there(
+    dest: Path, recorded: Mapping[str, list], lost: Sequence[str], checked: Sequence[_Checked]
+) -> set[str]:
+    """The names of the files and links of ``dest`` that did not come back (``lost``, keys of ``recorded``) and that the
+    other machine may have left out when it got the folder: by the name (``gitops.may_not_have_arrived``), or a link
+    that leads through such a link (``links_through_left_out``: a chain is left out as a whole)."""
+    if not lost:
+        return set()
+    handed = {key: os.fsdecode(_key_bytes(key)) for key in recorded}
+    names = {handed[key] for key in lost}
+    came = {os.fsdecode(c.rel) for c in checked if c.entry["type"] != "dir"}
+    doubtful = may_not_have_arrived(names, handed.values(), _folders(dest), came)
+    links = {handed[key]: str(rec[3]) for key, rec in recorded.items() if rec[0] == "symlink"}
+    rules = PlatformRules(windows=False, case_insensitive=True)
+    chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, rules)))
+    return doubtful | {name for name in names if fold_key(name, rules) in chained}
+
+
 def _staged_name(final: Path, tag: str) -> Path:
     return final.parent / f".{final.name}.ctxh-{tag}"
 
@@ -744,11 +811,18 @@ def prepare_update(
     max_files: int = 200_000,
     max_bytes: int = DEFAULT_MAX_BYTES,
     room: Callable[[int, Path, int, str], None] | None = None,
+    left: LeftOut | None = None,
 ) -> TreeApplyState:
     """Update mode PREPARE (DESIGN §9.6): allowed only when ``dest`` still equals ``fingerprint`` (the plugin's
     last write there, or the out-state recorded at retire for the return trip); any foreign change ⇒
     ``ConflictError(kind=foreign)``. Changed and new files are staged beside their destination
     (``.<name>.ctxh-<tag>``); replaced and removed files get backup slots under ``staging``.
+
+    A recorded file the tree does not hold is removed only when the sender deleted it: ``left`` (``gitops.read_left``)
+    says all it still has and does not name it, and the name is one every machine takes (else it may never have arrived
+    there: ``gitops.may_not_have_arrived``). Otherwise — also without ``left`` — the file stays as it is, belongs
+    to the new fingerprint and is named in ``warnings``. A folder where the tree has a file or link is not replaced
+    either (``ConflictError``): what is in it would go with it.
 
     Repeatable (L3-F08 class): files staged by an earlier PREPARE with the same ``tag`` whose process died are no
     foreign change — they are staged again or removed (``tag`` is the job's). The tree's declared bytes are checked
@@ -768,7 +842,12 @@ def prepare_update(
     todo: list[_Checked] = []
     for c in (c for c in checked if c.entry["type"] in ("file", "symlink")):  # read-only: what must be staged
         final = _join(dest, c.rel)
-        _parents_real(dest, c.rel)
+        try:
+            _parents_real(dest, c.rel)
+        except PolicyDenied as exc:  # what lies here is what the plugin knows (checked above): no attack
+            raise ConflictError(
+                "a file at the destination is where the handover needs a folder", kind="foreign"
+            ) from exc
         rec = recorded.get(c.key)
         if c.entry["type"] == "file":
             m: ObjectManifest = object_manifest(store, c.entry["object"])
@@ -778,7 +857,29 @@ def prepare_update(
         elif rec and rec[0] == "symlink" and rec[3] == c.entry.get("target"):
             new_fp[c.key] = rec
             continue
+        if final.is_dir() and not final.is_symlink():
+            raise ConflictError("a folder at the destination is where the handover needs a file", kind="foreign")
         todo.append(c)
+    left = left or LeftOut({}, False)
+    refused = {n.path for n in skipped}  # sent, but not accepted here: no deletion either
+    arrives = {fold_key(os.fsdecode(c.rel), rules) for c in checked}
+    gone: list[bytes] = []
+    kept: list[tuple[str, str | None]] = []
+    lost = sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"})
+    doubtful = _left_out_there(dest, recorded, lost, checked)
+    for key in lost:
+        rel = _key_bytes(key)
+        if fold_key(os.fsdecode(rel), rules) in arrives:
+            continue  # one file here, its name comes back in other letters: replaced below
+        shown = _name_fields(rel)[0]
+        why = "refused" if shown[:300] in refused else left.why(rel)
+        if why is None and os.fsdecode(rel) in doubtful:
+            why = "name"
+        if why is None and left.complete:
+            gone.append(rel)
+        else:
+            new_fp[key] = recorded[key]
+            kept.append((shown, why))
     check_room(_file_bytes(checked), dest, max_bytes=max_bytes, write_bytes=_file_bytes(todo), what="folder", room=room)
     staging = Path(staging)
     staging.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -788,7 +889,6 @@ def prepare_update(
     removed: list[Path] = []
     expect: list[tuple[Path, int, int, int]] = []
     created: list[Path] = []
-    wanted = {c.key for c in checked if c.entry["type"] != "dir"}
     try:
         for c in sorted((c for c in checked if c.entry["type"] == "dir"), key=lambda c: c.rel.count(b"/")):
             path = _join(dest, c.rel)
@@ -823,8 +923,8 @@ def prepare_update(
                 n += 1
                 backups.append((final, staging / f"b{n:07d}"))
                 expect.append((final, st.st_size, st.st_mtime_ns, st.st_ino))
-        for key in sorted(set(recorded) - wanted):
-            final = _join(dest, _key_bytes(key))
+        for rel in gone:
+            final = _join(dest, rel)
             if os.path.lexists(final):
                 st = os.lstat(final)
                 n += 1
@@ -856,6 +956,7 @@ def prepare_update(
         expect=tuple(expect),
         created_dirs=tuple(created),
         staged_meta=tuple(staged_meta),
+        warnings=(*refused_warnings(dest, skipped), *kept_warnings(dest, kept)),
     )
 
 
@@ -873,11 +974,19 @@ def _key_bytes(key: str) -> bytes:
     return key.encode("utf-8")
 
 
-def _move(src: Path, dst: Path) -> None:
+def _stamp(path: Path) -> tuple[int, int, int]:
+    st = os.lstat(path)
+    return st.st_size, st.st_mtime_ns, st.st_ino
+
+
+def _move(src: Path, dst: Path, expected: tuple[int, int, int] | None = None) -> None:
     """``os.replace`` across filesystems too. The copy goes to ``<dst>.part`` and is renamed into place before
-    ``src`` is removed, so ``dst`` existing always means a complete copy (crash resumption, contract X11)."""
+    ``src`` is removed, so ``dst`` existing always means a complete copy (crash resumption, contract X11).
+    ``expected`` (``_stamp``): what ``src`` is; a file written to until it was moved ⇒ ``ConflictError``."""
     try:
         os.replace(src, dst)
+        if expected is not None and _stamp(dst)[:2] != expected[:2]:  # a rename keeps the inode, not every system does
+            raise _changed(src)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
@@ -888,6 +997,9 @@ def _move(src: Path, dst: Path) -> None:
             os.symlink(os.readlink(src), part)
         else:
             shutil.copy2(src, part, follow_symlinks=False)
+        if expected is not None and _stamp(src) != expected:
+            os.unlink(part)
+            raise _changed(src) from None
         os.replace(part, dst)
         os.unlink(src)
 
@@ -908,6 +1020,12 @@ def _same_file(a: Path, b: Path) -> bool:
 def _appeared(final: Path) -> ConflictError:
     return ConflictError(
         "a file appeared at the destination while the handover was in progress", kind="foreign", path=str(final)[:300]
+    )
+
+
+def _changed(final: Path) -> ConflictError:
+    return ConflictError(
+        "a file at the destination changed while the handover was in progress", kind="foreign", path=str(final)[:300]
     )
 
 
@@ -963,7 +1081,8 @@ def commit(state: TreeApplyState) -> dict:
     only does what is missing. A path that was free at PREPARE is filled only while it is still free
     (``_swap_in``): something that appeared there meanwhile ⇒ ``ConflictError(kind=foreign)`` (H10). An exception
     in the middle undoes the step (``rollback``) before it propagates; an undo that fails too raises
-    ``gitops.undo_failed`` (``details.needs_attention``).
+    ``gitops.undo_failed`` (``details.needs_attention``). A state prepared by a version that did not check what the
+    sender deleted is undone and refused (``proven``).
     Fresh mode is one rename (``fallback`` when the destination appeared; both taken ⇒
     ``ConflictError(kind=dest_appeared)`` with the partial 0700 again, L16); resuming it is the caller's (directory
     identity)."""
@@ -991,42 +1110,34 @@ def commit(state: TreeApplyState) -> dict:
                 ) from exc2
             final = state.fallback
         return {"dest": str(final), "fingerprint": state.fingerprint}
+    if state.removed and not state.proven:
+        _undo_update(state)
+        raise prepared_by_older(state.dest)
     expected = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
     pending = [(final, backup) for final, backup in state.backups if not os.path.lexists(backup)]
-    for final, _ in pending:
-        try:
-            st = os.lstat(final)
-        except FileNotFoundError:
-            raise ConflictError(
-                "a file at the destination was removed while the handover was in progress",
-                kind="foreign",
-                path=str(final)[:300],
-            ) from None
-        if (st.st_size, st.st_mtime_ns, st.st_ino) != expected.get(final):
-            raise ConflictError(
-                "a file at the destination changed while the handover was in progress",
-                kind="foreign",
-                path=str(final)[:300],
-            )
     backed = dict(state.backups)
-    for temp, final in state.staged:  # free at PREPARE: still free (or the staged file itself), before any change
-        if final not in backed and os.path.lexists(temp) and os.path.lexists(final) and not _same_file(temp, final):
-            raise _appeared(final)
-    try:
-        for final, backup in pending:
-            _move(final, backup)
-        for final in state.removed:  # a cross-device move that stopped after the copy left the original
-            backup = backed.get(final)
-            if backup is not None and os.path.lexists(backup) and os.path.lexists(final):
+    try:  # from here on every refusal undoes what an earlier run of this step did: only the backups hold those files
+        for final, _ in pending:
+            try:
                 st = os.lstat(final)
-                if (st.st_size, st.st_mtime_ns, st.st_ino) == expected.get(final):
-                    os.unlink(final)
-        for temp, final in state.staged:
-            if not os.path.lexists(temp):
-                continue
-            if final in backed:  # its file was moved to the backup by this step just now
-                os.replace(temp, final)
-            else:  # free at PREPARE: filled only while still free (H10)
+            except FileNotFoundError:
+                raise ConflictError(
+                    "a file at the destination was removed while the handover was in progress",
+                    kind="foreign",
+                    path=str(final)[:300],
+                ) from None
+            if (st.st_size, st.st_mtime_ns, st.st_ino) != expected.get(final):
+                raise _changed(final)
+        for temp, final in state.staged:  # free at PREPARE: still free (or the staged file itself), before any change
+            if final not in backed and os.path.lexists(temp) and os.path.lexists(final) and not _same_file(temp, final):
+                raise _appeared(final)
+        for final, backup in pending:
+            _move(final, backup, expected[final])
+        for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
+            if os.path.lexists(backup) and os.path.lexists(final) and _stamp(final) == expected.get(final):
+                os.unlink(final)
+        for temp, final in state.staged:  # free at PREPARE or moved to its backup: filled only while free (H10)
+            if os.path.lexists(temp):
                 _swap_in(temp, final)
     except Exception as exc:
         try:
@@ -1053,22 +1164,36 @@ def _undo_update(state: TreeApplyState) -> None:
     """Put an update-mode destination back as PREPARE found it, from wherever the forward step stopped:
     swapped-in new files go — only while they are the file this step put there (inode and content, ``_ours``; a
     file replaced or edited since stays, H10) — and every backup returns. The staged files stay (``discard`` drops
-    them)."""
-    backed = {final: backup for final, backup in state.backups}
+    them). A backup does not return over a file somebody changed since the step: that file stays, the rest returns,
+    then ``ConflictError`` (``needs_attention``) names both."""
     metas: list[tuple[int, int, int, str] | None] = list(state.staged_meta)
     if len(metas) != len(state.staged):
         metas = [None] * len(state.staged)
+    originals = {p: (size, mtime, ino) for p, size, mtime, ino in state.expect}
+    written: set[Path] = set()  # what is there now is this step's file
     for (temp, final), meta in zip(state.staged, metas, strict=True):
-        if final in backed or not os.path.lexists(final):
-            continue
-        if os.path.lexists(temp):
-            if _same_file(temp, final):  # linked in, the staged name not yet removed (X11)
-                os.unlink(final)
-        elif _ours(final, meta):
-            os.unlink(final)
+        # a staged name still there next to it: linked in and not yet removed (X11)
+        if os.path.lexists(final) and (_same_file(temp, final) if os.path.lexists(temp) else _ours(final, meta)):
+            written.add(final)
+    for final in written - dict(state.backups).keys():
+        os.unlink(final)
+    changed: list[tuple[Path, Path]] = []
     for final, backup in state.backups:
-        if os.path.lexists(backup):
-            _move(backup, final)
+        if not os.path.lexists(backup):
+            continue
+        if os.path.lexists(final) and final not in written and _stamp(final) != originals.get(final):
+            changed.append((final, backup))
+            continue
+        _move(backup, final)
+    if changed:
+        final, backup = changed[0]
+        raise ConflictError(
+            f"{final} was changed after the handover had put it there; it stays, and the file from before is {backup}",
+            kind="foreign",
+            needs_attention=True,
+            path=str(final)[:300],
+            count=len(changed),
+        )
 
 
 def drop_staged(dest: Path, tag: str) -> list[Path]:
@@ -1087,35 +1212,20 @@ def drop_staged(dest: Path, tag: str) -> list[Path]:
 
 
 def discard(state: TreeApplyState) -> None:
-    """Drop a prepared, uncommitted item (partial or staged files and created directories)."""
+    """Drop a prepared, uncommitted item (partial or staged files and created directories). A file that lies in its
+    backup only goes back first (``ConflictError`` with ``needs_attention`` when it cannot)."""
     if state.mode is DestMode.FRESH:
         if state.partial is not None and state.partial.exists():
             shutil.rmtree(state.partial, ignore_errors=True)
         return
+    if any(os.path.lexists(backup) for _, backup in state.backups):
+        _undo_update(state)
     for temp, _ in state.staged:
         with contextlib.suppress(OSError):
             os.unlink(temp)
     for d in sorted(state.created_dirs, key=lambda p: -len(p.parts)):
         with contextlib.suppress(OSError):
             d.rmdir()
-
-
-def fingerprint(root: Path, entries: Sequence[TreeEntry]) -> dict:
-    """Fingerprint of the files of ``entries`` as they are now under ``root`` (``{"v", "files": {key: [type, size,
-    mtime_ns, sha256 | link target]}}``) — recorded at retire (out-state) and after a commit (in-state)."""
-    files: dict[str, list] = {}
-    for e in entries:
-        rel = entry_rel_bytes(e)
-        path = _join(Path(root), rel)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            files[fp_key(rel)] = ["symlink", 0, 0, os.fsdecode(os.readlink(path))]
-        elif stat.S_ISREG(st.st_mode):
-            files[fp_key(rel)] = _fp_file(st.st_size, st.st_mtime_ns, sha256_file(path))
-    return {"v": FP_VERSION, "files": files}
 
 
 def manifest_sha256(store: BlockSource, object_id: str) -> str:
@@ -1182,6 +1292,7 @@ def state_to_dict(s: TreeApplyState) -> dict:
         "created_dirs": [_ps(p) for p in s.created_dirs],
         "fallback": _ps(s.fallback),
         "staged_meta": [list(m) for m in s.staged_meta],
+        "proven": s.proven,
     }
 
 
@@ -1200,4 +1311,5 @@ def state_from_dict(d: dict) -> TreeApplyState:
         created_dirs=tuple(_pl(p) for p in d.get("created_dirs") or ()),  # type: ignore[misc]
         fallback=_pl(d.get("fallback")),
         staged_meta=tuple((int(a), int(b), int(c), str(t)) for a, b, c, t in d.get("staged_meta") or ()),
+        proven=d.get("proven") is True,
     )

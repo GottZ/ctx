@@ -127,8 +127,9 @@ environment.
 
 **Writes:** on the target — a new session, workspace copies under `allow_roots` (default: `~/hermes-handover`) or,
 outside it, in a repository returning to the folder this machine handed it away from, a `--dest`/`--map` typed here,
-and a folder the same peer delivered into here before (a later handover from that peer may write there again), never
-over uncommitted local work except an unchanged copy this plugin handed away earlier, and the session's cache files
+and a folder the same peer delivered into here before (a later handover of the same folder there may write into it again), never
+over uncommitted local work except an unchanged copy this plugin handed away earlier (there it deletes only what the
+sending machine had and deleted, see [Limits](limits.md)), and the session's cache files
 under HERMES_HOME; on the source — ends, archives, hides and renames the handed-over session, pauses its
 goal/heartbeat/loop and blocks new turns on it (each blocked message leaves a placeholder that `/handover reclaim`
 rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY` (at the first pairing or,
@@ -176,7 +177,8 @@ that gives back the session-store handles of finished worker threads (`ctx-hando
 `ctxh-outbox` thread that sends the ctx records. Staging and a block cache in the plugin data folder (default up to 5 GiB, 3 days; `/handover gc`). **Retention:** a source's staging goes
 when its handover ends (leftovers with the janitor or `/handover gc`); reports, offers 30 days after they expired, sent
 ctx records and the backups of sessions taken back here go after 30 days (a session still handed over keeps its backup
-for `/handover reclaim`); `/handover gc --job` removes everything of one finished job. While a handover runs, the cache
+for `/handover reclaim`); `/handover gc --job` removes everything of one finished job, except when only its staging folder still has files of
+yours (a step that could not be undone): that needs `--force`, and `--all` passes over it. While a handover runs, the cache
 can grow beyond `block_cache_gb` by the blocks stored during at most the last 24 h, because the GC spares everything a
 running handover may still need; the first GC after the handover ends brings it back under the limit.
 
@@ -271,12 +273,14 @@ places per scan: first the fixed files (Hermes' credential stores, the names at 
 a secret (`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' own
 files (nothing releases it). All of this holds for session files too; one whose names all lie in its own folder, or for
 an attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check.
-What is left out is named in the plan or the report. Files are judged once more when they are open for reading, so a link
+What is left out is named in the plan or the report, and the names of everything that stays behind in a project folder
+(also of files git ignores there; an ignored folder counts as one name) go to the other machine, which keeps its own
+copies of them. Files are judged once more when they are open for reading, so a link
 put in a file's place after the plan does not travel, unless Hermes wrote that credential anew while the files were being
 packed; git reads a repository by itself, there the check runs before and
 after it, and a link that is there only in between is not seen. A changed file that git tracks is left out only for a
 credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. Such
-a file travels with a warning. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all`).
+a file travels with a warning. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all` empties it).
 With `allow_remote_continue` or `allow_agent_start`, a turn runs without a person present (single-query approval
 policy; refused when approvals are off as far as the starting process can tell), and refused when that process
 cannot identify the gateway that runs it. Under `plugins.isolation: host` the core buffers request bodies before

@@ -397,7 +397,7 @@ def doc_refs(doc: dict) -> tuple[list[str], list[str]]:
             leaves.append(doc["row_object"])
     elif kind == "ctxh.pack":
         for item in doc.get("items") or []:
-            for key in ("pack", "object"):
+            for key in ("pack", "object", "left"):
                 if item.get(key):
                     leaves.append(item[key])
             for key in ("manifest", "lfs_objects"):
