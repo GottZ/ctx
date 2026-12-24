@@ -32,7 +32,8 @@ def _here(item) -> bool:
 
 
 def _files_of(part: str, patterns: list[str]) -> set[str]:
-    """The test files of ``part``; no run at all while a file is in no part or in two (it would run nowhere, or twice)."""
+    """The test files of ``part``. While a file is in no part or in two, there is no run: it would run nowhere, or
+    twice."""
     parts = json.loads(PARTS.read_text(encoding="utf-8"))
     listed = [name for files in parts.values() for name in files]
     there = {path.relative_to(HERE).as_posix() for pattern in patterns for path in HERE.rglob(pattern)}

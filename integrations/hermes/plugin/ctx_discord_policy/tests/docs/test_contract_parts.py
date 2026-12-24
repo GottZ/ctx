@@ -1,5 +1,6 @@
-"""The contract suite runs in parts, a CI job each (``tests/contract/parts.json``): every test file of it is in exactly one
-part, every part is a job of both workflows, and a run of a part refuses to start while a file is in none or in two."""
+"""The contract suite runs in parts, a CI job each (``tests/contract/parts.json``): every test file of it is in
+exactly one part, every part is a job of both workflows, and a run of a part refuses to start while a file is in none
+or in two."""
 
 from __future__ import annotations
 
