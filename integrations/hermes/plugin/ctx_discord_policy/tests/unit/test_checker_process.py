@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from dsp.managed import checker
+from dsp.managed import checker, worker
 
 pytestmark = pytest.mark.checker_process
 PLUGIN = Path(__file__).resolve().parents[2]
@@ -135,6 +135,25 @@ def test_no_answer_goes_out_after_small_things_filled_the_memory(ask, kind, mega
 def test_a_call_of_the_system_refused_for_want_of_memory_ends_the_check(ask):
     answer = ask("import errno\ntry:\n    raise OSError(errno.ENOMEM, 'no')\nexcept OSError:\n    pass")
     assert "it needed more than" in (answer.unfinished or "")
+
+
+def test_the_mark_of_a_refused_allocation_stands_where_the_end_had_no_memory(monkeypatch):
+    memory = object.__new__(worker._OutOfMemory)               # without the watch: this is the test's own process
+    said, ended = [], []
+    memory.megabytes, memory.say, memory.hit = 1 << 20, said.append, False
+
+    def refused():
+        raise MemoryError
+    monkeypatch.setattr(worker, "_spare", refused)
+    monkeypatch.setattr(worker.os, "_exit", ended.append)
+    memory.look()
+    assert not ended
+    with pytest.raises(MemoryError):
+        memory._raise(None, 0, MemoryError())
+    assert not ended
+    monkeypatch.setattr(worker, "_spare", lambda: None)
+    memory.look()
+    assert ended == [0] and "out_of_memory" in said[0]
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux's")

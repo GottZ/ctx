@@ -150,7 +150,6 @@ def _settle(name: str, root: Path, record: dict[str, Any], wanted: dict[str, Any
         if ready is not None:
             out["tried"] = True
             hermes_api.write_config_raw(home, ready.doc)
-            hermes_api.look_again()
             out["replaced"] = True
             problems = verify(hermes_api.read_config_raw(home), ready.wish)
             if problems:

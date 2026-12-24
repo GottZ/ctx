@@ -95,12 +95,6 @@ def looking_once() -> Iterator[None]:
         _LOOKS = None
 
 
-def look_again() -> None:
-    """Forget what :func:`looking_once` keeps: the home was written."""
-    if _LOOKS is not None:
-        _LOOKS.clear()
-
-
 def once(look: Any) -> Any:
     @functools.wraps(look)
     def taken(*args: Any, **options: Any) -> Any:
