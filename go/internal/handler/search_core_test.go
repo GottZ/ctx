@@ -18,7 +18,7 @@ import (
 
 // t039Body is one request in the wire vocabulary BOTH surfaces accept: the
 // canonical exclude name, the legacy alias, and a positive type filter.
-const t039Body = `{"query":"frage","category":"learnings","title":"Die Frage","tags":["a","b"],"tags_all":["c","d"],` +
+const t039Body = `{"query":"frage","category":"learnings","title":"Die Frage","root_session":"r-343","tags":["a","b"],"tags_all":["c","d"],` +
 	`"types":["knowledge"],"types_exclude":["audit-trail"],` +
 	`"block_roles_exclude":["synthesis","audit-trail"],` +
 	`"cluster":"11111111-2222-4333-8444-555555555555"}`
@@ -65,6 +65,7 @@ func TestSearchTransportsAgreeOnTheAliasUnion(t *testing.T) {
 		{"Query", restArgs.Query, toolArgs.Query},
 		{"Category", restArgs.Category, toolArgs.Category},
 		{"Title", restArgs.Title, toolArgs.Title},
+		{"RootSession", restArgs.RootSession, toolArgs.RootSession},
 		{"Cluster", restArgs.Cluster, toolArgs.Cluster},
 		{"Tags", restArgs.Tags, toolArgs.Tags},
 		{"TagsAll", restArgs.TagsAll, toolArgs.TagsAll},
@@ -80,6 +81,9 @@ func TestSearchTransportsAgreeOnTheAliasUnion(t *testing.T) {
 	// Parity alone would hold if both forgot the field (#219, #343).
 	if restArgs.Title != "Die Frage" || toolArgs.Title != "Die Frage" {
 		t.Errorf("title = REST %q, MCP %q; want the caller's on both", restArgs.Title, toolArgs.Title)
+	}
+	if restArgs.RootSession != "r-343" || toolArgs.RootSession != "r-343" {
+		t.Errorf("root_session = REST %q, MCP %q; want the caller's on both", restArgs.RootSession, toolArgs.RootSession)
 	}
 	if want := []string{"c", "d"}; !reflect.DeepEqual(restArgs.TagsAll, want) || !reflect.DeepEqual(toolArgs.TagsAll, want) {
 		t.Errorf("tags_all = REST %v, MCP %v; want %v on both", restArgs.TagsAll, toolArgs.TagsAll, want)

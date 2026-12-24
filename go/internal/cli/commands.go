@@ -312,7 +312,7 @@ func saveCmd(getClient func() (*Client, error)) *cobra.Command {
 func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	var lines bool
 	cmd := &cobra.Command{
-		Use:     "search [category] [query:text] [title:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
+		Use:     "search [category] [query:text] [title:text] [tags:a,b] [tags_all:a,b] [types:a,b] [root_session:id] [cluster:handle] [limit:N] [compact:false]",
 		Aliases: []string{"browse", "b"},
 		Short:   "Compact search (no LLM)",
 		Long: "Search the context store with compact results. Key-value args for filtering.\n\n" +
@@ -328,12 +328,16 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			"types:<a,b> restricts the result to these block types. With the server's\n" +
 			"search.leave_out_never_ranked on, a search with query: and without types:\n" +
 			"leaves out the types query never ranks (checkpoint, system-meta, the\n" +
-			"derived layers); name them here to search them by text.",
+			"derived layers); name them here to search them by text.\n\n" +
+			"root_session:<id> with types:checkpoint keeps the checkpoint blocks of one\n" +
+			"saved conversation: with query: the passages that match, without it all of\n" +
+			"them, newest first. The id is root_session_id in the metadata of its head.",
 		Example: `  ctx search learnings query:prompt
   ctx search decisions query:guard tags:security limit:5
   ctx search tags_all:acme,invoice
   ctx search decisions "title:Guard thresholds are per type"
   ctx search "query:compaction checkpoint head" types:checkpoint
+  ctx search "query:rate limit" types:checkpoint root_session:20261201_101500_ab12cd
   ctx search cluster:019c9629-0000-7000-9000-00000000a001
   ctx search learnings query:prompt --lines | cut -f1`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -360,6 +364,14 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 						return errors.New("title: needs the exact title of a block")
 					}
 					body["title"] = title
+				case strings.HasPrefix(arg, "root_session:"):
+					// #343: POST /api/search's root_session; an empty one is no
+					// filter to the server, as an empty title.
+					root := strings.TrimPrefix(arg, "root_session:")
+					if root == "" {
+						return errors.New("root_session: needs the root session id of a saved conversation")
+					}
+					body["root_session"] = root
 				case strings.HasPrefix(arg, "tags:"):
 					body["tags"] = strings.Split(strings.TrimPrefix(arg, "tags:"), ",")
 				case strings.HasPrefix(arg, "tags_all:"):
@@ -389,7 +401,7 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := checkTitleApplied(body, resp); err != nil {
+			if err := checkFiltersApplied(body, resp); err != nil {
 				return err
 			}
 			if lines {
@@ -403,25 +415,29 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	return cmd
 }
 
-// checkTitleApplied refuses the answer of a server that does not know the
-// `title` filter (#343). Such a server drops the key and answers the listing of
-// the other filters, whose first block a script would take for the one it
-// named. One that applied the filter echoes it in filters.title.
-func checkTitleApplied(body map[string]any, resp []byte) error {
-	if title, _ := body["title"].(string); title == "" {
-		return nil
-	}
+// checkFiltersApplied refuses the answer of a server that does not know the
+// `title` or the `root_session` filter (#343). Such a server drops the key and
+// answers what the other filters keep: a script would take the first block of
+// that for the one it named, and a passage of another conversation for one of
+// its own. A server that applied the filter echoes it in filters.
+func checkFiltersApplied(body map[string]any, resp []byte) error {
 	var answer struct {
-		Success bool `json:"success"`
-		Filters struct {
-			Title string `json:"title"`
-		} `json:"filters"`
+		Success bool           `json:"success"`
+		Filters map[string]any `json:"filters"`
 	}
 	_ = json.Unmarshal(resp, &answer) // a body that is no answer stays success false
-	if !answer.Success || answer.Filters.Title != "" {
-		return nil // applied, or a failure the caller reports as it always did
+	if !answer.Success {
+		return nil // a failure the caller reports as it always did
 	}
-	return fmt.Errorf("the server did not apply title: (it is older than this ctx); its answer is not filtered by it")
+	for _, name := range []string{"title", "root_session"} {
+		if _, sent := body[name]; !sent {
+			continue
+		}
+		if applied, _ := answer.Filters[name].(string); applied == "" {
+			return fmt.Errorf("the server did not apply %s: (it is older than this ctx); its answer is not filtered by it", name)
+		}
+	}
+	return nil
 }
 
 // printSearchLines is the --lines answer of `ctx search` (#408): one hit per

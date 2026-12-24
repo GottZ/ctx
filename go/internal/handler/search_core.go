@@ -60,6 +60,11 @@ type searchArgs struct {
 	// title, compared by its bytes, under the same visibility and next to the
 	// other filters. "" = no filter. Same wire name on both transports.
 	Title string
+	// RootSession (#343) is the root-session filter: only the checkpoint blocks
+	// of this conversation, under the same visibility and next to the other
+	// filters. It goes with types ["checkpoint"] alone (store.CheckRootSession).
+	// "" = no filter. Same wire name on both transports (`root_session`).
+	RootSession string
 	// Cluster is the raw C6 handle as the caller sent it. Whether it is a
 	// filter at all is decided by FacetEnabled below, never here.
 	Cluster string
@@ -256,6 +261,9 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 		}
 		types = known
 	}
+	if err := store.CheckRootSession(a.RootSession, types); err != nil {
+		return searchPage{}, &searchRejected{msg: err.Error()}
+	}
 
 	facet := clusterFacetOf(a.FacetEnabled, a.Cluster)
 	if facet != nil && !fullUUIDRe.MatchString(*facet) {
@@ -292,7 +300,7 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	// of a type, so it leaves no type out on its own.
 	leaveOut, asked := a.LeaveOutNeverRanked && a.Title == "", a.effectiveTypesExclude()
 	exclude := store.SearchTypesExclude(set, leaveOut, a.Query, types, asked)
-	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Title, a.Tags, a.TagsAll,
+	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Title, a.RootSession, a.Tags, a.TagsAll,
 		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity)
 	if err != nil {
 		return searchPage{}, err

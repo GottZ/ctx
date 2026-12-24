@@ -187,7 +187,7 @@ func exactTitleRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c exa
 	reg := blocktype.NewRegistry()
 	reg.Boot(ctx, pool)
 	set := reg.Snapshot()
-	tr := &exactTitleTracer{}
+	tr := &exactTitleTracer{match: "WITH titled"}
 	cfg := pool.Config()
 	cfg.ConnConfig.Tracer = tr
 	tp, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -209,7 +209,7 @@ func exactTitleRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c exa
 	if c.ceiling != "" {
 		ceiling = &store.SearchSensitivityCeiling{Max: c.ceiling}
 	}
-	got, _, err := store.SearchBlocksPage(ctx, tp, set, c.query, c.scopes, c.category, c.title, c.tags, nil, 10, true, nil, grants, c.types, nil, nil, ceiling)
+	got, _, err := store.SearchBlocksPage(ctx, tp, set, c.query, c.scopes, c.category, c.title, "", c.tags, nil, 10, true, nil, grants, c.types, nil, nil, ceiling)
 	if err != nil {
 		t.Fatalf("%s: %v", c.name, err)
 	}
@@ -236,10 +236,12 @@ func exactTitleRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c exa
 	}
 }
 
-// exactTitleTracer keeps the statement by title a search sent and the planner
+// exactTitleTracer keeps the statement a search sent, known by match (the
+// statement by title and the one of a root session), and the planner
 // settings of the connection it ran on, read right after it and so inside its
 // transaction. A setting made on another connection does not show here.
 type exactTitleTracer struct {
+	match    string
 	sql      string
 	args     []any
 	settings map[string]string
@@ -249,7 +251,7 @@ type exactTitleTracer struct {
 type exactTitleTraced struct{}
 
 func (e *exactTitleTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	if !strings.Contains(d.SQL, "WITH titled") {
+	if !strings.Contains(d.SQL, e.match) {
 		return ctx
 	}
 	e.sql, e.args, e.settings = d.SQL, d.Args, map[string]string{}
