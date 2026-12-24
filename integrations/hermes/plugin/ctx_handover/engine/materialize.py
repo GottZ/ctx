@@ -1336,6 +1336,7 @@ def pack_plan_item(
     extra_ignore: Sequence[str] = (),
     hermes_home: str | os.PathLike | None = None,
     cancelled: Callable[[], bool] = _never,
+    cache: SourceCheckCache | None = None,
 ) -> PackedItem:
     """Pack one included plan item into ``store`` and build its pack-document item (DESIGN §9.1, §9.3, §9.6).
 
@@ -1351,7 +1352,8 @@ def pack_plan_item(
     * ``hermes_file`` — kind from ``PlanItem.hermes_kind``, the session-file check of planning again
       (``check_session_file``); ``rel`` relative to ``hermes_home`` (else the basename).
 
-    Files are read through ``policy.open_source_file``: the policy judges the open file, not only its name.
+    Files are read through ``policy.open_source_file``: the policy judges the open file, not only its name. ``cache``:
+    one look at the credential files for all single files of a pack.
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
     (the target skips it; the conductor reports it as left behind).
 
@@ -1406,7 +1408,7 @@ def pack_plan_item(
         state = map_state_of(filetree.fingerprint(root, entries))
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))
     if item.kind is ItemKind.EXTRA_FILE:
-        path, cache = Path(item.source_path), SourceCheckCache()
+        path, cache = Path(item.source_path), cache or SourceCheckCache()
         verdict = check_source_file(path, cfg, explicit=True, follow_link=False, cache=cache)
         if not verdict.allowed:
             return _refused(item, "extra_file", verdict.reason or "special")
@@ -1415,7 +1417,7 @@ def pack_plan_item(
             return _refused(item, "extra_file", fields)
         return PackedItem({"item_id": item.item_id, **fields, "kind": "extra_file"}, None)
     if item.kind is ItemKind.HERMES_FILE:
-        path, cache = Path(item.source_path), SourceCheckCache()
+        path, cache = Path(item.source_path), cache or SourceCheckCache()
         kind = item.hermes_kind or ""
         verdict = check_session_file(path, kind, cfg, cache=cache)
         if not verdict.allowed:

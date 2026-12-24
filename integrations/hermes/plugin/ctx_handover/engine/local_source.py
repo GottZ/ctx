@@ -89,7 +89,7 @@ from .model import (
     SessionRef,
 )
 from .ops import JobLock, OpRunner, object_closure
-from .policy import PolicyConfig
+from .policy import PolicyConfig, SourceCheckCache
 
 LOCK_WAIT_S = 20
 """Longest a ``lock`` call waits for a running turn's lease (route ``source/lock`` stays below the request timeout,
@@ -727,6 +727,7 @@ class LocalSource:
             and not (item.item_id in decisions and decisions[item.item_id].mode is DestMode.SKIP)
         ]
         items, states = [], {}
+        cache = SourceCheckCache()
         for item in todo:
             if job.cancelled():
                 raise Cancelled("cancelled")
@@ -743,6 +744,7 @@ class LocalSource:
                 extra_ignore=tuple(job.options.extra_ignore),
                 hermes_home=self.hermes.home,
                 cancelled=job.cancelled,
+                cache=cache,
             )
             items.append(dict(packed.doc))
             if packed.state is not None:

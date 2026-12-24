@@ -647,3 +647,76 @@ def test_files_that_come_and_go_do_not_send_git_back_to_the_start(pack, user_hom
     monkeypatch.setattr(gitpack, "_scan_all", scan)
     pack(ItemKind.GIT_REPO, r.root)
     assert len(looks) == 2
+
+
+# -- the open file, not its name --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("other_names", [0, 1])
+@pytest.mark.parametrize("kind", ["folder", "extra", "session"])
+def test_a_link_that_is_there_only_while_the_file_is_opened_is_known(
+    kind, other_names, place, pack, store, user_home, hermes_home, monkeypatch
+):
+    """★ The name leads to the credential when it is opened and to the ordinary file before and after. Mutants:
+    ``os.lstat(path)`` for ``os.fstat(fd)`` in ``open_source_file``; no comparison for a file with one name."""
+    target = place("proxy_token")
+    if other_names:
+        _link(target, user_home / "one more name")
+    path = {"folder": user_home / "plain/a.txt", "extra": user_home / "a.txt"}.get(
+        kind, hermes_home / FOLDERS["exec_output"][0]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("ordinary\n", encoding="utf-8")
+    real, swapped = policy._open_place, []
+
+    def opened(name: str) -> int:
+        if os.path.basename(name) != path.name or swapped:
+            return real(name)
+        aside = user_home / "aside"
+        path.rename(aside)
+        os.link(target, path)
+        try:
+            return real(name)
+        finally:
+            path.unlink()
+            aside.rename(path)
+            swapped.append(name)
+
+    monkeypatch.setattr(policy, "_open_place", opened)
+    item = {"folder": ItemKind.FILE_TREE, "extra": ItemKind.EXTRA_FILE}.get(kind, ItemKind.HERMES_FILE)
+    packed = pack(item, path.parent if kind == "folder" else path, session_kind="exec_output")
+    assert swapped and SECRET not in _stored(store)
+    assert "hermes" in {
+        packed.doc["skipped"] if kind != "folder" else e["why"] for e in packed.doc.get("excluded", [0])
+    }
+
+
+def test_secrets_that_keep_appearing_do_not_keep_git_reading(pack, git, user_home, tmp_path, monkeypatch):
+    """★ A process that writes a new key all the time: every look finds one more. One reading by git is enough: what the
+    policy refuses afterwards leaves the trees again. Mutant: read the work tree again while something new is refused."""
+    repo = RepoBuilder.init(user_home / "proj")
+    repo.write("a.txt", "one\n")
+    repo.write("tracked.txt", "one\n")
+    repo.commit_all("one")
+    repo.write("a.txt", "two\n")
+    real, looks = gitpack._scan_all, []
+
+    def look(*args, **kwargs):
+        out = real(*args, **kwargs)
+        assert len(looks) < 5, "it reads on and on"
+        looks.append(1)
+        repo.write(f"key{len(looks)}.pem", "-----BEGIN PRIVATE KEY-----\n")
+        repo.write("tracked.txt", "-----BEGIN PRIVATE KEY-----\n")
+        return out
+
+    monkeypatch.setattr(gitpack, "_scan_all", look)
+    packed = pack(ItemKind.GIT_REPO, repo.root)
+    assert len(looks) == 2
+    where = ["--git-dir", str(tmp_path / "w" / "repo")]
+    tree = git.out(
+        [*where, "ls-tree", "-r", "--name-only", packed.doc["worktree_tree"]], cwd=None, spec=gitpack.RECEIVED
+    )
+    assert tree.split() == ["a.txt", "tracked.txt"]
+    blob = [*where, "cat-file", "blob", packed.doc["worktree_tree"] + ":tracked.txt"]
+    assert git.out(blob, cwd=None, spec=gitpack.RECEIVED) == "one"
+    assert {(n.path, n.why) for n in packed.excluded} == {("key1.pem", "secret"), ("tracked.txt", "secret")}

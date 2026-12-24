@@ -11,7 +11,7 @@ credential, content sniff, size); tracked paths with a denied name and modified 
 tree or staged, sniffs as a key or that are a second name of a credential are excluded (a staged copy is reset to HEAD
 in the temporary index); every stash entry is checked over its work-tree, index and untracked commits and withheld as a
 whole when it carries a denied path or key that differs from its base. git reads the work tree by itself; the check runs
-again after it, and what came in meanwhile sends both back to the start. Everything left behind is reported
+again after it, and what came in meanwhile is taken out of what git read. Everything left behind is reported
 (``excluded``/``skipped``).
 """
 
@@ -46,6 +46,7 @@ from .gitops import (
     head_info,
     in_progress_op,
     is_sha,
+    leave_out,
     lfs_pointer_blobs,
     name_report,
     object_format,
@@ -109,8 +110,8 @@ class _Scan:
     """Raw path and reason of everything left out (``gitops.LeftOut``)."""
 
     def withhold(self, rec: bytes, why: str) -> None:
-        """What the policy does not release: named as left behind, and a reason to read the repository again when it
-        came in while git did (``pack_repo``)."""
+        """What the policy does not release: named as left behind, and taken out of what git read when it came in
+        meanwhile (``pack_repo``)."""
         self.excluded.append(NotTransferred(display_path(rec), why))
         self.pathspecs.add(encode_pathspec(rec))
         self.withheld[rec] = self.names[rec] = why
@@ -734,23 +735,24 @@ def pack_repo(
     _init_temp_repo(git, repo, common, fmt)
 
     scan = _scan_all(git, r, cfg, include, cancelled)
-    while True:
-        excl = tuple(sorted(scan.pathspecs))
-        sw = compute_state(git, r, excl, repo / "objects", workdir / "state", force=force, cancelled=cancelled)
-        # git reads the files itself, by name: what the policy refuses now and did not refuse before came in meanwhile
-        again = _scan_all(git, r, cfg, include, cancelled)
-        if again.withheld.keys() <= scan.withheld.keys():
-            break
-        for path, why in scan.withheld.items():  # once withheld, withheld: names that come and go end this too
-            if path not in again.withheld:
-                again.withhold(path, why)
-        scan = again
+    objects, scratch = repo / "objects", workdir / "state"
+    excl = tuple(sorted(scan.pathspecs))
+    sw = compute_state(git, r, excl, objects, scratch, force=force, cancelled=cancelled)
+    # git reads the files itself, by name: what the policy refuses now and did not refuse before came in meanwhile. It
+    # leaves what git read; nothing is read once more, so this ends however many more such files appear
+    again = _scan_all(git, r, cfg, include, cancelled)
+    came_in = {path: why for path, why in again.withheld.items() if path not in scan.withheld}
+    if came_in:
+        sw = leave_out(git, r, sw, [encode_pathspec(p) for p in came_in], objects, scratch, cancelled=cancelled)
+        for path, why in came_in.items():
+            scan.withhold(path, why)
+        scan.warnings = list(dict.fromkeys([*scan.warnings, *again.warnings]))
     state = GitState(
         head=sw.head or "",
         index_tree=sw.index_tree,
         worktree_tree=sw.worktree_tree,
         branch=sw.branch,
-        exclude_pathspecs=excl,
+        exclude_pathspecs=sw.exclude_pathspecs,
     )
     refs = _refs(git, r)
     stash_all = _stash_entries(git, r)

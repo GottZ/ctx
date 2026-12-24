@@ -1123,9 +1123,8 @@ class SourceCheckCache:
         """``"secret"``/``"hermes"`` when the regular file ``st`` is another name of a known credential file (hard link,
         L9) — or may be one: the bounded walk did not see everything (``_Identities.unknown``, R3-M2) — else None;
         ``"hermes"`` wins (a known home credential may also be linked from a Hermes place left unread). ``proven_only``:
-        known ones only. The identities
-        are collected on the first linked file of the scan (``_credential_identities``); a file with one name never
-        gets here."""
+        known ones only. The identities are collected once per scan, on its first file with more than one name or the
+        first one opened (``_credential_identities``, ``open_source_file``)."""
         if self._linked is None:
             self._linked = _credential_identities(self._cfg, self._resolve)
         known = self._linked.found.get((st.st_dev, st.st_ino))
@@ -1598,7 +1597,8 @@ def open_source_file(
     ``session_file_kind``) allowed, and judge the open file by the same rules. Returns the descriptor, at the beginning.
 
     Between the check of a name and the read, the name can come to lead to another file: a hard link to a credential, a
-    folder that is now a link, a key written into it. The descriptor cannot: what is judged here is what is read.
+    folder that is now a link, a key written into it. The descriptor cannot: what is judged here is what is read. It is
+    compared with the known credential files also when it has one name only: the link that led to one may be gone.
     ``PolicyDenied`` (``details["reason"]``) when it is refused (``symlink``: a link at its name or on the way);
     ``OSError`` when it cannot be opened. ``cache`` may be that of one pack step: a folder it resolved earlier that has
     become a link since is not followed."""
@@ -1624,6 +1624,9 @@ def open_source_file(
             )
         if verdict.allowed and not stat.S_ISREG(st.st_mode):
             verdict = Verdict(False, "special")
+        if verdict.allowed and st.st_nlink < 2:  # the other name of a credential file may be gone again by now
+            lifted = _lifted(cfg, lexical.text, resolved.text)
+            verdict = _judge_linked(st, memo, lifted=lifted, proven_only=True) or verdict
         if not verdict.allowed:
             raise PolicyDenied(
                 "the file is not what it was when it was checked", reason=str(verdict.reason), path=str(path)[:300]

@@ -1182,37 +1182,8 @@ def compute_state(
     spec = _state_spec(root, profile, filter_names)
     excluded_paths = [pathspec_path(s) for s in exclude_pathspecs]
     if excluded_paths:
-        ps = _write_pathspec_file(scratch / "reset.ps", (b":(literal)" + p for p in excluded_paths))
-        if head is not None:
-            # must succeed (rc 0 also for paths that match nothing): a failed reset would ship the staged denied
-            # file in the index tree
-            git.run(
-                ["reset", "-q", "--pathspec-from-file=" + str(ps), "--pathspec-file-nul", head],
-                cwd=root,
-                spec=spec,
-                env_extra={**extra, "GIT_INDEX_FILE": str(idx1)},
-                cancelled=cancelled,
-            )
-        else:
-            # git refuses to drop a staged file that has been edited (-f) or whose folder is a file by now (-r), and
-            # passes over one marked skip-worktree (--sparse); only the index copy is touched
-            git.run(
-                [
-                    "rm",
-                    "-q",
-                    "--cached",
-                    "-f",
-                    "-r",
-                    "--sparse",
-                    "--ignore-unmatch",
-                    "--pathspec-from-file=" + str(ps),
-                    "--pathspec-file-nul",
-                ],
-                cwd=root,
-                spec=spec,
-                env_extra={**extra, "GIT_INDEX_FILE": str(idx1)},
-                cancelled=cancelled,
-            )
+        env = {**extra, "GIT_INDEX_FILE": str(idx1)}
+        _to_head(git, root, head, excluded_paths, scratch, spec=spec, env=env, cancelled=cancelled)
     unmerged = _unmerged_paths(git, root, idx1, extra, spec)
     if unmerged:
         if not force:
@@ -1262,6 +1233,59 @@ def compute_state(
         unmerged=tuple(display_path(p) for p in unmerged),
         nested=tuple(display_path(n) for n in nested),
     )
+
+
+def _to_head(
+    git: Git,
+    root: Path,
+    head: str | None,
+    paths: Iterable[bytes],
+    scratch: Path,
+    *,
+    spec: GitEnvSpec,
+    env: dict[str, str],
+    cancelled: Callable[[], bool],
+) -> None:
+    """Put ``paths`` in the index copy ``env`` names back to what the last commit has."""
+    ps = _write_pathspec_file(scratch / "reset.ps", (b":(literal)" + p for p in paths))
+    named = ["--pathspec-from-file=" + str(ps), "--pathspec-file-nul"]
+    if head is not None:
+        # must succeed (rc 0 also for paths that match nothing): a failed reset would ship the staged denied file in the
+        # index tree
+        args = ["reset", "-q", *named, head]
+    else:
+        # git refuses to drop a staged file that has been edited (-f) or whose folder is a file by now (-r), and passes
+        # over one marked skip-worktree (--sparse); only the index copy is touched
+        args = ["rm", "-q", "--cached", "-f", "-r", "--sparse", "--ignore-unmatch", *named]
+    git.run(args, cwd=root, spec=spec, env_extra=env, cancelled=cancelled)
+
+
+def leave_out(
+    git: Git,
+    root: Path,
+    work: StateWork,
+    exclude_pathspecs: Sequence[str],
+    objdir: Path,
+    scratch: Path,
+    *,
+    cancelled: Callable[[], bool] = _never,
+) -> StateWork:
+    """``work`` (of ``compute_state`` with the same ``objdir`` and ``scratch``, source profile) without the changes of
+    the paths ``exclude_pathspecs`` name too. The work tree is not read again: what git read stands, less these."""
+    _, common = git_dirs(git, root)
+    extra = {
+        "GIT_OBJECT_DIRECTORY": str(objdir),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects"),
+    }
+    spec = _state_spec(root, "source", ())
+    paths = [pathspec_path(s) for s in exclude_pathspecs]
+    trees = []
+    for index in ("index.i", "index.w"):
+        env = {**extra, "GIT_INDEX_FILE": str(scratch / index)}
+        _to_head(git, root, work.head, paths, scratch, spec=spec, env=env, cancelled=cancelled)
+        trees.append(git.out(["write-tree"], cwd=root, spec=spec, env_extra=env, cancelled=cancelled))
+    listed = tuple(sorted({*work.exclude_pathspecs, *exclude_pathspecs}))
+    return replace(work, index_tree=trees[0], worktree_tree=trees[1], exclude_pathspecs=listed)
 
 
 def nested_repositories(
