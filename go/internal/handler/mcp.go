@@ -535,7 +535,7 @@ func (cfg MCPConfig) mcpTypeSnapshot(ctx context.Context) *blocktype.Set {
 	if cfg.Blocktypes == nil {
 		return nil
 	}
-	return cfg.Blocktypes.SnapshotForRequest(sharedBuildContext(ctx))
+	return cfg.Blocktypes.SnapshotForRequest(ctx)
 }
 
 // mcpQuerySource is the part of /api/query's source DTO (sourceResponse,
@@ -1022,7 +1022,7 @@ func mcpSearchHandler(cfg MCPConfig) mcp.ToolHandlerFor[searchInput, any] {
 		// The same snapshot names the types the read record books (#345).
 		var snap *config.Config
 		if cfg.Cfg != nil {
-			snap = cfg.Cfg.SnapshotForRequest(sharedBuildContext(ctx))
+			snap = cfg.Cfg.SnapshotForRequest(ctx)
 		}
 		facetEnabled := snap != nil && snap.ClusterOps.FacetEnabled
 		// search.leave_out_never_ranked out of the same snapshot (#342); no
@@ -1162,6 +1162,13 @@ func mcpRecentHandler(cfg MCPConfig) mcp.ToolHandlerFor[recentInput, any] {
 		if errors.Is(err, store.ErrTooManyBlockGrants) { // T04-20: refuse, never read scope-only
 			return errResult(tooManyGrantsMsg), nil, nil
 		}
+		// The types the read record books (#345), read before the blocks: a
+		// caller that ended gets the base's value here (config.Store), and then
+		// the read below ends too and books nothing.
+		var snap *config.Config
+		if cfg.Cfg != nil {
+			snap = cfg.Cfg.SnapshotForRequest(ctx)
+		}
 		previews, err := store.RecentBlocks(ctx, cfg.Pool, cfg.mcpTypeSnapshot(ctx), ar.ReadScopes,
 			input.Category, input.Limit, input.Types,
 			unionExcludes(input.TypesExclude, input.BlockRolesExclude), // WF T10 alias union — see recentInput
@@ -1178,10 +1185,6 @@ func mcpRecentHandler(cfg MCPConfig) mcp.ToolHandlerFor[recentInput, any] {
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{textContent("No blocks found.")},
 			}, nil, nil
-		}
-		var snap *config.Config
-		if cfg.Cfg != nil {
-			snap = cfg.Cfg.SnapshotForRequest(sharedBuildContext(ctx))
 		}
 		store.RecordBlockReads(cfg.Pool, ar.ApiKeyID, store.ActionMCPRecent, readLogIDs(snap, previews))
 

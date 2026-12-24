@@ -29,16 +29,18 @@ import (
 //
 // Values do pass the SDK, so the request context travels as one, and
 // addMCPTool binds the call of every tool with ReadOnlyHint to it
-// (withClientBound). A tool without the hint is never bound: it runs to its
-// end whether or not its client is still there. The REST routes always ended
-// with their client this way.
+// (withClientBound), and to the write deadline of its answer
+// (answer_deadline.go). A tool without the hint is never bound: it runs to
+// its end whether or not its client is still there. The REST routes always
+// ended with their client this way.
 //
 // What the hint promises here: nothing the tool does on its context may
-// leave a trace that a cancel could cut in half. Two things of the read tools
-// are therefore not on it. The read record is booked after the last read, on
-// the writer's own context (store.RecordBlockReads), so a call that was cut
-// off in a read books nothing. And the tenant's config and block types are read on a
-// context that does not end with the client (sharedBuildContext).
+// leave a trace that a cancel could cut in half. The read record is therefore
+// not on it: it is booked after the last read, on the writer's own context
+// (store.RecordBlockReads), so a call that was cut off in a read books
+// nothing. The tenant's config and block types are built for every caller that
+// asks meanwhile, and that build does not end with one of them
+// (config.Store, blocktype.Registry).
 
 type mcpRequestContextKey struct{}
 
@@ -67,22 +69,14 @@ func mcpRequestBoundContext(ctx context.Context) (bound context.Context, release
 	}
 }
 
-// withClientBound ends a read tool's call with its client.
+// withClientBound ends a read tool's call with its client, and once its
+// answer can no longer be written.
 func withClientBound[In any](h mcp.ToolHandlerFor[In, any]) mcp.ToolHandlerFor[In, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		ctx, release := mcpRequestBoundContext(ctx)
 		defer release()
+		ctx, unbind := withAnswerDeadline(ctx)
+		defer unbind()
 		return h(ctx, req, in)
 	}
-}
-
-// sharedBuildContext is ctx for a snapshot of the tenant's config or block
-// types. The first caller after a change builds it for every caller that asks
-// meanwhile (config.Store and blocktype.Registry, single-flight), and a
-// failed build answers all of them with the base generation: a read whose
-// client left would hand a store of the same tenant the base's default
-// sensitivity. So a read tool that starts a build finishes it, client or not:
-// a few short reads, cached for the next call.
-func sharedBuildContext(ctx context.Context) context.Context {
-	return context.WithoutCancel(ctx)
 }

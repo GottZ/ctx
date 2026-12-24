@@ -54,8 +54,8 @@ func NewTypesHandler(pool *pgxpool.Pool, blocktypes *blocktype.Registry) *TypesH
 func MountTypes(r chi.Router, h *TypesHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireMember)
-		r.Get("/api/types", h.HandleList)
-		r.Get("/api/types/{name}", h.HandleGet)
+		r.With(EndsWithAnswer).Get("/api/types", h.HandleList)
+		r.With(EndsWithAnswer).Get("/api/types/{name}", h.HandleGet)
 	})
 	// W2 write surface (design/03 §4.2/§9.5(c)): PUT/DELETE live in the SAME
 	// mount function as the reads, behind RequireAdminOrTenantAdmin — the gate

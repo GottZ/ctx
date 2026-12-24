@@ -1,8 +1,10 @@
 package blocktype
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -226,5 +228,62 @@ func TestRegistryNoReaderSeesAWriteOlderThanItsStart(t *testing.T) {
 		if got := versionOf(r.SnapshotForTenant(ctx, sc)); got != want {
 			t.Errorf("after the last write tenant %s answers version %d, want %d", sc, got, want)
 		}
+	}
+}
+
+// waitSignal is a context that closes waiting when it is first waited on: by
+// then its caller has joined the build.
+type waitSignal struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitSignal) Done() <-chan struct{} { close(c.waiting); return c.Context.Done() }
+
+// TestRegistryBuildOutlivesTheCallerThatStartedIt is
+// config.TestStoreBuildOutlivesTheCallerThatStartedIt for a tenant's types:
+// the caller that waits for a build gets the tenant's set when the caller
+// that started it has ended, and the ended one's leaving is no failed build
+// in the log.
+func TestRegistryBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
+	tenant := builtinSet()
+	var builds atomic.Int32
+	enter, release := make(chan struct{}), make(chan struct{})
+	r := cacheRegistry(t, nil)
+	buildTenant = func(_ *Registry, ctx context.Context, _ *Set, _ *pgxpool.Pool, _ string) (*Set, error) {
+		builds.Add(1)
+		close(enter)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return tenant, nil
+		}
+	}
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	defer slog.SetDefault(prev)
+
+	first, leave := context.WithCancel(context.Background())
+	left, joined := make(chan *Set, 1), make(chan *Set, 1)
+	go func() { left <- r.SnapshotForTenant(first, "acme") }()
+	<-enter
+	waiting := make(chan struct{})
+	go func() { joined <- r.SnapshotForTenant(waitSignal{context.Background(), waiting}, "acme") }()
+	<-waiting
+	leave()
+	if got := <-left; got != r.Snapshot() {
+		t.Error("the caller that ended got no base set")
+	}
+	close(release)
+	if got := <-joined; got != tenant {
+		t.Error("the caller that waited got the base set, not the tenant's")
+	}
+	if got := r.SnapshotForTenant(context.Background(), "acme"); got != tenant || builds.Load() != 1 {
+		t.Errorf("the next read got the tenant's set: %v, after %d builds, want it from the one build", got == tenant, builds.Load())
+	}
+	if logged.Len() != 0 {
+		t.Errorf("a caller that ended was logged as a failed build: %s", logged.String())
 	}
 }
