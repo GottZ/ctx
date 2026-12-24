@@ -100,17 +100,25 @@ def test_an_edited_title_or_body_starts_the_scan_and_nothing_else():
     assert not [(name, job) for name in jobs for job, spec in jobs[name].items() if "if" in spec or "needs" in spec]
     names = [spec["name"] for name in jobs for spec in jobs[name].values()]
     assert len(names) == len(set(names)), names         # one name, one result on a commit
+    assert _workflow(SUITES)["name"] != _workflow(SCAN)["name"]     # the groups are keyed by it: one name, and an
+    assert "github.workflow }}-" in _workflow(SUITES)["concurrency"]["group"]       # edit would cancel the suites
 
 
-def test_the_scan_reads_everything_on_every_event():
+def test_every_scan_of_a_pull_request_reads_everything():
     """A run of it replaces the result of the one before it on the same commit: a run that read less (the text alone
-    after an edit) could replace a finding with a pass. It reads the whole history, and nothing in the job can hide a
-    finding or turn it off for an event."""
-    [job] = _workflow(SCAN)["jobs"].values()
+    after an edit) could replace a finding with a pass. It reads the whole history, nothing in the job can hide a
+    finding or turn it off for an event, and only a run on the same commit cancels it: a cancelled scan is no failure
+    to ``gh pr checks``, and the suites beside it may have passed."""
+    workflow = _workflow(SCAN)
+    assert workflow["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}
+    [job] = workflow["jobs"].values()
+    assert set(job) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}, set(job)
     checkout, _python, scan = job["steps"]
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0}
-    assert not {"if", "continue-on-error", "shell"} & (set(job) | set(scan)) and "if" not in checkout
-    assert _workflow(SCAN)["defaults"]["run"]["shell"] == "bash" and job["permissions"] == {"contents": "read"}
+    assert set(scan) == {"name", "env", "run"} and set(checkout) == {"uses", "with"}
+    assert workflow["defaults"]["run"]["shell"] == "bash" and job["permissions"] == {"contents": "read"}
     assert scan["env"] == {
         "DSP_PRIVATE_SCAN_KEY": "${{ secrets.DSP_PRIVATE_SCAN_KEY }}",
         "PR_TEXT": "${{ github.event.pull_request.title }}\n${{ github.event.pull_request.body }}"}

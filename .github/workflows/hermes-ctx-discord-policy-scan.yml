@@ -6,8 +6,8 @@
 # A workflow of its own because it alone reads the pull request's text: it runs again when the title or the body is
 # edited, the plugin's suites (hermes-ctx-discord-policy.yml) do not, and their results of the last push stay on the
 # commit. Conditions on the jobs of one workflow would not do: GitHub reports a skipped job as passed, and it takes the
-# place of an earlier, failed job of the same name on that commit. For the same reason every run here is the whole
-# scan: one of the text alone would replace a finding in the files with a pass.
+# place of an earlier, failed job of the same name on that commit. For the same reason every run on a pull request is
+# the whole scan: one of the text alone would replace a finding in the files with a pass.
 #
 # It needs the repository secret DSP_PRIVATE_SCAN_KEY; without it (forks) the job fails closed. Not a required check
 # (the ruleset is unchanged); a red run here is information for the PR.
@@ -39,9 +39,10 @@ on:
 permissions: {}
 
 concurrency:
-  # Pull requests share a group per ref (superseded runs are cancelled: the newer run reads all of it again); every push
-  # to root gets its own group (keyed by commit), so no push run is ever cancelled or dropped from the queue.
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # A group per head commit of a pull request, not per pull request: GitHub does not promise the order of a group's runs,
+  # and a late run of an earlier commit must not cancel the scan of the newest one beside suites that pass. On one
+  # commit a newer text takes the place of an older one. A push run to root is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
