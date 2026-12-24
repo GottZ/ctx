@@ -232,6 +232,25 @@ func TestReadsUnbindFromTheirAnswer(t *testing.T) {
 	}
 }
 
+// TestClientThatLeavesAfterTheDeadlineIsNoAbort: once the server's deadline
+// has ended the read, a client that closes its connection before the handler
+// returns did not end it, and the failure stays an ERROR.
+func TestClientThatLeavesAfterTheDeadlineIsNoAbort(t *testing.T) {
+	logs := installRejectLogCapture(t)
+	reqCtx, leave := context.WithCancel(context.Background())
+	rw := &responseWriter{ResponseWriter: httptest.NewRecorder(), reqCtx: reqCtx}
+	rw.deadline.at = time.Now().Add(time.Millisecond)
+	ctx, unbind := withAnswerDeadline(context.WithValue(reqCtx, requestLogKey{}, rw))
+	defer unbind()
+	recvWithin(t, ctx.Done(), "the read to end with its answer")
+	leave()
+	logRequestError(ctx, "probe: read error", "error", ctx.Err())
+	line := logs.withMsg("probe: read error")
+	if len(line) != 1 || line[0].level != slog.LevelError || line[0].attrs["answer_deadline"] != true {
+		t.Errorf("handler line = %+v, want one at ERROR with answer_deadline=true", line)
+	}
+}
+
 // TestMCPToolEndsWithItsAnswerByItsHint: on /mcp the annotation decides for
 // the deadline as for the client that leaves, on every protocol.
 func TestMCPToolEndsWithItsAnswerByItsHint(t *testing.T) {
