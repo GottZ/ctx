@@ -3,6 +3,7 @@ package schemacontract
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -16,7 +17,9 @@ import (
 func introspectBeside(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	// Only a superuser switches these triggers, which PostgreSQL makes for a key on
 	// both of its tables: ALTER TABLE ... DISABLE TRIGGER ALL, for one, as a
-	// pg_restore --disable-triggers sends it before the rows.
+	// pg_restore --disable-triggers sends it before the rows. Those of the keys ctx
+	// declares: without another one it is correct.
+	keys := slices.Collect(maps.Keys(Embedded().Constraints))
 	rows, err := q.Query(ctx, `
 SELECT tab.relname::text, array_agg(DISTINCT has.relname || '.' || con.conname), array_agg(quote_ident(t.tgname) ORDER BY t.tgname)
   FROM pg_trigger t
@@ -25,8 +28,8 @@ SELECT tab.relname::text, array_agg(DISTINCT has.relname || '.' || con.conname),
   JOIN pg_class has ON has.oid = con.conrelid
  WHERE t.tgisinternal AND t.tgenabled NOT IN ('O', 'A')
    AND tab.relnamespace = 'public'::regnamespace AND tab.relname = ANY($1::text[])
-   AND has.relnamespace = 'public'::regnamespace AND has.relname = ANY($1::text[])
- GROUP BY tab.relname ORDER BY tab.relname`, tables)
+   AND has.relnamespace = 'public'::regnamespace AND has.relname || '.' || con.conname = ANY($2::text[])
+ GROUP BY tab.relname ORDER BY tab.relname`, tables, keys)
 	if err != nil {
 		return err
 	}
@@ -43,7 +46,8 @@ WITH RECURSIVE below(oid, parent) AS (
      WHERE p.relnamespace = 'public'::regnamespace AND p.relname = ANY($1::text[])
     UNION
     SELECT h.inhrelid, h.inhparent FROM pg_inherits h JOIN below ON below.oid = h.inhparent)
-SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(pn.nspname) || '.' || quote_ident(p.relname)
+SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(pn.nspname) || '.' || quote_ident(p.relname),
+       p.relnamespace = 'public'::regnamespace AND p.relname = ANY($1::text[])
   FROM below
   JOIN pg_class c ON c.oid = below.oid JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_class p ON p.oid = below.parent JOIN pg_namespace pn ON pn.oid = p.relnamespace
@@ -56,9 +60,10 @@ SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(pn.n
 		return fmt.Errorf("the tables that inherit: %w", err)
 	}
 
-	// Not pg_publication_tables, which opens every published table. The last
-	// condition is PostgreSQL's own on a generated column: the whole old row is its
-	// identity then, and a column that is not published cannot be a part of it.
+	// Not pg_publication_tables, which opens every published table. The last two
+	// conditions are PostgreSQL's own: the index that was the identity is gone, and
+	// a generated column, where the whole old row is the identity and a column that
+	// is not published cannot be a part of it.
 	rows, err = q.Query(ctx, `
 SELECT p.pubname::text, array_agg(c.relname::text ORDER BY c.relname)
   FROM pg_publication p
@@ -69,6 +74,7 @@ SELECT p.pubname::text, array_agg(c.relname::text ORDER BY c.relname)
         OR EXISTS (SELECT 1 FROM pg_publication_namespace s WHERE s.pnpubid = p.oid AND s.pnnspid = c.relnamespace))
    AND (c.relreplident = 'n'
         OR c.relreplident = 'd' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary)
+        OR c.relreplident = 'i' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident)
         OR c.relreplident = 'f' AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped
                AND (a.attgenerated = 'v' OR a.attgenerated = 's' AND p.pubgencols <> 's')))
  GROUP BY p.pubname ORDER BY p.pubname`, tables)
@@ -94,19 +100,24 @@ func diffBeside(live LiveSnapshot) []Drift {
 			Class: ClassInactiveObject, Severity: SeverityParam, Object: "table:" + off.Table,
 			Detail: fmt.Sprintf("the triggers of foreign keys are off on this table (an ALTER TABLE ... DISABLE TRIGGER ALL, or a pg_restore --disable-triggers that stopped), "+
 				"so nothing enforces %s: what they refuse gets in, what they take along on a delete stays, and the rows of meanwhile are not proven afterwards. "+
-				"As a superuser: ALTER TABLE public.%s %s;", strings.Join(off.Constraints, ", "), quoteIdent(off.Table), strings.Join(enable, ", ")),
+				"As a superuser: %s%s", strings.Join(off.Constraints, ", "),
+				briefly("ALTER TABLE public."+quoteIdent(off.Table)+" "+strings.Join(enable, ", ")+";"), briefNote),
 		})
 	}
 	for _, h := range live.Heirs {
-		drifts = append(drifts, Drift{
-			Class: ClassUnknownObject, Severity: SeverityParam, Object: "table:" + h.Name,
-			Detail: fmt.Sprintf("a table of another schema that inherits from %[2]s, so every read of ctx there returns its rows too. ALTER TABLE %[1]s NO INHERIT %[2]s;", h.Name, h.Parent),
-		})
+		// One that inherits through another is out of ctx's reads once that one is,
+		// and what is between the two is their owner's.
+		detail := "a table of another schema that inherits from " + h.Parent + ", so every read of ctx there returns its rows too. " +
+			briefly("ALTER TABLE "+h.Name+" NO INHERIT "+h.Parent+";") + briefNote
+		if !h.Direct {
+			detail = "a table of another schema that inherits from " + h.Parent + ", which inherits from a table of ctx: every read of ctx there returns its rows too, until " + h.Parent + " no longer does"
+		}
+		drifts = append(drifts, Drift{Class: ClassUnknownObject, Severity: SeverityParam, Object: "table:" + h.Name, Detail: detail})
 	}
 	for _, p := range live.Publications {
 		drifts = append(drifts, Drift{
 			Class: ClassUnknownObject, Severity: SeverityParam, Object: "publication:" + p.Name,
-			Detail: fmt.Sprintf("it publishes updates or deletes of %s, which have no primary key, and PostgreSQL refuses those on a published table without a replica identity, "+
+			Detail: fmt.Sprintf("it publishes updates or deletes of %s, which have no replica identity (no primary key, for most), and PostgreSQL refuses those on such a table, "+
 				"ctx's as well. Publish the tables you want by their names and leave these out, or give each of them REPLICA IDENTITY FULL "+
 				"(its old rows go to the WAL whole then, and one with a generated column needs publish_generated_columns = stored besides)", strings.Join(p.Tables, ", ")),
 		})

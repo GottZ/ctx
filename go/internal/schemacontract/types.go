@@ -419,11 +419,14 @@ type Reference struct {
 	Def string
 }
 
-// Heir is a table that inherits from Parent, a table of ctx or another heir of
-// one; both schema-qualified and quoted.
-type Heir struct{ Name, Parent string }
+// Heir is a table that inherits from Parent, a table of ctx (Direct) or another
+// heir of one; both schema-qualified and quoted.
+type Heir struct {
+	Name, Parent string
+	Direct       bool
+}
 
-// ForeignKeysOff are the foreign keys ("table.constraint") with a trigger on Table
+// ForeignKeysOff are the declared foreign keys ("table.constraint") with a trigger on Table
 // that does not fire in a session of ctx, and those triggers, quoted.
 type ForeignKeysOff struct {
 	Table                 string

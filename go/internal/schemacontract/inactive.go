@@ -61,51 +61,69 @@ func invalidState(inv InvalidIndex) string {
 // header carries its runbook.
 func rebuildAdvice(name string, spec IndexSpec, inv InvalidIndex, hypertable bool) string {
 	qname := "public." + quoteIdent(name)
-	drop, build, chunks := "DROP INDEX CONCURRENTLY "+qname+";", concurrentBuild(inv.Def), ""
+	drop, build, chunks := "DROP INDEX CONCURRENTLY "+qname+";", concurrentBuild(inv.Def)+";", ""
 	if hypertable {
-		drop, build = "DO $$ BEGIN "+briefLock+" DROP INDEX "+qname+"; END $$;", chunkwiseBuild(inv.Def)
-		chunks = " The DROP needs the table to itself for a moment and ends at the lock_timeout behind a transaction that has read it: then run both again. " + hypertableBuild
+		drop, build = briefly("DROP INDEX "+qname+";"), chunkwiseBuild(inv.Def)
+		chunks = briefNote + " " + hypertableBuild
 	}
-	s := "Drop it and build it again: " + drop + " " + build + ";" + setStatistics(quoteIdent(name), spec.Statistics, nil)
+	s := uniqueBuild(build) + "Drop it and build it again: " + drop + " " + build + setStatistics(quoteIdent(name), spec.Statistics, nil)
 	if file := migrationBuilding(name); file != "" {
 		s += " The migration that builds it: " + file + " (runbook in its header)."
 	}
-	return s + uniqueBuild(build) + chunks
+	return s + chunks
 }
 
-// uniqueBuild says what a build of a unique index CONCURRENTLY costs the writers
-// beside it (store's note at leftOutIndexes); "" for any other build.
+// uniqueBuild says, before the statements, what a build of a unique index
+// CONCURRENTLY costs the writers beside it (store's note at leftOutIndexes); ""
+// for any other build.
 func uniqueBuild(stmt string) string {
 	if !strings.HasPrefix(stmt, "CREATE UNIQUE INDEX CONCURRENTLY ") {
 		return ""
 	}
-	return " Until this build ends PostgreSQL enforces the index and no ON CONFLICT knows it: of two first writes of one key at the same moment one fails with 23505 and has to be sent again. " +
-		"Without the word CONCURRENTLY none does, and every writer of the table waits for the build."
+	return "Until a unique index of these columns is valid, an ON CONFLICT on them fails with 42P10. Where another one still serves, PostgreSQL enforces the new one before ON CONFLICT knows it: " +
+		"of two first writes of one key at the same moment one fails with 23505 and has to be sent again. " +
+		"Without the word CONCURRENTLY in the build none does, and every writer of the table waits for it. "
 }
 
-// briefLock begins a DO that needs a table to itself for a moment: whoever comes
-// to the table while it waits for that queues behind it, so it gives up instead.
-// The value is an example the operator may change.
-const briefLock = "SET LOCAL lock_timeout = '200ms';"
+// briefLock bounds the wait of a statement that needs a table to itself for a
+// moment, or without its writers: whoever comes to the table meanwhile queues
+// behind that wait, so it gives up instead. The value is an example the operator
+// may change.
+const briefLock = "SET LOCAL lock_timeout = '" + briefTimeout + "';"
+
+const briefTimeout = "200ms"
+
+// briefly is stmt under briefLock, to be pasted, and briefNote what is said behind
+// it.
+func briefly(stmt string) string { return "DO $$ BEGIN " + briefLock + " " + stmt + " END $$;" }
+
+const briefNote = " (Behind a transaction that is still at the table this ends at the lock_timeout, an example, with nothing changed: run it again.)"
 
 // hypertableBuild says why the build of an index on a hypertable reads as it
 // does.
-const hypertableBuild = "On a hypertable TimescaleDB refuses CONCURRENTLY; this build takes one chunk at a time, and only the writers of that one wait."
+const hypertableBuild = "On a hypertable TimescaleDB refuses CONCURRENTLY; this build takes one chunk at a time and keeps the writers of that one out. " +
+	"It gives up behind a writer it would wait for longer than the lock_timeout, an example; what it leaves INVALID then is dropped and built again."
 
-// chunkwiseBuild turns pg_get_indexdef's statement into the one that builds the
-// index of a hypertable chunk by chunk (hypertableBuild). TimescaleDB takes that
-// for no unique index, of which ctx has none there but the primary keys.
+// chunkwiseBuild turns pg_get_indexdef's statement into those that build the
+// index of a hypertable chunk by chunk (hypertableBuild). The wait for a writer,
+// whichever chunk he is at, would hold up everybody who writes behind it, and a
+// build of several transactions runs in no DO. TimescaleDB takes this form for no
+// unique index, of which ctx has none there but the primary keys.
 func chunkwiseBuild(def string) string {
 	const chunkwise = "timescaledb.transaction_per_chunk"
 	if params := storageParamsRe.FindString(def); params != "" {
-		return strings.Replace(def, params, strings.TrimSuffix(params, ")")+", "+chunkwise+")", 1)
+		def = strings.Replace(def, params, strings.TrimSuffix(params, ")")+", "+chunkwise+")", 1)
+	} else if on, where, partial := strings.Cut(def, " WHERE "); partial {
+		def = on + " WITH (" + chunkwise + ") WHERE " + where
+	} else {
+		def += " WITH (" + chunkwise + ")"
 	}
-	on, where, partial := strings.Cut(def, " WHERE ")
-	on += " WITH (" + chunkwise + ")"
-	if partial {
-		on += " WHERE " + where
-	}
-	return on
+	return bounded(def)
+}
+
+// bounded is briefly for a statement that runs in no transaction of another's.
+func bounded(stmt string) string {
+	return "SET lock_timeout = '" + briefTimeout + "'; " + stmt + "; RESET lock_timeout;"
 }
 
 // concurrentBuild turns pg_get_indexdef's statement into its CONCURRENTLY
@@ -180,7 +198,7 @@ func inactiveTriggerDrift(key, enabled string) Drift {
 	return Drift{
 		Class: ClassInactiveObject, Severity: SeverityBreaking, Object: "trigger:" + key,
 		Detail: fmt.Sprintf("does not fire in a session of ctx (%s), so every write runs without it and the writes made meanwhile "+
-			"did not pass it: ALTER TABLE public.%s ENABLE TRIGGER %s;", state, quoteIdent(table), quoteIdent(trigger)),
+			"did not pass it: %s", state, briefly(fmt.Sprintf("ALTER TABLE public.%s ENABLE TRIGGER %s;", quoteIdent(table), quoteIdent(trigger)))+briefNote),
 	}
 }
 

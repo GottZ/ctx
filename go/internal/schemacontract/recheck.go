@@ -92,7 +92,7 @@ func (r Report) at(now time.Time) Report {
 	flightMu.Lock()
 	defer flightMu.Unlock()
 	if inFlight != nil {
-		r.Stale += fmt.Sprintf(", and the one that began %s ago has not ended: it waits, most likely for a lock on a table of ctx (SELECT * FROM pg_locks WHERE NOT granted)",
+		r.Stale += fmt.Sprintf(", and the one that began %s ago has not ended: it waits, most likely for a lock on a table of ctx (SELECT * FROM pg_locks WHERE NOT granted;)",
 			now.Sub(inFlight.began).Round(time.Second))
 	}
 	return r

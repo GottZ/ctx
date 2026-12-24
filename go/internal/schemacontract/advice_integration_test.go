@@ -270,6 +270,21 @@ func TestAdvice_WhatCtxdSays(t *testing.T) {
 			t.Errorf("ctxd takes its own indexes for somebody else's: %v", err)
 		}
 		reportHolds(t, pool, "the retired index went", nil, nil)
+		// With nothing to build it asks for no lock another instance could hold.
+		other, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Release()
+		if _, err := other.Exec(ctx, `SELECT pg_advisory_lock(hashtext('ctx:migrations'), hashtext('indexes'))`); err != nil {
+			t.Fatal(err)
+		}
+		if err := settle(quoting); err != nil {
+			t.Errorf("every index stands, and ctxd wants to build: %v", err)
+		}
+		if _, err := other.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
+			t.Fatal(err)
+		}
 		var left string
 		if err := quoting.QueryRow(ctx, `SELECT current_setting('quote_all_identifiers')`).Scan(&left); err != nil || left != "on" {
 			t.Errorf("the session's own setting afterwards: %s (%v), want on", left, err)
@@ -292,7 +307,7 @@ func TestAdvice_IsFollowed(t *testing.T) {
 		notes         map[string]string
 	}{
 		{what: "a disabled trigger", damage: []string{`ALTER TABLE context_blocks DISABLE TRIGGER trg_block_fulltext`},
-			object: "trigger:context_blocks.trg_block_fulltext", after: "did not pass it: "},
+			object: "trigger:context_blocks.trg_block_fulltext", after: "did not pass it: ", before: " (Behind"},
 		{what: "a leftover index", damage: []string{invalid("idx_temporal_source_time")},
 			object: "index:idx_temporal_source_time", after: "build it again: ", before: " The migration"},
 		{what: "a leftover index whose migration sets more", damage: []string{invalid("idx_blocks_guard_keys")},
@@ -359,10 +374,7 @@ func TestAdvice_TheRollbackAnchor(t *testing.T) {
 	if d := anchor(); d != nil {
 		t.Errorf("after the advice: %+v", d)
 	}
-	_, drop, _ := strings.Cut(d.Detail, "drop what is left of the anchor first: ")
-	if failures := testdb.Paste(t, dsn, drop); len(failures) != 0 {
-		t.Errorf("giving the way back up: %q", failures)
-	}
+	follow(t, dsn, d.Detail, "drop what is left of the anchor first: ", " (Behind")
 	if columnAt(mustIntrospect(t, pool).Tables["context_blocks"], "embedding_old") >= 0 {
 		t.Error("the anchor's column stands")
 	}

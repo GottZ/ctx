@@ -173,9 +173,10 @@ func anchorLost(id string) string {
 
 // anchorEnd is how the finding of a lost column ends.
 const anchorEnd = "embed-migration rollback refuses and the way back is a new migration in the opposite direction. " +
-	"To end this finding drop what is left of the anchor, then run ctx admin embed-migration cleanup: " + dropAnchor
+	"To end this finding drop what is left of the anchor: " + dropAnchor + " Then run `ctx admin embed-migration cleanup`." + briefNote
 
-// dropAnchor drops what a confirm leaves: its columns, and with them its indexes.
+// dropAnchor drops what a confirm leaves, its columns and with them its indexes
+// (briefly).
 const dropAnchor = "DO $$ BEGIN " + briefLock + " ALTER TABLE public.context_blocks DROP COLUMN IF EXISTS embedding_old, DROP COLUMN IF EXISTS embed_model_old; END $$;"
 
 // anchorColumnFinding compares a column of the anchor with the declared
@@ -231,7 +232,7 @@ func anchorIndexFinding(m Manifest, live LiveSnapshot, id string, a *RollbackAnc
 	def, ok := live.IndexDefs[ix.Name]
 	if !ok {
 		return anchorLost(id) + ". Without it embed-migration rollback refuses, or ends without " + ix.Of + ". Build it again: " + concurrentBuild(ix.Definition) +
-			"; Or give up the way back with ctx admin embed-migration cleanup, which refuses while an object the rollback needs is missing. Then drop what is left of the anchor first: " + dropAnchor
+			"; Or give up the way back with `ctx admin embed-migration cleanup`, which refuses while an object the rollback needs is missing. Then drop what is left of the anchor first: " + dropAnchor + briefNote
 	}
 	if !a.isLeft(m.Indexes[ix.Of], ix, def) {
 		return "part of the rollback anchor of migration " + id + ", and not the index it left, so embed-migration rollback refuses: it would put " + def + " back as " + ix.Of +

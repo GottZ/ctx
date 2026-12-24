@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -19,10 +21,13 @@ type besideCase struct {
 	want          map[string]string
 	object        string
 	after, before string
+	busy          string // the table a statement of ctx is at, which the advice waits for
 }
 
 // TestCheck_WhatNoDefinitionShows: each state is a finding, and the statements in
-// it end it.
+// it end it. One that needs a table to itself, or without its writers, does not
+// wait there with everybody behind it: it gives up, changes nothing and is run
+// again.
 func TestCheck_WhatNoDefinitionShows(t *testing.T) {
 	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	const guardKeys, sources = "index:idx_blocks_guard_keys", "table:context_sources"
@@ -33,21 +38,88 @@ func TestCheck_WhatNoDefinitionShows(t *testing.T) {
 		{what: "the statistics target of a column", damage: []string{`ALTER TABLE context_blocks ALTER scope SET STATISTICS DEFAULT`},
 			want: map[string]string{"table:context_blocks.scope": "definition_drift/param"}, object: "table:context_blocks.scope", after: "live=(default); "},
 		{what: "an unlogged table", damage: []string{`ALTER TABLE context_block_counts SET UNLOGGED`},
-			want: map[string]string{"table:context_block_counts": "definition_drift/param"}, object: "table:context_block_counts", after: "has its rows. ", before: " writes it anew"},
+			want: map[string]string{"table:context_block_counts": "definition_drift/param"}, object: "table:context_block_counts", after: "has its rows. ", before: " It writes the table", busy: "context_block_counts"},
 		{what: "foreign keys switched off", damage: []string{`ALTER TABLE context_chat_messages DISABLE TRIGGER ALL`},
-			want: map[string]string{"table:context_chat_messages": "inactive_object/param"}, object: "table:context_chat_messages", after: "As a superuser: "},
+			want: map[string]string{"table:context_chat_messages": "inactive_object/param"}, object: "table:context_chat_messages", after: "As a superuser: ", before: " (Behind", busy: "context_chat_messages"},
 		{what: "foreign keys switched off at the other end", damage: []string{`ALTER TABLE context_sources DISABLE TRIGGER ALL`},
-			want: map[string]string{sources: "inactive_object/param"}, object: sources, after: "As a superuser: "},
+			want: map[string]string{sources: "inactive_object/param"}, object: sources, after: "As a superuser: ", before: " (Behind", busy: "context_sources"},
 		{what: "an heir in another schema", damage: []string{`CREATE TABLE zz."Mine" (x int) INHERITS (public.context_sources)`},
-			want: map[string]string{`table:zz."Mine"`: "unknown_object/param"}, object: `table:zz."Mine"`, after: "its rows too. "},
+			want: map[string]string{`table:zz."Mine"`: "unknown_object/param"}, object: `table:zz."Mine"`, after: "its rows too. ", before: " (Behind", busy: "context_sources"},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			execAll(t, pool, tc.damage...)
 			reportHolds(t, pool, tc.what, tc.want, nil)
-			follow(t, dsn, adviceOn(t, pool, tc.object), tc.after, tc.before)
+			detail := adviceOn(t, pool, tc.object)
+			if tc.busy != "" {
+				givesUp(t, pool, dsn, `LOCK TABLE `+tc.busy+` IN ROW EXCLUSIVE MODE`, statementsOf(t, detail, tc.after, tc.before))
+				reportHolds(t, pool, "after an advice that gave up", tc.want, nil)
+			}
+			follow(t, dsn, detail, tc.after, tc.before)
 			reportHolds(t, pool, "after the advice", nil, nil)
 		})
 	}
+}
+
+// givesUp pastes stmts beside a transaction that has run at, and wants its first
+// statement to end at the lock_timeout.
+func givesUp(t *testing.T, pool *pgxpool.Pool, dsn, at, stmts string) (failures []string) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, at); err != nil {
+		t.Fatal(err)
+	}
+	if failures = testdb.Paste(t, dsn, stmts); len(failures) == 0 || !strings.Contains(failures[0], "lock timeout") {
+		t.Errorf("%q beside a transaction that is at the table: %q, want it to give up", stmts, failures)
+	}
+	return failures
+}
+
+// TestAdvice_AnIndexOfAHypertableBesideAWriter: the build waits for a writer
+// whichever chunk he is at, and whoever writes comes behind it.
+func TestAdvice_AnIndexOfAHypertableBesideAWriter(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	row := func(day string) string {
+		return `INSERT INTO context_llm_log (id, created_at, pipeline, model, host, metadata) VALUES (gen_random_uuid(), '` + day + `', 'query', 'm', 'h', '{}')`
+	}
+	const name, object = "idx_llm_log_apikey", "index:idx_llm_log_apikey"
+	execAll(t, pool, row("2026-01-05"), row("2026-06-05"), `UPDATE pg_index SET indisvalid = false WHERE indexrelid = '`+name+`'::regclass`)
+
+	detail := adviceOn(t, pool, object)
+	givesUp(t, pool, dsn, row("2026-01-06"), statementsOf(t, detail, "build it again: ", " The migration"))
+	reportHolds(t, pool, "a leftover, and a writer in the way", map[string]string{object: "inactive_object/breaking"}, nil)
+	follow(t, dsn, detail, "build it again: ", " The migration")
+	reportHolds(t, pool, "built again", nil, nil)
+
+	execAll(t, pool, `DROP INDEX `+name, `CREATE INDEX `+name+` ON context_llm_log (api_key_id)`)
+	detail = adviceOn(t, pool, object)
+	failures := givesUp(t, pool, dsn, row("2026-01-07"), statementsOf(t, detail, "swap the two: ", " The swap drops"))
+	reportHolds(t, pool, "another index, and a writer in the way", map[string]string{object: "definition_drift/param"}, nil)
+	if len(failures) != 2 {
+		t.Errorf("failures %q, want the build's and the swap's", failures)
+	}
+	follow(t, dsn, detail, "swap the two: ", " The swap drops")
+	reportHolds(t, pool, "swapped", nil, nil)
+
+	// A build that got as far as an INVALID index says how to be rid of it.
+	execAll(t, pool, `DROP INDEX `+name, `CREATE INDEX `+name+` ON context_llm_log (api_key_id)`)
+	stmts := statementsOf(t, adviceOn(t, pool, object), "swap the two: ", " The swap drops")
+	build, swap, _ := strings.Cut(stmts, " DO $$")
+	if failures := testdb.Paste(t, dsn, build); len(failures) != 0 {
+		t.Fatalf("the build: %q", failures)
+	}
+	execAll(t, pool, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = '`+name+`_declared'::regclass`)
+	refused := testdb.Paste(t, dsn, "DO $$"+swap)
+	if len(refused) != 1 {
+		t.Fatalf("the swap over an INVALID index: %q", refused)
+	}
+	follow(t, dsn, refused[0], "did not come about. ", " Then build it again")
+	follow(t, dsn, adviceOn(t, pool, object), "swap the two: ", " The swap drops")
+	reportHolds(t, pool, "built once more", nil, nil)
 }
 
 // TestCheck_APublicationRefusesWrites: why a publication is a finding. The
@@ -69,7 +141,7 @@ func TestCheck_APublicationRefusesWrites(t *testing.T) {
 		t.Helper()
 		report := reportHolds(t, pool, what, map[string]string{"publication:zz_ours": "unknown_object/param"}, nil)
 		_, tables, _ := strings.Cut(report.Drifts[0].Detail, "updates or deletes of ")
-		tables, _, _ = strings.Cut(tables, ", which have no primary key")
+		tables, _, _ = strings.Cut(tables, ", which have no replica identity")
 		return strings.Split(tables, ", ")
 	}
 	execAll(t, pool, `CREATE PUBLICATION zz_ours FOR ALL TABLES`)
@@ -91,6 +163,12 @@ func TestCheck_APublicationRefusesWrites(t *testing.T) {
 	for _, table := range without {
 		execAll(t, pool, `ALTER TABLE `+table+` REPLICA IDENTITY DEFAULT`)
 	}
+	execAll(t, pool, `DROP PUBLICATION zz_ours`, `ALTER TABLE context_sources ADD CONSTRAINT zz_key UNIQUE (id)`, `ALTER TABLE context_sources REPLICA IDENTITY USING INDEX zz_key`,
+		`CREATE PUBLICATION zz_ours FOR TABLE context_sources`, `ALTER TABLE context_sources DROP CONSTRAINT zz_key`)
+	if got, want := named("the index of the identity dropped"), refused(); len(want) != 1 || !slices.Equal(got, want) {
+		t.Errorf("without the index of the identity: the finding names %q, PostgreSQL refuses a DELETE on %q", got, want)
+	}
+	execAll(t, pool, `ALTER TABLE context_sources REPLICA IDENTITY DEFAULT`)
 	execAll(t, pool, `DROP PUBLICATION zz_ours`, `CREATE PUBLICATION zz_ours FOR TABLE context_blocks, context_sources`)
 	reportHolds(t, pool, "without them", nil, nil)
 }
@@ -110,9 +188,9 @@ func TestCheck_EveryTriggerSwitchedOff(t *testing.T) {
 	}, nil)
 	for _, d := range report.Drifts {
 		if d.Object == "table:context_dream_links" {
-			follow(t, dsn, d.Detail, "As a superuser: ", "")
+			follow(t, dsn, d.Detail, "As a superuser: ", " (Behind")
 		} else if d.Class == ClassInactiveObject {
-			follow(t, dsn, d.Detail, "did not pass it: ", "")
+			follow(t, dsn, d.Detail, "did not pass it: ", " (Behind")
 		}
 	}
 	var enabled string
@@ -140,7 +218,13 @@ func TestCheck_BesideTheTablesAndNoFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	execAll(t, pool, `ALTER TABLE context_blocks DISABLE TRIGGER `+trigger)
-	reportHolds(t, pool, "nothing of ctx's", nil, map[string]string{"constraint:zz.mine.mine_block_fkey": "undeclared_constraint"})
+	// So are those of a key ctx is correct without, which migration 194 left to the
+	// operator above its threshold.
+	const left = "context_pending_writes_principal_id_fkey"
+	execAll(t, pool, `ALTER TABLE context_pending_writes ADD CONSTRAINT `+left+` `+leftToOperator["context_pending_writes."+left],
+		`ALTER TABLE context_pending_writes DISABLE TRIGGER ALL`)
+	reportHolds(t, pool, "nothing of ctx's", nil, map[string]string{
+		"constraint:zz.mine.mine_block_fkey": "undeclared_constraint", "constraint:context_pending_writes." + left: "undeclared_constraint"})
 }
 
 // TestCheck_ColumnsThatOnlyLookDeclared: a column of another collation compares
@@ -164,8 +248,27 @@ func TestCheck_ColumnsThatOnlyLookDeclared(t *testing.T) {
 // unknown as an ordinary one.
 func TestCheck_TablesOfEveryKind(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
-	execAll(t, pool, `CREATE SCHEMA zz`, `CREATE TABLE zz_parts (x int) PARTITION BY LIST (x)`, `CREATE TABLE zz.part PARTITION OF zz_parts DEFAULT`)
-	reportHolds(t, pool, "a partitioned table", map[string]string{"table:zz_parts": "unknown_object/param"}, nil)
+	execAll(t, pool, `CREATE SCHEMA zz`, `CREATE TABLE zz_parts (x int) PARTITION BY LIST (x)`, `CREATE TABLE zz.part PARTITION OF zz_parts DEFAULT`,
+		`CREATE EXTENSION postgres_fdw`, `CREATE SERVER zz_far FOREIGN DATA WRAPPER postgres_fdw`, `CREATE FOREIGN TABLE zz_theirs (x int) SERVER zz_far`)
+	reportHolds(t, pool, "a partitioned and a foreign table", map[string]string{"table:zz_parts": "unknown_object/param", "table:zz_theirs": "unknown_object/param"},
+		map[string]string{"extension:postgres_fdw": "undeclared_extension"})
+}
+
+// TestCheck_AnHeirOfAnHeir: what inherits through somebody else's table is out of
+// ctx's reads once that table is, and stays that table's.
+func TestCheck_AnHeirOfAnHeir(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	execAll(t, pool, `CREATE SCHEMA zz`, `CREATE TABLE zz.kid () INHERITS (public.context_sources)`, `CREATE TABLE zz.grandkid () INHERITS (zz.kid)`)
+	reportHolds(t, pool, "two heirs", map[string]string{"table:zz.kid": "unknown_object/param", "table:zz.grandkid": "unknown_object/param"}, nil)
+	if detail := adviceOn(t, pool, "table:zz.grandkid"); strings.Contains(detail, "ALTER TABLE") {
+		t.Errorf("the finding would part two tables that are not ctx's: %s", detail)
+	}
+	follow(t, dsn, adviceOn(t, pool, "table:zz.kid"), "its rows too. ", " (Behind")
+	reportHolds(t, pool, "without the first", nil, nil)
+	var parent string
+	if err := pool.QueryRow(context.Background(), `SELECT inhparent::regclass::text FROM pg_inherits WHERE inhrelid = 'zz.grandkid'::regclass`).Scan(&parent); err != nil || parent != "zz.kid" {
+		t.Errorf("zz.grandkid inherits from %s (%v), want zz.kid as before", parent, err)
+	}
 }
 
 // TestCheck_UnderSessionReplicationRole: triggers that stand and are enabled do

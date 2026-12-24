@@ -64,7 +64,7 @@ func underFixedSettings(ctx context.Context, q Querier, read func(Querier) error
 var sessionSettings = []struct{ name, want, consequence string }{
 	{"session_replication_role", "origin", "no trigger of ctx fires and no foreign key is enforced, so its writes leave out what those keep: the counters, the logs, the search columns"},
 	{"quote_all_identifiers", "off", "ctx reads the definition of an index before it sends a statement that needs it and does not recognize a quoted one, " +
-		"so those statements run without their indexes, and the daemon warns that something else has their names"},
+		"so those statements run without their indexes"},
 	{"standard_conforming_strings", "on", "a backslash in a string of a statement of ctx is an escape, so a pattern matches what it should not and a statement with ESCAPE '\\' fails"},
 }
 

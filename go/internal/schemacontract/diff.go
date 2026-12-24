@@ -205,8 +205,8 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 		if liveT.Unlogged {
 			drifts = append(drifts, Drift{
 				Class: ClassDefinitionDrift, Severity: SeverityParam, Object: "table:" + name,
-				Detail: fmt.Sprintf("the table is UNLOGGED: a crash of the server empties it, and no replica has its rows. ALTER TABLE public.%s SET LOGGED; "+
-					"writes it anew and keeps readers and writers out meanwhile", quoteIdent(name)),
+				Detail: fmt.Sprintf("the table is UNLOGGED: a crash of the server empties it, and no replica has its rows. %s It writes the table anew and keeps readers and writers out until it has, and PostgreSQL refuses it while the table refers to another UNLOGGED one: that one first.%s",
+					briefly("ALTER TABLE public."+quoteIdent(name)+" SET LOGGED;"), briefNote),
 			})
 		}
 
@@ -402,18 +402,19 @@ func otherIndexAdvice(name string, spec IndexSpec, live LiveSnapshot) string {
 	build, chunks, undo := head+" "+beside+" ON "+on, "", "DROP INDEX CONCURRENTLY public."+beside+";"
 	table, _, _ := strings.Cut(strings.TrimPrefix(on, "public."), " ")
 	if onHypertable(live, table) {
-		build, chunks, undo = chunkwiseBuild(build), " "+hypertableBuild, "DROP INDEX public."+beside+";"
+		build, chunks, undo = chunkwiseBuild(build), " "+hypertableBuild, bounded("DROP INDEX public."+beside)
 	} else {
-		build = concurrentBuild(build)
+		build = concurrentBuild(build) + ";"
 	}
-	return s + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s;%[5]s "+
-		"DO $$ BEGIN "+briefLock+" IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
-		"RAISE EXCEPTION 'the build of %[3]s did not come about. %[6]s Then build it again'; END IF; "+
-		"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; END $$; "+
+	undo = strings.ReplaceAll(undo, "'", "''") // it stands in the text of an exception
+	return s + uniqueBuild(build) + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s%[5]s "+
+		briefly("IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
+			"RAISE EXCEPTION 'the build of %[3]s did not come about. %[6]s Then build it again'; END IF; "+
+			"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s;")+" "+
 		"The swap drops the other index, whose definition is the live one above. It needs the table to itself for a moment (ACCESS EXCLUSIVE): "+
 		"behind a transaction that has read the table it ends at the lock_timeout, whose 200ms are an example, with nothing changed, and is run again by itself. "+
-		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again.%[7]s%[8]s The migration that builds it: %[4]s",
-		build, quoteIdent(name), beside, file, setStatistics(beside, spec.Statistics, nil), undo, chunks, uniqueBuild(build))
+		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again.%[7]s The migration that builds it: %[4]s",
+		build, quoteIdent(name), beside, file, setStatistics(beside, spec.Statistics, nil), undo, chunks)
 }
 
 // setStatistics are the statements that give an index the statistics targets

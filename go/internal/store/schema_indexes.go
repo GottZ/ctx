@@ -333,7 +333,7 @@ func dropRetiredIndex(ctx context.Context, pool *pgxpool.Pool, x retiredIndex) e
 }
 
 // buildLeftOut is the second half of SettleIndexes. The steady state is one
-// catalog read.
+// catalog read (leftOutStand).
 func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (built int, err error) {
 	stand, err := leftOutStand(ctx, pool)
 	if err != nil || stand {
@@ -380,15 +380,22 @@ func leftOutStand(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	for i, x := range leftOutIndexes {
 		names[i] = x.name
 	}
-	rows, err := pool.Query(ctx, `SELECT c.relname::text, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'public' AND i.indisvalid AND c.relname = ANY($1::text[])`, names)
-	if err != nil {
-		return false, fmt.Errorf("looking for missing indexes: %w", err)
-	}
 	defs := make(map[string]string, len(names))
-	var name, def string
-	if _, err := pgx.ForEachRow(rows, []any{&name, &def}, func() error { defs[name] = def; return nil }); err != nil {
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL `+ownNames); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT c.relname::text, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND i.indisvalid AND c.relname = ANY($1::text[])`, names)
+		if err != nil {
+			return err
+		}
+		var name, def string
+		_, err = pgx.ForEachRow(rows, []any{&name, &def}, func() error { defs[name] = def; return nil })
+		return err
+	})
+	if err != nil {
 		return false, fmt.Errorf("looking for missing indexes: %w", err)
 	}
 	return !slices.ContainsFunc(leftOutIndexes, func(x schemaIndex) bool { return !x.is(defs[x.name]) }), nil
@@ -460,7 +467,7 @@ func declaredElsewise(name string) string {
 
 // notDeclared is nameHeld's about for a name the contract does not declare.
 func notDeclared(name string) string {
-	return ", which ctx neither built nor reads: once nobody needs it, DROP INDEX CONCURRENTLY public." + name + "; ends this"
+	return ", which ctx neither built nor reads: once nobody needs it, DROP INDEX CONCURRENTLY public." + name + "; ends this (where a constraint holds it, drop that instead)"
 }
 
 // ensureIndex builds x unless it stands. What an aborted CONCURRENTLY build left

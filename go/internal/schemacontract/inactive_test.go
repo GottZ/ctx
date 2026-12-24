@@ -147,6 +147,14 @@ func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)
 		}
 	}
+	if strings.Contains(drifts[0].Detail, "23505") {
+		t.Errorf("the detail of an index that is not unique speaks of 23505: %s", drifts[0].Detail)
+	}
+	const unique = "uq_blocks_identity"
+	if detail := otherIndexAdvice(unique, Embedded().Indexes[unique], LiveSnapshot{}); !strings.Contains(detail, "23505") || !strings.Contains(detail, "42P10") ||
+		strings.Index(detail, "23505") > strings.Index(detail, "swap the two: ") {
+		t.Errorf("the detail of a unique index does not say before its statements what they cost: %s", detail)
+	}
 	tuned := map[string]string{"ef_construction": "64"}
 	live.Indexes[name] = IndexSpec{DefHash: "b", Def: strings.Replace(spec.Def, ") WHERE", ") WITH (ef_construction='64') WHERE", 1), RelOptions: tuned}
 	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "RENAME") {
