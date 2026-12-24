@@ -634,6 +634,12 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 	if after := booked(); after == before {
 		t.Error("a refused blob_link booked no intent: probing ids costs the prober nothing")
 	}
+	before = booked()
+	f.exec(t, `DROP TRIGGER clb_fault ON context_blobs`)
+	f.exec(t, `ALTER TABLE context_blobs ADD CONSTRAINT clb_refused CHECK (title <> 'clb refused')`)
+	if a := f.ask(t, "/mcp", mcpCall("blob_store", strings.Replace(put, "clb intent", "clb refused", 1))); !strings.Contains(a, "clb_refused") || booked() == before {
+		t.Errorf("a payload the database refuses: %s; %s intents with %s before, want one more", a, booked(), before)
+	}
 }
 
 // guard_resolve keep over a flagged block and two the guard's verdict
