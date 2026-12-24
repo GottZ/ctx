@@ -17,20 +17,28 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+
+from .keeper import regain
 
 logger = logging.getLogger("ctx_discord_policy.broker")
 
 
 class Runs:
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
+    def __init__(self, path: Path, way: Iterable[str] = ()) -> None:
+        """``way``: the plugin's folders that lead to it, from the outermost on."""
+        self.path, self._way = Path(path), tuple(way) or (os.path.realpath(path.parent),)
+        for place in self._way:
+            regain(place)
+        self.retired, self._lock = False, threading.Lock()
         self._open: dict[str, dict[str, Any]] = {}
         self._names: dict[str, str] = {}
         for left in self.path.parent.glob(self.path.name + ".*"):       # a write a kill cut short
             left.unlink(missing_ok=True)
+        regain(str(self.path), folder=False)
         try:
             stored = json.loads(self.path.read_text(encoding="utf-8"))
             self._open = {str(k): dict(v) for k, v in stored["runs"].items()}
@@ -75,13 +83,21 @@ class Runs:
         if self._open.pop(key, None) is not None:
             self._write()
 
-    def save_as(self, path: Path) -> None:
-        """Lay the file aside with the folder its runs are in."""
-        self._write()
-        os.replace(self.path, path)
+    def retire(self) -> None:
+        """From here on nothing is written: the file goes with the folder its runs are in, and another takes its place."""
+        with self._lock:
+            self.retired = True
 
     def _store(self) -> None:
+        with self._lock:
+            if self.retired:
+                raise OSError("its folder has been laid aside")
+            self._replace()
+
+    def _replace(self) -> None:
         """As a whole, by a new file in its place: a killed broker leaves the old one or the new one."""
+        for place in self._way:
+            regain(place)
         fd, name = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:
