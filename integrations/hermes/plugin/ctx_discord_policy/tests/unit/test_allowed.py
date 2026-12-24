@@ -759,13 +759,24 @@ def test_the_legacy_spelling_of_allow_private_urls_is_locked_like_the_key():
 @pytest.mark.parametrize("key", ["auto_local_for_private_urls", "camofox", "camofox.anything", "cdp_url",
                                  "chromium_args", "cloud_provider", "command_timeout", "dialog_policy",
                                  "dialog_timeout_s", "engine", "executable_path", "headed", "inactivity_timeout",
-                                 "real_profile_autoclose", "real_profile_pin", "use_gateway", "use_real_profile",
-                                 "user_data_dir"])
+                                 "real_profile_autoclose", "real_profile_browser", "real_profile_pin", "use_gateway",
+                                 "use_real_profile", "user_data_dir"])
 def test_the_browser_keys_hermes_reads_in_its_browser_tools_are_allowed_one_by_one(key):
     """``browser`` is read key by key, as ``voice`` is: besides the locked ``allow_private_urls`` Hermes reads its keys
     in the sessions of its browser tools, the CLI and the dashboard (every key of the block in Hermes 0.23.2, 1.0.4 to
     1.0.6 and main, with ``cloud_provider`` and ``use_gateway``, which Hermes reads without a default)."""
     assert classify(f"browser.{key}") == ALLOWED
+
+
+@pytest.mark.parametrize("value", ["", None, "brave", "no-browser", [], ["chrome"], {}, {"chrome": 1}, True],
+                         ids=["empty", "null", "brave", "unknown", "empty_list", "list", "empty_mapping", "mapping", "true"])
+def test_the_choice_of_a_browser_is_no_finding_and_opens_nothing_beside_it(value):
+    """``browser.real_profile_browser`` (Hermes main ccf7a54a5d31): Hermes takes a name it knows, refuses one it does not
+    and reads anything that is no text as the system's browser, each time only while ``use_real_profile`` is on and a
+    browser tool runs. Red on 4.2.11: every value was a finding, Hermes' own default included."""
+    assert findings(base(browser={"real_profile_browser": value}), context=CTX) == []
+    found = findings(base(browser={"real_profile_browser": value, "allow_private_urls": True}), context=CTX)
+    assert paths(found) == [("browser.allow_private_urls", LOCKED)]
 
 
 def test_a_browser_key_hermes_adds_is_not_classified():

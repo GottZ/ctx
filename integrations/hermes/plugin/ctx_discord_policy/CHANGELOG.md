@@ -2,6 +2,23 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.12
+
+What Hermes main added since 1.1.0 is taken in. No setting of the plugin changed, and what passed under 4.2.11 passes. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it
+again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **`browser.real_profile_browser` is allowed in a member profile.** Hermes main (ccf7a54a5d31) has the new setting. It names
+  the browser on the host (Chrome, Chromium, Brave, Brave Origin or Edge) whose profile Hermes' browser tools work on a copy
+  of, with its logins, while `browser.use_real_profile` is on; `browser.real_profile_pin` names the profile in it. On its own
+  it turns nothing on, and like the other two it is read by the browser tools, the command line, the Desktop app and the
+  dashboard only. A member's turn has none of these tools: `agent.disabled_toolsets` and `platform_toolsets.discord`, which
+  every member profile must hold, keep them out. A contract test pins that for a member profile that names such a browser,
+  and shows the tool Hermes would give without the two lists. Until now the setting was a finding, even with Hermes' own
+  empty default.
+
 ## 4.2.11
 
 The first layer of #738's rebuild: the check of a member profile no longer runs in the gateway. As after every update: update

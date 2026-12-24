@@ -1,4 +1,4 @@
-{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15"],
+{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15", "v1.1.0", "ccf7a54a5d31"],
  "defaults": {
   "_config_version": [55, 53, 59, 60, 61],
   "agent.agent_cache.idle_ttl_secs": [3600],
@@ -244,6 +244,7 @@
   "browser.headed": [false],
   "browser.inactivity_timeout": [120],
   "browser.real_profile_autoclose": [false],
+  "browser.real_profile_browser": [""],
   "browser.real_profile_pin": [""],
   "browser.use_real_profile": [false],
   "browser.user_data_dir": [""],
