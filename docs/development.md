@@ -387,21 +387,41 @@ wave (default `<worktree>/.gotmp/gates/`; `/tmp` is noexec on the dev host).
 #### A package in parts (CI only)
 
 When the integration tests of one package near the shard's package budget (`go
-test -timeout`), `ci.yml` cuts the shard into parts instead of raising it: each
+test -timeout`), `ci.yml` runs the shard in parts instead of raising it: each
 part is a job with a runner, a database container and a budget of its own.
-`handler`, `store`, `guard` and `events` run that way (`handler-1`, `handler-2`,
-…). The cut is one `-run` pattern per part but the last in
-`.github/scripts/test-parts.sh`; a part skips what the parts before it run and the
-last one runs the rest, so a new test always has a part. The job
-`Integration Tests (handler)` is the required check: it is green when every part
-passed and every test that `go test -list` names ran in exactly one of them.
-One more part is one more pattern plus its row (`part: true`) in the matrix of
-`integration-tests`; `.github/scripts/test-parts.test.sh` (lint job) fails when the
-two differ. Locally a part is
+`handler`, `store`, `guard`, `events` and `oai` run that way (`handler-1`,
+`handler-2`, …); how many parts each has is in `.github/scripts/test-parts.sh`.
+Which test runs in which part follows from the seconds in
+`.github/scripts/test-parts.seconds`: the slowest first, each into the part with
+the least so far. A test without a row there counts as much as the average of
+those without one, so every part grows with the package, and a new test always
+has a part. The job `Integration Tests (handler)` is the required check: it is
+green when every part passed and every test that `go test -list` names ran in
+exactly one of them; its log has the seconds of each part. Locally a part is
 
 ```bash
-cd go && go test -tags=integration -p 1 -count=1 $(bash ../.github/scripts/test-parts.sh flags handler-1) ./internal/handler/...
+cd go && go test -tags=integration -list . ./internal/handler/... > /var/tmp/handler.log
+go test -tags=integration -p 1 -count=1 "$(bash ../.github/scripts/test-parts.sh flags handler-1 /var/tmp/handler.log)" ./internal/handler/...
 ```
+
+The last step of every integration job, "The time against the package budget",
+says how much of its budget a package took. Past half of it that is an annotation
+of the run which names the tests that are slower than recorded, and the nightly
+run is red, so the issue of the red nightly opens. Half, because the same tests
+take up to 1.5 times as long from one runner to the next. In this order:
+
+1. A test that got much slower than its record has a cause, in the test or in what
+   it tests. Find that first.
+2. One part takes much longer than the others: the record is old. Write it anew
+   from the last runs of root, and commit it:
+
+   ```bash
+   for run in $(gh run list --workflow ci.yml --branch root --event push --status success --limit 5 --json databaseId --jq '.[].databaseId'); do gh run download "$run" --pattern 'integration-tests-*' --dir "/var/tmp/parts/$run"; done
+   bash .github/scripts/test-parts.sh record /var/tmp/parts/*
+   ```
+3. All parts take about as long: one more part. That is a number in
+   `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;
+   `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ.
 
 #### Integration packages side by side
 
