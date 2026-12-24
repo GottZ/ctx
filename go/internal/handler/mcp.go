@@ -200,7 +200,10 @@ type storeInput struct {
 type searchInput struct {
 	Query    string   `json:"query,omitempty" jsonschema:"search text"`
 	Category string   `json:"category,omitempty" jsonschema:"filter by category"`
-	Tags     []string `json:"tags,omitempty" jsonschema:"filter by tags: blocks that carry at least one of these tags"`
+	// Title (#343) is POST /api/search's field of the same name, through the
+	// same core. Absent ⇒ the call binds what it bound before the field.
+	Title string   `json:"title,omitempty" jsonschema:"only the blocks with exactly this title, whatever their type (use it without query to look a block up by its title)"`
+	Tags  []string `json:"tags,omitempty" jsonschema:"filter by tags: blocks that carry at least one of these tags"`
 	// TagsAll (#219) is POST /api/search's field of the same name, through the
 	// same core: containment beside the overlap of `tags`. Absent ⇒ the call
 	// binds exactly what it bound before the field existed.
@@ -252,6 +255,7 @@ func (input searchInput) coreArgs(facetEnabled, leaveOutNeverRanked bool) search
 	return searchArgs{
 		Query:             input.Query,
 		Category:          input.Category,
+		Title:             input.Title,
 		Cluster:           input.Cluster,
 		Tags:              input.Tags,
 		TagsAll:           input.TagsAll,

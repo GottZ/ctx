@@ -42,9 +42,14 @@ func (h *SearchHandler) typeSnapshot(ctx context.Context) *blocktype.Set {
 }
 
 type searchRequest struct {
-	Query    string   `json:"query"`
-	Category string   `json:"category"`
-	Tags     []string `json:"tags"`
+	Query    string `json:"query"`
+	Category string `json:"category"`
+	// Title (#343): only the blocks with exactly this title, compared by its
+	// bytes. "" and absent = no filter, and the answer echoes the key only when
+	// it was given, so a caller can tell a server that applied it from one that
+	// does not know the field.
+	Title string   `json:"title"`
+	Tags  []string `json:"tags"`
 	// TagsAll (#219): only blocks that carry every one of these tags; `tags`
 	// keeps its overlap meaning, and both given means both apply. Absent =
 	// no filter, and the answer echoes the key only when it was given.
@@ -102,6 +107,7 @@ func (req searchRequest) coreArgs(limit int, compact bool, after *store.SearchCu
 	return searchArgs{
 		Query:             req.Query,
 		Category:          req.Category,
+		Title:             req.Title,
 		Cluster:           req.Cluster,
 		Tags:              req.Tags,
 		TagsAll:           req.TagsAll,
@@ -290,6 +296,11 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// the core ran; a request that got here passed its form check.
 	if clusterFacet := clusterFacetOf(a.FacetEnabled, a.Cluster); clusterFacet != nil {
 		filters["cluster"] = *clusterFacet
+	}
+	// title (#343) the same way: a request without it answers the filters
+	// object it answered before.
+	if req.Title != "" {
+		filters["title"] = req.Title
 	}
 	// tags_all (#219) the same way: echoed when it ran, absent otherwise, so a
 	// request without it answers the filters object it answered before.

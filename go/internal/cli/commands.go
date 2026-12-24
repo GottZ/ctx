@@ -312,7 +312,7 @@ func saveCmd(getClient func() (*Client, error)) *cobra.Command {
 func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	var lines bool
 	cmd := &cobra.Command{
-		Use:     "search [category] [query:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
+		Use:     "search [category] [query:text] [title:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
 		Aliases: []string{"browse", "b"},
 		Short:   "Compact search (no LLM)",
 		Long: "Search the context store with compact results. Key-value args for filtering.\n\n" +
@@ -321,6 +321,8 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			"the ego annotation), never an internal id. The facet is server-gated\n" +
 			"(cluster.facet_enabled); while it is off the argument is ignored, so the\n" +
 			"answer is an ordinary unfiltered search.\n\n" +
+			"title:<text> answers only the blocks with exactly this title, of whatever\n" +
+			"type; several when more than one category or scope holds it, newest first.\n\n" +
 			"tags:<a,b> keeps the blocks that carry at least one of these tags,\n" +
 			"tags_all:<a,b> the blocks that carry all of them; both given, both apply.\n\n" +
 			"types:<a,b> restricts the result to these block types. With the server's\n" +
@@ -330,6 +332,7 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 		Example: `  ctx search learnings query:prompt
   ctx search decisions query:guard tags:security limit:5
   ctx search tags_all:acme,invoice
+  ctx search decisions "title:Guard thresholds are per type"
   ctx search index query:topic-map types:system-meta
   ctx search cluster:019c9629-0000-7000-9000-00000000a001
   ctx search learnings query:prompt --lines | cut -f1`,
@@ -348,6 +351,9 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 				switch {
 				case strings.HasPrefix(arg, "query:"):
 					body["query"] = strings.TrimPrefix(arg, "query:")
+				case strings.HasPrefix(arg, "title:"):
+					// #343: the exact title, POST /api/search's title.
+					body["title"] = strings.TrimPrefix(arg, "title:")
 				case strings.HasPrefix(arg, "tags:"):
 					body["tags"] = strings.Split(strings.TrimPrefix(arg, "tags:"), ",")
 				case strings.HasPrefix(arg, "tags_all:"):
@@ -377,6 +383,9 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := checkTitleApplied(body, resp); err != nil {
+				return err
+			}
 			if lines {
 				return printSearchLines(resp)
 			}
@@ -386,6 +395,27 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&lines, "lines", false, "print one hit per line: id, category, title (tab-separated)")
 	return cmd
+}
+
+// checkTitleApplied refuses the answer of a server that does not know the
+// `title` filter (#343). Such a server drops the key and answers the listing of
+// the other filters, whose first block a script would take for the one it
+// named. One that applied the filter echoes it in filters.title.
+func checkTitleApplied(body map[string]any, resp []byte) error {
+	if title, _ := body["title"].(string); title == "" {
+		return nil
+	}
+	var answer struct {
+		Success bool `json:"success"`
+		Filters struct {
+			Title string `json:"title"`
+		} `json:"filters"`
+	}
+	_ = json.Unmarshal(resp, &answer) // a body that is no answer stays success false
+	if !answer.Success || answer.Filters.Title != "" {
+		return nil // applied, or a failure the caller reports as it always did
+	}
+	return fmt.Errorf("the server did not apply title: (it is older than this ctx); its answer is not filtered by it")
 }
 
 // printSearchLines is the --lines answer of `ctx search` (#408): one hit per

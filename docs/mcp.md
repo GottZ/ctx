@@ -257,6 +257,7 @@ Lightweight search without an LLM call. Read-only.
 | `query` | string | | search text |
 | `category` | string | | filter by category |
 | `tags` | string[] | | blocks that carry at least one of these tags |
+| `title` | string | | only the blocks with exactly this title, whatever their type; use it without `query` to look a block up |
 | `tags_all` | string[] | | blocks that carry all of these tags; with `tags` both apply (all of these, and at least one of those) |
 | `limit` | integer | | maximum results (default 10, max 50) |
 | `after` | object | | page a listing with an empty `query`: `{}` for the first page, then the `next_after` of the previous answer |
@@ -296,6 +297,15 @@ title. **Answer:** a JSON array of compact
 rows — `id`, `category`, `tags`, `title`, `content_preview`, `content_length`, `scope`,
 `sensitivity`, `type`, `lifecycle_state`, `type_source`, `untrusted`, `score`,
 `created_at`, `updated_at` (empty fields are omitted).
+
+**Exact title.** `title` answers the blocks with exactly this title (compared by its
+bytes), next to the other filters. A `query` whose `types` names only types that `query`
+never ranks looks for a block titled exactly like the query text first: if there is one,
+it is the whole answer, otherwise the search ranks its matches as before. Several
+categories or scopes can hold one title; then all of those blocks come back, newest
+first. The rules are those of `POST /api/search`, see **Exact title on `/api/search`** in
+[api](api.md). A server from before the field answers a call with `title` with a schema
+error that names it as an unexpected additional property.
 
 **Limit.** One call answers at most 50 rows, as on `POST /api/search`. A `limit` above
 that is lowered to 50, and the answer says so (below).

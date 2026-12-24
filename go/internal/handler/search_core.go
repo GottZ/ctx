@@ -56,6 +56,10 @@ import (
 type searchArgs struct {
 	Query    string
 	Category string
+	// Title (#343) is the exact-title filter: only the blocks with exactly this
+	// title, compared by its bytes, under the same visibility and next to the
+	// other filters. "" = no filter. Same wire name on both transports.
+	Title string
 	// Cluster is the raw C6 handle as the caller sent it. Whether it is a
 	// filter at all is decided by FacetEnabled below, never here.
 	Cluster string
@@ -279,8 +283,10 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	}
 
 	limit := searchLimit(a.Limit)
-	exclude := store.SearchTypesExclude(set, a.LeaveOutNeverRanked, a.Query, types, a.effectiveTypesExclude())
-	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Tags, a.TagsAll,
+	// A search with a title reads the blocks of that title, not the full text
+	// of a type, so it leaves no type out on its own.
+	exclude := store.SearchTypesExclude(set, a.LeaveOutNeverRanked && a.Title == "", a.Query, types, a.effectiveTypesExclude())
+	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Title, a.Tags, a.TagsAll,
 		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity)
 	if err != nil {
 		return searchPage{}, err
