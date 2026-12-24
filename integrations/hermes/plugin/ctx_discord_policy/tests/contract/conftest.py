@@ -4,6 +4,10 @@ Set ``HERMES_SRC`` to the checkout (and run with an interpreter that has Hermes'
 discord.py). ``HERMES_REF`` names the ref in reports (default: the checkout's directory name);
 ``CONTRACT_OUT`` is where JSON reports go (default: ``contract-out/`` in the repo). Without ``HERMES_SRC``
 every test in this directory is skipped.
+
+The suite takes longer than one CI job should, so CI runs it in parts, a job each: ``parts.json`` lists the test
+files of every part, and ``CONTRACT_PART`` names the one to run (without it: all of them). A test file that is in no
+part, or in two, ends every such run before its first test.
 """
 
 from __future__ import annotations
@@ -19,9 +23,45 @@ import pytest
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 HERMES_SRC = os.environ.get("HERMES_SRC", "").strip()
+PARTS = HERE / "parts.json"
+PART_ENV = "CONTRACT_PART"
+
+
+def _here(item) -> bool:
+    return HERE in Path(str(item.fspath)).resolve().parents
+
+
+def _files_of(part: str, patterns: list[str]) -> set[str]:
+    """The test files of ``part``; no run at all while a file is in no part or in two (it would run nowhere, or twice)."""
+    parts = json.loads(PARTS.read_text(encoding="utf-8"))
+    listed = [name for files in parts.values() for name in files]
+    there = {path.relative_to(HERE).as_posix() for pattern in patterns for path in HERE.rglob(pattern)}
+    wrong = [f"{name} is in no part" for name in sorted(there - set(listed))]
+    wrong += [f"{name} is listed and not there" for name in sorted(set(listed) - there)]
+    wrong += [f"{name} is listed twice" for name in sorted({name for name in listed if listed.count(name) > 1})]
+    if part not in parts:
+        wrong.append(f"{PART_ENV}={part} is none of {', '.join(parts)}")
+    if wrong:
+        pytest.exit(f"{PARTS.name}: " + "; ".join(wrong), returncode=2)
+    return set(parts[part])
+
+
+def _only_the_part(config, items) -> None:
+    part = os.environ.get(PART_ENV, "").strip()
+    if not part:
+        return
+    files = _files_of(part, config.getini("python_files"))
+    keep, dropped = [], []
+    for item in items:
+        path = Path(str(item.fspath)).resolve()
+        (dropped if _here(item) and path.relative_to(HERE).as_posix() not in files else keep).append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = keep
 
 
 def pytest_collection_modifyitems(config, items):
+    _only_the_part(config, items)
     if HERMES_SRC:
         return
     if os.environ.get("DSP_CONTRACT_REQUIRED") == "1":
@@ -29,7 +69,7 @@ def pytest_collection_modifyitems(config, items):
                     returncode=2)
     skip = pytest.mark.skip(reason="contract tests need HERMES_SRC (a Hermes source checkout)")
     for item in items:
-        if HERE in Path(str(item.fspath)).resolve().parents:
+        if _here(item):
             item.add_marker(skip)
 
 

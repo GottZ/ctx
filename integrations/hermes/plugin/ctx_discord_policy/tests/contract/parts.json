@@ -1,0 +1,37 @@
+{
+  "profile": [
+    "test_member_home_bounds.py",
+    "test_member_profile.py",
+    "test_member_profile_copy.py"
+  ],
+  "check": [
+    "test_checker_contract.py",
+    "test_look_costs.py",
+    "test_member_profile_reach.py",
+    "test_reader_parity.py"
+  ],
+  "plugin": [
+    "test_config_contract.py",
+    "test_config_keys.py",
+    "test_config_writes.py",
+    "test_dashboard_api.py",
+    "test_dashboard_desktop.py",
+    "test_dashboard_sources_contract.py",
+    "test_dispatch_without_time_limit.py",
+    "test_install.py",
+    "test_plugin_rewire.py",
+    "test_red_dp02_removals_contract.py",
+    "test_red_dp04_plugin_required_contract.py",
+    "test_red_dp05_withdraw_contract.py",
+    "test_red_dp06_turn_state_contract.py",
+    "test_red_dp08_async_dispatch_contract.py",
+    "test_red_dp10_routes_contract.py",
+    "test_red_dp33a_uninstall_contract.py",
+    "test_routes_on_the_fallback.py",
+    "test_status_contract.py",
+    "test_ui_contract.py",
+    "test_waiting_reads.py",
+    "test_with_plugin.py",
+    "test_without_plugin.py"
+  ]
+}
