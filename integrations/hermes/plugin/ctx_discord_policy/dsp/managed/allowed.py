@@ -43,12 +43,13 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 and main up to ccf7a54a5d31).
+1.0.6, 1.0.8, 1.1.0 and main up to ce69b19d5a11).
 """
 
 from __future__ import annotations
 
 import ast
+import math
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -106,8 +107,10 @@ class Context:
     ``agent.disabled_toolsets`` must name (``restricted.toolsets_to_disable``: every toolset Hermes could give a
     member's Discord turn but the plugin's; empty without Hermes, None where Hermes cannot say), and Hermes' own
     speech providers (``stt_providers``, ``tts_providers``: None where Hermes cannot say, then the plugin's reviewed
-    lists alone count), and Hermes' ``DEFAULT_CONFIG`` (``defaults``, for what an empty value at a deliberately
-    unclassified key leaves standing, :func:`_as_absent`; empty without Hermes, None where Hermes cannot say)."""
+    lists alone count), Hermes' ``DEFAULT_CONFIG`` (``defaults``, for what an empty value at a deliberately
+    unclassified key leaves standing, :func:`_as_absent`; empty without Hermes, None where Hermes cannot say), and what
+    says why the folder ``browser.user_data_dir`` names is refused (``browser_folder``: ``restricted.browser_folder_problem``
+    for the profile's home; None: the folder is not looked at)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
@@ -120,6 +123,7 @@ class Context:
     # each read with their own list
     plugins_disabled: frozenset[str] = frozenset()
     defaults: Optional[Mapping[str, Any]] = field(default_factory=dict, compare=False, repr=False)
+    browser_folder: Optional[Callable[[Any], Optional[str]]] = field(default=None, compare=False, repr=False)
 
 
 # ── value tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -348,6 +352,26 @@ def _browser_provider(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
     return f"names camofox: {_INSTALLS}" if _text(value) == "camofox" else None
 
 
+def _delegation(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/subagents/config.py: int() of an infinite number raises OverflowError, which _knob does not catch;
+    # _get_max_spawn_depth (int(), 1 for what is no number)
+    if isinstance(value, float) and math.isinf(value):
+        return ("Hermes can fail on an infinite number in this block (on max_concurrent_children in each round of tool calls "
+                "of a member's turn): write a finite one, or remove the key")
+    if path[1:] != ("max_spawn_depth",):
+        return None
+    try:
+        deeper = int(value) > 1
+    except (TypeError, ValueError):
+        return None
+    return ("with more than 1, the subagent of a /review can start subagents of its own, as many as the block's other limits "
+            "let it, though the profile turns the tool off: remove the key, or set it to 1") if deeper else None
+
+
+def _browser_folder(path: Path_, value: Any, ctx: Context) -> Optional[str]:
+    return ctx.browser_folder(value) if ctx.browser_folder is not None else None
+
+
 # ── the rules ────────────────────────────────────────────────────────────────────────────────────────
 
 Check = Callable[[Path_, Any, Context], Optional[str]]
@@ -454,10 +478,29 @@ RULES += _rules(ALLOWED, "bedrock vertex nous openrouter prompt_caching credenti
                          "model_overrides models_dev fallback",
                 f"{_N}: provider access, model metadata, cost",
                 "agent/bedrock_adapter.py:438; agent/models_dev.py:668-732")
-RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_read_max_chars lsp delegation "
-                         "vault web x_search checkpoints proxy",
+RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_read_max_chars lsp vault web x_search "
+                         "checkpoints proxy",
                 f"{_N}: only with a tool the member's turn does not have",
                 "tools/code_execution_tool.py:703; tools/file_tools.py:63")
+# delegation: the settings of subagents, whose cost is the operator's. Hermes acts on them where delegate_task runs
+# (agent/subagents/spawn.py). A member's turn has no delegate_task, and Hermes refuses a call the model makes uninvited. What
+# such a turn asks the block for starts no subagent: the name of the backend, noted when the agent is built
+# (agent/delegation_backends.py:saved_backend); gateway_mode, by which the gateway words the tool; and
+# max_concurrent_children, above which Hermes drops delegate_task calls from a round of tool calls
+# (run_agent.py:_cap_delegate_task_calls; an infinite one fails there, so none passes). Its providers are read as an agent
+# starts, to install the plugin of one that left Hermes' core (hermes_cli/left_core_migration/provider_use.py); the check
+# refuses a profile that would have one installed (restricted.py:LEFT_CORE_HINTS). /review starts one subagent without the
+# tool, for a member only where the operator's user_allowed_commands names it. With max_spawn_depth at 1, Hermes' default,
+# that one starts no other; with more it gets delegate_task whatever toolsets the profile turns off
+# (agent/subagents/toolsets.py), so more is refused. So no value that passes lets a member's conversation start more than
+# without it, max_tasks_per_call and max_cost_usd_per_call (Hermes main ce69b19d5a11, after 1.1.0) included: absent, 0 or
+# nothing Hermes can read, the first allows no longer list than max_concurrent_children, and the second is no ceiling.
+# tests/contract/test_member_profile_reach.py pins what the turn has and asks for, and the subagent of /review; should it
+# turn red, the block is to be read key by key.
+RULES += _rules(ALLOWED, "delegation", f"{_N}: only with a tool the member's turn does not have (delegate_task), unless "
+                "more than one level of subagents or an infinite number",
+                "agent/subagents/config.py:_load_config; agent/subagents/spawn.py:_spawn; agent/subagents/toolsets.py; "
+                "run_agent.py:_cap_delegate_task_calls (main ce69b19d5a11)", refuse=_delegation)
 # browser: key by key since the review of 4.2.3 (lines at Hermes main 6e1207a8890). Hermes reads the block in its
 # browser tools' sessions (browser/session_cloud.py:browser_section,browser_cfg; browser/session_cdp.py:108-126), the
 # CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. Two keys are
@@ -479,11 +522,14 @@ RULES += _rules(ALLOWED, "browser.cloud_provider", f"{_N} unless camofox: the pr
 RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox cdp_url chromium_args "
                                            "command_timeout dialog_policy dialog_timeout_s engine executable_path "
                                            "headed inactivity_timeout real_profile_autoclose real_profile_browser "
-                                           "real_profile_pin use_gateway use_real_profile user_data_dir"),
+                                           "real_profile_pin use_gateway use_real_profile"),
                 f"{_N}: only with a browser tool the member's turn does not have, or read by the CLI and dashboard",
                 "browser/session_cloud.py:browser_cfg; tools/browser_url_policy.py:123-150; "
                 "hermes_cli/browser_connect.py:575-585; hermes_cli/browser_connect.py:real_profile_choice_in "
                 "(main ccf7a54a5d31)")
+RULES += _rules(ALLOWED, "browser.user_data_dir", f"{_N} unless in a folder whose files reach members: the folder of the "
+                "browser tools' browser and of the one on the profile's Bot Desktop",
+                "browser/session_cloud.py:user_data_dir; browser/desktop_profile.py:profile_dir", refuse=_browser_folder)
 RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database sessions session human_delay "
                          "streaming timezone context_file_max_chars context_file_read_timeout tools vision",
                 f"{_N}: compaction, limits, timing, display",
