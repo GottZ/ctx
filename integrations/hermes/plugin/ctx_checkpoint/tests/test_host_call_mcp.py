@@ -500,8 +500,8 @@ def test_an_answer_hermes_mcp_client_cut_in_the_middle_is_not_read_as_a_whole_on
     hermes_mcp, _isolated_hermes_home, granted, tool
 ):
     """Hermes' MCP client cuts a text over its own bound (2,000,000 characters) in the middle and names that in
-    the text alone. A cut search answer was read as one without a match, so the chain started anew beside
-    its head; a cut head fails the checkpoint as before."""
+    the text alone. A cut search answer was read as one without a match, so the next process started a new chain
+    and wrote its head over the old; a cut head fails the checkpoint as before."""
     _write_config(_isolated_hermes_home, granted=granted)
     _loaded_provider(hermes_mcp, _isolated_hermes_home).on_pre_compress(_turns("first"), require_checkpoint=True)
     before = hermes_mcp.ctx.heads()[0]["metadata"]["latest_manifest_id"]
@@ -599,7 +599,10 @@ def test_the_largest_head_and_manifest_reads_pass_call_mcp_whole():
     }
     content = "# Compaction checkpoint manifest\n\n" + "x" * 600 + "\n".join(f"- `{i}`" for i in ids)
     block = {"id": ids[0], "title": "Compaction source " + "t" * 120, "content": content, "metadata": metadata}
-    assert not _cut_by_call_mcp(json.dumps(block, indent=2))
+    text = json.dumps(block, indent=2)
+    assert not _cut_by_call_mcp(text)
+    # What call_mcp hands over on every Hermes before 1.1.0, whichever one runs here (requires_hermes: >=0.23.1).
+    assert len(json.dumps({"result": text})) <= 65_536
 
 
 # -- A6 (#289): an entry that needs an approval for its writes -----------------------------------

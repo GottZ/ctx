@@ -15,7 +15,7 @@
 # the Plugins-hub settings writer): hermes-agent is checked out at two pinned commits (HERMES_AGENT_SHA, upstream main
 # that the Hermes build of the reference deployment is based on; it contains v0.23.1, the plugin's requires_hermes
 # floor; and HERMES_AGENT_RELEASE_SHA, a 1.x release: its MCP client, storage and trust gate are laid out otherwise,
-# GottZ/ctx#579, and since 1.1.0 call_mcp hands a plugin JSON of any length, which the other pin cuts at 64 KB) and
+# GottZ/ctx#579, and since 1.1.0 call_mcp hands a plugin JSON uncut, which the other pin cuts at 64 KB) and
 # installed from its own uv.lock (`uv sync --locked`, dev group). Bump a pin deliberately, together with a local run.
 # What Hermes changes after them shows in the daily hermes-ctx-checkpoint-upstream.yml.
 #

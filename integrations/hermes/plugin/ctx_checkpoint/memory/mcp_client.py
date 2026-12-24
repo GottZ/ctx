@@ -81,11 +81,12 @@ Its envelope (``{"ok", "result"|"error", …}``) is read as the dispatch's answe
 checkpoint through the dispatch, as without a grant; the next checkpoint asks again
 (``forget_host_refusal``, GottZ/ctx#289).
 
-An answer Hermes cut is never read as a whole one, on either way and without a length kept here
-(0.21.3). ``call_mcp`` marks what it cut (``truncated``): before Hermes 1.1.0 every answer over
-64 KB, since then only a text that is no JSON. Hermes' MCP client cuts a longer text of any tool in
-the middle and says so only in the text (``_truncate_mcp_text_result``); the JSON of a search, a
-get and a retrieval-only query no longer parses after that, and each of them fails the call.
+A block, a search or a retrieval-only query that Hermes cut is never read as a whole one, on either
+way and without a length kept here (0.21.3). ``call_mcp`` marks what it cut (``truncated``): before
+Hermes 1.1.0 every answer over 64 KB, since then only a text that is no JSON. Hermes' MCP client cuts
+a longer text of any tool in the middle and says so only in the text (``_truncate_mcp_text_result``);
+the JSON of a search, a get and a retrieval-only query no longer parses after that, and each of them
+fails the call. (The prose of a query with synthesis is handed on with Hermes' note in it.)
 """
 
 from __future__ import annotations
@@ -666,13 +667,13 @@ class McpClient:
     def _rows(self, payload: Any, body: str) -> list[dict[str, Any]]:
         """The rows of a search answer. ctx answers every search as JSON (``null`` or ``[]`` when nothing
         matches), so a text that does not parse is no answer without rows: Hermes cut it (see the module
-        docstring), and the chain would start anew beside the head it names."""
+        docstring), and a chain that took it for "no head" would write its head over the one it missed."""
         results = self._as_json(body)
         if results is None and isinstance(payload, list):
             results = payload
         if results is None and body.strip() not in ("", "null"):
             # The text is not echoed: it can carry block content.
-            raise CtxApiError(f"mcp search: the answer is not JSON, it was cut on the way ({len(body)} chars)")
+            raise CtxApiError(f"mcp search: the answer is not JSON ({len(body)} chars); not read")
         if isinstance(results, dict) and isinstance(results.get("results"), list):
             results = results["results"]
         if not isinstance(results, list):

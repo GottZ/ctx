@@ -18,8 +18,9 @@ cut, at another length, and marked.
   a ctx before 5.71.0, whose `get` answers whole blocks only.
 - **A cut search answer no longer counts as "no such block"** (`_rows`). Hermes' own MCP client cuts any text over
   2,000,000 characters in the middle, on every supported Hermes, and says so only in the text. Through the tool
-  dispatch such an answer to the head search was read as one without a row, and a new chain started
-  beside the head. An answer that is not JSON now fails the search, also for recall and the agent's `ctx_search`; ctx
+  dispatch such an answer to the head search was read as one without a row: a process that had not written the
+  root's chain itself started a new one and wrote its head over the old, so nothing named the earlier manifests
+  any more. An answer that is not JSON now fails the search, also for recall and the agent's `ctx_search`; ctx
   answers every search as JSON. `get` and the retrieval-only `query` failed on such an answer before.
 - **Tests** ask the running Hermes what it cuts instead of reading its constant, which 1.1.0 removed; the plugin's
   workflow runs them on a Hermes of each kind (its release pin is 1.1.0 now).
