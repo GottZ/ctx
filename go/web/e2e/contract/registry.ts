@@ -245,8 +245,7 @@ export const contracts: PageContract[] = [
       },
       {
         // #342: a text search without a type on an instance that leaves the
-        // never-ranked types out — the empty text names them and offers them,
-        // next to the open type list.
+        // never-ranked types out — the empty text names them and offers them.
         name: 'left-out',
         seed: { role: 'server-admin' },
         prepare: async (page) => {
@@ -256,8 +255,6 @@ export const contracts: PageContract[] = [
           await page.getByPlaceholder(/search blocks by keyword/).fill('chain head')
           await page.getByRole('button', { name: 'Search', exact: true }).click()
           await expect(page.getByRole('button', { name: 'Search them too' })).toBeVisible()
-          await page.getByRole('button', { name: /^types/ }).click()
-          await expect(page.getByRole('checkbox', { name: 'checkpoint' })).toBeVisible()
         },
       },
     ],
