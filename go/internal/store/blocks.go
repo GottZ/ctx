@@ -3001,12 +3001,12 @@ func sensitivityCeilingSQL(levelsArg string) string {
 //
 // set is the caller's block-type registry snapshot; it fills
 // BlockPreview.Untrusted per row (V-11). nil ⇒ the field stays absent.
-func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string) ([]BlockPreview, error) {
+func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, opts ...SearchOption) ([]BlockPreview, error) {
 	rows, _, err := searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Tags: tags,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster,
-	})
+	}.with(opts))
 	return rows, err
 }
 
@@ -3035,13 +3035,13 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // route is untouched. Set, the ceiling and the scope floor are bind parameters
 // of the SAME statement, so the page (its `limit`, its keyset `after`, its
 // probe row) is decided by the database.
-func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title, rootSession string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
+func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title, rootSession string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling, opts ...SearchOption) (rows []BlockPreview, more bool, err error) {
 	return searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Title: title, RootSession: rootSession, Tags: tags, TagsAll: tagsAll,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster, ProbeNext: true,
 		Sensitivity: sens,
-	})
+	}.with(opts))
 }
 
 // searchBlocks runs one search statement; see SearchBlocksPage for `more`.
@@ -3082,7 +3082,7 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 	case p.Title != "":
 		rows, err = runSearchTitle(ctx, pool, set, sql, args, p.Compact)
 	case ranked:
-		rows, err = runSearchRanked(ctx, pool, set, sql, args, p.Compact)
+		rows, err = runSearchRanked(ctx, pool, set, sql, args, p)
 	default:
 		rows, err = runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
 	}
@@ -3121,6 +3121,26 @@ type searchParams struct {
 	// ProbeNext asks the browse path for one row past the page
 	// (SearchBlocksPage). Inert on the full-text path.
 	ProbeNext bool
+	// WorkMemMaxKB is SearchWorkMemMax; nil = no bound.
+	WorkMemMaxKB *int64
+}
+
+// SearchOption is a setting of a search that is no filter: it changes how the
+// rows are read and never which.
+type SearchOption func(*searchParams)
+
+// SearchWorkMemMax bounds how far a full-text search over the ranked types
+// raises work_mem over the server's value (search.work_mem_max,
+// searchRankedPlan), in kB: 0 never raises it, nil sets no bound.
+func SearchWorkMemMax(kB *int64) SearchOption {
+	return func(p *searchParams) { p.WorkMemMaxKB = kB }
+}
+
+func (p searchParams) with(opts []SearchOption) searchParams {
+	for _, opt := range opts {
+		opt(&p)
+	}
+	return p
 }
 
 // searchBlocksSQL composes the browse/FTS statement and its arguments. Pure —

@@ -486,6 +486,65 @@ func TestSearchRankedFullTextBitmapMemory(t *testing.T) {
 	}
 }
 
+// TestSearchRankedFullTextWorkMemMax: search.work_mem_max bounds the raise. A
+// search it leaves too little for keeps whole pages, tests rows in vain and
+// answers the same.
+func TestSearchRankedFullTextWorkMemMax(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	db := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000, 0))
+	set := rankedRegistry(t, db)
+	need := unrankedHeapPages(t, db)*64/1024 + 1
+	kB := func(n int64) *int64 { return &n }
+	p := rankedSearch(set, rankedWord(80), "private")
+	want, _, err := store.SearchForTest(context.Background(), db, set, p)
+	if err != nil || len(want) == 0 {
+		t.Fatalf("%d rows, %v", len(want), err)
+	}
+	for _, c := range []struct {
+		server string
+		max    *int64
+		runs   string
+		exact  bool
+	}{
+		{"64kB", nil, fmt.Sprintf("%dkB", need), true},
+		{"64kB", kB(1 << 40), fmt.Sprintf("%dkB", need), true},
+		{"64kB", kB(70), "70kB", false},
+		{"64kB", kB(0), "64kB", false},
+		{"4MB", kB(0), "4MB", true},
+		{"4MB", kB(70), "4MB", true}, // the bound does not lower the server's value
+	} {
+		p.WorkMemMaxKB = c.max
+		name := fmt.Sprintf("work_mem %s, bound %s", c.server, rankedBound(c.max))
+		small := testdb.WithSessionSettings(t, db, map[string]string{"work_mem": c.server})
+		pool, watch := testdb.WatchSetting(t, small, 1, "work_mem", func(sql string) bool { return strings.Contains(sql, "plainto_tsquery") })
+		got, _, err := store.SearchForTest(context.Background(), pool, set, p)
+		small.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if runs := watch.Take(); !slices.Equal(runs, []string{c.runs}) {
+			t.Errorf("%s: ran with %v, want %s", name, runs, c.runs)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: another answer:\n%v\n%v", name, got, want)
+		}
+		cost := rankedExplain(t, db, map[string]string{"work_mem": c.server}, false, p)
+		t.Logf("%s: %d buffers, %d lossy pages, %d rows tested in vain", name, cost.buffers, cost.lossy, cost.rechecked)
+		if (cost.lossy == 0) != c.exact {
+			t.Errorf("%s: %d lossy pages, want an exact bitmap: %t", name, cost.lossy, c.exact)
+		}
+	}
+}
+
+func rankedBound(kB *int64) string {
+	if kB == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%d kB", *kB)
+}
+
 // rankedMixed is a small store with everything a search can filter by, written
 // through the production triggers: ten words of falling frequency, many blocks
 // of one rank, several types, categories, tags, scopes and levels, some

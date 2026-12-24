@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,7 +39,7 @@ import (
 // blocks it would have to test otherwise, though they are the cheaper way for
 // every word: at most two and a half times the buffers, of ranked blocks alone.
 
-// searchRankedPlan are the planner settings of such a search, for its
+// searchRankedPlan returns the planner settings of such a search, for its
 // transaction alone. A page in memory is the unit (seq_page_cost 1, measured
 // about 1.4 µs):
 //
@@ -61,10 +62,18 @@ import (
 //     vectors before its type: that is how this search read the vectors of the
 //     types it leaves out (1 000 000 blocks at the default of 4 MB: 7.5 million
 //     buffers instead of 2.1 million for a word in 80 % of the blocks).
-const searchRankedPlan = `SET LOCAL jit = off; SET LOCAL cpu_tuple_cost = 6; SET LOCAL cpu_index_tuple_cost = 0.15;
+//     search.work_mem_max bounds it (maxKB, nil = no bound); least takes a NULL
+//     for none.
+func searchRankedPlan(maxKB *int64) string {
+	bound := "NULL"
+	if maxKB != nil {
+		bound = strconv.FormatInt(*maxKB, 10)
+	}
+	return `SET LOCAL jit = off; SET LOCAL cpu_tuple_cost = 6; SET LOCAL cpu_index_tuple_cost = 0.15;
 SELECT set_config('parallel_setup_cost', (least(current_setting('parallel_setup_cost')::float8, 1e300) * 600)::text, true),
-	set_config('work_mem', CASE WHEN pg_size_bytes(current_setting('work_mem')) < bitmap THEN bitmap / 1024 + 1 || 'kB' ELSE current_setting('work_mem') END, true)
-	FROM (SELECT pg_relation_size('context_blocks') / current_setting('block_size')::bigint * 64 AS bitmap) AS b`
+	set_config('work_mem', CASE WHEN pg_size_bytes(current_setting('work_mem')) / 1024 < bitmap_kb THEN bitmap_kb || 'kB' ELSE current_setting('work_mem') END, true)
+	FROM (SELECT least(pg_relation_size('context_blocks') / current_setting('block_size')::bigint * 64 / 1024 + 1, ` + bound + `::bigint) AS bitmap_kb) AS b`
+}
 
 // rankedFullTextSQL is the full-text condition of such a search over the words
 // of parameter arg. It says what
@@ -116,10 +125,10 @@ func searchRanksOverIndexes(p searchParams) bool {
 // searchRanksOverIndexes holds, in a read-only transaction under
 // searchRankedPlan. The settings change which way the rows are read, never
 // which rows: the order is total (rank, then id).
-func runSearchRanked(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, compact bool) ([]BlockPreview, error) {
+func runSearchRanked(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, p searchParams) ([]BlockPreview, error) {
 	var rows []BlockPreview
-	if err := readTx(ctx, pool, "store: full-text search", searchRankedPlan, func(tx pgx.Tx) (err error) {
-		rows, err = runSearchBlocks(ctx, tx, set, sql, args, compact)
+	if err := readTx(ctx, pool, "store: full-text search", searchRankedPlan(p.WorkMemMaxKB), func(tx pgx.Tx) (err error) {
+		rows, err = runSearchBlocks(ctx, tx, set, sql, args, p.Compact)
 		return err
 	}); err != nil {
 		return nil, err
