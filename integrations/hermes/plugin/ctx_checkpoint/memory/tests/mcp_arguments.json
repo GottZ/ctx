@@ -5,7 +5,7 @@
     "(additionalProperties: false): an argument that is not listed is refused before the tool runs, by ctx or by",
     "Hermes (since v0.23.2), and the plugins ctx_checkpoint and ctx_handover fall back. The releases: before `types`,",
     "before `synthesize`, before #342 (a type that is never ranked is refused by name), before `fields`, before",
-    "`title` (#343) and with it."
+    "`title` (#343), with it, and with `root_session` (#343)."
   ],
   "releases": {
     "v5.7.0": {
@@ -40,6 +40,12 @@
     },
     "v5.103.85": {
       "search": ["query", "category", "title", "tags", "tags_all", "limit", "after", "include_content", "cluster", "types", "types_exclude", "block_roles_exclude"],
+      "get": ["id", "include_archived", "fields", "content_offset", "content_limit"],
+      "store": ["category", "title", "content", "tags", "metadata", "sensitivity", "type", "scope", "supersedes"],
+      "query": ["question", "limit", "category", "tags", "categories_exclude", "types", "types_exclude", "synthesize", "include_content"]
+    },
+    "v5.103.89": {
+      "search": ["query", "category", "title", "root_session", "tags", "tags_all", "limit", "after", "include_content", "cluster", "types", "types_exclude", "block_roles_exclude"],
       "get": ["id", "include_archived", "fields", "content_offset", "content_limit"],
       "store": ["category", "title", "content", "tags", "metadata", "sensitivity", "type", "scope", "supersedes"],
       "query": ["question", "limit", "category", "tags", "categories_exclude", "types", "types_exclude", "synthesize", "include_content"]

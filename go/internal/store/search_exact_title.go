@@ -21,9 +21,11 @@ import (
 // a block titled exactly like its text before it ranks anything: a block found
 // that way is the answer, and without one the search runs as it always did.
 //
-// The second is the head search of the Hermes plugins. ctx_checkpoint (from
-// 0.16.0) and ctx_handover (from 0.1.2) send the full title of a chain's head
-// as text with types ["checkpoint"]. No full-text index holds a row of that
+// The first is the head search of the Hermes plugins since ctx_checkpoint 0.21.4
+// and ctx_handover 0.1.7. The second is that of their earlier versions (from
+// 0.16.0 and 0.1.2), and theirs still where the tool as Hermes registered it
+// does not declare `title`: they send the full title of a chain's head as text
+// with types ["checkpoint"]. No full-text index holds a row of that
 // type (migration 145), and every head of a category shares the words of its
 // title, so the ranked search read the vectors of every head: 320 309 buffers
 // at 100 000 heads, 4 197 498 and 3.6 to 4.0 s at 1 000 000, where the
