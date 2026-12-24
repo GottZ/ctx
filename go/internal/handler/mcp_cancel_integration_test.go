@@ -315,8 +315,12 @@ func TestMCPWriteToolInABatchRunsToItsEndWithoutItsClient(t *testing.T) {
 		t.Run("store beside "+read, func(t *testing.T) {
 			title := "mc3 batch " + read
 			args := map[string]map[string]any{"search": {}, "get": {"id": "00000000-0000-7000-8000-000000000001"}}[read]
-			releaseBooking := lockedTx(t, f.pool, `LOCK TABLE context_access_log IN SHARE MODE`)
-			lockedTx(t, f.pool, `LOCK TABLE context_block_grants IN ACCESS EXCLUSIVE MODE`) // held to the end: only a cancel ends the read
+			// One transaction for both locks: a runner with two cores has four
+			// connections, for it, the two calls and the look at the waiters.
+			release := lockedTx(t, f.pool, `DO $$ BEGIN
+				LOCK TABLE context_access_log IN SHARE MODE;
+				LOCK TABLE context_block_grants IN ACCESS EXCLUSIVE MODE;
+			END $$`)
 			done := f.leaveRequestParked(t, nil, func(ctx context.Context, url, plain string) *http.Request {
 				return mcpBodyRequest(t, ctx, url, plain, []any{mcpToolCall(1, "store", storeArgs(title, title)), mcpToolCall(2, read, args)})
 			}, 2)
@@ -333,7 +337,7 @@ func TestMCPWriteToolInABatchRunsToItsEndWithoutItsClient(t *testing.T) {
 				t.Fatal("the request was over before its store")
 			default:
 			}
-			releaseBooking()
+			release()
 			waitDone(t, done)
 			var blocks, booked int
 			if err := f.pool.QueryRow(context.Background(), `SELECT count(DISTINCT b.id)::int, count(l.id)::int

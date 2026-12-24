@@ -149,11 +149,15 @@ func GraphOverview(ctx context.Context, pool *pgxpool.Pool, p OverviewParams, re
 	// Per-scope meta rows (B-W5, migration 088): freshness is the newest
 	// rebuild among the CALLER's scopes — never an unscoped row pick, which
 	// would leak a foreign partition's computed_at as our own (B1-m1). No
-	// matching row (never built) leaves computedAt zero — not an error.
+	// matching row (never built) leaves computedAt zero — not an error. A
+	// failed statement is one: a request that ends here has not read its graph
+	// and must not be booked (bookGraphRead).
 	var computedAtP *time.Time
-	_ = pool.QueryRow(ctx,
+	if err := pool.QueryRow(ctx,
 		`SELECT max(computed_at) FROM graph_overview_meta WHERE scope = ANY($1)`,
-		readScopes).Scan(&computedAtP)
+		readScopes).Scan(&computedAtP); err != nil {
+		return nil, fmt.Errorf("store: overview freshness: %w", err)
+	}
 	if computedAtP != nil {
 		computedAt = *computedAtP
 	}

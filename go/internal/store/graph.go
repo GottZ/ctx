@@ -1200,7 +1200,8 @@ func LogGraphAccess(ctx context.Context, pool *pgxpool.Pool, apiKeyID, focus str
 // read is done, so its row does not depend on whether its caller is still
 // there: the statement runs on a context of its own, which the end of the
 // request (its client left, its answer ran out of time) does not cut. A
-// request that ends in its read never gets here and books nothing.
+// request that ends in its read never gets here and books nothing: every
+// statement of the four reads returns its error.
 //
 // It is written before the answer, not queued like RecordBlockReads, because
 // the read rate limit of the graph routes counts these rows

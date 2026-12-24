@@ -219,11 +219,13 @@ func ClusterEgo(ctx context.Context, pool *pgxpool.Pool, p ClusterEgoParams, rea
 
 	// Freshness of THIS partition's scope, never an unscoped row pick (leak
 	// B1-m1). No row = never built, which leaves the zero time and renders as
-	// null — not an error.
+	// null — not an error. A failed statement is one (GraphOverview).
 	var computedAt *time.Time
-	_ = pool.QueryRow(ctx,
+	if err := pool.QueryRow(ctx,
 		`SELECT computed_at FROM graph_overview_meta WHERE scope = $1 AND scope = ANY($2::text[])`,
-		res.Scope, readScopes).Scan(&computedAt)
+		res.Scope, readScopes).Scan(&computedAt); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("store: cluster ego freshness: %w", err)
+	}
 	if computedAt != nil {
 		res.ComputedAt = *computedAt
 	}

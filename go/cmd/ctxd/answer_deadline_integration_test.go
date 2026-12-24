@@ -49,11 +49,12 @@ var getsPastTheirAnswer = map[string]string{
 
 // readsByGet are the GET routes mounted with handler.EndsWithAnswer, by name.
 // Whoever adds one has read what it runs on the request's context, down into
-// the store: nothing there writes, books, locks a row or keeps a result for
-// other requests, because the write deadline can cut it off between any two of
-// its statements. What must outlive the request runs on a context of its own:
-// the record of the read (store.RecordBlockReads, the row of a graph read), a
-// build others wait for (sharedbuild).
+// the store: nothing there writes, books or locks a row, and no failed read
+// passes for a whole one, in a result kept for other requests or in front of a
+// booking. The write deadline can cut it off at any of its statements. What
+// must outlive the request runs on a context of its own: the record of the
+// read (store.RecordBlockReads, the row of a graph read), a build others wait
+// for (sharedbuild).
 var readsByGet = []string{
 	"/api/audit", "/api/chat/sessions", "/api/chat/sessions/{id}",
 	"/api/graph/all", "/api/graph/category-hues", "/api/graph/cluster", "/api/graph/ego", "/api/graph/overview",
@@ -102,7 +103,7 @@ func TestRoutesThatEndWithTheirAnswer(t *testing.T) {
 		case marked && named:
 			t.Errorf("GET %s is bound to its answer, and named as not bound: %s", route, reason)
 		case marked && !slices.Contains(readsByGet, route):
-			t.Errorf("GET %s is bound to its answer and not in readsByGet: does anything it runs on the request's context write, book, lock or keep a result for other requests? "+
+			t.Errorf("GET %s is bound to its answer and not in readsByGet: does anything it runs on the request's context write, book or lock, or keep or book a read that was cut off? "+
 				"If not, name it there; if so, mount it without handler.EndsWithAnswer and name the reason in getsPastTheirAnswer", route)
 		case !marked && !named:
 			t.Errorf("GET %s is not bound to its answer: mount it with handler.EndsWithAnswer or name the reason in getsPastTheirAnswer", route)
@@ -248,7 +249,9 @@ func TestReadStatementEndsWithItsAnswer(t *testing.T) {
 		{"graph all", "GET", "/api/graph/all", "", blocks},
 		{"graph ego", "GET", "/api/graph/ego?block=" + id, "", blocks},
 		{"graph overview", "GET", "/api/graph/overview", "", "graph_cluster_node"},
+		{"graph overview, at its last read", "GET", "/api/graph/overview", "", "graph_overview_meta"},
 		{"graph cluster", "GET", "/api/graph/cluster?cluster=" + id, "", "graph_cluster_topic"},
+		{"graph cluster, at its last read", "GET", "/api/graph/cluster?cluster=" + id, "", "graph_overview_meta"},
 		{"manage stats", "POST", "/api/manage", `{"action":"stats"}`, blocks},
 		{"manage guard-list", "POST", "/api/manage", `{"action":"guard-list"}`, blocks},
 		{"blob manage list", "POST", "/api/blob/manage", `{"action":"list"}`, blobs},
@@ -285,14 +288,25 @@ func TestReadStatementEndsWithItsAnswer(t *testing.T) {
 // mapsOn opens the two gates of the topic map's routes.
 var mapsOn = map[string]string{"CTX_GRAPH_OVERVIEW_ENABLED": "true", "CTX_CLUSTER_ROUTE_ENABLED": "true"}
 
-// answerBlock writes one block and returns its id: not over a route, whose
-// work after the answer would park at the locks of these tests as well.
+// answerBlock writes one block, a topic of the map that holds it, and returns
+// the id of both: not over a route, whose work after the answer would park at
+// the locks of these tests as well.
 func (f *nulSweepFixture) answerBlock(t *testing.T) string {
 	t.Helper()
 	b, err := store.UpsertBlock(context.Background(), f.pool, "learnings", "mc3", "a block of the graph", nil, nil, "private", true,
 		store.SensitivityWrite{Value: backends.SensPublic, Manual: true}, "knowledge")
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		`INSERT INTO graph_cluster_topic (topic_id, scope, label, label_source, label_built_at, label_stale) VALUES ($1::uuid, 'private', 'mc3', 'fallback', now(), false)`,
+		`INSERT INTO graph_cluster_node (cluster_id, scope, size, repr_block_id, repr_title, repr_quality, category_counts, topic_id)
+		 VALUES ($1::uuid, 'private', 1, $1::uuid, 'mc3', 1, '{"learnings":1}'::jsonb, $1::uuid)`,
+		`INSERT INTO graph_cluster_member (block_id, cluster_id, scope) VALUES ($1::uuid, $1::uuid, 'private')`,
+	} {
+		if _, err := f.pool.Exec(context.Background(), sql, b.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return b.ID
 }
@@ -316,7 +330,7 @@ func TestGraphReadIsBookedPastItsAnswer(t *testing.T) {
 	base, over := f.answerServer(t)
 	id := f.answerBlock(t)
 	for i, tc := range []struct{ name, path string }{
-		{"all", "/api/graph/all"}, {"ego", "/api/graph/ego?block=" + id}, {"overview", "/api/graph/overview"},
+		{"all", "/api/graph/all"}, {"ego", "/api/graph/ego?block=" + id}, {"overview", "/api/graph/overview"}, {"cluster", "/api/graph/cluster?cluster=" + id},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// SHARE parks the booking and lets the rate limit count the rows.

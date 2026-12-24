@@ -190,8 +190,8 @@ such a type carries neither the field nor the line.
 `guard_list`, `blob_fetch`) ends with its client: when the client closes the connection, the
 server cancels the running statement or backend call, as on the REST routes, and gives the
 database connection back. A call that still waits for a connection stops waiting. This holds on
-every protocol version. The load of the tenant's settings and block types after a change runs to
-its end, and the next call finds them loaded. `get`, `search` and `recent` book no
+every protocol version. The load of the tenant's settings and block types after a change goes on
+as long as another call waits for it, and for 5 seconds after the last one. `get`, `search` and `recent` book no
 [read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
 Every other tool runs to its end whether or not its client is still there, also beside a read-only
 tool in one JSON-RPC batch, so that a client that gives up never cuts a write from its booking; to

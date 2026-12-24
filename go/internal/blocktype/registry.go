@@ -69,8 +69,8 @@ type Registry struct {
 	// dedups storage, not computation). A build is keyed by its tenant's slot
 	// AND the stamps it starts from (flightKey): a read that starts after a
 	// Reload or an InvalidateTenant starts a build of its own instead of
-	// joining one that read the rows before them (issue #754). No caller ends
-	// a build (sharedbuild).
+	// joining one that read the rows before them (issue #754). A build ends
+	// sharedbuild.Linger after its last caller has left.
 	flight sharedbuild.Group[*Set]
 
 	// slotSeq numbers the tenant slots, so a flight key names one slot: a
@@ -244,8 +244,9 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 	g := r.baseGen.Load()
 	b := r.base.Load()
 	k := sl.inval.Load()
-	// No caller ends the build, and one whose ctx ends first answers with the
-	// base alone (config.Store, same reason).
+	// The build does not end with the caller that started it, and a caller
+	// whose ctx ends first answers with the base alone (config.Store, same
+	// reason).
 	set, err := r.flight.Do(ctx, flightKey(sl, g, k), func(ctx context.Context) (*Set, error) {
 		// A build that leaves no set in its slot (it failed, panicked or was
 		// overtaken) does not keep the slot (tenantSlot); an overtaken

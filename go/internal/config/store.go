@@ -47,8 +47,8 @@ type Store struct {
 	// build M times (LoadOrStore dedups storage, not computation). A build is
 	// keyed by its scope's slot AND the stamps it starts from (flightKey): a
 	// read that starts after a Replace or an InvalidateTenant starts a build of
-	// its own instead of joining one that read the rows before them. No caller
-	// ends a build (sharedbuild).
+	// its own instead of joining one that read the rows before them. A build
+	// ends sharedbuild.Linger after its last caller has left.
 	flight sharedbuild.Group[*Config]
 
 	// slotSeq numbers the tenant slots, so a flight key names one slot: a
@@ -254,12 +254,13 @@ func (s *Store) CurrentForTenant(tenantScope string) (cfg *Config, current bool)
 // cached generation answers at once. A generation that has to be built is
 // built once for every caller that asks for it meanwhile (single-flight; a
 // caller that starts after a Replace or an invalidation of the scope starts a
-// build of its own), on a context no caller ends. When ctx ends first, or
-// after resolvedBuildTimeout, the call answers with the base and false, as for
-// a failed build, and the build goes on: its generation is cached for the next
-// call unless a Replace or an invalidation of the scope overtook it. The
-// caller that waited without its own deadline held a request path that has a
-// budget (embed_backfill.sync_budget) for the whole build.
+// build of its own). When ctx ends first, or after resolvedBuildTimeout, the
+// call answers with the base and false, as for a failed build, and the build
+// goes on (sharedbuild.Linger): its generation is cached for the next call
+// unless a Replace or an invalidation of the scope overtook it, and no other
+// waiter loses it to this caller's deadline. The caller that waited without
+// its own deadline held a request path that has a budget
+// (embed_backfill.sync_budget) for the whole build.
 func (s *Store) SnapshotForTenantResolved(ctx context.Context, tenantScope string) (cfg *Config, resolved bool) {
 	ctx, cancel := context.WithTimeout(ctx, resolvedBuildTimeout)
 	defer cancel()
@@ -267,7 +268,7 @@ func (s *Store) SnapshotForTenantResolved(ctx context.Context, tenantScope strin
 }
 
 // resolvedBuildTimeout bounds how long SnapshotForTenantResolved waits for a
-// tenant generation build, counted from the call. The build goes on past it.
+// tenant generation build, counted from the call.
 const resolvedBuildTimeout = 5 * time.Second
 
 // cached answers for tenantScope without a build: the base and false for a
@@ -326,11 +327,11 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 	g := s.baseGen.Load()
 	b := s.p.Load()
 	k := sl.inval.Load()
-	// No caller ends the build: every caller that asks meanwhile gets its
-	// result, the next one finds it cached, and a failed build answers all of
+	// The build does not end with the caller that started it: every caller
+	// that asks meanwhile gets its result, and a failed build answers all of
 	// them with the base. A caller whose ctx ends first answers with the base
-	// alone.
-	cfg, err := s.flight.Do(ctx, flightKey(sl, g, k), func(ctx context.Context) (*Config, error) {
+	// alone. The scope is in the key for the log line of a build that panics.
+	cfg, err := s.flight.Do(ctx, tenantScope+" "+flightKey(sl, g, k), func(ctx context.Context) (*Config, error) {
 		// A build that leaves no generation in its slot (it failed, was
 		// declined, panicked, or was overtaken) does not keep the slot: with
 		// no generation in it, the slot goes out of the map (tenantSlot), and
@@ -339,7 +340,9 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 		// nothing. A read that took the slot just before shares its flight or
 		// builds into it, and the read after that builds once more. The build
 		// does it and not its callers: one that leaves early would take the
-		// slot of a build that still runs.
+		// slot of a build that still runs. A build whose callers have all
+		// left can still do that to the one after it, when it is slow to
+		// return; the read after that builds once more.
 		defer func() {
 			if sl.entry.Load() == nil {
 				m.CompareAndDelete(tenantScope, sl)
@@ -349,6 +352,12 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 			return e.cfg, nil // another flight built it while we queued
 		}
 		cfg, err := s.overlay(ctx, b, tenantScope)
+		if err == nil {
+			// The last caller left while the overlay read: a read it takes
+			// as optional may have failed with ctx, and the generation is
+			// missing a part nobody would rebuild.
+			err = ctx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}

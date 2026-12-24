@@ -992,16 +992,26 @@ func (c *StatusCollector) refreshForBroadcast(ctx context.Context) statusRespons
 	return c.assemble(snap, c.qs.Load(), atQueryDepth(c.dbStats.Load(), cfg.Query.EfSearch))
 }
 
+// cheapRefreshTimeout bounds a build of the cheap snapshot: a section whose
+// read has not answered by then is missing from it, and the snapshot degraded.
+const cheapRefreshTimeout = 10 * time.Second
+
 // coldStart builds the first cheap snapshot, once for every caller that asks
-// meanwhile. No caller ends the build: its reads degrade to an empty section
-// each, so a snapshot cut off by the caller that started it would tell every
-// caller after it, until the next refresh, that the database does not answer.
+// meanwhile. A section whose read fails is missing from a snapshot, so one
+// that was cut off because its callers have left is not kept: it would tell
+// every caller after them, until the next refresh, that the database does not
+// answer.
 func (c *StatusCollector) coldStart(ctx context.Context, cfg *config.Config) *cheapSnapshot {
 	snap, err := c.cold.Do(ctx, "", func(ctx context.Context) (*cheapSnapshot, error) {
 		if cur := c.cache.Load(); cur != nil {
 			return cur, nil // it landed since the caller looked
 		}
-		snap := c.buildCheap(ctx, cfg)
+		buildCtx, cancel := context.WithTimeout(ctx, cheapRefreshTimeout)
+		defer cancel()
+		snap := c.buildCheap(buildCtx, cfg)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c.cache.Store(snap)
 		c.cacheAt.Store(time.Now().UnixNano())
 		return snap, nil
@@ -1020,7 +1030,7 @@ func (c *StatusCollector) refreshCheapAsync() {
 	}
 	go func() {
 		defer c.rebuild.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cheapRefreshTimeout)
 		defer cancel()
 		snap := c.buildCheap(ctx, c.cfg.Snapshot()) //nolint:forbidigo // MT 06 BLIND: cold-start status rebuild reads server-global process telemetry, not tenant-scoped config.
 		c.cache.Store(snap)
