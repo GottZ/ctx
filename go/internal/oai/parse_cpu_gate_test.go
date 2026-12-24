@@ -106,7 +106,7 @@ func TestParseCPUIsLinearInASharedPrefix(t *testing.T) {
 // in each of three passes on the one that turned the gate red, with the cost
 // growing 4.0 × for 4 × the body. And on a busy core the smaller parse ran
 // between two turns of other processes while the larger one waited for some
-// (14 to 18 × for 4 × the body).
+// (up to 37 × for 4 × the body beside eight busy loops).
 //
 // The bound against the base parse also found a quadratic cost with a small
 // factor, which shows at the largest body now, and a dear but linear one,
