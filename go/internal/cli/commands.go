@@ -422,7 +422,9 @@ func checkTitleApplied(body map[string]any, resp []byte) error {
 // line, id, category and title tab-separated, after the precedent of `ctx guard
 // list --ids-only`. A failed search prints nothing on stdout, so `| cut -f1`
 // never reads an error body as ids; no hit, no line. A hit's V-11 framing
-// goes to stderr, one line per note, led by the hit's id (framingNotes).
+// goes to stderr, one line per note, led by the hit's id (framingNotes). So do
+// the types a search without a hit did not look at (filters.types_left_out,
+// #342).
 func printSearchLines(resp []byte) error {
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
 		return err
@@ -435,9 +437,15 @@ func printSearchLines(resp []byte) error {
 			Untrusted       bool   `json:"untrusted"`
 			UntrustedOrigin string `json:"untrusted_origin"`
 		} `json:"results"`
+		Filters struct {
+			TypesLeftOut []string `json:"types_left_out"`
+		} `json:"filters"`
 	}
 	if err := json.Unmarshal(resp, &answer); err != nil {
 		return fmt.Errorf("unexpected answer: %s", truncateForError(resp))
+	}
+	if len(answer.Results) == 0 && len(answer.Filters.TypesLeftOut) > 0 {
+		Errorf("no hit; not searched: the types %s (name one with types:<a,b>)", strings.Join(answer.Filters.TypesLeftOut, ", "))
 	}
 	tty := StdoutIsTTY()
 	for _, r := range answer.Results {

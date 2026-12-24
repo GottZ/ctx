@@ -456,3 +456,33 @@ func TestSearchExactTitleOfSeveralBlocks_Integration(t *testing.T) {
 		}
 	}
 }
+
+// TestSearchExactTitleKeepsTheClusterFacet: the facet narrows a search by title
+// as it narrows a listing, and a foreign topic adds nothing to it.
+func TestSearchExactTitleKeepsTheClusterFacet_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	c6Seed(t, pool)
+	bgBlock(t, pool, "private", "in no topic")
+	const member, foreign = "blk-019e7000-0000-7000-9000-0000000000a1", "blk-019e7000-0000-7000-9000-0000000000a2"
+	for _, tc := range []struct {
+		name  string
+		facet bool
+		body  map[string]any
+		count int
+	}{
+		{"a member of the topic", true, map[string]any{"title": member, "cluster": c6TopicPrivate}, 1},
+		{"a block in no topic", true, map[string]any{"title": "in no topic", "cluster": c6TopicPrivate}, 0},
+		{"a block in no topic, the facet off", false, map[string]any{"title": "in no topic", "cluster": c6TopicPrivate}, 1},
+		{"a member of another scope", true, map[string]any{"title": foreign, "cluster": c6TopicWork}, 0},
+		{"a member asked for in a foreign topic", true, map[string]any{"title": member, "cluster": c6TopicWork}, 0},
+		{"a foreign title without the facet", true, map[string]any{"title": foreign}, 0},
+	} {
+		code, body := c6Do(t, c6Handler(pool, tc.facet), tc.body)
+		if code != http.StatusOK || !strings.Contains(body, fmt.Sprintf(`"count":%d,`, tc.count)) {
+			t.Errorf("%s: status %d, want %d blocks: %s", tc.name, code, tc.count, body)
+		}
+	}
+}

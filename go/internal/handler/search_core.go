@@ -194,6 +194,11 @@ type searchPage struct {
 	// the never-ranked types a full-text search without types left out. REST
 	// echoes it, so its answer does not read as the whole match set.
 	TypesExclude []string
+	// TypesLeftOut is the part of TypesExclude the request did not ask for: the
+	// never-ranked types the setting left out (store.SearchTypesLeftOut), nil
+	// when it left none. An answer without rows names them, so its caller knows
+	// that naming one in types searches it (#342).
+	TypesLeftOut []string
 }
 
 // clusterFacetOf is the FIRST stage of the C6 gate: the flag decides whether the
@@ -285,13 +290,15 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	limit := searchLimit(a.Limit)
 	// A search with a title reads the blocks of that title, not the full text
 	// of a type, so it leaves no type out on its own.
-	exclude := store.SearchTypesExclude(set, a.LeaveOutNeverRanked && a.Title == "", a.Query, types, a.effectiveTypesExclude())
+	leaveOut, asked := a.LeaveOutNeverRanked && a.Title == "", a.effectiveTypesExclude()
+	exclude := store.SearchTypesExclude(set, leaveOut, a.Query, types, asked)
 	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Title, a.Tags, a.TagsAll,
 		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity)
 	if err != nil {
 		return searchPage{}, err
 	}
-	page := searchPage{Rows: rows, Limit: limit, TypesExclude: exclude}
+	page := searchPage{Rows: rows, Limit: limit, TypesExclude: exclude,
+		TypesLeftOut: store.SearchTypesLeftOut(set, leaveOut, a.Query, types, asked)}
 	if more && len(rows) > 0 {
 		page.NextAfter = searchCursorAfter(rows[len(rows)-1])
 	}

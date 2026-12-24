@@ -297,6 +297,12 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	if clusterFacet := clusterFacetOf(a.FacetEnabled, a.Cluster); clusterFacet != nil {
 		filters["cluster"] = *clusterFacet
 	}
+	// types_left_out (#342) names the part of types_exclude this request did not
+	// ask for, so a client can tell "nothing matches" from "nothing matches in
+	// the types that were searched". Absent while the setting leaves none out.
+	if len(page.TypesLeftOut) > 0 {
+		filters["types_left_out"] = page.TypesLeftOut
+	}
 	// title (#343) the same way: a request without it answers the filters
 	// object it answered before.
 	if req.Title != "" {
