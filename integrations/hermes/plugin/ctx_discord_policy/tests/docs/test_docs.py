@@ -366,6 +366,29 @@ def test_scanner_finds_disguised_values(tmp_path):
         assert not scan.scan_text("t", text, KEY, pats, generic=False), text
 
 
+def test_a_text_read_before_costs_nothing_again_and_is_reported_again(tmp_path, monkeypatch):
+    """The history holds every version of every file, and a version repeats nearly all of the one before it. A keyed
+    digest for each substring of each version took the scan to 216 s of its job's 300 at 1083 versions, more with every
+    commit. What a chunk was found to be is kept, for the key it was read with."""
+    scan = _scanner()
+    pats = _patterns(scan, tmp_path, ("word", "zebraquokka"), ("word", "zq"))
+    hmac, asked = scan.hmac, []
+
+    class Counted:
+        def __getattr__(self, name):
+            asked.append(name)
+            return getattr(hmac, name)
+
+    monkeypatch.setattr(scan, "hmac", Counted())
+    text = "".join(f"line{n} of a file: my-ZebraQuokka{n}\nand zq\n" for n in range(50))
+    first = scan.scan_text("a", text, KEY, pats, generic=False)
+    cost = len(asked)
+    second = scan.scan_text("b", "a line more\n" + text, KEY, pats, generic=False)
+    assert len(first) == len(second) == 100 and all(f.startswith("b:") for f in second)
+    assert cost > 100 and len(asked) - cost < cost / 10, (cost, len(asked) - cost)
+    assert not scan.scan_text("c", text, b"another-key-that-is-long-enough-000", pats, generic=False)
+
+
 def test_hermes_defaults_skip_only_the_generic_id_rules(tmp_path):
     """``tests/contract/hermes_defaults.json`` holds Hermes' public defaults, ids among them (a voice id of a speech
     provider): the generic uuid and id-prefix rules skip that file, in the tree and in its earlier versions; the keyed
