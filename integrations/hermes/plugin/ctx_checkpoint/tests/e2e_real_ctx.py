@@ -207,6 +207,11 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
     if bool(client._refused_types) != real_before_342 or client._no_title_argument != (sent != by_title):
         _fail(f"this server: refused {client._refused_types}, title refused {client._no_title_argument}")
     checkpoint_lookup("this server, a root without a head", real, sent, headless=True)
+    # ctx_handover reads the schema Hermes registered the tool with and leaves out what it does not declare (so does
+    # ctx_checkpoint, whose provider hands that to the client). From then on it cannot read it, and reads the refusals.
+    ctxrecords._older_servers.clear()
+    handover_lookup("this server, schema read", real, sent if sent == by_title else sent[1:])
+    ctxrecords.hostcompat.mcp_tool_arguments = lambda _server, _tool: None
     ctxrecords._older_servers.clear()
     handover_lookup("this server", real, sent)
 
