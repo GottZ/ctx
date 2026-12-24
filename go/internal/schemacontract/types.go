@@ -41,7 +41,8 @@ const (
 	// this class entirely (counted separately, never silently).
 	ClassUnknownObject DriftClass = "unknown_object"
 	// ClassUnknownActiveObject: present live, not declared — active code in
-	// the write path (trigger, function, rule, policy). Always breaking.
+	// the write path (trigger, function, aggregate, rule, policy). Always
+	// breaking.
 	// The *_snapshot_* exception never applies here (design/03 §4.4).
 	ClassUnknownActiveObject DriftClass = "unknown_active_object"
 	// ClassDefinitionDrift: present in both, definitions differ (indexdef,
@@ -298,6 +299,10 @@ type LiveSnapshot struct {
 	// Policies are fully qualified "table.polname" identifiers of every
 	// pg_policy row on a public table. Always unknown_active_object.
 	Policies []string
+	// Aggregates are the "proname(identity_arguments)" of every aggregate of
+	// public that belongs to no extension. The contract expects none, as it
+	// expects no policy: always unknown_active_object.
+	Aggregates []string
 	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes,
 	// less the operatorParams: the text their DefHash is taken from, which the
 	// comparison of a rollback anchor needs (anchor.go).

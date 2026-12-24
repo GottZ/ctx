@@ -386,6 +386,12 @@ func diffFunctions(m Manifest, live LiveSnapshot) []Drift {
 			})
 		}
 	}
+	for _, key := range live.Aggregates {
+		drifts = append(drifts, Drift{
+			Class: ClassUnknownActiveObject, Severity: SeverityBreaking,
+			Object: "aggregate:" + key, Detail: "aggregate present, contract expects none",
+		})
+	}
 	return drifts
 }
 
