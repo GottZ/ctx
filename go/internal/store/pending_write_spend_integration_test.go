@@ -16,8 +16,9 @@ import (
 )
 
 // A stage is held by the transaction of its write, which may wait for a lock
-// as long as its client stays. Beside it the eviction drops the chunk that is
-// due, and the stage of another payload is made, looked up and consumed.
+// as long as its client stays. Beside it, and beside a new stage of the same
+// payload that waits for it, the eviction drops the chunk that is due, and the
+// stage of another payload is made, looked up and consumed.
 func TestAWritingConfirmKeepsNoOtherStageWaiting(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx, cancel := context.WithTimeout(testdb.HangGuard(t), time.Minute)
@@ -48,6 +49,14 @@ func TestAWritingConfirmKeepsNoOtherStageWaiting(t *testing.T) {
 		})
 	}()
 	<-writing
+	again := make(chan error, 1)
+	go func() {
+		_, err := store.StagePendingWrite(ctx, pool, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), "held", time.Hour)
+		again <- err
+	}()
+	for waits := 0; waits == 0; time.Sleep(5 * time.Millisecond) {
+		waits = countRows(t, pool, `SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0`)
+	}
 	beside, done := context.WithTimeout(ctx, 5*time.Second)
 	defer done()
 	if n, err := store.EvictPendingWrites(beside, pool, 7*24*time.Hour); err != nil || n != 1 {
@@ -58,11 +67,14 @@ func TestAWritingConfirmKeepsNoOtherStageWaiting(t *testing.T) {
 		t.Errorf("another confirm beside it: %v", err)
 	}
 	close(end)
-	if err := <-over; err != nil {
+	if err := errors.Join(<-over, <-again); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.LookupPendingWrite(ctx, pool, key.ID, "held"); !errors.Is(err, store.ErrPendingWriteNotFound) {
-		t.Errorf("a lookup of the executed stage: %v", err)
+	if err := store.PendingWriteMissed(ctx, pool, card); err != store.ErrPendingWriteNotFound { //nolint:errorlint // the bare one: executed
+		t.Errorf("the executed stage: %v", err)
+	}
+	if pw, err := store.LookupPendingWrite(ctx, pool, key.ID, "held"); err != nil || pw.ID == card.ID {
+		t.Errorf("the stage made while the first was executed: %+v, %v; want an open one of its own", pw, err)
 	}
 }
 

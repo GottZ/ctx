@@ -274,20 +274,18 @@ func confirmMissed(err error, op string) *confirmOutcome {
 // executed it since this one looked it up. The block's change and the card's
 // consume are one commit, so a look at the card after the one at the block
 // tells them apart.
-func confirmDrifted(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, pw *store.PendingWrite, out confirmOutcome) confirmOutcome {
+func confirmDrifted(ctx context.Context, pool *pgxpool.Pool, pw *store.PendingWrite, out confirmOutcome) confirmOutcome {
 	if out.Kind != confirmTOCTOUDrift && out.Kind != confirmTOCTOUGone {
 		return out
 	}
-	now, err := store.LookupPendingWrite(ctx, pool, ar.ApiKeyID, pw.PayloadHash)
+	err := store.PendingWriteMissed(ctx, pool, pw)
 	switch {
+	case err == nil:
+		return out
 	case errors.Is(err, store.ErrPendingWriteNotFound):
 		return *confirmMissed(err, out.Op)
-	case err != nil:
-		return confirmOutcome{Kind: confirmInfraErr, Op: out.Op, Err: err}
-	case now.ID != pw.ID: // staged anew since
-		return confirmOutcome{Kind: confirmMiss, Op: out.Op}
 	}
-	return out
+	return confirmOutcome{Kind: confirmInfraErr, Op: out.Op, Err: err}
 }
 
 // refuseCard ends a card whose execute was refused, also for a client that has
@@ -375,12 +373,12 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 	// Also on the un-consumed row — drift rejects, the client re-reads and
 	// re-stages.
 	if out := confirmDriftReject(ctx, pool, ar, cw); out != nil {
-		return confirmDrifted(ctx, pool, ar, pw, *out)
+		return confirmDrifted(ctx, pool, pw, *out)
 	}
 	// A staged batch (#211): the claim re-check above, for each of its items
 	// (their scopes: confirmScopeReject) — on the un-consumed row, like theirs.
 	if out := confirmBatchReject(ctx, pool, blocktypes, ar, cw); out != nil {
-		return confirmDrifted(ctx, pool, ar, pw, *out)
+		return confirmDrifted(ctx, pool, pw, *out)
 	}
 
 	card := stagedCard{PendingWrite: pw, scopes: []string{pw.Scope}}

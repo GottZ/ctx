@@ -126,10 +126,14 @@ func StagePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, scope,
 	return pw, nil
 }
 
-// stageLockSQL serializes the statements that decide which stage of a payload
-// is its open one: a stage and a refusal. It comes after the request key's gate
-// and before the stage rows. A confirm does not take it: a write it waits for
-// would hold it, and the row's lock orders it with the two.
+// stageLockSQL serializes what changes the stages of one payload of a key: a
+// stage, a refusal and the write that executes one, which holds it to its
+// commit. It comes after the request key's gate and before the stage rows, and
+// before every lock of the write; who waits for it holds the gate alone. In
+// particular a stage beside a running confirm of its payload waits here and not
+// at the row: its statement locks every chunk before it gets to the row, and
+// the eviction of one that is due would wait for it, with every other stage
+// and lookup behind the eviction.
 const stageLockSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:stage'), hashtext($1::text || $2::text))`
 
 // StagePendingWriteTx is StagePendingWrite in the caller's transaction, whose
@@ -213,8 +217,8 @@ func StagePendingWriteTx(ctx context.Context, tx pgx.Tx, apiKeyID, scope, op, or
 // client that left in between had spent its confirmation for nothing.
 //
 // The row transitions consumed_at NULL→now() exactly once. A second confirm of
-// the stage waits for the first one's transaction at the row and then finds it
-// consumed, or, if the first rolled back, consumes it itself. A replayed
+// the stage waits for the first one's transaction (stageLockSQL) and then finds
+// it consumed, or, if the first rolled back, consumes it itself. A replayed
 // confirm and an expired stage answer ErrPendingWriteNotFound without having
 // written (fail-closed; *PendingWriteLapsedError for the stage that expired).
 // The key row is read FOR KEY SHARE before the stage is locked
@@ -230,13 +234,17 @@ func StagePendingWriteTx(ctx context.Context, tx pgx.Tx, apiKeyID, scope, op, or
 // step or not begin. ErrRequestKeyGone then: nothing is consumed or written,
 // and the prune takes the stage.
 //
-// The stage row and the key's share are held as long as the write takes. Who
-// waits for the row holds nothing but its gate and that share (a second
-// confirm, a re-arm), so no lock cycle runs through it.
+// The lock of the payload's stages, the stage row and the key's share are held
+// as long as the write takes. Who waits for them holds nothing a write waits
+// for (a second confirm, a stage, a refusal, a lookup), so no lock cycle runs
+// through them.
 func SpendPendingWrite(ctx context.Context, pw *PendingWrite, scopes ...string) context.Context {
 	return pgxdb.WithOpening(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := holdRequestKey(ctx, tx, scopes...); err != nil {
 			return fmt.Errorf("pending write: consume: %w", err)
+		}
+		if _, err := tx.Exec(ctx, stageLockSQL, pw.APIKeyID, pw.PayloadHash); err != nil {
+			return fmt.Errorf("pending write: consume: lock: %w", err)
 		}
 		return consumePendingWrite(ctx, tx, pw)
 	})
@@ -269,11 +277,10 @@ const (
 // executing the stage, whose end alone says whether it was executed; a re-arm;
 // a refusal.
 //
-// The lock is a statement of its own, before the update that needs it, because
-// an update of this hypertable that waited for another one of the row changes
-// nothing once that commits (as its delete does, pendingWriteKeySQL): a confirm
-// beside a re-arm of the open stage consumed nothing and read that as a stage
-// that was gone.
+// The lock is a statement of its own, before the update that needs it. An
+// update of this hypertable that waited for another one of the row changes
+// nothing once that commits (as its delete does, pendingWriteKeySQL), and a
+// caller would read that as a stage that is gone.
 //
 // The row is named by id AND created_at, planned with the value of created_at
 // (QueryExecModeExec: no prepared statement, so no generic plan): the statement
@@ -321,6 +328,18 @@ func setLockedPendingWrite(ctx context.Context, tx pgx.Tx, pw *PendingWrite, set
 		return fmt.Errorf("pending write: set %s: %w", set, err)
 	}
 	return nil
+}
+
+// PendingWriteMissed is why the looked-up stage pw is not open any more: the
+// error LookupPendingWrite answers for such a stage, or nil while it is open.
+// It waits for a confirm that is executing the stage.
+func PendingWriteMissed(ctx context.Context, pool *pgxpool.Pool, pw *PendingWrite) error {
+	now := *pw
+	state, err := lockPendingWrite(ctx, pool, &now)
+	if err != nil || state == stageOpen {
+		return err
+	}
+	return now.missed(state)
 }
 
 // RefusePendingWrite ends a stage whose confirm was refused for a cause in its

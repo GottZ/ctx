@@ -43,7 +43,7 @@ var rawErrorLines = map[string]int{
 	"blocks_run.go":           1, // run start without a request context
 	"chat_stage.go":           2, // payload canonicalization
 	"client_abort.go":         1, // logFailure's ERROR branch
-	"confirm_core.go":         2, // staged payload unmarshal and parse
+	"confirm_core.go":         3, // staged payload unmarshal and parse; an op this version does not know
 	"context_manage.go":       1, // answer projection of a read block
 	"context_store.go":        2, // detached write-log and temporal goroutines
 	"health_notice.go":        1, // the database ping of a probe round, on the round's own context (issue #519)
