@@ -269,6 +269,7 @@ func TestMCPWriteToolEndsWithItsClientUpToItsCommit(t *testing.T) {
 	}{
 		{"store", "store", nil, storeArgs("mc1 store", "stored"), blocks, writeRolledBack},
 		{"store, at its booking", "store", nil, storeArgs("mc1 store", "stored"), log, writeCommitted},
+		{"store, at its dates", "store", nil, storeArgs("mc1 store dates", "stored on 2026-12-24"), "context_temporal", writeCommitted},
 		{"store, staged", "store", staging, storeArgs("mc1 staged", "staged"), cards, writeRolledBack},
 		{"store, staged, at its booking", "store", staging, storeArgs("mc1 staged", "staged"), log, writeCommitted},
 		{"store_batch, at the booking it commits with", "store_batch", nil, map[string]any{"items": []map[string]any{storeArgs("mc1 b1", "one"), storeArgs("mc1 b2", "two")}}, log, writeRolledBack},
