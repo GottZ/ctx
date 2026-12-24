@@ -183,6 +183,7 @@ class Answer:
     seen: Optional[Seen] = None
     again_at: float = 0.0                          # an unfinished one: not before this (monotonic) while nothing changed
     glance: Any = None
+    bound: Any = None                              # the limits it ran within
     took: float = 0.0
     most: Optional[int] = None                     # MiB
 
@@ -191,7 +192,8 @@ class Answer:
         if self.question.settle is not None:
             return False
         if self.unfinished is not None:
-            return time.monotonic() < self.again_at and self.glance == _glance(self.question)
+            return time.monotonic() < self.again_at and self.bound == limits(Path(self.question.root)) \
+                and self.glance == _glance(self.question)
         return self.seen is not None and self.seen.same()
 
 
@@ -322,6 +324,7 @@ def _fly(flights: list[Flight]) -> None:
             try:
                 answer, process = _answer(flight, process)
             except Exception as exc:  # noqa: BLE001 -- whatever happened here, the profile has not passed
+                process = None                     # it was ended, or never began
                 logger.exception("ctx_discord_policy: the check of profile %r failed", flight.question.profile)
                 answer = _not_finished(flight.question, f"it could not be run ({type(exc).__name__}: {exc})", "",
                                        now() - flight.began)
@@ -337,18 +340,28 @@ def _answer(flight: Flight, process: Any) -> tuple[Answer, Any]:
     used = process is not None
     if process is None:
         process = start(bound, Path(asked.root))
-    answer = process.ask(asked)
+    answer = _asked_of(process, asked)
     if answer.unfinished is not None:
         process.end()
         process = None
-        if used and not answer.unfinished.startswith(_AT_TIME):
-            # what the profiles before it left in the process may be why: once more in one of its own
+        if used and asked.settle is None and not answer.unfinished.startswith(_AT_TIME):
+            # what the profiles before it left in the process may be why: once more in one of its own (never a write: the
+            # first process may have written before it ended)
             process = start(bound, Path(asked.root))
-            answer = process.ask(asked)
+            answer = _asked_of(process, asked)
             if answer.unfinished is not None:
                 process.end()
                 process = None
+    answer.bound = bound
     return answer, process
+
+
+def _asked_of(process: Any, asked: Question) -> Answer:
+    try:
+        return process.ask(asked)
+    except BaseException:
+        process.end()
+        raise
 
 
 def _land(flight: Flight, answer: Answer) -> None:
@@ -426,10 +439,14 @@ class Process:
             [sys.executable, "-I", "-c", _BOOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, "HERMES_HOME": str(root)}, start_new_session=True, close_fds=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        self._reader = self._thread(self._read, "answers")
-        self._error_reader = self._thread(self._read_errors, "errors")
-        self._writer: Optional[threading.Thread] = None
-        self._send(json.dumps(header).encode() + b"\n" + code)
+        self._reader = self._error_reader = self._writer = None
+        try:
+            self._reader = self._thread(self._read, "answers")
+            self._error_reader = self._thread(self._read_errors, "errors")
+            self._send(json.dumps(header).encode() + b"\n" + code)
+        except BaseException:                      # no thread to be had: nothing would ever end the process
+            self.end()
+            raise
 
     @staticmethod
     def _thread(run: Any, what: str) -> threading.Thread:
@@ -455,7 +472,8 @@ class Process:
     def _read(self) -> None:
         try:
             for line in self.popen.stdout:
-                self.said.put(json.loads(line))
+                said = json.loads(line)
+                self.said.put(said if isinstance(said, dict) else {"broken": f"a {type(said).__name__}"})
         except (OSError, ValueError) as exc:
             self.said.put({"broken": f"{type(exc).__name__}: {exc}"})
         self.said.put(None)
@@ -522,8 +540,9 @@ class Process:
             logger.warning("ctx_discord_policy: the checker's process %d does not end", self.popen.pid)
         for thread, pipe in ((self._writer, self.popen.stdin), (self._reader, self.popen.stdout),
                              (self._error_reader, self.popen.stderr)):
-            thread.join(timeout=1)
-            if thread.is_alive():
+            if thread is not None:
+                thread.join(timeout=1)
+            if thread is not None and thread.is_alive():
                 continue                           # something the process started holds the other end: closing would wait
             try:
                 pipe.close()
@@ -543,7 +562,7 @@ def _read_answer(asked: Question, plain: Any, took: float) -> Answer:
                              dict(p["record"]), p["file"], bool(p["workspace"]))
         settled = dict(plain["settled"]) if asked.settle is not None else None
         named = plain.get("commands")
-        return Answer(asked, examine.as_check(name, plain["check"]), ready, settled,
+        return Answer(asked, examine.as_check(name, plain.get("check")), ready, settled,
                       None if named is None else frozenset(map(str, named)), seen=Seen.of(plain["seen"]) if plain.get("seen")
                       else None, took=took, most=plain.get("most"))
     except (TypeError, KeyError, ValueError, AttributeError) as exc:

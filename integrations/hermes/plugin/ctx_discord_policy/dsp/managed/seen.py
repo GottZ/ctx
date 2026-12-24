@@ -96,7 +96,7 @@ def _kind(path: str) -> str:
 
 def _large(path: str) -> bool:
     try:
-        return _stat(path).st_size > hermes_api.SMALL_FILE_LIMIT
+        return _stat(path).st_size > hermes_api.HOME_READ_BYTES
     except OSError:
         return False
 
@@ -135,7 +135,10 @@ class Seen:
 
 
 def _young(times: Any) -> bool:
-    return isinstance(times, list) and max(times) > time.time_ns() - int(TICK * 1e9)
+    """Whether one of ``times`` is now, give or take :data:`TICK`. One further in the future was set by hand, which the time
+    the system keeps beside it shows."""
+    near, now = int(TICK * 1e9), time.time_ns()
+    return isinstance(times, list) and any(now - near < t < now + near for t in times)
 
 
 class Notes:

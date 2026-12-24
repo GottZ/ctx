@@ -34,7 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "notify_operators": True,
     "member_search": "auto",
     "withdraw_on_lost_second_line": True,      # dsp.managed.withdraw.SETTING
-    "member_check_seconds": 60,                # dsp.managed.checker: measured, README "Limits of the check"
+    "member_check_seconds": 120,               # dsp.managed.checker: measured, README "Limits of the check"
     "member_check_megabytes": 512,
 }
 

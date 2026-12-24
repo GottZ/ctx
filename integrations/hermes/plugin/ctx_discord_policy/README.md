@@ -278,18 +278,18 @@ profile, the gateway also checks every 30 seconds whether a member profile lost 
 
 | Setting | Default | What it bounds |
 |---|---|---|
-| `member_check_seconds` | 60 | the time from the start of the process to its answer |
+| `member_check_seconds` | 120 | the time from the start of the process to its answer |
 | `member_check_megabytes` | 512 | the memory the process may take for data, in MiB |
 
 A check that reaches a limit is ended, with every process it started, and the profile has not passed: its members' messages are
 dropped, it cannot be chosen, and an apply writes nothing into it and lets nobody in through it. The finding says which
 limit, what the check was reading, and what to do: take out of the profile what a member profile does not need, or raise the
 setting where the host is slow. The defaults are measured (Hermes 1.0.5, Python 3.14): the profiles above took 2.2 to 6.6 s
-and up to 16 s on a host with four times more to run than processors, and fit into 128 MiB; the most the check looks at,
-4 500 skills, took 15 to 21 s and fits into 192 MiB. A profile whose check was ended is checked again
-when something in it changes, and otherwise after a pause that starts at the time the check took and doubles with each try,
-up to 32 times that. The memory limit is the system's on Linux; on macOS and Windows the process looks at its own size ten times a
-second.
+and up to 16 s on a host with four times more to run than processors, and fit into 144 MiB; the most the check looks at,
+4 500 skills, took 15 to 21 s, up to 68 s on a busy host, and fits into 192 MiB. A profile whose check was ended is checked
+again when something in it or one of the two settings changes, and otherwise after a pause that starts at the time the check
+took and doubles with each try, up to 32 times that. The memory limit is the system's on Linux, and a check that came within a
+tenth of it counts as one that reached it; on macOS and Windows the process looks at its own size ten times a second.
 
 **Choosing a member profile.** `/policy` (Activate…, Profiles) and the settings page offer only profiles that
 pass the check once the plugin has prepared them, and name the others with their first finding; the CLI and every
@@ -619,8 +619,10 @@ these turns on every Hermes, for the releases before.
   answer when it takes longer, and then skips that callback for 60 seconds, so a refusal there falls away. A member's
   message is checked before that, in `pre_gateway_dispatch`, which has no such limit. In `pre_llm_call` the plugin waits for a
   check at most half of Hermes' limit, then ends the turn; the member reads "Please try again later", and the next message
-  finds the answer. Where Hermes ran a turn past the hook all the same (a gateway that stood still for that long), the
-  model answers, but the turn gets no tool and its answer is not sent: the later hooks ask whether the turn was checked.
+  finds the answer. Where that hook did not come to its end in time all the same (a gateway that stood still for that long), the
+  model answers, but the turn gets no tool and its answer is not sent: the later hooks ask whether the turn was checked. In
+  the minute in which Hermes does not ask `pre_llm_call`, a turn counts as checked by its message, which `pre_gateway_dispatch`
+  let pass; one without such a message (a command sent while a turn ran) gets no tool and no answer.
 - **The filter of a member's answer has the same time limit** (executed on Hermes 0.23.2, 1.0.5 and main). An answer it does
   not get to in time is not sent: the member reads Hermes' "This reply was withheld", as does everyone the profile answers
   in the 60 seconds after that. Hermes does this because the plugin has a member profile hold its answers until they are
@@ -758,7 +760,7 @@ it and run `check-profile` again, until the profile passes, before you restart. 
 then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
 after every update. What passed under 4.2.10 passes; the rules of the check are the same.
 
-The check runs in a process of its own, with two new settings, `member_check_seconds` (60) and `member_check_megabytes` (512).
+The check runs in a process of its own, with two new settings, `member_check_seconds` (120) and `member_check_megabytes` (512).
 The first message after a restart of the gateway, or after a change in the member profile, waits a few seconds longer for it;
 every other one is checked faster than before. `check-profile` and an apply take a few seconds longer. Where the host is short
 of memory, count 150 MB for the moment of a check. Should `check-profile` say that the check took too long or too much memory,

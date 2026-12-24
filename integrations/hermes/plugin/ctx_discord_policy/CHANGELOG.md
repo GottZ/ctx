@@ -17,8 +17,9 @@ passes, restart the gateway, then apply. The rules a profile has to pass are the
   `member_check_megabytes`, with measured defaults (README, "Limits of the check"). The bounds of 4.2.4 to 4.2.10 stay.
 - **A turn never runs unchecked, also where the check takes longer than Hermes waits for a hook.** Hermes runs a turn whose
   `pre_llm_call` exceeds `plugins.hook_callback_timeout` (30 seconds), and skips that hook for a minute after. The check ran
-  in it. The plugin waits half of that time at most now, then ends the turn. A turn Hermes runs past the hook all the same gets
-  no tool, and its answer is not sent.
+  in it. The plugin waits half of that time at most now, then ends the turn. A turn whose hook did not come to its end in time
+  all the same gets no tool, and its answer is not sent; one Hermes did not ask the hook about counts by its message, which was
+  checked before.
 - **A check that ran out of memory does not pass.** Hermes' readers take an error of one file for "nothing there": a skill
   they could not read for want of memory would have been missing from what the profile must turn off.
 - A change of what the check reads outside the profile (the administrator's managed folder, a skill's text, a skill deeper than
@@ -38,7 +39,7 @@ passes, restart the gateway, then apply. The rules a profile has to pass are the
 
 ### Added
 
-- Settings `member_check_seconds` (60) and `member_check_megabytes` (512), on the settings page too.
+- Settings `member_check_seconds` (120) and `member_check_megabytes` (512), on the settings page too.
 
 ## 4.2.10
 

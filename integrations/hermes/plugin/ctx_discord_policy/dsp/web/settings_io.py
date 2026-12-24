@@ -55,7 +55,7 @@ KEYS: dict[str, dict[str, Any]] = {
     "member_check_megabytes": {
         "label": "Most memory for the check of a member profile (MiB)", "kind": "int", "min": 1,
         "help": "What that process may take for data. A check that needs more is ended, and the profile does not pass. An "
-                "ordinary profile fits into 128."},
+                "ordinary profile fits into 144."},
     "frame_prompt": {"label": "Operator frame", "kind": "frame", "max_length": HARD_PROMPT_LIMIT,
                      "help": "Placed before every server's guidance. Empty: the built-in neutral frame."},
     "member_search": {"label": "Member search", "kind": "choice",

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import text_cost
+from fakes import checker_here
 from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
 
 from contract.test_without_plugin import GUILD, MEMBER, OP, _enable, build_world, event_for, message
@@ -33,6 +34,8 @@ def loaded_world(hermes, tmp_path, monkeypatch):
     _enable(member_home)
     w.root_manager = load_in(w.root)
     w.member_manager = load_in(member_home)
+    for manager in (w.root_manager, w.member_manager):
+        checker_here.install_in(manager, monkeypatch)
     w.member_home = member_home
     w.src_skills = hermes.src / "skills"
     return w

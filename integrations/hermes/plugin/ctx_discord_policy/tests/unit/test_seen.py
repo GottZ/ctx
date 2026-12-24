@@ -126,7 +126,10 @@ def test_a_json_file_that_grew_past_what_hermes_may_read_shows_and_one_that_only
     _write(path, "{\"a\": 1}")
     assert found.same()
     with open(path, "wb") as f:
-        f.truncate(hermes_api.SMALL_FILE_LIMIT + 1)
+        f.truncate(hermes_api.HOME_READ_BYTES)
+    assert found.same()                                          # as much as the look allows
+    with open(path, "wb") as f:
+        f.truncate(hermes_api.HOME_READ_BYTES + 1)
     assert not found.same()
 
 
@@ -185,6 +188,21 @@ def test_a_file_written_right_before_makes_no_lasting_answer_and_a_folder_is_lis
     found = look(lambda: os.listdir(tmp_path / "home"))
     assert found.folders[str(tmp_path / "home")][0] is None and found.same()       # by its names, not by its times
     _write(tmp_path / "home" / "more")
+    assert not found.same()
+
+
+def test_a_file_dated_into_the_future_is_an_ordinary_one(tmp_path, monkeypatch):
+    """A time set by hand would else keep every answer from being used again."""
+    path = tmp_path / "file"
+    _write(path)
+    ahead = time.time() + 86_400
+    os.utime(path, (ahead, ahead))
+    monkeypatch.setattr(seen, "TICK", 0.2)
+    time.sleep(0.3)
+    found = look(lambda: path.read_text(encoding="utf-8"))
+    assert found.same()
+    _write(path, "y")
+    os.utime(path, (ahead, ahead))
     assert not found.same()
 
 

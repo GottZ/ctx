@@ -478,7 +478,7 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
                 continue
             home = hermes_api.profile_home(profile, root)
             changes, entry = list(ready.changes), copy.deepcopy(ready.record)
-            settle[profile] = {"file": ready.file, "record": ready.record}
+            settle[profile] = {"file": ready.file, "record": ready.record, "check": bool(ready.changes) or ready.workspace}
             if ready.workspace:
                 # The working directory comes before the file that names it and before anything is decided: a run
                 # that writes creates it now, claimed in the ledger first. One that cannot be created leaves the
@@ -526,7 +526,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
 
         # 1b. the member profiles are written now, before anything is decided (#730): a write there only narrows. The
         # checker prepares each again, writes it only as the ledger claims it (the file and the record the first look
-        # gave), reads it back, and checks the profile as it now is on disk; that check decides admission and routes. A
+        # gave), reads it back, and checks the profile as it now is on disk; that check decides admission and routes (of a
+        # profile nothing changes in, the first one: it is of the same file). A
         # member profile whose Discord row names a toolset of a feature that left Hermes' core (``spotify``) fails the
         # check while that row is on disk (Hermes would install the feature's plugin there at its next start), and the
         # plugin's own list replaces the row: the check of the written home lets the run admit (also a server let in
@@ -571,7 +572,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
                     failed.append(profile)
                     report.changes = [c for c in report.changes if c.profile != profile or c.key == "workspace"]
                 continue
-            checks[profile] = ProfileCheck(profile, (why,)) if why else answer.check
+            if why or settle[profile]["check"]:           # else nothing changed since the check of step 1
+                checks[profile] = ProfileCheck(profile, (why,)) if why else answer.check
             if done.get("replaced"):
                 report.written.append(profile)
             if done.get("note"):

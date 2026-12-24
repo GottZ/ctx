@@ -102,6 +102,74 @@ def test_a_reading_that_runs_out_of_memory_fails_whoever_caught_the_error(ask, h
     assert rss() - before < 64
 
 
+_FILL = """import mmap, os
+state = [0]
+def fill(kind):
+    keep = None
+    try:
+        while True:
+            state[0] += 1
+            if kind == 'nested lists':
+                keep = [keep]
+            elif kind == 'numbers and texts':
+                keep = (keep, 10 ** 30 + state[0], str(state[0]) * 3)
+            else:
+                keep = (keep, bytes(state[0] % 500), 'x' * (state[0] % 480), {{state[0]: None}}, [None] * (state[0] % 60))
+    except MemoryError:
+        pass
+fill({kind!r})
+open({note!r}, 'w').write('went on')"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the limit of the system is Linux's")
+@pytest.mark.parametrize("megabytes", [96, 100, 129, 160])
+@pytest.mark.parametrize("kind", ["nested lists", "numbers and texts", "of every size"])
+def test_no_answer_goes_out_after_small_things_filled_the_memory(ask, kind, megabytes):
+    """The independent reader: with the memory full to the last byte the end of the process had none either, the reader caught
+    that, and the check went on."""
+    answer = ask(_FILL.format(kind=kind, note=str(ask.note)), megabytes=megabytes)
+    assert answer.unfinished and f"more than {megabytes} MiB" in answer.unfinished, answer.unfinished
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12) or not sys.platform.startswith("linux"), reason="nothing watches there")
+def test_a_call_of_the_system_refused_for_want_of_memory_ends_the_check(ask):
+    answer = ask("import errno\ntry:\n    raise OSError(errno.ENOMEM, 'no')\nexcept OSError:\n    pass")
+    assert "it needed more than" in (answer.unfinished or "")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux's")
+def test_the_kernel_takes_this_process_first_when_the_host_runs_short_of_memory(ask):
+    ask(f"open({str(ask.note)!r}, 'w').write(open('/proc/self/oom_score_adj').read())")
+    assert int(ask.note.read_text(encoding="utf-8")) == 1000
+
+
+@pytest.mark.parametrize("fails", ["the first thread", "the last thread", "an answer that is no object"])
+def test_no_process_is_left_where_talking_to_it_fails(ask, monkeypatch, fails):
+    """The independent reader: each question to a gateway without a thread to spare left one behind."""
+    pids = []
+    popen = subprocess.Popen
+
+    def started(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        pids.append(process.pid)
+        return process
+    monkeypatch.setattr(checker.subprocess, "Popen", started)
+    if fails == "an answer that is no object":
+        monkeypatch.setattr(checker, "_BOOT", "import time\nprint('[1]', flush=True)\ntime.sleep(300)")
+    else:
+        real, left = checker.Process._thread, [0 if fails == "the first thread" else 2]
+
+        def thread(run, what):
+            if not left[0]:
+                raise RuntimeError("can't start new thread")
+            left[0] -= 1
+            return real(run, what)
+        monkeypatch.setattr(checker.Process, "_thread", staticmethod(thread))
+    answer = ask("pass")
+    assert not answer.check.ok and answer.unfinished and len(pids) == 1
+    assert gone(pids[0], 3)
+
+
 def rss() -> int:
     for line in Path("/proc/self/status").read_text(encoding="ascii", errors="replace").splitlines():
         if line.startswith("VmRSS:"):

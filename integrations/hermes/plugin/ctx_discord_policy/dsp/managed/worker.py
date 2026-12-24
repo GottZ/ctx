@@ -9,6 +9,7 @@ runs, the kernel ends the process at its alarm.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -96,12 +97,12 @@ def _most_used() -> Optional[int]:
 class _OutOfMemory:
     """Ends the process when a reading runs out of memory, whoever would catch that: Hermes' readers and the plugin's take an
     error of one file for "nothing there", and a check that missed a skill for want of memory would pass a profile that has
-    it."""
+    it. The end itself needs memory: where even that is refused, the mark stands, and no answer goes out (:meth:`look`)."""
 
     def __init__(self, megabytes: int, say: Any) -> None:
         self.megabytes = megabytes
         self.say = say
-        self.watching = False
+        self.hit = False
         monitoring = getattr(sys, "monitoring", None)           # Python 3.12 and newer
         if monitoring is not None:
             for tool in (4, 3, 5):
@@ -111,11 +112,11 @@ class _OutOfMemory:
                     continue
                 monitoring.register_callback(tool, monitoring.events.RAISE, self._raise)
                 monitoring.set_events(tool, monitoring.events.RAISE)
-                self.watching = True
                 break
 
     def _raise(self, code: Any, offset: int, exception: BaseException) -> None:
-        if isinstance(exception, MemoryError):
+        if isinstance(exception, MemoryError) or isinstance(exception, OSError) and exception.errno == errno.ENOMEM:
+            self.hit = True
             self.end()
 
     def end(self) -> None:
@@ -124,11 +125,11 @@ class _OutOfMemory:
         os._exit(0)
 
     def look(self) -> None:
-        """Python 3.11 has no such watch: a check that came near its limit counts as one that ran into it. What that leaves is
-        one allocation of more than a quarter of the limit, refused and passed over; the look at a home lets Hermes read
-        nothing that asks for one (``hermes_api.home_unreadable``)."""
-        most = None if self.watching else _most_used()
-        if most is not None and most >= self.megabytes * 3 // 4:
+        """Before an answer goes out: not after a refused allocation, nor from a process that came near its limit, where one
+        may have been refused unseen (Python 3.11 has no watch at all, and on a newer one the watch can lack the memory to
+        run). What is left on 3.11 is one allocation of more than a tenth of the limit, refused and passed over; the look at a
+        home lets Hermes read nothing that asks for one (``hermes_api.home_unreadable``)."""
+        if self.hit or (_most_used() or 0) >= self.megabytes * 9 // 10:
             self.end()
 
 

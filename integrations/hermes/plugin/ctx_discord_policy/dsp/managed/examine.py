@@ -50,6 +50,8 @@ def _examine(order: dict[str, Any], stage: Callable[[str], None]) -> dict[str, A
     if order.get("settle") is not None:
         stage("writing its config.yaml")
         answer["settled"] = _settle(name, root, order.get("record") or {}, order["settle"])
+        if not order["settle"]["check"]:
+            return answer                # nothing changes: the caller has the check of the file as it is
     elif order.get("prepare"):
         stage("preparing its config.yaml")
         ready = prepared(name, root, order.get("record") or {}, unlocked=unlocked, stage=stage)
@@ -134,7 +136,8 @@ def prepared(name: str, root: Optional[Path], record: dict[str, Any], *, unlocke
 
 
 def _settle(name: str, root: Path, record: dict[str, Any], wanted: dict[str, Any]) -> dict[str, Any]:
-    """The preparation the caller claimed (``wanted``: the ``file`` it was made from and the ``record`` after it) written
+    """The preparation the caller claimed (``wanted``: the ``file`` it was made from and the ``record`` after it; ``check``:
+    whether the profile is to be checked again after it) written
     into the profile: ``why`` it was not, ``tried`` where Hermes' writer was asked, ``replaced`` where it returned, a ``note``
     about Hermes' good copy of the file."""
     out: dict[str, Any] = {"why": None, "tried": False, "replaced": False, "note": None}

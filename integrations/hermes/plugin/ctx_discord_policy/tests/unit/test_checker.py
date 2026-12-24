@@ -4,8 +4,11 @@ test's process here (``fakes.checker_here``); the process, its limits and its en
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import os
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,10 +16,14 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from unit.test_hooks import GUILD, MEMBER, configure, event, instance, turn, world  # noqa: F401  (fixture)
 
-from dsp import hermes_api, manage
+from dsp import cli, config, hermes_api, manage
 from dsp.managed import checker, seen
 from dsp.policy import hooks
 from fakes.checker_here import Here
+from fakes.managed_world import member_profile_config
+
+
+BOT = "300000000000000001"
 
 
 @pytest.fixture
@@ -100,8 +107,6 @@ def test_an_answer_is_not_used_for_other_entries_of_the_operators(settled):
 
 def test_a_profile_whose_working_directory_is_gone_can_be_chosen_and_is_not_ready(settled):
     """What an apply creates counts as there for the choice, not for the profile as it is."""
-    import shutil
-
     from dsp.managed import workspace
 
     shutil.rmtree(home(settled) / workspace.DIRNAME)
@@ -151,6 +156,78 @@ def test_whether_the_profile_is_a_member_profile_is_asked_with_every_message(set
     assert hooks.member_profile_ok("members", settled.root)
     monkeypatch.setattr(manage, "serves_members", lambda name, root: False)
     assert not hooks.member_profile_ok("members", settled.root)
+
+
+# ── one verdict for every way that asks (T5) ─────────────────────────────────────────────────────────
+
+def ways(world):  # noqa: F811
+    """Whether the profile passes: by each way that asks about it as the plugin would prepare it, by the apply that prepares
+    it, then by each way that asks about it as it is."""
+    def ran(run):
+        try:
+            return run().checks["members"].ok
+        except manage.Refused:
+            return False
+
+    def check_profile():
+        parser = argparse.ArgumentParser()
+        cli.setup(parser)
+        return cli.handler(parser.parse_args(["check-profile", "members"])) == 0
+
+    return {"the choice": manage.check_member_profile("members", world.root, prepared=True).ok,
+            "the list of choices": "members" in manage.eligible_profiles(world.root).eligible,
+            "/policy's preview": ran(lambda: manage.preview(BOT, root=world.root)),
+            "the dry run": ran(lambda: manage.reconcile(BOT, root=world.root, dry_run=True)),
+            "the apply": ran(lambda: manage.reconcile(BOT, root=world.root)),
+            "check-profile": check_profile(),
+            "a member's message": hooks.member_profile_ok("members", world.root)}
+
+
+def _folders(folder, count):
+    for i in range(count):
+        (folder / f"f{i}").mkdir(parents=True)
+
+
+def _deep(folder, depth):
+    for _ in range(depth):
+        folder = folder / "d"
+    folder.mkdir(parents=True)
+
+
+def _phrases(folder, text):
+    (folder / "status_phrases.yaml").write_text(text, encoding="utf-8")
+
+
+BOUNDS = {
+    "entries": lambda h, over: _folders(h / "skills" / "wide", hermes_api.HOME_ENTRIES // 2 if not over else
+                                        hermes_api.HOME_ENTRIES + 1),
+    "folders below skills/": lambda h, over: _deep(h / "skills", hermes_api.HOME_DEPTH + over),
+    "nesting": lambda h, over: _phrases(h, "a: " + "[" * (hermes_api.HOME_YAML_DEPTH - 2 + 3 * over)
+                                        + "]" * (hermes_api.HOME_YAML_DEPTH - 2 + 3 * over) + "\n"),
+    "values": lambda h, over: _phrases(h, "status: [" + "a, " * (hermes_api.HOME_VALUES // (1 if over else 2)) + "a]\n"),
+    "a number": lambda h, over: _phrases(h, "status: [" + "1" * (hermes_api.HOME_NUMBER + over) + "]\n"),
+    "keys that are numbers": lambda h, over: _phrases(h, "status: {" + ", ".join(
+        f"{i}: a" for i in range(hermes_api.HOME_NUMBER_KEYS + over)) + "}\n"),
+    "tagged values": lambda h, over: _phrases(h, "status:\n" + "- !!str a\n" * (hermes_api.HOME_TAGGED + over)),
+    "references": lambda h, over: _phrases(h, "status:\n" + "- '${A}'\n" * (hermes_api.HOME_REFS + over)),
+    "names of a .env": lambda h, over: (h / ".env").write_text("".join(
+        f"OPENAI_API_KEY_{i}=\n" for i in range(hermes_api.HOME_ENV_NAMES + over)), encoding="utf-8"),
+    "the size of a file": lambda h, over: (h / "SOUL.md").write_bytes(b"x" * (hermes_api.SMALL_FILE_LIMIT + over)),
+}
+
+
+@pytest.mark.parametrize("bound", sorted(BOUNDS))
+def test_at_each_bound_of_the_look_every_way_gives_the_same_verdict(settled, bound):
+    """At the bound the profile passes everywhere, beyond it nowhere. The contract suite repeats two of them with Hermes'
+    own writer and skill finder."""
+    names = tuple(f"env:OPENAI_API_KEY_{i}" for i in range(hermes_api.HOME_ENV_NAMES + 1)) if ".env" in bound else ()
+    for over, verdict in ((0, True), (1, False)):
+        shutil.rmtree(home(settled) / "skills", ignore_errors=True)
+        BOUNDS[bound](home(settled), over)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(config, "member_profile_keys", lambda root: names)
+            found = ways(settled)
+        assert set(found.values()) == {verdict}, (bound, over, found)
 
 
 # ── one at a time ────────────────────────────────────────────────────────────────────────────────────
@@ -317,6 +394,18 @@ def test_a_check_at_its_limit_is_tried_again_after_a_pause_that_grows_or_when_th
     assert asked_again()                                                 # and the pauses start anew
 
 
+def test_a_raised_limit_is_tried_at_once(settled, monkeypatch):
+    """The finding says to raise it."""
+    monkeypatch.setattr(checker, "start", Stuck)
+    for _ in range(4):
+        checker._TRIES[(str(settled.root), "members")] = 5
+        assert not manage.check_member_profile("members", settled.root).ok
+    assert len(Here.asked) == 1
+    monkeypatch.setattr(checker, "limits", lambda root: checker.Limits(999, 512))
+    assert not manage.check_member_profile("members", settled.root).ok
+    assert len(Here.asked) == 2
+
+
 @pytest.mark.parametrize("why, tries", [("its process was ended by signal 9 while it was checking it", 2),
                                         (Stuck.why, 1)])
 def test_what_another_profile_left_in_the_process_is_not_held_against_the_next(settled, monkeypatch, why, tries):
@@ -359,9 +448,6 @@ def test_an_apply_whose_check_does_not_end_writes_nothing_into_the_profile_and_l
     assert settled.text("members") == broken != before
 
 
-BOT = "300000000000000001"
-
-
 def record(world):  # noqa: F811
     from dsp.managed import ledger
 
@@ -391,6 +477,44 @@ def test_a_profile_changed_between_an_applys_look_and_its_write_is_left_as_it_is
     assert any("changed while the plugin prepared the profile" in p for p in report.problems), report.problems
     assert not report.checks["members"].ok and report.admitted == []
     assert record(settled) == claimed                              # nothing was written, nothing is claimed
+
+
+def test_a_write_is_never_tried_twice(settled, monkeypatch):
+    """The independent reader: of two profiles in one process the second was written, its process ended, and the second try
+    found another file than it was told of and said that nothing was written there."""
+    settled.make_profile("aaa", member_profile_config())
+    manage.set_profiles(BOT, GUILD, by="100000000000000001", members="aaa", root=settled.root)
+    for name in ("aaa", "members"):
+        settled.write(name, {k: v for k, v in settled.read(name).items() if k != "platform_toolsets"})
+    asked = []
+
+    class Ended(Here):
+        def ask(self, question):
+            answer = super().ask(question)
+            if question.settle is None or question.profile == "aaa":
+                return answer
+            asked.append(question.profile)
+            return checker._not_finished(question, "its process was ended by signal 9", "", 1.0)
+    monkeypatch.setattr(checker, "start", Ended)
+    report = manage.reconcile(BOT, root=settled.root)
+    assert asked == ["members"]
+    claimed = record(settled)
+    assert "platform_toolsets" in settled.read("members") and (claimed.get("lists") or claimed.get("scalars"))
+    assert any("was written, but whether it is as planned is not known" in p for p in report.problems), report.problems
+
+
+def test_the_check_after_a_write_looks_at_the_home_anew(settled, monkeypatch):
+    manage.reconcile(BOT, root=settled.root)                       # the routes stand
+    settled.write("members", {k: v for k, v in settled.read("members").items() if k != "platform_toolsets"})
+    write = hermes_api.write_config_raw
+
+    def and_a_fifo(where, document):
+        write(where, document)
+        if where == home(settled):
+            os.mkfifo(where / "auth.json")
+    monkeypatch.setattr(hermes_api, "write_config_raw", and_a_fifo)
+    report = manage.reconcile(BOT, root=settled.root)
+    assert "a FIFO" in report.checks["members"].problems[0], report.checks["members"].problems
 
 
 @pytest.mark.parametrize("ended", ["before the write", "after it"])
@@ -466,6 +590,34 @@ def test_a_side_answer_of_a_message_that_passed_is_sent_and_one_nobody_passed_is
     answer = hooks.make_transform_llm_output(member)
     assert answer(response_text="aside", turn_id="fork-1") is None
     monkeypatch.setattr(hermes_api, "session_env", lambda name: "778" if name == "HERMES_SESSION_MESSAGE_ID" else real(name))
+    assert answer(response_text="aside", turn_id="fork-2") == hooks.TURN_REFUSED
+
+
+def test_a_turn_refused_after_its_message_had_passed_stays_refused(settled, monkeypatch):
+    """The profile changed between the two hooks: that the message passed says nothing for the turn."""
+    member = instance(settled, "members")
+    message = event(MEMBER, "members", guild=GUILD)
+    turn(settled, MEMBER)
+    message.message_id = settled.env_session["HERMES_SESSION_MESSAGE_ID"]
+    assert asyncio.run(hooks.make_pre_gateway_dispatch(member)(event=message)) is None
+    settled.write("members", {"model": {"default": "wide"}})
+    assert hooks.make_pre_llm_call(member)(user_message="hi", turn_id="t1")["action"] == "block"
+    assert hooks.make_transform_llm_output(member)(response_text="the answer", turn_id="t1") == hooks.TURN_REFUSED
+    assert hooks.make_pre_tool_call(member)(tool_name="policy_channel_history", args={}, turn_id="t1")["action"] == "block"
+
+
+def test_a_message_without_an_id_is_known_by_its_chat_and_sender(settled, monkeypatch):
+    """One of Discord's own slash commands (``/btw``, where the operator lets members use it)."""
+    member = instance(settled, "members")
+    message = event(MEMBER, "members", guild=GUILD)
+    message.message_id = None
+    turn(settled, MEMBER, message="")
+    answer = hooks.make_transform_llm_output(member)
+    assert answer(response_text="aside", turn_id="fork-1") == hooks.TURN_REFUSED
+    message.source.chat_id = settled.env_session["HERMES_SESSION_CHAT_ID"]
+    assert asyncio.run(hooks.make_pre_gateway_dispatch(member)(event=message)) is None
+    assert answer(response_text="aside", turn_id="fork-1") is None
+    turn(settled, "100000000000000077", message="")
     assert answer(response_text="aside", turn_id="fork-2") == hooks.TURN_REFUSED
 
 

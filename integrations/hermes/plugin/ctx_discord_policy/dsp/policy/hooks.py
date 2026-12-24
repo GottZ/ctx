@@ -368,7 +368,8 @@ CHECKED_KEEP = 4096       # turns and messages remembered per process; one that 
 class _Checked:
     """Which of a member profile's turns were checked. Hermes lets a turn run whose ``pre_llm_call`` took too long, and asks
     that hook no more for a minute after (``plugins_dispatch._HOOK_TIMEOUT_SUPPRESSION_SECONDS``). The hooks that come later
-    in the turn ask here: such a turn gets no tool, and its answer is not sent."""
+    in the turn ask here: a turn whose hook did not come to its end in time gets no tool, and its answer is not sent. One
+    Hermes did not ask the hook about at all counts by its message, which ``pre_gateway_dispatch`` let pass."""
 
     def __init__(self) -> None:
         self._known: collections.OrderedDict[tuple[str, str], bool] = collections.OrderedDict()
@@ -394,10 +395,15 @@ class _Checked:
 _CHECKED = _Checked()
 
 
+def _message_key(message_id: Any, chat_id: Any, user_id: Any) -> str:
+    """What a message is known by in both hooks; one of Discord's own slash commands has no id: its chat and sender."""
+    return str(message_id or "") or f"{chat_id or ''}/{user_id or ''}"
+
+
 def unchecked(instance: Instance, turn: Any, turn_id: Any) -> bool:
     """Whether this is a member's turn nobody checked (:class:`_Checked`): one with a sender who is no operator."""
     return bool(turn.actor_id) and not _is_operator(instance.root, turn.actor_id) \
-        and not _CHECKED.passed(turn_id, turn.message_id)
+        and not _CHECKED.passed(turn_id, _message_key(turn.message_id, turn.chat_id, turn.actor_id))
 
 
 _REPLIES: set = set()
@@ -476,7 +482,8 @@ def dispatch_decision(instance: Instance, event: Any, source: Any, since: Option
     if found and found.check.ok:
         why = host_content(event, found.commands)
         if why is None:
-            _CHECKED.note("message", getattr(event, "message_id", None), True)
+            _CHECKED.note("message", _message_key(getattr(event, "message_id", None), getattr(source, "chat_id", None),
+                                                  getattr(source, "user_id", None)), True)
             return None, False
         logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
         return {"action": "skip", "reason": f"ctx_discord_policy: a non-operator's Discord message with {why}"}, True
