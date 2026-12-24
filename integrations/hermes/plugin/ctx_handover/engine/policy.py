@@ -873,11 +873,17 @@ class _Listing(NamedTuple):
     names: bool = False
 
 
+def _entry_stat(entry: os.DirEntry, *, follow: bool) -> os.stat_result:
+    """``entry.stat`` with the file's identity, which Windows leaves out of a listing (0): then the file is asked."""
+    st = entry.stat(follow_symlinks=follow)
+    return st if st.st_ino else os.stat(entry.path, follow_symlinks=follow)
+
+
 class _IdentityWalk:
-    """Collects ``(st_dev, st_ino) → reason`` of the regular files with more than one link at the credential places a
-    policy knows (``_credential_identities``); bounded by ``LINKED_SCAN_MAX`` entries. Only files with
-    ``st_nlink > 1`` can be the other name of a hard link, so only those are kept. ``unread`` holds the reasons of the
-    places the bound kept it from reading in full (R3-M2): empty means the walk saw everything."""
+    """Collects ``(st_dev, st_ino) → reason`` of the regular files at the credential places a policy knows
+    (``_credential_identities``); bounded by ``LINKED_SCAN_MAX`` entries. Files with a single name are kept too: one can
+    get its second name after the walk. ``unread`` holds the reasons of the places the bound kept it from reading in
+    full (R3-M2): empty means the walk saw everything."""
 
     __slots__ = ("budget", "found", "unread")
 
@@ -887,7 +893,7 @@ class _IdentityWalk:
         self.unread: set[str] = set()
 
     def note(self, st: os.stat_result, reason: str) -> None:
-        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+        if stat.S_ISREG(st.st_mode):
             key = (st.st_dev, st.st_ino)
             if self.found.get(key) != "hermes":
                 self.found[key] = reason
@@ -949,7 +955,7 @@ class _IdentityWalk:
                             elif not job.names:  # deeper than _LINKED_DEPTH below a store: not read either
                                 self.unread.add(job.reason)
                         elif not job.names or _name_denied(entry.name):
-                            self.note(entry.stat(follow_symlinks=True), job.reason)
+                            self.note(_entry_stat(entry, follow=True), job.reason)
                     except OSError:
                         continue
         except (OSError, ValueError):
@@ -968,7 +974,7 @@ class _Identities(NamedTuple):
 
 
 def _credential_identities(cfg: PolicyConfig, resolve: Callable[[str], str]) -> _Identities:
-    """The identities of the credential files this policy knows that have more than one link (L9, SEC 5.3): the
+    """The identities of the credential files this policy knows (L9, SEC 5.3): the
     ``HERMES_CREDENTIAL_PATHS`` of the active Hermes home, the Hermes root and every profile below it (``hermes``);
     in ``$HOME`` the files with a denied name at the top level and one folder below ``~/.config`` and the
     ``SOURCE_DENY_DIRS`` stores (``secret``). Order (R3-M2): the fixed places first (Hermes' credential paths, the
@@ -1113,15 +1119,18 @@ class SourceCheckCache:
             self._locations = tuple(_root_key(self._resolve(r), cfg.case_insensitive) for r in roots)
         return self._locations
 
-    def _linked_reason(self, st: os.stat_result) -> str | None:
+    def _linked_reason(self, st: os.stat_result, *, proven_only: bool = False) -> str | None:
         """``"secret"``/``"hermes"`` when the regular file ``st`` is another name of a known credential file (hard link,
         L9) — or may be one: the bounded walk did not see everything (``_Identities.unknown``, R3-M2) — else None;
-        ``"hermes"`` wins (a known home credential may also be linked from a Hermes place left unread). The identities
+        ``"hermes"`` wins (a known home credential may also be linked from a Hermes place left unread). ``proven_only``:
+        known ones only. The identities
         are collected on the first linked file of the scan (``_credential_identities``); a file with one name never
         gets here."""
         if self._linked is None:
             self._linked = _credential_identities(self._cfg, self._resolve)
         known = self._linked.found.get((st.st_dev, st.st_ino))
+        if proven_only:
+            return known
         if "hermes" in (known, self._linked.unknown):
             return "hermes"
         return known or self._linked.unknown
@@ -1336,6 +1345,7 @@ def check_source_file(
     item_root: Path | None = None,
     cache: SourceCheckCache | None = None,
     follow_link: bool | None = None,
+    proven_only: bool = False,
 ) -> Verdict:
     """May this source file or directory be transferred? (DESIGN §10.1–§10.3)
 
@@ -1354,6 +1364,9 @@ def check_source_file(
     (a link is followed exactly when ``explicit``), ``True`` follows a link without lifting the size limit,
     ``False`` refuses a link (``symlink``) even for an ``explicit`` path. Every other check is unchanged; a
     followed link still has its link path and its realpath checked against the denylist and the location rule.
+
+    ``proven_only`` allows a linked file that is no known credential, also when the bounded walk could not look at every
+    credential place: for a file whose absence does more harm than a doubt (one git tracks).
 
     Callers: a file inside a workspace item passes that item's root as ``item_root``; the primary workspace root
     itself is checked with ``item_root=<itself>`` (it may lie outside ``$HOME``, DESIGN §8.2); extras pass no
@@ -1394,7 +1407,15 @@ def check_source_file(
     else:
         st = lst
     return _judge_file(
-        st, lexical, real, cfg, memo, explicit=explicit, item_root=item_root, head=lambda: _head(p, follow=follow)
+        st,
+        lexical,
+        real,
+        cfg,
+        memo,
+        explicit=explicit,
+        item_root=item_root,
+        head=lambda: _head(p, follow=follow),
+        proven_only=proven_only,
     )
 
 
@@ -1418,6 +1439,7 @@ def _judge_file(
     explicit: bool,
     item_root: Path | None,
     head: Callable[[], bytes | None],
+    proven_only: bool = False,
 ) -> Verdict:
     """The rest of ``check_source_file``, on what ``st`` says the path is; ``head`` reads its beginning."""
     ci = cfg.case_insensitive
@@ -1436,7 +1458,7 @@ def _judge_file(
         return Verdict(False, "outside_home")
     if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
         # L9: a hard link is a second name of a credential file — judged like a symlink to it (never a read first)
-        verdict = _judge_linked(st, memo, lifted=lifted)
+        verdict = _judge_linked(st, memo, lifted=lifted, proven_only=proven_only)
         if verdict is not None:
             return verdict
     if stat.S_ISDIR(st.st_mode):
@@ -1451,10 +1473,12 @@ def _judge_file(
     return _OK
 
 
-def _judge_linked(st: os.stat_result, memo: SourceCheckCache, *, lifted: bool) -> Verdict | None:
+def _judge_linked(
+    st: os.stat_result, memo: SourceCheckCache, *, lifted: bool, proven_only: bool = False
+) -> Verdict | None:
     """The refusal of a file with more than one link that is, or may be, a known credential (L9), else None.
     ``--include-secret`` lifts ``secret``, never ``hermes`` (R19)."""
-    linked = memo._linked_reason(st)
+    linked = memo._linked_reason(st, proven_only=proven_only)
     if linked == "hermes" or (linked is not None and not lifted):
         return Verdict(False, linked)
     return None
@@ -1494,6 +1518,12 @@ def _judge_session_file(
         or _protected((lexical, real), cfg, memo, kind)
     ):
         return Verdict(False, "hermes")
+    if (  # a link leads the folder out of the Hermes home: there the names of files and folders count
+        real.text != lexical.text
+        and not _protected((real,), cfg, memo, None)
+        and (is_denied_name(real.text, case_insensitive=cfg.case_insensitive) or _system_denied_parts(real.parts))
+    ):
+        return Verdict(False, "secret")
     if st.st_nlink > 1 and not _all_names_ordinary(st, Path(real.text), kind):
         verdict = _judge_linked(st, memo, lifted=_lifted(cfg, lexical.text, real.text))
         if verdict is not None:
@@ -1513,19 +1543,22 @@ def _all_names_ordinary(st: os.stat_result, real: Path, kind: str) -> bool:
         try:
             with os.scandir(folder) as it:
                 for entry in it:
-                    names += os.path.samestat(entry.stat(follow_symlinks=False), st)
+                    if entry.inode() == st.st_ino:
+                        names += os.path.samestat(_entry_stat(entry, follow=False), st)
         except OSError:
             continue
     return names >= st.st_nlink
 
 
-_THROUGH = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_BY_NAME = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
+_THROUGH = (_BY_NAME or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 def _open_place(real: str) -> int:
     """Open the file at the resolved path ``real`` for reading and follow no link, neither at its name nor on the way (a
-    folder that became a link since the path was resolved ends in ``OSError``). Where the platform cannot open below a
-    folder (Windows), only the name itself is protected, as far as ``O_NOFOLLOW`` exists."""
+    folder that became a link since the path was resolved ends in ``OSError``). Only the name itself is protected where
+    the platform cannot open below a folder (Windows, as far as ``O_NOFOLLOW`` exists), or where a folder on the way may
+    be passed but not read and the platform has no flag for that."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     if os.open not in os.supports_dir_fd:
         return os.open(real, flags)
@@ -1533,7 +1566,12 @@ def _open_place(real: str) -> int:
     at = os.open(root, _THROUGH)
     try:
         for folder in folders:
-            below = os.open(folder, _THROUGH, dir_fd=at)
+            try:
+                below = os.open(folder, _THROUGH, dir_fd=at)
+            except PermissionError:
+                if _BY_NAME is not None:
+                    raise
+                return os.open(real, flags)
             os.close(at)
             at = below
         return os.open(name, flags, dir_fd=at)

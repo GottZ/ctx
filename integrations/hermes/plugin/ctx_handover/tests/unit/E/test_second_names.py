@@ -172,6 +172,18 @@ def test_two_names_of_an_ordinary_session_file_do_not_hold_it_back(
     assert pack(ItemKind.HERMES_FILE, outside, use=released, session_kind="exec_output").doc["object"]
 
 
+def test_a_session_folder_elsewhere_holds_no_secret_by_name(user_home, hermes_home, cfg):
+    """Outside the Hermes home the names of files and folders count, as for every other file there."""
+    config = user_home / ".config"
+    (config / "gh").mkdir(parents=True)
+    (hermes_home / "cache").mkdir(exist_ok=True)
+    (hermes_home / "cache" / "exec").symlink_to(config)
+    for rel, allowed in (("plain.txt", True), ("rclone.conf", False), ("gh/hosts.yml", False)):
+        (config / rel).write_bytes(SECRET)
+        verdict = policy.check_session_file(hermes_home / "cache" / "exec" / rel, "exec_output", cfg)
+        assert (verdict.allowed, verdict.reason) == ((True, None) if allowed else (False, "secret")), rel
+
+
 def test_a_credential_with_two_names_in_a_session_folder_is_still_one(place, hermes_home, user_home, cfg, monkeypatch):
     """Two of three names in the folder: the third is counted, not guessed. Also when nothing could be read."""
     link = _link(place("auth.json"), hermes_home / "cache" / "exec" / "a.txt")
@@ -328,6 +340,85 @@ def test_what_is_opened_is_a_regular_file_at_its_place(user_home, cfg):
     assert refused.value.details["reason"] == "symlink"
 
 
+def test_a_credential_that_gets_its_second_name_after_the_walk_is_known(place, pack, store, user_home, monkeypatch):
+    """★ An ordinary pair makes the pack look at the credential places; only then the link appears. The credential had
+    one name when it was seen."""
+    root = user_home / "proj"
+    root.mkdir()
+    (root / "a.txt").write_text("ordinary\n", encoding="utf-8")
+    os.link(root / "a.txt", root / "b.txt")
+    (root / "z.txt").write_text("ordinary\n", encoding="utf-8")
+    target = place("auth.json")
+
+    def change():
+        (root / "z.txt").unlink()
+        os.link(target, root / "z.txt")
+
+    _swap(filetree, "open_source_file", monkeypatch, change)
+    packed = pack(ItemKind.FILE_TREE, root)
+    assert {n.path: n.why for n in packed.excluded} == {"z.txt": "hermes"}
+    assert SECRET not in _stored(store)
+
+
+def test_windows_listings_carry_no_identity(place, pack, store, user_home, monkeypatch):
+    """There ``DirEntry.stat`` answers 0 for the device, the file and its names: the walk asks the file itself."""
+    real = os.scandir
+
+    class Entry:
+        def __init__(self, entry):
+            self._entry, self.name, self.path = entry, entry.name, entry.path
+            self.is_dir, self.is_file, self.inode = entry.is_dir, entry.is_file, entry.inode
+
+        def stat(self, *, follow_symlinks=True):
+            st = list(self._entry.stat(follow_symlinks=follow_symlinks))
+            st[1:4] = 0, 0, 0
+            return os.stat_result(st)
+
+    class Listing:
+        def __init__(self, path):
+            self._it = real(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._it.close()
+
+        def __iter__(self):
+            return map(Entry, self._it)
+
+    root = user_home / "proj"
+    names = {"~/.aws/credentials": "secret", "~/.netrc": "secret", "mcp-tokens/x.json": "hermes"}
+    for i, name in enumerate(names):
+        _link(place(name), root / f"{i}.txt")
+    monkeypatch.setattr(policy.os, "scandir", Listing)
+    packed = pack(ItemKind.FILE_TREE, root)
+    assert {n.path: n.why for n in packed.excluded} == {f"{i}.txt": why for i, why in enumerate(names.values())}
+    assert SECRET not in _stored(store)
+
+
+def test_a_folder_that_may_be_passed_but_not_read_does_not_hide_a_file(user_home, cfg, monkeypatch):
+    """Where the platform has no flag to open a folder for passing only (macOS): the file is opened by its name."""
+    path = user_home / "sub" / "a.txt"
+    path.parent.mkdir()
+    path.write_bytes(b"content")
+    real = os.open
+
+    def refuse(name, flags, *args, **kwargs):
+        if name == "sub":
+            raise PermissionError(13, "not readable", name)
+        return real(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(policy.os, "open", refuse)
+    monkeypatch.setattr(policy.os, "supports_dir_fd", {refuse})
+    with pytest.raises(PermissionError):
+        policy.open_source_file(path, cfg)
+    monkeypatch.setattr(policy, "_BY_NAME", None)
+    fd = policy.open_source_file(path, cfg)
+    assert os.read(fd, 9) == b"content"
+    os.close(fd)
+
+
 # -- git ------------------------------------------------------------------------------------------------------------
 
 
@@ -371,33 +462,116 @@ def test_a_link_in_a_work_tree_stays_out_of_the_pack(
 
 @pytest.mark.parametrize("commits", [0, 1])
 def test_a_key_that_only_the_index_holds_stays_out_of_the_pack(commits, pack, store, git, user_home, tmp_path):
-    """★ Staged, then overwritten or deleted: the work tree looks harmless, the index would have carried the key. What
-    is staged and harmless travels, also a file that is only announced (``git add -N``)."""
+    """★ Staged, then overwritten or deleted, also behind git's back: the work tree looks harmless, the index would have
+    carried the key. What is staged and harmless travels, also a file that is only announced (``git add -N``)."""
     r = RepoBuilder.init(user_home / "proj")
     if commits:
         r.write("base.txt", "base\n")
         r.commit_all("one")
     key = "-----BEGIN PRIVATE KEY-----\nSECOND-NAME-SECRET\n"
-    for name in ("over.txt", "gone.txt"):
+    for name in ("over.txt", "gone.txt", "assumed.txt", "skipped.txt"):
         r.write(name, key)
     r.write("fine.txt", "staged\n")
     r.write("announced.txt", "announced\n")
-    r.add("over.txt", "gone.txt", "fine.txt")
+    r.write("folder/a.txt", "x\n")
+    r.write("folder/b.pem", "x\n")
+    r.add("over.txt", "gone.txt", "fine.txt", "folder/a.txt", "folder/b.pem", "assumed.txt", "skipped.txt")
     r.run("add", "-N", "announced.txt")
-    r.write("over.txt", "harmless\n")
+    r.run("update-index", "--assume-unchanged", "assumed.txt")
+    r.run("update-index", "--skip-worktree", "skipped.txt")
+    for name in ("over.txt", "assumed.txt", "skipped.txt"):
+        r.write(name, "harmless\n")
     r.write("fine.txt", "edited\n")
     r.remove("gone.txt")
+    shutil.rmtree(r.root / "folder")
+    r.write("folder", "a file now\n")
     packed = pack(ItemKind.GIT_REPO, r.root)
-    assert {(n.path, n.why) for n in packed.excluded} == {("over.txt", "secret"), ("gone.txt", "secret")}
+    withheld = {"over.txt", "gone.txt", "assumed.txt", "skipped.txt", "folder/b.pem"}
+    assert {(n.path, n.why) for n in packed.excluded} == {(name, "secret") for name in withheld}
     assert (r.root / "over.txt").read_text(encoding="utf-8") == "harmless\n"
     repo = ["--git-dir", str(tmp_path / "w" / "repo")]
     base = ["base.txt"] if commits else []
     for commit, names in (
-        (packed.doc["index_commit"], [*base, "fine.txt"]),
-        (packed.doc["worktree_commit"], ["announced.txt", *base, "fine.txt"]),
+        (packed.doc["index_commit"], [*base, "fine.txt", "folder/a.txt"]),
+        (packed.doc["worktree_commit"], ["announced.txt", *base, "fine.txt", "folder"]),
     ):
         listed = git.out([*repo, "ls-tree", "-r", "--name-only", commit], cwd=None, spec=gitpack.RECEIVED).split()
         assert listed == names
+
+
+@pytest.mark.parametrize("commits", [0, 1])
+def test_a_link_that_takes_the_place_of_a_tracked_folder_does_not_end_the_pack(commits, place, pack, git, user_home):
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("a/x.txt", "x\n")
+    r.add_all()
+    if commits:
+        r.commit("one")
+    shutil.rmtree(r.root / "a")
+    os.link(place("auth.json"), r.root / "a")
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert {(n.path, n.why) for n in packed.excluded} == {("a", "hermes")}
+
+
+def test_a_tracked_file_with_a_second_name_elsewhere_travels(pack, git, user_home, tmp_path, monkeypatch):
+    """★ A backup by ``cp -al``, and credential places too large to read: what is left out of a repository arrives as
+    the last commit has it, and on the way back that would replace the work where it came from. So a doubt is not
+    enough."""
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("a.txt", "committed\n")
+    r.commit_all("one")
+    r.write("a.txt", "work of today\n")
+    r.write("new.txt", "staged today\n")
+    r.add("new.txt")
+    (user_home / "backup").mkdir()
+    for name in ("a.txt", "new.txt"):
+        os.link(r.root / name, user_home / "backup" / name)
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 0)
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert (packed.excluded, packed.warnings) == ((), ())
+    repo = ["--git-dir", str(tmp_path / "w" / "repo")]
+    text = git.out(
+        [*repo, "cat-file", "blob", packed.doc["worktree_commit"] + ":a.txt"], cwd=None, spec=gitpack.RECEIVED
+    )
+    assert text.strip() == "work of today"
+
+
+def test_blobs_are_judged_in_one_reading(git, user_home):
+    """Large, empty, binary and more than one round of them; a blob git does not have is an error, not harmless."""
+    r = RepoBuilder.init(user_home / "proj")
+    key = b"-----BEGIN PRIVATE KEY-----\n"
+    for i in range(600):
+        r.write(f"n{i}.txt", b"%d\n" % i if i % 100 else key + b"%d" % i)
+    r.write("empty", b"")
+    r.write("late", b"\0" * gitpack._SNIFF_BYTES + b"\n" + key)
+    r.write("large", key + b"x\n" * 2_000_000)
+    r.add_all()
+    entries = [line.split() for line in r.out("ls-files", "-s").splitlines()]
+    oids = {parts[3]: parts[1] for parts in entries}
+    assert len(oids) == 603
+    secret = {*(f"n{i}.txt" for i in range(0, 600, 100)), "large"}
+    assert gitpack._secret_blobs(git, r.root, oids.values()) == {oids[name] for name in secret}
+    with pytest.raises(gitpack.GitCommandError):
+        gitpack._secret_blobs(git, r.root, [oids["n1.txt"], "0123456789abcdef0123456789abcdef01234567"])
+
+
+def test_what_was_withheld_once_stays_withheld(pack, user_home, monkeypatch):
+    """Two names that take turns: the pack ends, and both are out of it and named."""
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("a.txt", "a\n")
+    r.commit_all("one")
+    real, looks = gitpack._scan_all, []
+
+    def scan(*args, **kwargs):
+        looks.append(1)
+        assert len(looks) < 9
+        for i in (0, 1):
+            (r.root / f"{i}.pem").unlink(missing_ok=True)
+        r.write(f"{len(looks) % 2}.pem", "x\n")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gitpack, "_scan_all", scan)
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert {(n.path, n.why) for n in packed.excluded} == {("0.pem", "secret"), ("1.pem", "secret")}
 
 
 def test_a_tracked_folder_that_became_a_link_is_not_held_back(pack, git, user_home, tmp_path):

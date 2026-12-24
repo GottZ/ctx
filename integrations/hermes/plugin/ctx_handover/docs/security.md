@@ -22,8 +22,9 @@ What a paired device may do, what leaves this machine, and the exact list of wha
 - **What stays here.** `.env` files, keys and credential folders stay here unless you name each one with
   `--include-secret <path>`; a general *yes* never sends them. Hermes' own credentials never leave: not from their
   place, and not under a second name (hard link) in a project or in one of Hermes' own folders. A copy is another file:
-  the plugin knows it by its name or as a private key, not by what else is in it. The same goes for an old version that
-  only the second name still holds, after Hermes has written the credential anew.
+  the plugin knows it by its name or as a private key, not by what else is in it. That goes for an old version that
+  only the second name still holds, after Hermes has written the credential anew, and for what git has already stored
+  from such a file (staged, stashed or committed).
 - **The stored sign-in opens the whole dashboard.** The dashboard token (or user name and password) that the laptop
   stores for the server opens the server's whole dashboard — its settings, its secrets and its terminal — not only this
   plugin. Whoever gets the laptop's `.env` file gets that access. A reverse proxy in front of the server that passes
@@ -271,7 +272,8 @@ files (nothing releases it). All of this holds for session files too; one whose 
 an attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check.
 What is left out is named in the plan or the report. Files are judged once more when they are open for reading, so a link
 put in a file's place after the plan does not travel; git reads a repository by itself, there the check runs before and
-after it. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all`).
+after it, and a link that is there only in between is not seen. A changed file that git tracks is left out only for a
+credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all`).
 With `allow_remote_continue` or `allow_agent_start`, a turn runs without a person present (single-query approval
 policy; refused when approvals are off as far as the starting process can tell), and refused when that process
 cannot identify the gateway that runs it. Under `plugins.isolation: host` the core buffers request bodies before

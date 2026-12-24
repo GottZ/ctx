@@ -1168,13 +1168,16 @@ def compute_state(
                 cancelled=cancelled,
             )
         else:
-            # -f: git refuses to drop a staged file that has been edited since; only the index copy is touched
+            # git refuses to drop a staged file that has been edited (-f) or whose folder is a file by now (-r), and
+            # passes over one marked skip-worktree (--sparse); only the index copy is touched
             git.run(
                 [
                     "rm",
                     "-q",
                     "--cached",
                     "-f",
+                    "-r",
+                    "--sparse",
                     "--ignore-unmatch",
                     "--pathspec-from-file=" + str(ps),
                     "--pathspec-file-nul",

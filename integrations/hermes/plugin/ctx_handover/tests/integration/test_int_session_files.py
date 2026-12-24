@@ -238,3 +238,24 @@ def test_int_a_file_that_becomes_a_credential_after_the_plan_stays_and_is_named(
     (report,) = (server.data_dir() / "reports").glob(f"{job.job_id}*.md")
     text = report.read_text(encoding="utf-8")
     assert all(str(path) in text for path in left)
+
+
+def test_int_a_file_the_copy_lacks_for_what_it_is_is_named(online):
+    """★ Over the size limit, or no regular file: it stayed behind without a word. What the project ignores is no
+    loss."""
+    server, laptop, _listener, peer = online
+    laptop.write_settings({"refine": "off", "max_file_mb": 1})
+    work = laptop.home / "work"
+    (work / "sub").mkdir(parents=True)
+    (work / "notes.txt").write_text("notes\n", encoding="utf-8")
+    (work / "sub" / "big.bin").write_bytes(b"x" * (3 << 19))
+    os.mkfifo(work / "pipe")
+    (work / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (work / "run.log").write_text("ignored\n", encoding="utf-8")
+    job = run_job(laptop, Mode.PUSH, peer, SessionRef(id=session_in(laptop, work, "Too large")))
+    assert job.row.get("state") == "done", job.why()
+    left = {e["path"]: e["why"] for e in job.row["result"]["left_behind"]}
+    assert left == {"work/sub/big.bin": "too large", "work/pipe": "special file"}
+    (report,) = (server.data_dir() / "reports").glob(f"{job.job_id}*.md")
+    text = report.read_text(encoding="utf-8")
+    assert "work/sub/big.bin" in text and "run.log" not in text
