@@ -102,8 +102,8 @@ func TestPushGoesOnBehindANewCommentOnAnIssueThatIsGone(t *testing.T) {
 				t.Errorf("%d gated, want the issue", n)
 			}
 			asked := len(e.gh.auths)
-			if st, err := e.i509RunOn(m); err != nil || st.PushFailed != 0 || st.Pushed != 0 || len(e.gh.auths) > asked+3 {
-				t.Errorf("the next run: %+v %v with %d requests, want nothing sent", st, err, len(e.gh.auths)-asked)
+			if st, err := e.i509RunOn(m); err == nil || st.PushWaiting != 2 || st.PushFailed != 0 || st.Pushed != 0 || len(e.gh.auths) > asked+3 {
+				t.Errorf("the next run: %+v %v with %d requests, want nothing sent and two comments named", st, err, len(e.gh.auths)-asked)
 			}
 			// The issue is back: the pull that lists it opens the gate, and both go.
 			e.gh.addIssue(gone)

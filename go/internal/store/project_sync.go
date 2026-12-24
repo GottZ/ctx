@@ -129,11 +129,20 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 	return nil
 }
 
-// FailProjectSync records a sync run that failed at forge, the config it was
-// started with, with the token whose seal is token (SealedSecret.Nonce; nil: it
-// had none): sync_status error and lastError, and with the backoff until its
+// SyncRunWith is what a sync run went to its forge with: the config it was started
+// with and, once it has read it (TokenRead), the seal of its token
+// (SealedSecret.Nonce), nil for a project without one.
+type SyncRunWith struct {
+	Forge     json.RawMessage
+	TokenRead bool
+	Token     []byte
+}
+
+// FailProjectSync records a sync run that failed at the forge with ran:
+// sync_status error and lastError, and with the backoff until its
 // count, backoffN. The backoff is about that forge and that token, so it is
-// written only while the project still names both. A PATCH that set forge, or a
+// written only while the project still names both (of a run that ended before it
+// read a token, that forge). A PATCH that set forge, or a
 // token set while the run was under way, ended the backoff, and the run put the
 // wait of the old one on the new one (issues #509 and #839). backedOff says that it
 // was written.
@@ -142,14 +151,14 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 // from before the secret's write to its commit (LockForgeTarget), so the
 // statement after it sees the token that stays. In one statement the row that was
 // waited for is read anew, the secret beside it is not.
-func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, forge json.RawMessage, token []byte, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
+func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, ran SyncRunWith, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: fail project sync"), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR NO KEY UPDATE`, id); err != nil {
 			return fmt.Errorf("store: fail project sync: %w", err)
 		}
 		err := tx.QueryRow(ctx, `
 			WITH now AS (
-			  SELECT p.id, p.forge = $3::jsonb AND s.nonce IS NOT DISTINCT FROM $6::bytea AS same
+			  SELECT p.id, p.forge = $3::jsonb AND (NOT $7 OR s.nonce IS NOT DISTINCT FROM $6::bytea) AS same
 			    FROM context_projects p LEFT JOIN context_secrets s ON s.scope = p.scope AND s.name = p.token_secret
 			   WHERE p.id = $1::uuid)
 			UPDATE context_projects p
@@ -157,7 +166,7 @@ func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, forge j
 			       backoff_until = CASE WHEN now.same THEN $4::timestamptz ELSE p.backoff_until END,
 			       sync_cursor = CASE WHEN now.same THEN p.sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE p.sync_cursor END
 			  FROM now WHERE p.id = now.id
-			RETURNING now.same`, id, lastError, string(forge), until, backoffN, token).Scan(&backedOff)
+			RETURNING now.same`, id, lastError, string(ran.Forge), until, backoffN, ran.Token, ran.TokenRead).Scan(&backedOff)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("store: fail project sync: %w", err)
 		}

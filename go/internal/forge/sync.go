@@ -153,8 +153,8 @@ type SyncStatus struct {
 	nameless      bool
 	// release gives the mark of the running sync back (store.HoldProjectSync).
 	release func()
-	// token is the seal of the token the run took, nil for none (failRun).
-	token []byte
+	// ran is what the run goes to the forge with (failRun).
+	ran store.SyncRunWith
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -1230,13 +1230,14 @@ func (m *SyncManager) configRefused(ctx context.Context, project store.ProjectRo
 // and this run sets none on what the project has now (store.FailProjectSync,
 // issues #509 and #839).
 func (m *SyncManager) failRun(ctx context.Context, project store.ProjectRow, runID string, backoffN int, msg string, until time.Time) {
-	var token []byte
+	var ran store.SyncRunWith
 	m.mu.Lock()
 	if st := m.runs[project.ID]; st != nil {
-		token = st.token
+		ran = st.ran
 	}
 	m.mu.Unlock()
-	held, err := store.FailProjectSync(ctx, m.pool, project.ID, project.Forge, token, msg, until, backoffN+1)
+	ran.Forge = project.Forge
+	held, err := store.FailProjectSync(ctx, m.pool, project.ID, ran, msg, until, backoffN+1)
 	if err != nil {
 		slog.Warn("forge: the failed sync run is not recorded on its project", "project", project.ID, "error", err)
 	}
@@ -1347,14 +1348,20 @@ func resolveFailure(err error) string {
 // run read is store.ErrForgeTargetChanged, and the run does not send it.
 func (m *SyncManager) resolveToken(ctx context.Context, project store.ProjectRow) (string, error) {
 	sealed, err := store.ProjectToken(ctx, m.pool, project.ID, project.Forge)
-	if err != nil || sealed == nil {
+	if err != nil {
 		return "", err
 	}
 	m.mu.Lock()
 	if st := m.runs[project.ID]; st != nil {
-		st.token = sealed.Nonce
+		st.ran.TokenRead = true
+		if sealed != nil {
+			st.ran.Token = sealed.Nonce
+		}
 	}
 	m.mu.Unlock()
+	if sealed == nil {
+		return "", nil
+	}
 	box, err := m.openBox()
 	if err != nil {
 		return "", err

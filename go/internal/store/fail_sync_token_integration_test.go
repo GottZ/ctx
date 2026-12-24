@@ -30,11 +30,11 @@ func TestAFailedSyncSetsNoBackoffOnAnotherToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail := func(token string) (bool, error) {
-		var seal []byte
-		if token != "" {
-			seal = []byte(token)
+		ran := store.SyncRunWith{Forge: p.Forge, TokenRead: token != "unread"}
+		if token != "" && ran.TokenRead {
+			ran.Token = []byte(token)
 		}
-		return store.FailProjectSync(ctx, pool, p.ID, p.Forge, seal, "rate limited", time.Now().Add(time.Hour), 1)
+		return store.FailProjectSync(ctx, pool, p.ID, ran, "rate limited", time.Now().Add(time.Hour), 1)
 	}
 	waits := func() bool {
 		t.Helper()
@@ -76,8 +76,11 @@ func TestAFailedSyncSetsNoBackoffOnAnotherToken(t *testing.T) {
 	if held, err := fail(""); err != nil || held || waits() {
 		t.Errorf("a run without a token, the project with one by now: held %v, %v", held, err)
 	}
-	if held, err := fail("first"); err != nil || !held || !waits() {
-		t.Errorf("a run with the project's token: held %v, %v", held, err)
+	for _, token := range []string{"first", "unread"} {
+		set("first", func() {}) // ends the wait
+		if held, err := fail(token); err != nil || !held || !waits() {
+			t.Errorf("a run with the project's token (%s): held %v, %v", token, held, err)
+		}
 	}
 
 	type answer struct {
