@@ -13,7 +13,8 @@
 #   - contract tests against real Hermes source: the oldest supported release (requires_hermes in plugin.yaml),
 #     a newer one pinned below and upstream main (main is reported, it does not block). They run Hermes' own
 #     admission, routing, authorization, toolsets, media, command and approval rules on the configuration the
-#     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded;
+#     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded. A job runs one part of the
+#     suite (tests/contract/parts.json lists the test files of each; every file is in exactly one);
 #   - a second Hermes for members' turns (dsp/broker, not switched on yet) as real processes, a job of its own: it
 #     starts Hermes about ten times;
 #   - the settings page: the committed desktop/plugin.js is what tools/assemble_ui.py builds from ui/, and
@@ -122,7 +123,7 @@ jobs:
           --also integrations/hermes/assets/ctx_discord_policy_card.webp
 
   contract:
-    name: ctx_discord_policy · contract hermes@${{ matrix.ref }}
+    name: ctx_discord_policy · contract hermes@${{ matrix.ref }} · ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -133,6 +134,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: [v0.23.2, v1.0.6, main]
+        part: [profile, check, plugin]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -161,6 +163,7 @@ jobs:
         env:
           HERMES_SRC: ${{ github.workspace }}/hermes-agent
           HERMES_REF: ${{ matrix.ref }}
+          CONTRACT_PART: ${{ matrix.part }}
           CONTRACT_OUT: ${{ github.workspace }}/contract-out
           DSP_CONTRACT_REQUIRED: "1"
         run: |
@@ -186,7 +189,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ctx_discord_policy-contract-${{ matrix.ref }}
+          name: ctx_discord_policy-contract-${{ matrix.ref }}-${{ matrix.part }}
           path: contract-out/
           retention-days: 14
           if-no-files-found: warn

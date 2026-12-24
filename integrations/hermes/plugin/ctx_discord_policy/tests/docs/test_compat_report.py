@@ -107,6 +107,32 @@ def test_findings_are_sorted_into_security_comfort_and_infrastructure(report, tm
     assert _findings(missing, "infrastructure") == [("-", "refs")]  # a failed refs job is never "no drift"
 
 
+def test_a_part_of_the_suite_without_results_is_a_finding_and_the_others_count(report, tmp_path):
+    """The daily run tests each ref in the parts of ``tests/contract/parts.json``, a job each: the results of all of
+    them are the ref's, and a job that died leaves its part untested, not the ref passed."""
+    parts = tmp_path / "parts.json"
+    parts.write_text(json.dumps({"one": ["test_a.py"], "two": ["test_b.py"]}), encoding="utf-8")
+    ref = tmp_path / "artifacts" / "compat-main"
+    _junit(ref / "one", [("tests.contract.test_a", "test_x", "passed"), ("tests.contract.test_a", "test_y", "failed")])
+    (ref / "one" / "contract-main.json").write_text(json.dumps({"hermes_sha": "b" * 40}), encoding="utf-8")
+    out = tmp_path / "report.json"
+
+    def run():
+        assert report.main(["summarize", str(tmp_path / "artifacts"), "--expect", "main", "--out", str(out),
+                            "--parts", str(parts)]) == 0
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    rep = run()
+    assert _findings(rep, "infrastructure") == [("main", "no-results:two")]
+    assert _findings(rep, "security") == [("main", "test:tests.contract.test_a::test_y:failed")]
+    assert report.untested(rep) == ["main"] and rep["refs"]["main"]["hermes_sha"] == "b" * 40
+    _junit(ref / "two", [("tests.contract.test_b", "test_z", "passed")])
+    rep = run()
+    assert _findings(rep, "infrastructure") == [] and "2/3 contract tests passed" in report.render_summary(rep)
+    _junit(ref / "two", [])
+    assert _findings(run(), "infrastructure") == [("main", "no-tests:two")]
+
+
 def test_issue_is_written_only_when_the_findings_change(report):
     one = [{"category": "security", "ref": "main", "key": "intervention:A5:off", "text": "A5 off: pid 123"}]
     same = [{"category": "security", "ref": "main", "key": "intervention:A5:off", "text": "A5 off: pid 456"}]
@@ -200,11 +226,13 @@ def test_issues_carry_label_and_title_prefix_in_a_shared_repository(report, tmp_
 def test_workflow_wires_the_report(report):
     text = _workflow().read_text(encoding="utf-8")
     assert "repos/NousResearch/hermes-agent/releases" in text and "git ls-remote" not in text
-    assert 'CONTRACT_OUT: ${{ github.workspace }}/out/compat-${{ matrix.ref }}' in text
+    assert 'CONTRACT_OUT: ${{ github.workspace }}/out/compat-${{ matrix.ref }}/${{ matrix.part }}\n' in text
     assert '--junitxml="$CONTRACT_OUT/junit.xml"' in text and "continue-on-error" not in text
-    # One artifact per ref, each holding its own compat-<ref>/ directory, merged on download: with a single
+    # One artifact per job, each holding its own compat-<ref>/<part>/ directory, merged on download: with a single
     # artifact (the other jobs died before pytest) download-artifact would otherwise unpack it flat.
+    assert "name: compat-${{ matrix.ref }}-${{ matrix.part }}\n" in text
     assert "path: out/" in text and "merge-multiple: true" in text
+    assert "--parts tests/contract/parts.json\n" in text       # a part whose job died is a finding
     assert "concurrency:" in text and "REFS_RESULT: ${{ needs.refs.result }}" in text
     assert text.count("issues: write") == 1
     assert '--label ctx_discord_policy --title-prefix "ctx_discord_policy: "' in text
