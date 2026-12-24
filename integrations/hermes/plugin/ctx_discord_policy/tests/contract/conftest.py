@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -78,3 +79,7 @@ def _the_plugins_modules_come_back():
     for name in ours():
         sys.modules.pop(name, None)
     sys.modules.update(before)
+    for name, module in before.items():         # a package keeps what was imported of it since: that would be a second copy
+        for attribute, value in list(vars(module).items()):
+            if isinstance(value, ModuleType) and value.__name__ == f"{name}.{attribute}" and value.__name__ not in before:
+                delattr(module, attribute)
