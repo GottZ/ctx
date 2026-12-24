@@ -371,7 +371,7 @@ func registerTools(server *mcp.Server, cfg MCPConfig) {
 	// generic miss (the store/update tools never stage for them).
 	addMCPTool(server, &mcp.Tool{
 		Name:        "confirm",
-		Description: "Execute a staged write. A key with the confirm_writes capability gets store/update/archive calls STAGED (response carries a payload_hash); calling confirm with that hash executes the exact server-held write.",
+		Description: "Execute a staged write. A key with the confirm_writes capability gets store/update/archive calls STAGED (response carries a payload_hash); calling confirm with that hash executes the exact server-held write. If the answer is lost, call confirm with the same hash again: it executes the write, or says that it was executed.",
 	}, mcpConfirmHandler(cfg))
 
 	// W12: issue-content write tools (issue_create/issue_comment/issue_state,
@@ -966,16 +966,25 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		// snapshot. MCP audit-blocks (welle promotes, ctx-system docs) used to
 		// need a follow-up SQL UPDATE — handled inline. Errors are LOGGED, not
 		// silently dropped (T4 gate: the pre-T4 `_, _, _ =` discarded a failed
-		// classification without a trace).
-		if _, err := store.ClassifyBlockAfterUpsert(ctx, cfg.Pool, set, block.ID, block.Title, block.Metadata); err != nil {
+		// classification without a trace). Temporal enrichment follows (inline,
+		// not async — MCP calls are not latency-sensitive).
+		//
+		// The block is committed: from here on the call does not end with its
+		// client. It ends no later than the afterwork of POST /api/store
+		// (HandleStore): one bound for these two, then one for the booking
+		// alone, so that they never cost it its row.
+		actx, finished := followUpContext(ctx)
+		if _, err := store.ClassifyBlockAfterUpsert(actx, cfg.Pool, set, block.ID, block.Title, block.Metadata); err != nil {
 			slog.Warn("mcp: auto-classify failed", "error", err, "block_id", block.ID)
 		}
+		_, _ = store.RefreshBlockTemporal(actx, cfg.Pool, block)
+		finished()
 
 		// H-W8: book the write, same (api_key_id, block_id, 'write') shape the
 		// REST arm books in context_store.go. This row IS the rate-limit counter
 		// — without it the gate above can never see an MCP write. Inline rather
 		// than the REST arm's fire-and-forget goroutine, matching this handler's
-		// established style (temporal enrichment below is inline too — MCP calls
+		// established style (temporal enrichment above is inline too — MCP calls
 		// are not latency-sensitive) and closing the race a detached booking
 		// would leave: back-to-back MCP writes can no longer slip past the limit
 		// while the counter is still in flight. A failed booking is logged, never
@@ -983,12 +992,11 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 		// completed write into an error result.
 		// The key gone with its tenant's delete after the write (issue #555):
 		// nothing to book on, no fault.
-		if err := store.LogAccess(ctx, cfg.Pool, ar.ApiKeyID, block.ID, "write"); err != nil && !errors.Is(err, store.ErrRequestKeyGone) {
-			logRequestError(ctx, "mcp: write log error", "error", err, "block_id", block.ID)
+		bctx, booked := followUpContext(ctx)
+		defer booked()
+		if err := store.LogAccess(bctx, cfg.Pool, ar.ApiKeyID, block.ID, "write"); err != nil && !errors.Is(err, store.ErrRequestKeyGone) {
+			logRequestError(bctx, "mcp: write log error", "error", err, "block_id", block.ID)
 		}
-
-		// Temporal enrichment (inline, not async — MCP calls are not latency-sensitive).
-		_, _ = store.RefreshBlockTemporal(ctx, cfg.Pool, block)
 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{textContent(fmt.Sprintf("Stored: %s (id: %s, category: %s%s)", block.Title, block.ID, block.Category,

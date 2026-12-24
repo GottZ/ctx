@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/settings"
@@ -79,6 +80,14 @@ func requestBlobWriteLimit(ctx context.Context, pool *pgxpool.Pool, cfg ConfigSt
 func rateLimitBlocked(w http.ResponseWriter, ctx context.Context, pool *pgxpool.Pool,
 	apiKeyID, bucket, logMsg, noun string, limit int,
 ) bool {
+	return rateLimitRefused(w, ctx, pool, apiKeyID, bucket, logMsg, noun, limit, func(rows int) bool { return rows < limit })
+}
+
+// rateLimitRefused is rateLimitBlocked with the verdict on the counted rows
+// left to admit.
+func rateLimitRefused(w http.ResponseWriter, ctx context.Context, pool *pgxpool.Pool,
+	apiKeyID, bucket, logMsg, noun string, limit int, admit func(rows int) bool,
+) bool {
 	if limit <= 0 {
 		return false
 	}
@@ -88,7 +97,7 @@ func rateLimitBlocked(w http.ResponseWriter, ctx context.Context, pool *pgxpool.
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "Internal server error"})
 		return true
 	}
-	if count >= limit {
+	if !admit(count) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"success": false,
 			"error":   fmt.Sprintf("Rate limit exceeded: max %d %s per 60 seconds", limit, noun),
@@ -96,4 +105,76 @@ func rateLimitBlocked(w http.ResponseWriter, ctx context.Context, pool *pgxpool.
 		return true
 	}
 	return false
+}
+
+// graphReadBlocked is rateLimitBlocked for a graph read, whose row is written
+// at its end and only if it got there. Counted by their rows alone, any number
+// of reads that run at the same time would pass a limit of 3, so the reads
+// under way count as well. over takes this one off them: it runs once its row
+// is written, which counts from then on, and in any case when the request is
+// over, so a read that was cut off leaves nothing. It may run twice.
+func graphReadBlocked(w http.ResponseWriter, ctx context.Context, pool *pgxpool.Pool,
+	apiKeyID, bucket, logMsg string, limit int,
+) (over func(), blocked bool) {
+	if limit <= 0 {
+		return func() {}, false
+	}
+	admit, over := graphReads.check(bucket + "/" + apiKeyID)
+	return over, rateLimitRefused(w, ctx, pool, apiKeyID, bucket, logMsg, "graph reads", limit,
+		func(rows int) bool { return admit(rows, limit) })
+}
+
+// readsUnderWay holds, per key and action bucket, the reads a rate limit has
+// let through and that are not over. It is the count of this process: another
+// instance on the same database meets a read once its row is written.
+type readsUnderWay struct {
+	mu   sync.Mutex
+	keys map[string]*keyReads
+}
+
+type keyReads struct {
+	running int // let through and not over
+	over    int // let through and over since; only grows
+	users   int // the checks and reads that hold this entry
+}
+
+var graphReads readsUnderWay
+
+// check begins the check of one more read, before its rows are counted. admit
+// decides it on that count and, let through, counts it as running until over.
+// A read that ended since check may have written its row behind the count, so
+// it counts too: the next read can be refused a moment too early, and never
+// more than limit are let through. A refused read counts for nobody.
+func (u *readsUnderWay) check(key string) (admit func(rows, limit int) bool, over func()) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	k := u.keys[key]
+	if k == nil {
+		if u.keys == nil {
+			u.keys = make(map[string]*keyReads)
+		}
+		k = &keyReads{}
+		u.keys[key] = k
+	}
+	k.users++
+	before, admitted := k.over, false
+	admit = func(rows, limit int) bool {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if admitted = rows+k.running+k.over-before < limit; admitted {
+			k.running++
+		}
+		return admitted
+	}
+	return admit, sync.OnceFunc(func() {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if admitted {
+			k.running--
+			k.over++
+		}
+		if k.users--; k.users == 0 {
+			delete(u.keys, key)
+		}
+	})
 }

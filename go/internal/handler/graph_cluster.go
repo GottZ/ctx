@@ -128,7 +128,9 @@ func (h *GraphClusterHandler) HandleCluster(w http.ResponseWriter, r *http.Reque
 
 	// Read rate limit (0 = disabled) — own action bucket, like every other graph
 	// surface. The bucket name matches the access-log action.
-	if rateLimitBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph-cluster", "cluster: rate limit check error", "graph reads", cfg.Query.RateLimitRead) {
+	readOver, blocked := graphReadBlocked(w, ctx, h.pool, authResult.ApiKeyID, "graph-cluster", "cluster: rate limit check error", cfg.Query.RateLimitRead)
+	defer readOver()
+	if blocked {
 		return
 	}
 
@@ -158,6 +160,8 @@ func (h *GraphClusterHandler) HandleCluster(w http.ResponseWriter, r *http.Reque
 	// audit insert must not fail a completed read.
 	if err := store.LogGraphClusterAccess(ctx, h.pool, authResult.ApiKeyID, len(result.Members), len(result.Neighbors)); err != nil {
 		logRequestError(ctx, "cluster: access log error", "error", err, "request_id", reqID)
+	} else {
+		readOver() // its row counts from here on
 	}
 
 	writeJSON(w, http.StatusOK, buildClusterResponse(result, params, elapsedMs))

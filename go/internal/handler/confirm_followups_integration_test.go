@@ -161,14 +161,29 @@ func TestMCPConfirmFaultIsOpaque(t *testing.T) {
 		t.Fatalf("confirm: %v", err)
 	}
 	text := resultText(t, r)
-	if !r.IsError || !strings.Contains(text, "stage token is consumed") {
-		t.Fatalf("confirm of a faulting update: error=%v %q, want the consumed-token failure", r.IsError, text)
+	if !r.IsError || !strings.HasPrefix(text, "confirmed update failed to execute: internal error — ") || !strings.HasSuffix(text, confirmAgain) {
+		t.Fatalf("confirm of a faulting update: error=%v %q, want the opaque failure that says to confirm again", r.IsError, text)
 	}
 	if strings.Contains(text, "i275-internal-detail") || strings.Contains(text, "SQLSTATE") {
 		t.Errorf("the MCP confirm answer carries the server's error text: %q", text)
 	}
 	if !strings.Contains(logs.take(), "i275-internal-detail") {
 		t.Errorf("the cause of the fault is not in the log")
+	}
+
+	// The fault took the write and with it the card's consume: once its cause
+	// is gone the same hash executes, and after that it says so.
+	if _, err := pool.Exec(ctx, `DROP TRIGGER i275_fault ON context_blocks`); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Confirmed and updated: i275 fault target", confirmNotFoundMsg} {
+		r, _, err := mcpConfirmHandler(mcpCfg)(keyCtx, nil, confirmInput{PayloadHash: m[1]})
+		if err != nil {
+			t.Fatalf("confirm again: %v", err)
+		}
+		if text := resultText(t, r); !strings.HasPrefix(text, want) {
+			t.Errorf("confirm again: %q, want %q", text, want)
+		}
 	}
 }
 
