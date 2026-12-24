@@ -29,6 +29,7 @@ import socket
 import sys
 import tempfile
 import time
+import uuid
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -459,7 +460,7 @@ class SecondHermes:
             "cwd": str(self.folder), "log": str(self.folder / "second.log"), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "way": self.way, "folder_bytes": most,
-            "folder_entries": most_files, "processes": settings.member_processes,
+            "folder_entries": most_files, "folder_has": [has, files], "processes": settings.member_processes,
             "open_files": settings.member_open_files,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
@@ -673,12 +674,13 @@ class SecondHermes:
         for name in ("run.lock", "runs.json", "second.log", "second.log.1"):
             regain(str(self.folder / name), folder=False)
         for place in (self.run, *(self.run / name for name in _FOLDERS)):
-            regain(str(place))
+            regain(str(place), below=str(self.run))
 
     def _folder(self) -> None:
         """Before each start, in a thread: its folder is there, with the files the plugin gives it. Wherever a broker ends
         in here, the next one can go on from what is left."""
         self.open_to_us()
+        _discard(None, self.folder)                     # what a broker had out of the way, and did not come to remove
         if self.trial == "new" and (self.outgrown or self.fruitless > self.trial_began):     # it did no better
             _discard(self.run)
             self.grew.unlink(missing_ok=True)           # said of that one: the old one would be laid aside for it
@@ -689,13 +691,19 @@ class SecondHermes:
             logger.warning("%s: a new folder did no better; the old one is back", self.member.name)
         elif self.outgrown:                             # nothing to try: this one is no longer of use
             aside = self.folder / "run.set-aside"
+            kept = str(aside)
             if self.run.exists():                       # it is not where a broker ended between here and the mark's end
                 _discard(aside)
-                os.replace(self.run, aside)
+                _, (most, _) = folder_room(self.settings, self.run, self.members)
+                if shutil.disk_usage(self.folder).free < most:          # it would leave the gateway with a full disk
+                    _discard(self.run)
+                    kept = "removed, as the disk is nearly full"
+                else:
+                    os.replace(self.run, aside)
             self.runs.path.unlink(missing_ok=True)
             self.runs = Runs(self.runs.path, self.way)
             logger.warning("%s: members' conversations begin again in a new folder; the old one, which had grown too "
-                           "large: %s", self.member.name, aside)
+                           "large: %s", self.member.name, kept)
         elif not self.trial and self.fruitless >= self.settings.member_lives_before_new_folder and self.run.exists():
             self.runs.save_as(self.runs_before)
             os.replace(self.run, self.before)
@@ -859,13 +867,12 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _discard(folder: Path) -> None:
-    """Out of the way at once, then removed. Raises ``OSError`` where something stays (:func:`dsp.broker.keeper.clear`)."""
-    if folder.exists():
-        gone = Path(tempfile.mkdtemp(prefix=".gone-", dir=folder.parent))
-        regain(str(folder))                             # to be moved it has to be open
-        os.replace(folder, gone / folder.name)
-    for place in folder.parent.glob(".gone-*"):
+def _discard(folder: Optional[Path], parent: Optional[Path] = None) -> None:
+    """Out of the way at once, then removed, with all in ``parent`` that was put out of the way before. Takes no room: the
+    disk may be full. Raises ``OSError`` where something stays (:func:`dsp.broker.keeper.clear`)."""
+    if folder is not None and os.path.lexists(folder):
+        os.replace(folder, folder.with_name(f".gone-{uuid.uuid4().hex}"))
+    for place in (parent or folder.parent).glob(".gone-*"):
         clear(str(place))
 
 

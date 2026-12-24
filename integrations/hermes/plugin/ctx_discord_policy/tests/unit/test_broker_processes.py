@@ -838,6 +838,27 @@ libc.syscall({"x86_64": 60}.get(os.uname().machine, 93), 0)""")
     assert "more than the 256 open files" in world.log()
 
 
+def test_connections_without_an_open_file_are_counted_too(make):
+    """A program that waits on them keeps them, though they are closed."""
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    world.ask("DO " + DOING + """
+import select
+def wait(doors):
+    waits = select.poll()
+    [waits.register(door) for door in doors]
+    waits.poll()
+for _ in range(4):
+    doors = [socket.create_server(("127.0.0.1", 0)).detach() for _ in range(100)]
+    threading.Thread(target=wait, args=(doors,)).start()
+    time.sleep(0.2)
+    [os.close(door) for door in doors]
+print("done", flush=True)""")
+    world.until("up", 20, starts=2)
+    assert "400 connections came since" in world.log() and "new folder" not in world.log()
+
+
 def test_files_on_their_way_through_a_socket_are_bounded_too(make):
     """They are in no process' list."""
     world = make({"member_open_files": 256})

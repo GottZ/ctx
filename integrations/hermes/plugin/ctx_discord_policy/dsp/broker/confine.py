@@ -9,9 +9,9 @@ does the second Hermes count as confined.
 
 Landlock says nothing about the calls below, so a filter on system calls sees to them (:func:`refuse_calls`): those that
 change what another process of the same user may use, until the kernel ends that process; those that make things which
-belong to no process and stay in memory when all are gone; ``chmod``, with which it could close every file of the same
-user to that user, the plugin's own and the Hermes root among them; and those by which a process has files open where the
-keeper does not find them, which counts them.
+belong to no process and stay in memory when all are gone; ``chmod`` and what else could close a file of the same user to
+that user or make it wait for it, the plugin's own, Hermes' code and the Hermes root among them; and those by which a
+process has files open where the keeper does not find them, which counts them.
 
 A gateway that runs as root hands none of root's rights on (:func:`give_up_privileges`), and no device can be made in the
 second Hermes' folder: one would lead past all of this.
@@ -98,11 +98,20 @@ _CALLS = {
     "shmget": (29, 194, _REFUSED), "semget": (64, 190, _REFUSED), "msgget": (68, 186, _REFUSED),
     "mq_open": (240, 180, _REFUSED), "add_key": (248, 217, _REFUSED), "request_key": (249, 218, _REFUSED),
     "keyctl": (250, 219, _REFUSED),
-    # An access list does what a mode does.
+    # An access list does what a mode does, and a group is half of one.
     "chmod": (90, None, _SAID_TO_BE_DONE), "fchmod": (91, 52, _SAID_TO_BE_DONE), "fchmodat": (268, 53, _SAID_TO_BE_DONE),
     "fchmodat2": (452, 452, _SAID_TO_BE_DONE),
     "setxattr": (188, 5, [_end(errno.EOPNOTSUPP)]), "lsetxattr": (189, 6, [_end(errno.EOPNOTSUPP)]),
     "fsetxattr": (190, 7, [_end(errno.EOPNOTSUPP)]), "setxattrat": (463, 463, [_end(errno.EOPNOTSUPP)]),
+    "removexattr": (197, 14, [_end(errno.EOPNOTSUPP)]), "lremovexattr": (198, 15, [_end(errno.EOPNOTSUPP)]),
+    "fremovexattr": (199, 16, [_end(errno.EOPNOTSUPP)]), "removexattrat": (466, 466, [_end(errno.EOPNOTSUPP)]),
+    "chown": (92, None, _SAID_TO_BE_DONE), "fchown": (93, 55, _SAID_TO_BE_DONE), "lchown": (94, None, _SAID_TO_BE_DONE),
+    "fchownat": (260, 54, _SAID_TO_BE_DONE),
+    # A lease on a file it may read makes everybody who opens it wait for 45 seconds, Hermes' code for all of them.
+    "fcntl":              (72, 25, _not([(1, _ALL, 1024)], [(1, _ALL, 1040)])),     # F_SETLEASE, F_SETDELEG
+    # Room taken without writing would not show in what a process has written (keeper.written); as some disks have it.
+    "fallocate": (285, 47, [_end(errno.EOPNOTSUPP)]),
+    "ioctl":              (16, 29, _not(*([(1, _ALL, number)] for number in (0x40305828, 0x4030582A, 0x40305839)))),
     # What the keeper counts is what the kernel lists of a process. Not to be read (PR_SET_DUMPABLE, 0), a thread with
     # open files of its own, which are not in the process' list, and files that a ring holds, which are in none.
     "prctl":              (157, 167, _not([(0, _ALL, 4), (1, _ALL, 0)])),
@@ -110,7 +119,7 @@ _CALLS = {
     "clone":              (56, 220, _not([(0, _OWN_NAMESPACE, None)], [(0, _THREAD | _SHARED_FILES, _THREAD)])),
     "clone3":             (435, 435, [_end(errno.ENOSYS)]),         # its flags are out of sight; clone is asked then
     "close_range":        (436, 436, _not([(2, 2, None)])),         # 2: with a list of its own from here on
-    "io_uring_setup":     (425, 425, _REFUSED),
+    "io_uring_setup":     (425, 425, _REFUSED), "io_setup": (206, 0, _REFUSED),
 }
 _PROCESSORS = {"x86_64": (0, 0xC000003E), "aarch64": (1, 0xC00000B7)}
 _X32 = 0x40000000                                                   # the same calls again under other numbers
@@ -173,7 +182,7 @@ def missing(abi: int, filtered: bool, unprivileged: bool) -> list[str]:
         [] if unprivileged else [PRIVILEGED])
 
 
-UNFILTERED = ("limit other processes of the gateway's user until they end, close files to that user, fill the memory "
+UNFILTERED = ("limit other processes of the gateway's user until they end, close files to that user, fill memory "
               "with what outlives it, and have more files open than are counted (no filter on system calls for this "
               "processor or system)")
 PRIVILEGED = "do what only root may: the gateway has rights of root, and they could not be given up"
@@ -261,12 +270,14 @@ def give_up_privileges() -> bool:
 
 
 def signals_stay_below() -> None:
-    """From here on this process and all it starts can signal each other and nobody else, and nothing else changes.
-    Raises ``OSError`` where the kernel has no such limit (before ABI 6)."""
-    ruleset = _syscall(_CREATE, struct.pack("=QQQ", 0, 0, _SCOPE_SIGNAL), 24, 0) if landlock_abi() >= 6 else -1
+    """From here on this process and all it starts can signal each other and nobody else, and nothing else changes: that
+    files move from one folder to another has to be allowed for it, or Landlock refuses it. Raises ``OSError`` where the
+    kernel has no such limit (before ABI 6)."""
+    ruleset = _syscall(_CREATE, struct.pack("=QQQ", _REFER, 0, _SCOPE_SIGNAL), 24, 0) if landlock_abi() >= 6 else -1
     if ruleset < 0:
         raise OSError("no such limit here")
     try:
+        _allow(ruleset, "/", _REFER)
         if _libc().prctl(_NO_NEW_PRIVS, 1, 0, 0, 0) or _syscall(_RESTRICT, ruleset, 0):
             raise OSError(ctypes.get_errno(), "landlock_restrict_self")
     finally:

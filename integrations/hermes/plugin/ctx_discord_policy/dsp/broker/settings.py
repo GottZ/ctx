@@ -39,8 +39,8 @@ class Settings:
     # 30 to 40 at rest, 71 with ten answers at once.
     member_processes: int = 300
     # And how many open files, connections among them: each takes one of the 28 000 ports a machine has for them. As many
-    # again it could have on their way from one of its processes to another. Measured: 33 at rest, 54 with ten answers
-    # at once.
+    # again it could have on their way from one of its processes to another, and as many connections without an open
+    # file. Measured: 33 at rest, 54 with ten answers at once.
     member_open_files: int = 2000
     # The most its folder may hold, in MiB: the members' conversations and Hermes' own files. 0 = a quarter of the space
     # there is for it, shared between the member profiles. Measured: 80 to 118 after the first answer, nearly all of it
