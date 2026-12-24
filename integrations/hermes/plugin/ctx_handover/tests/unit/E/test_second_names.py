@@ -1,0 +1,400 @@
+"""A credential does not leave under a second name, whichever way a file is taken along, and an ordinary file with two
+names is not lost for it.
+
+Every place that picks or packs a file: a session folder of Hermes, a folder, a single extra file, the work tree of a
+git repository. A link that is there when the policy looks, and one that takes the file's place between that look and
+the read: the open file is judged, not its name. Stand-ins for credentials and links lie in the test's own homes only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from ctx_handover.engine import filetree, gitpack, hermes_files, materialize, policy
+from ctx_handover.engine.errors import PolicyDenied
+from ctx_handover.engine.model import HermesPaths, Include, ItemKind, ItemRole, Origin, PlanItem
+from ctx_handover.tests.fakes.repo_builder import RepoBuilder
+from ctx_handover.tests.unit.E._support import make_cfg
+
+SECRET = b"SECOND-NAME-SECRET\n"
+FOLDERS = {
+    "spillover": ("cache/spillover/r1.txt", "Full output saved to: {}"),
+    "terminal_output": ("cache/terminal-output/out-1.log", '{{"full_output_path": "{}"}}'),
+    "pruned": ("cache/pruned/s_1_read_ab.txt", "[read_file] read /x — full result: {}"),
+    "exec_output": ("cache/exec/stdout-0123456789ab.txt", '{{"stdout_spill_path": "{}"}}'),
+    "subagent_output": ("cache/delegation/subagent-summary-0-1.txt", "Full subagent output saved to: {}"),
+    "hook_outputs": ("hook_outputs/S/h.txt", "[x truncated — 9 chars; full content saved to {}]"),
+    "native_inputs": (f"cache/documents/native-inputs/{'a' * 64}/p.png", "[Image attached at: {}]"),
+}
+CREDENTIALS = {"proxy_token": "hermes", "auth.json": "hermes", ".env": "hermes", "~/.ssh/id_ed25519": "secret"}
+
+
+@pytest.fixture
+def place(user_home, hermes_home):
+    def make(name: str) -> Path:
+        path = user_home / name[2:] if name.startswith("~/") else hermes_home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(SECRET)
+        return path
+
+    return make
+
+
+@pytest.fixture
+def pack(git, store, cfg, tmp_path):
+    def run(kind: ItemKind, path: Path, *, use=None, session_kind: str = "") -> materialize.PackedItem:
+        item = PlanItem(
+            item_id="i",
+            kind=kind,
+            source_path=str(path),
+            role=ItemRole.PRIMARY if kind in (ItemKind.FILE_TREE, ItemKind.GIT_REPO) else ItemRole.EXTRA,
+            origin=Origin.USER,
+            include=Include.YES,
+            reasons=("include",),
+            size_estimate=1,
+            hermes_kind=session_kind or None,
+        )
+        return materialize.pack_plan_item(
+            item, git=git, store=store, cfg=use or cfg, workdir=tmp_path / "w", created_at=1.0
+        )
+
+    return run
+
+
+def _discover(kind: str, path: Path, hermes_home: Path, cfg) -> tuple[list, dict]:
+    paths = HermesPaths(home=str(hermes_home), document_cache=str(hermes_home / "cache" / "documents"))
+    refused: list[tuple[str, str]] = []
+    rows = [{"role": "tool", "content": FOLDERS[kind][1].format(path)}]
+    return hermes_files.discover(rows, ["S"], paths, cfg, rejected=refused), dict(refused)
+
+
+def _stored(store) -> bytes:
+    return b"".join(p.read_bytes() for p in Path(store.root).rglob("*") if p.is_file())
+
+
+def _link(target: Path, name: Path) -> Path:
+    name.parent.mkdir(parents=True, exist_ok=True)
+    os.link(target, name)
+    return name
+
+
+def _swap(module, name: str, monkeypatch, change) -> None:
+    """After ``module.name`` has answered for the first time, ``change`` puts something else in place."""
+    real, done = getattr(module, name), []
+
+    def wrapped(*args, **kwargs):
+        out = real(*args, **kwargs)
+        if not done:
+            done.append(1)
+            change()
+        return out
+
+    monkeypatch.setattr(module, name, wrapped)
+
+
+# -- session folders ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("credential", CREDENTIALS)
+@pytest.mark.parametrize("kind", FOLDERS)
+def test_a_link_in_a_session_folder_is_refused_and_named(kind, credential, place, pack, store, hermes_home, cfg):
+    """★ Neither planned nor packed, and the reason is the one the credential itself would get."""
+    link = _link(place(credential), hermes_home / FOLDERS[kind][0])
+    assert _discover(kind, link, hermes_home, cfg) == ([], {str(link): CREDENTIALS[credential]})
+    packed = pack(ItemKind.HERMES_FILE, link, session_kind=kind)
+    assert (packed.doc["object"], packed.doc["skipped"]) == (None, CREDENTIALS[credential])
+    assert SECRET not in _stored(store)
+
+
+@pytest.mark.parametrize("credential", CREDENTIALS)
+def test_a_link_that_replaces_a_session_file_after_the_check_is_not_read(
+    credential, place, pack, store, hermes_home, monkeypatch
+):
+    """★ The check at the open file. Mutant: ``open_source_file`` without its judgement of the descriptor."""
+    path = hermes_home / FOLDERS["exec_output"][0]
+    path.parent.mkdir(parents=True)
+    path.write_text("ordinary\n", encoding="utf-8")
+    target = place(credential)
+    _swap(materialize, "check_session_file", monkeypatch, lambda: (path.unlink(), os.link(target, path)))
+    packed = pack(ItemKind.HERMES_FILE, path, session_kind="exec_output")
+    assert packed.doc["skipped"] == CREDENTIALS[credential]
+    assert SECRET not in _stored(store)
+
+
+def test_a_folder_that_becomes_a_link_after_the_check_is_not_followed(
+    place, pack, store, user_home, hermes_home, monkeypatch
+):
+    path = hermes_home / "cache" / "exec" / "id.txt"
+    path.parent.mkdir(parents=True)
+    path.write_text("ordinary\n", encoding="utf-8")
+    place("~/.ssh/id.txt")
+
+    def change():
+        shutil.rmtree(path.parent)
+        path.parent.symlink_to(user_home / ".ssh")
+
+    _swap(materialize, "check_session_file", monkeypatch, change)
+    packed = pack(ItemKind.HERMES_FILE, path, session_kind="exec_output")
+    assert packed.doc["object"] is None
+    assert SECRET not in _stored(store)
+
+
+def test_two_names_of_an_ordinary_session_file_do_not_hold_it_back(
+    pack, user_home, hermes_home, cfg, store, monkeypatch
+):
+    """An ordinary file with two names travels: where the credential places were read, wherever its other name lies;
+    where they could not all be read (a browser profile is enough), when both names lie in the session folder. Otherwise
+    it is refused by name, and ``--include-secret`` on its path releases it."""
+    folder = hermes_home / "cache" / "exec"
+    folder.mkdir(parents=True)
+    inside, outside = folder / "inside.txt", folder / "outside.txt"
+    for path, other in ((inside, folder / "copy.txt"), (outside, user_home / "backup.txt")):
+        path.write_text(f"ordinary {path.name}\n", encoding="utf-8")
+        os.link(path, other)
+    for path in (inside, outside):
+        assert [f.source_path for f in _discover("exec_output", path, hermes_home, cfg)[0]] == [str(path)]
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 60 + len(policy.HERMES_CREDENTIAL_PATHS))
+    crowd = user_home / ".mozilla" / "profile"
+    crowd.mkdir(parents=True)
+    for i in range(200):
+        (crowd / f"{i}.js").write_bytes(b"")
+    assert _discover("exec_output", inside, hermes_home, cfg)[1] == {}
+    assert _discover("exec_output", outside, hermes_home, cfg) == ([], {str(outside): "secret"})
+    assert pack(ItemKind.HERMES_FILE, inside, session_kind="exec_output").doc["object"]
+    assert pack(ItemKind.HERMES_FILE, outside, session_kind="exec_output").doc["skipped"] == "secret"
+    released = make_cfg(user_home, hermes_home, include_secret=(str(outside),))
+    assert _discover("exec_output", outside, hermes_home, released)[1] == {}
+    assert pack(ItemKind.HERMES_FILE, outside, use=released, session_kind="exec_output").doc["object"]
+
+
+def test_a_credential_with_two_names_in_a_session_folder_is_still_one(place, hermes_home, user_home, cfg, monkeypatch):
+    """Two of three names in the folder: the third is counted, not guessed. Also when nothing could be read."""
+    link = _link(place("auth.json"), hermes_home / "cache" / "exec" / "a.txt")
+    os.link(link, link.with_name("b.txt"))
+    for bound in (policy.LINKED_SCAN_MAX, 0):
+        monkeypatch.setattr(policy, "LINKED_SCAN_MAX", bound)
+        assert _discover("exec_output", link, hermes_home, cfg) == ([], {str(link): "hermes"})
+
+
+def test_the_second_name_hermes_gives_an_attached_image_does_not_hold_it_back(hermes_home, cfg, monkeypatch):
+    """★ Hermes v1.1.0 links each retained image into ``files`` beside ``native-inputs`` under a short name. Without a
+    look there, no image travels from a home whose credential places are too large to read."""
+    media = pytest.importorskip("gateway.session_ingress_media")
+    if not hasattr(media, "short_media_path"):
+        pytest.skip("this Hermes gives images no second name")
+    from gateway.platforms.base import get_document_cache_dir
+
+    data = b"\x89PNG image"
+    image = Path(get_document_cache_dir()) / "native-inputs" / hashlib.sha256(data).hexdigest() / "p.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(data)
+    short = media.short_media_path(image, publish=True)
+    assert short is not None and os.path.samefile(short, image) and os.stat(image).st_nlink == 2
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 0)
+    found, refused = _discover("native_inputs", image, hermes_home, cfg)
+    assert ([f.source_path for f in found], refused) == ([str(image)], {})
+
+
+@pytest.mark.parametrize("leads_to", ["ssh", "home", "hermes", "sessions", "system"])
+def test_a_session_folder_that_leads_to_a_credential_place_holds_no_session_files(
+    leads_to, pack, user_home, hermes_home, cfg, monkeypatch, tmp_path
+):
+    target = {
+        "ssh": user_home / ".ssh",
+        "home": user_home,
+        "hermes": hermes_home,
+        "sessions": hermes_home / "sessions",
+        "system": tmp_path / "system",
+    }[leads_to]
+    if leads_to == "system":  # a stand-in: no test links to a real one
+        monkeypatch.setattr(policy, "_system_denied", lambda path: Path(path) == target)
+    target.mkdir(exist_ok=True)
+    (target / "plain.txt").write_bytes(SECRET)
+    (hermes_home / "cache").mkdir(exist_ok=True)
+    (hermes_home / "cache" / "exec").symlink_to(target)
+    path = hermes_home / "cache" / "exec" / "plain.txt"
+    assert _discover("exec_output", path, hermes_home, cfg) == ([], {str(path): "hermes"})
+    assert pack(ItemKind.HERMES_FILE, path, session_kind="exec_output").doc["skipped"] == "hermes"
+
+
+def test_a_session_folder_on_another_disk_is_one(pack, tmp_path, hermes_home, cfg):
+    """The cache as a whole, or one folder alone, moved behind a link."""
+    cache = tmp_path / "disk" / "hermes-cache"
+    cache.mkdir(parents=True)
+    (hermes_home / "cache").symlink_to(cache)
+    alone = tmp_path / "disk" / "scripts"
+    alone.mkdir()
+    (cache / "exec").symlink_to(alone)
+    for kind in ("spillover", "exec_output"):
+        path = hermes_home / FOLDERS[kind][0]
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("ordinary\n", encoding="utf-8")
+        assert _discover(kind, path, hermes_home, cfg)[1] == {}
+        assert pack(ItemKind.HERMES_FILE, path, session_kind=kind).doc["object"]
+
+
+def test_a_session_folder_is_one_whatever_names_its_hermes_home(pack, user_home, hermes_home):
+    """The home itself given as a link, and a folder two profiles share."""
+    named = user_home / "named-home"
+    named.symlink_to(hermes_home)
+    profile = hermes_home / "profiles" / "work"
+    (profile / "cache").mkdir(parents=True)
+    (hermes_home / "cache" / "exec").mkdir(parents=True)
+    (profile / "cache" / "exec").symlink_to(hermes_home / "cache" / "exec")
+    for home in (named, profile):
+        path = home / "cache" / "exec" / "out.txt"
+        path.write_text("ordinary\n", encoding="utf-8")
+        own = make_cfg(user_home, home)
+        assert _discover("exec_output", path, home, own)[1] == {}
+        assert pack(ItemKind.HERMES_FILE, path, use=own, session_kind="exec_output").doc["object"]
+
+
+# -- folders and single files ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("credential", CREDENTIALS)
+def test_a_file_of_a_folder_is_judged_as_it_is_read(credential, place, pack, store, user_home, monkeypatch):
+    """★ Three changes between the scan and the read: a link in a file's place, a folder that is now a link, a key
+    written into a file. Each is named as left behind, the rest travels."""
+    root = user_home / "proj"
+    for rel in ("keep.txt", "swapped.txt", "sub/id.txt", "key.txt"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(f"{rel}\n", encoding="utf-8")
+    target = place(credential)
+    place("~/.ssh/id.txt")
+
+    def change():
+        (root / "swapped.txt").unlink()
+        os.link(target, root / "swapped.txt")
+        shutil.rmtree(root / "sub")
+        (root / "sub").symlink_to(user_home / ".ssh")
+        (root / "key.txt").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nSECOND-NAME-SECRET\n", encoding="utf-8")
+
+    _swap(filetree, "scan", monkeypatch, change)
+    packed = pack(ItemKind.FILE_TREE, root)
+    left = {n.path: n.why for n in (*packed.excluded, *packed.skipped)}
+    assert left["swapped.txt"] == CREDENTIALS[credential] and left["key.txt"] == "secret"
+    assert set(left) == {"swapped.txt", "sub/id.txt", "key.txt"}
+    assert SECRET not in _stored(store) and b"keep.txt" in _stored(store)
+
+
+@pytest.mark.parametrize("credential", CREDENTIALS)
+@pytest.mark.parametrize("late", [False, True])
+def test_a_single_file_is_judged_as_it_is_read(late, credential, place, pack, store, user_home, monkeypatch):
+    path = user_home / "extra.txt"
+    path.write_text("ordinary\n", encoding="utf-8")
+    target = place(credential)
+
+    def change():
+        path.unlink()
+        os.link(target, path)
+
+    if late:
+        _swap(materialize, "check_source_file", monkeypatch, change)
+    else:
+        change()
+    assert pack(ItemKind.EXTRA_FILE, path).doc["skipped"] == CREDENTIALS[credential]
+    assert SECRET not in _stored(store)
+
+
+def test_what_is_opened_is_a_regular_file_at_its_place(user_home, cfg):
+    """No pipe, no folder, no link at the name or on the way, and the descriptor stands at the beginning."""
+    root = user_home / "proj"
+    (root / "real").mkdir(parents=True)
+    (root / "real" / "a.txt").write_bytes(b"content")
+    fd = policy.open_source_file(root / "real" / "a.txt", cfg, item_root=root)
+    try:
+        assert os.read(fd, 100) == b"content"
+    finally:
+        os.close(fd)
+    os.mkfifo(root / "pipe")
+    (root / "name").symlink_to("real/a.txt")
+    for name in ("pipe", "real"):
+        with pytest.raises(PolicyDenied):
+            policy.open_source_file(root / name, cfg, item_root=root)
+    with pytest.raises(OSError):
+        policy.open_source_file(root / "name", cfg, item_root=root)
+    (root / "way").symlink_to("real")
+    with pytest.raises(OSError):
+        policy._open_place(str(root / "way" / "a.txt"))
+
+
+# -- git ------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("credential", CREDENTIALS)
+@pytest.mark.parametrize("state", ["untracked", "staged", "tracked", "late"])
+def test_a_link_in_a_work_tree_stays_out_of_the_pack(
+    state, credential, place, pack, git, user_home, tmp_path, monkeypatch
+):
+    """★ ``staged`` and ``tracked`` travelled before: only untracked files were compared with the credentials. ``late``
+    appears after the check, before git reads the work tree."""
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("keep.txt", "a\n")
+    r.write("notes.txt", "committed\n")
+    r.commit_all("one")
+    target = place(credential)
+    name = "notes.txt" if state == "tracked" else "new.txt"
+
+    def change():
+        (r.root / name).unlink(missing_ok=True)
+        os.link(target, r.root / name)
+
+    if state == "late":
+        _swap(gitpack, "_scan_all", monkeypatch, change)
+    else:
+        change()
+    if state == "staged":
+        r.add(name)
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert (name, CREDENTIALS[credential]) in {(n.path, n.why) for n in packed.excluded}
+    repo = ["--git-dir", str(tmp_path / "w" / "repo")]
+    for commit in (packed.doc["index_commit"], packed.doc["worktree_commit"]):
+        listed = git.out([*repo, "ls-tree", "-r", "--name-only", commit], cwd=None, spec=gitpack.RECEIVED).split()
+        assert (name in listed) == (state == "tracked")
+        if state == "tracked":
+            text = git.out([*repo, "cat-file", "blob", f"{commit}:{name}"], cwd=None, spec=gitpack.RECEIVED)
+            assert text.strip() == "committed"
+
+
+def test_a_tracked_folder_that_became_a_link_is_not_held_back(pack, git, user_home, tmp_path):
+    """git reads nothing through the link: the files are deleted, the link travels as one, whatever it leads to."""
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("sub/a.txt", "a\n")
+    r.commit_all("one")
+    (user_home / "other").mkdir()
+    (user_home / "other" / "a.txt").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    shutil.rmtree(r.root / "sub")
+    r.symlink("sub", str(user_home / "other"))
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert (packed.excluded, packed.skipped, packed.warnings) == ((), (), ())
+    listed = git.out(
+        ["--git-dir", str(tmp_path / "w" / "repo"), "ls-tree", "-r", packed.doc["worktree_commit"]],
+        cwd=None,
+        spec=gitpack.RECEIVED,
+    )
+    assert listed.split() == ["120000", "blob", listed.split()[2], "sub"]
+
+
+def test_files_that_come_and_go_do_not_send_git_back_to_the_start(pack, user_home, monkeypatch):
+    """Only what the policy withholds does: a build that writes and deletes files all the time ends the pack all the
+    same."""
+    r = RepoBuilder.init(user_home / "proj")
+    r.write("a.txt", "a\n")
+    r.commit_all("one")
+    real, looks = gitpack._scan_all, []
+
+    def scan(*args, **kwargs):
+        out = real(*args, **kwargs)
+        looks.append(1)
+        out.pathspecs.add(gitpack.encode_pathspec(b"tmp-%d" % len(looks)))
+        return out
+
+    monkeypatch.setattr(gitpack, "_scan_all", scan)
+    pack(ItemKind.GIT_REPO, r.root)
+    assert len(looks) == 2

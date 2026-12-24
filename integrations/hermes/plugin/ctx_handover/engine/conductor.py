@@ -1472,7 +1472,8 @@ class Conductor:
     def _left_behind(self, pack_id: str, final: FinalPlan) -> list[dict]:
         """What stays behind although the plan includes its item (contracts V34, V09; R23): every pack item's
         ``excluded`` entries — secrets, stash entries withheld as a whole (``why == "stash_secret"``) and what the
-        source's policy refused — plus the suspected secrets a blanket *yes* dropped (R25), each ``{"path", "why",
+        source's policy refused —, every single file (an extra, a session file) that was not packed after all, with its
+        ``skipped`` reason, plus the suspected secrets a blanket *yes* dropped (R25), each ``{"path", "why",
         "item_id"}``. The pack document is read through ``VerifiedBlocks`` (id-checked, size-capped); a path inside a
         work tree is named below the item's directory name (``proj/.env`` — short enough that every name fits the
         note's lines), stash entries keep E's text."""
@@ -1484,6 +1485,8 @@ class Conductor:
             if not isinstance(item, dict):
                 continue
             item_id = str(item.get("item_id") or "")
+            if isinstance(item.get("skipped"), str) and not item.get("object") and roots.get(item_id):
+                out.append({"path": roots[item_id], "why": item["skipped"], "item_id": item_id})
             for entry in item.get("excluded") or ():
                 if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
                     continue

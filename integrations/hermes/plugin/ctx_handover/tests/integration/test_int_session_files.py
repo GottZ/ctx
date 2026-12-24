@@ -11,7 +11,9 @@ import json
 import os
 from pathlib import Path
 
-from ctx_handover.engine.model import Mode, SessionRef
+import pytest
+
+from ctx_handover.engine.model import Mode, Options, PlanHints, SessionRef
 from ctx_handover.tests.integration._int3_helpers import run_job, session_in
 from ctx_handover.tests.unit.B import support
 
@@ -124,3 +126,115 @@ def test_int_a_file_that_never_left_is_not_reported_missing(online):
     (report,) = (server.data_dir() / "reports").glob(f"{job.job_id}*.md")
     text = report.read_text(encoding="utf-8")
     assert str(lost) in text and str(there) not in text
+
+
+SESSION_FOLDERS = {
+    "cache/spillover": ("result-{n}.txt", "Full output saved to: {path}"),
+    "cache/terminal-output": ("out-{n}.log", '{{"output": "x", "full_output_path": "{path}"}}'),
+    "cache/pruned": ("s_{n}_read_ab.txt", "[read_file] read /x — full result: {path}"),
+    "cache/exec": ("stdout-{n}.txt", '{{"output": "x", "stdout_spill_path": "{path}"}}'),
+    "cache/delegation": ("subagent-summary-{n}.txt", "Full subagent output saved to: {path}"),
+}
+"""Each folder of session files with a name Hermes gives a file there and the sentence that names it."""
+
+
+@pytest.mark.parametrize("mode", [Mode.PUSH, Mode.PULL])
+def test_int_a_credential_does_not_leave_by_a_second_name_in_a_session_folder(online, mode):
+    """★ Four credentials, each hard-linked into all five folders whose files travel with a session, and named by the
+    conversation as Hermes names its own files there. Before: all twenty arrived, and nothing was said."""
+    server, laptop, _listener, peer = online
+    here, there = (laptop, server) if mode is Mode.PUSH else (server, laptop)
+    secret = b"SECOND-NAME-"
+    places = {
+        "proxy_token": here.hermes_home / "proxy_token",
+        "auth.json": here.hermes_home / "auth.json",
+        ".env": here.hermes_home / ".env",
+        "id_ed25519": here.home / ".ssh" / "id_ed25519",
+    }
+    links: list[Path] = []
+    plain: list[Path] = []
+    results: list[str] = []
+    for n, (name, place) in enumerate(places.items()):
+        place.parent.mkdir(parents=True, exist_ok=True)
+        before = place.read_bytes() if place.exists() else b""
+        value = {"x": "SECOND-NAME-" + name} if name == "auth.json" and not before else None
+        place.write_bytes(json.dumps(value).encode() if value else before + b"\n#" + secret + name.encode() + b"\n")
+        for folder, (pattern, marker) in SESSION_FOLDERS.items():
+            link = here.hermes_home / folder / pattern.format(n=n)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.link(place, link)
+            links.append(link)
+            results.append(marker.format(path=link))
+    for folder, (pattern, marker) in SESSION_FOLDERS.items():
+        path = here.hermes_home / folder / pattern.format(n="plain")
+        path.write_text(f"ordinary output of {folder}\n", encoding="utf-8")
+        os.link(path, path.with_name("other-" + path.name))
+        plain.append(path)
+        results.append(marker.format(path=path))
+
+    def extra(b, sid: str) -> None:
+        for i, result in enumerate(results):
+            b.assistant(sid, "", tool_calls=[b.tool_call("terminal", {}, call_id=f"h{i}")])
+            b.tool(sid, f"h{i}", result, name="terminal")
+
+    work = here.home / "work"
+    work.mkdir()
+    (work / "notes.txt").write_text("notes\n", encoding="utf-8")
+    ref = SessionRef(id=session_in(here, work, "Second names", extra=extra))
+    job = run_job(laptop, mode, peer, ref)
+    assert job.row.get("state") == "done", job.why()
+    arrived = [p for root in {there.home, there.hermes_home} for p in root.rglob("*") if p.is_file()]
+    assert [p for p in arrived if secret in p.read_bytes()] == []
+    named = {n.path: n.why for n in job.final.plan.not_transferred}
+    assert {str(p) for p in links} <= set(named)
+    assert {named[str(p)] for p in links} == {"hermes", "secret"}
+    for path in plain:  # two names in the same folder: an ordinary file, it travels
+        copy = there.hermes_home / path.relative_to(here.hermes_home)
+        assert copy.read_bytes() == path.read_bytes()
+
+
+def test_int_a_file_that_becomes_a_credential_after_the_plan_stays_and_is_named(online, monkeypatch):
+    """★ The plan accepted three files; before they are packed, one session file and one extra are replaced by links to
+    the token of ``hermes proxy``, and one session file is deleted. None of it travels, the report names all three."""
+    from ctx_handover.engine import materialize
+
+    server, laptop, _listener, peer = online
+    folder = laptop.hermes_home / "cache" / "exec"
+    folder.mkdir(parents=True)
+    swapped, gone, extra_file = folder / "stdout-1.txt", folder / "stdout-2.txt", laptop.home / "extra.txt"
+    for path in (swapped, gone, extra_file):
+        path.write_text("ordinary\n", encoding="utf-8")
+    token = laptop.hermes_home / "proxy_token"
+    token.write_text("the token of hermes proxy\n", encoding="utf-8")
+    pack = materialize.pack_plan_item
+
+    def late(item, **kwargs):
+        if token.stat().st_nlink == 1:
+            for path in (swapped, extra_file):
+                path.unlink()
+                os.link(token, path)
+            gone.unlink()
+        return pack(item, **kwargs)
+
+    monkeypatch.setattr(materialize, "pack_plan_item", late)
+
+    def extra(b, sid: str) -> None:
+        for i, path in enumerate((swapped, gone)):
+            b.assistant(sid, "", tool_calls=[b.tool_call("execute_code", {}, call_id=f"x{i}")])
+            b.tool(sid, f"x{i}", json.dumps({"output": "x", "stdout_spill_path": str(path)}), name="execute_code")
+
+    work = laptop.home / "work"
+    work.mkdir()
+    (work / "notes.txt").write_text("notes\n", encoding="utf-8")
+    sid = session_in(laptop, work, "Swapped", extra=extra)
+    options = Options(refine="off", yes=True, hints=PlanHints(include=(str(extra_file),)))
+    job = run_job(laptop, Mode.PUSH, peer, SessionRef(id=sid), options=options)
+    assert job.row.get("state") == "done", job.why()
+    assert {str(swapped), str(gone), str(extra_file)} <= {i.source_path for i in job.final.plan.items}
+    arrived = [p for root in {server.home, server.hermes_home} for p in root.rglob("*") if p.is_file()]
+    assert not any(b"the token of hermes proxy" in p.read_bytes() for p in arrived)
+    left = {e["path"]: e["why"] for e in job.row["result"]["left_behind"]}
+    assert left == {str(swapped): "hermes", str(extra_file): "hermes", str(gone): "missing"}
+    (report,) = (server.data_dir() / "reports").glob(f"{job.job_id}*.md")
+    text = report.read_text(encoding="utf-8")
+    assert all(str(path) in text for path in left)

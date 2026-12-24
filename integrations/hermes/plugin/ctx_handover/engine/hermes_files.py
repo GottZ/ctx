@@ -48,7 +48,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -56,7 +55,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from .errors import PolicyDenied
 from .model import HermesPaths
 from .paths import check_rel, rules_for
-from .policy import HERMES_FILE_AREAS, HERMES_FILE_KINDS, PolicyConfig, is_hermes_protected
+from .policy import HERMES_FILE_AREAS, HERMES_FILE_KINDS, PolicyConfig, SourceCheckCache, check_session_file
 
 SPILLOVER = "spillover"
 HOOK_OUTPUTS = "hook_outputs"
@@ -77,8 +76,11 @@ SESSION_FILE_KINDS: tuple[str, ...] = (
 """Every kind this module discovers and places (K0's ``HERMES_FILE_KINDS`` gates discovery and placement)."""
 
 SPILL_RE: re.Pattern = re.compile(r"^Full (?:subagent )?output saved to: (.+)$", re.MULTILINE)
-"""Every marker below is tied to the start or the end of its line, so one quoted in the JSON of another result (a
-``session_search`` over other conversations) is not taken for this session's own."""
+"""This marker and the three after it are tied to the start or the end of their line, so one quoted in the JSON of
+another result (a ``session_search`` over other conversations) is not taken for this session's own. One quoted as plain
+text, on a line of its own, is: the file it names travels, also when it belongs to another conversation of this
+profile. ``JSON_PATH_RE`` is not tied to a line; a result quoted inside a JSON string does not match, because its
+quotation marks are escaped there."""
 HOOK_RE: re.Pattern = re.compile(
     r"full content saved to (.{1,4096}?)(?:; open it with read_file[^\]\r\n]*)?\]$", re.MULTILINE
 )
@@ -309,41 +311,28 @@ def discover(
     *,
     rejected: list[tuple[str, str]] | None = None,
 ) -> list[HermesFile]:
-    """Session files the plan may carry: references that exist as regular files (no symlinks) within
-    ``cfg.max_hermes_file_bytes`` and outside every Hermes credential store. ``rejected`` (optional) collects
-    ``(source_path, reason)`` for the rest (``missing`` | ``symlink`` | ``special`` | ``size`` | ``hermes``), also for a
-    file a marker names in a Hermes home that ``references`` cannot place (``hermes``)."""
+    """Session files the plan may carry: references ``policy.check_session_file`` allows — regular files (no links)
+    within ``cfg.max_hermes_file_bytes``, in the folder of their kind, no second name of a credential. ``rejected``
+    (optional) collects ``(source_path, reason)`` for the rest (``missing`` | ``unreadable`` | ``symlink`` |
+    ``special`` | ``size`` | ``hermes`` | ``secret``), also for a file a marker names in a Hermes home that
+    ``references`` cannot place (``hermes``)."""
     found: list[HermesFile] = []
+    cache = SourceCheckCache()
     unplaced: dict[str, None] = {}
     queue = references(rows, lineage_ids, hermes, unplaced=unplaced)
     seen = {ref["source_path"] for ref in queue}
     for ref in queue:  # grows: the original of a shortened result can itself name a file
         path = ref["source_path"]
-        reason = None
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            reason = "missing"
-        except OSError:
-            reason = "unreadable"
-        else:
-            if stat.S_ISLNK(st.st_mode):
-                reason = "symlink"
-            elif not stat.S_ISREG(st.st_mode):
-                reason = "special"
-            elif st.st_size > cfg.max_hermes_file_bytes:
-                reason = "size"
-            elif (
-                ref["kind"] not in HERMES_FILE_KINDS  # K0 does not list the kind (yet): never carried
-                or _resolves_outside_area(path, ref["kind"], hermes)
-                or is_hermes_protected(Path(path), cfg, session_file_kind=ref["kind"])
-            ):
-                reason = "hermes"
-        if reason is not None:
+        verdict = check_session_file(Path(path), ref["kind"], cfg, cache=cache)
+        if not verdict.allowed:
             if rejected is not None:
-                rejected.append((path, reason))
+                rejected.append((path, str(verdict.reason)))
             continue
-        found.append(HermesFile(ref["kind"], path, ref["rel"], int(st.st_size), ref["session_id"]))
+        try:
+            size = int(os.lstat(path).st_size)
+        except OSError:
+            size = 0  # gone since the check: the pack step says so
+        found.append(HermesFile(ref["kind"], path, ref["rel"], size, ref["session_id"]))
         if ref["kind"] == PRUNED:
             for inner in references(({"content": _read_text(path)},), lineage_ids, hermes, unplaced=unplaced):
                 if inner["source_path"] not in seen:
@@ -361,12 +350,6 @@ def _read_text(path: str) -> str:
             return fh.read()
     except OSError:
         return ""
-
-
-def _resolves_outside_area(path: str, kind: str, hermes: HermesPaths) -> bool:
-    root = os.path.realpath(area_root(kind, hermes))
-    real = os.path.realpath(path)
-    return os.path.commonpath([root, real]) != root or real == root
 
 
 def checked_basename(name: str) -> str:

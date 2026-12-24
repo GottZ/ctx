@@ -97,11 +97,12 @@ from .model import (
 from .paths import PlatformRules, check_rel, under_any
 from .policy import (
     PolicyConfig,
+    SourceCheckCache,
     Verdict,
     check_extra,
+    check_session_file,
     check_source_file,
     is_denied_name,
-    is_hermes_protected,
 )
 
 # ---------------------------------------------------------------------------------------------------------
@@ -299,6 +300,7 @@ class _Builder:
         self.home = _real(str(cfg.home))
         own = [str(p) for p in (cfg.hermes_home, cfg.hermes_root) if p is not None and str(p) != ""]
         self.homes = collector.HomeRule.for_host(str(cfg.home), cfg, own_hermes=own, real=_real)
+        self.session_files = SourceCheckCache()  # one plan, one look at the credential files
 
     # -- bookkeeping -------------------------------------------------------------------------------------
     def refuse(self, path: str, why: str) -> None:
@@ -460,19 +462,15 @@ class _Builder:
         if rejected is not None:  # refused by the session-file discovery (W040): named, never an item
             self.deny(d, _WHY_BY_REASON.get(rejected, "hermes"))
             return
-        kind = d.hermes_kind
-        p = Path(d.path)
+        verdict = check_session_file(Path(d.path), d.hermes_kind or "", self.cfg, cache=self.session_files)
         try:
-            st = os.lstat(p)
+            d.size = os.lstat(d.path).st_size
         except OSError:
-            self.deny(d, "missing")
-            return
-        if kind is None or is_hermes_protected(p, self.cfg, session_file_kind=kind) or not stat.S_ISREG(st.st_mode):
-            self.deny(d, "hermes")
-            return
-        d.size = st.st_size
-        if st.st_size > self.cfg.max_hermes_file_bytes:
+            verdict = Verdict(False, "missing")
+        if verdict.reason == "size":
             self.over_limit(d)
+        elif not verdict.allowed:
+            self.deny(d, _why(verdict))
 
     # -- merges ------------------------------------------------------------------------------------------
     def suggested_path(self, raw: object, origin: Origin, reason: str, *, explicit: bool = False) -> _Draft | None:

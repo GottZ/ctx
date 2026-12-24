@@ -16,9 +16,18 @@ Follows Hermes v1.1.0. What a handover left out, or could have taken along, on n
   container image, a path inside a sandbox, or the paths of the first machine when a session moves on to a third.
 - A file one of Hermes' markers names in a Hermes home that the plugin cannot place is listed under "Not transferred".
 - The note says which folder `~/.hermes` in the conversation means, where `~` leads elsewhere on this machine.
-- **Credentials:** a hard link to Hermes' `proxy_token` (v1.0.1) or to a `.codex` folder in the Hermes home (v1.1.0) is
-  left out like the file itself. The secrets list knows every copy of a `.env` (`.env-prod`, `.env_backup`), the
-  history files of all shells and clients (`.*_history`) and `oauth_creds.json`.
+- **Credentials under a second name:** a hard link to a credential file was left out only in a folder without git and
+  among the untracked files of a repository. It is now left out, and named, also in the folders of Hermes whose files
+  travel with a session (`cache/spillover`, `cache/terminal-output` and the others) and when git tracks its name. The
+  same check runs once more on the open file, so a link that takes a file's place after the plan does not travel. An
+  ordinary file with two names still travels, and so do the images Hermes v1.1.0 itself gives a second name; what the
+  check cannot tell apart is left out and named (see *Unredacted* in [Safety](docs/security.md)).
+- A single file or session file that is refused or gone when it is packed is named as left behind; before, it was
+  missing without a word.
+- A session folder that is a link into `~/.ssh`, the Hermes home or another protected place holds no session files.
+- **Credentials of newer versions:** Hermes' `proxy_token` (v1.0.1) and a `.codex` folder in the Hermes home (v1.1.0) are
+  on the list. The secrets list knows every copy of a `.env` (`.env-prod`, `.env_backup`), the history files of all
+  shells and clients (`.*_history`) and `oauth_creds.json`.
 - **Calls on another computer** (`device`, v1.0.0) no longer count as files of this one.
 - **Goals:** the cap on a goal's turns is what the receiving machine gives its own goals, not 20. A paused goal that
   wakes itself to check on something outside (v1.0.3) is quiet while the session is handed over, and arrives quiet.

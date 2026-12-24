@@ -149,7 +149,7 @@ def test_r3_e_f27_target_update_drops_chains_too(user_home, tmp_path, cfg, store
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
     dest = handover_root / "tree"
     st = filetree.prepare_fresh(
-        store, filetree.pack_tree(entries, root, store), handover_root / ".ctxh-f", LINUX, dest=dest
+        store, filetree.pack_tree(entries, root, store, cfg=cfg), handover_root / ".ctxh-f", LINUX, dest=dest
     )
     fp = filetree.commit(st)["fingerprint"]
     manifest = _manifest(store, [_ln("l", "../../out"), _ln("k", "l/x")])

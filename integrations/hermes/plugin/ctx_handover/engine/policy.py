@@ -29,7 +29,11 @@ file with more than one link is compared by identity ``(st_dev, st_ino)`` with t
 symlink to it. The walk that learns those identities runs once per scan, only when a linked file shows up, and stops
 after ``LINKED_SCAN_MAX`` entries; when it stopped before it had looked at everything, a linked file it does not know
 is refused as well (``secret``, or ``hermes`` while a Hermes place was left unread; R3-M2). Other accounts' homes are
-not walked.
+not walked. A session file of Hermes is judged the same way (``check_session_file``), except where all its names lie in
+the folders Hermes itself links such files between.
+
+A name can lead to another file between its check and the read. So nothing is read out by name: ``open_source_file``
+opens the place the check resolved, follows no link on the way, and judges the open file once more.
 
 ``PolicyConfig`` describes the host where the checks run: ``case_insensitive`` is its filesystem's behaviour,
 ``target_os`` the OS whose naming rules apply to paths written here.
@@ -1174,12 +1178,33 @@ def _session_area(kind: str, cfg: PolicyConfig) -> Path | None:
     return None if area is None else cfg.hermes_home.joinpath(*area)
 
 
-def _in_session_area(path: Path, kind: str, cfg: PolicyConfig) -> bool:
+def _session_areas(kind: str, cfg: PolicyConfig) -> tuple[Path, ...]:
+    """The folder of ``kind`` as given and where it really lies. Links may move it, with the Hermes home, its cache or
+    alone, to another disk or into the same folder of another profile; a link that leads it to anything else of Hermes,
+    a home, a system place or a credential folder does not count: a file there is no session file."""
     area = _session_area(kind, cfg)
     if area is None:
-        return False
+        return ()
+    real = Path(os.path.realpath(area))
+    if real == area:
+        return (area,)
     ci = cfg.case_insensitive
-    return any(_inside(path, a, ci) and Path(path) != a for a in {area, Path(os.path.realpath(area))})
+    tail = ("native-inputs",) if kind == "native_inputs" else HERMES_FILE_AREAS[kind]
+    if _parts_abs(real, ci)[-len(tail) :] != tail:
+        around = (*_hermes_bases(cfg), Path(cfg.home), Path(os.path.realpath(cfg.home)))
+        if (
+            any(_inside(real, base, ci) for base in _hermes_bases(cfg))
+            or any(_inside(base, real, ci) for base in around)
+            or _system_denied(real)
+            or is_denied_name(str(real), case_insensitive=ci)
+        ):
+            return (area,)
+    return (area, real)
+
+
+def _in_session_area(path: Path, kind: str, cfg: PolicyConfig) -> bool:
+    ci = cfg.case_insensitive
+    return any(_inside(path, a, ci) and Path(path) != a for a in _session_areas(kind, cfg))
 
 
 def _hermes_bases(cfg: PolicyConfig, resolve: Callable[[Path], str] = os.path.realpath) -> list[Path]:
@@ -1213,7 +1238,8 @@ def is_hermes_protected(
     ``<HERMES_HOME>/handover-workspaces`` (R29; each spelling judged on its own, so a link out of it is still
     protected; credential stores and the plugin data dir are never exempt). With ``session_file_kind`` (one of
     ``HERMES_FILE_KINDS``), a path inside that kind's area is not protected unless it is a credential store.
-    ``cache``: the ``SourceCheckCache`` of the current scan (optional)."""
+    ``cache``: the ``SourceCheckCache`` of the current scan (optional). This judges the place only: whether a session
+    file may leave is ``check_session_file``."""
     if session_file_kind is not None and session_file_kind not in HERMES_FILE_KINDS:
         raise PolicyDenied(f"unknown session file kind {session_file_kind!r}", reason="hermes")
     ci = cfg.case_insensitive
@@ -1236,6 +1262,14 @@ def _head(path: Path, *, follow: bool) -> bytes | None:
     except OSError:
         return None
     try:
+        return _head_of(fd)
+    finally:
+        os.close(fd)
+
+
+def _head_of(fd: int) -> bytes | None:
+    """``_head`` of an open file, from its current position."""
+    try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
         chunks = []
@@ -1249,8 +1283,6 @@ def _head(path: Path, *, follow: bool) -> bytes | None:
         return b"".join(chunks)
     except OSError:
         return None
-    finally:
-        os.close(fd)
 
 
 def _has_key_marker(head: bytes) -> bool:
@@ -1346,10 +1378,9 @@ def check_source_file(
     ci = cfg.case_insensitive
     lexical = _cand(os.path.normpath(p), ci)
     real = _cand(memo._realpath(p, lst), ci)
-    if _system_denied_parts(lexical.parts) or _system_denied_parts(real.parts):
-        return Verdict(False, "secret")
-    if _protected((lexical, real), cfg, memo, None):
-        return Verdict(False, "hermes")
+    verdict = _judge_place(lexical, real, cfg, memo)
+    if verdict is not None:
+        return verdict
     if stat.S_ISLNK(lst.st_mode):
         if not follow:
             return Verdict(False, "symlink")
@@ -1361,10 +1392,40 @@ def check_source_file(
             return Verdict(False, "unreadable")
     else:
         st = lst
+    return _judge_file(
+        st, lexical, real, cfg, memo, explicit=explicit, item_root=item_root, head=lambda: _head(p, follow=follow)
+    )
+
+
+def _judge_place(lexical: _Cand, real: _Cand, cfg: PolicyConfig, memo: SourceCheckCache) -> Verdict | None:
+    """The never-releasable rules of ``check_source_file``: system paths, the Hermes root and its credential stores."""
+    spellings = (lexical,) if real.text == lexical.text else (lexical, real)
+    if any(_system_denied_parts(c.parts) for c in spellings):
+        return Verdict(False, "secret")
+    if _protected(spellings, cfg, memo, None):
+        return Verdict(False, "hermes")
+    return None
+
+
+def _judge_file(
+    st: os.stat_result,
+    lexical: _Cand,
+    real: _Cand,
+    cfg: PolicyConfig,
+    memo: SourceCheckCache,
+    *,
+    explicit: bool,
+    item_root: Path | None,
+    head: Callable[[], bytes | None],
+) -> Verdict:
+    """The rest of ``check_source_file``, on what ``st`` says the path is; ``head`` reads its beginning."""
+    ci = cfg.case_insensitive
     if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
         return Verdict(False, "special")
     lifted = _lifted(cfg, lexical.text, real.text)
-    denied = is_denied_name(lexical.text, case_insensitive=ci) or is_denied_name(real.text, case_insensitive=ci)
+    denied = is_denied_name(lexical.text, case_insensitive=ci) or (
+        real.text != lexical.text and is_denied_name(real.text, case_insensitive=ci)
+    )
     if denied and not lifted:
         return Verdict(False, "secret")
     if item_root is not None:
@@ -1374,19 +1435,153 @@ def check_source_file(
         return Verdict(False, "outside_home")
     if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
         # L9: a hard link is a second name of a credential file — judged like a symlink to it (never a read first)
-        linked = memo._linked_reason(st)
-        if linked == "hermes" or (linked is not None and not lifted):
-            return Verdict(False, linked)
+        verdict = _judge_linked(st, memo, lifted=lifted)
+        if verdict is not None:
+            return verdict
     if stat.S_ISDIR(st.st_mode):
         return _OK
     if st.st_size > cfg.max_file_bytes and not explicit:
         return Verdict(False, "size")
-    head = _head(p, follow=follow)
-    if head is None:
+    start = head()
+    if start is None:
         return Verdict(False, "unreadable")
-    if not lifted and _has_key_marker(head):
+    if not lifted and _has_key_marker(start):
         return Verdict(False, "secret")
     return _OK
+
+
+def _judge_linked(st: os.stat_result, memo: SourceCheckCache, *, lifted: bool) -> Verdict | None:
+    """The refusal of a file with more than one link that is, or may be, a known credential (L9), else None.
+    ``--include-secret`` lifts ``secret``, never ``hermes`` (R19)."""
+    linked = memo._linked_reason(st)
+    if linked == "hermes" or (linked is not None and not lifted):
+        return Verdict(False, linked)
+    return None
+
+
+def check_session_file(path: Path, kind: str, cfg: PolicyConfig, *, cache: SourceCheckCache | None = None) -> Verdict:
+    """May this session file of Hermes (``kind``: one of ``HERMES_FILE_KINDS``) be transferred?
+
+    It is a regular file, no link, within ``max_hermes_file_bytes``, in the folder of its kind by its name and by its
+    realpath, in no credential store (``hermes``), and no second name of a credential file: that is judged as in
+    ``check_source_file``, and ``--include-secret`` on its path releases the same. Its name and content are not judged:
+    Hermes names these files, and they are parts of the conversation, which travels unredacted. Planning
+    (``hermes_files.discover``, the plan builder) and packing ask this one function."""
+    p = Path(path)
+    try:
+        lst = os.lstat(p)
+    except FileNotFoundError:
+        return Verdict(False, "missing")
+    except (OSError, ValueError):
+        return Verdict(False, "unreadable")
+    lexical, real = (_cand(c, cfg.case_insensitive) for c in _candidates(p))
+    return _judge_session_file(lst, lexical, real, kind, cfg, _memo(cache, cfg))
+
+
+def _judge_session_file(
+    st: os.stat_result, lexical: _Cand, real: _Cand, kind: str, cfg: PolicyConfig, memo: SourceCheckCache
+) -> Verdict:
+    if stat.S_ISLNK(st.st_mode):
+        return Verdict(False, "symlink")
+    if not stat.S_ISREG(st.st_mode):
+        return Verdict(False, "special")
+    if st.st_size > cfg.max_hermes_file_bytes:
+        return Verdict(False, "size")
+    if (
+        kind not in HERMES_FILE_KINDS
+        or not _in_session_area(Path(real.text), kind, cfg)
+        or _protected((lexical, real), cfg, memo, kind)
+    ):
+        return Verdict(False, "hermes")
+    if st.st_nlink > 1 and not _all_names_ordinary(st, Path(real.text), kind):
+        verdict = _judge_linked(st, memo, lifted=_lifted(cfg, lexical.text, real.text))
+        if verdict is not None:
+            return verdict
+    return _OK
+
+
+def _all_names_ordinary(st: os.stat_result, real: Path, kind: str) -> bool:
+    """Every name of the session file ``st`` lies where only such files lie: in its own folder or, for an attached
+    image, in ``files`` beside ``native-inputs``, where Hermes gives it a short second name (v1.1.0,
+    ``gateway/session_ingress_media.py``). Then it is no credential, whatever the bounded walk could not read."""
+    folders = [real.parent]
+    if kind == "native_inputs":
+        folders.append(real.parents[2] / "files")
+    names = 0
+    for folder in folders:
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    names += os.path.samestat(entry.stat(follow_symlinks=False), st)
+        except OSError:
+            continue
+    return names >= st.st_nlink
+
+
+_THROUGH = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _open_place(real: str) -> int:
+    """Open the file at the resolved path ``real`` for reading and follow no link, neither at its name nor on the way (a
+    folder that became a link since the path was resolved ends in ``OSError``). Where the platform cannot open below a
+    folder (Windows), only the name itself is protected, as far as ``O_NOFOLLOW`` exists."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if os.open not in os.supports_dir_fd:
+        return os.open(real, flags)
+    root, *folders, name = PurePath(real).parts
+    at = os.open(root, _THROUGH)
+    try:
+        for folder in folders:
+            below = os.open(folder, _THROUGH, dir_fd=at)
+            os.close(at)
+            at = below
+        return os.open(name, flags, dir_fd=at)
+    finally:
+        os.close(at)
+
+
+def open_source_file(
+    path: Path,
+    cfg: PolicyConfig,
+    *,
+    explicit: bool = False,
+    item_root: Path | None = None,
+    session_file_kind: str | None = None,
+    cache: SourceCheckCache | None = None,
+) -> int:
+    """Open a file that ``check_source_file`` (with ``explicit``, ``item_root``) or ``check_session_file`` (with
+    ``session_file_kind``) allowed, and judge the open file by the same rules. Returns the descriptor, at the beginning.
+
+    Between the check of a name and the read, the name can come to lead to another file: a hard link to a credential, a
+    folder that is now a link, a key written into it. The descriptor cannot: what is judged here is what is read.
+    ``PolicyDenied`` (``details["reason"]``) when it is refused; ``OSError`` when it cannot be opened. ``cache`` may be
+    that of one pack step: a folder it resolved earlier that has become a link since is not followed."""
+    memo = _memo(cache, cfg)
+    p = Path(path)
+    ci = cfg.case_insensitive
+    real = os.path.join(memo._resolve(p.parent), p.name)
+    fd = _open_place(real)
+    try:
+        st = os.fstat(fd)
+        lexical = _cand(os.path.normpath(p), ci)
+        resolved = lexical if real == lexical.text else _cand(real, ci)
+        if session_file_kind is not None:
+            verdict = _judge_session_file(st, lexical, resolved, session_file_kind, cfg, memo)
+        else:
+            verdict = _judge_place(lexical, resolved, cfg, memo) or _judge_file(
+                st, lexical, resolved, cfg, memo, explicit=explicit, item_root=item_root, head=lambda: _head_of(fd)
+            )
+        if verdict.allowed and not stat.S_ISREG(st.st_mode):
+            verdict = Verdict(False, "special")
+        if not verdict.allowed:
+            raise PolicyDenied(
+                "the file is not what it was when it was checked", reason=str(verdict.reason), path=str(path)[:300]
+            )
+        os.lseek(fd, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def check_extra(

@@ -6,10 +6,12 @@ and streams ``git pack-objects --revs --thin`` straight into blocks. Every new o
 repository under the job's staging directory whose alternates point at the source's object store; the user's
 ``.git`` (refs, index, objects, config) and work tree stay byte-identical.
 
-Secrets policy (I6, R23): untracked files go through ``policy.check_source_file`` (name, directory, content sniff,
-size); tracked paths with a denied name and modified tracked files whose content sniffs as a key are excluded
-(a staged copy is reset to HEAD in the temporary index); every stash entry is checked over its work-tree, index
-and untracked commits and withheld as a whole when it carries a denied path or key that differs from its base.
+Secrets policy (I6, R23): untracked files go through ``policy.check_source_file`` (name, directory, second name of a
+credential, content sniff, size); tracked paths with a denied name and modified tracked files whose content sniffs as a
+key or that are a second name of a credential are excluded (a staged copy is reset to HEAD in the temporary index);
+every stash entry is checked over its work-tree, index and untracked commits and withheld as a whole when it carries a
+denied path or key that differs from its base. git reads the work tree by itself; the check runs again after it, and
+what came in meanwhile sends both back to the start.
 Everything left behind is reported (``excluded``/``skipped``).
 """
 
@@ -53,7 +55,7 @@ from .gitops import (
 from .jsonutil import canonical_bytes
 from .model import GitState, NotTransferred
 from .paths import strip_url_userinfo
-from .policy import PolicyConfig, SourceCheckCache, check_source_file, is_denied_name, sniff_bytes, sniff_secret
+from .policy import PolicyConfig, SourceCheckCache, check_source_file, is_denied_name, sniff_bytes
 
 PACK_MEDIA = "application/x-git-pack"
 TREE_MEDIA = "application/json"
@@ -97,7 +99,15 @@ class _Scan:
     excluded: list[NotTransferred] = field(default_factory=list)
     skipped: list[NotTransferred] = field(default_factory=list)
     pathspecs: set[str] = field(default_factory=set)
+    withheld: set[str] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
+
+    def withhold(self, rec: bytes, why: str) -> None:
+        """What the policy does not release: named as left behind, and a reason to read the repository again when it
+        came in while git did (``pack_repo``)."""
+        self.excluded.append(NotTransferred(display_path(rec), why))
+        self.pathspecs.add(encode_pathspec(rec))
+        self.withheld.add(encode_pathspec(rec))
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -140,8 +150,7 @@ def _scan_untracked(
             continue
         if stat.S_ISLNK(st.st_mode):
             if is_denied_name(os.fsdecode(rec), case_insensitive=cfg.case_insensitive) and not _lifted(cfg, path):
-                out.excluded.append(NotTransferred(display_path(rec), "secret"))
-                out.pathspecs.add(encode_pathspec(rec))
+                out.withhold(rec, "secret")
             continue
         if not stat.S_ISREG(st.st_mode):
             out.skipped.append(NotTransferred(display_path(rec), "special"))
@@ -152,9 +161,11 @@ def _scan_untracked(
         if verdict.allowed:
             continue
         why = verdict.reason or "special"
-        target = out.skipped if why in {"size", "missing", "unreadable", "special"} else out.excluded
-        target.append(NotTransferred(display_path(rec), why))
-        out.pathspecs.add(encode_pathspec(rec))
+        if why in {"size", "missing", "unreadable", "special"}:
+            out.skipped.append(NotTransferred(display_path(rec), why))
+            out.pathspecs.add(encode_pathspec(rec))
+        else:
+            out.withhold(rec, why)
     if count > cfg.max_untracked_files:
         top = [name for name, _ in per_dir.most_common(5)]
         raise PolicyDenied(
@@ -167,15 +178,18 @@ def _scan_untracked(
 
 
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
+    """Tracked files that must not leave as they are now: a denied name, and a changed file the policy refuses for what
+    it is — a private key, or a second name (hard link) of a credential file. The size limit does not apply to what git
+    tracks."""
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
-    denied: list[bytes] = []
+    denied: dict[bytes, str] = {}
     for rec in git.iter_z(["ls-files", "-z", "--cached"], cwd=root, spec=spec, cancelled=cancelled):
         if (
             rec
             and is_denied_name(os.fsdecode(rec), case_insensitive=cfg.case_insensitive)
             and not _lifted(cfg, _abs(root, rec))
         ):
-            denied.append(rec)
+            denied[rec] = "secret"
     changed: set[bytes] = set()
     for args in (["diff-files", "--name-only", "-z", "--no-ext-diff"], ["diff-index", "--cached", "--name-only", "-z"]):
         if args[0] == "diff-index":
@@ -186,30 +200,37 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
         # must succeed: a failed (killed) listing would read as "nothing changed" and skip the content sniff
         proc = git.run(args, cwd=root, spec=spec, cancelled=cancelled)
         changed.update(r for r in proc.stdout.split(b"\x00") if r)
+    policy_cache = SourceCheckCache()
     for rec in sorted(changed):
         if rec in denied:
             continue
         path = _abs(root, rec)
         try:
-            st = os.lstat(path)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
         except OSError:
             continue
-        if not stat.S_ISREG(st.st_mode) or st.st_size > cfg.max_file_bytes or _lifted(cfg, path):
-            continue
-        if sniff_secret(path):
-            denied.append(rec)
+        verdict = check_source_file(path, cfg, explicit=True, item_root=root, cache=policy_cache, follow_link=False)
+        if verdict.reason in {"secret", "hermes", "unreadable"}:  # git itself reads nothing through a linked folder
+            denied[rec] = verdict.reason
     has_head = head_info(git, root)[0] is not None
-    for rec in denied:
+    for rec, why in denied.items():
         in_head = has_head and (
             git.run(["cat-file", "-e", b"HEAD:" + rec], cwd=root, spec=spec, check=False).returncode == 0
         )
-        out.excluded.append(NotTransferred(display_path(rec), "secret"))
-        out.pathspecs.add(encode_pathspec(rec))
+        out.withhold(rec, why)
         if in_head:
             out.warnings.append(
                 f"{display_path(rec)} looks like a secret file, but git tracks it: the version in the last commit "
                 "travels with the git history, its uncommitted changes do not travel"
             )
+
+
+def _scan_all(git: Git, root: Path, cfg: PolicyConfig, include: frozenset[str], cancelled: Callable[[], bool]) -> _Scan:
+    out = _Scan()
+    _scan_untracked(git, root, cfg, include, out, cancelled)
+    _scan_tracked(git, root, cfg, out, cancelled)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -626,11 +647,15 @@ def pack_repo(
     repo = workdir / "repo"
     _init_temp_repo(git, repo, common, fmt)
 
-    scan = _Scan()
-    _scan_untracked(git, r, cfg, include, scan, cancelled)
-    _scan_tracked(git, r, cfg, scan, cancelled)
-    excl = tuple(sorted(scan.pathspecs))
-    sw = compute_state(git, r, excl, repo / "objects", workdir / "state", force=force, cancelled=cancelled)
+    scan = _scan_all(git, r, cfg, include, cancelled)
+    while True:
+        excl = tuple(sorted(scan.pathspecs))
+        sw = compute_state(git, r, excl, repo / "objects", workdir / "state", force=force, cancelled=cancelled)
+        # git reads the files itself, by name: what the policy refuses now and did not refuse before came in meanwhile
+        again = _scan_all(git, r, cfg, include, cancelled)
+        if again.withheld <= scan.withheld:
+            break
+        scan = again
     state = GitState(
         head=sw.head or "",
         index_tree=sw.index_tree,
