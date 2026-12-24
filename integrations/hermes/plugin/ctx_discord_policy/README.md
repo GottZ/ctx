@@ -739,8 +739,8 @@ then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 after every update. A profile that passed under 4.2.9 passes, and no setting changed.
 
 Where the policy, or a profile's own `config.yaml`, cannot be read while Hermes loads the plugin in that profile, the
-profile's Discord answers come in one piece instead of streaming, an operators' profile's too. Repair the file, then
-restart the gateway.
+profile's answers come in one piece instead of streaming, on every platform and in an operators' profile too. Repair the
+file, then restart the gateway.
 
 ## Upgrading from 4.2.8
 

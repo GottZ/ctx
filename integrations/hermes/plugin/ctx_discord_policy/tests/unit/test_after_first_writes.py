@@ -138,8 +138,8 @@ def test_a_full_disk_after_the_last_write_names_the_default_profile_too_and_not_
 
 @pytest.mark.parametrize("after", [0, 1, 2])
 def test_policy_says_what_a_full_disk_left_and_not_that_nothing_changed(world, monkeypatch, after):
-    """``/policy`` and the settings page showed every failure of the record as one that cannot be read: "nothing is
-    changed", with the advice to restore it from a backup. Red on 4.2.9 (and with the bare error of the system)."""
+    """``/policy`` tells of a record that cannot be read that nothing is changed and that it is to be restored from a backup.
+    Neither holds for one that cannot be saved. Red on 4.2.9: the bare error of the system."""
     from dsp.ui import managed_view
 
     _let_in(world)
@@ -154,7 +154,8 @@ def test_policy_says_what_a_full_disk_left_and_not_that_nothing_changed(world, m
     assert ("'members'" in text) is (after > 0) and ("'default'" in text) is (after > 1), text
 
 
-def test_removals_a_refused_run_wrote_are_not_called_unwritten_where_only_the_record_failed(world, monkeypatch):
+@pytest.mark.parametrize("by_hand", [False, True], ids=["the run takes the role out", "it is out already"])
+def test_removals_a_refused_run_wrote_are_not_called_unwritten_where_only_the_record_failed(world, monkeypatch, by_hand):
     """A route into a member profile that fails its check refuses the run, and members of a paused server are taken out
     all the same. With the disk full after that, the refusal said on 4.2.9 that the removals could not be written."""
     from unit.test_apply_removals_only import ROLE2, _two_servers, member_profile_config
@@ -168,6 +169,10 @@ def test_removals_a_refused_run_wrote_are_not_called_unwritten_where_only_the_re
     hooks.mkdir(parents=True)
     (hooks / "HOOK.yaml").write_text("name: audit\n", encoding="utf-8")                     # members3 fails its check now
     ops.set_state(manage.store(world.root), BOT, GUILD, "paused", by=OP)                  # the store only
+    if by_hand:
+        config = world.read("default")
+        config["discord"]["allowed_roles"].remove(ROLE)
+        world.write("default", config)
     real = apply_mod.write_default
 
     def write_default(root, edit):
@@ -179,22 +184,29 @@ def test_removals_a_refused_run_wrote_are_not_called_unwritten_where_only_the_re
         manage.reconcile(BOT, root=world.root)
     text = str(ended.value)
     assert ROLE not in roles(world) and ROLE2 in roles(world), text
-    assert "could not be written either" not in text and "written with removals only" in text, text
-    assert "No space left on device" in text, text
+    assert "could not be written either" not in text and ("written with removals only" in text) is not by_hand, text
+    assert "record of it (managed.json) cannot be saved (No space left on device)" in text, text
 
 
 def test_a_release_whose_record_cannot_be_saved_names_the_profiles_it_gave_back(world, monkeypatch):
     """Red on 4.2.9: the bare error of the system, though the files of the profiles were written."""
     _let_in(world)
+    from fakes.managed_world import member_profile_config
+
+    world.make_profile("another", member_profile_config())
+    manage.set_general_profile(BOT, "another", by=OP, root=world.root)
+    world.restart()
     manage.uninstall(BOT, by=OP, root=world.root, force=True)
     world.restart()
+    world.fail_write = {"another"}
     world.writes.clear()
     _full_disk(monkeypatch, after=0)
     with pytest.raises(ledger.LedgerError) as ended:
         manage.release(root=world.root)
     text = str(ended.value)
     assert world.writes == ["members"], text
-    assert "No space left on device" in text and "'members'" in text and "run release again" in text, text
+    assert "No space left on device" in text and "of profile 'members'" in text and "run release again" in text, text
+    assert "profile 'another'" in text and "simulated failure" in text, text                # what it could not give back
 
 
 # ── 10. an error of the writer is no proof that nothing was written ─────────────────────────────────────────────

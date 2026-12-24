@@ -299,8 +299,8 @@ def break_policy(world, how):
 @pytest.mark.parametrize("how", BROKEN_POLICY)
 @pytest.mark.parametrize("actor", [MEMBER, OP, ""], ids=["member", "operator", "nobody"])
 def test_a_policy_that_cannot_be_read_is_one_traceback_in_the_log_for_each_call_of_a_hook(world, caplog, how, actor):
-    """#738: the tool hook asked twice, each time with its traceback. Counted for every hook of a turn: none writes the
-    same failure twice, and none is silent about it. Red on 4.2.9: two for each tool call."""
+    """#738: the tool hook asked twice, each time with its traceback. The hook before the turn says two things, each once:
+    that nobody knows what the profile is, and why it ended the turn. Red on 4.2.9: two for each tool call."""
     configure(world)
     break_policy(world, how)
     with contextlib.suppress(FileNotFoundError):
@@ -347,6 +347,8 @@ def test_a_config_nobody_can_read_holds_the_stream_and_a_missing_one_does_not(wo
     assert hooks.holds_stream(instance(world, "other")) is False
     (home / "config.yaml").write_bytes(text.encode("latin-1") if text.startswith("\xff") else text.encode("utf-8"))
     assert hooks.holds_stream(instance(world, "other")) is True
+    (home / "config.yaml").write_text("# nothing yet\n", encoding="utf-8")
+    assert hooks.holds_stream(instance(world, "other")) is False                   # read, and it says nothing
     (home / "config.yaml").unlink()
     assert hooks.holds_stream(instance(world, "other")) is False
 

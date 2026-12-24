@@ -108,8 +108,9 @@ class LedgerError(RuntimeError):
 
 
 class LedgerNotSaved(LedgerError):
-    """The ledger could not be written (a full disk). The one on disk still holds: an intent comes before each write of
-    Hermes' configuration, so the next run goes on from there and nothing has to be restored."""
+    """The ledger could not be written (a full disk). The one on disk still holds: it claims at least what the files have
+    of the plugin (an apply saves its intent before it writes, a release only gives back), so the next run goes on from
+    there and nothing has to be restored."""
 
 
 def file_entry(ledger: dict[str, Any], profile: str) -> dict[str, Any]:

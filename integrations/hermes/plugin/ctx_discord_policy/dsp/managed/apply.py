@@ -936,7 +936,7 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
         try:
             ledger_mod.save(data_dir, final)
         except ledger_mod.LedgerNotSaved as exc:            # the file is written by now: the record on disk claims more
-            unsaved = [str(exc)]
+            unsaved = [f"the plugin's record of it ({ledger_mod.FILENAME}) {exc.reason}"]
     if not done.written:
         return unsaved
     return ["default: written with removals only, so members of the servers this run does not let in are out of "

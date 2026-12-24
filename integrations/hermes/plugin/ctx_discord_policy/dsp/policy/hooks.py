@@ -649,10 +649,9 @@ def holds_stream(instance: Instance) -> bool:
     from .. import hermes_api
     from ..managed.desired import MEMBER_TOOLSETS
 
-    path = hermes_api.config_path(instance.home)
-    config = hermes_api.read_yaml_cached(path, distinct=False)
+    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home), distinct=False)
     if config is None:
-        return os.path.lexists(path)                # there, and no mapping anyone could read; without a file, nothing says so
+        return not hermes_api.config_is_empty(instance.home)            # there, and nobody can read it
     toolsets = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
     return list(toolsets.get("discord") or ()) == list(MEMBER_TOOLSETS)
 
