@@ -1,6 +1,6 @@
 """A member profile as an apply prepares it, in memory: one preparation for every question about it.
 
-Whether a profile can be chosen for members (``restricted.check(prepared=True)``: the choosers, ``/policy``, the
+Whether a profile can be chosen for members (:func:`.examine.prepared`: the choosers, ``/policy``, the
 settings page), what a dry run shows and what an apply writes are the same document: its ``config.yaml`` as it is on
 disk, the plugin's record of what it wrote there before (the ledger), and what the plugin wants there now. The choice
 prepared the file against an empty record before, the apply against the saved one, and for a file close to a bound of
