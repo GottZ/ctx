@@ -470,18 +470,20 @@ def test_trouble_of_the_moment_costs_no_conversation(world):
     assert slow.answer(10)["text"] == "heard 4" and not (world.home / "trouble").exists()
 
 
-def test_a_run_the_next_one_takes_up_by_itself_blocks_nothing(world):
-    """A member sent the message that hangs twice: the second one waits in the conversation, and Hermes begins it once
-    the first is settled, with nobody waiting for it."""
-    first = world.ask_meanwhile("HANG", "s1")
-    time.sleep(0.5)
-    second = world.ask_meanwhile("HANG", "s1")
-    first.answer(20), second.answer(20)
-    for _ in range(4):
-        said = world.ask("next")
-        if said["text"].startswith("heard"):
-            break
-    assert said["text"].startswith("heard"), world.log()
+def test_a_run_the_next_one_takes_up_by_itself_blocks_nothing(make):
+    """A message that waited in its conversation when the process was killed: Hermes begins it after the next start, with
+    nobody waiting for it, and here it hangs. It ends like any run that does not stop, not with the patience of the
+    next member who writes there."""
+    from dsp.broker.second_hermes import key_mark, second_key
+
+    world = make()
+    (world.home / "runs.json").write_text(json.dumps({"run_0": {
+        "owner": second_key(KEY)[:8], "key": "k", "status": "queued", "session": "s1", "text": "HANG"}}))
+    (world.member.folder / "runs.json").write_text(json.dumps({
+        "runs": {"k": {"session": "s1", "by": key_mark(KEY), "run_id": "run_0"}}, "names": {}}))
+    world.broker.start()
+    world.until("up", 20, starts=2)                     # the first one went with the run that did not stop
+    assert world.ask("next")["text"] == "heard 2", world.log()
     assert _all_settled(world)
 
 
