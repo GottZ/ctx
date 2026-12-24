@@ -68,6 +68,25 @@ func TestRunCheckSingleFlight_ModeSourceDBOff(t *testing.T) {
 	}
 }
 
+// TestRunCheckSingleFlight_WhatItsAgeCountsBy: a check hands its report a time of
+// the clock that nobody sets, and how long the check before it took.
+func TestRunCheckSingleFlight_WhatItsAgeCountsBy(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	before := latestReport.Load()
+	t.Cleanup(func() { latestReport.Store(before) })
+	StoreReport(Report{Status: StatusOK, took: time.Hour})
+	report, err := RunCheckSingleFlight(context.Background(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.read.String(), " m=") || !report.CheckedAt.Equal(report.read) {
+		t.Errorf("read %s, checked_at %s: want one instant, and the first with its monotonic reading", report.read, report.CheckedAt)
+	}
+	if report.took <= 0 || report.tookBefore != time.Hour {
+		t.Errorf("took %s, the one before %s; want its own and the stored one's", report.took, report.tookBefore)
+	}
+}
+
 // TestRunCheckSingleFlight_EnvOverridesDBEnforce is the integration cousin
 // of TestResolveMode_EnvAlwaysWins's most adversarial cell: a DB row says
 // enforce, but CTX_CONTRACT_MODE=off is set — the report must resolve to

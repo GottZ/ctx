@@ -329,6 +329,54 @@ func statisticsTarget(t *testing.T, pool *pgxpool.Pool, relation string, column 
 	return target
 }
 
+// TestAdvice_TheRollbackAnchor: the two statements for an anchor that is not
+// whole. (What ends the finding of a lost column is the cleanup behind it:
+// TestContractRollbackAnchorColumnAddedAgain in handler.)
+func TestAdvice_TheRollbackAnchor(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	const lost = "idx_embedding_pending_sens_old"
+	execAll(t, pool, `ALTER TABLE context_blocks RENAME embedding TO embedding_old`, `ALTER TABLE context_blocks RENAME embedding_next TO embedding`,
+		`ALTER TABLE context_blocks RENAME embed_model TO embed_model_old`, `ALTER TABLE context_blocks ADD embed_model text`,
+		`ALTER INDEX idx_embedding_pending_sens RENAME TO `+lost,
+		`INSERT INTO context_embed_models (model_key, family, native_dims, stored_dims) VALUES ('e4-from', 'f', 1024, 1024), ('e4-to', 'f', 1024, 1024)`,
+		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, finished_at, verify_report)
+		 SELECT 'e4-from', 'e4-to', 'b', 'done', now(), jsonb_build_object('rollback_anchor', jsonb_build_object(
+		        'columns', '[{"name": "embedding_old", "of": "embedding"}, {"name": "embed_model_old", "of": "embed_model"}]'::jsonb,
+		        'indexes', jsonb_build_array(jsonb_build_object('name', '`+lost+`', 'of', 'idx_embedding_pending_sens',
+		            'definition', pg_get_indexdef('`+lost+`'::regclass)))))`)
+	anchor := func() *Drift {
+		return findDrift(mustCheck(t, pool).Drifts, "index:"+lost)
+	}
+	if d := anchor(); d != nil {
+		t.Fatalf("the anchor as the confirm left it: %+v", d)
+	}
+	execAll(t, pool, `DROP INDEX `+lost)
+	d := anchor()
+	if d == nil {
+		t.Fatal("no finding about an index of the anchor that is gone")
+	}
+	follow(t, dsn, d.Detail, "Build it again: ", " Or give up")
+	if d := anchor(); d != nil {
+		t.Errorf("after the advice: %+v", d)
+	}
+	_, drop, _ := strings.Cut(d.Detail, "drop what is left of the anchor first: ")
+	if failures := testdb.Paste(t, dsn, drop); len(failures) != 0 {
+		t.Errorf("giving the way back up: %q", failures)
+	}
+	if columnAt(mustIntrospect(t, pool).Tables["context_blocks"], "embedding_old") >= 0 {
+		t.Error("the anchor's column stands")
+	}
+}
+
+func mustIntrospect(t *testing.T, pool *pgxpool.Pool) LiveSnapshot {
+	t.Helper()
+	live, err := Introspect(context.Background(), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return live
+}
+
 func constraintDef(t *testing.T, pool *pgxpool.Pool, name string) (def string) {
 	t.Helper()
 	if err := pool.QueryRow(context.Background(), `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = $1`, name).Scan(&def); err != nil {
