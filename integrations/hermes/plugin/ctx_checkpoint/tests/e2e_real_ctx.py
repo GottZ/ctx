@@ -36,6 +36,7 @@ OTHER_ROOT = "20261118_120000_e2e344"
 TYPES_REFUSED = json.loads((ENGINE_DIR / "tests" / "mcp_answers.json").read_text(encoding="utf-8"))["search"][
     "types_refused"
 ]
+TITLE_REFUSED = 'validating "arguments": validating root: unexpected additional properties ["title"]'
 NEVER_RANKED = ("checkpoint", "system-meta")
 SESSION_DIGEST = json.loads((ENGINE_DIR / "tests" / "mcp_answers.json").read_text(encoding="utf-8"))["session_digest"]
 
@@ -68,18 +69,30 @@ class Server:
     """What a search reaches: the real ctx MCP endpoint, or that endpoint seen as another ctx would answer
     (GottZ/ctx#342). ``refuses``: a search whose ``types`` name ``checkpoint`` gets the error a ctx server before
     #342 answers — the fixture's ``search.types_refused``, which the ctx side checks against its own code — in the
-    form Hermes hands a tool error over (``{"error": "<text>"}``). ``drops_never_ranked``: a search without
-    ``types`` answers without checkpoint and system-meta rows, as the later step of #342 will."""
+    form Hermes hands a tool error over (``{"error": "<text>"}``). ``lacks_title``: a search by ``title`` is
+    refused as by a ctx server before v5.103.85 (GottZ/ctx#343): in Hermes' tool dispatch by Hermes' own check of
+    the registered schema, which loses the argument for that call; on the handler ``call_mcp`` builds, which has no
+    such check, with ctx's text. ``drops_never_ranked``: a search without ``types`` answers without checkpoint and
+    system-meta rows, as a server with ``search.leave_out_never_ranked`` does."""
 
-    def __init__(self) -> None:
-        self.refuses = False
-        self.drops_never_ranked = False
+    def __init__(self, *, lacks_title: bool = False, refuses: bool = False, drops_never_ranked: bool = False) -> None:
+        self.lacks_title = lacks_title
+        self.refuses = refuses
+        self.drops_never_ranked = drops_never_ranked
         self.searches: list[dict] = []
+
+    def asked(self) -> list[str]:
+        """The searches since the last call: by ``title``, or as ``text`` with or ``text-untyped`` without types."""
+        forms = ["title" if "title" in a else "text" if a.get("types") else "text-untyped" for a in self.searches]
+        self.searches.clear()
+        return forms
 
     def answer(self, tool: str, args: dict, call):
         if tool != "search":
             return call(args)
         self.searches.append(dict(args))
+        if self.lacks_title and "title" in args:
+            return _without_title(args, call)
         if self.refuses and "checkpoint" in (args.get("types") or []):
             return json.dumps({"error": TYPES_REFUSED}, ensure_ascii=False)
         raw = call(args)
@@ -88,6 +101,24 @@ class Server:
         envelope = json.loads(raw)
         rows = [row for row in json.loads(envelope["result"]) if row.get("type") not in NEVER_RANKED]
         return json.dumps({"result": json.dumps(rows, ensure_ascii=False)}, ensure_ascii=False)
+
+
+def _without_title(args: dict, call):
+    """A search by ``title`` where the registered schema does not declare it."""
+    if getattr(call, "through_handler", False) or importlib.util.find_spec("tools.arg_validation") is None:
+        return json.dumps({"error": TITLE_REFUSED})  # nothing in front of ctx checks (Hermes before v0.23.2)
+    from tools.registry import registry
+
+    properties = registry.get_entry("mcp__ctx__search").schema["parameters"]["properties"]
+    held = properties.pop("title", None)
+    try:
+        raw = call(args)
+    finally:
+        if held is not None:
+            properties["title"] = held
+    if "title: not a parameter of mcp__ctx__search. The tool was NOT invoked" not in raw:
+        _fail(f"Hermes did not refuse the undeclared title itself: {raw[:200]}")
+    return raw
 
 
 def _load_handover_records():
@@ -106,10 +137,11 @@ def _load_handover_records():
 
 
 def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
-    """The head lookups of both plugins (GottZ/ctx#342) against this endpoint: with ``types`` on this server, and
-    on the same server answering as a server before #342, as one after the later step, and as one that is updated
-    from the first to the second while the client runs. ``CTX_E2E_SERVER=before-342`` says the endpoint itself is
-    a server before #342: then the first lookup must be refused and fall back."""
+    """The head lookups of both plugins (GottZ/ctx#343, #342) against this endpoint: by title on this server, and on
+    the same server answering as one without the field ``title``, as one before #342, as one that leaves never-ranked
+    types out, and as one that is updated from an older to the last while the client runs. ``CTX_E2E_SERVER``
+    ``before-343`` and ``before-342`` say the endpoint itself is such a server (a checkout of v5.103.84 or v5.52.x
+    with this driver): then the first lookup must be refused and fall back."""
     from hermes_cli.plugins import PluginContext
 
     try:  # since Hermes 1.0.0 (GottZ/ctx#579)
@@ -119,10 +151,15 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
 
     ctxrecords = _load_handover_records()
     real_before_342 = os.environ.get("CTX_E2E_SERVER", "") == "before-342"
+    real_before_343 = os.environ.get("CTX_E2E_SERVER", "") == "before-343"
     real_leaves_out = os.environ.get("CTX_E2E_SERVER", "") == "leaves-out-never-ranked"
     out: dict = {}
+    by_title, by_text, untyped = ["title"], ["title", "text"], ["title", "text", "text-untyped"]
 
-    def checkpoint_lookup(label: str, server: Server, client=None):
+    def checkpoint_lookup(label: str, server: Server, sent: list, client=None, *, headless: bool = False):
+        """ctx_checkpoint's head lookup for ROOT, or for a root without a head: it finds the head (or none) and
+        sends ``sent``."""
+
         def dispatch(name, args):
             return server.answer(name.rsplit("__", 1)[-1], args, lambda a: registry.dispatch(name, a))
 
@@ -135,11 +172,13 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
         )
         # a run learns its scope from the first part it stored (0.21.2)
         run.scope = client.get_block(first.part_ids[0])["block"].get("scope") or ""
-        manifest_id, _hashes, _checkpoint_id = writer.load_previous_head(_head_title(), run)
-        if manifest_id != first.manifest_id:
-            _fail(f"{label}: ctx_checkpoint's head lookup answered manifest {manifest_id!r}, want {first.manifest_id}")
-        out[f"checkpoint {label}"] = [s.get("types") for s in server.searches]
-        server.searches.clear()
+        title, want = (_head_title() + "-none", None) if headless else (_head_title(), first.manifest_id)
+        manifest_id, _hashes, _checkpoint_id = writer.load_previous_head(title, run)
+        if manifest_id != want:
+            _fail(f"{label}: ctx_checkpoint's head lookup answered manifest {manifest_id!r}, want {want}")
+        out[f"checkpoint {label}"] = server.asked()
+        if out[f"checkpoint {label}"] != sent:
+            _fail(f"{label}: ctx_checkpoint sent {out[f'checkpoint {label}']}, want {sent}")
         return client
 
     def handover_lookup(label: str, server: Server, sent: list, *, finds: bool = True):
@@ -147,22 +186,28 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
 
         def call_mcp(name, tool, args, timeout):
             handler = _make_tool_handler(name, tool, max(1.0, float(timeout)))
-            return PluginContext._mcp_envelope(server.answer(tool, dict(args), handler))
+
+            def through(a):
+                return handler(a)
+
+            through.through_handler = True
+            return PluginContext._mcp_envelope(server.answer(tool, dict(args), through))
 
         head = ctxrecords._checkpoint_head(call_mcp, "ctx", ROOT, 10.0)
         if head != (first.head_id if finds else None):
             _fail(f"{label}: ctx_handover found head {head!r}, want {first.head_id if finds else None}")
-        out[f"handover {label}"] = [s.get("types") for s in server.searches]
+        out[f"handover {label}"] = server.asked()
         if out[f"handover {label}"] != sent:
             _fail(f"{label}: ctx_handover sent {out[f'handover {label}']}, want {sent}")
-        server.searches.clear()
 
     real = Server()
-    client = checkpoint_lookup("this server", real)
-    if out["checkpoint this server"][:1] != [["checkpoint"]] or bool(client._refused_types) != real_before_342:
-        _fail(f"this server: searches {out['checkpoint this server']}, refused {client._refused_types}")
-    ctxrecords._types_refused.clear()
-    handover_lookup("this server", real, [["checkpoint"], None] if real_before_342 else [["checkpoint"]])
+    sent = untyped if real_before_342 else by_text if real_before_343 else by_title
+    client = checkpoint_lookup("this server", real, sent)
+    if bool(client._refused_types) != real_before_342 or client._no_title_argument != (sent != by_title):
+        _fail(f"this server: refused {client._refused_types}, title refused {client._no_title_argument}")
+    checkpoint_lookup("this server, a root without a head", real, sent, headless=True)
+    ctxrecords._older_servers.clear()
+    handover_lookup("this server", real, sent)
 
     if real_leaves_out:
         # The endpoint itself leaves never-ranked types out of a search without types (search.leave_out_never_ranked
@@ -175,45 +220,55 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
             _fail("this server leaves never-ranked types out, yet a search without types finds the head")
         return out
 
-    old = Server()
-    old.refuses = True
-    client = checkpoint_lookup("before 342", old)
+    if not real_before_342:
+        without = Server(lacks_title=True)
+        client = checkpoint_lookup("before 343", without, by_text)
+        if client._refused_types or not client._no_title_argument:
+            _fail(f"before 343: types {client._refused_types}, title refused {client._no_title_argument}")
+        checkpoint_lookup("before 343, remembered", without, ["text"], client)
+        ctxrecords._older_servers.clear()
+        handover_lookup("before 343", without, by_text)
+        handover_lookup("before 343, remembered", without, ["text"])
+
+    old = Server(lacks_title=True, refuses=True)
+    client = checkpoint_lookup("before 342", old, untyped)
     if client._refused_types != {"checkpoint"}:
         _fail(f"before 342: the client did not remember the refusal ({client._refused_types})")
-    ctxrecords._types_refused.clear()
-    handover_lookup("before 342", old, [["checkpoint"], None])
-    handover_lookup("before 342, remembered", old, [None])
+    ctxrecords._older_servers.clear()
+    handover_lookup("before 342", old, untyped)
+    handover_lookup("before 342, remembered", old, ["text-untyped"])
 
-    if not real_before_342:
-        later = Server()
-        later.drops_never_ranked = True
+    if not real_before_342 and not real_before_343:
+        later = Server(drops_never_ranked=True)
         bare = McpClient(lambda name, args: later.answer("search", args, lambda a: registry.dispatch(name, a)), "ctx")
         if any(
             row.get("id") == first.head_id for row in bare.search(_head_title(), tags=["checkpoint-head"])["results"]
         ):
             _fail("after the later step: a search without types still finds the head (the simulation is not one)")
         later.searches.clear()
-        checkpoint_lookup("after the later step", later)
-        ctxrecords._types_refused.clear()
-        handover_lookup("after the later step", later, [["checkpoint"]])
+        checkpoint_lookup("after the later step", later, by_title)
+        ctxrecords._older_servers.clear()
+        handover_lookup("after the later step", later, by_title)
 
-        # A client that met a server before #342, the server then updated to the later step.
-        updated = Server()
-        updated.refuses = True
-        client = checkpoint_lookup("updated meanwhile (before)", updated)
-        updated.refuses, updated.drops_never_ranked = False, True
-        checkpoint_lookup("updated meanwhile (after)", updated, client)
-        if out["checkpoint updated meanwhile (after)"] != [None, ["checkpoint"]] or client._refused_types:
-            _fail(f"updated meanwhile: ctx_checkpoint sent {out['checkpoint updated meanwhile (after)']}")
+        # A client that met a server before #342, the server then updated to the later step. Its search without
+        # types misses the head and it asks with them; a root without a head lets the next search go by title.
+        updated = Server(lacks_title=True, refuses=True)
+        client = checkpoint_lookup("updated meanwhile (before)", updated, untyped)
+        updated.lacks_title, updated.refuses, updated.drops_never_ranked = False, False, True
+        checkpoint_lookup("updated meanwhile (after)", updated, ["text-untyped", "text"], client)
+        if client._refused_types:
+            _fail(f"updated meanwhile: ctx_checkpoint still counts {client._refused_types} as refused")
+        checkpoint_lookup("updated meanwhile (a root without a head)", updated, ["text"], client, headless=True)
+        checkpoint_lookup("updated meanwhile (by title again)", updated, by_title, client)
         # ctx_handover remembers the refusal; after the update the first search without the type misses (that
-        # record goes without the link) and drops the memory, so the next asks with the type and finds the head.
-        ctxrecords._types_refused.clear()
-        updated.refuses, updated.drops_never_ranked = True, False
-        handover_lookup("updated meanwhile (before)", updated, [["checkpoint"], None])
-        handover_lookup("updated meanwhile (before, remembered)", updated, [None])
-        updated.refuses, updated.drops_never_ranked = False, True
-        handover_lookup("updated meanwhile (after, the miss)", updated, [None], finds=False)
-        handover_lookup("updated meanwhile (after)", updated, [["checkpoint"]])
+        # record goes without the link) and drops the memory, so the next asks by title and finds the head.
+        ctxrecords._older_servers.clear()
+        updated.lacks_title, updated.refuses, updated.drops_never_ranked = True, True, False
+        handover_lookup("updated meanwhile (before)", updated, untyped)
+        handover_lookup("updated meanwhile (before, remembered)", updated, ["text-untyped"])
+        updated.lacks_title, updated.refuses, updated.drops_never_ranked = False, False, True
+        handover_lookup("updated meanwhile (after, the miss)", updated, ["text-untyped"], finds=False)
+        handover_lookup("updated meanwhile (after)", updated, by_title)
     return out
 
 

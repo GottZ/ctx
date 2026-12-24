@@ -6,6 +6,28 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.4] — 2026-12-24
+
+- **The head of a chain is searched by its exact title** (`checkpoint.py`, `load_previous_head`; `exact_title` of
+  `search` in both clients; GottZ/ctx#343). The search sends ctx's field `title` (ctx 5.103.85 on) in place of the
+  title as text. ctx answers it from an index whether there is a head or not. As text, ctx looked for the title
+  first too, but where it found none, at the first checkpoint of every root, it ranked the title against
+  every checkpoint of the category.
+- **An older ctx is searched by text as before.** Over REST it ignores the field and lists other blocks: an answer
+  counts only with its echo `filters.title`, so none of the listed rows is ever taken for the head, and the list is
+  never read as "no head". Over MCP it refuses the argument; an answer with a row of another title (something between
+  Hermes and ctx dropped the argument) counts as a refusal too. The client keeps the refusal until a search by text
+  finds no head, then it asks by title again: on such a ctx a root's first checkpoint costs one or two more requests,
+  a later one none or one. Over MCP such a request is refused before it reads anything.
+- **The fallbacks for an older ctx work through Hermes' tool dispatch again** (`mcp_client.py`, `_undeclared`). Since
+  0.23.2 Hermes checks a closed tool schema itself and answers `fields: not a parameter of mcp__ctx__get. The tool
+  was NOT invoked. …`; the plugin knew only ctx's own refusal. Without the `mcp_allowlist` grant the second
+  checkpoint of a session failed on ctx before 5.71.0 (`fields`) and the first one before 5.8.0 (`types`); with and
+  without the grant the recall and `ctx_query` failed before 5.36.0 (`synthesize`). One function reads both texts now, for
+  `title` as well, and only the refused names: Hermes lists the arguments the tool does take behind them.
+- **Tests** register the tools with ctx's closed schemas, converted by Hermes itself, for six ctx releases
+  (`memory/tests/mcp_arguments.json`, read from the release tags).
+
 ## [ctx_checkpoint 0.21.3] — 2026-12-24
 
 Hermes 1.1.0 changed how much of an MCP answer a plugin gets (NousResearch/hermes-agent `ec9175fb7fad`). Up to

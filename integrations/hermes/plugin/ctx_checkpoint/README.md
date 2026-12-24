@@ -910,13 +910,14 @@ summary.
 id of the last checkpoint. Read it by asking the agent of that session, or in ctx itself:
 
 ```
-ctx search compaction-checkpoints query:"Compaction checkpoint head <root-session>" types:checkpoint
+ctx search compaction-checkpoints title:"Compaction checkpoint head <root-session>"
 ctx get <head-id>        # → latest_manifest_id
 ctx get <manifest-id>    # → source part IDs, parent manifest chain
 ```
 
-`types:checkpoint` names the type: a ctx server with `search.leave_out_never_ranked` on
-leaves checkpoint blocks out of a text search without it. On `transport: rest`,
+`title:` finds the block with exactly this title (ctx 5.103.85 on; the plugin searches the head the same way since
+0.21.4). On an older ctx use `query:"…" types:checkpoint`; the type is needed there because a server with
+`search.leave_out_never_ranked` on leaves checkpoint blocks out of a text search without it. On `transport: rest`,
 `hermes ctx_checkpoint search --type checkpoint` and `get` do the same; on MCP these
 commands need the REST transport (the CLI process has no MCP dispatch).
 

@@ -200,6 +200,13 @@ that names no type, `--all-types` included.
   `hermes ctx_checkpoint search --type checkpoint`. `types_exclude: []` finds them only while
   the ctx server has `search.leave_out_never_ranked` off (its default): with it on, a text
   search that names no type leaves checkpoints out.
+- The search for the head of a chain goes by its exact title (`exact_title`, 0.21.4, GottZ/ctx#343): it sends ctx's
+  field `title` (5.103.85 on), over both transports. An older ctx gets the title as text, within the same
+  timeout: over REST it ignores the field, so an answer counts only with the echo `filters.title`; over MCP it refuses
+  the argument, and an answer with a row of another title counts as a refusal. The refusal is kept until a search by
+  text finds no block of the title, then the next one goes by `title` again. A refusal of an argument has two forms
+  over MCP, ctx's own (`unexpected additional properties ["title"]`) and, through the tool dispatch of Hermes 0.23.2
+  and later, Hermes' (`title: not a parameter of …. The tool was NOT invoked.`); every fallback here reads both.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument
@@ -313,7 +320,7 @@ Module [`checkpoint.py`](checkpoint.py) is a port of the plugin's original chain
 [License & attribution](#license--attribution); since 0.6.0 it is the one chain writer of
 the plugin and runs over either transport.
 
-- Per compaction: search the head by title (`types: ["checkpoint"]`) → read
+- Per compaction: search the head by its exact title (`title`, `types: ["checkpoint"]`) → read
   `latest_manifest_id` → write the parts (`### Message N — role`, split at message
   boundaries) → the manifest (`source_block_ids`, `parent_manifest_id`) → the head
   (upsert, `latest_manifest_id`). The head is published **last**: a failing part or
@@ -464,7 +471,7 @@ the plugin and runs over either transport.
   checkpoint of that root.
 - A head whose tags were replaced outside the plugin (no `checkpoint-head` tag) is found by
   a second search under the head title without the tag, made only when the tagged search
-  finds nothing (the first checkpoint of every root costs one more search). With a valid
+  finds nothing (the first checkpoint of every root costs one more search, by title too: an index read). With a valid
   `latest_manifest_id` the chain continues from it and the new head carries the tag again
   (`lookup=untagged`, a WARNING line); without one it is handled as above. Before 0.16.2 it
   was missed: the chain started without a parent and the new head replaced it silently.

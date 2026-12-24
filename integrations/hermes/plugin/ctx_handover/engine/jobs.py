@@ -1858,13 +1858,14 @@ def _flush(ctx) -> Callable[[Ledger], object] | None:
     if server is None:
         return None
     category = str(settings["ctx_category"])
+    heads = ctxrecords.head_category(config, hostcompat.hermes_paths().home)
 
     def flush(ledger: Ledger) -> object:
         # the operator's grant (``mcp_allowlist``) is read at flush time, like ``/handover setup`` writes it: without
         # it ``call_mcp`` refuses, and every refusal would count as a failed attempt with backoff (review L21)
         if not ctxrecords.allowed(hostcompat.load_config(), server):
             return 0
-        return ctxrecords.flush(ledger, ctx.call_mcp, server, category, ledger.now())
+        return ctxrecords.flush(ledger, ctx.call_mcp, server, category, ledger.now(), checkpoint_category=heads)
 
     return flush
 

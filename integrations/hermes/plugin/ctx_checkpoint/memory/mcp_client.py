@@ -101,7 +101,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .client import CtxApiError
+from .client import CtxApiError, has_title
 from .config import ORIGIN_NOTE_PREFIX, UNTRUSTED_ORIGIN_FIELD, untrusted_origin, with_untrusted_origin_checked
 
 logger = logging.getLogger(__name__)
@@ -129,15 +129,19 @@ _RATE_LIMIT_ANSWER_RE = re.compile(r"Rate limit exceeded: max \d+ [a-z ]+ per \d
 # archive and blob twins: ``STAGED — NOT saved yet. …``).
 _STAGED_PREFIX = "STAGED — NOT "
 _MAX_CONTENT_FETCH = 10  # query(include_content=True) over MCP: one get per source, capped
-# The go-sdk's schema validation refusal of an argument the tool does not declare.
-_UNKNOWN_ARGS_MARKER = "unexpected additional properties"
+# An argument the tool does not declare is refused before the tool runs, by one of two (:func:`_undeclared`):
+# ctx's go-sdk (``… unexpected additional properties ["title" "types"]``), or, since v0.23.2, Hermes' own tool
+# dispatch (``tools/arg_validation.py``: ``title, types: not a parameter of mcp__ctx__search. The tool was NOT
+# invoked. Valid parameters: …``). Hermes' ``call_mcp`` does not check, so there ctx's answer arrives.
+_UNDECLARED_BY_CTX_RE = re.compile(r"unexpected additional properties([^\]]*)", re.IGNORECASE)
+_UNDECLARED_BY_HERMES, _NOT_INVOKED = ": not a parameter of ", " The tool was NOT invoked"
+_ARG_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
 _UNKNOWN, _PROBING, _YES, _NO = "unknown", "probing", "yes", "no"  # McpClient._query_retrieval_state
-_RETRIEVAL_ARGS_RE = re.compile(r"\b(?:synthesize|include_content)\b")
+_RETRIEVAL_ARGS = frozenset({"synthesize", "include_content"})
 # A ctx server before GottZ/ctx#342 refusing a ``types`` filter that names a type retrieval never
 # ranks (``handler/mcp.go`` ``resolveMCPVisibleTypes``, v5.8.0 to v5.52.x). The name is read between
-# the words, not with its quotes, for the same reason as :func:`_refuses_retrieval_args`.
+# the words, not with its quotes, for the same reason as in :func:`_undeclared`.
 _TYPE_NOT_VISIBLE_RE = re.compile(r"\bblock type\W+([A-Za-z0-9_.:-]+)\W+is not retrieval-visible\b")
-_TYPES_ARG_RE = re.compile(r"\btypes\b")
 # Any ctx server refusing a type name it does not know (``unknown block type "<name>"``): a caller error. The search
 # tool names only a name of the search's ``types`` there (``handler/mcp.go`` ``resolveMCPKnownTypes``), so the words
 # decide and the name is not read: Hermes' error handling can mask it (a name holding ``sk-``) or cut it.
@@ -168,66 +172,63 @@ the grant and acquires the server before the timed part, and polls the call ever
 the chain's margin before the host's wait (``checkpoint.HOST_WAIT_MARGIN_S``)."""
 
 
-def _refused_type(text: str, types: Iterable[str]) -> str | None:
-    """What a search tool error refuses of the ``types`` sent, when it is an older server's refusal: the
-    type the filter names that is not retrieval-visible there, or :data:`_TYPES_ARGUMENT` when the server
-    does not know the argument. ``None`` for any other error."""
-    match = _TYPE_NOT_VISIBLE_RE.search(text)
-    if match is not None:
-        return match.group(1) if match.group(1) in set(types) else None
-    if _UNKNOWN_ARGS_MARKER in text.lower() and _TYPES_ARG_RE.search(text) is not None:
-        return _TYPES_ARGUMENT
-    return None
+def _undeclared(text: str, sent: Iterable[str]) -> frozenset[str]:
+    """The arguments of a call (*sent*) a tool error refuses because the tool does not declare them; empty
+    for any other error.
+
+    Only the refused names are read, never the whole text: Hermes lists the declared arguments behind them
+    (``Valid parameters: …, types``), so a refusal of ``title`` names ``types`` too. They are read as words,
+    not with their quotes: a transport that escapes the go-sdk's ``["synthesize" "include_content"]`` once
+    more must not defeat a fallback."""
+    match = _UNDECLARED_BY_CTX_RE.search(text)
+    named = match.group(1) if match is not None else ""
+    if match is None:
+        before, _marker, after = text.partition(_UNDECLARED_BY_HERMES)
+        if _NOT_INVOKED in after:
+            named = before.rsplit(":", 1)[-1]
+    return frozenset(_ARG_NAME_RE.findall(named)).intersection(sent)
 
 
-def _refuses_retrieval_args(text: str) -> bool:
-    """True when a query tool error says the server does not know ``synthesize``/``include_content``.
+class _ArgumentsRefused(CtxApiError):
+    """The server's tool does not declare arguments this call sent (``names``): a server older than they are.
+    Told apart on the text as it arrived, before redaction: a failing redactor withholds the text and must
+    not cost the fallback."""
 
-    The names are matched as words, not with their quotes: a transport that escapes the
-    go-sdk's ``["synthesize" "include_content"]`` once more must not defeat the fallback.
-    """
-    return _UNKNOWN_ARGS_MARKER in text.lower() and _RETRIEVAL_ARGS_RE.search(text) is not None
-
-
-class _RetrievalArgsRefused(CtxApiError):
-    """The server refused ``synthesize``/``include_content`` (a server from before GottZ/ctx#183).
-    Told apart on the text as it arrived, before redaction: a failing redactor withholds the text
-    and must not cost the fallback to ``search``."""
+    names: frozenset[str] = frozenset()
 
 
-class _TypesRefused(CtxApiError):
-    """The server refused the ``types`` of a search (a server from before GottZ/ctx#342). Told
-    apart on the text as it arrived, before redaction, like :class:`_RetrievalArgsRefused`.
-    ``refused`` is the refused type name, or :data:`_TYPES_ARGUMENT` for the argument itself."""
+class _TypeRefused(CtxApiError):
+    """The server does not search for a type the search names (``refused``): one from v5.8.0 to v5.52.x, before
+    GottZ/ctx#342. Told apart like :class:`_ArgumentsRefused`."""
 
-    refused = _TYPES_ARGUMENT
+    refused = ""
 
 
 class _TypesUnknown(CtxApiError):
     """The server does not know a type the search names: a caller error, raised wherever it comes."""
 
 
-def _refusal_kind(tool: str, args: dict[str, Any], text: str) -> tuple[type[CtxApiError], str | None]:
-    """The error class for a tool error ``text`` and, for :class:`_TypesRefused`, what it refuses. Only
-    the refusal of exactly the ``types`` this search sent counts as one."""
+def _tool_error(tool: str, args: dict[str, Any], text: str, message: str, **kwargs: Any) -> CtxApiError:
+    """The error for a tool error *text*, as ``message``: of a class of its own where a caller of this
+    module answers it with another call. Only the refusal of what this call sent counts as one."""
     types = args.get("types")
     if tool == "search" and types:
-        # The unknown name first: it can hold the words of the other refusal.
+        # The unknown name first: it can hold the words of the other refusals.
         if _UNKNOWN_TYPE_RE.search(text) is not None:
-            return _TypesUnknown, None
-        refused = _refused_type(text, types)
-        if refused is not None:
-            return _TypesRefused, refused
-    if _refuses_retrieval_args(text):
-        return _RetrievalArgsRefused, None
-    return CtxApiError, None
-
-
-def _raise_kind(kind: type[CtxApiError], refused: str | None, message: str, **kwargs: Any) -> CtxApiError:
-    error = kind(message, **kwargs)
-    if isinstance(error, _TypesRefused) and refused is not None:
-        error.refused = refused
-    return error
+            return _TypesUnknown(message, **kwargs)
+        match = _TYPE_NOT_VISIBLE_RE.search(text)
+        if match is not None:
+            if match.group(1) not in types:
+                return CtxApiError(message, **kwargs)
+            hidden = _TypeRefused(message, **kwargs)
+            hidden.refused = match.group(1)
+            return hidden
+    names = _undeclared(text, args)
+    if names:
+        refused = _ArgumentsRefused(message, **kwargs)
+        refused.names = names
+        return refused
+    return CtxApiError(message, **kwargs)
 
 
 def _find_value(value: Any, key: str) -> str | None:
@@ -429,6 +430,8 @@ class McpClient:
         # refused the argument itself. A search naming none of them sends its types first.
         self._refused_types: set[str] = set()
         self._search_types_lock = threading.Lock()
+        # The server's search tool did not take ``title`` (before v5.103.85): see :meth:`search`.
+        self._no_title_argument = False
         # The server refused ``fields`` of ``get`` (before v5.71.0): blocks are read whole.
         self._whole_blocks = False
 
@@ -473,8 +476,9 @@ class McpClient:
         except CtxApiError:
             raise
         except Exception as exc:
-            kind, refused = _refusal_kind(tool, args, str(exc))
-            failure = _raise_kind(kind, refused, f"mcp dispatch failed: {type(exc).__name__}: {self._redact(exc)}")
+            failure = _tool_error(
+                tool, args, str(exc), f"mcp dispatch failed: {type(exc).__name__}: {self._redact(exc)}"
+            )
         if failure is not None:
             # Raised after the handler and without the original: its text is unredacted, and raised
             # in the handler it would stay the implicit ``__context__`` (#304).
@@ -501,10 +505,10 @@ class McpClient:
                         + f"use a key without confirm_writes for mcp_servers.{self._server}",
                         code=code,
                     )
-                kind, refused = _refusal_kind(tool, args, text)
-                raise _raise_kind(
-                    kind,
-                    refused,
+                raise _tool_error(
+                    tool,
+                    args,
+                    text,
                     f"mcp {tool}: {self._redact(text)[:300]}",
                     status=429 if code == "rate_limit" else None,
                     code=code,
@@ -590,8 +594,15 @@ class McpClient:
         types: list[str] | None = None,
         limit: int | None = None,
         timeout: float | None = None,
+        exact_title: bool = False,
     ) -> dict[str, Any]:
-        args: dict[str, Any] = {"query": text}
+        """``exact_title``: *text* is a block's title, and only the blocks titled exactly so are wanted
+        (GottZ/ctx#343). It goes out as ``title``. A ctx before v5.103.85 does not declare that argument, and
+        the call is refused; whatever answers rows of another title did not keep to it either. The title is then
+        searched as text, within the same *timeout*, and rows of other titles can come along. That a server lacks
+        the argument is kept until such a search finds no block of the title, so a server updated meanwhile gets
+        it again."""
+        args: dict[str, Any] = {}
         if category:
             args["category"] = category
         if tags:
@@ -601,6 +612,42 @@ class McpClient:
         if limit:
             args["limit"] = int(limit)
         wanted = list(dict.fromkeys(str(t) for t in types or () if t))
+        if not exact_title:
+            return self._search_text({"query": text, **args}, wanted, timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        remembered = self._no_title_argument
+        if not remembered:
+            data = self._search_title(text, args, wanted, timeout)
+            if data is not None:
+                return data
+            self._no_title_argument = True
+        data = self._search_text({"query": text, **args}, wanted, self._remaining(deadline))
+        if remembered and not has_title(data["results"], text):
+            self._no_title_argument = False
+        return data
+
+    def _search_title(
+        self, title: str, args: dict[str, Any], wanted: list[str], timeout: float | None
+    ) -> dict[str, Any] | None:
+        """The search for the blocks titled exactly *title*; ``None`` when the server does not take the
+        argument, or answered rows of another title: then it did not keep to it, and that no row has the title
+        does not say that no block has it. An answer without a row does: nothing lies under the other filters."""
+        try:
+            payload, body = self._call(
+                "search", {"title": title, **args, **({"types": wanted} if wanted else {})}, timeout
+            )
+        except (_ArgumentsRefused, _TypeRefused):
+            logger.info(
+                "ctx MCP server %r does not search by exact title (a server before v5.103.85); a title is searched "
+                "as text there",
+                self._server,
+            )
+            return None
+        data = self._search_rows(payload, body)
+        return data if all(row.get("title") == title for row in data["results"]) else None
+
+    def _search_text(self, args: dict[str, Any], wanted: list[str], timeout: float | None) -> dict[str, Any]:
+        """The search for ``args["query"]``, narrowed to the types *wanted* here where the server refuses them."""
         if not wanted:
             return self._search_rows(*self._call("search", args, timeout))
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -639,7 +686,9 @@ class McpClient:
         names the server, never the type values (a caller can put anything there)."""
         try:
             payload, body = self._call("search", {**args, "types": wanted}, timeout)
-        except _TypesRefused as exc:
+        except (_ArgumentsRefused, _TypeRefused) as exc:
+            if isinstance(exc, _ArgumentsRefused) and "types" not in exc.names:
+                raise
             with self._search_types_lock:
                 if not self._refused_types:
                     logger.info(
@@ -647,7 +696,7 @@ class McpClient:
                         "such searches run without types and keep the rows of the asked types",
                         self._server,
                     )
-                self._refused_types.add(exc.refused)
+                self._refused_types.add(exc.refused if isinstance(exc, _TypeRefused) else _TYPES_ARGUMENT)
             return None
         with self._search_types_lock:
             self._refused_types.difference_update(wanted)
@@ -661,7 +710,7 @@ class McpClient:
             return None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise CtxApiError("mcp search: no time left for the search without types", code="timeout")
+            raise CtxApiError("mcp search: no time left for the search an older server takes", code="timeout")
         return remaining
 
     def _rows(self, payload: Any, body: str) -> list[dict[str, Any]]:
@@ -787,7 +836,9 @@ class McpClient:
             args["types_exclude"] = list(types_exclude)
         try:
             _payload, body = self._call("query", args)
-        except _RetrievalArgsRefused:
+        except _ArgumentsRefused as exc:
+            if not exc.names & _RETRIEVAL_ARGS:
+                raise
             logger.info(
                 "ctx MCP server %r predates query synthesize:false; retrieval-only recall uses search", self._server
             )
@@ -852,8 +903,8 @@ class McpClient:
         asked = list(fields or ()) if not self._whole_blocks else []
         try:
             payload, body = self._call("get", {**args, "fields": asked} if asked else args, timeout)
-        except CtxApiError as exc:
-            if not asked or _UNKNOWN_ARGS_MARKER not in str(exc):
+        except _ArgumentsRefused as exc:
+            if "fields" not in exc.names:
                 raise
             self._whole_blocks = True
             left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))

@@ -8,7 +8,8 @@ Wire shapes verified live against the production instance (2026-08-03):
   (``tags`` list live-verified 2026-10-20; an upsert WITHOUT tags resets them to [])
 - ``POST /api/search`` body: ``{"query", "category"?, "tags"?, "types"?, "types_exclude"?, "limit"?}``
   (compact, no LLM; ``tags`` = any-of overlap ``tags && $n``; ``types_exclude`` opt-in bind parameter,
-  server v5.x)
+  server v5.x); with ``title`` instead of ``query`` the blocks titled exactly so, echoed as
+  ``filters.title`` (server v5.103.85 on; an older one ignores the field and lists the other filters)
 - ``POST /api/query`` also takes ``types_exclude`` (GottZ/ctx ``handler/query.go`` ``queryRequest``)
 - Read rows/sources carry ``type`` and ``"untrusted": true`` for foreign-text types
   (``checkpoint``, ``tool-evidence``, ``tool-overview``, ``insight`` — docs/api.md "Untrusted framing", V-11)
@@ -362,6 +363,17 @@ def is_failure_envelope(data: Any) -> bool:
     return success is False or (success is not True and bool(data.get("error")))
 
 
+def has_title(rows: Any, title: str) -> bool:
+    """Whether one of a search answer's rows is titled exactly *title*."""
+    return isinstance(rows, list) and any(isinstance(row, Mapping) and row.get("title") == title for row in rows)
+
+
+def _echoes_title(data: Mapping[str, Any], title: str) -> bool:
+    """Whether a search answer says it kept to *title* (``filters.title``)."""
+    filters = data.get("filters")
+    return isinstance(filters, Mapping) and filters.get("title") == title
+
+
 def refused_by_ctx(body: str) -> bool:
     """Whether an error answer's body is ctx's own: every refusal of ctx is a JSON object with
     ``success: false``; a proxy between the client and ctx answers in a form of its own."""
@@ -466,6 +478,8 @@ class CtxClient:
         self._before_send = before_send
         # The server registry's type names (``query_types``), read once per client.
         self._type_names: frozenset[str] | None = None
+        # The server ignored ``title`` of a search (before v5.103.85): see :meth:`search`.
+        self._no_title_field = False
 
     @property
     def base_url(self) -> str:
@@ -689,8 +703,15 @@ class CtxClient:
         types: list[str] | None = None,
         limit: int | None = None,
         timeout: float | None = None,
+        exact_title: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"query": text}
+        """``exact_title``: *text* is a block's title, and only the blocks titled exactly so are wanted
+        (GottZ/ctx#343). It goes out as ``title``, and the answer counts only with ctx's echo of it
+        (``filters.title``). A ctx before v5.103.85 answers the listing of the other filters without that
+        echo: the title is then searched as text, within the same *timeout*, and rows of other titles can
+        come along. That a server lacks the field is kept until such a search finds no block of the title,
+        so a server updated meanwhile gets the field again."""
+        payload: dict[str, Any] = {}
         if category:
             payload["category"] = category
         if tags:
@@ -701,7 +722,22 @@ class CtxClient:
             payload["types_exclude"] = list(types_exclude)
         if limit:
             payload["limit"] = int(limit)
-        return self._request("POST", "/api/search", payload, timeout=timeout)
+        if not exact_title:
+            return self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout)
+        end = _monotonic() + (timeout if timeout is not None else self._timeout)
+        remembered = self._no_title_field
+        if not remembered:
+            data = self._request("POST", "/api/search", {"title": text, **payload}, timeout=timeout)
+            if is_failure_envelope(data) or _echoes_title(data, text):
+                return data
+            self._no_title_field = True
+            timeout = end - _monotonic()
+            if timeout <= 0:
+                raise CtxApiError("connection error: timed out")  # what the bound ends a call with
+        data = self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout)
+        if remembered and not is_failure_envelope(data) and not has_title(data.get("results"), text):
+            self._no_title_field = False
+        return data
 
     def store(
         self,
