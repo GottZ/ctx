@@ -26,6 +26,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/handler"
+	"github.com/GottZ/ctx/internal/schemacontract"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -41,7 +42,6 @@ var getsPastTheirAnswer = map[string]string{
 	"/auth/login/{provider}":    "writes the login state",
 	"/auth/callback/{provider}": "writes the session",
 	"/mcp":                      "bound per tool (handler/mcp_cancel.go)",
-	"/api/contract":             "?refresh=1 stores the report /health reads",
 	"/api/events":               "a stream, it moves its own deadline",
 	"/api/project/events":       "a stream, it moves its own deadline",
 	"/api/img/{sig}":            "no statement",
@@ -56,7 +56,7 @@ var getsPastTheirAnswer = map[string]string{
 // read (store.RecordBlockReads, the row of a graph read), a build others wait
 // for (sharedbuild).
 var readsByGet = []string{
-	"/api/audit", "/api/chat/sessions", "/api/chat/sessions/{id}",
+	"/api/audit", "/api/chat/sessions", "/api/chat/sessions/{id}", "/api/contract",
 	"/api/graph/all", "/api/graph/category-hues", "/api/graph/cluster", "/api/graph/ego", "/api/graph/overview",
 	"/api/llmlog", "/api/llmlog/{id}",
 	"/api/project", "/api/project/{id}", "/api/project/{id}/board", "/api/project/{id}/issues",
@@ -282,6 +282,63 @@ func TestReadStatementEndsWithItsAnswer(t *testing.T) {
 	}
 	if n := f.graphBookings(t); n != 0 {
 		t.Errorf("%d graph rows booked for reads that were cut off", n)
+	}
+}
+
+// TestContractRefreshEndsWithItsAnswer: a fresh check of the schema's contract
+// that waits for a lock ends its request at the write deadline of the answer.
+// The check is not the request's: it goes on, and stores its report once the
+// lock is gone.
+func TestContractRefreshEndsWithItsAnswer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := nulSweepRouter(t, nil)
+	base, over := f.answerServer(t)
+	refresh := func() <-chan error { return f.send(t, base, "GET", "/api/contract?refresh=1", "") }
+	if err := <-refresh(); err != nil {
+		t.Fatalf("a check that nothing holds: %v", err)
+	}
+	<-over
+	before, ok := schemacontract.LatestReport()
+	if !ok || before.Status != schemacontract.StatusOK {
+		t.Fatalf("the report before: %v %s %+v", ok, before.Status, before.Drifts)
+	}
+
+	pid, release := holdTable(t, f.pool, "_migrations", "ACCESS EXCLUSIVE")
+	start := time.Now()
+	got := refresh()
+	if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		t.Fatal("the check never reached its statement")
+	}
+	select {
+	case <-over:
+		if took := time.Since(start); took < answerWindow-50*time.Millisecond {
+			t.Errorf("the request ended after %v, before the write deadline of %v", took, answerWindow)
+		}
+	case <-time.After(answerWindow + 2*time.Second):
+		t.Errorf("the request still waits %v after it came", time.Since(start).Round(time.Millisecond))
+	}
+	if !waitParked(t, f.pool, pid, true, 0) {
+		t.Error("the check ended with the request")
+	}
+	if now, _ := schemacontract.LatestReport(); !now.CheckedAt.Equal(before.CheckedAt) {
+		t.Errorf("a report was stored before the check was done: %s", now.Status)
+	}
+	release()
+	if err := <-got; err == nil {
+		t.Error("the client got a whole answer past the write deadline")
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if now, _ := schemacontract.LatestReport(); !now.CheckedAt.Equal(before.CheckedAt) {
+			if now.Status != schemacontract.StatusOK {
+				t.Errorf("the check stored %s %+v, want ok", now.Status, now.Drifts)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the check stored no report once the lock was gone")
+		}
 	}
 }
 
