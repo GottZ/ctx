@@ -17,7 +17,10 @@ from .checkpoint import redact_code, redact_error_text, redacted_traceback
 from .client import (
     RESERVED_METADATA_KEYS,
     RETRYABLE_CODES,
+    SESSION_NOTE,
+    SESSION_TYPES,
     CtxApiError,
+    of_session,
     response_code,
     store_action,
     store_block_id,
@@ -163,6 +166,14 @@ SEARCH_SCHEMA = {
                 ),
             },
             "types_exclude": _SEARCH_TYPES_EXCLUDE_PROP,
+            "root_session": {
+                "type": "string",
+                "description": (
+                    "Optional: only the saved turns of one conversation (blocks of type checkpoint), by its root "
+                    "session id exactly as root_session_id in the metadata of its checkpoint head. An answer "
+                    "with a session_note was not narrowed to that conversation."
+                ),
+            },
         },
         "required": ["query"],
     },
@@ -416,15 +427,25 @@ def _tool_search(provider, client, args: dict[str, Any]) -> str:
     types = [t.lower() for t in _str_list(args.get("types"))]
     # Named types are what the caller asked for: the configured default exclusion (checkpoint among
     # it) does not apply to them unless types_exclude is given.
+    root = str(args.get("root_session") or "")
+    if root and not types:
+        types = list(SESSION_TYPES)
     types_exclude = [] if types and args.get("types_exclude") is None else _types_exclude_arg(provider, args)
-    data = client.search(query, category=category, tags=tags or None, types=types or None, types_exclude=types_exclude)
+    data = client.search(
+        query,
+        category=category,
+        tags=tags or None,
+        types=types or None,
+        types_exclude=types_exclude,
+        **({"root_session": root} if root else {}),
+    )
     if not data.get("success"):
         return tool_error(f"CTX search failed: {_safe(provider, data.get('error') or 'unknown error')}")
     results = []
     any_untrusted = False
     for item in data.get("results") or []:
         entry: dict[str, Any] = {}
-        for key in ("id", "title", "category", "score", "age_days"):
+        for key in ("id", "title", "category", *(("scope",) if root else ()), "score", "age_days"):
             if item.get(key) is not None:
                 entry[key] = item[key]
         untrusted = _trust_fields(entry, item)
@@ -433,6 +454,9 @@ def _tool_search(provider, client, args: dict[str, Any]) -> str:
             entry["content"] = f"{UNTRUSTED_LABEL} {item['content']}" if untrusted else item["content"]
         results.append(entry)
     out: dict[str, Any] = {"count": data.get("count") or len(results), "results": results}
+    named = root or (args.get("root_session") is not None and set(types) == set(SESSION_TYPES))
+    if named and not of_session(data, root):
+        out = {"session_note": SESSION_NOTE, **out}  # first: a reader that cuts a long answer still has it
     if any_untrusted:
         out["untrusted_note"] = UNTRUSTED_NOTE
     if any(UNTRUSTED_ORIGIN_FIELD in entry for entry in results):

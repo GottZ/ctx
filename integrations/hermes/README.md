@@ -414,15 +414,23 @@ By hand, ask ctx for the session's checkpoint head (its title is stable per root
 session):
 
 ```
-ctx search compaction-checkpoints query:"Compaction checkpoint head <root-session>" types:checkpoint
+ctx search compaction-checkpoints title:"Compaction checkpoint head <root-session>"
 ctx get <head-id>        # → latest_manifest_id
 ctx get <manifest-id>    # → source part IDs, parent manifest chain
+ctx search "query:<words>" types:checkpoint root_session:<root-session>   # a passage of that session
 ```
+
+`title:` finds the block with exactly this title, as the plugins search it (ctx
+5.103.85 on; on an older one `query:"…" types:checkpoint`). `root_session:` keeps a
+search to the saved turns of one session (ctx 5.103.89 on; the CLI says when the
+server is older).
 
 A root id longer than 48 characters (Hermes' `local-<sha256>` ids among them) or
 one outside `[A-Za-z0-9_.-]` appears in the title sanitized, cut to at most 39
-characters and with an 8-character hash suffix (since 0.6.1); search by the id's
-start, the full id is in the head's `metadata.root_session_id`.
+characters and with an 8-character hash suffix (since 0.6.1): `title:` takes that whole
+title, `root_session:` the full id, which is in the head's `metadata.root_session_id`.
+Where only the id is known, `ctx search types:checkpoint root_session:<id>` lists the
+head with the rest of the session, newest first.
 
 Load source parts only when exact wording or provenance is needed — the head
 and manifest are deliberately small so routine recall stays cheap.

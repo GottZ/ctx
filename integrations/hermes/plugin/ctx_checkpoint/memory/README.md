@@ -155,7 +155,7 @@ see [checkpoint API v2](#pre-compress-checkpoint-api-v2).
 |------|---------|
 | `ctx_query(text, synthesize=false, types_exclude?)` | Recall knowledge; optional LLM-synthesized answer over the hits |
 | `ctx_store(category, title, content, sensitivity?, tags?, type?, parent_id?, metadata?)` | Upsert a block (key: category + title) |
-| `ctx_search(query, category?, tags?, types_exclude?)` | Lightweight LLM-free search (works immediately after stores; `tags` = any-of) |
+| `ctx_search(query, category?, tags?, types?, types_exclude?, root_session?)` | Lightweight LLM-free search (works immediately after stores; `tags` = any-of; `root_session` = the saved turns of one conversation) |
 | `ctx_get(block_id)` | Fetch a full block including content |
 
 Results carry `type` and `untrusted`; when foreign text is involved an `untrusted_note`
@@ -178,7 +178,7 @@ hermes ctx_checkpoint status                                  # profile, connect
 hermes ctx_checkpoint sync                                    # push MEMORY.md/USER.md entries to CTX
 hermes ctx_checkpoint query "what port does X use?"           # [--synthesize] [--all-types]
 hermes ctx_checkpoint store infrastructure "INFRA-GIT" "Host 192.0.2.10, user hermes" --sensitivity internal --tag git
-hermes ctx_checkpoint search "docker compose" --category reference   # [--tag T]... [--all-types] [--type T]...
+hermes ctx_checkpoint search "docker compose" --category reference   # [--tag T]... [--all-types] [--type T]... [--root-session=ID]
 hermes ctx_checkpoint get <block-id>
 ```
 
@@ -186,7 +186,9 @@ CLI writes use `sensitivity_default` unless `--sensitivity` is given and are tag
 `hook:cli`. Hit lines of `query` and `search` carry the `untrusted_origin:` note line of a
 block that has the record. Error lines are redacted with the keys the provider binds
 (`CTX_KEY` and `status.profile_ctx_keys`) and the checkpoint rules. `--all-types` disables `prefetch_types_exclude`;
-`search --type checkpoint` searches only checkpoint blocks (repeatable; named types replace `prefetch_types_exclude`).
+`search --type checkpoint` searches only checkpoint blocks (repeatable; named types replace `prefetch_types_exclude`),
+`search --root-session=ID` those of one conversation (`root_session_id` in the metadata of its head); a first line
+`Note: …` says that the ctx server did not narrow the answer to it.
 A ctx server with `search.leave_out_never_ranked` on leaves checkpoints out of a text search
 that names no type, `--all-types` included.
 
@@ -209,6 +211,13 @@ that names no type, `--all-types` included.
   restarted or reloads its MCP servers: the head is found by text until then. A refusal of an argument has two forms
   over MCP, ctx's own (`unexpected additional properties ["title"]`) and, through the tool dispatch of Hermes 0.23.2
   and later, Hermes' (`title: not a parameter of …. The tool was NOT invoked.`); every fallback here reads both.
+- A search inside one conversation (`root_session`, 0.21.5, GottZ/ctx#343) sends ctx's field of that name (5.103.89
+  on) with `types: ["checkpoint"]`, over both transports. The answer says `filters.root_session` only where ctx kept to
+  the conversation: over REST that is its echo, which an older ctx does not send (it ignores the field and searches
+  every conversation); over MCP the client sets it when the registered schema declares the argument and the tool took
+  it. Everything that shows the rows reads that (`client.of_session`) and notes it otherwise. Over MCP the argument is
+  sent only where the registered schema declares it, so an older ctx gets no call it would refuse; one set back under a
+  running Hermes refuses it once per client, and the search is repeated without it. The root `unknown` is not sent.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument
@@ -232,7 +241,9 @@ that names no type, `--all-types` included.
   keeps time for its next call; when it fails, the answer stays. A type the server does not
   know (`unknown block type`, whatever name it quotes) is raised, also from that ask.
   Any other error of that extra ask keeps the fallback answer; any other error of the
-  search itself is raised.
+  search itself is raised. A search by exact title and one inside a conversation differ (0.21.5):
+  where the answer without `types` lacks the title, or any row, only that ask can say that there is
+  none, so it gets all the time left and its error is raised. Below 0.5 s it is not sent there either.
 - Hits with `untrusted: true` (foreign text — server V-11: `checkpoint`, `tool-evidence`,
   `tool-overview`, `insight`) are labelled in the injected context (or dropped with
   `prefetch_untrusted: drop`), and the context tells the model to treat them as data.

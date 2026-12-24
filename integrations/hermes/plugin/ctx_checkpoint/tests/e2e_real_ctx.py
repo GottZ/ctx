@@ -16,6 +16,10 @@ names no conversation (GottZ/ctx#344). A fact stored as the plugin stores it car
 MCP client and the fact is stored without it (GottZ/ctx#289; ``CTX_E2E_SERVER=before-196``: the
 endpoint itself does not know ``session-digest``).
 
+A passage is searched inside its conversation (GottZ/ctx#343, ``root_session``): from the blocks its manifest names
+alone, and on a ctx without the field from every conversation, with nothing in the answer that says otherwise and no
+argument sent that ctx would refuse.
+
 Environment: ``CTX_E2E_URL`` (the MCP endpoint), ``CTX_E2E_KEY`` (a key of that database),
 ``HERMES_REPO`` (the hermes-agent checkout on ``sys.path``). Exit 0 = pass; the last line of the
 output is a JSON summary.
@@ -33,6 +37,7 @@ ENGINE_DIR = Path(__file__).resolve().parents[1] / "memory"
 HANDOVER_ENGINE_DIR = Path(__file__).resolve().parents[2] / "ctx_handover" / "engine"
 ROOT = "20261116_120000_e2e290"
 OTHER_ROOT = "20261118_120000_e2e344"
+THIRD_ROOT = "api/e2e:343 — an id that is no token of a title"
 TYPES_REFUSED = json.loads((ENGINE_DIR / "tests" / "mcp_answers.json").read_text(encoding="utf-8"))["search"][
     "types_refused"
 ]
@@ -278,6 +283,63 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
     return out
 
 
+def _passages(registry, McpClient, ChainWriter, first) -> dict:
+    """The passage search inside a conversation, with the schema Hermes registered the tool with. ROOT and OTHER_ROOT
+    list the same parts; THIRD_ROOT holds a text of its own that shares a word with theirs, in a category of its own
+    (the Go side counts the chains of the default one). ``CTX_E2E_SERVER=before-root-session``: a ctx with ``title``
+    and without ``root_session`` (v5.103.85 to v5.103.88)."""
+    from ctx_plugin.client import UNKNOWN_ROOT, of_session
+
+    older = any(flag in THIS_SERVER for flag in ("before-342", "before-343", "before-root-session"))
+    parameters = registry.get_entry("mcp__ctx__search").schema["parameters"]
+    if ("root_session" in parameters["properties"]) == older or parameters.get("additionalProperties") is not False:
+        _fail(f"the registered search tool declares {sorted(parameters['properties'])}, older server: {older}")
+    sent: list[dict] = []
+
+    def dispatch(name, args):
+        if name.endswith("__search"):
+            sent.append(dict(args))
+        return registry.dispatch(name, args)
+
+    client = McpClient(dispatch, "ctx", declared=lambda tool: frozenset(parameters["properties"]))
+    third = ChainWriter(client=client, category="e2e-343-passages", chunk_chars=1_000).write(
+        [
+            {"role": "user", "content": "Frage: wie ist der Stand am Leuchtturm? " * 5},
+            {"role": "assistant", "content": "ok"},
+        ],
+        root_session_id=THIRD_ROOT,
+        session_id=THIRD_ROOT,
+        budget_s=60.0,
+        host_api=2,
+    )
+    of = {
+        ROOT: {first.head_id, first.manifest_id, *first.part_ids},
+        THIRD_ROOT: {third.head_id, third.manifest_id, *third.part_ids},
+    }
+    sent.clear()
+    out = {}
+    for label, root, words, parts in (
+        ("own", ROOT, "Stand", first.part_ids),
+        ("another's", THIRD_ROOT, "Stand", third.part_ids),
+        ("its word in another", ROOT, "Leuchtturm", []),
+    ):
+        data = client.search(words, limit=50, root_session=root)
+        found = {row["id"] for row in data["results"]}
+        out[label] = [len(found), of_session(data, root)]
+        if of_session(data, root) == older:
+            _fail(f"passage {label}: the answer says of itself that it kept to the conversation: {not older}")
+        if older:
+            if words == "Stand" and not (found & of[ROOT] and found & of[THIRD_ROOT]):
+                _fail(f"passage {label}: a server without the field answered {found}, want both conversations")
+        elif not set(parts) <= found <= of[root] or bool(found) != bool(parts):
+            _fail(f"passage {label}: found {found}, want {parts} and nothing outside {of[root]}")
+    if any("root_session" in args for args in sent) == older:
+        _fail(f"passages: root_session sent to an older server, or not to this one: {sent}")
+    if of_session(client.search("Frage", root_session=UNKNOWN_ROOT), UNKNOWN_ROOT) or "root_session" in sent[-1]:
+        _fail(f"the root of conversations without an id was sent: {sent[-1]}")
+    return out
+
+
 def _session_digest_type(client) -> dict:
     """GottZ/ctx#289: a fact stored as the plugin stores it (``store_typed`` with the entry's state) carries
     the block type ``session-digest`` and comes back framed; a type the server does not know is refused
@@ -401,6 +463,7 @@ def main() -> int:
             _fail("a part names a conversation")
 
         heads = _head_lookups(registry, McpClient, ChainWriter, first)
+        passages = _passages(registry, McpClient, ChainWriter, first)
         session_digest = _session_digest_type(client)
 
         summary = {
@@ -410,6 +473,7 @@ def main() -> int:
             "other": {"writes": other.writes, "reused": other.reused, "lookup": other.lookup},
             "head": first.head_id,
             "head_lookups": heads,
+            "passages": passages,
             "session_digest": session_digest,
         }
         print(json.dumps(summary, sort_keys=True), flush=True)

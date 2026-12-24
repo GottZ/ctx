@@ -145,7 +145,9 @@ def test_every_older_release_is_searched_by_text_and_finds_the_head(release, by_
     client = McpClient(ctx.dispatch)
     assert _lookup(client) == MANIFEST_ID
     untyped = release in ("v5.7.0", "v5.35.0", "v5.52.0")
-    assert _asked(ctx) == (["title", "text", "text-untyped"] if untyped else ["title", "text"])
+    # Before v5.8.0 the one refusal names title and types: neither is sent again (0.21.5).
+    typed = [] if release == "v5.7.0" else ["text"]
+    assert _asked(ctx) == ["title", *typed, *(["text-untyped"] if untyped else [])]
     assert _lookup(client) == MANIFEST_ID
     assert _asked(ctx) == (["text-untyped"] if untyped else ["text"]), "the refusals are remembered"
 
