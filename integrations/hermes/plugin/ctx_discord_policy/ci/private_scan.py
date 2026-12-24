@@ -91,6 +91,8 @@ class ScanError(RuntimeError):
 
 def _fold(value: str) -> str:
     """Compatibility-fold stylised Unicode (fullwidth, math alphabets) and strip accents."""
+    if value.isascii():
+        return value
     decomposed = unicodedata.normalize("NFKD", value)
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
@@ -128,7 +130,11 @@ def normalise(kind: str, value: str) -> str:
 
 
 def digest(key: bytes, kind: str, value: str) -> str:
-    return hmac.new(key, f"{kind}:{normalise(kind, value)}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return _digest_of_normalised(key, kind, normalise(kind, value))
+
+
+def _digest_of_normalised(key: bytes, kind: str, value: str) -> str:
+    return hmac.digest(key, f"{kind}:{value}".encode("utf-8"), "sha256").hex()
 
 
 class Patterns:
@@ -138,6 +144,21 @@ class Patterns:
         self.word_lengths = word_lengths
         self.snowflake_lengths = snowflake_lengths
         self.count = count
+        self.read: dict[tuple[bytes, str, bool], bool] = {}     # has_word's answers
+
+    def has_word(self, key: bytes, text: str, *, whole: bool) -> bool:
+        """Whether a private word is in ``text``: as any part of it, or (``whole``) as all of it. The answer is kept for
+        the run: a scan reads every version of every file, a version repeats nearly every chunk of the one before it,
+        and a keyed digest of each substring is what reading a chunk costs."""
+        known = self.read.get((key, text, whole))
+        if known is None:
+            flat = normalise("word", text)
+            parts = [flat] if whole else (flat[start:start + length] for length in self.word_lengths
+                                          if length >= MIN_SUBSTRING_WORD
+                                          for start in range(0, len(flat) - length + 1))
+            known = any(_digest_of_normalised(key, "word", part) in self.by_kind["word"] for part in parts)
+            self.read[key, text, whole] = known
+        return known
 
 
 def load_patterns(path: Path | None = None, key: bytes | None = None) -> Patterns:
@@ -212,21 +233,17 @@ def scan_text(label: str, text: str, key: bytes, patterns: Patterns, *, contexts
         findings.add(f"{label}:{_line_of(masked, offset)}: private {kind} value (keyed match)")
 
     words = patterns.by_kind["word"]
-    lengths = sorted(n for n in patterns.word_lengths if n >= MIN_SUBSTRING_WORD)
-    if words and lengths:
+    if words:
         # Per whitespace-separated chunk: separators inside a chunk (-, _, ., /, case changes, digits) do
         # not hide a word; a word split by whitespace is two words.
         for chunk in re.finditer(r"\S+", masked):
-            flat = re.sub(r"[^a-z0-9]", "", _fold(chunk.group(0)).lower())
-            for length in lengths:
-                for start in range(0, len(flat) - length + 1):
-                    if digest(key, "word", flat[start:start + length]) in words:
-                        hit("word", chunk.start())
+            if patterns.has_word(key, chunk.group(0), whole=False):
+                hit("word", chunk.start())
     if words and short_words:
         # Short words only as whole sub-tokens (CamelCase and letter/digit boundaries split: ZqBot, zq2).
         for match in SHORT_TOKEN_RE.finditer(_fold(masked)):
             token = match.group(0).lower()
-            if len(token) < MIN_SUBSTRING_WORD and digest(key, "word", token) in words:
+            if len(token) < MIN_SUBSTRING_WORD and patterns.has_word(key, token, whole=True):
                 hit("word", match.start())
     snowflakes = patterns.by_kind["snowflake"]
     if snowflakes:
