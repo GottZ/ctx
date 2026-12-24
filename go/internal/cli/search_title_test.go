@@ -61,6 +61,12 @@ func TestSearchSendsTitle(t *testing.T) {
 			t.Errorf("ctx %q against a server without the filter: %q, %v; want no output and the refusal", a, out, err)
 		}
 	}
+	// An empty title is no filter to the server: refused before any request.
+	knows, body = true, nil
+	if out, err := runCommandCaptured(t, []string{"search", "title:", "--lines"}); err == nil || out != "" || body != nil {
+		t.Errorf("an empty title: %q, %v, sent %v; want a refusal and no request", out, err, body)
+	}
+	knows = false
 	// Without the filter nothing is judged.
 	if out, err := runCommandCaptured(t, []string{"search", "decisions", "--lines"}); err != nil || out == "" {
 		t.Errorf("a search without title: %q, %v", out, err)

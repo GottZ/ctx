@@ -136,8 +136,8 @@ type exactTitleCase struct {
 // statement of a session, which reads the catalog too. Without one the scan
 // skips over the 41 categories of the scope: 24 to 28 buffers. The bound of 40
 // leaves room for one more level of the index, not for a second way into the
-// table. Each granted block is one more probe of the primary key: 51 buffers
-// for 100 of them.
+// table. Each granted block is one more probe of the primary key: 51 to 63
+// buffers for 100 of them.
 func exactTitleCases(root int) []exactTitleCase {
 	title := exactTitleOf(root)
 	head := []string{"checkpoint-head"}

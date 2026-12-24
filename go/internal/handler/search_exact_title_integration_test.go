@@ -439,6 +439,20 @@ func TestSearchExactTitleOfSeveralBlocks_Integration(t *testing.T) {
 	if got, next, _ := search(fmt.Sprintf(`{"title":%q,"limit":12}`, i343Title)); !slices.Equal(got, ids) || string(next) != "null" {
 		t.Errorf("a full last page: %v, next_after %s; want all twelve and no cursor", got, next)
 	}
+	// Of blocks written at one moment the id decides, on every page.
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET updated_at = '2026-11-01T00:00:00Z' WHERE title = $1`, i343Title); err != nil {
+		t.Fatalf("one moment: %v", err)
+	}
+	slices.Sort(ids)
+	slices.Reverse(ids)
+	paged, after = nil, ""
+	for range 3 {
+		got, next, _ := search(fmt.Sprintf(`{"title":%q,"limit":5%s}`, i343Title, after))
+		paged, after = append(paged, got...), `,"after":`+string(next)
+	}
+	if !slices.Equal(paged, ids) {
+		t.Errorf("blocks of one updated_at page as %v, want by id %v", paged, ids)
+	}
 	// The title as text: the newest up to the limit, top matches without a cursor.
 	if got, next, _ := search(fmt.Sprintf(`{"query":%q,"types":["checkpoint"],"limit":5}`, i343Title)); !slices.Equal(got, ids[:5]) || string(next) != "null" {
 		t.Errorf("the title as text: %v, next_after %s; want the five newest %v", got, next, ids[:5])
@@ -488,6 +502,11 @@ func TestSearchExactTitleKeepsTheClusterFacet_Integration(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	c6Seed(t, pool)
 	bgBlock(t, pool, "private", "in no topic")
+	// The title as text needs a never-ranked type and the registry that says so.
+	reg := vw6Cfg(t, pool).Blocktypes
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET type_name = 'checkpoint'`); err != nil {
+		t.Fatalf("type: %v", err)
+	}
 	const member, foreign = "blk-019e7000-0000-7000-9000-0000000000a1", "blk-019e7000-0000-7000-9000-0000000000a2"
 	for _, tc := range []struct {
 		name  string
@@ -501,8 +520,12 @@ func TestSearchExactTitleKeepsTheClusterFacet_Integration(t *testing.T) {
 		{"a member of another scope", true, map[string]any{"title": foreign, "cluster": c6TopicWork}, 0},
 		{"a member asked for in a foreign topic", true, map[string]any{"title": member, "cluster": c6TopicWork}, 0},
 		{"a foreign title without the facet", true, map[string]any{"title": foreign}, 0},
+		{"as text, a member of the topic", true, map[string]any{"query": member, "types": []string{"checkpoint"}, "cluster": c6TopicPrivate}, 1},
+		{"as text, a block in no topic", true, map[string]any{"query": "in no topic", "types": []string{"checkpoint"}, "cluster": c6TopicPrivate}, 0},
+		{"as text, a block in no topic, the facet off", false, map[string]any{"query": "in no topic", "types": []string{"checkpoint"}, "cluster": c6TopicPrivate}, 1},
 	} {
-		code, body := c6Do(t, c6Handler(pool, tc.facet), tc.body)
+		h := NewSearchHandler(pool, staticConfigStore{cfg: &config.Config{ClusterOps: config.ClusterOpsConfig{FacetEnabled: tc.facet}}}, reg)
+		code, body := c6Do(t, h, tc.body)
 		if code != http.StatusOK || !strings.Contains(body, fmt.Sprintf(`"count":%d,`, tc.count)) {
 			t.Errorf("%s: status %d, want %d blocks: %s", tc.name, code, tc.count, body)
 		}

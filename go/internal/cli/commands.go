@@ -353,7 +353,13 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 					body["query"] = strings.TrimPrefix(arg, "query:")
 				case strings.HasPrefix(arg, "title:"):
 					// #343: the exact title, POST /api/search's title.
-					body["title"] = strings.TrimPrefix(arg, "title:")
+					// An empty one is no filter to the server, and a script
+					// whose variable was empty would get the newest block.
+					title := strings.TrimPrefix(arg, "title:")
+					if title == "" {
+						return errors.New("title: needs the exact title of a block")
+					}
+					body["title"] = title
 				case strings.HasPrefix(arg, "tags:"):
 					body["tags"] = strings.Split(strings.TrimPrefix(arg, "tags:"), ",")
 				case strings.HasPrefix(arg, "tags_all:"):
