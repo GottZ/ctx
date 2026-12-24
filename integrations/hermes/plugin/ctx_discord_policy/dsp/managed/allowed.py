@@ -726,6 +726,9 @@ RULES += _rules(ALLOWED, "plugins.enabled", "the plugin, Hermes' bundled platfor
 RULES += _rules(ALLOWED, "plugins.disabled", f"{_N}: only narrows", "hermes_cli/plugins_discovery.py:255-319")
 RULES += _rules(ALLOWED, _under("plugins", "hook_callback_timeout load_timeout_seconds clone_timeout_seconds"),
                 f"{_N}: timeouts", "hermes_cli/config_defaults.py (plugins)")
+RULES += _rules(ALLOWED, "plugins.system_prompt_sections_max_chars",
+                f"{_N}: size of what the profile's plugins may add to the system prompt",
+                "hermes_cli/plugins_dispatch.py:160-170 (main a223631c1d15)")
 RULES += _rules(ALLOWED, f"plugins.entries.{PLUGIN}.settings", "the plugin's own settings; it reads them from the "
                 "default profile only", "dsp/config.py")
 RULES += _rules(ALLOWED, "plugins.isolation", f"{_N} in process", "hermes_cli/plugin_isolation.py:105-115",

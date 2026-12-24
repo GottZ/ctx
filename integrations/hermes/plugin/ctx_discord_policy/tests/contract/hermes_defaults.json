@@ -1,4 +1,4 @@
-{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300"],
+{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15"],
  "defaults": {
   "_config_version": [55, 53, 59, 60, 61],
   "agent.agent_cache.idle_ttl_secs": [3600],
@@ -326,6 +326,7 @@
   "cron.model_provider": [""],
   "cron.output_retention": [50],
   "cron.preflight": [true],
+  "cron.proactive": [true],
   "cron.provider": [""],
   "cron.require_restart_safe_scope": [false],
   "cron.script_timeout_seconds": [3600],
@@ -687,6 +688,7 @@
   "plugins.isolation": ["in_process"],
   "plugins.load_timeout_seconds": [10],
   "plugins.mcp_tools": [{}],
+  "plugins.system_prompt_sections_max_chars": [0],
   "prefill_messages_file": [""],
   "privacy.private_account_usage": [false],
   "privacy.redact_pii": [false],

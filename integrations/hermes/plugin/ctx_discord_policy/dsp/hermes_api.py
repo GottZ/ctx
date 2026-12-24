@@ -1093,7 +1093,13 @@ HOME_FILES = ("auth.lock", "config.yaml.lock")      # the second beside config.y
 # ``.managed`` (:data:`MANAGED_MARKER`): Hermes reads it on the first load of a home's configuration in a process, the
 # member-profile check's own included, and whenever it writes the file (#738: a FIFO there held the check, and an apply
 # with the configuration lock).
-HOME_READ_FILES = ("SOUL.md", ".op.env", MANAGED_MARKER)
+# Hermes main (a223631c1d15, ``tools/skill_revocation.py``) asks for each skill whether it was revoked since: from the saved
+# list of the profile and from the record of what the skills hub installed (``.hub/lock.json``) of every folder at or above
+# the skill, read whole while the check runs. Hermes writes both itself and they grow (the list it ships has 128 KB), so
+# only what it may read of the home altogether bounds them (:data:`HOME_READ_BYTES`), not the bound of one file.
+HUB_LOCK, REVOKED = (".hub", "lock.json"), ("cache", "revoked-skills.json")      # the last two parts of such a path
+HOME_READ_FILES = ("SOUL.md", ".op.env", MANAGED_MARKER, "/".join(REVOKED), "/".join(HUB_LOCK),
+                   "/".join(("skills", *HUB_LOCK)))
 
 # Where Hermes keeps state of its own in a profile's home, which it opens by names that change with the release while it
 # prepares and runs a member's turn, and which the check never has it read (#738, point 1: ``models_dev_cache.json`` at the
@@ -1156,7 +1162,7 @@ def home_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
         found = sorted(name for name, is_dir in _listing(platforms, budget, platforms) if is_dir)
         paths += [platforms / name / manifest for name in found for manifest in MANIFESTS]
     paths += _home_yaml(home, budget) + _copies_read(home, budget)
-    return paths + _skill_files(home / "skills", budget)
+    return list(dict.fromkeys(paths + _skill_files(home / "skills", budget)))
 
 
 def _home_yaml(home: Path, budget: _Budget) -> list[Path]:
@@ -1423,12 +1429,12 @@ def _skill_roots(home: Path) -> Optional[list[Path]]:
 
 def read_whole(home: Path, path: Path) -> bool:
     """Whether Hermes reads ``path``, a file of :func:`home_paths` of ``home``, whole while the check runs: every one
-    but the locks of :data:`HOME_FILES` (which it opens and never reads) and, under ``skills/``, all but :data:`SKILL_INDEX_FILES`. A
-    contract test records the files Hermes opens and fails on one this does not name."""
+    but the locks of :data:`HOME_FILES` (which it opens and never reads) and, under ``skills/``, all but
+    :data:`SKILL_INDEX_FILES` and :data:`HUB_LOCK`. A contract test records the files Hermes opens and fails on one this does not name."""
     home, path = Path(home), Path(path)
     if path.parent == home and path.name in HOME_FILES:
         return False
-    return path.name in SKILL_INDEX_FILES or home / "skills" not in path.parents
+    return path.name in SKILL_INDEX_FILES or path.parts[-2:] == HUB_LOCK or home / "skills" not in path.parents
 
 
 def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -1449,7 +1455,8 @@ def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
 
 def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
     """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed), or for which
-    ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT`. One that cannot be looked
+    ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT` (but a :data:`HUB_LOCK` or the
+    :data:`REVOKED` list, which :func:`_beyond` counts with the rest). One that cannot be looked
     at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails there too,
     and nothing waits."""
     out: list[tuple[Path, str]] = []
@@ -1460,7 +1467,7 @@ def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
             continue
         if not stat.S_ISREG(info.st_mode):
             out.append((path, _kind(info.st_mode)))
-        elif info.st_size > SMALL_FILE_LIMIT and whole(path):
+        elif info.st_size > SMALL_FILE_LIMIT and whole(path) and path.parts[-2:] not in (HUB_LOCK, REVOKED):
             out.append((path, TOO_LARGE))
         elif whole(path) and _virtual(path):
             out.append((path, VIRTUAL))

@@ -27,6 +27,10 @@ then apply.
 - A refused run that took members out of Hermes' allowlist and then could not save that record said that the removals could
   not be written. It says that they are written, and that the record is not saved.
 - A damaged policy is one traceback in the log for each tool call, not two.
+- What Hermes main added since (a223631c1d15) is taken in: `plugins.system_prompt_sections_max_chars` is allowed in a member
+  profile, and `cron.proactive` falls under `cron`, which stays with the operator. Hermes asks for each skill whether it was
+  revoked, so the look lists the two files it reads for that (`cache/revoked-skills.json` and the skills hub's
+  `.hub/lock.json`) before Hermes is asked.
 - README: what the look allows of spaces in a `.env` is a sum over the file. One row of more than 2 048 is named, and so are
   five of 1 000.
 
