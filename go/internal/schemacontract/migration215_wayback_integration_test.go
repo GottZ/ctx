@@ -55,18 +55,7 @@ func TestPendingListLimitIsTheOperators(t *testing.T) {
 // start sets them again.
 func TestMigration215WayBack(t *testing.T) {
 	ctx := context.Background()
-	doc, err := os.ReadFile("../../../docs/operations.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, section, _ := strings.Cut(string(doc), "\n### Migration 215")
-	section, _, _ = strings.Cut(section, "\n### ")
-	_, wayBack, _ := strings.Cut(section, "**Way back**")
-	_, wayBack, found := strings.Cut(wayBack, "```sql\n")
-	wayBack, _, ended := strings.Cut(wayBack, "\n```")
-	if !found || !ended || !strings.Contains(wayBack, "DELETE FROM _migrations WHERE version = 215;") {
-		t.Fatal("docs/operations.md has no way back of migration 215")
-	}
+	wayBack := wayBack215(t)
 	// What the contract leaves out is the whole of this file.
 	state := func(pool *pgxpool.Pool) (s string) {
 		t.Helper()
@@ -108,4 +97,22 @@ func TestMigration215WayBack(t *testing.T) {
 	if report, err := Check(ctx, pool); err != nil || report.Status != StatusOK {
 		t.Errorf("215 again: %s, %+v, %v", report.Status, report.Drifts, err)
 	}
+}
+
+// wayBack215 is the way back of migration 215 in docs/operations.md.
+func wayBack215(t *testing.T) string {
+	t.Helper()
+	doc, err := os.ReadFile("../../../docs/operations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(doc), "\n### Migration 215")
+	section, _, _ = strings.Cut(section, "\n### ")
+	_, wayBack, _ := strings.Cut(section, "**Way back**")
+	_, wayBack, found := strings.Cut(wayBack, "```sql\n")
+	wayBack, _, ended := strings.Cut(wayBack, "\n```")
+	if !found || !ended || !strings.Contains(wayBack, "DELETE FROM _migrations WHERE version = 215;") {
+		t.Fatal("docs/operations.md has no way back of migration 215")
+	}
+	return wayBack
 }
