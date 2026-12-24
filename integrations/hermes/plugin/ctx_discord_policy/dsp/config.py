@@ -36,6 +36,7 @@ DEFAULTS: dict[str, Any] = {
     "withdraw_on_lost_second_line": True,      # dsp.managed.withdraw.SETTING
     "member_check_seconds": 120,               # dsp.managed.checker: measured, README "Limits of the check"
     "member_check_megabytes": 512,
+    "member_second_hermes": "",                # dsp.second.profiles.SETTING: a list, as text
 }
 
 _reader: Optional[Reader] = None
@@ -59,6 +60,11 @@ def set_reader(reader: Optional[Reader]) -> None:
 
 def _raw(home: os.PathLike, key: str) -> Any:
     return (_reader or _default_reader)(home, key, DEFAULTS[key])
+
+
+def raw_setting(home: os.PathLike, key: str) -> Any:
+    """A setting as it is written; raises where the configuration cannot be read."""
+    return _raw(home, key)
 
 
 def _warn_once(home: os.PathLike, message: str) -> None:

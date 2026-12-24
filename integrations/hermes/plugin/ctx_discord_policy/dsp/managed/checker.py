@@ -32,7 +32,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
@@ -54,7 +54,8 @@ _PACKAGE = Path(__file__).resolve().parents[1]                 # ``dsp``
 
 def _read_source() -> dict[str, tuple[str, bytes]]:
     """``module name -> (file, source)`` of what the checker's process needs of the plugin."""
-    files = [*_PACKAGE.glob("*.py"), *(_PACKAGE / "managed").glob("*.py"), *(_PACKAGE / "store").glob("*.py")]
+    files = [*_PACKAGE.glob("*.py"), *(_PACKAGE / "managed").glob("*.py"), *(_PACKAGE / "store").glob("*.py"),
+             *(_PACKAGE / "second" / name for name in ("__init__.py", "home.py"))]
     out = {}
     for path in sorted(files):
         parts = ("dsp", *path.relative_to(_PACKAGE).with_suffix("").parts)
@@ -132,12 +133,14 @@ class Question:
     settle: Optional[str] = None           # JSON
     toolsets: Optional[frozenset[str]] = None      # the plugin toolsets this process knows; None: it cannot say
     environment: str = ""                  # a hash of this process's environment, which the check reads too
+    second: bool = False                   # also what its second Hermes runs with (dsp.second.home)
 
     def order(self, seconds: float) -> dict[str, Any]:
         return {"profile": self.profile, "root": self.root, "unlocked": list(self.unlocked), "prepare": self.prepare,
                 "record": json.loads(self.record) if self.record else None,
                 "settle": json.loads(self.settle) if self.settle else None,
-                "toolsets": None if self.toolsets is None else sorted(self.toolsets), "seconds": seconds}
+                "toolsets": None if self.toolsets is None else sorted(self.toolsets), "seconds": seconds,
+                **({"second": True} if self.second else {})}
 
     @property
     def place(self) -> tuple[str, str]:
@@ -145,19 +148,20 @@ class Question:
 
     def covers(self, asked: "Question") -> bool:
         """Whether the answer to this question answers ``asked``: every answer holds the check of the profile as it is."""
-        return self == asked or (self.prepare and not asked.prepare and asked.settle is None
-                                 and replace(self, prepare=False, record=None) == asked)
+        mine = self if asked.second else replace(self, second=False)
+        return mine == asked or (self.prepare and not asked.prepare and asked.settle is None
+                                 and replace(mine, prepare=False, record=None) == asked)
 
 
 def question(profile: str, root: Any, unlocked: Iterable[str] = (), *, record: Optional[dict] = None,
-             settle: Optional[dict] = None) -> Question:
+             settle: Optional[dict] = None, second: bool = False) -> Question:
     """``record``: ask about the profile as prepared too; with ``settle``, have it written."""
     environment = hashlib.sha256("\0".join(f"{k}={v}" for k, v in sorted(os.environ.items()))
                                  .encode("utf-8", "surrogateescape")).hexdigest()
     return Question(str(profile), str(root), tuple(unlocked), record is not None and settle is None,
                     None if record is None else json.dumps(record, sort_keys=True, default=str),
                     None if settle is None else json.dumps(settle, sort_keys=True, default=str),
-                    hermes_api.plugin_toolset_names(), environment)
+                    hermes_api.plugin_toolset_names(), environment, second)
 
 
 @dataclass(frozen=True)
@@ -179,6 +183,7 @@ class Answer:
     prepared: Optional[Prepared] = None
     settled: Optional[dict] = None
     commands: Optional[frozenset[str]] = None      # names a member could type; None: they cannot be listed
+    second: Optional[dict] = field(default=None, repr=False)       # holds keys
     unfinished: Optional[str] = None               # why the check did not come to an end
     seen: Optional[Seen] = None
     again_at: float = 0.0                          # an unfinished one: not before this (monotonic) while nothing changed
@@ -566,7 +571,8 @@ def _read_answer(asked: Question, plain: Any, took: float) -> Answer:
         named = plain.get("commands")
         return Answer(asked, examine.as_check(name, plain.get("check")), ready, settled,
                       None if named is None else frozenset(map(str, named)), seen=Seen.of(plain["seen"]) if plain.get("seen")
-                      else None, took=took, most=plain.get("most"))
+                      else None, took=took, most=plain.get("most"),
+                      second=dict(plain["second"]) if asked.second and plain.get("second") else None)
     except (TypeError, KeyError, ValueError, AttributeError) as exc:
         return _not_finished(asked, f"its answer cannot be read ({type(exc).__name__}: {exc})", "", took)
 

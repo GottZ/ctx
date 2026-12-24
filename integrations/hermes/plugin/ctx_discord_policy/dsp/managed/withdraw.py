@@ -125,6 +125,7 @@ def _servers(base: Path) -> dict[str, _Server]:
     conversation channels. Empty when the store cannot be read faithfully."""
     from .. import manage
     from ..store.file import MISSING, OK
+    from ..second.profiles import chosen, front_name
     from ..store.schema import GENERAL_PROFILE_KEY
 
     snapshot = manage.store(base).read()
@@ -132,6 +133,7 @@ def _servers(base: Path) -> dict[str, _Server]:
         return {}
     bots = snapshot.data.get("bots") or {}
     seen = manage.known_bot(base)
+    switched = chosen(base)
     out: dict[str, _Server] = {}
     for bot_id, bot in bots.items():
         if seen and seen in bots and bot_id != seen:
@@ -141,10 +143,11 @@ def _servers(base: Path) -> dict[str, _Server]:
             if guild.get("state") not in manage.CONFIGURED:
                 continue
             profile = (guild.get("profiles") or {}).get("members") or general
+            named = {str(profile), *([front_name(profile)] if profile in switched else [])} if profile else set()
             role = (guild.get("admission") or {}).get("member_role")
             channels = (guild.get("conversation") or {}).get("ambient_channels") or ()
             have = out.get(str(guild_id), _Server(frozenset(), frozenset(), frozenset()))
-            out[str(guild_id)] = _Server(have.profiles | ({str(profile)} if profile else set()),
+            out[str(guild_id)] = _Server(have.profiles | named,
                                          have.roles | ({str(role)} if role else set()),
                                          have.channels | {str(c) for c in channels})
     return out

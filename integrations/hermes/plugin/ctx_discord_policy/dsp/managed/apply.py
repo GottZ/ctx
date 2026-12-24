@@ -57,6 +57,8 @@ from .examine import MISSING_FILE, failed_check
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import ProfileCheck, ruled_out
+from ..second import front as second_front
+from ..second import needs as second_needs
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -594,7 +596,29 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             on_disk = ledger_mod.intent(led, early_work)
             ledger_mod.save(data_dir, on_disk)
 
+        # The fronts of the profiles whose turns run in a second Hermes: written now like their profiles, inert until a
+        # route leads there, and one that cannot be written lets nobody in (``check_of`` finds it unlike what it should be).
+        fronts_wanted = set()
+        for name, profile in sorted(desired.behind.items()):
+            wanted = second_front.unlike(profile, root)
+            if wanted and dry_run:
+                fronts_wanted.add(name)
+            elif wanted:
+                try:
+                    second_front.write(profile, root)
+                    report.written.append(name)
+                except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                    report.problems.append(f"profile {name!r}, the front of {profile!r}: {_problem_text(exc)}; the servers "
+                                           "that use it are not let in")
+                    continue
+            report.changes += [Change(name, path, "front") for path in wanted]
+            report.notes += [f"{profile}: {note}" for note in second_needs.notes(root)]
+
         def check_of(name: str) -> ProfileCheck:
+            if name not in checks and name in desired.behind:
+                behind = check_of(desired.behind[name])
+                wrong = [] if name in fronts_wanted else second_front.problems(desired.behind[name], root)
+                checks[name] = ProfileCheck(name, behind.problems + tuple(second_needs.stops(root)) + tuple(wrong))
             if name not in checks:
                 try:
                     checks[name] = check(name) if check else ruled_out(name, root) or checker.ask(
@@ -699,7 +723,8 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
         if unprepared and default.routes:
             kept = []
             for entry in default.routes:
-                if entry["profile"] not in unprepared or current_routes.get(entry["name"]) == entry:
+                if desired.behind.get(entry["profile"], entry["profile"]) not in unprepared \
+                        or current_routes.get(entry["name"]) == entry:
                     kept.append(entry)
                     continue
                 if entry["name"] in current_routes:
