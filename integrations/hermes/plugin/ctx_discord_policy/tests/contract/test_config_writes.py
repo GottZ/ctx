@@ -235,6 +235,7 @@ def test_red_an_apply_does_not_push_a_member_config_over_the_size_bound(root):
     """#731, point 2, on real Hermes: a member profile's ``config.yaml`` a few bytes under 1 MiB passes the look as it is;
     with the plugin's entries it would not, and every later check would fail on it. The apply writes nothing there, says
     why, lets nobody in, and the profile can still be read. Red on 4.2.6: written, beyond the bound."""
+    from dsp import manage
     from dsp import hermes_api
     from dsp.managed import restricted
     from dsp.managed.apply import apply
@@ -245,7 +246,7 @@ def test_red_an_apply_does_not_push_a_member_config_over_the_size_bound(root):
     path.write_text(text + "# " + "x" * (hermes_api.SMALL_FILE_LIMIT - len(text.encode()) - 12) + "\n", encoding="utf-8")
     before = path.read_bytes()
     assert hermes_api.home_unreadable(home) == []
-    assert "with the plugin's entries written into it" in restricted.check("members", root, prepared=True).problems[0]
+    assert "with the plugin's entries written into it" in manage.check_member_profile("members", root, prepared=True).problems[0]
     for dry_run in (True, False):
         report = apply(_desired(), root=root, start=_start(False), dry_run=dry_run)
         assert report.admitted == [] and any("with the plugin's entries written into it" in p for p in report.problems), \

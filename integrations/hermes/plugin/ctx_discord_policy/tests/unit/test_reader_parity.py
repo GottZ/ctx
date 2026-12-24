@@ -336,15 +336,14 @@ def test_a_feature_selected_beside_the_row_keeps_the_server_out_after_the_write(
 def test_a_member_profile_written_that_does_not_read_back_keeps_its_claim(world, monkeypatch):
     """A file replaced that does not read back as written fails its profile, and the ledger keeps what the write
     added (the independent review of 4.2.5: dropping it made the plugin's entries foreign ones it never takes out)."""
-    from dsp.managed import apply as apply_mod
-    from dsp.managed import ledger
+    from dsp.managed import examine, ledger
 
     manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
     world.restart()
     manage.finish(BOT, GUILD, by=OP, root=world.root)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"fresh-skill"}))
-    real = apply_mod.verify
-    monkeypatch.setattr(apply_mod, "verify", lambda doc, wish: (["changed meanwhile"] if wish.profile == "members"
+    real = examine.verify
+    monkeypatch.setattr(examine, "verify", lambda doc, wish: (["changed meanwhile"] if wish.profile == "members"
                                                                  else real(doc, wish)))
     report = manage.reconcile(BOT, root=world.root)
     assert not report.checks["members"].ok and ROLE not in roles(world)
@@ -420,17 +419,19 @@ def test_status_phrase_files_a_display_section_names_are_locked(key):
     assert key in {f.path for f in allowed.findings(config, unlocked=(key,)) if f.kind == allowed.LOCKED}
 
 
-def test_the_runtime_check_sees_a_status_phrase_file_rewritten_in_place(world):
-    """The runtime hook reuses a check while its inputs' signature stands: a phrase file rewritten in place changes it
+def test_the_runtime_check_sees_a_status_phrase_file_rewritten_in_place(world, monkeypatch):
+    """A check is reused while what it looked at stands: a phrase file rewritten in place is looked at anew
     (4.2.4 did not sign it; the check was reused until its time ran out)."""
-    from dsp.policy import hooks
+    from dsp.managed import checker, seen
 
     home = world.home("members")
     (home / "status_phrases").mkdir()
     (home / "status_phrases" / "x.yaml").write_text("thinking: [a]\n", encoding="utf-8")
-    before = hooks.check_inputs("members", world.root)
+    monkeypatch.setattr(seen, "TICK", 0.0)
+    answer = checker.ask([checker.question("members", world.root)])[0]
+    assert answer.holds()
     (home / "status_phrases" / "x.yaml").write_text("thinking: [a, b, c]\n", encoding="utf-8")
-    assert hooks.check_inputs("members", world.root) != before
+    assert not answer.holds()
 
 
 @pytest.mark.parametrize("value, refused", [("default", False), ("mono", False), (None, False), ("", False),

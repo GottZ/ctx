@@ -13,6 +13,7 @@ import time
 
 from contract.test_with_plugin import _store_activate, loaded  # noqa: F401  (fixture)
 from contract.test_without_plugin import event_for, message
+from fakes import checker_here
 
 SLOW = 0.5
 LIMIT = 0.1          # Hermes' plugins.hook_callback_timeout for this test, well below SLOW
@@ -27,16 +28,24 @@ def test_hermes_waits_for_a_slow_decision_to_drop_however_short_its_hook_time_li
     ours = [cb for cb in callbacks if "member_profile_ok" in getattr(cb, "__globals__", {})]
     assert ours, callbacks
     namespace = ours[0].__globals__                       # the loaded copy's hooks module, as Hermes imported it
-    check = namespace["manage"].check_member_profile
+    checker_here.slow_down(monkeypatch, namespace["checker"], SLOW, [])
+    checker = namespace["checker"]
+    slow = checker.start
 
-    def slow_and_failing(name, root=None, **kw):
-        time.sleep(SLOW)
-        result = check(name, root, **kw)
-        return type(result)(name, ("a finding that takes a while",))
+    def failing(bound, root):
+        process = slow(bound, root)
+        ask = process.ask
 
-    monkeypatch.setattr(namespace["manage"], "check_member_profile", slow_and_failing)
+        def answer(question):
+            result = ask(question)
+            result.check = type(result.check)(question.profile, ("a finding that takes a while",))
+            return result
+
+        process.ask = answer
+        return process
+
+    monkeypatch.setattr(checker, "start", failing)
     monkeypatch.setattr(plugins, "_resolve_hook_callback_timeout", lambda: LIMIT)
-    namespace["_CHECKS"].clear()
     event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 291, "hello"))
     assert event.source.profile == "members"
 

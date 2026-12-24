@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -64,3 +65,21 @@ def hermes(tmp_path_factory) -> HermesCheckout:
     checkout = HermesCheckout(src, ref, out, sha)
     checkout.write_report("contract", {"plugin": "ctx_discord_policy"})   # the daily report reads the sha here
     return checkout
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _the_plugins_modules_come_back():
+    """The tests here forget the plugin's modules and import them again; a test module collected before (the unit suite, in a
+    run over both) holds the first ones and gets them back."""
+    def ours() -> dict:
+        return {name: module for name, module in sys.modules.items() if name == "dsp" or name.startswith("dsp.")}
+
+    before = ours()
+    yield
+    for name in ours():
+        sys.modules.pop(name, None)
+    sys.modules.update(before)
+    for name, module in before.items():         # a package keeps what was imported of it since: that would be a second copy
+        for attribute, value in list(vars(module).items()):
+            if isinstance(value, ModuleType) and value.__name__ == f"{name}.{attribute}" and value.__name__ not in before:
+                delattr(module, attribute)

@@ -40,7 +40,7 @@ def world(tmp_path, monkeypatch):
     w.install(monkeypatch, hermes_api)
     monkeypatch.setattr(config, "_reader", None)
     monkeypatch.setattr(effective, "problems", lambda desired, admitted, root: [])
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     manage.record_bot(BOT, w.root)
     return w
 
@@ -54,7 +54,7 @@ def admitted(world, profile="members"):
 
 
 def member_ok(world, name):
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     return hooks.member_profile_ok(name, world.root)
 
 
@@ -235,7 +235,7 @@ def _dispatch(world, text):
     event = SimpleNamespace(internal=False, text=text, source=SimpleNamespace(
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     return asyncio.run(gate(event=event))
 
 
@@ -244,7 +244,7 @@ def _member_turn(world, monkeypatch, text):
     env = {"HERMES_SESSION_PLATFORM": "discord", "HERMES_SESSION_ACTOR_ID": "100000000000000009",
            "HERMES_SESSION_SCOPE_ID": GUILD}
     monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message=text)
     return result if result is not None and result.get("action") == "block" else None
 
@@ -300,7 +300,7 @@ def test_a_paused_server_is_not_let_back_in_through_its_former_profile(world):
     event = SimpleNamespace(internal=False, text="hello", source=SimpleNamespace(
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     assert asyncio.run(gate(event=event))["action"] == "skip"
 
 

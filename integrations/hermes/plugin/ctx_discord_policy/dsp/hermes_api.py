@@ -18,6 +18,7 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
+``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
@@ -47,6 +48,7 @@ import codecs
 import contextlib
 import copy
 import errno
+import functools
 import json
 import os
 import re
@@ -72,6 +74,38 @@ class HermesUnavailable(RuntimeError):
 class ConfigNotWritable(RuntimeError):
     """The Hermes configuration may not or could not be read or written. Hermes' writer can raise once it has replaced the
     file: whether anything was changed the file itself says (``apply._as_it_was``)."""
+
+
+# ── one check, one look ──────────────────────────────────────────────────────────────────────────────
+
+_LOOKS: Optional[dict[tuple[str, ...], Any]] = None
+
+
+@contextlib.contextmanager
+def looking_once() -> Iterator[None]:
+    """Within the block what :func:`once` marks is asked for once: the look at a home (:func:`home_unreadable`), the list of
+    its skills (:func:`skill_names`), what Hermes ships. One check asks for each up to five times, and with thousands of skills
+    nothing else takes as long. For the checker's process (``dsp.managed.examine``), where a change meanwhile is seen by the
+    next check."""
+    global _LOOKS
+    _LOOKS = {}
+    try:
+        yield
+    finally:
+        _LOOKS = None
+
+
+def once(look: Any) -> Any:
+    @functools.wraps(look)
+    def taken(*args: Any, **options: Any) -> Any:
+        if _LOOKS is None or options:
+            return look(*args, **options)
+        key = (look.__name__, *map(str, args))
+        if key not in _LOOKS:
+            _LOOKS[key] = look(*args)
+        return _LOOKS[key]
+
+    return taken
 
 
 # ── homes and profiles ───────────────────────────────────────────────────────────────────────────────
@@ -609,6 +643,7 @@ def hermes_available() -> bool:
     return True
 
 
+@once
 def platform_names() -> frozenset[str]:
     """Every name the running Hermes takes as a platform (as ``Platform(key)`` compares keys: stripped, lower case),
     read anew on each call: ``gateway.config.Platform``'s members, the bundled platform plugins its ``_missing_``
@@ -711,6 +746,7 @@ def _left_core_platform_names() -> set[str]:
     return names
 
 
+@once
 def platform_env_names() -> frozenset[str]:
     """The ``.env`` names Hermes takes as a platform adapter's setting or credential, whatever category its own list
     files them under (``hermes_cli.config.OPTIONAL_ENV_VARS`` files ``RAFT_PROFILE`` under ``setting``, and the names of
@@ -1324,6 +1360,7 @@ def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path
 _WRITER_GROWTH = 4
 
 
+@once
 def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
@@ -2246,6 +2283,19 @@ def now() -> float:
     return time.time()
 
 
+def hook_wait() -> Optional[float]:
+    """The seconds a hook of this turn may wait: half of what Hermes gives it (``hermes_cli.plugins.
+    _resolve_hook_callback_timeout``: ``plugins.hook_callback_timeout`` of the profile, not on the published API); None where
+    Hermes sets no limit, 0 where it cannot be asked."""
+    try:
+        from hermes_cli.plugins import _resolve_hook_callback_timeout
+
+        limit = float(_resolve_hook_callback_timeout())
+    except Exception:
+        return None if not hermes_available() else 0.0
+    return limit / 2 if limit > 0 else None
+
+
 # ── the running turn ─────────────────────────────────────────────────────────────────────────────────
 
 def session_env(name: str) -> str:
@@ -2326,6 +2376,27 @@ def _with_stand_ins(loaded: dict[str, Any], stand_ins: dict[str, str]) -> dict[s
     return out
 
 
+_REGISTERED: Optional[frozenset[str]] = None
+
+
+def registered_toolsets(names: Optional[Iterable[str]]) -> None:
+    """Take ``names`` for the plugin toolsets :func:`toolset_names` counts, instead of asking this process: the checker's
+    process answers for the one that asks it (the gateway, whose plugins a member's turn could get a toolset from), and
+    loading every plugin of the default profile to learn the same would take longer than the check."""
+    global _REGISTERED
+    _REGISTERED = None if names is None else frozenset(str(name) for name in names)
+
+
+def plugin_toolset_names() -> Optional[frozenset[str]]:
+    """The toolsets of the plugins loaded in this process (:func:`toolset_names`); None where they cannot be asked for."""
+    try:
+        from hermes_cli.tools_config import _get_plugin_toolset_keys
+
+        return frozenset(str(key) for key in _get_plugin_toolset_keys())
+    except Exception:
+        return None
+
+
 def toolset_names() -> Optional[frozenset[str]]:
     """The toolsets Hermes knows that its resolver can turn on for a platform: every entry of its toolset table
     (``toolsets.TOOLSETS``) that is a toolset of its own (no ``includes``, no ``hermes-<platform>`` bundle, no
@@ -2345,7 +2416,7 @@ def toolset_names() -> Optional[frozenset[str]]:
         own = {str(name) for name, spec in TOOLSETS.items()
                if isinstance(spec, dict) and not spec.get("includes") and not spec.get("posture")
                and not str(name).startswith("hermes-")}
-        return frozenset(own | {str(key) for key in _get_plugin_toolset_keys()})
+        return frozenset(own | (_REGISTERED if _REGISTERED is not None else {str(k) for k in _get_plugin_toolset_keys()}))
     except Exception:
         return None
 
@@ -2384,6 +2455,7 @@ def managed_env_values() -> Optional[dict[str, str]]:
         return None
 
 
+@once
 def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The names of every skill Hermes finds for the profile whose home is ``home``, disabled ones included: what a
     member could load by typing ``/<skill>`` unless the profile disables it for Discord. The names Hermes' catalog

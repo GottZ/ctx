@@ -224,6 +224,7 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
                            "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing",
                            "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env",
                            "hermes_cli.env_loader._parse_dotenv_file",
+                           "hermes_cli.plugins._resolve_hook_callback_timeout",
                            "hermes_cli.fallback_config.get_fallback_chain",
                            "hermes_cli.runtime_provider_custom.named_custom_provider_config_path",
                            "hermes_cli.tools_config._get_plugin_toolset_keys", "toolsets.TOOLSETS",
