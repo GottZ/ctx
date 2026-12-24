@@ -128,6 +128,11 @@ class Broker:
                 self.process = self._latest = subprocess.Popen(
                     [sys.executable, "-P", str(MAIN)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log,
                     env=_passed(os.environ), cwd=str(self.folder), **handed)
+        except OSError:
+            if self._latest is None:                    # nobody is there to turn callers away
+                self._listener.close()
+                self._listener = None
+            raise
         finally:
             os.close(log)
         listener = self._listener.fileno() if handed else self._listener.share(self.process.pid).hex()

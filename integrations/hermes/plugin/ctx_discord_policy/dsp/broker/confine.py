@@ -5,16 +5,21 @@ Linux' Landlock closes what the process is not given: it may write its own folde
 files, and read, write, create or delete nothing else, the Hermes root with the bot's configuration and keys included.
 It takes no privileges, holds for every process the second Hermes starts, and cannot be taken back. How much of that
 holds depends on the kernel: :func:`missing` says what the running one leaves open, and only where that is nothing does
-the second Hermes count as confined.
+does the second Hermes count as confined.
+
+Landlock says nothing about calls that need no file. Two kinds of them reach past it: some change what another process
+of the same user may use, until the kernel ends that process, and some make things that belong to no process and stay in
+memory when all are gone. A filter on system calls refuses both (:func:`refuse_calls`).
 
 What stays open on every kernel: connections (the second Hermes has to reach its model, and with that reaches what else
-listens on this machine), and what Landlock does not know: whether a file exists, the mode and times of files of the
-same user (``chmod``, ``utime``), and the command lines of other processes (``/proc`` has to be readable).
+listens on this machine), and what Landlock does not know: the names of files, their mode and times where they are the
+same user's (``chmod``, ``utime``), and the command lines of other processes (``/proc`` has to be readable).
 """
 
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import stat
 import struct
@@ -30,8 +35,26 @@ _BIND_TCP = 1 << 0                                                 # since ABI 4
 _SCOPE_ABSTRACT_UNIX, _SCOPE_SIGNAL = 1 << 0, 1 << 1               # since ABI 6
 _RULE_PATH, _RULE_PORT = 1, 2
 _READ = _EXECUTE | _READ_FILE | _READ_DIR
+_FOR_SOCKETS = _READ | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 9            # remove, make folders and sockets: no files
 _ON_FILES = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
-_NO_NEW_PRIVS, _PDEATHSIG = 38, 1                                  # prctl
+_NO_NEW_PRIVS, _PDEATHSIG, _SECCOMP, _FILTER = 38, 1, 22, 2        # prctl
+
+# System calls by the processor's own numbers, and what each argument has to be for the call to go through: 0 stands for
+# the caller itself. None: refused altogether.
+_CALLS = {
+    #                      x86_64  aarch64
+    "prlimit64":          (302, 261, ((0, 0),)),
+    "sched_setparam":     (142, 118, ((0, 0),)),
+    "sched_setscheduler": (144, 119, ((0, 0),)),
+    "sched_setaffinity":  (203, 122, ((0, 0),)),
+    "sched_setattr":      (314, 274, ((0, 0),)),
+    "setpriority":        (141, 140, ((0, 0), (1, 0))),             # of a process, not a group or a user
+    "ioprio_set":         (251, 30, ((0, 1), (1, 0))),
+    "shmget": (29, 194, None), "semget": (64, 190, None), "msgget": (68, 186, None), "mq_open": (240, 180, None),
+    "add_key": (248, 217, None), "request_key": (249, 218, None), "keyctl": (250, 219, None),
+}
+_PROCESSORS = {"x86_64": (0, 0xC000003E), "aarch64": (1, 0xC00000B7)}
+_X32 = 0x40000000                                                   # the same calls again under other numbers
 _SIGKILL = 9
 
 # What a Python program needs of the system. Single files and folders of /etc, not all of it: a gateway that runs as
@@ -84,9 +107,14 @@ SINCE = (
 )
 
 
-def missing(abi: int) -> list[str]:
-    """What a process confined with this version of Landlock can still do that it should not, in words."""
-    return [what for since, what in SINCE if abi < since]
+def missing(abi: int, filtered: bool) -> list[str]:
+    """What a process confined with this version of Landlock can still do that it should not, in words. ``filtered``:
+    whether :func:`refuse_calls` did its part."""
+    return [what for since, what in SINCE if abi < since] + ([] if filtered else [UNFILTERED])
+
+
+UNFILTERED = ("limit other processes of the gateway's user until they end, and fill the memory with what outlives it (no "
+              "filter on system calls for this processor or system)")
 
 
 def left_open(reads: Iterable[str], keep_out: Iterable[str]) -> list[str]:
@@ -96,10 +124,11 @@ def left_open(reads: Iterable[str], keep_out: Iterable[str]) -> list[str]:
     return sorted({p for p in keep_out if any(_inside(os.path.realpath(p), g) for g in given)})
 
 
-def landlock(reads: Iterable[str], writes: Iterable[str], port: int) -> int:
-    """Close everything but ``reads`` (read and execute) and ``writes`` (everything) for this process and its children,
-    and every TCP port to being opened but ``port`` and those the system picks: it cannot take the place of a program
-    whose port it knows. (Hermes needs the others: a library it uses looks for IPv6 that way.)
+def landlock(reads: Iterable[str], writes: Iterable[str], port: int, for_sockets: Iterable[str] = ()) -> int:
+    """Close everything but ``reads`` (read and execute), ``writes`` (everything) and ``for_sockets`` (sockets and folders
+    for them, no files) for this process and its children, and every TCP port to being opened but ``port`` and those the
+    system picks: it cannot take the place of a program whose port it knows. (Hermes needs the others: a library it uses
+    looks for IPv6 that way.)
     Returns the ABI used; raises ``OSError`` where the kernel refuses. Paths that do not exist are left out."""
     abi = landlock_abi()
     if not abi:
@@ -116,7 +145,8 @@ def landlock(reads: Iterable[str], writes: Iterable[str], port: int) -> int:
     if ruleset < 0:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
     try:
-        for paths, access in ((reads, _READ), ([NAME_SERVICE], _READ | sockets), (writes, every)):
+        for paths, access in ((reads, _READ), ([NAME_SERVICE], _READ | sockets), (writes, every),
+                              (for_sockets, _FOR_SOCKETS | sockets)):
             for path in paths:
                 _allow(ruleset, path, access)
         for number in (port, 0) if abi >= 4 else ():
@@ -129,6 +159,33 @@ def landlock(reads: Iterable[str], writes: Iterable[str], port: int) -> int:
     finally:
         os.close(ruleset)
     return abi
+
+
+def refuse_calls() -> bool:
+    """Have the kernel refuse the calls of ``_CALLS`` to this process and all it starts. False where there is no table for
+    the processor, or no such filter."""
+    machine = os.uname().machine if sys.platform.startswith("linux") else ""
+    if machine not in _PROCESSORS or struct.calcsize("P") != 8:
+        return False
+    column, processor = _PROCESSORS[machine]
+    refuse, allow = (0x06, 0, 0, 0x00050000 | errno.EPERM), (0x06, 0, 0, 0x7FFF0000)
+
+    def load(offset: int) -> tuple[int, int, int, int]:
+        return 0x20, 0, 0, offset
+
+    program = [load(4), (0x15, 1, 0, processor), refuse, load(0)]   # calls in the way of another processor: none
+    if machine == "x86_64":
+        program += [(0x35, 0, 1, _X32), refuse]
+    for call in _CALLS.values():
+        only = call[2]
+        body = [refuse] if only is None else [
+            *(step for place, value in only for step in (load(16 + 8 * place), (0x15, 1, 0, value), refuse)), allow]
+        program += [(0x15, 0, len(body), call[column]), *body]
+    program.append(allow)
+    steps = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *step) for step in program))
+    whole = struct.pack("@HP", len(program), ctypes.addressof(steps))
+    libc = _libc()
+    return libc.prctl(_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 and libc.prctl(_SECCOMP, _FILTER, whole, 0, 0) == 0
 
 
 def signals_stay_below() -> None:

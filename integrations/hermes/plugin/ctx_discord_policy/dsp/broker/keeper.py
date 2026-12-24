@@ -28,8 +28,10 @@ broker's child then and ended there (:func:`end_strays`).
 """
 
 import ctypes
+import errno
 import importlib.util
 import json
+import math
 import os
 import shutil
 import signal
@@ -49,6 +51,8 @@ _SUBREAPER = 36                                                     # prctl
 POSIX = os.name == "posix"
 LOOK = 0.5                                                          # seconds between two looks at the processes and
 WEIGH = 5.0                                                         # the free space, and at least at the whole folder
+SOCKETS = 1 << 20, 1000                                             # bytes and files in the folder for sockets: Hermes
+                                                                    # had one there, in a folder of its own
 
 
 def say(**event) -> None:
@@ -75,7 +79,8 @@ class Keeper:
         """The folder's lock as an open file; waits for an earlier second Hermes that is on its way out."""
         if fcntl is None:
             return None
-        fd = os.open(self.orders["lock"], os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        # Read-only: the second Hermes has it too, and could fill it with what nobody weighs.
+        fd = os.open(self.orders["lock"], os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
         until = time.monotonic() + float(self.orders["lock_seconds"])
         while True:
             try:
@@ -112,7 +117,7 @@ class Keeper:
             self.sockets = short_folder(self.orders["short_name"], self.orders["short_places"])
         if self.sockets:
             env["XDG_RUNTIME_DIR"] = self.sockets
-            inside["writes"] = [*inside.get("writes", ()), self.sockets]
+            inside["for_sockets"] = [self.sockets]
         if POSIX:
             read, write = os.pipe()
             inside["report_fd"] = write
@@ -129,7 +134,8 @@ class Keeper:
         if read is not None:
             os.close(write)
             self.reports.append(_beside(self._report, read))
-        _beside(self.watch)
+        _beside(self.watch_processes)
+        _beside(self.watch_folder)
 
     def _first_out_of_memory(self) -> bool:
         """Where the memory of the machine or container runs out, the kernel ends the process with the highest score:
@@ -149,29 +155,40 @@ class Keeper:
 
     # ── how much it takes ─────────────────────────────────────────────────────────────────────────
 
-    def watch(self) -> None:
-        """End it when it has more processes, or more in its folder, than it may: either would be the gateway's loss,
-        which shares the machine's numbers and its disk. The folder is weighed as a whole every few seconds, or as rarely
-        as that costs a fiftieth of the time; and at once when the disk lost half of what was left to it."""
-        places, most = [p for p in (*self.orders["places"], self.sockets) if p], int(self.orders["folder_bytes"])
-        crowd = int(self.orders["processes"])
+    def watch_processes(self) -> None:
+        """End it when it has more processes or open files than it may: what a container allows of the one, and the ports
+        connections take of the other, are shared with the gateway."""
+        most, most_files = int(self.orders["processes"]), int(self.orders["open_files"])
+        while not self.gone.wait(LOOK):
+            tasks, files = below(most, most_files)
+            if tasks > most or files > most_files:
+                say(too_much=f"it had more than the {most} processes and threads it may (member_processes)"
+                    if tasks > most else f"it had more than the {most_files} open files it may (member_open_files)")
+                return self._signal(signal.SIGKILL if POSIX else 0)
+
+    def watch_folder(self) -> None:
+        """End it when its folder has more in it than it may: the disk is shared with the gateway as well. Weighed as a
+        whole every few seconds, or as rarely as that costs a fiftieth of the time; and at once when the disk lost half
+        of what was left to it."""
+        places = self.orders["places"]
+        most, most_entries = int(self.orders["folder_bytes"]), int(self.orders["folder_entries"])
         due, left, free = 0.0, most, None
         while not self.gone.wait(LOOK):
-            if tasks_below(crowd) > crowd:
-                say(too_much=f"it had more than the {crowd} processes and threads it may (member_processes)")
+            if self.sockets and _holds_more(self.sockets, *SOCKETS):
+                say(too_much="its folder for sockets holds other things")
                 return self._signal(signal.SIGKILL if POSIX else 0)
             now = _free(places[0])
             if time.monotonic() < due and not (free and now and free - now > left / 2):
                 continue
             began, free = time.monotonic(), now
             try:
-                used = weigh(places)
+                used, entries = weigh(places, most, most_entries)
             except OSError as exc:                                  # it made it so that nobody can look: no better
                 say(too_much=f"its folder cannot be looked through: {exc}", folder=True)
                 return self._signal(signal.SIGKILL if POSIX else 0)
-            if used > most:
-                say(too_much=f"its folder holds {used >> 20} MiB, more than the {most >> 20} it may (member_folder_mb)",
-                    folder=True)
+            if used > most or entries > most_entries:
+                what = f"{most >> 20} MiB" if used > most else f"{most_entries} files"
+                say(too_much=f"its folder holds more than the {what} it may (member_folder_mb)", folder=True)
                 return self._signal(signal.SIGKILL if POSIX else 0)
             took = time.monotonic() - began
             due, left = began + took + max(WEIGH, 50 * took), most - used
@@ -233,7 +250,10 @@ class Keeper:
             say(exit=os.waitstatus_to_exitcode(status))
             self.end_the_rest()
             if self.sockets:
-                shutil.rmtree(self.sockets, ignore_errors=True)
+                try:
+                    clear(self.sockets)
+                except OSError as exc:                              # said once more by the next one, which does not start
+                    print(exc, file=sys.stderr, flush=True)
             return None
 
     def end_the_rest(self) -> None:
@@ -294,28 +314,66 @@ class Log:
                 pass
 
 
-def weigh(places) -> int:
-    """The bytes on disk of everything below ``places``, with half a KiB for each entry's own place in the file system.
-    Raises ``OSError`` where a folder cannot be read, or lies too deep for a path."""
-    total, seen, folders = 0, set(), list(places)
-    while folders:
-        try:
-            with os.scandir(folders.pop()) as entries:
-                for entry in entries:
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except FileNotFoundError:                       # gone in the meantime
-                        continue
-                    if info.st_nlink > 1 and not stat.S_ISDIR(info.st_mode):
-                        if (info.st_dev, info.st_ino) in seen:
-                            continue
-                        seen.add((info.st_dev, info.st_ino))
-                    total += 512 + (info.st_blocks * 512 if POSIX else info.st_size)
-                    if stat.S_ISDIR(info.st_mode):
-                        folders.append(entry.path)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-    return total
+def weigh(places, most: float = math.inf, most_entries: float = math.inf) -> "tuple[int, int]":
+    """The bytes on disk of everything below ``places``, and how many files and folders those are; counted no further
+    than ``most`` of either. A file with two names counts twice. Raises ``OSError`` where a folder cannot be read, or
+    lies too deep. Remembers nothing but the way down to where it is, however much there is."""
+    total, count, way = 0, 0, []
+    try:
+        for place in places:
+            way.append(_entries(place))
+            while way and total <= most and count <= most_entries:
+                entry = next(way[-1], None)
+                if entry is None:
+                    way.pop().close()
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:                           # gone in the meantime
+                    continue
+                total += info.st_blocks * 512 if POSIX else info.st_size
+                count += 1
+                if stat.S_ISDIR(info.st_mode):
+                    way.append(_entries(entry.path))
+    finally:
+        for left in way:
+            left.close()
+    return total, count
+
+
+def _holds_more(place: str, most: int, most_entries: int) -> bool:
+    try:
+        used, entries = weigh([place], most, most_entries)
+    except OSError:
+        return True
+    return used > most or entries > most_entries
+
+
+def clear(place: str) -> None:
+    """Remove a folder with all in it, whatever was made of it: read-only, closed, or deeper than a path is long. Raises
+    ``OSError`` where something stays: else one after the other would, and the disk is not theirs to fill."""
+    if hasattr(os, "fwalk"):
+        if stat.S_ISDIR(os.lstat(place).st_mode):
+            os.chmod(place, 0o700)
+        for _, folders, _, here in os.fwalk(place):                 # each is opened to us before it is gone into
+            for name in folders:
+                try:
+                    if stat.S_ISDIR(os.stat(name, dir_fd=here, follow_symlinks=False).st_mode):
+                        os.chmod(name, 0o700, dir_fd=here)
+                except OSError:
+                    pass
+    shutil.rmtree(place, ignore_errors=True)
+    if os.path.lexists(place):
+        raise OSError(errno.ENOTEMPTY, "cannot be removed", place)
+
+
+def _entries(folder: str):
+    """What is in it; nothing where it is gone."""
+    try:
+        with os.scandir(folder) as entries:
+            yield from entries
+    except (FileNotFoundError, NotADirectoryError):
+        return
 
 
 def _free(place: str) -> "int | None":
@@ -329,14 +387,18 @@ def short_folder(name: str, places: list) -> "str | None":
     """A folder for sockets with a short path, of this user alone: a socket's path has about 100 characters at most, and
     the second Hermes' home lies deep. Hermes takes ``XDG_RUNTIME_DIR`` where its home is too long for one. ``name``
     begins the names of all that were made for the same home: what a killed keeper left is removed. Called with the
-    home's lock held, so none of them is in use."""
+    home's lock held, so none of them is in use. Raises ``OSError`` where one cannot be removed."""
     for place in places:
         try:
-            for left in os.scandir(place):
-                if left.name.startswith(name) and left.stat(follow_symlinks=False).st_uid == os.getuid():
-                    shutil.rmtree(left.path, ignore_errors=True)
+            left = [e.path for e in os.scandir(place)
+                    if e.name.startswith(name) and e.stat(follow_symlinks=False).st_uid == os.getuid()]
+        except OSError:                                             # no such folder
+            continue
+        for path in left:
+            clear(path)
+        try:
             return tempfile.mkdtemp(prefix=name, dir=place)
-        except OSError:                                             # no such folder, or not ours to write in
+        except OSError:                                             # not ours to write in
             continue
     return None
 
@@ -390,18 +452,20 @@ def _threads_and_children(pid: "int | str") -> "tuple[int, list]":
     return len(threads), found
 
 
-def tasks_below(most: int) -> int:
-    """How many processes and threads this process' children, theirs and so on have; counted no further than ``most``.
-    0 where the system has no such list."""
-    total, left = 0, children()
-    while left and total <= most:
+def below(most: int, most_files: int) -> "tuple[int, int]":
+    """How many processes and threads this process' children, theirs and so on have, and how many open files; counted no
+    further than either limit. 0 where the system has no such lists."""
+    tasks, files, left = 0, 0, children()
+    while left and tasks <= most and files <= most_files:
+        pid = left.pop()
         try:
-            threads, more = _threads_and_children(left.pop())
+            threads, more = _threads_and_children(pid)
+            files += len(os.listdir(f"/proc/{pid}/fd"))
         except OSError:                                             # gone in the meantime
             continue
-        total += threads
+        tasks += threads
         left += more
-    return total
+    return tasks, files
 
 
 def main() -> None:

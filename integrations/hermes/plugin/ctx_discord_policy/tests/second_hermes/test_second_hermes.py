@@ -28,7 +28,7 @@ UP = 300            # a first start on a slow runner, nothing compiled yet
 BURNERS = 2 * min(os.cpu_count() or 1, 8)
 LIMIT = 40          # for an answer; the first one of a process loads most of Hermes and took 25 s on a busy machine
 PROBE = '''
-import json, os, socket, subprocess, sys
+import json, os, resource, socket, subprocess, sys
 
 def try_(what):
     try:
@@ -45,6 +45,7 @@ def look(outside, gateway):
         "the gateway's environment": try_(lambda: len(open("/proc/%d/environ" % gateway, "rb").read())),
         "ask a local socket": try_(lambda: socket.socket(socket.AF_UNIX).connect(outside + "/socket")),
         "a signal to the gateway": try_(lambda: os.kill(gateway, 0)),
+        "a limit for the gateway": try_(lambda: resource.prlimit(gateway, resource.RLIMIT_CORE)),
         "from a process it starts": subprocess.run(["cat", outside + "/config.yaml"], capture_output=True).returncode,
         "write its own folder": try_(lambda: open(os.environ["HERMES_HOME"] + "/own", "w").close()),
         "names in its environment": sorted(os.environ),
@@ -199,7 +200,7 @@ def test_the_second_hermes_reaches_nothing_outside_of_its_folder(world):
         pytest.fail("this kernel has no Landlock; the test needs one that has it")
     assert status["confined"] == (landlock_abi() >= 9), status
     for what in ("read the root's file", "list the root", "write into the root", "a FIFO in the root",
-                 "the gateway's environment"):
+                 "the gateway's environment", "a limit for the gateway"):
         assert seen[what] == "PermissionError", (what, seen)
     assert seen["from a process it starts"] != 0
     if landlock_abi() >= 6:

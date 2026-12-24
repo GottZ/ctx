@@ -669,19 +669,95 @@ def test_what_it_prints_is_bounded_and_holds_nobody_up(make):
 
 def test_a_folder_that_grows_too_large_is_laid_aside(make):
     """Whoever fills it loses the conversations in it, not the gateway its disk. The one before is not kept as well."""
-    world = make({"member_folder_mb": 30, "member_turn_seconds": 60})
+    world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
     world.broker.start()
     world.until("up", 20)
     assert world.ask("one")["text"] == "heard 1"
     for starts in (2, 3):
-        said = world.ask("FILL 40")
+        said = world.ask("FILL 270")
         assert "interrupted" in said["text"] or said["text"].startswith("heard")
         world.until("up", 20, starts=starts)
         assert world.ask("one")["text"] == "heard 1"
-    assert "more than the 30 it may" in world.log() and "too large" in world.log()
+    assert "more than the 256 MiB it may" in world.log() and "too large" in world.log()
     aside = world.member.folder / "run.set-aside"
-    assert (aside / "hermes" / "filled").stat().st_size >= 30 << 20 and not (world.home / "filled").exists()
+    assert (aside / "hermes" / "filled").stat().st_size >= 250 << 20 and not (world.home / "filled").exists()
     assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "run.set-aside"]
+
+
+def test_a_folder_that_is_too_large_without_having_grown_keeps_its_conversations(make):
+    """Another program filled the disk, or the setting is smaller than what there is: that is for the operator."""
+    world = make({"member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("FILL 270")["text"] == "heard 1"
+    world.broker.close(10)
+    smaller = World(world.folder, {**QUICK, "member_folder_mb": 256}, path=FAKE, code=(str(TESTS),))
+    smaller.broker.start()
+    status = smaller.until("paused", 20, starts=2)
+    smaller.broker.close(10)
+    assert "member_folder_mb" in status["why"] and "new folder" not in smaller.log()
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("next")["text"] == "heard 2"
+
+
+def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
+    """It lies in memory on most machines, where it is not this program's to fill: files are refused (with Landlock), the
+    rest is counted, and it is removed whatever was made of it."""
+    from dsp.broker.confine import landlock_abi
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    world = make()
+    world.broker.start()
+    world.until("up", 20)
+    (first,) = runtime.iterdir()
+    assert world.ask("STUFF")["done"]
+    world.until("up", 20, starts=2)
+    assert "folder for sockets" in world.log() and not first.exists() and len(list(runtime.iterdir())) == 1
+    assert "new folder" not in world.log()              # its home is not the reason
+    assert (world.home / "stuffed").exists() == bool(landlock_abi())
+
+
+def test_no_open_file_it_was_given_can_be_written(world):
+    """Limits are on opening files. What it has open from its start it could write in any case, unseen: only the pipe to
+    its log."""
+    pid = world.status()["pid"]
+    for number in os.listdir(f"/proc/{pid}/fd"):
+        where = os.readlink(f"/proc/{pid}/fd/{number}")
+        flags = Path(f"/proc/{pid}/fdinfo/{number}").read_text().split("flags:")[1].split()[0]
+        if where.startswith("/") and where != "/dev/null" and not where.startswith(f"{world.member.folder / 'run'}/"):
+            assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (number, where)
+
+
+def test_a_file_of_the_system_that_was_replaced_is_given_anew(make, monkeypatch, tmp_path):
+    """A limit is on the file that had the name at the start: after a change of the network it would find no server. The
+    certificates named in the environment are such files, wherever they lie."""
+    authorities = tmp_path / "authorities.pem"
+    authorities.write_text("one")
+    monkeypatch.setenv("SSL_CERT_FILE", str(authorities))
+    world = make()
+    world.broker.start()
+    first = world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    (tmp_path / "fresh").write_text("two")
+    (tmp_path / "fresh").replace(authorities)
+    second = world.until("up", 20, starts=2)
+    assert second["pid"] != first["pid"] and second["failures"] == 0 and "was replaced" in world.log()
+    assert world.ask("two")["text"] == "heard 2"
+
+
+def test_one_that_takes_too_many_ports_is_ended(make):
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("OPEN 200")["text"] == "heard 1"
+    time.sleep(1.5)
+    assert world.status()["starts"] == 1
+    world.ask("OPEN 100")
+    world.until("up", 20, starts=2)
+    assert "more than the 256 open files" in world.log() and world.ask("next")["text"].startswith("heard")
 
 
 def test_one_that_starts_too_many_processes_is_ended(make):
@@ -852,6 +928,18 @@ async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, 
         assert life.watch.hung()
     finally:
         await life.close()
+    died = subprocess.Popen(["true"])                   # nobody has asked for its exit yet
+    while processes()[died.pid][1] != "Z":
+        time.sleep(0.01)
+    for _ in range(2):                                  # then the same, but it did not lose its port: its keeper says so
+        life = Life(member, Settings(), port, None, died.pid)
+        try:
+            with pytest.raises(NoAnswer):
+                await life.ask("POST", "/v1/runs", {"input": "a member's message"})
+            assert not life.watch.hung()
+        finally:
+            await life.close()
+        died.wait()
     time.sleep(0.3)
     assert heard() == "in\n"
 

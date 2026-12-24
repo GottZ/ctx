@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from dsp.broker import confine, keeper, launch, second_hermes
 from dsp.broker.runs import Runs
-from dsp.broker.settings import LEAST, Settings, read
+from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
 from dsp.broker.turns import FULL, Turns
 
 
@@ -22,7 +22,7 @@ from dsp.broker.turns import FULL, Turns
 
 def test_every_setting_has_a_least_value_and_a_default_above_it():
     for name, value in Settings().__dict__.items():
-        assert isinstance(value, bool) or value >= LEAST[name], name
+        assert isinstance(value, bool) or value >= LEAST[name] or not value and name in OR_ZERO, name
 
 
 def test_the_settings_as_written():
@@ -37,7 +37,7 @@ def test_the_settings_as_written():
 @pytest.mark.parametrize("name,value", [
     ("member_turn_seconds", 0), ("member_turn_seconds", -3), ("member_turn_seconds", "300"),
     ("member_turn_seconds", True), ("member_turn_seconds", float("nan")), ("member_turn_seconds", float("inf")),
-    ("member_silence_seconds", 0), ("member_confinement_required", "yes"), ("member_answer_bytes", 10)])
+    ("member_silence_seconds", 0), ("member_folder_mb", 100), ("member_confinement_required", "yes"), ("member_answer_bytes", 10)])
 def test_a_value_that_says_nothing_counts_as_the_default_and_is_named(name, value):
     settings, wrong = read({name: value})
     assert settings == Settings() and len(wrong) == 1 and wrong[0].startswith(name)
@@ -345,16 +345,16 @@ def test_a_trial_cut_off_between_two_steps(tmp_path, left):
 def test_a_folder_is_weighed_as_the_disk_does(tmp_path):
     (tmp_path / "a" / "b").mkdir(parents=True)
     (tmp_path / "a" / "file").write_bytes(b"x" * 100_000)
-    os.link(tmp_path / "a" / "file", tmp_path / "a" / "b" / "again")    # there once
     with open(tmp_path / "a" / "sparse", "wb") as sparse:
         sparse.truncate(1 << 30)                        # takes next to nothing
     (tmp_path / "a" / "loop").symlink_to(tmp_path)      # not followed
-    assert 100_000 <= keeper.weigh([str(tmp_path)]) < 200_000
-    assert keeper.weigh([str(tmp_path / "gone")]) == 0
-    before = keeper.weigh([str(tmp_path)])
+    size, count = keeper.weigh([str(tmp_path)])
+    assert 100_000 <= size < 200_000 and count == 5
+    assert keeper.weigh([str(tmp_path / "gone")]) == (0, 0)
     for number in range(1000):
-        (tmp_path / "a" / f"empty-{number}").touch()    # an entry is not free of charge
-    assert keeper.weigh([str(tmp_path)]) - before >= 1000 * 512
+        (tmp_path / "a" / f"empty-{number}").touch()    # they take none of the bytes, but of the disk's files
+    assert keeper.weigh([str(tmp_path)])[1] == 1005
+    assert keeper.weigh([str(tmp_path)], most_entries=10)[1] == 11 and keeper.weigh([str(tmp_path)], 10)[0] < 200_000
 
 
 def test_a_folder_too_deep_to_look_through_is_said_to_be(tmp_path):
@@ -368,16 +368,75 @@ def test_a_folder_too_deep_to_look_through_is_said_to_be(tmp_path):
         os.chdir(here)
     with pytest.raises(OSError):
         keeper.weigh([str(tmp_path)])
-    second_hermes._discard(tmp_path)
+
+
+@pytest.mark.skipif(not hasattr(os, "fwalk"), reason="no such folders there")
+def test_a_folder_is_removed_whatever_was_made_of_it(tmp_path):
+    """Deeper than a path is long, read-only, closed: nothing of it stays, nor gathers from one folder to the next."""
+    run, here = tmp_path / "run", os.getcwd()
+    run.mkdir()
+    (run / "elsewhere").symlink_to(tmp_path / "kept")
+    (tmp_path / "kept").mkdir(mode=0o500)
+    os.chdir(run)
+    try:
+        for _ in range(30):
+            os.mkdir("d" * 200)
+            os.chdir("d" * 200)
+        Path("file").write_text("deep down")
+        os.chmod(".", 0)
+    finally:
+        os.chdir(here)
+    second_hermes._discard(run)
+    assert [p.name for p in tmp_path.iterdir()] == ["kept"]
+    assert (tmp_path / "kept").stat().st_mode & 0o777 == 0o500
+
+
+def test_folders_are_not_made_behind_a_link(tmp_path):
+    """The broker makes them, and nothing holds the broker back."""
+    (tmp_path / "run").mkdir()
+    (tmp_path / "theirs").mkdir()
+    (tmp_path / "run" / "home").symlink_to(tmp_path / "theirs")
+    with pytest.raises(OSError) as refused:
+        second_hermes.folder_in(tmp_path / "run", ("home", ".git"))
+    assert refused.value.errno in second_hermes.MADE_WRONG and not list((tmp_path / "theirs").iterdir())
+    os.close(second_hermes.folder_in(tmp_path / "run", ("a", "b")))
+    assert (tmp_path / "run" / "a" / "b").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("trial", ["", "over"])
+def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, trial):
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    second._folder()
+    (tmp_path / "run" / "hermes" / "large").touch()
+    second.outgrown, second.trial = True, trial
+    second._folder()
+    assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
+    assert (tmp_path / "run" / "hermes").is_dir() and not (tmp_path / "run" / "hermes" / "large").exists()
+
+
+def test_a_folder_that_cannot_be_removed_ends_it(tmp_path, monkeypatch):
+    (tmp_path / "run").mkdir()
+    monkeypatch.setattr(keeper.shutil, "rmtree", lambda *a, **k: None)
+    with pytest.raises(OSError):
+        second_hermes._discard(tmp_path / "run")
+    with pytest.raises(OSError):                        # and again, though the folder itself is out of the way
+        second_hermes._discard(tmp_path / "run")
+    assert len(list(tmp_path.iterdir())) == 1
 
 
 def test_the_most_a_folder_may_hold(tmp_path, monkeypatch):
+    disk = SimpleNamespace(f_favail=8_000_000, f_files=9_000_000)
     monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=80 << 30))
-    assert second_hermes.folder_bytes(Settings(member_folder_mb=100), tmp_path, 1) == 100 << 20
-    assert second_hermes.folder_bytes(Settings(), tmp_path, 1) >> 30 == 20
-    assert second_hermes.folder_bytes(Settings(), tmp_path, 4) >> 30 == 5
+    monkeypatch.setattr(os, "statvfs", lambda _: disk)
+    assert second_hermes.folder_room(Settings(member_folder_mb=100), tmp_path, 1) == (0, 100 << 20, 2_000_000)
+    assert second_hermes.folder_room(Settings(), tmp_path, 1) == (0, 20 << 30, 2_000_000)
+    assert second_hermes.folder_room(Settings(), tmp_path, 4) == (0, 5 << 30, 500_000)
     monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
-    assert second_hermes.folder_bytes(Settings(), tmp_path, 1) == second_hermes.LEAST_FOLDER
+    disk.f_favail = 0
+    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1:] == (second_hermes.LEAST_FOLDER,
+                                                                      second_hermes.LEAST_FILES)
+    disk.f_files = 0                                    # it does not count them
+    assert second_hermes.folder_room(Settings(), tmp_path, 1)[2] == sys.maxsize
 
 
 # ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────
@@ -439,17 +498,64 @@ def test_what_it_says_is_left_open_is_that_and_nothing_else(tmp_path, abi):
     if abi > confine.landlock_abi():
         pytest.skip(f"this kernel has version {confine.landlock_abi()}")
     can = _confined_with(abi, tmp_path, second_hermes._free_port())
-    says = " ".join(confine.missing(abi))
+    says = " ".join(confine.missing(abi, True))
     assert can.pop("its own port") is True and can.pop("some port") is True
     assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says,
                    "end": "end processes" in says, "socket": "local sockets" in says}
-    assert second_hermes.confined({"open": confine.missing(abi)}) == (abi >= 9)
+    assert second_hermes.confined({"open": confine.missing(abi, True)}) == (abi >= 9)
 
 
 @pytest.mark.parametrize("limits,confined", [({}, False), ({"landlock": 11}, False), ({"open": []}, True),
-                                             ({"open": confine.missing(0)}, False)])
+                                             ({"open": confine.missing(0, True)}, False),
+                                             ({"open": confine.missing(99, False)}, False)])
 def test_only_one_that_said_so_counts_as_confined(limits, confined):
-    assert second_hermes.confined(limits) is confined and len(confine.missing(0)) == len(confine.SINCE)
+    assert second_hermes.confined(limits) is confined and len(confine.missing(0, True)) == len(confine.SINCE)
+
+
+CALLS = """
+import ctypes, json, os, resource, sys, time
+sys.path.insert(0, {root!r})
+from dsp.broker import confine
+libc, other, me = ctypes.CDLL(None, use_errno=True), os.getppid(), os.getpid()
+def can(what):
+    try:
+        return what() is not False
+    except PermissionError:
+        return False
+def made(call, *args):
+    number = getattr(libc, call)(*args)
+    if number >= 0:
+        {{"shmget": libc.shmctl, "msgget": libc.msgctl}}.get(call, lambda *_: libc.semctl(number, 0, 0))(number, 0, None)
+    return number >= 0
+def tries():
+    core = resource.RLIMIT_CORE
+    return {{
+        "limits of another": can(lambda: resource.prlimit(other, core, resource.getrlimit(core))),
+        "processors of another": can(lambda: os.sched_setaffinity(other, os.sched_getaffinity(other))),
+        "priority of another": can(lambda: os.setpriority(os.PRIO_PROCESS, other, os.getpriority(os.PRIO_PROCESS, other))),
+        "of all of the user": can(lambda: os.setpriority(os.PRIO_USER, 0, 19)) if len(sys.argv) > 1 else False,
+        "policy of another": can(lambda: os.sched_setscheduler(other, os.SCHED_OTHER, os.sched_param(0))),
+        "shared memory": made("shmget", 0, 4096, 0o1600), "semaphores": made("semget", 0, 1, 0o1600),
+        "messages": made("msgget", 0, 0o1600),
+        "its own limits": can(lambda: resource.setrlimit(core, resource.getrlimit(core))),
+        "its own priority": can(lambda: os.nice(0) + 1), "its own processors": can(lambda: os.sched_setaffinity(0, os.sched_getaffinity(0)))}}
+before = tries()
+print(json.dumps([before, confine.refuse_calls(), tries(), os.system("true")]))
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or os.uname().machine not in ("x86_64", "aarch64"),
+                    reason="no filter there, and it says so")
+def test_calls_that_reach_other_processes_without_a_file_are_refused():
+    """All of them go through before, with what is set already; after it none does, but for what concerns itself."""
+    import subprocess
+
+    said = subprocess.run([sys.executable, "-c", CALLS.format(root=str(second_hermes.HERE.parents[1]))],
+                          capture_output=True, text=True)
+    before, filtered, after, works = json.loads(said.stdout or said.stderr)
+    others = {name for name in after if not name.startswith("its own")}
+    assert filtered and works == 0 and {name for name in before if before[name]} >= set(before) - {"of all of the user"}
+    assert {name for name in after if after[name]} == set(after) - others, after
 
 
 def test_etc_as_a_whole_is_not_given():
@@ -534,8 +640,8 @@ def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
     orders = {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": {}, "cwd": str(tmp_path),
               "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
               "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)],
-              "log_bytes": 1000, "places": [str(tmp_path)], "folder_bytes": 1 << 30,
-              "processes": 100}
+              "log_bytes": 1000, "places": [str(tmp_path)], "folder_bytes": 1 << 30, "folder_entries": 1000,
+              "processes": 100, "open_files": 256}
     watcher = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     watcher.stdin.write(json.dumps(orders) + "\n")

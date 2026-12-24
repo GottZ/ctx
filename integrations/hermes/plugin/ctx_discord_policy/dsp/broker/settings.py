@@ -8,6 +8,7 @@ counts as the default and is named by :func:`read`.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, fields
 from typing import Any, Mapping
 
@@ -36,10 +37,13 @@ class Settings:
     member_memory_mb: int = 0
     # How many processes and threads a second Hermes may have, counted twice a second; with more it is ended. Measured:
     # 30 to 40 at rest, 71 with ten answers at once.
-    member_processes: int = 1000
+    member_processes: int = 300
+    # And how many open files, connections among them: each takes one of the 28 000 ports a machine has for them.
+    # Measured: 33 at rest, 54 with ten answers at once.
+    member_open_files: int = 2000
     # The most its folder may hold, in MiB: the members' conversations and Hermes' own files. 0 = a quarter of the space
     # there is for it, shared between the member profiles. Measured: 80 to 118 after the first answer, nearly all of it
-    # compiled code, and 8 KiB for each further one.
+    # compiled code, and 8 KiB for each further one. So 256 is the least.
     member_folder_mb: int = 0
     # How much is kept of what the second Hermes prints, and as much of the broker's own log, in MiB. Measured: 2 to 5
     # KiB for a start and nothing for an answer; the broker writes about 100 bytes for each.
@@ -57,10 +61,13 @@ class Settings:
 
 LEAST: dict[str, float] = {
     "member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
-    "member_end_seconds": 0, "member_idle_minutes": 0, "member_memory_mb": 0, "member_folder_mb": 0,
-    "member_processes": 100, "member_log_mb": 0.1, "member_restart_pause_seconds": 1, "member_lives_before_new_folder": 1,
-    "member_answer_bytes": 1024,
+    "member_end_seconds": 0, "member_idle_minutes": 0, "member_memory_mb": 0, "member_folder_mb": 256,
+    "member_processes": 100, "member_open_files": 256, "member_log_mb": 0.1, "member_restart_pause_seconds": 1,
+    "member_lives_before_new_folder": 1, "member_answer_bytes": 1024,
 }
+
+
+OR_ZERO = ("member_folder_mb",)                         # 0 has a meaning of its own there
 
 
 def read(raw: Mapping[str, Any]) -> tuple[Settings, list[str]]:
@@ -77,7 +84,8 @@ def read(raw: Mapping[str, Any]) -> tuple[Settings, list[str]]:
                 wrong.append(f"{field.name}: {value!r} is neither true nor false; {field.default} counts")
             continue
         number = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
-        if number is None or number != number or number in (float("inf"), float("-inf")) or number < LEAST[field.name]:
+        if number is None or not math.isfinite(number) or number < LEAST[field.name] and (number or field.name
+                                                                                          not in OR_ZERO):
             wrong.append(f"{field.name}: {value!r} is no number of at least {LEAST[field.name]:g}; "
                          f"{field.default:g} counts")
             continue

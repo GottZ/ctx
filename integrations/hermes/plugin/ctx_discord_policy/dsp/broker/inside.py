@@ -44,11 +44,13 @@ def main() -> None:
     done = confine.limits(int(orders["memory_bytes"]), int(orders["nice"]))
     done["landlock"] = 0
     try:
-        done["landlock"] = confine.landlock(orders["reads"], orders["writes"], orders["port"])
+        done["landlock"] = confine.landlock(orders["reads"], orders["writes"], orders["port"],
+                                            orders.get("for_sockets", ()))
     except OSError as exc:
         done["landlock_error"] = str(exc)
+    done["filtered"] = confine.refuse_calls()
     # What it can do all the same, for the state and for a setting that asks for everything. Nothing here: confined.
-    done["open"] = confine.missing(done["landlock"]) + [
+    done["open"] = confine.missing(done["landlock"], done["filtered"]) + [
         f"read {path}, which lies in a folder Hermes needs"
         for path in confine.left_open([*orders["reads"], *orders["writes"]], orders["keep_out"]) if done["landlock"]]
     report = orders.get("report_fd")

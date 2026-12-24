@@ -1145,11 +1145,15 @@ What there will be on your machine then:
   | 6.12 | end processes of the gateway's user, the gateway among them |
   | 7.1 | use local sockets of other programs |
 
-  The state calls it confined only where all of these hold, and else names what is open. By default it runs all the
-  same; with `member_confinement_required` it runs only where all of them hold, so not on kernels before 7.1, macOS or
-  Windows. No kernel limits its connections (it has to reach its model, and so it also reaches programs that listen on
-  this machine), and Landlock does not cover the mode and times of your files or the command lines of other
-  processes. Do not pass a key to a program on its command line.
+  On x86-64 and ARM64 a filter on system calls also keeps it from putting limits on the gateway's processes until they
+  end, and from leaving memory in use that belongs to no process.
+
+  The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
+  same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or
+  Windows. On no kernel are its connections limited: it has to reach its model, and so it also reaches programs that
+  listen on this machine, and could use up the ports the system gives out for connections. Nor is it kept from the
+  names of your files, from changing their mode and times, or from the command lines of other processes. Do not pass a
+  key to a program on its command line.
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
@@ -1158,15 +1162,18 @@ What there will be on your machine then:
   (`run.set-aside`), else it comes back. A small folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
   temporary folder while it runs.
 - **Room on the disk.** A second Hermes' folder has about 120 MB at first and grows with the conversations. It may take a
-  quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says. One that holds
-  more is ended, its folder is laid aside in the place of an earlier one, and members' conversations begin again in a
-  new one. The folder is weighed every few seconds, so what is written in between comes on top, and a deleted file that
-  is still open is not seen. The logs take 16 MB for each second Hermes and as much for the plugin's process
-  (`member_log_mb`).
-- **Memory and processes.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB (`member_memory_mb`);
-  several of them can take more together. Where memory runs out, the system ends a second Hermes first. One with more
-  than 1000 processes and threads (`member_processes`) is ended within a second; until then it can use up what a
-  container allows the gateway to start.
+  quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says, and a quarter of
+  the files the disk has room for. One that grows beyond that is ended, its folder is laid aside in the place of an
+  earlier one, and members' conversations begin again in a new one. Where the space shrinks because something else
+  fills the disk, the folder stays as it is, and the second Hermes does not start again until there is room. The folder
+  is weighed every few seconds, so what is written in between comes on top, and a deleted file that is still open is
+  not seen. The logs take 16 MB for each second Hermes and as much for the plugin's process (`member_log_mb`).
+- **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
+  (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
+  first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
+  (`member_open_files`) is ended; they are counted twice a second, and until then it can use up what a container allows
+  the gateway to start. For the processor it comes behind the
+  gateway, but many processes at work can still slow the gateway down.
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
