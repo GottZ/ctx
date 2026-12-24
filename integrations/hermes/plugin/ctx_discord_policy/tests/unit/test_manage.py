@@ -211,7 +211,7 @@ def _gate(world):
     from dsp.instance import Instance
     from dsp.policy import hooks
 
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     gate = hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
                                                     home=world.root, root=world.root))
     return lambda **kwargs: asyncio.run(gate(**kwargs))       # awaited, as the gateway does

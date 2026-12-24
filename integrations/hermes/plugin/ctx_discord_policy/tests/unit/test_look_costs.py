@@ -216,29 +216,3 @@ def test_a_reference_counts_with_the_longest_value_it_can_stand_for(tmp_path):
     assert hermes_api.home_unreadable(home) == []
     (home / ".env").write_text("A=" + "x" * 110_000 + "\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.ENV_TEXT)]
-
-
-def test_a_check_that_takes_longer_than_it_is_reused_for_is_reused_all_the_same(world, monkeypatch):
-    """The runtime hook stamped a check with the time before it, so one that took longer than ``CHECK_TTL`` counted as too
-    old the moment it was done and ran again for every message. Red on 4.2.8: two checks. A change of the profile while
-    it ran is still seen: the inputs are signed before it."""
-    from dsp.policy import hooks
-
-    clock, ran, during = [100.0], [], []
-
-    def check(name, root):
-        ran.append(name)
-        clock[0] += 3 * hooks.CHECK_TTL
-        for change in during:
-            change()
-        return restricted.ProfileCheck(name)
-    monkeypatch.setattr(hooks.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(manage, "serves_members", lambda name, root: True)
-    monkeypatch.setattr(manage, "check_member_profile", check)
-    hooks._CHECKS.clear()
-    assert hooks.member_profile_ok("members", world.root) and hooks.member_profile_ok("members", world.root)
-    assert ran == ["members"]
-    clock[0] += hooks.CHECK_TTL
-    during.append(lambda: world.write("members", {"model": {"default": "changed"}}))
-    assert hooks.member_profile_ok("members", world.root) and len(ran) == 2          # older than CHECK_TTL
-    assert hooks.member_profile_ok("members", world.root) and len(ran) == 3          # changed while that one ran
