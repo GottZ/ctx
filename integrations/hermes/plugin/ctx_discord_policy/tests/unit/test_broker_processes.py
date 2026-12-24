@@ -685,7 +685,7 @@ def test_a_folder_that_grows_too_large_is_laid_aside(make):
     assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "run.set-aside"]
 
 
-@pytest.mark.parametrize("which", ["second", "keeper"])
+@pytest.mark.parametrize("which", ["second", "keeper", "broker"])
 def test_a_folder_that_grew_right_before_its_end_is_laid_aside(make, which):
     """Between two looks nobody weighs it. The next one would not start in it, and it did not shrink by itself."""
     world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
@@ -694,8 +694,12 @@ def test_a_folder_that_grew_right_before_its_end_is_laid_aside(make, which):
     with open(world.home / "large", "wb") as large:
         for _ in range(300):
             large.write(bytes(1 << 20))
-    os.kill(pid if which == "second" else processes()[pid][0], signal.SIGKILL)
-    world.until("up", 20, starts=2)
+    broker = world.broker.process
+    os.kill({"second": pid, "keeper": processes()[pid][0], "broker": broker.pid}[which], signal.SIGKILL)
+    if which == "broker":                               # nobody is left who heard of it but its keeper
+        broker.wait()
+        world.broker.start()
+    world.until("up", 20, starts=1 if which == "broker" else 2)
     assert "new folder" in world.log() and world.ask("next")["text"] == "heard 1"
 
 
