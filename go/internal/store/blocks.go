@@ -3067,7 +3067,12 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 		// the parameters are and are sent as every other statement.
 		args = append([]any{CustomPlanMode(pool)}, args...)
 	}
-	rows, err := runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
+	var rows []BlockPreview
+	if p.Title != "" {
+		rows, err = runSearchTitle(ctx, pool, set, sql, args, p.Compact)
+	} else {
+		rows, err = runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -3346,8 +3351,8 @@ const (
 // runSearchBlocks executes a statement built by searchBlocksSQL and scans it
 // into the preview rows. Split from the builder purely so the builder stays
 // pure; the scan shape is unchanged.
-func runSearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, compact bool) ([]BlockPreview, error) {
-	rows, err := pool.Query(ctx, sql, args...)
+func runSearchBlocks(ctx context.Context, db pgxdb.Querier, set *blocktype.Set, sql string, args []any, compact bool) ([]BlockPreview, error) {
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: search blocks: %w", err)
 	}

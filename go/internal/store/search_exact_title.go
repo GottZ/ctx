@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -62,8 +63,19 @@ func searchTitleFirst(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 	}
 	p.Title, p.Query, p.After, p.ProbeNext = p.Query, "", nil, false
 	sql, args := searchTitleSQL(p)
-	rows, err = runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
+	rows, err = runSearchTitle(ctx, pool, set, sql, args, p.Compact)
 	return rows, len(rows) > 0, err
+}
+
+// runSearchTitle runs a statement of searchTitleSQL, in a read-only
+// transaction with sorts off (readNoSortTx). The setting belongs to the
+// statement: it is what holds each arm to the identity index.
+func runSearchTitle(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, compact bool) (rows []BlockPreview, err error) {
+	err = readNoSortTx(ctx, pool, "store: search by title", func(tx pgx.Tx) error {
+		rows, err = runSearchBlocks(ctx, tx, set, sql, args, compact)
+		return err
+	})
+	return rows, err
 }
 
 // searchTitleSQL composes the statement for the blocks titled exactly p.Title
@@ -84,13 +96,24 @@ func searchTitleFirst(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 // 210) and takes a wrong way as soon as it is offered one:
 //
 //   - The title is compared by its bytes, as the unique identity of an active
-//     block holds it (LiveIdentitySQL, uq_blocks_identity). With a category that
-//     is one descent for each read scope; without one the scan skips from
-//     category to category of the scope, one descent for each at most. One arm
-//     per read scope names the scope in the index condition. Without the
-//     fence, on a store of few scopes, a generic plan turned the arms into a
-//     join and read the title in every scope, other tenants' included, to drop
-//     their rows afterwards.
+//     block holds it (uq_blocks_identity: scope, category, title). With a
+//     category that is one descent for each read scope. Without one the index
+//     scan skips from category to category of the scope (the skip scan of
+//     PostgreSQL 18), at most one descent for each: 36 buffers in a scope of 41
+//     categories, 883 in one of 2,001. One arm per read scope names the scope in
+//     the index condition. Without the fence, on a store of few scopes, a generic
+//     plan turned the arms into a join and read the title in every scope, other
+//     tenants' included, to drop their rows afterwards.
+//   - Each arm asks for its rows in the order of that index, and the statement
+//     runs with sorts off (runSearchTitle). No other index gives the order, so
+//     no other way into the table is left. Left to the cost, one was taken: the
+//     scope of an arm is a column of the statement, the planner counts the
+//     blocks of an average scope for it, and beside many small scopes it read
+//     every block of a large one (33,806 buffers for 200,000 heads beside 100
+//     tenants without a category, and with one too where an average scope holds
+//     a single block). The title is a range from itself to itself where the
+//     category is given, because an order by a column held to one value is no
+//     order to the planner.
 //   - The filters come after the title. Beside it, a generic plan read the tag
 //     index as well, which holds an entry for every head.
 //   - The order comes last. With ORDER BY updated_at DESC and a LIMIT over the
@@ -124,11 +147,13 @@ func searchTitleSQL(p searchParams) (string, []any) {
 		return fmt.Sprintf("$%d", len(args))
 	}
 	title := bind(p.Title)
-	inScope := `scope = rs.scope AND title COLLATE "C" = ` + title + ` AND NOT is_archived`
+	inScope := `scope = rs.scope AND title COLLATE "C" = ` + title + ` AND NOT is_archived
+		 ORDER BY category COLLATE "C"`
 	granted := `title COLLATE "C" = ` + title
 	if p.Category != "" {
 		category := bind(p.Category)
-		inScope = LiveIdentitySQL(category, title, "rs.scope")
+		inScope = `scope = rs.scope AND category COLLATE "C" = ` + category + ` AND title COLLATE "C" >= ` + title + ` AND title COLLATE "C" <= ` + title + ` AND NOT is_archived
+		 ORDER BY title COLLATE "C"`
 		granted += ` AND category COLLATE "C" = ` + category
 	}
 
