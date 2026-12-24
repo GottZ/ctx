@@ -390,6 +390,12 @@ func TestSearchExactTitleOfSeveralBlocks_Integration(t *testing.T) {
 		}
 	}
 	i343Seed(t, pool, i343Block{title: i343Title + "!", category: "k1", scope: scopes[0], typeName: "checkpoint", level: backends.SensPublic})
+	// Two more in a ranked type, outside the scopes this test's key reads by
+	// default: they are what a search over a ranked type still ranks.
+	const rankedScope = "i343-ranked"
+	for _, title := range []string{i343Title, i343Title + " explained"} {
+		i343Seed(t, pool, i343Block{title: title, category: "k1", scope: rankedScope, typeName: "knowledge", level: backends.SensPublic})
+	}
 	slices.Reverse(ids)
 	reg := vw6Cfg(t, pool).Blocktypes
 	ar := &auth.AuthResult{IsValid: true, TenantRole: auth.RoleMember, HomeScope: scopes[0], ReadScopes: scopes}
@@ -444,6 +450,7 @@ func TestSearchExactTitleOfSeveralBlocks_Integration(t *testing.T) {
 		`{"title":"` + i343Title + `","query":"` + i343Words + `","limit":50}`: 12,
 		`{"title":"` + i343Title + `","query":"quarzkopf","limit":50}`:         0,
 		`{"title":"` + i343Title + `","types":["knowledge"],"limit":50}`:       0,
+		`{"title":"` + i343Title + `","types_exclude":["checkpoint"]}`:         0,
 		`{"title":"` + strings.ToLower(i343Title) + `","limit":50}`:            0,
 		`{"title":"","query":"` + i343Words + `","limit":50}`:                  0, // no filter: the setting leaves checkpoint out
 	} {
@@ -453,6 +460,21 @@ func TestSearchExactTitleOfSeveralBlocks_Integration(t *testing.T) {
 		}
 		if _, echoed := filters["title"]; echoed == strings.Contains(body, `"title":""`) {
 			t.Errorf("%s: filters %v", body, filters)
+		}
+	}
+	// The title as text is a lookup only when every named type is never ranked.
+	// Over a ranked type, alone or beside one, the search ranks as it did.
+	ar.ReadScopes = append(slices.Clone(scopes), rankedScope)
+	for body, want := range map[string]int{
+		`{"query":"` + i343Title + `","types":["knowledge"],"limit":50}`:                                 2,
+		`{"query":"` + i343Title + `","types":["checkpoint","knowledge"],"limit":50}`:                    15,
+		`{"query":"` + i343Title + `","types":["checkpoint"],"limit":50}`:                                12,
+		`{"query":"` + i343Title + `","types":["checkpoint"],"types_exclude":["checkpoint"],"limit":50}`: 0,
+		`{"query":"` + i343Title + `","types":["checkpoint","system-meta"],"category":"k1","limit":50}`:  3,
+		`{"query":"` + i343Title + `","types":["checkpoint","no-such-type"],"category":"k1","limit":50}`: 4,
+	} {
+		if got, _, _ := search(body); len(got) != want {
+			t.Errorf("%s: %d blocks, want %d", body, len(got), want)
 		}
 	}
 }

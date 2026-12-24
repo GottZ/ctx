@@ -44,6 +44,7 @@ const (
 	exactTitleCategories = 40
 	exactTitleScope      = "et-read"
 	exactTitleTwinScope  = "et-twin"
+	exactTitleForeign    = 300 // scopes no search here reads, each with heads of the same titles
 	exactTitleHeadCat    = "compaction-checkpoints"
 )
 
@@ -52,13 +53,15 @@ func exactTitleOf(root int) string {
 }
 
 // exactTitleSeed fills heads heads of one category in exactTitleScope, a
-// hundredth as many with the same titles in exactTitleTwinScope, and 20 blocks
-// in each of categories other categories of exactTitleScope, one of them
-// titled like a head.
+// hundredth as many with the same titles in exactTitleTwinScope, ten of them in
+// each of exactTitleForeign scopes nobody here reads, and 20 blocks in each of
+// categories other categories of exactTitleScope, one of them titled like a
+// head. The foreign scopes are what a plan that leaves the scope out of the
+// index condition reads.
 func exactTitleSeed(heads, categories int) func(ctx context.Context, pool *pgxpool.Pool) error {
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
 		newest := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-		twins, others := heads/100, categories*20
+		twins, foreign, others := heads/100, exactTitleForeign*10, categories*20
 		row := func(i int) []any {
 			ts := newest.Add(-time.Duration(i) * time.Second)
 			scope, category, title, typeName, tags := exactTitleScope, exactTitleHeadCat, "", "checkpoint", []string{"hermes", "compaction", "checkpoint-head", "ctx", "control"}
@@ -67,8 +70,11 @@ func exactTitleSeed(heads, categories int) func(ctx context.Context, pool *pgxpo
 				title = exactTitleOf(i)
 			case i < heads+twins:
 				scope, title = exactTitleTwinScope, exactTitleOf(i-heads)
+			case i < heads+twins+foreign:
+				f := i - heads - twins
+				scope, title = fmt.Sprintf("et-foreign-%03d", f%exactTitleForeign), exactTitleOf(f/exactTitleForeign)
 			default:
-				o := i - heads - twins
+				o := i - heads - twins - foreign
 				category, typeName, tags = fmt.Sprintf("category-%05d", o%categories), "knowledge", []string{"note"}
 				title = fmt.Sprintf("note %d on the compaction checkpoint head", o)
 				if o == 0 {
@@ -79,7 +85,7 @@ func exactTitleSeed(heads, categories int) func(ctx context.Context, pool *pgxpo
 				"manifest of this root's checkpoint chain; a restore reads that manifest and then its parts in order.", i)
 			return []any{category, title, content, scope, typeName, "personal", "manual", ts, ts, map[string]any{"root_session_id": i}, tags}
 		}
-		total := heads + twins + others
+		total := heads + twins + foreign + others
 		const workers = 4
 		var wg sync.WaitGroup
 		errs := make(chan error, workers)
@@ -212,6 +218,14 @@ func TestSearchExactTitleCost(t *testing.T) {
 	}
 	pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d", exactTitleHeads, exactTitleCategories), exactTitleSeed(exactTitleHeads, exactTitleCategories))
 	planners := exactTitlePlanners(t, pool)
+	// The premise: ranked, the head search reads the vectors of every head.
+	head := exactTitleCases(exactTitleHeads / 2)[0]
+	sql, args := store.SearchBlocksSQLForTest(store.SearchBlocksParams{Query: head.query, ReadScopes: head.scopes, Category: head.category, Tags: head.tags, Types: head.types, Limit: 10, Compact: true})
+	ranked := testdb.ExplainCustom(t, planners[testdb.DeploymentRandomPageCost], sql, args...)
+	t.Logf("%s, ranked: %d buffers, %.0f ms", head.name, ranked.Buffers, ranked.ExecMs)
+	if ranked.Buffers < exactTitleHeads/10 {
+		t.Errorf("premise: the ranked head search reads %d buffers, the fixture does not show its cost", ranked.Buffers)
+	}
 	for _, c := range exactTitleCases(exactTitleHeads / 2) {
 		exactTitleRun(t, pool, planners, c, func(kind, rpc string, cost testdb.PlanCost) {
 			t.Logf("%s (rpc %s, %s plan): %d buffers, bound %d: %s", c.name, rpc, kind, cost.Buffers, c.bound, headPlanChain(t, cost.Plan))
