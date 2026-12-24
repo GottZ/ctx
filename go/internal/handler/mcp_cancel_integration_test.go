@@ -1,0 +1,331 @@
+//go:build integration
+
+package handler
+
+// A read tool of /mcp ends with its client, a write tool does not
+// (mcp_cancel.go). The calls run through the production chain (RequestID,
+// Logger, Auth, NewMCPHandler) on a real httptest server over a real
+// database: a lock parks the tool in a statement, the client leaves, and the
+// test looks at what the database and the server still do.
+//
+//	go test -tags=integration ./internal/handler/ -run 'TestMCPReadTool|TestMCPWriteTool' -count=1 -v
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/store"
+)
+
+// leaveParked makes the call, waits until a statement of it is parked behind
+// a lockedTx of the fixture's pool, runs parked, lets the client leave, and
+// returns once the server has seen it go.
+func (f *mcpLineFixture) leaveParked(t *testing.T, ar *auth.AuthResult, tool string, args map[string]any, parked ...func()) (done <-chan struct{}) {
+	t.Helper()
+	reqCtx := make(chan context.Context, 1)
+	url, done := f.serve(t, ar, reqCtx)
+	plain := f.plain
+	if ar != nil {
+		plain = ""
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := mcpToolRequest(t, cctx, url, plain, tool, args)
+	errc := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		errc <- err
+	}()
+	waitLockWaiters(t, f.pool, 1)
+	for _, p := range parked {
+		p()
+	}
+	cancel()
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Fatalf("client: want its own cancellation, got %v", err)
+	}
+	rc := recvWithin(t, reqCtx, "the request on the server")
+	recvWithin(t, rc.Done(), "the server to see the client leave")
+	return done
+}
+
+// waitNoLockWaiters reports whether the parked statement is gone within d,
+// the lock still held.
+func (f *mcpLineFixture) waitNoLockWaiters(t *testing.T, d time.Duration) (time.Duration, bool) {
+	t.Helper()
+	start := time.Now()
+	for {
+		if heldLockWaiters(t, f.pool) == 0 {
+			return time.Since(start), true
+		}
+		if time.Since(start) > d {
+			return d, false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func textBlobArgs(title string) map[string]any {
+	return map[string]any{"category": "mc1", "title": title, "filename": "p.txt", "mime_type": "text/plain", "text": "payload"}
+}
+
+// settleBlobBookings waits until every booked blob write names its blob:
+// blob_store and blob_link write that reference after their answer, on a
+// goroutine whose UPDATE would park behind the next case's lock and be taken
+// for the call.
+func (f *mcpLineFixture) settleBlobBookings(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var open int
+		if err := f.pool.QueryRow(context.Background(),
+			`SELECT count(*)::int FROM context_access_log WHERE action = $1 AND blob_id IS NULL`, store.ActionBlobWrite).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		if open == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d blob bookings without their blob after 10 s", open)
+		}
+	}
+}
+
+func TestMCPReadToolEndsWithItsClient(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := newMCPLineFixture(t)
+	f.cfg.Cfg = staticConfigStore{cfg: &config.Config{
+		Pool: config.PoolConfig{DefaultBlockSensitivity: backends.SensPublic},
+		MCP:  config.MCPServerConfig{ReadLogTypes: []string{"knowledge"}}, // search and recent book what they answer
+	}}
+	url, _ := f.serve(t, nil, nil)
+	if text, isErr := callTool(t, url, f.plain, "store", storeArgs("mc1 read target", "a block to read")); isErr {
+		t.Fatalf("store: %s", text)
+	}
+	if text, isErr := callTool(t, url, f.plain, "blob_store", textBlobArgs("mc1 blob")); isErr {
+		t.Fatalf("blob_store: %s", text)
+	}
+	id := blockIDByTitle(t, f.pool, "mc1 read target")
+
+	const blocks, blobs, grants = "context_blocks", "context_blobs", "context_block_grants"
+	for _, tc := range []struct {
+		name, tool string
+		args       map[string]any
+		park       string // the table whose lock parks the call
+		msg        string // the call's own line
+	}{
+		{"search, a list", "search", map[string]any{}, blocks, "mcp search: query error"},
+		{"search, a query", "search", map[string]any{"query": "block"}, blocks, "mcp search: query error"},
+		{"search, a title", "search", map[string]any{"title": "mc1 read target"}, blocks, "mcp search: query error"},
+		{"search, a root session", "search", map[string]any{"query": "block", "root_session": "s", "types": []string{"checkpoint"}}, blocks, "mcp search: query error"},
+		{"search, in the grant lookup", "search", map[string]any{}, grants, "mcp search: query error"},
+		{"get", "get", map[string]any{"id": id}, blocks, "mcp get: read error"},
+		{"get, by prefix", "get", map[string]any{"id": id[:12]}, blocks, "mcp get: resolve error"},
+		{"get, in the grant lookup", "get", map[string]any{"id": id}, grants, "mcp get: read error"},
+		{"recent", "recent", map[string]any{}, blocks, "mcp recent: query error"},
+		{"guard_list", "guard_list", map[string]any{}, blocks, "mcp: guard_list error"},
+		{"blob_fetch", "blob_fetch", map[string]any{"category": "mc1", "title": "mc1 blob"}, blobs, "mcp blob_fetch: query error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := installRejectLogCapture(t)
+			release := lockedTx(t, f.pool, `LOCK TABLE `+tc.park+` IN ACCESS EXCLUSIVE MODE`)
+			done := f.leaveParked(t, nil, tc.tool, tc.args)
+			// The lock is still held: only a cancel ends the statement.
+			took, gone := f.waitNoLockWaiters(t, mcpCancelBound)
+			if !gone {
+				t.Errorf("the statement still runs %v after the client left", took)
+				release()
+			} else {
+				t.Logf("the statement is gone %v after the server saw the client leave", took)
+			}
+			waitDone(t, done)
+			assertClientGone(t, logs)
+			own := logs.withMsg(tc.msg)
+			if len(own) != 1 || own[0].level != slog.LevelInfo || own[0].attrs["client_gone"] != true {
+				t.Errorf("%q lines = %+v, want one at INFO with client_gone=true", tc.msg, own)
+			}
+			for _, r := range logs.all() {
+				if r.level == slog.LevelWarn {
+					t.Errorf("a client that left produced a WARN line: %+v", r)
+				}
+			}
+		})
+	}
+
+	// A call that was cut off read nothing for anybody: no read record.
+	if err := store.SettleBlockReads(context.Background(), f.pool); err != nil {
+		t.Fatal(err)
+	}
+	var reads int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*)::int FROM context_access_log WHERE action LIKE 'mcp-%'`).Scan(&reads); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 {
+		t.Errorf("%d read records for calls whose client left", reads)
+	}
+}
+
+// TestMCPWriteToolRunsToItsEndWithoutItsClient parks each write tool in a
+// write, lets the client leave, and wants the whole of it: the write
+// committed and its booking in the access log. For store and for a staged
+// store or archive the parked statement IS the booking, after the commit of
+// what it books — the half state a bound write tool would leave.
+func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := newMCPLineFixture(t)
+	ctx := context.Background()
+	url, seeded := f.serve(t, nil, nil)
+	seed := func(t *testing.T, tool string, args map[string]any) string {
+		t.Helper()
+		text, isErr := callTool(t, url, f.plain, tool, args)
+		waitDone(t, seeded)
+		if isErr {
+			t.Fatalf("%s: %s", tool, text)
+		}
+		return text
+	}
+	for _, title := range []string{"mc1 update", "mc1 archive", "mc1 staged archive", "mc1 resolve", "mc1 link"} {
+		seed(t, "store", storeArgs(title, "content of "+title))
+	}
+	id := func(title string) string { return blockIDByTitle(t, f.pool, title) }
+	if _, err := f.pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, id("mc1 resolve")); err != nil {
+		t.Fatal(err)
+	}
+	jsonID := func(text, key string) string {
+		var env map[string]any
+		if err := json.Unmarshal([]byte(text), &env); err != nil {
+			t.Fatalf("answer %q: %v", text, err)
+		}
+		if key != "" {
+			env, _ = env[key].(map[string]any)
+		}
+		s, _ := env["id"].(string)
+		return s
+	}
+	issue := jsonID(seed(t, "issue_create", map[string]any{"title": "mc1 seeded issue"}), "issue")
+	blob := jsonID(seed(t, "blob_store", textBlobArgs("mc1 link")), "")
+
+	staging, err := auth.AuthenticateRaw(ctx, f.pool, f.plain)
+	if err != nil || !staging.IsValid {
+		t.Fatalf("authenticate fixture key: %v", err)
+	}
+	staging.ConfirmWrites = true
+	stagedURL, _ := f.serve(t, staging, nil)
+	card, _ := callTool(t, stagedURL, "", "store", storeArgs("mc1 confirmed", "staged first"))
+	_, hash, _ := strings.Cut(card, "payload_hash: ")
+	hash, _, _ = strings.Cut(hash, "\n")
+
+	const blocks, log = "context_blocks", "context_access_log"
+	var covered []string
+	for _, tc := range []struct {
+		name, tool string
+		ar         *auth.AuthResult
+		args       map[string]any
+		park       string // the table whose lock parks the call's write
+		booked     int    // rows the call books in the access log
+	}{
+		{"store, at its booking", "store", nil, storeArgs("mc1 store", "stored"), log, 1},
+		{"store, staged, at its booking", "store", staging, storeArgs("mc1 staged", "staged"), log, 1},
+		{"store_batch", "store_batch", nil, map[string]any{"items": []map[string]any{storeArgs("mc1 b1", "one"), storeArgs("mc1 b2", "two")}}, log, 2},
+		{"update", "update", nil, map[string]any{"id": id("mc1 update"), "content": "changed"}, log, 1},
+		{"archive", "archive", nil, map[string]any{"id": id("mc1 archive")}, blocks, 0},
+		{"archive, staged, at its booking", "archive", staging, map[string]any{"id": id("mc1 staged archive")}, log, 1},
+		{"confirm", "confirm", staging, map[string]any{"payload_hash": hash}, blocks, 0},
+		{"issue_create", "issue_create", nil, map[string]any{"title": "mc1 issue"}, blocks, 0},
+		{"issue_comment", "issue_comment", nil, map[string]any{"issue_id": issue, "content": "a comment"}, blocks, 0},
+		{"issue_state", "issue_state", nil, map[string]any{"issue_id": issue, "status": "in-progress"}, blocks, 0},
+		{"guard_resolve", "guard_resolve", nil, map[string]any{"ids": []string{id("mc1 resolve")}, "resolution": "keep"}, blocks, 0},
+		{"blob_store, at its booking", "blob_store", nil, textBlobArgs("mc1 blob"), log, 1},
+		{"blob_link, at its booking", "blob_link", nil, map[string]any{"id": blob, "context_block_id": id("mc1 link")}, log, 1},
+	} {
+		covered = append(covered, tc.tool)
+		t.Run(tc.name, func(t *testing.T) {
+			bookings := func() (n int) {
+				if err := f.pool.QueryRow(ctx, `SELECT count(*)::int FROM context_access_log WHERE action IN ('write', $1)`,
+					store.ActionBlobWrite).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			f.settleBlobBookings(t)
+			before := bookings()
+			logs := installRejectLogCapture(t)
+			// SHARE parks the writes and lets the reads of the gates pass.
+			release := lockedTx(t, f.pool, `LOCK TABLE `+tc.park+` IN SHARE MODE`)
+			done := f.leaveParked(t, tc.ar, tc.tool, tc.args)
+			if took, gone := f.waitNoLockWaiters(t, 100*time.Millisecond); gone {
+				t.Errorf("the write was cut off %v after the client left", took)
+			}
+			release()
+			waitDone(t, done)
+			assertClientGone(t, logs)
+			if line := toolLine(t, logs); line.attrs["write_outcome"] != writeCommitted || line.attrs["client_gone"] != true {
+				t.Errorf("tool line = %+v, want write_outcome=committed client_gone=true", line.attrs)
+			}
+			if got := bookings() - before; got != tc.booked {
+				t.Errorf("%d rows booked, want %d", got, tc.booked)
+			}
+		})
+	}
+
+	slices.Sort(covered)
+	if _, writes := mcpToolsByHint(t, f.cfg); !slices.Equal(slices.Compact(covered), writes) {
+		t.Errorf("write tools covered here %v, tools without ReadOnlyHint %v", slices.Compact(covered), writes)
+	}
+}
+
+// TestMCPReadToolLeavesTheTypeBuildToTheOthers: the first read of a tenant's
+// block types builds them for every caller that asks meanwhile. The client of
+// the search that started the build leaves; a caller that waits for the same
+// build still gets the tenant's own type, not the base set.
+func TestMCPReadToolLeavesTheTypeBuildToTheOthers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := newMCPLineFixture(t)
+	ctx := context.Background()
+	blocktype.SetRequestScopeHook(RequestTenantScope)
+	t.Cleanup(func() { blocktype.SetRequestScopeHook(nil) })
+	if _, err := f.pool.Exec(ctx, `INSERT INTO context_block_types (name, scope, display_name, builtin, is_default, config)
+		SELECT 'mc1-notes', 'private', 'mc1', false, false, config FROM context_block_types WHERE name = 'knowledge' AND scope = '_global'`); err != nil {
+		t.Fatal(err)
+	}
+	ar, err := auth.AuthenticateRaw(ctx, f.pool, f.plain)
+	if err != nil || !ar.IsValid {
+		t.Fatalf("authenticate fixture key: %v", err)
+	}
+	other := context.WithValue(ctx, authResultKey, ar)
+
+	release := lockedTx(t, f.pool, `LOCK TABLE context_block_types IN ACCESS EXCLUSIVE MODE`)
+	joined := make(chan *blocktype.Set, 1)
+	done := f.leaveParked(t, ar, "search", map[string]any{}, func() {
+		go func() { joined <- f.reg.SnapshotForRequest(other) }()
+		time.Sleep(50 * time.Millisecond) // let it join; one that comes later builds its own, and the test sees less
+	})
+	if took, gone := f.waitNoLockWaiters(t, 200*time.Millisecond); gone {
+		t.Errorf("the build ended %v after the client of the search left", took)
+	}
+	release()
+	waitDone(t, done)
+	if set := recvWithin(t, joined, "the caller that joined the build"); !slices.Contains(set.Names(), "mc1-notes") {
+		t.Error("the caller that waited for the same build got the base set, without the tenant's type")
+	}
+}

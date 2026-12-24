@@ -200,6 +200,9 @@ type Executor struct {
 	// Unset (nil, false), ctx_search binds no exclusion, as before the key.
 	searchTypes         *blocktype.Set
 	leaveOutNeverRanked bool
+	// workMemMaxKB is search.work_mem_max (store.SearchWorkMemMax); nil, the
+	// unset executor, bounds nothing.
+	workMemMaxKB *int64
 	// floor is the sensitivity floor of the scopes of a result's blocks
 	// (WithFloor, issue #750); nil applies none (an unwired executor).
 	floor FloorFunc
@@ -233,6 +236,13 @@ func (ex *Executor) WithStage(stage StageRunner) *Executor {
 func (ex *Executor) WithSearchTypes(set *blocktype.Set, leaveOutNeverRanked bool) *Executor {
 	ex.searchTypes = set
 	ex.leaveOutNeverRanked = leaveOutNeverRanked
+	return ex
+}
+
+// WithSearchWorkMemMax hands ctx_search the bound of search.work_mem_max, as
+// REST /api/search and the MCP search tool take it.
+func (ex *Executor) WithSearchWorkMemMax(kB *int64) *Executor {
+	ex.workMemMaxKB = kB
 	return ex
 }
 
@@ -378,7 +388,7 @@ func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json
 	if a.RootSession != "" { // #343: a model reads the id in the text of a checkpoint head or manifest
 		previews, _, err = store.SearchBlocksPage(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, "", a.RootSession, a.Tags, nil, limit, true, nil, nil, a.Types, exclude, nil, nil)
 	} else {
-		previews, err = store.SearchBlocks(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, a.Tags, limit, true, nil, nil, a.Types, exclude, nil)
+		previews, err = store.SearchBlocks(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, a.Tags, limit, true, nil, nil, a.Types, exclude, nil, store.SearchWorkMemMax(ex.workMemMaxKB))
 	}
 	if err != nil {
 		return errOutcome("search failed")

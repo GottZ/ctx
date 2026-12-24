@@ -3247,6 +3247,22 @@ type SearchConfig struct {
 	// tenant-overridable: it changes only what that tenant's own keys find,
 	// and the clients that depend on the old answer are per installation.
 	LeaveOutNeverRanked bool `key:"search.leave_out_never_ranked" env:"CTX_SEARCH_LEAVE_OUT_NEVER_RANKED" default:"false" mut:"hot" tenancy:"tenant-overridable"`
+	// WorkMemMax bounds how far a full-text search over the ranked types raises
+	// work_mem over the server's value. It raises it to what an exact bitmap of
+	// context_blocks takes, 64 bytes for each page of the table
+	// (store.searchRankedPlan), so the memory of a search grows with the store.
+	//
+	//	auto — as far as the search needs. The shipped default.
+	//	off  — never: the server's value holds. "0" reads as off.
+	//	size — at most to this, with its unit (64MB); a server value above it
+	//	       stays.
+	//
+	// Too small a value costs reads and never an answer: PostgreSQL then keeps
+	// whole pages and tests every row on them. V81 refuses anything else: read
+	// as auto, a typo would keep the memory the operator was taking away.
+	//
+	// global-only: it is the memory of the shared database.
+	WorkMemMax string `key:"search.work_mem_max" env:"CTX_SEARCH_WORK_MEM_MAX" default:"auto" mut:"hot" tenancy:"global-only"`
 }
 
 // GuardConfig is the duplicate guard's batch (guard.RunGuardBatch, issue

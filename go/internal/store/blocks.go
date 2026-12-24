@@ -3001,12 +3001,12 @@ func sensitivityCeilingSQL(levelsArg string) string {
 //
 // set is the caller's block-type registry snapshot; it fills
 // BlockPreview.Untrusted per row (V-11). nil ⇒ the field stays absent.
-func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string) ([]BlockPreview, error) {
+func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, opts ...SearchOption) ([]BlockPreview, error) {
 	rows, _, err := searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Tags: tags,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster,
-	})
+	}.with(opts))
 	return rows, err
 }
 
@@ -3035,13 +3035,13 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // route is untouched. Set, the ceiling and the scope floor are bind parameters
 // of the SAME statement, so the page (its `limit`, its keyset `after`, its
 // probe row) is decided by the database.
-func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title, rootSession string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
+func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title, rootSession string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling, opts ...SearchOption) (rows []BlockPreview, more bool, err error) {
 	return searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Title: title, RootSession: rootSession, Tags: tags, TagsAll: tagsAll,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster, ProbeNext: true,
 		Sensitivity: sens,
-	})
+	}.with(opts))
 }
 
 // searchBlocks runs one search statement; see SearchBlocksPage for `more`.
@@ -3063,7 +3063,8 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 	if err != nil {
 		return nil, false, err
 	}
-	if customPlan {
+	ranked := searchRanksOverIndexes(p)
+	if customPlan || ranked {
 		// searchBlocksSQL's statement under a sensitivity ceiling, planned
 		// with its parameters on every execution (CustomPlanMode): which way
 		// into the table is cheap depends on the levels the ceiling admits
@@ -3072,12 +3073,17 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 		// first page (search_sensitivity_ceiling_cost_integration_test.go).
 		// The ceiling's walks (ceilingWalk) read one range per arm whatever
 		// the parameters are and are sent as every other statement.
+		// The full-text search over the ranked types is planned so as well:
+		// its way depends on the word and on the scopes (searchRankedPlan).
 		args = append([]any{CustomPlanMode(pool)}, args...)
 	}
 	var rows []BlockPreview
-	if p.Title != "" {
+	switch {
+	case p.Title != "":
 		rows, err = runSearchTitle(ctx, pool, set, sql, args, p.Compact)
-	} else {
+	case ranked:
+		rows, err = runSearchRanked(ctx, pool, set, sql, args, p)
+	default:
 		rows, err = runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
 	}
 	if err != nil {
@@ -3115,6 +3121,26 @@ type searchParams struct {
 	// ProbeNext asks the browse path for one row past the page
 	// (SearchBlocksPage). Inert on the full-text path.
 	ProbeNext bool
+	// WorkMemMaxKB is SearchWorkMemMax; nil = no bound.
+	WorkMemMaxKB *int64
+}
+
+// SearchOption is a setting of a search that is no filter: it changes how the
+// rows are read and never which.
+type SearchOption func(*searchParams)
+
+// SearchWorkMemMax bounds how far a full-text search over the ranked types
+// raises work_mem over the server's value (search.work_mem_max,
+// searchRankedPlan), in kB: 0 never raises it, nil sets no bound.
+func SearchWorkMemMax(kB *int64) SearchOption {
+	return func(p *searchParams) { p.WorkMemMaxKB = kB }
+}
+
+func (p searchParams) with(opts []SearchOption) searchParams {
+	for _, opt := range opts {
+		opt(&p)
+	}
+	return p
 }
 
 // searchBlocksSQL composes the browse/FTS statement and its arguments. Pure —
@@ -3145,11 +3171,16 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	argIdx := 2
 
 	hasQuery := query != ""
+	ranked := hasQuery && impliesHardFTSDeny(types, typesExclude)
 	if hasQuery {
-		whereClauses = append(whereClauses, fmt.Sprintf(
-			`(ts_de @@ plainto_tsquery('german', $%d) OR ts_en @@ plainto_tsquery('english', $%d))`,
-			argIdx, argIdx,
-		))
+		if ranked {
+			whereClauses = append(whereClauses, rankedFullTextSQL(argIdx))
+		} else {
+			whereClauses = append(whereClauses, fmt.Sprintf(
+				`(ts_de @@ plainto_tsquery('german', $%d) OR ts_en @@ plainto_tsquery('english', $%d))`,
+				argIdx, argIdx,
+			))
+		}
 		args = append(args, query)
 		argIdx++
 		// C2-2 / OPS-W1 review A2: the two FTS GIN indexes are PARTIAL since
@@ -3164,7 +3195,8 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 		// Scan) against 1 432.
 		//
 		// So when the caller's own opt-in already implies the index predicate,
-		// the statement DECLARES it as constant text. Redundant by construction
+		// the statement DECLARES it as constant text, beside each of the two
+		// text conditions (rankedFullTextSQL). Redundant by construction
 		// — it never removes a row the type filter would have kept
 		// (impliesHardFTSDeny, partial_fts_optin.go) — and it consumes no
 		// $-index, so the FTS ORDER BY at $2 and the grant array stay in place.
@@ -3172,9 +3204,6 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 		// Scan the review measured (721 → 8 304): deny-listed blocks stay
 		// browseable (the D5 asymmetry above), and whether that trade holds at
 		// corpus scale is a D-01/D-05 decision, not a statement detail.
-		if impliesHardFTSDeny(types, typesExclude) {
-			whereClauses = append(whereClauses, hardFTSDenyConjunct)
-		}
 	}
 
 	if category != "" {
@@ -3201,13 +3230,23 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	// 035-line partial index (WHERE type_name != 'knowledge') covers
 	// non-knowledge filter values by predicate implication; the unfiltered
 	// default view stays the knowledge-dominated browse path.
+	// A full-text search over the ranked types must not imply a predicate by
+	// its list (rankedTypesSQL).
 	if len(types) > 0 {
-		whereClauses = append(whereClauses, fmt.Sprintf("type_name = ANY($%d::text[])", argIdx))
+		only := "type_name = ANY($%d::text[])"
+		if ranked {
+			only = rankedTypesSQL
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf(only, argIdx))
 		args = append(args, types)
 		argIdx++
 	}
 	if len(typesExclude) > 0 {
-		whereClauses = append(whereClauses, fmt.Sprintf("NOT (type_name = ANY($%d::text[]))", argIdx))
+		exclude := "NOT (type_name = ANY($%d::text[]))"
+		if ranked {
+			exclude = rankedExcludeSQL
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf(exclude, argIdx))
 		args = append(args, typesExclude)
 		argIdx++
 	}

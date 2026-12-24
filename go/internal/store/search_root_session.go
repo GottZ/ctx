@@ -18,18 +18,19 @@ import (
 // A search with the `root_session` filter (searchParams.RootSession) answers
 // the checkpoint blocks of one conversation: with a query the passages that
 // match it, ranked, without one all of them, newest first. It is how an agent
-// finds a passage in a saved session, and it reads no stored full-text vector.
-// The search over types ["checkpoint"] alone has no index to go by (migration
-// 145 leaves the type out of both) and reads the vectors of every saved part
-// of the store; here the vectors of a few dozen blocks are computed while the
-// statement runs. So the vectors of the type can go one day, and a passage
+// finds a passage in a saved session. The search over types ["checkpoint"]
+// alone has no index to go by (migration 145 leaves the type out of both) and
+// reads the full-text vectors of every saved part of the store; this one reads
+// those of the session's blocks, and computes one a block does not have while
+// the statement runs. So the vectors of the type can go one day, and a passage
 // stays findable.
 //
-// The cost is processor time for the text of the session, 7 to 20 ms for a part
-// of 36 000 characters, whatever else the store holds. A session of 50 small
-// blocks reads 60 to 146 buffers beside 100 000 saved blocks and beside
-// 1 000 000, where the search over the type reads 25 126 and 250 079
-// (search_root_session_cost_integration_test.go).
+// A session of 50 small blocks reads 60 to 146 buffers beside 100 000 saved
+// blocks and beside 1 000 000, where the search over the type reads 25 126 and
+// 250 079 (search_root_session_cost_integration_test.go). What the search costs
+// beyond that follows the text of the session, and for as long as it runs it
+// holds a connection of the pool: 100 parts of 40 000 characters take 8 ms with
+// their vectors stored (1 639 buffers, the vectors lie in TOAST), 0.9 s without.
 
 // rootSessionType is the one block type a root session consists of. The blocks
 // of other types that carry a root_session_id (the insights distilled from a
@@ -124,9 +125,11 @@ func searchRootSession(ctx context.Context, pool *pgxpool.Pool, set *blocktype.S
 //     index as well, and where the statistics are older than the first saved
 //     session every plan took the type's index for the smaller one and read
 //     every saved block (TestSearchRootSessionBeforeTheStatisticsKnowOne).
-//   - The vectors are computed last, once for each row still there, from the
-//     text and with the configurations of context_blocks_fulltext() (migration
-//     178), so they are the ones the row's columns hold.
+//   - The vectors come last, for each row still there: the one the row holds,
+//     and where it holds none, one computed from the text and with the
+//     configurations of context_blocks_fulltext() (migration 178), which is the
+//     one it would hold. So the answer does not depend on which rows lack
+//     theirs. The text is put together only for a row that lacks one.
 //
 // With a query the order is the ranked search's (rank, a tie by id descending)
 // and the cursor is ignored; without one it is the listing's, and the keyset
@@ -186,15 +189,17 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 	}
 
 	pageCols, outerCols := searchPageColumns(p.Compact)
+	namedCols := pageCols + ", is_archived"
 	page, order := `SELECT * FROM named WHERE `+strings.Join(filter, " AND "), "updated_at DESC, id DESC"
 	if p.Query != "" {
+		namedCols += ", ts_de AS stored_de, ts_en AS stored_en"
 		query := bind(p.Query)
 		if p.Title == "" {
 			order = "search_rank DESC, id DESC"
 		}
 		page = fmt.Sprintf(`SELECT %[3]s, GREATEST(ts_rank_cd(ts_de, plainto_tsquery('german', %[1]s)), ts_rank_cd(ts_en, plainto_tsquery('english', %[1]s))) AS search_rank FROM (
-		SELECT *, to_tsvector('german', body) AS ts_de, to_tsvector('english', body) AS ts_en FROM (
-			SELECT *, coalesce(title::text, '') || ' ' || content AS body FROM (
+		SELECT *, coalesce(stored_de, to_tsvector('german', body)) AS ts_de, coalesce(stored_en, to_tsvector('english', body)) AS ts_en FROM (
+			SELECT *, CASE WHEN stored_de IS NULL OR stored_en IS NULL THEN coalesce(title::text, '') || ' ' || content END AS body FROM (
 				%[2]s
 				OFFSET 0) AS kept
 			OFFSET 0) AS texts
@@ -208,7 +213,7 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 	   AND type_name = '%[4]s' AND NOT is_archived AND %[5]s
 	 ORDER BY metadata->>'root_session_id', created_at DESC
 ), named AS MATERIALIZED (
-	SELECT %[2]s, is_archived FROM context_blocks
+	SELECT %[2]s FROM context_blocks
 	 WHERE id = ANY(ARRAY(
 			SELECT id FROM own
 			UNION
@@ -220,5 +225,5 @@ SELECT %[1]s FROM (
 	%[6]s
 	 ORDER BY %[7]s
 	 LIMIT %[8]s) AS context_blocks
-ORDER BY %[7]s`, outerCols, pageCols, root, rootSessionType, readable, page, order, bind(limit)), args
+ORDER BY %[7]s`, outerCols, namedCols, root, rootSessionType, readable, page, order, bind(limit)), args
 }
