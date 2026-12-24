@@ -139,7 +139,7 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 // the forge that changed lets all of them out in one run, and one that did not
 // costs each run a single write. One it refuses again goes to the end of the
 // order, and so does one whose write ended the run, so each has its turn (issue
-// #839). Before, every run sent all of them,
+// #839). A run whose deadline has passed asks for none. Before, every run sent all of them,
 // ahead of everything else, and thirty took the whole rate of the token. created
 // says that an issue was among those it took.
 func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
@@ -159,6 +159,10 @@ func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, cli
 		}
 		return p.pushComment(ctx, project, client, repo, allow, &c[0], res)
 	}
+	over := func() bool { return ctx.Err() != nil }
+	if over() {
+		return false, nil // the run's time ended with its last write, which cut nothing
+	}
 	refused, err := store.ListRefusedPushes(ctx, p.pool, project.ID, res.refused, pushBatchLimit)
 	if err != nil {
 		return false, err
@@ -170,7 +174,7 @@ func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, cli
 		if err != nil {
 			return created, errors.Join(err, store.PushRefusedLast(context.WithoutCancel(ctx), p.pool, r.BlockID))
 		}
-		if !cont || res.Failed > failed {
+		if !cont || res.Failed > failed || over() {
 			break
 		}
 	}
