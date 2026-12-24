@@ -137,7 +137,7 @@ func (c rankedCost) way() string {
 
 var rankedWay = regexp.MustCompile(`"Index Name": "([^"]+)"|"Node Type": "(Seq Scan|Gather Merge|Gather)"`)
 
-// rankedExplain runs the search p as store.SearchBlocksPage sends it, and then
+// rankedExplain runs the search p as production sends it, and then
 // the same statement once more, after the same settings, under EXPLAIN: with
 // force_custom_plan or force_generic_plan, on connections with settings.
 func rankedExplain(t *testing.T, db *pgxpool.Pool, settings map[string]string, generic bool, p store.SearchBlocksParams) rankedCost {
@@ -155,8 +155,7 @@ func rankedExplain(t *testing.T, db *pgxpool.Pool, settings map[string]string, g
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, _, err := store.SearchBlocksPage(ctx, pool, nil, p.Query, p.ReadScopes, p.Category, p.Title, p.Tags, p.TagsAll, p.Limit, p.Compact,
-		p.After, p.GrantedBlockIDs, p.Types, p.TypesExclude, p.Cluster, p.Sensitivity); err != nil {
+	if _, _, err := store.SearchForTest(ctx, pool, nil, p); err != nil {
 		t.Fatal(err)
 	}
 	var setup []string
@@ -531,8 +530,7 @@ func TestSearchRankedFullTextSameAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%+v: %v", p, err)
 		}
-		got, more, err := store.SearchBlocksPage(ctx, pool, set, p.Query, p.ReadScopes, p.Category, "", p.Tags, p.TagsAll, p.Limit, p.Compact, nil,
-			p.GrantedBlockIDs, p.Types, p.TypesExclude, p.Cluster, p.Sensitivity)
+		got, more, err := store.SearchForTest(ctx, pool, set, p)
 		if err != nil || more {
 			t.Fatalf("%+v: more %t, %v", p, more, err)
 		}
@@ -615,7 +613,7 @@ func TestSearchRankedFullTextSettingsEnd(t *testing.T) {
 		return pid, changed
 	}
 	search := func(ctx context.Context, p store.SearchBlocksParams) error {
-		_, _, err := store.SearchBlocksPage(ctx, pool, set, p.Query, p.ReadScopes, "", "", nil, nil, 10, true, nil, nil, p.Types, p.TypesExclude, nil, nil)
+		_, _, err := store.SearchForTest(ctx, pool, set, p)
 		return err
 	}
 	if err := search(ctx, rankedSearch(set, "segel1", "private")); err != nil {

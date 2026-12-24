@@ -34,6 +34,10 @@ var ListMetaPageForTest = listMeta
 // ListMetaSQLForTest exposes ListMeta's statement builder for its cost gate.
 var ListMetaSQLForTest = listMetaSQL
 
+// SearchForTest is the search behind SearchBlocks and SearchBlocksPage, for the
+// parameters of the statement builder.
+var SearchForTest = searchBlocks
+
 // RunSearchBlocksForTest runs a search statement and scans its rows, under
 // whatever planner settings the connection has. Production never calls it.
 var RunSearchBlocksForTest = runSearchBlocks
