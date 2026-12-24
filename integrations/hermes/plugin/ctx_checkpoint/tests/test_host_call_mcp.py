@@ -435,6 +435,14 @@ def _envelope(raw: str) -> dict:
     return PluginContext._mcp_envelope(raw)
 
 
+def _cut_by_call_mcp(text: str) -> bool:
+    """Whether the running Hermes cuts this answer of a tool on its way through ``call_mcp``: before 1.1.0
+    every one over 64 KB, since then only a text that is no JSON. An uncut one arrives as it was sent."""
+    envelope = _envelope(json.dumps({"result": text}, ensure_ascii=False))
+    assert envelope.get("truncated") or envelope == {"ok": True, "result": text}
+    return bool(envelope.get("truncated"))
+
+
 def test_with_the_grant_the_checkpoint_calls_go_through_call_mcp_with_their_own_timeout(
     _isolated_hermes_home, registered
 ):
@@ -464,16 +472,55 @@ def test_with_the_grant_the_checkpoint_calls_go_through_call_mcp_with_their_own_
     assert all(t == 1.0 for _server, _tool, t in through_host), through_host
 
 
-def test_with_the_grant_an_answer_hermes_cut_fails_the_call(_isolated_hermes_home, registered):
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        # hermes_cli/plugins_context.py _mcp_envelope before 1.1.0: the raw answer, cut before it is parsed
+        lambda text: {"ok": True, "result": json.dumps({"result": text})[:65_536] + "… [truncated]", "truncated": True},
+        # since 1.1.0: a text that is no JSON, cut at Hermes' tool-result limit
+        lambda text: {"ok": True, "result": text[:99_900] + "…[+2,000 chars]", "truncated": True},
+        # the running Hermes
+        lambda text: _envelope(json.dumps({"result": text})),
+    ],
+    ids=["hermes before 1.1.0", "hermes since 1.1.0", "this hermes"],
+)
+def test_with_the_grant_an_answer_hermes_cut_fails_the_call(_isolated_hermes_home, registered, envelope):
     _write_config(_isolated_hermes_home, granted=True)
-
-    def call_mcp(server, tool, arguments=None, timeout=30):
-        return _envelope(json.dumps({"result": "x" * 70_000}))
-
-    provider = CtxCheckpointMemoryProvider(dispatch=DispatchDouble().dispatch, call_mcp=call_mcp)
+    provider = CtxCheckpointMemoryProvider(
+        dispatch=DispatchDouble().dispatch, call_mcp=lambda *_args, **_kwargs: envelope("x" * 200_000)
+    )
     provider.initialize("session-cut", platform="cli", hermes_home=str(_isolated_hermes_home))
-    with pytest.raises(CtxCheckpointError, match="64 KB"):
+    with pytest.raises(CtxCheckpointError, match="head search failed: mcp search: Hermes cut the answer"):
         provider.on_pre_compress(_turns("first"), require_checkpoint=True)
+
+
+@pytest.mark.parametrize("tool", ["search", "get"])
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_an_answer_hermes_mcp_client_cut_in_the_middle_is_not_read_as_a_whole_one(
+    hermes_mcp, _isolated_hermes_home, granted, tool
+):
+    """Hermes' MCP client cuts a text over its own bound (2,000,000 characters) in the middle and names that in
+    the text alone. A cut search answer was read as one without a match, so the next process started a new chain
+    and wrote its head over the old; a cut head fails the checkpoint as before."""
+    _write_config(_isolated_hermes_home, granted=granted)
+    _loaded_provider(hermes_mcp, _isolated_hermes_home).on_pre_compress(_turns("first"), require_checkpoint=True)
+    before = hermes_mcp.ctx.heads()[0]["metadata"]["latest_manifest_id"]
+    answer, padded = hermes_mcp.ctx.answer, []
+
+    def pad(name, args):
+        is_error, text = answer(name, args)
+        if name != tool or is_error or "fields" in args or text == "[]":
+            return is_error, text
+        data = json.loads(text)
+        (data[0] if name == "search" else data)["pad"] = ["p" * 100] * 25_000
+        padded.append(name)
+        return False, json.dumps(data, indent=2)
+
+    hermes_mcp.ctx.answer = pad
+    second = _loaded_provider(hermes_mcp, _isolated_hermes_home)  # the next process: no chain in memory
+    with pytest.raises(CtxCheckpointError, match=f"head {'search' if tool == 'search' else 'read'} (failed|rejected)"):
+        second.on_pre_compress(_turns("second"), require_checkpoint=True)
+    assert padded and [h["metadata"]["latest_manifest_id"] for h in hermes_mcp.ctx.heads()] == [before]
 
 
 def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_dispatch(_isolated_hermes_home, registered):
@@ -504,12 +551,11 @@ def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_disp
 
 @pytest.mark.parametrize("takes_fields", [True, False], ids=["ctx", "a ctx before 5.71.0"])
 @pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
-def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
-    hermes_mcp, _isolated_hermes_home, granted, takes_fields
-):
+def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolated_hermes_home, granted, takes_fields):
     """From the second checkpoint of a root on the first part is asked for its scope. Pasted HTML is escaped
-    by Go and once more by Hermes' envelope: the whole block passes the 64 KB cap of call_mcp, its scope does not.
-    An older ctx answers whole blocks only: through call_mcp the checkpoint fails there (README)."""
+    by Go and once more by Hermes' envelope: the whole block is longer than what call_mcp hands over before Hermes
+    1.1.0, its scope is not. An older ctx answers whole blocks only: the checkpoint fails where Hermes cuts the
+    part, and passes where the part arrives whole (README)."""
     hermes_mcp.ctx.takes_fields = takes_fields
     _write_config(_isolated_hermes_home, granted=granted)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
@@ -518,8 +564,11 @@ def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
     provider.on_pre_compress(messages, require_checkpoint=True)
     first = provider._last_chain_receipt
     messages = [*messages, {"role": "user", "content": "and now?"}, {"role": "assistant", "content": "done"}]
-    if granted and not takes_fields:
-        with pytest.raises(CtxCheckpointError, match="64 KB"):
+    part = max(hermes_mcp.ctx.blocks.values(), key=lambda b: len(b["content"]))
+    _, whole = hermes_mcp.ctx.answer("get", {"id": part["id"]})
+    assert len(json.dumps({"result": whole}, ensure_ascii=False)) > 65_536
+    if granted and not takes_fields and _cut_by_call_mcp(whole):
+        with pytest.raises(CtxCheckpointError, match="Hermes cut the answer"):
             provider.on_pre_compress(messages, require_checkpoint=True)
         return
     provider.on_pre_compress(messages, require_checkpoint=True)
@@ -531,12 +580,10 @@ def test_a_part_longer_than_hermes_hands_a_plugin_costs_no_later_checkpoint(
     assert len(asked) == (2 if takes_fields else 1), "an older ctx refuses the argument once per connection"
 
 
-def test_the_largest_head_and_manifest_reads_stay_under_hermes_plugin_cap():
-    """A chain reads its head and the head's manifest whole; through call_mcp an answer over Hermes'
-    64 KB cap would fail every checkpoint of the root. The largest the writer makes: the part
+def test_the_largest_head_and_manifest_reads_pass_call_mcp_whole():
+    """A chain reads its head and the head's manifest whole; one that Hermes cuts on its way through
+    call_mcp would fail every checkpoint of the root. The largest the writer makes: the part
     ceiling and the full fact-hash list, as ctx's get tool renders a block (indented JSON)."""
-    from hermes_cli.plugins import PluginContext
-
     cp = _MODULE._cp
     ids = [f"019f7000-0000-7000-8000-{i:012d}" for i in range(cp.MAX_PARTS_CEILING)]
     hashes = ["f" * 64] * cp.FACT_HASHES_META_MAX
@@ -552,8 +599,10 @@ def test_the_largest_head_and_manifest_reads_stay_under_hermes_plugin_cap():
     }
     content = "# Compaction checkpoint manifest\n\n" + "x" * 600 + "\n".join(f"- `{i}`" for i in ids)
     block = {"id": ids[0], "title": "Compaction source " + "t" * 120, "content": content, "metadata": metadata}
-    raw = json.dumps({"result": json.dumps(block, indent=2)})
-    assert len(raw) < PluginContext._MCP_RESULT_CHAR_CAP, len(raw)
+    text = json.dumps(block, indent=2)
+    assert not _cut_by_call_mcp(text)
+    # What call_mcp hands over on every Hermes before 1.1.0, whichever one runs here (requires_hermes: >=0.23.1).
+    assert len(json.dumps({"result": text})) <= 65_536
 
 
 # -- A6 (#289): an entry that needs an approval for its writes -----------------------------------
