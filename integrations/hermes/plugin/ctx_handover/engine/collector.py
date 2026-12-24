@@ -467,9 +467,18 @@ class _Walk:
                     self.running = resolved
 
 
+def _elsewhere(args: dict) -> bool:
+    """The call acted on another computer (``device``, Hermes v1.0.0 and later: ``"user"`` or the id of an SSH machine;
+    absent or ``"agent"`` is the machine Hermes runs on): its paths name nothing here."""
+    device = args.get("device")
+    return isinstance(device, str) and device.strip() not in ("", "agent")
+
+
 def _walk(rows: Sequence[dict], walk: _Walk) -> list[str]:
-    """Feed ``rows`` (storage order) into ``walk``; returns the lineage session ids in order of appearance."""
+    """Feed ``rows`` (storage order) into ``walk``; returns the lineage session ids in order of appearance. Calls that
+    acted on another computer (``_elsewhere``) and their results are left out."""
     pending: dict[str, str] = {}
+    elsewhere: set[str] = set()
     lineage: list[str] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -482,11 +491,18 @@ def _walk(rows: Sequence[dict], walk: _Walk) -> list[str]:
             for call_id, name, args in tool_calls(row.get("tool_calls")):
                 if call_id:
                     pending[call_id] = name
+                    elsewhere.discard(call_id)  # a resumed history can use an id again
+                if _elsewhere(args):
+                    elsewhere.add(call_id)
+                    continue
                 walk.call(name, args)
         elif role == "tool":
+            call_id = str(row.get("tool_call_id") or "")
+            if call_id and call_id in elsewhere:
+                continue
             name = row.get("tool_name")
             if not isinstance(name, str) or not name:
-                name = pending.get(str(row.get("tool_call_id") or ""), "")
+                name = pending.get(call_id, "")
             walk.result(name, row.get("content"))
     return lineage
 

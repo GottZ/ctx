@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextvars
 import importlib.metadata
+import importlib.util
 import json
 import logging
 import os
@@ -158,15 +159,24 @@ class HostFeatures:
     session_store: str = SESSION_STORE_SESSIONDB
 
 
+def _has_storage_interface() -> bool:
+    """Whether this Hermes keeps its sessions behind the storage interface (v0.23.3 and later). Asked of the module's
+    presence: an import of it that fails inside is a broken Hermes (``CapabilityMissing``), not an older one — the old
+    ``hermes_state.SessionDB`` still exists there and would write past the interface."""
+    return importlib.util.find_spec("persistence_assembly") is not None
+
+
 def _store_protocols() -> dict[str, object] | None:
     """``{repository: protocol class}`` of the host's storage interface, or None on a host without one (no
     ``persistence_assembly``). A repository the store does not declare maps to None."""
+    if not _has_storage_interface():
+        return None
     try:
         import inspect
 
         from persistence_assembly import PersistenceStore
-    except ImportError:
-        return None
+    except ImportError:  # broken, not absent: nothing of it can be relied on
+        return dict.fromkeys(REQUIRED_STORE_VERBS)
     try:
         hints = inspect.get_annotations(PersistenceStore, eval_str=True)
     except Exception:  # an unresolvable annotation: such a store offers nothing this plugin can rely on
@@ -238,11 +248,7 @@ def session_db(path: Path | None = None):
     ``state.db`` at ``path`` (additive: composition roots pin the profile's database once, so worker threads do
     not depend on the environment of the moment). On a host with the storage interface the same, as a
     ``StoreSessionDB`` over ``open_persistence`` of that profile (``path`` must then name a ``state.db``)."""
-    try:
-        import persistence_assembly  # noqa: F401 - the storage interface decides which store this host has
-    except ImportError:
-        pass
-    else:
+    if _has_storage_interface():
         return StoreSessionDB(path)
     try:
         from hermes_state import SessionDB
@@ -846,8 +852,19 @@ def _model_section(config: dict) -> tuple[str | None, str | None, int | None]:
 
 
 def hermes_version() -> str:
-    """Installed hermes-agent distribution version (``""`` when unknown; source installs report ``0.0.0``).
-    Informational only — features are detected by attribute (DESIGN §15.1)."""
+    """The Hermes release running here (``""`` when unknown). Features are detected by attribute (DESIGN §15.1); this is
+    shown, and two hosts that name the same version must see the same history (``session_import.import_hidden``).
+
+    Asked of Hermes itself where it says so in public (``hermes_user_agent``, v0.23.3 and later): the version of the
+    distribution stands still between releases (``0.0.0`` up to v1.0.6, ``1.0.6`` in v1.0.7, v1.0.8 and v1.1.0)."""
+    try:
+        from hermes_cli.version_info import hermes_user_agent
+
+        version = str(hermes_user_agent()).rpartition("/")[2].strip()
+    except Exception:  # an older Hermes, or one that cannot tell (no release stamp, git missing)
+        version = ""
+    if version and version != "unknown":
+        return version
     for dist in _DIST_NAMES:
         try:
             return importlib.metadata.version(dist)

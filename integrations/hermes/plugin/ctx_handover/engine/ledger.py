@@ -18,6 +18,7 @@ Connections are per thread (``threading.local``); ``tx()`` is re-entrant within 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import os
 import re
@@ -89,7 +90,7 @@ _SCHEMA = (
     " data TEXT NOT NULL, PRIMARY KEY(job_id, role, seq))",
     "CREATE TABLE IF NOT EXISTS ops(job_id TEXT NOT NULL, op TEXT NOT NULL, digest TEXT NOT NULL,"
     " op_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, result TEXT, error TEXT, progress TEXT,"
-    " updated_at REAL NOT NULL, PRIMARY KEY(job_id, op, digest))",
+    " updated_at REAL NOT NULL, owner TEXT, PRIMARY KEY(job_id, op, digest))",
     "CREATE TABLE IF NOT EXISTS source_handovers(job_id TEXT PRIMARY KEY, root_id TEXT NOT NULL,"
     " tip_id TEXT NOT NULL, lineage_ids TEXT NOT NULL, state TEXT NOT NULL, holder TEXT, peer TEXT, title TEXT,"
     " prepared_at REAL, ack TEXT, bundle_path TEXT, at REAL NOT NULL, updated_at REAL NOT NULL)",
@@ -171,6 +172,18 @@ def owner_dead(owner: str | None) -> bool:
     except OSError:
         return False
     return False
+
+
+JOB_LOCK_FD: contextvars.ContextVar[int | None] = contextvars.ContextVar("ctxh_job_lock_fd", default=None)
+"""The descriptor of the job lock (``ops.JobLock``) the operation in this context runs under. The programs it starts
+keep it open (``held_lock``): when this process is killed and git goes on alone, the lock is free only once git has
+ended, so nobody starts the step again beside it."""
+
+
+def held_lock() -> tuple[int, ...]:
+    """``pass_fds`` for a child process of the running operation (``()`` outside of one, and on Windows)."""
+    fd = JOB_LOCK_FD.get()
+    return () if fd is None or os.name != "posix" else (fd,)
 
 
 def private_dir(path: Path) -> Path:
@@ -365,6 +378,10 @@ class Ledger:
             else:
                 for stmt in _SCHEMA:
                     c.execute(stmt)
+                # 0.1.8: who runs an operation. No new schema version: an older plugin ignores the column, and a
+                # higher version would make this ledger read-only for it.
+                if "owner" not in {r[1] for r in c.execute("PRAGMA table_info(ops)")}:
+                    c.execute("ALTER TABLE ops ADD COLUMN owner TEXT")
                 c.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -916,16 +933,22 @@ class Ledger:
             c.execute("UPDATE jobs SET updated_at=? WHERE job_id=? AND role=?", (self.now(), job_id, str(role)))
 
     def stale_jobs(self, stale_after_s: float) -> list[dict]:
-        """Non-terminal jobs whose owner missed its heartbeat (or that have no owner and no recent activity)."""
+        """Non-terminal jobs whose owner missed its heartbeat (or that have no owner and no recent activity), and at
+        once a conductor job whose process is known dead (``owner_dead``, as ``claim_owner`` judges it): nothing drives
+        such a job any more, and the janitor of a process that starts right after a crash runs only once. A
+        participant's row waits for the window all the same: its conductor is another process, usually alive, and goes
+        on with the restarted participant — the janitor would release the source under it."""
         cutoff = self.now() - float(stale_after_s)
         out = []
         for r in self._q(
-            "SELECT * FROM jobs WHERE (owner IS NOT NULL AND owner_heartbeat_at<?) OR (owner IS NULL AND updated_at<?)"
-            " ORDER BY created_at",
-            (cutoff, cutoff),
+            "SELECT * FROM jobs WHERE (owner IS NOT NULL AND (owner_heartbeat_at<? OR role=?))"
+            " OR (owner IS NULL AND updated_at<?) ORDER BY created_at",
+            (cutoff, str(Role.CONDUCTOR), cutoff),
         ):
             d = self._job(r)
-            if d["state"] not in TERMINAL[Role(d["role"])]:
+            if d["state"] in TERMINAL[Role(d["role"])]:
+                continue
+            if d["owner"] is None or float(d["owner_heartbeat_at"] or 0.0) < cutoff or owner_dead(d["owner"]):
                 out.append(d)
         return out
 
@@ -1056,12 +1079,13 @@ class Ledger:
 
     def op_insert(self, job_id: str, op: str, digest: str, op_id: str) -> bool:
         """Create the ``running`` row of a new operation; False (nothing written) when another process created the
-        row for ``(job_id, op, digest)`` first — the caller then works with that row (never two op ids)."""
+        row for ``(job_id, op, digest)`` first — the caller then works with that row (never two op ids). The row
+        names this process (``process_owner``)."""
         with self._w() as c:
             cur = c.execute(
-                "INSERT INTO ops(job_id, op, digest, op_id, state, result, error, progress, updated_at)"
-                " VALUES(?,?,?,?,?,NULL,NULL,NULL,?) ON CONFLICT(job_id, op, digest) DO NOTHING",
-                (job_id, op, digest, op_id, str(OpState.RUNNING), self.now()),
+                "INSERT INTO ops(job_id, op, digest, op_id, state, result, error, progress, updated_at, owner)"
+                " VALUES(?,?,?,?,?,NULL,NULL,NULL,?,?) ON CONFLICT(job_id, op, digest) DO NOTHING",
+                (job_id, op, digest, op_id, str(OpState.RUNNING), self.now(), process_owner()),
             )
             return cur.rowcount == 1
 
@@ -1073,17 +1097,30 @@ class Ledger:
         *,
         error: dict | None = None,
         keep_progress: bool = False,
+        orphan_of: str | None = None,
     ) -> bool:
         """Compare-and-set the state of an operation: only when it is still ``expect``. Used for a restart
-        (``failed`` → ``running``: exactly one restarter wins, a result written meanwhile is never overwritten) and
-        for marking an orphan interrupted (``running`` → ``failed``). Clears ``result``; ``progress`` is cleared
-        unless ``keep_progress``."""
+        (``failed`` → ``running``: exactly one restarter wins, a result written meanwhile is never overwritten, and
+        the row names the restarter) and for marking an orphan interrupted (``running`` → ``failed``; ``orphan_of`` is
+        the owner it was judged by: a row somebody restarted meanwhile names another one and is left alone). Clears
+        ``result``; ``progress`` is cleared unless ``keep_progress``."""
+        interrupting = state is OpState.FAILED
         with self._w() as c:
             progress = "progress" if keep_progress else "NULL"
             cur = c.execute(
-                f"UPDATE ops SET state=?, result=NULL, error=?, progress={progress}, updated_at=?"  # noqa: S608
-                " WHERE op_id=? AND state=?",
-                (str(state), None if error is None else _dumps(error), self.now(), op_id, str(expect)),
+                f"UPDATE ops SET state=?, result=NULL, error=?, progress={progress}, updated_at=?,"  # noqa: S608
+                " owner=CASE WHEN ? THEN owner ELSE ? END WHERE op_id=? AND state=? AND (NOT ? OR owner IS ?)",
+                (
+                    str(state),
+                    None if error is None else _dumps(error),
+                    self.now(),
+                    interrupting,
+                    process_owner(),
+                    op_id,
+                    str(expect),
+                    interrupting,
+                    orphan_of,
+                ),
             )
             return cur.rowcount == 1
 
@@ -1122,13 +1159,14 @@ class Ledger:
 
     def running_ops_of_peer(self, peer_id: str, role: Role, op: str, fresh_s: float) -> int:
         """How many ``op`` operations of ``peer_id``'s ``role`` jobs are running with a heartbeat younger than
-        ``fresh_s`` (a row of a process that died stops counting when it goes stale; review R6-B)."""
-        row = self._q1(
-            "SELECT COUNT(*) FROM ops o JOIN jobs j ON j.job_id = o.job_id AND j.role = ?"
+        ``fresh_s`` (a row of a process that died stops counting when that is known, ``owner_dead``, or when it goes
+        stale; review R6-B)."""
+        rows = self._q(
+            "SELECT o.owner FROM ops o JOIN jobs j ON j.job_id = o.job_id AND j.role = ?"
             " WHERE j.peer_id = ? AND o.op = ? AND o.state = ? AND o.updated_at > ?",
             (str(role), peer_id, op, str(OpState.RUNNING), self.now() - float(fresh_s)),
         )
-        return int(row[0]) if row is not None else 0
+        return sum(1 for row in rows if not owner_dead(row["owner"]))
 
     # -- source handovers, veto, backups ---------------------------------------------------------------------
     @staticmethod

@@ -362,7 +362,7 @@ def test_extra_file_of_an_old_snapshot_is_ours_only_by_content(git, cfg, store, 
     file with the packed content is ours."""
     src = user_home / "todo.txt"
     src.write_text("todo\n")
-    e1 = {"item_id": "e1", **filetree.pack_file(src, store)}
+    e1 = {"item_id": "e1", **filetree.pack_file(src, store, cfg=cfg)}
     dest = handover_root / "todo.txt"
     dest.write_text("someone else's file\n")
     txn = materialize.WorkspaceTxn(JOB, tmp_path / "staging", git, store, lambda *a: None, cfg=cfg)
@@ -442,14 +442,14 @@ def _tree_update(user_home, cfg, store, handover_root, tmp_path):
     dest = handover_root / "notes"
     fp = filetree.commit(
         filetree.prepare_fresh(
-            store, filetree.pack_tree(entries, src, store), handover_root / ".ctxh-n", LINUX, dest=dest
+            store, filetree.pack_tree(entries, src, store, cfg=cfg), handover_root / ".ctxh-n", LINUX, dest=dest
         )
     )["fingerprint"]
     for rel, text in {"n1.md": "one, changed\n", "n2.md": "two, changed\n"}.items():
         (src / rel).write_text(text)
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
     state = filetree.prepare_update(
-        store, filetree.pack_tree(entries, src, store), dest, fp, LINUX, tmp_path / "backup", tag="gpe001"
+        store, filetree.pack_tree(entries, src, store, cfg=cfg), dest, fp, LINUX, tmp_path / "backup", tag="gpe001"
     )
     return dest, state
 

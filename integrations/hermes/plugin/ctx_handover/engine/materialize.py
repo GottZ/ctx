@@ -83,7 +83,14 @@ from .model import (
     TargetDecision,
 )
 from .paths import DEFAULT_WORKSPACE_SPEC, PlatformRules
-from .policy import HERMES_FILE_KINDS, PolicyConfig, check_source_file, check_target_dest, is_hermes_protected
+from .policy import (
+    HERMES_FILE_KINDS,
+    PolicyConfig,
+    SourceCheckCache,
+    check_session_file,
+    check_source_file,
+    check_target_dest,
+)
 
 SNAPSHOT_VERSION = 2
 """``snapshot()`` format; ``restore`` reads 1 (no identities) and 2."""
@@ -1299,9 +1306,11 @@ def _refused(item: PlanItem, kind: str, why: str) -> PackedItem:
     return PackedItem(doc, None, skipped=(NotTransferred(enc_path(item.source_path), why),))
 
 
-def _pack_single(item: PlanItem, path: Path, store: BlockSink, cancelled: Callable[[], bool]) -> dict | str:
+def _pack_single(
+    path: Path, store: BlockSink, cancelled: Callable[[], bool], cfg: PolicyConfig, cache: SourceCheckCache, **kind: str
+) -> dict | str:
     try:
-        return filetree.pack_file(path, store, cancelled)
+        return filetree.pack_file(path, store, cancelled, cfg=cfg, cache=cache, **kind)
     except PolicyDenied as exc:
         return str(exc.details.get("reason") or "special")
     except FileNotFoundError:
@@ -1335,11 +1344,14 @@ def pack_plan_item(
       ``state`` = ``{"tree": fingerprint}``.
     * ``extra_file`` — the policy again (``check_source_file``, explicit, no link following), then
       ``filetree.pack_file`` (modes ``100644``/``100755``).
-    * ``hermes_file`` — kind from ``PlanItem.hermes_kind``, the session-file checks of planning again (known kind,
-      not protected, regular, ``max_hermes_file_bytes``); ``rel`` relative to ``hermes_home`` (else the basename).
+    * ``hermes_file`` — kind from ``PlanItem.hermes_kind``, the session-file check of planning again
+      (``check_session_file``); ``rel`` relative to ``hermes_home`` (else the basename).
 
+    Files are read through ``policy.open_source_file``: the policy judges the open file, not only its name.
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
-    (the target skips it). Raises like ``gitpack.pack_repo`` (``CapabilityMissing`` for shallow/partial clones,
+    (the target skips it; the conductor reports it as left behind).
+
+    Raises like ``gitpack.pack_repo`` (``CapabilityMissing`` for shallow/partial clones,
     ``ConflictError(in_progress)``, ``PolicyDenied(untracked_count)``), ``filetree.scan`` (``max_files``) and
     ``Cancelled``; ``PolicyDenied(reason=special)`` for an unknown item kind."""
     if item.kind is ItemKind.GIT_REPO:
@@ -1361,14 +1373,15 @@ def pack_plan_item(
         root = Path(item.source_path)
         entries, left = filetree.scan(root, IgnoreMatcher.for_tree(root, tuple(extra_ignore)), cfg, cancelled)
         dropped: list[NotTransferred] = []
-        manifest = filetree.pack_tree(entries, root, store, cancelled, dropped=dropped)
+        manifest = filetree.pack_tree(entries, root, store, cancelled, cfg=cfg, dropped=dropped)
         if dropped:  # gone or changed since the scan: reported, not counted
             gone = {n.path for n in dropped}
             entries = [e for e in entries if not (e.type == "file" and e.path in gone)]
             left = [*left, *dropped]
         pairs, invalid, warnings = name_report(os.fsdecode(filetree.entry_rel_bytes(e)) for e in entries)
         excluded = tuple(n for n in left if n.why in _LEFT_BEHIND)
-        skipped = tuple(n for n in left if n.why not in _LEFT_BEHIND)
+        # what the project ignores comes last: the list is cut at ``DOC_LIST_CAP``, and that is no loss
+        skipped = tuple(sorted((n for n in left if n.why not in _LEFT_BEHIND), key=lambda n: n.why == "ignored"))
         doc = {
             "item_id": item.item_id,
             "kind": "file_tree",
@@ -1383,28 +1396,21 @@ def pack_plan_item(
         state = map_state_of(filetree.fingerprint(root, entries))
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))
     if item.kind is ItemKind.EXTRA_FILE:
-        path = Path(item.source_path)
-        verdict = check_source_file(path, cfg, explicit=True, follow_link=False)
+        path, cache = Path(item.source_path), SourceCheckCache()
+        verdict = check_source_file(path, cfg, explicit=True, follow_link=False, cache=cache)
         if not verdict.allowed:
             return _refused(item, "extra_file", verdict.reason or "special")
-        fields = _pack_single(item, path, store, cancelled)
+        fields = _pack_single(path, store, cancelled, cfg, cache)
         if isinstance(fields, str):
             return _refused(item, "extra_file", fields)
         return PackedItem({"item_id": item.item_id, **fields, "kind": "extra_file"}, None)
     if item.kind is ItemKind.HERMES_FILE:
-        path = Path(item.source_path)
-        kind = item.hermes_kind
-        if kind not in HERMES_FILE_KINDS:
-            return _refused(item, "hermes_file", "hermes")
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return _refused(item, "hermes_file", "missing")
-        if is_hermes_protected(path, cfg, session_file_kind=kind) or not stat.S_ISREG(st.st_mode):
-            return _refused(item, "hermes_file", "hermes")
-        if st.st_size > cfg.max_hermes_file_bytes:
-            return _refused(item, "hermes_file", "size")
-        fields = _pack_single(item, path, store, cancelled)
+        path, cache = Path(item.source_path), SourceCheckCache()
+        kind = item.hermes_kind or ""
+        verdict = check_session_file(path, kind, cfg, cache=cache)
+        if not verdict.allowed:
+            return _refused(item, "hermes_file", verdict.reason or "hermes")
+        fields = _pack_single(path, store, cancelled, cfg, cache, session_file_kind=kind)
         if isinstance(fields, str):
             return _refused(item, "hermes_file", fields)
         rel = path.name

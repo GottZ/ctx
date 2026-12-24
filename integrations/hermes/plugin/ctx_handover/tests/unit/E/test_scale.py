@@ -68,7 +68,7 @@ def test_scale_tree_and_repo_stream(git, user_home, hermes_home, tmp_path, store
     tree = user_home / "tree"
     _populate(tree)
     (entries, _), t_scan, p_scan = _measure(lambda: filetree.scan(tree, IgnoreMatcher.for_tree(tree, ()), cfg))
-    mid, t_pack, p_pack = _measure(lambda: filetree.pack_tree(entries, tree, store))
+    mid, t_pack, p_pack = _measure(lambda: filetree.pack_tree(entries, tree, store, cfg=cfg))
     state, t_apply, p_apply = _measure(
         lambda: filetree.prepare_fresh(
             store, mid, handover_root / ".ctxh-s", LINUX, dest=handover_root / "tree", max_files=cfg.max_files

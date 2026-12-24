@@ -15,6 +15,7 @@ import dataclasses
 
 import pytest
 
+from ctx_handover.engine import ledger as ledger_mod
 from ctx_handover.engine import local_source
 from ctx_handover.engine.errors import HandoverError, RateLimited
 from ctx_handover.engine.ids import ulid
@@ -109,3 +110,17 @@ def test_the_running_bound_follows_the_devices_job_cap(mk):
         e.ledger.create_job(other, Role.SOURCE, Mode.PULL, "PL", {"role": "source"})
         assert e.ledger.op_insert(other, "plan", "d" * 64, ulid())
     assert e.source.start_plan(e.job, _facts(0), e.ref).state is OpState.DONE
+
+
+def test_plans_of_a_dead_process_do_not_count(mk, monkeypatch):
+    """★ After a restart of the gateway the plans its predecessor left running take no slot: the device plans again at
+    once, not after the stale window. Mutant: ``running_ops_of_peer`` counts every fresh row."""
+    e = mk(remote_driven=True)
+    for _ in range(MAX_RUNNING):
+        other = ulid()
+        e.ledger.create_job(other, Role.SOURCE, Mode.PULL, "PL", {"role": "source"})
+        assert e.ledger.op_insert(other, "plan", "d" * 64, ulid())
+    monkeypatch.setattr(ledger_mod, "owner_dead", lambda owner: owner is not None)
+    assert e.ledger.running_ops_of_peer("PL", Role.SOURCE, "plan", 60) == 0
+    monkeypatch.undo()
+    assert e.ledger.running_ops_of_peer("PL", Role.SOURCE, "plan", 60) == MAX_RUNNING

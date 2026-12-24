@@ -270,6 +270,10 @@ def discard(db, prepared):
         pass
 
 
+def goal_turns(config):
+    return 20
+
+
 def write_side_state(db, capsule, new_tip, *, goal_max_turns=20):
     db.set_meta(f"goal:{new_tip}", json.dumps({"status": "paused"}))
 
@@ -706,6 +710,7 @@ def target_ports(txn_cls=WorkspaceTxn):
             unhide=unhide,
             hide=hide,
             discard=discard,
+            goal_turns=goal_turns,
             write_side_state=write_side_state,
             clear_side_state=clear_side_state,
             side_state_values=real_session_import.side_state_values,

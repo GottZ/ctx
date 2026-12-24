@@ -107,7 +107,7 @@ class Scenario:
         self.notes_src = user_home / "notes"
         _write_tree(self.notes_src, {"n1.md": "first\n", "n2.md": "second\n", "sub/n4.md": "fourth\n"})
         entries, _ = filetree.scan(self.notes_src, IgnoreMatcher.for_tree(self.notes_src, ()), cfg)
-        mid = filetree.pack_tree(entries, self.notes_src, store)
+        mid = filetree.pack_tree(entries, self.notes_src, store, cfg=cfg)
         notes = handover_root / "notes"
         fp = filetree.commit(
             filetree.prepare_fresh(store, mid, handover_root / ".ctxh-n", cfg.platform_rules(), dest=notes)
@@ -115,10 +115,14 @@ class Scenario:
         _write_tree(self.notes_src, {"n1.md": "first, changed\n", "n3.md": "third\n"})
         (self.notes_src / "n2.md").unlink()
         entries, _ = filetree.scan(self.notes_src, IgnoreMatcher.for_tree(self.notes_src, ()), cfg)
-        t1 = {"item_id": "t1", "kind": "file_tree", "manifest": filetree.pack_tree(entries, self.notes_src, store)}
+        t1 = {
+            "item_id": "t1",
+            "kind": "file_tree",
+            "manifest": filetree.pack_tree(entries, self.notes_src, store, cfg=cfg),
+        }
         todo = user_home / "todo.txt"
         todo.write_text("todo\n")
-        e1 = {"item_id": "e1", **filetree.pack_file(todo, store)}
+        e1 = {"item_id": "e1", **filetree.pack_file(todo, store, cfg=cfg)}
         self.hfiles = [hermes_home / "cache" / "spillover" / "sx" / f"call_{n}.txt" for n in (1, 2)]
         hermes = []
         for n, target in enumerate(self.hfiles, 1):

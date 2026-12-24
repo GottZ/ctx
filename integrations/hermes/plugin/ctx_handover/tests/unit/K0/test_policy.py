@@ -72,6 +72,9 @@ def lay(tmp_path) -> Layout:
 DESIGN_NAMES = [
     ".env",
     ".env.production",
+    ".env-prod",
+    ".env_backup",
+    ".env~",
     ".envrc",
     ".netrc",
     "_netrc",
@@ -96,6 +99,7 @@ DESIGN_NAMES = [
     ".credentials.json",
     "credentials.toml",
     "auth.json",
+    "oauth_creds.json",
     "client_secret_123.json",
     "service-account-prod.json",
     "prod.tfstate",
@@ -123,6 +127,7 @@ DESIGN_NAMES = [
     ".psql_history",
     ".mysql_history",
     ".node_repl_history",
+    ".sqlite_history",
 ]
 
 
@@ -367,7 +372,7 @@ def test_hermes_credential_paths_cover_the_core_list():
     require_upstream()
     from hermes_cli.profiles import PROFILE_CREDENTIAL_PATHS
 
-    assert set(PROFILE_CREDENTIAL_PATHS) <= set(policy.HERMES_CREDENTIAL_PATHS)
+    assert sorted(set(PROFILE_CREDENTIAL_PATHS) - set(policy.HERMES_CREDENTIAL_PATHS)) == []
 
 
 def test_session_file_areas_are_the_only_exception(lay):

@@ -42,7 +42,7 @@ def _make_tree(root: Path) -> None:
 
 def _pack(root: Path, cfg, store) -> tuple[list, list, str]:
     entries, left = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
-    return entries, left, filetree.pack_tree(entries, root, store)
+    return entries, left, filetree.pack_tree(entries, root, store, cfg=cfg)
 
 
 def _manifest(store, entries: list[dict]) -> str:
@@ -248,7 +248,7 @@ def test_filetree_corrupt_block_never_lands(user_home, cfg, store, handover_root
     root.mkdir()
     (root / "a.txt").write_bytes(os.urandom(600_000))
     entries, _ = filetree.scan(root, IgnoreMatcher.for_tree(root, ()), cfg)
-    mid = filetree.pack_tree(entries, root, store)
+    mid = filetree.pack_tree(entries, root, store, cfg=cfg)
     doc = gitops.read_json_object(store, mid)
     obj = doc["entries"][0]["object"]
     store.corrupt(store.manifests([obj])[0].blocks[1])
