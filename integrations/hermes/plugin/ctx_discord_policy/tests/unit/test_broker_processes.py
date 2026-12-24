@@ -27,7 +27,8 @@ from fakes.broker_world import KEY, World, _children, below, gone, processes  # 
 TESTS = Path(__file__).resolve().parents[1]
 FAKE = str(TESTS / "fakes" / "second_hermes.py")
 QUICK = {"member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
-         "member_end_seconds": 1, "member_restart_pause_seconds": 1}
+         "member_end_seconds": 1, "member_restart_pause_seconds": 1,
+         "member_new_folders": 9}                       # as the operator may allow it; what is without that: 0 below
 
 
 @pytest.fixture
@@ -306,6 +307,75 @@ def test_a_gateway_that_restarts_during_the_trial_loses_nothing(make):
     kept = [*world.member.folder.glob("run*/hermes/conversations"), *world.member.folder.glob(
         "set-aside/*/run/hermes/conversations")]
     assert [p.read_text() for p in kept] == ["theirs"], world.log()
+
+
+@pytest.mark.parametrize("start", ["stuck", "exit"])
+def test_without_the_operator_no_conversation_begins_again(make, start):
+    """It starts in its folder again and again, the state says what the operator can do, and what he does helps: here he
+    mends what is wrong."""
+    world = make({"member_new_folders": 0, "member_lives_before_new_folder": 2})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    (world.home / "start").write_text(start)
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    status = world.until("paused", 40, starts=4)
+    assert "in a row answered nobody" in status["why"] and "into that, with the gateway stopped" in status["why"]
+    assert status["set_aside"] == [] and "not available" in world.ask("two")["text"]
+    (world.home / "start").unlink()
+    world.until("up", 20, starts=5)
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and "trying a new folder" not in world.log()
+
+
+def test_without_the_operator_a_folder_that_grew_too_large_is_held(make):
+    """With all in it. He moves it away, as the state says, and members' conversations begin again in a new one."""
+    world = make({"member_new_folders": 0, "member_folder_mb": 256, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("FILL 270")["done"]
+    status = world.until("held", 20)
+    assert "grown too large" in status["why"] and "member_new_folders is 0" in status["why"] and world.aside() == []
+    place = world.member.folder / "set-aside" / "mine"
+    place.mkdir(parents=True)
+    os.rename(world.home.parent, place / "run")
+    world.until("up", 20, starts=2)
+    assert world.ask("one")["text"] == "heard 1"
+    assert (place / "run" / "hermes" / "filled").exists() and world.aside() == [place / "run"]
+
+
+@pytest.mark.parametrize("when", ["between two", "during the start"])
+def test_who_takes_its_port_costs_no_conversation(make, thief, when):
+    """Whoever opens it as Hermes does, which another second Hermes cannot: the next start has another port, nothing is
+    sent to the one that has the old one, and one start in vain would be enough for a new folder here."""
+    world = make({"member_lives_before_new_folder": 1})
+    world.broker.start()
+    first = world.until("up", 20)["pid"]
+    assert world.ask("one")["text"] == "heard 1"
+    port = _port_of(first)
+    if when == "between two":
+        heard = thief(port)
+        os.kill(first, signal.SIGKILL)
+    else:
+        (world.home / "start").write_text("slow 3")
+        os.kill(first, signal.SIGKILL)
+        world.until("starting", 20, starts=2)
+        heard = thief(port)
+        end = time.monotonic() + 20
+        while "its port" not in world.status()["why"] and time.monotonic() < end:
+            time.sleep(0.02)
+        assert "something else answers on its port" in world.status()["why"], world.log()
+        (world.home / "start").unlink()
+    assert _port_of(world.until("up", 20, starts=2 if when == "between two" else 3)["pid"]) != port
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and heard() == "in\n"
+
+
+def test_it_has_the_same_port_after_every_start(world):
+    ports = set()
+    for starts in (1, 2, 3):
+        pid = world.until("up", 20, starts=starts)["pid"]
+        ports.add(_port_of(pid))
+        os.kill(pid, signal.SIGKILL)
+    assert len(ports) == 1
 
 
 @pytest.mark.parametrize("which", ["second", "keeper"])
@@ -857,7 +927,7 @@ def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
-    world = make()
+    world = make({"member_open_files": 1000})           # no more than that in there can be of use: it makes 1100
     world.broker.start()
     world.until("up", 20)
     (first,) = runtime.iterdir()
@@ -1184,10 +1254,12 @@ time.sleep(3600)
 
 async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, thief):
     """Its own is dead, or has closed it: the key and the message are for nobody else. It counts as gone at once."""
-    from dsp.broker.second_hermes import Life, Member, NoAnswer, _free_port
+    from dsp.broker.second_hermes import Life, Member, NoAnswer, Port
     from dsp.broker.settings import Settings
 
-    port, member = _free_port(), Member(name="m", folder=tmp_path, key=KEY)
+    free = Port()
+    port, member = free.take(), Member(name="m", folder=tmp_path, key=KEY)
+    free.let_go()
     heard = thief(port)
     while not heard():
         time.sleep(0.01)

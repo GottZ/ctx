@@ -80,6 +80,16 @@ def _not(*cases: tuple) -> list:
     return [*steps, _ALLOW]
 
 
+def _plain_sockets() -> list:
+    """For IP nothing but TCP, UDP and ping. Landlock's rule about ports is for TCP and for nothing that is like it: over
+    MPTCP or SMC a process opens the port of its choice all the same, and whoever connects with TCP reaches it."""
+    ip4, ip6, smc, plain = 2, 10, 43, (0, 1, 6, 17, 58)             # SMC is a family of its own, too
+    steps = [_load(16), (0x15, 4, 0, ip4), (0x15, 3, 0, ip6), (0x15, 0, 1, smc), _end(errno.EAFNOSUPPORT), _ALLOW,
+             _load(16 + 8 * 2)]
+    steps += [(0x15, len(plain) - place, 0, number) for place, number in enumerate(plain)]
+    return [*steps, _end(errno.EPROTONOSUPPORT), _ALLOW]
+
+
 _ALL, _OWN_NAMESPACE, _THREAD, _SHARED_FILES = 0xFFFFFFFF, 0x7E020000, 0x10000, 0x400      # arguments, clone's flags
 _REFUSED = [_end(errno.EPERM)]
 # As if it had been done. A copy of a file with its mode, or a program that makes sure that a file is closed to others,
@@ -121,6 +131,10 @@ _CALLS = {
     "clone3":             (435, 435, [_end(errno.ENOSYS)]),         # its flags are out of sight; clone is asked then
     "close_range":        (436, 436, _not([(2, 2, None)])),         # 2: with a list of its own from here on
     "io_uring_setup":     (425, 425, _REFUSED), "io_setup": (206, 0, _REFUSED),
+    # From which port a connection goes out is for the system to pick (51: IP_LOCAL_PORT_RANGE): a program that opens the
+    # port of its own then finds it taken.
+    "socket":             (41, 198, _plain_sockets()),
+    "setsockopt":         (54, 208, _not([(1, _ALL, 0), (2, _ALL, 51)])),
     # A user has a fixed number of these, all processes together: 1 000 open here, and the gateway gets none any more.
     "inotify_init": (253, None, [_end(errno.EMFILE)]), "inotify_init1": (294, 26, [_end(errno.EMFILE)]),
 }
@@ -186,8 +200,8 @@ def missing(abi: int, filtered: bool, unprivileged: bool) -> list[str]:
 
 
 UNFILTERED = ("limit other processes of the gateway's user until they end, close files to that user, fill memory "
-              "with what outlives it, and have more files open than are counted (no filter on system calls for this "
-              "processor or system)")
+              "with what outlives it, have more files open than are counted, and open any free port of this machine that "
+              "it knows of (no filter on system calls for this processor or system)")
 PRIVILEGED = "do what only root may: the gateway has rights of root, and they could not be given up"
 
 

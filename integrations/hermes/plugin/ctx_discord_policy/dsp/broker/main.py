@@ -59,7 +59,7 @@ class Broker:
         self.over = asyncio.Event()
         self.open_to_us()
         self._written: dict[str, Any] = {}
-        self.reserve = Reserve(log.parent)
+        self.reserve = Reserve(log.parent, settings.disk_free())
         self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent,
                                              self.reserve) for m in members}
         self.turns = Turns(self.helpers)
