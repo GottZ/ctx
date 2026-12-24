@@ -3,7 +3,6 @@ package config
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +48,7 @@ type Store struct {
 	// keyed by its scope's slot AND the stamps it starts from (flightKey): a
 	// read that starts after a Replace or an InvalidateTenant starts a build of
 	// its own instead of joining one that read the rows before them. A build
-	// ends with its last caller, not with the one that started it.
+	// ends sharedbuild.Linger after its last caller has left.
 	flight sharedbuild.Group[*Config]
 
 	// slotSeq numbers the tenant slots, so a flight key names one slot: a
@@ -255,57 +254,21 @@ func (s *Store) CurrentForTenant(tenantScope string) (cfg *Config, current bool)
 // cached generation answers at once. A generation that has to be built is
 // built once for every caller that asks for it meanwhile (single-flight; a
 // caller that starts after a Replace or an invalidation of the scope starts a
-// build of its own), on a context of its own: detached from ctx and ended
-// after resolvedBuildTimeout. When ctx ends first the call answers with the
-// base and false, as for a failed build, and the build goes on: its generation
-// is cached for the next call unless a Replace or an invalidation of the
-// scope overtook it, and no other waiter loses it to this caller's
-// deadline. (A build that SnapshotForRequest or SnapshotForTenant started
-// ends with its last caller; a caller here that joins it shares its outcome,
-// and keeps it running for the time it waits.) The caller that waited without
+// build of its own). When ctx ends first, or after resolvedBuildTimeout, the
+// call answers with the base and false, as for a failed build, and the build
+// goes on (sharedbuild.Linger): its generation is cached for the next call
+// unless a Replace or an invalidation of the scope overtook it, and no other
+// waiter loses it to this caller's deadline. The caller that waited without
 // its own deadline held a request path that has a budget
 // (embed_backfill.sync_budget) for the whole build.
 func (s *Store) SnapshotForTenantResolved(ctx context.Context, tenantScope string) (cfg *Config, resolved bool) {
-	base := s.p.Load()
-	if cfg, resolved, ok := s.cached(base, tenantScope); ok {
-		return cfg, resolved
-	}
-	type answer struct {
-		cfg      *Config
-		resolved bool
-		panicked any
-	}
-	done := make(chan answer, 1)
-	go func() {
-		defer func() {
-			if p := recover(); p != nil {
-				// Logged here as well: a caller whose ctx has ended no
-				// longer waits to raise it.
-				slog.Error("config: tenant generation build panicked", "tenant", tenantScope, "panic", p)
-				done <- answer{panicked: p}
-			}
-		}()
-		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolvedBuildTimeout)
-		defer cancel()
-		cfg, resolved := s.snapshotForScope(buildCtx, tenantScope)
-		done <- answer{cfg: cfg, resolved: resolved}
-	}()
-	select {
-	case a := <-done:
-		if a.panicked != nil {
-			// The overlay panicked: raised in the caller, as single-flight
-			// raises it in the caller that runs the build.
-			panic(a.panicked)
-		}
-		return a.cfg, a.resolved
-	case <-ctx.Done():
-		return base, false
-	}
+	ctx, cancel := context.WithTimeout(ctx, resolvedBuildTimeout)
+	defer cancel()
+	return s.snapshotForScope(ctx, tenantScope)
 }
 
 // resolvedBuildTimeout bounds how long SnapshotForTenantResolved waits for a
-// tenant generation build, counted from the call, whether its own caller has
-// left by then or not. A build that others still wait for goes on past it.
+// tenant generation build, counted from the call.
 const resolvedBuildTimeout = 5 * time.Second
 
 // cached answers for tenantScope without a build: the base and false for a
@@ -367,8 +330,8 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 	// The build does not end with the caller that started it: every caller
 	// that asks meanwhile gets its result, and a failed build answers all of
 	// them with the base. A caller whose ctx ends first answers with the base
-	// alone.
-	cfg, err := s.flight.Do(ctx, flightKey(sl, g, k), func(ctx context.Context) (*Config, error) {
+	// alone. The scope is in the key for the log line of a build that panics.
+	cfg, err := s.flight.Do(ctx, tenantScope+" "+flightKey(sl, g, k), func(ctx context.Context) (*Config, error) {
 		// A build that leaves no generation in its slot (it failed, was
 		// declined, panicked, or was overtaken) does not keep the slot: with
 		// no generation in it, the slot goes out of the map (tenantSlot), and
