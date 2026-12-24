@@ -2370,8 +2370,10 @@ def _with_browser_folder(world, monkeypatch, value) -> Path:
     "cache/documents/browser", "cache/documents", "./cache/../cache/images", "attachments/b", "images", "composer-pastes",
     "cache/a-folder-hermes-adds", "{home}/document_cache/b", "~/hermes/profiles/members/cache/audio",
     "{home}/downloads/connectors/b", "../../cache/documents/b", "../other/cache/videos", "{root}/kanban/attachments/b",
-    "{root}/kanban/boards/b1/attachments", "ctx_discord_policy/workspace/browser", "Cache/Documents/b", "~/pictures",
-    "  cache/documents "])
+    "{root}/kanban/boards/b1/attachments", "ctx_discord_policy/workspace/browser", "~/pictures", "  cache/documents ",
+    # around one: the profile's home, the root, a folder with both, the profiles' folder and a new one in it, which Hermes
+    # takes for a profile's home
+    "{home}", ".", "{root}", "{root}/..", "{root}/profiles", "{root}/profiles/browser"])
 def test_the_browsers_folder_is_refused_where_its_files_could_reach_members(world, monkeypatch, folder):
     """``browser.user_data_dir`` holds the logins of the browser on the profile's Bot Desktop, and Hermes attaches a file
     from its media caches to a member's answer that names it, whatever ``gateway.strict`` says. Red on 4.2.12: each passed.
@@ -2385,7 +2387,7 @@ def test_the_browsers_folder_is_refused_where_its_files_could_reach_members(worl
 
 @pytest.mark.parametrize("folder", [
     "", None, "browser", "bot-desktop/browser-profile", "~/browser", "~/cache/documents", "/srv/browser", "{home}/cache-of-mine",
-    "{root}/profiles/cache", "{root}/browser", "../other/browser", [], False])
+    "{root}/browser", "../other/browser", "ctx_discord_policy-browser", [], False])
 def test_the_browsers_folder_elsewhere_passes(world, monkeypatch, folder):
     _with_browser_folder(world, monkeypatch, folder)
     assert check(world).ok, check(world).problems
@@ -2412,6 +2414,53 @@ def test_a_folder_hermes_hands_out_that_is_a_link_is_followed(world, monkeypatch
     folder = folder.format(disk=disk)
     assert restricted.browser_folder_problem(home, folder) is not None
     assert restricted.browser_folder_problem(home, str(tmp_path / "elsewhere")) is None
+
+
+@pytest.mark.parametrize("link", [
+    "{root}/image_cache", "{home}/cache", "{home}/cache/images", "{home}/images", "{home}/downloads/connectors",
+    "{root}/profiles/third/cache/documents", "{root}/kanban/attachments", "{root}/kanban/boards",
+    "{root}/kanban/boards/b1/attachments", "{home}/ctx_discord_policy"])
+@pytest.mark.parametrize("inside", ["", "/Default", "/Default/deep/er"])
+def test_a_folder_hermes_hands_out_that_leads_into_the_browsers_folder_is_refused(world, tmp_path, link, inside):
+    """The review bot on PR #871: with ``image_cache`` a link to ``<browser's folder>/Default``, Hermes attaches
+    ``Default/Cookies`` though the browser's folder is in none of its own."""
+    home, browser = world.home("members"), tmp_path / "private" / "browser"
+    (tmp_path / "private" / ("browser" + inside)).mkdir(parents=True)
+    where = Path(link.format(home=home, root=world.root))
+    shutil.rmtree(where, ignore_errors=True)
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.symlink_to(f"{browser}{inside}")
+    problem = restricted.browser_folder_problem(home, str(browser))
+    assert problem is not None and "remove the key" in problem
+    assert restricted.browser_folder_problem(home, str(tmp_path / "private" / "browser-2")) is None
+
+
+def test_a_boards_folder_not_there_yet_behind_a_link_is_refused(world, tmp_path):
+    """The browser makes its folder: ``kanban/boards`` kept on another disk, a board without attachments so far."""
+    disk = tmp_path / "disk"
+    (disk / "b1").mkdir(parents=True)
+    (world.root / "kanban").mkdir()
+    (world.root / "kanban" / "boards").symlink_to(disk)
+    assert restricted.browser_folder_problem(world.home("members"), str(disk / "b1" / "attachments" / "browser")) is not None
+
+
+@pytest.mark.parametrize("target, refused", [("{home}/cache/documents", True), ("{root}/image_cache/b", True),
+                                             ("{tmp}/elsewhere", False), ("{home}/bot-desktop", False)])
+def test_a_link_in_the_browsers_folder_into_one_hermes_hands_out_is_refused(world, tmp_path, target, refused):
+    """The other way round: the browser's ``Default`` is the link. Chromium's own ``SingletonLock``, a link to no file, is
+    none."""
+    home, browser = world.home("members"), tmp_path / "private" / "browser"
+    browser.mkdir(parents=True)
+    (browser / "SingletonLock").symlink_to("a-host-4711")
+    (browser / "Default").symlink_to(target.format(home=home, root=world.root, tmp=tmp_path))
+    assert (restricted.browser_folder_problem(home, str(browser)) is not None) == refused
+
+
+@pytest.mark.parametrize("platform, refused", [("linux", False), ("darwin", True), ("win32", True)])
+def test_a_folder_written_in_another_case_is_the_same_where_the_system_finds_it_by_any(world, monkeypatch, platform, refused):
+    """The review bot on PR #871: on Linux ``Cache/Documents`` is another folder than ``cache/documents``."""
+    monkeypatch.setattr(sys, "platform", platform)
+    assert (restricted.browser_folder_problem(world.home("members"), "Cache/Documents/b") is not None) == refused
 
 
 def test_the_browsers_folder_of_a_root_that_is_a_profile_of_none_is_looked_at_in_that_home(world):

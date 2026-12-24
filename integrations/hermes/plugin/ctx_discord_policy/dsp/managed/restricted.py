@@ -80,6 +80,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
 from functools import partial
@@ -304,21 +305,36 @@ def _installed_from(row: Any, name: str, repo: str) -> bool:
 # the gateway's own environment, which the check does not see.
 HANDED_OUT = tuple(
     "cache cache/audio cache/delegation cache/documents cache/generated cache/images cache/pruned cache/screenshots "
-    "cache/spillover cache/videos cache/web downloads downloads/connectors kanban kanban/attachments attachments "
-    "audio_cache browser_screenshots composer-pastes ctx_discord_policy delegation_cache document_cache image_cache images "
-    "video_cache web_cache".split())
+    "cache/spillover cache/videos cache/web downloads downloads/connectors kanban kanban/attachments kanban/boards "
+    "attachments audio_cache browser_screenshots composer-pastes ctx_discord_policy delegation_cache document_cache "
+    "image_cache images video_cache web_cache".split())
 
 
 def _plain_path(where: os.PathLike | str) -> Path:
-    """``where`` with its links followed, in one case (macOS and Windows find a folder by any)."""
-    return Path(os.path.realpath(where).casefold())
+    """``where`` with its links followed, and in one case where the system finds a folder by any (macOS, Windows; a Linux
+    mount that does, of a USB stick or a share, is taken as written)."""
+    real = os.path.realpath(where)
+    return Path(real.casefold() if sys.platform in ("darwin", "win32") else real)
+
+
+def _browser_files(folder: Path) -> list[Path]:
+    """Where the files of the browser whose folder is ``folder`` are: there, and where a link in it leads (its ``Default``
+    kept elsewhere, say; a link further down is not looked for)."""
+    try:
+        with os.scandir(folder) as entries:
+            links = [entry.path for entry in entries if entry.is_symlink()]
+    except OSError:                                      # not there yet, or no folder
+        links = []
+    return [folder, *map(_plain_path, links)]
 
 
 def browser_folder_problem(home: os.PathLike | str, value: Any) -> Optional[str]:
     """Why the folder ``value`` names as ``browser.user_data_dir`` of the profile whose home is ``home`` is refused, or
-    None: it is in one of :data:`HANDED_OUT`, of this home, of the Hermes root or of any other profile, the links of both
-    sides followed. Hermes keeps the logins of its browser tools' browser there, and of the one on the profile's Bot
-    Desktop, which a person opens and signs in with where the profile has no browser tool
+    None: it is in one of :data:`HANDED_OUT` or one of these is in it, of this home, of the Hermes root or of any other
+    profile, the links of both sides followed (Hermes judges a file by where it is:
+    ``gateway/platforms/base.py:validate_media_delivery_path``). A folder around one that is no link is one around a Hermes
+    home, which is no place for a browser either. Hermes keeps the logins of its browser tools' browser there, and of the
+    one on the profile's Bot Desktop, which a person opens and signs in with where the profile has no browser tool
     (``browser/desktop_profile.py:profile_dir``). Read as Hermes reads it (``browser/session_cloud.py:user_data_dir``):
     ``~`` expanded, a relative path from the home."""
     own = Path(os.path.abspath(home))
@@ -327,6 +343,7 @@ def browser_folder_problem(home: os.PathLike | str, value: Any) -> Optional[str]
         folder = _plain_path(own / os.path.expanduser(str(value).strip()))
     except (OSError, ValueError):
         return "is no path of a folder"
+    files = _browser_files(folder)
     try:
         profiles = os.listdir(root / "profiles")
     except OSError:                                      # as Hermes: none (gateway/platforms/base.py:_profile_dirs)
@@ -335,11 +352,12 @@ def browser_folder_problem(home: os.PathLike | str, value: Any) -> Optional[str]
         profiles += folder.relative_to(_plain_path(root / "profiles")).parts[:1]
     for base in dict.fromkeys((own, root, *(root / "profiles" / name for name in profiles))):
         for name in (*HANDED_OUT, *(str(p.relative_to(base)) for p in base.glob("kanban/boards/*/attachments"))):
-            if folder.is_relative_to(_plain_path(base / name)):
-                return (f"is in {base / name}: Hermes attaches files it keeps there to a member's answer that names them, or "
-                        "reads them for a member's @file: line, and the browser's folder holds its logins (it is the "
-                        "browser on the profile's Bot Desktop too); name a folder elsewhere, or remove the key (Hermes "
-                        "then uses bot-desktop/browser-profile)")
+            handed_out = _plain_path(base / name)
+            if any(where.is_relative_to(handed_out) or handed_out.is_relative_to(where) for where in files):
+                return (f"files in it can be files in {base / name} (links followed): Hermes attaches what it finds there to a "
+                        "member's answer that names it, or reads it for a member's @file: line, and the browser's folder "
+                        "holds its logins (it is the browser on the profile's Bot Desktop too); name a folder elsewhere, or "
+                        "remove the key (Hermes then uses bot-desktop/browser-profile)")
     return None
 
 

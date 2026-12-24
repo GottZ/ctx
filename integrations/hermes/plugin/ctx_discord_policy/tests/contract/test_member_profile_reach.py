@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -1472,7 +1473,7 @@ def test_every_folder_whose_files_hermes_hands_out_is_one_the_browsers_folder_is
 
 
 @pytest.mark.parametrize("folder, reaches", [("cache/documents/browser", True), ("{root}/cache/documents/browser", True),
-                                             ("{disk}/documents/browser", True), ("browser", False),
+                                             ("{disk}/documents/browser", True), ("{linked}", True), ("browser", False),
                                              ("bot-desktop/browser-profile", False), ("{disk}-of-mine/browser", False)])
 def test_red_the_logins_of_a_member_profiles_browser_in_a_media_cache_are_a_file_hermes_attaches(
         hermes, tmp_path, monkeypatch, folder, reaches):
@@ -1497,7 +1498,11 @@ def test_red_the_logins_of_a_member_profiles_browser_in_a_media_cache_are_a_file
     else:
         disk.mkdir()
     (_home(w) / "cache").symlink_to(disk)
-    folder = folder.format(root=w.root, disk=disk)
+    linked = tmp_path / "private" / "browser"            # and an older cache of the root leads into the browser's folder
+    if folder == "{linked}":
+        shutil.rmtree(w.root / "image_cache", ignore_errors=True)
+        (w.root / "image_cache").symlink_to(linked / "Default")
+    folder = folder.format(root=w.root, disk=disk, linked=linked)
     _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(user_data_dir=folder))
     with _profile_runtime_scope(_home(w)):
         cookies = Path(profile_dir()) / "Default" / "Cookies"

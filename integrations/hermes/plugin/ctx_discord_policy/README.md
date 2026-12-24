@@ -67,8 +67,10 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own (a
   streamer pinned in `tts.streaming.provider` too), a
   terminal backend other than `local` (`terminal.backend`, or its legacy name `terminal.env_type`), phone numbers
-  left unmasked, a `browser.user_data_dir` in a folder Hermes hands files out of (`cache/`, `images/`, `attachments/`
-  and the like of any Hermes home: it holds the logins of the browser on the profile's Bot Desktop), more than one level of
+  left unmasked, a `browser.user_data_dir` in a folder Hermes hands files out of, or around one (`cache/`, `images/`,
+  `attachments/` and the like of any Hermes home, links followed: it holds the logins of the browser on the profile's Bot
+  Desktop; a kanban folder you moved with `HERMES_KANBAN_HOME` or `HERMES_KANBAN_ATTACHMENTS_ROOT` in the gateway's
+  environment is not seen, keep the browser's folder out of it yourself), more than one level of
   subagents (`delegation.max_spawn_depth`) and an infinite number in `delegation`,
   `browser.cloud_provider: camofox` and a toolset in `platform_toolsets` or `toolsets` that Hermes
   reads as use of a feature that left its core (`spotify`, `homeassistant`, `hermes-qqbot`, ...; below), a plugin
@@ -768,9 +770,12 @@ then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 after every update. No setting changed. A member profile that passed under 4.2.12 passes, unless
 
 - its `browser.user_data_dir` names a folder in `cache/`, `downloads/`, `kanban/`, `images/`, `attachments/`,
-  `composer-pastes/`, `ctx_discord_policy/` or an older `*_cache/` of a Hermes home. Hermes hands files out of these or of
-  folders in them, and only the loaded plugin keeps such a file out of members' answers. Close the browser, move the folder
-  elsewhere and name its new place, or remove the key and sign in again (Hermes then uses `bot-desktop/browser-profile`);
+  `composer-pastes/`, `ctx_discord_policy/` or an older `*_cache/` of a Hermes home, or one that holds such a folder, a link
+  into it included. Hermes hands files out of these or of folders in them, and only the loaded plugin keeps such a file out
+  of members' answers. Close the browser, move the folder elsewhere and name its new place, or remove the key and sign in
+  again (Hermes then uses `bot-desktop/browser-profile`). A kanban folder you moved with `HERMES_KANBAN_HOME` or
+  `HERMES_KANBAN_ATTACHMENTS_ROOT` in the gateway's environment is not seen by the check: where you set one of them, see for
+  yourself that the browser's folder is not in it;
 - it sets `delegation.max_spawn_depth` to more than 1, or a number in `delegation` to `.inf`. Remove the key: a member's turn
   has no use for it.
 

@@ -16,9 +16,11 @@ what it finds and run it again until the profile passes, restart the gateway, th
   `@file:` line from the member profile's own folders; only the loaded plugin holds such an answer or line back. A folder there
   (`cache/documents/browser`, say) passed the check. It is a finding now in `cache/`, `downloads/`, `kanban/`, `images/`,
   `attachments/`, `composer-pastes/`, `ctx_discord_policy/` and the older `image_cache/`, `document_cache/` and the like of the
-  profile's home, of the Hermes root and of every other profile, also where one of them is a link to another disk. `cache/`,
-  `downloads/` and `kanban/` count whole, though Hermes hands out only some of what is in them. Name a folder elsewhere, or
-  remove the key: Hermes' own choice, `bot-desktop/browser-profile`, is not handed out.
+  profile's home, of the Hermes root and of every other profile, also where one of them is a link to another disk or into the
+  browser's folder. `cache/`, `downloads/` and `kanban/` count whole, though Hermes hands out only some of what is in them.
+  Name a folder elsewhere, or remove the key: Hermes' own choice, `bot-desktop/browser-profile`, is not handed out. Not seen
+  is a kanban folder moved with `HERMES_KANBAN_HOME` or `HERMES_KANBAN_ATTACHMENTS_ROOT` in the gateway's environment: where
+  you set one of them, see for yourself that the browser's folder is not in it.
 - **`delegation.max_spawn_depth` over 1 is refused.** A member's turn has no `delegate_task`, but `/review` starts a subagent
   without it, where your `user_allowed_commands` lets members run that command. Over 1, Hermes gives that subagent the tool,
   whatever toolsets the profile turns off, and it starts more at your cost. At 1, Hermes' default, it starts none.
