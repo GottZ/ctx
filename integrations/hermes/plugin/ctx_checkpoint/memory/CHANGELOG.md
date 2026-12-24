@@ -21,9 +21,9 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   read the listed parts when none does. Over MCP the same holds unless the registered tool declares the argument and
   took it.
 - **No refusal more on an older ctx over MCP.** The argument is sent, and named to the agent, only where the schema
-  Hermes registered the tool with has it. Elsewhere search and text are those of 0.21.4. Where the schema cannot be read
-  (an open one) the plugin's tool reads ctx's refusal, once per connection. After an update of ctx, Hermes keeps the
-  older schema until it is restarted or reloads its MCP servers; the search goes over every conversation until then.
+  Hermes registered the tool with has it. Elsewhere search and text are those of 0.21.4. After an update of ctx, Hermes
+  keeps the older schema until it is restarted or reloads its MCP servers; the search goes over every conversation until
+  then. A ctx set back to an older version under a running Hermes refuses the argument once per connection.
 - The root id `unknown` is never sent: every conversation without an id is saved under it. Neither is it named to the
   agent, nor an id with characters that do not print.
 - **A failed question about the head is no "no head"** (`mcp_client.py`, `_search_text`). After a refusal of the type

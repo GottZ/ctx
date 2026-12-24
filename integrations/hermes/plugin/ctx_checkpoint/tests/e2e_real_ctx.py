@@ -285,7 +285,9 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
 
 def _passages(registry, McpClient, ChainWriter, first) -> dict:
     """The passage search inside a conversation, with the schema Hermes registered the tool with. ROOT and OTHER_ROOT
-    list the same parts; THIRD_ROOT holds a text of its own that shares words with theirs."""
+    list the same parts; THIRD_ROOT holds a text of its own that shares a word with theirs, in a category of its own
+    (the Go side counts the chains of the default one). ``CTX_E2E_SERVER=before-root-session``: a ctx with ``title``
+    and without ``root_session`` (v5.103.85 to v5.103.88)."""
     from ctx_plugin.client import UNKNOWN_ROOT, of_session
 
     older = any(flag in THIS_SERVER for flag in ("before-342", "before-343", "before-root-session"))
@@ -300,7 +302,7 @@ def _passages(registry, McpClient, ChainWriter, first) -> dict:
         return registry.dispatch(name, args)
 
     client = McpClient(dispatch, "ctx", declared=lambda tool: frozenset(parameters["properties"]))
-    third = ChainWriter(client=client, chunk_chars=1_000).write(
+    third = ChainWriter(client=client, category="e2e-343-passages", chunk_chars=1_000).write(
         [
             {"role": "user", "content": "Frage: wie ist der Stand am Leuchtturm? " * 5},
             {"role": "assistant", "content": "ok"},
@@ -317,17 +319,17 @@ def _passages(registry, McpClient, ChainWriter, first) -> dict:
     sent.clear()
     out = {}
     for label, root, words, parts in (
-        ("own", ROOT, "Frage Stand", first.part_ids),
-        ("another's", THIRD_ROOT, "Frage Stand", third.part_ids),
+        ("own", ROOT, "Stand", first.part_ids),
+        ("another's", THIRD_ROOT, "Stand", third.part_ids),
         ("its word in another", ROOT, "Leuchtturm", []),
     ):
-        data = client.search(words, category="compaction-checkpoints", limit=50, root_session=root)
+        data = client.search(words, limit=50, root_session=root)
         found = {row["id"] for row in data["results"]}
         out[label] = [len(found), of_session(data, root)]
         if of_session(data, root) == older:
             _fail(f"passage {label}: the answer says of itself that it kept to the conversation: {not older}")
         if older:
-            if words == "Frage Stand" and not (found & of[ROOT] and found & of[THIRD_ROOT]):
+            if words == "Stand" and not (found & of[ROOT] and found & of[THIRD_ROOT]):
                 _fail(f"passage {label}: a server without the field answered {found}, want both conversations")
         elif not set(parts) <= found <= of[root] or bool(found) != bool(parts):
             _fail(f"passage {label}: found {found}, want {parts} and nothing outside {of[root]}")

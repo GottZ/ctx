@@ -214,10 +214,10 @@ that names no type, `--all-types` included.
 - A search inside one conversation (`root_session`, 0.21.5, GottZ/ctx#343) sends ctx's field of that name (5.103.89
   on) with `types: ["checkpoint"]`, over both transports. The answer says `filters.root_session` only where ctx kept to
   the conversation: over REST that is its echo, which an older ctx does not send (it ignores the field and searches
-  every conversation); over MCP the client sets it when the tool took the argument and its registered schema declares
+  every conversation); over MCP the client sets it when the registered schema declares the argument and the tool took
   it. Everything that shows the rows reads that (`client.of_session`) and notes it otherwise. Over MCP the argument is
-  not sent where the registered schema lacks it, so an older ctx gets no call it would refuse; where the schema cannot
-  be read, the refusal is read once per client and the search repeated without it. The root `unknown` is not sent.
+  sent only where the registered schema declares it, so an older ctx gets no call it would refuse; one set back under a
+  running Hermes refuses it once per client, and the search is repeated without it. The root `unknown` is not sent.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument

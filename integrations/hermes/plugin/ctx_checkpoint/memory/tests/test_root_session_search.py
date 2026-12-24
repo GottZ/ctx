@@ -151,25 +151,17 @@ def test_an_older_ctx_costs_no_refusal_more_than_before(release):
         assert now.searches == before.searches and now.refused == before.refused, n
 
 
-@pytest.mark.parametrize("by_hermes", [True, False], ids=["refused by Hermes", "refused by ctx"])
-@pytest.mark.parametrize("release", OLDER)
-def test_where_the_schema_is_not_readable_the_refusal_is_read_once(release, by_hermes):
-    ctx, before = Ctx(release, by_hermes=by_hermes), Ctx(release, by_hermes=by_hermes)
+@pytest.mark.parametrize("release", [NEWEST, *OLDER])
+def test_a_tool_whose_schema_is_not_known_gets_the_search_of_before(release):
+    """An open schema promises nothing: whatever is behind it can drop an argument it does not know, and answers from
+    every conversation without a word. ctx closes its schemas."""
+    ctx, before = Ctx(release), Ctx(release)
     client, old = _mcp(ctx, schema=None), _mcp(before, schema=None)
     for _ in range(3):
-        old.search(WORDS, category=CATEGORY, types=["checkpoint"])
         found, kept = _passage(client)
+        old.search(WORDS, category=CATEGORY, types=["checkpoint"])
         assert not kept and {OWN, FOREIGN} <= set(found)
-    asked = ["root_session" in args for args in ctx.searches]
-    assert asked[0] and not any(asked[1:]), "the refusal is remembered"
-    # Before v5.8.0 the refusal names the types too, and takes the place of the one for them.
-    assert ctx.refused == before.refused + (0 if release == "v5.7.0" else 1)
-
-
-def test_an_answer_is_of_the_conversation_only_where_the_tool_declares_the_argument():
-    """An open schema promises nothing: whatever is behind it can drop an argument it does not know, and answers from
-    every conversation without a word."""
-    assert _passage(_mcp(Ctx(), schema=None)) == ([OWN], False)
+    assert ctx.searches == before.searches and ctx.refused == before.refused
 
 
 def test_a_schema_registered_again_after_a_ctx_update_is_used_at_once():
@@ -184,11 +176,19 @@ def test_a_schema_registered_again_after_a_ctx_update_is_used_at_once():
     assert ctx.refused == 0
 
 
-def test_a_ctx_set_back_under_the_registered_schema_is_read_by_its_refusal():
-    ctx = Ctx("v5.103.85")
-    client = _mcp(ctx, schema=NEWEST)
-    assert [_passage(client)[1] for _ in range(3)] == [False] * 3
-    assert ctx.refused == 1
+@pytest.mark.parametrize("by_hermes", [True, False], ids=["refused by Hermes", "refused by ctx"])
+@pytest.mark.parametrize("release", OLDER)
+def test_a_ctx_set_back_under_the_registered_schema_is_read_by_its_refusal(release, by_hermes):
+    ctx, before = Ctx(release, by_hermes=by_hermes), Ctx(release, by_hermes=by_hermes)
+    client, old = _mcp(ctx, schema=NEWEST), _mcp(before)
+    for _ in range(3):
+        old.search(WORDS, category=CATEGORY, types=["checkpoint"])
+        found, kept = _passage(client)
+        assert not kept and {OWN, FOREIGN} <= set(found)
+    asked = ["root_session" in args for args in ctx.searches]
+    assert asked[0] and not any(asked[1:]), "the refusal is remembered"
+    # Before v5.8.0 the refusal names the types too, and takes the place of the one for them.
+    assert ctx.refused == before.refused + (0 if release == "v5.7.0" else 1)
 
 
 @transports

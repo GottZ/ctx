@@ -443,7 +443,7 @@ class McpClient:
         self._search_types_lock = threading.Lock()
         # The server's search tool did not take ``title`` (before v5.103.85): see :meth:`search`.
         self._no_title_argument = False
-        # The server refused ``root_session`` (before v5.103.89): a conversation is searched among all of them.
+        # The server refused ``root_session`` though the registered tool declares it: see _search_session.
         self._no_session_argument = False
         # The server refused ``fields`` of ``get`` (before v5.71.0): blocks are read whole.
         self._whole_blocks = False
@@ -657,17 +657,18 @@ class McpClient:
     ) -> dict[str, Any]:
         """The search inside the conversation *root* (``root_session``, ctx v5.103.89 on), or, on an older ctx, the
         same search over every saved conversation. The answer carries REST's echo (``filters.root_session``,
-        :func:`client.of_session`) only where ctx kept to the conversation: it took the argument, and the tool as
-        Hermes registered it declares it (a tool with an open schema can drop what it does not know). ctx's refusal is
-        remembered for this client; :data:`client.UNKNOWN_ROOT` is not sent."""
+        :func:`client.of_session`) only where ctx kept to the conversation: the tool as Hermes registered it declares
+        the argument, and ctx took it. It is not sent to any other tool: a refusal is an error answer
+        (:meth:`_search_with`), and a tool with an open schema can drop what it does not know without a word. A ctx set
+        back to an older version under the schema Hermes keeps refuses it, which is remembered for this client.
+        :data:`client.UNKNOWN_ROOT` is not sent."""
         types_refused = False
         deadline = None if timeout is None else time.monotonic() + timeout
-        if root != UNKNOWN_ROOT and not self._no_session_argument:
+        if root != UNKNOWN_ROOT and self._declares("root_session") and not self._no_session_argument:
             data, types_refused = self._search_with("root_session", root, args, wanted, timeout)
             if data is not None:
-                return {**data, "filters": {"root_session": root}} if self._declares("root_session") else data
-            # Not sent where the registered tool does not declare it: then there was no refusal to remember.
-            self._no_session_argument = self._declares("root_session") is not False
+                return {**data, "filters": {"root_session": root}}
+            self._no_session_argument = True
         return self._search_text(args, wanted, self._remaining(deadline), types_refused=types_refused, found=bool)
 
     def _declares(self, argument: str) -> bool | None:
