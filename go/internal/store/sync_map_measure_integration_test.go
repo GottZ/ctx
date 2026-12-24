@@ -24,7 +24,8 @@ import (
 // nothing to send and of one with 500 local writes, the gated count and the
 // first page of the gated and of the flagged list, 200 gated and 200 flagged.
 // Then what a write of a block costs that has a mapping and of one that has
-// none. Measurement only; it runs on a tree before migration 213 as well.
+// none. With the lists of a push the two reads of what it leaves unsent (issue
+// #839), at the end also with every mapping ahead. Measurement only.
 //
 //	CTX_TEST_PG_IMAGE=pgvector-timescaledb:pg18 CTX_M213_MAPPINGS=100000,1000000 go test -tags=integration ./internal/store/ -run TestSyncMapReadsMeasure -count=1 -v -timeout 60m
 func TestSyncMapReadsMeasure(t *testing.T) {
@@ -73,11 +74,23 @@ func TestSyncMapReadsMeasure(t *testing.T) {
 					return len(c), err
 				})
 			}
+			left := func(what string) {
+				read("the refused, "+what, func() (int, error) {
+					r, err := store.ListRefusedPushes(ctx, one, project, 500)
+					return len(r), err
+				})
+				read("the count of what a push left, "+what, func() (int, error) {
+					l, err := store.CountPushLeft(ctx, one, project, nil)
+					return l.Open + l.Refused + l.NoIssue + l.Gated, err
+				})
+			}
 			lists("nothing to send")
+			left("nothing to send")
 			syncMapExec(t, pool, `UPDATE context_blocks SET updated_at = now() + interval '1 hour' WHERE id IN (
 				(SELECT block_id FROM context_project_sync_map WHERE entity_kind = 'issue' ORDER BY block_id LIMIT 500) UNION ALL
 				(SELECT block_id FROM context_project_sync_map WHERE entity_kind = 'comment' ORDER BY block_id LIMIT 500))`)
 			lists("500 local writes")
+			left("1000 local writes")
 			read("the gated count", func() (int, error) { return store.GatedCount(ctx, one, project, "m213m") })
 			read("a page of the gated", func() (int, error) {
 				m, err := store.ListGatedSyncMaps(ctx, one, project, "m213m", "", 50)
@@ -114,6 +127,10 @@ func TestSyncMapReadsMeasure(t *testing.T) {
 				t.Logf("MEASURE mappings=%s, a write of %s: %s with the trigger, %s without it", size, w.what,
 					(with / (turns * rows)).Round(100*time.Nanosecond), (without / (turns * rows)).Round(100*time.Nanosecond))
 			}
+			// As after a bulk of local writes no push has come to yet.
+			syncMapExec(t, pool, `UPDATE context_project_sync_map SET synced_at = '-infinity'`, `VACUUM ANALYZE context_project_sync_map`)
+			lists("every mapping ahead")
+			left("every mapping ahead")
 		})
 	}
 }

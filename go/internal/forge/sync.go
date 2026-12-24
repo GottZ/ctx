@@ -130,6 +130,9 @@ type SyncStatus struct {
 	PullSkipped int       `json:"pull_skipped"` // I-G: fetched entities not written — older than the forge observation their mapping records, with content other than the recorded base (a WARN names each)
 	PullFailed  int       `json:"pull_failed"`  // I-G: fetched entities the pull could not take in — unreadable, or refused by the database (a WARN names them, last_error the first); tried again by every run until they are
 	PushFailed  int       `json:"push_failed"`  // I-H: entities the forge did not take — gone from the repository, or refused as sent (a WARN names each, last_error the first); the push went on behind them
+	PushLeft    int       `json:"push_left"`    // I-H: entities the push did not come to: the rate of its token was used up, or there were more than one push lists
+	PushRefused int       `json:"push_refused"` // I-H: entities the forge refuses as they are, those of earlier runs among them; asked for again in turn, behind everything else
+	PushWaiting int       `json:"push_waiting"` // I-H: new comments not sent because their issue is not at the forge or stands behind the push gate
 	Conflicts   int       `json:"conflicts"`    // I-G pull + I-H push (truncated data-loss guard)
 	Aborted     bool      `json:"aborted"`
 	BackoffSet  bool      `json:"backoff_set"`
@@ -144,11 +147,14 @@ type SyncStatus struct {
 	// on a pull request. nameless: one of them carried no number or id the
 	// client could read (canPush).
 	firstRefused  string
-	firstUnsent   string // the first of PushFailed
+	firstUnsent   string   // the first of PushFailed
+	unsent        []string // what the push says of PushLeft, PushRefused and PushWaiting
 	refusedIssues map[int64]bool
 	nameless      bool
 	// release gives the mark of the running sync back (store.HoldProjectSync).
 	release func()
+	// token is the seal of the token the run took, nil for none (failRun).
+	token []byte
 }
 
 // TenantStatusFn resolves the owning tenant's status for a scope; found=false ⇒
@@ -508,6 +514,7 @@ func (m *SyncManager) pushLeg(ctx context.Context, project store.ProjectRow, cli
 		st.Pushed += pres.Pushed
 		st.PushSkipped += pres.Skipped
 		st.PushFailed, st.firstUnsent = pres.Failed, pres.firstFailed
+		st.PushLeft, st.PushRefused, st.PushWaiting, st.unsent = pres.Left, pres.Refused, pres.Waiting, pres.said
 		st.Conflicts += pres.Conflicts
 	}
 	return err
@@ -520,9 +527,9 @@ func (m *SyncManager) pushLeg(ctx context.Context, project store.ProjectRow, cli
 // reset. The etag/since fetch cursors were advanced per page inside the legs (I-F
 // with applyIssues==nil advances nothing — no apply happened).
 //
-// Entities the pull could not take in stand in last_error, with sync_status
-// error: everything else is in sync, so there is nothing to back off from. The
-// next pull that takes them in ends without one.
+// Entities the pull could not take in or the push left unsent stand in
+// last_error, with sync_status error: everything else is in sync, so there is
+// nothing to back off from. The next run that leaves none ends without one.
 func (m *SyncManager) succeed(ctx context.Context, project store.ProjectRow, runID string) {
 	state := store.SyncStatePatch{SyncStatus: strptr("idle"), ClearError: true, ClearBackoff: true, SetLastSync: true}
 	cur := decodeCursor(project.SyncCursor)
@@ -1103,7 +1110,8 @@ func (m *SyncManager) canPush(project store.ProjectRow) bool {
 }
 
 // refusedText is the run's last_error for the entities the pull could not take
-// in and those the forge did not take from the push, "" for none. earlier says
+// in, those the forge did not take from the push and those it left unsent
+// (Pusher.countLeft), "" for none. earlier says
 // that the run went on with a listing an earlier one left at such an entity
 // (unwritten), which it did not see itself.
 func (m *SyncManager) refusedText(projectID string, earlier bool) string {
@@ -1118,7 +1126,10 @@ func (m *SyncManager) refusedText(projectID string, earlier bool) string {
 		said = append(said, "forge: an earlier sync could not take in some of the forge's issues and comments; the others were pulled, and the next sync tries these again")
 	}
 	if st != nil && st.PushFailed > 0 {
-		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the others were pushed (one the repository no longer holds is listed as gated and not sent again, and a new comment waits with its issue: archive its block, or keep the local version once it is back; one the forge refuses is tried again by every sync until its block is changed or archived; the log names each with the reason)", st.PushFailed, st.firstUnsent))
+		said = append(said, fmt.Sprintf("forge: the forge did not take %d of the pushed issues and comments, the first: %s; the push went on behind them (one the repository no longer holds is listed as gated and not sent again, and a new comment waits with its issue: archive its block, or keep the local version once it is back; the log names each with the reason)", st.PushFailed, st.firstUnsent))
+	}
+	if st != nil {
+		said = append(said, st.unsent...)
 	}
 	return strings.Join(said, "; ")
 }
@@ -1214,11 +1225,18 @@ func (m *SyncManager) configRefused(ctx context.Context, project store.ProjectRo
 
 // failRun stamps a run that failed on the project — sync_status error, msg in
 // last_error, backoff_until, backoff_n one more — and finishes it as a clean
-// abort with the backoff set. The backoff is the forge's the run went to: a
-// PATCH of forge meanwhile ended it, and this run sets none on the new target
-// (store.FailProjectSync, issue #509).
+// abort with the backoff set. The backoff is that of the forge the run went to
+// and of the token it had: a PATCH of forge or another token meanwhile ended it,
+// and this run sets none on what the project has now (store.FailProjectSync,
+// issues #509 and #839).
 func (m *SyncManager) failRun(ctx context.Context, project store.ProjectRow, runID string, backoffN int, msg string, until time.Time) {
-	held, err := store.FailProjectSync(ctx, m.pool, project.ID, project.Forge, msg, until, backoffN+1)
+	var token []byte
+	m.mu.Lock()
+	if st := m.runs[project.ID]; st != nil {
+		token = st.token
+	}
+	m.mu.Unlock()
+	held, err := store.FailProjectSync(ctx, m.pool, project.ID, project.Forge, token, msg, until, backoffN+1)
 	if err != nil {
 		slog.Warn("forge: the failed sync run is not recorded on its project", "project", project.ID, "error", err)
 	}
@@ -1281,7 +1299,8 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 		stats, _ := json.Marshal(map[string]int{
 			"fetched": ended.Fetched, "prs_skipped": ended.PRsSkipped,
 			"pages": ended.Pages, "applied": ended.Applied,
-			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "push_failed": ended.PushFailed, "conflicts": ended.Conflicts,
+			"pushed": ended.Pushed, "push_skipped": ended.PushSkipped, "pull_skipped": ended.PullSkipped, "pull_failed": ended.PullFailed, "push_failed": ended.PushFailed,
+			"push_left": ended.PushLeft, "push_refused": ended.PushRefused, "push_waiting": ended.PushWaiting, "conflicts": ended.Conflicts,
 		})
 		_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 	}
@@ -1331,6 +1350,11 @@ func (m *SyncManager) resolveToken(ctx context.Context, project store.ProjectRow
 	if err != nil || sealed == nil {
 		return "", err
 	}
+	m.mu.Lock()
+	if st := m.runs[project.ID]; st != nil {
+		st.token = sealed.Nonce
+	}
+	m.mu.Unlock()
 	box, err := m.openBox()
 	if err != nil {
 		return "", err

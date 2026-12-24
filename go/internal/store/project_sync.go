@@ -130,24 +130,40 @@ func SetProjectSyncState(ctx context.Context, pool *pgxpool.Pool, id string, p S
 }
 
 // FailProjectSync records a sync run that failed at forge, the config it was
-// started with: sync_status error and lastError, and with the backoff until its
-// count, backoffN. The backoff is about that forge, so it is written only while
-// the project still names it, which the UPDATE judges on the row it locks: a PATCH
-// that set forge while the run was under way ended the backoff, and the run
-// put the wait of the old target on the new one (issue #509). backedOff says
-// that it was written.
-func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, forge json.RawMessage, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
-	err = pool.QueryRow(ctx, `
-		UPDATE context_projects
-		   SET sync_status = 'error', last_error = $2,
-		       backoff_until = CASE WHEN forge = $3::jsonb THEN $4::timestamptz ELSE backoff_until END,
-		       sync_cursor = CASE WHEN forge = $3::jsonb THEN sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE sync_cursor END
-		 WHERE id = $1::uuid
-		RETURNING forge = $3::jsonb`, id, lastError, string(forge), until, backoffN).Scan(&backedOff)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return false, fmt.Errorf("store: fail project sync: %w", err)
-	}
-	return backedOff, nil
+// started with, with the token whose seal is token (SealedSecret.Nonce; nil: it
+// had none): sync_status error and lastError, and with the backoff until its
+// count, backoffN. The backoff is about that forge and that token, so it is
+// written only while the project still names both. A PATCH that set forge, or a
+// token set while the run was under way, ended the backoff, and the run put the
+// wait of the old one on the new one (issues #509 and #839). backedOff says that it
+// was written.
+//
+// The project row is locked in a statement of its own: the token's writer has it
+// from before the secret's write to its commit (LockForgeTarget), so the
+// statement after it sees the token that stays. In one statement the row that was
+// waited for is read anew, the secret beside it is not.
+func FailProjectSync(ctx context.Context, pool *pgxpool.Pool, id string, forge json.RawMessage, token []byte, lastError string, until time.Time, backoffN int) (backedOff bool, err error) {
+	err = pgxdb.Write(ctx, pool, pgxdb.At("store: fail project sync"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR NO KEY UPDATE`, id); err != nil {
+			return fmt.Errorf("store: fail project sync: %w", err)
+		}
+		err := tx.QueryRow(ctx, `
+			WITH now AS (
+			  SELECT p.id, p.forge = $3::jsonb AND s.nonce IS NOT DISTINCT FROM $6::bytea AS same
+			    FROM context_projects p LEFT JOIN context_secrets s ON s.scope = p.scope AND s.name = p.token_secret
+			   WHERE p.id = $1::uuid)
+			UPDATE context_projects p
+			   SET sync_status = 'error', last_error = $2,
+			       backoff_until = CASE WHEN now.same THEN $4::timestamptz ELSE p.backoff_until END,
+			       sync_cursor = CASE WHEN now.same THEN p.sync_cursor || jsonb_build_object('backoff_n', $5::int) ELSE p.sync_cursor END
+			  FROM now WHERE p.id = now.id
+			RETURNING now.same`, id, lastError, string(forge), until, backoffN, token).Scan(&backedOff)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("store: fail project sync: %w", err)
+		}
+		return nil
+	})
+	return backedOff && err == nil, err
 }
 
 // SetProjectSyncCursor persists the forge-side progress cursor (ETag/since;

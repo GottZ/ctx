@@ -28,25 +28,38 @@ func TestABackoffIsOfTheForgeTheRunWentTo(t *testing.T) {
 	name := "renamed here"
 	for _, tc := range []struct {
 		name    string
-		patch   func(e i491Env) error
+		patch   func(e i491Env, setToken func(string) error) error
 		backoff bool
 	}{
-		{"nothing changed", func(i491Env) error { return nil }, true},
-		{"the project got another name", func(e i491Env) error {
+		{"nothing changed", func(i491Env, func(string) error) error { return nil }, true},
+		{"the project got another name", func(e i491Env, _ func(string) error) error {
 			_, _, err := store.UpdateProject(context.Background(), e.pool, e.proj.ID, &name, nil, "")
 			return err
 		}, true},
-		{"forge names another repository", func(e i491Env) error {
+		{"forge names another repository", func(e i491Env, _ func(string) error) error {
 			_, _, err := store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, []byte(`{"kind":"github","owner":"o","repo":"r2","api_base":"https://ghe.example.com"}`), "")
 			return err
 		}, false},
+		// The token the run was limited with is another one's wait (issue #839).
+		{"the project got another token", func(_ i491Env, setToken func(string) error) error { return setToken("another token") }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, m := notTakenEnv(t, "pot")
+			// As the API sets it: a later token has the same name.
+			setToken := func(token string) error {
+				proj, err := store.GetProjectByID(context.Background(), e.pool, e.proj.ID)
+				if err != nil {
+					return err
+				}
+				return m.SetToken(context.Background(), *proj, token)
+			}
+			if err := setToken("token"); err != nil {
+				t.Fatal(err)
+			}
 			inner := m.newForge
 			m.newForge = func(token string) Forge {
 				return limitedListing{inner(token), func() {
-					if err := tc.patch(e); err != nil {
+					if err := tc.patch(e, setToken); err != nil {
 						t.Errorf("the PATCH: %v", err)
 					}
 				}}
