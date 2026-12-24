@@ -178,13 +178,13 @@ def test_a_check_that_ends_in_an_error_fails_that_profile_only(world, monkeypatc
     """Whatever the check of one profile raises, every reader through ``manage.check_member_profile`` gets a failed
     check for it and goes on: the profiles that can be chosen still lists the others."""
     world.make_profile("members2", member_profile_config())
-    real = restricted.check
+    real = restricted.check_with_config
 
     def check(name, *args, **kwargs):
         if name == "members":
             raise RecursionError("maximum recursion depth exceeded")
         return real(name, *args, **kwargs)
-    monkeypatch.setattr(restricted, "check", check)
+    monkeypatch.setattr(restricted, "check_with_config", check)
     result = manage.check_member_profile("members", world.root)
     assert result.problems == ("the check could not be completed (RecursionError: maximum recursion depth exceeded)",)
     choice = manage.eligible_profiles(world.root)
@@ -202,9 +202,6 @@ def test_an_error_in_the_look_at_one_home_fails_that_profile_and_the_run_goes_on
         if home == world.home("members"):
             raise RecursionError("maximum recursion depth exceeded")
         return real(home)
-    from dsp.managed import apply as apply_mod
-
-    monkeypatch.setattr(apply_mod, "home_blocked", blocked)
     monkeypatch.setattr(restricted, "home_blocked", blocked)
     report = manage.pause(BOT, GUILD3, by=OP, root=world.root)
     assert ROLE3 not in roles(world) and ROLE2 in roles(world) and ROLE not in roles(world), roles(world)
@@ -367,18 +364,37 @@ def test_the_working_directory_is_not_listed_whole(world, monkeypatch):
     assert len(listed) <= 5, len(listed)
 
 
-def test_the_runtime_hook_does_not_list_a_folder_whole_for_its_cache_key(tmp_path, monkeypatch):
-    """The runtime hook's key for reusing a check (``check_inputs``) lists ``plugins/`` and ``skills/`` with every
-    message: of the first entries only, with a marker where there are more (the check fails such a home)."""
-    from dsp.policy import hooks
+def test_a_folder_is_not_listed_whole_to_see_whether_a_check_still_holds(tmp_path, monkeypatch):
+    """Whether a check can be reused is asked with every message, and lists the folders whose times moved: of the first
+    entries only, and one with more keeps saying so (the check fails such a home)."""
+    from dsp.managed import seen
 
-    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 5)
+    monkeypatch.setattr(seen, "MOST", 5)
+    listed = []
+    real = os.scandir
+
+    class Counted:
+        def __init__(self, folder):
+            self.found = real(folder)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.found.close()
+
+        def __iter__(self):
+            for entry in self.found:
+                listed.append(entry.name)
+                yield entry
+    monkeypatch.setattr(seen, "_scandir", Counted)
     folder = tmp_path / "plugins"
     _wide(folder, 9)
-    found = hooks._entries(folder)
-    assert len(found) == 6 and found[-1] == ("more",), found
+    assert seen.listing(folder) == "more than 5" and len(listed) == 6, listed
     _wide(tmp_path / "few", 3)
-    assert len(hooks._entries(tmp_path / "few")) == 3
+    before = seen.listing(tmp_path / "few")
+    (tmp_path / "few" / "another").mkdir()
+    assert "more" not in before and seen.listing(tmp_path / "few") not in (before, "more than 5")
 
 
 def test_the_plain_copy_of_a_document_is_bounded_and_needs_no_recursion():

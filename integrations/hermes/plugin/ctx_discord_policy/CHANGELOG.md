@@ -2,6 +2,44 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.11
+
+The first layer of #738's rebuild: the check of a member profile no longer runs in the gateway. As after every update: update
+the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile
+passes, restart the gateway, then apply. The rules a profile has to pass are the same.
+
+### Security
+
+- **The check runs in a process of its own, with a limit of time and one of memory.** Whoever can write into a member
+  profile's home could make the check, and with it the gateway, read for minutes or hold a gigabyte. Each release since
+  4.2.4 named more of the files that do; what none of them named was the gateway's to pay. Now the checker's process pays, and
+  at a limit it is ended and the profile has not passed. The limits are settings, `member_check_seconds` and
+  `member_check_megabytes`, with measured defaults (README, "Limits of the check"). The bounds of 4.2.4 to 4.2.10 stay.
+- **A turn never runs unchecked, also where the check takes longer than Hermes waits for a hook.** Hermes runs a turn whose
+  `pre_llm_call` exceeds `plugins.hook_callback_timeout` (30 seconds), and skips that hook for a minute after. The check ran
+  in it. The plugin waits half of that time at most now, then ends the turn. A turn Hermes runs past the hook all the same gets
+  no tool, and its answer is not sent.
+- **A check that ran out of memory does not pass.** Hermes' readers take an error of one file for "nothing there": a skill
+  they could not read for want of memory would have been missing from what the profile must turn off.
+- A change of what the check reads outside the profile (the administrator's managed folder, a skill's text, a skill deeper than
+  one folder) is seen by the next message. It counted as checked for up to ten seconds.
+
+### Changed
+
+- **One function answers for the choice of a profile, `/policy`'s preview, a dry run, an apply, `check-profile` and a member's
+  message** (`dsp/managed/examine.py`). An apply has the checker write a member profile's `config.yaml`, and only while the
+  file, and what the plugin would write, are what the run recorded before; it used to write over a change made in between.
+- **One check at a time for a profile.** Everyone who asks meanwhile gets its answer. Two messages at once ran two.
+- An unchanged profile is not checked again. It was every ten seconds. The answer is reused while everything the check looked
+  at is as it was; the checker notes what that is (`dsp/managed/seen.py`), in place of a list kept by hand.
+- A message that waits for a check holds no thread of the gateway.
+- Until the gateway restarts after an update, members are checked by the version that runs, not by the one on disk.
+- `/policy` and the settings page name a profile Hermes does not know, or the default profile, without starting a check.
+
+### Added
+
+- Settings `member_check_seconds` (60) and `member_check_megabytes` (512), on the settings page too.
+
 ## 4.2.10
 
 What the review of 4.2.9 left open (#738). None of it needs a member of a server: each point takes a damaged file, a full

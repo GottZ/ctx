@@ -41,6 +41,21 @@ def _isolated_hermes_home(request, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path_factory.mktemp("isolated-home")))
 
 
+@pytest.fixture(autouse=True)
+def _checker_here(request):
+    """The member-profile check runs in the test's own process, but in a test marked ``checker_process``
+    (``fakes.checker_here`` says why)."""
+    from dsp.managed import checker
+
+    checker.forget()
+    with pytest.MonkeyPatch.context() as patch:              # not the test's own: that one may undo what it changed
+        if request.node.get_closest_marker("checker_process") is None:
+            from fakes import checker_here
+
+            checker_here.install(patch)
+        yield
+
+
 class Package(SimpleNamespace):
     """``mod("store.ops")`` is ``dsp.store.ops``: the plugin's runtime package as tests import it."""
 

@@ -255,20 +255,41 @@ your member profiles carry today first. A setting that cannot be read allows not
 
 **When it runs.** On every operator action that writes Hermes' configuration (before a route into the profile
 and before members are let in), when a profile is chosen for members, and, with the plugin loaded in the member
-profile, on members' messages (`pre_gateway_dispatch`, in a worker thread beside the gateway's event loop) and
-turns (`pre_llm_call`) there. A result is reused while nothing the check reads changed (`check_inputs` in
-`dsp/policy/hooks.py`: the profile's home, its `config.yaml`, `.env`, `gateway.json`, `cron/jobs.json`, `hooks/`,
-its skill bundles, `plugins/` with each plugin's `plugin.yaml` and Hermes' install records, `skills/`, its working
-directory, the default profile's settings, the policy store, the ledger, the gateway's pid file and the fields of
-the running gateway's record `gateway_state.json` the check reads: the process it names and the profiles it serves,
-not the counters Hermes rewrites the file for whenever a turn starts or ends), and for at most 10 seconds
-(`CHECK_TTL`) for what that does not show (Hermes' resolver, the administrator's managed overlay, a skill's text,
-Hermes' reading of whether the profile uses a feature that left its core): a
-profile widened on the host is checked again by the next message, or counts as checked for up to 10 seconds where
-the change is one of those. Hermes' configuration, the first line, does not depend on that; but what the check finds
+profile, on members' messages (`pre_gateway_dispatch`) and turns (`pre_llm_call`) there. It is one function for all of
+them (`dsp/managed/examine.py`), so what `/policy`'s preview, a dry run or the choice of a profile passes, an apply and the
+running gateway pass as well.
+
+It runs in a process of its own (`dsp/managed/checker.py`), not in the gateway: what a profile's files cost to read, in
+time or memory, or by never coming to an end, is that process's to pay. Of all who ask about one profile at once, one starts
+the process and the others wait for its answer. A message waits on the gateway's event loop without holding it, or one of
+its threads. The process starts Hermes anew, which takes a few seconds (2.2 s on an idle host, measured on copies of six
+profiles of a real gateway; the first check after an update of Hermes about 5 s), but only when something changed: an answer
+is reused while every file and folder the check looked at has the signature it had (`dsp/managed/seen.py`: kind, inode, size
+and times, never the content; 2 ms for an ordinary profile). The checker notes them while it runs, whatever a Hermes version
+reads, in the profile, in the default profile or in the administrator's managed folder, so a change anywhere in them is seen
+by the next message. Whether the policy or the running gateway's routes make the profile a member profile is asked with
+every message.
+Hermes' configuration, the first line, does not depend on that; but what the check finds
 after an Apply, without the plugin loaded, takes effect ("Without the plugin"). With the plugin loaded in the bot's
 profile, the gateway also checks every 30 seconds whether a member profile lost its `config.yaml` or the plugin
 ("When a member profile loses the plugin").
+
+**Limits of the check.** Two settings of the plugin bound one check, for one profile:
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `member_check_seconds` | 60 | the time from the start of the process to its answer |
+| `member_check_megabytes` | 512 | the memory the process may take for data, in MiB |
+
+A check that reaches a limit is ended, with every process it started, and the profile has not passed: its members' messages are
+dropped, it cannot be chosen, and an apply writes nothing into it and lets nobody in through it. The finding says which
+limit, what the check was reading, and what to do: take out of the profile what a member profile does not need, or raise the
+setting where the host is slow. The defaults are measured (Hermes 1.0.5, Python 3.14): the profiles above took 2.2 to 6.6 s
+and up to 16 s on a host with four times more to run than processors, and fit into 128 MiB; the most the check looks at,
+4 500 skills, took 15 to 21 s and fits into 192 MiB. A profile whose check was ended is checked again
+when something in it changes, and otherwise after a pause that starts at the time the check took and doubles with each try,
+up to 32 times that. The memory limit is the system's on Linux; on macOS and Windows the process looks at its own size ten times a
+second.
 
 **Choosing a member profile.** `/policy` (Activate…, Profiles) and the settings page offer only profiles that
 pass the check once the plugin has prepared them, and name the others with their first finding; the CLI and every
@@ -593,14 +614,13 @@ these turns on every Hermes, for the releases before.
 - **A member session that runs across a change** of `terminal.cwd`, the memory settings or
   `display.credits_notices` (the upgrade to 4.1.0 is one) keeps the agent the gateway holds for it, with the
   system prompt it was built with, until the gateway restarts ("Upgrading from 4.0.0").
-- **A widening the check's inputs do not show** (Hermes' resolver, the administrator's managed overlay, a skill's
-  text) counts as checked for up to 10 seconds at run time (`CHECK_TTL`, "When it runs").
-- **`pre_llm_call` has a time limit in Hermes** (read on Hermes 0.23.2 and main): Hermes waits at most
+- **`pre_llm_call` has a time limit in Hermes** (executed on Hermes 0.23.2, 1.0.5, 1.0.8 and main): Hermes waits at most
   `plugins.hook_callback_timeout` (30 seconds by default) for a callback of that hook, runs the turn without its
-  answer when it takes longer, and then skips that callback for 60 seconds, so a refusal there falls away. What the
-  plugin does in that hook grows with the length of the text and stays below a second but for texts near a million
-  characters (up to 1.3 seconds of CPU there), beside a check of the member profile where one is due ("When it runs");
-  keep that setting well above it.
+  answer when it takes longer, and then skips that callback for 60 seconds, so a refusal there falls away. A member's
+  message is checked before that, in `pre_gateway_dispatch`, which has no such limit. In `pre_llm_call` the plugin waits for a
+  check at most half of Hermes' limit, then ends the turn; the member reads "Please try again later", and the next message
+  finds the answer. Where Hermes ran a turn past the hook all the same (a gateway that stood still for that long), the
+  model answers, but the turn gets no tool and its answer is not sent: the later hooks ask whether the turn was checked.
 - **The filter of a member's answer has the same time limit** (executed on Hermes 0.23.2, 1.0.5 and main). An answer it does
   not get to in time is not sent: the member reads Hermes' "This reply was withheld", as does everyone the profile answers
   in the 60 seconds after that. Hermes does this because the plugin has a member profile hold its answers until they are
@@ -729,6 +749,20 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.10
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. What passed under 4.2.10 passes; the rules of the check are the same.
+
+The check runs in a process of its own, with two new settings, `member_check_seconds` (60) and `member_check_megabytes` (512).
+The first message after a restart of the gateway, or after a change in the member profile, waits a few seconds longer for it;
+every other one is checked faster than before. `check-profile` and an apply take a few seconds longer. Where the host is short
+of memory, count 150 MB for the moment of a check. Should `check-profile` say that the check took too long or too much memory,
+its finding names the setting to raise ("Limits of the check").
 
 ## Upgrading from 4.2.9
 
@@ -1137,7 +1171,11 @@ the plugin").
   and the server, channel, role and emoji events); when the bot connects it also starts one thread of the plugin's
   own in the gateway process, the timer of the check that takes members out when a member profile loses the plugin
   (once per process and Hermes root; it reads files and writes `config.yaml` only on a finding, never on the event
-  loop). Its entries in `sys.modules` are made by the settings page
+  loop). While a member profile is checked, the process that asks (the gateway, the CLI, the dashboard) has one more process
+  of the plugin and a few threads that talk to it. That process is its own program run, not a copy of the gateway: it loads
+  Hermes and the plugins of the member profile with the gateway's environment, asks Hermes, writes the profile's
+  `config.yaml` where an apply orders it, and ends with its answer, at its limit, or with the process that asked. It runs the
+  plugin's code as the asking process loaded it. Its entries in `sys.modules` are made by the settings page
   backend (`dashboard/plugin_api.py`): it loads the plugin's own `dsp` package under a private name,
   `ctx_discord_policy_dashboard_<hash>`, so the package's relative imports resolve, as Hermes' loader does for that
   file, and the package's modules it imports are entered under that name too; no Hermes module is replaced, and
@@ -1258,7 +1296,9 @@ the plugin").
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
   itself, the member roles and conversation channels an apply wrote for each server, the version whose apply turned
   that on, and the version and process of the gateway whose timer runs the check) and its lock file,
-  `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is
+  `checker-bytecode/` (Hermes' modules as Python compiled them, about 26 MB; only where the gateway runs with
+  `PYTHONDONTWRITEBYTECODE`, as Hermes' container images do, where every process would compile Hermes anew; it can be removed
+  at any time), `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is
   active, pending or paused: addressed to the bot, in a conversation channel or a thread, or where Hermes answers
   without a mention, `require_mention` off or a free-response channel named by its id or name or its thread's
   parent ("What does not work" names the gaps); its author, whether the author is an

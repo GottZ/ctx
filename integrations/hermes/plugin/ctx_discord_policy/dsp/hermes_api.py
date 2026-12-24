@@ -18,6 +18,7 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
 ``hermes_cli.env_loader._parse_dotenv_file`` (:func:`dotenv_loaded_values`: a profile's .env as the loader of a
 process's environment reads it),
+``hermes_cli.plugins._resolve_hook_callback_timeout`` (:func:`hook_wait`: how long Hermes waits for a hook),
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
@@ -47,6 +48,7 @@ import codecs
 import contextlib
 import copy
 import errno
+import functools
 import json
 import os
 import re
@@ -1324,6 +1326,42 @@ def prepared_unreadable(home: Path, document: dict[str, Any]) -> list[tuple[Path
 _WRITER_GROWTH = 4
 
 
+_LOOKS: Optional[dict[tuple[str, str], Any]] = None
+
+
+@contextlib.contextmanager
+def looking_once() -> Iterator[None]:
+    """Within the block the look at a home (:func:`home_unreadable`) and the list of its skills (:func:`skill_names`) are
+    taken once each: one check asks for them up to five times, and with thousands of skills nothing else takes as long. For
+    the checker's process (``dsp.managed.examine``), where a change meanwhile is seen by the next check."""
+    global _LOOKS
+    _LOOKS = {}
+    try:
+        yield
+    finally:
+        _LOOKS = None
+
+
+def look_again() -> None:
+    """Forget what :func:`looking_once` keeps: the home was written."""
+    if _LOOKS is not None:
+        _LOOKS.clear()
+
+
+def _once(look: Any) -> Any:
+    @functools.wraps(look)
+    def taken(home: os.PathLike | str, **options: Any) -> Any:
+        if _LOOKS is None or options:
+            return look(home, **options)
+        key = look.__name__, str(home)
+        if key not in _LOOKS:
+            _LOOKS[key] = look(home)
+        return _LOOKS[key]
+
+    return taken
+
+
+@_once
 def home_unreadable(home: Path, *, config: Optional[bytes] = None) -> list[tuple[Path, str]]:
     """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
     anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
@@ -2246,6 +2284,19 @@ def now() -> float:
     return time.time()
 
 
+def hook_wait() -> Optional[float]:
+    """The seconds a hook of this turn may wait: half of what Hermes gives it (``hermes_cli.plugins.
+    _resolve_hook_callback_timeout``: ``plugins.hook_callback_timeout`` of the profile, not on the published API); None where
+    Hermes sets no limit, 0 where it cannot be asked."""
+    try:
+        from hermes_cli.plugins import _resolve_hook_callback_timeout
+
+        limit = float(_resolve_hook_callback_timeout())
+    except Exception:
+        return None if not hermes_available() else 0.0
+    return limit / 2 if limit > 0 else None
+
+
 # ── the running turn ─────────────────────────────────────────────────────────────────────────────────
 
 def session_env(name: str) -> str:
@@ -2326,6 +2377,26 @@ def _with_stand_ins(loaded: dict[str, Any], stand_ins: dict[str, str]) -> dict[s
     return out
 
 
+_REGISTERED: Optional[frozenset[str]] = None
+
+
+def registered_toolsets(names: Iterable[str]) -> None:
+    """Take ``names`` for the plugin toolsets :func:`toolset_names` counts, instead of asking this process: the checker's
+    process answers for the one that asks it (the gateway, whose plugins a member's turn could get a toolset from), and
+    loading every plugin of the default profile to learn the same would take longer than the check."""
+    global _REGISTERED
+    _REGISTERED = frozenset(str(name) for name in names)
+
+
+def plugin_toolset_names() -> frozenset[str]:
+    """The toolsets of the plugins loaded in this process (:func:`toolset_names`); none without Hermes."""
+    try:
+        from hermes_cli.tools_config import _get_plugin_toolset_keys
+    except ImportError:
+        return frozenset()
+    return frozenset(str(key) for key in _get_plugin_toolset_keys())
+
+
 def toolset_names() -> Optional[frozenset[str]]:
     """The toolsets Hermes knows that its resolver can turn on for a platform: every entry of its toolset table
     (``toolsets.TOOLSETS``) that is a toolset of its own (no ``includes``, no ``hermes-<platform>`` bundle, no
@@ -2345,7 +2416,7 @@ def toolset_names() -> Optional[frozenset[str]]:
         own = {str(name) for name, spec in TOOLSETS.items()
                if isinstance(spec, dict) and not spec.get("includes") and not spec.get("posture")
                and not str(name).startswith("hermes-")}
-        return frozenset(own | {str(key) for key in _get_plugin_toolset_keys()})
+        return frozenset(own | (_REGISTERED if _REGISTERED is not None else {str(k) for k in _get_plugin_toolset_keys()}))
     except Exception:
         return None
 
@@ -2384,6 +2455,7 @@ def managed_env_values() -> Optional[dict[str, str]]:
         return None
 
 
+@_once
 def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The names of every skill Hermes finds for the profile whose home is ``home``, disabled ones included: what a
     member could load by typing ``/<skill>`` unless the profile disables it for Discord. The names Hermes' catalog

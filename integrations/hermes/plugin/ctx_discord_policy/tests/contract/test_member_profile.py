@@ -872,6 +872,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
     # the operator's .env: Hermes copies it into the new profile without the bot's credentials
     (root / ".env").write_text("OPENROUTER_API_KEY=k1\nDISCORD_BOT_TOKEN=t1\nTELEGRAM_BOT_TOKEN=t2\n"
                                + ("XAI_API_KEY=k3\n" if xai else ""), encoding="utf-8")
+    from dsp import manage
     from hermes_cli import default_plugins
 
     _provision("fresh")
@@ -891,7 +892,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
     try:
         written = (root / "profiles" / "fresh" / "config.yaml").read_text(encoding="utf-8")
         env_names = sorted(hermes_api_names(root / "profiles" / "fresh"))
-        as_prepared = restricted.check("fresh", root, prepared=True)
+        as_prepared = manage.check_member_profile("fresh", root, prepared=True)
         desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
                           servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
         served = ("default", "fresh")
@@ -963,6 +964,7 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     _provision("fresh")
     home = root / "profiles" / "fresh"
     install_in(home)
+    from dsp import manage
     from dsp import hermes_api
     from dsp.capabilities import Capabilities
     from dsp.managed import restricted
@@ -972,7 +974,7 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
 
     try:
         result = _auto_enabled(home, monkeypatch, entries)
-        prepared = restricted.check("fresh", root, prepared=True)
+        prepared = manage.check_member_profile("fresh", root, prepared=True)
         desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
                           servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
         served = ("default", "fresh")
@@ -1016,6 +1018,7 @@ def test_a_default_hermes_shipped_catalog_does_not_make_one_stays_a_finding(herm
     _provision("fresh")
     home = root / "profiles" / "fresh"
     install_in(home)
+    from dsp import manage
     from dsp import hermes_api
     from dsp.managed import restricted
 
@@ -1024,7 +1027,7 @@ def test_a_default_hermes_shipped_catalog_does_not_make_one_stays_a_finding(herm
         _auto_enabled(home, monkeypatch, [lookalike])
         recorded = hermes_api.read_config_plain(home).get("_default_plugins_installed")
         counted = restricted.default_platform_plugins(home)
-        result = restricted.check("fresh", root, prepared=True)
+        result = manage.check_member_profile("fresh", root, prepared=True)
     finally:
         _forget_plugin_modules()
     assert "lookalike" in recorded, recorded                       # Hermes' installer recorded it as a default
@@ -1049,6 +1052,7 @@ def test_a_platform_default_that_is_not_quiet_is_a_finding_as_found_and_turned_o
     _provision("fresh")
     home = root / "profiles" / "fresh"
     install_in(home)
+    from dsp import manage
     from dsp.managed import restricted
 
     kw = {"not_recorded": dict(record=False), "not_a_platform": dict(kind="standalone"),
@@ -1056,7 +1060,7 @@ def test_a_platform_default_that_is_not_quiet_is_a_finding_as_found_and_turned_o
     try:
         _auto_enabled(home, monkeypatch, entries, **kw)
         found = restricted.check("fresh", root)
-        result = restricted.check("fresh", root, prepared=True)
+        result = manage.check_member_profile("fresh", root, prepared=True)
         turned_off = restricted.defaults_to_turn_off(home)
     finally:
         _forget_plugin_modules()
@@ -1193,10 +1197,11 @@ def test_a_clone_of_a_wide_default_profile_fails_and_names_the_paths(hermes, tmp
     (root / "memories").mkdir()
     (root / "memories" / "MEMORY.md").write_text(f"{MEMORY_MARK}\n", encoding="utf-8")
     _provision("clone", clone_from="default", clone_config=True)
+    from dsp import manage
     from dsp.managed import restricted
 
     try:
-        result = restricted.check("clone", root, prepared=True)
+        result = manage.check_member_profile("clone", root, prepared=True)
     finally:
         _forget_plugin_modules()
     hermes.write_report("clone-profile", {"problems": list(result.problems)})
@@ -1218,10 +1223,11 @@ def test_the_operator_can_allow_what_is_not_classified_in_a_clone_but_not_what_i
                  + "mcp_servers:\n  files:\n    command: npx\n"
                  + "hooks:\n  pre_llm_call:\n  - command: 'echo hi'\n")
     _provision("clone", clone_from="default", clone_config=True)
+    from dsp import manage
     from dsp.managed import restricted
 
     try:
-        result = restricted.check("clone", root, prepared=True, unlocked=unlocked + ["hooks"])
+        result = manage.check_member_profile("clone", root, prepared=True, unlocked=(*unlocked, "hooks"))
     finally:
         _forget_plugin_modules()
     assert [f.path for f in result.findings] == ["hooks.pre_llm_call"], result.problems

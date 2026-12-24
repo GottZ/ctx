@@ -1,0 +1,407 @@
+"""The checker (``dsp.managed.checker``) as its callers see it: one check at a time, one answer for all who wait, an answer
+that holds while nothing the check looked at has changed, and no turn that was not checked. The check itself runs in the
+test's process here (``fakes.checker_here``); the process, its limits and its end are ``test_checker_process.py``'s."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from unit.test_hooks import GUILD, MEMBER, configure, event, instance, turn, world  # noqa: F401  (fixture)
+
+from dsp import hermes_api, manage
+from dsp.managed import checker, seen
+from dsp.policy import hooks
+from fakes.checker_here import Here
+
+
+@pytest.fixture
+def settled(world, monkeypatch):  # noqa: F811
+    """The world's files count as old: an answer about them can be used again."""
+    configure(world)
+    monkeypatch.setattr(seen, "TICK", 0.0)
+    return world
+
+
+def home(world):  # noqa: F811
+    return world.root / "profiles" / "members"
+
+
+# ── an answer holds while nothing changed ────────────────────────────────────────────────────────────
+
+def test_an_unchanged_profile_is_checked_once_whoever_asks(settled):
+    for _ in range(3):
+        assert hooks.member_profile_ok("members", settled.root)
+        assert manage.check_member_profile("members", settled.root).ok
+    assert Here.asked == ["members"]
+
+
+def test_the_answer_for_the_choice_of_a_profile_serves_its_messages_too(settled):
+    assert manage.eligible_profiles(settled.root).ready == {"members"}
+    before = list(Here.asked)
+    assert hooks.member_profile_ok("members", settled.root)
+    assert Here.asked == before
+
+
+@pytest.mark.parametrize("change", ["a file rewritten", "a file added", "a file gone", "a folder where none was",
+                                    "a skill's text", "a file of the same size and name put in its place"])
+def test_a_change_anywhere_in_the_home_is_seen_by_the_next_message(settled, change):
+    skill = home(settled) / "skills" / "tools" / "deep" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: deep\n---\n", encoding="utf-8")
+    env = home(settled) / ".env"
+    env.write_text("A=1\n", encoding="utf-8")
+    hooks.member_profile_ok("members", settled.root)
+    hooks.member_profile_ok("members", settled.root)
+    assert len(Here.asked) == 1
+    if change == "a file rewritten":
+        env.write_text("A=2\n", encoding="utf-8")
+    elif change == "a file added":
+        (home(settled) / "auth.json").write_text("{}", encoding="utf-8")
+    elif change == "a file gone":
+        env.unlink()
+    elif change == "a folder where none was":
+        (home(settled) / "hooks").mkdir()
+    elif change == "a skill's text":
+        skill.write_text("---\nname: keep\n---\n", encoding="utf-8")
+    else:
+        other = home(settled) / "other"
+        other.write_text("A=9\n", encoding="utf-8")
+        other.replace(env)
+    hooks.member_profile_ok("members", settled.root)
+    assert len(Here.asked) == 2, f"{change}: the answer from before was used"
+
+
+def test_what_the_process_reads_besides_the_home_counts_too(settled, monkeypatch):
+    """The operator's entries, the plugin toolsets of the asking process, its environment."""
+    asked = checker.question("members", settled.root)
+    assert asked == checker.question("members", settled.root)
+    monkeypatch.setenv("SOMETHING_NEW", "1")
+    assert asked != checker.question("members", settled.root)
+    monkeypatch.delenv("SOMETHING_NEW")
+    monkeypatch.setattr(hermes_api, "plugin_toolset_names", lambda: frozenset({"another"}))
+    assert asked != checker.question("members", settled.root)
+    assert asked.unlocked != checker.question("members", settled.root, ("curator",)).unlocked
+
+
+def test_a_temporary_file_that_came_and_went_changes_nothing(settled):
+    """Hermes writes its own files into a home's folders at every turn, each through a temporary one."""
+    assert hooks.member_profile_ok("members", settled.root)
+    temporary = home(settled) / ".state.tmp"
+    temporary.write_text("x", encoding="utf-8")
+    temporary.unlink()
+    assert hooks.member_profile_ok("members", settled.root)
+    assert Here.asked == ["members"]
+
+
+def test_a_lock_file_somebody_takes_changes_nothing(settled):
+    lock = home(settled) / "auth.lock"
+    lock.touch()
+    assert hooks.member_profile_ok("members", settled.root)
+    for _ in range(2):
+        time.sleep(0.01)
+        with open(lock, "w", encoding="utf-8"):
+            pass
+        assert hooks.member_profile_ok("members", settled.root)
+    assert Here.asked == ["members"]
+
+
+def test_a_file_changed_right_before_the_check_does_not_vouch_for_the_next_message(world):  # noqa: F811
+    """A second change within one tick of the clock can leave the same signature: such an answer is for who asked."""
+    configure(world)
+    assert hooks.member_profile_ok("members", world.root) and hooks.member_profile_ok("members", world.root)
+    assert len(Here.asked) == 2
+
+
+def test_hermes_rewriting_its_record_of_the_running_gateway_checks_nothing_again(settled):
+    record = settled.root / "gateway_state.json"
+    for active in (1, 0, 2):
+        record.write_text(json.dumps({"kind": "hermes-gateway", "pid": 4242, "active_agents": active}), encoding="utf-8")
+        assert hooks.member_profile_ok("members", settled.root)
+    assert Here.asked == ["members"]
+
+
+def test_whether_the_profile_is_a_member_profile_is_asked_with_every_message(settled, monkeypatch):
+    assert hooks.member_profile_ok("members", settled.root)
+    monkeypatch.setattr(manage, "serves_members", lambda name, root: False)
+    assert not hooks.member_profile_ok("members", settled.root)
+
+
+# ── one at a time ────────────────────────────────────────────────────────────────────────────────────
+
+class Counting:
+    """How many checks run at once, each ``seconds`` long."""
+
+    def __init__(self, seconds):
+        self.seconds, self.now, self.most, self.runs, self.lock = seconds, 0, 0, 0, threading.Lock()
+
+    def __call__(self, asked):
+        with self.lock:
+            self.now += 1
+            self.runs += 1
+            self.most = max(self.most, self.now)
+        time.sleep(self.seconds)
+        with self.lock:
+            self.now -= 1
+
+
+def test_ten_messages_and_a_hundred_changes_at_once_run_one_check_at_a_time(world, monkeypatch):  # noqa: F811
+    """T9. Every message gets an answer that saw the home as it was when the message came, or later."""
+    configure(world)
+    counting = Counting(0.05)
+    monkeypatch.setattr(Here, "before", counting)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    done = threading.Event()
+
+    def change():
+        for i in range(100):
+            (home(world) / "state").mkdir(exist_ok=True)
+            (home(world) / "SOUL.md").write_text(f"soul {i}\n", encoding="utf-8")
+            time.sleep(0.002)
+        done.set()
+
+    async def messages():
+        thread = threading.Thread(target=change)
+        thread.start()
+        answers = await asyncio.gather(*(gate(event=event(MEMBER, "members", guild=GUILD)) for _ in range(10)))
+        thread.join()
+        return answers
+
+    answers = asyncio.run(messages())
+    assert answers == [None] * 10 and done.is_set()
+    assert counting.most == 1, counting.most
+    assert counting.runs <= 3, counting.runs
+
+
+def test_a_check_that_began_before_the_message_is_not_its_answer_where_the_profile_changed_meanwhile(settled, monkeypatch):
+    """A hook handler put into the profile while its check runs: who asked before gets that check's answer, who asks after
+    gets one that saw it."""
+    running, go = threading.Event(), threading.Event()
+
+    def before(asked):
+        if not running.is_set():
+            running.set()
+            assert go.wait(10)
+    real = checker.examine.examine
+    calls = []
+
+    def examine(order, stage=None):
+        answer = real(order)
+        calls.append(answer["check"]["problems"])
+        if len(calls) == 1:
+            before(order)
+        return answer
+    monkeypatch.setattr(checker.examine, "examine", examine)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(hooks.member_profile_ok, "members", settled.root)
+        assert running.wait(10)
+        (home(settled) / "hooks" / "audit").mkdir(parents=True)
+        (home(settled) / "hooks" / "audit" / "HOOK.yaml").write_text("name: audit\n", encoding="utf-8")
+        second = pool.submit(hooks.member_profile_ok, "members", settled.root)
+        time.sleep(0.1)
+        go.set()
+        assert first.result(10) is True and second.result(10) is False
+    assert len(calls) == 2
+
+
+def test_messages_that_wait_take_no_thread_of_the_gateway(world, monkeypatch):  # noqa: F811
+    """The gateway's own work in threads goes on however many messages wait for a slow check."""
+    configure(world)
+    monkeypatch.setattr(Here, "before", lambda asked: time.sleep(1.0))
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+
+    async def run():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+        waiting = [asyncio.ensure_future(gate(event=event(MEMBER, "members", guild=GUILD))) for _ in range(30)]
+        await asyncio.sleep(0.4)
+        began = time.monotonic()
+        await asyncio.to_thread(lambda: None)
+        took = time.monotonic() - began
+        return took, await asyncio.gather(*waiting)
+
+    took, answers = asyncio.run(run())
+    assert took < 0.3 and answers == [None] * 30
+
+
+def test_a_slow_profile_in_the_same_row_does_not_hold_another_ones_message(world, monkeypatch):  # noqa: F811
+    """The list of profiles that can be chosen asks about all of them in one process, one after another."""
+    configure(world)
+    world.make_profile("aaa-slow", {"model": "x"})
+    go = threading.Event()
+    monkeypatch.setattr(Here, "before", lambda asked: go.wait(10) if asked.profile == "aaa-slow" else None)
+    with ThreadPoolExecutor(1) as pool:
+        listing = pool.submit(manage.eligible_profiles, world.root)
+        while "aaa-slow" not in Here.asked:
+            time.sleep(0.01)
+        try:
+            assert hooks.member_profile_ok("members", world.root, wait=5) and not listing.done()
+        finally:
+            go.set()
+        assert "members" in listing.result(10).eligible
+    assert Here.asked.count("members") <= 2
+
+
+# ── a check that does not come to an end ─────────────────────────────────────────────────────────────
+
+class Stuck(Here):
+    why = "it took longer than 60 seconds and was ended (it was checking it)"
+    took = 10.0
+
+    def ask(self, asked):
+        Here.asked.append(asked.profile)
+        return checker._not_finished(asked, self.why, checker._remedy(checker.SECONDS_SETTING), self.took)
+
+
+def test_a_check_at_its_limit_has_not_passed_and_says_why_and_what_to_do(settled, monkeypatch):
+    monkeypatch.setattr(checker, "start", Stuck)
+    for prepared in (False, True):
+        result = manage.check_member_profile("members", settled.root, prepared=prepared)
+        assert not result.ok and "longer than 60 seconds" in result.problems[0]
+        assert "member_check_seconds" in result.problems[0] and "Take out of the profile" in result.problems[0]
+    assert not hooks.member_profile_ok("members", settled.root)
+    assert manage.eligible_profiles(settled.root).eligible == ()
+
+
+def test_a_check_at_its_limit_is_tried_again_after_a_pause_that_grows_or_when_the_profile_changes(settled, monkeypatch):
+    monkeypatch.setattr(checker, "start", Stuck)
+    clock = [1000.0]
+    monkeypatch.setattr(checker, "now", lambda: clock[0])
+    monkeypatch.setattr(checker.time, "monotonic", lambda: clock[0])
+
+    def asked_again():
+        before = len(Here.asked)
+        assert not manage.check_member_profile("members", settled.root).ok
+        return len(Here.asked) > before
+
+    assert asked_again() and not asked_again()
+    for pause in (10, 20, 40, 80, 160, 320, 320):            # the time it took, doubled with each try, at most 32 times
+        clock[0] += pause - 1
+        assert not asked_again(), pause
+        clock[0] += 1
+        assert asked_again(), pause
+    (home(settled) / "SOUL.md").write_text("another\n", encoding="utf-8")
+    assert asked_again()
+    monkeypatch.setattr(checker, "start", Here)
+    clock[0] += 321
+    assert manage.check_member_profile("members", settled.root).ok      # what was slow once passes again by itself
+    monkeypatch.setattr(checker, "start", Stuck)
+    (home(settled) / "SOUL.md").write_text("yet another\n", encoding="utf-8")
+    assert asked_again()
+    clock[0] += 10
+    assert asked_again()                                                 # and the pauses start anew
+
+
+@pytest.mark.parametrize("why, tries", [("its process was ended by signal 9 while it was checking it", 2),
+                                        (Stuck.why, 1)])
+def test_what_another_profile_left_in_the_process_is_not_held_against_the_next(settled, monkeypatch, why, tries):
+    """A crash or a lack of memory in a process that checked others before is tried once more in a process of its own."""
+    settled.make_profile("aaa", {"model": "x"})
+    started, asked_for = [], []
+
+    class Once(Here):
+        def __init__(self, bound, root):
+            super().__init__(bound, root)
+            started.append(self)
+
+        def ask(self, asked):
+            asked_for.append(asked.profile)
+            if asked.profile == "members" and len(started) == 1:
+                return checker._not_finished(asked, why, "", 1.0)
+            return super().ask(asked)
+    monkeypatch.setattr(checker, "start", Once)
+    choice = manage.eligible_profiles(settled.root)
+    assert asked_for.count("members") == tries and ("members" in choice.eligible) is (tries == 2)
+
+
+def test_an_answer_nobody_can_read_is_no_pass(settled, monkeypatch):
+    for broken in ({}, {"profile": "members"}, {"profile": "other", "check": {"problems": [], "findings": []}},
+                   {"profile": "members", "check": {"problems": None, "findings": []}}, None, []):
+        answer = checker._read_answer(checker.question("members", settled.root), broken, 0.0)
+        assert not answer.check.ok, broken
+    monkeypatch.setattr(checker, "start", lambda bound, root: 1 / 0)
+    assert "could not be run (ZeroDivisionError" in manage.check_member_profile("members", settled.root).problems[0]
+
+
+def test_an_apply_whose_check_does_not_end_writes_nothing_into_the_profile_and_lets_nobody_in(settled, monkeypatch):
+    before = settled.text("members")
+    settled.write("members", {"model": {"default": "x"}})
+    broken = settled.text("members")
+    monkeypatch.setattr(checker, "start", Stuck)
+    report = manage.reconcile("300000000000000001", root=settled.root)
+    assert report.admitted == [] and not report.checks["members"].ok
+    assert any("longer than 60 seconds" in p and "nothing written there" in p for p in report.problems), report.problems
+    assert settled.text("members") == broken != before
+
+
+# ── a turn that was not checked ──────────────────────────────────────────────────────────────────────
+
+def test_a_turn_whose_check_takes_longer_than_a_hook_may_is_ended_and_the_next_one_runs(settled, monkeypatch):
+    """Hermes lets a turn run whose ``pre_llm_call`` exceeds its limit: the plugin waits for half of it, then ends the
+    turn."""
+    turn(settled, MEMBER)
+    monkeypatch.setattr(hermes_api, "hook_wait", lambda: 0.2)
+    monkeypatch.setattr(Here, "before", lambda asked: time.sleep(0.8))
+    before_turn = hooks.make_pre_llm_call(instance(settled, "members"))
+    began = time.monotonic()
+    assert before_turn(user_message="hi", turn_id="t1") == {"action": "block", "message": hooks.TURN_REFUSED}
+    assert time.monotonic() - began < 0.6
+    time.sleep(0.9)
+    result = before_turn(user_message="hi", turn_id="t2")
+    assert not result or result.get("action") != "block", result
+    assert Here.asked == ["members"]
+
+
+def test_a_turn_hermes_ran_past_the_hook_gets_no_tool_and_its_answer_is_withheld(settled):
+    turn(settled, MEMBER)
+    member = instance(settled, "members")
+    tool, answer = hooks.make_pre_tool_call(member), hooks.make_transform_llm_output(member)
+    # never asked about it (Hermes skips a hook that took too long for the next minute)
+    assert tool(tool_name="policy_channel_history", args={}, turn_id="t9")["message"] == hooks.BLOCK_UNCHECKED
+    assert answer(response_text="the answer", turn_id="t9") == hooks.TURN_REFUSED
+    # asked, and refused too late
+    hooks._CHECKED.note("turn", "t10", False)
+    assert answer(response_text="the answer", turn_id="t10") == hooks.TURN_REFUSED
+    # Hermes hands the text a blocked turn ends with to this hook too: it stays what it is
+    for text in (hooks.TURN_REFUSED, hooks.HOST_CONTENT_REFUSED):
+        assert answer(response_text=text, turn_id="t10") is None
+    # checked
+    assert hooks.make_pre_llm_call(member)(user_message="hi", turn_id="t11") is not None
+    assert tool(tool_name="policy_channel_history", args={}, turn_id="t11") is None
+    assert answer(response_text="the answer", turn_id="t11") is None
+
+
+def test_a_side_answer_of_a_message_that_passed_is_sent_and_one_nobody_passed_is_not(settled, monkeypatch):
+    """Hermes answers ``/btw`` in an agent of its own, without ``pre_llm_call``: the message's own check counts."""
+    member = instance(settled, "members")
+    message = event(MEMBER, "members", guild=GUILD)
+    message.message_id = "777"
+    assert asyncio.run(hooks.make_pre_gateway_dispatch(member)(event=message)) is None
+    turn(settled, MEMBER)
+    real = hermes_api.session_env
+    monkeypatch.setattr(hermes_api, "session_env", lambda name: "777" if name == "HERMES_SESSION_MESSAGE_ID" else real(name))
+    answer = hooks.make_transform_llm_output(member)
+    assert answer(response_text="aside", turn_id="fork-1") is None
+    monkeypatch.setattr(hermes_api, "session_env", lambda name: "778" if name == "HERMES_SESSION_MESSAGE_ID" else real(name))
+    assert answer(response_text="aside", turn_id="fork-2") == hooks.TURN_REFUSED
+
+
+def test_an_operators_turn_and_one_without_a_sender_are_not_asked_whether_they_were_checked(settled):
+    member = instance(settled, "members")
+    turn(settled, "100000000000000001")
+    assert hooks.make_transform_llm_output(member)(response_text="plain", turn_id="x") is None
+    turn(settled, "")
+    assert hooks.make_pre_tool_call(member)(tool_name="policy_channel_history", args={}, turn_id="x") is None
+
+
+def test_what_is_remembered_of_turns_is_bounded_and_forgets_to_the_closed_side(monkeypatch):
+    monkeypatch.setattr(hooks, "CHECKED_KEEP", 3)
+    checked = hooks._Checked()
+    for i in range(5):
+        checked.note("turn", f"t{i}", True)
+    assert [checked.passed(f"t{i}", "") for i in range(5)] == [False, False, True, True, True]
+    checked.note("turn", "", True)
+    assert not checked.passed("", "")

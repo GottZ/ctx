@@ -362,6 +362,7 @@ def toolsets_off_form_problem(config: Any) -> Optional[str]:
             "set` stores a list as text): write it as a list in config.yaml, then apply")
 
 
+_DEFAULT_PROFILE = "the default profile is where unrouted messages and the operators run; it cannot be a member profile"
 _COMPUTE = object()
 
 
@@ -372,8 +373,7 @@ def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[
     unreadable; ``home``: the profile's home, for its working directory and the toolsets it must turn off;
     ``toolsets_off``: those toolsets when the caller has them, :func:`toolsets_to_disable`)."""
     if name == "default":
-        return ProfileCheck(name, ("the default profile is where unrouted messages and the operators run; it "
-                                   "cannot be a member profile",))
+        return ProfileCheck(name, (_DEFAULT_PROFILE,))
     if config is None:
         return ProfileCheck(name, (_unread_text(home),))
     off = toolsets_to_disable(home, config) if toolsets_off is _COMPUTE else toolsets_off
@@ -393,32 +393,29 @@ def _unread_text(home: Optional[Path]) -> str:
             "known: where Hermes cannot read it either, it runs them with the platform's default tools")
 
 
-def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (),
-          prepared: bool = False) -> ProfileCheck:
-    """The rules above for profile ``name`` as it is now; with ``prepared``, as it would be once the plugin has
-    prepared it (its values written in a copy of the file, which Hermes' resolver is asked about too, a missing
-    working directory counted as created): whether it can be a member profile at all. The plugin writes nothing into the
-    profile either way (a larger ``config.yaml`` is laid out in a copy in the plugin's own folder, removed at once:
-    ``hermes_api.prepared_unreadable``)."""
+def ruled_out(name: str, root: Optional[Path] = None) -> Optional[ProfileCheck]:
+    """The finding for a name that is no profile Hermes has, or the default profile; None for any other."""
     if not hermes_api.valid_profile_name(name):
         return ProfileCheck(str(name), ("not a Hermes profile name",))
-    if name != "default" and not hermes_api.profile_exists(name, root):
+    if name == "default":
+        return ProfileCheck(name, (_DEFAULT_PROFILE,))
+    if not hermes_api.profile_exists(name, root):
         return ProfileCheck(name, ("the profile does not exist (create it with `hermes profile create "
                                    f"{name}`)",))
+    return None
+
+
+def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = ()) -> ProfileCheck:
+    """The rules above for profile ``name`` as it is on disk now (as the plugin would prepare it:
+    :func:`.examine.prepared`)."""
+    out = ruled_out(name, root)
+    if out is not None:
+        return out
     home = hermes_api.profile_home(name, root)
-    blocked = home_blocked(home) if name != "default" else []
+    blocked = home_blocked(home)
     if blocked:
         return ProfileCheck(name, tuple(blocked))
-    config = hermes_api.read_config_plain(home)
-    changed = False
-    if prepared and name != "default":
-        config, changed, why = _as_prepared(name, home, root)
-        if why:
-            return ProfileCheck(name, (why,))
-    state = workspace.inspect(home)[0]
-    return check_with_config(name, home, config, unlocked=unlocked, pending=prepared and changed,
-                             workspace_pending=prepared and state == workspace.MISSING,
-                             row_replaced=prepared and changed)
+    return check_with_config(name, home, hermes_api.read_config_plain(home), unlocked=unlocked)
 
 
 def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *, unlocked: Iterable[str] = (),
@@ -426,9 +423,9 @@ def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *
                       workspace_pending: bool = False, row_replaced: bool = False) -> ProfileCheck:
     """The rules above for profile ``name`` whose home is ``home``, with ``config`` (plain data, ``None`` = missing or
     unreadable) as its ``config.yaml``: the file as written, the same file as Hermes loads it, its ``.env`` and its
-    home, each with the operator's ``unlocked`` entries. :func:`check` reads the file (or prepares it in memory);
-    the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``,
-    ``row_replaced``: see :func:`home_problems`). One composition for both, so the two can never see a profile differently. A file of the
+    home, each with the operator's ``unlocked`` entries. :func:`check` reads the file; :func:`.examine.prepared`
+    passes the file the plugin would write (``pending``, ``workspace_pending``, ``row_replaced``: see
+    :func:`home_problems`). One composition for both, so the two can never see a profile differently. A file of the
     home Hermes would open that is no regular file ends the check before Hermes is asked (:func:`home_blocked`)."""
     blocked = home_blocked(home) if name != "default" else []
     if blocked:
@@ -600,23 +597,6 @@ def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding
                                                                  "sets", 1))
                   for f in allowed.env_findings(managed, context=context_, unlocked=unlocked) if f.path not in own]
     return tuple(sorted(found))
-
-
-def _as_prepared(name: str, home: Path, root: Optional[Path]) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
-    """``(plain config, whether preparing changes it, why it cannot be prepared)``, in memory only, as an apply prepares
-    the profile (:func:`dsp.managed.prepare.member`): from the plugin's saved record of it too, so the choice of a
-    profile and the apply decide about one document (#738)."""
-    from . import ledger, prepare
-
-    try:
-        record = ledger.file_entry(ledger.load(hermes_api.plugin_data_dir(root)), name)
-        ready = prepare.member(name, home, record)
-    except ledger.LedgerError as exc:
-        return None, False, f"the plugin's record of what it wrote ({ledger.FILENAME}) {exc.reason}: no profile can be " \
-                            "prepared until it is restored"
-    except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
-        return None, False, f"config.yaml cannot be prepared: {exc}"
-    return hermes_api.to_plain(ready.doc), bool(ready.changes), None
 
 
 def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False,
