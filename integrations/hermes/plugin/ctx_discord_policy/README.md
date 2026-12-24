@@ -736,7 +736,11 @@ Update the plugin in every member profile and in the bot's profile, then run `he
 check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
 it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
 then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
-after every update. A profile that passed under 4.2.9 passes, and no setting changed.
+after every update. No setting changed. An ordinary member profile that passed under 4.2.9 passes; one fails only where
+`.hub/lock.json` (in its home, in `skills/` or below it) or `cache/revoked-skills.json` is no regular file (a link is
+followed), leads into `/proc`, `/sys` or `/dev`, or comes to more than 32 MiB with the other files Hermes reads whole. Hermes
+main reads them while the check runs. Put an ordinary file in its place; a list of revoked skills you can remove, Hermes
+fetches it again. Without the hub's record Hermes no longer knows which skills came from the hub.
 
 Where the policy, or a profile's own `config.yaml`, cannot be read while Hermes loads the plugin in that profile, the
 profile's answers come in one piece instead of streaming, on every platform and in an operators' profile too. Repair the
