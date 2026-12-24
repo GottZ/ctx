@@ -960,13 +960,14 @@ def test_nothing_is_begun_on_a_disk_that_is_nearly_full(tmp_path, monkeypatch, f
     assert _large(tmp_path) == ["run"] and second.outgrown and "nearly full" in second._elsewhere()
 
 
-def test_no_new_folder_is_tried_where_there_is_no_room_for_one(tmp_path, monkeypatch):
-    second = _filled(tmp_path, allowing(member_folder_files=1000))
+@pytest.mark.parametrize("asked,little,enough", [({}, 200, 300), ({"member_disk_free_mb": 200}, 300, 400)])
+def test_no_new_folder_is_tried_where_there_is_no_room_for_one(tmp_path, monkeypatch, asked, little, enough):
+    second = _filled(tmp_path, allowing(member_folder_files=1000, **asked))
     second.fruitless = 3
-    monkeypatch.setattr(second_hermes, "_free", lambda _: (200 * MIB, None, None))
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (little * MIB, None, None))
     second._folder()
     assert _large(tmp_path) == ["run"] and second.trial == ""
-    monkeypatch.setattr(second_hermes, "_free", lambda _: (300 * MIB, None, None))
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (enough * MIB, None, None))
     second._folder()
     assert _large(tmp_path) == ["set-aside/run"] and second.trial == "new"
     assert second.laid_aside()[0]["comes_back"] is True
@@ -1445,13 +1446,13 @@ def test_what_the_operator_is_told_where_nobody_gets_an_answer(tmp_path, trial, 
 
 
 def test_the_most_a_folder_may_hold(tmp_path, monkeypatch):
-    now = [(80 << 30, 8_000_000, 7)]
+    now, beside = [(80 << 30, 8_000_000, 7)], []
     monkeypatch.setattr(second_hermes, "_free", lambda _: now[0])
-    monkeypatch.setattr(second_hermes, "weigh", lambda *_, **__: has)
+    monkeypatch.setattr(second_hermes, "weigh", lambda *_, **how: beside.append(how["beside"]) or has)
     has, room = (0, 0), second_hermes.folder_room
     assert room(Settings(member_folder_mb=100), tmp_path, 1).may == (100 * MIB, 2_000_000)
     assert room(Settings(), tmp_path, 1).may == room(Settings(), tmp_path, 1).given == (20 << 30, 2_000_000)
-    assert room(Settings(), tmp_path, 4).may == (5 << 30, 500_000)
+    assert room(Settings(), tmp_path, 4).may == (5 << 30, 500_000) and beside[-2:] == [1, 4]        # weighed at a time
     assert room(Settings(member_folder_files=20_000), tmp_path, 1).may[1] == 20_000
     now[0] = 0, 0, 7
     assert room(Settings(), tmp_path, 1).may == (second_hermes.LEAST_FOLDER, second_hermes.LEAST_FILES)
