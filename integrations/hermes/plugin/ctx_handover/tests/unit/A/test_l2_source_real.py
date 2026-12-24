@@ -246,7 +246,7 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     came, root = ulid(), env.repo.root
     state = {"head": "0" * 40, "index_tree": "1" * 40, "worktree_tree": "1" * 40, "checked_out": False}
     state["inode"] = root.stat().st_ino
-    env.ledger.map_put(MapRow(str(root), "p", "/there", "in", state=state, last_job_id=came))
+    env.ledger.map_put(MapRow(str(root), env.peer.peer_id, "/there", "in", state=state, last_job_id=came))
     pack = env.source.start_pack(job, env.final(plan)).result
     make_session.user(env.sid, "typed while the transfer ran")
     prepared = PreparedInfo(
@@ -332,7 +332,7 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
     repo.run("reset", "-q", "--hard")
     head = repo.head()
     path, ask = str(repo.root), env.source._checked_out
-    assert ask(path) is None, "made here, or moved here after it came"
+    assert ask(path) is True, "made here"
 
     def row(job: str, state: dict) -> None:
         env.ledger.map_put(MapRow(path, "peer", "/here/proj", "in", state=state, last_job_id=job))
@@ -360,13 +360,26 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
             assert ask(path) is False, "in the index only"
             repo.run("rm", "-q", "-r", "--cached", ".")
 
+    # moved after it came: the folder itself is known, or nobody knows
+    row(ulid(), {**state, "checked_out": False, "inode": repo.root.stat().st_ino})
+    moved = repo.root.rename(repo.root.parent / "moved")
+    assert ask(str(moved)) is False
+    row(ulid(), {**state, "checked_out": False})
+    assert ask(str(moved)) is None
+    repo.root.mkdir()
+    assert ask(str(moved)) is True, "the older row is about a folder that is still there"
+
 
 def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     """``LocalSource._copy_of``: by the folder itself, not by its path. A row of an older plugin does not know the
     folder and says nothing against it."""
     env = mk(remote_driven=True)
     home = env.repo.root.parent
-    one, two, ask = home / "one", home / "two", env.source._copy_of
+    one, two = home / "one", home / "two"
+
+    def ask(path: str) -> list[str] | None:
+        return env.source._copy_of(path, "peer")
+
     for folder in (one, two):
         folder.mkdir()
 
@@ -382,9 +395,12 @@ def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
     new = row(one, "out", "/b", one.stat().st_ino)
     second = row(two, "in", "/a", two.stat().st_ino)
     assert ask(str(one)) == sorted([old, new]) and ask(str(two)) == [second]
+    third = ulid()
+    env.ledger.map_put(MapRow(str(two), "other", "/a", "out", state={"inode": two.stat().st_ino}, last_job_id=third))
+    assert ask(str(two)) == [second] and env.source._copy_of(str(two), None) == sorted([second, third])
     one.rmdir()
     two.rename(one)
-    assert ask(str(one)) is None, "the older row may be about it"
+    assert ask(str(one)) == sorted([old, second]), "the older row may be about it, the newer one is not"
     row(one, "in", "/a", 1)
     assert ask(str(one)) == [second] and ask(str(two)) is None
     keep = home / "keep"

@@ -459,9 +459,12 @@ class LocalTarget:
         return (base, in_row) if out_row is not None else (None, base)
 
     def _came_in_a_file(self, row: MapRow) -> bool:
-        """The job of an import is this host's own: the exporter does not know its id."""
-        job = self.ledger.job(row.last_job_id, Role.TARGET) if row.direction == "in" else None
-        return row.direction == "in" and (job is None or job["mode"] == str(Mode.IMPORT))
+        """The job of an import is this host's own: the exporter does not know its id. The row says it, or the job while
+        ``gc`` has not taken it."""
+        if row.direction != "in":
+            return False
+        job = self.ledger.job(row.last_job_id, Role.TARGET)
+        return (row.state or {}).get("file") is True or (job is not None and job["mode"] == str(Mode.IMPORT))
 
     def _fallback_for(self, job: JobContext, item: PlanItem, sf: EnvFacts | None, tf: EnvFacts | None, now):
         """``assess``'s fallback for one item: extras go to ``<workspace_root>/_handover/<job6>/<home-relative>``
@@ -1362,6 +1365,8 @@ class LocalTarget:
             if item is None:
                 continue
             state = states.get(item_id)
+            if state is not None:
+                state = {**state, "inode": folder_number(dest), "file": job.mode is Mode.IMPORT}
             self.ledger.map_put(
                 MapRow(
                     local_path=dest,
@@ -1369,7 +1374,7 @@ class LocalTarget:
                     remote_path=item.source_path,
                     direction="in",
                     repo_identity=item.git.root_commits[0] if item.git and item.git.root_commits else None,
-                    state=None if state is None else {**state, "inode": folder_number(dest)},
+                    state=state,
                     last_job_id=job.job_id,
                 )
             )

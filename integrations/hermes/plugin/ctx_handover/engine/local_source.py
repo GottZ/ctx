@@ -748,7 +748,7 @@ class LocalSource:
                 cache=cache,
                 since=arrived.at if arrived is not None else None,
                 checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
-                copy_of=self._copy_of(item.source_path),
+                copy_of=self._copy_of(item.source_path, job.peer.peer_id if job.peer is not None else None),
             )
             items.append(dict(packed.doc))
             if packed.state is not None:
@@ -833,8 +833,13 @@ class LocalSource:
     def _checked_out(self, source_path: str) -> bool | None:
         """Were the files of this repository ever put in place here, and where it came from? None when nobody knows."""
         rows = [r for r in self.ledger.map_by_local(source_path) if r.direction == "in"]
-        if not rows:
-            return None  # made here, or moved here after it came
+        if not rows:  # made here, or moved here after it came
+            came = [(r, n) for r, n in self.ledger.map_folders() if r.direction == "in"]
+            here = folder_number(source_path)
+            paths = [r.local_path for r, n in came if n is not None and n == here]
+            if not paths:  # an older row does not know its folder: one that is gone from its place may be this one
+                return None if any(n is None and not os.path.lexists(r.local_path) for r, n in came) else True
+            rows = [r for r in self.ledger.map_by_local(paths[-1]) if r.direction == "in"]
         state = rows[-1].state or {}
         if "checked_out" in state:
             said = state["checked_out"]
@@ -848,17 +853,15 @@ class LocalSource:
             return True  # somebody checked it out since
         return said
 
-    def _copy_of(self, source_path: str) -> list[str] | None:
-        """The handovers this folder took part in, going by the folder itself (its inode, kept in the rows): somebody
-        may have put another copy, or a new clone, in the place of the one a row is about. None when no row can tell."""
-        own = self.ledger.map_by_local(source_path)
-        numbers = [(r.state or {}).get("inode") for r in own]
-        here = folder_number(source_path)
-        if here is None or not any(numbers) or (here not in numbers and None in numbers):
+    def _copy_of(self, source_path: str, peer_id: str | None) -> list[str] | None:
+        """The handovers with this peer (None: with anybody) that this folder took part in, going by the folder itself
+        (its inode, kept in the rows): somebody may have put another copy, or a new clone, in the place of the one a row
+        is about. A row of an older plugin does not know its folder and may be about it. None when no row can tell."""
+        here, rows = folder_number(source_path), self.ledger.map_folders()
+        if here is None or not any(n for r, n in rows if r.local_path == source_path):
             return None
-        if here in numbers:  # a row of an older plugin beside it does not say anything against it
-            return sorted({r.last_job_id for r, n in zip(own, numbers, strict=True) if n in (here, None)})
-        return sorted({r.last_job_id for r in self.ledger.map_rows() if (r.state or {}).get("inode") == here})
+        same = [r for r, n in rows if n == here or (n is None and r.local_path == source_path)]
+        return sorted({r.last_job_id for r in same if peer_id in (None, r.peer_id)})
 
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
         """r3: workspace-map ``out`` rows incl. the outgoing git state / tree fingerprint per item (R4, §9.8)."""

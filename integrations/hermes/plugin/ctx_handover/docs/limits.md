@@ -165,8 +165,11 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     compared with what went into it. The one that does not fit what lies here now goes to a new folder. The other machine
     also says whether the folder is still the one that got the project: when somebody put another copy or a new clone in
     its place, the project goes to a new folder (also after the folder was restored from a backup, or on a file system
-    that gives a folder a new number now and then). 0.1.8 and older do not say it; there a later copy with other content
-    is enough for a new folder.
+    that gives a folder a new number now and then). It goes by the number of the folder (its inode). A file system that
+    gives a new folder the number of one that was just deleted, as ext4 may, hides the change; then what the new folder
+    lacks counts as deleted. A handover file does not say it to a machine that is not paired: when the exporter replaced
+    the folder between two files, the second import takes the missing files away. 0.1.8 and older do not say it either.
+    Before anything moves only the path is known, so a later copy with other content is always enough for a new folder.
   - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
     travel (`.env`, an ignored folder), nothing arrives for it.
   - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its

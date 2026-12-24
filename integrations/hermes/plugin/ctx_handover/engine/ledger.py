@@ -1493,8 +1493,16 @@ class Ledger:
             self._map(r) for r in self._q("SELECT * FROM workspace_map WHERE local_path=? ORDER BY at", (local_path,))
         ]
 
-    def map_rows(self) -> list[MapRow]:
-        return [self._map(r) for r in self._q("SELECT * FROM workspace_map ORDER BY at")]
+    def map_folders(self) -> list[tuple[MapRow, int | None]]:
+        """Every row, oldest first, with the ``inode`` of its folder (``folder_number``). Without ``state``: that of one
+        large folder takes a hundred megabytes."""
+        return [
+            (self._map({**dict(r), "state": None}), r["inode"])
+            for r in self._q(
+                "SELECT local_path, peer_id, remote_path, direction, repo_identity, last_job_id, at,"
+                " json_extract(state, '$.inode') AS inode FROM workspace_map ORDER BY at"
+            )
+        ]
 
     # -- objects / blocks ----------------------------------------------------------------------------------------
     def object_put(self, m: ObjectManifest) -> None:

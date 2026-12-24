@@ -506,6 +506,7 @@ def test_git_a_repository_without_its_files_says_so_when_it_moves_on(git, trip):
 
     def put(src: Path, dest: Path, mode: DestMode, doc: dict) -> materialize.WorkspaceTxn:
         txn = t.txn()
+        txn.now = lambda n=t.jobs: 1_762_646_400.0 + 60 * n  # a new folder is named after the second
         txn.prepare_item(_item(t.kind, src), TargetDecision("w0", str(dest), mode, "x"), doc)
         t.commit(txn)
         return txn

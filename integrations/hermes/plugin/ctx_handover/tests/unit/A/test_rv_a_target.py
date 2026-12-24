@@ -159,6 +159,11 @@ def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env, mode):  # noqa: 
     for copy_of, sure in ((None, True), ([came], True), ([ulid()], mode == "import")):
         _, in_row = env.target._map_rows("/here", item, copy_of)
         assert ("unsure" not in in_row.state) is sure, copy_of
+    # ``gc`` has taken the job: the row says itself whether it came in a file
+    for said, sure in (({"file": True}, True), ({"file": False}, False), ({}, False)):
+        row = MapRow("/here", peer, "/there/one", "in", state={"tree": tree, **said}, last_job_id=ulid())
+        env.ledger.map_put(row)
+        assert ("unsure" not in env.target._map_rows("/here", item, [came])[1].state) is sure, said
     # sent back since, without a file that was held back: a later handover may bring the folder that never had it
     less = {"v": 1, "files": {}}
     env.ledger.map_put(MapRow("/here", peer, "/there/new", "out", state={"tree": less}, last_job_id=ulid()))
