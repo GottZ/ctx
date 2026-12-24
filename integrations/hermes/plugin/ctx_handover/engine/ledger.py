@@ -1015,14 +1015,18 @@ class Ledger:
 
     def compact_terminal(self, older_than_s: float, *, ops_older_than_s: float = OPS_KEEP_S) -> int:
         """Janitor: journals of terminal jobs older than ``older_than_s`` shrink to their last event; ``ops`` rows of
-        terminal jobs older than ``ops_older_than_s`` go (DESIGN §3.1, SK §5). Returns deleted events."""
+        terminal jobs older than ``ops_older_than_s`` go (DESIGN §3.1, SK §5). Returns deleted events. The journal of a
+        job marked ``needs_attention`` stays until ``gc`` takes the job: only it says where the files in its staging
+        folder belong (``materialize.backup_origins``)."""
         now = self.now()
         deleted = 0
         with self._w() as c:
-            for r in c.execute("SELECT job_id, role, state, updated_at FROM jobs").fetchall():
+            for r in c.execute("SELECT job_id, role, state, updated_at, last_error FROM jobs").fetchall():
                 if r["state"] not in TERMINAL[Role(r["role"])]:
                     continue
-                if r["updated_at"] < now - float(older_than_s):
+                error = _loads(r["last_error"])
+                marked = isinstance(error, dict) and error.get("needs_attention")
+                if r["updated_at"] < now - float(older_than_s) and not marked:
                     last = c.execute(
                         "SELECT MAX(seq) FROM job_events WHERE job_id=? AND role=?", (r["job_id"], r["role"])
                     ).fetchone()[0]

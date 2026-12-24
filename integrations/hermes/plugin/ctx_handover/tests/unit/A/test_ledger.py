@@ -310,6 +310,19 @@ def test_ledger_compact_terminal_and_purge_job(led, clock):
     assert len(evs) == 1 and evs[0]["state"] == "done"
     assert led.op_by_id("op1") is None  # ops of terminal jobs go after 7 days
 
+    # a job that waits for a person keeps its journal: it says where the files in the staging folder belong
+    led.create_job("01JZL000000000000000000000", Role.TARGET, Mode.PULL, None, {})
+    e = led.claim_owner("01JZL000000000000000000000", Role.TARGET, "A", 60)
+    led.event("01JZL000000000000000000000", Role.TARGET, "ctx", {"ctx": {"ws_snapshot": {}}}, epoch=e)
+    error = {"code": "conflict", "message": "m", "needs_attention": [{"step": "c1:w0"}]}
+    led.job_update("01JZL000000000000000000000", Role.TARGET, last_error=error)
+    led.transition("01JZL000000000000000000000", Role.TARGET, "*", "aborted", {}, epoch=e)
+    clock.advance(31 * 86400)
+    kept = len(led.events("01JZL000000000000000000000", Role.TARGET))
+    led.compact_terminal(30 * 86400)
+    assert kept > 1 and len(led.events("01JZL000000000000000000000", Role.TARGET)) == kept
+    led.purge_job("01JZL000000000000000000000")
+
     led.create_job("01JZK000000000000000000000", Role.CONDUCTOR, Mode.PUSH, None, {})
     with pytest.raises(InvalidState):
         led.purge_job("01JZK000000000000000000000")

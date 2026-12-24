@@ -226,6 +226,8 @@ def test_a_secret_released_on_the_way_there_survives_the_way_back(kind, name, re
 
 # -- what never arrived there --------------------------------------------------------------------------------------
 
+NO_CASE = PlatformRules(windows=False, case_insensitive=True)
+WINDOWS = PlatformRules(windows=True, case_insensitive=True)
 UMLAUT = "\u00c3\u0084nderung.txt"
 """An umlaut read as Latin-1 once: no machine takes U+0084."""
 THERE = {
@@ -264,10 +266,6 @@ def test_what_the_other_machine_never_had_is_not_deleted(trip, case, kind, commi
         assert where == t.a and any("may not have been accepted there" in w for w in t.warnings), t.warnings
     elif case != "case":
         assert where != t.a
-
-
-NO_CASE = PlatformRules(windows=False, case_insensitive=True)
-WINDOWS = PlatformRules(windows=True, case_insensitive=True)
 
 
 def _merged(b: Path) -> None:
@@ -455,6 +453,22 @@ def test_git_what_was_deleted_goes_where_the_files_did_arrive(trip):
     t.ra.write("gone.txt", "committed\n")
     t.row = unknown
     assert t.back() != t.a and (t.a / "gone.txt").exists(), "nobody knows"
+
+
+def test_git_checked_out_by_hand_there_is_not_what_was_handed_over(trip):
+    """The other machine did not take a name, and somebody checked out what the last commit has. The pack may say that
+    the files are there now: what was not committed here never was."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for rel in ("a:b.txt", "w.txt"):
+        t.ra.write(rel, "committed\n")
+    t.ra.commit_all("one")
+    t.ra.write("w.txt", MINE)
+    t.go(rules=WINDOWS)
+    RepoBuilder(t.b).run("reset", "-q", "--hard")
+    t.row = dataclasses.replace(t.row, state={**t.row.state, "checked_out": False})
+    assert t.back(doc=lambda d: {**d, "checked_out": True}) != t.a
+    assert (t.a / "w.txt").read_text() == MINE
 
 
 def test_git_a_repository_without_its_files_says_so_when_it_moves_on(git, trip):
