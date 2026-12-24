@@ -13,20 +13,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // Querier is the minimal read surface Introspect needs — satisfied by
-// *pgxpool.Pool and pgx.Tx alike, so the same introspection code runs
-// unwrapped (Check's normal path) or pinned to one rolled-back transaction
-// (not currently exercised by Introspect itself, but kept generic per
-// design/03 §4.1's exact Introspect(ctx, q Querier) signature).
+// *pgxpool.Pool and pgx.Tx alike. Begin opens the transaction or the savepoint
+// the definitions are read in (underFixedSettings).
 //
 // The composition keeps its NAME because ten signatures in this package carry
 // it, Introspect's among them; the method signatures live once, in pgxdb.
 type Querier interface {
 	pgxdb.Querier
 	pgxdb.Rower
+	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
 func sha256Hex(s string) string {
@@ -47,7 +48,22 @@ func normalizeDef(s string) string {
 // shape the Manifest uses, so Diff can compare them directly (design/03
 // §4.1/§4.3). Catalog-only: no table data is ever read (the sole exception,
 // the GUC probe's vector-cast, lives in Check, not here — design/03 §6).
+// The read runs under fixedSettings, whatever the session's are.
 func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
+	var live LiveSnapshot
+	err := underFixedSettings(ctx, q, func(q Querier) (err error) {
+		live, err = introspect(ctx, q, declaredTables())
+		return err
+	})
+	return live, err
+}
+
+// introspect takes these tables for ctx's: what stands on another one is read by
+// its name alone. PostgreSQL takes ACCESS SHARE on a table to write the
+// definition of its index, default, trigger, rule or CHECK, so the read of
+// somebody else's would wait while he rebuilds his table, and fail when it is
+// dropped meanwhile.
+func introspect(ctx context.Context, q Querier, tables []string) (LiveSnapshot, error) {
 	live := LiveSnapshot{
 		Extensions: map[string]LiveExtension{},
 		Tables:     map[string]TableSpec{},
@@ -60,28 +76,28 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	if err := introspectExtensions(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect extensions: %w", err)
 	}
-	if err := introspectTables(ctx, q, &live); err != nil {
+	if err := introspectTables(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect tables: %w", err)
 	}
-	if err := introspectIndexes(ctx, q, &live); err != nil {
+	if err := introspectIndexes(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect indexes: %w", err)
 	}
-	if err := introspectConstraints(ctx, q, &live, declaredTables()); err != nil {
+	if err := introspectConstraints(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect constraints: %w", err)
 	}
-	if err := introspectReferences(ctx, q, &live); err != nil {
+	if err := introspectReferences(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect references: %w", err)
 	}
 	if err := introspectFunctions(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect functions: %w", err)
 	}
-	if err := introspectTriggers(ctx, q, &live); err != nil {
+	if err := introspectTriggers(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect triggers: %w", err)
 	}
-	if err := introspectRules(ctx, q, &live); err != nil {
+	if err := introspectRules(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect rules: %w", err)
 	}
-	if err := introspectPolicies(ctx, q, &live); err != nil {
+	if err := introspectPolicies(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect policies: %w", err)
 	}
 	if err := introspectEventTriggers(ctx, q, &live); err != nil {
@@ -90,7 +106,7 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	if err := introspectGrants(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect grants: %w", err)
 	}
-	if err := introspectHypertables(ctx, q, &live); err != nil {
+	if err := introspectHypertables(ctx, q, &live, tables); err != nil {
 		return live, fmt.Errorf("introspect hypertables: %w", err)
 	}
 	if err := introspectPGMajor(ctx, q, &live); err != nil {
@@ -101,8 +117,9 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 }
 
 // ofExtension is the condition that the relation with that alias (of pg_class)
-// belongs to an extension and is no table of ctx ($1, declaredTables), nor
-// inherits from one, whose rows a read of ctx's table would return. PostgreSQL
+// belongs to an extension and is no table of ctx ($1), nor
+// inherits from one, through however many tables in between and whichever schema
+// they lie in: a read of ctx's table returns its rows. PostgreSQL
 // makes an index, a rule, a trigger, a policy or a constraint no member of an
 // extension, also when the extension's script creates it, so the read of each
 // asks for the relation it stands on. On a table of ctx nothing is left out,
@@ -113,9 +130,12 @@ func ofExtension(alias string) string {
         WHERE dep.classid = 'pg_class'::regclass AND dep.objid = ` + alias + `.oid
           AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e')
        AND NOT EXISTS (
-       SELECT 1 FROM pg_inherits h JOIN pg_class parent ON parent.oid = h.inhparent
-        WHERE h.inhrelid = ` + alias + `.oid AND parent.relnamespace = 'public'::regnamespace
-          AND parent.relname = ANY($1::text[])))`
+       WITH RECURSIVE above(oid) AS (
+           SELECT h.inhparent FROM pg_inherits h WHERE h.inhrelid = ` + alias + `.oid
+           UNION
+           SELECT h.inhparent FROM pg_inherits h JOIN above ON h.inhrelid = above.oid)
+       SELECT 1 FROM above JOIN pg_class parent ON parent.oid = above.oid
+        WHERE parent.relnamespace = 'public'::regnamespace AND parent.relname = ANY($1::text[])))`
 }
 
 func declaredTables() []string {
@@ -139,10 +159,10 @@ func introspectExtensions(ctx context.Context, q Querier, live *LiveSnapshot) er
 }
 
 // introspectTables reads public.relkind='r' tables, their live (non-dropped)
-// columns, GENERATED expressions, and row-security flag. Extension-owned
+// columns, defaults, GENERATED expressions, and row-security flag. Extension-owned
 // tables are excluded (design/03 §4.3); a table of ctx that an extension has
 // taken in (ALTER EXTENSION ... ADD TABLE) stays and is in TablesOfExtension.
-func introspectTables(ctx context.Context, q Querier, live *LiveSnapshot) error {
+func introspectTables(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	sqlTables := `
 SELECT c.relname, c.relrowsecurity,
        COALESCE((SELECT e.extname
@@ -154,7 +174,7 @@ SELECT c.relname, c.relrowsecurity,
  WHERE n.nspname = 'public' AND c.relkind = 'r'
    AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname`
-	rows, err := q.Query(ctx, sqlTables, declaredTables())
+	rows, err := q.Query(ctx, sqlTables, tables)
 	if err != nil {
 		return err
 	}
@@ -186,8 +206,8 @@ SELECT c.relname, c.relrowsecurity,
 	// pg_constraint and sets attnotnull for it valid or not (issue #753).
 	sqlColumns := `
 SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
-       a.attnotnull, a.attgenerated,
-       CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) ELSE NULL END AS gen_expr,
+       a.attnotnull, a.attgenerated <> '' AS generated,
+       CASE WHEN c.relname = ANY($1::text[]) THEN pg_get_expr(ad.adbin, ad.adrelid) END AS expr,
        a.attstorage,
        (SELECT con.conname FROM pg_constraint con
          WHERE con.conrelid = c.oid AND con.contype = 'n' AND NOT con.convalidated
@@ -200,7 +220,7 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
  WHERE n.nspname = 'public' AND c.relkind = 'r'
    AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname, a.attnum`
-	crows, err := q.Query(ctx, sqlColumns, declaredTables())
+	crows, err := q.Query(ctx, sqlColumns, tables)
 	if err != nil {
 		return err
 	}
@@ -208,15 +228,22 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 
 	cols := map[string][]ColumnSpec{}
 	for crows.Next() {
-		var table, colName, colType, generated, storage string
-		var notNull bool
-		var genExpr, nnUnvalidated *string
-		if err := crows.Scan(&table, &colName, &colType, &notNull, &generated, &genExpr, &storage, &nnUnvalidated); err != nil {
+		var table, colName, colType, storage string
+		var notNull, generated bool
+		var expr, nnUnvalidated *string // a column has one expression: generated by it, or its default
+		if err := crows.Scan(&table, &colName, &colType, &notNull, &generated, &expr, &storage, &nnUnvalidated); err != nil {
 			return err
 		}
 		cs := ColumnSpec{Name: colName, Type: colType, NotNull: notNull, Storage: storage}
-		if generated != "" && genExpr != nil {
-			cs.GeneratedExprHash = sha256Hex(normalizeDef(*genExpr))
+		if expr != nil {
+			if generated {
+				cs.GeneratedExprHash = sha256Hex(normalizeDef(*expr))
+			} else {
+				// pgcrypto brings functions to public that PostgreSQL has as well.
+				// Under a search_path that names pg_catalog behind public a default
+				// on PostgreSQL's own is written qualified, and is the same.
+				cs.Default = strings.ReplaceAll(*expr, "pg_catalog.", "")
+			}
 		}
 		cols[table] = append(cols[table], cs)
 		if nnUnvalidated != nil {
@@ -280,8 +307,8 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 // that makes the index visible. Check therefore reads the indexes again
 // before an index counts as the leftover of an aborted build
 // (secondIndexRead).
-func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	specs, defs, invalid, err := readIndexes(ctx, q)
+func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
+	specs, defs, invalid, err := readIndexes(ctx, q, tables)
 	if err != nil {
 		return err
 	}
@@ -312,11 +339,10 @@ func secondIndexRead(ctx context.Context, q Querier, m Manifest, live *LiveSnaps
 		if err := recheckInvalidIndexWait(ctx); err != nil {
 			return err
 		}
-		specs, defs, invalid, err := readIndexes(ctx, q)
-		if err != nil {
+		// Each read in a transaction of its own: none stays open over the pause.
+		if err := underFixedSettings(ctx, q, func(q Querier) error { return introspectIndexes(ctx, q, live, declaredTables()) }); err != nil {
 			return err
 		}
-		live.Indexes, live.IndexDefs, live.InvalidIndexes = specs, defs, invalid
 		now := leftovers(m, *live)
 		confirmed := true
 		for name, oid := range now {
@@ -371,10 +397,11 @@ func leftovers(m Manifest, live LiveSnapshot) map[string]uint32 {
 
 // readIndexes is one read of the public indexes: every index's spec and
 // normalized definition, and what the catalog says about the ones with
-// indisvalid false.
-func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[string]string, map[string]InvalidIndex, error) {
+// indisvalid false. The definition of an index on somebody else's table is read
+// when its name is one of the manifest's (introspect).
+func readIndexes(ctx context.Context, q Querier, tables []string) (map[string]IndexSpec, map[string]string, map[string]InvalidIndex, error) {
 	sqlIdx := `
-SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
+SELECT c.relname, c.oid, CASE WHEN tab.relname = ANY($1::text[]) OR c.relname = ANY($2::text[]) THEN pgi.indexdef ELSE 'an index on ' || i.indrelid::regclass END, c.reloptions, i.indisvalid, i.indisready,
        quote_ident(pgi.schemaname) || '.' || quote_ident(pgi.tablename) AS tbl, pgi.tablename,
        CASE WHEN NOT i.indisvalid THEN COALESCE((
            SELECT COALESCE(p.command || ', phase ' || p.phase, '')
@@ -401,7 +428,7 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
  WHERE pgi.schemaname = 'public'
    AND NOT ` + ofExtension("tab") + `
  ORDER BY c.relname`
-	rows, err := q.Query(ctx, sqlIdx, declaredTables())
+	rows, err := q.Query(ctx, sqlIdx, tables, slices.Collect(maps.Keys(Embedded().Indexes)))
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -420,6 +447,7 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 		defs[name] = withoutOperatorParams(name, normalizeDef(def))
 		specs[name] = IndexSpec{
 			DefHash:    sha256Hex(defs[name]),
+			Def:        normalizeDef(def),
 			RelOptions: parseRelOptions(name, relopts),
 		}
 		if valid {
@@ -524,16 +552,16 @@ SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prokind =
 // pg_get_triggerdef does not carry (issue #753): O fires in a session of
 // session_replication_role origin (every session of ctx), A in every session,
 // R only in replica sessions, D never.
-func introspectTriggers(ctx context.Context, q Querier, live *LiveSnapshot) error {
+func introspectTriggers(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	sqlTrig := `
-SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def, t.tgenabled::text
+SELECT c.relname, t.tgname, CASE WHEN c.relname = ANY($1::text[]) THEN pg_get_triggerdef(t.oid) ELSE '' END AS def, t.tgenabled::text
   FROM pg_trigger t
   JOIN pg_class c ON c.oid = t.tgrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'public' AND NOT t.tgisinternal
    AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname, t.tgname`
-	rows, err := q.Query(ctx, sqlTrig, declaredTables())
+	rows, err := q.Query(ctx, sqlTrig, tables)
 	if err != nil {
 		return err
 	}
@@ -557,16 +585,16 @@ SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def, t.tgenabled::text
 
 // introspectRules reads pg_rules, which already excludes the implicit
 // `_RETURN` view rules (design/03 §4.3).
-func introspectRules(ctx context.Context, q Querier, live *LiveSnapshot) error {
+func introspectRules(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	sqlRules := `
-SELECT r.tablename, r.rulename, r.definition
+SELECT r.tablename, r.rulename, CASE WHEN c.relname = ANY($1::text[]) THEN r.definition ELSE '' END
   FROM pg_rules r
   JOIN pg_namespace n ON n.nspname = r.schemaname
   JOIN pg_class c ON c.relname = r.tablename AND c.relnamespace = n.oid
  WHERE r.schemaname = 'public'
    AND NOT ` + ofExtension("c") + `
  ORDER BY r.tablename, r.rulename`
-	rows, err := q.Query(ctx, sqlRules, declaredTables())
+	rows, err := q.Query(ctx, sqlRules, tables)
 	if err != nil {
 		return err
 	}
@@ -585,7 +613,7 @@ SELECT r.tablename, r.rulename, r.definition
 // introspectPolicies reads pg_policy on public tables. The Manifest never
 // declares policies (design/03 §4.3: expected empty) — every row found here
 // becomes an unconditional unknown_active_object drift in Diff.
-func introspectPolicies(ctx context.Context, q Querier, live *LiveSnapshot) error {
+func introspectPolicies(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	sqlPol := `
 SELECT c.relname, pol.polname
   FROM pg_policy pol
@@ -594,7 +622,7 @@ SELECT c.relname, pol.polname
  WHERE n.nspname = 'public'
    AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname, pol.polname`
-	rows, err := q.Query(ctx, sqlPol, declaredTables())
+	rows, err := q.Query(ctx, sqlPol, tables)
 	if err != nil {
 		return err
 	}
@@ -609,7 +637,7 @@ SELECT c.relname, pol.polname
 	return rows.Err()
 }
 
-func introspectHypertables(ctx context.Context, q Querier, live *LiveSnapshot) error {
+func introspectHypertables(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	// public only, as every other read: a hypertable of the same name in
 	// another schema is not the public table.
 	sqlHt := `
@@ -620,7 +648,7 @@ SELECT h.hypertable_name
  WHERE h.hypertable_schema = 'public'
    AND NOT ` + ofExtension("c") + `
  ORDER BY h.hypertable_name`
-	rows, err := q.Query(ctx, sqlHt, declaredTables())
+	rows, err := q.Query(ctx, sqlHt, tables)
 	if err != nil {
 		return err
 	}

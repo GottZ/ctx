@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -126,5 +127,44 @@ func TestContractHandler_Anon403(t *testing.T) {
 	rec := contractRouterAs(t, nil, "/api/contract")
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("GET /api/contract (anon) = %d, want 403 (body: %s)", rec.Code, rec.Body.String())
+	}
+}
+
+// TestContract_AStaleReportIsUnchecked: a check that waits behind a lock leaves
+// the report of before it standing, an ok among them. Once that has outlived
+// several re-checks every surface takes it for what it is: unchecked, which
+// /health shows as attention and degraded. The admin's report says how old it is
+// and why it does not count.
+func TestContract_AStaleReportIsUnchecked(t *testing.T) {
+	t.Cleanup(func() { schemacontract.RecheckingEvery(0) })
+	for _, tc := range []struct {
+		age, pause     time.Duration
+		status, health string
+	}{
+		{30 * time.Second, time.Minute, "ok", "ok"},
+		{10 * time.Minute, time.Millisecond, "unchecked", "attention"},
+	} {
+		schemacontract.RecheckingEvery(tc.pause)
+		time.Sleep(20 * time.Millisecond) // more than three of the short pause
+		seedReport(t, schemacontract.Report{Status: schemacontract.StatusOK, Mode: schemacontract.ModeWarn, CheckedAt: time.Now().Add(-tc.age)})
+		var got struct {
+			Status     string `json:"status"`
+			AgeSeconds int64  `json:"age_seconds"`
+			Stale      string `json:"stale"`
+		}
+		rec := contractRouterAs(t, &auth.AuthResult{IsValid: true, IsAdmin: true}, "/api/contract")
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != tc.status || got.AgeSeconds < int64(tc.age.Seconds()) || (got.Stale != "") != (tc.status == "unchecked") {
+			t.Errorf("%s old: %+v, want status %s, its age and, when it is stale, why", tc.age, got, tc.status)
+		}
+		report, has := schemacontract.LatestReport()
+		if v := schemaContractHealthValue(report, has); v != tc.health {
+			t.Errorf("%s old: /health says %s, want %s", tc.age, v, tc.health)
+		}
+		if v := dbStatusContractValue(report, has); v != tc.status {
+			t.Errorf("%s old: /api/status says %s, want %s", tc.age, v, tc.status)
+		}
 	}
 }

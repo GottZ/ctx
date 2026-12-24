@@ -22,7 +22,9 @@ import (
 // registry default (contract.recheck_interval's own default is 60s) so
 // "off, then flipped back to the default" behaves identically to "always
 // on at the default".
-const defaultContractRecheckPollWhileOff = 60 * time.Second
+//
+// A variable for the test of that flip.
+var defaultContractRecheckPollWhileOff = 60 * time.Second
 
 // schemaContractBoot runs the boot-time schema-contract check
 // (Evokoa-Clean-Room design/03 §4.5), wired after settings.Bootstrap /
@@ -250,9 +252,12 @@ func logInvalidContractModeEnv() {
 // plain Ticker cannot change its period without being stopped and
 // recreated — the read-fresh-then-sleep loop is how this codebase already
 // solves "hot cadence, no restart" (design/03 §4.5 asks to look at exactly
-// this neighbor).
-func startContractRecheckTicker(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store) {
+// this neighbor). ended is closed once ctx has ended the goroutine.
+func startContractRecheckTicker(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store) (ended <-chan struct{}) {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		defer schemacontract.RecheckingEvery(0)
 		for {
 			interval := cfgStore.Snapshot().Contract.RecheckInterval //nolint:forbidigo // MT 06 BLIND: the contract re-check cadence is server-global process telemetry (one shared schema, no tenant dimension), not tenant-scoped.
 			wait := interval
@@ -262,6 +267,7 @@ func startContractRecheckTicker(ctx context.Context, pool *pgxpool.Pool, cfgStor
 				// positive interval is picked up without a restart.
 				wait = defaultContractRecheckPollWhileOff
 			}
+			schemacontract.RecheckingEvery(max(0, interval))
 			select {
 			case <-ctx.Done():
 				return
@@ -271,12 +277,15 @@ func startContractRecheckTicker(ctx context.Context, pool *pgxpool.Pool, cfgStor
 			// during the sleep (including a flip TO off), so the decision
 			// to actually run reflects the current setting, not the one
 			// that was in effect when the sleep started.
-			if cfgStore.Snapshot().Contract.RecheckInterval <= 0 { //nolint:forbidigo // MT 06 BLIND: see above.
+			interval = cfgStore.Snapshot().Contract.RecheckInterval //nolint:forbidigo // MT 06 BLIND: see above.
+			if interval <= 0 {
 				continue
 			}
+			schemacontract.RecheckingEvery(interval) // the check that begins now may be the one that does not end
 			if _, err := schemacontract.RunCheckSingleFlight(ctx, pool); err != nil {
 				slog.Error("contract: re-check failed", "error", err)
 			}
 		}
 	}()
+	return done
 }

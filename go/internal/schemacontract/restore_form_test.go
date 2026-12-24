@@ -31,6 +31,9 @@ func restoreForms(ctx context.Context, pool *pgxpool.Pool) (indexes, triggers, c
 		return nil, nil, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, fixedSettings); err != nil {
+		return nil, nil, nil, err
+	}
 	if _, err := tx.Exec(ctx, `CREATE SCHEMA `+restoreProbeSchema); err != nil {
 		return nil, nil, nil, fmt.Errorf("probe schema: %w", err)
 	}
