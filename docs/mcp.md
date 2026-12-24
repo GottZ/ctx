@@ -193,8 +193,10 @@ database connection back. A call that still waits for a connection stops waiting
 every protocol version. The load of the tenant's settings and block types after a change runs to
 its end, and the next call finds them loaded. `get`, `search` and `recent` book no
 [read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
-Every other tool runs to its end whether or not its client is still there, so that a client that
-gives up never cuts a write from its booking; to know what became of the write, read the block.
+Every other tool runs to its end whether or not its client is still there, also beside a read-only
+tool in one JSON-RPC batch, so that a client that gives up never cuts a write from its booking; to
+know what became of the write, read the block. For the same reason a `notifications/cancelled` does
+not stop such a tool once it runs.
 
 **An answer that can no longer be written.** Every answer has a write deadline, 120 seconds after
 the request (`WriteTimeout`); `query` moves it ahead while it runs, so it has none in practice. A

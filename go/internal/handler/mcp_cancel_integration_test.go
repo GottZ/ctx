@@ -33,6 +33,15 @@ import (
 // returns once the server has seen it go.
 func (f *mcpLineFixture) leaveParked(t *testing.T, ar *auth.AuthResult, tool string, args map[string]any, parked ...func()) (done <-chan struct{}) {
 	t.Helper()
+	return f.leaveRequestParked(t, ar, func(ctx context.Context, url, plain string) *http.Request {
+		return mcpToolRequest(t, ctx, url, plain, tool, args)
+	}, 1, parked...)
+}
+
+// leaveRequestParked is leaveParked for any request, with that many of its
+// statements parked.
+func (f *mcpLineFixture) leaveRequestParked(t *testing.T, ar *auth.AuthResult, request func(ctx context.Context, url, plain string) *http.Request, waiters int, parked ...func()) (done <-chan struct{}) {
+	t.Helper()
 	reqCtx := make(chan context.Context, 1)
 	url, done := f.serve(t, ar, reqCtx)
 	plain := f.plain
@@ -41,7 +50,7 @@ func (f *mcpLineFixture) leaveParked(t *testing.T, ar *auth.AuthResult, tool str
 	}
 	cctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req := mcpToolRequest(t, cctx, url, plain, tool, args)
+	req := request(cctx, url, plain)
 	errc := make(chan error, 1)
 	go func() {
 		resp, err := http.DefaultClient.Do(req)
@@ -50,7 +59,7 @@ func (f *mcpLineFixture) leaveParked(t *testing.T, ar *auth.AuthResult, tool str
 		}
 		errc <- err
 	}()
-	waitLockWaiters(t, f.pool, 1)
+	waitLockWaiters(t, f.pool, waiters)
 	for _, p := range parked {
 		p()
 	}
@@ -289,6 +298,52 @@ func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
 	slices.Sort(covered)
 	if _, writes := mcpToolsByHint(t, f.cfg); !slices.Equal(slices.Compact(covered), writes) {
 		t.Errorf("write tools covered here %v, tools without ReadOnlyHint %v", slices.Compact(covered), writes)
+	}
+}
+
+// TestMCPWriteToolInABatchRunsToItsEndWithoutItsClient: the client of a batch
+// leaves while its store is parked at its booking, after the commit, and its
+// read tool in a read. The read ends, its answer cannot be written, and the
+// SDK cancels what still runs on the connection: the store books its block all
+// the same.
+func TestMCPWriteToolInABatchRunsToItsEndWithoutItsClient(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := newMCPLineFixture(t)
+	for _, read := range []string{"search", "get"} {
+		t.Run("store beside "+read, func(t *testing.T) {
+			title := "mc3 batch " + read
+			args := map[string]map[string]any{"search": {}, "get": {"id": "00000000-0000-7000-8000-000000000001"}}[read]
+			releaseBooking := lockedTx(t, f.pool, `LOCK TABLE context_access_log IN SHARE MODE`)
+			lockedTx(t, f.pool, `LOCK TABLE context_block_grants IN ACCESS EXCLUSIVE MODE`) // held to the end: only a cancel ends the read
+			done := f.leaveRequestParked(t, nil, func(ctx context.Context, url, plain string) *http.Request {
+				return mcpBodyRequest(t, ctx, url, plain, []any{mcpToolCall(1, "store", storeArgs(title, title)), mcpToolCall(2, read, args)})
+			}, 2)
+			for deadline := time.Now().Add(mcpCancelBound); heldLockWaiters(t, f.pool) > 1; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the read did not end with its client: the test proves nothing")
+				}
+			}
+			if took, gone := f.waitNoLockWaiters(t, 200*time.Millisecond); gone {
+				t.Errorf("the booking was cut off %v after the read beside it ended", took)
+			}
+			select {
+			case <-done: // what Shutdown waits for
+				t.Fatal("the request was over before its store")
+			default:
+			}
+			releaseBooking()
+			waitDone(t, done)
+			var blocks, booked int
+			if err := f.pool.QueryRow(context.Background(), `SELECT count(DISTINCT b.id)::int, count(l.id)::int
+				FROM context_blocks b LEFT JOIN context_access_log l ON l.block_id = b.id AND l.action = 'write' WHERE b.title = $1`, title).Scan(&blocks, &booked); err != nil {
+				t.Fatal(err)
+			}
+			if blocks != 1 || booked != 1 {
+				t.Errorf("%d blocks and %d bookings, want one of each", blocks, booked)
+			}
+		})
 	}
 }
 

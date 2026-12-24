@@ -31,14 +31,18 @@ import (
 // addMCPTool binds the call of every tool with ReadOnlyHint to it
 // (withClientBound), and to the write deadline of its answer
 // (answer_deadline.go). A tool without the hint is never bound: it runs to
-// its end whether or not its client is still there. The REST routes always
-// ended with their client this way.
+// its end whether or not its client is still there, also beside a read tool
+// in one batch and when a notifications/cancelled names it
+// (withToolWriteLine). The REST routes always ended with their client this
+// way.
 //
 // What the hint promises here: nothing the tool does on its context may
 // leave a trace that a cancel could cut in half. The read record is therefore
 // not on it: it is booked after the last read, on the writer's own context
 // (store.RecordBlockReads), so a call that was cut off in a read books
-// nothing. The tenant's config and block types are built for every caller that
+// nothing. The hint does not say that a tool writes nothing: query has it and
+// embeds pending blocks on its way, each vector whole or not at all, and notes
+// a failed attempt on a context of its own. The tenant's config and block types are built for every caller that
 // asks meanwhile, and that build does not end with one of them
 // (config.Store, blocktype.Registry).
 
