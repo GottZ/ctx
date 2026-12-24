@@ -140,6 +140,50 @@ func TestSearchRootSessionRanksLikeTheStoredVectors(t *testing.T) {
 	}
 }
 
+// TestSearchRootSessionReadsTheListsOfAClient: metadata.source_block_ids is
+// what a client wrote, up to the bound of a block's metadata. Lists full of
+// entries that name no block, or one block over and over, cost the time to read
+// them and never the answer: gathered with every entry, 200 of these lists grew
+// an array past the largest value PostgreSQL holds, and the search failed.
+func TestSearchRootSessionReadsTheListsOfAClient(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	seed := func(title string, metadata map[string]any) string {
+		b, err := store.UpsertBlock(ctx, pool, "k", title, "a passage", nil, metadata, "rs-lists", true, store.SensitivityWrite{}, "checkpoint")
+		if err != nil {
+			t.Fatalf("seed %s: %v", title, err)
+		}
+		return b.ID
+	}
+	part := seed("the part", nil)
+	same := make([]string, 26000)
+	for i := range same {
+		same[i] = part
+	}
+	seed("no ids", map[string]any{"root_session_id": "r", "source_block_ids": make([]any, 200000)})
+	seed("one id", map[string]any{"root_session_id": "r", "source_block_ids": same})
+	tr := &exactTitleTracer{match: "WITH own"}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = tr
+	tp, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tp.Close()
+	rows, _, err := store.SearchBlocksPage(ctx, tp, nil, "passage", []string{"rs-lists"}, "", "", "r", nil, nil, 10, true, nil, nil, []string{"checkpoint"}, nil, nil, nil)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("the session answers %v, %v; want the part and its two manifests", rootIDs(rows), err)
+	}
+	// The ids that reach the read by primary key are the three blocks'.
+	cost := testdb.ExplainCustom(t, (&rrPlanners{t: t}).pool(pool, testdb.DeploymentRandomPageCost, tr.settings), tr.sql, tr.args...)
+	if got := rootPlanOf(t, cost).listRows(); got != 3 {
+		t.Errorf("%v ids reach the array, want 3: %s", got, headPlanChain(t, cost.Plan))
+	}
+}
+
 func rootIDs(rows []store.BlockPreview) []string {
 	ids := make([]string, len(rows))
 	for i, r := range rows {

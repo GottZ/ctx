@@ -25,8 +25,11 @@ import (
 // statement runs. So the vectors of the type can go one day, and a passage
 // stays findable.
 //
-// The cost is that of the text of the session: some 7 ms for a part of 36 000
-// characters, whatever else the store holds.
+// The cost is processor time for the text of the session, 7 to 20 ms for a part
+// of 36 000 characters, whatever else the store holds. A session of 50 small
+// blocks reads 60 to 145 buffers beside 100 000 saved blocks and beside
+// 1 000 000, where the search over the type reads 25 126 and 250 031
+// (search_root_session_cost_integration_test.go).
 
 // rootSessionType is the one block type a root session consists of. The blocks
 // of other types that carry a root_session_id (the insights distilled from a
@@ -56,9 +59,10 @@ func CheckRootSession(rootSession string, types []string) error {
 
 // searchRootSession runs the statement of searchRootSessionSQL; see
 // SearchBlocksPage for `more`. It runs in a read-only transaction of its own,
-// under the planner settings of the search by title: sorts off holds the first
-// step to its index, and the plan of a session's few rows is priced high
-// enough by the planner to be compiled (jit), at more than it costs to run.
+// under the planner settings of the search by title. Sorts off holds the first
+// step to its index. jit off: the planner's price follows the size of the store
+// (2 707 at 100 000 blocks, 26 206 at 1 000 000), not that of the session, and
+// from some 4 000 000 blocks on it would have the statement compiled.
 func searchRootSession(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p searchParams) ([]BlockPreview, bool, error) {
 	sql, args := searchRootSessionSQL(p)
 	var rows []BlockPreview
@@ -103,24 +107,31 @@ func searchRootSession(ctx context.Context, pool *pgxpool.Pool, set *blocktype.S
 //   - own reads idx_blocks_checkpoint_root and nothing else. It asks for its
 //     rows in the order of that index, and the statement runs with sorts off,
 //     so no other way into the table is left. Left to the cost, the planner
-//     takes the share a session has of the index for its share of the table:
-//     where a store of a million blocks holds a handful of sessions it expects
-//     a good part of the million rows, and scans the table
+//     takes the share a session has of the index for its share of the table,
+//     expects far more rows than there are, and reads every entry of the type
+//     or of the scope in their own indexes as well
 //     (TestSearchRootSessionInAStoreOfFewSessions). The session is a range from
 //     itself to itself, because an order by a column held to one value is no
 //     order to the planner.
 //   - named reads the session's blocks by primary key. The ids arrive as one
 //     array, not as a join, whose size the planner would have to guess from
-//     the lists. An entry that is no uuid names no block.
-//   - The visibility and the filters come after it. Beside the ids a generic
-//     plan reads the tag index or the scope index as well.
+//     the lists. The lists are the client's: an entry that is no uuid names no
+//     block, and neither those nor repeated ones reach the array, which a few
+//     hundred manifests full of them would grow past what PostgreSQL holds in
+//     one value.
+//   - The visibility, the filters and even the type and the archived flag come
+//     after it. Beside the ids a generic plan reads the tag index or the scope
+//     index as well, and where the statistics are older than the first saved
+//     session every plan took the type's index for the smaller one and read
+//     every saved block (TestSearchRootSessionBeforeTheStatisticsKnowOne).
 //   - The vectors are computed last, once for each row still there, from the
 //     text and with the configurations of context_blocks_fulltext() (migration
 //     178), so they are the ones the row's columns hold.
 //
 // With a query the order is the ranked search's (rank, a tie by id descending)
 // and the cursor is ignored; without one it is the listing's, and the keyset
-// cursor pages on. A `title` is one more filter here.
+// cursor pages on. A `title` is one more filter here, and its order is the
+// listing's with a query too, as in searchTitleSQL.
 func searchRootSessionSQL(p searchParams) (string, []any) {
 	limit := ClampLimit(p.Limit, SearchDefaultLimit, SearchMaxLimit)
 	if p.ProbeNext && p.Query == "" {
@@ -146,7 +157,7 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 		}
 	}
 	readable := visible("$1")
-	filter := []string{visible("$1")}
+	filter := []string{"type_name = '" + rootSessionType + "'", "NOT is_archived", visible("$1")}
 	if p.Sensitivity != nil {
 		readable = visible(bind(p.ReadScopes)) // the manifests are read, not answered
 		filter = append(filter, sensitivityCeilingSQL(bind(levels)))
@@ -178,6 +189,9 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 	page, order := `SELECT * FROM named WHERE `+strings.Join(filter, " AND "), "updated_at DESC, id DESC"
 	if p.Query != "" {
 		query := bind(p.Query)
+		if p.Title == "" {
+			order = "search_rank DESC, id DESC"
+		}
 		page = fmt.Sprintf(`SELECT %[3]s, GREATEST(ts_rank_cd(ts_de, plainto_tsquery('german', %[1]s)), ts_rank_cd(ts_en, plainto_tsquery('english', %[1]s))) AS search_rank FROM (
 		SELECT *, to_tsvector('german', body) AS ts_de, to_tsvector('english', body) AS ts_en FROM (
 			SELECT *, coalesce(title::text, '') || ' ' || content AS body FROM (
@@ -186,7 +200,6 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 			OFFSET 0) AS texts
 		OFFSET 0) AS vectors
 	 WHERE ts_de @@ plainto_tsquery('german', %[1]s) OR ts_en @@ plainto_tsquery('english', %[1]s)`, query, page, pageCols)
-		order = "search_rank DESC, id DESC"
 	}
 	return fmt.Sprintf(`WITH own AS MATERIALIZED (
 	SELECT id, CASE WHEN jsonb_typeof(metadata->'source_block_ids') = 'array' THEN metadata->'source_block_ids' END AS listed
@@ -195,13 +208,13 @@ func searchRootSessionSQL(p searchParams) (string, []any) {
 	   AND type_name = '%[4]s' AND NOT is_archived AND %[5]s
 	 ORDER BY metadata->>'root_session_id', created_at DESC
 ), named AS MATERIALIZED (
-	SELECT %[2]s FROM context_blocks
+	SELECT %[2]s, is_archived FROM context_blocks
 	 WHERE id = ANY(ARRAY(
 			SELECT id FROM own
-			UNION ALL
+			UNION
 			SELECT CASE WHEN pg_input_is_valid(e.part, 'uuid') THEN e.part::uuid END
-			  FROM own CROSS JOIN LATERAL jsonb_array_elements_text(own.listed) AS e(part)))
-	   AND type_name = '%[4]s' AND NOT is_archived
+			  FROM own CROSS JOIN LATERAL jsonb_array_elements_text(own.listed) AS e(part)
+			 WHERE pg_input_is_valid(e.part, 'uuid')))
 )
 SELECT %[1]s FROM (
 	%[6]s

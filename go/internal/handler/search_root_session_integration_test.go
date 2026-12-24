@@ -109,6 +109,7 @@ func TestSearchRootSessionShowsOnlyWhatTheSearchShowed_Integration(t *testing.T)
 	floor := config.ScopeFloor{aSecond: backends.SensInternal}
 
 	blocks := map[string]*rsBlock{}
+	const shared = "a part titled like others" // one title in many categories and scopes
 	n := 0
 	add := func(b rsBlock) *rsBlock {
 		n++
@@ -127,10 +128,14 @@ func TestSearchRootSessionShowsOnlyWhatTheSearchShowed_Integration(t *testing.T)
 	for _, scope := range []string{aHome, aSecond, aClosed, bShared, bHome} {
 		// Parts that name the session, and parts only the manifest of the scope lists.
 		add(rsBlock{category: "rs-public", scope: scope, level: backends.SensPublic, root: rsRoot, tags: []string{"part", "ctx"}})
-		add(rsBlock{category: "rs-personal", scope: scope, level: backends.SensPersonal, root: rsRoot, tags: []string{"part"}})
+		add(rsBlock{title: shared, category: "rs-personal", scope: scope, level: backends.SensPersonal, root: rsRoot, tags: []string{"part"}})
 		var ids []string
 		for _, level := range []backends.Sensitivity{backends.SensPublic, backends.SensInternal, backends.SensCredentials} {
-			ids = append(ids, add(rsBlock{category: "rs-" + string(level), scope: scope, level: level, tags: []string{"part", "ctx"}}).id)
+			part := rsBlock{category: "rs-" + string(level), scope: scope, level: level, tags: []string{"part", "ctx"}}
+			if level != backends.SensPublic {
+				part.title = shared
+			}
+			ids = append(ids, add(part).id)
 		}
 		// The manifest lies above every ceiling but one, and repeats an entry.
 		add(rsBlock{title: "manifest of " + scope, category: "rs-public", scope: scope, level: backends.SensCredentials, root: rsRoot,
@@ -296,7 +301,7 @@ func TestSearchRootSessionShowsOnlyWhatTheSearchShowed_Integration(t *testing.T)
 			return member
 		}
 		for _, category := range []string{"", "rs-public", "rs-nowhere"} {
-			for _, more := range []map[string]any{{}, {"tags": []string{"part"}}, {"tags_all": []string{"part", "ctx"}}, {"tags": []string{"no-tag"}}, {"types_exclude": []string{"checkpoint"}}, {"title": "saved part 05"}} {
+			for _, more := range []map[string]any{{}, {"tags": []string{"part"}}, {"tags_all": []string{"part", "ctx"}}, {"tags": []string{"no-tag"}}, {"types_exclude": []string{"checkpoint"}}, {"title": shared}} {
 				for _, query := range []string{"", rsWord, "Sitzung über Quasare", "session line", "nowhere"} {
 					for _, ceiling := range []string{"", "public", "internal", "personal", "credentials"} {
 						base := with(more, map[string]any{"limit": 50, "types": []string{"checkpoint"}})
@@ -519,6 +524,36 @@ func TestSearchRootSessionOnTheChatTool_Integration(t *testing.T) {
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("chat %s: %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+// TestSearchRootSessionKeepsTheClusterFacet: next to root_session the topic
+// facet keeps the blocks it keeps without it. Every block of the fixture is of
+// the session, so the two answers are the same.
+func TestSearchRootSessionKeepsTheClusterFacet_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	c6Seed(t, pool)
+	bgBlock(t, pool, "private", "in no topic")
+	if _, err := pool.Exec(context.Background(), `UPDATE context_blocks SET type_name = 'checkpoint', metadata = metadata || jsonb_build_object('root_session_id', $1::text)`, rsRoot); err != nil {
+		t.Fatal(err)
+	}
+	h := NewSearchHandler(pool, staticConfigStore{cfg: &config.Config{ClusterOps: config.ClusterOpsConfig{FacetEnabled: true}}}, vw6Cfg(t, pool).Blocktypes)
+	for cluster, want := range map[string]bool{"": true, c6TopicPrivate: true, c6TopicWork: false} {
+		var answers [2]struct {
+			Results []map[string]any `json:"results"`
+		}
+		for i, root := range []string{"", rsRoot} {
+			code, body := c6Do(t, h, map[string]any{"types": []string{"checkpoint"}, "cluster": cluster, "root_session": root})
+			if err := json.Unmarshal([]byte(body), &answers[i]); err != nil || code != http.StatusOK {
+				t.Fatalf("cluster %q, root_session %q: status %d, %v: %s", cluster, root, code, err, body)
+			}
+		}
+		if !reflect.DeepEqual(answers[1], answers[0]) || len(answers[0].Results) > 0 != want {
+			t.Errorf("cluster %q: the session answers %v, the search %v", cluster, rsTitles(answers[1].Results), rsTitles(answers[0].Results))
 		}
 	}
 }

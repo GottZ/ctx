@@ -15,10 +15,11 @@
 // EXPLAINs the statement it sent, under the settings it sent it with, as a
 // generic and as a custom plan, at both random_page_cost values.
 // TestSearchRootSessionInAStoreOfFewSessions does the same where the share a
-// session has of the index misleads the planner. TestSearchRootSessionMeasure
-// prints the same table for other stores:
+// session has of the index misleads the planner, and
+// TestSearchRootSessionBeforeTheStatisticsKnowOne where its statistics are
+// older than the sessions. TestSearchRootSessionMeasure prints the same table for other stores:
 //
-//	go test -tags=integration ./internal/store/ -run 'TestSearchRootSession(Cost|InAStoreOfFewSessions)' -count=1 -v
+//	go test -tags=integration ./internal/store/ -run 'TestSearchRootSession(Cost|InAStoreOfFewSessions|BeforeTheStatisticsKnowOne)' -count=1 -v
 //	CTX_ROOT_MEASURE=20000:50:100:0:400,30:50:0:1000000:400 go test -tags=integration -p 1 ./internal/store/ -run TestSearchRootSessionMeasure -count=1 -v -timeout 2h
 package store_test
 
@@ -64,12 +65,15 @@ func rootBlockID(i int) string { return fmt.Sprintf("019a0000-0000-7000-8000-%01
 // parts of every second one without a session of their own (ctx_checkpoint from
 // 0.15.0), tenants small scopes with 100 blocks each, others blocks of a ranked
 // type in rootScope, and width characters of text in a part.
+//
+// stale: the statistics are from before the sessions were saved.
 type rootStore struct {
 	sessions, blocks, tenants, others, width int
+	stale                                    bool
 }
 
 func (s rootStore) key() string {
-	return fmt.Sprintf("i343-root-%d-%d-%d-%d-%d", s.sessions, s.blocks, s.tenants, s.others, s.width)
+	return fmt.Sprintf("i343-root-%d-%d-%d-%d-%d-%v", s.sessions, s.blocks, s.tenants, s.others, s.width, s.stale)
 }
 
 func (s rootStore) row(i int) []any {
@@ -122,7 +126,29 @@ func (s rootStore) row(i int) []any {
 }
 
 func (s rootStore) seed(ctx context.Context, pool *pgxpool.Pool) error {
-	total := s.sessions*s.blocks + rootSharedBy + s.tenants*100 + s.others
+	saved := s.sessions * s.blocks
+	total := saved + rootSharedBy + s.tenants*100 + s.others
+	if !s.stale {
+		if err := s.copyRows(ctx, pool, 0, total); err != nil {
+			return err
+		}
+		_, err := pool.Exec(ctx, `VACUUM (ANALYZE) context_blocks`)
+		return err
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_blocks SET (autovacuum_enabled = false)`); err != nil {
+		return err
+	}
+	if err := s.copyRows(ctx, pool, saved+rootSharedBy, total); err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, `VACUUM (ANALYZE) context_blocks`); err != nil {
+		return err
+	}
+	return s.copyRows(ctx, pool, 0, saved+rootSharedBy)
+}
+
+// copyRows writes the rows from up to and without to.
+func (s rootStore) copyRows(ctx context.Context, pool *pgxpool.Pool, from, to int) error {
 	const workers = 4
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
@@ -133,7 +159,7 @@ func (s rootStore) seed(ctx context.Context, pool *pgxpool.Pool) error {
 			_, err := pool.CopyFrom(ctx, pgx.Identifier{"context_blocks"},
 				[]string{"id", "category", "title", "content", "scope", "type_name", "sensitivity", "sensitivity_source", "created_at", "updated_at", "metadata", "tags"},
 				pgx.CopyFromFunc(func() ([]any, error) {
-					if next >= total {
+					if next >= to {
 						return nil, nil
 					}
 					r := s.row(next)
@@ -143,15 +169,11 @@ func (s rootStore) seed(ctx context.Context, pool *pgxpool.Pool) error {
 			if err != nil {
 				errs <- fmt.Errorf("copy: %w", err)
 			}
-		}(wk)
+		}(from + wk)
 	}
 	wg.Wait()
 	close(errs)
-	for err := range errs {
-		return err
-	}
-	_, err := pool.Exec(ctx, `VACUUM (ANALYZE) context_blocks`)
-	return err
+	return <-errs
 }
 
 // rootCase is one search as a caller sends it.
@@ -163,7 +185,7 @@ type rootCase struct {
 	after                  bool
 	grants                 int // that many granted blocks of rootForeign
 	ceiling                backends.Sensitivity
-	rows                   int
+	rows                   int // the rows of the answer, -1 for any
 }
 
 // rootCases are the searches held to the bound, in a store of rootBlocks blocks
@@ -229,7 +251,7 @@ func rootSessionRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c ro
 		last := got[len(got)-1]
 		got = search(&store.SearchCursor{UpdatedAt: last.UpdatedAt, ID: last.ID})
 	}
-	if len(got) != c.rows {
+	if c.rows >= 0 && len(got) != c.rows {
 		t.Fatalf("%s: %d rows, want %d", c.name, len(got), c.rows)
 	}
 	if tr.sql == "" || tr.err != nil {
@@ -253,12 +275,28 @@ func rootSessionRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c ro
 // add a page each (360).
 const rootSessionBound = 500
 
-// rootPlanNode is the part of a plan node rootSessionReads reads.
+// rootPlanNode is the part of a plan node rootSessionReads and listRows read.
 type rootPlanNode struct {
-	Relation  string         `json:"Relation Name"`
-	Index     string         `json:"Index Name"`
-	TotalCost float64        `json:"Total Cost"`
-	Plans     []rootPlanNode `json:"Plans"`
+	Relation   string         `json:"Relation Name"`
+	Index      string         `json:"Index Name"`
+	Subplan    string         `json:"Subplan Name"`
+	ActualRows float64        `json:"Actual Rows"`
+	TotalCost  float64        `json:"Total Cost"`
+	Plans      []rootPlanNode `json:"Plans"`
+}
+
+// listRows is the number of ids the statement gathers into its array, -1 where
+// the plan does not show it.
+func (n rootPlanNode) listRows() float64 {
+	if strings.HasPrefix(n.Subplan, "InitPlan") {
+		return n.ActualRows
+	}
+	for _, p := range n.Plans {
+		if rows := p.listRows(); rows >= 0 {
+			return rows
+		}
+	}
+	return -1
 }
 
 // rootSessionReads lists how the plan reads context_blocks: the index of each
@@ -337,6 +375,20 @@ func TestSearchRootSessionInAStoreOfFewSessions(t *testing.T) {
 	rootSessionHold(t, pool, 2)
 }
 
+// TestSearchRootSessionBeforeTheStatisticsKnowOne: 20 000 saved blocks came
+// after the last ANALYZE of a store of 100 000, which autovacuum repeats only
+// after some 10 000 changes, 100 000 in a store of a million. The planner takes
+// the type to be next to empty, and as long as the statement named it beside
+// the ids it read every block of the type instead of the ids.
+func TestSearchRootSessionBeforeTheStatisticsKnowOne(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	s := rootStore{sessions: 400, blocks: rootBlocks, others: 100000, width: 400, stale: true}
+	pool := testdb.SetupSeededTestDB(t, s.key(), s.seed)
+	rootSessionHold(t, pool, 200)
+}
+
 func TestSearchRootSessionMeasure(t *testing.T) {
 	stores := os.Getenv("CTX_ROOT_MEASURE")
 	if testing.Short() || stores == "" {
@@ -355,7 +407,7 @@ func TestSearchRootSessionMeasure(t *testing.T) {
 		ranked := testdb.ExplainCustom(t, planners.pool(pool, testdb.DeploymentRandomPageCost, nil), sql, args...)
 		t.Logf("ROOT %s | every session, stored vectors | %d buffers | %.2f ms | %s", s.key(), ranked.Buffers, ranked.ExecMs, headPlanChain(t, ranked.Plan))
 		for _, c := range rootCases(s.sessions / 2) {
-			c.rows = min(c.rows, 10)
+			c.rows = -1 // they follow the blocks a session holds
 			rootSessionRun(t, pool, planners, c, func(kind, rpc string, cost testdb.PlanCost) {
 				t.Logf("ROOT %s | %s | rpc %s %s | %d buffers | %.2f ms | cost %.0f | %s", s.key(), c.name, rpc, kind, cost.Buffers, cost.ExecMs, rootPlanOf(t, cost).TotalCost, headPlanChain(t, cost.Plan))
 			})
