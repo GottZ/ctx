@@ -162,6 +162,13 @@ func TestRefusedAsItWasIsSentAtOnceOnceItChanged(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"the repository": func(t *testing.T, e i491Env, id string) {
+			// As the refusal of another repository stands on a draft that stays the
+			// project's: the other two refusals are of this one.
+			if _, err := e.pool.Exec(ctx, `UPDATE context_project_sync_map SET metadata = jsonb_set(metadata, '{push_refused,repository}', '"another"') WHERE block_id = $1::uuid`, id); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"nothing": func(*testing.T, i491Env, string) {},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -176,7 +183,7 @@ func TestRefusedAsItWasIsSentAtOnceOnceItChanged(t *testing.T) {
 			}
 			change(t, e, last)
 			_, sent, _ := rated(e, m, 30)
-			want := []string{"new Kettle 3", "new Kettle 1"} // its own turn, then the oldest refusal
+			want := []string{"new Kettle 3", "new Kettle 1"} // in front, then the oldest refusal
 			if name == "nothing" {
 				want = want[1:]
 			}
@@ -228,8 +235,9 @@ func TestRefusedDraftsDoNotFillTheListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.proj = *proj
-	if r, err := e.pushOnErr(e.pool); err != nil || r.Failed != pushBatchLimit {
-		t.Fatalf("the first push: %+v %v", r, err)
+	// The two edits of the comments go, those of the issues stand behind the drafts.
+	if r, err := e.pushOnErr(e.pool); err != nil || r.Failed != pushBatchLimit || r.Left != 2 || !strings.Contains(strings.Join(r.said, " "), "one sync looks at") {
+		t.Fatalf("the first push: %+v %v, want the issues' two edits left", r, err)
 	}
 	if r, err := e.pushOnErr(e.pool); err != nil || e.gh.issue(t, 5).Body != "edited here" || e.gh.issue(t, 6).Body != "edited here" {
 		t.Errorf("KEPT OUT: the forge holds %q and %q after the second push: %+v %v", e.gh.issue(t, 5).Body, e.gh.issue(t, 6).Body, r, err)
@@ -253,6 +261,65 @@ func TestAPushOutOfItsRateSaysWhatItLeaves(t *testing.T) {
 	}
 	if status, last := projectState(t, e); status != "idle" || last != "" {
 		t.Errorf("the project after it: %s, %q", status, last)
+	}
+}
+
+// What another instance's push holds is skipped and not left, and a skip is
+// counted once.
+func TestAPushOutOfItsRateDoesNotCountWhatItSkipped(t *testing.T) {
+	ctx := context.Background()
+	e, m := notTakenEnv(t, "oos")
+	other, err := e.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	if ok, err := store.TryPushLock(ctx, other, e.id(t)); err != nil || !ok {
+		t.Fatalf("the push lock of issue 5: %v %v", ok, err)
+	}
+	st, sent, _ := rated(e, m, 1)
+	if !slices.Equal(sent, []string{"issue 6"}) || st.PushSkipped != 1 || counted(t, e, st, "push_left") != 2 {
+		t.Errorf("the run sent %q: %+v, want issue 5 skipped and the two comments left", sent, st)
+	}
+	if _, err := other.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A push that ends on an error counts what is still to be sent, also where the end
+// was that of its context.
+func TestAPushThatEndsOnAnErrorCountsWhatItLeaves(t *testing.T) {
+	e, m := notTakenEnv(t, "oer")
+	e.gh.refuse("issues/6", http.StatusForbidden)
+	if st, sent, err := rated(e, m, 30); err == nil || !st.Aborted || !slices.Equal(sent, []string{"issue 5", "issue 6"}) || counted(t, e, st, "push_left") != 3 {
+		t.Errorf("the run whose second edit answers 403 sent %q: %+v %v, want three left", sent, st, err)
+	}
+	e.gh.refuse("issues/6", 0)
+	ctx, end := context.WithCancel(context.Background())
+	defer end()
+	e.gh.seam(nil, end)
+	r, err := NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject(ctx, e.proj, e.gh.client(), e.gh.repo(), alwaysAllow)
+	if err == nil || r.Pushed != 1 || r.Left != 2 {
+		t.Errorf("the push whose context ended with its first edit: %+v %v, want two left", r, err)
+	}
+}
+
+// A refused entity whose write ends the run does not keep the others from their
+// turn.
+func TestRefusedEntityThatEndsTheRunGoesToTheEndOfTheOrder(t *testing.T) {
+	e, m := notTakenEnv(t, "rfe")
+	e.gh.refuse("issues/comments/77", http.StatusUnprocessableEntity)
+	e.gh.refuse("issues/comments/78", http.StatusUnprocessableEntity)
+	if st, _, _ := rated(e, m, 30); st.Pushed != 2 || st.PushFailed != 2 {
+		t.Fatalf("the first run: %+v", st)
+	}
+	e.gh.refuse("issues/comments/77", http.StatusForbidden)
+	e.gh.refuse("issues/comments/78", 0)
+	if st, sent, _ := rated(e, m, 30); !slices.Equal(sent, []string{"comment 77"}) || !st.Aborted {
+		t.Fatalf("the second run sent %q: %+v, want it to end at the 403", sent, st)
+	}
+	if st, sent, _ := rated(e, m, 30); st.Pushed != 1 || !slices.Contains(sent, "comment 78") {
+		t.Errorf("NEVER ITS TURN: the third run sent %q: %+v", sent, st)
 	}
 }
 

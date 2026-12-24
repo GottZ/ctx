@@ -497,7 +497,7 @@ func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.Projec
 // (store.ResetForgeStamps, issue #839). The hold comes with the last page: a run
 // that listed an entity before its page came would save its cursor past it. A
 // reset that ends before that says so, and one asked for again goes on with what is
-// left. The last page writes the audit row, and where more than one page is reset
+// left; the caller sees to it that ctx is not its client's. The last page writes the audit row, and where more than one page is reset
 // the first one says that the reset began (more).
 func (r *Resolver) ResetStamps(ctx context.Context, project store.ProjectRow, blockID string, stamp store.AuditStamp) (ResetResult, error) {
 	res := ResetResult{Legs: []string{}}
@@ -547,14 +547,15 @@ func (r *Resolver) ResetStamps(ctx context.Context, project store.ProjectRow, bl
 		return res, err
 	}
 	for at := (store.StampedMapping{}); ; {
+		n := res.Reset
 		page, last, err := store.NextStamped(ctx, r.pool, project.ID, at)
 		if err == nil {
 			err = write(func(tx pgx.Tx) error {
-				n, err := store.ResetForgeStamps(ctx, tx, project.ID, page)
+				changed, err := store.ResetForgeStamps(ctx, tx, project.ID, page)
 				if err != nil {
 					return err
 				}
-				n += res.Reset
+				n += changed
 				switch {
 				case last:
 					kinds, err := store.MappedKinds(ctx, tx, project.ID)
@@ -569,9 +570,11 @@ func (r *Resolver) ResetStamps(ctx context.Context, project store.ProjectRow, bl
 						return err
 					}
 				}
-				res.Reset = n
 				return nil
 			})
+		}
+		if err == nil {
+			res.Reset = n
 		}
 		switch {
 		case err != nil && res.Reset > 0:

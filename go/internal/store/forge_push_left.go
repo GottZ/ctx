@@ -42,18 +42,30 @@ func MarkPushRefused(ctx context.Context, db pgxdb.Execer, blockID string, versi
 	return nil
 }
 
+// PushRefusedLast puts the mapping of blockID at the end of those the forge refused
+// (ListRefusedPushes) without a new refusal: the push asked for it, and the answer
+// was none about it.
+func PushRefusedLast(ctx context.Context, db pgxdb.Execer, blockID string) error {
+	if _, err := db.Exec(ctx, `
+		UPDATE context_project_sync_map SET metadata = jsonb_set(metadata, '{push_refused,at}', `+utcJSON(`clock_timestamp()`)+`)
+		 WHERE block_id = $1::uuid AND metadata ? 'push_refused'`, blockID); err != nil {
+		return fmt.Errorf("store: put a refused push last: %w", err)
+	}
+	return nil
+}
+
 // RefusedPush is a push candidate the forge refuses as it is.
 type RefusedPush struct {
 	EntityKind, BlockID string
 }
 
 // ListRefusedPushes returns up to limit push candidates of the project the forge
-// refuses as they are, the one asked for longest ago first. A new comment that
-// waits for its issue is none of them.
-func ListRefusedPushes(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]RefusedPush, error) {
+// refuses as they are, the one asked for longest ago first and without the blocks
+// of except. A new comment that waits for its issue is none of them.
+func ListRefusedPushes(ctx context.Context, pool *pgxpool.Pool, projectID string, except []string, limit int) ([]RefusedPush, error) {
 	rows, err := pool.Query(ctx, `SELECT m.entity_kind, b.id::text`+pushAheadSQL+`
-		   AND `+pushRefusedSQL+` AND NOT `+commentWaitsSQL+`
-		 ORDER BY m.metadata->'push_refused'->>'at', m.block_id LIMIT $2`, projectID, limit)
+		   AND `+pushRefusedSQL+` AND NOT `+commentWaitsSQL+` AND NOT m.block_id = ANY($2::uuid[])
+		 ORDER BY m.metadata->'push_refused'->>'at', m.block_id LIMIT $3`, projectID, append([]string{}, except...), limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: list refused pushes: %w", err)
 	}

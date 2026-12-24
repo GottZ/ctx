@@ -275,7 +275,10 @@ const (
 	resetStampsSQL = `UPDATE context_project_sync_map
 		   SET forge_updated_at = NULL, metadata = metadata - 'forge_seen'
 		 WHERE project_id = $1::uuid AND ` + stampedSQL
-	stampedSQL = `entity_kind IN ('issue', 'comment') AND (forge_updated_at IS NOT NULL OR metadata ? 'forge_seen')`
+	// IS TRUE keeps the kinds out of the conditions the index is entered by: with
+	// them NextStamped starts at the first mapping of the kind and not behind the
+	// last page, 5 s of its reads instead of 0.4 s at 200 000 mappings.
+	stampedSQL = `(entity_kind IN ('issue', 'comment')) IS TRUE AND (forge_updated_at IS NOT NULL OR metadata ? 'forge_seen')`
 )
 
 // ResetForgeStamp resets the mapping of blockID when it belongs to projectID and

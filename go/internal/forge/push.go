@@ -55,7 +55,7 @@ type PushResult struct {
 	Skipped   int  // entities left to the next run: another instance's push held them, wrote them since the listing, or a pull flagged them since (a DEBUG line names which, issue #491)
 	Throttled bool // the token bucket ran dry — the pass stopped early
 	Failed    int  // entities the forge did not take, the pass went on behind them (Pusher.notTaken)
-	Left      int  // entities the pass did not come to: the bucket ran dry, or there were more than one pass lists
+	Left      int  // entities still to be sent when the pass ended before its end: the bucket ran dry, a listing was full, or an error
 	Refused   int  // entities the forge refuses as they are, those of this pass and of earlier ones (refusedAgain)
 	Waiting   int  // new comments whose issue is not at the forge or stands behind the push gate
 
@@ -63,6 +63,7 @@ type PushResult struct {
 	said        []string // what Left, Refused and Waiting are, for last_error
 	full        bool     // a listing had more than it takes
 	skipped     []string // the blocks of Skipped
+	refused     []string // the blocks of Failed that stand behind the others now
 }
 
 // Pusher owns the I-H push pass. It holds the pool (candidate enumeration +
@@ -91,7 +92,7 @@ func (p *Pusher) PushProject(ctx context.Context, project store.ProjectRow, clie
 		return res, nil // §5.6: pull-only until an explicit tenant-admin toggle
 	}
 	err := p.drain(ctx, project, askedBeforeAWrite(ctx, client, repo, project), repo, allow, &res)
-	p.countLeft(ctx, project.ID, &res)
+	p.countLeft(ctx, project.ID, err != nil, &res)
 	return res, err
 }
 
@@ -99,10 +100,6 @@ func (p *Pusher) PushProject(ctx context.Context, project store.ProjectRow, clie
 // is visible, and what the forge refuses as it is behind both.
 func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, allow func() bool, res *PushResult) error {
 	pol := resolveIssuePolicy(p.snapshot(ctx, project.Scope))
-	refused, err := store.ListRefusedPushes(ctx, p.pool, project.ID, pushBatchLimit)
-	if err != nil {
-		return err
-	}
 	issues, err := store.ListIssuePushCandidates(ctx, p.pool, project.ID, pushBatchLimit)
 	if err != nil {
 		return err
@@ -129,7 +126,7 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 	if cont, err := comments(); err != nil || !cont {
 		return err
 	}
-	created, err := p.refusedAgain(ctx, project, client, repo, pol, allow, refused, res)
+	created, err := p.refusedAgain(ctx, project, client, repo, pol, allow, res)
 	if err != nil || !created || res.Throttled {
 		return err
 	}
@@ -141,11 +138,12 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 // asked for longest ago first, and goes on for as long as it takes them: a rule of
 // the forge that changed lets all of them out in one run, and one that did not
 // costs each run a single write. One it refuses again goes to the end of the
-// order, so each has its turn (issue #839). Before, every run sent all of them,
+// order, and so does one whose write ended the run, so each has its turn (issue
+// #839). Before, every run sent all of them,
 // ahead of everything else, and thirty took the whole rate of the token. created
 // says that an issue was among those it took.
 func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
-	allow func() bool, refused []store.RefusedPush, res *PushResult) (created bool, err error) {
+	allow func() bool, res *PushResult) (created bool, err error) {
 
 	again := func(r store.RefusedPush) (bool, error) {
 		if r.EntityKind == entityKindIssue {
@@ -161,30 +159,40 @@ func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, cli
 		}
 		return p.pushComment(ctx, project, client, repo, allow, &c[0], res)
 	}
+	refused, err := store.ListRefusedPushes(ctx, p.pool, project.ID, res.refused, pushBatchLimit)
+	if err != nil {
+		return false, err
+	}
 	for _, r := range refused {
 		pushed, failed := res.Pushed, res.Failed
 		cont, err := again(r)
 		created = created || r.EntityKind == entityKindIssue && res.Pushed > pushed
-		if err != nil || !cont || res.Failed > failed {
-			return created, err
+		if err != nil {
+			return created, errors.Join(err, store.PushRefusedLast(context.WithoutCancel(ctx), p.pool, r.BlockID))
+		}
+		if !cont || res.Failed > failed {
+			break
 		}
 	}
 	return created, nil
 }
 
-// countLeft counts and names what the pass leaves unsent. It is the run's
-// bookkeeping: also of a pass that failed, not bound by the run's deadline, and
-// its own failure ends no run. Left is only what the pass itself put off; a
-// write that came in behind its listing is the next run's anyway.
-func (p *Pusher) countLeft(ctx context.Context, projectID string, res *PushResult) {
+// countLeft counts and names what the pass leaves unsent; failed says that an
+// error ended it, which is what the run says then. It is the run's bookkeeping: also
+// of a pass that failed, not bound by the run's deadline, and its own failure ends
+// no run. Of a pass that came to its end nothing is Left: a write that came in behind
+// its listing is the next run's anyway.
+func (p *Pusher) countLeft(ctx context.Context, projectID string, failed bool, res *PushResult) {
 	left, err := store.CountPushLeft(context.WithoutCancel(ctx), p.pool, projectID, res.skipped)
 	if err != nil {
 		slog.Warn("forge: what the push left unsent is not counted", "project", projectID, "error", err)
 		return
 	}
 	res.Refused, res.Waiting = left.Refused, left.NoIssue+left.Gated
-	if left.Rest > 0 && (res.Throttled || res.full) {
+	if failed || res.Throttled || res.full {
 		res.Left = left.Rest
+	}
+	if res.Left > 0 && !failed {
 		why := fmt.Sprintf("one sync looks at %d issues and %d comments at most", pushBatchLimit, pushBatchLimit)
 		if res.Throttled {
 			why = fmt.Sprintf("the rate of its token, %d writes a minute, was used up", contentPOSTsPerMin)
@@ -314,6 +322,7 @@ func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refus
 		if err := store.MarkPushRefused(ctx, p.pool, own.BlockID, sent, own.BaseHash, repository); err != nil {
 			return err
 		}
+		res.refused = append(res.refused, own.BlockID)
 	}
 	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "mapping_of_block", needs.BlockID, "error", r.err)
 	if res.Failed++; res.Failed == 1 {

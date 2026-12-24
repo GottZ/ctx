@@ -497,6 +497,14 @@ func runIssuesStampReset(getClient func() (*Client, error), project, blockID str
 		data["block_id"] = blockID
 	} else {
 		data["all"] = true
+		capped := getClient // the reset of a large project runs for minutes, to its end whatever the client does
+		getClient = func() (*Client, error) {
+			c, err := capped()
+			if err != nil {
+				return nil, err
+			}
+			return c.withTimeout(purgeCallBudget), nil
+		}
 	}
 	resp, err := issuesManage(getClient, project, "forge-stamp-reset", data)
 	if err != nil {

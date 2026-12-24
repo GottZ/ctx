@@ -76,7 +76,7 @@ func TestSyncMapReadsMeasure(t *testing.T) {
 			}
 			left := func(what string) {
 				read("the refused, "+what, func() (int, error) {
-					r, err := store.ListRefusedPushes(ctx, one, project, 500)
+					r, err := store.ListRefusedPushes(ctx, one, project, nil, 500)
 					return len(r), err
 				})
 				read("the count of what a push left, "+what, func() (int, error) {

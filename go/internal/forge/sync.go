@@ -130,7 +130,7 @@ type SyncStatus struct {
 	PullSkipped int       `json:"pull_skipped"` // I-G: fetched entities not written — older than the forge observation their mapping records, with content other than the recorded base (a WARN names each)
 	PullFailed  int       `json:"pull_failed"`  // I-G: fetched entities the pull could not take in — unreadable, or refused by the database (a WARN names them, last_error the first); tried again by every run until they are
 	PushFailed  int       `json:"push_failed"`  // I-H: entities the forge did not take — gone from the repository, or refused as sent (a WARN names each, last_error the first); the push went on behind them
-	PushLeft    int       `json:"push_left"`    // I-H: entities the push did not come to: the rate of its token was used up, or there were more than one push lists
+	PushLeft    int       `json:"push_left"`    // I-H: entities still to be sent when the push ended early: the rate of its token was used up, there were more than one push lists, or an error ended it
 	PushRefused int       `json:"push_refused"` // I-H: entities the forge refuses as they are, those of earlier runs among them; asked for again in turn, behind everything else
 	PushWaiting int       `json:"push_waiting"` // I-H: new comments not sent because their issue is not at the forge or stands behind the push gate
 	Conflicts   int       `json:"conflicts"`    // I-G pull + I-H push (truncated data-loss guard)

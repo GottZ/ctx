@@ -7,6 +7,7 @@ package forge
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ func TestABackoffIsOfTheForgeTheRunWentTo(t *testing.T) {
 		}, false},
 		// The token the run was limited with is another one's wait (issue #839).
 		{"the project got another token", func(_ i491Env, setToken func(string) error) error { return setToken("another token") }, false},
+		{"a project without a token got one", func(_ i491Env, setToken func(string) error) error { return setToken("a first token") }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, m := notTakenEnv(t, "pot")
@@ -55,6 +57,11 @@ func TestABackoffIsOfTheForgeTheRunWentTo(t *testing.T) {
 			}
 			if err := setToken("token"); err != nil {
 				t.Fatal(err)
+			}
+			if strings.Contains(tc.name, "without a token") {
+				if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET token_secret = NULL WHERE id = $1::uuid`, e.proj.ID); err != nil {
+					t.Fatal(err)
+				}
 			}
 			inner := m.newForge
 			m.newForge = func(token string) Forge {

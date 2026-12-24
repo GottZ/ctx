@@ -43,8 +43,8 @@ const aheadOfBaseSQL = `(b.updated_at <> m.synced_at AND m.synced_at <> 'infinit
 // MarkPushRefused noted it, and neither the block nor the base has changed since,
 // nor the repository. Such a mapping stays a push candidate, behind all others
 // (ListRefusedPushes).
-var pushRefusedSQL = `COALESCE(m.metadata->'push_refused' @> jsonb_build_object('version', ` + utcJSON(`b.updated_at`) + `,
-	'base', m.base_hash, 'repository', COALESCE(p.sync_cursor->'repository'->>'id', '')), false)`
+var pushRefusedSQL = `(m.metadata ? 'push_refused' AND m.metadata->'push_refused' @> jsonb_build_object('version', ` + utcJSON(`b.updated_at`) + `,
+	'base', m.base_hash, 'repository', COALESCE(p.sync_cursor->'repository'->>'id', '')))`
 
 // commentWaitsSQL is the condition under which a push does not send the new
 // comment m: the mapping of its issue, pm, has no number yet, is not there or
