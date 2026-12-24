@@ -34,6 +34,10 @@ type dbStatus struct {
 	ServerGUCs        []gucRow `json:"server_gucs"` // informativ, nie Drift (design/03 §4.3)
 	Relations         []relRow `json:"relations"`
 	HNSW              hnswRow  `json:"hnsw"`
+	// ContractNotes are the contract report's findings that are no drift, null
+	// when there are none. Contract can be ok with them, and Extensions lists
+	// every extension without saying which of them ctx does not declare.
+	ContractNotes []schemacontract.Note `json:"contract_notes"`
 	// EmbedBacklog is a pointer: null when the Introspektions-Guard (§4.7)
 	// finds no partial index covering the backfill predicate — NEVER a
 	// scanned/scan-avoided 0, that would be a Schein-Wert (Gate G3).
@@ -195,6 +199,7 @@ func buildDBStatus(ctx context.Context, pool *pgxpool.Pool) *dbStatus {
 	db.Contract = dbStatusContractValue(report, hasReport)
 	if hasReport {
 		db.ContractDrifts = len(report.Drifts)
+		db.ContractNotes = report.Notes
 	}
 
 	return db
