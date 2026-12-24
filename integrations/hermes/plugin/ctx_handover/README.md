@@ -24,7 +24,7 @@ the laptop is in your bag.
 - **Your project as it is.** A git project keeps its branches, its stash and the changes you have not committed yet,
   new files included.
 - **Nothing is overwritten.** If the folder on the other machine has changes of its own, your copy lands in a fresh
-  folder next to it.
+  folder next to it. A project that comes back deletes there only what you deleted here; what you did not send stays.
 - **One copy goes on.** The session is locked on the machine you left, so you never continue the wrong one by accident.
 - **The agent knows what happened.** It gets a note: what changed, what did not move, and where the files are now.
 - **Only your machines.** No cloud service in between, no telemetry. Works without ctx.
@@ -70,6 +70,10 @@ What does not work, or only partly:
 - Running programs, subagents and scheduled (cron) jobs do not move. The agent on the other machine gets a note that
   names them.
 - If both copies of a session go on, they are never merged.
+- **Up to 0.1.8 a project that came back could lose files** in its old folder: those the machine it came from had only
+  held back (secrets, large files, files ignored there). The machine that gets a project back decides, so update that
+  one first. Until then look at what the plan and the final message of the way *there* list as left out, compare it with
+  what you have now, and hand back with `--no-workspace` when in doubt.
 - There is no Desktop page of its own yet. Everything runs through `/handover …` in a chat or `hermes handover …` in a
   terminal.
 
@@ -167,8 +171,9 @@ All commands and options: `/handover help`, and [Use](docs/usage.md).
   consent in `/handover setup`, this machine sends one redacted record for its side of a handover to your ctx server,
   after a search there for the session's checkpoint. Apart from these and the model calls above: no third-party
   services, no telemetry, no update checks.
-- **Sent to the other machine:** the session and its files, unredacted, and facts about this machine (system, host and
-  user name, folders, versions, free disk space), never the values of environment variables.
+- **Sent to the other machine:** the session and its files, unredacted, the names of the files that stay behind in the
+  project folder, and facts about this machine (system, host and user name, folders, versions, free disk space), never
+  the values of environment variables.
 - **Inbound:** signed routes under `/api/plugins/ctx_handover/v1/`, behind the dashboard sign-in, while a device that
   connects to this machine is paired or a pairing line made here is still valid. With `inbound: on` they answer as soon
   as this profile has a handover key, even when no device is paired; pairing, an export (since 0.1.5) or

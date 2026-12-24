@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.9
+
+**Update the machine that gets a project back first.** Up to 0.1.8 a project that returned to its folder could lose files
+there:
+
+- **The way back deletes only what the other machine deleted.** Until now a file that was missing in what came back
+  counted as deleted, whatever the reason: a `.env` sent along with `--include-secret` and not released on the way back,
+  a file that had grown over the size limit, one the other machine's ignore rules pass over, one that looks like a key by
+  now, one that changed while it was read. In a repository the uncommitted changes of a tracked file went back to the
+  last commit when the other machine held its changes back. The pack now lists what is still there and was not sent.
+  Such a file stays as it was, staged content included, and the final message names it ("kept here, the other machine
+  did not send it").
+- **Works with an older sender too.** Without that list (0.1.8 and older) nothing is taken for deleted unless git itself
+  or the older lists prove it; the message says which files that left here. An older *receiving* machine still deletes:
+  see [Limits](docs/limits.md).
+- **A return that fails or is interrupted takes nothing with it.** Undoing a half-done step reset every tracked file to
+  the state of the handover, also a tracked `.env` with changes of its own that had never been part of it, and whatever
+  you had typed since a crash. Such files are left alone now, and so are a stash entry and a commit made in the
+  meantime. When the other machine committed a change to a file whose own changes you did not send, the project goes to a
+  new folder instead of failing.
+- A folder without git whose place on the other machine a file has taken by now goes to a new folder; the handover failed.
+- **What is staged of a file you did not send** (`git add -f .env`) is still staged after the way back.
+- **Credentials under a second name:** a hard link that was there only while the file was opened was not noticed. The
+  open file is compared with the credential files the plugin knows, whatever its number of names.
+- Packing a repository ends also while a program keeps writing new secret files into it.
+- A handover that 0.1.8 or older prepared here and that is resumed after the update is stopped instead of finished: hand
+  over again.
+
 ## 0.1.8
 
 Follows Hermes v1.1.0. What a handover left out, or could have taken along, on newer versions of Hermes:

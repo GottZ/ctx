@@ -128,8 +128,8 @@ environment.
 **Writes:** on the target — a new session, workspace copies under `allow_roots` (default: `~/hermes-handover`) or,
 outside it, in a repository returning to the folder this machine handed it away from, a `--dest`/`--map` typed here,
 and a folder the same peer delivered into here before (a later handover from that peer may write there again), never
-over uncommitted local work except an unchanged copy this plugin handed away earlier, and the session's cache files
-under HERMES_HOME; on the source — ends, archives, hides and renames the handed-over session, pauses its
+over uncommitted local work except an unchanged copy this plugin handed away earlier — there it deletes only what the
+sending machine deleted ([Limits](limits.md)) —, and the session's cache files under HERMES_HOME; on the source — ends, archives, hides and renames the handed-over session, pauses its
 goal/heartbeat/loop and blocks new turns on it (each blocked message leaves a placeholder that `/handover reclaim`
 rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY` (at the first pairing or,
 since 0.1.5, the first export that is not a dry run, or with `/handover identity rotate`), the peer token/password you
@@ -271,7 +271,9 @@ places per scan: first the fixed files (Hermes' credential stores, the names at 
 a secret (`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' own
 files (nothing releases it). All of this holds for session files too; one whose names all lie in its own folder, or for
 an attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check.
-What is left out is named in the plan or the report. Files are judged once more when they are open for reading, so a link
+What is left out is named in the plan or the report, and the names of everything that stays behind in a project folder
+(also of files git ignores there; an ignored folder counts as one name) go to the other machine, which keeps its own
+copies of them. Files are judged once more when they are open for reading, so a link
 put in a file's place after the plan does not travel, unless Hermes wrote that credential anew while the files were being
 packed; git reads a repository by itself, there the check runs before and
 after it, and a link that is there only in between is not seen. A changed file that git tracks is left out only for a

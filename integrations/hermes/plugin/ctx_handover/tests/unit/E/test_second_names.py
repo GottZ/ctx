@@ -693,7 +693,7 @@ def test_a_link_that_is_there_only_while_the_file_is_opened_is_known(
 
 def test_secrets_that_keep_appearing_do_not_keep_git_reading(pack, git, user_home, tmp_path, monkeypatch):
     """★ A process that writes a new key all the time: every look finds one more. One reading by git is enough: what the
-    policy refuses afterwards leaves the trees again. Mutant: read the work tree again while something new is refused."""
+    policy refuses afterwards leaves the trees again. Mutant: read the work tree again while something is refused."""
     repo = RepoBuilder.init(user_home / "proj")
     repo.write("a.txt", "one\n")
     repo.write("tracked.txt", "one\n")

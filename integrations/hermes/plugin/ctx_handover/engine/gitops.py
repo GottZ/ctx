@@ -1144,6 +1144,7 @@ def compute_state(
     cancelled: Callable[[], bool] = _never,
     profile: str = "source",
     filter_names: Sequence[str] = (),
+    alternates: Sequence[Path] = (),
 ) -> StateWork:
     """Index tree and work-tree tree of the repository at ``root`` without touching it (DESIGN §9.3 4–5).
 
@@ -1157,7 +1158,8 @@ def compute_state(
     drivers). A target recomputing a destination that may hold received files passes the filter names the
     received tree introduced (``source``, stays comparable to a state recorded in the source profile) or
     ``profile="received"`` (no driver of the user runs at all); a received ``.gitattributes`` then picks none of
-    the user's drivers."""
+    the user's drivers. ``alternates``: more object directories the index may name objects of (a step that stopped in
+    the middle left a tree there that the repository does not hold)."""
     root = Path(root)
     _, common = git_dirs(git, root)
     head, branch = head_info(git, root)
@@ -1177,7 +1179,7 @@ def compute_state(
         shutil.copy2(src_index, idx1)
     extra = {
         "GIT_OBJECT_DIRECTORY": str(objdir),
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects"),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(map(str, (common / "objects", *alternates))),
     }
     spec = _state_spec(root, profile, filter_names)
     excluded_paths = [pathspec_path(s) for s in exclude_pathspecs]
@@ -1329,11 +1331,12 @@ def worktree_state(
     *,
     profile: str = "source",
     filter_names: Sequence[str] = (),
+    alternates: Sequence[Path] = (),
 ) -> GitState:
     """``(HEAD, index tree, work-tree tree)`` of the repository at ``root`` with the recorded exclusions, computed
     in a temporary index and object directory under ``tmp`` (deleted afterwards). Read-only for the repository;
-    used by the source's prepare re-check (§9.3 step 8) and the return-mode check (§9.5). ``profile`` and
-    ``filter_names`` as in ``compute_state`` (M22)."""
+    used by the source's prepare re-check (§9.3 step 8) and the return-mode check (§9.5). ``profile``,
+    ``filter_names`` (M22) and ``alternates`` as in ``compute_state``."""
     _state_spec(Path(root), profile, filter_names)  # an unknown profile is refused before anything is created
     tmp = Path(tmp)
     tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1348,6 +1351,7 @@ def worktree_state(
             force=True,
             profile=profile,
             filter_names=filter_names,
+            alternates=alternates,
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -2072,6 +2076,7 @@ _WHY_LEFT = {
     "symlink": "a link that does not travel",
     "missing": "changed while it was read",
     "changed": "changed while it was read",
+    "unwatched": "git there is told not to look at its changes",
     "refused": "not accepted here",
 }
 _KEPT_LINE = 450

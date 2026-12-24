@@ -1385,16 +1385,20 @@ def _restage(git: Git, repo: Path, state: GitApplyState, spec: GitEnvSpec, alt: 
     _index_info(git, [], entries, cwd=repo, spec=spec, env=alt)
 
 
-def _refuse_private_changes(git: Git, repo: Path, changed: set[bytes]) -> None:
-    """``changed``: files this machine held back when it handed the repository over, and that a commit of the other
-    machine changes or deletes. Changes of its own in one of them are nowhere else: the copy goes elsewhere."""
+def _refuse_private_changes(
+    git: Git, repo: Path, tree: str, changed: set[bytes], *, env: dict | None, scratch: Path
+) -> None:
+    """``changed``: files this machine held back when it handed the repository over (``tree``: what it handed over), and
+    that a commit of the other machine changes or deletes. Changes of its own in one of them are nowhere else: the copy
+    goes elsewhere. Asked as the forward step will ask, with an index of its own."""
     if not changed:
         return
-    head, _ = head_info(git, repo)
-    if head is None:
-        return
-    args = ["diff", "-z", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", head]
-    proc = git.run(args, cwd=repo, spec=_wt_spec(repo))
+    spec = _wt_spec(repo)
+    with tempfile.TemporaryDirectory(prefix="look-", dir=scratch) as tmp:
+        env = {**(env or {}), "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        git.run(["read-tree", "--end-of-options", tree], cwd=repo, spec=spec, env_extra=env)
+        git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=env, check=False)
+        proc = git.run(["diff-files", "-z", "--name-only"], cwd=repo, spec=spec, env_extra=env)
     mine = sorted(changed & set(proc.stdout.split(b"\x00")))
     if mine:
         shown = ", ".join(repr(display_path(p)[:200]) for p in mine[:5])
@@ -1771,10 +1775,16 @@ def _applied(item: _Item, state: GitApplyState) -> _Item:
     )
 
 
-def _alt_env(state: GitApplyState) -> dict | None:
+def _aside(state: GitApplyState) -> tuple[Path, ...]:
+    """Object directories of the step outside the repository: trees and blobs of its index may lie there."""
     if state.tmp is not None and (state.mode is DestMode.RETURN or state.worktree_tree is not None):
-        return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(_out_objects(state.tmp))}
-    return None
+        return (_out_objects(state.tmp),)
+    return ()
+
+
+def _alt_env(state: GitApplyState) -> dict | None:
+    aside = _aside(state)
+    return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(aside[0])} if aside else None
 
 
 def _state_diff(a: GitState, b: GitState) -> list[str]:
@@ -1847,7 +1857,8 @@ def prepare_return(
         if own:
             listing = [*_bare(q), "diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options"]
             listing += [out_state.worktree_tree, applied.worktree_tree]
-            _refuse_private_changes(git, dest, own & _changes(git, listing, cwd=None, spec=RECEIVED, env=alt).keys())
+            changed = own & _changes(git, listing, cwd=None, spec=RECEIVED, env=alt).keys()
+            _refuse_private_changes(git, dest, out_state.worktree_tree, changed, env=alt, scratch=Path(tmp))
         staged = _staged_aside(git, dest, own)
         added = _added(git, q, out_state.worktree_tree, applied.worktree_tree, env=alt)
         _refuse_obstructions(git, dest, out_state.worktree_tree, added, case_insensitive=ci, env=alt)
@@ -1990,7 +2001,7 @@ def _post_state(
     if ref_now != want_ref or (item.head_commit is not None and h_now != item.head_commit):
         return False
     excl = state.out_state.exclude_pathspecs if state.out_state is not None else ()
-    now = worktree_state(git, str(repo), excl, tmp, filter_names=filters)
+    now = worktree_state(git, str(repo), excl, tmp, filter_names=filters, alternates=_aside(state))
     return (now.index_tree, now.worktree_tree) == (item.index_tree, item.worktree_tree)
 
 
@@ -2027,7 +2038,8 @@ def _pre_state(git: Git, state: GitApplyState, repo: Path, tmp: Path, filters: S
         clean, _ = GitProbe(git, profile="received").status_clean(str(repo), user_excludes=False)
         return clean and h_now == state.h0
     assert state.out_state is not None  # noqa: S101 - return states carry it
-    now = worktree_state(git, str(repo), state.out_state.exclude_pathspecs, tmp, filter_names=filters)
+    excl = state.out_state.exclude_pathspecs
+    now = worktree_state(git, str(repo), excl, tmp, filter_names=filters, alternates=_aside(state))
     return not _state_diff(now, state.out_state)
 
 

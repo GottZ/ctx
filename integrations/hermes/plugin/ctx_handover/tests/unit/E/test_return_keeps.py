@@ -288,6 +288,16 @@ def test_git_uncommitted_changes_of_a_held_back_tracked_file_stay(repo):
     assert repo.named("w.txt")
 
 
+@pytest.mark.parametrize("mark", ["--assume-unchanged", "--skip-worktree"])
+def test_git_changes_the_other_machine_hides_from_git_do_not_undo_the_ones_here(repo, mark):
+    """git packs the index's version of such a file: the one from before A's own changes."""
+    repo.rb.run("update-index", mark, "w.txt", "clean.txt")
+    repo.rb.write("w.txt", "hidden there\n")
+    assert repo.back() == repo.a
+    assert repo.ra.path("w.txt").read_text() == MINE
+    assert repo.named("w.txt") and not repo.named("clean.txt")
+
+
 def test_git_staged_content_of_a_held_back_file_stays_staged(repo):
     for rel in ("s.txt", "new.txt"):
         repo.rb.write(rel, KEY)
@@ -452,12 +462,16 @@ def test_folder_a_file_in_place_of_a_folder_goes_to_a_new_folder(folder):
     assert (folder.a / "sub/d.txt").read_text() == MINE
 
 
-def test_git_own_changes_of_a_file_this_machine_held_back_are_never_replaced(repo):
-    """``.env`` is tracked, A changed it and did not send that; B commits a change to it. A's is nowhere else."""
+@pytest.mark.parametrize("hidden", [False, True])
+def test_git_own_changes_of_a_file_this_machine_held_back_are_never_replaced(repo, hidden):
+    """``.env`` is tracked, A changed it and did not send that; B commits a change to it. A's is nowhere else. Also when
+    A's git is told not to look at the file."""
     repo.ra.write(".env", "TOKEN=old\n")
     repo.ra.run("add", "-f", ".env")
     repo.ra.commit("env")
     repo.ra.write(".env", "TOKEN=only here\n")
+    if hidden:
+        repo.ra.run("update-index", "--skip-worktree", ".env")
     shutil.rmtree(repo.b)
     repo.go()
     repo.rb.write(".env", "TOKEN=there\n")
@@ -555,6 +569,45 @@ def test_git_the_last_step_of_that_table_is_the_last_one(repo, monkeypatch):
     seen = _dies_at(monkeypatch, repo.a, 0)
     repo.commit(txn)
     assert seen == [10], "test_git_return_that_died_anywhere_is_repeated_and_loses_nothing covers every step"
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+@pytest.mark.parametrize("commits", [0, 1])
+def test_git_what_only_this_machine_knew_survives_an_interruption(trip, monkeypatch, commits, object_format):
+    """Nothing of what is uncommitted here comes back, so no object of it is in the repository: the tree the step had
+    read into the index when it died names files only its own folder holds. Also without a commit and with SHA-256."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a, object_format=object_format)
+    if commits:
+        t.ra.write("w.txt", "committed\n")
+        t.ra.commit_all("one")
+    t.ra.write("s.txt", "staged here\n")
+    t.ra.add("s.txt")
+    for rel in ("w.txt", "s.txt", "u.txt", "gone.txt"):
+        t.ra.write(rel, f"{rel} only here\n")
+    t.go()
+    rb = RepoBuilder(t.b)
+    for rel in ("w.txt", "s.txt"):
+        rb.write(rel, KEY)
+    rb.write(".gitignore", "u.txt\n")
+    rb.remove("gone.txt")
+    before = t.ra.worktree_digest()
+    txn = t.prepare_back()
+    snap = txn.snapshot()
+    with monkeypatch.context() as m:
+        _dies_at(m, t.a, 5)
+        with pytest.raises(_Dies):
+            t.commit(txn)
+    again = _resumed(t, snap, txn.staging)
+    t.commit(again)
+    assert again.dests()[0][1] == str(t.a)
+    assert not t.ra.path("gone.txt").exists() and t.ra.path(".gitignore").exists()
+    for rel in ("w.txt", "s.txt", "u.txt"):
+        assert t.ra.path(rel).read_text() == f"{rel} only here\n"
+    assert t.ra.out("show", ":s.txt") == "staged here"
+    ((_, _forward, inverse),) = again.commit_steps()
+    inverse()
+    assert t.ra.worktree_digest() == before
 
 
 @pytest.mark.parametrize("committed", [False, True])

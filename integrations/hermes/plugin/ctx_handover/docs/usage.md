@@ -151,7 +151,9 @@ Stays here:
 - The session itself, locked (see section 1). `/handover reclaim` unlocks it.
 
 Nothing on the other machine is overwritten: when a project folder there has changes of its own, the copy goes into a
-fresh folder, and the final message names it.
+fresh folder, and the final message names it. A project that returns to its folder deletes there what you deleted here,
+and nothing else: a file you did not send (a secret, one over the size limit, one ignored here) stays there as it was,
+and the final message names it.
 
 ## Use in detail
 

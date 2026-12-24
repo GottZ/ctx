@@ -193,13 +193,37 @@ _WITHHOLDS = frozenset({"secret", "hermes", "unreadable"})
 reads nothing through a linked folder."""
 
 
+def _unwatched_changes(
+    git: Git, root: Path, marked: set[bytes], spec: GitEnvSpec, cancelled: Callable[[], bool]
+) -> list[bytes]:
+    """The files among ``marked`` (``assume-unchanged``, ``skip-worktree``) whose content is not the one in the index.
+    git packs the index's and says nothing."""
+    here = []
+    for rec in sorted(marked):
+        with contextlib.suppress(OSError):
+            if stat.S_ISREG(os.lstat(_abs(root, rec)).st_mode):
+                here.append(rec)
+    if not here:
+        return []
+    staged: dict[bytes, bytes] = {}
+    for entry in git.iter_z(["ls-files", "-s", "-z"], cwd=root, spec=spec, cancelled=cancelled):
+        meta, _, path = entry.partition(b"\t")
+        if path in marked:
+            staged[path] = meta.split()[1]
+    named = [rec for rec in here if b"\n" not in rec]
+    lines = b"".join(rec + b"\n" for rec in named)
+    proc = git.run(["hash-object", "--stdin-paths"], cwd=root, spec=spec, input=lines, check=False, cancelled=cancelled)
+    now = dict(zip(named, proc.stdout.split(), strict=False)) if proc.returncode == 0 else {}
+    return [rec for rec in here if now.get(rec) != staged.get(rec)]
+
+
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
     """Tracked files that must not leave as they are now: a denied name, a changed file the policy refuses for what it
     is — a private key, or a second name (hard link) of a credential file —, and a private key that only the index still
     holds, because the file was changed or deleted after ``git add`` or git was told not to look at it. Changed means
     against the last commit, or against nothing in a repository without one. The size limit does not apply to what git
     tracks, and a file with two names is refused only when it is known to be a credential (``proven_only``): what is
-    left out here arrives as the last commit has it, also where it returns to."""
+    left out here arrives as the last commit has it. Changes git is told not to look at do not travel either."""
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
     denied: dict[bytes, str] = {}
     unwatched: set[bytes] = set()
@@ -223,6 +247,8 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     hidden = [r for r in staged if r in edited or r in unwatched]  # what the work tree shows is not what is staged
     keys = _secret_blobs(git, root, (staged[r] for r in hidden))
     denied.update((r, "secret") for r in hidden if staged[r] in keys and not _lifted(cfg, _abs(root, r)))
+    for rec in _unwatched_changes(git, root, unwatched - denied.keys(), spec, cancelled):
+        out.skip(rec, "unwatched")
     doubtful: list[str] = []
     for rec in sorted(edited | staged.keys()):
         if rec in denied:
