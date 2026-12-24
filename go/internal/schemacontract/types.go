@@ -281,9 +281,9 @@ type LiveSnapshot struct {
 	// Policies are fully qualified "table.polname" identifiers of every
 	// pg_policy row on a public table. Always unknown_active_object.
 	Policies []string
-	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes:
-	// the text their DefHash is taken from, which the comparison of a rollback
-	// anchor needs (anchor.go).
+	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes,
+	// less the operatorParams: the text their DefHash is taken from, which the
+	// comparison of a rollback anchor needs (anchor.go).
 	IndexDefs map[string]string
 	// PGMajor is the live server's major version (server_version_num / 10000).
 	PGMajor int

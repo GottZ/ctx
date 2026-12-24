@@ -403,7 +403,7 @@ docker compose logs ctx | grep '"store: write reject' | grep '"api_key_id":"<key
 `search.leave_out_never_ranked` (env `CTX_SEARCH_LEAVE_OUT_NEVER_RANKED`, default `false`, hot, tenant-overridable) decides what a full-text search answers when it names no `types`. It applies to every surface that reaches the block search: `POST /api/search`, the MCP `search` tool, `ctx search … query:…` and the web chat's `ctx_search`.
 
 - **`false` (the default):** every type, as before the key existed. The two full-text GIN indexes have been partial since migration 145 (they leave out `checkpoint` and `system-meta`), so such a search cannot use them and reads the text vectors of every visible block. On a store with many checkpoint parts this is most of its cost: at 10,000 blocks with 57 % checkpoint parts it read 95,200 buffers (`TestSearchUntypedFullTextLeavesOutNeverRankedCost`), and it grows with the checkpoint volume.
-- **`true`:** a full-text search without `types` also excludes the types `query` never ranks — every type whose retrieval policy is `excluded` in the caller's tenant-resolved registry (`checkpoint`, `system-meta`, `insight`, `catalog` on a stock registry; a tenant's own excluded type for that tenant). The search then uses both partial indexes, under a custom and a generic plan: 105 buffers instead of 95,200 in the same measurement. A search that names `types` gets exactly those types, `types_exclude`, `category`, `tags` and `limit` work as before, and a listing (empty query) and `recent` are not affected. `POST /api/search` echoes the types it left out in `filters.types_exclude`; the MCP tool and the chat tool do not say it in their answer.
+- **`true`:** a full-text search without `types` also excludes the types `query` never ranks — every type whose retrieval policy is `excluded` in the caller's tenant-resolved registry (`checkpoint`, `system-meta`, `insight`, `catalog` on a stock registry; a tenant's own excluded type for that tenant). The search then uses both partial indexes, under a custom and a generic plan: 105 buffers instead of 95,200 in the same measurement. Before [Migration 215](#migration-215-a-full-pending-list-no-longer-turns-a-full-text-search-into-a-scan-of-the-table) it did so only while the lists in which these indexes collect new entries were short. A search that names `types` gets exactly those types, `types_exclude`, `category`, `tags` and `limit` work as before, and a listing (empty query) and `recent` are not affected. `POST /api/search` echoes the types it left out in `filters.types_exclude`; the MCP tool and the chat tool do not say it in their answer.
 - **Tenants:** the caller's registry decides. A tenant's own excluded type is left out for that tenant. The type API refuses a tenant overlay that ranks `checkpoint` or `system-meta`; should a registry rank one of them all the same, the type stays in, the search cannot declare the index predicate and costs what it costs with the key off. A type the caller's registry does not know stays in, because the MCP tool could not name it.
 
 Switch it on a running instance, without a restart:
@@ -416,11 +416,11 @@ ctx settings unset search.leave_out_never_ranked        # back to the default (o
 **Clients that depend on the old answer.** With the key on, a client that finds blocks of these types by full text without naming the type finds nothing:
 
 - `ctx_checkpoint` before 0.16.0 looks its chain head up through MCP `search` without a type. It no longer finds the head and starts a new chain at every compaction. From 0.16.0 on, the plugin names the type; `ctx_handover` does so from 0.1.2.
-- Manual lookups: `ctx search index query:topic-map` (the linear topic map) and a checkpoint head search by title need `types:system-meta` resp. `types:checkpoint`. The pointer the topic map becomes with `digest.mode=stub` (`ctx search index query:root-map`) names no type and finds nothing with the key on.
+- Manual lookups: a checkpoint head search by title needs `types:checkpoint`. The maps are found by their tags, with the key on and off: `ctx search index tags_all:topic-map,<scope>` and `ctx search index tags_all:root-map,<scope>`. A text search does not find them by `query:topic-map` or `query:root-map`, with the key off either: to the full-text index the title `root-map-private` is one word and its three parts, and not `root-map`. The pointer the topic map becomes with `digest.mode=stub` names the search by tags since issue #342; the digest writes the pointer once more after the upgrade.
 - The web UI's block search sends no `types`, so it no longer finds those blocks by text; an empty-query listing by category still does.
 - `insight` and `catalog` blocks drop out as well: `ctx_checkpoint` with `prefetch_mode: search`, and its `ctx_search` without `types`, no longer get the session insights it otherwise keeps visible.
 
-**The planned change of the default.** The default is meant to become `true` in a later release, once the shipped clients that look these blocks up without a type are gone: that waits on the Hermes plugin catalog pinning `ctx_checkpoint` 0.16.0 or later, and on the pointers in ctx itself that still name no type (the web UI's block search, the `digest.mode=stub` text, the insight prefetch above). Until then, switch it on per instance or per tenant where every client names the type.
+**The planned change of the default.** The default is meant to become `true` in a later release, once the shipped clients that look these blocks up without a type are gone: that waits on the Hermes plugin catalog pinning `ctx_checkpoint` 0.16.0 or later, and on the pointers in ctx itself that still name no type (the web UI's block search, the insight prefetch above). Until then, switch it on per instance or per tenant where every client names the type.
 
 ## The read record in `context_access_log`
 
@@ -3877,6 +3877,69 @@ DELETE FROM _migrations WHERE version = 214;
 COMMIT;
 ```
 
+### Migration 215: a full pending list no longer turns a full-text search into a scan of the table
+
+Issue #342. One storage parameter, `gin_pending_list_limit = 1024` (kB), on the two full-text indexes `idx_context_ts_de` and `idx_context_ts_en`. Nothing has to be done before or after the upgrade.
+
+A GIN index collects new entries in a list and sorts them in when the list is full. Every search reads the whole list, and the planner counts each of its pages like a page read at random. PostgreSQL lets a list grow to 4 MB unless told otherwise. Two such lists cost the planner about 4,100 points; the scan of the whole table cost it 2,300 on a store of 12,600 blocks, because it does not count what it takes to unpack the text vectors. So whenever the two lists together passed about 500 pages, a search read the vector of every ranked block: 128 ms at the median of 40 real searches with `search.leave_out_never_ranked` on, instead of under 10.
+
+**What the planner does at which limit.** The 585 searches of five weeks on that store, planned again there (`EXPLAIN`, 2026-12-24). A search leaves the indexes when the two lists together hold more pages than it has room for: 413 at the least, 532 at the median.
+
+| Limit of each list | Pages of two full lists | Searches that scan the table beside two full lists |
+|---|---:|---:|
+| 4 MB (before) | 1,024 | 585 of 585 (beside two half-full ones 110) |
+| 2 MB | 512 | 110 |
+| **1 MB** | **256** | **0** |
+| 512 kB | 128 | 0 |
+
+**What a write pays.** 1,200 blocks of 3,000 characters stored one by one, both indexes, on the production image (`TestFullTextPendingListMeasure`, `CTX_M215_STORES=12600,1000000`):
+
+| Limit | 12,600 blocks: median, 99 of 100, longest | WAL each | 1,000,000 blocks: median, 99 of 100, longest | WAL each |
+|---|---:|---:|---:|---:|
+| 4 MB (before) | 6.6 ms, 21 ms, 573 ms | 33 kB | 6.3 ms, 26 ms, 2,700 ms | 214 kB |
+| **1 MB** | 6.6 ms, 29 ms, 184 ms | 51 kB | 6.4 ms, 33 ms, 684 ms | 219 kB |
+| 512 kB | 5.7 ms, 63 ms, 98 ms | 75 kB | 5.4 ms, 144 ms, 270 ms | 190 kB |
+| 256 kB | 5.7 ms, 52 ms, 75 ms | 138 kB | 4.8 ms, 80 ms, 109 ms | 218 kB |
+| no list (`fastupdate = off`) | 8.5 ms, 15 ms, 300 ms | 219 kB | 8.9 ms, 22 ms, 170 ms | 216 kB |
+
+1 MB is the largest of these limits that leaves the plan alone on that store, and storing a block takes the time it took. The write that finds a list full sorts it in, so the longest one becomes shorter. What rises on a small store is the WAL; on a large one most of it is whole pages after a checkpoint, at any limit.
+
+**From which size on it decides nothing.** The scan grows with the table, the lists do not. By proportion, with rows as wide as on that store, two full lists of 1 MB change none of those plans from about 8,000 blocks on, two of 4 MB from about 31,000 on; below, a scan reads few vectors. A word that stands in most of the blocks is another case: the planner takes the way over the indexes for hardly cheaper than the scan then, with empty lists too, and full ones still tip it on a larger store (measured at 10,000 blocks with a word in 57 % of them; by proportion up to about 160,000).
+
+**Another value.** The number belongs to the store, so an operator may change it, and the schema contract does not compare it (`TestPendingListLimitIsTheOperators`):
+
+```sql
+SELECT relname, reloptions FROM pg_class WHERE relname IN ('idx_context_ts_de', 'idx_context_ts_en');
+ALTER INDEX idx_context_ts_de SET (gin_pending_list_limit = 512);
+ALTER INDEX idx_context_ts_en SET (gin_pending_list_limit = 512);
+```
+
+The migration leaves alone an index that already has a `gin_pending_list_limit` or a `fastupdate` of its own, and sets nothing where the server's `gin_pending_list_limit` is at or below 1 MB. A dump carries the parameter. An index built by hand, after migration 145's runbook for one, has it only when it is set again. `SELECT gin_clean_pending_list('idx_context_ts_de');` empties a list at once, beside readers and writers.
+
+**Locks and duration.** The file first empties the two lists, holding no lock that a reader or a writer waits for. Then it takes `ACCESS EXCLUSIVE` on the two indexes, not on their table, to its commit, and changes the catalog alone. Measured on the production image, beside one writer and one reader:
+
+| Blocks | The file, over two lists three quarters full | Longest wait of the writer, of the reader | The two `ALTER INDEX` alone |
+|---:|---:|---:|---:|
+| 12,600 | 0.3 s | 9 ms, 20 ms | 0.4 ms |
+| 1,000,000 | 0.9 s (1.7 to 3.5 s in a run by hand with longer texts) | 28 ms, 44 ms | 0.8 ms |
+
+Planning any statement on `context_blocks` takes a lock on each of its indexes. So a transaction that has read or written `context_blocks` and is still open is waited for, 3 s long, and new readers and writers wait behind the file meanwhile. Then it fails with `55P03`, the parameters unchanged, and the next start tries again. An autovacuum of `context_blocks` gives way after a second; a `VACUUM` run by hand, or one against transaction id wraparound, does not. A `pg_dump` holds no lock on an index: the file goes through beside it. It never waits for the second index with the first in hand for longer than 100 ms, so it ends in no deadlock (`TestMigration215BesideOthers`).
+
+**Rolling deploy.** An instance of an older release beside this schema searches and writes as before and keeps to the limit, which PostgreSQL applies. Its contract reports the parameter on both indexes (`reloptions gin_pending_list_limit: manifest= live=1024`) and `_migrations:215` without an embedded file: in `contract.mode` `enforce` an older release does not start here before the way back below, in `warn` it logs them.
+
+**Way back** (`TestMigration215WayBack`). An older binary runs on this schema. To take the schema back to 214, stop every instance of a release that embeds 215, then run this with `psql -v ON_ERROR_STOP=1`. It takes away an operator's own `gin_pending_list_limit` as well:
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+ALTER INDEX IF EXISTS idx_context_ts_de RESET (gin_pending_list_limit);
+ALTER INDEX IF EXISTS idx_context_ts_en RESET (gin_pending_list_limit);
+DELETE FROM _migrations WHERE version = 215;
+COMMIT;
+```
+
+To keep the release and take back the limit alone, run the two `ALTER INDEX` and leave the row in `_migrations`, or the next start sets it again.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.
@@ -4084,7 +4147,7 @@ One visible consequence of the scope-bound identity: a cluster whose members liv
 
 The linear topic map (`topic-map-<scope>`, `digest.mode=full`) has one line per block. Since migration 210 a run reads the block counts of its window and, per scope and category, the titles a map can list, not every block of the window ([Migration 210](#migration-210-the-identity-of-a-block-is-compared-by-bytes-and-serves-the-topic-map-and-the-block-counts-know-the-type)). Since issue #518 its text is capped at 262,144 bytes. Below the cap the map is byte for byte what it was; a map that would pass it — from about 4,000 to 5,500 blocks in the read window, at the 48 to 66 bytes a line measured — says what it leaves out:
 
-- its second line: `` Truncated: <listed> of <blocks> blocks listed, this map is capped at 262144 bytes. A category lists its first titles in title order; `ctx search <category> query:<words>` finds the others. ``;
+- its second line: `` Truncated: <listed> of <blocks> blocks listed, this map is capped at 262144 bytes. A category lists its first titles in title order; `ctx search <category> query:<words>` finds the others, those of type system-meta with types:system-meta. ``;
 - a category listed in part: `<category> (<blocks>, <listed> listed)`. The categories share the cap: each lists the same number of its first titles in title order (all of them, when it has fewer), the largest number that fits, and what is left goes one line each to the first categories in order;
 - when not even every category's header fits: the categories that fit, without lines, and a last line `<n> more categories with <m> blocks not listed`;
 - the block's metadata: `truncated: true` and `listed_blocks`; the answer of `POST /api/digest`: `truncated` and `listedBlocks` ([API](api.md)).
