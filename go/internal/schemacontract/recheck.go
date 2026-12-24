@@ -1,6 +1,7 @@
 package schemacontract
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -69,12 +70,22 @@ const staleAfter = 3
 // EXCLUSIVE lock on a table of ctx it waits as long as the lock stands, and the
 // report of before it, an ok among them, says nothing about the schema of now.
 // So a report that is older than staleAfter re-checks, each a pause and as long
-// as its own check took, is unchecked. What it found stays in it.
+// as a check takes, is unchecked. What it found stays in it.
+//
+// A check takes what its own took or the one before it, whichever was shorter:
+// one that waited for a lock tells how long the lock stood. For the same reason
+// the age of r counts from read, the end of its check: one that waited read the
+// tables behind the lock once that was gone. CheckedAt, which is for the reader,
+// is the begin, by the wall clock, which can be set back.
 func (r Report) at(now time.Time) Report {
-	age := max(0, now.Sub(r.CheckedAt))
+	since := r.read
+	if since.IsZero() {
+		since = r.CheckedAt
+	}
+	age := max(0, now.Sub(since))
 	r.AgeSeconds = int64(age / time.Second)
 	c := recheckEvery.Load()
-	if c == nil || c.pause <= 0 || min(age, now.Sub(c.since))/staleAfter <= c.pause+r.took {
+	if c == nil || c.pause <= 0 || min(age, now.Sub(c.since))/staleAfter <= c.pause+min(r.took, cmp.Or(r.tookBefore, r.took)) {
 		return r
 	}
 	r.Status = StatusUnchecked
@@ -82,7 +93,7 @@ func (r Report) at(now time.Time) Report {
 	flightMu.Lock()
 	defer flightMu.Unlock()
 	if inFlight != nil {
-		r.Stale += fmt.Sprintf(", and the one that began %s ago has not ended: it waits, most likely for a lock on a table of ctx (SELECT * FROM pg_locks WHERE NOT granted)",
+		r.Stale += fmt.Sprintf(", and the one that began %s ago has not ended: it waits, most likely for a lock on a table of ctx (SELECT * FROM pg_locks WHERE NOT granted;)",
 			now.Sub(inFlight.began).Round(time.Second))
 	}
 	return r
@@ -204,7 +215,11 @@ func runFlight(ctx context.Context, pool *pgxpool.Pool, f *flight) {
 
 	checkRunCount.Add(1)
 	report, err := Check(ctx, pool)
-	report.took = time.Since(f.began)
+	report.read = time.Now()
+	report.took = report.read.Sub(f.began)
+	if before := latestReport.Load(); before != nil {
+		report.tookBefore = before.took
+	}
 
 	// Mode resolution + the dbOffFinding drift apply on EVERY run (boot,
 	// re-check, future refresh) regardless of whether Check itself

@@ -64,7 +64,7 @@ func (x schemaIndex) table() string {
 
 // is reports whether def is the definition of x, whatever its storage parameters:
 // an index an operator gave a fillfactor serves the same statements, and is no
-// other one to rename (the contract reports the parameter).
+// other one to replace (the contract reports the parameter).
 func (x schemaIndex) is(def string) bool {
 	def = storageParams.ReplaceAllString(def, "")
 	return def == storageParams.ReplaceAllString(x.def, "") || x.restored != "" && def == storageParams.ReplaceAllString(x.restored, "")
@@ -213,9 +213,19 @@ const (
 	settleUnlockTimeout = 5 * time.Second
 )
 
+// ownNames has the definitions of this file and those PostgreSQL shows compared
+// as both were written: under a quote_all_identifiers = on of the role or the
+// database it quotes every name, and no index of ctx was one. The contract names
+// the setting (setting:quote_all_identifiers), which the statements that need an
+// index run under.
+const ownNames = `quote_all_identifiers = off`
+
 // indexStateSQL reads what holds the name $1 in the public schema: whether it
-// is an index, its definition and whether it is valid.
-const indexStateSQL = `SELECT c.relkind = 'i', COALESCE(pg_get_indexdef(ix.indexrelid), ''), COALESCE(ix.indisvalid, false)
+// is an index, its definition, whether it is valid and the table whose constraint
+// it belongs to.
+const indexStateSQL = `SELECT c.relkind = 'i', COALESCE(pg_get_indexdef(ix.indexrelid), ''), COALESCE(ix.indisvalid, false),
+	       COALESCE((SELECT 'public.' || quote_ident(t.relname) FROM pg_constraint con JOIN pg_class t ON t.oid = con.conrelid
+	                  WHERE con.conindid = c.oid AND con.contype IN ('p', 'u', 'x')), '')
 	  FROM pg_class c
 	  JOIN pg_namespace n ON n.oid = c.relnamespace
 	  LEFT JOIN pg_index ix ON ix.indexrelid = c.oid
@@ -224,12 +234,12 @@ const indexStateSQL = `SELECT c.relkind = 'i', COALESCE(pg_get_indexdef(ix.index
 // indexState is what indexStateSQL found.
 type indexState struct {
 	exists, index, valid bool
-	def                  string
+	def, constraintOf    string
 }
 
 func readIndexState(ctx context.Context, q pgxdb.Rower, name string) (indexState, error) {
 	s := indexState{exists: true}
-	err := q.QueryRow(ctx, indexStateSQL, name).Scan(&s.index, &s.def, &s.valid)
+	err := q.QueryRow(ctx, indexStateSQL, name).Scan(&s.index, &s.def, &s.valid, &s.constraintOf)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexState{}, nil
 	}
@@ -301,12 +311,15 @@ func dropRetired(ctx context.Context, pool *pgxpool.Pool, maxVersion int) (dropp
 // instance dropped meanwhile is as good as dropped here.
 func dropRetiredIndex(ctx context.Context, pool *pgxpool.Pool, x retiredIndex) error {
 	return pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL `+ownNames); err != nil {
+			return err
+		}
 		s, err := readIndexState(ctx, tx, x.name)
 		if err != nil || !s.exists {
 			return err
 		}
 		if !x.is(s.def) {
-			return fmt.Errorf("the name is held by something else: %q", s.def)
+			return nameHeld(s, x.name, notDeclared)
 		}
 		if x.after != nil {
 			next, err := readIndexState(ctx, tx, x.after.name)
@@ -323,7 +336,7 @@ func dropRetiredIndex(ctx context.Context, pool *pgxpool.Pool, x retiredIndex) e
 }
 
 // buildLeftOut is the second half of SettleIndexes. The steady state is one
-// catalog read.
+// catalog read (leftOutStand).
 func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (built int, err error) {
 	stand, err := leftOutStand(ctx, pool)
 	if err != nil || stand {
@@ -333,7 +346,7 @@ func buildLeftOut(ctx context.Context, pool *pgxpool.Pool, wait time.Duration) (
 		var errs []error
 		for _, x := range leftOutIndexes {
 			started := time.Now()
-			ok, err := ensureIndex(ctx, conn, x)
+			ok, err := ensureIndex(ctx, conn, x, declaredElsewise)
 			if ok && x.name == "idx_blocks_guard_keys" {
 				_, err = conn.Exec(ctx, guardKeysStatistics)
 			}
@@ -370,15 +383,22 @@ func leftOutStand(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	for i, x := range leftOutIndexes {
 		names[i] = x.name
 	}
-	rows, err := pool.Query(ctx, `SELECT c.relname::text, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'public' AND i.indisvalid AND c.relname = ANY($1::text[])`, names)
-	if err != nil {
-		return false, fmt.Errorf("looking for missing indexes: %w", err)
-	}
 	defs := make(map[string]string, len(names))
-	var name, def string
-	if _, err := pgx.ForEachRow(rows, []any{&name, &def}, func() error { defs[name] = def; return nil }); err != nil {
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL `+ownNames); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT c.relname::text, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND i.indisvalid AND c.relname = ANY($1::text[])`, names)
+		if err != nil {
+			return err
+		}
+		var name, def string
+		_, err = pgx.ForEachRow(rows, []any{&name, &def}, func() error { defs[name] = def; return nil })
+		return err
+	})
+	if err != nil {
 		return false, fmt.Errorf("looking for missing indexes: %w", err)
 	}
 	return !slices.ContainsFunc(leftOutIndexes, func(x schemaIndex) bool { return !x.is(defs[x.name]) }), nil
@@ -393,11 +413,11 @@ func withSettleLock(ctx context.Context, pool *pgxpool.Pool, wait time.Duration,
 	}
 	conn := pc.Conn()
 	defer func() {
-		// The setting and the locks end with the settled connection; one that
+		// The settings and the locks end with the settled connection; one that
 		// does not answer is closed, and the server ends both.
 		end, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleUnlockTimeout)
 		defer cancel()
-		if _, err := conn.Exec(end, `SELECT pg_advisory_unlock_all(); RESET lock_timeout`); err != nil {
+		if _, err := conn.Exec(end, `SELECT pg_advisory_unlock_all(); RESET lock_timeout; RESET quote_all_identifiers`); err != nil {
 			_ = conn.Close(end)
 		}
 		pc.Release()
@@ -425,15 +445,52 @@ func withSettleLock(ctx context.Context, pool *pgxpool.Pool, wait time.Duration,
 			}
 		}
 	}
-	if _, err := conn.Exec(ctx, fmt.Sprintf(`SET lock_timeout = '%dms'`, buildLockTimeout.Milliseconds())); err != nil {
-		return fmt.Errorf("the lock_timeout of the index builds: %w", err)
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`SET lock_timeout = '%dms'; SET %s`, buildLockTimeout.Milliseconds(), ownNames)); err != nil {
+		return fmt.Errorf("the settings of the index builds: %w", err)
 	}
 	return fn(conn)
 }
 
+// nameHeld is the error for a name of ctx's that something else has, with what an
+// operator does about it: about says it for an index. Any other relation is not
+// ctx's to drop, and another name leaves it whole.
+func nameHeld(s indexState, name string, about func(s indexState, name string) string) error {
+	if s.def == "" {
+		return errors.New("the name is held by a relation of public that is no index; the next attempt goes on once it has another name: " +
+			briefly("ALTER TABLE public."+name+" RENAME TO "+name+"_other;") + briefNote)
+	}
+	return fmt.Errorf("the name is held by another index, %q%s", s.def, about(s, name))
+}
+
+// declaredElsewise is nameHeld's about for an index the contract declares: its
+// finding shows both definitions and has the statements that put the declared one
+// in the other's place, which serves until then. To rename the other would leave
+// it behind as an index nobody declared.
+func declaredElsewise(_ indexState, name string) string {
+	return ": the finding index:" + name + " of `ctx contract` has the statements that put the declared one in its place"
+}
+
+// notDeclared is nameHeld's about for a name the contract does not declare. A
+// constraint has the name of its index, which goes with it and not alone.
+func notDeclared(s indexState, name string) string {
+	if s.constraintOf != "" {
+		return ", which ctx neither built nor reads: once nobody needs it, " + briefly("ALTER TABLE "+s.constraintOf+" DROP CONSTRAINT "+name+";") + " ends this" + briefNote
+	}
+	return ", which ctx neither built nor reads: once nobody needs it, DROP INDEX CONCURRENTLY public." + name + "; ends this"
+}
+
+// briefly is stmt, to be pasted, under the bound of a retired index's drop: who
+// comes to the table behind it waits no longer. briefNote is said behind it.
+func briefly(stmt string) string {
+	return fmt.Sprintf("DO $$ BEGIN SET LOCAL lock_timeout = '%dms'; %s END $$;", retiredLockTimeout.Milliseconds(), stmt)
+}
+
+const briefNote = " (Behind a transaction that is still at it this ends at the lock_timeout, an example, with nothing changed: run it again.)"
+
 // ensureIndex builds x unless it stands. What an aborted CONCURRENTLY build left
-// of it is dropped first; anything else that holds the name stays.
-func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (built bool, err error) {
+// of it is dropped first; anything else that holds the name stays, and held says
+// what to do about an index that does.
+func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex, held func(s indexState, name string) string) (built bool, err error) {
 	s, err := readIndexState(ctx, conn, x.name)
 	if err != nil {
 		return false, err
@@ -446,7 +503,7 @@ func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (built bool
 			return replaceIndex(ctx, conn, x)
 		}
 		if !x.is(s.def) && !x.wasBefore(s.def) {
-			return false, fmt.Errorf("the name is held by something else, %q: rename that, and it is built at the next attempt", s.def)
+			return false, nameHeld(s, x.name, held)
 		}
 		// An operator's own build looks the same until it is done.
 		var building bool
@@ -480,7 +537,7 @@ func ensureIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (built bool
 func replaceIndex(ctx context.Context, conn *pgx.Conn, x schemaIndex) (bool, error) {
 	next := schemaIndex{name: x.name + "_new"}
 	next.def = strings.Replace(x.def, " INDEX "+x.name+" ON ", " INDEX "+next.name+" ON ", 1)
-	if _, err := ensureIndex(ctx, conn, next); err != nil {
+	if _, err := ensureIndex(ctx, conn, next, notDeclared); err != nil {
 		return false, fmt.Errorf("its successor %s: %w", next.name, err)
 	}
 	for try := 1; ; try++ {

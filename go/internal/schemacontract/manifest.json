@@ -849,7 +849,8 @@
           "name": "title",
           "type": "text",
           "not_null": true,
-          "storage": "x"
+          "storage": "x",
+          "statistics": "0"
         },
         {
           "name": "content",
@@ -889,7 +890,8 @@
           "type": "character varying(50)",
           "not_null": true,
           "default": "'private'::character varying",
-          "storage": "x"
+          "storage": "x",
+          "statistics": "1000"
         },
         {
           "name": "content_hash",
@@ -6525,6 +6527,9 @@
       "def": "CREATE INDEX idx_blocks_guard_keys ON public.context_blocks USING gin (ctx_guard_keys(title, (content_hash)::text)) WITH (fastupdate=off) WHERE ((NOT is_archived) AND ((lifecycle_state)::text \u003c\u003e 'chunk'::text))",
       "rel_options": {
         "fastupdate": "off"
+      },
+      "statistics": {
+        "1": "0"
       }
     },
     "idx_blocks_scope_category_sensitivity_updated": {
