@@ -1189,8 +1189,10 @@ What there will be on your machine then:
   while the plugin's process is not running, callers are turned away. If another program has the port when the gateway
   starts, members get no answers until it is free. The port of a second Hermes is picked by the system and stays its
   own as long as the plugin's process runs, also between two starts (Linux). Where another program has it all the
-  same, nothing is sent there and the next start gets another one. Without a key both ports say that they are alive, and
-  nothing else. Nothing listens on an address other machines reach.
+  same, nothing is sent there and the next start gets another one. From Linux 6.7 on a second Hermes connects to none of
+  these port numbers but its own, and the kernel does not ask on which machine: the plugin's port must not have the
+  number of one your model listens on. Without a key both ports say that they are alive, and nothing else. Nothing
+  listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
   that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
   Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
