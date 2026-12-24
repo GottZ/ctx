@@ -27,10 +27,10 @@
 -- "Migration 215" (TestFullTextPendingListMeasure).
 --
 -- AN OPERATOR'S VALUE STANDS. The file sets nothing on an index that has a
--- gin_pending_list_limit or a fastupdate of its own, nor where the server's
--- setting is at or below 1 MB already. Another value later is one
+-- gin_pending_list_limit of its own or no list (fastupdate = off), nor where the
+-- server's setting is at or below 1 MB already. Another value later is one
 --   ALTER INDEX idx_context_ts_de SET (gin_pending_list_limit = <kB>);
--- per index. The schema contract does not compare this parameter
+-- per index. The schema contract does not compare it on these two
 -- (internal/schemacontract, operatorParams). A dump carries it. An index built
 -- by hand has it only when its statement names it.
 --
@@ -40,15 +40,17 @@
 -- Then ACCESS EXCLUSIVE on the two indexes, not on their table, to the
 -- commit: a change of the catalog alone, milliseconds at any size. Planning any
 -- statement on context_blocks takes a lock on each of its indexes, so
---   * a transaction that has read or written context_blocks and is still open is
+--   * a transaction that has read or updated context_blocks and is still open is
 --     waited for, `SET LOCAL lock_timeout = '3s'` (house pattern) long; then the
 --     file fails with 55P03, nothing changed, and the next start tries again;
 --   * pg_dump copies the table without a lock on an index: the file goes
 --     through beside it.
--- The two are taken in the order in which a plan locks them. A statement that
+-- The two are taken in the order in which planning locks them. A statement that
 -- runs from a cached plan may have them the other way round, so the file waits
--- for the second no longer than 100 ms, a tenth of what PostgreSQL gives a wait
--- before it looks for a deadlock, gives both back and tries again.
+-- for the second no longer than 10 ms, a hundredth of what PostgreSQL gives a
+-- wait before it looks for a deadlock, gives both back and tries again. It ends
+-- in none itself. Such a statement ends with 40P01 only when its own second runs
+-- out within those 10 ms.
 --
 -- An index of one of the names that is missing or no GIN index is passed over.
 --
@@ -77,7 +79,10 @@ BEGIN
       JOIN pg_am a ON a.oid = c.relam
      WHERE n.nspname = 'public' AND c.relkind = 'i' AND a.amname = 'gin'
        AND c.relname IN ('idx_context_ts_de', 'idx_context_ts_en')
-       AND NOT EXISTS (SELECT 1 FROM unnest(c.reloptions) o WHERE split_part(o, '=', 1) IN ('gin_pending_list_limit', 'fastupdate'))
+       AND NOT EXISTS (SELECT 1 FROM pg_options_to_table(c.reloptions) o
+                        WHERE CASE o.option_name WHEN 'gin_pending_list_limit' THEN true
+                                                 WHEN 'fastupdate' THEN NOT o.option_value::boolean
+                                                 ELSE false END)
        AND (SELECT s.setting::int > c_kb FROM pg_settings s WHERE s.name = 'gin_pending_list_limit');
     IF v_idx IS NULL THEN
         RETURN;
@@ -96,7 +101,7 @@ BEGIN
         v_left := greatest(1, extract(epoch FROM v_until - clock_timestamp()) * 1000)::int;
         BEGIN
             FOR i IN 1 .. cardinality(v_idx) LOOP
-                PERFORM set_config('lock_timeout', CASE i WHEN 1 THEN v_left ELSE least(v_left, 100) END || 'ms', true);
+                PERFORM set_config('lock_timeout', CASE i WHEN 1 THEN v_left ELSE least(v_left, 10) END || 'ms', true);
                 EXECUTE format('ALTER INDEX %s SET (gin_pending_list_limit = %s)', v_idx[i], c_kb);
             END LOOP;
             EXIT;
@@ -107,5 +112,6 @@ BEGIN
         END;
         PERFORM pg_sleep(0.05); -- for those that waited behind the two
     END LOOP;
+    PERFORM set_config('lock_timeout', '3s', true); -- the file's own again
 END
 $do$;

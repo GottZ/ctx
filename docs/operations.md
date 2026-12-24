@@ -3902,11 +3902,11 @@ A GIN index collects new entries in a list and sorts them in when the list is fu
 | 256 kB | 5.7 ms, 52 ms, 75 ms | 138 kB | 4.8 ms, 80 ms, 109 ms | 218 kB |
 | no list (`fastupdate = off`) | 8.5 ms, 15 ms, 300 ms | 219 kB | 8.9 ms, 22 ms, 170 ms | 216 kB |
 
-1 MB is the largest of these limits that leaves the plan alone on that store, and storing a block takes the time it took. The write that finds a list full sorts it in, so the longest one becomes shorter. What rises on a small store is the WAL; on a large one most of it is whole pages after a checkpoint, at any limit.
+1 MB is the largest of these limits that leaves the plan alone on that store, and storing a block takes the time it took at the median, and a few milliseconds more in one of a hundred. The write that finds a list full sorts it in, so the longest one becomes shorter. What rises on a small store is the WAL; on a large one most of it is whole pages after a checkpoint, at any limit.
 
 **From which size on it decides nothing.** The scan grows with the table, the lists do not. By proportion, with rows as wide as on that store, two full lists of 1 MB change none of those plans from about 8,000 blocks on, two of 4 MB from about 31,000 on; below, a scan reads few vectors. A word that stands in most of the blocks is another case: the planner takes the way over the indexes for hardly cheaper than the scan then, with empty lists too, and full ones still tip it on a larger store (measured at 10,000 blocks with a word in 57 % of them; by proportion up to about 160,000).
 
-**Another value.** The number belongs to the store, so an operator may change it, and the schema contract does not compare it (`TestPendingListLimitIsTheOperators`):
+**Another value.** The number belongs to the store, so an operator may change it, and the schema contract does not compare it on these two indexes (`TestPendingListLimitIsTheOperators`):
 
 ```sql
 SELECT relname, reloptions FROM pg_class WHERE relname IN ('idx_context_ts_de', 'idx_context_ts_en');
@@ -3914,7 +3914,7 @@ ALTER INDEX idx_context_ts_de SET (gin_pending_list_limit = 512);
 ALTER INDEX idx_context_ts_en SET (gin_pending_list_limit = 512);
 ```
 
-The migration leaves alone an index that already has a `gin_pending_list_limit` or a `fastupdate` of its own, and sets nothing where the server's `gin_pending_list_limit` is at or below 1 MB. A dump carries the parameter. An index built by hand, after migration 145's runbook for one, has it only when it is set again. `SELECT gin_clean_pending_list('idx_context_ts_de');` empties a list at once, beside readers and writers.
+The migration leaves alone an index that already has a `gin_pending_list_limit` of its own or no list (`fastupdate = off`), and sets nothing where the server's `gin_pending_list_limit` is at or below 1 MB. A dump carries the parameter. An index built by hand, after migration 145's runbook for one, has it only when it is set again. `SELECT gin_clean_pending_list('idx_context_ts_de');` empties a list at once, beside readers and writers.
 
 **Locks and duration.** The file first empties the two lists, holding no lock that a reader or a writer waits for. Then it takes `ACCESS EXCLUSIVE` on the two indexes, not on their table, to its commit, and changes the catalog alone. Measured on the production image, beside one writer and one reader:
 
@@ -3923,19 +3923,17 @@ The migration leaves alone an index that already has a `gin_pending_list_limit` 
 | 12,600 | 0.3 s | 9 ms, 20 ms | 0.4 ms |
 | 1,000,000 | 0.9 s (1.7 to 3.5 s in a run by hand with longer texts) | 28 ms, 44 ms | 0.8 ms |
 
-Planning any statement on `context_blocks` takes a lock on each of its indexes. So a transaction that has read or written `context_blocks` and is still open is waited for, 3 s long, and new readers and writers wait behind the file meanwhile. Then it fails with `55P03`, the parameters unchanged, and the next start tries again. An autovacuum of `context_blocks` gives way after a second; a `VACUUM` run by hand, or one against transaction id wraparound, does not. A `pg_dump` holds no lock on an index: the file goes through beside it. It never waits for the second index with the first in hand for longer than 100 ms, so it ends in no deadlock (`TestMigration215BesideOthers`).
+Planning any statement on `context_blocks` takes a lock on each of its indexes. So a transaction that has read or updated `context_blocks` and is still open is waited for, 3 s long, and new readers and writers wait behind the file meanwhile. Then it fails with `55P03`, the parameters unchanged, and the next start tries again. An autovacuum of `context_blocks` gives way after a second; a `VACUUM` run by hand, or one against transaction id wraparound, does not. A `pg_dump` holds no lock on an index: the file goes through beside it. It never waits for the second index with the first in hand for longer than 10 ms, but gives it back and tries again, so it ends in no deadlock itself (`TestMigration215BesideOthers`). A statement can: one that runs from a cached plan, takes the two indexes in the other order and has waited behind the file for a second when those 10 ms fall. It ends with `40P01` and can be sent again.
 
 **Rolling deploy.** An instance of an older release beside this schema searches and writes as before and keeps to the limit, which PostgreSQL applies. Its contract reports the parameter on both indexes (`reloptions gin_pending_list_limit: manifest= live=1024`) and `_migrations:215` without an embedded file: in `contract.mode` `enforce` an older release does not start here before the way back below, in `warn` it logs them.
 
-**Way back** (`TestMigration215WayBack`). An older binary runs on this schema. To take the schema back to 214, stop every instance of a release that embeds 215, then run this with `psql -v ON_ERROR_STOP=1`. It takes away an operator's own `gin_pending_list_limit` as well:
+**Way back** (`TestMigration215WayBack`). An older binary runs on this schema. To take the schema back to 214, stop every instance of a release that embeds 215, then run this with `psql -v ON_ERROR_STOP=1`. Each statement stands by itself, so none waits with a lock in hand; after a `55P03` run it again. It takes away an operator's own `gin_pending_list_limit` as well:
 
 ```sql
-BEGIN;
-SET LOCAL lock_timeout = '3s';
+SET lock_timeout = '3s';
 ALTER INDEX IF EXISTS idx_context_ts_de RESET (gin_pending_list_limit);
 ALTER INDEX IF EXISTS idx_context_ts_en RESET (gin_pending_list_limit);
 DELETE FROM _migrations WHERE version = 215;
-COMMIT;
 ```
 
 To keep the release and take back the limit alone, run the two `ALTER INDEX` and leave the row in `_migrations`, or the next start sets it again.

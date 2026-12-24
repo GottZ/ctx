@@ -25,6 +25,8 @@ func TestPendingListLimitIsTheOperators(t *testing.T) {
 		{`SELECT 1`, ""},
 		{`ALTER INDEX idx_context_ts_de SET (gin_pending_list_limit = 256)`, ""},
 		{`ALTER INDEX idx_context_ts_de RESET (gin_pending_list_limit)`, ""},
+		// The guard knows this one by its whole definition and stops reading it.
+		{`ALTER INDEX idx_blocks_guard_keys SET (gin_pending_list_limit = 256)`, "reloptions gin_pending_list_limit: manifest= live=256"},
 		{`ALTER INDEX idx_embedding_pending_sens SET (fillfactor = 70)`, "reloptions fillfactor: manifest= live=70"},
 		{`ALTER INDEX idx_context_ts_de SET (gin_pending_list_limit = 256, fastupdate = off)`, "reloptions fastupdate: manifest= live=off"},
 		{`DROP INDEX idx_context_ts_de; CREATE INDEX idx_context_ts_de ON context_blocks USING gin (ts_de) WITH (gin_pending_list_limit = 1024)`, otherIndexDef},
@@ -85,8 +87,10 @@ func TestMigration215WayBack(t *testing.T) {
 		t.Fatalf("at 215: %s", after)
 	}
 	for range 2 { // a second run of it finds nothing to do
-		if _, err := pool.Exec(ctx, wayBack); err != nil {
-			t.Fatalf("way back: %v", err)
+		for stmt := range strings.SplitSeq(wayBack, ";\n") { // each by itself, as psql sends them
+			if _, err := pool.Exec(ctx, stmt); err != nil {
+				t.Fatalf("way back, %s: %v", stmt, err)
+			}
 		}
 	}
 	if got := state(pool); got != before {

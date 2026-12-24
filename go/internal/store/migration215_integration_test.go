@@ -67,8 +67,8 @@ func ftOptions(t *testing.T, pool *pgxpool.Pool) map[string]string {
 }
 
 // ftFill stores ranked blocks one by one, as a client does, until both lists
-// hold three quarters of what the limit in force lets them grow to: two full
-// lists, where the next few writes have one of them sorted in.
+// hold three quarters of what the limit in force lets them grow to. (Full to the
+// last page they are for one write only, which has them sorted in.)
 func ftFill(t *testing.T, pool *pgxpool.Pool, from int) (next int) {
 	t.Helper()
 	ctx := context.Background()
@@ -124,7 +124,7 @@ func ftStore(ctx context.Context, pool *pgxpool.Pool) error {
 
 // TestFullTextPendingListLeavesThePlan: a full-text search that leaves the
 // never-ranked types out goes through the two full-text indexes also while
-// their pending lists are full. Without migration 215 the lists grow to 4 MB
+// their pending lists are three quarters full. Without migration 215 the lists grow to 4 MB
 // each, and the planner takes the scan of the whole table for the cheaper way,
 // which reads the text vectors of every ranked block.
 func TestFullTextPendingListLeavesThePlan(t *testing.T) {
@@ -226,8 +226,8 @@ func TestMigration215(t *testing.T) {
 		{"one of the two",
 			[]string{`ALTER INDEX idx_context_ts_en SET (gin_pending_list_limit = 8192)`},
 			map[string]string{ftDe: set, ftEn: "gin_pending_list_limit=8192"}},
-		{"another parameter does not count", []string{`ALTER INDEX idx_context_ts_de SET (fastupdate = on)`},
-			map[string]string{ftDe: "fastupdate=on", ftEn: set}},
+		{"a list turned on by name has no limit yet", []string{`ALTER INDEX idx_context_ts_de SET (fastupdate = on)`},
+			map[string]string{ftDe: "fastupdate=on," + set, ftEn: set}},
 		{"a missing index", []string{`DROP INDEX idx_context_ts_de`}, map[string]string{ftEn: set}},
 		{"no GIN index under the name",
 			[]string{`DROP INDEX idx_context_ts_en`, `CREATE INDEX idx_context_ts_en ON context_blocks (scope)`},
@@ -260,7 +260,7 @@ func TestMigration215(t *testing.T) {
 
 // TestMigration215BesideOthers: the file goes through beside a dump, waits for a
 // transaction that has planned a statement on context_blocks, 3 s and no longer,
-// has an autovacuum give way, and ends in no deadlock with one that takes the
+// has an autovacuum give way, and ends in no deadlock beside one that takes the
 // two indexes in the other order.
 func TestMigration215BesideOthers(t *testing.T) {
 	if testing.Short() {
