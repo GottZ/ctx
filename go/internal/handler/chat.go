@@ -185,7 +185,7 @@ func (h *ChatHandler) turnExecutor(ctx context.Context, cfg *config.Config) *cha
 		set = h.blocktypes.SnapshotForRequest(ctx)
 	}
 	return chat.NewExecutor(h.pool, h.queryRunner, cfg.WebChat.ToolResultMaxChars).WithStage(h.stageRunner).
-		WithSearchTypes(set, cfg.Search.LeaveOutNeverRanked).WithFloor(h.toolFloor(cfg))
+		WithSearchTypes(set, cfg.Search.LeaveOutNeverRanked).WithSearchWorkMemMax(cfg.Search.WorkMemMaxKB()).WithFloor(h.toolFloor(cfg))
 }
 
 // toolFloor is the floor of the blocks a tool result carries (issue #750):
