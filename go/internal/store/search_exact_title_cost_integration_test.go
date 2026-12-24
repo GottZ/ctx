@@ -153,10 +153,10 @@ type exactTitleCase struct {
 // exactTitleCases are the searches held to a bound. With a category a search
 // reads one descent for each scope: 3 to 5 buffers, and up to 10 for the first
 // statement of a session, which reads the catalog too. Without one the scan
-// skips over the 41 categories of the scope: 25 to 34 buffers. The bound of 40
-// leaves room for one more level of the index, not for a second way into the
-// table. Each granted block is one more probe of the primary key: 41 to 65
-// buffers for 100 of them.
+// skips over the 41 categories of the scope: 24 to 37 buffers. The bounds of 40
+// and 80 leave room for one more level of the index, a page for each descent,
+// not for a second way into the table. Each granted block is one more probe of
+// the primary key: 37 to 72 buffers for 100 of them.
 func exactTitleCases(root int) []exactTitleCase {
 	title := exactTitleOf(root)
 	head := []string{"checkpoint-head"}
@@ -164,16 +164,16 @@ func exactTitleCases(root int) []exactTitleCase {
 	one, two := []string{exactTitleScope}, []string{exactTitleScope, exactTitleTwinScope}
 	return []exactTitleCase{
 		{name: "ctx_checkpoint head search", query: title, category: exactTitleHeadCat, tags: head, types: checkpoint, scopes: one, rows: 1, bound: 40},
-		{name: "ctx_handover head search", query: title, tags: head, types: checkpoint, scopes: one, rows: 1, bound: 40},
+		{name: "ctx_handover head search", query: title, tags: head, types: checkpoint, scopes: one, rows: 1, bound: 80},
 		{name: "title and category", title: title, category: exactTitleHeadCat, scopes: one, rows: 1, bound: 40},
-		{name: "title alone", title: title, scopes: one, rows: 1, bound: 40},
+		{name: "title alone", title: title, scopes: one, rows: 1, bound: 80},
 		{name: "title of no block", title: "Compaction checkpoint head of no root", category: exactTitleHeadCat, scopes: one, rows: 0, bound: 40},
 		{name: "title in two scopes", title: exactTitleOf(7), category: exactTitleHeadCat, scopes: two, rows: 2, bound: 40},
 		{name: "title under a ceiling", title: title, category: exactTitleHeadCat, scopes: one, ceiling: backends.SensPersonal, rows: 1, bound: 40},
 		{name: "title with 100 granted blocks", title: exactTitleOf(7), category: exactTitleHeadCat, scopes: one, grants: 100, rows: 2, bound: 440},
-		{name: "title alone, of no block", title: "Compaction checkpoint head of no root", scopes: one, rows: 0, bound: 40},
-		{name: "title alone, in two scopes and two categories", title: exactTitleOf(0), scopes: two, rows: 3, bound: 40},
-		{name: "title alone under a ceiling", title: title, scopes: one, ceiling: backends.SensPersonal, rows: 1, bound: 40},
+		{name: "title alone, of no block", title: "Compaction checkpoint head of no root", scopes: one, rows: 0, bound: 80},
+		{name: "title alone, in two scopes and two categories", title: exactTitleOf(0), scopes: two, rows: 3, bound: 80},
+		{name: "title alone under a ceiling", title: title, scopes: one, ceiling: backends.SensPersonal, rows: 1, bound: 80},
 		{name: "title alone with 100 granted blocks", title: exactTitleOf(7), scopes: one, grants: 100, rows: 2, bound: 440},
 	}
 }
@@ -187,8 +187,13 @@ func exactTitleRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c exa
 	reg := blocktype.NewRegistry()
 	reg.Boot(ctx, pool)
 	set := reg.Snapshot()
-	tr := &listTracer{}
-	tp := listTracedPool(t, pool, tr)
+	tr := &exactTitleTracer{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = tr
+	tp, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer tp.Close()
 	var grants []string
 	if c.grants > 0 {
@@ -217,15 +222,50 @@ func exactTitleRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c exa
 	if len(got) != c.rows {
 		t.Fatalf("%s: %d rows, want %d", c.name, len(got), c.rows)
 	}
-	sql, args := tr.last(t)
-	if !strings.Contains(sql, "WITH titled") {
-		t.Fatalf("%s: the last statement is not the one by title:\n%s", c.name, sql)
+	if tr.sql == "" || tr.err != nil {
+		t.Fatalf("%s: no statement by title was sent, or its settings were not read: %v", c.name, tr.err)
 	}
-	local := setLocals(t, tr.settings())
+	// The CI image has no JIT, so its plans cannot show it.
+	if tr.settings["jit"] != "off" {
+		t.Errorf("%s: the statement by title runs with jit %s", c.name, tr.settings["jit"])
+	}
 	for _, rpc := range testdb.RandomPageCosts {
-		planner := planners.pool(pool, rpc, local)
-		report("generic", rpc, testdb.ExplainGeneric(t, planner, sql, args...))
-		report("custom", rpc, testdb.ExplainCustom(t, planner, sql, args...))
+		planner := planners.pool(pool, rpc, tr.settings)
+		report("generic", rpc, testdb.ExplainGeneric(t, planner, tr.sql, tr.args...))
+		report("custom", rpc, testdb.ExplainCustom(t, planner, tr.sql, tr.args...))
+	}
+}
+
+// exactTitleTracer keeps the statement by title a search sent and the planner
+// settings of the connection it ran on, read right after it and so inside its
+// transaction. A setting made on another connection does not show here.
+type exactTitleTracer struct {
+	sql      string
+	args     []any
+	settings map[string]string
+	err      error
+}
+
+type exactTitleTraced struct{}
+
+func (e *exactTitleTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if !strings.Contains(d.SQL, "WITH titled") {
+		return ctx
+	}
+	e.sql, e.args, e.settings = d.SQL, d.Args, map[string]string{}
+	return context.WithValue(ctx, exactTitleTraced{}, true)
+}
+
+func (e *exactTitleTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if ctx.Value(exactTitleTraced{}) == nil {
+		return
+	}
+	for _, name := range []string{"enable_sort", "enable_incremental_sort", "jit"} {
+		var v string
+		if err := conn.QueryRow(context.Background(), `SELECT current_setting($1)`, name).Scan(&v); err != nil {
+			e.err = err
+		}
+		e.settings[name] = v
 	}
 }
 

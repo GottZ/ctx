@@ -260,19 +260,6 @@ func (l *listTracer) lastOn(t *testing.T, from string) (string, []any) {
 	return "", nil
 }
 
-// settings returns the planner settings (SET LOCAL) traced so far.
-func (l *listTracer) settings() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var out []string
-	for _, sql := range l.sql {
-		if strings.HasPrefix(sql, "SET LOCAL ") {
-			out = append(out, sql)
-		}
-	}
-	return strings.Join(out, "; ")
-}
-
 // listTracedPool is a pool on pool's database whose statements tr records.
 func listTracedPool(t *testing.T, pool *pgxpool.Pool, tr *listTracer) *pgxpool.Pool {
 	t.Helper()

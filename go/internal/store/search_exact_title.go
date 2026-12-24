@@ -67,15 +67,23 @@ func searchTitleFirst(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 	return rows, len(rows) > 0, err
 }
 
+// searchTitlePlan are the planner settings of a statement of searchTitleSQL.
+// Sorts off holds each arm to the identity index. jit off: without a category
+// the planner prices the skip over the categories far above what it costs, and
+// from some 20 read scopes on it compiled a statement of 1 ms for 25 to 270 ms.
+const searchTitlePlan = readNoSort + "; SET LOCAL jit = off"
+
 // runSearchTitle runs a statement of searchTitleSQL, in a read-only
-// transaction with sorts off (readNoSortTx). The setting belongs to the
-// statement: it is what holds each arm to the identity index.
-func runSearchTitle(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, compact bool) (rows []BlockPreview, err error) {
-	err = readNoSortTx(ctx, pool, "store: search by title", func(tx pgx.Tx) error {
+// transaction under searchTitlePlan. The settings belong to the statement.
+func runSearchTitle(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, sql string, args []any, compact bool) ([]BlockPreview, error) {
+	var rows []BlockPreview
+	if err := readTx(ctx, pool, "store: search by title", searchTitlePlan, func(tx pgx.Tx) (err error) {
 		rows, err = runSearchBlocks(ctx, tx, set, sql, args, compact)
 		return err
-	})
-	return rows, err
+	}); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // searchTitleSQL composes the statement for the blocks titled exactly p.Title
