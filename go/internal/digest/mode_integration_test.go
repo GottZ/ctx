@@ -128,7 +128,7 @@ func TestDigestModeStub(t *testing.T) {
 	if stub.content == full.content {
 		t.Error("stub mode wrote the full map")
 	}
-	for _, want := range []string{"root-map-private", "ctx search index query:root-map"} {
+	for _, want := range []string{"root-map-private", "ctx search index tags_all:root-map,private "} {
 		if !strings.Contains(stub.content, want) {
 			t.Errorf("stub does not carry %q:\n%s", want, stub.content)
 		}

@@ -1160,10 +1160,9 @@ type QueryConfig struct {
 //	       an operational step after the root map has proven itself live, never
 //	       a side effect of a deploy.
 //	stub — the linear map stops growing and becomes a ~300 B pointer to the root
-//	       map. Consumers that search for it (`ctx search index query:topic-map`,
-//	       which is what the ctx-digest skill recommends) still find something
-//	       that tells them WHERE to look — the reason this is a stub and not an
-//	       archival (E2-02/E9-02: the stub carries the transition).
+//	       map. Consumers that look it up (by its title or its tags) still find
+//	       something that tells them WHERE to look — the reason this is a stub
+//	       and not an archival (E2-02/E9-02: the stub carries the transition).
 //	off  — no digest write at all. The existing block stays exactly as it is.
 //
 // global-only: the digest is an offline background job over a shared pipeline
