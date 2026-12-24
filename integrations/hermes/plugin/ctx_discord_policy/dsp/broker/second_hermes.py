@@ -303,11 +303,11 @@ class Work:
             self._wanted += now - self._seen
         self._seen = now
 
-    def enough(self) -> bool:
-        """Whether it works, on the whole of the time looked at. False where the system does not say."""
+    def enough(self) -> Optional[bool]:
+        """Whether it works, on the whole of the time looked at. None where the system does not say, or it is gone."""
         used = self._used(self.pid)
         if used is None or self._first is None:
-            return False
+            return None
         return used - self._first + self._wanted >= AT_WORK * (self._clock() - self.began)
 
 
@@ -333,7 +333,8 @@ class Watch:
         if self.since is None or self._work is None:
             self.since, self._work, self.missed = asked_at, self._new_work(self.pid), 0
         self._work.look()
-        self.works = self._work.enough()
+        if (works := self._work.enough()) is not None:  # it may be gone already, and that not be said yet
+            self.works = works
         self.missed += 1
 
     def hung(self) -> bool:
@@ -949,11 +950,15 @@ class SecondHermes:
         entry = entry or self._new_entry()
         entry.mkdir(parents=True, mode=0o700)
         (entry / "why.json").write_text(json.dumps({"since": _when(time.time()), "why": why}), encoding="utf-8")
-        for name in _WITH_IT:
-            if (self.folder / name).exists():
-                os.replace(self.folder / name, entry / name)
-        os.replace(self.run, entry / "run")             # last: without it the rest is put back, see _tidy
-        self.runs, self._might = Runs(self.runs.path, self.way), (math.inf, math.inf)
+        self.runs.retire()                              # a turn that has not heard yet would write them anew
+        try:
+            for name in _WITH_IT:
+                if (self.folder / name).exists():
+                    os.replace(self.folder / name, entry / name)
+            os.replace(self.run, entry / "run")         # last: without it the rest is put back, see _tidy
+        finally:
+            self.runs = Runs(self.runs.path, self.way)
+        self._might = math.inf, math.inf
         return entry
 
     def _entries(self) -> list[Path]:

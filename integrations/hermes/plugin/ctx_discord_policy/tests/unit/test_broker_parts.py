@@ -164,7 +164,7 @@ def test_work_as_the_system_reports_it(tmp_path):
             process.wait()
     gone = second_hermes.Work(busy.pid)
     gone.look()
-    assert not gone.enough()
+    assert gone.enough() is None
 
 
 # ── its folder, its key ───────────────────────────────────────────────────────────────────────────
@@ -945,14 +945,18 @@ def test_the_operator_takes_the_old_folder_back_in_the_middle_of_a_trial(tmp_pat
     assert second.trial == "over" and not second.on_trial.exists() and second.laid_aside() == []
 
 
-def test_the_operator_takes_a_folder_back(tmp_path):
-    """As the README says: with the gateway stopped, what lies there and what is there change places."""
+@pytest.mark.parametrize("on_trial", [True, False])
+def test_the_operator_takes_a_folder_back(tmp_path, on_trial):
+    """As the README says: with the gateway stopped, what lies there and what is there change places. In the middle of a
+    trial, which would else go on with it, too."""
     second = _filled(tmp_path, Settings(member_folder_files=1000))
     second.runs.begin_anew("old")
     second.fruitless = 3
     second._folder()
     second.runs.begin_anew("new")
-    second._trial_passed()
+    if not on_trial:
+        second._trial_passed()
+    second.on_trial.unlink(missing_ok=True)
     entry, spare = Path(second.laid_aside()[0]["folder"]), tmp_path / "spare"
     for name in ("run", "runs.json", "run.limit.json"):
         os.rename(tmp_path / name, spare)
@@ -961,7 +965,7 @@ def test_the_operator_takes_a_folder_back(tmp_path):
     second = second_hermes.SecondHermes(second.member, second.settings)
     second._folder()
     assert _large(tmp_path) == ["run"] and second.runs.name("old") != "old" and second.runs.name("new") == "new"
-    assert "new~" in (entry / "runs.json").read_text() and len(second.laid_aside()) == 1
+    assert "new~" in (entry / "runs.json").read_text() and len(second.laid_aside()) == 1 and second.trial == ""
 
 
 @pytest.mark.parametrize("code,works,from_outside", [
@@ -979,8 +983,10 @@ def test_what_it_did_while_it_was_silent_is_known_after_its_end():
         look=lambda: None, enough=lambda: works[0]))
     assert watch.works is False
     watch.not_heard(0)
-    works[0] = False
+    works[0] = None                                     # it is gone, and its keeper has not said so yet
+    watch.not_heard(0)
     assert watch.works is True
+    works[0] = False
     watch.not_heard(0)
     assert watch.works is False
     works[0] = True
@@ -1107,6 +1113,34 @@ def test_a_disk_that_does_not_say_how_large_it_is_is_not_full(tmp_path, monkeypa
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_blocks=0, f_bavail=0, f_frsize=4096, f_files=0,
                                                                  f_ffree=0, f_favail=0))
     assert keeper._free(str(tmp_path)) == (None, None, None) and keeper.nearly_full((None, None, None)) == ""
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_turn_that_has_not_heard_yet_writes_nothing_for_the_next_folder(tmp_path, monkeypatch, fails):
+    """It ends in the moment in which the runs were moved and the folder not yet."""
+    second, replace = _filled(tmp_path), os.replace
+    second.runs.handing_over("k", "s", {"input": "one"})
+    second.outgrown, before = True, second.runs
+
+    def meanwhile(source, target):
+        if Path(source).name == "run":
+            before.settled("k")
+            with pytest.raises(OSError, match="laid aside"):
+                before.handing_over("k2", "s", {"input": "two"})
+            if fails:
+                raise OSError(errno.EIO, "Input/output error")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", meanwhile)
+    if fails:
+        with pytest.raises(OSError):
+            second._folder()
+        monkeypatch.undo()
+    second._folder()
+    entry, = (tmp_path / "set-aside").iterdir()
+    assert second.runs.left() == {} and set(Runs(entry / "runs.json").left()) == {"k"}
+    second.runs.handing_over("k3", "s", {"input": "three"})
+    assert set(second.runs.left()) == {"k3"}
 
 
 def test_a_folder_is_not_used_without_what_was_written_down_about_it(tmp_path, monkeypatch):

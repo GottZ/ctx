@@ -1205,7 +1205,7 @@ What there will be on your machine then:
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
-  moment until Hermes has taken it. Where a second Hermes answers nobody three times in a row, it gets a new folder on
+  moment until Hermes has taken it, and stays with a folder that is laid aside in that moment. Where a second Hermes answers nobody three times in a row, it gets a new folder on
   trial, and members' conversations begin again in it; if that helps, the old folder stays laid aside (below), else it
   comes back. Only an end of its own counts for that, not one by the plugin for something it used too much of, and
   none where memory, the disk, processes or the processor ran out: another member profile can bring those about. A
@@ -1246,9 +1246,9 @@ What there will be on your machine then:
   be moved anywhere. Where the folder of a held profile fills the disk by itself, which `why` tells by its size, what
   to keep of it is up to you: nothing runs in it. More room on the disk or a larger `member_folder_mb` helps as well;
   a profile whose folder fits then goes on with its conversations. To take a folder back, stop the gateway and swap
-  `run`, `runs.json` and `run.limit.json` in the member profile's folder with those in `set-aside/<time>`. One that had
-  grown too large needs a larger `member_folder_mb` or `member_folder_files` first, else it is laid aside again. For the
-  one with `comes_back`, only move those three away: it comes back by itself at the next start.
+  `run`, `runs.json` and `run.limit.json` in the member profile's folder with those in `set-aside/<time>`, and remove
+  `run.on-trial` there if it exists: that ends the trial of what you just swapped out. One that had grown too large
+  needs a larger `member_folder_mb` or `member_folder_files` first, else it is laid aside again.
 - **What one member profile can do to another.** Code that runs in its second Hermes can fill the disk, take the
   processor, or open connections to another second Hermes until that has more than it may and is ended. This costs the
   other profile answers, again and again, and holds it for as long as the disk is full. It does not cost it a
