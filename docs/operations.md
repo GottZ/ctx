@@ -3847,7 +3847,9 @@ The table has one row per arm: `last_run_at`, the end of the last run (its begin
 
 **When the row cannot be read** the interval counts from the start of the process. When it can be read and not written, an arm that is overdue runs and then counts from that run, in this process only. Both say so with a `WARN`.
 
-**The first start.** The table is empty. The overview goes by its journal, the recall check by its rows. The labeling and the janitor run once right after the start, the block-count reconcile an hour later.
+**When the last run lies in the future**, after the database's clock was set back, the record does not say when it was. The arm is then due at once, unless its other record has a run before now, and its run writes the row anew. A `WARN` names the arm. A tenant's rebuild attempt and an expensive stratum in the future do not count for the order either.
+
+**The first start.** The table is empty. The overview goes by its journal, the recall check by its rows; a store without a recall row measures the cheap strata right after the start, since an arm that never ran is due. The labeling and the janitor run once right after the start, the block-count reconcile an hour later.
 
 **An arm that has to run now**, after a restore for one: `ctx manage overview-rebuild-start` and `ctx manage stats-reconcile` run those two. The janitor and the labeling run at the next start after `DELETE FROM context_arm_runs WHERE arm IN ('six-hour janitor', 'topic labeling')`.
 

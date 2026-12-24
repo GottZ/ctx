@@ -194,7 +194,8 @@ func SweepStaleRuns(ctx context.Context, pool *pgxpool.Pool, rebuildTimeout time
 const runEnd = `CASE WHEN skip_reason = 'killed' THEN started_at ELSE COALESCE(finished_at, started_at) END`
 
 // LastRun reports how long ago the last run of any partition was, by the
-// database's clock; false = the journal has none.
+// database's clock; false = the journal has none. Below zero the run lies in the
+// future: the clock was set back.
 func LastRun(ctx context.Context, pool *pgxpool.Pool) (time.Duration, bool, error) {
 	var seconds float64
 	err := pool.QueryRow(ctx, `
@@ -217,12 +218,15 @@ func LastRun(ctx context.Context, pool *pgxpool.Pool) (time.Duration, bool, erro
 // runs, a killed one among them, for graph_overview.run_retention only.
 // graph_overview_meta has the last attempt of each scope for good, one that
 // stopped before the run (StampAttempt) included, but not one whose process died.
+//
+// A record in the future, after the database's clock was set back, does not
+// count: its partition would come last until the clock comes to it.
 func LongestWaiting(ctx context.Context, pool *pgxpool.Pool, partitions [][]string) (int, error) {
 	attempts := map[string]time.Time{}
 	var scope string
 	var at time.Time
 	rows, err := pool.Query(ctx, `
-		SELECT scope, last_attempt_at FROM graph_overview_meta WHERE last_attempt_at IS NOT NULL`)
+		SELECT scope, last_attempt_at FROM graph_overview_meta WHERE last_attempt_at <= clock_timestamp()`)
 	if err == nil {
 		_, err = pgx.ForEachRow(rows, []any{&scope, &at}, func() error {
 			attempts[scope] = at
@@ -249,7 +253,8 @@ func LongestWaiting(ctx context.Context, pool *pgxpool.Pool, partitions [][]stri
 		  FROM unnest($1::bigint[]) WITH ORDINALITY AS k(key, i)
 		  CROSS JOIN LATERAL (
 		        SELECT `+runEnd+` AS at FROM graph_overview_run
-		         WHERE scope_key = k.key ORDER BY started_at DESC LIMIT 1) r`, keys)
+		         WHERE scope_key = k.key AND `+runEnd+` <= clock_timestamp()
+		         ORDER BY started_at DESC LIMIT 1) r`, keys)
 	if err == nil {
 		_, err = pgx.ForEachRow(rows, []any{&i, &at}, func() error {
 			if at.After(last[i]) {

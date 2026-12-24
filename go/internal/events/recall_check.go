@@ -51,10 +51,11 @@ const recallLatestScanLimit = 64
 // times so a hot interval/offpeak_hour change takes effect on the next
 // iteration (the config snapshot is re-read every loop). Both go on across a
 // restart where the last run left them (recallResume, issue #838): the cheap run
-// is due one interval after the last one, the expensive stratum is the one that
-// did not have the last turn. The expensive run itself waits for the off-peak
-// boundary. Each run takes a turn of the arm before it starts: its own rows come
-// after the measurement, so one that ends its process would be due at every start.
+// is due one interval after the last one, in a store without one at once, and the
+// expensive stratum is the one that did not have the last turn. The expensive run
+// itself waits for the off-peak boundary. Each run takes a turn of the arm before
+// it starts: its own rows come after the measurement, so one that ends its process
+// would be due at every start.
 func (s *Scheduler) runRecallCheck(ctx context.Context) {
 	defer guardPanic("recall check")
 

@@ -262,6 +262,45 @@ func TestOverviewArmServesEveryTenantAcrossRestarts(t *testing.T) {
 	}
 }
 
+// TestOverviewArmAfterTheClockWasSetBack: every record of the arm lies nine days
+// ahead. A start finds it due, and each tenant has its turn: one whose last
+// attempt lies in the future does not wait until then.
+func TestOverviewArmAfterTheClockWasSetBack(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	stampBlock(t, pool, "00000000-0000-4000-8000-000000000838", "private", "a block")
+	stampBlock(t, pool, "00000000-0000-4000-8000-000000000839", "work", "another")
+	served := func() []string {
+		var sets []string
+		if err := pool.QueryRow(context.Background(), `
+			SELECT COALESCE(array_agg(array_to_string(scope_set, '+') ORDER BY started_at), '{}')
+			  FROM graph_overview_run WHERE outcome <> 'running' AND started_at <= clock_timestamp()`).Scan(&sets); err != nil {
+			t.Fatal(err)
+		}
+		return sets
+	}
+	stop := startArm(t, overviewScheduler(t, pool, "private", "work").runOverviewRebuild)
+	if !within(armRuns, func() bool { return len(served()) == 2 }) {
+		t.Fatal("no boot build")
+	}
+	time.Sleep(armStands) // the turn of the boot build ends
+	stop()
+	elapse(t, pool, -9*24*time.Hour)
+	for n := 1; n <= 4; n++ {
+		stop := startArm(t, overviewScheduler(t, pool, "private", "work").runOverviewRebuild)
+		if !within(armRuns, func() bool { return len(served()) == n }) {
+			t.Fatalf("start %d: the arm waits for the future, it ran for %v", n, served())
+		}
+		if within(armStands, func() bool { return len(served()) != n }) {
+			t.Fatalf("start %d: one start, more than one run: %v", n, served())
+		}
+		stop()
+		elapse(t, pool, 61*time.Minute)
+	}
+	if got, want := served(), []string{"private", "work", "private", "work"}; !slices.Equal(got, want) {
+		t.Errorf("runs %v, want %v", got, want)
+	}
+}
+
 // TestOverviewArmBesideAnUnboundedPass: a default tenant that owns no scope runs
 // the pass over all of them, which leaves nothing on record once the journal is
 // purged. It must not come first for good.
