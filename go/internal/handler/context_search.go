@@ -48,8 +48,12 @@ type searchRequest struct {
 	// bytes. "" and absent = no filter, and the answer echoes the key only when
 	// it was given, so a caller can tell a server that applied it from one that
 	// does not know the field.
-	Title string   `json:"title"`
-	Tags  []string `json:"tags"`
+	Title string `json:"title"`
+	// RootSession (#343): only the checkpoint blocks of this root session, the
+	// metadata.root_session_id of its checkpoint head; refused unless types is
+	// ["checkpoint"]. "" and absent = no filter, echoed as title is.
+	RootSession string   `json:"root_session"`
+	Tags        []string `json:"tags"`
 	// TagsAll (#219): only blocks that carry every one of these tags; `tags`
 	// keeps its overlap meaning, and both given means both apply. Absent =
 	// no filter, and the answer echoes the key only when it was given.
@@ -108,6 +112,7 @@ func (req searchRequest) coreArgs(limit int, compact bool, after *store.SearchCu
 		Query:             req.Query,
 		Category:          req.Category,
 		Title:             req.Title,
+		RootSession:       req.RootSession,
 		Cluster:           req.Cluster,
 		Tags:              req.Tags,
 		TagsAll:           req.TagsAll,
@@ -307,6 +312,9 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// object it answered before.
 	if req.Title != "" {
 		filters["title"] = req.Title
+	}
+	if req.RootSession != "" { // and root_session (#343)
+		filters["root_session"] = req.RootSession
 	}
 	// tags_all (#219) the same way: echoed when it ran, absent otherwise, so a
 	// request without it answers the filters object it answered before.
