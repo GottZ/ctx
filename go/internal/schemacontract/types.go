@@ -170,7 +170,12 @@ type Report struct {
 	// migration waits for its cleanup, and when the check could not run.
 	RollbackAnchor *AnchorReport `json:"rollback_anchor"`
 
-	took time.Duration // how long the check ran
+	// read is when the check read the schema, by a clock that nobody sets; the
+	// zero time for a report that none made.
+	read time.Time
+	// took is how long the check ran, tookBefore how long the one before it did; 0
+	// without one.
+	took, tookBefore time.Duration
 }
 
 // GeneratedAgainst records the provenance of a generated Manifest
@@ -215,6 +220,11 @@ type ColumnSpec struct {
 	GeneratedExprHash string `json:"generated_expr_hash,omitempty"`
 	// Storage is the raw pg_attribute.attstorage code (p/e/m/x).
 	Storage string `json:"storage"`
+	// Collation is the column's where it is not its type's.
+	Collation string `json:"collation,omitempty"`
+	// Statistics is the statistics target of the column where it has one of its
+	// own: in the Manifest, one a migration sets.
+	Statistics string `json:"statistics,omitempty"`
 }
 
 // TableSpec is one table's expected columns and row-security posture.
@@ -223,6 +233,7 @@ type ColumnSpec struct {
 type TableSpec struct {
 	Columns     []ColumnSpec `json:"columns"`
 	RowSecurity bool         `json:"row_security"`
+	Unlogged    bool         `json:"unlogged,omitempty"`
 }
 
 // IndexSpec is one index's normalized definition hash and reloptions.
@@ -235,6 +246,9 @@ type IndexSpec struct {
 	// shows beside the live one, and the statement that builds the index.
 	Def        string            `json:"def"`
 	RelOptions map[string]string `json:"rel_options,omitempty"`
+	// Statistics are the statistics targets of its columns that have one of their
+	// own, by the column's number. pg_get_indexdef does not show them.
+	Statistics map[string]string `json:"statistics,omitempty"`
 	// RestoreHash is the hash of the definition a restore makes of this
 	// index where it differs from DefHash (issue #666, point 6): pg_dump
 	// writes pg_get_indexdef, pg_restore parses that text again, and
@@ -362,6 +376,13 @@ type LiveSnapshot struct {
 	// creates one.
 	EventTriggers []EventTrigger
 	Grants        []Grant
+	// Heirs are the tables of other schemas that inherit from a table of ctx.
+	Heirs []Heir
+	// ForeignKeysOff: the tables of ctx on which the triggers of ctx's foreign
+	// keys do not fire.
+	ForeignKeysOff []ForeignKeysOff
+	// Publications are those that make PostgreSQL refuse writes of ctx.
+	Publications []Publication
 	// TablesOfExtension: the tables of ctx that an extension has taken in, and
 	// its own that inherit from one of ctx's, with its name; nil when there are
 	// none.
@@ -396,6 +417,24 @@ type Reference struct {
 	// To is the table of ctx it refers to.
 	To  string
 	Def string
+}
+
+// Heir is a table that inherits from Parent, a table of ctx or another heir of
+// one; both schema-qualified and quoted.
+type Heir struct{ Name, Parent string }
+
+// ForeignKeysOff are the foreign keys ("table.constraint") with a trigger on Table
+// that does not fire in a session of ctx, and those triggers, quoted.
+type ForeignKeysOff struct {
+	Table                 string
+	Constraints, Triggers []string
+}
+
+// Publication is one that publishes updates or deletes of Tables, which have no
+// replica identity it can send, so that PostgreSQL refuses them.
+type Publication struct {
+	Name   string
+	Tables []string
 }
 
 // EventTrigger is one row of pg_event_trigger.

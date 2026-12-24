@@ -13,7 +13,7 @@ import (
 // rows that came in between. The one migration 144 leaves so is as declared,
 // and validated it is too.
 func TestCheck_AConstraintNotValid(t *testing.T) {
-	pool := testdb.SetupTestDB(t)
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	again := func(table, name string) []string {
 		return []string{`ALTER TABLE ` + table + ` DROP CONSTRAINT ` + name,
 			`ALTER TABLE ` + table + ` ADD CONSTRAINT ` + name + ` ` + constraintDef(t, pool, name) + ` NOT VALID`}
@@ -26,7 +26,7 @@ func TestCheck_AConstraintNotValid(t *testing.T) {
 		"constraint:context_llm_log." + check:   "inactive_object/param",
 	}, nil)
 	for _, d := range report.Drifts {
-		follow(t, pool, d.Detail, "are not proven. ", " (a scan")
+		follow(t, dsn, d.Detail, "are not proven. ", " (a scan")
 	}
 	reportHolds(t, pool, "validated", nil, nil)
 

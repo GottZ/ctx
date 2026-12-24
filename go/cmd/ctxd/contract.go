@@ -102,7 +102,7 @@ const enforceSettleWait = time.Hour
 
 // The pauses between two attempts at what store.SettleIndexes left to do: an
 // open transaction or another instance's build in the way is gone in minutes, a
-// name that something else holds stays until somebody renames it.
+// name that something else holds stays until somebody sees to it.
 const (
 	settleRetryFirst = time.Minute
 	settleRetryMax   = time.Hour

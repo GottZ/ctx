@@ -57,8 +57,12 @@ func underFixedSettings(ctx context.Context, q Querier, read func(Querier) error
 
 // sessionSettings are the fixedSettings whose other value changes what the
 // statements of ctx do, with what to say about it. The contract no longer
-// stumbles over them, so it names them.
+// stumbles over them, so it names them. session_replication_role is no setting of
+// a definition: a trigger that is there and enabled fires by it, and what the
+// contract says about triggers and foreign keys it says of a session of origin
+// (local is the same to both).
 var sessionSettings = []struct{ name, want, consequence string }{
+	{"session_replication_role", "origin", "no trigger of ctx fires and no foreign key is enforced, so its writes leave out what those keep: the counters, the logs, the search columns"},
 	{"quote_all_identifiers", "off", "ctx reads the definition of an index before it sends a statement that needs it and does not recognize a quoted one, " +
 		"so those statements run without their indexes, and the daemon warns that something else has their names"},
 	{"standard_conforming_strings", "on", "a backslash in a string of a statement of ctx is an escape, so a pattern matches what it should not and a statement with ESCAPE '\\' fails"},
@@ -73,7 +77,7 @@ func checkSessionSettings(ctx context.Context, q Querier) ([]Drift, error) {
 		if err := q.QueryRow(ctx, `SELECT current_setting($1)`, s.name).Scan(&got); err != nil {
 			return nil, err
 		}
-		if got == s.want {
+		if got == s.want || s.name == "session_replication_role" && got == "local" {
 			continue
 		}
 		drifts = append(drifts, Drift{

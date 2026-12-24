@@ -142,7 +142,7 @@ func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 	for _, want := range []string{"Declared: " + spec.Def, "Live: " + live.IndexDefs[name],
 		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", "drop that constraint, then run the swap again",
 		"DROP INDEX IF EXISTS public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name + "; END $$",
-		"The migration that builds it, and sets what else it needs: "} {
+		"The migration that builds it: "} {
 		if !strings.Contains(drifts[0].Detail, want) {
 			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)
 		}

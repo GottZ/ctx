@@ -50,7 +50,8 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 		}
 		before, err = after, readErr
 	}
-	return Report{Status: StatusUnchecked, CheckedAt: time.Now().UTC(), ManifestMax: Embedded().GeneratedAgainst.MigrationMax,
+	now := time.Now()
+	return Report{Status: StatusUnchecked, CheckedAt: now.UTC(), read: now, ManifestMax: Embedded().GeneratedAgainst.MigrationMax,
 		Mode: DefaultMode, ModeSource: DefaultModeSource}, fmt.Errorf("confirmed embed migration: %w", err)
 }
 
@@ -58,8 +59,10 @@ func Check(ctx context.Context, pool *pgxpool.Pool) (Report, error) {
 func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedMigration) (Report, error) {
 	m := Embedded()
 
+	now := time.Now()
 	report := Report{
-		CheckedAt:   time.Now().UTC(),
+		CheckedAt:   now.UTC(),
+		read:        now,
 		ManifestMax: m.GeneratedAgainst.MigrationMax,
 		Mode:        DefaultMode,
 		ModeSource:  DefaultModeSource,

@@ -1,6 +1,7 @@
 package schemacontract
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -69,12 +70,21 @@ const staleAfter = 3
 // EXCLUSIVE lock on a table of ctx it waits as long as the lock stands, and the
 // report of before it, an ok among them, says nothing about the schema of now.
 // So a report that is older than staleAfter re-checks, each a pause and as long
-// as its own check took, is unchecked. What it found stays in it.
+// as a check takes, is unchecked. What it found stays in it.
+//
+// A check takes what its own took or the one before it, whichever was shorter:
+// one that waited for a lock tells how long the lock stood. Its age counts from
+// read: the wall clock can be set back, and CheckedAt, which is for the reader,
+// is by that.
 func (r Report) at(now time.Time) Report {
-	age := max(0, now.Sub(r.CheckedAt))
+	since := r.read
+	if since.IsZero() {
+		since = r.CheckedAt
+	}
+	age := max(0, now.Sub(since))
 	r.AgeSeconds = int64(age / time.Second)
 	c := recheckEvery.Load()
-	if c == nil || c.pause <= 0 || min(age, now.Sub(c.since))/staleAfter <= c.pause+r.took {
+	if c == nil || c.pause <= 0 || min(age, now.Sub(c.since))/staleAfter <= c.pause+min(r.took, cmp.Or(r.tookBefore, r.took)) {
 		return r
 	}
 	r.Status = StatusUnchecked
@@ -205,6 +215,9 @@ func runFlight(ctx context.Context, pool *pgxpool.Pool, f *flight) {
 	checkRunCount.Add(1)
 	report, err := Check(ctx, pool)
 	report.took = time.Since(f.began)
+	if before := latestReport.Load(); before != nil {
+		report.tookBefore = before.took
+	}
 
 	// Mode resolution + the dbOffFinding drift apply on EVERY run (boot,
 	// re-check, future refresh) regardless of whether Check itself

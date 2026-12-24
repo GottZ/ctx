@@ -24,7 +24,7 @@ import (
 // indisvalid false from its first phase to its last) it is param: a boot in
 // mode enforce during the runbook's build of a large table starts, and the
 // re-check after the build reports ok.
-func invalidIndexDrift(name string, inv InvalidIndex, hypertable bool) Drift {
+func invalidIndexDrift(name string, spec IndexSpec, inv InvalidIndex, hypertable bool) Drift {
 	d := Drift{Class: ClassInactiveObject, Object: "index:" + name}
 	switch {
 	case inv.Building && inv.Build != "":
@@ -35,7 +35,7 @@ func invalidIndexDrift(name string, inv InvalidIndex, hypertable bool) Drift {
 		d.Detail = fmt.Sprintf("INVALID, being built as far as this role can tell: a CREATE INDEX or REINDEX of another role holds or awaits "+
 			"a lock on the index or on %s, and this role cannot read its target (it lacks pg_read_all_stats). "+
 			"No read uses the index until the build ends. If no build of it runs, it is the leftover of an aborted one. %s",
-			inv.Table, rebuildAdvice(name, inv, hypertable))
+			inv.Table, rebuildAdvice(name, spec, inv, hypertable))
 	default:
 		d.Severity = SeverityBreaking
 		aborted := "CREATE INDEX CONCURRENTLY (or DROP INDEX CONCURRENTLY)"
@@ -43,7 +43,7 @@ func invalidIndexDrift(name string, inv InvalidIndex, hypertable bool) Drift {
 			aborted = "build chunk by chunk (timescaledb.transaction_per_chunk)"
 		}
 		d.Detail = fmt.Sprintf("%s: present with the declared definition, but no read uses it and no CREATE INDEX is building it, "+
-			"the leftover of an aborted %s. %s", invalidState(inv), aborted, rebuildAdvice(name, inv, hypertable))
+			"the leftover of an aborted %s. %s", invalidState(inv), aborted, rebuildAdvice(name, spec, inv, hypertable))
 	}
 	return d
 }
@@ -57,22 +57,55 @@ func invalidState(inv InvalidIndex) string {
 }
 
 // rebuildAdvice is the drop and the build of an invalid index, from its own
-// definition, and the migration whose header carries its runbook.
-func rebuildAdvice(name string, inv InvalidIndex, hypertable bool) string {
+// definition, with what spec says a migration sets on it, and the migration whose
+// header carries its runbook.
+func rebuildAdvice(name string, spec IndexSpec, inv InvalidIndex, hypertable bool) string {
 	qname := "public." + quoteIdent(name)
-	var s string
+	drop, build, chunks := "DROP INDEX CONCURRENTLY "+qname+";", concurrentBuild(inv.Def), ""
 	if hypertable {
-		// TimescaleDB refuses CREATE INDEX CONCURRENTLY on a hypertable
-		// (0A000, "hypertables do not support concurrent index creation").
-		s = fmt.Sprintf("Drop it and build it again: DROP INDEX %s; %s (on a hypertable TimescaleDB refuses CONCURRENTLY; "+
-			"WITH (timescaledb.transaction_per_chunk) builds it one chunk at a time)", qname, inv.Def)
-	} else {
-		s = fmt.Sprintf("Drop it and build it again: DROP INDEX CONCURRENTLY %s; %s", qname, concurrentBuild(inv.Def))
+		drop, build = "DO $$ BEGIN "+briefLock+" DROP INDEX "+qname+"; END $$;", chunkwiseBuild(inv.Def)
+		chunks = " The DROP needs the table to itself for a moment and ends at the lock_timeout behind a transaction that has read it: then run both again. " + hypertableBuild
 	}
+	s := "Drop it and build it again: " + drop + " " + build + ";" + setStatistics(quoteIdent(name), spec.Statistics, nil)
 	if file := migrationBuilding(name); file != "" {
-		s += "; the migration that builds it: " + file + " (runbook in its header)"
+		s += " The migration that builds it: " + file + " (runbook in its header)."
 	}
-	return s
+	return s + uniqueBuild(build) + chunks
+}
+
+// uniqueBuild says what a build of a unique index CONCURRENTLY costs the writers
+// beside it (store's note at leftOutIndexes); "" for any other build.
+func uniqueBuild(stmt string) string {
+	if !strings.HasPrefix(stmt, "CREATE UNIQUE INDEX CONCURRENTLY ") {
+		return ""
+	}
+	return " Until this build ends PostgreSQL enforces the index and no ON CONFLICT knows it: of two first writes of one key at the same moment one fails with 23505 and has to be sent again. " +
+		"Without the word CONCURRENTLY none does, and every writer of the table waits for the build."
+}
+
+// briefLock begins a DO that needs a table to itself for a moment: whoever comes
+// to the table while it waits for that queues behind it, so it gives up instead.
+// The value is an example the operator may change.
+const briefLock = "SET LOCAL lock_timeout = '200ms';"
+
+// hypertableBuild says why the build of an index on a hypertable reads as it
+// does.
+const hypertableBuild = "On a hypertable TimescaleDB refuses CONCURRENTLY; this build takes one chunk at a time, and only the writers of that one wait."
+
+// chunkwiseBuild turns pg_get_indexdef's statement into the one that builds the
+// index of a hypertable chunk by chunk (hypertableBuild). TimescaleDB takes that
+// for no unique index, of which ctx has none there but the primary keys.
+func chunkwiseBuild(def string) string {
+	const chunkwise = "timescaledb.transaction_per_chunk"
+	if params := storageParamsRe.FindString(def); params != "" {
+		return strings.Replace(def, params, strings.TrimSuffix(params, ")")+", "+chunkwise+")", 1)
+	}
+	on, where, partial := strings.Cut(def, " WHERE ")
+	on += " WITH (" + chunkwise + ")"
+	if partial {
+		on += " WHERE " + where
+	}
+	return on
 }
 
 // concurrentBuild turns pg_get_indexdef's statement into its CONCURRENTLY
@@ -147,7 +180,7 @@ func inactiveTriggerDrift(key, enabled string) Drift {
 	return Drift{
 		Class: ClassInactiveObject, Severity: SeverityBreaking, Object: "trigger:" + key,
 		Detail: fmt.Sprintf("does not fire in a session of ctx (%s), so every write runs without it and the writes made meanwhile "+
-			"did not pass it: ALTER TABLE public.%s ENABLE TRIGGER %s", state, quoteIdent(table), quoteIdent(trigger)),
+			"did not pass it: ALTER TABLE public.%s ENABLE TRIGGER %s;", state, quoteIdent(table), quoteIdent(trigger)),
 	}
 }
 
@@ -159,7 +192,7 @@ func unvalidatedDrift(object, table, constraint, what string) Drift {
 	return Drift{
 		Class: ClassInactiveObject, Severity: SeverityParam, Object: object,
 		Detail: fmt.Sprintf("%s: new rows are checked, the rows before it are not proven. "+
-			"ALTER TABLE public.%s VALIDATE CONSTRAINT %s (a scan under SHARE UPDATE EXCLUSIVE: readers and writers go on)",
+			"ALTER TABLE public.%s VALIDATE CONSTRAINT %s; (a scan under SHARE UPDATE EXCLUSIVE: readers and writers go on)",
 			what, quoteIdent(table), quoteIdent(constraint)),
 	}
 }
