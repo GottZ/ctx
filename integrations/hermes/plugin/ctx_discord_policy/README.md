@@ -289,7 +289,9 @@ and up to 16 s on a host with four times more to run than processors, and fit in
 4 500 skills, took 15 to 21 s, up to 68 s on a busy host, and fits into 192 MiB. A profile whose check was ended is checked
 again when something in it or one of the two settings changes, and otherwise after a pause that starts at the time the check
 took and doubles with each try, up to 32 times that. The memory limit is the system's on Linux, and a check that came within a
-tenth of it counts as one that reached it; on macOS and Windows the process looks at its own size ten times a second.
+tenth of it counts as one that reached it; on macOS and Windows the process looks at its own size ten times a second. On
+Python 3.12 and newer the check ends at the first allocation the system refuses, whoever would have passed over it; Python 3.11
+cannot be watched for that.
 
 **Choosing a member profile.** `/policy` (Activate…, Profiles) and the settings page offer only profiles that
 pass the check once the plugin has prepared them, and name the others with their first finding; the CLI and every
