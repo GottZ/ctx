@@ -5,6 +5,7 @@ package schemacontract
 import (
 	"context"
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -129,11 +130,19 @@ func TestCheck_AnExtensionHidesNothingOnATableOfCtx(t *testing.T) {
 	note := map[string]string{"extension:pageinspect": "undeclared_extension"}
 	reportHolds(t, pool, "on a table of ctx", named, note)
 
-	execAll(t, pool, `ALTER EXTENSION pageinspect ADD TABLE context_blocks`)
+	// context_pending_writes is a hypertable of ctx; the last one is a table of
+	// the extension whose rows a read of context_sources returns.
+	execAll(t, pool, `ALTER EXTENSION pageinspect ADD TABLE context_blocks`, `ALTER EXTENSION pageinspect ADD TABLE context_pending_writes`,
+		`CREATE TABLE zz_kid (PRIMARY KEY (id)) INHERITS (context_sources)`, `ALTER EXTENSION pageinspect ADD TABLE zz_kid`)
 	named["table:context_blocks"] = "missing_object/breaking"
+	named["table:context_pending_writes"] = "missing_object/breaking"
+	named["table:zz_kid"] = "unknown_object/param"
+	named["index:zz_kid_pkey"] = "unknown_object/param"
 	report := reportHolds(t, pool, "on a table of ctx that is a member", named, note)
-	if d := findDrift(report.Drifts, "table:context_blocks"); d == nil || d.Detail == "table missing" {
-		t.Errorf("finding %+v, want the extension named that holds the table", d)
+	if d := findDrift(report.Drifts, "table:context_blocks"); d == nil ||
+		!strings.HasPrefix(d.Detail, "the table belongs to extension pageinspect: ") ||
+		!strings.HasSuffix(d.Detail, "ALTER EXTENSION pageinspect DROP TABLE public.context_blocks gives it back") {
+		t.Errorf("finding %+v, want the extension named that holds the table, and the way back", d)
 	}
 }
 

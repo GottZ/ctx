@@ -66,7 +66,7 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	if err := introspectIndexes(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect indexes: %w", err)
 	}
-	if err := introspectConstraints(ctx, q, &live); err != nil {
+	if err := introspectConstraints(ctx, q, &live, declaredTables()); err != nil {
 		return live, fmt.Errorf("introspect constraints: %w", err)
 	}
 	if err := introspectReferences(ctx, q, &live); err != nil {
@@ -101,7 +101,8 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 }
 
 // ofExtension is the condition that the relation with that alias (of pg_class)
-// belongs to an extension and is no table of ctx ($1, declaredTables). PostgreSQL
+// belongs to an extension and is no table of ctx ($1, declaredTables), nor
+// inherits from one, whose rows a read of ctx's table would return. PostgreSQL
 // makes an index, a rule, a trigger, a policy or a constraint no member of an
 // extension, also when the extension's script creates it, so the read of each
 // asks for the relation it stands on. On a table of ctx nothing is left out,
@@ -110,7 +111,11 @@ func ofExtension(alias string) string {
 	return `(` + alias + `.relname <> ALL($1::text[]) AND EXISTS (
        SELECT 1 FROM pg_depend dep
         WHERE dep.classid = 'pg_class'::regclass AND dep.objid = ` + alias + `.oid
-          AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e'))`
+          AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e')
+       AND NOT EXISTS (
+       SELECT 1 FROM pg_inherits h JOIN pg_class parent ON parent.oid = h.inhparent
+        WHERE h.inhrelid = ` + alias + `.oid AND parent.relnamespace = 'public'::regnamespace
+          AND parent.relname = ANY($1::text[])))`
 }
 
 func declaredTables() []string {

@@ -443,3 +443,12 @@ func TestDiff_RestoreHashIsTheDeclaredDefinition(t *testing.T) {
 		t.Errorf("an empty live hash against an object without restore_hash: drifts %+v, want 2", drifts)
 	}
 }
+
+// TestDiff_ConstraintsOfAMissingTable: a table that is gone is one finding, not
+// one for each of its constraints beside it.
+func TestDiff_ConstraintsOfAMissingTable(t *testing.T) {
+	m := Manifest{Tables: map[string]TableSpec{"a": {}}, Constraints: map[string]ConstraintSpec{"a.a_check": {DefHash: "x"}}}
+	if drifts := Diff(m, LiveSnapshot{}); len(drifts) != 1 || drifts[0].Object != "table:a" {
+		t.Errorf("drifts %+v, want the table alone", drifts)
+	}
+}

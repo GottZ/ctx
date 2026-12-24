@@ -329,20 +329,21 @@ type LiveSnapshot struct {
 	// public that belongs to no extension. The contract expects none, as it
 	// expects no policy: always unknown_active_object.
 	Aggregates []string
-	// Constraints are the CHECK and foreign-key constraints of the public
-	// tables, ConstraintDefs their normalized definitions, both keyed
+	// Constraints are the CHECK and foreign-key constraints of ctx's tables,
+	// ConstraintDefs their normalized definitions, both keyed
 	// "table.constraint".
 	Constraints    map[string]ConstraintSpec
 	ConstraintDefs map[string]string
-	// References are the foreign keys onto public tables, the keys of ctx's own
+	// References are the foreign keys onto ctx's tables, those of ctx's own
 	// tables included.
 	References []Reference
 	// EventTriggers and Grants: the Manifest declares none, as no migration
 	// creates one.
 	EventTriggers []EventTrigger
 	Grants        []Grant
-	// TablesOfExtension: the tables of ctx that an extension has taken in, with
-	// its name; nil when there are none.
+	// TablesOfExtension: the tables of ctx that an extension has taken in, and
+	// its own that inherit from one of ctx's, with its name; nil when there are
+	// none.
 	TablesOfExtension map[string]string
 	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes,
 	// less the operatorParams: the text their DefHash is taken from, which the
@@ -367,11 +368,11 @@ type LiveSnapshot struct {
 	UnvalidatedNotNull map[string]string
 }
 
-// Reference is a foreign key onto a public table.
+// Reference is a foreign key onto a table of ctx.
 type Reference struct {
 	// Table has the key: a bare name in public, else schema-qualified.
 	Table, Name string
-	// To is the public table it refers to.
+	// To is the table of ctx it refers to.
 	To  string
 	Def string
 }

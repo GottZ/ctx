@@ -2,25 +2,30 @@ package schemacontract
 
 import (
 	"context"
+	"slices"
 	"strings"
 )
 
-// introspectConstraints reads the CHECK and foreign-key constraints of the
+// introspectConstraints reads the CHECK and foreign-key constraints of these
 // public tables. The other kinds are read as what they are made of: a primary
 // key, a unique and an exclusion constraint as their index, a constraint trigger
 // as its trigger, a not-null constraint as its column.
 //
 // Whether a constraint is VALID is no part of its definition here: migration 144
 // leaves its CHECK NOT VALID, and an operator may validate it.
-func introspectConstraints(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	sqlCon := `
-SELECT tab.relname, con.conname, pg_get_constraintdef(con.oid)
+//
+// Only the tables asked for, ctx's in a check: pg_get_constraintdef takes ACCESS
+// SHARE on the table of a CHECK, so the read of a table that is not ctx's would
+// wait while somebody rebuilds that one, and fail when it is dropped meanwhile.
+func introspectConstraints(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
+	const sqlCon = `
+SELECT tab.relname, con.conname, COALESCE(pg_get_constraintdef(con.oid), '')
   FROM pg_constraint con
   JOIN pg_class tab ON tab.oid = con.conrelid
  WHERE tab.relnamespace = 'public'::regnamespace AND tab.relkind = 'r' AND con.contype IN ('c', 'f')
-   AND NOT ` + ofExtension("tab") + `
+   AND tab.relname = ANY($1::text[])
  ORDER BY tab.relname, con.conname`
-	rows, err := q.Query(ctx, sqlCon, declaredTables())
+	rows, err := q.Query(ctx, sqlCon, tables)
 	if err != nil {
 		return err
 	}
@@ -30,6 +35,9 @@ SELECT tab.relname, con.conname, pg_get_constraintdef(con.oid)
 		var table, name, def string
 		if err := rows.Scan(&table, &name, &def); err != nil {
 			return err
+		}
+		if def == "" {
+			continue // dropped since the statement began
 		}
 		key := table + "." + name
 		live.ConstraintDefs[key] = normalizeConstraintDef(def)
@@ -42,26 +50,26 @@ func normalizeConstraintDef(def string) string {
 	return strings.TrimSuffix(normalizeDef(def), " NOT VALID")
 }
 
-// introspectReferences reads every foreign key onto a public table, whichever
+// introspectReferences reads every foreign key onto a table of ctx, whichever
 // schema holds the table that has it and whether or not an extension made that:
-// PostgreSQL enforces the key by triggers on the table it refers to. A chunk of
-// a hypertable, or a partition, repeats the key of its parent and is left out.
+// PostgreSQL enforces the key by triggers on the table it refers to. The key a
+// chunk of a hypertable or a partition repeats from its parent is left out.
 func introspectReferences(ctx context.Context, q Querier, live *LiveSnapshot) error {
 	const sqlRef = `
 SELECT CASE WHEN n.nspname = 'public' THEN '' ELSE n.nspname || '.' END || tab.relname, con.conname,
-       ref.relname, pg_get_constraintdef(con.oid)
+       ref.relname, COALESCE(pg_get_constraintdef(con.oid), '')
   FROM pg_constraint con
   JOIN pg_class tab ON tab.oid = con.conrelid
   JOIN pg_namespace n ON n.oid = tab.relnamespace
   JOIN pg_class ref ON ref.oid = con.confrelid
- WHERE con.contype = 'f' AND ref.relnamespace = 'public'::regnamespace
+ WHERE con.contype = 'f' AND ref.relnamespace = 'public'::regnamespace AND ref.relname = ANY($1::text[])
    AND NOT EXISTS (
        SELECT 1 FROM pg_inherits h
          JOIN pg_constraint p ON p.conrelid = h.inhparent AND p.contype = 'f' AND p.confrelid = con.confrelid
-        WHERE h.inhrelid = con.conrelid
+        WHERE h.inhrelid = con.conrelid AND pg_get_constraintdef(p.oid) = pg_get_constraintdef(con.oid)
    )
  ORDER BY 1, 2`
-	rows, err := q.Query(ctx, sqlRef)
+	rows, err := q.Query(ctx, sqlRef, declaredTables())
 	if err != nil {
 		return err
 	}
@@ -73,6 +81,7 @@ SELECT CASE WHEN n.nspname = 'public' THEN '' ELSE n.nspname || '.' END || tab.r
 		}
 		live.References = append(live.References, r)
 	}
+	live.References = slices.DeleteFunc(live.References, func(r Reference) bool { return r.Def == "" }) // dropped since the statement began
 	return rows.Err()
 }
 
@@ -111,10 +120,6 @@ func diffConstraints(m Manifest, live LiveSnapshot) ([]Drift, []Note) {
 		}
 	}
 	for key := range live.Constraints {
-		table, _, _ := strings.Cut(key, ".")
-		if _, ok := m.Tables[table]; !ok {
-			continue // named, if at all, as the unknown table
-		}
 		if _, ok := m.Constraints[key]; ok {
 			continue
 		}
@@ -128,7 +133,7 @@ func diffConstraints(m Manifest, live LiveSnapshot) ([]Drift, []Note) {
 		}
 		drifts = append(drifts, Drift{
 			Class: ClassUnknownObject, Severity: SeverityParam,
-			Object: "constraint:" + key, Detail: "unknown constraint not in manifest, a write it refuses fails: " + def,
+			Object: "constraint:" + key, Detail: "unknown constraint not in manifest: " + def,
 		})
 	}
 	for _, r := range live.References {

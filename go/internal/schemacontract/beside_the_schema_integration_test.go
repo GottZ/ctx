@@ -5,6 +5,7 @@ package schemacontract
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,16 +80,23 @@ func TestCheck_ForeignKeysOntoTheTables(t *testing.T) {
 		`CREATE TABLE zz_crm.notes (block uuid CONSTRAINT zz_notes_fk REFERENCES public.context_blocks(id))`,
 		`CREATE TABLE zz_crm.seen (block uuid CONSTRAINT zz_seen_fk REFERENCES public.context_blocks(id) ON DELETE CASCADE)`,
 		`ALTER EXTENSION pageinspect ADD TABLE zz_crm.seen`,
+		`CREATE TABLE zz_crm.more (other uuid CONSTRAINT zz_more_fk REFERENCES public.context_blocks(id)) INHERITS (zz_crm.notes)`,
 		`ALTER TABLE context_pending_writes DROP CONSTRAINT context_pending_writes_principal_id_fkey`,
 		`ALTER TABLE context_pending_writes ADD CONSTRAINT context_pending_writes_principal_id_fkey CHECK (api_key_id IS NOT NULL)`)
-	reportHolds(t, pool, "keys of other tables",
+	report := reportHolds(t, pool, "keys of other tables",
 		map[string]string{"constraint:context_pending_writes.context_pending_writes_principal_id_fkey": "unknown_object/param"},
 		map[string]string{
 			"constraint:context_pending_writes.context_pending_writes_api_key_id_fkey": "undeclared_constraint",
 			"constraint:zz_crm.notes.zz_notes_fk":                                      "undeclared_constraint",
 			"constraint:zz_crm.seen.zz_seen_fk":                                        "undeclared_constraint",
+			"constraint:zz_crm.more.zz_more_fk":                                        "undeclared_constraint",
 			"extension:pageinspect":                                                    "undeclared_extension",
 		})
+	want := "a table that is not ctx's refers to context_blocks; without an ON DELETE action it refuses to let ctx delete a row it refers to: " +
+		"FOREIGN KEY (block) REFERENCES context_blocks(id)"
+	if i := slices.IndexFunc(report.Notes, func(n Note) bool { return n.Object == "constraint:zz_crm.notes.zz_notes_fk" }); i < 0 || report.Notes[i].Detail != want {
+		t.Errorf("notes %+v, want one that reads %q", report.Notes, want)
+	}
 }
 
 // TestLeftToOperatorIsWhatTheMigrationLeaves: the keys the contract takes as
@@ -123,19 +131,28 @@ func TestCheck_EventTriggers(t *testing.T) {
 		`CREATE EVENT TRIGGER zz_all ON ddl_command_end EXECUTE FUNCTION zz_dba.on_ddl()`,
 		`CREATE EVENT TRIGGER zz_off ON ddl_command_start WHEN TAG IN ('CREATE INDEX', 'DROP INDEX') EXECUTE FUNCTION zz_dba.on_ddl()`,
 		`ALTER EVENT TRIGGER zz_off DISABLE`,
+		`CREATE FUNCTION zz_dba.on_login() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN NULL; END $$`,
+		`CREATE EVENT TRIGGER zz_login ON login EXECUTE FUNCTION zz_dba.on_login()`,
+		`CREATE EVENT TRIGGER zz_replica ON ddl_command_end EXECUTE FUNCTION zz_dba.on_ddl()`,
+		`ALTER EVENT TRIGGER zz_replica ENABLE REPLICA`,
 		`CREATE EVENT TRIGGER zz_ext ON sql_drop EXECUTE FUNCTION zz_dba.on_ddl()`,
 		`ALTER EXTENSION pageinspect ADD EVENT TRIGGER zz_ext`)
 	report := reportHolds(t, pool, "event triggers", map[string]string{}, map[string]string{
-		"event_trigger:zz_all":  "undeclared_event_trigger",
-		"event_trigger:zz_off":  "undeclared_event_trigger",
-		"event_trigger:zz_ext":  "undeclared_event_trigger",
-		"extension:pageinspect": "undeclared_extension",
+		"event_trigger:zz_all":     "undeclared_event_trigger",
+		"event_trigger:zz_off":     "undeclared_event_trigger",
+		"event_trigger:zz_ext":     "undeclared_event_trigger",
+		"event_trigger:zz_replica": "undeclared_event_trigger",
+		"event_trigger:zz_login":   "undeclared_event_trigger",
+		"extension:pageinspect":    "undeclared_extension",
 	})
 	for _, n := range report.Notes {
 		want, ok := map[string]string{
 			"event_trigger:zz_all": "runs zz_dba.on_ddl() on ddl_command_end, in ctx's statements too",
 			"event_trigger:zz_off": "runs zz_dba.on_ddl() on ddl_command_start (CREATE INDEX, DROP INDEX), in ctx's statements too; disabled",
-			"event_trigger:zz_ext": "runs zz_dba.on_ddl() on sql_drop, in ctx's statements too; of extension pageinspect",
+			"event_trigger:zz_replica": "runs zz_dba.on_ddl() on ddl_command_end, in ctx's statements too; " +
+				"only in a session of session_replication_role replica, which ctx's are not",
+			"event_trigger:zz_login": "runs zz_dba.on_login() on login, in ctx's sessions too",
+			"event_trigger:zz_ext":   "runs zz_dba.on_ddl() on sql_drop, in ctx's statements too; of extension pageinspect",
 		}[n.Object]
 		if ok && n.Detail != want {
 			t.Errorf("%s: detail %q, want %q", n.Object, n.Detail, want)
@@ -183,4 +200,56 @@ func TestCheck_RightsOnTheTables(t *testing.T) {
 		`GRANT ALL ON context_secrets TO CURRENT_USER`, `ALTER TABLE context_secrets OWNER TO zz_owner`,
 		`GRANT ALL ON context_secrets TO CURRENT_USER`)
 	reportHolds(t, pool, "tables of another owner", map[string]string{}, map[string]string{})
+}
+
+// TestCheck_ALockedTableOfSomebodyElse: the check reads no constraint of a table
+// that is not ctx's, so it does not wait for whoever rebuilds or drops that one.
+func TestCheck_ALockedTableOfSomebodyElse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testdb.CommitHoldBound)
+	defer cancel()
+	pool := testdb.SetupTestDB(t)
+	execAll(t, pool, `CREATE TABLE zz_other (id int, CONSTRAINT zz_pos CHECK (id > 0))`)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE zz_other IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := Check(ctx, pool); err != nil || findDrift(report.Drifts, "table:zz_other") == nil {
+		t.Errorf("beside a locked table: %v, drifts %+v; want the table named", err, report.Drifts)
+	}
+}
+
+// TestIntrospectConstraints_DroppedWhileItReads: the statement still sees the row
+// of a constraint that a transaction committing meanwhile has dropped, and
+// PostgreSQL has no definition for it any more. That is a constraint that is
+// gone, no end of the check.
+func TestIntrospectConstraints_DroppedWhileItReads(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	execAll(t, pool, `CREATE TABLE zz_a (id int, CONSTRAINT zz_a_pos CHECK (id > 0))`, `CREATE TABLE zz_b (id int, CONSTRAINT zz_b_pos CHECK (id > 0))`)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `ALTER TABLE zz_a DROP CONSTRAINT zz_a_pos; ALTER TABLE zz_b DROP CONSTRAINT zz_b_pos`); err != nil {
+		t.Fatal(err)
+	}
+	var live LiveSnapshot
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err = introspectConstraints(ctx, pool, &live, []string{"zz_a", "zz_b"})
+	}()
+	testdb.WaitBlockedBy(t, pool, tx.Conn().PgConn().PID(), done, "the read of the constraints", "")
+	if cerr := tx.Commit(ctx); cerr != nil {
+		t.Fatal(cerr)
+	}
+	<-done
+	if err != nil || len(live.Constraints) != 1 {
+		t.Errorf("read %v, %v; want the one it had begun to read and not the other", live.Constraints, err)
+	}
 }

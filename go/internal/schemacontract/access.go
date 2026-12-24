@@ -36,10 +36,11 @@ SELECT t.evtname, t.evtevent, COALESCE(array_to_string(t.evttags, ', '), ''), t.
 }
 
 // undeclaredEventTriggers names the event triggers that come with no extension
-// ctx expects. Notes: such a trigger is on none of ctx's tables and runs in no
-// read or write of a block. It runs in ctx's DDL, and there it either ends the
-// statement, which names it, or changes what the statement built, which the
-// comparison of the objects finds.
+// ctx expects. One runs in ctx's DDL, and that is not migrations alone: the
+// insert that makes a chunk of a hypertable alters a table, and one ON login runs
+// in every new session. Such a trigger can refuse all of that, and the catalog
+// does not say whether it does. Those people install watch (an audit log, a
+// schema-cache reload), so: a note.
 func undeclaredEventTriggers(m Manifest, live LiveSnapshot) []Note {
 	var notes []Note
 	for _, e := range live.EventTriggers {
@@ -50,7 +51,11 @@ func undeclaredEventTriggers(m Manifest, live LiveSnapshot) []Note {
 		if e.Tags != "" {
 			detail += " (" + e.Tags + ")"
 		}
-		detail += ", in ctx's statements too"
+		if e.Event == "login" {
+			detail += ", in ctx's sessions too"
+		} else {
+			detail += ", in ctx's statements too"
+		}
 		switch e.Enabled {
 		case "D":
 			detail += "; disabled"
