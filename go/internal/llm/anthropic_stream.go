@@ -105,7 +105,8 @@ type anthropicRedactedThinkingBlock struct {
 // tool's result — client gone, context cancelled). The API rejects an
 // assistant tool_use that is not followed by its tool_result, and the
 // orphan sits in the persisted history for the rest of the session, so
-// without this repair every later turn of that session would 400.
+// without this repair every later turn of that session would 400. The OpenAI
+// wire gives the same answer (answeredToolCalls).
 const orphanToolResult = "no result recorded: the turn was interrupted before this tool ran"
 
 // anthropicMessages converts the multi-turn history: the joined system text
