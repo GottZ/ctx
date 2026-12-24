@@ -48,8 +48,11 @@ class Here:
 
 
 def install(monkeypatch: Any) -> None:
-    from dsp.managed import checker
+    """Every question is asked anew: a test changes what a check reads by putting functions in the place of others, which no
+    signature shows. The tests about answers used again set ``seen.TICK`` themselves."""
+    from dsp.managed import checker, seen
 
+    monkeypatch.setattr(seen, "TICK", 1e6)
     checker.forget()
     monkeypatch.setattr(Here, "asked", [])
     monkeypatch.setattr(Here, "before", None)

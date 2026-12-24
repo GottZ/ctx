@@ -137,8 +137,9 @@ def test_a_lock_file_somebody_takes_changes_nothing(settled):
     assert Here.asked == ["members"]
 
 
-def test_a_file_changed_right_before_the_check_does_not_vouch_for_the_next_message(world):  # noqa: F811
+def test_a_file_changed_right_before_the_check_does_not_vouch_for_the_next_message(world, monkeypatch):  # noqa: F811
     """A second change within one tick of the clock can leave the same signature: such an answer is for who asked."""
+    monkeypatch.setattr(seen, "TICK", 60.0)
     configure(world)
     assert hooks.member_profile_ok("members", world.root) and hooks.member_profile_ok("members", world.root)
     assert len(Here.asked) == 2

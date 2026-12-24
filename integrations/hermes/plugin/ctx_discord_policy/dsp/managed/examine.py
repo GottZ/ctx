@@ -107,6 +107,7 @@ def prepared(name: str, root: Optional[Path], record: dict[str, Any], *, unlocke
     if blocked:
         return beyond(ProfileCheck(name, tuple(blocked)))
     try:
+        there = hermes_api.config_path(home).is_file()
         before = file_hash(home)
         ready = prepare.member(name, home, record)
         if file_hash(home) != before:
@@ -130,7 +131,7 @@ def prepared(name: str, root: Optional[Path], record: dict[str, Any], *, unlocke
                workspace=state == workspace.MISSING)
     stage("checking it as prepared")
     out["check"] = plain_check(_guarded(name, lambda: restricted.check_with_config(
-        name, home, hermes_api.to_plain(ready.doc) if changed or before != MISSING_FILE else None, unlocked=unlocked,
+        name, home, hermes_api.to_plain(ready.doc) if changed or there else None, unlocked=unlocked,
         pending=changed, row_replaced=changed, workspace_pending=out["workspace"])))
     return out
 
