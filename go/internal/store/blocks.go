@@ -1448,9 +1448,14 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     UNTIL content changes" (design §4.4); this IS the content-change
 //     path. Without the delete, a block shrunk below the token limit
 //     stayed parked forever — no code path ever revisited it.
-//     Migration-scoped memos (migration_id NOT NULL) are untouched: those
-//     belong to a specific migration's bookkeeping, not the regular
-//     backfill, and are the migration worker's (W04-4+) concern.
+//     A re-embed migration's memo of the block (migration_id NOT NULL) goes
+//     with it, whatever became of the migration: it is a finding about the
+//     old text as well. Kept, it held the block out of the running
+//     migration, and the confirm parked the new text by it, so a block
+//     shortened meanwhile stayed without a vector until its next change.
+//     The migration's worker writes that memo under the block's lock, which
+//     it holds from its pick on, so no memo of the old text comes after
+//     this delete, and the confirm copies the memos behind the same lock.
 //     A caller_timeout memo of a block that was still pending is kept with
 //     its attempts, and its cut moves to the change (next_attempt_at =
 //     now()), issue #240 part 4: the memo says the block did not fit the
@@ -1511,8 +1516,8 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 // pull updates and the forge push rename — each when its statement reports
 // that the title or the content changed (issue #236). The block row comes before the memo row, the order the
 // backfill takes them in as well: the caller's write took the block row before
-// this call, which releases the memo first and then marks the block. Kept as ONE implementation so future
-// extensions of the invalidation (e.g. a migration-scoped memo delete) land in
+// this call, which releases the memos first and then marks the block. Kept as ONE implementation so
+// extensions of the invalidation (the delete of a migration's memo was one) land in
 // every writer automatically, never just one.
 //
 // The serving pair is kept only while both stale-pick indexes of migration 173
@@ -1550,13 +1555,15 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		 kept AS (
 		   UPDATE context_embed_failures SET next_attempt_at = now()
 		    WHERE block_id = $1 AND migration_id IS NULL AND last_class = $2
-		      AND (SELECT pending FROM was))
+		      AND (SELECT pending FROM was)),
+		 migrations AS (
+		   DELETE FROM context_embed_failures WHERE block_id = $1 AND migration_id IS NOT NULL)
 		 DELETE FROM context_embed_failures
 		  WHERE block_id = $1 AND migration_id IS NULL
 		    AND NOT (last_class = $2 AND (SELECT pending FROM was))`,
 		blockID, string(EmbedFailureCallerTimeout),
 	); err != nil {
-		return fmt.Errorf("store: invalidate embedding: release backfill memo: %w", err)
+		return fmt.Errorf("store: invalidate embedding: release embed memos: %w", err)
 	}
 	if _, err := q.Exec(ctx,
 		`WITH r AS (SELECT `+StaleIndexesReady+` AS keep)

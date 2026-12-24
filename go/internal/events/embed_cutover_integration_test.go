@@ -690,6 +690,62 @@ func TestEmbedCutover_Integration(t *testing.T) {
 		}
 	})
 
+	// The migration's finding about a text goes with the text: a parked block
+	// that is shortened is the arm's to embed again, and the confirm does not
+	// park the new text by what the old one was.
+	t.Run("memo_of_a_changed_text", func(t *testing.T) {
+		defer resetCutoverFixture(t, pool)
+		migID := seedConfirmReady(t, pool, 1)
+		seedBothSpaces(t, pool, "changed-clean", 3*time.Hour, verifyUnitVec(41), verifyUnitVec(42), migToModel)
+		id := seedMigratableBlock(t, pool, "changed-skip", "oversize body", "internal", 2*time.Hour)
+		park := func() {
+			t.Helper()
+			if err := store.RecordEmbedFailureForMigration(ctx, pool, id, migID, store.EmbedFailureOversize, "oversize", time.Minute, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pending := func() (n int) {
+			t.Helper()
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_blocks WHERE `+verifyCompletenessWhere(false), migID).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		update := func(d store.UpdateBlockData) {
+			t.Helper()
+			if _, _, err := store.UpdateBlock(ctx, pool, id, d, []string{"shared", "private"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		park()
+		update(store.UpdateBlockData{Tags: []string{"a"}})
+		if n := pending(); n != 0 {
+			t.Fatalf("a change of the tags releases the parked block: %d pending", n)
+		}
+		short := "short"
+		update(store.UpdateBlockData{Content: &short})
+		if n := pending(); n != 1 {
+			t.Fatalf("%d blocks for the migration's arm after the change, want 1", n)
+		}
+		if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); !errors.Is(err, ErrConfirmIncomplete) {
+			t.Fatalf("Confirm = %v, want ErrConfirmIncomplete until the arm has the new text", err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding_next = $2, embed_model_next = $3 WHERE id = $1`,
+			id, pgvec.NewVector(verifyUnitVec(43)), migToModel); err != nil {
+			t.Fatal(err)
+		}
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parked, wrong := parkedInStep(t, pool); res.MemosCopied != 0 || parked != 0 || wrong != 0 {
+			t.Errorf("%d memos copied, %d blocks parked, %d wrongly; want none", res.MemosCopied, parked, wrong)
+		}
+		if _, err := RollbackEmbedMigration(ctx, pool, newBPool(), migID, "test baseline restore"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	// Nachlauf-Sweep (§4.8): a reload-latency window write — a from_model-
 	// labeled vector that lands in the NEW serving column — is cleared by
 	// the sweep right after the swap (M109 provenance makes it detectable).

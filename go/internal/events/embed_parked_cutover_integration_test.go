@@ -30,7 +30,8 @@ func parkedInStep(t *testing.T, pool *pgxpool.Pool) (parked, wrong int) {
 // blocks that did not fit its model page by page, each page taking its blocks
 // before their memos: a content change that holds one of the blocks and writes
 // its memo next is waited for. With the memo first the two closed a cycle
-// (40P01), since a park writes the block too (migration 212). The sweep of
+// (40P01), since a park writes the block too (migration 212). The changed block
+// is not parked by what the migration found out about its old text. The sweep of
 // vectors of another model takes the memos of what it cleared, parks included.
 func TestCutoverParksInBlockOrder(t *testing.T) {
 	if testing.Short() {
@@ -92,17 +93,17 @@ func TestCutoverParksInBlockOrder(t *testing.T) {
 	if err := writer.Commit(ctx); err != nil {
 		t.Errorf("the content change beside the copy: %v", err)
 	}
-	if r := <-done; r.err != nil || r.n != n {
-		t.Fatalf("copied %d, %v; want %d", r.n, r.err, n)
+	if r := <-done; r.err != nil || r.n != n-1 {
+		t.Fatalf("copied %d, %v; want %d", r.n, r.err, n-1)
 	}
-	if parked, wrong := parkedInStep(t, pool); parked != n || wrong != 0 {
-		t.Errorf("after the copy %d blocks are marked, %d wrongly; want %d and 0", parked, wrong, n)
+	if parked, wrong := parkedInStep(t, pool); parked != n-1 || wrong != 0 {
+		t.Errorf("after the copy %d blocks are marked, %d wrongly; want %d and 0", parked, wrong, n-1)
 	}
-	if left, err := countPostSwapPending(ctx, pool); err != nil || left != 0 {
-		t.Errorf("%d blocks wait for the backfill, %v; want none", left, err)
+	if left, err := countPostSwapPending(ctx, pool); err != nil || left != 1 {
+		t.Errorf("%d blocks wait for the backfill, %v; want the changed one", left, err)
 	}
 
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding = array_fill(1::real, ARRAY[1024])::vector, embed_model = 'another' WHERE id = ANY(ARRAY(SELECT id FROM context_blocks LIMIT 10))`); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding = array_fill(1::real, ARRAY[1024])::vector, embed_model = 'another' WHERE id = ANY(ARRAY(SELECT id FROM context_blocks WHERE embed_parked LIMIT 10))`); err != nil {
 		t.Fatal(err)
 	}
 	// Beside a content change that takes one of the blocks after the sweep's
@@ -162,10 +163,10 @@ func TestCutoverParksInBlockOrder(t *testing.T) {
 	if r := <-done; r.err != nil || r.n != 10 {
 		t.Fatalf("swept %d, %v; want 10", r.n, r.err)
 	}
-	if parked, wrong := parkedInStep(t, pool); parked != n-10 || wrong != 0 {
-		t.Errorf("after the sweep %d blocks are marked, %d wrongly; want %d and 0", parked, wrong, n-10)
+	if parked, wrong := parkedInStep(t, pool); parked != n-11 || wrong != 0 {
+		t.Errorf("after the sweep %d blocks are marked, %d wrongly; want %d and 0", parked, wrong, n-11)
 	}
-	if left, err := countPostSwapPending(ctx, pool); err != nil || left != 10 {
-		t.Errorf("%d blocks wait for the backfill, %v; want the 10 swept ones", left, err)
+	if left, err := countPostSwapPending(ctx, pool); err != nil || left != 11 {
+		t.Errorf("%d blocks wait for the backfill, %v; want the 10 swept ones and the changed one", left, err)
 	}
 }
