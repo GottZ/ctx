@@ -15,7 +15,7 @@ import pytest
 from ctx_handover.engine import jobs, materialize
 from ctx_handover.engine.errors import ConflictError, InvalidState
 from ctx_handover.engine.ids import ulid
-from ctx_handover.engine.model import MapRow, OpState, Role
+from ctx_handover.engine.model import MapRow, Mode, OpState, Role
 from ctx_handover.tests.fakes.apis_fake import SimulatedCrash
 from ctx_handover.tests.unit.A import standins
 from ctx_handover.tests.unit.A.test_local_target import WorkspaceTxn, env  # noqa: F401  (fixture)
@@ -124,7 +124,8 @@ def test_rv_a_the_base_of_a_return_is_the_folder_it_comes_from(env):  # noqa: F8
     peer = env.target._peer_key()
 
     def row(remote: str, direction: str, job: str, said: str) -> None:
-        env.ledger.map_put(MapRow("/here", peer, remote, direction, state={**state, "branch": said}, last_job_id=job))
+        kept = {**state, "branch": said, "worktree_tree": ("1" if said == "first" else "2") * 40}
+        env.ledger.map_put(MapRow("/here", peer, remote, direction, state=kept, last_job_id=job))
 
     ack = {"dests": [["w0", "/there/one", "no_checkout"]]}
     session = SimpleNamespace(root_id="root", tip_id="tip", lineage_ids=("tip",), title=None)
@@ -138,6 +139,44 @@ def test_rv_a_the_base_of_a_return_is_the_folder_it_comes_from(env):  # noqa: F8
     assert (out_row.state["branch"], in_row.state["branch"]) == ("first", "first")
     assert out_row.state["checked_out"] is False and "checked_out" not in in_row.state
     assert env.target._map_rows("/here", other) == (None, None)
+    # the folder there can be the other copy by now, put in the place of this one
+    unsure = materialize.ANOTHER_COPY
+    assert out_row.state["unsure"] == unsure, "the later copy has another content"
+    env.clock.advance(1)
+    row("/there/one", "out", job, "first")
+    for copy_of, said in ((None, None), ([job], None), ([ulid()], unsure), ([], unsure)):
+        assert env.target._map_rows("/here", item, copy_of)[0].state.get("unsure") == said, copy_of
+
+
+@pytest.mark.parametrize("mode", ["push", "import"])
+def test_rv_a_an_update_starts_from_the_copy_it_belongs_to(env, mode):  # noqa: F811
+    """The same for what was delivered here. The id of an import is this machine's own: the exporter cannot name it."""
+    came = ulid()
+    env.ledger.create_job(came, Role.TARGET, Mode(mode), None, {})
+    peer, item = env.target._peer_key(), dataclasses.replace(env.plan().items[0], source_path="/there/one")
+    tree = {"v": 1, "files": {"a": ["file", 1, 5, "x"]}}
+    env.ledger.map_put(MapRow("/here", peer, "/there/one", "in", state={"tree": tree}, last_job_id=came))
+    for copy_of, sure in ((None, True), ([came], True), ([ulid()], mode == "import")):
+        _, in_row = env.target._map_rows("/here", item, copy_of)
+        assert ("unsure" not in in_row.state) is sure, copy_of
+    # sent back since, without a file that was held back: a later handover may bring the folder that never had it
+    less = {"v": 1, "files": {}}
+    env.ledger.map_put(MapRow("/here", peer, "/there/new", "out", state={"tree": less}, last_job_id=ulid()))
+    assert "unsure" in env.target._map_rows("/here", item)[1].state
+    same = {"v": 1, "files": {"a": ["file", 1, 9, "x"]}, "packed": True}
+    env.ledger.map_put(MapRow("/here", peer, "/there/new", "out", state={"tree": same}, last_job_id=ulid()))
+    assert "unsure" not in env.target._map_rows("/here", item)[1].state, "the same content, whatever its time"
+
+
+def test_rv_a_two_unpaired_machines_are_not_one(env):  # noqa: F811
+    """Handover files that no paired device signed: each exporter has its own rows, or a folder of the one is updated
+    with the folder of the other."""
+    env.target.source_peer_id = None
+    assert env.target._peer_key() == "local"
+    env.target.exporter_id = "01MACHINEA"
+    assert env.target._peer_key() == "file:01MACHINEA"
+    env.target.source_peer_id = "PEER1"
+    assert env.target._peer_key() == "PEER1"
 
 
 def test_rv_a_m8_sessions_of_an_interrupted_import_are_discarded_on_abort(env):  # noqa: F811

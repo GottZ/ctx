@@ -22,10 +22,16 @@ there:
 - **Two sessions of one project.** A folder that is handed over again while its first copy was worked on lands beside
   that copy. When the first copy came back, the plugin compared the folder here with the second handover, found it
   unchanged, and put the first copy in its place: files made since were deleted, changed ones went back to the older
-  version, without a word. A copy is now compared with what went into that copy; otherwise it goes to a new folder.
+  version, without a word. A copy is now compared with what went into that copy; otherwise it goes to a new folder. The
+  same when another copy, or a new clone, has taken the place of the folder there: the plugin knows the folder, not only
+  its path.
+- **Handover files from two machines that are not paired** with this one and have a project at the same path: the second
+  import replaced the folder of the first. Each has its own folder now.
 - **`/handover gc --all` keeps the only copy of a file.** The folder of a handover that could not be undone was cleared
   with the rest. It is passed over now, and named with the files in it. `/handover gc --job <id>` refuses it until the
   files are back in their place; `--force` deletes them.
+- **A folder for received projects that is a link** (`~/hermes-handover` on another disk) no longer hides the way back: a
+  project that returned from there went to a new folder.
 - **Works with an older sender too.** Without that list (0.1.8 and older) nothing is taken for deleted unless git itself
   or the older lists prove it; the message says which files that left here. An older *receiving* machine still deletes:
   see [Limits](docs/limits.md).

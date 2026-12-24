@@ -960,6 +960,9 @@ class JobRunner:
             exporter = self._exporter(src_api) if target.peer_verified else None
             if exporter is not None:  # V13: the verified exporter is the job's peer (return trip, workspace map)
                 target.source_peer_id, target.peer_name = exporter.peer_id, exporter.name
+            else:
+                manifest = getattr(src_api, "manifest", None) or {}
+                target.exporter_id = (manifest.get("exporter") or {}).get("instance_id")
             self._record_origin(row["job_id"], src_api)
         return src_api, tgt_api
 

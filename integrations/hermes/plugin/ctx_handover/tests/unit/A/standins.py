@@ -23,6 +23,7 @@ from ctx_handover.engine import plan as planning
 from ctx_handover.engine import session_import as real_session_import
 from ctx_handover.engine.errors import NotFound, PolicyDenied
 from ctx_handover.engine.jsonutil import canonical_bytes, doc_id, object_id, object_manifest, sha256_hex, to_wire
+from ctx_handover.engine.materialize import ANOTHER_COPY, same_state
 from ctx_handover.engine.model import (
     CapsuleInfo,
     ContinueResult,
@@ -462,6 +463,7 @@ class PackStandIn:
         cache=None,
         since=None,
         checked_out=None,
+        copy_of=None,
     ):
         from ctx_handover.engine.policy import check_source_file
 
@@ -702,7 +704,12 @@ def target_ports(txn_cls=WorkspaceTxn):
         gitops=SimpleNamespace(GitProbe=GitProbe),
         hermes_files=SimpleNamespace(target_path=target_path),
         materialize=SimpleNamespace(
-            assess=assess, WorkspaceTxn=txn_cls, older_out_state=lambda *_: {}, only_copies=lambda _staging: []
+            assess=assess,
+            WorkspaceTxn=txn_cls,
+            older_out_state=lambda *_: {},
+            only_copies=lambda _staging: [],
+            same_state=same_state,
+            ANOTHER_COPY=ANOTHER_COPY,
         ),
         note=SimpleNamespace(compose=compose, case_collision_texts=real_note.case_collision_texts),
         pathmap=SimpleNamespace(

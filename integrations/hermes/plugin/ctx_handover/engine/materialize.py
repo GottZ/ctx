@@ -211,6 +211,16 @@ def map_state_of(state: GitState | Mapping | None, branch: str | None = None) ->
     return _flat_git(fields, branch)
 
 
+_SAVED_WHILE_PACKED = (
+    "a file was saved here while an older version of the plugin handed the folder over, so the other machine may have "
+    "the version before"
+)
+ANOTHER_COPY = (
+    "this folder was handed over more than once, or replaced on the other machine, and what comes back may not be the "
+    "copy that this state belongs to"
+)
+
+
 def _landed_mode(ack: object, dest: str) -> str | None:
     """The mode the receiving machine named for ``dest`` in its answer (``CommitAck.dests``, as the ledger keeps it)."""
     dests = ack.get("dests") if isinstance(ack, Mapping) else None
@@ -226,8 +236,9 @@ def older_out_state(row: MapRow, ack: object, held_since: float | None) -> dict:
     packed). Fields for ``MapRow.state``; none when the row says it itself or nobody knows.
 
     * git: ``checked_out`` — False when the repository arrived without its files (``DestMode.NO_CHECKOUT``).
-    * folder: ``saved_while_packed`` — such a row was read from the disk after packing (``files`` without ``packed``),
-      so a file saved in between is in it as it was afterwards, and nobody knows that an older one travelled."""
+    * folder: ``unsure`` — such a row was read from the disk after packing (``files`` without ``packed``), so a file
+      saved in between is in it as it was afterwards, and nobody knows that an older one travelled. The time a file was
+      last touched at all (ctime) shows also one that was put there with an older time of its own."""
     state = row.state or {}
     fp = tree_fingerprint_of(state)
     if fp is None:
@@ -235,10 +246,29 @@ def older_out_state(row: MapRow, ack: object, held_since: float | None) -> dict:
         return {"checked_out": mode != DestMode.NO_CHECKOUT.value} if mode is not None else {}
     if fp.get("packed"):
         return {}
-    newest = max((int(f[2]) for f in fp["files"].values()), default=0)
-    if held_since is None or newest >= int((float(held_since) - _MTIME_SLACK_S) * 1e9):
-        return {"saved_while_packed": True}
+    if held_since is None:
+        return {"unsure": _SAVED_WHILE_PACKED}
+    since = int((float(held_since) - _MTIME_SLACK_S) * 1e9)
+    for key, entry in fp["files"].items():
+        touched = int(entry[2])
+        with contextlib.suppress(OSError):
+            touched = max(touched, filetree.touched_ns(Path(row.local_path), key))
+        if touched >= since:
+            return {"unsure": _SAVED_WHILE_PACKED}
     return {}
+
+
+def same_state(a: MapRow, b: MapRow) -> bool:
+    """Do two rows of one folder describe the same content, as far as it travelled?"""
+    trees = [tree_fingerprint_of(r.state) for r in (a, b)]
+    if None not in trees:
+        files = [{key: (f[0], f[1], f[3]) for key, f in t["files"].items()} for t in trees]
+        return files[0] == files[1]
+    states = [git_state_of(r.state) for r in (a, b)]
+    if None in states:
+        return False
+    parts = [(s.head, s.index_tree, s.worktree_tree, frozenset(s.exclude_pathspecs)) for s in states]
+    return parts[0] == parts[1]
 
 
 def older_in_state(row: MapRow, ack: object) -> bool | None:
@@ -269,10 +299,11 @@ def git_state_of(row_state: Mapping | None) -> GitState | None:
     )
 
 
-_SAVED_WHILE_PACKED = (
-    "a file was saved here while an older version of the plugin handed the folder over, so the other machine may have "
-    "the version before"
-)
+def _doubt(out_row: MapRow | None, in_state: Mapping | None = None) -> str | None:
+    """Why the state a return or an update starts from may not be what the other machine has (``unsure``)."""
+    state = out_row.state if out_row is not None and out_row.state else in_state
+    said = state.get("unsure") if isinstance(state, Mapping) else None
+    return said if isinstance(said, str) else None
 
 
 def assess(
@@ -304,6 +335,7 @@ def assess(
     def conflict(kind: str, detail: str, alt: str | None = None) -> Assessment:
         return Assessment(DestMode.FRESH, Conflict(kind, detail, alt or fallback(dest)), (), need, tuple(warnings))
 
+    doubt = _doubt(out_row, tree_fingerprint)
     verdict = check_target_dest(d, cfg, recorded=recorded, local_choice=local_choice)
     if not verdict.allowed:
         root = Path(target_facts.workspace_root or (cfg.allow_roots[0] if cfg.allow_roots else cfg.home))
@@ -339,6 +371,8 @@ def assess(
         out_state = git_state_of(out_row.state) if out_row is not None and out_row.direction == "out" else None
         if out_state is not None and (out_row.state or {}).get("checked_out") is False:
             return conflict("dirty", "its files were never put in place on the other machine")
+        if out_state is not None and doubt:
+            return conflict("dirty", doubt)
         if not (roots & theirs) and out_state is None:
             return conflict("foreign", "a different repository is at the destination")
         if out_state is not None:
@@ -361,11 +395,11 @@ def assess(
         fp, mode = out_fp, DestMode.RETURN
     if not fp:
         return conflict("not_ours", "the destination holds content the plugin did not write")
+    if doubt:
+        return conflict("foreign", doubt)
     same, why = filetree.matches_fingerprint(d, dict(fp.get("files") or {}))
     if not same:
         return conflict("foreign", f"the destination changed since the plugin wrote it ({why})")
-    if out_fp is not None and (out_row.state or {}).get("saved_while_packed"):
-        return conflict("foreign", _SAVED_WHILE_PACKED)
     return Assessment(mode, None, (), need, tuple(warnings))
 
 
@@ -576,7 +610,7 @@ def unknown_entries(staging: Path) -> list[Path]:
     return [p for p in _entries(Path(staging)) if p.name not in _STAGED_HERE]
 
 
-def files_named(lines: Sequence[str], most: int = 5) -> str:
+def files_named(lines: Sequence[str], most: int = 20) -> str:
     return ", ".join(lines[:most]) + (f" and {len(lines) - most} more" if len(lines) > most else "")
 
 
@@ -909,6 +943,8 @@ class WorkspaceTxn:
                             "cannot be updated in place",
                             kind="changed_since_handover",
                         )
+                    if _doubt(out_row):
+                        raise ConflictError(str(_doubt(out_row)), kind="dirty")
                     state = gitapply.prepare_return(
                         self.git,
                         self.store,
@@ -964,8 +1000,8 @@ class WorkspaceTxn:
                         "the receiving machine has no record of what the plugin last wrote to that folder",
                         kind="foreign",
                     )
-                if (out_row.state or {}).get("saved_while_packed"):
-                    raise ConflictError(_SAVED_WHILE_PACKED, kind="foreign")
+                if _doubt(out_row):
+                    raise ConflictError(str(_doubt(out_row)), kind="foreign")
                 staged = "staged:" + enc_path(str(dest))
                 self._steps.put(staged, {"dest": enc_path(str(dest)), "tag": self.job6, "item": item.item_id})
                 state = filetree.prepare_update(
@@ -1469,6 +1505,7 @@ def pack_plan_item(
     cache: SourceCheckCache | None = None,
     since: float | None = None,
     checked_out: bool | None = None,
+    copy_of: Sequence[str] | None = None,
 ) -> PackedItem:
     """Pack one included plan item into ``store`` and build its pack-document item (DESIGN §9.1, §9.3, §9.6).
 
@@ -1488,13 +1525,16 @@ def pack_plan_item(
     one look at the credential files for all single files of a pack. ``since``: when the folder last arrived here from
     the machine it goes to now (``gitpack.pack_repo``). ``checked_out``: False for a repository that arrived here, or
     where it came from, without its files (``DestMode.NO_CHECKOUT``): it travels with the item, because what is missing
-    in it was not deleted by anybody; None when nobody knows.
+    in it was not deleted by anybody; None when nobody knows. ``copy_of``: the handovers this folder took part in, as
+    far as it is still the same folder (``local_source``); it travels too, so that the receiver does not take another
+    copy of its project for the one that a row of its map is about.
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
     (the target skips it; the conductor reports it as left behind).
 
     Raises like ``gitpack.pack_repo`` (``CapabilityMissing`` for shallow/partial clones,
     ``ConflictError(in_progress)``, ``PolicyDenied(untracked_count)``), ``filetree.scan`` (``max_files``) and
     ``Cancelled``; ``PolicyDenied(reason=special)`` for an unknown item kind."""
+    copies = {} if copy_of is None else {"copy_of": list(copy_of)}
     if item.kind is ItemKind.GIT_REPO:
         res = gitpack.pack_repo(
             git,
@@ -1508,7 +1548,7 @@ def pack_plan_item(
             cancelled=cancelled,
             since=since,
         )
-        doc = gitpack.pack_item(item.item_id, res)
+        doc = {**gitpack.pack_item(item.item_id, res), **copies}
         if checked_out is not None:
             doc["checked_out"] = checked_out
         return PackedItem(doc, map_state_of(res.state), res.excluded, res.skipped, res.warnings)
@@ -1542,6 +1582,7 @@ def pack_plan_item(
             "left": put_left(store, names),
             "case_collisions": pairs,
             "ntfs_invalid": invalid,
+            **copies,
         }
         state = map_state_of({"v": filetree.FP_VERSION, "files": packed, "packed": True})
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))

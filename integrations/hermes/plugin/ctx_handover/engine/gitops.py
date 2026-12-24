@@ -1552,9 +1552,9 @@ class GitProbe:
             return False, "uncommitted changes: " + display_path(first)[:200]
         return True, ""
 
-    def index_holds(self, root: str, commit: str) -> bool:
-        """Is every file of ``commit`` in the index of the repository (its last commit put in place, by whoever)?"""
-        proc = self._run(root, ["diff-index", "--cached", "--diff-filter=D", "--name-only", "-z", commit, "--"])
+    def holds(self, root: str, commit: str) -> bool:
+        """Is every file of ``commit`` in the index and on the disk (its last commit put in place, by whoever)?"""
+        proc = self._run(root, ["diff-index", "--diff-filter=D", "--name-only", "-z", commit, "--"])
         return is_sha(commit) and proc.returncode == 0 and not proc.stdout
 
     def root_commits(self, root: str) -> tuple[str, ...]:

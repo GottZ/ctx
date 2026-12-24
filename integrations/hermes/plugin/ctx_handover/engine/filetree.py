@@ -759,6 +759,11 @@ def matches_fingerprint(
     return True, ""
 
 
+def touched_ns(root: Path, key: str) -> int:
+    """When the file or link ``key`` (of a fingerprint) below ``root`` last changed in any way (ctime)."""
+    return os.lstat(_join(root, _key_bytes(key))).st_ctime_ns
+
+
 def _folders(root: Path) -> Iterator[str]:
     """Every folder below ``root``, also an empty one (a fingerprint knows files and links only)."""
     base = os.fsencode(root)

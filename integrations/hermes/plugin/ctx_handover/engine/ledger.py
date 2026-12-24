@@ -233,6 +233,15 @@ def _dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
+def folder_number(path: str | os.PathLike) -> int | None:
+    """What tells a folder from another one that takes its place under the same name (its inode); None: not there. Kept
+    in the ``state`` of a ``workspace_map`` row."""
+    try:
+        return os.stat(path).st_ino or None
+    except OSError:
+        return None
+
+
 def _loads(text: str | None) -> object:
     return None if text is None else json.loads(text)
 
@@ -1483,6 +1492,9 @@ class Ledger:
         return [
             self._map(r) for r in self._q("SELECT * FROM workspace_map WHERE local_path=? ORDER BY at", (local_path,))
         ]
+
+    def map_rows(self) -> list[MapRow]:
+        return [self._map(r) for r in self._q("SELECT * FROM workspace_map ORDER BY at")]
 
     # -- objects / blocks ----------------------------------------------------------------------------------------
     def object_put(self, m: ObjectManifest) -> None:

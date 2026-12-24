@@ -5,6 +5,8 @@ or that grew over its size limit. The final message names what stayed on the lap
 from __future__ import annotations
 
 import json
+import os
+import shutil
 
 import pytest
 
@@ -84,6 +86,7 @@ def _rows_of_an_older_version(*homes) -> None:
             for key, raw in c.execute("SELECT rowid, state FROM workspace_map").fetchall():
                 state = json.loads(raw)
                 state.pop("checked_out", None)
+                state.pop("inode", None)
                 if "tree" in state:
                     state["tree"].pop("packed", None)
                 c.execute("UPDATE workspace_map SET state=? WHERE rowid=?", (json.dumps(state), key))
@@ -185,3 +188,72 @@ def test_int_a_second_session_of_the_project_does_not_make_the_first_one_delete(
     assert (origin / "a.txt").read_text() == "in the morning\n"
     assert pull(second) == [str(origin)], "this one is the way back of what lies here"
     assert not (origin / "a.txt").exists() and (origin / "new.txt").read_text() == "in the afternoon\n"
+
+
+@pytest.mark.parametrize("how", ["other copy", "other copy, rows of 0.1.8", "made anew"])
+@pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
+def test_int_another_folder_in_the_place_of_the_copy_there_deletes_nothing(online, git, how):
+    """The path is the one the project went to, the folder is not: somebody put the second copy there, which never got
+    the secret of the first, or made the folder anew. What it lacks was not deleted in the copy that was handed over."""
+    server, laptop, _listener, peer = online
+    origin, there = laptop.home / "proj", server.home / "hermes-handover" / "proj"
+    if git:
+        repo = RepoBuilder.init(origin)
+        repo.write("c.txt", "committed\n")
+        repo.commit_all("one")
+    else:
+        origin.mkdir()
+    for name in ("w.txt", ".env"):
+        (origin / name).write_text(MINE)
+
+    def push(title: str, **kw) -> None:
+        job = run_job(
+            laptop, Mode.PUSH, peer, SessionRef(id=session_in(laptop, origin, title)), confirm=lambda q: "yes", **kw
+        )
+        assert job.rc == 0, job.why()
+
+    push("One", include_secret=(str(origin / ".env"),))
+    assert (there / ".env").exists()
+    if how == "made anew":
+        anew = there.parent / "anew"
+        if git:
+            shutil.copytree(there, anew)  # a new clone
+            for name in ("w.txt", ".env"):
+                (anew / name).unlink()
+        else:
+            anew.mkdir()
+        shutil.rmtree(there)
+        os.rename(anew, there)
+    else:
+        (there / "w.txt").write_text("worked on\n")
+        push("Two")
+        (beside,) = there.parent.glob("proj-handover-*")
+        shutil.rmtree(there)
+        os.rename(beside, there)
+        if how.endswith("0.1.8"):
+            _rows_of_an_older_version(laptop, server)
+    (there / "s.txt").write_text("made there\n")
+    tip = session_in(server, there, "Three")
+    back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip), confirm=lambda q: "yes")
+    assert back.rc == 0, back.why()
+    assert {n: (origin / n).read_text() for n in ("w.txt", ".env")} == {"w.txt": MINE, ".env": MINE}
+    (aside,) = laptop.home.rglob("proj-handover-*")
+    assert (aside / "s.txt").read_text() == "made there\n"
+
+
+def test_int_a_link_on_the_way_to_the_folder_there_does_not_hide_the_way_back(online):
+    """The folder for received projects is a link there. The plan of the way back names the folder itself; the answer
+    of the way there does so too."""
+    server, laptop, _listener, peer = online
+    (server.home / "disk").mkdir()
+    (server.home / "hermes-handover").symlink_to("disk")
+    origin = laptop.home / "proj"
+    origin.mkdir()
+    (origin / "w.txt").write_text(MINE)
+    there = run_job(laptop, Mode.PUSH, peer, SessionRef(id=session_in(laptop, origin, "L")), confirm=lambda q: "yes")
+    assert there.rc == 0, there.why()
+    tip = arrival(server, there.job_id)["session_id"]
+    (server.home / "disk" / "proj" / "w.txt").write_text("edited there\n")
+    back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip), confirm=lambda q: "yes")
+    assert back.rc == 0, back.why()
+    assert (origin / "w.txt").read_text() == "edited there\n"

@@ -58,7 +58,7 @@ from .errors import (
 )
 from .ids import ULID_RE
 from .jsonutil import canonical_bytes, from_wire, sha256_hex, to_wire
-from .ledger import STALE_OWNER_S, TERMINAL, Ledger, private_dir, process_owner
+from .ledger import STALE_OWNER_S, TERMINAL, Ledger, folder_number, private_dir, process_owner
 from .model import (
     CapsuleInfo,
     CommitAck,
@@ -748,6 +748,7 @@ class LocalSource:
                 cache=cache,
                 since=arrived.at if arrived is not None else None,
                 checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
+                copy_of=self._copy_of(item.source_path),
             )
             items.append(dict(packed.doc))
             if packed.state is not None:
@@ -833,7 +834,7 @@ class LocalSource:
         """Were the files of this repository ever put in place here, and where it came from? None when nobody knows."""
         rows = [r for r in self.ledger.map_by_local(source_path) if r.direction == "in"]
         if not rows:
-            return True  # it did not come from another machine
+            return None  # made here, or moved here after it came
         state = rows[-1].state or {}
         if "checked_out" in state:
             said = state["checked_out"]
@@ -843,9 +844,21 @@ class LocalSource:
                 kept = (event["data"] or {}).get("ctx")
                 ack = kept.get("ack", ack) if isinstance(kept, dict) else ack
             said = self.ports.materialize.older_in_state(rows[-1], ack)
-        if said is False and self.ports.gitops.GitProbe(self.git).index_holds(source_path, str(state.get("head"))):
+        if said is False and self.ports.gitops.GitProbe(self.git).holds(source_path, str(state.get("head"))):
             return True  # somebody checked it out since
         return said
+
+    def _copy_of(self, source_path: str) -> list[str] | None:
+        """The handovers this folder took part in, going by the folder itself (its inode, kept in the rows): somebody
+        may have put another copy, or a new clone, in the place of the one a row is about. None when no row can tell."""
+        own = self.ledger.map_by_local(source_path)
+        numbers = [(r.state or {}).get("inode") for r in own]
+        here = folder_number(source_path)
+        if here is None or not any(numbers) or (here not in numbers and None in numbers):
+            return None
+        if here in numbers:  # a row of an older plugin beside it does not say anything against it
+            return sorted({r.last_job_id for r, n in zip(own, numbers, strict=True) if n in (here, None)})
+        return sorted({r.last_job_id for r in self.ledger.map_rows() if (r.state or {}).get("inode") == here})
 
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
         """r3: workspace-map ``out`` rows incl. the outgoing git state / tree fingerprint per item (R4, §9.8)."""
@@ -859,6 +872,8 @@ class LocalSource:
         for item in final.plan.items if final else ():
             if item.item_id in dests and item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
                 state = states.get(item.item_id)
+                if state is not None:
+                    state = {**state, "inode": folder_number(item.source_path)}
                 if item.kind is ItemKind.GIT_REPO and state is not None:
                     # without its files there, nothing that comes back says what became of them (``materialize.assess``)
                     state = {**state, "checked_out": modes[item.item_id] is not DestMode.NO_CHECKOUT}

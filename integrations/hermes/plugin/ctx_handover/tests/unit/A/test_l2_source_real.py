@@ -243,6 +243,10 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     info = env.source.lock(job, env.ref, plan.revision)
     assert not info.revision_changed
     capsule = env.source.start_export(job).result
+    came, root = ulid(), env.repo.root
+    state = {"head": "0" * 40, "index_tree": "1" * 40, "worktree_tree": "1" * 40, "checked_out": False}
+    state["inode"] = root.stat().st_ino
+    env.ledger.map_put(MapRow(str(root), "p", "/there", "in", state=state, last_job_id=came))
     pack = env.source.start_pack(job, env.final(plan)).result
     make_session.user(env.sid, "typed while the transfer ran")
     prepared = PreparedInfo(
@@ -264,7 +268,8 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     expected = _closure(env, capsule["capsule_id"]) | _closure(env, pack["pack_id"]) | _closure(env, delta)
     pack_doc = env.doc(pack["pack_id"])
     assert {i["kind"] for i in pack_doc["items"]} >= {"git_repo", "extra_file"}
-    assert {i.get("checked_out") for i in pack_doc["items"] if i["kind"] == "git_repo"} == {True}
+    (repo,) = [i for i in pack_doc["items"] if i["kind"] == "git_repo"]
+    assert repo["checked_out"] is False and repo["copy_of"] == [came], "what this machine knows of the folder travels"
     leaves = {i.get("pack") or i.get("object") for i in pack_doc["items"]} - {None}
     assert leaves and leaves <= expected  # the git pack and the extra file object, beside the three roots
     assert len(expected - {capsule["capsule_id"], pack["pack_id"], delta}) >= len(leaves) + 1  # + capsule pages
@@ -326,7 +331,7 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
     repo.run("reset", "-q", "--hard")
     head = repo.head()
     path, ask = str(repo.root), env.source._checked_out
-    assert ask(path) is True, "it never came from another machine"
+    assert ask(path) is None, "made here, or moved here after it came"
 
     def row(job: str, state: dict) -> None:
         env.ledger.map_put(MapRow(path, "peer", "/here/proj", "in", state=state, last_job_id=job))
@@ -347,9 +352,44 @@ def test_l2_source_says_whether_the_files_were_ever_here(mk):
         row(job, state)
         assert ask(path) is said, mode
         if said is False:
-            repo.run("reset", "-q")
+            repo.run("reset", "-q", "--hard")
             assert ask(path) is True
+            for name in ("README.md", "src/main.py"):
+                repo.remove(name)
+            assert ask(path) is False, "in the index only"
             repo.run("rm", "-q", "-r", "--cached", ".")
+
+
+def test_l2_source_names_the_handovers_a_folder_took_part_in(mk):
+    """``LocalSource._copy_of``: by the folder itself, not by its path. A row of an older plugin does not know the
+    folder and says nothing against it."""
+    env = mk(remote_driven=True)
+    home = env.repo.root.parent
+    one, two, ask = home / "one", home / "two", env.source._copy_of
+    for folder in (one, two):
+        folder.mkdir()
+
+    def row(path, direction: str, remote: str, inode: int | None) -> str:
+        job, state = ulid(), {"tree": {"v": 1, "files": {}}}
+        state = state if inode is None else {**state, "inode": inode}
+        env.ledger.map_put(MapRow(str(path), "peer", remote, direction, state=state, last_job_id=job))
+        return job
+
+    assert ask(str(one)) is None
+    old = row(one, "in", "/a", None)
+    assert ask(str(one)) is None
+    new = row(one, "out", "/b", one.stat().st_ino)
+    second = row(two, "in", "/a", two.stat().st_ino)
+    assert ask(str(one)) == sorted([old, new]) and ask(str(two)) == [second]
+    one.rmdir()
+    two.rename(one)
+    assert ask(str(one)) is None, "the older row may be about it"
+    row(one, "in", "/a", 1)
+    assert ask(str(one)) == [second] and ask(str(two)) is None
+    keep = home / "keep"
+    one.rename(keep)
+    one.mkdir()
+    assert ask(str(one)) == []
 
 
 def test_l2_source_remote_hints_never_add(mk):

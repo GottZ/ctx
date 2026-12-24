@@ -502,6 +502,16 @@ def test_git_a_repository_without_its_files_says_so_when_it_moves_on(git, trip):
     # an older plugin at B or C says nothing: the name is what is left to go by
     silent = put(c, t.a, DestMode.UPDATE, pack(c, None))
     assert silent.dests()[0][1] != str(t.a) and tree_digest(t.a) == before
+    # what the pack says counts, whatever the names are
+    t.ra.run("mv", UMLAUT, "fine.txt")
+    t.ra.commit("renamed here")
+    clone = RepoBuilder(shutil.copytree(t.a, t.tmp / "clone"))
+    clone.rm("w.txt")
+    clone.commit("gone")
+    before = tree_digest(t.a)
+    for said, stays in ((False, True), (True, False)):
+        where = put(clone.root, t.a, DestMode.UPDATE, pack(clone.root, said)).dests()[0][1]
+        assert (where != str(t.a)) is stays and (tree_digest(t.a) == before) is stays
 
 
 def test_what_an_older_row_leaves_open_is_read_from_its_handover():
@@ -533,9 +543,15 @@ def test_folder_an_older_version_did_not_see_what_was_saved_while_it_packed(fold
         row = dataclasses.replace(folder.row, state={"tree": {"v": 1, "files": files}})
         return materialize.older_out_state(row, None, held_since)
 
+    unsure = {"unsure": materialize._SAVED_WHILE_PACKED}
     assert older(saved + 60) == {}, "nothing was saved after the session was locked"
-    assert older(saved - 60) == older(None) == {"saved_while_packed": True}
+    assert older(saved - 60) == older(None) == unsure
+    assert older(saved + 1) == unsure, "file times are not that exact everywhere"
     assert materialize.older_out_state(folder.row, None, saved - 60) == {}, "0.1.9 records what it packed"
+    # put there meanwhile with an older time of its own (``mv``, ``cp -p``): the row and the disk show that time
+    files = {key: [kind, size, 10**18, sha] for key, (kind, size, _, sha) in files.items()}
+    assert older(saved - 60) == unsure and older(saved + 60) == {}
+    files = folder.row.state["tree"]["files"]
     (folder.b / "gone.txt").unlink()
     before = tree_digest(folder.a)
     folder.row = dataclasses.replace(folder.row, state={**folder.row.state, **older(saved - 60)})
