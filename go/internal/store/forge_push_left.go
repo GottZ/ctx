@@ -67,7 +67,7 @@ func ListRefusedPushes(ctx context.Context, pool *pgxpool.Pool, projectID string
 // PushLeft counts the push candidates of a project as a push leaves them. No
 // candidate is in two of the counts.
 type PushLeft struct {
-	Open    int // none of the others: what a push has still to come to
+	Rest    int // none of the others: what a push has still to come to
 	Refused int // the forge refuses them as they are
 	NoIssue int // new comments whose issue is not at the forge
 	Gated   int // new comments whose issue stands behind the push gate
@@ -77,7 +77,7 @@ type PushLeft struct {
 }
 
 // CountPushLeft counts what a push of the project left. seen are blocks the push
-// came to and left for a reason of its own, which are not Open. It reads every
+// came to and left for a reason of its own, which are not in Rest. It reads every
 // mapping of the project that is ahead.
 func CountPushLeft(ctx context.Context, pool *pgxpool.Pool, projectID string, seen []string) (PushLeft, error) {
 	var l PushLeft
@@ -88,7 +88,7 @@ func CountPushLeft(ctx context.Context, pool *pgxpool.Pool, projectID string, se
 		       COALESCE(min(block::text) FILTER (WHERE NOT waits AND refused), ''), COALESCE(min(block::text) FILTER (WHERE waits), '')
 		  FROM (SELECT m.block_id AS block, `+pushRefusedSQL+` AS refused, `+commentWaitsSQL+` AS waits, COALESCE(pm.forge_id > 0, false) AS numbered
 		       `+pushAheadSQL+`) c`, projectID, append([]string{}, seen...)).
-		Scan(&l.Open, &l.Refused, &l.NoIssue, &l.Gated, &l.RefusedBlock, &l.WaitingBlock); err != nil {
+		Scan(&l.Rest, &l.Refused, &l.NoIssue, &l.Gated, &l.RefusedBlock, &l.WaitingBlock); err != nil {
 		return PushLeft{}, fmt.Errorf("store: count what a push left: %w", err)
 	}
 	return l, nil

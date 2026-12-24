@@ -81,7 +81,7 @@ func TestSyncMapReadsMeasure(t *testing.T) {
 				})
 				read("the count of what a push left, "+what, func() (int, error) {
 					l, err := store.CountPushLeft(ctx, one, project, nil)
-					return l.Open + l.Refused + l.NoIssue + l.Gated, err
+					return l.Rest + l.Refused + l.NoIssue + l.Gated, err
 				})
 			}
 			lists("nothing to send")

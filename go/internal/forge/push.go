@@ -183,8 +183,8 @@ func (p *Pusher) countLeft(ctx context.Context, projectID string, res *PushResul
 		return
 	}
 	res.Refused, res.Waiting = left.Refused, left.NoIssue+left.Gated
-	if left.Open > 0 && (res.Throttled || res.full) {
-		res.Left = left.Open
+	if left.Rest > 0 && (res.Throttled || res.full) {
+		res.Left = left.Rest
 		why := fmt.Sprintf("one sync looks at %d issues and %d comments at most", pushBatchLimit, pushBatchLimit)
 		if res.Throttled {
 			why = fmt.Sprintf("the rate of its token, %d writes a minute, was used up", contentPOSTsPerMin)

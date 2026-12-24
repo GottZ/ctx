@@ -281,8 +281,8 @@ func TestAStampResetOfAProjectMeasure(t *testing.T) {
 					t.Fatalf("%s: %v", w.name, err)
 				}
 				slices.Sort(took)
-				t.Logf("MEASURE mappings=%d, %s: %d changed in %s; %d writes beside it, median %s, longest %s", n, w.name, changed, whole.Round(time.Millisecond),
-					len(took), took[len(took)/2].Round(100*time.Microsecond), took[len(took)-1].Round(100*time.Microsecond))
+				t.Logf("MEASURE mappings=%d, %s: %d changed in %s; %d writes beside it, median %s, 99 of 100 within %s, longest %s", n, w.name, changed, whole.Round(time.Millisecond),
+					len(took), took[len(took)/2].Round(100*time.Microsecond), took[len(took)*99/100].Round(100*time.Microsecond), took[len(took)-1].Round(100*time.Microsecond))
 			}
 		})
 	}
