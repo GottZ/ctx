@@ -41,11 +41,12 @@ var rankedShares = []int{1, 5, 20, 50, 80, 100}
 func rankedWord(share int) string { return fmt.Sprintf("anteil%d", share) }
 
 // rankedStore is a store of n blocks: ranked ones and checkpoint parts in turn,
-// the parts' vectors twice as large, about four rows to a page. Of a hundred
-// blocks 80 are in scope "private", 15 in "zweite", and the rest in small
-// scopes of 50 blocks each ("klein0", "klein1", ...). The vectors come from a
-// pool of 800 texts and not from the write trigger, so a store of a million
-// blocks takes minutes.
+// the parts' vectors twice as large, six rows to a page as on the store of issue
+// #342. Of a hundred blocks 80 are in scope "private", 15 in "zweite", and the
+// rest in small scopes of 50 blocks each ("klein0", "klein1", ...). The vectors
+// come from a pool of 800 texts and not from the write trigger, and the two
+// indexes are built over the filled table, so a store of a million blocks takes
+// minutes.
 func rankedStore(n int) func(ctx context.Context, pool *pgxpool.Pool) error {
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
 		conn, err := pool.Acquire(ctx)
@@ -62,17 +63,21 @@ func rankedStore(n int) func(ctx context.Context, pool *pgxpool.Pool) error {
 				  FROM generate_series(0, 799) i, generate_series(0, 1) art) x`,
 			`CREATE UNIQUE INDEX ON texte (art, i)`,
 			`ANALYZE texte`,
+			`CREATE TEMP TABLE volltext AS SELECT pg_get_indexdef(oid) AS def FROM pg_class WHERE relname IN ('idx_context_ts_de', 'idx_context_ts_en')`,
+			`DROP INDEX idx_context_ts_de, idx_context_ts_en`,
 			`ALTER TABLE context_blocks DISABLE TRIGGER USER`,
 			fmt.Sprintf(`INSERT INTO context_blocks (category, title, content, scope, type_name, metadata, ts_de, ts_en, created_at, updated_at)
 				SELECT 'fach' || g %% 20, 'block ' || g, 'x',
 				       CASE WHEN h < 80 THEN 'private' WHEN h < 95 THEN 'zweite' ELSE 'klein' || abs(hashint4(g + 7)) %% greatest(1, %[1]d / 1000) END,
 				       CASE art WHEN 0 THEN 'knowledge' ELSE 'checkpoint' END,
-				       jsonb_build_object('pad', (SELECT string_agg(md5(g::text || k), '') FROM generate_series(1, 48) k)),
+				       jsonb_build_object('pad', (SELECT string_agg(md5(g::text || k), '') FROM generate_series(1, 27) k)),
 				       de, en, now() - (%[1]d - g) * interval '1 s', now() - (%[1]d - g) * interval '1 s'
 				  FROM (SELECT g, g %% 2 AS art, abs(hashint4(g)) %% 100 AS h, ((g / 2) * 37 + g / 200) %% 800 AS i FROM generate_series(1, %[1]d) g) b
 				  JOIN texte USING (art, i) ORDER BY g`, n),
 			`ALTER TABLE context_blocks ENABLE TRIGGER USER`,
-			`DROP TABLE texte`,
+			`SET maintenance_work_mem = '512MB'; SET max_parallel_maintenance_workers = 0`,
+			`DO $$ DECLARE r record; BEGIN FOR r IN SELECT def FROM volltext LOOP EXECUTE r.def; END LOOP; END $$`,
+			`DISCARD ALL`,
 			`ALTER TABLE context_blocks SET (autovacuum_enabled = off)`, // it would empty the lists under test
 			`VACUUM ANALYZE context_blocks`,
 		} {
@@ -259,7 +264,7 @@ func TestSearchRankedFullTextFrequentWord(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, "h1-ranked-6000", rankedStore(6000))
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000))
 	set := rankedRegistry(t, pool)
 	words := map[string]int{rankedWord(5) + " " + rankedWord(50): 5}
 	for _, s := range rankedShares {
@@ -287,6 +292,9 @@ func TestSearchRankedFullTextFrequentWord(t *testing.T) {
 				if got.buffers > bound {
 					t.Errorf("%s: %d buffers over %s, more than %d: it reads the vectors of blocks without the word", name, got.buffers, got.way(), bound)
 				}
+				if strings.Contains(got.plan, `"Gather`) {
+					t.Errorf("%s: parallel workers for %.1f ms", name, got.ms)
+				}
 			}
 		}
 	}
@@ -300,7 +308,7 @@ func TestSearchRankedFullTextSmallScope(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, "h1-ranked-6000", rankedStore(6000))
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000))
 	set := rankedRegistry(t, pool)
 	var held int64
 	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM context_blocks WHERE scope = 'klein0'`).Scan(&held); err != nil {
@@ -322,7 +330,7 @@ func TestSearchRankedFullTextBitmapMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, "h1-ranked-6000", rankedStore(6000))
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-8000", rankedStore(8000))
 	set := rankedRegistry(t, pool)
 	if pages := unrankedHeapPages(t, pool); pages < 1200 {
 		t.Fatalf("fixture: %d heap pages fit into the smallest work_mem", pages)
@@ -488,7 +496,18 @@ func TestSearchRankedFullTextSettingsEnd(t *testing.T) {
 			t.Fatalf("settings after a search given up after %d00 µs: %v, before it: %v", i, after, before)
 		}
 	}
-	tracer.take()
+	planned := 0
+	for _, st := range tracer.take() {
+		if strings.Contains(st.sql, "plainto_tsquery") {
+			planned++
+			if len(st.args) == 0 || st.args[0] != store.CustomPlanMode(pool) {
+				t.Errorf("a search is sent with %v first, not planned with its word and scopes every time", st.args)
+			}
+		}
+	}
+	if planned == 0 {
+		t.Error("no search was traced")
+	}
 	for _, p := range []store.SearchBlocksParams{
 		{Query: "segel1", ReadScopes: []string{"private"}},
 		{Query: "segel1", ReadScopes: []string{"private"}, Types: []string{"knowledge", "checkpoint"}},
