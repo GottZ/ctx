@@ -479,8 +479,19 @@ def exec_spill(text: str) -> str:
     return json.dumps({"status": "success", "output": shown, **metadata})
 
 
-def subagent_spill(text: str) -> str:
-    """The JSON result of a delegated task whose answer is over its limit."""
+def _subagent_entry(text: str) -> dict:
     module = _core("agent.subagents.results", "tools.delegate_tool_results")
     shown, spilled = module._trim_summary_with_footer(text, 200, 0)
-    return json.dumps({"results": [{"task_index": 0, "summary": shown, "summary_full_path": spilled}]})
+    return {"task_index": 0, "status": "completed", "summary": shown, "summary_full_path": spilled}
+
+
+def subagent_spill(text: str) -> str:
+    """The JSON result of a delegated task the turn waited for, its answer over the limit."""
+    return json.dumps({"results": [_subagent_entry(text)]})
+
+
+def background_subagent_spill(text: str) -> str:
+    """The message a delegated task that ran in the background reports with, its answer over the limit."""
+    module = _core("agent.completion_notices.rendering", "tools.process_registry_notifications")
+    event = {"type": "async_delegation", "status": "completed", "goals": ["g"], "results": [_subagent_entry(text)]}
+    return module._format_batch_delegation(event, "deleg_1", time.time())

@@ -306,7 +306,7 @@ def shard_of(value: str) -> tuple[int, int]:
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     """Keep one part of what the other hooks selected (module docstring)."""
-    value = os.environ.get("CTXH_SHARD", "")
+    value = os.environ.pop("CTXH_SHARD", "")  # a part of this run, not of a run that one of its tests starts
     if not value:
         return
     part, parts = shard_of(value)

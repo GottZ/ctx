@@ -168,7 +168,6 @@ SOURCE_DENY_DIRS: tuple[str, ...] = (
 
 TARGET_DENY: tuple[str, ...] = (
     *SOURCE_DENY_DIRS,
-    ".codex",
     ".bashrc",
     ".bash_profile",
     ".bash_login",

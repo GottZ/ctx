@@ -18,6 +18,7 @@ Connections are per thread (``threading.local``); ``tx()`` is re-entrant within 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import os
 import re
@@ -171,6 +172,18 @@ def owner_dead(owner: str | None) -> bool:
     except OSError:
         return False
     return False
+
+
+JOB_LOCK_FD: contextvars.ContextVar[int | None] = contextvars.ContextVar("ctxh_job_lock_fd", default=None)
+"""The descriptor of the job lock (``ops.JobLock``) the operation in this context runs under. The programs it starts
+keep it open (``held_lock``): when this process is killed and git goes on alone, the lock is free only once git has
+ended, so nobody starts the step again beside it."""
+
+
+def held_lock() -> tuple[int, ...]:
+    """``pass_fds`` for a child process of the running operation (``()`` outside of one, and on Windows)."""
+    fd = JOB_LOCK_FD.get()
+    return () if fd is None or os.name != "posix" else (fd,)
 
 
 def private_dir(path: Path) -> Path:

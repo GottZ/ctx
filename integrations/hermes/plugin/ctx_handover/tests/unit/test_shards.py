@@ -1,7 +1,7 @@
 """``CTXH_SHARD`` splits a suite without losing a test, and the workflows run every part.
 
 The parts are taken from the collected list (``tests/conftest.py``), so a new test file needs no entry anywhere. What
-can go wrong is the other side: a workflow that asks for parts of 3 and starts only two of them.
+can go wrong is the other side: a workflow that asks for parts of 4 and starts only three of them.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def _collect(suite: str, tmp_path: Path, shard: str = "") -> list[str]:
     return [line for line in out.stdout.splitlines() if "::" in line and not line.startswith(" ")]
 
 
-@pytest.mark.parametrize(("suite", "parts"), [("integration", 3), ("unit", 2)])
+@pytest.mark.parametrize(("suite", "parts"), [("integration", 4), ("unit", 2)])
 def test_the_parts_are_the_suite(suite, parts, tmp_path):
     """★ The parts together are the whole suite, no test twice, none missing. Mutant: ``n % parts != part`` in
     ``pytest_collection_modifyitems``."""

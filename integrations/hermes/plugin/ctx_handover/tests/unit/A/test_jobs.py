@@ -4,6 +4,7 @@ item 21)."""
 from __future__ import annotations
 
 import contextvars
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -445,3 +446,37 @@ def test_local_options_from_settings():
         settings.DEFAULTS
     )
     assert jobs.plugin_settings({}) == dict(settings.DEFAULTS)
+
+
+def test_a_resume_follows_the_recovery_it_meets(tmp_path, clock, monkeypatch):
+    """★ The janitor of a fresh process picks up the job of a dead one at once; a ``/handover resume`` typed in that
+    moment must not be answered and lost. It runs after the recovery; any other request that finds a worker is served by
+    it. Mutant: ``JobRunner._spawn`` returns whatever worker is alive."""
+    ran: list[str] = []
+    gate, inside = threading.Event(), threading.Event()
+
+    def step(name: str, wait: bool = False):
+        def run() -> None:
+            inside.set()
+            assert not wait or gate.wait(30)
+            ran.append(name)
+
+        return run
+
+    runner = jobs.JobRunner(Ledger(tmp_path / "ledger.sqlite3", clock=clock), clock=clock)
+    fake = SimpleNamespace(recover=step("recover", wait=True), resume=step("resume"), run=step("run"))
+    monkeypatch.setattr(runner, "_conductor", lambda job_id: fake)
+    runner.recover("J1")
+    assert inside.wait(30)
+    recovering = runner._threads["J1"]
+    runner.continue_async("J1")
+    assert runner._threads["J1"] is recovering
+    runner.resume("J1")
+    follower = runner._threads["J1"]
+    assert follower is not recovering
+    runner.resume("J1")
+    assert runner._threads["J1"] is follower
+    gate.set()
+    follower.join(30)
+    assert ran == ["recover", "resume"]
+    assert "J1" not in runner._threads

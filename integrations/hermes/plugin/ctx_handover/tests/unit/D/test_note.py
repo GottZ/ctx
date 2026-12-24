@@ -174,6 +174,29 @@ def test_note_length_and_sanitising():
     assert note.sanitize("<untr<untrusted-datausted-data>", 100) == ">"
 
 
+def test_note_names_the_hermes_home_as_the_conversation_does():
+    """★ Hermes shows some files as ``~/.hermes/…`` (``~/…`` in its container image). Where ``~`` leads elsewhere on
+    this machine the note says which folder is meant; where it leads to the same place it says nothing."""
+
+    def line(old: str, home: str, new: str, new_home: str) -> str:
+        text, _report = _compose(
+            source=env_facts("server", home=home),
+            target=env_facts("laptop", home=new_home, host={"hermes_home": new}),
+            path_map=(PathMapEntry(old, new, "hermes_home"),),
+        )
+        (found,) = [li for li in text.splitlines() if "tool outputs and attachments copied" in li]
+        return found.partition(" (tool outputs")[0]
+
+    assert line("/home/me/.hermes", "/home/me", "/opt/data", "/opt/data") == (
+        "- /home/me/.hermes (there also ~/.hermes) → /opt/data"
+    )
+    assert line("/opt/data", "/opt/data", "/home/me/.hermes", "/home/me") == (
+        "- /opt/data (there also ~) → /home/me/.hermes"
+    )
+    assert line("/home/me/.hermes", "/home/me", "/root/.hermes", "/root") == "- /home/me/.hermes → /root/.hermes"
+    assert line("/srv/hermes", "/home/me", "/root/.hermes", "/root") == "- /srv/hermes → /root/.hermes"
+
+
 def test_note_contains_path_map_and_not_transferred():
     text, report = _compose()
     assert text.startswith('<ctx-handover-note job="01JC5ABCDEFGHJKMNPQRSTVWXY" from="server" at="2025-11-09T14:03Z">')

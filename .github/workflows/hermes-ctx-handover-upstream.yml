@@ -49,9 +49,10 @@ jobs:
           - { suite: validate }
           - { suite: unit, part: 1/2 }
           - { suite: unit, part: 2/2 }
-          - { suite: integration, part: 1/3 }
-          - { suite: integration, part: 2/3 }
-          - { suite: integration, part: 3/3 }
+          - { suite: integration, part: 1/4 }
+          - { suite: integration, part: 2/4 }
+          - { suite: integration, part: 3/4 }
+          - { suite: integration, part: 4/4 }
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

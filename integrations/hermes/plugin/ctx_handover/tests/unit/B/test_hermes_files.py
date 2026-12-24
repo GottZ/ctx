@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from ctx_handover.engine.errors import PolicyDenied
 from ctx_handover.engine.model import HermesPaths, Options
 from ctx_handover.engine.policy import HERMES_FILE_KINDS, PolicyConfig, check_target_dest
 from ctx_handover.tests.unit.B.support import (
+    background_subagent_spill,
     exec_spill,
     hook_spill,
     persist_tool_result,
@@ -69,6 +71,7 @@ def produced(make_session, hermes_home, user_home, monkeypatch):
         ("call_old", "read_file", made("shortened", b"P" * 5000, lambda: prune_original("P" * 5000, sid, "call_old"))),
     ]
     b.user(sid, f"and this\n\n{hooked}")
+    b.user(sid, made("background subagent", b"B " * 4000, lambda: background_subagent_spill("B " * 4000)))
     for call_id, tool, result in results:
         if result is None:
             continue
@@ -131,7 +134,7 @@ def test_hermes_files_both_hook_markers_on_any_hermes(hermes_home, user_home):
     rows = _text_rows(
         f"[pre_tool_call output truncated — 5,000 chars; full content saved to {old}]\n--- head ---\nH",
         f"[hook output truncated — 5,000 chars; full content saved to {new}; open it with read_file]\n--- head ---\nH",
-        f"text\n\n[cut from 9 chars; full content saved to {cut}; open it with read_file. Read that file first.]",
+        f"text\n\n[cut from 9 chars; full content saved to {cut}; open it with read_file]",
     )
     found = hf.discover(rows, [], paths, _cfg(user_home, hermes_home))
     assert [(f.kind, f.source_path) for f in found] == [
@@ -141,27 +144,98 @@ def test_hermes_files_both_hook_markers_on_any_hermes(hermes_home, user_home):
     ]
 
 
-@pytest.mark.parametrize("home", [".hermes", ".hermes/profiles/work"])
-def test_hermes_files_pruned_originals_by_display_path(tmp_path, user_home, home):
-    """The stub of a shortened result names its original with ``~``; so does the list under a compaction summary. The
-    path is resolved against this Hermes home, not against whatever ``~`` is in this process, and only ``cache/pruned``
-    of this very home counts."""
-    hermes = tmp_path / "elsewhere" / home
+@pytest.mark.parametrize(
+    ("home", "shown"),
+    [
+        ("u/.hermes", "~/.hermes"),
+        ("u/.hermes/profiles/work", "~/.hermes/profiles/work"),
+        ("opt/data", "~"),  # Hermes' container image: HOME is the Hermes home
+        ("u/.hermes", "/root/.hermes"),  # inside a docker sandbox
+        ("u/.hermes", "/home/somebody/.hermes"),  # a session that came from another machine
+    ],
+)
+def test_hermes_files_pruned_originals_by_any_path(tmp_path, user_home, home, shown):
+    """★ The stub of a shortened result names its original the way Hermes shows it there; so does the list under a
+    compaction summary. The name carries session, time and call, so the file of that name in this home is meant. A name
+    that is not here is reported.
+
+    Mutant: only ``~/.hermes`` is understood — in the container image every original stays behind."""
+    hermes = tmp_path / home
     paths = HermesPaths(home=str(hermes), document_cache=str(hermes / "cache" / "documents"))
     area = hermes / "cache" / "pruned"
     first, second = _file(area / "S_20261224T000000Z_read_file_ab.txt"), _file(area / "S_20261224T000000Z_x_cd.json")
-    foreign = _file(tmp_path / "elsewhere" / ".hermes" / "profiles" / "other" / "cache" / "pruned" / "n.txt")
     rows = _text_rows(
-        f"[read_file] read /x — full result: ~/{home}/cache/pruned/{first.name}",
+        f"[read_file] read /x — full result: {shown}/cache/pruned/{first.name}",
         "Summary.\n\nArchived tool output (exact originals; read_file a path to recover one):"
-        f"\n- ~/{home}/cache/pruned/{second.name}",
-        "[read_file] read /x — full result: ~/.hermes/profiles/other/cache/pruned/n.txt",
-        f"ls: ~/{home}/cache/pruned/not-a-pointer.txt",
+        f"\n- {shown}/cache/pruned/{second.name}",
+        f"[read_file] read /x — full result: {shown}/cache/pruned/gone.txt\n\nRule: …",
+        f"ls: {shown}/cache/pruned/not-a-pointer.txt",
     )
     rejected: list[tuple[str, str]] = []
     found = hf.discover(rows, [], paths, _cfg(user_home, hermes), rejected=rejected)
     assert [(f.kind, f.source_path) for f in found] == [(hf.PRUNED, str(first)), (hf.PRUNED, str(second))]
-    assert str(foreign) not in {f.source_path for f in found}
+    assert rejected == [(str(area / "gone.txt"), "missing")]
+
+
+def test_hermes_files_handed_on_from_another_machine(tmp_path, user_home):
+    """★ A session that arrived here and moves on still names the first machine's paths. Files whose name says which one
+    is meant are found here; a long tool result is not guessed at — it is named after the provider's call id, which some
+    providers count from 0 in every conversation, so the file here may be another session's — but reported."""
+    hermes = tmp_path / "server"
+    paths = HermesPaths(home=str(hermes), document_cache=str(hermes / "cache" / "documents"))
+    uuid = "0123456789abcdef0123456789abcdef.txt"
+    sha = hashlib.sha256(b"x").hexdigest()
+    hook = _file(hermes / "cache" / "spillover" / uuid)
+    script = _file(hermes / "cache" / "exec" / "stdout-0123456789ab.txt")
+    answer = _file(hermes / "cache" / "delegation" / "subagent-summary-0-20261224_000000_000001.txt")
+    image = _file(hermes / "cache" / "documents" / "native-inputs" / sha / "p.png")
+    old_hook = _file(hermes / "hook_outputs" / "NEW" / "h.txt")
+    foreign = _file(hermes / "cache" / "spillover" / "functions.read_file_0_ab12cd34ef56.txt", "another session's")
+    there = "/home/me/.hermes"
+    rows = _text_rows(
+        f"[x truncated — 9 chars; full content saved to {there}/cache/spillover/{uuid}; open it with read_file]",
+        json.dumps({"stdout_spill_path": f"{there}/cache/exec/{script.name}"}),
+        f"Full subagent output saved to: {there}/cache/delegation/{answer.name}",
+        f"[Image attached at: {there}/cache/documents/native-inputs/{sha}/p.png]",
+        f"[x truncated — 9 chars; full content saved to {there}/hook_outputs/OLD/h.txt]",
+        f"[x truncated — 9 chars; full content saved to {there}/hook_outputs/OLD/lost.txt]",
+        f"Full output saved to: {there}/cache/spillover/{foreign.name}",
+    )
+    rejected: list[tuple[str, str]] = []
+    found = hf.discover(rows, ["NEW"], paths, _cfg(user_home, hermes), rejected=rejected)
+    assert {f.source_path for f in found} == {str(p) for p in (hook, script, answer, image, old_hook)}
+    assert sorted(rejected) == [
+        (f"{there}/cache/spillover/{foreign.name}", "hermes"),
+        (f"{there}/hook_outputs/OLD/lost.txt", "hermes"),
+    ]
+
+
+def test_hermes_files_of_a_searched_conversation_stay(make_session, session_db, hermes_home, user_home):
+    """★ ``session_search`` quotes other conversations, their pointers included. Those files are not this session's:
+    they stay, also when the result itself was shortened and is read from its original."""
+    from tools.session_search_tool import session_search
+
+    b = make_session
+    other = b.create(cwd=str(user_home))
+    b.user(other, f"look\n\n{hook_spill('OTHER HOOK ' * 600, other)}")
+    b.assistant(other, "", tool_calls=[b.tool_call("read_file", {"path": "/x"}, call_id="c9")])
+    stub = prune_original("OTHER RESULT " * 300, other, "c9")
+    b.tool(other, "c9", stub or persist_tool_result("OTHER RESULT " * 300, "c9"), name="read_file")
+    b.assistant(other, "done. " + "What I found is long. " * 200)
+    mine = b.create(cwd=str(user_home))
+    b.user(mine, "what did we do last time?")
+    quoted = session_search(session_id=other, db=b.db, current_session_id=mine)
+    assert "full content saved to" in quoted
+    b.assistant(mine, "", tool_calls=[b.tool_call("session_search", {"session_id": other}, call_id="s1")])
+    b.tool(mine, "s1", quoted, name="session_search")
+    b.assistant(mine, "ok")
+    paths = HermesPaths(home=str(hermes_home), document_cache=str(hermes_home / "cache" / "documents"))
+    cfg = _cfg(user_home, hermes_home)
+    assert hf.discover(b.db.get_messages(mine, include_inactive=True), [mine], paths, cfg) == []
+    shortened = prune_original(quoted, mine, "s1")
+    if shortened is not None:
+        (own,) = hf.discover(_text_rows(shortened), [mine], paths, cfg)
+        assert own.kind == hf.PRUNED and Path(own.source_path).read_text(encoding="utf-8") == quoted
 
 
 def test_hermes_files_an_original_names_the_file_behind_it(hermes_home, user_home):
@@ -171,10 +245,14 @@ def test_hermes_files_an_original_names_the_file_behind_it(hermes_home, user_hom
     full = _file(hermes_home / "cache" / "spillover" / "full.txt", "everything")
     pruned = hermes_home / "cache" / "pruned"
     a, b = pruned / "a.txt", pruned / "b.txt"
+    gone = hermes_home / "cache" / "old-folder" / "gone.txt"
     _file(a, f"<persisted-output>\nFull output saved to: {full}\nPreview\n[x] — full result: {b}")
-    _file(b, f"[y] — full result: {a}")
-    found = hf.discover(_text_rows(f"[read_file] /x — full result: {a}"), [], paths, _cfg(user_home, hermes_home))
+    b.write_bytes(b"\xff not UTF-8\n" + f"[y] — full result: {a}\nFull output saved to: {gone}".encode())
+    rejected: list[tuple[str, str]] = []
+    rows = _text_rows(f"[read_file] /x — full result: {a}")
+    found = hf.discover(rows, [], paths, _cfg(user_home, hermes_home), rejected=rejected)
     assert {f.source_path for f in found} == {str(a), str(b), str(full)}
+    assert rejected == [(str(gone), "hermes")]
 
 
 def test_hermes_files_a_marked_file_outside_every_folder_is_named(hermes_home, user_home, tmp_path):
@@ -184,15 +262,17 @@ def test_hermes_files_a_marked_file_outside_every_folder_is_named(hermes_home, u
     moved = _file(hermes_home / "cache" / "new-folder" / "n.txt")
     secret = _file(hermes_home / "auth.json")
     outside = _file(tmp_path / "outside.txt")
+    deeper = _file(hermes_home / "cache" / "exec" / "sub" / "stdout-1.txt")
     rows = _text_rows(
         f"[hook output truncated — 9 chars; full content saved to {moved}; open it with read_file]",
         f"Full output saved to: {secret}",
         f"Full output saved to: {outside}",
         f"Full output saved to: {hermes_home}/../x",
+        json.dumps({"stdout_spill_path": str(deeper)}),
     )
     rejected: list[tuple[str, str]] = []
     assert hf.discover(rows, [], paths, _cfg(user_home, hermes_home), rejected=rejected) == []
-    assert rejected == [(str(moved), "hermes"), (str(secret), "hermes")]
+    assert rejected == [(str(moved), "hermes"), (str(secret), "hermes"), (str(deeper), "hermes")]
 
 
 def test_hermes_files_discover_policy(produced, hermes_home, user_home):
@@ -241,6 +321,8 @@ def test_hermes_files_target_placement_ignores_peer_rel(tmp_path, user_home):
         assert ".." not in placed.parts
         assert check_target_dest(placed, cfg, recorded=False, local_choice=False, hermes_file_kind=ref["kind"]).allowed
     for bad in (
+        {"kind": "subagent_output", "rel": "live"},  # a folder of Hermes' own there
+        {"kind": "pruned", "rel": "a/x.sh"},
         {"kind": "spillover", "rel": ".."},
         {"kind": "spillover", "rel": ""},
         {"kind": "config", "rel": "config.yaml"},

@@ -438,7 +438,16 @@ def _hook_lines(items, path_map) -> list[str]:
     return [HOOK_LINE.format(old=_path(old), here=_path(here)) for old, here in folders.items()]
 
 
-def _path_lines(items, path_map, limit: int) -> list[str]:
+def _tilde(folder: str, home: str) -> str | None:
+    """``folder`` as Hermes shows it below the user's home ``home`` (``~/.hermes``; ``~`` when it is that home, as in
+    Hermes' container image), else None."""
+    folder, home = folder.rstrip("/"), home.rstrip("/")
+    if not home or not (folder + "/").startswith(home + "/"):
+        return None
+    return "~" + folder[len(home) :]
+
+
+def _path_lines(items, path_map, limit: int, source: EnvFacts, target: EnvFacts) -> list[str]:
     lines = []
     sources = set()
     for item, decision in items:
@@ -450,8 +459,10 @@ def _path_lines(items, path_map, limit: int) -> list[str]:
         if entry.source in sources:
             continue
         if entry.kind == "hermes_home":
+            shown = _tilde(entry.source, source.home)  # the conversation names some files that way
+            also = "" if shown in (None, _tilde(entry.target, target.home)) else f" (there also {_path(shown)})"
             lines.append(
-                f"- {_path(entry.source)} → {_path(entry.target)} "
+                f"- {_path(entry.source)}{also} → {_path(entry.target)} "
                 "(tool outputs and attachments copied; earlier images need read_file)"
             )
         elif entry.kind in {"workspace", "extra"}:
@@ -563,7 +574,7 @@ def _render(
         lines.append(context)
     if origin:
         lines.append(f"Origin: {one_line(origin, NAME_CAP)}")
-    paths = _path_lines(items, path_map, path_limit)
+    paths = _path_lines(items, path_map, path_limit, source, target)
     if paths:
         lines.append("Paths (old → here):")
         lines.extend(paths)

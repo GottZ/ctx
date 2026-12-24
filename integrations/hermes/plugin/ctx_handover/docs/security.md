@@ -208,7 +208,8 @@ such a search) or when the update falls between a record's refused search and it
 never needed for a handover, a ctx failure never stops one, and a job start waits at most 2 seconds for ctx (the records
 go out on a thread of their own).
 
-**Core modules used:** `hermes_state`, `hermes_constants`, `hermes_cli.config`, `agent.secret_scope`,
+**Core modules used:** `hermes_state`, `hermes_constants`, `hermes_cli.config`, `hermes_cli.version_info` (the
+release of this Hermes), `agent.secret_scope`,
 `agent.plugin_llm`, `agent.redact`, `plugins.plugin_storage`, `gateway.platforms.base`, `gateway.status`,
 `providers`, `tools.registry`; on Hermes v0.23.3 and later also `persistence_assembly`, `persistence`,
 `persistence.conversation.messages`, `persistence.conversation.sessions` and `storage_limits` (the storage

@@ -142,6 +142,7 @@ def test_ops_of_a_dead_process_are_interrupted_at_once(led):
     ``OpRunner._orphaned`` looks at the heartbeat only."""
     gone = _dead_process(led)
     assert led.op_insert(JOB, "pack", "d", "op-1")
+    assert led.op_by_id("op-1")["owner"] == process_owner()
     fresh = OpRunner(led, None, stale_s=60)
     for unknown in (process_owner(), gone.partition("@")[0], gone.replace("@", "@0", 1), None):
         _own(led, "op-1", unknown)

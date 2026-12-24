@@ -37,7 +37,8 @@ def _stale(ledger, job_id: str) -> bool:
 
 
 def test_int_scn_kill_mid_upload_then_resume_sends_only_missing_blocks(online, monkeypatch):
-    """Scenario 5: the janitor may take the killed process's job over at once (``Ledger.stale_jobs``)."""
+    """Scenario 5: the janitor may take the killed process's job over at once (``Ledger.stale_jobs``), and a ``resume``
+    typed in the same moment follows it, one is enough. Mutant: ``JobRunner._spawn`` returns the running ``recover``."""
     server, laptop, _listener, _peer = online
     repo = _big_repo(laptop.home / "big")
     view = repo_view(repo.root)
@@ -77,7 +78,6 @@ def test_int_scn_kill_mid_upload_then_resume_sends_only_missing_blocks(online, m
     monkeypatch.setattr(remote.RemoteBlocks, "put_manifests", record_put)
     with laptop.active():
         rt = jobs.ensure_started()  # first use in this process: the janitor adopts the dead conductor (§3.6)
-        rt.runner.join(60)
         rt.runner.resume(job_id)
         rt.runner.join(300)
         row = rt.ledger.job(job_id, Role.CONDUCTOR)

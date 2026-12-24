@@ -187,16 +187,17 @@ def test_collector_ignores_calls_on_another_computer(transcript, lay):
     Before: ``~/notes/todo.md`` of this machine was proposed as written by the session."""
     write(lay.home / "notes" / "todo.md", "mine")
     write(lay.home / "elsewhere" / "rel.txt", "mine")
-    write(lay.home / "seen.txt", "mine")
     t = transcript(lay.home / "notes")
     todo = {"path": "~/notes/todo.md", "content": "x", "device": "user"}
     t.tool("write_file", todo, {"resolved_path": str(lay.home / "notes" / "todo.md")})
     moved = {"output": "", "cwd": str(lay.home / "elsewhere")}
     t.tool("terminal", {"command": "cd elsewhere", "device": "devbox"}, moved)
     t.tool("read_file", {"path": "rel.txt"}, {"content": "?"})
-    t.tool("read_file", {"path": "~/seen.txt", "device": "agent"}, {"content": "mine"})
+    for name, device in (("seen.txt", "agent"), ("plain.txt", "")):
+        write(lay.home / name, "mine")
+        t.tool("read_file", {"path": f"~/{name}", "device": device}, {"content": "mine"})
     paths = {c.path: c for c in _collect(t, lay)}
-    assert str(lay.home / "seen.txt") in paths
+    assert {str(lay.home / "seen.txt"), str(lay.home / "plain.txt")} <= set(paths)
     assert str(lay.home / "elsewhere" / "rel.txt") not in paths
     assert not any(c.weight is Weight.WRITE for c in paths.values()), paths
 
