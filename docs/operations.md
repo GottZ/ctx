@@ -158,6 +158,7 @@ The 29 names, to grep an inherited `.env` against — `CTX_CHAT_{HOST,API_KEY,PR
 | `CTX_AUDIT_MAX_LIMIT` | `200` | hot | Cap on `GET /api/audit?limit=` and its page size when `limit` is absent ([api](api.md#endpoints)); parse-strict, `0` falls back to the default |
 | `CTX_MCP_READ_LOG_TYPES` | `checkpoint,insight` | hot | Block types whose rows the MCP `search` and `recent` tools book in the read record of `context_access_log`, one row per answered block of these types; MCP `get` and REST `manage get` book every block they answer, whatever this says ([read record](#the-read-record-in-context_access_log)). Unknown names match nothing; a list with no name falls back to the default. global-only |
 | `CTX_SEARCH_LEAVE_OUT_NEVER_RANKED` | `false` | hot | Settings key `search.leave_out_never_ranked` (tenant-overridable): with `true`, a **full-text search that names no type** (`POST /api/search`, MCP `search`, `ctx search query:…`, the web chat's `ctx_search`) leaves out the types `query` never ranks (retrieval policy `excluded` in the caller's registry: `checkpoint`, `system-meta`, `insight`, `catalog` on a stock registry) and can use the partial full-text indexes. Name those types in `types` to search them. **The default is due to change to `true`** in a later release; see [Full-text search and the never-ranked types](#full-text-search-and-the-never-ranked-types) for what it changes and what the flip waits for |
+| `CTX_SEARCH_WORK_MEM_MAX` | `auto` | hot | Settings key `search.work_mem_max` (global-only): how far a **full-text search over the ranked types** may raise `work_mem` over the server's value, for its own transaction. `auto` raises it to what an exact bitmap of `context_blocks` takes, 64 bytes for each page of the table (10 MB at 1,000,000 blocks, about 107 MB at 10,000,000); `off` never raises it; a size with its unit (`64MB`) is the most it is raised to. Too little makes such a search read more and never answer less. Anything else is refused. See [Memory of a full-text search](#memory-of-a-full-text-search) |
 | `CTX_EVENTS_TICK_INTERVAL` / `CTX_EVENTS_QUEUE_STATS_INTERVAL` | `5` (s) / `30` (s) | hot | Status-collector cadence: the cheap sources (health / pool / dream mode / gaming / llm-24h) refresh at most once per tick; the O(n) dream-queue scan decouples to its own slower interval. Also the SSE diff cadence (one snapshot+diff per tick, fanned to every connection). The queue interval is also the age of the `dream_queue` section of `manage stats`, cached per read-scope set: an older value is answered and recounted in the background, none older than ten intervals (issue #271) |
 | `CTX_EVENTS_PING_INTERVAL` / `CTX_EVENTS_MAX_CONNECTIONS` | `25` (s) / `8` | hot | SSE knobs (`GET /api/events`): the `: ping` keepalive cadence — MUST stay below the fronting proxy's read timeout (nginx 60s) — and the concurrent-stream cap (429 above it). `MAX_CONNECTIONS` is parse-strict (a malformed cap aborts boot) |
 | `CTX_WEBCHAT_ENABLED` / `_MAX_ITERATIONS` / `_MAX_TOKENS` / `_COMPLETION_BUDGET` / `_TOOL_RESULT_MAX_CHARS` / `_HISTORY_BUDGET_CHARS` / `_LLM_TIMEOUT` / `_CONCURRENT_TURNS` / `_SESSION_RETENTION` | `true` / `6` / `2048` / `8192` / `8000` / `60000` / `900` (s) / `1` / `0` (off) | hot | Web-chat harness (`POST /api/chat/stream`). `ENABLED` gates the endpoint (off ⇒ 404). The budgets cap one turn. A row's `extra_body.max_tokens` replaces `_MAX_TOKENS` for its calls; once a turn has spent tokens, what is left of `_COMPLETION_BUDGET` is the ceiling over it and over a `max_completion_tokens` (on the `anthropic` wire plus the thinking reserve, as for every limit there; the closing call after the budget or the iteration cap has no such ceiling). A run whose messages do not fit the window (`num_ctx`) of the row that gets them beside the answer and the tool definitions is sent whole while a healthy row behind it in the chain holds them (that row answers if this one's engine refuses), and cut where none does: older tool results first, then older turns, then the results of the running turn ([prompt budget](security.md#prompt-injection-hardening-promptguard)); a WARN names the row, and the call's `context_llm_log` row counts it in `metadata.promptguard_dropped`. The stored session stays whole. `CONCURRENT_TURNS` is the per-`home_scope` semaphore (429 above it; parse-strict). `SESSION_RETENTION` takes a duration suffix (`h/d/w/m/y`); `0` keeps sessions forever |
@@ -462,12 +463,40 @@ On a store of 1,000,000 blocks, half of them checkpoint parts, with empty lists:
 | the same, with `work_mem` at 4 MB | 20 % | 3,768,076, 2.7 s | 538,314, 1.3 s |
 | reads 1,000 blocks | 50 % | 2,410, 85 ms | 6,042, 12 ms |
 
-- **A word in more than half of the blocks.** The planner counts a block twice when both language indexes hold it, as nearly every match is. So it leaves the indexes for a word in more than half of the blocks it would have to test otherwise: a word in nearly every block, or, when the search names its type, one in more than half of the blocks of that type. The search then tests each ranked block the caller reads, at most two and a half times what the indexes would read.
+- **A word in more than half of the blocks.** The planner counts a block twice when both language indexes hold it, as nearly every match is. So it leaves the indexes for words that stand together in more than half of the blocks it would have to test otherwise: a word in nearly every block, or, when the search names its type, one in most of the blocks of that type. The search then tests each ranked block the caller reads, at most two and a half times what the indexes would read.
+- **A rare type** (`types` names it) is read by the index of the type and the full-text indexes together, for any number of words (`TestSearchRankedFullTextRareType`). On a store of 1,000,000 blocks with 30,000 of the type, two words that stand together in 10 % of them read 19,868 buffers in 0.1 s, a word in 20 % 36,946 and a word in half of them 89,001; before, each tested every block of the type (178,000 to 207,000 buffers, 0.4 to 0.5 s).
 - **A caller with few blocks in a large store** gets them from the index of its scope when the word is frequent. The full-text indexes hold the entries of every tenant.
-- **Memory.** Where `work_mem` holds no exact bitmap of the matching rows, PostgreSQL keeps whole pages and tests every row on them, the types left out included. For this search `work_mem` is therefore raised to 64 bytes for each page of `context_blocks` where it is smaller: 10 MB at 1,000,000 blocks, about 107 MB at 10,000,000, for each bitmap of the plan. A search uses it only as far as the blocks with its words spread. An operator who sizes `work_mem` for many connections has to count that in.
+- **Memory** grows with the store; [Memory of a full-text search](#memory-of-a-full-text-search) says how much and what bounds it.
 - **Parallel workers** start when they are worth as many rows as in any other statement, so not on a small store.
 
 A search that leaves none of these types out is planned as before.
+
+#### Memory of a full-text search
+
+A search over the ranked types collects the rows that hold its words in bitmaps before it reads them. A bitmap is exact while `work_mem` holds one entry of 64 bytes for each page of `context_blocks` it touches. In less, PostgreSQL keeps whole pages and tests every row on them. The search therefore raises `work_mem`, for its own transaction and where the server's value is smaller, to 64 bytes for each page of the table:
+
+| Blocks | Pages | `work_mem` for each bitmap |
+|---:|---:|---:|
+| 100,000 | about 17,000 | 1 MB (the server's 4 MB stays) |
+| 1,000,000 | about 167,000 | 10 MB |
+| 10,000,000 (computed) | about 1,700,000 | 107 MB |
+
+It uses that only as far as the blocks with its words spread, and a plan has several bitmaps. Measured at 1,000,000 blocks for a word in half of them: one search takes 40 to 70 MB more than an idle connection. Twenty at once, which is as many as ctx's connection pool lets run, take about 620 MB together, 551 MB of it in `/dev/shm`: parallel workers share their bitmaps there. Without parallel workers it is about 320 MB and none in `/dev/shm`. The statement before took more (578 MB in `/dev/shm` and 319 MB beside it) and three times as long. The need grows with the table: at 10,000,000 blocks twenty such searches would take about 5.5 GB in `/dev/shm` (computed), more than the `shm_size: 4gb` of the compose file.
+
+**When it does not suffice:**
+
+- Too little `work_mem` makes a search slower and never wrong. With `off` at the server default of 4 MB, on 1,000,000 blocks, a search for a word in one of five reads 3,745,640 buffers instead of 719,702 and takes 2.5 s instead of 0.9 s. That is what it read before.
+- A full `/dev/shm` fails the search that asks for the next segment, with *could not resize shared memory segment … No space left on device*. The others go on. That was so before as well.
+
+**What bounds it:**
+
+- `search.work_mem_max` (env `CTX_SEARCH_WORK_MEM_MAX`, default `auto`, hot, global-only) is the most a search raises `work_mem` to: a size such as `64MB`, or `off` for never over the server's value. A server value above it stays.
+- `shm_size` of the database container is the room for the shared bitmaps, beside the other segments of [database container shared memory](#database-container-shared-memory). Raise it with the store, or bound the setting above.
+
+```bash
+ctx settings set search.work_mem_max 64MB     # at most 64 MB for each bitmap
+ctx settings unset search.work_mem_max        # back to the default (auto)
+```
 
 ## The read record in `context_access_log`
 
