@@ -283,43 +283,17 @@ func (m *SyncManager) settleListed(ctx context.Context, project store.ProjectRow
 	return err
 }
 
-// sendable is what a push may send of the candidates list names: a draft that waits
-// for the outcome of a create is sent again only where that made nothing. One whose
-// entity is found has its number, and that is all: no pull has seen the entity, or
-// it would have found it, so the next one lists it and decides, and nothing is sent
-// over what stands there before that.
-func sendable[C any](ctx context.Context, p *Pusher, project store.ProjectRow, client Forge, repo RepoRef, kind string, res *PushResult,
-	list func(context.Context, *pgxpool.Pool, string, int) ([]C, error), draft func(*C) (mark, blockID string)) ([]C, error) {
-
-	all, err := list(ctx, p.pool, project.ID, pushBatchLimit)
-	if err != nil {
-		return nil, err
-	}
-	var marks []string
-	for i := range all {
-		if mark, _ := draft(&all[i]); mark != "" {
-			marks = append(marks, mark)
-		}
-	}
-	if len(marks) == 0 {
-		return all, nil
-	}
-	s, err := settleCreates(ctx, p.pool, client, repo, project.ID, kind, marks, nil, maxPagesPerLeg)
+// lookFor looks for the entity of a draft's earlier create, whose mark its listing
+// read, and says whether the draft may be sent again: only where that create made
+// nothing. A draft whose entity is found has its number then, and that is all: no pull
+// has seen the entity, or it would have found it, so the next one lists it and
+// decides, and nothing is sent over what stands there before that.
+func (p *Pusher) lookFor(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind, mark string) (again bool, err error) {
+	s, err := settleCreates(ctx, p.pool, client, repo, project.ID, kind, []string{mark}, nil, maxPagesPerLeg)
 	if s.found > 0 {
 		err = errors.Join(err, p.relist(context.WithoutCancel(ctx), project.ID, legOf(kind), s.from))
 	}
-	if err != nil {
-		return nil, err
-	}
-	out := all[:0]
-	for i := range all {
-		if mark, blockID := draft(&all[i]); mark != "" && !s.absent[mark] {
-			noteSkip(res, blockID, store.PushSkipCreating)
-			continue
-		}
-		out = append(out, all[i])
-	}
-	return out, nil
+	return err == nil && s.absent[mark], err
 }
 
 // relist has the next run list the leg from at on.

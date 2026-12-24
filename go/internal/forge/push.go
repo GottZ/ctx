@@ -86,8 +86,7 @@ func (p *Pusher) PushProject(ctx context.Context, project store.ProjectRow, clie
 	client = askedBeforeAWrite(ctx, client, repo, project)
 
 	// ── issue leg (before comments so a freshly created number is visible) ──
-	issues, err := sendable(ctx, p, project, client, repo, entityKindIssue, &res, store.ListIssuePushCandidates,
-		func(c *store.IssuePushCandidate) (string, string) { return c.Mark, c.Block.ID })
+	issues, err := store.ListIssuePushCandidates(ctx, p.pool, project.ID, pushBatchLimit)
 	if err != nil {
 		return res, err
 	}
@@ -102,8 +101,7 @@ func (p *Pusher) PushProject(ctx context.Context, project store.ProjectRow, clie
 	}
 
 	// ── comment leg ──
-	comments, err := sendable(ctx, p, project, client, repo, entityKindComment, &res, store.ListCommentPushCandidates,
-		func(c *store.CommentPushCandidate) (string, string) { return c.Mark, c.BlockID })
+	comments, err := store.ListCommentPushCandidates(ctx, p.pool, project.ID, pushBatchLimit)
 	if err != nil {
 		return res, err
 	}
@@ -401,7 +399,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	}
 	var number int64
 	var stamp *time.Time
-	cont, err := p.create(ctx, client, repo, entityKindIssue, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.Block.ID, Hash: ctxH, Fields: ctxFields}, allow, res, func(ctx context.Context, mark string) error {
+	cont, err := p.create(ctx, project, client, repo, entityKindIssue, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.Block.ID, Hash: ctxH, Fields: ctxFields}, allow, res, func(ctx context.Context, mark string) error {
 		var err error
 		number, stamp, err = client.CreateIssue(ctx, repo, IssueCreate{
 			Title: ctxProj.Title, Body: markedBody(ctxProj.Body, mark), Labels: ctxProj.Labels, Assignees: ctxProj.Assignees,
@@ -436,19 +434,27 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 // The draft is marked before the POST, and the POST carries the mark (issue #839).
 // An answer that says that nothing was created takes the mark off again. Any other
 // error leaves it: the entity can be there, and the next runs look for it before
-// the draft is sent again (sendable, settleListed). So does a process that ends
-// here.
+// the draft is sent again (settleListed, and lookFor here). So does a process that
+// ends here.
 //
 // A run whose deadline passed starts no create (issue #474): the check comes
 // before the token is spent, so a batch stops at the first create after the
 // deadline instead of sending them all. The POST and the finalize run outside
 // the deadline: a POST cut on the wire may still create the entity, and a
 // finalize the deadline failed after it leaves it without its local number.
-func (p *Pusher) create(ctx context.Context, client Forge, repo RepoRef, kind, listedBase, had string, d store.PendingCreate, allow func() bool, res *PushResult,
+func (p *Pusher) create(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind, listedBase, had string, d store.PendingCreate, allow func() bool, res *PushResult,
 	post func(ctx context.Context, mark string) error, record func(context.Context, *pgx.Conn) error) (bool, error) {
 
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if had != "" {
+		if again, err := p.lookFor(ctx, project, client, repo, kind, had); err != nil {
+			return false, err
+		} else if !again {
+			noteSkip(res, d.BlockID, store.PushSkipCreating)
+			return true, nil
+		}
 	}
 	skip, err := p.underPushLock(ctx, d.BlockID, listedBase, false, func(ctx context.Context, conn *pgx.Conn) error {
 		if !allow() {
@@ -584,7 +590,7 @@ func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, cl
 	}
 	var id int64
 	var created *time.Time
-	cont, err := p.create(ctx, client, repo, entityKindComment, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.BlockID, Hash: ctxH, Fields: ctxFields, Issue: c.ParentForgeID}, allow, res, func(ctx context.Context, mark string) error {
+	cont, err := p.create(ctx, project, client, repo, entityKindComment, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.BlockID, Hash: ctxH, Fields: ctxFields, Issue: c.ParentForgeID}, allow, res, func(ctx context.Context, mark string) error {
 		var err error
 		id, created, err = client.CreateComment(ctx, repo, c.ParentForgeID, markedBody(body, mark))
 		return err
