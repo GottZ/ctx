@@ -80,6 +80,24 @@ func TestRenderMCPSearchForms(t *testing.T) {
 		}
 	})
 
+	t.Run("an_answer_without_rows_names_the_types_left_out", func(t *testing.T) {
+		leftOut := []string{"checkpoint", "insight"}
+		// The text of the array form stays the empty array; the names ride beside it.
+		res, _ := renderMCPSearch(searchInput{Query: "q"}, searchPage{Rows: []store.BlockPreview{}, Limit: 10, TypesLeftOut: leftOut})
+		if sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals); mcpTextOf(res) != "[]" || !ok || !reflect.DeepEqual(sig.TypesLeftOut, leftOut) {
+			t.Errorf("empty array answer = %q, meta %#v; want [] and the types left out in _meta", mcpTextOf(res), res.Meta)
+		}
+		res, _ = renderMCPSearch(searchInput{Query: "q", IncludeContent: true}, searchPage{Rows: []store.BlockPreview{}, Limit: 10, TypesLeftOut: leftOut})
+		var got mcpSearchAnswer
+		if err := json.Unmarshal([]byte(mcpTextOf(res)), &got); err != nil || !reflect.DeepEqual(got.TypesLeftOut, leftOut) {
+			t.Errorf("empty page object = %s (%v), want types_left_out", mcpTextOf(res), err)
+		}
+		// With rows the answer is the one before.
+		if res, _ = renderMCPSearch(searchInput{Query: "q"}, searchPage{Rows: rows, Limit: 10, TypesLeftOut: leftOut}); res.Meta != nil {
+			t.Errorf("an answer with rows carries meta %#v", res.Meta)
+		}
+	})
+
 	t.Run("content_budget_ends_the_browse_page_at_a_row", func(t *testing.T) {
 		res, answered := renderMCPSearch(searchInput{IncludeContent: true}, searchPage{Rows: rows, Limit: 10})
 		// The rows it returns are the rows the answer carries — what the read

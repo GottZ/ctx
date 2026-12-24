@@ -312,7 +312,7 @@ func saveCmd(getClient func() (*Client, error)) *cobra.Command {
 func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	var lines bool
 	cmd := &cobra.Command{
-		Use:     "search [category] [query:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
+		Use:     "search [category] [query:text] [title:text] [tags:a,b] [tags_all:a,b] [types:a,b] [cluster:handle] [limit:N] [compact:false]",
 		Aliases: []string{"browse", "b"},
 		Short:   "Compact search (no LLM)",
 		Long: "Search the context store with compact results. Key-value args for filtering.\n\n" +
@@ -321,6 +321,8 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			"the ego annotation), never an internal id. The facet is server-gated\n" +
 			"(cluster.facet_enabled); while it is off the argument is ignored, so the\n" +
 			"answer is an ordinary unfiltered search.\n\n" +
+			"title:<text> answers only the blocks with exactly this title, of whatever\n" +
+			"type; several when more than one category or scope holds it, newest first.\n\n" +
 			"tags:<a,b> keeps the blocks that carry at least one of these tags,\n" +
 			"tags_all:<a,b> the blocks that carry all of them; both given, both apply.\n\n" +
 			"types:<a,b> restricts the result to these block types. With the server's\n" +
@@ -330,6 +332,7 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 		Example: `  ctx search learnings query:prompt
   ctx search decisions query:guard tags:security limit:5
   ctx search tags_all:acme,invoice
+  ctx search decisions "title:Guard thresholds are per type"
   ctx search index query:topic-map types:system-meta
   ctx search cluster:019c9629-0000-7000-9000-00000000a001
   ctx search learnings query:prompt --lines | cut -f1`,
@@ -348,6 +351,15 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 				switch {
 				case strings.HasPrefix(arg, "query:"):
 					body["query"] = strings.TrimPrefix(arg, "query:")
+				case strings.HasPrefix(arg, "title:"):
+					// #343: the exact title, POST /api/search's title.
+					// An empty one is no filter to the server, and a script
+					// whose variable was empty would get the newest block.
+					title := strings.TrimPrefix(arg, "title:")
+					if title == "" {
+						return errors.New("title: needs the exact title of a block")
+					}
+					body["title"] = title
 				case strings.HasPrefix(arg, "tags:"):
 					body["tags"] = strings.Split(strings.TrimPrefix(arg, "tags:"), ",")
 				case strings.HasPrefix(arg, "tags_all:"):
@@ -377,6 +389,9 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := checkTitleApplied(body, resp); err != nil {
+				return err
+			}
 			if lines {
 				return printSearchLines(resp)
 			}
@@ -388,11 +403,34 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
 	return cmd
 }
 
+// checkTitleApplied refuses the answer of a server that does not know the
+// `title` filter (#343). Such a server drops the key and answers the listing of
+// the other filters, whose first block a script would take for the one it
+// named. One that applied the filter echoes it in filters.title.
+func checkTitleApplied(body map[string]any, resp []byte) error {
+	if title, _ := body["title"].(string); title == "" {
+		return nil
+	}
+	var answer struct {
+		Success bool `json:"success"`
+		Filters struct {
+			Title string `json:"title"`
+		} `json:"filters"`
+	}
+	_ = json.Unmarshal(resp, &answer) // a body that is no answer stays success false
+	if !answer.Success || answer.Filters.Title != "" {
+		return nil // applied, or a failure the caller reports as it always did
+	}
+	return fmt.Errorf("the server did not apply title: (it is older than this ctx); its answer is not filtered by it")
+}
+
 // printSearchLines is the --lines answer of `ctx search` (#408): one hit per
 // line, id, category and title tab-separated, after the precedent of `ctx guard
 // list --ids-only`. A failed search prints nothing on stdout, so `| cut -f1`
 // never reads an error body as ids; no hit, no line. A hit's V-11 framing
-// goes to stderr, one line per note, led by the hit's id (framingNotes).
+// goes to stderr, one line per note, led by the hit's id (framingNotes). So do
+// the types a search without a hit did not look at (filters.types_left_out,
+// #342).
 func printSearchLines(resp []byte) error {
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
 		return err
@@ -405,9 +443,15 @@ func printSearchLines(resp []byte) error {
 			Untrusted       bool   `json:"untrusted"`
 			UntrustedOrigin string `json:"untrusted_origin"`
 		} `json:"results"`
+		Filters struct {
+			TypesLeftOut []string `json:"types_left_out"`
+		} `json:"filters"`
 	}
 	if err := json.Unmarshal(resp, &answer); err != nil {
 		return fmt.Errorf("unexpected answer: %s", truncateForError(resp))
+	}
+	if len(answer.Results) == 0 && len(answer.Filters.TypesLeftOut) > 0 {
+		Errorf("no hit; not searched: the types %s (name one with types:<a,b>)", strings.Join(answer.Filters.TypesLeftOut, ", "))
 	}
 	tty := StdoutIsTTY()
 	for _, r := range answer.Results {

@@ -257,6 +257,7 @@ Lightweight search without an LLM call. Read-only.
 | `query` | string | | search text |
 | `category` | string | | filter by category |
 | `tags` | string[] | | blocks that carry at least one of these tags |
+| `title` | string | | only the blocks with exactly this title, whatever their type; use it without `query` to look a block up |
 | `tags_all` | string[] | | blocks that carry all of these tags; with `tags` both apply (all of these, and at least one of those) |
 | `limit` | integer | | maximum results (default 10, max 50) |
 | `after` | object | | page a listing with an empty `query`: `{}` for the first page, then the `next_after` of the previous answer |
@@ -271,9 +272,12 @@ ranks (`checkpoint`, `system-meta`): the tool returns their blocks without a typ
 so naming one narrows the answer to them. With the server's settings key
 `search.leave_out_never_ranked` on (default off), a search with a `query` and without
 `types` leaves out every type `query` never ranks (`checkpoint`, `system-meta` and the
-derived layers `insight` and `catalog` on a stock registry), and the answer does not say
-so; naming the type is then the only way to find such blocks by text. A listing (empty
-`query`) keeps every type. A client that looks for its checkpoint blocks
+derived layers `insight` and `catalog` on a stock registry); naming the type is then the
+only way to find such blocks by text. An answer without rows names the types it did not
+search as `types_left_out`: in the page object, or beside the array in the result's
+`_meta` under `ctx/search_page`, where the other signals of the array form are (below).
+The text of the array form stays `[]`, so a client that shows its model only the text
+does not show the names. A listing (empty `query`) keeps every type. A client that looks for its checkpoint blocks
 (a checkpoint head, a passage of a saved transcript) names `checkpoint`. Unlike
 `POST /api/search`, where an unknown name matches nothing, an unknown name is an error
 here; a type that another tenant registered for itself is unknown. Older ctx servers
@@ -296,6 +300,15 @@ title. **Answer:** a JSON array of compact
 rows — `id`, `category`, `tags`, `title`, `content_preview`, `content_length`, `scope`,
 `sensitivity`, `type`, `lifecycle_state`, `type_source`, `untrusted`, `score`,
 `created_at`, `updated_at` (empty fields are omitted).
+
+**Exact title.** `title` answers the blocks with exactly this title (compared by its
+bytes), next to the other filters. A `query` whose `types` names only types that `query`
+never ranks looks for a block titled exactly like the query text first: if there is one,
+it is the whole answer, otherwise the search ranks its matches as before. Several
+categories or scopes can hold one title; then all of those blocks come back, newest
+first. The rules are those of `POST /api/search`, see **Exact title on `/api/search`** in
+[api](api.md). A server from before the field answers a call with `title` with a schema
+error that names it as an unexpected additional property.
 
 **Limit.** One call answers at most 50 rows, as on `POST /api/search`. A `limit` above
 that is lowered to 50, and the answer says so (below).
@@ -332,11 +345,12 @@ empty `query` and page through them.
 **The page object.** A call with `after` or `include_content` answers one JSON object
 instead of the array: `next_after` (absent on the last page and always with a
 `query`), `limit` (the effective page size), `requested_limit` (the `limit` sent, only
-when it was lowered), `truncated` (only when the 64 KiB bound ended the page), and
+when it was lowered), `truncated` (only when the 64 KiB bound ended the page),
+`types_left_out` (only without rows: the types the search left out on its own), and
 `results`, the rows. A call with neither keeps the array byte for byte; when its
-`limit` was lowered or more rows follow, the same `next_after`, `limit` and
-`requested_limit` ride beside the array in the result's `_meta`, under the key
-`ctx/search_page` — not in `structuredContent`, which a client may take for the result
+`limit` was lowered, more rows follow or nothing was found with types left out, the
+same `next_after`, `limit`, `requested_limit` and `types_left_out` ride beside the
+array in the result's `_meta`, under the key `ctx/search_page` — not in `structuredContent`, which a client may take for the result
 itself. A client that reads only the text never sees them.
 
 ### get

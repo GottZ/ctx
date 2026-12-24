@@ -170,15 +170,21 @@ func browseIndexSQL(p searchParams) (string, []any) {
 		ReadScopes: p.ReadScopes, GrantedBlockIDs: p.GrantedBlockIDs, Category: p.Category,
 		TypesExclude: p.TypesExclude, After: p.After, Limit: limit,
 	}
-	if p.Compact {
-		lp.PageCols, lp.OuterCols = compactPageCols, compactPreviewCols
-	} else {
-		// The redacted metadata holds a subquery per row: computed over the
-		// page, as the planner postponed it past the sort before.
-		lp.PageCols = fullPageCols
-		lp.OuterCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
-	}
+	lp.PageCols, lp.OuterCols = searchPageColumns(p.Compact)
 	return listPageSQL(lp)
+}
+
+// searchPageColumns are the columns of a search that reads its page in a
+// subquery: the ones the subquery hands up, and the ones of the answer,
+// computed over the page. $1 is the statement's read scopes (under a
+// sensitivity ceiling the admitted ones).
+func searchPageColumns(compact bool) (page, outer string) {
+	if compact {
+		return compactPageCols, compactPreviewCols
+	}
+	// The redacted metadata holds a subquery per row: computed over the
+	// page, as the planner postponed it past the sort before.
+	return fullPageCols, `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
 }
 
 // fullPageCols are the columns the arms of the full browse hand up.
@@ -280,23 +286,27 @@ func listIndexReady(ctx context.Context, pool *pgxpool.Pool) (listIndexes, error
 // searchStatement is the statement searchBlocks sends for p: the walk for a
 // browse whose filters listWalks admits while the index its arms read
 // stands, under a sensitivity ceiling the ceiling's walk (ceilingWalk), else
-// searchBlocksSQL's. The catalog is read only for a listing that may walk.
+// searchBlocksSQL's; a search with the title filter reads the identity index
+// (searchTitleSQL). The catalog is read only for a listing that may walk.
 // customPlan says the statement is to be planned with its parameters
 // (searchBlocksSQL's under a ceiling; the walks read one range per arm
 // whatever the parameters are).
 func searchStatement(ctx context.Context, pool *pgxpool.Pool, p searchParams) (sql string, args []any, customPlan bool, err error) {
 	var ix listIndexes
-	if p.Query == "" && listMayWalk(p.Tags, p.TagsAll, p.Types, p.Cluster) {
+	if p.Title == "" && p.Query == "" && listMayWalk(p.Tags, p.TagsAll, p.Types, p.Cluster) {
 		if ix, err = listIndexReady(ctx, pool); err != nil {
 			return "", nil, false, err
 		}
 	}
 	sql, args = searchStatementFor(p, ix)
-	return sql, args, p.Sensitivity != nil && ceilingWalk(p, ix) == ceilingNoWalk, nil
+	return sql, args, p.Title == "" && p.Sensitivity != nil && ceilingWalk(p, ix) == ceilingNoWalk, nil
 }
 
 // searchStatementFor is searchStatement for a known reading of the indexes.
 func searchStatementFor(p searchParams, ix listIndexes) (string, []any) {
+	if p.Title != "" { // #343: the identity index, whatever the other filters are
+		return searchTitleSQL(p)
+	}
 	if p.Query == "" && p.Sensitivity == nil && listWalks(ix, p.Category, p.Tags, p.TagsAll, p.Types, p.Cluster) {
 		return browseIndexSQL(p)
 	}
@@ -413,11 +423,7 @@ func ceilingBrowseSQL(p searchParams, kind int) (string, []any) {
 		at := bind(p.After.UpdatedAt)
 		filter.WriteString(" AND (updated_at, id) < (" + at + "::timestamptz, " + bind(p.After.ID) + "::uuid)")
 	}
-	pageCols, outerCols := compactPageCols, compactPreviewCols
-	if !p.Compact {
-		pageCols = fullPageCols
-		outerCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
-	}
+	pageCols, outerCols := searchPageColumns(p.Compact)
 	lim := bind(limit)
 	return fmt.Sprintf(`SELECT %[1]s FROM (
 	SELECT arm.* FROM (SELECT DISTINCT s.scope FROM unnest($1::text[]) AS s(scope)) AS rs%[5]s

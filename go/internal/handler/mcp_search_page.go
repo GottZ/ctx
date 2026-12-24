@@ -13,9 +13,10 @@ import (
 // such (the Hermes ctx_checkpoint plugin json-loads the text; Hermes joins
 // several text blocks with a newline, so a second block would break that parse).
 // The array therefore stays exactly as it was for every call that sends neither
-// new argument, and the two signals such a call can now carry ride BESIDE it in
-// the result's _meta, under mcpSearchPageMetaKey: a lowered limit, and the
-// cursor when more rows exist. Not in structuredContent: that field is the
+// new argument, and the signals such a call can now carry ride BESIDE it in
+// the result's _meta, under mcpSearchPageMetaKey: a lowered limit, the cursor
+// when more rows exist, and the types an empty answer did not search (#342).
+// Not in structuredContent: that field is the
 // tool's structured RESULT, and a client that prefers it to the text would see
 // the signals and lose the rows. A client that reads only the text sees the old
 // bytes; one that hands _meta on (Hermes gives it to the model next to the
@@ -64,12 +65,16 @@ const mcpSearchAfterHalfMsg = "after takes both after_updated and after_id from 
 // rows. Limit is the effective page size; RequestedLimit is the caller's limit
 // when the cap lowered it; NextAfter resumes after the last row when the
 // listing goes on; Truncated says that the rows budget ended the page before
-// `limit` rows (the rows present are whole).
+// `limit` rows (the rows present are whole). TypesLeftOut stands on an answer
+// without rows only: the types search.leave_out_never_ranked kept out of a
+// full-text search that names none (#342); the same call with one of them in
+// `types` searches it.
 type mcpSearchSignals struct {
 	NextAfter      *store.SearchCursor `json:"next_after,omitempty"`
 	Limit          int                 `json:"limit"`
 	RequestedLimit int                 `json:"requested_limit,omitempty"`
 	Truncated      bool                `json:"truncated,omitempty"`
+	TypesLeftOut   []string            `json:"types_left_out,omitempty"`
 }
 
 // mcpSearchAnswer is the page object of a call with `after` or
@@ -117,6 +122,9 @@ func renderMCPSearch(input searchInput, page searchPage) (*mcp.CallToolResult, [
 		sig.RequestedLimit = input.Limit
 	}
 	rows := page.Rows
+	if len(rows) == 0 {
+		sig.TypesLeftOut = page.TypesLeftOut
+	}
 	if input.IncludeContent {
 		if n := fitSearchBudget(serializedSizes(rows), mcpSearchRowsBudget); n < len(rows) {
 			rows = rows[:n]
@@ -134,7 +142,7 @@ func renderMCPSearch(input searchInput, page searchPage) (*mcp.CallToolResult, [
 
 	data, _ := json.MarshalIndent(rows, "", "  ")
 	res := &mcp.CallToolResult{Content: []mcp.Content{textContent(string(data))}}
-	if sig.RequestedLimit != 0 || sig.NextAfter != nil {
+	if sig.RequestedLimit != 0 || sig.NextAfter != nil || len(sig.TypesLeftOut) > 0 {
 		res.Meta = mcp.Meta{mcpSearchPageMetaKey: sig}
 	}
 	return res, rows
