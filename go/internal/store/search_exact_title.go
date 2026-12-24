@@ -88,9 +88,9 @@ func searchTitleFirst(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 //     is one descent for each read scope; without one the scan skips from
 //     category to category of the scope, one descent for each at most. One arm
 //     per read scope names the scope in the index condition. Without the
-//     fence a generic plan turned the arms into a join and read the title in
-//     every scope of the store, other tenants' included, to drop their rows
-//     afterwards.
+//     fence, on a store of few scopes, a generic plan turned the arms into a
+//     join and read the title in every scope, other tenants' included, to drop
+//     their rows afterwards.
 //   - The filters come after the title. Beside it, a generic plan read the tag
 //     index as well, which holds an entry for every head.
 //   - The order comes last. With ORDER BY updated_at DESC and a LIMIT over the

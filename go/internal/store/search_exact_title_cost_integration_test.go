@@ -23,6 +23,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -54,14 +55,14 @@ func exactTitleOf(root int) string {
 
 // exactTitleSeed fills heads heads of one category in exactTitleScope, a
 // hundredth as many with the same titles in exactTitleTwinScope, ten of them in
-// each of exactTitleForeign scopes nobody here reads, and 20 blocks in each of
+// each of foreignScopes scopes nobody here reads, and 20 blocks in each of
 // categories other categories of exactTitleScope, one of them titled like a
 // head. The foreign scopes are what a plan that leaves the scope out of the
 // index condition reads.
-func exactTitleSeed(heads, categories int) func(ctx context.Context, pool *pgxpool.Pool) error {
+func exactTitleSeed(heads, categories, foreignScopes int) func(ctx context.Context, pool *pgxpool.Pool) error {
 	return func(ctx context.Context, pool *pgxpool.Pool) error {
 		newest := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-		twins, foreign, others := heads/100, exactTitleForeign*10, categories*20
+		twins, foreign, others := heads/100, foreignScopes*10, categories*20
 		row := func(i int) []any {
 			ts := newest.Add(-time.Duration(i) * time.Second)
 			scope, category, title, typeName, tags := exactTitleScope, exactTitleHeadCat, "", "checkpoint", []string{"hermes", "compaction", "checkpoint-head", "ctx", "control"}
@@ -72,7 +73,7 @@ func exactTitleSeed(heads, categories int) func(ctx context.Context, pool *pgxpo
 				scope, title = exactTitleTwinScope, exactTitleOf(i-heads)
 			case i < heads+twins+foreign:
 				f := i - heads - twins
-				scope, title = fmt.Sprintf("et-foreign-%03d", f%exactTitleForeign), exactTitleOf(f/exactTitleForeign)
+				scope, title = fmt.Sprintf("et-foreign-%03d", f%foreignScopes), exactTitleOf(f/foreignScopes)
 			default:
 				o := i - heads - twins - foreign
 				category, typeName, tags = fmt.Sprintf("category-%05d", o%categories), "knowledge", []string{"note"}
@@ -133,7 +134,7 @@ type exactTitleCase struct {
 // exactTitleCases are the searches held to a bound. With a category a search
 // reads one descent for each scope: 3 to 5 buffers, and up to 10 for the first
 // statement of a session, which reads the catalog too. Without one the scan
-// skips over the 41 categories of the scope: 26 to 28 buffers. The bound of 40
+// skips over the 41 categories of the scope: 24 to 28 buffers. The bound of 40
 // leaves room for one more level of the index, not for a second way into the
 // table. Each granted block is one more probe of the primary key: 51 buffers
 // for 100 of them.
@@ -216,7 +217,7 @@ func TestSearchExactTitleCost(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d", exactTitleHeads, exactTitleCategories), exactTitleSeed(exactTitleHeads, exactTitleCategories))
+	pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d", exactTitleHeads, exactTitleCategories), exactTitleSeed(exactTitleHeads, exactTitleCategories, exactTitleForeign))
 	planners := exactTitlePlanners(t, pool)
 	// The premise: ranked, the head search reads the vectors of every head.
 	head := exactTitleCases(exactTitleHeads / 2)[0]
@@ -236,6 +237,60 @@ func TestSearchExactTitleCost(t *testing.T) {
 	}
 }
 
+// TestSearchExactTitleReadsOnlyItsScopes: on a store of few scopes the planner
+// takes the title across all of them for cheap, and a statement that lets it
+// does: the arms of the read scopes became a join against the title's rows in
+// every scope, other tenants' included. Every read of the identity index has to
+// name the scope in its index condition.
+func TestSearchExactTitleReadsOnlyItsScopes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupSeededTestDB(t, "i343-title-few-scopes", exactTitleSeed(5000, 5, 2))
+	planners := exactTitlePlanners(t, pool)
+	for _, c := range exactTitleCases(2500) {
+		if c.grants > 50 {
+			c.grants = 50 // the twin scope holds 50
+		}
+		exactTitleRun(t, pool, planners, c, func(kind, rpc string, cost testdb.PlanCost) {
+			var doc []struct {
+				Plan exactTitleNode `json:"Plan"`
+			}
+			if err := json.Unmarshal([]byte(cost.Plan), &doc); err != nil || len(doc) != 1 {
+				t.Fatalf("%s: plan: %v", c.name, err)
+			}
+			reads := 0
+			for _, cond := range doc[0].Plan.identityConds(nil) {
+				reads++
+				if !strings.Contains(cond, "scope") {
+					t.Errorf("%s (rpc %s, %s plan): reads the identity index by %q, across scopes: %s", c.name, rpc, kind, cond, headPlanChain(t, cost.Plan))
+				}
+			}
+			if reads == 0 {
+				t.Errorf("%s (rpc %s, %s plan): does not read the identity index: %s", c.name, rpc, kind, headPlanChain(t, cost.Plan))
+			}
+		})
+	}
+}
+
+// exactTitleNode is the part of a plan node the test above reads.
+type exactTitleNode struct {
+	IndexName string           `json:"Index Name"`
+	IndexCond string           `json:"Index Cond"`
+	Plans     []exactTitleNode `json:"Plans"`
+}
+
+// identityConds appends the index condition of every read of the identity index.
+func (n exactTitleNode) identityConds(conds []string) []string {
+	if n.IndexName == "uq_blocks_identity" {
+		conds = append(conds, n.IndexCond)
+	}
+	for _, p := range n.Plans {
+		conds = p.identityConds(conds)
+	}
+	return conds
+}
+
 func TestSearchExactTitleMeasure(t *testing.T) {
 	sizes := os.Getenv("CTX_TITLE_MEASURE")
 	if testing.Short() || sizes == "" {
@@ -247,7 +302,7 @@ func TestSearchExactTitleMeasure(t *testing.T) {
 			t.Fatalf("size %q: %v", f, err)
 		}
 		start := time.Now()
-		pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d", heads, categories), exactTitleSeed(heads, categories))
+		pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d", heads, categories), exactTitleSeed(heads, categories, exactTitleForeign))
 		t.Logf("%d heads, %d other categories, seeded in %s", heads, categories, time.Since(start).Round(time.Second))
 		planners := exactTitlePlanners(t, pool)
 		for _, c := range exactTitleCases(heads / 2) {
