@@ -1044,7 +1044,11 @@ func mcpSearchHandler(cfg MCPConfig) mcp.ToolHandlerFor[searchInput, any] {
 		// The registry snapshot handed in is the SAME one that frames the
 		// untrusted rows (V-11) — flag and admission to retrieval can never come
 		// from two registry generations.
-		page, err := executeSearch(ctx, cfg.Pool, cfg.mcpTypeSnapshot(ctx), ar, input.coreArgs(facetEnabled, leaveOutNeverRanked))
+		args := input.coreArgs(facetEnabled, leaveOutNeverRanked)
+		if snap != nil {
+			args.WorkMemMaxKB = snap.Search.WorkMemMaxKB()
+		}
+		page, err := executeSearch(ctx, cfg.Pool, cfg.mcpTypeSnapshot(ctx), ar, args)
 		if err != nil {
 			var rejected *searchRejected
 			switch {

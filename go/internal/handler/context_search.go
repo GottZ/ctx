@@ -225,6 +225,7 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// offers it today (the MCP tool keeps its argument set), so it is set here
 	// rather than as a nil-able parameter every transport has to pass.
 	a.Sensitivity = sensitivity
+	a.WorkMemMaxKB = cfgSnap.Search.WorkMemMaxKB()
 	page, err := executeSearch(ctx, h.pool, h.typeSnapshot(ctx), authResult, a)
 	if err != nil {
 		var rejected *searchRejected
