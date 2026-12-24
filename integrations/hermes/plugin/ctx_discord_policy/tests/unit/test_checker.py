@@ -88,6 +88,28 @@ def test_what_the_process_reads_besides_the_home_counts_too(settled, monkeypatch
     assert asked.unlocked != checker.question("members", settled.root, ("curator",)).unlocked
 
 
+def test_an_answer_is_not_used_for_other_entries_of_the_operators(settled):
+    settled.write("members", {**settled.read("members"), "curator": {"enabled": True}})
+    asked = {entries: checker.question("members", settled.root, entries, record=record(settled) or {})
+             for entries in (("curator",), ())}
+    assert checker.ask([asked[("curator",)]])[0].check.ok
+    assert not checker.ask([asked[()]])[0].check.ok
+    assert not manage.check_member_profile("members", settled.root, unlocked=()).ok
+    assert manage.check_member_profile("members", settled.root, unlocked=("curator",)).ok
+
+
+def test_a_profile_whose_working_directory_is_gone_can_be_chosen_and_is_not_ready(settled):
+    """What an apply creates counts as there for the choice, not for the profile as it is."""
+    import shutil
+
+    from dsp.managed import workspace
+
+    shutil.rmtree(home(settled) / workspace.DIRNAME)
+    choice = manage.eligible_profiles(settled.root)
+    assert "members" in choice.eligible and "members" not in choice.ready
+    assert not hooks.member_profile_ok("members", settled.root)
+
+
 def test_a_temporary_file_that_came_and_went_changes_nothing(settled):
     """Hermes writes its own files into a home's folders at every turn, each through a temporary one."""
     assert hooks.member_profile_ok("members", settled.root)
@@ -335,6 +357,64 @@ def test_an_apply_whose_check_does_not_end_writes_nothing_into_the_profile_and_l
     assert report.admitted == [] and not report.checks["members"].ok
     assert any("longer than 60 seconds" in p and "nothing written there" in p for p in report.problems), report.problems
     assert settled.text("members") == broken != before
+
+
+BOT = "300000000000000001"
+
+
+def record(world):  # noqa: F811
+    from dsp.managed import ledger
+
+    return (ledger.load(hermes_api.plugin_data_dir(world.root)).get("files") or {}).get("members")
+
+
+@pytest.mark.parametrize("change", ["the file", "what the plugin would write"])
+def test_a_profile_changed_between_an_applys_look_and_its_write_is_left_as_it_is(settled, monkeypatch, change):
+    """An apply looks at all member profiles first, records what it will write, then has them written: seconds in which
+    somebody else can write. It used to write over that."""
+    settled.write("members", {"model": {"default": "x"}})
+    claimed = record(settled)
+
+    def before(asked):
+        if asked.settle is None:
+            return
+        assert record(settled) != claimed                          # what is about to be written is recorded first
+        if change == "the file":
+            settled.write("members", {"model": {"default": "somebody else's"}})
+        else:
+            monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"new"}))
+    monkeypatch.setattr(Here, "before", before)
+    writes = list(settled.writes)
+    report = manage.reconcile(BOT, root=settled.root)
+    assert "members" not in settled.writes[len(writes):] and "members" not in report.written
+    assert settled.read("members") == {"model": {"default": "somebody else's" if change == "the file" else "x"}}
+    assert any("changed while the plugin prepared the profile" in p for p in report.problems), report.problems
+    assert not report.checks["members"].ok and report.admitted == []
+    assert record(settled) == claimed                              # nothing was written, nothing is claimed
+
+
+@pytest.mark.parametrize("ended", ["before the write", "after it"])
+def test_a_write_whose_process_was_ended_is_told_by_the_file_and_the_record_follows(settled, monkeypatch, ended):
+    wide = {k: v for k, v in settled.read("members").items() if k != "platform_toolsets"}
+    settled.write("members", wide)
+    before = record(settled)
+
+    class Ended(Here):
+        def ask(self, asked):
+            if asked.settle is None:
+                return super().ask(asked)
+            if ended == "after it":
+                super().ask(asked)
+            return checker._not_finished(asked, Stuck.why, "", 1.0)
+    monkeypatch.setattr(checker, "start", Ended)
+    report = manage.reconcile(BOT, root=settled.root)
+    written = settled.read("members") != wide
+    assert written is (ended == "after it") and (record(settled) != before) is written
+    words = "was written, but whether it is as planned is not known" if written else "was not written as planned"
+    assert any(words in p for p in report.problems), report.problems
+    assert not report.checks["members"].ok and report.admitted == []
+    monkeypatch.setattr(checker, "start", Here)
+    assert manage.reconcile(BOT, root=settled.root).checks["members"].ok            # the next run goes on from there
 
 
 # ── a turn that was not checked ──────────────────────────────────────────────────────────────────────

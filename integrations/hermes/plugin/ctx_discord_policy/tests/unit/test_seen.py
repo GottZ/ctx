@@ -178,6 +178,16 @@ def test_a_change_while_the_check_runs_shows(tmp_path):
     assert not look(ask).same()
 
 
+def test_a_file_written_right_before_makes_no_lasting_answer_and_a_folder_is_listed_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(seen, "TICK", 60.0)
+    _write(tmp_path / "home" / "file")
+    assert not look(lambda: (tmp_path / "home" / "file").read_text(encoding="utf-8")).same()
+    found = look(lambda: os.listdir(tmp_path / "home"))
+    assert found.folders[str(tmp_path / "home")][0] is None and found.same()       # by its names, not by its times
+    _write(tmp_path / "home" / "more")
+    assert not found.same()
+
+
 def test_nothing_is_noted_outside_the_block_or_of_what_is_left_out(tmp_path):
     _write(tmp_path / "code" / "a")
     _write(tmp_path / "home" / "b")

@@ -225,10 +225,14 @@ def test_a_home_that_costs_its_reader_fails_in_the_checkers_process(root, monkey
     monkeypatch.setattr(checker, "limits", lambda _root: checker.Limits(60, 512))
     template = root / "profiles" / "members"
     names = {}
-    for i, (form, content) in enumerate(forms.items()):
+    for i, (form, content) in enumerate({"nothing costly": None, **forms}.items()):
         names[form] = f"costly{i:02}"
         home = root / "profiles" / names[form]
         shutil.copytree(template, home, symlinks=True)
+        config = home / "config.yaml"
+        config.write_text(config.read_text(encoding="utf-8").replace(str(template), str(home)), encoding="utf-8")
+        if content is None:
+            continue
         if kind == "env":
             (home / ".env").write_bytes(content())
         else:
@@ -237,7 +241,8 @@ def test_a_home_that_costs_its_reader_fails_in_the_checkers_process(root, monkey
     before = rss()
     found = checker.ask([checker.question(name, root, ("env:MY_NAME",)) for name in names.values()])
     assert rss() - before < 64
-    for form, answer in zip(names, found):
+    assert found[0].check.problems == ()                                 # the copy itself is a profile that passes
+    for form, answer in list(zip(names, found))[1:]:
         assert not answer.check.ok, f"{form} passes"
         text = answer.check.problems[0]
         assert ".env" in text or "status_phrases.yaml" in text or answer.unfinished, f"{form}: {text}"

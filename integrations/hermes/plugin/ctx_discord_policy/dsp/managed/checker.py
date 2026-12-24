@@ -45,7 +45,7 @@ logger = logging.getLogger("ctx_discord_policy")
 
 SECONDS_SETTING, MEGABYTES_SETTING = "member_check_seconds", "member_check_megabytes"
 BYTECODE = "checker-bytecode"       # a folder in the plugin's data folder
-KEPT = 8                    # answers kept per profile: for each question, and Hermes' own files come and go in its folders
+KEPT = 4                    # answers kept per profile: for each question, and Hermes' own files come and go in its folders
 
 # ── the code the process runs ────────────────────────────────────────────────────────────────────────
 
@@ -374,7 +374,7 @@ def _keep(flight: Flight, answer: Answer) -> None:
     with _LOCK:
         if answer.unfinished is None:
             _TRIES.pop(place, None)
-        if flight.question.settle is None:
+        if flight.question.settle is None and not (answer.seen is not None and answer.seen.fresh):
             _ANSWERS.setdefault(place, collections.deque(maxlen=KEPT)).append(answer)
 
 

@@ -555,8 +555,10 @@ def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry
             done = answer.settled or {}
             why = done.get("why") or (answer.check.problems[0] if answer.unfinished is not None else None)
             if why and written[profile]:
-                as_it_was = not done.get("replaced") and _as_it_was(hermes_api.profile_home(profile, root),
-                                                                    settle[profile]["file"])
+                # nothing was written where the checker says it did not get to it; the file tells about a write that raised,
+                # or whose process was ended
+                as_it_was = done.get("tried") is False or not done.get("replaced") and _as_it_was(
+                    hermes_api.profile_home(profile, root), settle[profile]["file"])
                 why = f"config.yaml was not written as planned ({why})" if as_it_was or answer.unfinished is None else \
                     f"config.yaml was written, but whether it is as planned is not known ({why})"
                 unprepared[profile] = why
