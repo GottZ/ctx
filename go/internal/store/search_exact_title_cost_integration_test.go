@@ -348,8 +348,11 @@ func TestSearchExactTitleMeasure(t *testing.T) {
 		if n, err := fmt.Sscanf(f, "%d:%d:%d", &heads, &categories, &tenants); n < 2 || heads < 1000 || categories < 1 {
 			t.Fatalf("size %q: %v", f, err)
 		}
-		start := time.Now()
-		pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d-%d", heads, categories, tenants), exactTitleTenantSeed(heads, categories, exactTitleForeign, tenants))
+		start, foreign := time.Now(), exactTitleForeign
+		if tenants > 0 {
+			foreign = 1 // the tenants are the other scopes
+		}
+		pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("i343-title-%d-%d-%d-%d", heads, categories, foreign, tenants), exactTitleTenantSeed(heads, categories, foreign, tenants))
 		t.Logf("%d heads, %d other categories, %d tenants, seeded in %s", heads, categories, tenants, time.Since(start).Round(time.Second))
 		planners := &rrPlanners{t: t}
 		for _, c := range exactTitleCases(heads / 2) {
