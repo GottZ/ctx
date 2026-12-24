@@ -3892,7 +3892,7 @@ A GIN index collects new entries in a list and sorts them in when the list is fu
 | **1 MB** | **256** | **0** |
 | 512 kB | 128 | 0 |
 
-**What a write pays.** 1,200 blocks of 3,000 characters stored one by one, both indexes, on the production image (`TestFullTextPendingListMeasure`, `CTX_M215_STORES=12600,1000000`):
+**What a write pays.** 1,200 blocks of 3,000 characters stored one by one, both indexes, on the production image (`TestFullTextPendingListMeasure`, `CTX_M215_STORES=12600,1000000`), without the vector index, the trigram indexes and `idx_blocks_guard_keys`: the differences between the limits hold, the milliseconds and the WAL as such are too small for a real block:
 
 | Limit | 12,600 blocks: median, 99 of 100, longest | WAL each | 1,000,000 blocks: median, 99 of 100, longest | WAL each |
 |---|---:|---:|---:|---:|
@@ -3904,7 +3904,9 @@ A GIN index collects new entries in a list and sorts them in when the list is fu
 
 1 MB is the largest of these limits that leaves the plan alone on that store, and storing a block takes the time it took at the median, and a few milliseconds more in one of a hundred. The write that finds a list full sorts it in, so the longest one becomes shorter. What rises on a small store is the WAL; on a large one most of it is whole pages after a checkpoint, at any limit.
 
-**From which size on it decides nothing.** The scan grows with the table, the lists do not. By proportion, with rows as wide as on that store, two full lists of 1 MB change none of those plans from about 8,000 blocks on, two of 4 MB from about 31,000 on; below, a scan reads few vectors. A word that stands in most of the blocks is another case: the planner takes the way over the indexes for hardly cheaper than the scan then, with empty lists too, and full ones still tip it on a larger store (measured at 10,000 blocks with a word in 57 % of them; by proportion up to about 160,000).
+**From which size on it decides nothing.** The scan grows with the table, the lists do not. By proportion, with rows as wide as on that store, two full lists of 1 MB change none of those plans from about 8,000 blocks on, two of 4 MB from about 31,000 on; below, a scan reads few vectors.
+
+**A frequent word still tips the plan.** Beside two full lists of 1 MB, a search for one word scans the table when the word stands in about one of twenty ranked blocks or more, on a store of 12,600 (6,300 of them ranked, custom plan): at 5 % it took 57 ms instead of the 3.4 ms beside empty lists; at 1, 2 and 3 % it stayed on the indexes. Beside empty lists it scans only when the word stands in most of them (at 80 %, not yet at 50 %). The answer is the same, it only takes longer. The room grows with the table: by proportion, full lists stop tipping the plan from about 30,000 blocks on for a word in one of ten ranked blocks, and only from the order of 100,000 on for one in a fifth to half of them. So this migration alone is no ground for turning the default of `search.leave_out_never_ranked` to `true`: that takes a search that never scans the table for such a word.
 
 **Another value.** The number belongs to the store, so an operator may change it, and the schema contract does not compare it on these two indexes (`TestPendingListLimitIsTheOperators`):
 
