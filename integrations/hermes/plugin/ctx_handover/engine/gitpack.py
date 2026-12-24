@@ -24,7 +24,7 @@ import os
 import shutil
 import stat
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -195,27 +195,53 @@ reads nothing through a linked folder."""
 
 
 def _unwatched_changes(
-    git: Git, root: Path, marked: set[bytes], spec: GitEnvSpec, cancelled: Callable[[], bool]
+    git: Git,
+    root: Path,
+    marked: Mapping[bytes, bytes],
+    left: Container[bytes],
+    spec: GitEnvSpec,
+    cancelled: Callable[[], bool],
 ) -> list[bytes]:
-    """The files among ``marked`` (``assume-unchanged``, ``skip-worktree``) whose content is not the one in the index.
-    git packs the index's and says nothing."""
-    here = []
-    for rec in sorted(marked):
-        with contextlib.suppress(OSError):
-            if stat.S_ISREG(os.lstat(_abs(root, rec)).st_mode):
-                here.append(rec)
-    if not here:
+    """The paths among ``marked`` (``assume-unchanged``, ``skip-worktree``, each with its tag of ``ls-files -v``) that
+    are not what the index has: another content or target, something else in their place, or nothing there. git packs
+    the index's and says nothing. Not named are a folder in their place of which git packs a file (``left``: the
+    untracked ones it does not), then the index's is gone, and what a sparse checkout does not have: git took it away
+    itself."""
+    if not marked:
         return []
-    staged: dict[bytes, bytes] = {}
+    staged: dict[bytes, list[bytes]] = {}
     for entry in git.iter_z(["ls-files", "-s", "-z"], cwd=root, spec=spec, cancelled=cancelled):
         meta, _, path = entry.partition(b"\t")
         if path in marked:
-            staged[path] = meta.split()[1]
+            staged[path] = meta.split()
+    sparse = git.run(["config", "--type=bool", "core.sparseCheckout"], cwd=root, spec=spec, check=False).stdout.strip()
+    here, changed = [], []
+    for rec, (kind, oid, *_) in sorted(staged.items()):
+        path = _abs(root, rec)
+        try:
+            mode = os.lstat(path).st_mode
+            target = os.fsencode(os.readlink(path)) if stat.S_ISLNK(mode) else None
+        except OSError:
+            if sparse != b"true" or marked[rec].upper() != b"S":
+                changed.append(rec)
+            continue
+        if stat.S_ISREG(mode):
+            here.append(rec)
+        elif target is not None:
+            blob = ["cat-file", "blob", "--end-of-options", oid]
+            if kind != b"120000" or git.run(blob, cwd=root, spec=spec, check=False).stdout != target:
+                changed.append(rec)
+        elif not stat.S_ISDIR(mode):
+            changed.append(rec)
+        elif kind != b"160000":
+            below = ["ls-files", "-o", "--exclude-standard", "-z", "--", b":(top,literal)" + rec + b"/"]
+            if all(p.rstrip(b"/") in left for p in git.iter_z(below, cwd=root, spec=spec, cancelled=cancelled)):
+                changed.append(rec)
     named = [rec for rec in here if b"\n" not in rec]
     lines = b"".join(rec + b"\n" for rec in named)
     proc = git.run(["hash-object", "--stdin-paths"], cwd=root, spec=spec, input=lines, check=False, cancelled=cancelled)
     now = dict(zip(named, proc.stdout.split(), strict=False)) if proc.returncode == 0 else {}
-    return [rec for rec in here if now.get(rec) != staged.get(rec)]
+    return [*changed, *(rec for rec in here if now.get(rec) != staged[rec][1])]
 
 
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
@@ -227,11 +253,11 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     left out here arrives as the last commit has it. Changes git is told not to look at do not travel either."""
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
     denied: dict[bytes, str] = {}
-    unwatched: set[bytes] = set()
+    unwatched: dict[bytes, bytes] = {}
     for tagged in git.iter_z(["ls-files", "-v", "-z", "--cached"], cwd=root, spec=spec, cancelled=cancelled):
         tag, _, rec = tagged.partition(b" ")
         if tag != b"H":  # assume-unchanged, skip-worktree: diff-files says nothing about them
-            unwatched.add(rec)
+            unwatched[rec] = tag
         if (
             rec
             and is_denied_name(os.fsdecode(rec), case_insensitive=cfg.case_insensitive)
@@ -248,7 +274,8 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     hidden = [r for r in staged if r in edited or r in unwatched]  # what the work tree shows is not what is staged
     keys = _secret_blobs(git, root, (staged[r] for r in hidden))
     denied.update((r, "secret") for r in hidden if staged[r] in keys and not _lifted(cfg, _abs(root, r)))
-    for rec in _unwatched_changes(git, root, unwatched - denied.keys(), spec, cancelled):
+    marked = {rec: tag for rec, tag in unwatched.items() if rec not in denied}
+    for rec in _unwatched_changes(git, root, marked, out.names, spec, cancelled):
         out.skip(rec, "unwatched")
     doubtful: list[str] = []
     for rec in sorted(edited | staged.keys()):

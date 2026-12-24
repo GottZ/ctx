@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.10
+
+**Update the machine that hands a project back.** It is the one that has to name the file:
+
+- **A file or link git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) counted as
+  unchanged on the other machine when it was deleted there, when a link, a pipe or a folder git takes nothing from had
+  its place, and when it was a link with another target than in the last commit. Nobody was told. The way back then put
+  the last commit's version over uncommitted changes to it here. It is named now and stays here as it is, like a file
+  that was edited there. In a sparse checkout git takes such files away itself; there a missing one is no change.
+
 ## 0.1.9
 
 **Update the machine that gets a project back first.** Up to 0.1.8 a project that returned to its folder could lose files
