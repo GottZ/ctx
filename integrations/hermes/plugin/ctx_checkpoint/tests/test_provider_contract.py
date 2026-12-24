@@ -50,10 +50,10 @@ def test_provider_publishes_versioned_stable_head_with_bounded_frame():
     # "/" is sanitized away, so the title carries a hash of the full root id (0.6.1); with
     # no head under it yet, the title is searched once more without the head tag (#289), then
     # the 0.6.0 title once for a chain to continue.
-    assert calls[0][1]["query"] == "Compaction checkpoint head root_session-a-a0af5788"
-    assert calls[1][1]["query"] == "Compaction checkpoint head root_session-a-a0af5788"
+    assert calls[0][1]["title"] == "Compaction checkpoint head root_session-a-a0af5788"
+    assert calls[1][1]["title"] == "Compaction checkpoint head root_session-a-a0af5788"
     assert "tags" not in calls[1][1]
-    assert calls[2][1]["query"] == "Compaction checkpoint head root_session-a"
+    assert calls[2][1]["title"] == "Compaction checkpoint head root_session-a"
     assert calls[5][1]["title"] == "Compaction checkpoint head root_session-a-a0af5788"
     assert manifest_id in calls[5][1]["content"]
     assert source_id in calls[4][1]["content"]
@@ -579,7 +579,7 @@ def test_head_search_over_mcp_is_narrowed_to_checkpoint_heads():
 
     name, args = calls[0]
     assert name == "mcp__ctx__search"
-    assert args["query"] == "Compaction checkpoint head 20261031_120000_abcdef"
+    assert args["title"] == "Compaction checkpoint head 20261031_120000_abcdef" and "query" not in args
     assert args["category"] == "hermes-checkpoints"
     # The MCP search names the type (GottZ/ctx#342); the tag keeps source parts, which share the
     # type, out of the window.

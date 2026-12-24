@@ -36,7 +36,7 @@ def world(tmp_path, monkeypatch):
     w.make_profile("owner", {"model": {"default": "m"}})
     w.install(monkeypatch, hermes_api)
     monkeypatch.setattr(config, "_reader", None)
-    hooks._CHECKS.clear()
+    hooks.checker.forget()
     hooks._DECLINED.clear()
     env: dict[str, str] = {}
     monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
@@ -141,9 +141,16 @@ def test_other_platforms_and_internal_events_pass(world):
     assert gate(event=internal) is None
 
 
+def passing(monkeypatch, commands):
+    """The member profile passes its check, which found ``commands`` (a function: asked anew for each message)."""
+    from dsp.managed.restricted import ProfileCheck
+    monkeypatch.setattr(hooks, "member_profile", lambda name, root, since, landed=None: hooks.checker.Answer(
+        None, ProfileCheck(name), commands=commands() if callable(commands) else commands))
+
+
 def test_a_failing_check_drops_the_message(world, monkeypatch):
     configure(world)
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: 1 / 0)
+    monkeypatch.setattr(hooks, "member_profile", lambda *args: 1 / 0)
     gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members"))["action"] == "skip"
 
@@ -253,10 +260,11 @@ def test_an_unconfigured_server_gets_no_context(world):
 def test_a_member_profile_runs_only_the_plugins_tools(world):
     configure(world)
     turn(world, MEMBER)
+    assert hooks.make_pre_llm_call(instance(world, "members"))(user_message="hi", turn_id="t1") is not None
     gate = hooks.make_pre_tool_call(instance(world, "members"))
-    assert gate(tool_name="policy_channel_history", args={}) is None
+    assert gate(tool_name="policy_channel_history", args={}, turn_id="t1") is None
     for tool in ("terminal", "read_file", "discord", "skill_manage", "memory"):
-        assert gate(tool_name=tool, args={})["action"] == "block"
+        assert gate(tool_name=tool, args={}, turn_id="t1")["message"] == hooks.BLOCK_MEMBER_TOOL
 
 
 def test_an_operators_profile_runs_no_tool_for_a_member(world):
@@ -509,8 +517,7 @@ def test_an_operator_may_use_references_and_skills(world, monkeypatch):
                                            ("deploy /deploy", False), ("/", False)])
 def test_a_members_skill_command_is_dropped(world, monkeypatch, text, dropped):
     configure(world)
-    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy", "notes-app"}))
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)   # the profile disables them
+    passing(monkeypatch, frozenset({"deploy", "notes-app"}))   # the profile disables them
     gate = dispatcher(instance(world))
     result = gate(event=_message(MEMBER, text))
     assert (result is not None and result["action"] == "skip") is dropped, result
@@ -518,11 +525,10 @@ def test_a_members_skill_command_is_dropped(world, monkeypatch, text, dropped):
 
 def test_skills_that_cannot_be_listed_drop_a_command_where_hermes_is_there(world, monkeypatch):
     configure(world)
-    monkeypatch.setattr(hermes_api, "skill_names", lambda home: None)
+    passing(monkeypatch, None)
     gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, "/anything")) is None
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
     assert gate(event=_message(MEMBER, "/anything"))["action"] == "skip"
 
 
@@ -635,16 +641,14 @@ def test_the_texts_include_the_message_as_hermes_joins_it_in_a_shared_session(wo
 def test_a_skill_command_behind_attachment_lines_is_dropped(world, monkeypatch, text):
     """Hermes drops leading attachment lines in any letter case before it reads the command."""
     configure(world)
-    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    passing(monkeypatch, frozenset({"deploy"}))
     gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, text))["action"] == "skip"
 
 
 def test_hermes_own_reading_of_the_command_decides_where_the_event_has_it(world, monkeypatch):
     configure(world)
-    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    passing(monkeypatch, frozenset({"deploy"}))
     gate = dispatcher(instance(world))
     e = _message(MEMBER, "something Hermes reads differently")
     e.get_command = lambda: "deploy"
@@ -655,8 +659,9 @@ def test_hermes_own_reading_of_the_command_decides_where_the_event_has_it(world,
 
 def test_a_bundle_command_of_the_member_profile_is_dropped(world, monkeypatch):
     configure(world)
+    from dsp.managed import examine
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    passing(monkeypatch, lambda: examine._commands("members", world.root))
     folder = world.root / "profiles" / "members" / "skill-bundles"
     folder.mkdir()
     (folder / "helpme.yaml").write_text("name: Help Me\nskills: [x]\n", encoding="utf-8")
@@ -673,8 +678,7 @@ def test_a_bundle_command_of_the_member_profile_is_dropped(world, monkeypatch):
                                   "mail someone@example.invalid", "<@910000000000000002> /not a command"])
 def test_ordinary_text_with_slashes_urls_and_mentions_passes(world, monkeypatch, text):
     configure(world)
-    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy", "not"}))
-    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    passing(monkeypatch, frozenset({"deploy", "not"}))
     gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, text)) is None
 

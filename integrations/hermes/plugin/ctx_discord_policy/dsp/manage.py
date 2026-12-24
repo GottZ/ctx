@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import capabilities, config, hermes_api
-from .managed import docpath, restricted
+from .managed import checker, docpath, restricted
 from .managed.apply import Refused, Report, apply, configuration_lock, environment, release_profiles
 from .managed.desired import Desired, Server, route_name
 from .managed.liveness import gateway_start
@@ -136,21 +136,51 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
 
 # ── the member-profile check ─────────────────────────────────────────────────────────────────────────
 
-def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False) -> ProfileCheck:
-    """The one door to the member-profile check (:func:`dsp.managed.restricted.check`) for every reader outside
-    the configuration manager: the runtime hook, the CLI, ``/policy`` and the settings page. It takes the
-    operator's ``member_profile_keys`` from the default profile's settings, as :func:`plan_for` does for a run of
-    the configuration manager, so no caller can check a profile without them. ``prepared``: as the profile would
+def _question(name: str, base: Path, *, prepared: bool = False, unlocked: Optional[tuple[str, ...]] = None) -> Any:
+    """What :mod:`dsp.managed.checker` is asked about profile ``name``, or the check itself where nothing of it need be
+    read: it is no profile a member could be routed to, or the plugin's record of it cannot be read."""
+    out = restricted.ruled_out(name, base)
+    if out is not None:
+        return out
+    record = None
+    if prepared:
+        from .managed import ledger
+
+        try:
+            record = ledger.file_entry(ledger.load(hermes_api.plugin_data_dir(base)), name)
+        except ledger.LedgerError as exc:
+            return ProfileCheck(name, (f"the plugin's record of what it wrote ({ledger.FILENAME}) {exc.reason}: no profile "
+                                       "can be prepared until it is restored",))
+    return checker.question(name, base, config.member_profile_keys(base) if unlocked is None else unlocked, record=record)
+
+
+def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False,
+                         unlocked: Optional[tuple[str, ...]] = None) -> ProfileCheck:
+    """The one door to the member-profile check (:mod:`dsp.managed.checker`: a process of its own, within the operator's
+    limits) for every reader outside the configuration manager: the CLI, ``/policy`` and the settings page; the runtime
+    hook asks the same by :func:`look_at_member_profile`. It takes the
+    operator's ``member_profile_keys`` from the default profile's settings (``unlocked``: other entries), as
+    :func:`plan_for` does for a run of the configuration manager, so no caller can check a profile without them.
+    ``prepared``: as the profile would
     be once the plugin has prepared it (whether it can be chosen as a member profile at all). A check that ends in an
-    error fails for that profile (its first finding names the error), so a reader that checks several profiles (the
+    error, or at a limit, fails for that profile (its first finding says why), so a reader that checks several profiles (the
     profiles that can be chosen, the settings page) goes on with the others."""
-    base = root or hermes_api.default_root()
-    unlocked = config.member_profile_keys(base)
-    try:
-        return restricted.check(name, base, unlocked=unlocked, prepared=prepared)
-    except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for every reader of it
-        return ProfileCheck(str(name), (f"the check could not be completed ({type(exc).__name__}: "
-                                        f"{hermes_api.shown(exc)})",))
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = _question(name, base, prepared=prepared, unlocked=unlocked)
+    if isinstance(asked, ProfileCheck):
+        return asked
+    answer = checker.ask([asked])[0]
+    return answer.prepared.check if prepared and answer.prepared is not None else answer.check
+
+
+def look_at_member_profile(name: str, root: Optional[Path], since: float, landed: Any = None) -> Any:
+    """:func:`check_member_profile` for a member's message, without waiting: a :class:`dsp.managed.checker.Answer`, or the
+    flight whose end the caller waits for the way it can (``checker.look``)."""
+    base = Path(root) if root is not None else hermes_api.default_root()
+    asked = _question(name, base)
+    if isinstance(asked, ProfileCheck):
+        return checker.Answer(None, asked)
+    return checker.look(asked, since, landed)
 
 
 @dataclass(frozen=True)
@@ -165,17 +195,19 @@ class Eligibility:
 def eligible_profiles(root: Optional[Path] = None) -> Eligibility:
     """Every profile but ``default`` (never a member profile), in Hermes' order, as a member profile: the one rule
     every chooser offers by and every setter refuses by (:func:`require_member_profile`)."""
-    base = root or hermes_api.default_root()
+    base = Path(root) if root is not None else hermes_api.default_root()
     eligible, others, ready = [], [], set()
-    for name in hermes_api.list_profiles(base):
-        if name == "default":
-            continue
-        result = check_member_profile(name, base, prepared=True)
+    names = [name for name in hermes_api.list_profiles(base) if name != "default"]
+    asked = [_question(name, base, prepared=True) for name in names]
+    answers = iter(checker.ask([q for q in asked if not isinstance(q, ProfileCheck)]))
+    for name, asked_of in zip(names, asked):
+        answer = None if isinstance(asked_of, ProfileCheck) else next(answers)
+        result = asked_of if answer is None else answer.prepared.check
         if not result.ok:
             others.append((name, result.problems[0], len(result.problems)))
             continue
         eligible.append(name)
-        if check_member_profile(name, base).ok:
+        if answer.check.ok:
             ready.add(name)
     return Eligibility(tuple(eligible), tuple(others), frozenset(ready))
 

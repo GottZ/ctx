@@ -2,6 +2,7 @@ package schemacontract
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,6 +85,37 @@ func diffExtensions(m Manifest, live LiveSnapshot) []Drift {
 		}
 	}
 	return drifts
+}
+
+// extensionCompanions are extensions a declared one's vendor brings along: the
+// timescale/timescaledb-ha image creates timescaledb_toolkit in template1 and
+// with it in every database. A note about it would stand on every installation
+// on that image and say nothing about it.
+var extensionCompanions = map[string]string{
+	"timescaledb_toolkit": "timescaledb",
+}
+
+// undeclaredExtensions names the installed extensions that are neither of the
+// Manifest nor the companion of one that is. Notes and not unknown_object drifts,
+// as an index or a table of public is: those stand among ctx's own objects, and
+// a drift would hold /health at degraded on every store whose operator installed
+// pg_stat_statements.
+func undeclaredExtensions(m Manifest, live LiveSnapshot) []Note {
+	var notes []Note
+	for name, ext := range live.Extensions {
+		if _, ok := m.Extensions[name]; ok {
+			continue
+		}
+		if _, ok := m.Extensions[extensionCompanions[name]]; ok {
+			continue
+		}
+		notes = append(notes, Note{
+			Class: ClassUndeclaredExtension, Object: "extension:" + name,
+			Detail: "version " + ext.Version + " installed, not declared by ctx",
+		})
+	}
+	slices.SortFunc(notes, func(a, b Note) int { return strings.Compare(a.Object, b.Object) })
+	return notes
 }
 
 // compareVersions compares dotted numeric version strings (e.g. "0.8.2" vs
@@ -353,6 +385,12 @@ func diffFunctions(m Manifest, live LiveSnapshot) []Drift {
 				Object: "function:" + key, Detail: "unknown function not in manifest",
 			})
 		}
+	}
+	for _, key := range live.Aggregates {
+		drifts = append(drifts, Drift{
+			Class: ClassUnknownActiveObject, Severity: SeverityBreaking,
+			Object: "aggregate:" + key, Detail: "aggregate present, contract expects none",
+		})
 	}
 	return drifts
 }

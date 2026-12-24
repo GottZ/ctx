@@ -107,7 +107,7 @@ def lost_second_line(profile: str, root: Optional[Path] = None) -> Optional[str]
         return f"its config.yaml cannot be read ({exc})"
     try:
         problems = restricted.second_line_problems(home, hermes_api.to_plain(doc))
-    except Exception as exc:  # noqa: BLE001 -- a check that cannot be completed counts as failed (like _failed_check)
+    except Exception as exc:  # noqa: BLE001 -- a check that cannot be completed counts as failed (as examine.failed_check)
         return f"the check of the plugin's copy there could not be completed ({type(exc).__name__}: {exc})"
     return "; ".join(problems) if problems else None
 

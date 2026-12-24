@@ -65,6 +65,7 @@ func schemaContractBoot(ctx context.Context, pool *pgxpool.Pool, cfgStore *confi
 	}
 	logInvalidContractModeEnv()
 	slog.Info("contract mode=" + report.Mode + " source=" + report.ModeSource)
+	logContractNotes(report)
 
 	breaking := breakingDrifts(report)
 	switch report.Mode {
@@ -212,6 +213,14 @@ func logContractParamDrifts(report schemacontract.Report) {
 		if d.Severity == schemacontract.SeverityParam {
 			slog.Warn("contract: param drift", "class", d.Class, "object", d.Object, "detail", d.Detail)
 		}
+	}
+}
+
+// logContractNotes logs one INFO line per note, in every mode: a note changes
+// no verdict, so without the line only a look at the report would show it.
+func logContractNotes(report schemacontract.Report) {
+	for _, n := range report.Notes {
+		slog.Info("contract: note", "class", n.Class, "object", n.Object, "detail", n.Detail)
 	}
 }
 

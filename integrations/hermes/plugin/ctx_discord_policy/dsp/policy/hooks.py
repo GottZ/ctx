@@ -39,16 +39,18 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
 from __future__ import annotations
 
 import asyncio
-import json
+import collections
+import concurrent.futures
 import logging
 import os
 import re
+import threading
 import time
-from pathlib import Path
 from typing import Any, Optional
 
 from .. import config, manage
 from ..instance import Instance
+from ..managed import checker
 from ..turn import answer, identity
 
 logger = logging.getLogger("ctx_discord_policy")
@@ -57,6 +59,8 @@ BLOCK_MEMBER_TOOL = ("BLOCKED by ctx_discord_policy: this Discord turn runs in a
                      "member tools of this server are available.")
 BLOCK_NOT_OPERATOR = ("BLOCKED by ctx_discord_policy: this Discord turn was written by someone who is not an "
                       "operator, and it runs in an operators' profile.")
+BLOCK_UNCHECKED = ("BLOCKED by ctx_discord_policy: the member profile of this Discord turn was not checked before the turn, "
+                   "so no tool runs in it.")
 BLOCK_INTERNAL = "BLOCKED by ctx_discord_policy: the policy check failed internally, so the tool call is refused."
 TURN_REFUSED = ("This server's members are answered in their own profile, and this message did not reach it. "
                 "Please try again later.")
@@ -67,7 +71,6 @@ HOST_CONTENT_REFUSED = ("This message was not passed on: references that start w
 # is to go by when it cannot be asked (fail closed). The start is only looked at (``(?=...)``), so one that is the value
 # of another (``@note:@file:x``) is found as well.
 _REFERENCE_LIKE = re.compile(r"(?<![\w/])(?=(@[A-Za-z][A-Za-z0-9_-]*:\S|@(?:diff|staged)\b))")
-CHECK_TTL = 10.0          # seconds a member profile's check result is reused at most (sooner: check_inputs changed)
 DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
 DECLINE_KEEP = 1024       # replies remembered for that window, per process
 # What Hermes appends to a message whose references it expanded (``agent/context_references.py``, the same on
@@ -113,7 +116,7 @@ def managing(root: Any) -> bool:
         document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False)
         if document is None:
             if not hermes_api.config_is_empty(root):
-                return any(_stat(folder / name) is not None for name in (manage.STORE_NAME, ledger.FILENAME))
+                return any(_there(folder / name) for name in (manage.STORE_NAME, ledger.FILENAME))
             document = {}
         if own_routes(document):
             return True
@@ -128,121 +131,48 @@ def managing(root: Any) -> bool:
         return True
 
 
-_CHECKS: dict[str, tuple[float, Any, bool]] = {}     # profile -> (when, its inputs' signature, result)
-
-
-def _stat(path: Any) -> Any:
-    """A file's or folder's signature (modified, changed, size, inode), None when it is missing; a path that cannot
-    be looked at gets the error's name (it then counts as unchanged until :data:`CHECK_TTL` runs out)."""
+def _there(path: Any) -> bool:
+    """Whether something is at ``path``, or it cannot be looked at."""
     try:
-        st = os.stat(path)
+        os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as exc:
-        return type(exc).__name__
-    return st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
-
-
-# The fields of the running gateway's record (``gateway_state.json``) the check reads: ``manage.serves_members`` asks
-# ``liveness.gateway_start``, which takes the pid and served profiles from it (``hermes_api.gateway_record``) through
-# Hermes' liveness reader (``gateway/status.py``: ``live_gateway_pid_for_home``, ``runtime_status_pid_is_live``,
-# which read the pid, its start time, kind, command line, state and home). Hermes rewrites the file whenever a turn
-# starts or ends (``active_agents``, ``active_work``) and on every housekeeping tick (``updated_at``); those fields
-# are not read, so they are not signed.
-GATEWAY_RECORD_FIELDS = ("kind", "pid", "argv", "start_time", "gateway_state", "hermes_home", "served_profiles",
-                         "multiplex_standalone_reason")
-
-
-def _gateway_record(path: Any) -> Any:
-    """The signature of the running gateway's record: the fields the check reads (:data:`GATEWAY_RECORD_FIELDS`)
-    when the file is a JSON object, else the file's own signature (:func:`_stat`), as for any other input."""
-    from .. import hermes_api
-
-    try:
-        data = json.loads(hermes_api.read_small(path).decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return _stat(path)
-    if not isinstance(data, dict):
-        return _stat(path)
-    return tuple(json.dumps(data.get(key), sort_keys=True, default=str) for key in GATEWAY_RECORD_FIELDS)
-
-
-def _entries(folder: Any, *inner: str) -> tuple:
-    """``(name, signature)`` of every entry of ``folder``, and of each entry's ``inner`` file or folder; of the first
-    ``hermes_api.HOME_ENTRIES`` only, with a marker after them where there are more. The check fails such a home
-    (``hermes_api.home_unreadable``), and it stays failed while the marker stands; the folder is listed with every
-    message, so its cost is bounded too."""
-    from .. import hermes_api
-
-    names = []
-    try:
-        with os.scandir(folder) as found:
-            for entry in found:
-                if len(names) >= hermes_api.HOME_ENTRIES:
-                    names.append(None)
-                    break
-                names.append(entry.name)
+        return False
     except OSError:
-        return ()
-    more = names[-1:] == [None]
-    names = sorted(name for name in names if name is not None)
-    return tuple((name, _stat(os.path.join(folder, name)), *(_stat(os.path.join(folder, name, i)) for i in inner))
-                 for name in names) + ((("more",),) if more else ())
+        pass
+    return True
 
 
-def check_inputs(name: str, root: Any) -> Any:
-    """A signature of everything the member-profile check of profile ``name`` reads that can be looked at cheaply:
-    the profile's home and its ``config.yaml``, ``.env``, ``gateway.json``, ``cron/jobs.json``, ``hooks/``, its skill
-    bundles' folder, every entry of its ``plugins/`` folder with its manifest (the install record among them), its
-    skills' folders, the YAML Hermes reads in a member's turn (``status_phrases``, ``locales``, ``profile.yaml``, the
-    context-length cache), its working directory; the default profile's ``config.yaml`` (the operators and
-    ``member_profile_keys``), the policy store and the configuration ledger (whether the profile serves members),
-    the gateway's pid file and the fields of the running gateway's record the check reads (:func:`_gateway_record`;
-    not the file itself, which Hermes rewrites at every turn boundary). A change of any of them changes the
-    signature; what it does not show
-    (Hermes' resolver and toolsets, the administrator's managed overlay, a skill's text, a file rewritten in place
-    within one tick of the clock) is bounded by :data:`CHECK_TTL`."""
-    from .. import hermes_api
-    from ..managed import ledger, workspace
-
-    if not hermes_api.valid_profile_name(name):
-        return None
-    base = Path(root) if root is not None else hermes_api.default_root()
-    home = hermes_api.profile_home(name, base)
-    data = base / "plugin-data" / hermes_api.PLUGIN
-    bundles = hermes_api.bundles_dir(home)
-    work = Path(workspace.path(home))
-    return (
-        tuple(_stat(p) for p in (home, home / "config.yaml", home / ".env", home / "gateway.json", home / "cron",
-                                 home / "cron" / "jobs.json", home / "hooks", bundles, home / "plugins",
-                                 home / "skills", work.parent, work, work / "HEAD", base / "config.yaml",
-                                 data / manage.STORE_NAME, data / ledger.FILENAME, base / "gateway.pid")),
-        str(bundles), _entries(home / "plugins", "plugin.yaml"), _entries(home / "skills"),
-        # the YAML Hermes reads in a member's turn beside config.yaml (``hermes_api.HOME_YAML_FOLDERS``, the top of the
-        # home: a file added or renamed there changes the home's own signature, one rewritten in place its own)
-        tuple(_stat(home / name) for name in ("status_phrases.yaml", "profile.yaml", "context_length_cache.yaml",
-                                              *hermes_api.HOME_READ_FILES)),
-        tuple(_entries(home / name) for name in hermes_api.HOME_YAML_FOLDERS),
-        _gateway_record(base / "gateway_state.json"),
-    )
+def member_profile(name: str, root: Any, since: float, landed: Optional[checker.Flight] = None) -> Any:
+    """A member profile (the policy names it, or the running gateway still routes members there until it restarts:
+    ``manage.serves_members``) and its check, with the operator's ``member_profile_keys``: False where it is none, the
+    check's answer (:class:`dsp.managed.checker.Answer`), or the check to wait for. Never waits itself. The answer is reused
+    while nothing the check looked at has changed, so a change of the profile is seen by the next message, and an unchanged
+    one costs its files' signatures; one made after ``since`` is seen by the next message at the latest."""
+    if not manage.serves_members(name, root):
+        logger.warning("ctx_discord_policy: profile %r is not named by the policy", name)
+        return False
+    answer = manage.look_at_member_profile(name, root, since, landed)
+    if isinstance(answer, checker.Answer) and not answer.check.ok:
+        logger.warning("ctx_discord_policy: member profile %r fails its check: %s", name, answer.check.problems[0])
+    return answer
 
 
-def member_profile_ok(name: str, root: Any) -> bool:
-    """A member profile (the policy names it, or the running gateway still routes members there until it
-    restarts: ``manage.serves_members``) whose check passes now, with the operator's ``member_profile_keys``.
-    The result is reused while :func:`check_inputs` is unchanged, for at most :data:`CHECK_TTL` seconds from when the check
-    was done: a change of the profile is seen by the next message, one made while the check ran too (the inputs are
-    signed before it), and a check that takes longer than that is reused all the same, not run anew for every message."""
-    inputs = check_inputs(name, root)
-    cached = _CHECKS.get(name)
-    if cached is not None and time.monotonic() - cached[0] < CHECK_TTL and cached[1] == inputs:
-        return cached[2]
-    ok = manage.serves_members(name, root) and manage.check_member_profile(name, root).ok
-    if not ok:
-        logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
-                       name)
-    _CHECKS[name] = (time.monotonic(), inputs, ok)
-    return ok
+def member_profile_ok(name: str, root: Any, wait: Optional[float] = None) -> bool:
+    """Whether profile ``name`` is a member profile whose check passes (:func:`member_profile`), for a caller that can wait
+    ``wait`` seconds (None: until the check's own limit). An answer that has not come by then is no."""
+    since = checker.now()
+    landed = None
+    while True:
+        found = member_profile(name, root, since, landed)
+        if not isinstance(found, checker.Flight):
+            return bool(found) and found.check.ok
+        try:
+            found.future.result(None if wait is None else max(0.0, since + wait - checker.now()))
+        except concurrent.futures.TimeoutError:
+            logger.warning("ctx_discord_policy: the check of member profile %r is not done after the %.0f s a hook may "
+                           "take; the turn is ended", name, wait)
+            return False
+        landed = found
 
 
 def _slug(name: str) -> str:
@@ -355,23 +285,21 @@ def command(event: Any) -> Optional[str]:
     return None if not raw or "/" in raw else raw
 
 
-def host_content(event: Any, home: Any) -> Optional[str]:
+def host_content(event: Any, commands: Optional[frozenset[str]]) -> Optional[str]:
     """Why a member's message would bring host content into the turn, or None: an ``@`` reference Hermes would
     expand in any of :func:`message_texts`, or a command Hermes reads as a skill or a skill bundle of the member
-    profile (``/<skill>``, ``/<bundle>``; Hermes matches ``_`` as ``-``)."""
+    profile (``/<skill>``, ``/<bundle>``; Hermes matches ``_`` as ``-``). ``commands``: their names, as the profile's
+    check found them; None where they cannot be listed."""
     from .. import hermes_api
 
     kinds = references(message_texts(event))
     if kinds:
         return "an @ reference Hermes would expand (" + ", ".join(kinds) + ")"
     word = command(event)
-    if word and home is not None:
-        names = hermes_api.skill_names(home)
-        bundles = hermes_api.bundle_names(home)
-        if names is None or bundles is None:
-            return "a command whose skills cannot be listed" if hermes_api.hermes_available() else None
-        if _slug(word) in {_slug(n) for n in names | bundles}:
-            return f"the skill command /{_slug(word)}"
+    if word and commands is None:
+        return "a command whose skills cannot be listed" if hermes_api.hermes_available() else None
+    if word and _slug(word) in {_slug(n) for n in commands}:
+        return f"the skill command /{_slug(word)}"
     return None
 
 
@@ -401,9 +329,15 @@ def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optiona
     admitting its members), as ``pre_gateway_dispatch`` decides for a message; or the turn's text (``user_message``,
     as ``pre_llm_call`` gets it: the message after Hermes' inbound step, references expanded) carries an ``@``
     reference Hermes would expand or Hermes' marker of an expansion. A server the policy has never known is left to
-    Hermes' routes, as in ``pre_gateway_dispatch``. Fails closed, an unreadable policy store included."""
+    Hermes' routes, as in ``pre_gateway_dispatch``. Fails closed, an unreadable policy store included.
+
+    Hermes runs this hook within a limit of its own (``plugins.hook_callback_timeout``, 30 seconds unless set): a turn whose
+    hook takes longer runs without its answer. So the check, which may take longer than that, is waited for half of it
+    only, and the turn is ended where it is not done; the next one finds it."""
+    from .. import hermes_api
+
     try:
-        if not member_profile_ok(instance.profile, instance.root):
+        if not member_profile_ok(instance.profile, instance.root, wait=hermes_api.hook_wait()):
             return TURN_REFUSED
         if guild_id and stopped_server(guild_id, instance.root):
             return TURN_REFUSED
@@ -424,6 +358,52 @@ def _prepared_stopped(instance: Instance, guild_id: Any) -> bool:
     except Exception:
         logger.exception("ctx_discord_policy: checking a turn's server failed; the turn is ended")
         return True
+
+
+# ── turns that were checked ──────────────────────────────────────────────────────────────────────────
+
+CHECKED_KEEP = 4096       # turns and messages remembered per process; one that fell out counts as not checked
+
+
+class _Checked:
+    """Which of a member profile's turns were checked. Hermes lets a turn run whose ``pre_llm_call`` took too long, and asks
+    that hook no more for a minute after (``plugins_dispatch._HOOK_TIMEOUT_SUPPRESSION_SECONDS``). The hooks that come later
+    in the turn ask here: a turn whose hook did not come to its end in time gets no tool, and its answer is not sent. One
+    Hermes did not ask the hook about at all counts by its message, which ``pre_gateway_dispatch`` let pass."""
+
+    def __init__(self) -> None:
+        self._known: collections.OrderedDict[tuple[str, str], bool] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def note(self, kind: str, key: Any, passed: bool) -> None:
+        if not key:
+            return
+        with self._lock:
+            self._known[(kind, str(key))] = passed
+            self._known.move_to_end((kind, str(key)))
+            while len(self._known) > CHECKED_KEEP:
+                self._known.popitem(last=False)
+
+    def passed(self, turn_id: Any, message_id: Any) -> bool:
+        """The turn passed ``pre_llm_call``; or that hook was not asked about it (a side answer such as ``/btw``'s, which
+        Hermes runs without it, or the minute after a timeout) and its message passed ``pre_gateway_dispatch``."""
+        with self._lock:
+            turn = self._known.get(("turn", str(turn_id or "")))
+            return bool(self._known.get(("message", str(message_id or "")))) if turn is None else turn
+
+
+_CHECKED = _Checked()
+
+
+def _message_key(message_id: Any, chat_id: Any, user_id: Any) -> str:
+    """What a message is known by in both hooks; one of Discord's own slash commands has no id: its chat and sender."""
+    return str(message_id or "") or f"{chat_id or ''}/{user_id or ''}"
+
+
+def unchecked(instance: Instance, turn: Any, turn_id: Any) -> bool:
+    """Whether this is a member's turn nobody checked (:class:`_Checked`): one with a sender who is no operator."""
+    return bool(turn.actor_id) and not _is_operator(instance.root, turn.actor_id) \
+        and not _CHECKED.passed(turn_id, _message_key(turn.message_id, turn.chat_id, turn.actor_id))
 
 
 _REPLIES: set = set()
@@ -475,11 +455,13 @@ def _is_operator(root: Any, user_id: Any) -> bool:
 
 # ── hooks ────────────────────────────────────────────────────────────────────────────────────────────
 
-def dispatch_decision(instance: Instance, event: Any, source: Any) -> tuple[Optional[dict], bool]:
+def dispatch_decision(instance: Instance, event: Any, source: Any, since: Optional[float] = None,
+                      landed: Optional[checker.Flight] = None) -> Any:
     """What ``pre_gateway_dispatch`` answers for a Discord message of ``source``, and whether the sender gets the
-    short reply: everything that reads files (the policy store, the ledger, the configuration, the member-profile
-    check, Hermes' parser and skill lists), so it runs off the gateway's loop. Raises on a failure (the caller drops
-    the message)."""
+    short reply: everything that reads files (the policy store, the ledger, the configuration, the signatures of what the
+    member-profile check looked at, Hermes' parser), so it runs off the gateway's loop. Where the check has to
+    run first, the flight to wait for instead: the caller waits on the loop, not in one of its threads, and asks again.
+    Raises on a failure (the caller drops the message)."""
     if not managing(instance.root):
         return None, False
     if _is_operator(instance.root, getattr(source, "user_id", None)):
@@ -493,11 +475,15 @@ def dispatch_decision(instance: Instance, event: Any, source: Any) -> tuple[Opti
                 "reason": f"ctx_discord_policy: a non-operator's Discord message in a server that is {state} "
                           "in the policy"}, False
     profile = str(getattr(source, "profile", None) or "default")
-    if profile != "default" and member_profile_ok(profile, instance.root):
-        from .. import hermes_api
-
-        why = host_content(event, hermes_api.profile_home(profile, instance.root))
+    found = profile != "default" and member_profile(profile, instance.root, checker.now() if since is None else since,
+                                                    landed)
+    if isinstance(found, checker.Flight):
+        return found
+    if found and found.check.ok:
+        why = host_content(event, found.commands)
         if why is None:
+            _CHECKED.note("message", _message_key(getattr(event, "message_id", None), getattr(source, "chat_id", None),
+                                                  getattr(source, "user_id", None)), True)
             return None, False
         logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
         return {"action": "skip", "reason": f"ctx_discord_policy: a non-operator's Discord message with {why}"}, True
@@ -508,8 +494,9 @@ def dispatch_decision(instance: Instance, event: Any, source: Any) -> tuple[Opti
 
 def make_pre_gateway_dispatch(instance: Instance):
     """An ``async def`` callback: Hermes awaits it on the gateway's loop (``ainvoke_hook``) without a time limit,
-    and its decision (:func:`dispatch_decision`, which reads files and runs the member-profile check) runs in a
-    worker thread, so the loop and every other platform of the gateway go on meanwhile; the short reply is scheduled
+    and its decision (:func:`dispatch_decision`, which reads files) runs in a worker thread. The member-profile check runs
+    in its own process and is waited for on the loop, not in a thread: however many messages wait for a slow one, the loop,
+    its threads and every other platform of the gateway go on meanwhile. The short reply is scheduled
     on the loop. Any failure drops the message."""
     async def on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_: Any) -> Optional[dict]:
         try:
@@ -519,7 +506,14 @@ def make_pre_gateway_dispatch(instance: Instance):
             platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
             if str(platform or "").strip().lower() != "discord":
                 return None
-            result, reply = await asyncio.to_thread(dispatch_decision, instance, event, source)
+            since, landed = checker.now(), None
+            while True:
+                decided = await asyncio.to_thread(dispatch_decision, instance, event, source, since, landed)
+                if not isinstance(decided, checker.Flight):
+                    break
+                await asyncio.shield(asyncio.wrap_future(decided.future))
+                landed = decided
+            result, reply = decided
             if reply:
                 _decline(gateway, event, source)
             return result
@@ -544,13 +538,16 @@ def _as_a_members(instance: Instance, turn: Any, member: Optional[bool]) -> bool
 
 
 def make_pre_llm_call(instance: Instance):
-    def on_pre_llm_call(*, platform: str = "", user_message: Any = None, **_: Any) -> Optional[dict]:
+    def on_pre_llm_call(*, platform: str = "", user_message: Any = None, turn_id: str = "", **_: Any) -> Optional[dict]:
         turn = identity.current(platform)
         if not turn.is_discord:
             return None
         member = runs_as_member(instance, turn)
         if member and turn.actor_id and not _is_operator(instance.root, turn.actor_id):
+            _CHECKED.note("turn", turn_id, False)
             refused = member_turn_refusal(instance, user_message, guild_id=turn.guild_id or None)
+            if refused is None:
+                _CHECKED.note("turn", turn_id, True)
             if refused is not None:
                 logger.info("ctx_discord_policy: a non-operator's turn in member profile %r was ended",
                             instance.profile)
@@ -592,7 +589,7 @@ def make_pre_llm_call(instance: Instance):
 
 
 def make_pre_tool_call(instance: Instance):
-    def on_pre_tool_call(*, tool_name: str = "", args: Any = None, **_: Any) -> Optional[dict]:
+    def on_pre_tool_call(*, tool_name: str = "", args: Any = None, turn_id: str = "", **_: Any) -> Optional[dict]:
         try:
             turn = identity.current()
             if not turn.is_discord:
@@ -603,6 +600,8 @@ def make_pre_tool_call(instance: Instance):
             if member:
                 from .. import tools
 
+                if unchecked(instance, turn, turn_id):
+                    return {"action": "block", "message": BLOCK_UNCHECKED}
                 return None if tools.allowed(str(tool_name or ""), args) else {"action": "block",
                                                                               "message": BLOCK_MEMBER_TOOL}
             if turn.actor_id and not _is_operator(instance.root, turn.actor_id) and managing(instance.root):
@@ -616,11 +615,18 @@ def make_pre_tool_call(instance: Instance):
 
 
 def make_transform_llm_output(instance: Instance):
-    def on_transform_llm_output(*, response_text: str = "", platform: str = "", **_: Any) -> Optional[str]:
+    def on_transform_llm_output(*, response_text: str = "", platform: str = "", turn_id: str = "",
+                                **_: Any) -> Optional[str]:
         try:
             turn = identity.current(platform)
             if not turn.is_discord or not runs_as_member(instance, turn):
                 return None
+            if response_text in (TURN_REFUSED, HOST_CONTENT_REFUSED):
+                return None                          # the end of a turn pre_llm_call blocked
+            if unchecked(instance, turn, turn_id):
+                logger.warning("ctx_discord_policy: the answer of a turn in member profile %r that was not checked is "
+                               "withheld", instance.profile)
+                return TURN_REFUSED
             clean = answer.member_answer(str(response_text or ""), turn.actor_id)
             return clean if clean and clean != response_text else None
         except Exception:

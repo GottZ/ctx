@@ -803,6 +803,26 @@ def test_every_route_the_plugin_uses_carries_the_echo(world, host):
     assert status == 200 and head.get(nar.HEADER_NARROWED) == f"{scopes['kA']};", (status, body)
 
 
+def test_a_search_by_exact_title_is_answered_with_its_echo(world):
+    """GottZ/ctx#343: the head of a chain is searched by ``title``; the client takes only an answer that echoes it."""
+    scopes = world["scopes"]
+    client = CtxClient(
+        URL,
+        world["keys"]["members"],
+        timeout=30,
+        narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"]),
+    )
+    title = "Compaction checkpoint head s3-exact-title"
+    stored = client.store(category="learnings", title=title, content=f"a head {PROBE}", tags=["checkpoint-head"])
+    client.store(category="learnings", title=f"{title}-2", content=f"another head {PROBE}", tags=["checkpoint-head"])
+    asked = {"category": "learnings", "tags": ["checkpoint-head"], "limit": 10, "exact_title": True}
+    found = client.search(title, **asked)
+    assert [row["id"] for row in found["results"]] == [stored["block"]["id"]] and found["filters"]["title"] == title
+    none = client.search(f"{title}-none", **asked)
+    assert not none["results"] and none["filters"]["title"] == f"{title}-none"
+    assert not client._no_title_field
+
+
 def test_routes_and_actions_outside_the_list_are_refused_narrowed(world, host):
     scopes, key = world["scopes"], world["keys"]["members"]
     seen = {}

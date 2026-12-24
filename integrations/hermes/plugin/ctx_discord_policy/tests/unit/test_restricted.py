@@ -15,7 +15,7 @@ import pytest
 from fakes.hermes_homes import install_plugin
 from fakes.managed_world import World, member_profile_config
 
-from dsp import hermes_api
+from dsp import hermes_api, manage
 from dsp.managed import ledger as ledger_mod
 from dsp.managed import restricted, workspace
 from dsp.managed.apply import Refused, apply, release_profiles
@@ -37,7 +37,10 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def check(world, name="members", **kw):
+def check(world, name="members", *, prepared=False, **kw):
+    """The rules for the profile as it is, or as the plugin would prepare it (the door every chooser asks)."""
+    if prepared:
+        return manage.check_member_profile(name, world.root, prepared=True, unlocked=tuple(kw.get("unlocked") or ()))
     return restricted.check(name, world.root, **kw)
 
 
@@ -2165,7 +2168,7 @@ def test_the_choice_and_the_dry_run_judge_the_discord_row_as_the_apply_will(worl
         config = world.read("members")
         config["platform_toolsets"] = {"discord": ["spotify"]}
         world.write("members", config)
-        found = [restricted.check("members", world.root, prepared=True).problems]
+        found = [manage.check_member_profile("members", world.root, prepared=True).problems]
         for dry_run in (True, False):
             try:
                 found.append(apply(desired(), root=world.root, now=world.now, dry_run=dry_run).checks["members"].problems)

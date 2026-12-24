@@ -999,6 +999,7 @@ def test_red_the_choice_of_a_member_profile_judges_the_discord_row_as_the_apply_
     replaces, and for a login in its ``auth.json``, which stays. The choice of the profile asks Hermes about the home as
     the apply will write it, so it passes with the row alone and fails with the login, as the apply does. Red on 4.2.8:
     the profile with the login passed, and the apply kept its server out."""
+    from dsp import manage
     from contract.test_member_profile import _provision, _root
     from hermes_cli.config import atomic_config_replace, read_user_config_raw
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -1024,7 +1025,7 @@ def test_red_the_choice_of_a_member_profile_judges_the_discord_row_as_the_apply_
     before = (home / "config.yaml").read_bytes()
     copies = home / "backups" / "config"
     had = {path.name for path in copies.iterdir()} if copies.is_dir() else set()
-    chosen = restricted.check("fresh", root, prepared=True)
+    chosen = manage.check_member_profile("fresh", root, prepared=True)
     assert (home / "config.yaml").read_bytes() == before
     # Hermes 0.23.2 keeps a copy of each file it parses: of the profile's own only, never of the one it was asked about
     assert [path.name for path in (copies.iterdir() if copies.is_dir() else ()) if path.name not in had
@@ -1105,6 +1106,7 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
     the file (``config_backups.backup_config``). A file a later Hermes opens in addition fails this. Red on 4.2.8:
     ``.managed``."""
     import sys
+    from dsp import manage
     from contextlib import suppress
     from pathlib import PurePosixPath
 
@@ -1161,7 +1163,7 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
                       for nth in (1, 2, 3)]
             recording[0] = True
             restricted.check("members", w.root)
-            restricted.check("members", w.root, prepared=True)
+            manage.check_member_profile("members", w.root, prepared=True)
             withdraw.lost_second_line("members", w.root)
             with suppress(Refused):          # this home fails its check; the member profile is written before that
                 apply(wanted, root=w.root, start=starts[0])
@@ -1187,7 +1189,7 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
         read.clear()
         recording[0] = True
         restricted.check("members", w.root)
-        restricted.check("members", w.root, prepared=True)
+        manage.check_member_profile("members", w.root, prepared=True)
         withdraw.lost_second_line("members", w.root)
         with suppress(Refused):
             apply(wanted, root=w.root, start=GatewayStart(9, time.time() + 9 * 3600, ("default", "members")))

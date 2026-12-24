@@ -258,6 +258,7 @@ Lightweight search without an LLM call. Read-only.
 | `category` | string | | filter by category |
 | `tags` | string[] | | blocks that carry at least one of these tags |
 | `title` | string | | only the blocks with exactly this title, whatever their type; use it without `query` to look a block up |
+| `root_session` | string | | only the checkpoint blocks of one saved conversation, by its root session id; needs `types: ["checkpoint"]` |
 | `tags_all` | string[] | | blocks that carry all of these tags; with `tags` both apply (all of these, and at least one of those) |
 | `limit` | integer | | maximum results (default 10, max 50) |
 | `after` | object | | page a listing with an empty `query`: `{}` for the first page, then the `next_after` of the previous answer |
@@ -309,6 +310,14 @@ categories or scopes can hold one title; then all of those blocks come back, new
 first. The rules are those of `POST /api/search`, see **Exact title on `/api/search`** in
 [api](api.md). A server from before the field answers a call with `title` with a schema
 error that names it as an unexpected additional property.
+
+**One conversation.** `root_session` with `types: ["checkpoint"]` searches the saved
+blocks of one conversation: with a `query` the passages that match, without one all
+blocks, newest first. Its value is `root_session_id` in the metadata of the checkpoint
+head. Without `types: ["checkpoint"]` the call is an error that says so. The rules are
+those of `POST /api/search`, see **One conversation on `/api/search`** in
+[api](api.md). A server from before the field answers with the same kind of schema
+error as for `title`.
 
 **Limit.** One call answers at most 50 rows, as on `POST /api/search`. A `limit` above
 that is lowered to 50, and the answer says so (below).

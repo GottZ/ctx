@@ -191,20 +191,24 @@ that `export --keep` leaves active gets no record on this side. Before your cons
 finished side waits in the plugin's ledger and goes out once you consent; with `ctx_persist: off` none is made. A long
 session id, or one with other characters (such as Hermes' 70-character `local-<sha256>` ids), is shortened for that search the way
 ctx_checkpoint shortens it in its titles (cut, with a hash of the full id), so the record finds the head for every
-id. The search names the type `checkpoint` and the head tag `checkpoint-head` (0.1.2, GottZ/ctx#342), because ctx
-may leave that type out of a search that names none. A ctx server that refuses the type there (before #342) is
-searched without it; the refusal is remembered per MCP server name in the process, not across servers. A later search
-without the type that finds no head drops the memory, so the next record's search asks with the type again: on such a
-server one more refused call after a record without a head, after every second one when such records follow each other
-(a lookup keeps a memory it has just set). After the server is updated, each record whose search still ran without the
-type is stored without the link: usually the first one, more when flushes overlap (the janitor's and the background
-flush each run such a search) or when the update falls between a record's refused search and its search without the
-type. ctx is never needed for a handover, a ctx failure never stops one, and a job start waits at most 2 seconds for ctx (the records
+id. The search goes by that exact title (ctx's field `title`, 0.1.7, GottZ/ctx#343) and names the category
+ctx_checkpoint files its heads in (its setting `category`, by default `compaction-checkpoints`), the type
+`checkpoint` and the head tag `checkpoint-head` (0.1.2, GottZ/ctx#342). A ctx server without that field (before
+5.103.85) is searched by the title as text, and one that refuses the type there (before #342) without the type. Whether
+it has the field is read from the arguments Hermes registered its `search` tool with, and where that does not tell,
+from its refusal, as for the type; a refusal is remembered per MCP server name in the process, not across servers. A
+later search as text that finds no head drops the memory, so the next record's search asks in full again: on such a
+server one refused call (two where the arguments cannot be read) after a record without a head, after every second one
+when such records follow each other (a lookup keeps a memory it has just set). After an update from a server that refuses the type to one that leaves
+never-ranked types out of a search that names none, each record whose search still ran without the type is stored
+without the link: usually the first one, more when flushes overlap (the janitor's and the background flush each run
+such a search) or when the update falls between a record's refused search and its search without the type. ctx is
+never needed for a handover, a ctx failure never stops one, and a job start waits at most 2 seconds for ctx (the records
 go out on a thread of their own).
 
 **Core modules used:** `hermes_state`, `hermes_constants`, `hermes_cli.config`, `agent.secret_scope`,
 `agent.plugin_llm`, `agent.redact`, `plugins.plugin_storage`, `gateway.platforms.base`, `gateway.status`,
-`providers`; on Hermes v0.23.3 and later also `persistence_assembly`, `persistence`,
+`providers`, `tools.registry`; on Hermes v0.23.3 and later also `persistence_assembly`, `persistence`,
 `persistence.conversation.messages`, `persistence.conversation.sessions` and `storage_limits` (the storage
 interface), all of them only in `engine/hostcompat.py` and imported when used; `fastapi` and `starlette` as Hermes
 ships them, in the dashboard routes; and the `PluginContext` Hermes hands to `register()`. No runtime overrides, no

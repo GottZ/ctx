@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import text_cost
+from fakes import checker_here
 from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
 
 from contract.test_without_plugin import GUILD, MEMBER, OP, _enable, build_world, event_for, message
@@ -33,6 +34,8 @@ def loaded_world(hermes, tmp_path, monkeypatch):
     _enable(member_home)
     w.root_manager = load_in(w.root)
     w.member_manager = load_in(member_home)
+    for manager in (w.root_manager, w.member_manager):
+        checker_here.install_in(manager, monkeypatch)
     w.member_home = member_home
     w.src_skills = hermes.src / "skills"
     return w
@@ -379,7 +382,14 @@ def test_a_member_profile_without_config_is_closed_by_the_gateway(loaded, monkey
     assert loaded.ingress.calls == [("members", "members")] * 2
 
 
-def _tool_decision(home, tool, actor):
+def _checked(loaded, *turns) -> None:
+    """The turns passed the hook that comes before the model runs, in the member profile's copy of the plugin."""
+    hook = next(cb for cb in loaded.member_manager._hooks["pre_llm_call"] if "_CHECKED" in getattr(cb, "__globals__", {}))
+    for turn in turns:
+        hook.__globals__["_CHECKED"].note("turn", turn, True)
+
+
+def _tool_decision(home, tool, actor, before=False):
     from gateway.session_context import clear_session_vars, set_session_vars
     from hermes_cli import plugins
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -388,7 +398,12 @@ def _tool_decision(home, tool, actor):
     tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=actor,
                               scope_id=GUILD, message_id="1")
     try:
-        return plugins._dispatch_pre_tool_call_hooks(tool, {}, task_id="t", session_id="s")[0]
+        if before:
+            blocked = [r for r in plugins.invoke_hook("pre_llm_call", session_id="s", task_id="t", turn_id="turn-1",
+                                                      user_message="hello", platform="discord", sender_id=actor)
+                       if isinstance(r, dict) and r.get("action") == "block"]
+            assert not blocked, blocked
+        return plugins._dispatch_pre_tool_call_hooks(tool, {}, task_id="t", session_id="s", turn_id="turn-1")[0]
     finally:
         clear_session_vars(tokens)
         reset_hermes_home_override(token)
@@ -398,7 +413,10 @@ def test_hermes_blocks_tools_in_a_members_turn_through_the_plugins_hook(loaded):
     _store_activate(loaded)
     blocked = _tool_decision(loaded.member_home, "terminal", MEMBER)
     assert blocked and "BLOCKED by ctx_discord_policy" in str(blocked)
-    assert _tool_decision(loaded.member_home, "policy_channel_history", MEMBER) is None
+    # a turn Hermes ran without asking pre_llm_call (its limit for a hook, and the minute after) gets no tool at all
+    assert "was not checked before the turn" in str(_tool_decision(loaded.member_home, "policy_channel_history", MEMBER))
+    assert _tool_decision(loaded.member_home, "policy_channel_history", MEMBER, before=True) is None
+    assert "only the member tools" in str(_tool_decision(loaded.member_home, "terminal", MEMBER, before=True))
     assert "BLOCKED" in str(_tool_decision(loaded.root, "terminal", MEMBER))
     assert _tool_decision(loaded.root, "terminal", OP) is None
 
@@ -411,14 +429,17 @@ def test_hermes_filters_a_members_answer_through_the_plugins_hook(loaded):
     _store_activate(loaded)
     token = set_hermes_home_override(str(loaded.member_home))
     tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=MEMBER, scope_id=GUILD)
+    _checked(loaded, "turn-1")
     try:
-        results = plugins.invoke_hook("transform_llm_output", response_text="MEDIA:/etc/hostname @everyone",
-                                      session_id="s", model="m", platform="discord")
+        results, unchecked = (plugins.invoke_hook("transform_llm_output", response_text="See MEDIA:/etc/hostname @everyone",
+                                                  session_id="s", model="m", platform="discord", turn_id=turn)
+                              for turn in ("turn-1", "turn-2"))
     finally:
         clear_session_vars(tokens)
         reset_hermes_home_override(token)
     text = next(r for r in results if isinstance(r, str))
-    assert "MEDIA:" not in text and "/etc" not in text and "@everyone" not in text
+    assert "See" in text and "MEDIA:" not in text and "/etc" not in text and "@everyone" not in text
+    assert any("answered in their own profile" in str(r) for r in unchecked), unchecked       # withheld: nobody checked it
 
 
 def test_a_members_answer_reaches_hermes_media_extraction_without_a_file_and_is_held_until_filtered(loaded):
@@ -446,6 +467,7 @@ def test_a_members_answer_reaches_hermes_media_extraction_without_a_file_and_is_
     answer = f"Here it is:\nMEDIA:{document}\nIt is also at {document}"
     token = set_hermes_home_override(str(loaded.member_home))
     tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=MEMBER, scope_id=GUILD)
+    _checked(loaded, "t1")
     try:
         held = held_stream_transforms()
         agent = SimpleNamespace(session_id="s", model="m", platform="discord", _held_transforms=held,
@@ -456,7 +478,7 @@ def test_a_members_answer_reaches_hermes_media_extraction_without_a_file_and_is_
         clear_session_vars(tokens)
         reset_hermes_home_override(token)
     assert holds is True and agent._hold_stream is True
-    assert transformed is True
+    assert transformed is True and "Here it is" in final
     assert BasePlatformAdapter.extract_media(final)[0] == []
     assert BasePlatformAdapter.extract_local_files(final)[0] == []
     assert [path for path, _voice in BasePlatformAdapter.extract_media(answer)[0]] == [str(document)]
@@ -503,6 +525,7 @@ def test_an_answer_whose_filter_takes_longer_than_hermes_waits_for_a_hook_is_wit
         agent = SimpleNamespace(session_id="s", model="m", platform="discord", _held_transforms=held,
                                 _hold_stream=bool(held), _llm_output_transform=None)
         return apply_llm_output_transform(agent, "It is in /srv/x.txt", turn_id=turn_id, platform="discord")[0]
+    _checked(loaded, "t1", "t2", "t3")
     try:
         in_time = answer("t1")
         slow[0] = 2.0

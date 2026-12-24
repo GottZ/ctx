@@ -114,6 +114,28 @@ func TestContractCLI_RollbackAnchorAfterTheDrifts(t *testing.T) {
 	}
 }
 
+// TestContractCLI_Notes: a finding that is no drift is printed with its object
+// and detail, and the exit code stays 0.
+func TestContractCLI_Notes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"status":"ok","mode":"warn","mode_source":"default","drifts":null,` +
+			`"notes":[{"class":"undeclared_extension","object":"extension:pageinspect","detail":"version 1.13 installed, not declared by ctx"}]}`))
+	}))
+	defer srv.Close()
+
+	root := newContractRoot(srv)
+	var out strings.Builder
+	root.SetOut(&out)
+	if code := contractExitCode(t, root, "contract"); code != 0 {
+		t.Errorf("exit code = %d, want 0: a note is no drift", code)
+	}
+	for _, want := range []string{"no drift findings", "undeclared_extension", "extension:pageinspect", "version 1.13 installed"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
 func TestContractCLI_Drift_Exit1(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

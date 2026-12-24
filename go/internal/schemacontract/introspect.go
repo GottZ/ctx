@@ -446,10 +446,13 @@ func parseRelOptions(index string, opts []string) map[string]string {
 
 // introspectFunctions excludes extension-member functions (pg_depend
 // deptype='e') so pgcrypto/vector/pg_trgm helper functions never masquerade
-// as ctx-owned contract functions (design/03 §4.3).
+// as ctx-owned contract functions (design/03 §4.3). pg_get_functiondef refuses
+// an aggregate and takes every other kind of routine (function, procedure,
+// window function), so aggregates are read by name alone, as policies are.
 func introspectFunctions(ctx context.Context, q Querier, live *LiveSnapshot) error {
 	const sqlFn = `
-SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, pg_get_functiondef(p.oid) AS def
+SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prokind = 'a' AS aggregate,
+       CASE WHEN p.prokind = 'a' THEN '' ELSE pg_get_functiondef(p.oid) END AS def
   FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'public'
@@ -465,10 +468,15 @@ SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, pg_get_func
 	defer rows.Close()
 	for rows.Next() {
 		var name, args, def string
-		if err := rows.Scan(&name, &args, &def); err != nil {
+		var aggregate bool
+		if err := rows.Scan(&name, &args, &aggregate, &def); err != nil {
 			return err
 		}
 		key := fmt.Sprintf("%s(%s)", name, args)
+		if aggregate {
+			live.Aggregates = append(live.Aggregates, key)
+			continue
+		}
 		live.Functions[key] = FuncSpec{SrcHash: sha256Hex(normalizeDef(def))}
 	}
 	return rows.Err()

@@ -1,6 +1,7 @@
 # ctx_discord_policy (hermes-agent plugin) — daily compatibility run against Hermes upstream main and the
-# last three published releases: the whole contract suite per ref (JUnit results and the end-to-end status
-# matrices as artifacts), one summary, and an issue per finding category (security, comfort, infrastructure)
+# last three published releases: the whole contract suite per ref, a job for each part of it
+# (tests/contract/parts.json; JUnit results and the end-to-end status matrices as artifacts), one summary, and an
+# issue per finding category (security, comfort, infrastructure)
 # that is only updated when its findings change. The issues carry the label ctx_discord_policy and a title
 # prefix, so they stand apart from the rest of the ctx repository; the label has to exist (gh refuses to
 # create an issue with an unknown label, and the run then turns red at the issues step). Security or
@@ -54,7 +55,7 @@ jobs:
           python3 ci/compat_report.py refs "$RUNNER_TEMP/releases.jsonl" --count 3 --github-output "$GITHUB_OUTPUT"
 
   contract:
-    name: ctx_discord_policy · contract hermes@${{ matrix.ref }}
+    name: ctx_discord_policy · contract hermes@${{ matrix.ref }} · ${{ matrix.part }}
     needs: refs
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -64,6 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: ${{ fromJSON(needs.refs.outputs.matrix) }}
+        part: [profile, check, plugin]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -88,13 +90,14 @@ jobs:
           uv pip install --python .venv/bin/python pytest==9.1.1 pytest-asyncio==1.4.0
           echo "HERMES_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      # Results land in out/compat-<ref>/ of the workspace, so every artifact carries its own directory (see
+      # Results land in out/compat-<ref>/<part>/ of the workspace, so every artifact carries its own directory (see
       # the report job).
       - name: Contract tests
         env:
           HERMES_SRC: ${{ github.workspace }}/hermes-agent
           HERMES_REF: ${{ matrix.ref }}
-          CONTRACT_OUT: ${{ github.workspace }}/out/compat-${{ matrix.ref }}
+          CONTRACT_PART: ${{ matrix.part }}
+          CONTRACT_OUT: ${{ github.workspace }}/out/compat-${{ matrix.ref }}/${{ matrix.part }}
           DSP_CONTRACT_REQUIRED: "1"
         run: |
           mkdir -p "$CONTRACT_OUT"
@@ -105,7 +108,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: compat-${{ matrix.ref }}
+          name: compat-${{ matrix.ref }}-${{ matrix.part }}
           path: out/
           retention-days: 30
           if-no-files-found: warn
@@ -124,7 +127,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # merge-multiple: artifacts/compat-<ref>/ for any number of artifacts (a single one would else be
+      # merge-multiple: artifacts/compat-<ref>/<part>/ for any number of artifacts (a single one would else be
       # unpacked flat into artifacts/ and every ref would read as untested).
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
@@ -137,7 +140,8 @@ jobs:
           REFS_RESULT: ${{ needs.refs.result }}
         run: |
           python3 ci/compat_report.py summarize "$GITHUB_WORKSPACE/artifacts" --expect "$EXPECT" \
-            --refs-result "$REFS_RESULT" --out "$RUNNER_TEMP/report.json" --summary "$RUNNER_TEMP/summary.md"
+            --refs-result "$REFS_RESULT" --out "$RUNNER_TEMP/report.json" --summary "$RUNNER_TEMP/summary.md" \
+            --parts tests/contract/parts.json
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Issues (opened, updated on change, closed when resolved)
