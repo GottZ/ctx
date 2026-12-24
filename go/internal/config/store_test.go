@@ -523,3 +523,57 @@ func TestStricterWriteLimit(t *testing.T) {
 		t.Error("WithWriteLimit changed the generation it copied")
 	}
 }
+
+// TestStoreBuildOutlivesTheCallerThatStartedIt: the caller that started a
+// tenant's build ends while a second one waits for it. The second gets the
+// tenant's generation, not the base, and it is cached: the caller that left
+// took neither the build nor its slot with it. A build whose callers have all
+// left ends, and leaves no slot.
+func TestStoreBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
+	base, tcfg := generation(t, "base"), generation(t, "tenant")
+	s := NewStore(base)
+	var builds atomic.Int32
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	s.overlay = func(ctx context.Context, _ *Config, _ string) (*Config, error) {
+		builds.Add(1)
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return tcfg, nil
+		}
+	}
+	first, leave := context.WithCancel(context.Background())
+	left, joined := make(chan *Config, 1), make(chan *Config, 1)
+	go func() { left <- s.SnapshotForTenant(first, "acme") }()
+	<-started
+	go func() { joined <- s.SnapshotForTenant(context.Background(), "acme") }()
+	time.Sleep(50 * time.Millisecond) // let it join; one that comes later finds the build as well
+	leave()
+	if got := <-left; got != base {
+		t.Errorf("the caller that ended got %s, want the base", brandOf(got)[0])
+	}
+	close(release)
+	if got := <-joined; got != tcfg {
+		t.Errorf("the caller that waited got %s, want the tenant's generation", brandOf(got)[0])
+	}
+	if got := s.SnapshotForTenant(context.Background(), "acme"); got != tcfg || builds.Load() != 1 {
+		t.Errorf("the next read got %s after %d builds, want the tenant's generation from the one build", brandOf(got)[0], builds.Load())
+	}
+
+	release = make(chan struct{})
+	alone, leaveAlone := context.WithCancel(context.Background())
+	go func() { left <- s.SnapshotForTenant(alone, "solo") }()
+	<-started
+	leaveAlone()
+	<-left
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, kept := s.tenants.Load().Load("solo"); !kept {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a build nobody waits for still runs after 5 s")
+		}
+	}
+}

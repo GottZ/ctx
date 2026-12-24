@@ -227,12 +227,16 @@ type responseWriter struct {
 	// it fails. nil for a writer built outside Logger.
 	reqCtx context.Context
 	// serverDeadline: a write, a flush or a read of the request body failed
-	// on a deadline of the connection while reqCtx was still alive. net/http
+	// on a deadline of the connection while reqCtx was still alive, or the
+	// answer's write deadline ended the request's reads (answer_deadline.go). net/http
 	// then cancels reqCtx exactly as for a client that left, but it was the
 	// server's own deadline (http.Server.WriteTimeout or ReadTimeout, a
 	// stream's SetWriteDeadline window) that ended the request. Atomic: a
 	// stream's heartbeat writes from a goroutine of its own.
 	serverDeadline atomic.Bool
+	// deadline follows the connection's write deadline for the reads that end
+	// with their answer (answer_deadline.go).
+	deadline answerDeadline
 	// verdict is clientGone's answer, fixed by Logger when the handler
 	// returned (issue #453): net/http then cancels reqCtx with the same plain
 	// cancellation a client that leaves causes (server.go: w.cancelCtx after
@@ -445,6 +449,7 @@ func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK, reqCtx: r.Context(), start: start}
+		rw.deadline.at = serverWriteDeadline(r, start)
 		inner := r.WithContext(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw))
 		if r.Body != nil && r.Body != http.NoBody {
 			inner.Body = &requestBody{ReadCloser: r.Body, rw: rw}

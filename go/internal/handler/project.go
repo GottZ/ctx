@@ -91,8 +91,8 @@ var identityPrefixes = []string{"github:", "git-root:", "manual:"}
 func MountProject(r chi.Router, h *ProjectHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireMember)
-		r.Get("/api/project", h.HandleList)
-		r.Get("/api/project/{id}", h.HandleGet)
+		r.With(EndsWithAnswer).Get("/api/project", h.HandleList)
+		r.With(EndsWithAnswer).Get("/api/project/{id}", h.HandleGet)
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdminOrTenantAdmin)

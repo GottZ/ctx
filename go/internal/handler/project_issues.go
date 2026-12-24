@@ -73,10 +73,10 @@ func MountProjectIssues(r chi.Router, h *ProjectIssuesHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireMember)
 		// Reads (W6): member scope-read.
-		r.Get("/api/project/{id}/issues", h.HandleList)
-		r.Get("/api/project/{id}/issues/{block_id}", h.HandleDetail)
-		r.Get("/api/project/{id}/issues/{block_id}/comments", h.HandleComments)
-		r.Get("/api/project/{id}/board", h.HandleBoard)
+		r.With(EndsWithAnswer).Get("/api/project/{id}/issues", h.HandleList)
+		r.With(EndsWithAnswer).Get("/api/project/{id}/issues/{block_id}", h.HandleDetail)
+		r.With(EndsWithAnswer).Get("/api/project/{id}/issues/{block_id}/comments", h.HandleComments)
+		r.With(EndsWithAnswer).Get("/api/project/{id}/board", h.HandleBoard)
 		// Writes (W7): per-project write-scope gate inside each handler.
 		r.Post("/api/project/{id}/issues", h.HandleCreate)
 		r.Patch("/api/project/{id}/issues/{block_id}", h.HandlePatch)
