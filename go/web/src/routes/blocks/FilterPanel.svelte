@@ -49,7 +49,12 @@
 
   // A named type keeps its row when the registry does not list it (a link from
   // elsewhere, a failed registry read) — or it could not be taken off again.
-  const typeOptions = $derived([...new Set([...types, ...filters.types])].sort())
+  // The row stays after that too, or the keyboard focus would go with it.
+  const named = new Set<string>()
+  const typeOptions = $derived.by(() => {
+    for (const t of filters.types) named.add(t)
+    return [...new Set([...types, ...named])].sort()
+  })
 
   function toggleType(type: string): void {
     const has = filters.types.includes(type)
@@ -74,6 +79,10 @@
       {#each categories as c (c.category)}
         <option value={c.category}>{c.category} ({c.count})</option>
       {/each}
+      {#if filters.category !== '' && !categories.some((c) => c.category === filters.category)}
+        <!-- From the URL, while the list loads or without a block of it. -->
+        <option value={filters.category}>{filters.category}</option>
+      {/if}
     </select>
   </fieldset>
 
@@ -92,7 +101,7 @@
 
   {#if typeOptions.length > 0}
     <!-- Nothing checked = no type named: the server's default, which can leave
-         types out of a text search. "all" names every one. -->
+         types out of a text search. "all" names every one listed. -->
     <MultiSelect
       label="types"
       none="default"

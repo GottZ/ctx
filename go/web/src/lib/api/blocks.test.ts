@@ -57,6 +57,13 @@ describe('searchBlocks', () => {
     })
   })
 
+  it('hands the signal to fetch, so an aborted search ends on the server too', async () => {
+    const mock = stubFetch(jsonResponse(200, { success: true, count: 0, results: [] }))
+    const { signal } = new AbortController()
+    await searchBlocks({ query: 'x' }, signal)
+    expect((mock.mock.calls[0]?.[1] as RequestInit).signal).toBe(signal)
+  })
+
   it('clamps limit to the server MAX of 50', async () => {
     const mock = stubFetch(jsonResponse(200, { success: true, count: 0, results: [] }))
     await searchBlocks({ query: 'x', limit: 999 })

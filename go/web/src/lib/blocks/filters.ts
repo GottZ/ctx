@@ -17,8 +17,10 @@
 // NOT "every type": it leaves the choice to the server, and a text search then
 // leaves the never-ranked types out when search.leave_out_never_ranked is on.
 //
-// The state travels in the URL (?q=&category=&tag=&type=&scope=), as on
-// /issues: a filtered list survives a reload and can be linked to.
+// What the server filters by travels in the URL (?q=&category=&tag=&type=), as
+// on /issues: a filtered list survives a reload and can be linked to. The scope
+// chip stays out: it narrows the loaded rows only, so a link with it would show
+// nothing once newer blocks of other scopes fill the first page.
 
 import type { SearchRequest } from '../api/blocks'
 import type { SearchResult } from '../graph/api'
@@ -50,8 +52,8 @@ export function hasServerFacet(f: BlockFilters): boolean {
 }
 
 /**
- * The same search over every type: the registry's names plus the ones the last
- * answer left out (the registry list may have failed to load).
+ * The same search over every type of the caller's registry: its names plus the
+ * ones the last answer left out (the registry list may have failed to load).
  */
 export function includeTypes(f: BlockFilters, known: string[], leftOut: string[]): BlockFilters {
   return { ...f, types: [...new Set([...known, ...leftOut])].sort() }
@@ -63,7 +65,7 @@ function listParam(sp: URLSearchParams, key: string): string[] {
   return [...new Set(values.map((v) => v.trim()).filter((v) => v !== ''))]
 }
 
-/** The filter state of a `location.search` string. Never throws. */
+/** The filter state of a `location.search` string, without scope. Never throws. */
 export function parseBlockFilters(search: string): BlockFilters {
   const sp = new URLSearchParams(search)
   const one = (key: string): string => sp.get(key)?.trim() ?? ''
@@ -72,7 +74,7 @@ export function parseBlockFilters(search: string): BlockFilters {
     category: one('category'),
     tags: listParam(sp, 'tag'),
     types: listParam(sp, 'type'),
-    scope: one('scope'),
+    scope: '',
   }
 }
 
@@ -83,7 +85,6 @@ export function blockFiltersToQuery(f: BlockFilters): string {
   if (f.category !== '') sp.set('category', f.category)
   for (const t of f.tags) sp.append('tag', t)
   for (const t of f.types) sp.append('type', t)
-  if (f.scope !== '') sp.set('scope', f.scope)
   const s = sp.toString()
   return s === '' ? '' : `?${s}`
 }

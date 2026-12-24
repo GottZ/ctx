@@ -118,7 +118,7 @@ describe('URL state', () => {
     category: 'compaction-checkpoints',
     tags: ['a b', 'c'],
     types: ['checkpoint', 'system-meta'],
-    scope: 'globex:home',
+    scope: '',
   }
 
   it('the empty state has no query string', () => {
@@ -131,7 +131,7 @@ describe('URL state', () => {
   })
 
   it('round-trips each facet alone (a dropped param cannot hide behind the others)', () => {
-    for (const key of Object.keys(FULL) as (keyof BlockFilters)[]) {
+    for (const key of ['query', 'category', 'tags', 'types'] as const) {
       const f: BlockFilters = { ...defaultFilters(), [key]: FULL[key] }
       expect(blockFiltersToQuery(f), key).not.toBe('')
       expect(parseBlockFilters(blockFiltersToQuery(f)), key).toEqual(f)
@@ -139,9 +139,16 @@ describe('URL state', () => {
   })
 
   it('writes one stable form: fixed key order, one key per tag and type', () => {
-    expect(blockFiltersToQuery({ ...FULL, query: 'q', tags: ['x', 'y'], category: 'c', scope: 's' })).toBe(
-      '?q=q&category=c&tag=x&tag=y&type=checkpoint&type=system-meta&scope=s',
+    expect(blockFiltersToQuery({ ...FULL, query: 'q', tags: ['x', 'y'], category: 'c' })).toBe(
+      '?q=q&category=c&tag=x&tag=y&type=checkpoint&type=system-meta',
     )
+  })
+
+  // The chip narrows the rows that are loaded. In a link it would hide every
+  // row of the first page as soon as newer blocks of other scopes fill it.
+  it('leaves the scope chip out', () => {
+    expect(blockFiltersToQuery({ ...defaultFilters(), scope: 'private' })).toBe('')
+    expect(parseBlockFilters('?scope=private')).toEqual(defaultFilters())
   })
 
   it('reads a hand-written link: comma lists, blanks and repeats', () => {

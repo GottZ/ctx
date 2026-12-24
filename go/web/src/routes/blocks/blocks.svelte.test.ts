@@ -264,19 +264,28 @@ describe('BlocksModel loadMore (W7)', () => {
 })
 
 describe('BlocksModel types (#342)', () => {
-  /** search() answers when the test says so — for answers that overtake each other. */
-  function manualApi(): BlocksApi & { sent: SearchRequest[]; answer: (i: number, r: SearchResponse) => Promise<void> } {
+  /** search() settles when the test says so — for answers that overtake each other. */
+  function manualApi(): BlocksApi & {
+    sent: SearchRequest[]
+    signals: (AbortSignal | undefined)[]
+    answer: (i: number, r: SearchResponse | ApiError) => Promise<void>
+  } {
     const sent: SearchRequest[] = []
-    const resolvers: ((r: SearchResponse) => void)[] = []
+    const signals: (AbortSignal | undefined)[] = []
+    const settle: ((r: SearchResponse | ApiError) => void)[] = []
     return {
       ...fakeApi([]),
       sent,
-      search: (req) => {
+      signals,
+      search: (req, signal) => {
         sent.push(req)
-        return new Promise((resolve) => resolvers.push(resolve))
+        signals.push(signal)
+        return new Promise((resolve, reject) =>
+          settle.push((r) => (r instanceof ApiError ? reject(r) : resolve(r))),
+        )
       },
       answer: async (i, r) => {
-        resolvers[i](r)
+        settle[i](r)
         await new Promise((resolve) => setTimeout(resolve, 0))
       },
     }
@@ -333,6 +342,19 @@ describe('BlocksModel types (#342)', () => {
     expect(m.status).toBe('ready')
   })
 
+  it('aborts the overtaken search, and its failure does not replace the newer list', async () => {
+    const api = manualApi()
+    const m = new BlocksModel(api)
+    void m.setFilters({ ...defaultFilters(), query: 'head', types: ['checkpoint'] })
+    void m.setFilters({ ...defaultFilters(), query: 'head' })
+    expect(api.signals.map((s) => s?.aborted)).toEqual([true, false])
+    await api.answer(1, { count: 1, results: [result({ id: 'new' })] })
+    await api.answer(0, new ApiError(0, 'network', 'aborted'))
+    expect(m.results.map((r) => r.id)).toEqual(['new'])
+    expect(m.status).toBe('ready')
+    expect(m.loadError).toBeNull()
+  })
+
   it('a page asked for before a filter change is not appended to the new list', async () => {
     const api = manualApi()
     const m = new BlocksModel(api)
@@ -346,6 +368,26 @@ describe('BlocksModel types (#342)', () => {
     await api.answer(1, { count: 1, results: [result({ id: 'b2' })], next_after: null })
     expect(m.results.map((r) => r.id)).toEqual(['i1'])
     expect(m.nextCursor?.after_id).toBe('i1')
+    expect(m.loadingMore).toBe(false)
+  })
+
+  it('a page that fails after a filter change leaves the new list and its own append alone', async () => {
+    const api = manualApi()
+    const m = new BlocksModel(api)
+    const after: SearchCursor = { after_updated: '2026-06-14T10:00:00Z', after_id: 'b1' }
+    void m.setFilters({ ...defaultFilters(), types: ['checkpoint'] })
+    await api.answer(0, { count: 1, results: [result({ id: 'b1' })], next_after: after })
+    void m.loadMore()
+    void m.setFilters({ ...defaultFilters(), types: ['insight'] })
+    expect(m.loadingMore).toBe(false)
+    expect(api.signals[1]?.aborted).toBe(true)
+    await api.answer(2, { count: 1, results: [result({ id: 'i1' })], next_after: after })
+    void m.loadMore()
+    await api.answer(1, new ApiError(0, 'network', 'aborted'))
+    expect(m.loadError).toBeNull()
+    expect(m.loadingMore).toBe(true)
+    await api.answer(3, { count: 1, results: [result({ id: 'i2' })], next_after: null })
+    expect(m.results.map((r) => r.id)).toEqual(['i1', 'i2'])
     expect(m.loadingMore).toBe(false)
   })
 })

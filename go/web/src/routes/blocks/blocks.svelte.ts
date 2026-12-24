@@ -50,10 +50,11 @@ export class BlocksModel {
    */
   #lastBody: SearchRequest = { query: '' }
   /**
-   * Counts the page-1 searches. The type list stays open across toggles, so
-   * searches overlap; an answer counts only while its search is the latest.
+   * Belongs to the shown list: its page-1 search and its further pages. The
+   * type list stays open across toggles, so searches overlap; the next page-1
+   * search aborts this one, which ends it on the server and voids its answers.
    */
-  #runNo = 0
+  #run = new AbortController()
 
   constructor(api: BlocksApi = { search: searchBlocks, listMeta, listCategories, listTypes, get: getBlock }) {
     this.#api = api
@@ -72,7 +73,7 @@ export class BlocksModel {
   /** Run the (stemmed) FTS for q and populate the list. */
   async search(q: string): Promise<void> {
     this.query = q
-    await this.#run({ query: q })
+    await this.#search({ query: q })
   }
 
   /**
@@ -84,7 +85,7 @@ export class BlocksModel {
   async setFilters(next: BlockFilters): Promise<void> {
     this.filters = next
     this.query = next.query
-    await this.#run(toSearchParams(next))
+    await this.#search(toSearchParams(next))
   }
 
   /** Load the category facet options from manage list-categories. */
@@ -128,42 +129,44 @@ export class BlocksModel {
     if (this.nextCursor === null || this.loadingMore) return
     this.loadingMore = true
     this.loadError = null
-    const run = this.#runNo
+    const { signal } = this.#run
     try {
       // Re-issue the SAME page-1 body (query/category/tags/types) with the keyset
       // cursor appended — the server resumes strictly after it.
-      const res = await this.#api.search({ ...this.#lastBody, after: this.nextCursor })
+      const res = await this.#api.search({ ...this.#lastBody, after: this.nextCursor }, signal)
       // The filters changed meanwhile: this page belongs to the list before.
-      if (run !== this.#runNo) return
+      if (signal.aborted) return
       // APPEND, never replace: the visible list grows by one page.
       this.results = [...this.results, ...res.results]
       // Adopt the next boundary; null ends paging (button hides, loadMore inert).
       this.nextCursor = res.next_after ?? null
     } catch (err) {
       // Keep the rows already shown — an append failure must not blank the list.
-      if (run === this.#runNo) this.loadError = toApiError(err)
+      if (!signal.aborted) this.loadError = toApiError(err)
     } finally {
-      if (run === this.#runNo) this.loadingMore = false
+      if (!signal.aborted) this.loadingMore = false
     }
   }
 
-  async #run(body: SearchRequest): Promise<void> {
-    const run = ++this.#runNo
+  async #search(body: SearchRequest): Promise<void> {
+    this.#run.abort()
+    this.#run = new AbortController()
+    const { signal } = this.#run
     this.status = 'loading'
     this.loadError = null
     this.loadingMore = false
     // Remember the page-1 body so loadMore() can re-issue it with the cursor.
     this.#lastBody = body
     try {
-      const res = await this.#api.search(body)
-      if (run !== this.#runNo) return
+      const res = await this.#api.search(body, signal)
+      if (signal.aborted) return
       this.results = res.results
       this.leftOut = res.filters?.types_exclude ?? []
       // The next-page cursor for "Load more" (null on the last page / FTS mode).
       this.nextCursor = res.next_after ?? null
       this.status = 'ready'
     } catch (err) {
-      if (run !== this.#runNo) return
+      if (signal.aborted) return
       this.loadError = toApiError(err)
       this.status = 'error'
     }

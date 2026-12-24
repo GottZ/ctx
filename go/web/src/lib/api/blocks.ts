@@ -162,7 +162,8 @@ export interface BlockDeleteApi {
   del: typeof deleteBlock
 }
 
-export function searchBlocks(req: SearchRequest): Promise<SearchResponse> {
+/** POST /api/search. Aborting the signal ends the search on the server too. */
+export function searchBlocks(req: SearchRequest, signal?: AbortSignal): Promise<SearchResponse> {
   // Build the body verbatim: query is always sent; the optional fields only
   // when set (the server applies its own defaults — compact=true, limit=10 —
   // for anything omitted). limit is clamped to the server's MAX-50 ceiling so
@@ -180,6 +181,7 @@ export function searchBlocks(req: SearchRequest): Promise<SearchResponse> {
   return apiFetch<SearchResponse>('/api/search', {
     method: 'POST',
     body: JSON.stringify(body),
+    signal,
   })
 }
 

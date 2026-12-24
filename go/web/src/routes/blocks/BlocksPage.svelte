@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import FilterPanel from './FilterPanel.svelte'
   import BlockDetail from './BlockDetail.svelte'
   import BlockDialog from './BlockDialog.svelte'
@@ -21,6 +21,7 @@
   import TrustMarks from '../../lib/blocks/TrustMarks.svelte'
   import { session } from '../../lib/auth.svelte'
   import EmptyState from '../../lib/ui/EmptyState.svelte'
+  import { route } from '../../router'
 
   // All list/search/filter state lives in the injectable model (block-workbench
   // W1/W2). This component stays thin: a search box, the facet panel, the hit
@@ -64,12 +65,29 @@
   let input = $state('')
   let listEl = $state<HTMLElement>()
 
-  onMount(() => {
+  function loadFromUrl(): void {
     const fromUrl = parseBlockFilters(location.search)
     input = fromUrl.query
     void model.load(fromUrl)
+  }
+
+  onMount(() => {
+    loadFromUrl()
     void model.loadCategories()
     void model.loadTypes()
+  })
+
+  // A navigation from /blocks to /blocks (the rail entry, Back) keeps this
+  // component: follow the URL it leaves. The router hands out a new params
+  // object with every navigation; route.search would miss the ones that end at
+  // the search it last saw, because applyFilters writes the URL past it. After
+  // onMount, so that the first run finds the URL's filters already loading.
+  $effect(() => {
+    void route.params
+    untrack(() => {
+      const shown = blockFiltersToQuery(model.filters)
+      if (blockFiltersToQuery(parseBlockFilters(location.search)) !== shown) loadFromUrl()
+    })
   })
 
   function openCreate(): void {
@@ -114,11 +132,11 @@
     await model.setFilters(next)
   }
 
-  /** The offer of the empty text search: the same search over every type. */
+  /** The offer of the empty text search: search the left-out types as well. */
   async function searchLeftOut(): Promise<void> {
     // The button goes away with the empty state: keep the focus at the list.
     listEl?.focus()
-    await applyFilters(includeTypes(model.filters, model.types, model.leftOut))
+    await applyFilters(includeTypes({ ...model.filters, query: input.trim() }, model.types, model.leftOut))
   }
 
   /** Per-hit pick — lazy-loads the full block into the W3 detail sidebar. */
@@ -148,7 +166,7 @@
       spellcheck="false"
       bind:value={input}
     />
-    <button type="submit" disabled={model.status === 'loading'}>
+    <button type="submit">
       {model.status === 'loading' ? '…' : 'Search'}
     </button>
   </form>
@@ -208,7 +226,9 @@
         {:else}
           <EmptyState
             title="No matches"
-            copy="No full-text match — words are stemmed, so substrings and typos don’t match. Try a different keyword."
+            copy="No full-text match — words are stemmed, so substrings and typos don’t match. {model.filters.types.length > 0
+              ? 'Only the named types were searched.'
+              : 'Try a different keyword.'}"
           />
         {/if}
       {:else}

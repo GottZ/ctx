@@ -30,6 +30,20 @@ describe('FilterPanel type facet', () => {
     expect(trigger([], { types: ['checkpoint'] })).toBe('types 1/1 ▾')
   })
 
+  it('shows a category of the URL that the loaded list does not carry', () => {
+    const { body } = render(FilterPanel, {
+      props: {
+        filters: { ...defaultFilters(), category: 'gone' },
+        categories: [{ category: 'learnings', count: 3 }],
+        types: [],
+        scopes: [],
+        onchange: () => {},
+        onreset: () => {},
+      },
+    })
+    expect(body).toMatch(/<option[^>]*value="gone"[^>]*>gone</)
+  })
+
   it('is absent when there is nothing to choose from', () => {
     expect(trigger([])).toBe('')
   })
