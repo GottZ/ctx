@@ -187,6 +187,30 @@ func TestRefusedAsItWasIsSentAtOnceOnceItChanged(t *testing.T) {
 	}
 }
 
+// New comments on an issue that is gone wait behind its gate. A flagged one does not
+// go there, so each of its new comments is asked for again, as one the forge
+// refuses, and takes no rate of what is behind it either.
+func TestRefusedCommentsOnAFlaggedIssueThatIsGoneDoNotTakeTheRate(t *testing.T) {
+	ctx := context.Background()
+	e, m := notTakenEnv(t, "rfg")
+	_, _, five, _ := readMapping(t, e.pool, e.proj.ID, entityKindIssue, 5)
+	if err := store.FlagPushConflict(ctx, e.pool, five, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		seedLocalComment(t, e.pool, e.proj, five, fmt.Sprintf("#5.cL%d", i+1), fmt.Sprintf("on what is gone %d", i+1))
+	}
+	e.gh.remove(t, 5, "")
+	e.gh.removeComment(77)
+	if st, sent, _ := rated(e, m, 4); st.Pushed != 1 || st.PushFailed != 3 || len(sent) != 4 {
+		t.Fatalf("the first run sent %q: %+v", sent, st)
+	}
+	st, sent, _ := rated(e, m, 3)
+	if !slices.Contains(sent, "comment 78") || st.Pushed != 1 {
+		t.Errorf("STARVED: the second run sent %q: %+v", sent, st)
+	}
+}
+
 // More refused drafts than one push lists keep nothing out of the listing.
 func TestRefusedDraftsDoNotFillTheListing(t *testing.T) {
 	ctx := context.Background()

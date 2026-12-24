@@ -330,15 +330,16 @@ func GateSyncMap(ctx context.Context, db pgxdb.Execer, blockID, forgeH string, a
 // entity the push found missing on the forge. A row another writer moved since
 // the push listed it, off base or off stamp, is left alone: a pull that took the
 // entity in once more decides over it, and gated after that nothing would open
-// it.
-func GateMissingEntity(ctx context.Context, db pgxdb.Execer, blockID, base string, stamp *time.Time) error {
-	if _, err := db.Exec(ctx, `
+// it. gated says whether it is behind the gate now; a flagged one is not either.
+func GateMissingEntity(ctx context.Context, db pgxdb.Execer, blockID, base string, stamp *time.Time) (gated bool, err error) {
+	tag, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map SET synced_at = 'infinity'::timestamptz
 		 WHERE block_id = $1::uuid AND NOT conflict AND base_hash = $2 AND forge_updated_at IS NOT DISTINCT FROM $3::timestamptz`,
-		blockID, base, stamp); err != nil {
-		return fmt.Errorf("store: gate missing entity: %w", err)
+		blockID, base, stamp)
+	if err != nil {
+		return false, fmt.Errorf("store: gate missing entity: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 // NoteSyncMapBody writes the snapshot of the base of blockID's mapping anew

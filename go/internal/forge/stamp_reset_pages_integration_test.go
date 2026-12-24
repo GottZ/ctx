@@ -33,9 +33,9 @@ func stampedMappings(t *testing.T, pool *pgxpool.Pool, p store.ProjectRow, n int
 	}{{"issue", 1, n / 5}, {"comment", 1000001, n - n/5}} {
 		if _, err := pool.Exec(context.Background(), `WITH b AS (
 				INSERT INTO context_blocks (category, title, content, scope, type_name, type_source)
-				SELECT $2, '#' || i || ' stamped ' || $2, repeat('text ', 40), $3, $2, 'manual' FROM generate_series($4::int, $4 + $5 - 1) i RETURNING id, title, updated_at)
+				SELECT $2::text, '#' || i || ' stamped ' || $2::text, repeat('text ', 40), $3, $2::text, 'manual' FROM generate_series($4::int, $4 + $5 - 1) i RETURNING id, title, updated_at)
 			INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, forge_updated_at, synced_at, metadata)
-			SELECT $1::uuid, $2, substring(title FROM '^#([0-9]+)')::bigint, id, repeat('a', 64), now(), updated_at, jsonb_build_object('base_fields', jsonb_build_object('body', repeat('lorem ipsum ', 20))) FROM b`,
+			SELECT $1::uuid, $2::text, substring(title FROM '^#([0-9]+)')::bigint, id, repeat('a', 64), now(), updated_at, jsonb_build_object('base_fields', jsonb_build_object('body', repeat('lorem ipsum ', 20))) FROM b`,
 			p.ID, kind.name, p.Scope, kind.first, kind.n); err != nil {
 			t.Fatal(err)
 		}

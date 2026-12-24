@@ -539,7 +539,8 @@ func TestSyncMapAheadFollowsEveryWriter(t *testing.T) {
 			must(t, store.GateSyncMap(ctx, pool, id, "unread", nil))
 		}, false},
 		{"the gate over an entity that is gone", edited, func(t *testing.T, id string) {
-			must(t, store.GateMissingEntity(ctx, pool, id, "base", nil))
+			_, err := store.GateMissingEntity(ctx, pool, id, "base", nil)
+			must(t, err)
 		}, false},
 		{"an edit behind the gate", gated, edited, false},
 		{"the gate opened", gated, tx(func(tx pgx.Tx, id string) error {
@@ -983,7 +984,7 @@ func TestDraftedCommentsThatWaitTakeNoPlace(t *testing.T) {
 		return id
 	}
 	draft, gated, sent := m213Pulled(t, pool, p, "a draft", 0), m213Pulled(t, pool, p, "gone", 7), m213Pulled(t, pool, p, "sent", 8)
-	if err := store.GateMissingEntity(ctx, pool, gated, "base", nil); err != nil {
+	if _, err := store.GateMissingEntity(ctx, pool, gated, "base", nil); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

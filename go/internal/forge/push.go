@@ -147,32 +147,26 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
 	allow func() bool, refused []store.RefusedPush, res *PushResult) (created bool, err error) {
 
-	for _, r := range refused {
-		cont, pushed, failed := true, res.Pushed, res.Failed
+	again := func(r store.RefusedPush) (bool, error) {
 		if r.EntityKind == entityKindIssue {
 			c, err := store.IssuePushCandidateOf(ctx, p.pool, project.ID, r.BlockID)
-			if err != nil {
-				return created, err
+			if err != nil || len(c) == 0 {
+				return err == nil, err // none any more
 			}
-			for i := range c { // one, or none any more
-				if cont, err = p.pushIssue(ctx, project, client, repo, pol, allow, &c[i], res); err != nil {
-					return created, err
-				}
-			}
-			created = created || res.Pushed > pushed
-		} else {
-			c, err := store.CommentPushCandidateOf(ctx, p.pool, project.ID, r.BlockID)
-			if err != nil {
-				return created, err
-			}
-			for i := range c {
-				if cont, err = p.pushComment(ctx, project, client, repo, allow, &c[i], res); err != nil {
-					return created, err
-				}
-			}
+			return p.pushIssue(ctx, project, client, repo, pol, allow, &c[0], res)
 		}
-		if !cont || res.Failed > failed {
-			break
+		c, err := store.CommentPushCandidateOf(ctx, p.pool, project.ID, r.BlockID)
+		if err != nil || len(c) == 0 {
+			return err == nil, err
+		}
+		return p.pushComment(ctx, project, client, repo, allow, &c[0], res)
+	}
+	for _, r := range refused {
+		pushed, failed := res.Pushed, res.Failed
+		cont, err := again(r)
+		created = created || r.EntityKind == entityKindIssue && res.Pushed > pushed
+		if err != nil || !cont || res.Failed > failed {
+			return created, err
 		}
 	}
 	return created, nil
@@ -280,7 +274,9 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 //     gated list shows it, and a pull that lists it once more opens the gate.
 //     One that is back as it was is not listed (its updated_at lies behind the
 //     cursor): a local resolution opens the gate then. Archiving the block ends
-//     it. A new comment waits while its issue is behind the gate (pushComment).
+//     it. A new comment waits while its issue is behind the gate (pushComment). One
+//     whose issue does not go there, because it is flagged, stands behind all other
+//     candidates, as one the forge refuses.
 //     Only while the repository is the one the run
 //     was started with: under a name another one has taken no entity is found.
 //   - The forge refuses what is sent (400, 413, 422): it stays a candidate, but
@@ -293,27 +289,31 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, own store.SyncMap, sent time.Time, needs store.SyncMap, res *PushResult) error {
 	var left *leftRepository
 	var status writeStatusError
+	var repository string
 	run := decodeCursor(project.SyncCursor).Repository
+	if run != nil {
+		repository = run.ID
+	}
+	gated := false
 	switch {
 	case errors.As(r.err, &left):
 		if run == nil {
 			return r.err
-		} else if run.ID != left.repository {
+		} else if repository != left.repository {
 			return errOtherRepository
 		}
-		if err := store.GateMissingEntity(ctx, p.pool, needs.BlockID, needs.BaseHash, needs.ForgeUpdatedAt); err != nil {
+		var err error
+		if gated, err = store.GateMissingEntity(ctx, p.pool, needs.BlockID, needs.BaseHash, needs.ForgeUpdatedAt); err != nil {
 			return err
 		}
 	case errors.As(r.err, &status) && (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity):
-		repository := ""
-		if run != nil {
-			repository = run.ID
-		}
+	default:
+		return r.err
+	}
+	if !gated {
 		if err := store.MarkPushRefused(ctx, p.pool, own.BlockID, sent, own.BaseHash, repository); err != nil {
 			return err
 		}
-	default:
-		return r.err
 	}
 	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "mapping_of_block", needs.BlockID, "error", r.err)
 	if res.Failed++; res.Failed == 1 {
