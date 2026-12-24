@@ -303,9 +303,9 @@ func (s *Store) SnapshotForTenantResolved(ctx context.Context, tenantScope strin
 	}
 }
 
-// resolvedBuildTimeout bounds how long SnapshotForTenantResolved keeps a
-// tenant generation build running after its caller has stopped waiting. A
-// build that others still wait for goes on past it.
+// resolvedBuildTimeout bounds how long SnapshotForTenantResolved waits for a
+// tenant generation build, counted from the call, whether its own caller has
+// left by then or not. A build that others still wait for goes on past it.
 const resolvedBuildTimeout = 5 * time.Second
 
 // cached answers for tenantScope without a build: the base and false for a
@@ -377,7 +377,9 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 		// nothing. A read that took the slot just before shares its flight or
 		// builds into it, and the read after that builds once more. The build
 		// does it and not its callers: one that leaves early would take the
-		// slot of a build that still runs.
+		// slot of a build that still runs. A build whose callers have all
+		// left can still do that to the one after it, when it is slow to
+		// return; the read after that builds once more.
 		defer func() {
 			if sl.entry.Load() == nil {
 				m.CompareAndDelete(tenantScope, sl)
@@ -387,6 +389,12 @@ func (s *Store) snapshotForScope(ctx context.Context, tenantScope string) (*Conf
 			return e.cfg, nil // another flight built it while we queued
 		}
 		cfg, err := s.overlay(ctx, b, tenantScope)
+		if err == nil {
+			// The last caller left while the overlay read: a read it takes
+			// as optional may have failed with ctx, and the generation is
+			// missing a part nobody would rebuild.
+			err = ctx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}

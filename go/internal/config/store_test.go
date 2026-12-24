@@ -524,6 +524,56 @@ func TestStricterWriteLimit(t *testing.T) {
 	}
 }
 
+// waitSignal is a context that closes waiting when it is first waited on: by
+// then its caller has joined the build.
+type waitSignal struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitSignal) Done() <-chan struct{} { close(c.waiting); return c.Context.Done() }
+
+// TestStoreKeepsNoGenerationOfAnEndedBuild: the overlay takes some of its
+// reads as optional (settings.TenantOverlay: the shared secrets) and answers
+// without them. A build whose last caller left during such a read is not
+// cached for the callers after it.
+func TestStoreKeepsNoGenerationOfAnEndedBuild(t *testing.T) {
+	s := NewStore(generation(t, "base"))
+	partial, whole := generation(t, "partial"), generation(t, "whole")
+	reading := make(chan struct{})
+	var builds atomic.Int32
+	returned := make(chan struct{})
+	s.overlay = func(ctx context.Context, _ *Config, _ string) (*Config, error) {
+		if builds.Add(1) > 1 {
+			return whole, nil
+		}
+		defer close(returned)
+		close(reading)
+		<-ctx.Done() // the optional read fails, the overlay goes on without it
+		return partial, nil
+	}
+	ctx, leave := context.WithCancel(context.Background())
+	left := make(chan struct{})
+	go func() { defer close(left); s.SnapshotForTenant(ctx, "acme") }()
+	<-reading
+	m := s.tenants.Load()
+	v, _ := m.Load("acme")
+	leave()
+	<-left
+	<-returned
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) { // the ended build takes its slot out
+		if _, kept := m.Load("acme"); !kept {
+			break
+		}
+		if v.(*tenantSlot).entry.Load() != nil || time.Now().After(deadline) {
+			t.Fatal("the generation of the ended build is cached")
+		}
+	}
+	if got := s.SnapshotForTenant(context.Background(), "acme"); got != whole {
+		t.Errorf("the next read got %s, want a build of its own", brandOf(got)[0])
+	}
+}
+
 // TestStoreBuildOutlivesTheCallerThatStartedIt: the caller that started a
 // tenant's build ends while a second one waits for it. The second gets the
 // tenant's generation, not the base, and it is cached: the caller that left
@@ -548,8 +598,9 @@ func TestStoreBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
 	left, joined := make(chan *Config, 1), make(chan *Config, 1)
 	go func() { left <- s.SnapshotForTenant(first, "acme") }()
 	<-started
-	go func() { joined <- s.SnapshotForTenant(context.Background(), "acme") }()
-	time.Sleep(50 * time.Millisecond) // let it join; one that comes later finds the build as well
+	waiting := make(chan struct{})
+	go func() { joined <- s.SnapshotForTenant(waitSignal{context.Background(), waiting}, "acme") }()
+	<-waiting
 	leave()
 	if got := <-left; got != base {
 		t.Errorf("the caller that ended got %s, want the base", brandOf(got)[0])

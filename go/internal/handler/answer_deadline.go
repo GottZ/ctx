@@ -42,6 +42,7 @@ type answerDeadline struct {
 	timer *time.Timer
 	reads map[*context.CancelCauseFunc]struct{}
 	ended bool // it passed and ended a read
+	over  bool // the handler returned: the connection may serve its next request
 }
 
 // serverWriteDeadline is the write deadline net/http has set for the answer
@@ -68,16 +69,20 @@ func EndsWithAnswer(next http.Handler) http.Handler {
 
 // withAnswerDeadline returns ctx, ended as well when the write deadline of
 // the answer it works for passes. unbind must run when the work is done.
-// Outside Logger there is no deadline to follow, and ctx comes back as it is.
+// Outside Logger, and once its handler has returned, there is no deadline to
+// follow, and ctx comes back as it is.
 func withAnswerDeadline(ctx context.Context) (bound context.Context, unbind func()) {
 	rw := loggedRequest(ctx)
 	if rw == nil {
 		return ctx, func() {}
 	}
-	bound, end := context.WithCancelCause(ctx)
 	d := &rw.deadline
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.over {
+		return ctx, func() {}
+	}
+	bound, end := context.WithCancelCause(ctx)
 	if d.reads == nil {
 		d.reads = make(map[*context.CancelCauseFunc]struct{}, 1)
 	}
@@ -152,13 +157,33 @@ func (rw *responseWriter) followDeadline() {
 	clear(d.reads)
 }
 
+// leaveDeadline lets go of the connection when the handler has returned:
+// from then on the connection's deadline is the next request's, and a read
+// that is still bound, on a goroutine the handler left behind, must not close
+// it. Such a read ends here, as net/http ends the request's context.
+func (rw *responseWriter) leaveDeadline() {
+	d := &rw.deadline
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.over = true
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+	for end := range d.reads {
+		(*end)(nil)
+	}
+	clear(d.reads)
+}
+
+// readEnded reports whether the answer's write deadline ended a read.
+func (d *answerDeadline) readEnded() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ended
+}
+
 // endedByDeadline reports whether err is the cancellation of a read that the
 // answer's write deadline ended. False for a request outside Logger.
 func (rw *responseWriter) endedByDeadline(err error) bool {
-	if rw == nil || !errors.Is(err, context.Canceled) {
-		return false
-	}
-	rw.deadline.mu.Lock()
-	defer rw.deadline.mu.Unlock()
-	return rw.deadline.ended
+	return rw != nil && errors.Is(err, context.Canceled) && rw.deadline.readEnded()
 }

@@ -231,6 +231,15 @@ func TestRegistryNoReaderSeesAWriteOlderThanItsStart(t *testing.T) {
 	}
 }
 
+// waitSignal is a context that closes waiting when it is first waited on: by
+// then its caller has joined the build.
+type waitSignal struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitSignal) Done() <-chan struct{} { close(c.waiting); return c.Context.Done() }
+
 // TestRegistryBuildOutlivesTheCallerThatStartedIt is
 // config.TestStoreBuildOutlivesTheCallerThatStartedIt for a tenant's types:
 // the caller that waits for a build gets the tenant's set when the caller
@@ -260,8 +269,9 @@ func TestRegistryBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
 	left, joined := make(chan *Set, 1), make(chan *Set, 1)
 	go func() { left <- r.SnapshotForTenant(first, "acme") }()
 	<-enter
-	go func() { joined <- r.SnapshotForTenant(context.Background(), "acme") }()
-	time.Sleep(50 * time.Millisecond) // let it join; one that comes later finds the build as well
+	waiting := make(chan struct{})
+	go func() { joined <- r.SnapshotForTenant(waitSignal{context.Background(), waiting}, "acme") }()
+	<-waiting
 	leave()
 	if got := <-left; got != r.Snapshot() {
 		t.Error("the caller that ended got no base set")

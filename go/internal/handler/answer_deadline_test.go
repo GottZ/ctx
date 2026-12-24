@@ -103,8 +103,9 @@ func TestReadEndsWithItsAnswer(t *testing.T) {
 	if len(line) != 1 || line[0].level != slog.LevelError || line[0].attrs["answer_deadline"] != true {
 		t.Errorf("handler line = %+v, want one at ERROR with answer_deadline=true", line)
 	}
-	if got := statusOf(t, requestLogOf(t, logs)); got != http.StatusInternalServerError {
-		t.Errorf("request line status = %d, want 500: the server's own deadline, no client that left", got)
+	req := requestLogOf(t, logs)
+	if got := statusOf(t, req); got != http.StatusInternalServerError || req.attrs["answer_deadline"] != true {
+		t.Errorf("request line = %+v, want status 500 and answer_deadline=true: the server's own deadline, no client that left", req.attrs)
 	}
 }
 
@@ -273,6 +274,43 @@ func TestClientThatLeavesAfterTheDeadlineIsNoAbort(t *testing.T) {
 	line := logs.withMsg("probe: read error")
 	if len(line) != 1 || line[0].level != slog.LevelError || line[0].attrs["answer_deadline"] != true {
 		t.Errorf("handler line = %+v, want one at ERROR with answer_deadline=true", line)
+	}
+}
+
+// TestLeftoverReadLeavesTheNextAnswerAlone: a read still bound when its
+// handler returned (a goroutine left behind) does not close the answer of
+// the next request on the same connection when its own deadline comes.
+func TestLeftoverReadLeavesTheNextAnswerAlone(t *testing.T) {
+	leftover := make(chan context.Context, 1)
+	var late context.Context
+	srv, _ := abortServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/one" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(shortAnswer))
+			ctx, _ := withAnswerDeadline(context.WithoutCancel(r.Context()))
+			late = context.WithoutCancel(r.Context())
+			leftover <- ctx
+			return
+		}
+		time.Sleep(2 * shortAnswer)
+		_, _ = io.WriteString(w, "two")
+	}), nil)
+	client := &http.Client{Transport: &http.Transport{}} // keeps the connection
+	for _, path := range []string{"/one", "/two"} {
+		resp, err := client.Get(srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+	}
+	if ctx := <-leftover; ctx.Err() == nil {
+		t.Error("the read left behind still runs")
+	}
+	if ctx, unbind := withAnswerDeadline(late); ctx != late {
+		unbind()
+		t.Error("a read could be bound to an answer that is over")
 	}
 }
 
