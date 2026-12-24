@@ -140,7 +140,7 @@ def test_a_folder_that_becomes_a_link_after_the_check_is_not_followed(
 
     _swap(materialize, "check_session_file", monkeypatch, change)
     packed = pack(ItemKind.HERMES_FILE, path, session_kind="exec_output")
-    assert packed.doc["object"] is None
+    assert (packed.doc["object"], packed.doc["skipped"]) == (None, "hermes")
     assert SECRET not in _stored(store)
 
 
@@ -277,9 +277,8 @@ def test_a_file_of_a_folder_is_judged_as_it_is_read(credential, place, pack, sto
 
     _swap(filetree, "scan", monkeypatch, change)
     packed = pack(ItemKind.FILE_TREE, root)
-    left = {n.path: n.why for n in (*packed.excluded, *packed.skipped)}
-    assert left["swapped.txt"] == CREDENTIALS[credential] and left["key.txt"] == "secret"
-    assert set(left) == {"swapped.txt", "sub/id.txt", "key.txt"}
+    left = {n.path: n.why for n in packed.excluded}
+    assert left == {"swapped.txt": CREDENTIALS[credential], "sub/id.txt": "secret", "key.txt": "secret"}
     assert SECRET not in _stored(store) and b"keep.txt" in _stored(store)
 
 
@@ -314,30 +313,38 @@ def test_what_is_opened_is_a_regular_file_at_its_place(user_home, cfg):
         os.close(fd)
     os.mkfifo(root / "pipe")
     (root / "name").symlink_to("real/a.txt")
-    for name in ("pipe", "real"):
-        with pytest.raises(PolicyDenied):
+    for name, why in (("pipe", "special"), ("real", "special"), ("name", "symlink")):
+        with pytest.raises(PolicyDenied) as refused:
             policy.open_source_file(root / name, cfg, item_root=root)
-    with pytest.raises(OSError):
-        policy.open_source_file(root / "name", cfg, item_root=root)
-    (root / "way").symlink_to("real")
-    with pytest.raises(OSError):
-        policy._open_place(str(root / "way" / "a.txt"))
+        assert refused.value.details["reason"] == why
+    with pytest.raises(FileNotFoundError):
+        policy.open_source_file(root / "none", cfg, item_root=root)
+    cache = policy.SourceCheckCache()
+    os.close(policy.open_source_file(root / "real" / "a.txt", cfg, item_root=root, cache=cache))
+    (root / "real").rename(root / "moved")
+    (root / "real").symlink_to("moved")
+    with pytest.raises(PolicyDenied) as refused:  # the cache still says "real" is a folder; the open does not
+        policy.open_source_file(root / "real" / "a.txt", cfg, item_root=root, cache=cache)
+    assert refused.value.details["reason"] == "symlink"
 
 
 # -- git ------------------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("credential", CREDENTIALS)
-@pytest.mark.parametrize("state", ["untracked", "staged", "tracked", "late"])
+@pytest.mark.parametrize("state", ["untracked", "staged", "tracked", "first", "late"])
 def test_a_link_in_a_work_tree_stays_out_of_the_pack(
     state, credential, place, pack, git, user_home, tmp_path, monkeypatch
 ):
-    """★ ``staged`` and ``tracked`` travelled before: only untracked files were compared with the credentials. ``late``
-    appears after the check, before git reads the work tree."""
+    """★ ``staged`` and ``tracked`` travelled before: only untracked files were compared with the credentials; so did
+    whatever is staged in a repository without a commit (``first``). ``late`` appears after the check, before git reads
+    the work tree."""
     r = RepoBuilder.init(user_home / "proj")
     r.write("keep.txt", "a\n")
     r.write("notes.txt", "committed\n")
-    r.commit_all("one")
+    r.add_all()
+    if state != "first":
+        r.commit("one")
     target = place(credential)
     name = "notes.txt" if state == "tracked" else "new.txt"
 
@@ -349,7 +356,7 @@ def test_a_link_in_a_work_tree_stays_out_of_the_pack(
         _swap(gitpack, "_scan_all", monkeypatch, change)
     else:
         change()
-    if state == "staged":
+    if state in ("staged", "first"):
         r.add(name)
     packed = pack(ItemKind.GIT_REPO, r.root)
     assert (name, CREDENTIALS[credential]) in {(n.path, n.why) for n in packed.excluded}
@@ -360,6 +367,37 @@ def test_a_link_in_a_work_tree_stays_out_of_the_pack(
         if state == "tracked":
             text = git.out([*repo, "cat-file", "blob", f"{commit}:{name}"], cwd=None, spec=gitpack.RECEIVED)
             assert text.strip() == "committed"
+
+
+@pytest.mark.parametrize("commits", [0, 1])
+def test_a_key_that_only_the_index_holds_stays_out_of_the_pack(commits, pack, store, git, user_home, tmp_path):
+    """★ Staged, then overwritten or deleted: the work tree looks harmless, the index would have carried the key. What
+    is staged and harmless travels, also a file that is only announced (``git add -N``)."""
+    r = RepoBuilder.init(user_home / "proj")
+    if commits:
+        r.write("base.txt", "base\n")
+        r.commit_all("one")
+    key = "-----BEGIN PRIVATE KEY-----\nSECOND-NAME-SECRET\n"
+    for name in ("over.txt", "gone.txt"):
+        r.write(name, key)
+    r.write("fine.txt", "staged\n")
+    r.write("announced.txt", "announced\n")
+    r.add("over.txt", "gone.txt", "fine.txt")
+    r.run("add", "-N", "announced.txt")
+    r.write("over.txt", "harmless\n")
+    r.write("fine.txt", "edited\n")
+    r.remove("gone.txt")
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert {(n.path, n.why) for n in packed.excluded} == {("over.txt", "secret"), ("gone.txt", "secret")}
+    assert (r.root / "over.txt").read_text(encoding="utf-8") == "harmless\n"
+    repo = ["--git-dir", str(tmp_path / "w" / "repo")]
+    base = ["base.txt"] if commits else []
+    for commit, names in (
+        (packed.doc["index_commit"], [*base, "fine.txt"]),
+        (packed.doc["worktree_commit"], ["announced.txt", *base, "fine.txt"]),
+    ):
+        listed = git.out([*repo, "ls-tree", "-r", "--name-only", commit], cwd=None, spec=gitpack.RECEIVED).split()
+        assert listed == names
 
 
 def test_a_tracked_folder_that_became_a_link_is_not_held_back(pack, git, user_home, tmp_path):
@@ -392,6 +430,7 @@ def test_files_that_come_and_go_do_not_send_git_back_to_the_start(pack, user_hom
     def scan(*args, **kwargs):
         out = real(*args, **kwargs)
         looks.append(1)
+        assert len(looks) < 9
         out.pathspecs.add(gitpack.encode_pathspec(b"tmp-%d" % len(looks)))
         return out
 

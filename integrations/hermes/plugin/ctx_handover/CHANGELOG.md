@@ -22,6 +22,8 @@ Follows Hermes v1.1.0. What a handover left out, or could have taken along, on n
   same check runs once more on the open file, so a link that takes a file's place after the plan does not travel. An
   ordinary file with two names still travels, and so do the images Hermes v1.1.0 itself gives a second name; what the
   check cannot tell apart is left out and named (see *Unredacted* in [Safety](docs/security.md)).
+- **Staged files** are judged as they are staged: a private key that was overwritten or deleted after `git add`, and any
+  file staged in a repository that has no commit yet, was not looked at.
 - A single file or session file that is refused or gone when it is packed is named as left behind; before, it was
   missing without a word.
 - A session folder that is a link into `~/.ssh`, the Hermes home or another protected place holds no session files.

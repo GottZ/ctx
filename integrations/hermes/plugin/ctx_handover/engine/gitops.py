@@ -1168,8 +1168,17 @@ def compute_state(
                 cancelled=cancelled,
             )
         else:
+            # -f: git refuses to drop a staged file that has been edited since; only the index copy is touched
             git.run(
-                ["rm", "-q", "--cached", "--ignore-unmatch", "--pathspec-from-file=" + str(ps), "--pathspec-file-nul"],
+                [
+                    "rm",
+                    "-q",
+                    "--cached",
+                    "-f",
+                    "--ignore-unmatch",
+                    "--pathspec-from-file=" + str(ps),
+                    "--pathspec-file-nul",
+                ],
                 cwd=root,
                 spec=spec,
                 env_extra={**extra, "GIT_INDEX_FILE": str(idx1)},

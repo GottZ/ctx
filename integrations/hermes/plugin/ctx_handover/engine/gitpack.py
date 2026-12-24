@@ -7,12 +7,12 @@ repository under the job's staging directory whose alternates point at the sourc
 ``.git`` (refs, index, objects, config) and work tree stay byte-identical.
 
 Secrets policy (I6, R23): untracked files go through ``policy.check_source_file`` (name, directory, second name of a
-credential, content sniff, size); tracked paths with a denied name and modified tracked files whose content sniffs as a
-key or that are a second name of a credential are excluded (a staged copy is reset to HEAD in the temporary index);
-every stash entry is checked over its work-tree, index and untracked commits and withheld as a whole when it carries a
-denied path or key that differs from its base. git reads the work tree by itself; the check runs again after it, and
-what came in meanwhile sends both back to the start.
-Everything left behind is reported (``excluded``/``skipped``).
+credential, content sniff, size); tracked paths with a denied name and modified tracked files whose content, in the work
+tree or staged, sniffs as a key or that are a second name of a credential are excluded (a staged copy is reset to HEAD
+in the temporary index); every stash entry is checked over its work-tree, index and untracked commits and withheld as a
+whole when it carries a denied path or key that differs from its base. git reads the work tree by itself; the check runs
+again after it, and what came in meanwhile sends both back to the start. Everything left behind is reported
+(``excluded``/``skipped``).
 """
 
 from __future__ import annotations
@@ -178,9 +178,10 @@ def _scan_untracked(
 
 
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
-    """Tracked files that must not leave as they are now: a denied name, and a changed file the policy refuses for what
-    it is — a private key, or a second name (hard link) of a credential file. The size limit does not apply to what git
-    tracks."""
+    """Tracked files that must not leave as they are now: a denied name, a changed file the policy refuses for what it
+    is — a private key, or a second name (hard link) of a credential file —, and a private key that only the index still
+    holds, because the file was changed or deleted after ``git add``. Changed means against the last commit, or against
+    nothing in a repository without one. The size limit does not apply to what git tracks."""
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
     denied: dict[bytes, str] = {}
     for rec in git.iter_z(["ls-files", "-z", "--cached"], cwd=root, spec=spec, cancelled=cancelled):
@@ -190,18 +191,17 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
             and not _lifted(cfg, _abs(root, rec))
         ):
             denied[rec] = "secret"
-    changed: set[bytes] = set()
-    for args in (["diff-files", "--name-only", "-z", "--no-ext-diff"], ["diff-index", "--cached", "--name-only", "-z"]):
-        if args[0] == "diff-index":
-            head, _ = head_info(git, root)
-            if head is None:
-                continue
-            args = [*args, head]
-        # must succeed: a failed (killed) listing would read as "nothing changed" and skip the content sniff
-        proc = git.run(args, cwd=root, spec=spec, cancelled=cancelled)
-        changed.update(r for r in proc.stdout.split(b"\x00") if r)
+    # both must succeed: a failed (killed) listing would read as "nothing changed" and skip the check
+    head, _ = head_info(git, root)
+    dirty = git.run(["diff-files", "--name-only", "-z", "--no-ext-diff"], cwd=root, spec=spec, cancelled=cancelled)
+    edited = {r for r in dirty.stdout.split(b"\x00") if r}
+    index = ["diff-index", "--cached", "-z", "--no-renames", "--no-ext-diff", head or _empty_tree(git, root)]
+    staged = {path: oid for oid, path in _entries(git.run(index, cwd=root, spec=spec, cancelled=cancelled).stdout)}
     policy_cache = SourceCheckCache()
-    for rec in sorted(changed):
+    for rec in sorted(edited & staged.keys()):
+        if rec not in denied and not _lifted(cfg, _abs(root, rec)) and _blob_is_secret(git, root, staged[rec]):
+            denied[rec] = "secret"
+    for rec in sorted(edited | staged.keys()):
         if rec in denied:
             continue
         path = _abs(root, rec)
@@ -213,9 +213,8 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
         verdict = check_source_file(path, cfg, explicit=True, item_root=root, cache=policy_cache, follow_link=False)
         if verdict.reason in {"secret", "hermes", "unreadable"}:  # git itself reads nothing through a linked folder
             denied[rec] = verdict.reason
-    has_head = head_info(git, root)[0] is not None
     for rec, why in denied.items():
-        in_head = has_head and (
+        in_head = head is not None and (
             git.run(["cat-file", "-e", b"HEAD:" + rec], cwd=root, spec=spec, check=False).returncode == 0
         )
         out.withhold(rec, why)
@@ -280,7 +279,12 @@ def _changed_entries(git: Git, root: Path, base: str, tree: str) -> list[tuple[s
         cwd=root,
         spec=GitEnvSpec(profile="source", ceiling=root.parent),
     )
-    recs = proc.stdout.split(b"\x00")
+    return _entries(proc.stdout)
+
+
+def _entries(raw: bytes) -> list[tuple[str, bytes]]:
+    """``(blob, path)`` of every regular file a raw ``diff-tree``/``diff-index`` listing (``-z``) adds or changes."""
+    recs = raw.split(b"\x00")
     out: list[tuple[str, bytes]] = []
     i = 0
     while i + 1 < len(recs):

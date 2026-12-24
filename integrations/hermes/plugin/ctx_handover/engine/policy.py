@@ -41,6 +41,7 @@ opens the place the check resolved, follows no link on the way, and judges the o
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import functools
 import os
@@ -1554,13 +1555,19 @@ def open_source_file(
 
     Between the check of a name and the read, the name can come to lead to another file: a hard link to a credential, a
     folder that is now a link, a key written into it. The descriptor cannot: what is judged here is what is read.
-    ``PolicyDenied`` (``details["reason"]``) when it is refused; ``OSError`` when it cannot be opened. ``cache`` may be
-    that of one pack step: a folder it resolved earlier that has become a link since is not followed."""
+    ``PolicyDenied`` (``details["reason"]``) when it is refused (``symlink``: a link at its name or on the way);
+    ``OSError`` when it cannot be opened. ``cache`` may be that of one pack step: a folder it resolved earlier that has
+    become a link since is not followed."""
     memo = _memo(cache, cfg)
     p = Path(path)
     ci = cfg.case_insensitive
     real = os.path.join(memo._resolve(p.parent), p.name)
-    fd = _open_place(real)
+    try:
+        fd = _open_place(real)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        raise PolicyDenied("a link lies on the way to the file", reason="symlink", path=str(path)[:300]) from exc
     try:
         st = os.fstat(fd)
         lexical = _cand(os.path.normpath(p), ci)
