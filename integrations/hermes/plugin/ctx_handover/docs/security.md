@@ -21,7 +21,8 @@ What a paired device may do, what leaves this machine, and the exact list of wha
   variables (for example sops), such a file can travel unencrypted — see [Limits](limits.md).
 - **What stays here.** `.env` files, keys and credential folders stay here unless you name each one with
   `--include-secret <path>`; a general *yes* never sends them. Hermes' own credentials never leave: not from their
-  place, and not under a second name (hard link) in a project or in one of Hermes' own folders. A copy is another file:
+  place, and not under a second name (hard link) in a project or in one of Hermes' own folders, as far as the check can
+  look (its limits are under **Unredacted**). A copy is another file:
   the plugin knows it by its name or as a private key, not by what else is in it. That goes for an old version that
   only the second name still holds, after Hermes has written the credential anew, and for what git has already stored
   from such a file (staged, stashed or committed).
@@ -259,7 +260,7 @@ originals of shortened tool results and attached images go to the peer as they a
 with a repository, including tracked secret files (the plan warns); workspace `.env` files only with
 `--include-secret` per path on the source; Hermes' own credentials never. The content sniff reads the first 8 KiB
 of each candidate file; of session files of Hermes neither name nor content is judged, they are parts of the
-conversation. A hard link to a credential file the plugin knows (in your home's secrets folders such as
+conversation (where a link leads their folder out of the Hermes home, the names count). A hard link to a credential file the plugin knows (in your home's secrets folders such as
 `~/.ssh`, `~/.aws` and the browser profiles, a file with a secret name at the top of your home or in `~/.config` or one
 folder below it, Hermes' credential stores) is left out as that file would be: `--include-secret` on its path releases
 one of your home, nothing releases Hermes'. A hard link to a credential file elsewhere (another account's home, any
@@ -271,9 +272,11 @@ a secret (`--include-secret` on its path releases it) once all of Hermes' places
 files (nothing releases it). All of this holds for session files too; one whose names all lie in its own folder, or for
 an attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check.
 What is left out is named in the plan or the report. Files are judged once more when they are open for reading, so a link
-put in a file's place after the plan does not travel; git reads a repository by itself, there the check runs before and
+put in a file's place after the plan does not travel, unless Hermes wrote that credential anew while the files were being
+packed; git reads a repository by itself, there the check runs before and
 after it, and a link that is there only in between is not seen. A changed file that git tracks is left out only for a
-credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all`).
+credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. Such
+a file travels with a warning. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all`).
 With `allow_remote_continue` or `allow_agent_start`, a turn runs without a person present (single-query approval
 policy; refused when approvals are off as far as the starting process can tell), and refused when that process
 cannot identify the gateway that runs it. Under `plugins.isolation: host` the core buffers request bodies before

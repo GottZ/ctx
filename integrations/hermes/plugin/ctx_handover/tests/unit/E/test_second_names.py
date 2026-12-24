@@ -182,6 +182,22 @@ def test_a_session_folder_elsewhere_holds_no_secret_by_name(user_home, hermes_ho
         (config / rel).write_bytes(SECRET)
         verdict = policy.check_session_file(hermes_home / "cache" / "exec" / rel, "exec_output", cfg)
         assert (verdict.allowed, verdict.reason) == ((True, None) if allowed else (False, "secret")), rel
+    path = hermes_home / "cache" / "exec" / "rclone.conf"
+    released = make_cfg(user_home, hermes_home, include_secret=(str(path),))
+    assert policy.check_session_file(path, "exec_output", released).allowed
+
+
+def test_an_attached_file_keeps_the_name_its_user_gave_it(pack, tmp_path, hermes_home, cfg):
+    """The cache on another disk: what was attached lies under its content's hash, and may be called anything."""
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    (hermes_home / "cache").symlink_to(disk)
+    folder = hermes_home / "cache" / "documents" / "native-inputs" / ("a" * 64)
+    folder.mkdir(parents=True)
+    for name in ("server.pem", "credentials.json"):
+        (folder / name).write_bytes(b"attached")
+        assert _discover("native_inputs", folder / name, hermes_home, cfg)[1] == {}
+        assert pack(ItemKind.HERMES_FILE, folder / name, session_kind="native_inputs").doc["object"]
 
 
 def test_a_credential_with_two_names_in_a_session_folder_is_still_one(place, hermes_home, user_home, cfg, monkeypatch):
@@ -360,6 +376,19 @@ def test_a_credential_that_gets_its_second_name_after_the_walk_is_known(place, p
     assert SECRET not in _stored(store)
 
 
+def test_what_is_left_out_for_its_size_comes_before_what_is_ignored(pack, user_home, hermes_home, monkeypatch):
+    """The list in the pack is cut at a length: a file the copy lacks is not lost behind the ignored ones."""
+    root = user_home / "proj"
+    root.mkdir()
+    for i in range(5):
+        (root / f"{i}.log").write_text("x", encoding="utf-8")
+    (root / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (root / "z.bin").write_bytes(b"x" * 2000)
+    monkeypatch.setattr(materialize, "DOC_LIST_CAP", 2)
+    packed = pack(ItemKind.FILE_TREE, root, use=make_cfg(user_home, hermes_home, max_file_bytes=1000))
+    assert [e["why"] for e in packed.doc["skipped"]] == ["size", "ignored"]
+
+
 def test_windows_listings_carry_no_identity(place, pack, store, user_home, monkeypatch):
     """There ``DirEntry.stat`` answers 0 for the device, the file and its names: the walk asks the file itself."""
     real = os.scandir
@@ -512,10 +541,10 @@ def test_a_link_that_takes_the_place_of_a_tracked_folder_does_not_end_the_pack(c
     assert {(n.path, n.why) for n in packed.excluded} == {("a", "hermes")}
 
 
-def test_a_tracked_file_with_a_second_name_elsewhere_travels(pack, git, user_home, tmp_path, monkeypatch):
+def test_a_tracked_file_with_a_second_name_elsewhere_travels(place, pack, git, user_home, tmp_path, monkeypatch):
     """★ A backup by ``cp -al``, and credential places too large to read: what is left out of a repository arrives as
     the last commit has it, and on the way back that would replace the work where it came from. So a doubt is not
-    enough."""
+    enough, but it is said, once for all of them. A known credential beside them stays."""
     r = RepoBuilder.init(user_home / "proj")
     r.write("a.txt", "committed\n")
     r.commit_all("one")
@@ -525,9 +554,15 @@ def test_a_tracked_file_with_a_second_name_elsewhere_travels(pack, git, user_hom
     (user_home / "backup").mkdir()
     for name in ("a.txt", "new.txt"):
         os.link(r.root / name, user_home / "backup" / name)
-    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 0)
+    os.link(place("proxy_token"), r.root / "token.txt")
+    r.add("token.txt")
     packed = pack(ItemKind.GIT_REPO, r.root)
-    assert (packed.excluded, packed.warnings) == ((), ())
+    assert ({(n.path, n.why) for n in packed.excluded}, packed.warnings) == ({("token.txt", "hermes")}, ())
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", len(policy.HERMES_CREDENTIAL_PATHS))
+    packed = pack(ItemKind.GIT_REPO, r.root)
+    assert {(n.path, n.why) for n in packed.excluded} == {("token.txt", "hermes")}
+    (warning,) = packed.warnings
+    assert warning.startswith("a.txt and 1 more went along although a second name (hard link)")
     repo = ["--git-dir", str(tmp_path / "w" / "repo")]
     text = git.out(
         [*repo, "cat-file", "blob", packed.doc["worktree_commit"] + ":a.txt"], cwd=None, spec=gitpack.RECEIVED
@@ -536,10 +571,11 @@ def test_a_tracked_file_with_a_second_name_elsewhere_travels(pack, git, user_hom
 
 
 def test_blobs_are_judged_in_one_reading(git, user_home):
-    """Large, empty, binary and more than one round of them; a blob git does not have is an error, not harmless."""
+    """Large, empty, binary, and more of them than a pipe holds the names of; a blob git does not have is an error, not
+    harmless."""
     r = RepoBuilder.init(user_home / "proj")
     key = b"-----BEGIN PRIVATE KEY-----\n"
-    for i in range(600):
+    for i in range(3000):
         r.write(f"n{i}.txt", b"%d\n" % i if i % 100 else key + b"%d" % i)
     r.write("empty", b"")
     r.write("late", b"\0" * gitpack._SNIFF_BYTES + b"\n" + key)
@@ -547,8 +583,8 @@ def test_blobs_are_judged_in_one_reading(git, user_home):
     r.add_all()
     entries = [line.split() for line in r.out("ls-files", "-s").splitlines()]
     oids = {parts[3]: parts[1] for parts in entries}
-    assert len(oids) == 603
-    secret = {*(f"n{i}.txt" for i in range(0, 600, 100)), "large"}
+    assert len(oids) == 3003
+    secret = {*(f"n{i}.txt" for i in range(0, 3000, 100)), "large"}
     assert gitpack._secret_blobs(git, r.root, oids.values()) == {oids[name] for name in secret}
     with pytest.raises(gitpack.GitCommandError):
         gitpack._secret_blobs(git, r.root, [oids["n1.txt"], "0123456789abcdef0123456789abcdef01234567"])

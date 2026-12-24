@@ -24,9 +24,9 @@ Follows Hermes v1.1.0. What a handover left out, or could have taken along, on n
   check cannot tell apart is left out and named (see *Unredacted* in [Safety](docs/security.md)).
 - **Staged files** are judged as they are staged: a private key that was overwritten or deleted after `git add`, and any
   file staged in a repository that has no commit yet, was not looked at.
-- **What stays behind is named:** a single file or session file that is refused or gone when it is packed, and a file of
-  a folder or an untracked one that is over the size limit, unreadable or no regular file. They were missing without a
-  word.
+- **What stays behind is named:** a single file or session file that is refused or gone when it is packed, a file of a
+  folder or an untracked one that is over the size limit or unreadable, and in a folder without git one that is no
+  regular file. They were missing without a word.
 - A session folder that is a link into `~/.ssh`, the Hermes home or another protected place holds no session files.
 - **Credentials of newer versions:** Hermes' `proxy_token` (v1.0.1) and a `.codex` folder in the Hermes home (v1.1.0) are
   on the list. The secrets list knows every copy of a `.env` (`.env-prod`, `.env_backup`), the history files of all

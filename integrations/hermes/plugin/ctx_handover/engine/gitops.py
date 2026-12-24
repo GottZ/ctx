@@ -606,28 +606,44 @@ class Git:
         )
 
     def popen_stdout(
-        self, args: Sequence[str | bytes], *, cwd: Path | None, spec: GitEnvSpec, input_lines: Iterable[str]
+        self,
+        args: Sequence[str | bytes],
+        *,
+        cwd: Path | None,
+        spec: GitEnvSpec,
+        input_lines: Iterable[str],
+        answers: bool = False,
     ) -> subprocess.Popen:
         """A git process whose stdout the caller streams (``pack-objects --stdout``). ``input_lines`` are written
-        to stdin (one per line) and stdin is closed before the caller reads."""
-        proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
-            self._argv(args),
-            pass_fds=held_lock(),
-            cwd=str(cwd) if cwd is not None else None,
-            env=self.env(spec),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=tempfile.TemporaryFile(),  # noqa: SIM115
-        )
-        assert proc.stdin is not None  # noqa: S101 - PIPE requested
-        try:
+        to stdin (one per line) and stdin is closed before the caller reads. ``answers``: git answers line by line
+        (``cat-file --batch``) and would wait for a reader while it is still being asked, so the lines come from a
+        file."""
+
+        def feed(stream: IO[bytes]) -> None:
             for line in input_lines:
                 if "\n" in line or "\x00" in line:
                     raise ValueError("input line contains a newline")
-                proc.stdin.write(line.encode("utf-8") + b"\n")
-        finally:
-            with contextlib.suppress(BrokenPipeError):
-                proc.stdin.close()
+                stream.write(line.encode("utf-8") + b"\n")
+
+        with tempfile.TemporaryFile() if answers else contextlib.nullcontext(subprocess.PIPE) as stdin:
+            if answers:
+                feed(stdin)
+                stdin.seek(0)
+            proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
+                self._argv(args),
+                pass_fds=held_lock(),
+                cwd=str(cwd) if cwd is not None else None,
+                env=self.env(spec),
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=tempfile.TemporaryFile(),  # noqa: SIM115
+            )
+        if proc.stdin is not None:
+            try:
+                feed(proc.stdin)
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    proc.stdin.close()
         return proc
 
     def iter_z(

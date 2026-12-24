@@ -1380,7 +1380,8 @@ def pack_plan_item(
             left = [*left, *dropped]
         pairs, invalid, warnings = name_report(os.fsdecode(filetree.entry_rel_bytes(e)) for e in entries)
         excluded = tuple(n for n in left if n.why in _LEFT_BEHIND)
-        skipped = tuple(n for n in left if n.why not in _LEFT_BEHIND)
+        # what the project ignores comes last: the list is cut at ``DOC_LIST_CAP``, and that is no loss
+        skipped = tuple(sorted((n for n in left if n.why not in _LEFT_BEHIND), key=lambda n: n.why == "ignored"))
         doc = {
             "item_id": item.item_id,
             "kind": "file_tree",

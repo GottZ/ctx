@@ -1489,7 +1489,8 @@ def check_session_file(path: Path, kind: str, cfg: PolicyConfig, *, cache: Sourc
 
     It is a regular file, no link, within ``max_hermes_file_bytes``, in the folder of its kind by its name and by its
     realpath, in no credential store (``hermes``), and no second name of a credential file: that is judged as in
-    ``check_source_file``, and ``--include-secret`` on its path releases the same. Its name and content are not judged:
+    ``check_source_file``, and ``--include-secret`` on its path releases the same. Its name and content are not judged
+    (its name is where a link leads the folder out of the Hermes home):
     Hermes names these files, and they are parts of the conversation, which travels unredacted. Planning
     (``hermes_files.discover``, the plan builder) and packing ask this one function."""
     p = Path(path)
@@ -1518,14 +1519,19 @@ def _judge_session_file(
         or _protected((lexical, real), cfg, memo, kind)
     ):
         return Verdict(False, "hermes")
-    if (  # a link leads the folder out of the Hermes home: there the names of files and folders count
-        real.text != lexical.text
+    lifted = _lifted(cfg, lexical.text, real.text)
+    # a link leads the folder out of the Hermes home: there the names of folders count, and of files. Not of an attached
+    # image: that has the user's name, and lies in a folder named after its content
+    judged = os.path.dirname(real.text) + "/-" if kind == "native_inputs" else real.text
+    if (
+        not lifted
+        and real.text != lexical.text
         and not _protected((real,), cfg, memo, None)
-        and (is_denied_name(real.text, case_insensitive=cfg.case_insensitive) or _system_denied_parts(real.parts))
+        and (is_denied_name(judged, case_insensitive=cfg.case_insensitive) or _system_denied_parts(real.parts))
     ):
         return Verdict(False, "secret")
     if st.st_nlink > 1 and not _all_names_ordinary(st, Path(real.text), kind):
-        verdict = _judge_linked(st, memo, lifted=_lifted(cfg, lexical.text, real.text))
+        verdict = _judge_linked(st, memo, lifted=lifted)
         if verdict is not None:
             return verdict
     return _OK

@@ -177,6 +177,11 @@ def _scan_untracked(
         )
 
 
+_WITHHOLDS = frozenset({"secret", "hermes", "unreadable"})
+"""Refusals of the policy that keep a tracked file here. The others are no matter of git's: it has no size limit, and it
+reads nothing through a linked folder."""
+
+
 def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
     """Tracked files that must not leave as they are now: a denied name, a changed file the policy refuses for what it
     is — a private key, or a second name (hard link) of a credential file —, and a private key that only the index still
@@ -207,20 +212,35 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     hidden = [r for r in staged if r in edited or r in unwatched]  # what the work tree shows is not what is staged
     keys = _secret_blobs(git, root, (staged[r] for r in hidden))
     denied.update((r, "secret") for r in hidden if staged[r] in keys and not _lifted(cfg, _abs(root, r)))
+    doubtful: list[str] = []
     for rec in sorted(edited | staged.keys()):
         if rec in denied:
             continue
         path = _abs(root, rec)
         try:
-            if not stat.S_ISREG(os.lstat(path).st_mode):
-                continue
+            st = os.lstat(path)
         except OSError:
             continue
-        verdict = check_source_file(
-            path, cfg, explicit=True, item_root=root, cache=policy_cache, follow_link=False, proven_only=True
+        if not stat.S_ISREG(st.st_mode):
+            continue
+
+        def judge(proven_only: bool, path: Path = path) -> str | None:
+            verdict = check_source_file(
+                path, cfg, explicit=True, item_root=root, cache=policy_cache, follow_link=False, proven_only=proven_only
+            )
+            return verdict.reason if verdict.reason in _WITHHOLDS else None
+
+        why = judge(True)
+        if why is not None:
+            denied[rec] = why
+        elif st.st_nlink > 1 and judge(False) is not None:
+            doubtful.append(display_path(rec))
+    if doubtful:
+        more = f" and {len(doubtful) - 1} more" if len(doubtful) > 1 else ""
+        out.warnings.append(
+            f"{doubtful[0]}{more} went along although a second name (hard link) could not be compared with every place "
+            "that holds credentials: there are too many files in them"
         )
-        if verdict.reason in {"secret", "hermes", "unreadable"}:  # git itself reads nothing through a linked folder
-            denied[rec] = verdict.reason
     for rec, why in denied.items():
         in_head = head is not None and (
             git.run(["cat-file", "-e", b"HEAD:" + rec], cwd=root, spec=spec, check=False).returncode == 0
@@ -283,38 +303,35 @@ def _blob_is_secret(git: Git, root: Path, oid: str) -> bool:
 
 
 def _secret_blobs(git: Git, root: Path, oids: Iterable[str]) -> set[str]:
-    """Those of the blobs ``_blob_is_secret`` is true for, read by one git for every 512 (fewer than fill the pipe that
-    names them); no more than the head of one is held in memory."""
+    """Those of the blobs ``_blob_is_secret`` is true for, read by one git; no more than the head of one is held in
+    memory."""
     todo, found = list(dict.fromkeys(oids)), set()
-    for start in range(0, len(todo), 512):
-        proc = git.popen_stdout(
-            ["cat-file", "--batch"],
-            cwd=root,
-            spec=GitEnvSpec(profile="source", ceiling=root.parent),
-            input_lines=todo[start : start + 512],
-        )
-        assert proc.stdout is not None  # noqa: S101 - PIPE requested
-        whole = False
-        try:
-            for oid in todo[start : start + 512]:
-                header = proc.stdout.readline().split()
-                size = int(header[2]) if len(header) == 3 and header[2].isdigit() else -1
-                head = proc.stdout.read(min(size, _SNIFF_BYTES)) if size >= 0 else b""
-                rest = size + 1 - len(head)  # a line break ends each blob
-                while rest > 0 and (chunk := proc.stdout.read(min(rest, 1 << 20))):
-                    rest -= len(chunk)
-                if size < 0 or rest:  # a blob that cannot be read is no harmless blob
-                    raise GitCommandError(f"git cat-file failed for blob {oid}", subcommand="cat-file", rc=-1)
-                if sniff_bytes(head):
-                    found.add(oid)
-            whole = True
-        finally:
-            if not whole:
-                proc.kill()
-            proc.stdout.close()
-            rc = proc.wait()
-        if rc != 0:
-            raise GitCommandError(f"git cat-file failed (rc {rc})", subcommand="cat-file", rc=rc)
+    if not todo:
+        return found
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    proc = git.popen_stdout(["cat-file", "--batch"], cwd=root, spec=spec, input_lines=todo, answers=True)
+    assert proc.stdout is not None  # noqa: S101 - PIPE requested
+    whole = False
+    try:
+        for oid in todo:
+            header = proc.stdout.readline().split()
+            size = int(header[2]) if len(header) == 3 and header[2].isdigit() else -1
+            head = proc.stdout.read(min(size, _SNIFF_BYTES)) if size >= 0 else b""
+            rest = size + 1 - len(head)  # a line break ends each blob
+            while rest > 0 and (chunk := proc.stdout.read(min(rest, 1 << 20))):
+                rest -= len(chunk)
+            if size < 0 or rest:  # a blob that cannot be read is no harmless blob
+                raise GitCommandError(f"git cat-file failed for blob {oid}", subcommand="cat-file", rc=-1)
+            if sniff_bytes(head):
+                found.add(oid)
+        whole = True
+    finally:
+        if not whole:
+            proc.kill()
+        proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise GitCommandError(f"git cat-file failed (rc {rc})", subcommand="cat-file", rc=rc)
     return found
 
 
