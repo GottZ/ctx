@@ -222,8 +222,18 @@ func decideForgeHistory(ctx context.Context, tx pgx.Tx, projectID string, forge 
 		if err := setSyncMapsAside(ctx, tx, projectID, asideFor(built)); err != nil {
 			return err
 		}
-	} else if synced {
-		now.Was = built.Identity()
+		if err := forgetOnDrafts(ctx, tx, projectID, "found"); err != nil {
+			return err
+		}
+	} else {
+		// The same issues under the same numbers, but an import names other
+		// authors, and its comments can have other ids.
+		if err := forgetOnDrafts(ctx, tx, projectID, "by", "above"); err != nil {
+			return err
+		}
+		if synced {
+			now.Was = built.Identity()
+		}
 	}
 	return setForgeRepository(ctx, tx, projectID, now, h == ForgeHistoryNew || !synced)
 }

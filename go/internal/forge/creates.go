@@ -98,23 +98,17 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 	if err != nil {
 		return s, err
 	}
-	give := func(p store.PendingCreate, id int64, at time.Time) error {
-		numbered, err := giveNumber(ctx, pool, projectID, kind, p, id)
-		if numbered {
-			if s.found++; s.found == 1 || at.Before(s.from) {
-				s.from = at
-			}
-		}
-		return err
-	}
 	s.absent = map[string]bool{}
 	byIssue := map[int64][]store.PendingCreate{}
 	for _, p := range pending {
-		if p.Found > 0 { // it was another block's: nothing to look for
-			if err := give(p, p.Found, p.Since); err != nil {
+		if p.Found > 0 { // while it is another block's there is nothing to look for
+			other, err := heldByAnother(ctx, pool, projectID, kind, p, p.Found)
+			if err != nil {
 				return s, err
 			}
-			continue
+			if other {
+				continue
+			}
 		}
 		byIssue[p.Issue] = append(byIssue[p.Issue], p)
 	}
@@ -149,7 +143,13 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 			e, ok := first[p.Mark]
 			switch {
 			case ok:
-				if err := give(p, e.id, e.at); err != nil {
+				numbered, err := giveNumber(ctx, pool, projectID, kind, p, e.id)
+				if numbered {
+					if s.found++; s.found == 1 || e.at.Before(s.from) {
+						s.from = e.at
+					}
+				}
+				if err != nil {
 					return s, err
 				}
 			case early != "":
@@ -162,22 +162,30 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 	return s, nil
 }
 
+// heldByAnother says whether entity id is mapped to another block than the draft of p:
+// a release before the marks pulled it. The draft waits for as long as it is.
+func heldByAnother(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, p store.PendingCreate, id int64) (bool, error) {
+	maps, err := store.GetSyncMapsByForge(ctx, pool, projectID, kind, []int64{id})
+	m, mapped := maps[id]
+	if err != nil || !mapped || m.BlockID == p.BlockID {
+		return false, err
+	}
+	slog.Warn("forge: the forge's entity for a draft is another block's already; the draft is not sent again: archive it, or purge the other block (archived, that one keeps the entity)",
+		"project", projectID, "kind", kind, "id", id, "draft", p.BlockID, "block", m.BlockID)
+	return true, nil
+}
+
 // giveNumber records that the forge created entity id for the draft of p. The
 // block can have moved on since it was sent: nothing says that it did not, so it
 // stays a push candidate, and the next look at it finds it in sync. A title that is
 // another block's keeps the block's old one, as after an answer that came.
 func giveNumber(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, p store.PendingCreate, id int64) (bool, error) {
-	maps, err := store.GetSyncMapsByForge(ctx, pool, projectID, kind, []int64{id})
+	other, err := heldByAnother(ctx, pool, projectID, kind, p, id)
 	if err != nil {
 		return false, err
 	}
-	if m, mapped := maps[id]; mapped {
-		if m.BlockID != p.BlockID { // a release before the marks pulled it
-			slog.Warn("forge: the forge's entity for a draft is another block's already; the draft is not sent again: archive it, or delete the other block",
-				"project", projectID, "kind", kind, "id", id, "draft", p.BlockID, "block", m.BlockID)
-			return false, store.NoteCreated(ctx, pool, p.BlockID, p.Mark, id)
-		}
-		return false, nil
+	if other {
+		return false, store.NoteCreated(ctx, pool, p.BlockID, p.Mark, id)
 	}
 	moved := func(*store.Block) string { return "" }
 	if kind == entityKindIssue {
@@ -224,14 +232,14 @@ func eachNewIssue(ctx context.Context, client Forge, repo RepoRef, since time.Ti
 // no listing is about this one issue and ends no leg.
 func eachCommentOn(ctx context.Context, client Forge, repo RepoRef, issue int64, bound int, note func([]markedEntity)) (early string, err error) {
 	page, err := client.ListIssueComments(ctx, repo, issue)
-	if status := statusError(0); errors.As(err, &status) {
-		if status == http.StatusNotFound || status == http.StatusGone {
-			return "", nil
-		}
-		return status.Error(), nil
-	}
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
+		if status := statusError(0); errors.As(err, &status) {
+			if status == http.StatusNotFound || status == http.StatusGone {
+				return early, nil
+			}
+			return status.Error(), nil
+		}
 		if err != nil {
 			return "", err
 		}

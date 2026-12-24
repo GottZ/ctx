@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
@@ -42,7 +44,8 @@ type PendingCreate struct {
 	// By is the forge's id of the account that sent the create, 0 where the
 	// token does not say.
 	By int64
-	// Found is the number of its entity, which is another block's (NoteCreated).
+	// Found is the number of its entity where that was another block's
+	// (NoteCreated).
 	Found int64
 	// Hash and Fields are the version the create carried.
 	Hash   string
@@ -83,8 +86,23 @@ func DropCreateMark(ctx context.Context, db pgxdb.Execer, blockID, mark string) 
 	return nil
 }
 
+// forgetOnDrafts takes keys off what the project's drafts say of creates without an
+// outcome, for a decision over the repository: they were said of the one before. The
+// caller holds the project row.
+func forgetOnDrafts(ctx context.Context, tx pgx.Tx, projectID string, keys ...string) error {
+	if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE context_project_sync_map SET metadata = jsonb_set(metadata, '{creating}', (metadata->'creating') - $2::text[])
+		 WHERE project_id = $1::uuid AND entity_kind IN ('issue', 'comment') AND forge_id = 0 AND metadata->'creating' ?| $2::text[]`, projectID, keys); err != nil {
+		return fmt.Errorf("store: drafts of another repository: %w", err)
+	}
+	return nil
+}
+
 // NoteCreated notes on the draft blockID that the entity of its create is id, where
-// that is mapped to another block: it is not looked for again.
+// that is mapped to another block: it is not looked for while it is.
 func NoteCreated(ctx context.Context, db pgxdb.Execer, blockID, mark string, id int64) error {
 	if _, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map SET metadata = jsonb_set(metadata, '{creating,found}', to_jsonb($3::bigint))

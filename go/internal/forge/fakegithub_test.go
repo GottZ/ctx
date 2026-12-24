@@ -82,6 +82,7 @@ type fakeGitHub struct {
 	loss        loss                  // what becomes of the next create, one-shot (loseCreate)
 	account     int64                 // whose the token is (GET /user), and so what is created with it; 0 for a token that does not say
 	commentsBad int                   // when set, the status the comments of one issue fail with (setCommentsStatus)
+	badFrom     int                   // from which page of them on
 	stranger    int64                 // whose the entities are that a test puts there, 0 for nobody's
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
@@ -633,19 +634,25 @@ func (f *fakeGitHub) serveRepository(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(body))
 }
 
-// setCommentsStatus makes the listing of one issue's comments fail with status, 0
-// for no longer.
-func (f *fakeGitHub) setCommentsStatus(status int) {
+// setCommentsStatus makes the listing of one issue's comments fail with status from
+// page on, 0 for no longer.
+func (f *fakeGitHub) setCommentsStatus(status, page int) {
 	f.mu.Lock()
-	f.commentsBad = status
+	f.commentsBad, f.badFrom = status, page
 	f.mu.Unlock()
+}
+
+// pageOf is the page of a listing r asks for.
+func pageOf(r *http.Request) int {
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	return max(1, page)
 }
 
 // serveCommentsOn lists the comments of issue n, the first one first (GitHub's
 // /repos/{owner}/{repo}/issues/{n}/comments).
 func (f *fakeGitHub) serveCommentsOn(w http.ResponseWriter, r *http.Request, n int64) {
 	f.mu.Lock()
-	if status := f.commentsBad; status != 0 {
+	if status, page := f.commentsBad, pageOf(r); status != 0 && page >= f.badFrom {
 		f.mu.Unlock()
 		http.Error(w, "no comments", status)
 		return

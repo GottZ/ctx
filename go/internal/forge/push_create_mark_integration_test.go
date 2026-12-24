@@ -8,6 +8,8 @@ package forge
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -254,11 +256,16 @@ func TestAWaitingDraftOnAnIssueThatDoesNotAnswer(t *testing.T) {
 		t.Fatal("no create failed")
 	}
 	e.waited(t)
-	e.gh.setCommentsStatus(http.StatusInternalServerError)
-	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 || st.PushSkipped != 1 {
-		t.Errorf("a run whose search the forge fails: %+v %v", st, err)
+	e.gh.addComment(880, 5, "one")
+	e.gh.addComment(881, 5, "two")
+	e.gh.setCommentPages(1)
+	for page := range 2 {
+		e.gh.setCommentsStatus(http.StatusInternalServerError, page+1)
+		if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 || st.PushSkipped != 1 {
+			t.Errorf("a run whose search the forge fails on page %d: %+v %v", page+1, st, err)
+		}
 	}
-	e.gh.setCommentsStatus(0)
+	e.gh.setCommentsStatus(0, 0)
 	e.gh.remove(t, 5, "")
 	if st, err := e.i509RunOn(m); err == nil || st.PushFailed != 1 || e.gatedCount(t) != 1 {
 		t.Errorf("the run once the issue is gone: %+v %v, %d gated", st, err, e.gatedCount(t))
@@ -269,6 +276,121 @@ func TestAWaitingDraftOnAnIssueThatDoesNotAnswer(t *testing.T) {
 	if n, _, _ := mapByBlock(t, e.pool, id); n != 0 {
 		t.Errorf("the draft is comment %d", n)
 	}
+}
+
+// decide is what PATCH /api/project/{id} writes for forge_history h, once the last
+// run gave its mark back.
+func (e i491Env) decide(t *testing.T, h store.ForgeHistory) {
+	t.Helper()
+	forge := []byte(`{"kind":"github","owner":"o","repo":"r","api_base":"` + fakeRowAPIBase + `"}`)
+	for range 100 {
+		_, _, err := store.UpdateProject(context.Background(), e.pool, e.proj.ID, nil, forge, h)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, store.ErrProjectSyncRunning) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("the last run never ended")
+}
+
+// another has the fake answer for another repository, which holds issues.
+func (e i491Env) another(issues ...fakeIssue) {
+	e.gh.mu.Lock()
+	e.gh.issues, e.gh.comments = issues, nil
+	e.gh.mu.Unlock()
+	e.gh.setRepository(repositoryB)
+}
+
+// The project goes on with another repository while a draft waits: what was found out
+// at the first one says nothing there, and the draft is created. Where the PATCH says
+// that it is the same one, the entity is looked for there, whoever its author is by
+// then.
+func TestAWaitingDraftGoesWithTheProject(t *testing.T) {
+	at := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	for _, found := range []bool{false, true} {
+		t.Run(fmt.Sprintf("another repository, found at the first: %v", found), func(t *testing.T) {
+			e, m := lostEnv(t, "pmn")
+			id := e.draft(t, entityKindIssue)
+			e.gh.loseCreate(loss502)
+			if _, err := e.i509RunOn(m); err == nil {
+				t.Fatal("no answer was lost")
+			}
+			if found { // by a release before the marks
+				e.pullOn(t, e.pool)
+			}
+			e.waited(t)
+			if found {
+				if st, err := e.i509RunOn(m); err != nil || st.PushSkipped != 1 {
+					t.Fatalf("the run beside the other block: %+v %v", st, err)
+				}
+			}
+			e.another(fakeIssue{Number: 6, Title: "Forge", Body: "b six", Updated: at, Created: at})
+			e.decide(t, store.ForgeHistoryNew)
+			for range 2 {
+				if st, err := e.i509RunOn(m); err != nil {
+					t.Errorf("a run there: %+v %v", st, err)
+				}
+			}
+			if n, _, _ := mapByBlock(t, e.pool, id); n != 7 || e.copies() != 1 {
+				t.Errorf("the draft is mapped to %d, %d at the forge", n, e.copies())
+			}
+			e.has(t, id, "draft body")
+		})
+	}
+	for _, kind := range bothKinds {
+		t.Run("the same one, "+kind, func(t *testing.T) {
+			e, m := lostEnv(t, "pmk")
+			id := e.draft(t, kind)
+			e.gh.loseCreate(loss502)
+			if _, err := e.i509RunOn(m); err == nil {
+				t.Fatal("no answer was lost")
+			}
+			e.gh.mu.Lock()
+			for i := range e.gh.issues {
+				e.gh.issues[i].Author = 18
+			}
+			for i := range e.gh.comments {
+				e.gh.comments[i].Author = 18
+			}
+			e.gh.mu.Unlock()
+			e.gh.setRepository(repositoryB)
+			e.decide(t, store.ForgeHistoryKeep)
+			e.waited(t)
+			for range 2 {
+				if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 {
+					t.Errorf("a run there: %+v %v", st, err)
+				}
+			}
+			e.once(t, id)
+		})
+	}
+}
+
+// The other block that had the entity is gone, and so is the entity: the draft is
+// created, not mapped to what was there.
+func TestAWaitingDraftWhoseEntityIsGone(t *testing.T) {
+	e, m := lostEnv(t, "pmx")
+	id := e.draft(t, entityKindIssue)
+	e.gh.loseCreate(loss502)
+	if _, err := e.i509RunOn(m); err == nil {
+		t.Fatal("no answer was lost")
+	}
+	e.pullOn(t, e.pool)
+	e.waited(t)
+	if st, err := e.i509RunOn(m); err != nil || st.PushSkipped != 1 {
+		t.Fatalf("the run beside the other block: %+v %v", st, err)
+	}
+	if _, err := e.pool.Exec(context.Background(), `DELETE FROM context_blocks WHERE id = $1::uuid`, e.issueBlock(t, 6).ID); err != nil {
+		t.Fatal(err)
+	}
+	e.gh.remove(t, 6, "")
+	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 {
+		t.Errorf("the run after it: %+v %v", st, err)
+	}
+	e.once(t, id)
 }
 
 // The record of a create that comes after a pull found the entity changes nothing the
