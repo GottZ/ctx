@@ -1,4 +1,4 @@
-{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15", "v1.1.0", "ccf7a54a5d31"],
+{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a", "v1.0.8", "77ab37839300", "a223631c1d15", "v1.1.0", "ccf7a54a5d31", "ce69b19d5a11"],
  "defaults": {
   "_config_version": [55, 53, 59, 60, 61],
   "agent.agent_cache.idle_ttl_secs": [3600],
@@ -382,10 +382,12 @@
   "delegation.independent_completions": [false],
   "delegation.inherit_mcp_toolsets": [true],
   "delegation.max_concurrent_children": [10],
+  "delegation.max_cost_usd_per_call": [0],
   "delegation.max_iterations": [250, null],
   "delegation.max_resumable": [32],
   "delegation.max_spawn_depth": [1],
   "delegation.max_summary_chars": [24000],
+  "delegation.max_tasks_per_call": [0],
   "delegation.model": [""],
   "delegation.oneshot_max_children": [2],
   "delegation.orchestrator_enabled": [true],
