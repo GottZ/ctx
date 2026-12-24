@@ -919,6 +919,24 @@ def test_nothing_is_started_on_a_disk_that_is_nearly_full(make, disk):
     assert not reserve.exists()
 
 
+def test_how_much_of_the_disk_has_to_be_left_is_a_setting(make, disk):
+    """For the reserve, before a start and while one runs."""
+    disk.has(45)
+    world = make({"member_disk_free_mb": 20})
+    world.broker.start()
+    world.until("up", 20)
+    assert (world.folder / "reserve").stat().st_size == 20 << 20
+    disk.has(21)
+    time.sleep(1.5)
+    assert world.status()["state"] == "up" and world.status()["starts"] == 1
+    disk.has(19)
+    said = "nearly full: it has 19 MiB left, and a start needs 20"
+    assert said in world.until("held", 20)["why"]
+    assert world.log().count(said) >= 2                 # its keeper ended it for that, and nothing is started
+    disk.has(45)
+    world.until("up", 20, starts=2)
+
+
 def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
     """It lies in memory on most machines, where it is not this program's to fill: files are refused (with Landlock), the
     rest is counted, and it is removed whatever was made of it."""

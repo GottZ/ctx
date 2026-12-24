@@ -274,18 +274,15 @@ class Port:
                     kept.close()
         return self.number
 
-    def lost(self, pid: int = 0) -> bool:
-        """Whether somebody else has it: listens there, or is connected from there. Not ``pid``, which may listen."""
-        with suppress(ProcessLookupError):              # it has ended, and has it no more
-            if pid and listens(pid, self.number) is not False:
-                return False
-        with socket.socket() as sock:
-            try:
+    def lost(self) -> bool:
+        """While no second Hermes has it: whether somebody else does, who listens there or is connected from there."""
+        try:
+            with socket.socket() as sock:
                 if os.name == "posix":
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", self.number))
-            except OSError as exc:
-                return exc.errno == errno.EADDRINUSE
+        except OSError as exc:                          # another error is this process' own trouble, and says nothing
+            return exc.errno == errno.EADDRINUSE
         return False
 
     def let_go(self) -> None:
@@ -1008,7 +1005,8 @@ class SecondHermes:
             return f"the disk is nearly full: {full}"
         if (left := processes_left()) < PROCESSES:
             return f"no more than {left} processes can be started here"
-        if self.port.number and self.port.lost(life.pid if life else 0):
+        # Not where it is on its way out, ended for something else: then it is its own that has the port.
+        if self.port.number and (life is None or life.exit is not None) and self.port.lost():
             return "another process has its port"
         return ""
 

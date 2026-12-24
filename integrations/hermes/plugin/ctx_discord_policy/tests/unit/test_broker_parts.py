@@ -255,8 +255,8 @@ def test_a_port_is_kept_for_one_second_hermes_after_the_other():
         with socket.create_server(("127.0.0.1", number)) as listening:
             socket.create_connection(("127.0.0.1", number)).close()
             listening.accept()[0].close()
-            assert not port.lost(os.getpid()) and port.lost() and port.lost(os.getppid())
-        assert not port.lost() and not port.lost(os.getpid())
+            assert port.lost()
+        assert not port.lost()
     with socket.create_server(("127.0.0.1", number)):
         assert port.take() != number
     port.let_go()
@@ -1107,6 +1107,22 @@ def test_the_fewest_processes_left_in_any_group_count(tmp_path):
     assert left(str(tmp_path / "mine"), str(tmp_path / "nowhere")) == float("inf") == left(str(tmp_path / "none"))
 
 
+async def test_a_broker_that_can_open_nothing_more_starts_the_next_one_all_the_same(tmp_path, monkeypatch):
+    """Whoever made that so: to look why one ended must not be what ends it all."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    started = []
+    monkeypatch.setattr(second, "start_now", lambda: started.append(1))
+    second.port.take()
+
+    def none_left(*args, **how):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(second_hermes.socket, "socket", none_left)
+    monkeypatch.setattr("builtins.open", none_left)
+    second._after(SimpleNamespace(answered=0, asked=1, why="it ended", exit=1))
+    assert started == [1]
+
+
 @pytest.mark.parametrize("error,says", [(errno.EACCES, "looked through.*What helps"), (errno.EIO, "looked through"), (errno.EMFILE, "looked through"),
                                         (errno.ENAMETOOLONG, "")])
 def test_a_folder_nobody_can_look_through_is_not_started_in(tmp_path, monkeypatch, error, says):
@@ -1465,16 +1481,19 @@ def test_what_others_take_makes_no_folder_too_large(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("disk,processes,port,answered,asked,outside,blamed", [
-    (300, 71, 0, 0, 1, False, 1), (300, 71, 0, 0, 1, True, 0), (300, 71, 0, 0, 0, False, 0), (300, 71, 0, 1, 1, False, 0),
-    (100, 71, 0, 0, 1, False, 0), (300, 70, 0, 0, 1, False, 0), (300, 71, 1, 0, 1, False, 0)])
+    (300, 71, "", 0, 1, False, 1), (300, 71, "", 0, 1, True, 0), (300, 71, "", 0, 0, False, 0), (300, 71, "", 1, 1, False, 0),
+    (100, 71, "", 0, 1, False, 0), (300, 70, "", 0, 1, False, 0), (300, 71, "another's", 0, 1, False, 0),
+    (300, 71, "its own", 0, 1, False, 1)])
 def test_whose_fault_an_end_is(tmp_path, monkeypatch, disk, processes, port, answered, asked, outside, blamed):
-    """The folder's only where somebody had asked, nobody was answered, and nothing from outside had a part in it."""
+    """The folder's only where somebody had asked, nobody was answered, and nothing from outside had a part in it. One that
+    hung was told to end just now, and still has its port."""
     second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
     monkeypatch.setattr(second_hermes, "_free", lambda _: (disk * MIB, None, None))
     monkeypatch.setattr(second_hermes, "processes_left", lambda: processes)
     monkeypatch.setattr(second, "start_now", lambda: None)
     with socket.create_server(("127.0.0.1", second.port.take())) if port else contextlib.nullcontext():
-        second._after(SimpleNamespace(answered=answered, asked=asked, why="it ended", pid=os.getppid()), outside)
+        second._after(SimpleNamespace(answered=answered, asked=asked, why="it ended", exit=None if port == "its own" else 1),
+                      outside)
     assert second.fruitless == blamed and second.failures == 1 - answered
 
 
