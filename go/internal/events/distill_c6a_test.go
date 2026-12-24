@@ -175,18 +175,16 @@ func TestDistillFanOutStopsOnCancel(t *testing.T) {
 		{Session: "a"}, {Session: "b"}, {Session: "c"}, {Session: "d"}, {Session: "e"},
 	})
 	distillFanOut(ctx, 2, chains, func(_ context.Context, _ distillsource.Ref) {
+		// The cancel is under the lock: between an unlock and the cancel the
+		// other worker had time to run every chain that is left.
 		mu.Lock()
-		done++
-		n := done
-		mu.Unlock()
-		if n == 1 {
+		defer mu.Unlock()
+		if done++; done == 1 {
 			cancel()
 		}
 	})
-	mu.Lock()
-	defer mu.Unlock()
-	if done == len(chains) {
-		t.Fatalf("every one of the %d chains ran after the cancel — the fan-out ignores shutdown", done)
+	if done > 2 {
+		t.Fatalf("%d of %d chains ran, want at most the two the workers had begun when the tick was cancelled — the fan-out ignores shutdown", done, len(chains))
 	}
 }
 

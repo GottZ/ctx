@@ -182,13 +182,17 @@ func TestGuardVerdictR5_APairNoWindowHoldsIsLeftToAPerson(t *testing.T) {
 }
 
 // gvR5TwoCandidates stores N, flagged by the batch, with two candidates in the
-// order gvOld, gvOther. gvOld's origin line of 12 000 runes puts its pair
-// under the verdict's ceiling and over a window of 8 192 tokens.
+// order gvOld, gvOther: gvOther is the farther one, for two candidates at the
+// same distance come in the order the index happens to return them. gvOld's
+// origin line of 12 000 runes puts its pair under the verdict's ceiling and
+// over a window of 8 192 tokens.
 func gvR5TwoCandidates(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	other := gvVec(0)
+	other[1] = 0.2 // cosine 0.98 to N, behind gvOld's 1
 	gvInsert(t, pool, gvOld, "private", "Messung Guard", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", gvVec(0), t0)
-	gvInsert(t, pool, gvOther, "private", "Messung Guard qwen", "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", gvVec(0), t0.Add(12*time.Hour))
+	gvInsert(t, pool, gvOther, "private", "Messung Guard qwen", "Für qwen liegt die Schwelle bei 0,97, gemessen am 2. Dezember.", other, t0.Add(12*time.Hour))
 	gvInsert(t, pool, gvNew, "private", "Messung Guard neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: harrier braucht 0,995.", gvVec(0), t0.Add(24*time.Hour))
 	if _, err := guard.RunGuardBatch(context.Background(), pool, blocktype.NewRegistry().Snapshot(), 10,
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
