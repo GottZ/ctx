@@ -39,8 +39,9 @@ SET: dict[tuple[str, ...], Any] = {
 }
 _SECRET = re.compile(r"(?i)(?:^|[_-])(?:api_?keys?|keys?|tokens?|secrets?|passwords?|credentials?|authorization|cookies?)$")
 _HEADERS = re.compile(r"(?i)headers?$")
+_IN_AN_ADDRESS = re.compile(r"(?i)://[^/\s@]*:[^/\s@]+@|[?&](?:api_?key|key|token|secret|password)=")
 _NAME = "CTX_DISCORD_POLICY_KEY_"
-_REFERENCE = re.compile(r"\$\{[^}]*\}\Z")
+_REFERENCE = re.compile(r"\$\{([^}]*)\}")
 SOUL_BYTES = 1 << 20                                    # what Hermes reads of a home in one piece (hermes_api)
 
 
@@ -95,14 +96,18 @@ def _replaced(value: Any, old: str, new: str) -> Any:
 
 
 def _keyless(value: Any, env: dict[str, str], secret: bool = False) -> Any:
-    """``value`` with each text under a name that says "key" (or among a request's headers) moved into ``env``."""
+    """``value`` with each text under a name that says "key", among a request's headers, or with a password in an address
+    moved into ``env``."""
     if isinstance(value, dict):
         return {key: _keyless(item, env, secret or bool(_SECRET.search(str(key)) or _HEADERS.search(str(key))))
                 for key, item in value.items()}
     if isinstance(value, list):
         return [_keyless(item, env, secret) for item in value]
-    if not secret or not isinstance(value, str) or not value.strip() or _REFERENCE.match(value):
+    if not isinstance(value, str) or not value.strip() or _REFERENCE.fullmatch(value) \
+            or not (secret or _IN_AN_ADDRESS.search(value)):
         return value
+    # Hermes puts keys in the place of references in the file, not of one inside a key
+    value = _REFERENCE.sub(lambda name: env.get(name[1], name[0]), value)
     name = next((n for n, held in env.items() if n.startswith(_NAME) and held == value), None)
     if name is None:
         name = f"{_NAME}{sum(n.startswith(_NAME) for n in env) + 1}"

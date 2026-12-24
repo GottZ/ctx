@@ -106,12 +106,13 @@ def held_notice(name: str, state: dict[str, Any]) -> str:
 
 def lines(root: Any, gateway: Optional[int]) -> list[str]:
     """The part of ``status`` about the second Hermes. Nothing while no profile is switched on."""
-    names = profiles.chosen(root)
-    if not names:
+    names, wrong = profiles.chosen(root), profiles.without_effect(root)
+    if not names and not wrong:
         return []
     from . import front
 
-    out = [f"members' turns in a second Hermes ({profiles.SETTING}): {', '.join(names)}"]
+    out = [f"members' turns in a second Hermes ({profiles.SETTING}): {', '.join(names) or 'no profile'}"]
+    out += [f"  no effect: {plain(entry)}" for entry in wrong]
     out += [f"  not possible here: {why}" for why in stops(root)] + [f"  {note}" for note in notes(root)]
     told = said(root, gateway)
     for name in names:

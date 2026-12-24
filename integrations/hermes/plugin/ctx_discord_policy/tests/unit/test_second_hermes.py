@@ -7,8 +7,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -173,8 +175,13 @@ def test_the_front_holds_no_model_no_key_of_a_provider_and_no_login(world):
     applied(world)
     folder = world.home("members-front")
     written = "".join(p.read_text(encoding="utf-8") for p in (folder / "config.yaml", folder / ".env"))
-    assert "sk-members" not in written and "model" not in world.read("members-front")
     record = profiles.load(world.root)
+    # A model at an address where there is none: without one, Hermes takes the default profile's logins.
+    assert "sk-members" not in written and world.read("members-front")["model"] == {
+        "provider": "custom", "default": "none-in-this-profile", "api_key": "none-in-this-profile",
+        "base_url": f"http://127.0.0.1:{record.port}/none-in-this-profile/v1"}
+    assert world.read("members-front")["agent"]["image_input_mode"] == "native"
+    assert world.read("members-front")["stt"]["enabled"] is False
     assert world.read("members-front")["gateway"]["proxy_url"] == f"http://127.0.0.1:{record.port}"
     assert f"GATEWAY_PROXY_URL=http://127.0.0.1:{record.port}\n" in (folder / ".env").read_text(encoding="utf-8")
     assert os.stat(folder).st_mode & 0o777 == 0o700
@@ -198,16 +205,42 @@ def test_a_front_that_is_not_what_the_plugin_wrote_lets_nobody_through(world, mo
     assert dispatch(world, message(), monkeypatch=monkeypatch)[0]["action"] == "skip"
 
 
-def test_an_apply_makes_a_changed_front_what_it_was_and_leaves_a_foreign_profile_alone(world):
+def test_an_apply_and_the_gateway_make_a_changed_front_what_it_was_and_leave_a_foreign_profile_alone(world, monkeypatch):
     applied(world)
-    (world.home("members-front") / "config.yaml").write_text(front.HEAD + "\nmodel: {}\n", encoding="utf-8")
-    manage.reconcile(BOT, root=world.root)
+    folder = world.home("members-front")
+    for again in (lambda: manage.reconcile(BOT, root=world.root), lambda: front.mend(world.root)):
+        for spoil in (lambda: (folder / "config.yaml").write_text("model: {}\n"),                 # what a migration leaves
+                      lambda: ((folder / "config.yaml").unlink(), (folder / ".env").unlink()),
+                      lambda: shutil.rmtree(folder)):
+            spoil()
+            assert front.problems("members", world.root)
+            again()
+            assert front.problems("members", world.root) == []
+    monkeypatch.setattr(relay, "Relay", lambda root: SimpleNamespace(thread=SimpleNamespace(start=lambda: None)))
+    (folder / ".env").unlink()
+    relay.start(world.root)                                     # when the bot connects
     assert front.problems("members", world.root) == []
+    relay._RELAYS.clear()
     world.make_profile("mine-front", {"model": {"default": "m"}})
     world.make_profile("mine", member_profile_config())
     with pytest.raises(ValueError, match="did not make"):
         front.write("mine", world.root)
     assert world.read("mine-front") == {"model": {"default": "m"}}
+
+
+def test_no_route_leads_to_a_front_that_could_not_be_written(world):
+    world.make_profile("members-front", {"model": {"default": "somebody else's"}})
+    with pytest.raises(manage.Refused, match="has not been set up"):
+        manage.reconcile(BOT, root=world.root)
+    assert not world.read("default").get("profile_routes")
+    assert world.read("members-front") == {"model": {"default": "somebody else's"}}
+
+
+def test_the_front_names_the_version_of_its_configuration(world, monkeypatch):
+    """Else every ``hermes update`` rewrites it."""
+    monkeypatch.setattr(hermes_api, "config_version", lambda: 61)
+    applied(world)
+    assert world.read("members-front")["_config_version"] == 61
 
 
 def test_a_hermes_without_the_proxy_mode_cannot_have_it_switched_on(world, monkeypatch):
@@ -232,6 +265,11 @@ def marked(text, user=ANN, id="m1", key=KEY, channel=CHAN):
     return mark.add(text, key, message=id, user=user, guild=GUILD, channel=channel)
 
 
+def changed(text):
+    """One digit of the signature is another."""
+    return text[:-2] + ("1" if text[-2] == "0" else "0") + text[-1]
+
+
 def test_marks_survive_what_hermes_does_to_a_text_and_leave_no_trace():
     joined = f"[Ann] {marked('hello')}\n{marked('and @this', user=BEN, id='m2')}"
     text, marks = mark.take(joined, KEY)
@@ -240,8 +278,16 @@ def test_marks_survive_what_hermes_does_to_a_text_and_leave_no_trace():
     assert hooks.references([joined.replace("@this", "")]) == []
 
 
+def test_a_long_text_costs_its_length():
+    """What a member can send is one message and what Hermes quotes of the text files attached to it."""
+    for text in (" " * 1_000_000, "\u27e6dsp." * 200_000, "\u27e6dsp.e30." * 100_000, "a" * 1_000_000):
+        began = time.perf_counter()
+        assert mark.take(marked(text), KEY)[0] == text
+        assert time.perf_counter() - began < 2
+
+
 @pytest.mark.parametrize("forge", [lambda t: marked(t, key="x" * 64), lambda t: t + " \u27e6dsp.e30." + "0" * 64 + "\u27e7",
-                                   lambda t: marked(t)[:-2] + "0\u27e7"])
+                                   lambda t: changed(marked(t))])
 def test_a_mark_nobody_signed_is_text(forge):
     text, marks = mark.take(forge("hi"), KEY)
     assert marks == [] and "dsp." in text
@@ -264,13 +310,38 @@ def test_the_front_asks_what_the_member_profile_asks(world, monkeypatch):
     result, told = dispatch(world, message("look at @url:http://x"), monkeypatch=monkeypatch)
     assert result["action"] == "skip" and told == [hooks.HOST_CONTENT_REFUSED]
     assert dispatch(world, message("/new"), monkeypatch=monkeypatch)[0] is None            # a command keeps its words
+    for word in ("/btw what", "/bg do", "/background do", "/anything"):                    # one that may ask a model
+        assert dispatch(world, message(word), monkeypatch=monkeypatch)[0]["action"] == "skip"
     world.write("members", {"model": {"default": "m"}})                                   # fails its check now
     assert dispatch(world, message("hello"), monkeypatch=monkeypatch)[0]["action"] == "skip"
 
 
+def test_attachments_come_off_the_message_and_the_model_is_told(world, monkeypatch):
+    """Hermes would have a model describe them in the gateway."""
+    applied(world)
+    event = message("look")
+    event.media_urls, event.media_types, event.media_filenames = ["/c/a.png", "/c/b.ogg"], ["image/png", "audio/ogg"], ["a"]
+    result, _ = dispatch(world, event, monkeypatch=monkeypatch)
+    text, marks = mark.take(result["text"], profiles.load(world.root).keys["members"])
+    assert text == "look\n\n" + hooks.ATTACHED.format(2) and len(marks) == 1
+    assert (event.media_urls, event.media_types, event.media_filenames) == ([], [], [])
+    settle(world, None)
+    event = message("look", profile="members")
+    event.media_urls = ["/c/a.png"]
+    assert dispatch(world, event, monkeypatch=monkeypatch)[0] is None and event.media_urls == ["/c/a.png"]
+
+
 def test_the_member_profile_itself_answers_nobody_while_it_is_switched_on(world, monkeypatch):
     applied(world)
-    assert dispatch(world, message(profile="members"), monkeypatch=monkeypatch)[0]["action"] == "skip"
+    result, told = dispatch(world, message(profile="members"), monkeypatch=monkeypatch)
+    assert result["action"] == "skip" and told == [hooks.TURN_REFUSED]
+
+
+def test_after_switching_off_the_front_says_so_until_the_gateway_restarts(world, monkeypatch):
+    applied(world)
+    settle(world, None)
+    result, told = dispatch(world, message(), monkeypatch=monkeypatch)
+    assert result["action"] == "skip" and told == [hooks.TURN_REFUSED]
 
 
 @pytest.mark.parametrize("profile, platform, ended", [
@@ -311,12 +382,16 @@ def test_the_second_hermes_gets_the_model_and_no_key_in_a_file(world):
     written = dict(world.read("members"), model={"default": "m", "provider": "custom", "api_key": "sk-file",
                                                  "base_url": "http://h/v1", "max_tokens": 5},
                    custom_providers=[{"name": "x", "key_env": "NAME", "api_key": "${OPENROUTER_API_KEY}",
-                                      "extra_headers": {"X-Any": "sk-header"}}],
+                                      "extra_headers": {"X-Any": "sk-header", "Authorization": "Bearer ${OPENROUTER_API_KEY}"}},
+                                     {"name": "y", "base_url": "https://me:sk-address@h/v1"}],
                    discord={"allow_from": ["1"]}, mcp_servers={"x": {}})
     world.write("members", written)
     made = home.make(folder)
     ours = json.loads(made["files"]["config.yaml"])
-    assert not any(s in json.dumps(made["files"]) for s in ("sk-env", "sk-file", "sk-header"))
+    assert not any(s in json.dumps(made["files"]) for s in ("sk-env", "sk-file", "sk-header", "sk-address"))
+    first, second = ours["custom_providers"]
+    assert made["env"][first["extra_headers"]["Authorization"][2:-1]] == "Bearer sk-env"
+    assert made["env"][second["base_url"][2:-1]] == "https://me:sk-address@h/v1" and ours["model"]["base_url"] == "http://h/v1"
     named = {ours["model"]["api_key"][2:-1], ours["custom_providers"][0]["extra_headers"]["X-Any"][2:-1]}
     assert {made["env"][name] for name in named} == {"sk-file", "sk-header"} and made["env"]["OPENROUTER_API_KEY"] == "sk-env"
     assert ours["model"]["max_tokens"] == 5 and ours["custom_providers"][0]["key_env"] == "NAME"
@@ -458,6 +533,13 @@ def test_a_wrong_key_reaches_nobody(running):
     assert running.broker.asked == []
 
 
+def test_what_comes_with_a_wrong_key_is_not_read(running):
+    with socket.create_connection(("127.0.0.1", running.relay.port), timeout=30) as sock:
+        sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer x\r\n"
+                     b"Content-Length: 600000000\r\n\r\nabc")
+        assert hooks.TURN_REFUSED.encode() in sock.recv(65536) + sock.recv(65536)
+
+
 def test_only_our_relay_can_say_that_it_is_there(running):
     root = running.world.root
     assert asyncio.run(relay.ready("members", root)) is True
@@ -524,6 +606,11 @@ def test_the_broker_is_started_once_and_again_when_the_profile_changes(world, mo
     assert done == [("made", ["members"], {"member_nice": 7}), "start"]
     world.write("members", dict(world.read("members"), model={"default": "another"}))
     assert hold.keep("members") == keys and done[2:] == [("change", 1), "start"]
+    good = world.read("members")
+    world.write("members", {"model": {"default": "m"}})         # fails its check: no answers, and nobody else's end
+    assert hold.keep("members") == {} and hold.keep("other") == {} and len(done) == 4
+    world.write("members", good)
+    assert hold.keep("members") == keys and len(done) == 4
     hold.close()
     assert hold.keep("members") == {} and done[-1] == "close"
     monkeypatch.setattr(second_hermes, "foreign_keys", lambda code: "/code/of/it/.env")
@@ -570,5 +657,8 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
     assert "no second Hermes in" in "\n".join(needs.lines(world.root, world.pid + 1))     # what an earlier gateway left
     monkeypatch.setattr(second_hermes, "processes_left", lambda: 200.0)
     assert "member_processes" in "\n".join(needs.notes(world.root))
+    settle(world, "Members, nobody")
+    lines = "\n".join(needs.lines(world.root, world.pid))
+    assert "no effect: 'Members'" in lines and "no effect: 'nobody'" in lines
     settle(world, None)
     assert needs.lines(world.root, world.pid) == []

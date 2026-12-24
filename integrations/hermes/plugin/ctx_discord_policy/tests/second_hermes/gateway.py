@@ -9,6 +9,7 @@ gives its Discord adapter; what came of each is printed as one line of JSON (``n
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -30,6 +31,7 @@ FOLDER = Path(sys.argv[1])
 ROOT = FOLDER / "root"
 FRONT = ROOT / "profiles" / "members-front"
 KEY = "sk-of-the-member-profile"
+PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
 def build(port: int) -> None:
@@ -43,10 +45,16 @@ def build(port: int) -> None:
         "model": {"default": "test-model", "provider": "custom", "base_url": f"http://127.0.0.1:{port}/v1",
                   "api_key": "sk-of-the-operator"},
         "group_sessions_per_user": False,                           # one conversation for everybody in a channel
-        "discord": {"allow_from": [OP], "require_mention": True, "auto_thread": False},
+        "discord": {"allow_from": [OP], "require_mention": True, "auto_thread": False,
+                    "group_user_allowed_commands": ["btw", "bg", "background"]},   # commands that ask a model
         "platforms": {"discord": {"enabled": True}},
         "plugins": {"enabled": ["ctx_discord_policy"], "entries": {"ctx_discord_policy": {"settings": {
             "operators": [OP], "member_second_hermes": "members"}}}}}), encoding="utf-8")
+    # A login of the operator's: Hermes gives it to every profile that has no key of its own.
+    (ROOT / "auth.json").write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {"openrouter": [{
+        "id": "op", "label": "operator", "auth_type": "api_key", "priority": 0, "source": "manual",
+        "access_token": "sk-of-the-operators-login", "base_url": f"http://127.0.0.1:{port}/v1"}]}}), encoding="utf-8")
+    os.chmod(ROOT / "auth.json", 0o600)
     install_plugin(ROOT / "plugins" / "ctx_discord_policy")
     create_profile("members", no_alias=True, no_skills=True, seed_model=False)
     members = ROOT / "profiles" / "members"
@@ -165,8 +173,14 @@ class Gateway:
             return None
         await self._told(name, events, [all_of_them()])
 
-    async def tell(self, name: str, *messages, limit: float = 120) -> None:
+    async def tell(self, name: str, *messages, limit: float = 120, picture: bool = False) -> None:
         events = [await self.event(text, author) for text, author in messages]
+        for event in events if picture else ():
+            from gateway.platforms.base import MessageType
+
+            file = FOLDER / "picture.png"
+            file.write_bytes(PICTURE)
+            event.media_urls, event.media_types, event.message_type = [str(file)], ["image/png"], MessageType.PHOTO
         await self._told(name, events, [asyncio.wait_for(self.adapter._message_handler(event), limit) for event in events])
 
     async def _told(self, name: str, events: list, turns: list) -> None:
@@ -195,18 +209,22 @@ async def main(gateway: Gateway) -> None:
     gateway.numbers = iter([9001, 9002, *range(9100, 9900)])
     await tell("the author of each is named", ("yes", ann), ("yes", ben))
     await gateway.meanwhile("while a turn runs", ("SLOW 3", ann), ("meanwhile one", ben), ("meanwhile two", ann))
-    await tell("a turn in the background", ("/background do it", ann))
-    await tell("a side question", ("/btw do it", ann))
+    declined = gateway.front_module("policy.hooks")._DECLINED          # else the same member is told once a minute
+    for name, text in (("a turn in the background", "/bg do it"), ("the same by its long name", "/background do it"),
+                       ("a side question", "/btw do it")):
+        declined.clear()
+        await tell(name, (text, ann))
+    await tell("a picture", ("what is this", ann), picture=True)
 
     relay.stop(ROOT)
     relay._RELAYS.clear()
     await asyncio.sleep(1.5)
+    declined.clear()
     await tell("no relay", ("hello", ann))
 
     # The files of the front, one after the other, with the plugin's copy loaded and then without it
-    declined = gateway.front_module("policy.hooks")._DECLINED          # else the same member is told once a minute
+    declined.clear()
     kept = {name: (FRONT / name).read_bytes() for name in ("config.yaml", ".env")}
-    link = os.readlink(FRONT / "plugins" / "ctx_discord_policy")
 
     def spoil(*names, key: bool = False):
         for name in names:
@@ -232,10 +250,14 @@ async def main(gateway: Gateway) -> None:
     await tell("not loaded", ("hello", ann))
     for name, change in changes.items():
         change()
+        if name == "neither":                       # nothing says any more that this is a front: written again within half
+            front.mend(ROOT)                        # a minute, and before the bot connects
         await tell(f"not loaded, {name}", ("hello", ann))
         restore()
-    await tell("not loaded, in the background", ("/background do it", ann))
-    (FRONT / "plugins" / "ctx_discord_policy").symlink_to(link, target_is_directory=True)
+    await tell("not loaded, in the background", ("/bg do it", ann))
+    await tell("not loaded, a side question", ("/btw do it", ann))
+    await tell("not loaded, a picture", ("what is this", ann), picture=True)
+    front.mend(ROOT)
     print(json.dumps({"name": "the front", "problems": front.problems("members", ROOT)}), flush=True)
     status = gateway.module("second.needs").said(ROOT, os.getpid())
     print(json.dumps({"name": "status", "state": status, "lines": gateway.module("second.needs").lines(ROOT, os.getpid())}),

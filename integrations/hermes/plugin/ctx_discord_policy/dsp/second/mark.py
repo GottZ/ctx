@@ -23,7 +23,8 @@ import secrets
 from dataclasses import dataclass
 from typing import Any
 
-_MARK = re.compile(r"[ \t]*\u27e6dsp\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})\u27e7")
+# At most the one space add() puts before it: a run of them before what might be a mark would cost its length squared.
+_MARK = re.compile(r" ?\u27e6dsp\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})\u27e7")
 _FIELDS = ("message", "user", "guild", "channel")
 
 

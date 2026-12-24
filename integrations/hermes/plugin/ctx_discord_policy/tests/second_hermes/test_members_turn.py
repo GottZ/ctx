@@ -1,6 +1,6 @@
 """A member's message on its whole way: Hermes' own gateway and Discord adapter, the plugin's front, relay and broker, a
 second Hermes as a process of its own, and back (``gateway.py`` beside this file runs it once; every test reads what came of
-it). Whatever is missing or changed on the way, no agent begins in the gateway."""
+it). Whatever is missing or changed on the way, the gateway asks no model."""
 
 from __future__ import annotations
 
@@ -55,8 +55,9 @@ def test_nothing_of_the_plugins_mark_reaches_the_model_or_discord(run):
         assert "dsp." not in json.dumps([step.get("said"), [call["users"] for call in step.get("asked", ())]])
 
 
-def test_no_agent_ever_begins_in_the_gateway(run):
-    assert {name: step["here"] for name, step in run.items() if step.get("here", 0)} == {}
+def test_no_model_is_ever_asked_by_the_gateway(run):
+    """With a login of the operator's there for the taking, and with the plugin's copy in the front not loaded."""
+    assert {name: step["here"] for name, step in run.items() if step.get("here", 0) and "not loaded" not in name} == {}
     assert all(call["key"] == "sk-of-the-member-profile" for step in run.values() for call in step.get("asked", ()))
     assert {place for step in run.values() for place in step.get("routed", ())} == {"members-front"}
 
@@ -78,18 +79,29 @@ def test_messages_that_come_in_while_a_turn_runs_are_answered_too(run):
 
 
 @pytest.mark.parametrize("what", ["no relay", *(f"loaded, {n}" for n in ("no config.yaml", "no .env", "neither", "a wrong key")),
-                                  "not loaded", *(f"not loaded, {n}" for n in ("no config.yaml", "no .env", "a wrong key"))])
+                                  "not loaded", *(f"not loaded, {n}" for n in ("no config.yaml", "no .env", "neither",
+                                                                               "a wrong key"))])
 def test_whatever_is_missing_the_member_is_told_to_try_later(run, what):
     step = run[what]
     assert step["asked"] == [] and step["here"] == 0
     assert len(step["said"]) == 1 and step["said"][0].startswith(LATER)
 
 
-@pytest.mark.parametrize("what", ["not loaded, neither", "a turn in the background", "a side question",
-                                  "not loaded, in the background"])
-def test_where_nothing_of_the_plugin_is_left_there_is_nothing_to_run_a_turn_with(run, what):
+@pytest.mark.parametrize("what", ["a turn in the background", "the same by its long name", "a side question"])
+def test_a_command_that_asks_a_model_is_not_available(run, what):
     step = run[what]
-    assert step["asked"] == [] and step["here"] == 0
+    assert step["asked"] == [] and step["here"] == 0 and "not available here" in step["said"][0]
+
+
+@pytest.mark.parametrize("what", ["in the background", "a side question", "a picture"])
+def test_without_the_plugin_a_front_has_no_model_to_ask(run, what):
+    assert run[f"not loaded, {what}"]["asked"] == []
+
+
+def test_a_picture_stays_out_and_the_model_is_told(run):
+    asked = run["a picture"]["asked"]
+    assert len(asked) == 1 and asked[0]["users"][-1].endswith("cannot be read here.]")
+    assert "what is this" in asked[0]["users"][-1] and run["a picture"]["said"][0].startswith("heard")
 
 
 def test_the_relay_opens_again_and_the_front_is_what_was_written(run):
@@ -99,5 +111,5 @@ def test_the_relay_opens_again_and_the_front_is_what_was_written(run):
 
 def test_the_second_hermes_is_what_status_says(run):
     state = run["status"]["state"]["members"]
-    assert state["state"] == "up" and state["answered"] >= 1
+    assert state["state"] == "up" and state["folder"].endswith("/members/members/run")
     assert any("members: up since" in line for line in run["status"]["lines"])

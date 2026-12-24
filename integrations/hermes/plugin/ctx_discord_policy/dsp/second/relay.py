@@ -32,7 +32,7 @@ from typing import Any, Mapping, Optional
 from .. import config, hermes_api, manage
 from ..managed import withdraw
 from ..turn import answer as answer_filter
-from . import mark, needs, profiles
+from . import front, mark, needs, profiles
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -88,17 +88,20 @@ class Hold:
         names = [name for name in profiles.chosen(self.root) if name in keys]
         code = hermes_code(self.root)
         stops = needs.stops(self.root, code)
-        look = [name for name in names if name == asked or asked is None or name not in self._made]
+        look = [name for name in names if name == asked or asked is None
+                or name not in self._made and name not in self.why]
         made = dict(zip(look, manage.second_homes(look, self.root)))
         with self._lock:
             if self._over:
                 return {}
-            self._made = {name: made.get(name) or self._made[name] for name in names}
-            members, why = [], {}
-            for name, home in self._made.items():
-                if stops or "why" in home:
-                    why[name] = "; ".join(stops) or home["why"]
-                    continue
+            why = {name: "; ".join(stops) or home["why"] for name, home in made.items() if stops or "why" in home}
+            why.update({name: said for name, said in self.why.items() if name in names and name not in made})
+            # A profile that fails its check gets no answers (it is not in what this returns), and what was made of it before
+            # stays with the broker: to take it out would end the answers other profiles are working on.
+            self._made = {name: made[name] if name in made and "why" not in made[name] else self._made[name]
+                          for name in names if name in made and "why" not in made[name] or name in self._made}
+            members = []
+            for name, home in ({} if stops else self._made).items():
                 members.append(Member(name=name, folder=profiles.member_folder(self.root, name),
                                       key=_member_key(keys[name]), env=home["env"], files=home["files"], code=code,
                                       keep_out=(str(self.root),)))
@@ -112,12 +115,13 @@ class Hold:
                 self.broker.change(settings=settings, members=members)
                 self.broker.stop()
             if not members:
+                self._serves = serves
                 return {}
             if self.broker is None:
                 self.broker = Broker(port=0, folder=profiles.broker_folder(self.root), settings=settings, members=members)
             self._serves = serves
             self.broker.start()                         # harmless while it runs
-            return {member.name: member.key for member in members} if self.broker.running() else {}
+            return {m.name: m.key for m in members if m.name not in why} if self.broker.running() else {}
 
     def running(self) -> bool:
         return self.broker is not None and self.broker.running()
@@ -166,6 +170,8 @@ class Relay:
     async def _serve(self) -> None:
         from aiohttp import web
 
+        from ..broker.launch import _listen             # for this process alone, on Windows too
+
         self._loop, self._over = asyncio.get_running_loop(), asyncio.Event()
         record = profiles.load(self.root)
         app = web.Application(client_max_size=0)        # only the gateway gets this far
@@ -174,7 +180,7 @@ class Relay:
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.1)
         await runner.setup()
         try:
-            await web.TCPSite(runner, "127.0.0.1", record.port, reuse_address=True).start()
+            await web.SockSite(runner, _listen(record.port)).start()
             self.port, self.failed = record.port, ""
             self._up.set()
             if self._ended.is_set():                    # told to end while it began
@@ -184,6 +190,7 @@ class Relay:
                 try:
                     await asyncio.wait_for(self._over.wait(), withdraw.INTERVAL)
                 except asyncio.TimeoutError:
+                    await asyncio.to_thread(front.mend, self.root)
                     await asyncio.to_thread(self._tell_held)
         finally:
             await runner.cleanup()
@@ -254,16 +261,14 @@ class Relay:
         name, key = await asyncio.to_thread(self._whose, request)
         if name is None:
             logger.warning("ctx_discord_policy: a turn reached the relay with a key that is no member profile's")
-        try:
-            body = await request.json()
-        except ValueError:
-            body = None
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store"})
-        await response.prepare(request)
         try:
+            # Only the gateway's text is read, however long it is; what comes with a wrong key is not.
+            text = None if name is None else await asyncio.to_thread(_said, await request.read())
+            await response.prepare(request)
             try:
-                text = TURN_REFUSED if name is None else await self._turn(
-                    name, key, request.headers.get("X-Hermes-Session-Id", ""), body, response)
+                text = TURN_REFUSED if text is None else await self._turn(
+                    name, key, request.headers.get("X-Hermes-Session-Id", ""), text, response)
             except GivenUp:
                 raise
             except Exception:
@@ -278,10 +283,10 @@ class Relay:
             logger.info("ctx_discord_policy: Hermes gave a member's turn up; the second Hermes was told to stop")
         return response
 
-    async def _turn(self, name: str, key: str, session: str, body: Any, response: Any) -> str:
+    async def _turn(self, name: str, key: str, session: str, said: str, response: Any) -> str:
         from ..policy.hooks import TURN_REFUSED
 
-        text, marks = mark.take(_said(body), key)
+        text, marks = await asyncio.to_thread(mark.take, said, key)
         if not session or not marks or not self._first_time(marks):
             logger.warning("ctx_discord_policy: a turn of profile %r reached the relay without having passed its front's "
                            "check; it gets no answer", profiles.front_name(name))
@@ -293,9 +298,9 @@ class Relay:
         member = (await asyncio.to_thread(self.hold.keep, name)).get(name)
         if member is None:
             return TURN_REFUSED
-        said = await self._ask(self.hold.broker.port, member, session, instructions, text, response)
+        answer = await self._ask(self.hold.broker.port, member, session, instructions, text, response)
         try:
-            return await asyncio.to_thread(answer_filter.member_answer, said, asker) or WITHHELD
+            return await asyncio.to_thread(answer_filter.member_answer, answer, asker) or WITHHELD
         except Exception:
             logger.exception("ctx_discord_policy: a member's answer could not be filtered; it is withheld")
             return WITHHELD
@@ -319,8 +324,7 @@ class Relay:
         from ..policy import hooks
         from ..turn import context, facts
 
-        front = profiles.front_name(name)
-        instance = Instance(hermes_api.PLUGIN, front, hermes_api.profile_home(front, self.root), self.root)
+        instance = Instance(hermes_api.PLUGIN, profiles.front_name(name), front.home(name, self.root), self.root)
         last = marks[-1]
         if len({(m.guild, m.channel) for m in marks}) != 1:
             logger.warning("ctx_discord_policy: a turn of messages from several channels gets no answer")
@@ -378,9 +382,13 @@ def _delta(data: bytes) -> str:
         return ""
 
 
-def _said(body: Any) -> str:
+def _said(sent: bytes) -> str:
     """The last message of the user in what Hermes sends: the turn's. What it sends before that is the front's own
     history, and the second Hermes keeps its own."""
+    try:
+        body = json.loads(sent)
+    except ValueError:
+        return ""
     messages: Any = body.get("messages") if isinstance(body, Mapping) else None
     for message in reversed(messages if isinstance(messages, list) else []):
         if isinstance(message, dict) and message.get("role") == "user":
@@ -409,6 +417,7 @@ def start(root: Path) -> Optional[Relay]:
             logger.warning("ctx_discord_policy: %s names %s, and no operator has applied it yet", profiles.SETTING,
                            ", ".join(names))
             return None
+        front.mend(root)
         relay = _RELAYS[str(root)] = Relay(Path(root))
         relay.thread.start()
         return relay
@@ -434,7 +443,8 @@ async def ready(profile: str, root: Any) -> bool:
         return False
     asked = secrets.token_hex(16)
     # A look at a profile that changed waits for the check of it, which has its own limit.
-    limit = ClientTimeout(total=2 * float(config.setting(root, "member_check_seconds")), sock_connect=2)
+    seconds = await asyncio.to_thread(config.setting, root, "member_check_seconds")
+    limit = ClientTimeout(total=2 * float(seconds), sock_connect=2)
     try:
         async with ClientSession(timeout=limit) as http:
             async with http.get(f"{profiles.url(record)}/ready", params={"profile": profile, "ask": asked}) as said:

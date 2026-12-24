@@ -54,6 +54,17 @@ def chosen(root: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(name for name in names if hermes_api.valid_profile_name(name) and name != "default"))
 
 
+def without_effect(root: Any) -> list[str]:
+    """The entries of the setting that name no profile Hermes has, for whoever wrote them."""
+    try:
+        entries, _ = config.list_entries(config.raw_setting(root, SETTING))
+    except Exception as exc:  # noqa: BLE001 -- as in chosen()
+        return [f"the setting cannot be read ({exc})"]
+    there = [name for name in chosen(root) if hermes_api.profile_exists(name, Path(root))]
+    return [f"{entry!r} is no profile that members could be routed to" for entry in entries
+            if not isinstance(entry, str) or entry.strip() not in there]
+
+
 def front_name(profile: str) -> str:
     """The front of member profile ``profile``. A name too long for Hermes is cut and told apart by its hash."""
     if len(profile) + len(SUFFIX) <= NAME_MAX:

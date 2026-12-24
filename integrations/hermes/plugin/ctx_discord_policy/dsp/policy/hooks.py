@@ -53,7 +53,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from .. import config, manage
+from .. import config, hermes_api, manage
 from ..instance import Instance
 from ..managed import checker
 from ..second import front, mark, relay
@@ -78,6 +78,10 @@ HOST_CONTENT_REFUSED = ("This message was not passed on: references that start w
 # Anything that looks like the start of one of Hermes' references: what its parser is asked about first, and all there
 # is to go by when it cannot be asked (fail closed). The start is only looked at (``(?=...)``), so one that is the value
 # of another (``@note:@file:x``) is found as well.
+# What of Hermes' own commands a member may use where their turns run in a second Hermes: these ask no model. Others may,
+# in the gateway, which is what the second Hermes is there against; so no command counts that is not named here.
+FRONT_COMMANDS = frozenset({"new", "reset", "stop", "help", "commands", "whoami"})
+ATTACHED = "[The sender attached {} file(s). What the message does not quote of them cannot be read here.]"
 _REFERENCE_LIKE = re.compile(r"(?<![\w/])(?=(@[A-Za-z][A-Za-z0-9_-]*:\S|@(?:diff|staged)\b))")
 DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
 DECLINE_KEEP = 1024       # replies remembered for that window, per process
@@ -191,6 +195,12 @@ def member_profile_ok(name: str, root: Any, wait: Optional[float] = None) -> boo
         landed = found
 
 
+def is_front(profile: str, root: Any) -> bool:
+    """Whether ``profile`` is a front: of a profile that is switched on, or one the plugin made for one that was."""
+    return profile.endswith(second.SUFFIX) and (second.behind(profile, root) is not None or front.is_one(
+        hermes_api.profile_home(profile, root)))
+
+
 def elsewhere(instance: Instance, turn: Any) -> bool:
     """Whether a turn that got here belongs into the second Hermes: every one of a front, whoever's it is and wherever it
     comes from, and every Discord turn of the member profile behind it. A front counts while its files are there, also
@@ -199,7 +209,7 @@ def elsewhere(instance: Instance, turn: Any) -> bool:
         return False
     if instance.profile.endswith(second.SUFFIX):
         try:
-            return second.behind(instance.profile, instance.root) is not None or front.is_one(instance.home)
+            return is_front(instance.profile, instance.root)
         except Exception:
             logger.warning("ctx_discord_policy: whether profile %r is a front cannot be read", instance.profile, exc_info=True)
             return True
@@ -494,13 +504,20 @@ def _is_operator(root: Any, user_id: Any) -> bool:
 
 def _onward(instance: Instance, event: Any, source: Any) -> Optional[dict]:
     """What a message that may go on needs on its way: nothing in the gateway's own turn; to a front's relay, the mark that
-    says whose it is (:mod:`dsp.second.mark`). A command keeps its words: Hermes answers it itself, and a turn one of them
-    begins is not a member's."""
+    says whose it is (:mod:`dsp.second.mark`). A command keeps its words: Hermes answers it itself. Attachments do not go
+    along yet, and are taken off the message: Hermes would have a model describe a picture, or write down what is said in a
+    recording, before it hands the text on."""
     behind = second.behind(str(getattr(source, "profile", None) or ""), instance.root)
     if behind is None or command(event):
         return None
+    text, attached = str(getattr(event, "text", None) or ""), len(getattr(event, "media_urls", None) or ())
+    for name in ("media_urls", "media_types", "media_filenames"):
+        if isinstance(there := getattr(event, name, None), list):
+            there.clear()
+    if attached:
+        text = f"{text}\n\n{ATTACHED.format(attached)}".strip()
     return {"action": "rewrite", "text": mark.add(
-        str(getattr(event, "text", None) or ""), second.load(instance.root).keys[behind],
+        text, second.load(instance.root).keys[behind],
         message=getattr(event, "message_id", None), user=getattr(source, "user_id", None),
         guild=getattr(source, "scope_id", None) or getattr(source, "guild_id", None),
         channel=getattr(source, "parent_chat_id", None) or getattr(source, "chat_id", None))}
@@ -532,6 +549,9 @@ def dispatch_decision(instance: Instance, event: Any, source: Any, since: Option
         return found
     if found and found.check.ok:
         why = host_content(event, found.commands)
+        if why is None and (word := command(event)) and word not in FRONT_COMMANDS \
+                and second.behind(profile, instance.root) is not None:
+            why = f"the command /{word}, which is not available in a second Hermes"
         if why is None:
             _CHECKED.note("message", _message_key(getattr(event, "message_id", None), getattr(source, "chat_id", None),
                                                   getattr(source, "user_id", None)), True)
@@ -541,7 +561,7 @@ def dispatch_decision(instance: Instance, event: Any, source: Any, since: Option
     return {"action": "skip",
             "reason": f"ctx_discord_policy: a non-operator's Discord message routed to profile {profile!r}, "
                       "which is not a member profile that passes its check"}, \
-        TURN_REFUSED if second.behind(profile, instance.root) or second.switched_on(profile, instance.root) else False
+        TURN_REFUSED if second.switched_on(profile, instance.root) or is_front(profile, instance.root) else False
 
 
 def make_pre_gateway_dispatch(instance: Instance):
@@ -569,7 +589,7 @@ def make_pre_gateway_dispatch(instance: Instance):
             if reply:
                 _decline(gateway, event, source, *([reply] if isinstance(reply, str) else []))
             elif result is not None and result["action"] == "rewrite" and not await relay.ready(
-                    second.behind(source.profile, instance.root), instance.root):
+                    await asyncio.to_thread(second.behind, source.profile, instance.root), instance.root):
                 _decline(gateway, event, source, TURN_REFUSED)
                 return {"action": "skip", "reason": "ctx_discord_policy: the second Hermes for this message cannot be reached"}
             return result

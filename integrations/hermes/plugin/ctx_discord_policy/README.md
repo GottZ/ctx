@@ -1158,32 +1158,43 @@ To switch it on for the member profile `members`:
    commas).
 2. `hermes ctx-discord-policy check-profile members` until it says `ready`. It names what is missing: a Hermes that cannot
    do it, a `.env` beside Hermes' code, a login the profile uses.
-3. `hermes ctx-discord-policy apply`, then restart the gateway, then `apply` again if a server is still pending. Between the
-   apply and the restart the members of that profile are told to try again later.
+3. `hermes ctx-discord-policy apply`, then restart the gateway, then `apply` again if a server is still pending.
 
-To switch it off, empty the setting, apply and restart. Your member profile is as you left it: the plugin changes nothing
+From the moment the setting is written until that restart the members of the profile are told to try again later: once a
+profile is named there, no turn of theirs runs in the gateway.
+
+To switch it off, empty the setting, apply and restart; until the restart those members are told to try again later. Your member profile is as you left it: the plugin changes nothing
 in it for this. The conversations members had meanwhile stay in the second Hermes' folder.
 
 What happens then:
 
 - **Your member profile holds the settings, and nobody's turn runs in it.** The plugin makes a second profile,
-  `members-front`, and members' routes lead there. It has no model, no key of a provider and no login; it holds the
-  plugin and the address Hermes' proxy mode (`gateway.proxy_url`) sends its messages to, a port of 127.0.0.1 in the
-  gateway. Do not edit it: a front that is not what the plugin wrote lets nobody through until the next apply.
+  `members-front`, and members' routes lead there. It holds the plugin and the address Hermes' proxy mode
+  (`gateway.proxy_url`) sends its messages to, a port of 127.0.0.1 in the gateway. It has no key of a provider and no
+  login, and because Hermes gives such a profile the default profile's logins, it names a model at an address where there
+  is none. Do not edit it: a front that is not what the plugin wrote lets nobody through, and the gateway writes it again
+  when the bot connects and every half minute.
 - **From your member profile the second Hermes gets** its `model`, its providers and fallbacks, `agent`, `auxiliary`,
   `compression` and the like, `SOUL.md`, and the keys in its `.env`, with the administrator's settings (`/etc/hermes`)
-  over them. A key written into `config.yaml` itself is handed over like one in `.env`. A change counts from the next
-  message on; the plugin's process is then started anew for all profiles, and answers being worked on are lost.
+  over them. A key written into `config.yaml` itself is handed over like one in `.env`, and so is an address with a
+  password in it. A change counts from the next message on; the plugin's process is then started anew for all profiles,
+  and answers being worked on are lost.
 - **The checks are the same**: the profile's check, the servers you let in, `@` references and skill commands, what is
   taken out of an answer. The guidance of the server and what a message quotes reach the model as before. Where Hermes
   joins messages of several people into one turn, nobody's quoted messages are added and the answer pings nobody.
-- **Anything missing means no answer, never a turn in the gateway**: no process, no port, a changed front, a wrong key.
-  The member is told to try again later.
+- **Anything missing means no answer, not a turn in the gateway**: no process, no port, a changed front, a wrong key, a
+  front in which the plugin is not loaded. The member is told to try again later. One case is left: where `config.yaml`
+  and `.env` of the front are both deleted while the gateway runs and has not loaded the plugin there yet, a message
+  within the next half minute would run as in any profile without a configuration, with a login of the default profile.
 
 Not there yet:
 
 - the tool for the channel's recent messages (`policy_channel_history`);
-- images, documents and voice messages: only the text Hermes makes of a message arrives;
+- images, documents and voice messages: they are taken off the message before Hermes has a model look at them, and the
+  answering model is told that something was attached. The text of a text file, which Hermes quotes in the message,
+  arrives;
+- commands, but for `/new`, `/reset`, `/stop`, `/help`, `/commands` and `/whoami`: others can ask a model in the gateway,
+  so members of such a profile cannot use them, whatever `group_user_allowed_commands` says;
 - logins (OAuth, `auth.json`): the profile needs an API key;
 - `/policy` and the settings page do not show the state; `hermes ctx-discord-policy status` does, with every profile
   that is held and every folder that was laid aside, and the operators get a direct message when a profile is held

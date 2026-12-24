@@ -2764,6 +2764,15 @@ def dashboard_public_url() -> str:
     return url.strip() if isinstance(url, str) else ""
 
 
+@functools.lru_cache(maxsize=1)
+def config_version() -> Optional[int]:
+    """The version of ``config.yaml`` this Hermes writes (``hermes update`` rewrites the file of every profile that has an
+    older one or none); None without Hermes."""
+    found = (default_config() or {}).get("_config_version")
+    return found if isinstance(found, int) else None
+
+
+@functools.lru_cache(maxsize=1)                        # Hermes' code does not change under a running process
 def proxy_mode() -> Optional[bool]:
     """Whether this Hermes can hand the turns of one profile to another server and read its address per profile
     (``gateway.proxy_url``, ``gateway/run_turn.py:_get_proxy_url``; documented under "Proxy Mode"). There is no way to ask
