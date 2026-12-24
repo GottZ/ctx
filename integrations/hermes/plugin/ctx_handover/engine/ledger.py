@@ -1413,6 +1413,7 @@ class Ledger:
             repo_identity=row["repo_identity"],
             state=_loads(row["state"]),  # type: ignore[arg-type]
             last_job_id=row["last_job_id"],
+            at=row["at"],
         )
 
     def map_put(self, row: MapRow) -> None:

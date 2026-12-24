@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from ctx_handover.engine.model import Mode, Options, SessionRef
+from ctx_handover.engine.model import Mode, SessionRef
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
 from ctx_handover.tests.integration._int3_helpers import arrival, run_job, session_in
 from ctx_handover.tests.integration.conftest import builder
@@ -17,11 +17,16 @@ MINE = "only on the laptop\n"
 @pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
 def test_int_a_file_the_server_does_not_send_back_stays_on_the_laptop(online, git):
     server, laptop, _listener, peer = online
+    server.write_settings({"max_file_mb": 1})  # the machine that sends decides what is too large
     origin = laptop.home / "proj"
     if git:
         repo = RepoBuilder.init(origin)
         repo.write("w.txt", "committed\n")
+        repo.write("edit.txt", "committed\n")
         repo.commit_all("one")
+        repo.write("edit.txt", "long ago\n")  # an old stash entry with a secret in it never travels
+        repo.write("old.pem", "-----BEGIN PRIVATE KEY-----\n")
+        repo.stash("long ago", untracked=True)
     else:
         origin.mkdir()
     for name in (".env", "w.txt", "big.txt", "ignored.txt", "gone.txt", "edit.txt"):
@@ -44,8 +49,7 @@ def test_int_a_file_the_server_does_not_send_back_stays_on_the_laptop(online, gi
     sb.user(tip, "work on")
     sb.assistant(tip, "done")
 
-    options = Options(refine="off", yes=True, max_file_bytes=1_000_000)
-    back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip), options=options)
+    back = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip))
     assert back.rc == 0, back.why()
     assert not list(laptop.home.glob("proj-handover-*")), "the way back updates the folder in place"
     assert (origin / "edit.txt").read_text() == "edited on the server\n"
@@ -55,3 +59,16 @@ def test_int_a_file_the_server_does_not_send_back_stays_on_the_laptop(online, gi
         assert (origin / name).read_text() == MINE, name
         assert f"{name} (" in warnings, name
     assert "kept here, the other machine did not send it" in warnings and "gone.txt" not in warnings
+    if not git:
+        return
+
+    # and there again, over the state both ledgers hold: the server's own versions stay, the project lands in place
+    (origin / "edit.txt").write_text("edited on the laptop\n")
+    tip = arrival(laptop, back.job_id)["session_id"]
+    again = run_job(laptop, Mode.PUSH, peer, SessionRef(id=tip), confirm=lambda q: "yes")
+    assert again.rc == 0, again.why()
+    warnings = "\n".join(again.row["result"]["ack"]["warnings"])
+    assert not list(dest.parent.glob("proj-handover-*")), warnings
+    assert (dest / "edit.txt").read_text() == "edited on the laptop\n"
+    assert (dest / "w.txt").read_text().startswith("-----BEGIN") and (dest / "big.txt").stat().st_size > 1_000_000
+    assert "as this machine has it" in warnings and "w.txt" in warnings and "big.txt" in warnings

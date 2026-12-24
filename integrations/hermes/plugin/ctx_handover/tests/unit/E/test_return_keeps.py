@@ -64,6 +64,7 @@ class Trip:
         self.warnings: list[str] = []
         self.skipped: list = []
         self.events: list[tuple[str, str, dict]] = []
+        self.since: float | None = None
 
     def pack(self, src: Path, *, basis=(), cfg=None) -> materialize.PackedItem:
         self.jobs += 1
@@ -75,6 +76,7 @@ class Trip:
             workdir=self.tmp / f"pack{self.jobs}",
             created_at=1_762_646_400.0,
             basis_candidates=basis,
+            since=self.since,
         )
 
     def txn(self, n: int | None = None) -> materialize.WorkspaceTxn:
@@ -566,6 +568,49 @@ def test_git_own_changes_of_a_file_this_machine_held_back_are_never_replaced(rep
     assert repo.ra.path("w.txt").read_text() == MINE
 
 
+def test_git_a_stash_from_before_the_folder_came_says_nothing(repo):
+    """B's old stash entry has a secret and touches a file both work on. It took nothing of what A has."""
+    repo.rb.write("key.txt", KEY)
+    repo.rb.run("stash", "push", "-q", "-u", "-m", "old", "--", "key.txt", "w.txt", identity=True)
+    stashed = int(repo.rb.out("log", "-1", "--format=%ct", "refs/stash"))
+    repo.rb.write("w.txt", "new work there\n")
+    repo.since = stashed + 1.5
+    assert repo.back() == repo.a, repo.warnings
+    assert repo.ra.path("w.txt").read_text() == "new work there\n" and not repo.named("w.txt")
+    repo.since = stashed + 0.5
+    left = gitops.read_left(repo.store, repo.pack(repo.b).doc)
+    assert left.stashed == {b"key.txt", b"w.txt"}, "one from the second the folder came in is not older"
+    repo.rb.run("checkout", "refs/stash", "--", "w.txt")
+    left = gitops.read_left(repo.store, repo.pack(repo.b).doc)
+    assert left.stashed == {b"key.txt"}, "taken out and put back again"
+
+
+def test_git_an_older_sender_with_a_held_back_stash_says_what_it_replaced(repo):
+    repo.rb.write("key.txt", KEY)
+    repo.rb.stash("wip", untracked=True)
+    repo.rb.write("w.txt", "new work there\n")
+    assert repo.back(doc=_older) == repo.a
+    assert repo.ra.path("w.txt").read_text() == "new work there\n"
+    assert any("replaced here" in w and "w.txt" in w for w in repo.warnings), repo.warnings
+    assert repo.ra.path("s.txt").read_text() == MINE and repo.named("s.txt")
+
+
+def test_git_a_branch_that_went_apart_is_not_put_under_the_other_machines_files(repo):
+    """B is on ``other``, and A has commits of its own on that branch: its files would show as changes of A's."""
+    repo.ra.run("branch", "other")
+    shutil.rmtree(repo.b)
+    repo.go()
+    tree = repo.ra.out("rev-parse", "HEAD^{tree}")
+    mine = repo.ra.run("commit-tree", "-p", "HEAD", "-m", "mine", tree, identity=True).stdout.decode().strip()
+    repo.ra.run("update-ref", "refs/heads/other", mine)
+    repo.rb.run("checkout", "-q", "other")
+    repo.rb.write("clean.txt", "there\n")
+    repo.rb.run("commit", "-qm", "there", "clean.txt", identity=True)
+    before = _view(repo.ra)
+    assert repo.back() != repo.a
+    assert _view(repo.ra) == before
+
+
 def test_git_a_version_sent_beside_a_held_back_stash_does_not_replace_uncommitted_changes(repo):
     """B stashes A's changes with a secret among them, then works on: what it sends is not built on them."""
     repo.rb.write("key.txt", KEY)
@@ -592,6 +637,29 @@ def test_folder_a_folder_in_place_of_a_file_goes_to_a_new_folder(folder):
 
 
 # -- the way there again: this machine's own version of a file it held back -------------------------------------------
+
+
+def test_git_the_next_handover_with_a_held_back_change_of_a_tracked_file_lands_in_place(repo):
+    repo.rb.write("w.txt", KEY)
+    for n in range(2):
+        assert repo.back() == repo.a and repo.ra.path("w.txt").read_text() == MINE
+        repo.ra.write("clean.txt", f"edited here {n}\n")
+        assert repo.forth() == repo.b, repo.warnings
+        assert repo.rb.path("w.txt").read_text() == KEY
+        assert repo.rb.path("clean.txt").read_text() == f"edited here {n}\n"
+        assert any("w.txt" in w and "as this machine has it" in w for w in repo.warnings), repo.warnings
+    repo.back()
+    repo.ra.write("w.txt", "changed at both\n")
+    assert repo.forth() != repo.b, "two versions of one file"
+    assert repo.rb.path("w.txt").read_text() == KEY
+
+
+def test_git_an_executable_bit_that_differs_is_named(repo):
+    (repo.b / ".git/info").mkdir(exist_ok=True)
+    (repo.b / ".git/info/exclude").write_text("u.txt\n")
+    assert repo.back() == repo.a
+    os.chmod(repo.a / "u.txt", 0o755)  # noqa: S103 - executable test fixture
+    assert repo.forth() != repo.b, "changed at A, and B's own file is in the way"
 
 
 @pytest.mark.parametrize("why", ["size", "key", "ignored", "ignored-same"])
@@ -922,22 +990,31 @@ def test_folder_a_file_written_while_the_step_waits_is_not_overwritten(folder, m
     assert (folder.a / "w.txt").read_text() == "typed here since\n"
 
 
-def _two_file_systems(monkeypatch) -> None:
-    """The staging lies on another file system than the folder: ``os.replace`` between them fails."""
+def _file_system(monkeypatch, kind: str) -> None:
+    """``apart``: the staging lies on another file system than the folder, ``os.replace`` between them fails.
+    ``no inodes``: a renamed file gets a new inode number."""
     from ctx_handover.engine import filetree
 
     real = os.replace
 
     def replace(src, dst, **kw):
         if ("tree-backup" in str(src)) != ("tree-backup" in str(dst)):
-            raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if kind == "apart":
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if kind == "no inodes":
+                st = os.lstat(src)
+                Path(dst).unlink(missing_ok=True)
+                shutil.copy2(src, dst, follow_symlinks=False)
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                os.unlink(src)
+                return None
         return real(src, dst, **kw)
 
     monkeypatch.setattr(filetree.os, "replace", replace)
 
 
-@pytest.mark.parametrize("apart", [False, True])
-def test_folder_files_and_links_are_replaced_and_deleted_and_come_back(trip, monkeypatch, apart):
+@pytest.mark.parametrize("disk", ["one", "apart", "no inodes"])
+def test_folder_files_and_links_are_replaced_and_deleted_and_come_back(trip, monkeypatch, disk):
     t = trip(ItemKind.FILE_TREE)
     t.a.mkdir()
     for rel in ("changed.txt", "deleted.txt", "v1", "v2"):
@@ -950,8 +1027,7 @@ def test_folder_files_and_links_are_replaced_and_deleted_and_come_back(trip, mon
     (t.b / "old").unlink()
     (t.b / "current").unlink()
     os.symlink("v2", t.b / "current")
-    if apart:
-        _two_file_systems(monkeypatch)
+    _file_system(monkeypatch, disk)
     before = tree_digest(t.a, exclude=())
     txn = t.prepare_back()
     ((_, forward, inverse),) = txn.commit_steps()
@@ -963,14 +1039,13 @@ def test_folder_files_and_links_are_replaced_and_deleted_and_come_back(trip, mon
     assert tree_digest(t.a, exclude=()) == before
 
 
-@pytest.mark.parametrize("apart", [False, True])
-def test_folder_a_file_written_to_until_it_is_moved_aside_is_not_lost(folder, monkeypatch, apart):
+@pytest.mark.parametrize("disk", ["one", "apart"])
+def test_folder_a_file_written_to_until_it_is_moved_aside_is_not_lost(folder, monkeypatch, disk):
     """Somebody saves the file between the last look at it and the move."""
     from ctx_handover.engine import filetree
 
     (folder.b / "w.txt").write_text("edited there\n")
-    if apart:
-        _two_file_systems(monkeypatch)
+    _file_system(monkeypatch, disk)
     txn = folder.prepare_back()
     real, done = filetree._move, []
 

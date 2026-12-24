@@ -732,6 +732,7 @@ class LocalSource:
             if job.cancelled():
                 raise Cancelled("cancelled")
             decision = decisions.get(item.item_id)
+            arrived = self.ledger.map_in(item.source_path, job.peer.peer_id) if job.peer is not None else None
             packed = p.materialize.pack_plan_item(
                 item,
                 git=self.git,
@@ -745,6 +746,7 @@ class LocalSource:
                 hermes_home=self.hermes.home,
                 cancelled=job.cancelled,
                 cache=cache,
+                since=arrived.at if arrived is not None else None,
             )
             items.append(dict(packed.doc))
             if packed.state is not None:

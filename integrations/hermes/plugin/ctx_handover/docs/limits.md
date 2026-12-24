@@ -154,11 +154,13 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     lists of files not sent stand in, unless one is full (1000 names). In a repository only git's own record counts: an
     untracked file that was really deleted there stays here and is named ("… and did not say that it deleted it");
     delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
-    that machine still has it as an ignored file; the history keeps it. The same holds when the list cannot be read.
+    that machine still has it as an ignored file; the history keeps it. When that machine held back a stash entry, the
+    message names the files with uncommitted changes that were replaced here. The same holds when the list cannot be
+    read.
   - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
     folder with uncommitted files; without git, a file has the place of a folder or the reverse; the other machine sends
     a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
-    replace changes here that were not handed over.
+    replace changes here that were not handed over; the branch checked out there has other commits here.
   - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
     and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
     and when both changed the file, the project goes to a new folder.

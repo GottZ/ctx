@@ -2090,13 +2090,16 @@ _KEPT_LINE = 450
 
 def kept_warnings(dest: str | os.PathLike, kept: Iterable[tuple[str, str | None]]) -> list[str]:
     """The lines that name what a receiver left as it was although the pack does not hold it: ``(name, reason)``, the
-    reason None where the sender did not say whether it still has the file."""
-    known, unknown, own = [], [], []
+    reason None where the sender did not say whether it still has the file, ``"own"`` and ``"replaced"`` of
+    ``gitapply``."""
+    known, unknown, own, replaced = [], [], [], []
     for name, why in kept:
         if why is None:
             unknown.append(name)
         elif why == "own":
             own.append(name)
+        elif why == "replaced":
+            replaced.append(name)
         else:
             known.append(f"{name} ({_WHY_LEFT.get(why, why)})")
     out: list[str] = []
@@ -2104,6 +2107,7 @@ def kept_warnings(dest: str | os.PathLike, kept: Iterable[tuple[str, str | None]
         (known, "kept here, the other machine did not send it"),
         (unknown, "kept here, the other machine did not send it and did not say that it deleted it"),
         (own, "kept here as this machine has it, the other machine still has the version from before"),
+        (replaced, "replaced here, uncommitted changes may be in a stash entry the other machine held back"),
     ):
         line = ""
         for name in names[:DOC_LIST_CAP]:

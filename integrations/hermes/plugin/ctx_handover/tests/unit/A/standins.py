@@ -456,6 +456,7 @@ class PackStandIn:
         hermes_home=None,
         cancelled=lambda: False,
         cache=None,
+        since=None,
     ):
         from ctx_handover.engine.policy import check_source_file
 

@@ -38,6 +38,7 @@ from .gitops import (
     GitCommandError,
     GitEnvSpec,
     GitProbe,
+    StateWork,
     add_unsent,
     compute_state,
     display_path,
@@ -410,40 +411,52 @@ def _entries(raw: bytes) -> list[tuple[str, bytes]]:
     return out
 
 
+def _stash_sides(git: Git, root: Path, commit: str) -> list[tuple[str, str]]:
+    """``(before, after)`` trees of a stash entry: its work tree, its index and its untracked files; empty for a commit
+    that is no stash entry."""
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    line = git.out(["rev-list", "--parents", "-n", "1", "--end-of-options", commit], cwd=root, spec=spec)
+    parents = [f"{sha}^{{tree}}" for sha in line.split()[1:]]
+    if not parents:
+        return []
+    sides = [(parents[0], f"{commit}^{{tree}}"), *((parents[0], index) for index in parents[1:2])]
+    return sides + [(_empty_tree(git, root), untracked) for untracked in parents[2:3]]
+
+
+def _stashed_away(git: Git, root: Path, commits: Sequence[str], state: StateWork, objects: Path) -> dict[bytes, str]:
+    """What the stash entries ``commits`` took out of the repository and what is sent (``state``, with the objects made
+    for it in ``objects``) does not have either (``gitops.LeftOut``)."""
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)}
+
+    def differ(a: str, b: str) -> set[bytes]:
+        args = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--end-of-options", a, b]
+        return {p for p in git.iter_z(args, cwd=root, spec=spec, env_extra=env) if p}
+
+    found: set[bytes] = set()
+    for commit in commits:
+        for before, after in _stash_sides(git, root, commit):
+            found |= differ(before, after) & differ(after, state.worktree_tree) & differ(after, state.index_tree)
+    return dict.fromkeys(found, "stash")
+
+
 def filter_stash(
-    git: Git,
-    root: str,
-    entries: Sequence[dict],
-    cfg: PolicyConfig,
-    *,
-    scratch: Path | None = None,
-    names: dict[bytes, str] | None = None,
+    git: Git, root: str, entries: Sequence[dict], cfg: PolicyConfig, *, scratch: Path | None = None
 ) -> tuple[list[dict], list[NotTransferred]]:
     """R23: keep a stash entry only when none of its work-tree, index and untracked (``stash -u``) commits adds or
     changes a path with a denied name or a key-sniffing blob relative to its base; such an entry is withheld as a
     whole and listed, unless the path was released locally with ``--include-secret``. Blobs are sniffed in memory
-    (``policy.sniff_bytes``); ``scratch`` is accepted for compatibility and no longer written to. ``names`` (when given)
-    takes every path of a withheld entry (``gitops.LeftOut``): what it took out of the work tree is still here."""
+    (``policy.sniff_bytes``); ``scratch`` is accepted for compatibility and no longer written to."""
     r = Path(root)
-    spec = GitEnvSpec(profile="source", ceiling=r.parent)
     kept: list[dict] = []
     withheld: list[NotTransferred] = []
-    empty = _empty_tree(git, r)
     for n, entry in enumerate(entries):
         commit = entry.get("commit")
         if not is_sha(commit):
             continue
-        parents = git.out(["rev-list", "--parents", "-n", "1", "--end-of-options", commit], cwd=r, spec=spec).split()[
-            1:
-        ]
-        if not parents:
+        pairs = _stash_sides(git, r, commit)
+        if not pairs:
             continue
-        base = parents[0]
-        pairs = [(base + "^{tree}", commit + "^{tree}")]
-        if len(parents) > 1:
-            pairs.append((base + "^{tree}", parents[1] + "^{tree}"))
-        if len(parents) > 2:
-            pairs.append((empty, parents[2] + "^{tree}"))
         bad: str | None = None
         for left, right in pairs:
             for oid, path in _changed_entries(git, r, left, right):
@@ -460,9 +473,6 @@ def filter_stash(
                 break
         if bad:
             withheld.append(NotTransferred(f"stash@{{{n}}} ({entry.get('message', '')}): {bad}", "stash_secret"))
-            for left, right in pairs if names is not None else ():
-                args = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--end-of-options", left, right]
-                names |= {p: "stash" for p in git.iter_z(args, cwd=r, spec=spec) if p}
         else:
             kept.append({"commit": commit, "message": str(entry.get("message", ""))})
     return kept, withheld
@@ -470,15 +480,15 @@ def filter_stash(
 
 def _stash_entries(git: Git, root: Path) -> list[dict]:
     proc = git.run(  # rc 0 also without any stash; a failure must not read as "no stash"
-        ["stash", "list", "-z", "--format=%H %gs"],
+        ["stash", "list", "-z", "--format=%H %ct %gs"],
         cwd=root,
         spec=GitEnvSpec(profile="source", ceiling=root.parent),
     )
     out = []
     for rec in proc.stdout.decode("utf-8", errors="replace").split("\x00"):
-        sha, _, msg = rec.partition(" ")
+        sha, at, msg = (*rec.split(" ", 2), "", "")[:3]
         if is_sha(sha):
-            out.append({"commit": sha, "message": msg})
+            out.append({"commit": sha, "message": msg, "at": int(at)})
     return out
 
 
@@ -745,10 +755,13 @@ def pack_repo(
     force: bool,
     cancelled: Callable[[], bool] = _never,
     include: frozenset[str] = frozenset(),
+    since: float | None = None,
 ) -> GitPackResult:
     """Pack the repository whose work-tree root is ``root`` (DESIGN §9.3). ``workdir`` is
     ``staging/<job>/git/<item>`` (created 0700); ``basis_candidates`` are the target's ``git_have`` commits;
-    ``include`` holds absolute paths released from the size limit (``--include``). Never writes into ``root``.
+    ``include`` holds absolute paths released from the size limit (``--include``); ``since``: when the repository last
+    arrived here from the machine it goes to, an older stash entry took nothing of what that one has. Never writes into
+    ``root``.
 
     Raises ``CapabilityMissing`` (git below 2.38, shallow or partial clone — such repositories travel as file
     trees), ``ConflictError(kind=in_progress)`` for an in-progress operation or unmerged paths without ``force``,
@@ -797,8 +810,10 @@ def pack_repo(
     )
     refs = _refs(git, r)
     stash_all = _stash_entries(git, r)
-    stashed: dict[bytes, str] = {}
-    stash, withheld = filter_stash(git, str(r), stash_all, cfg, scratch=workdir / "sniff", names=stashed)
+    stash, withheld = filter_stash(git, str(r), stash_all, cfg)
+    sent = {s["commit"] for s in stash}
+    recent = (s["commit"] for s in stash_all if since is None or s["at"] >= int(since))
+    stashed = _stashed_away(git, r, [c for c in recent if c not in sent], sw, objects)
     remotes, upstreams = _remotes(git, r)
     basis = tuple(sorted(b for b in set(basis_candidates) if probe.has_commit(str(r), b)))
     lfs_wanted = (common / "lfs").is_dir()

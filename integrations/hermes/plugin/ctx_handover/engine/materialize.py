@@ -1348,6 +1348,7 @@ def pack_plan_item(
     hermes_home: str | os.PathLike | None = None,
     cancelled: Callable[[], bool] = _never,
     cache: SourceCheckCache | None = None,
+    since: float | None = None,
 ) -> PackedItem:
     """Pack one included plan item into ``store`` and build its pack-document item (DESIGN §9.1, §9.3, §9.6).
 
@@ -1364,7 +1365,8 @@ def pack_plan_item(
       (``check_session_file``); ``rel`` relative to ``hermes_home`` (else the basename).
 
     Files are read through ``policy.open_source_file``: the policy judges the open file, not only its name. ``cache``:
-    one look at the credential files for all single files of a pack.
+    one look at the credential files for all single files of a pack. ``since``: when the folder last arrived here from
+    the machine it goes to now (``gitpack.pack_repo``).
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
     (the target skips it; the conductor reports it as left behind).
 
@@ -1382,6 +1384,7 @@ def pack_plan_item(
             created_at=created_at,
             force=force,
             cancelled=cancelled,
+            since=since,
         )
         return PackedItem(
             gitpack.pack_item(item.item_id, res), map_state_of(res.state), res.excluded, res.skipped, res.warnings

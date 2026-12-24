@@ -469,10 +469,10 @@ def test_tree_update_whose_undo_fails_needs_attention(user_home, cfg, store, han
                 raise OSError(errno.ENOSPC, "No space left on device")
         return real_link(src, dst, *a, **kw)
 
-    def move(src, dst):
+    def move(src, dst, *expected):
         if Path(src).parent == tmp_path / "backup":
             raise OSError(errno.EIO, "Input/output error")
-        return real_move(src, dst)
+        return real_move(src, dst, *expected)
 
     monkeypatch.setattr(os, "link", link)
     monkeypatch.setattr(filetree, "_move", move)

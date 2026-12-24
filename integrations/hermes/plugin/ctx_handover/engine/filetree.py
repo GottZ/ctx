@@ -934,7 +934,7 @@ def _move(src: Path, dst: Path, expected: tuple[int, int, int] | None = None) ->
     ``expected`` (``_stamp``): what ``src`` is; a file written to until it was moved ⇒ ``ConflictError``."""
     try:
         os.replace(src, dst)
-        if expected is not None and _stamp(dst) != expected:
+        if expected is not None and _stamp(dst)[:2] != expected[:2]:  # a rename keeps the inode, not every system does
             raise _changed(src)
     except OSError as exc:
         if exc.errno != errno.EXDEV:

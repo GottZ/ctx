@@ -22,6 +22,8 @@ there:
   to a new folder instead of failing or replacing them.
 - Without git, a project in which a file has taken the place of a folder, or a folder that of a file, goes to a new
   folder; the handover failed.
+- A return no longer puts the other machine's files on a branch that has other commits here: the project goes to a new
+  folder.
 - `git gc` no longer fails after an undone return.
 - **What is staged of a file you did not send** (`git add -f .env`) is still staged after the way back.
 - **Credentials under a second name:** a hard link that was there only while the file was opened was not noticed. The
