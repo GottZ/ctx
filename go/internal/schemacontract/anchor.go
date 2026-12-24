@@ -298,10 +298,10 @@ func RollbackAnchorFlaws(ctx context.Context, q Querier, columns, indexes []Anch
 	}
 	live := LiveSnapshot{Tables: map[string]TableSpec{}}
 	err = underFixedSettings(ctx, q, func(q Querier) error {
-		if err := introspectTables(ctx, q, &live); err != nil {
+		if err := introspectTables(ctx, q, &live, []string{anchorTable}); err != nil {
 			return fmt.Errorf("introspect tables: %w", err)
 		}
-		if err := introspectIndexes(ctx, q, &live); err != nil {
+		if err := introspectIndexes(ctx, q, &live, declaredTables()); err != nil {
 			return fmt.Errorf("introspect indexes: %w", err)
 		}
 		return nil

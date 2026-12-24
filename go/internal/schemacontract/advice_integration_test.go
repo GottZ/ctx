@@ -6,6 +6,7 @@ import (
 	"context"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,14 @@ import (
 // follow runs the statements a detail gives between two of its phrases, one
 // after the other on one connection, as somebody pastes them into psql.
 func follow(t *testing.T, pool *pgxpool.Pool, detail, after, before string) {
+	t.Helper()
+	followOn(t, pool, detail, after, before, func(stmt string, err error) {
+		t.Fatalf("the statement %q of the detail fails: %v\n%s", stmt, err, detail)
+	})
+}
+
+// followOn goes on behind a statement that fails, as psql does.
+func followOn(t *testing.T, pool *pgxpool.Pool, detail, after, before string, failed func(stmt string, err error)) {
 	t.Helper()
 	ctx := context.Background()
 	_, stmts, ok := strings.Cut(detail, after)
@@ -35,9 +44,13 @@ func follow(t *testing.T, pool *pgxpool.Pool, detail, after, before string) {
 	defer conn.Release()
 	// What follows the statements in brackets is about them.
 	stmts = aboutHypertables.ReplaceAllString(stmts, "")
-	for _, s := range strings.Split(stmts, "; ") {
+	var swap string
+	if build, do, ok := strings.Cut(stmts, "; DO $$"); ok {
+		stmts, swap = build, "DO $$"+do
+	}
+	for _, s := range slices.DeleteFunc(append(strings.Split(stmts, "; "), swap), func(s string) bool { return s == "" }) {
 		if _, err := conn.Exec(ctx, s); err != nil {
-			t.Fatalf("the statement %q of the detail fails: %v\n%s", s, err, detail)
+			failed(s, err)
 		}
 	}
 }
@@ -57,7 +70,7 @@ func adviceOn(t *testing.T, pool *pgxpool.Pool, object string) string {
 // TestAdvice_AnotherIndexUnderADeclaredName: whoever follows the finding has the
 // declared index, with its storage parameters, and nothing beside it. The advice
 // of before was to rename the index and to leave the rest to ctxd, which builds
-// 31 of ctx's indexes and not the others: one of those was gone then, and the
+// some of ctx's indexes and not the others: one of those was gone then, and the
 // other stood under its new name as an unknown one.
 func TestAdvice_AnotherIndexUnderADeclaredName(t *testing.T) {
 	ctx := context.Background()
@@ -94,6 +107,31 @@ func TestAdvice_AnotherIndexUnderADeclaredName(t *testing.T) {
 		WHERE h.inhparent = 'context_llm_log'::regclass`).Scan(&chunks, &indexed); err != nil || chunks != 2 || indexed != chunks {
 		t.Errorf("%d of %d chunks have the index (%v), want 2 of 2", indexed, chunks, err)
 	}
+}
+
+// TestAdvice_ABuildThatFails: the statements stand behind one another in psql,
+// which goes on after an error. The index that serves stays, valid, whatever
+// became of the build.
+func TestAdvice_ABuildThatFails(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const name = "uq_blocks_identity"
+	twin := `INSERT INTO context_blocks (scope, category, title, content) VALUES ('private', 'c', 'twice', 'x')`
+	execAll(t, pool, `DROP INDEX `+name, `CREATE INDEX `+name+` ON context_blocks (title)`, twin, twin)
+	detail := adviceOn(t, pool, "index:"+name)
+	var failures []string
+	followOn(t, pool, detail, "swap the two: ", ". (Where", func(_ string, err error) { failures = append(failures, err.Error()) })
+	if len(failures) != 2 || !strings.Contains(failures[0], "could not create unique index") || !strings.Contains(failures[1], "DROP INDEX public."+name+"_declared") {
+		t.Errorf("failures %q, want the build's and the swap's, which says what to do", failures)
+	}
+	if valid, _ := indexState(t, pool, name); !valid {
+		t.Errorf("%s no longer serves", name)
+	}
+	reportHolds(t, pool, "after a build that failed", map[string]string{
+		"index:" + name: "definition_drift/param", "index:" + name + "_declared": "unknown_object/param"}, nil)
+
+	execAll(t, pool, `DELETE FROM context_blocks WHERE ctid = (SELECT min(ctid) FROM context_blocks WHERE title = 'twice')`, `DROP INDEX public.`+name+`_declared`)
+	follow(t, pool, detail, "swap the two: ", ". (Where")
+	reportHolds(t, pool, "built again", nil, nil)
 }
 
 // TestAdvice_IsFollowed: every other statement the contract gives in a finding
@@ -138,4 +176,20 @@ func constraintDef(t *testing.T, pool *pgxpool.Pool, name string) (def string) {
 		t.Fatal(err)
 	}
 	return def
+}
+
+// TestCheck_AParameterOnARestoredIndex: an index that a restore built, and that
+// reads differently since, is the declared one with a parameter of the
+// operator's; nothing is to be built.
+func TestCheck_AParameterOnARestoredIndex(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const name = "idx_blocks_dream_eligible"
+	spec := Embedded().Indexes[name]
+	if spec.RestoreHash == "" {
+		t.Fatalf("%s reads the same after a restore: take another index", name)
+	}
+	execAll(t, pool, `DROP INDEX `+name, spec.Def, `ALTER INDEX `+name+` SET (fillfactor = 70)`)
+	if detail := adviceOn(t, pool, "index:"+name); detail != "reloptions fillfactor: manifest= live=70" {
+		t.Errorf("detail %q, want the parameter alone", detail)
+	}
 }

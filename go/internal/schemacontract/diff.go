@@ -356,7 +356,9 @@ const besideSuffix = "_declared"
 
 // otherIndexAdvice says how the index that stands under the name differs from the
 // declared one, and what puts that in its place: it is built beside the other,
-// which serves and, a unique one, refuses until the swap. An index a migration
+// which serves and, a unique one, refuses until the swap. A build that failed
+// leaves its index INVALID, and the swap is one statement that then refuses:
+// pasted into psql it runs whatever became of the one before it. An index a migration
 // does not build by its name comes with a primary key, a unique constraint or a
 // hypertable; what a change of those takes depends on what refers to them, so
 // for one there is no statement to give.
@@ -375,7 +377,10 @@ func otherIndexAdvice(name, declared string, live LiveSnapshot) string {
 	} else {
 		build = concurrentBuild(build)
 	}
-	return s + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s; BEGIN; DROP INDEX public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; COMMIT. "+
+	return s + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s; "+
+		"DO $$ BEGIN IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
+		"RAISE EXCEPTION 'the build of %[3]s failed: DROP INDEX public.%[3]s and build it again'; END IF; "+
+		"DROP INDEX public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; END $$. "+
 		"(Where a constraint holds the index, PostgreSQL refuses the DROP: drop the constraint in its place.) The migration that builds it, and sets what else it needs: %[4]s", build, quoteIdent(name), beside, file)
 }
 
@@ -404,8 +409,9 @@ func describeIndexDiff(spec, liveI IndexSpec) string {
 		}
 	}
 	// An index that differs in more than its parameters is another one, whatever
-	// they are.
-	beyond := storageParamsRe.ReplaceAllString(spec.Def, "") != storageParamsRe.ReplaceAllString(liveI.Def, "")
+	// they are. (Without them it can be the declared one as a restore reads.)
+	plain := storageParamsRe.ReplaceAllString(liveI.Def, "")
+	beyond := plain != storageParamsRe.ReplaceAllString(spec.Def, "") && !spec.definedAs(sha256Hex(plain))
 	if !spec.definedAs(liveI.DefHash) && (len(parts) == 0 || beyond) {
 		return otherIndexDef
 	}

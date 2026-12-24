@@ -44,9 +44,9 @@ func LatestReport() (Report, bool) {
 var recheckEvery atomic.Int64
 
 // RecheckingEvery says that the next re-check begins this long after the last
-// one ended; 0 that none is due. The re-check ticker says it before each pause,
-// so a report is judged by the pause it was left with and not by a setting that
-// changed meanwhile.
+// one ended; 0 that none is due. The re-check ticker says it before each pause
+// and before each check, so a report is judged by the pause it was left with
+// and not by a setting that changed meanwhile.
 func RecheckingEvery(pause time.Duration) {
 	recheckEvery.Store(int64(pause))
 }
@@ -66,7 +66,7 @@ func (r Report) at(now time.Time) Report {
 	age := max(0, now.Sub(r.CheckedAt))
 	r.AgeSeconds = int64(age / time.Second)
 	pause := time.Duration(recheckEvery.Load())
-	if pause <= 0 || age <= staleAfter*(pause+r.took) {
+	if pause <= 0 || age/staleAfter <= pause+r.took {
 		return r
 	}
 	r.Status = StatusUnchecked

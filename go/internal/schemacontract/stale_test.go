@@ -27,6 +27,7 @@ func TestLatestReport_AgeAndStale(t *testing.T) {
 		{"a check that takes longer than the pause", 20 * time.Second, 6 * time.Second, time.Second, StatusOK, StatusOK, ""},
 		{"and one that does not end", 22 * time.Second, 6 * time.Second, time.Second, StatusOK, StatusUnchecked, "due every 1s"},
 		{"a drift is no more certain", time.Hour, 0, time.Minute, StatusDrift, StatusUnchecked, "1h0m0s ago"},
+		{"a pause of a century", 24 * time.Hour, 0, 1 << 62, StatusOK, StatusOK, ""},
 		{"no re-check is due", 24 * time.Hour, 0, 0, StatusOK, StatusOK, ""},
 		{"a clock that was set back", -time.Hour, 0, time.Minute, StatusOK, StatusOK, ""},
 	} {

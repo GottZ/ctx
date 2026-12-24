@@ -20,6 +20,7 @@ var otherPrints = []struct{ name, value string }{
 	{"DateStyle", "German, DMY"}, {"DateStyle", "SQL, DMY"},
 	{"IntervalStyle", "iso_8601"}, {"extra_float_digits", "0"}, {"bytea_output", "escape"},
 	{"quote_all_identifiers", "on"}, {"standard_conforming_strings", "off"},
+	{"search_path", "public, pg_catalog"},
 }
 
 // TestCheck_ReadsTheSameUnderEverySession: the verdict is the schema's and not
@@ -166,6 +167,7 @@ func TestRollbackAnchorFlaws_UnderAnotherSession(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	hnsw := Embedded().Indexes["idx_embedding_hnsw"].Def
 	execAll(t, pool, `ALTER TABLE context_blocks RENAME embedding TO embedding_old`, `ALTER TABLE context_blocks RENAME embedding_next TO embedding`,
+		`ALTER TABLE context_blocks ALTER embedding_old SET DEFAULT array_fill(0::real, ARRAY[1024])::vector(1024)`, // no flaw: the values are the same
 		`ALTER INDEX idx_embedding_hnsw RENAME TO idx_embedding_hnsw_old`, `DROP INDEX idx_embedding_pending_sens`, hnsw,
 		`INSERT INTO context_embed_models (model_key, family, native_dims, stored_dims) VALUES ('e3-from', 'f', 1024, 1024), ('e3-to', 'f', 1024, 1024)`,
 		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, finished_at, verify_report)
@@ -187,5 +189,43 @@ func TestRollbackAnchorFlaws_UnderAnotherSession(t *testing.T) {
 		if err := tx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestIntrospect_BehindALockReadsWhatStandsThen: a read that waited for a table
+// goes on with the schema of after the wait, whatever isolation the session
+// begins its transactions in.
+func TestIntrospect_BehindALockReadsWhatStandsThen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testdb.CommitHoldBound)
+	defer cancel()
+	pool := testdb.SetupTestDB(t)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	reader := testdb.WithSessionSettings(t, pool, map[string]string{"default_transaction_isolation": "repeatable read"})
+	var live LiveSnapshot
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		live, err = Introspect(ctx, reader)
+	}()
+	testdb.WaitBlockedBy(t, pool, tx.Conn().PgConn().PID(), done, "the read", "relation")
+	if _, err := tx.Exec(ctx, `CREATE INDEX zz_meanwhile ON context_blocks (title)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := live.Indexes["zz_meanwhile"]; !ok {
+		t.Error("the index that was committed while the read waited is missing from it")
 	}
 }

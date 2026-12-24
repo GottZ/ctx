@@ -90,7 +90,7 @@ const (
 	// ClassSessionSetting: a setting of ctx's sessions under which its own
 	// statements do something else (checkSessionSettings). The contract reads the
 	// schema under settings of its own and finds the definitions as declared, so
-	// it is this finding that says so. Param: reads and writes work.
+	// it is this finding that says so. Param: most reads and writes work.
 	ClassSessionSetting DriftClass = "session_setting"
 	// ClassUndeclaredExtension: an extension is installed that the Manifest
 	// does not declare. The class of a Note, never of a Drift: operators

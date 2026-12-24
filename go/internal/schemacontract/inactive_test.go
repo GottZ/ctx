@@ -140,7 +140,7 @@ func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
 	}
 	for _, want := range []string{"Declared: " + spec.Def, "Live: " + live.IndexDefs[name],
-		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "DROP INDEX public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name,
+		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "DROP INDEX public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name + "; END $$",
 		"The migration that builds it, and sets what else it needs: "} {
 		if !strings.Contains(drifts[0].Detail, want) {
 			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)

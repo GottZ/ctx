@@ -285,3 +285,40 @@ func TestSchemaContractBoot_ARecheckBehindALockEndsTheOk(t *testing.T) {
 		t.Errorf("behind the lock: %+v, want the report of a new check", fresh)
 	}
 }
+
+// TestContractRecheckTicker_TurnedOnWhileItRuns: with contract.recheck_interval 0
+// no re-check is due and a report counts at any age; turned on, the very first
+// one can be the one that waits behind a lock.
+func TestContractRecheckTicker_TurnedOnWhileItRuns(t *testing.T) {
+	t.Setenv(schemacontract.EnvContractMode, schemacontract.ModeWarn)
+	poll := defaultContractRecheckPollWhileOff
+	defaultContractRecheckPollWhileOff = 200 * time.Millisecond
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := schemacontract.RunCheckSingleFlight(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(archiveConfig(t, map[string]string{"contract.recheck_interval": "0"}))
+	ended := startContractRecheckTicker(ctx, pool, cfgStore)
+	t.Cleanup(func() { cancel(); <-ended; defaultContractRecheckPollWhileOff = poll })
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.Replace(archiveConfig(t, map[string]string{"contract.recheck_interval": "1"})); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if r, _ := schemacontract.LatestReport(); r.Status == schemacontract.StatusUnchecked {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("status %s, age %d s after a minute behind the lock, want unchecked", r.Status, r.AgeSeconds)
+		}
+	}
+}
