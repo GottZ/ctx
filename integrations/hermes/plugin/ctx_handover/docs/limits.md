@@ -33,7 +33,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   files by their path inside the sandbox, and a session that came from one machine and moves on to a third still names
   the first one's paths. The plugin finds such a file by its name where the name is unique. A long tool result
   (`cache/spillover`) is named after the provider's call id, which some providers count from 0 in every conversation;
-  it stays behind then and is listed under "Not transferred".
+  it stays behind then and is listed under "Not transferred". When both homes have the same path, the plugin cannot
+  tell and takes the file that lies there.
 - Screenshots' element lists (`cache/computer_use`), live logs of subagents and documents a chat platform delivered
   (`cache/documents`, except images Hermes keeps for replay) stay behind.
 - What the agent did on another computer (the `device` of a tool call, Hermes v1.0.0 and later: your own computer
@@ -124,9 +125,11 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **Pulling from a machine that goes quiet.** When a pull stops talking to the source for
   `participant_idle_timeout_min` (15 minutes by default), the source releases its locks and the session there is
   usable again; `/handover resume` locks it again and continues.
-- **After a crash.** The first use of the plugin in a new Hermes process looks at unfinished handovers. One whose
-  process is known to be gone is taken over at once, any other after 60 seconds (the new process runs in another
-  container or PID namespace, as after `docker restart`, or runs on Windows or macOS, where the plugin cannot ask). A
+- **After a crash.** The plugin looks at unfinished handovers at its first use in a Hermes process and before each new
+  handover. One whose process is known to be gone is taken over then. Where the plugin cannot tell (the new process runs
+  in another container or PID namespace, as after `docker restart`, or on Windows or macOS) it must have been silent for
+  60 seconds: when Hermes is back sooner, the handover waits for the next start, the next handover or your
+  `/handover resume`. A
   handover that was still planning, or was just being prepared on the two machines, ends: the session here is unlocked
   and usable, and you start the handover again. One that was transferring is suspended; `/handover resume` continues
   it. One the other machine was already taking over is finished.

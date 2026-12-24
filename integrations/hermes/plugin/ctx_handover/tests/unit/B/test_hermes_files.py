@@ -232,6 +232,10 @@ def test_hermes_files_of_a_searched_conversation_stay(make_session, session_db, 
     paths = HermesPaths(home=str(hermes_home), document_cache=str(hermes_home / "cache" / "documents"))
     cfg = _cfg(user_home, hermes_home)
     assert hf.discover(b.db.get_messages(mine, include_inactive=True), [mine], paths, cfg) == []
+    hook = _file(hermes_home / "cache" / "spillover" / ("f" * 32 + ".txt"))
+    quote = f"$ cat export.md\n[x truncated — 9 chars; full content saved to {hook}; open it with read_file]\n" * 9
+    (preview,) = hf.discover(_text_rows(persist_tool_result(quote, "c2")), [mine], paths, cfg)
+    assert preview.kind == hf.SPILLOVER and preview.rel != hook.name  # the saved result, not what its preview quotes
     shortened = prune_original(quoted, mine, "s1")
     if shortened is not None:
         (own,) = hf.discover(_text_rows(shortened), [mine], paths, cfg)
@@ -247,11 +251,17 @@ def test_hermes_files_an_original_names_the_file_behind_it(hermes_home, user_hom
     a, b = pruned / "a.txt", pruned / "b.txt"
     gone = hermes_home / "cache" / "old-folder" / "gone.txt"
     _file(a, f"<persisted-output>\nFull output saved to: {full}\nPreview\n[x] — full result: {b}")
-    b.write_bytes(b"\xff not UTF-8\n" + f"[y] — full result: {a}\nFull output saved to: {gone}".encode())
+    moved_hook = _file(hermes_home / "hook_outputs" / "NEW" / "h.txt")
+    lines = [
+        f"[y] — full result: {a}",
+        f"Full output saved to: {gone}",
+        "[x truncated — 9 chars; full content saved to /home/me/.hermes/hook_outputs/OLD/h.txt]",
+    ]
+    b.write_bytes(b"\xff not UTF-8\n" + "\n".join(lines).encode())
     rejected: list[tuple[str, str]] = []
     rows = _text_rows(f"[read_file] /x — full result: {a}")
-    found = hf.discover(rows, [], paths, _cfg(user_home, hermes_home), rejected=rejected)
-    assert {f.source_path for f in found} == {str(a), str(b), str(full)}
+    found = hf.discover(rows, ["NEW"], paths, _cfg(user_home, hermes_home), rejected=rejected)
+    assert {f.source_path for f in found} == {str(a), str(b), str(full), str(moved_hook)}
     assert rejected == [(str(gone), "hermes")]
 
 

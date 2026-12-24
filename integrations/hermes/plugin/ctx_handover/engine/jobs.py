@@ -1191,12 +1191,12 @@ class JobRunner:
         finally:
             self._release(job_id)
             with self._lock:
+                self._pairs.pop(job_id, None)  # every run composes its participants afresh
                 if self._threads.get(job_id) in (None, threading.current_thread()):  # else a resume waits for this run
                     self._threads.pop(job_id, None)
                     self._recovering.discard(job_id)
                     self._ctxs.pop(job_id, None)
                     self._sides.pop(job_id, None)
-                    self._pairs.pop(job_id, None)
 
     def _spawn(self, job_id: str, how: str) -> threading.Thread:
         """One worker per job. A ``resume`` that meets the janitor's ``recover`` of the same job (it starts with the

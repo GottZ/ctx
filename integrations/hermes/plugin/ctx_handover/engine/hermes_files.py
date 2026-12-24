@@ -218,6 +218,14 @@ def _is_unique(kind: str, name: str) -> bool:
     return kind != SPILLOVER or _UUID_NAME.match(name) is not None
 
 
+def _without_preview(text: str) -> str:
+    """The part of a stored tool result Hermes wrote itself: a result it moved to a file ends in a preview of that file,
+    with the line breaks of its content, and a conversation quoted in there would pass for this one."""
+    if not text.startswith("<persisted-output>"):
+        return text
+    return text.partition("\nPreview (first ")[0]
+
+
 def references(
     rows: Iterable[Mapping],
     lineage_ids: Sequence[str],
@@ -266,10 +274,11 @@ def references(
     for row in rows:
         for field in _TEXT_FIELDS:
             for text in _texts(row.get(field)):
+                own = _without_preview(text)
                 for kinds, pattern in _MARKERS:
                     if pattern is IMAGE_RE and "Image attached at" not in text:
                         continue
-                    for match in pattern.finditer(text):
+                    for match in pattern.finditer(own):
                         add(kinds, match.group(1))
                 for kind, path in _json_paths(text):
                     add((kind,), path)
@@ -336,7 +345,7 @@ def discover(
             continue
         found.append(HermesFile(ref["kind"], path, ref["rel"], int(st.st_size), ref["session_id"]))
         if ref["kind"] == PRUNED:
-            for inner in references(({"content": _read_text(path)},), (), hermes, unplaced=unplaced):
+            for inner in references(({"content": _read_text(path)},), lineage_ids, hermes, unplaced=unplaced):
                 if inner["source_path"] not in seen:
                     seen.add(inner["source_path"])
                     queue.append(inner)

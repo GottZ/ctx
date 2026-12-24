@@ -8,6 +8,7 @@ into the checkout that hosts pytest's basetemp.
 
 from __future__ import annotations
 
+import json
 import os
 import stat as stat_mod
 from pathlib import Path
@@ -240,14 +241,42 @@ def test_collector_msys_paths_on_windows_source(lay):
 
 
 def _call_row(n: str, name: str, args: dict, session_id: str = "s1") -> dict:
-    import json
-
     return {
         "session_id": session_id,
         "role": "assistant",
         "content": "",
         "tool_calls": [{"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}],
     }
+
+
+def test_collector_a_call_id_used_again_counts_here(lay):
+    """A resumed history can repeat a call id: what the first call did on another computer says nothing about the
+    second one, whose ``cwd`` moves the running directory here. Mutant: the id stays marked as "elsewhere"."""
+    write(lay.home / "sub" / "rel.txt", "mine")
+    write(lay.home / "other" / "rel.txt", "mine")
+
+    def result(folder: str) -> dict:
+        content = json.dumps({"output": "", "cwd": str(lay.home / folder)})
+        return {"session_id": "s1", "role": "tool", "tool_call_id": "c1", "tool_name": "terminal", "content": content}
+
+    rows = [
+        _call_row("1", "terminal", {"command": "true", "device": "devbox"}),
+        result("other"),
+        _call_row("1", "terminal", {"command": "true"}),
+        result("sub"),
+        _call_row("2", "read_file", {"path": "rel.txt"}),
+    ]
+    cands = collector.collect(
+        rows,
+        {"id": "s1", "cwd": str(lay.project)},
+        _hermes(lay),
+        lay.cfg(),
+        StaticGitProbe(),
+        source_os="linux",
+        discover=static_discover([]),
+    )
+    paths = {c.path for c in cands}
+    assert str(lay.home / "sub" / "rel.txt") in paths and str(lay.home / "other" / "rel.txt") not in paths
 
 
 def test_collector_classifies_after_realpath(transcript, lay):

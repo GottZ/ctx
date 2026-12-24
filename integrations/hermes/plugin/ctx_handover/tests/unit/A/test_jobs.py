@@ -451,7 +451,7 @@ def test_local_options_from_settings():
 def test_a_resume_follows_the_recovery_it_meets(tmp_path, clock, monkeypatch):
     """★ The janitor of a fresh process picks up the job of a dead one at once; a ``/handover resume`` typed in that
     moment must not be answered and lost. It runs after the recovery; any other request that finds a worker is served by
-    it. Mutant: ``JobRunner._spawn`` returns whatever worker is alive."""
+    it. Mutants: ``JobRunner._spawn`` returns whatever worker is alive; ``_run`` clears a job a later run waits for."""
     ran: list[str] = []
     gate, inside = threading.Event(), threading.Event()
 
@@ -459,7 +459,7 @@ def test_a_resume_follows_the_recovery_it_meets(tmp_path, clock, monkeypatch):
         def run() -> None:
             inside.set()
             assert not wait or gate.wait(30)
-            ran.append(name)
+            ran.append((name, runner._ctxs.get("J1")))
 
         return run
 
@@ -474,9 +474,10 @@ def test_a_resume_follows_the_recovery_it_meets(tmp_path, clock, monkeypatch):
     runner.resume("J1")
     follower = runner._threads["J1"]
     assert follower is not recovering
+    runner._ctxs["J1"] = "of the resume"  # what a request leaves for its run: the run before it must not clear it
     runner.resume("J1")
     assert runner._threads["J1"] is follower
     gate.set()
     follower.join(30)
-    assert ran == ["recover", "resume"]
-    assert "J1" not in runner._threads
+    assert ran == [("recover", "of the resume"), ("resume", "of the resume")]
+    assert "J1" not in runner._threads and "J1" not in runner._ctxs

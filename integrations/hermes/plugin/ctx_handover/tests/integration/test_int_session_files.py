@@ -96,3 +96,31 @@ def test_int_a_goal_arrives_with_the_turns_the_other_machine_allows(online):
     (tip,) = [r["session_id"] for r in server.ledger().arrival_rows()]
     there = json.loads(server.db().get_meta(f"goal:{tip}"))
     assert (there["max_turns"], there["turns_used"], there["status"]) == (45, 7, "paused")
+
+
+def test_int_a_file_that_never_left_is_not_reported_missing(online):
+    """★ Server → laptop → server: the long result lies on the server, under the very path the conversation names. The
+    laptop does not send it back (its name is not unique, so it says so), and the note on the server does not call it
+    missing. What really stayed on the laptop is still named."""
+    server, laptop, _listener, peer = online
+    with server.active():
+        stored = support.persist_tool_result("A" * 5000, "call_0")
+    (there,) = (server.hermes_home / "cache" / "spillover").iterdir()
+    lost = laptop.hermes_home / "cache" / "moved" / "lost.txt"
+    lost.parent.mkdir(parents=True)
+    lost.write_text("only here", encoding="utf-8")
+
+    def extra(b, sid: str) -> None:
+        for call_id, result in (("call_0", stored), ("call_1", f"Full output saved to: {lost}")):
+            b.assistant(sid, "", tool_calls=[b.tool_call("read_file", {}, call_id=call_id)])
+            b.tool(sid, call_id, result, name="read_file")
+
+    work = laptop.home / "work"
+    work.mkdir()
+    job = run_job(laptop, Mode.PUSH, peer, SessionRef(id=session_in(laptop, work, "Back again", extra=extra)))
+    assert job.row.get("state") == "done", job.why()
+    named = {n.path for n in job.final.plan.not_transferred}
+    assert {str(there), str(lost)} <= named
+    (report,) = (server.data_dir() / "reports").glob(f"{job.job_id}*.md")
+    text = report.read_text(encoding="utf-8")
+    assert str(lost) in text and str(there) not in text
