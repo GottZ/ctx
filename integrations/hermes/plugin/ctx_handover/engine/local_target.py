@@ -1101,7 +1101,8 @@ class LocalTarget:
         def side_fwd() -> None:
             if capsule is not None:
                 doc = p.session_export.read_capsule(self.store, capsule.capsule_id, max_json_bytes=MAX_DOC_BYTES)
-                p.session_import.write_side_state(db, doc, prepared.tip_id)
+                turns = p.session_import.goal_turns(self.config)
+                p.session_import.write_side_state(db, doc, prepared.tip_id, goal_max_turns=turns)
 
         steps.append(("c4:side_state", side_fwd, lambda d: p.session_import.clear_side_state(db, prepared.tip_id)))
         continue_prompt = None

@@ -28,12 +28,22 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - No Desktop UI of its own yet: everything runs through `/handover …` in any Hermes chat (CLI, TUI, Desktop) and
   `hermes handover …` in a terminal.
 - Workspaces of remote terminal backends (docker, ssh, modal …) are not sources; the plugin moves files of the
-  machine the gateway runs on.
+  machine the gateway runs on. With such a backend Hermes names a session's side files by their path inside the sandbox
+  (`/root/.hermes/cache/…`); unless that is also the path on the machine, they stay behind.
+- What the agent did on another computer (the `device` of a tool call, Hermes v1.0.0 and later: your own computer
+  through Desktop, or an SSH machine) stays there; the note does not list those files.
+- The stored full text of long web pages (`cache/web`) stays behind: Hermes answers later requests for the same address
+  from that folder, so another machine may not write there. The part of the page the agent saw is in the conversation.
+- A session you put into a project of the Hermes sidebar by hand (v1.0.0 and later) is sorted by its folder on the
+  other machine: the project's id means nothing there.
+- Files the agent wrote through other tools than `write_file`, `patch` and `terminal` (inside `execute_code`, or
+  `apply_patch` of the Codex runtime) are found only where the project folder travels or a later call names them.
 - Images attached before the handover replay only when their absolute path is identical on the other machine.
 - `git` 2.38 or newer is needed on both sides for repositories (`/handover doctor` checks it).
 - Hermes 0.22.6 or newer. Tested on Linux; the macOS and Windows code paths exist but have no end-to-end runs yet.
 - On Hermes v0.23.3 and later the plugin reaches sessions through Hermes' storage interface (before that, through the
-  `SessionDB` class); suites run in CI against one Hermes commit of each kind. Two things differ there, because the
+  `SessionDB` class); suites run in CI against one Hermes version of each kind, and every day against Hermes' latest
+  release and its main branch. Two things differ there, because the
   interface offers no public way to do them as before:
   - A `/handover reclaim` removes the blocked attempts from the session history by Hermes' own turn rule. When the
     first blocked attempt came right after a message of yours that never got an answer, Hermes counts both as one

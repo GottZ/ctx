@@ -33,13 +33,11 @@ def _big_repo(root):
 
 
 def _stale(ledger, job_id: str) -> bool:
-    row = ledger.job(job_id, Role.CONDUCTOR) or {}
-    hb = row.get("owner_heartbeat_at")
-    return row.get("owner") is None or (hb is not None and hb < ledger.now() - STALE_OWNER_S)
+    return any(row["job_id"] == job_id and row["role"] == Role.CONDUCTOR for row in ledger.stale_jobs(STALE_OWNER_S))
 
 
 def test_int_scn_kill_mid_upload_then_resume_sends_only_missing_blocks(online, monkeypatch):
-    """Scenario 5 (≈ 90 s: the kill must age past the 60 s owner staleness)."""
+    """Scenario 5: the janitor may take the killed process's job over at once (``Ledger.stale_jobs``)."""
     server, laptop, _listener, _peer = online
     repo = _big_repo(laptop.home / "big")
     view = repo_view(repo.root)

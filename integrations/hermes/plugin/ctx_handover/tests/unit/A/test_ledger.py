@@ -220,6 +220,43 @@ def test_ledger_claim_owner_live_stale_and_heartbeat(led, clock):
     assert led.claim_owner("01JZJ000000000000000000000", Role.CONDUCTOR, "C", 60) == 3
 
 
+def test_ledger_a_dead_conductor_is_stale_at_once_a_participant_is_not(led, clock, monkeypatch):
+    """★ The janitor of a process that starts right after a crash runs once: it must see the job of the dead process
+    then, not 60 s later. The row of a participant waits all the same — its conductor is usually alive elsewhere and
+    goes on with the restarted process, and the janitor would release the source under it.
+
+    Mutants: ``owner_dead`` left out; ``role=?`` left out (participants too)."""
+    monkeypatch.setattr(ledger_mod, "owner_dead", lambda owner: owner == "gone")
+    for n, (role, owner) in enumerate(
+        [(Role.CONDUCTOR, "gone"), (Role.CONDUCTOR, "alive"), (Role.SOURCE, "gone"), (Role.TARGET, "gone")]
+    ):
+        job = f"01JZJ00000000000000000000{n}"
+        led.create_job(job, role, Mode.PULL, "P", {})
+        assert led.claim_owner(job, role, owner, 60) == 1
+    assert [j["job_id"][-1] for j in led.stale_jobs(60)] == ["0"]
+    led.create_job("01JZJ000000000000000000009", Role.CONDUCTOR, Mode.PULL, "P", {})  # free: judged by its activity
+    assert [j["job_id"][-1] for j in led.stale_jobs(60)] == ["0"]
+    clock.advance(61)
+    assert [j["job_id"][-1] for j in led.stale_jobs(60)] == ["0", "1", "2", "3", "9"]
+
+
+def test_ledger_of_an_older_plugin_gains_the_owner_column(tmp_path, clock):
+    """0.1.8 adds ``ops.owner`` in place and keeps the schema version: after a rollback 0.1.7 goes on with the file."""
+    path = tmp_path / "ledger.sqlite3"
+    Ledger(path, clock=clock).close()
+    raw = sqlite3.connect(path)
+    raw.execute("ALTER TABLE ops DROP COLUMN owner")
+    old = ("01JZJ000000000000000000000", "pack", "d", "op-1", "running", None, None, None, 1.0)
+    raw.execute("INSERT INTO ops VALUES(?,?,?,?,?,?,?,?,?)", old)
+    raw.commit()
+    raw.close()
+    for _ in range(2):
+        lg = Ledger(path, clock=clock)
+        assert lg.op_by_id("op-1")["owner"] is None and not lg.readonly
+        assert lg.schema_version == 2
+        lg.close()
+
+
 def test_participant_epoch_monotonic(led):
     led.create_job("01JZJ000000000000000000000", Role.SOURCE, Mode.PULL, "P", {})
     assert led.peer_epoch("01JZJ000000000000000000000", Role.SOURCE, 3) == 3

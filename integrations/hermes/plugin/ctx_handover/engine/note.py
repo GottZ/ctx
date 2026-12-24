@@ -12,9 +12,9 @@ control characters (including line breaks) stripped, the markers ``<ctx-handover
 ``<untrusted-data``/``</untrusted-data`` removed until none is left (also nested and spaced spellings), every field
 capped (paths 512, names 128, notes 1500), commands backticked with backticks removed from their content, instance
 names reduced to name characters. Reason texts the peer sends are shown only when they belong to the known
-vocabulary. The whole note stays ≤ ``NOTE_MAX`` (below Hermes' 10 000-character spill threshold,
-``tools/hook_output_spill.py:23-26``); lists are shortened with "see report", and the full report (second return
-value) holds everything.
+vocabulary. The whole note stays ≤ ``NOTE_MAX`` (below the length at which Hermes moves hook output to
+a file: 10 000 characters, since v1.1.0 the tool-result limit; ``agent/hook_output_spill.py``); lists are shortened
+with "see report", and the full report (second return value) holds everything.
 
 ``note_parts`` (X16) carries only keys this module renders (``NOTE_PART_KEYS``; the source builds them with
 ``plan.note_parts_from``). A key outside that set is never dropped silently: the report names it under "Note parts

@@ -83,7 +83,7 @@ REASONS = frozenset(
 
 SOURCE_DENY_NAMES: tuple[str, ...] = (
     ".env",
-    ".env.*",
+    ".env[!a-z]*",
     ".envrc",
     ".netrc",
     "_netrc",
@@ -108,6 +108,7 @@ SOURCE_DENY_NAMES: tuple[str, ...] = (
     ".credentials.json",
     "credentials.toml",
     "auth.json",
+    "oauth_creds.json",
     "client_secret*.json",
     "service-account*.json",
     "*.tfstate",
@@ -129,17 +130,16 @@ SOURCE_DENY_NAMES: tuple[str, ...] = (
     "*.kdbx",
     "*.ovpn",
     "*.ppk",
-    ".bash_history",
-    ".zsh_history",
-    ".python_history",
-    ".psql_history",
-    ".mysql_history",
-    ".node_repl_history",
+    ".*_history",
 )
-"""Basename patterns, compared case-insensitively (DESIGN §10.1, SEC 5.1)."""
+"""Basename patterns, compared case-insensitively (DESIGN §10.1, SEC 5.1). ``.env[!a-z]*`` takes every copy of a
+``.env`` (``.env.local``, ``.env-prod``, ``.env_backup``) and leaves ``.environment`` alone; ``.*_history`` is what
+shells, database clients and interpreters keep. Both follow Hermes' own list
+(``agent.file_safety.CREDENTIAL_NAME_GLOBS``, v1.0.3), without its globs for names that are no secret by themselves
+(``id_rsa.pub``: a private key is found by its content)."""
 
 SOURCE_DENY_NAME_EXCEPTIONS: tuple[str, ...] = (".env.example", ".env.sample", ".env.template", ".env.dist")
-"""Template files that match ``.env.*`` but carry no secrets."""
+"""Template files that match ``.env[!a-z]*`` but carry no secrets."""
 
 SOURCE_DENY_DIRS: tuple[str, ...] = (
     ".ssh",
@@ -168,6 +168,7 @@ SOURCE_DENY_DIRS: tuple[str, ...] = (
 
 TARGET_DENY: tuple[str, ...] = (
     *SOURCE_DENY_DIRS,
+    ".codex",
     ".bashrc",
     ".bash_profile",
     ".bash_login",
@@ -304,6 +305,7 @@ HERMES_CREDENTIAL_PATHS: tuple[str, ...] = (
     ".anthropic_oauth.json",
     ".aws",
     ".azure",
+    ".codex",
     ".config/gcloud",
     ".config/gh",
     ".copilot_jwt.json",
@@ -354,6 +356,7 @@ HERMES_CREDENTIAL_PATHS: tuple[str, ...] = (
     "platforms/pairing",
     "platforms/whatsapp/session",
     "proxy",
+    "proxy_token",
     "runtime/photon-sidecar.json",
     "slack_tokens.json",
     "state-snapshots",
@@ -365,8 +368,9 @@ HERMES_CREDENTIAL_PATHS: tuple[str, ...] = (
     "whatsapp/session",
     "workspace/meetings/node_token.json",
 )
-"""Copy of the core's private ``hermes_cli.profiles.PROFILE_CREDENTIAL_PATHS`` (main ``0f0e96fc8e``), relative
-to a profile home. A K0 test fails when the core list grows beyond this copy."""
+"""Copy of the core's private ``hermes_cli.profiles.PROFILE_CREDENTIAL_PATHS`` (v1.1.0; not in ``plugin_api.json``, so
+the plugin does not import it), relative to a profile home. A K0 test fails when the core list grows beyond this copy;
+the daily run against Hermes' latest release and main shows it there first."""
 
 SYSTEM_DENY: tuple[tuple[str, ...], ...] = (
     ("etc", "shadow"),
@@ -380,10 +384,31 @@ SYSTEM_DENY: tuple[tuple[str, ...], ...] = (
 """Absolute system paths that are never releasable (component globs below ``/``; DESIGN §10.1, SEC 5.4).
 ``/private/etc`` is where ``/etc`` resolves on macOS."""
 
-HERMES_FILE_KINDS: tuple[str, ...] = ("spillover", "hook_outputs", "native_inputs", "terminal_output")
+HERMES_FILE_KINDS: tuple[str, ...] = (
+    "spillover",
+    "hook_outputs",
+    "native_inputs",
+    "terminal_output",
+    "pruned",
+    "exec_output",
+    "subagent_output",
+)
 """Session-file kinds (DESIGN §6.11) and the only Hermes-home areas the plugin may read from or place into:
-``<home>/cache/spillover``, ``<home>/hook_outputs``, ``<document cache>/native-inputs``,
-``<home>/cache/terminal-output`` (the terminal tool's full-output spill files, L3-F10)."""
+``<document cache>/native-inputs`` and the folders of ``HERMES_FILE_AREAS``. A target of an earlier version places the
+kinds it knows and names the others in its warnings (``local_target._hermes_placement``).
+
+``cache/web`` (the full text of long web pages) is not one of them: Hermes answers later requests for the same address
+from that folder (``tools/web_result_cache.py``), so another machine must not be able to write there."""
+
+HERMES_FILE_AREAS: dict[str, tuple[str, ...]] = {
+    "spillover": ("cache", "spillover"),
+    "hook_outputs": ("hook_outputs",),
+    "terminal_output": ("cache", "terminal-output"),
+    "pruned": ("cache", "pruned"),
+    "exec_output": ("cache", "exec"),
+    "subagent_output": ("cache", "delegation"),
+}
+"""The folder of each kind below the Hermes home, as components; ``native_inputs`` lies in the document cache."""
 
 _SNIFF_MARKERS: tuple[tuple[bytes, bytes], ...] = (
     (b"-----BEGIN ", rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -1143,16 +1168,11 @@ def _hermes_credential(path: Path, cfg: PolicyConfig) -> bool:
 
 
 def _session_area(kind: str, cfg: PolicyConfig) -> Path | None:
-    if kind == "spillover":
-        return cfg.hermes_home / "cache" / "spillover"
-    if kind == "hook_outputs":
-        return cfg.hermes_home / "hook_outputs"
     if kind == "native_inputs":
         cache = cfg.document_cache if cfg.document_cache is not None else cfg.hermes_home / "cache" / "documents"
         return cache / "native-inputs"
-    if kind == "terminal_output":
-        return cfg.hermes_home / "cache" / "terminal-output"
-    return None
+    area = HERMES_FILE_AREAS.get(kind)
+    return None if area is None else cfg.hermes_home.joinpath(*area)
 
 
 def _in_session_area(path: Path, kind: str, cfg: PolicyConfig) -> bool:

@@ -96,7 +96,9 @@ and running delegated tasks of the session: on Hermes before v0.23.3 by read-onl
 `async_delegations`, from v0.23.3 on through the storage interface's own reads (no connection of the plugin's own on
 `state.db`); the session's working directory including uncommitted git state;
 files under your home that the transcript references (asked before inclusion unless `extra_paths: auto`);
-`cache/spillover`, `hook_outputs`, `native-inputs` and `cache/terminal-output` files of that session;
+the files the conversation points at in `cache/spillover`, `hook_outputs`, `native-inputs`, `cache/terminal-output`,
+`cache/pruned` (originals of tool results Hermes shortened), `cache/exec` and `cache/delegation` (full output of
+scripts and subagents);
 `processes.json` and `cron/jobs.json` (named in the note, never moved); the peer credentials through Hermes'
 `get_secret` (while pairing also those of the other peers, to compare their values); the identity key
 `CTX_HANDOVER_IDENTITY_KEY` through `get_secret`, and the profile `.env` file itself only when `get_secret` returns no
@@ -245,8 +247,8 @@ refused by `import` unless you add `import --trust-unsigned`; such a session arr
 handover file", never starts a continuation and binds no return trip to its exporter. Its instruction files ask for a
 confirmation.
 
-**Unredacted:** transcripts, spillover, hook-output and terminal-output files and attached images go to the peer as
-they are; committed history travels
+**Unredacted:** transcripts, spillover, hook-output, terminal-output, script-output and subagent-output files, the
+originals of shortened tool results and attached images go to the peer as they are; committed history travels
 with a repository, including tracked secret files (the plan warns); workspace `.env` files only with
 `--include-secret` per path on the source; Hermes' own credentials never. The content sniff reads the first 8 KiB
 of each candidate file. A hard link to a credential file the plugin knows (in your home's secrets folders such as

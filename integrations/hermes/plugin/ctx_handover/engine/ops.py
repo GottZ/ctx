@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING
 from .errors import BadRequest, BlockCorrupt, HandoverError, NotFound
 from .ids import ulid
 from .jsonutil import from_wire, loads_bounded, sha256_hex, to_wire
-from .ledger import Ledger, private_dir
+from .ledger import Ledger, owner_dead, private_dir
 from .model import OpState, OpStatus, Progress
 
 if TYPE_CHECKING:
@@ -239,8 +239,7 @@ class OpRunner:
 
     # -- internals ---------------------------------------------------------------------------------------------
     def _status_of(self, row: dict) -> OpStatus:
-        stale = row["updated_at"] < self._ledger.now() - self._stale_s
-        if row["state"] == str(OpState.RUNNING) and stale and not self._is_live(row["op_id"]):
+        if row["state"] == str(OpState.RUNNING) and not self._is_live(row["op_id"]) and self._orphaned(row):
             if self._interrupt(row):
                 progress = from_wire(Progress, row["progress"]) if isinstance(row["progress"], dict) else None
                 return OpStatus(
@@ -253,15 +252,25 @@ class OpRunner:
             op_id=row["op_id"], state=OpState(row["state"]), result=row["result"], error=row["error"], progress=progress
         )
 
+    def _orphaned(self, row: dict) -> bool:
+        """Nobody works on this ``running`` row any more: its process is known dead (``ledger.owner_dead``: this host
+        and PID namespace, no such process), or it missed its heartbeats for ``stale_s``."""
+        return owner_dead(row.get("owner")) or row["updated_at"] < self._ledger.now() - self._stale_s
+
     def _interrupt(self, row: dict) -> bool:
-        """Mark a stale ``running`` row ``interrupted`` — under the job's lock (rule 1): when another process holds
+        """Mark an orphaned ``running`` row ``interrupted`` — under the job's lock (rule 1): when another process holds
         it, the holder is alive and the row stays ``running``. True when this call marked it."""
         lock = self.job_lock(row["job_id"])
         if lock is not None and not lock.acquire():
             return False
         try:
             return self._ledger.op_cas(
-                row["op_id"], OpState.RUNNING, OpState.FAILED, error=dict(_INTERRUPTED), keep_progress=True
+                row["op_id"],
+                OpState.RUNNING,
+                OpState.FAILED,
+                error=dict(_INTERRUPTED),
+                keep_progress=True,
+                orphan_of=row.get("owner"),
             )
         finally:
             if lock is not None:
