@@ -964,6 +964,31 @@ def test_the_operator_takes_a_folder_back(tmp_path):
     assert "new~" in (entry / "runs.json").read_text() and len(second.laid_aside()) == 1
 
 
+@pytest.mark.parametrize("code,works,from_outside", [
+    (None, False, True), (-9, False, True), (-15, False, True), (-11, True, False), (1, True, False), (0, True, False),
+    (75, True, True), (75, False, False)])
+def test_which_exits_are_not_its_own(code, works, from_outside):
+    """Hermes' own watchdog ends it with 75 where its event loop stands still: for want of a processor, or held up."""
+    ended = SimpleNamespace(exit=code, watch=SimpleNamespace(works=works))
+    assert second_hermes.Life.killed(ended) is from_outside
+
+
+def test_what_it_did_while_it_was_silent_is_known_after_its_end():
+    """Then nobody can look any more."""
+    works, watch = [True], second_hermes.Watch(1, 30, work=lambda pid: SimpleNamespace(
+        look=lambda: None, enough=lambda: works[0]))
+    assert watch.works is False
+    watch.not_heard(0)
+    works[0] = False
+    assert watch.works is True
+    watch.not_heard(0)
+    assert watch.works is False
+    works[0] = True
+    watch.not_heard(0)
+    watch.heard()
+    assert watch.works is False
+
+
 @pytest.mark.parametrize("used,blamed", [(4.9, False), (5.0, True), (None, True)])
 async def test_a_start_that_got_no_processor_says_nothing_about_its_folder(tmp_path, monkeypatch, used, blamed):
     """Another member profile can take it. One that computed for longer than a start takes was not kept from it."""
@@ -1060,7 +1085,7 @@ def test_the_disk_has_something_in_reserve_for_the_gateway(tmp_path, monkeypatch
     reserve.file.write_bytes(b"half")
     assert reserve.take("a") == "" and reserve.file.stat().st_size == 118 * MIB
     reserve.give_back(now=True)
-    assert not list(tmp_path.iterdir())
+    assert "ending" in reserve.take("a") and not list(tmp_path.iterdir())      # nobody would come to remove it
 
 
 def test_a_reserve_that_cannot_be_made_starts_nothing(tmp_path, monkeypatch):

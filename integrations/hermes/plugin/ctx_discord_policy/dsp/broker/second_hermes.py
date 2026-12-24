@@ -60,6 +60,7 @@ _FOLDERS = ("home", "home/.git", "hermes", "tmp", "locks", "pycache", "managed")
 MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOTEMPTY, errno.EACCES)
 PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
+TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
@@ -195,10 +196,13 @@ class Reserve:
     def __init__(self, folder: Optional[Path]) -> None:
         """Without a folder: none is asked for."""
         self.file, self.users, self._lock = folder and Path(folder) / "reserve", set(), threading.Lock()
+        self._over = False
 
     def take(self, user: str) -> str:
         """Before a start of ``user``'s, until :meth:`let_go`. Why there is none, in words."""
         with self._lock:
+            if self._over:                              # a start that nobody waits for any more goes on in its thread
+                return "the broker is ending"
             if not (why := self._make()):
                 self.users.add(user)
             return why
@@ -232,8 +236,9 @@ class Reserve:
         return ""
 
     def give_back(self, now: bool = False) -> None:
-        """Where the disk is nearly full and no second Hermes is left that could take it, or ``now``."""
+        """Where the disk is nearly full and no second Hermes is left that could take it, or ``now``, for good."""
         with self._lock:
+            self._over = self._over or now
             if self.file and (now or not self.users and nearly_full(_free(str(self.file.parent)))):
                 with suppress(OSError):
                     self.file.unlink()
@@ -316,17 +321,19 @@ class Watch:
                  work: Callable[[int], Work] = Work) -> None:
         self.pid, self.silence, self._clock, self._new_work = pid, silence, clock, work
         self.missed = 0
+        self.works = False                              # while it is silent, at the last look
         self.replaced = False                           # another process has its port
         self.since: Optional[float] = None              # of the first question it owes an answer to
         self._work: Optional[Work] = None
 
     def heard(self) -> None:
-        self.since, self._work, self.missed = None, None, 0
+        self.since, self._work, self.missed, self.works = None, None, 0, False
 
     def not_heard(self, asked_at: float) -> None:
         if self.since is None or self._work is None:
             self.since, self._work, self.missed = asked_at, self._new_work(self.pid), 0
         self._work.look()
+        self.works = self._work.enough()
         self.missed += 1
 
     def hung(self) -> bool:
@@ -398,8 +405,10 @@ class Life:
         return status, data if isinstance(data, dict) else {}
 
     def killed(self) -> bool:
-        """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went)."""
-        return self.exit is None or self.exit in FROM_OUTSIDE
+        """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went), or because it
+        got too little of a processor: it wanted to work to the last. One that something in its folder holds up ends the
+        same way, but wants none."""
+        return self.exit is None or self.exit in FROM_OUTSIDE or self.exit == TRY_AGAIN and self.watch.works
 
     async def pause(self, seconds: float) -> None:
         """Wait, or until it is ended."""
