@@ -1,4 +1,5 @@
 """The time limits and bounds of a second Hermes: each a setting with a default, and what the default was measured on.
+Not measured, but chosen: ``member_idle_minutes``, ``member_restart_pause_seconds``, ``member_lives_before_new_folder``.
 
 The names are those the plugin's settings (``plugins.entries.ctx_discord_policy.settings.<name>``) take once the broker
 is switched on; ``plugin.yaml`` does not list them before that. A value that is no number, or below its least value,
@@ -33,6 +34,16 @@ class Settings:
     member_idle_minutes: float = 30.0
     # The most memory one process of the second Hermes may address, in MiB. 0 = from the machine or container.
     member_memory_mb: int = 0
+    # How many processes and threads a second Hermes may have, counted twice a second; with more it is ended. Measured:
+    # 30 to 40 at rest, 71 with ten answers at once.
+    member_processes: int = 1000
+    # The most its folder may hold, in MiB: the members' conversations and Hermes' own files. 0 = a quarter of the space
+    # there is for it, shared between the member profiles. Measured: 80 to 118 after the first answer, nearly all of it
+    # compiled code, and 8 KiB for each further one.
+    member_folder_mb: int = 0
+    # How much is kept of what the second Hermes prints, and as much of the broker's own log, in MiB. Measured: 2 to 5
+    # KiB for a start and nothing for an answer; the broker writes about 100 bytes for each.
+    member_log_mb: float = 16.0
     # What happens where the system cannot confine the second Hermes to its own folder, or not altogether: run and say
     # what it could do (False), or do not run (True). True asks for all that ``confine.SINCE`` names, so for Linux 7.1.
     member_confinement_required: bool = False
@@ -46,8 +57,9 @@ class Settings:
 
 LEAST: dict[str, float] = {
     "member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
-    "member_end_seconds": 0, "member_idle_minutes": 0, "member_memory_mb": 0, "member_restart_pause_seconds": 1,
-    "member_lives_before_new_folder": 1, "member_answer_bytes": 1024,
+    "member_end_seconds": 0, "member_idle_minutes": 0, "member_memory_mb": 0, "member_folder_mb": 0,
+    "member_processes": 100, "member_log_mb": 0.1, "member_restart_pause_seconds": 1, "member_lives_before_new_folder": 1,
+    "member_answer_bytes": 1024,
 }
 
 

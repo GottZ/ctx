@@ -5,7 +5,8 @@ a process by the broker's own keeper (``Member.path``), so everything around it 
 A message says what its run does: ``HANG`` never ends and does not stop, ``MUTE`` makes the whole process answer
 nothing from then on, ``SPIN`` the same while using a processor, ``SLOW <s>`` takes that long and can be stopped,
 ``LATE`` ends two seconds after it was stopped and uses a processor until then, ``DIE`` ends the process, ``LEAVE``
-starts a process in a session of its own, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
+starts a process in a session of its own, ``HOP <n>`` so many that start another and end, over and over (each writes a
+byte into ``hops``), ``PRINT <n>`` prints and ``FILL <n>`` keeps so many MiB, ``CROWD <n>`` starts so many processes, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
 ``slow <s>``, ``exit``, or ``port`` (another process answers there, and writes down whether it was shown a key). A file
 ``trouble`` holds the end of a path: the next question for it is answered with HTTP 500, once."""
 
@@ -69,6 +70,25 @@ def work(run_id):
     elif text == "LEAVE":
         left = subprocess.Popen(["setsid", "sleep", "3600"])
         (HOME / "left").write_text(str(left.pid))
+    elif text.startswith("HOP "):
+        hops = os.open(HOME / "hops", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        for _ in range(int(text.split()[1])):
+            if os.fork() == 0:
+                os.setsid()
+                while True:
+                    os.write(hops, b".")
+                    if os.fork():
+                        os._exit(0)
+    elif text.startswith("PRINT "):
+        for _ in range(int(text.split()[1])):
+            os.write(1, b"x" * (1 << 20))
+    elif text.startswith("CROWD "):
+        for _ in range(int(text.split()[1])):
+            subprocess.Popen(["sleep", "3600"], start_new_session=True)
+    elif text.startswith("FILL "):
+        with open(HOME / "filled", "ab") as filled:
+            for _ in range(int(text.split()[1])):
+                filled.write(os.urandom(1 << 20))
     elif slow := re.match(r"SLOW ([\d.]+)", text):
         end += float(slow[1])
     while time.time() < end and not run.get("stop"):

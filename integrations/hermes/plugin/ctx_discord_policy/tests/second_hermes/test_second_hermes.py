@@ -308,8 +308,10 @@ def test_a_slow_healthy_start_is_not_ended(make, world):
     is told, the start goes on."""
     slow = make({"member_start_seconds": 20, "member_silence_seconds": 5, "member_turn_seconds": UP})
     subprocess.run(["rm", "-rf", str(slow.member.folder / "run" / "pycache")], check=True)
-    busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(BURNERS)]
+    busy = []
     try:
+        for _ in range(BURNERS):
+            busy.append(subprocess.Popen([sys.executable, "-c", "while True: pass"]))
         began = time.monotonic()
         slow.broker.start()
         early = slow.ask("hello", "s")

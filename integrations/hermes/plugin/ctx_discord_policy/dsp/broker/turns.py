@@ -23,7 +23,7 @@ from .second_hermes import Ended, Life, NoAnswer, SecondHermes, Work, key_mark
 logger = logging.getLogger("ctx_discord_policy.broker")
 
 REFUSALS = {
-    "too_long": "This answer took too long and was stopped. Please try again.",
+    "too_long": "This answer took too long. Please try again.",
     "not_ready": "I am not available right now. Please try again in a minute.",
     "ended": "This answer was interrupted. Please try again.",
     "failed": "I could not answer this. Please try again later.",
@@ -117,7 +117,10 @@ class Turns:
             except asyncio.TimeoutError:
                 return refusal("too_long", "a run an ended process left could not be settled in time")
             body = turn.body(second.runs.name(turn.session))
-            second.runs.handing_over(turn.key, turn.session, body, key_mark(second.member.key))
+            try:
+                second.runs.handing_over(turn.key, turn.session, body, key_mark(second.member.key))
+            except OSError as exc:
+                return refusal("not_ready", f"it cannot be written down, so Hermes is not asked: {exc}")
             handed = await self._hand_over(life, turn.key, body, until)
             run_id = handed.run_id
             if handed.no_run:

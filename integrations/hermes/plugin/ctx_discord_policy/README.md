@@ -1117,21 +1117,39 @@ What there will be on your machine then:
 
 - **Background processes that stay.** One small process of the plugin (about 50 MB), and for each member profile one
   second Hermes (300 to 450 MB) with a small process that watches it. They are started by the gateway and end with it,
-  also when the gateway is killed. A second Hermes nobody writes to for 30 minutes ends (`member_idle_minutes`, 0 keeps
-  it) and starts with the next message, which then waits for the start.
-- **Local ports.** The plugin's process listens on one port of 127.0.0.1, and each second Hermes on another. Without
-  a key they say that they are alive, and nothing else. Nothing listens on an address other machines reach.
+  also when the gateway is killed, and with them everything a second Hermes started. (On kernels before 6.12 that is
+  not certain for programs that keep starting others faster than they can be ended.) A second Hermes nobody writes to
+  for 30 minutes ends (`member_idle_minutes`, 0 keeps it) and starts with the next message, which then waits for the
+  start.
+- **Local ports.** One port of 127.0.0.1 for the plugin, and another for each second Hermes. The gateway opens the first
+  one itself and keeps it as long as it runs, so that a member profile's key and messages reach no other program there;
+  while the plugin's process is not running, callers are turned away. If another program has the port when the gateway
+  starts, members get no answers until it is free. Without a key both ports say that they are alive, and nothing else.
+  Nothing listens on an address other machines reach.
 - **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
   that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
   Hermes gets none of the gateway's other keys: of the gateway's environment it gets the user's name, search paths,
-  language, time zone, proxy and certificates.
-- **What it can reach.** On Linux with Landlock (kernel 5.13 and newer, where it is turned on) the second Hermes, and
-  all it starts, can write its own folder and read the system's and Hermes' code. It can read, write, create or delete
-  nothing else: not the Hermes root with your configuration and keys. From kernel 6.12 on it can also send no signal to
-  the gateway, and on the newest kernels it reaches no local socket of another program. Not limited are the network (it
-  has to reach its model) and what Landlock does not cover: it could still change the mode and the times of your files.
-  Where the system has no Landlock (macOS, Windows, older kernels) it runs without these limits and the state says so;
-  with `member_confinement_required` it is not started there.
+  language, time zone, certificates and proxy (with the password, if the proxy's address holds one). It does not read
+  the settings an administrator made for all of the machine's Hermes (`/etc/hermes`), and no `AGENTS.md` from outside of
+  its folder. A `.env` in the folder of Hermes' own code would reach every Hermes on the machine, and there is no switch
+  for it: with one there the second Hermes does not run, and the state names the file. Move its lines to the `.env` of
+  your Hermes root.
+- **What it can reach.** On Linux with Landlock the second Hermes, and all it starts, can write its own folder and read
+  the system's programs and Hermes' code with all that lies in that folder. How far it holds depends on the kernel:
+
+  | From kernel | It can not |
+  |---|---|
+  | 5.13 | read, change or delete other files: not the Hermes root with your configuration and keys |
+  | 6.2 | empty other files |
+  | 6.7 | open a port it knows of in another program's place |
+  | 6.12 | end processes of the gateway's user, the gateway among them |
+  | 7.1 | use local sockets of other programs |
+
+  The state calls it confined only where all of these hold, and else names what is open. By default it runs all the
+  same; with `member_confinement_required` it runs only where all of them hold, so not on kernels before 7.1, macOS or
+  Windows. No kernel limits its connections (it has to reach its model, and so it also reaches programs that listen on
+  this machine), and Landlock does not cover the mode and times of your files or the command lines of other
+  processes. Do not pass a key to a program on its command line.
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
@@ -1139,11 +1157,21 @@ What there will be on your machine then:
   trial, and members' conversations begin again in it; if that helps, the old folder is kept beside it
   (`run.set-aside`), else it comes back. A small folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
   temporary folder while it runs.
+- **Room on the disk.** A second Hermes' folder has about 120 MB at first and grows with the conversations. It may take a
+  quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says. One that holds
+  more is ended, its folder is laid aside in the place of an earlier one, and members' conversations begin again in a
+  new one. The folder is weighed every few seconds, so what is written in between comes on top, and a deleted file that
+  is still open is not seen. The logs take 16 MB for each second Hermes and as much for the plugin's process
+  (`member_log_mb`).
+- **Memory and processes.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB (`member_memory_mb`);
+  several of them can take more together. Where memory runs out, the system ends a second Hermes first. One with more
+  than 1000 processes and threads (`member_processes`) is ended within a second; until then it can use up what a
+  container allows the gateway to start.
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
-  who waited for an answer from it are asked to try again. `dsp/broker/settings.py` has all of them with what they were
-  measured on.
+  who waited for an answer from it are asked to try again. `dsp/broker/settings.py` has all of the settings, with what
+  most of them were measured on.
 
 Tested on Linux only.
 

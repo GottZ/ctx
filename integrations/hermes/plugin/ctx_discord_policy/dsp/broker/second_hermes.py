@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 from . import confine
 from .inside import ORDERS
-from .keeper import adopt_orphans, end_strays
+from .keeper import adopt_orphans, end_strays, weigh
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -44,9 +44,9 @@ logger = logging.getLogger("ctx_discord_policy.broker")
 HERE = Path(__file__).resolve().parent
 NICE = 5                # behind the gateway for the processor, not starved: a third of its share where both want it
 AT_WORK = 0.1           # of one core. Measured: 0.00 where a start waits on a FIFO, 0.03 idle, about 1 during a start
-LOG_BYTES = 8 << 20     # of its output kept, and as much of the time before
-# What is wrong with a folder in which something lies where a folder or a file belongs.
-MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOTEMPTY)
+LEAST_FOLDER = 1 << 29  # 512 MiB: several times what a new folder has (settings.py), however full the disk is
+# What is wrong with a folder in which something lies where a folder or a file belongs, or that was closed to its owner.
+MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOTEMPTY, errno.EACCES)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
@@ -112,6 +112,19 @@ def memory_bytes(settings: Settings) -> int:
     except (OSError, ValueError, AttributeError):
         pass
     return max(2 * GIB, min(6 * GIB, min(found, default=0) // 4))
+
+
+def folder_bytes(settings: Settings, folder: Path, members: int) -> int:
+    """The most its folder may hold: the setting, or a quarter of the space there is for it (what is free and what it has
+    already), shared with the other member profiles. With an earlier one that was laid aside that makes half of the
+    space at most, and the other half is the gateway's."""
+    if settings.member_folder_mb:
+        return settings.member_folder_mb << 20
+    try:
+        space = shutil.disk_usage(folder).free + weigh([folder])
+    except OSError:                                     # it cannot be looked through: its keeper will say so
+        space = 0
+    return max(LEAST_FOLDER, space // (4 * max(members, 1)))
 
 
 def used_seconds(pid: int) -> Optional[float]:
@@ -304,8 +317,8 @@ class SecondHermes:
     """The second Hermes of one member profile. All methods run on the broker's event loop."""
 
     def __init__(self, member: Member, settings: Settings, changed: Callable[[], None] = lambda: None,
-                 on_up: Callable[[Life], Awaitable[None]] = _nothing) -> None:
-        self.member, self.settings, self.changed, self.on_up = member, settings, changed, on_up
+                 on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1) -> None:
+        self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
         self.folder = Path(member.folder)
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.run = self.folder / "run"
@@ -319,8 +332,12 @@ class SecondHermes:
         # Of a new folder since the last answer: "", "new" or "over". A broker that ended in the middle of one goes on
         # with it: the old folder is still under its name for the trial.
         self.before, self.runs_before = self.folder / "run.before-trial", self.folder / "runs.before-trial.json"
+        self.runs_aside = self.folder / "run.set-aside.runs.json"
         self.trial = "new" if self.before.exists() else ""
+        if self.trial and not self.runs_before.exists() and self.runs_aside.exists():   # it ended while keeping the new
+            os.replace(self.runs_aside, self.runs_before)
         self.trial_began = 0                            # with so many of them
+        self.outgrown = False                           # its folder has more in it than it may
         if not self.trial and self.runs_before.exists():        # it ended between two steps of beginning or ending one
             os.replace(self.runs_before, self.runs.path)
             self.runs = Runs(self.runs.path)
@@ -365,7 +382,11 @@ class SecondHermes:
         took = 1.0
         while not self._closed:
             if self.life is not None:                   # the last one is still on its way out
-                await self.life.over.wait()
+                try:
+                    await asyncio.wait_for(self.life.over.wait(), self._way_out(hard=False))
+                except asyncio.TimeoutError:
+                    self._say("paused", f"{self.life.why}, and processes it started do not end")
+                    await self.life.over.wait()
                 took = max(took, self.life.took)
                 self.life = None
             if self.failures > 1:
@@ -402,12 +423,13 @@ class SecondHermes:
     async def _begin(self) -> Life:
         self.starts += 1
         port, member, settings = _free_port(), self.member, self.settings
-        log = self.folder / "second.log"
-        await asyncio.to_thread(_fresh_log, log)
+        most = await asyncio.to_thread(folder_bytes, settings, self.run, self.members)
         orders = {
             "argv": [sys.executable, "-I", "-u", str(HERE / "inside.py")], "env": self._environment(port),
-            "cwd": str(self.folder), "log": str(log), "lock": str(self.folder / "run.lock"),
+            "cwd": str(self.folder), "log": str(self.folder / "second.log"), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
+            "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "folder_bytes": most,
+            "processes": settings.member_processes,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
                              if p and os.path.isabs(p)],
@@ -424,10 +446,9 @@ class SecondHermes:
                 "module": "" if member.path else member.module, "path": member.path, "argv": list(member.argv)},
         }
         async with CHILDREN:
-            with open(log, "ab") as out:
-                process = await asyncio.create_subprocess_exec(
-                    sys.executable, "-P", str(HERE / "keeper.py"), stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE, stderr=out, env=_passed(os.environ), start_new_session=True)
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-P", str(HERE / "keeper.py"), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, env=_passed(os.environ), start_new_session=True)
             KEEPERS.add(process.pid)
         life: Optional[Life] = None
         try:
@@ -516,13 +537,15 @@ class SecondHermes:
                 if "limits" in word:
                     life.limits.update(word["limits"])
                     self.changed()
+                if "too_much" in word:                  # its keeper has ended it already
+                    self.outgrown = bool(word.get("folder"))
+                    self.failures += bool(life.answered)        # one that answered nobody counts by itself
+                    self.end(life, word["too_much"], hard=True)
                 if "exit" in word:
                     life.exit = word["exit"]
+                    self._ended_by_itself(life)         # what it started may take longer
         finally:
-            by_itself = not life.ended.is_set()
-            if by_itself:                               # said first: a turn that asks it now hears that it has ended
-                life.why = f"it ended by itself (exit {life.exit})"
-                life.ended.set()
+            self._ended_by_itself(life)
             try:
                 await life.process.wait()
                 KEEPERS.discard(life.process.pid)
@@ -532,10 +555,16 @@ class SecondHermes:
             finally:
                 life.over.set()                         # whoever waits for that must hear of it, whatever failed here
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
+
+    def _ended_by_itself(self, life: Life) -> None:
+        """Nobody here ended it, and it, or its keeper, is gone: a turn that waits for it hears of it now."""
+        if life.ended.is_set():
+            return
+        life.why = f"it ended by itself (exit {life.exit})"
+        life.ended.set()
         if self.life is life:
             self.why = life.why
-            if by_itself:
-                self._after(life, life.killed())
+            self._after(life, life.killed())
 
     # ── end ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -561,15 +590,18 @@ class SecondHermes:
 
     async def _insist(self, life: Life, hard: bool) -> None:
         """A keeper that does not end is ended itself; the kernel then ends the second Hermes with it (Linux)."""
-        wait = self.settings.member_stop_seconds + (0 if hard else self.settings.member_end_seconds)
         try:
-            await asyncio.wait_for(life.over.wait(), max(wait, 1.0))
+            await asyncio.wait_for(life.over.wait(), self._way_out(hard))
         except asyncio.TimeoutError:
             logger.warning("%s: its keeper did not end; ending it", self.member.name)
             try:
                 life.process.kill()
             except ProcessLookupError:
                 pass
+
+    def _way_out(self, hard: bool) -> float:
+        """How long the end of one may take."""
+        return max(self.settings.member_stop_seconds + (0 if hard else self.settings.member_end_seconds), 1.0)
 
     def _after(self, life: Life, from_outside: bool = False) -> None:
         """The next one. One that answered nobody counts as a failure; as one of its folder only where somebody had
@@ -600,19 +632,28 @@ class SecondHermes:
 
     def _folder(self) -> None:
         """Before each start, in a thread: its folder is there, with the files the plugin gives it."""
-        if self.trial == "new" and self.fruitless > self.trial_began:   # it did no better: it was not the folder
+        if self.trial == "new" and (self.outgrown or self.fruitless > self.trial_began):     # it did no better
             _discard(self.run)
             os.replace(self.before, self.run)
             if self.runs_before.exists():
                 os.replace(self.runs_before, self.runs.path)
             self.runs, self.trial = Runs(self.runs.path), "over"
             logger.warning("%s: a new folder did no better; the old one is back", self.member.name)
+        elif self.outgrown and not self.trial:          # nothing to try: this one is no longer of use
+            aside = self.folder / "run.set-aside"
+            _discard(aside)
+            os.replace(self.run, aside)
+            self.runs.path.unlink(missing_ok=True)
+            self.runs = Runs(self.runs.path)
+            logger.warning("%s: members' conversations begin again in a new folder; the old one, which had grown too "
+                           "large: %s", self.member.name, aside)
         elif not self.trial and self.fruitless >= self.settings.member_lives_before_new_folder and self.run.exists():
             self.runs.save_as(self.runs_before)
             os.replace(self.run, self.before)
             self.runs, self.trial, self.trial_began = Runs(self.runs.path), "new", self.fruitless
             logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
                            "begin again", self.member.name, self.fruitless)
+        self.outgrown = False
         for name in ("hermes", "home/.git", "tmp", "locks", "pycache", "managed"):
             (self.run / name).mkdir(parents=True, exist_ok=True, mode=0o700)
         for name, text in self.member.files.items():
@@ -623,7 +664,7 @@ class SecondHermes:
         aside = self.folder / "run.set-aside"
         try:
             _discard(aside)
-            self.runs_before.unlink(missing_ok=True)
+            os.replace(self.runs_before, self.runs_aside)       # never without its folder: see where they are read
             os.replace(self.before, aside)
         except OSError:
             logger.warning("%s: the old folder stays where it is", self.member.name, exc_info=True)
@@ -660,7 +701,6 @@ class SecondHermes:
         if minutes and life is not None and not life.ended.is_set() and self.state == "up" and not self.at_work \
                 and time.monotonic() - self.quiet_since > minutes * 60:
             self.end(life, f"nobody wrote for {minutes:g} minutes", hard=False, again=False)
-        trim(self.folder / "second.log")
 
     def _say(self, state: str, why: str = "") -> None:
         self.state, self.why = state, why
@@ -694,7 +734,10 @@ async def _sweep() -> None:
     """For ten seconds at most: a process the kernel cannot end yet does not hold up the next start of any profile."""
     async with CHILDREN:
         until = time.monotonic() + 10
-        while end_strays(KEEPERS) and time.monotonic() < until:
+        while time.monotonic() < until:
+            for _ in range(100):                        # at once: one that starts another and ends is soon gone
+                if not end_strays(KEEPERS):
+                    return
             await asyncio.sleep(0.02)
 
 
@@ -764,22 +807,6 @@ def _discard(folder: Path) -> None:
                 except OSError:
                     pass
         shutil.rmtree(place, ignore_errors=True)
-
-
-def _fresh_log(path: Path) -> None:
-    """One log per second Hermes, and the one before."""
-    if path.exists():
-        os.replace(path, path.with_name(path.name + ".1"))
-
-
-def trim(path: Path) -> None:
-    """A log another process keeps open and writes at its end: a full one is copied and emptied in place."""
-    try:
-        if path.stat().st_size > LOG_BYTES:
-            shutil.copyfile(path, path.with_name(path.name + ".1"))
-            os.truncate(path, 0)
-    except OSError:
-        pass
 
 
 def put(home: Path, name: str, text: str) -> None:

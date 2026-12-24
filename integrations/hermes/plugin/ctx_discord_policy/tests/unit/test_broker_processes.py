@@ -417,6 +417,73 @@ def test_nothing_is_left_when_one_of_them_is_killed(world, which):
     assert world.ask("next")["text"].startswith("heard")
 
 
+def _grows(path: Path, seconds: float = 0.5) -> bool:
+    before = path.stat().st_size
+    time.sleep(seconds)
+    return path.stat().st_size > before
+
+
+@pytest.fixture
+def a_busy_machine():
+    """One with so many processes that reading the list of them takes a while."""
+    others = []
+    try:
+        for _ in range(800):
+            others.append(subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL))
+        yield
+    finally:
+        for process in others:
+            process.kill()
+        for process in others:
+            process.wait()
+
+
+@pytest.mark.parametrize("which", ["second", "broker", "gateway"])
+def test_processes_that_start_another_and_end_are_ended_too(a_busy_machine, world, which):
+    """Each of them is gone before anybody who reads a list of processes gets to it, and there are several such."""
+    assert world.ask("HOP 12")["text"] == "heard 1"
+    hops, second = world.home / "hops", world.status()["pid"]
+    assert _grows(hops)
+    if which == "second":
+        os.kill(second, signal.SIGKILL)
+        world.until("up", 10, starts=2)
+    elif which == "broker":
+        world.broker.process.kill()
+        world.broker.process.wait()
+        time.sleep(2)
+    else:
+        world.broker.stop(10)
+    assert not _grows(hops)
+
+
+def test_the_keeper_signals_nobody_but_its_own(world):
+    """It ends "everybody it may signal": that is only done where the kernel has narrowed that down, which is seen from
+    outside by who is still there. A bystander of the same user is this very test."""
+    from dsp.broker.confine import landlock_abi
+
+    keeper = next(iter(_children(world.broker.process.pid)))
+    bystander = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    world.until("up", 10, starts=2)
+    assert not gone({keeper}, 5) and bystander.poll() is None and world.broker.running()
+    bystander.kill()
+    bystander.wait()
+    code = f"""
+import os, sys
+sys.path.insert(0, {str(TESTS.parent)!r})
+from dsp.broker.keeper import Keeper
+keeper = Keeper({{}})
+keeper.stand_apart()
+try:
+    os.kill(os.getppid(), 0)
+    print(keeper.apart, "reaches its parent")
+except PermissionError:
+    print(keeper.apart, "does not")
+"""
+    said = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
+    assert said == ("True does not" if landlock_abi() >= 6 else "False reaches its parent")
+
+
 def test_the_second_hermes_goes_with_its_keeper_when_the_broker_is_gone_too(world):
     """The kernel ends it then: nobody of the plugin is left to do so. (What it had started in a session of its own
     would stay; that takes two kills at once.)"""
@@ -526,6 +593,24 @@ def test_started_again_right_after_it_was_told_to_end(world):
     assert world.ask("two")["text"] == "heard 2"
 
 
+def test_a_new_broker_waits_for_what_the_last_one_still_writes(world):
+    """It goes on from the same files: read before the last one has ended they would be out of date."""
+    (world.home / "stubborn").touch()                   # it takes its whole second to end
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    world.until("up", 10, starts=2)
+    first = world.broker.process
+    world.ask_meanwhile("SLOW 60", "s1")
+    time.sleep(0.5)
+    world.broker.stop()
+    world.broker.start()
+    waited = 0
+    while first.poll() is None:                         # it says nothing of its own yet: it has read nothing
+        assert world.status()["state"] == "?" or first.poll() is not None
+        waited += 1
+        time.sleep(0.01)
+    assert waited > 10 and world.ask("two")["text"].startswith("heard"), world.log()
+
+
 def test_a_new_key_does_not_leave_a_conversation_waiting(world, make):
     """Hermes shows a run to the key that started it, to no other: what the old one left can never be settled. The
     conversation begins anew instead of waiting forever."""
@@ -546,14 +631,88 @@ def test_a_new_key_does_not_leave_a_conversation_waiting(world, make):
         other.broker.close(10)
 
 
-def test_its_own_log_does_not_grow_without_end(world):
+def test_its_own_log_does_not_grow_without_end(make):
+    world = make({"member_log_mb": 2})
+    world.broker.start()
+    world.until("up", 20)
     with open(world.broker.log_file, "ab") as log:
-        log.write(b"x" * ((8 << 20) + 1))
+        log.write(b"x" * ((1 << 20) + 1))
     end = time.monotonic() + 15
     while world.broker.log_file.stat().st_size > 1 << 20 and time.monotonic() < end:
         time.sleep(0.1)
     assert world.broker.log_file.stat().st_size < 1 << 20
     assert world.ask("one")["text"] == "heard 1" and "answered" in world.broker.log_file.read_text()
+    assert world.broker.log_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_what_it_prints_is_bounded_and_holds_nobody_up(make):
+    """At every moment, and the broker answers all the while."""
+    world = make({"member_log_mb": 1, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    printing = world.ask_meanwhile("PRINT 300", "s")
+    most, slowest = 0, 0.0
+    while printing.is_alive():
+        began = time.monotonic()
+        assert world.ask("one", key="wrong")["status"] == 401
+        slowest = max(slowest, time.monotonic() - began)
+        sizes = []
+        for path in world.member.folder.glob("second.log*"):
+            try:
+                sizes.append(path.stat().st_size)
+            except FileNotFoundError:                   # just put aside
+                pass
+        most = max(most, sum(sizes))
+    assert printing.answer(1)["text"] == "heard 1"
+    assert 1 << 18 < most <= 1 << 20 and slowest < 1.0
+
+
+def test_a_folder_that_grows_too_large_is_laid_aside(make):
+    """Whoever fills it loses the conversations in it, not the gateway its disk. The one before is not kept as well."""
+    world = make({"member_folder_mb": 30, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    for starts in (2, 3):
+        said = world.ask("FILL 40")
+        assert "interrupted" in said["text"] or said["text"].startswith("heard")
+        world.until("up", 20, starts=starts)
+        assert world.ask("one")["text"] == "heard 1"
+    assert "more than the 30 it may" in world.log() and "too large" in world.log()
+    aside = world.member.folder / "run.set-aside"
+    assert (aside / "hermes" / "filled").stat().st_size >= 30 << 20 and not (world.home / "filled").exists()
+    assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "run.set-aside"]
+
+
+def test_one_that_starts_too_many_processes_is_ended(make):
+    """With all of them, and its folder is not the reason: the conversations stay."""
+    world = make({"member_processes": 100})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("CROWD 60")["text"] == "heard 1"
+    time.sleep(1.5)
+    assert world.status()["starts"] == 1
+    every = set(world.ask("CROWD 200") and below(world.broker.process.pid))
+    world.until("up", 20, starts=2)
+    assert "more than the 100 processes" in world.log() and "new folder" not in world.log()
+    assert world.ask("next")["text"] in ("heard 2", "heard 3")
+    assert len(below(world.broker.process.pid)) == 2, every
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+@pytest.mark.parametrize("when", ["before", "while"])
+def test_a_folder_closed_to_its_owner_is_replaced(make, when):
+    world = make(files={"config.yaml": "{}"})
+    if when == "before":
+        world.home.chmod(0)
+    world.broker.start()
+    if when == "while":
+        world.until("up", 20)
+        (world.home / "closed").mkdir()
+        (world.home / "closed").chmod(0)
+    world.until("up", 30, starts=1 if when == "before" else 2)
+    assert world.ask("one")["text"] == "heard 1"
+    assert "new folder" in world.log()
 
 
 # ── the port: whoever is asked there gets the key and the message ─────────────────────────────────

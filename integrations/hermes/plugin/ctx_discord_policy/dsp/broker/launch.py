@@ -44,14 +44,18 @@ def hermes_code(root: Path) -> tuple[str, ...]:
     path. Folders of the Hermes root ``root`` count only where Hermes itself lies there."""
     spec = importlib.util.find_spec("hermes_cli")
     code = [os.path.dirname(p) for p in (spec.submodule_search_locations or [])] if spec else []
-    inside = os.path.realpath(root) + os.sep
+    top = os.path.realpath(root)
     trusted = [os.path.realpath(p) for p in (*code, sys.prefix, sys.base_prefix)]
     for path in sys.path:
         real = os.path.realpath(path or os.curdir)
         if path and os.path.exists(real) and (
-                not real.startswith(inside) or any(real == t or real.startswith(t + os.sep) for t in trusted)):
+                not _within(real, top) or any(_within(real, t) for t in trusted)):
             code.append(path)
-    return tuple(dict.fromkeys(code))
+    return tuple(dict.fromkeys(os.path.abspath(p) for p in code))
+
+
+def _within(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
 def _listen(port: int) -> socket.socket:
@@ -75,7 +79,7 @@ class Broker:
     """``port`` 0: one the system picks, in :attr:`port` after the first start."""
 
     def __init__(self, *, port: int, folder: Path, settings: Mapping[str, Any], members: Iterable[Member]) -> None:
-        self.port, self.folder = port, Path(folder)
+        self.port, self.folder = port, Path(folder).absolute()  # the broker works in a folder of its own
         self.status_file, self.log_file = self.folder / "broker.json", self.folder / "broker.log"
         self.change(settings=settings, members=members)
         self.process: Optional[subprocess.Popen] = None
@@ -88,7 +92,8 @@ class Broker:
     def change(self, *, settings: Mapping[str, Any], members: Iterable[Member]) -> None:
         """What the next broker serves: ``stop()`` and ``start()`` put it into effect, and the port stays ours."""
         self._orders = {"status_file": str(self.status_file), "log_file": str(self.log_file),
-                        "settings": dict(settings), "members": [dict(asdict(m), folder=str(m.folder)) for m in members]}
+                        "settings": dict(settings), "members": [dict(asdict(m), folder=str(Path(m.folder).absolute()))
+                                                             for m in members]}
 
     def running(self) -> bool:
         """Whether a member's message may go to the port: it is this process' own, and a broker answers there."""

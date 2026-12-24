@@ -131,6 +131,19 @@ def landlock(reads: Iterable[str], writes: Iterable[str], port: int) -> int:
     return abi
 
 
+def signals_stay_below() -> None:
+    """From here on this process and all it starts can signal each other and nobody else, and nothing else changes.
+    Raises ``OSError`` where the kernel has no such limit (before ABI 6)."""
+    ruleset = _syscall(_CREATE, struct.pack("=QQQ", 0, 0, _SCOPE_SIGNAL), 24, 0) if landlock_abi() >= 6 else -1
+    if ruleset < 0:
+        raise OSError("no such limit here")
+    try:
+        if _libc().prctl(_NO_NEW_PRIVS, 1, 0, 0, 0) or _syscall(_RESTRICT, ruleset, 0):
+            raise OSError(ctypes.get_errno(), "landlock_restrict_self")
+    finally:
+        os.close(ruleset)
+
+
 def _allow(ruleset: int, path: str, access: int) -> None:
     try:
         fd = os.open(path, os.O_PATH | os.O_CLOEXEC)                # O_PATH opens nothing: a FIFO does not wait

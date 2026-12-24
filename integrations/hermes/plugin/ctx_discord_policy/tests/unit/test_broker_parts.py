@@ -9,9 +9,10 @@ import stat
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from dsp.broker import confine, launch, second_hermes
+from dsp.broker import confine, keeper, launch, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, Settings, read
 from dsp.broker.turns import FULL, Turns
@@ -139,10 +140,11 @@ def test_work_as_the_system_reports_it(tmp_path):
     import time
 
     os.mkfifo(tmp_path / "fifo")
-    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
-    waits = subprocess.Popen([sys.executable, "-c", f"open({str(tmp_path / 'fifo')!r})"])
-    stopped = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    started = []
     try:
+        for code in ("while True: pass", f"open({str(tmp_path / 'fifo')!r})", "while True: pass"):
+            started.append(subprocess.Popen([sys.executable, "-c", code]))
+        busy, waits, stopped = started
         time.sleep(1)
         stopped.send_signal(signal.SIGSTOP)
         time.sleep(0.2)
@@ -153,7 +155,7 @@ def test_work_as_the_system_reports_it(tmp_path):
                 work.look()
         assert [works[p].enough() for p in (busy, waits, stopped)] == [True, False, False]
     finally:
-        for process in (busy, waits, stopped):
+        for process in started:
             process.kill()
             process.wait()
     gone = second_hermes.Work(busy.pid)
@@ -224,19 +226,25 @@ def test_who_listens_on_a_port():
     assert second_hermes.listens(os.getpid(), port) is False
 
 
-def test_a_log_that_is_full_is_emptied_in_place(tmp_path, monkeypatch):
-    monkeypatch.setattr(second_hermes, "LOG_BYTES", 100)
-    log = tmp_path / "second.log"
-    with open(log, "ab") as writer:
-        writer.write(b"a" * 90)
-        writer.flush()
-        second_hermes.trim(log)
-        assert log.stat().st_size == 90
-        writer.write(b"b" * 20)
-        writer.flush()
-        second_hermes.trim(log)
-        writer.write(b"after")
-    assert log.read_bytes() == b"after" and (tmp_path / "second.log.1").stat().st_size == 110
+def test_a_full_log_is_put_aside_and_never_copied(tmp_path):
+    """What it holds and the one before are never more than it may, whatever comes; the last of it is what stays."""
+    import subprocess
+
+    code = f"""
+import io, sys
+sys.path.insert(0, {str(second_hermes.HERE.parents[1])!r})
+from dsp.broker.keeper import Log
+log = Log({str(tmp_path / "log")!r}, 200)
+log.take(io.BytesIO(b"a" * 90))
+log.take(io.BytesIO(b"b" * 20))
+log.take(io.BytesIO(b"c" * 1000 + b"last"))
+sys.stderr.write("its own")
+"""
+    (tmp_path / "log").write_text("of an earlier one")
+    subprocess.run([sys.executable, "-c", code], check=True)
+    assert (tmp_path / "log").read_bytes() == b"c" * 96 + b"lastits own"
+    assert (tmp_path / "log.1").read_bytes() == b"b" * 20
+    assert (tmp_path / "log").stat().st_mode & 0o777 == 0o600
 
 
 def test_the_memory_it_gets(monkeypatch):
@@ -332,6 +340,46 @@ def test_a_trial_cut_off_between_two_steps(tmp_path, left):
     assert not (tmp_path / "runs.before-trial.json").exists()
 
 
+# ── how much its folder may hold ──────────────────────────────────────────────────────────────────
+
+def test_a_folder_is_weighed_as_the_disk_does(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "file").write_bytes(b"x" * 100_000)
+    os.link(tmp_path / "a" / "file", tmp_path / "a" / "b" / "again")    # there once
+    with open(tmp_path / "a" / "sparse", "wb") as sparse:
+        sparse.truncate(1 << 30)                        # takes next to nothing
+    (tmp_path / "a" / "loop").symlink_to(tmp_path)      # not followed
+    assert 100_000 <= keeper.weigh([str(tmp_path)]) < 200_000
+    assert keeper.weigh([str(tmp_path / "gone")]) == 0
+    before = keeper.weigh([str(tmp_path)])
+    for number in range(1000):
+        (tmp_path / "a" / f"empty-{number}").touch()    # an entry is not free of charge
+    assert keeper.weigh([str(tmp_path)]) - before >= 1000 * 512
+
+
+def test_a_folder_too_deep_to_look_through_is_said_to_be(tmp_path):
+    here = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        for _ in range(30):
+            os.mkdir("d" * 200)
+            os.chdir("d" * 200)
+    finally:
+        os.chdir(here)
+    with pytest.raises(OSError):
+        keeper.weigh([str(tmp_path)])
+    second_hermes._discard(tmp_path)
+
+
+def test_the_most_a_folder_may_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=80 << 30))
+    assert second_hermes.folder_bytes(Settings(member_folder_mb=100), tmp_path, 1) == 100 << 20
+    assert second_hermes.folder_bytes(Settings(), tmp_path, 1) >> 30 == 20
+    assert second_hermes.folder_bytes(Settings(), tmp_path, 4) >> 30 == 5
+    monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    assert second_hermes.folder_bytes(Settings(), tmp_path, 1) == second_hermes.LEAST_FOLDER
+
+
 # ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────
 
 def test_a_root_below_what_it_may_read_stays_open(tmp_path):
@@ -417,8 +465,61 @@ def test_hermes_code_is_found_and_the_root_is_not_on_the_path(tmp_path, monkeypa
     monkeypatch.syspath_prepend(str(root / "plugins" / "x"))
     monkeypatch.syspath_prepend(str(code))
     monkeypatch.delitem(__import__("sys").modules, "hermes_cli", raising=False)
+    monkeypatch.syspath_prepend(str(root))
     found = launch.hermes_code(root)
-    assert found[0] == str(code) and str(root / "plugins" / "x") not in found
+    assert found[0] == str(code) and str(root / "plugins" / "x") not in found and str(root) not in found
+
+
+def test_folders_are_named_from_where_the_gateway_is(tmp_path, monkeypatch):
+    """The broker works in a folder of its own."""
+    monkeypatch.chdir(tmp_path)
+    broker = launch.Broker(port=0, folder=Path("b"), settings={},
+                           members=[second_hermes.Member(name="m", folder=Path("b/m"), key="k")])
+    assert broker._orders["status_file"] == str(tmp_path / "b" / "broker.json")
+    assert broker._orders["members"][0]["folder"] == str(tmp_path / "b" / "m")
+    monkeypatch.syspath_prepend("b")
+    (tmp_path / "b").mkdir()
+    assert str(tmp_path / "b") in launch.hermes_code(tmp_path / "root")
+
+
+def test_a_run_that_cannot_be_written_down_is_not_begun(tmp_path, monkeypatch):
+    runs = Runs(tmp_path / "runs.json")
+    runs.handing_over("k1", "s", {"input": "one"})
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("dsp.broker.runs.json.dump", full)
+    with pytest.raises(OSError):
+        runs.handing_over("k2", "s", {"input": "two"})
+    monkeypatch.undo()
+    assert set(runs.left()) == {"k1"} == set(Runs(tmp_path / "runs.json").left())
+    assert [p.name for p in tmp_path.iterdir()] == ["runs.json"]
+
+
+def test_a_trial_that_was_cut_off_while_the_new_folder_was_kept(tmp_path, monkeypatch):
+    """Its runs go with the old folder at every moment: where that comes back after all, they do too."""
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    (tmp_path / "run.before-trial" / "hermes").mkdir(parents=True)
+    (tmp_path / "run" / "hermes").mkdir(parents=True)
+    stored = {"runs": {}, "names": {"s1": "s1~x"}}
+    (tmp_path / "runs.before-trial.json").write_text(json.dumps(stored))
+    second, replace = second_hermes.SecondHermes(member, Settings()), os.replace
+
+    def cut_off(source, target):
+        if Path(source).name == "run.before-trial":
+            raise KeyboardInterrupt
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        second._trial_passed()
+    monkeypatch.undo()
+    second = second_hermes.SecondHermes(member, Settings())
+    assert second.trial == "new" and json.loads((tmp_path / "runs.before-trial.json").read_text()) == stored
+    second._trial_passed()
+    assert (tmp_path / "run.set-aside" / "hermes").is_dir() and not (tmp_path / "run.before-trial").exists()
+    assert second_hermes.SecondHermes(member, Settings()).trial == ""
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
@@ -432,14 +533,16 @@ def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
 
     orders = {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": {}, "cwd": str(tmp_path),
               "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
-              "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)]}
-    keeper = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
+              "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)],
+              "log_bytes": 1000, "places": [str(tmp_path)], "folder_bytes": 1 << 30,
+              "processes": 100}
+    watcher = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
-    keeper.stdin.write(json.dumps(orders) + "\n")
-    keeper.stdin.flush()
-    child = json.loads(keeper.stdout.readline())["pid"]
-    keeper.kill()
-    keeper.wait()
+    watcher.stdin.write(json.dumps(orders) + "\n")
+    watcher.stdin.flush()
+    child = json.loads(watcher.stdout.readline())["pid"]
+    watcher.kill()
+    watcher.wait()
     with open(tmp_path / "lock") as lock:
         with pytest.raises(BlockingIOError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

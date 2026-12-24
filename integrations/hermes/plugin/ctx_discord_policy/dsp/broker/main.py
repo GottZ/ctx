@@ -24,8 +24,8 @@ if __package__ in (None, ""):                           # run as a file: the plu
     __package__ = "dsp.broker"
 
 from dsp.broker.confine import no_core_dump  # noqa: E402
-from dsp.broker.keeper import adopt_orphans  # noqa: E402
-from dsp.broker.second_hermes import Member, SecondHermes, confined, trim  # noqa: E402
+from dsp.broker.keeper import Log, adopt_orphans  # noqa: E402
+from dsp.broker.second_hermes import Member, SecondHermes, confined  # noqa: E402
 from dsp.broker.settings import Settings, read  # noqa: E402
 
 logger = logging.getLogger("ctx_discord_policy.broker")
@@ -58,7 +58,8 @@ class Broker:
         self.gateway, self.status, self.log, self.settings = gateway, status, log, settings
         self.over = asyncio.Event()
         self._written: dict[str, Any] = {}
-        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name)) for m in members}
+        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members))
+                        for m in members}
         self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
@@ -85,13 +86,22 @@ class Broker:
                     self.over.set()                     # its pipe may be held open by a process it forked
                 for second in self.helpers.values():
                     second.rest()
-                trim(self.log)
+                self._bound_log()
                 self._write_status()
         finally:
             await asyncio.gather(self.server.close(), *(second.close() for second in self.helpers.values()),
                                  return_exceptions=True)
             self._write_status()
             held.close()
+
+    def _bound_log(self) -> None:
+        """This process' own log is its standard error. A full one is put aside and a new one begun; nothing is copied, as
+        every member profile's answers wait here meanwhile."""
+        try:
+            if os.fstat(2).st_size > self.settings.member_log_mb * (1 << 20) / 2:
+                Log(str(self.log), 0)
+        except OSError:
+            logger.warning("%s cannot be begun anew", self.log, exc_info=True)
 
     def _write_status(self) -> None:
         """What ``status`` and ``/policy`` can show without asking this process. No key, no message."""
@@ -121,6 +131,7 @@ async def _main(line: str) -> None:
     listener = socket.socket(fileno=handed) if isinstance(handed, int) else socket.fromshare(bytes.fromhex(handed))
     for sentence in wrong:
         logger.warning("setting %s", sentence)
+    alone = await _only_one(log.with_name("broker.lock"))
     broker, loop = Broker(listener, gateway, status, log, settings, members), asyncio.get_running_loop()
 
     def wait_for_the_end() -> None:
@@ -137,7 +148,24 @@ async def _main(line: str) -> None:
         loop.add_signal_handler(number, broker.over.set)
     await broker.serve()
     logger.info("ended")
+    del alone
     _leave(0)
+
+
+async def _only_one(lock: Path) -> Any:
+    """Waits for an earlier broker that is on its way out: it still writes what this one goes on from. The open file is
+    the lock; the kernel gives it back however a broker ends. Callers wait at the port meanwhile."""
+    try:
+        import fcntl
+    except ImportError:                                 # Windows
+        return None
+    held = open(lock, "ab")
+    while True:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return held
+        except BlockingIOError:
+            await asyncio.sleep(0.05)
 
 
 def _leave(code: int) -> None:

@@ -56,9 +56,15 @@ class Runs:
         return {k: dict(v) for k, v in self._open.items() if session is None or v.get("session") == session}
 
     def handing_over(self, key: str, session: str, body: dict[str, Any], by: str = "") -> None:
-        """Before Hermes is asked. ``by``: a mark of the API key it is asked with; no other can settle the run."""
+        """Before Hermes is asked. ``by``: a mark of the API key it is asked with; no other can settle the run. Raises
+        ``OSError`` where it cannot be written down: a run nobody knows of after a kill would hold its conversation up
+        forever, so Hermes is not asked then."""
         self._open[key] = {"session": session, "by": by, "body": body}
-        self._write()
+        try:
+            self._store()
+        except OSError:
+            del self._open[key]
+            raise
 
     def accepted(self, key: str, run_id: str) -> None:
         if key in self._open:
@@ -74,13 +80,20 @@ class Runs:
         self._write()
         os.replace(self.path, path)
 
-    def _write(self) -> None:
+    def _store(self) -> None:
         """As a whole, by a new file in its place: a killed broker leaves the old one or the new one."""
+        fd, name = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
         try:
-            fd, name = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as out:
                 json.dump({"runs": self._open, "names": self._names}, out)
             os.replace(name, self.path)
         except OSError:
-            logger.warning("%s cannot be written; a kill in the middle of an answer would leave its conversation "
-                           "waiting", self.path, exc_info=True)
+            Path(name).unlink(missing_ok=True)          # half a file, on a disk that is full
+            raise
+
+    def _write(self) -> None:
+        """Where it fails the file knows of more than there is, which costs a question to Hermes and no conversation."""
+        try:
+            self._store()
+        except OSError:
+            logger.warning("%s cannot be written", self.path, exc_info=True)

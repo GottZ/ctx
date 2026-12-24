@@ -3,25 +3,37 @@ the broker is gone, however it went (``kill -9`` included). Standard library onl
 
 Standard input: one line of JSON, what to start; then ``stop`` (ask, wait, end) or ``kill`` (end now). Its end means the
 broker is gone and counts as ``stop``: the kernel closes the pipe of a killed process. Standard output: one line of JSON
-per event: ``{"pid": …}``, ``{"limits": …}``, ``{"exit": …}``, or ``{"error": …}`` where nothing was started.
+per event: ``{"pid": …}``, ``{"limits": …}``, ``{"too_much": …}``, ``{"exit": …}``, or ``{"error": …}`` where nothing was
+started.
 
 Processes are ended by what the kernel says about them, never by a name: the second Hermes is this process' own child
 and leads a process group of its own; what left that group and lost its parent becomes this process' child (it is a
 "child subreaper", Linux). A child's number is not given away before its parent has asked for its exit, so none of
 the numbers used here can meanwhile mean another process.
 
+One that starts another and ends, over and over, is gone from that list before it is reached. From Linux 6.12 on the
+kernel ends all of them in one step: this process gives itself up the right to signal anybody but what it starts
+(:meth:`Keeper.stand_apart`), and then "everybody I may signal" are the second Hermes and what came from it, nobody
+else. Without that the list is read and worked off as fast as it goes, which ends a few such, not many at once.
+
 The lock on the folder is taken before the start and handed to the second Hermes as an open file: it is free when the
 earlier second Hermes and its keeper are gone, and not before, so no two of them ever share a folder.
+
+It also stands between the second Hermes and the disk, as nobody but that profile waits for it here: what the second
+Hermes prints comes through a pipe into a log of bounded size (:class:`Log`), its folder is weighed and its processes
+are counted (:meth:`Keeper.watch`).
 
 A keeper that is killed itself takes the second Hermes with it (``confine.end_with``). What that one had started is the
 broker's child then and ended there (:func:`end_strays`).
 """
 
 import ctypes
+import importlib.util
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +47,8 @@ except ImportError:                                                 # Windows: n
 
 _SUBREAPER = 36                                                     # prctl
 POSIX = os.name == "posix"
+LOOK = 0.5                                                          # seconds between two looks at the processes and
+WEIGH = 5.0                                                         # the free space, and at least at the whole folder
 
 
 def say(**event) -> None:
@@ -51,8 +65,9 @@ class Keeper:
         self.guard = threading.Lock()
         self.gone = threading.Event()
         self.child = None
-        self.reporting = None
+        self.reports, self.logs = [], []
         self.sockets = None
+        self.apart = False                                          # whether "everybody" means its own only
 
     # ── start ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -72,9 +87,25 @@ class Keeper:
                     os._exit(1)
                 time.sleep(0.05)
 
+    def stand_apart(self) -> None:
+        """Before anything is started. Believed only when seen: the broker, which this process could signal a moment ago,
+        is out of its reach. The kernel does not let anybody take that back."""
+        broker = os.getppid()
+        try:
+            os.kill(broker, 0)
+            _confine().signals_stay_below()
+        except OSError:                                             # an older kernel, another system
+            return
+        try:
+            os.kill(broker, 0)
+        except PermissionError:
+            self.apart = True
+
     def start(self) -> None:
         adopt_orphans()
+        self.stand_apart()
         lock = self.take_folder()
+        log = Log(self.orders["log"], int(self.orders["log_bytes"]))
         inside = dict(self.orders["inside"], parent=os.getpid())
         env, extra, read = dict(self.orders["env"]), {}, None
         if lock is not None:
@@ -89,14 +120,16 @@ class Keeper:
         else:
             extra = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
         env[self.orders["inside_env"]] = json.dumps(inside)
-        with self.guard, open(self.orders["log"], "ab") as log:
-            self.child = subprocess.Popen(self.orders["argv"], env=env, cwd=self.orders["cwd"],
-                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, **extra)
+        with self.guard:
+            self.child = subprocess.Popen(self.orders["argv"], env=env, cwd=self.orders["cwd"], bufsize=0,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          **extra)
         say(pid=self.child.pid, first_out_of_memory=self._first_out_of_memory())
+        self.logs.append(_beside(log.take, self.child.stdout))
         if read is not None:
             os.close(write)
-            self.reporting = threading.Thread(target=self._report, args=(read,), daemon=True)
-            self.reporting.start()
+            self.reports.append(_beside(self._report, read))
+        _beside(self.watch)
 
     def _first_out_of_memory(self) -> bool:
         """Where the memory of the machine or container runs out, the kernel ends the process with the highest score:
@@ -113,6 +146,35 @@ class Keeper:
             line = lines.readline()
         if line:
             say(limits=json.loads(line))
+
+    # ── how much it takes ─────────────────────────────────────────────────────────────────────────
+
+    def watch(self) -> None:
+        """End it when it has more processes, or more in its folder, than it may: either would be the gateway's loss,
+        which shares the machine's numbers and its disk. The folder is weighed as a whole every few seconds, or as rarely
+        as that costs a fiftieth of the time; and at once when the disk lost half of what was left to it."""
+        places, most = [p for p in (*self.orders["places"], self.sockets) if p], int(self.orders["folder_bytes"])
+        crowd = int(self.orders["processes"])
+        due, left, free = 0.0, most, None
+        while not self.gone.wait(LOOK):
+            if tasks_below(crowd) > crowd:
+                say(too_much=f"it had more than the {crowd} processes and threads it may (member_processes)")
+                return self._signal(signal.SIGKILL if POSIX else 0)
+            now = _free(places[0])
+            if time.monotonic() < due and not (free and now and free - now > left / 2):
+                continue
+            began, free = time.monotonic(), now
+            try:
+                used = weigh(places)
+            except OSError as exc:                                  # it made it so that nobody can look: no better
+                say(too_much=f"its folder cannot be looked through: {exc}", folder=True)
+                return self._signal(signal.SIGKILL if POSIX else 0)
+            if used > most:
+                say(too_much=f"its folder holds {used >> 20} MiB, more than the {most >> 20} it may (member_folder_mb)",
+                    folder=True)
+                return self._signal(signal.SIGKILL if POSIX else 0)
+            took = time.monotonic() - began
+            due, left = began + took + max(WEIGH, 50 * took), most - used
 
     # ── end ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -147,12 +209,13 @@ class Keeper:
             self.gone.wait(float(self.orders["end_seconds"]))
         self._signal(signal.SIGKILL if POSIX else 0)
 
-    def wait(self) -> int:
-        """Until the second Hermes and everything it started is gone. Returns its exit code (negative: a signal)."""
+    def wait(self) -> None:
+        """Until the second Hermes and everything it started is gone. Its own end is said at once (a negative exit code:
+        a signal), so that nobody waits for an answer of it while the rest is seen to."""
         if not POSIX:
             code = self.child.wait()
             self.gone.set()
-            return code
+            return say(exit=code)
         while True:
             dead = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
             if dead.si_pid != self.child.pid:
@@ -165,11 +228,101 @@ class Keeper:
                     pass
                 self.gone.set()
                 _, status = os.waitpid(self.child.pid, 0)
-            while end_strays():                                     # what it started in groups of their own
-                time.sleep(0.02)
+            for helper in self.reports:
+                helper.join(1)                                      # its pipe has closed with the process
+            say(exit=os.waitstatus_to_exitcode(status))
+            self.end_the_rest()
             if self.sockets:
                 shutil.rmtree(self.sockets, ignore_errors=True)
-            return os.waitstatus_to_exitcode(status)
+            return None
+
+    def end_the_rest(self) -> None:
+        """What it started in groups of their own."""
+        looks = 0
+        while True:
+            if self.apart:
+                try:
+                    os.kill(-1, signal.SIGKILL)                     # all it may signal: see stand_apart
+                except OSError:                                     # there is none
+                    pass
+            if not end_strays():
+                return
+            looks += 1
+            if looks % 200 == 0:                                    # one the kernel cannot end yet, or too fast ones
+                time.sleep(min(0.01 * 2 ** (looks // 2000), 1.0))
+
+
+def _beside(work, *args) -> threading.Thread:
+    thread = threading.Thread(target=work, args=args, daemon=True)
+    thread.start()
+    return thread
+
+
+def _confine():
+    """``confine.py`` as a module of its own: this file is run by itself, with nothing of the plugin to import."""
+    place = os.path.join(os.path.dirname(os.path.abspath(__file__)), "confine.py")
+    spec = importlib.util.spec_from_file_location("ctx_discord_policy_confine", place)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Log:
+    """What the second Hermes prints, in two files of at most ``most`` bytes together: the one written and, beside it as
+    ``….1``, the one before. Written by this process alone and never copied, so the bound holds at every moment, and one
+    that prints without end is slowed down by it and holds nobody else up."""
+
+    def __init__(self, path: str, most: int) -> None:
+        self.path, self.each, self.size = path, max(most // 2, 1), 0
+        self.begin()
+
+    def begin(self) -> None:
+        if os.path.exists(self.path):
+            os.replace(self.path, self.path + ".1")
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.dup2(fd, 2)                                              # an error of this process belongs there as well
+        os.close(fd)
+        self.size = 0
+
+    def take(self, pipe) -> None:
+        while data := pipe.read(65536):
+            try:
+                if self.size and self.size + len(data) > self.each:
+                    self.begin()
+                self.size += os.write(2, data[-self.each:])
+            except OSError:                                         # a full disk: lost, and the pipe goes on being read
+                pass
+
+
+def weigh(places) -> int:
+    """The bytes on disk of everything below ``places``, with half a KiB for each entry's own place in the file system.
+    Raises ``OSError`` where a folder cannot be read, or lies too deep for a path."""
+    total, seen, folders = 0, set(), list(places)
+    while folders:
+        try:
+            with os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:                       # gone in the meantime
+                        continue
+                    if info.st_nlink > 1 and not stat.S_ISDIR(info.st_mode):
+                        if (info.st_dev, info.st_ino) in seen:
+                            continue
+                        seen.add((info.st_dev, info.st_ino))
+                    total += 512 + (info.st_blocks * 512 if POSIX else info.st_size)
+                    if stat.S_ISDIR(info.st_mode):
+                        folders.append(entry.path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return total
+
+
+def _free(place: str) -> "int | None":
+    try:
+        return shutil.disk_usage(place).free
+    except OSError:
+        return None
 
 
 def short_folder(name: str, places: list) -> "str | None":
@@ -211,6 +364,10 @@ def children() -> list:
     """The processes whose parent this one is, as the kernel lists them."""
     found, me = [], os.getpid()
     try:
+        return _threads_and_children("self")[1]
+    except OSError:                                                 # a kernel without that list: all there are, slowly
+        pass
+    try:
         names = [n for n in os.listdir("/proc") if n.isdigit()]
     except OSError:
         return found
@@ -223,6 +380,28 @@ def children() -> list:
         if len(fields) > 1 and int(fields[1]) == me:
             found.append(int(name))
     return found
+
+
+def _threads_and_children(pid: "int | str") -> "tuple[int, list]":
+    threads, found = os.listdir(f"/proc/{pid}/task"), []
+    for thread in threads:
+        with open(f"/proc/{pid}/task/{thread}/children", encoding="ascii") as listed:
+            found += map(int, listed.read().split())
+    return len(threads), found
+
+
+def tasks_below(most: int) -> int:
+    """How many processes and threads this process' children, theirs and so on have; counted no further than ``most``.
+    0 where the system has no such list."""
+    total, left = 0, children()
+    while left and total <= most:
+        try:
+            threads, more = _threads_and_children(left.pop())
+        except OSError:                                             # gone in the meantime
+            continue
+        total += threads
+        left += more
+    return total
 
 
 def main() -> None:
@@ -240,11 +419,9 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         say(error=f"{type(exc).__name__}: {exc}", kind="not_started")
         os._exit(1)
-    code = keeper.wait()
-    if keeper.reporting is not None:
-        keeper.reporting.join(1)                                    # its pipe has closed with the process
-    say(exit=code)
-    sys.stdout.flush()
+    keeper.wait()
+    for helper in keeper.logs:
+        helper.join(1)                                              # its pipe has closed with the last process
     os._exit(0)                                                     # the other thread may still wait for a line
 
 
