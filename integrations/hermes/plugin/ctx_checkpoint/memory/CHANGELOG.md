@@ -6,6 +6,35 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.5] — 2026-12-24
+
+- **A passage is searched inside its conversation** (`root_session` of `search` in both clients; `checkpoint.py`,
+  `ReadTools.session_search`, `read_path`; GottZ/ctx#343). ctx takes the root session id (5.103.89 on) and answers
+  only from the head, the manifests and the parts they list, without the full-text vectors of every saved turn. The
+  text in the system prompt and in the receipt names it for the agent, the plugin's `ctx_search` has the parameter
+  `root_session`, and `hermes ctx_checkpoint search` has `--root-session`. It is the id as the chain's metadata has it,
+  not the token of the head's title, and it always goes with `types: ["checkpoint"]`. Before, the agent searched the
+  saved turns of every conversation and compared each hit with the manifests' lists.
+- **An older ctx never passes for one that kept to the conversation.** Over REST it ignores the field and answers from
+  every conversation, so the rows count as the conversation's only with the echo `filters.root_session`. Without it
+  `ctx_search` answers with a `session_note` in front of the rows and the command prints it: which hits count, and to
+  read the listed parts when none does. Over MCP the same holds unless the registered tool declares the argument and
+  took it.
+- **No refusal more on an older ctx over MCP.** The argument is sent, and named to the agent, only where the schema
+  Hermes registered the tool with has it. Elsewhere search and text are those of 0.21.4. Where the schema cannot be read
+  (an open one) the plugin's tool reads ctx's refusal, once per connection. After an update of ctx, Hermes keeps the
+  older schema until it is restarted or reloads its MCP servers; the search goes over every conversation until then.
+- The root id `unknown` is never sent: every conversation without an id is saved under it. Neither is it named to the
+  agent, nor an id with characters that do not print.
+- **A failed question about the head is no "no head"** (`mcp_client.py`, `_search_text`). After a refusal of the type
+  `checkpoint` (ctx before 5.53.0) the MCP client searches without it and asks with it again when it found nothing. When
+  that ask failed (a rate limit, a timeout), the empty answer stood, and with ctx updated meanwhile and
+  `search.leave_out_never_ranked` on, a head that was there was reported as none and a new chain began over it. The
+  error is raised now, for a head and for a passage, and that ask gets all the time left of the call: at an
+  `api_timeout` of 1 second it was never sent. The checkpoint fails and the next one finds the head. Other searches are unchanged.
+- **One refusal less on ctx before 5.8.0** (`_search_with`), where the schema cannot be read: its refusal of `title`
+  names `types` too, and the plugin asked with `types` once more to hear the same.
+
 ## [ctx_checkpoint 0.21.4] — 2026-12-24
 
 - **The head of a chain is searched by its exact title** (`checkpoint.py`, `load_previous_head`; `exact_title` of

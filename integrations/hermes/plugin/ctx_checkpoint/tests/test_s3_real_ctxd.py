@@ -823,6 +823,32 @@ def test_a_search_by_exact_title_is_answered_with_its_echo(world):
     assert not client._no_title_field
 
 
+def test_a_passage_is_searched_inside_its_conversation(world):
+    """GottZ/ctx#343: ``root_session`` with the raw id of the chain's metadata. ctx counts the parts the manifests list,
+    and echoes the field; the id of another conversation finds nothing of this one."""
+    scopes = world["scopes"]
+    client = CtxClient(
+        URL,
+        world["keys"]["members"],
+        timeout=30,
+        narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"]),
+    )
+    roots, receipts = ("s3/passage 1 — raw", "s3/passage 2 — raw"), []
+    for root in roots:
+        turns = [{"role": "user", "content": f"{PROBE} harbour {root[-7]}"}, {"role": "assistant", "content": "noted"}]
+        receipts.append(
+            cp.ChainWriter(client=client).write(turns, root_session_id=root, session_id=root, budget_s=60.0)
+        )
+    for root, receipt in zip(roots, receipts, strict=True):
+        found = client.search(f"{PROBE} harbour", category="compaction-checkpoints", root_session=root)
+        assert [row["id"] for row in found["results"]] == receipt.part_ids and client_mod.of_session(found, root), found
+    everywhere = client.search(f"{PROBE} harbour", types=["checkpoint"])
+    assert {row["id"] for row in everywhere["results"]} >= {part for r in receipts for part in r.part_ids}
+    assert not client_mod.of_session(everywhere, roots[0])
+    none = client.search(f"{PROBE} harbour", root_session="s3/passage")
+    assert not none["results"] and client_mod.of_session(none, "s3/passage")
+
+
 def test_routes_and_actions_outside_the_list_are_refused_narrowed(world, host):
     scopes, key = world["scopes"], world["keys"]["members"]
     seen = {}
