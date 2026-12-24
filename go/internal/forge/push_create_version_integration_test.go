@@ -64,7 +64,7 @@ func TestPushCreateKeepsWhatItDidNotSend(t *testing.T) {
 			t.Fatalf("push: %+v", r)
 		}
 		n, _, _ := mapByBlock(t, e.pool, id)
-		if got := e.gh.issue(t, n).Body; got != "draft body" {
+		if got := withoutMark(e.gh.issue(t, n).Body); got != "draft body" {
 			t.Fatalf("precondition: the create sent %q", got)
 		}
 		e.pushOn(t, e.pool)

@@ -223,7 +223,7 @@ func TestPush_CreateRenameCascadeOrderIdempotent(t *testing.T) {
 	if len(spy.creates) != 1 || spy.creates[0].Title != "Fix the bug" {
 		t.Fatalf("CreateIssue = %+v, want 1 with prefix-free title", spy.creates)
 	}
-	if len(spy.comments) != 1 || spy.comments[0].Issue != 42 || spy.comments[0].Body != "a comment" {
+	if len(spy.comments) != 1 || spy.comments[0].Issue != 42 || withoutMark(spy.comments[0].Body) != "a comment" {
 		t.Fatalf("CreateComment = %+v, want 1 on issue #42 (issue-first ordering)", spy.comments)
 	}
 	// Rename + cascade.
