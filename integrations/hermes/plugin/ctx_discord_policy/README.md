@@ -1238,7 +1238,8 @@ What there will be on your machine then:
   `comes_back` is still needed). To make room, remove one of those you do not need, at any time, as a whole:
   `rm -r <member profile's folder>/set-aside/<time>`. More room on the disk or a larger `member_folder_mb` helps as well;
   a profile whose folder fits then goes on with its conversations. To take a folder back, stop the gateway and swap
-  `run` and `runs.json` in the member profile's folder with those in `set-aside/<time>`.
+  `run` and `runs.json` in the member profile's folder with those in `set-aside/<time>`. One that had grown too large
+  needs a larger `member_folder_mb` or `member_folder_files` first, else it is laid aside again.
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections

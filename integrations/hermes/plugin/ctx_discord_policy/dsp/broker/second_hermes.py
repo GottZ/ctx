@@ -779,9 +779,10 @@ class SecondHermes:
             much = f"it has {_words(room.has)}, and it may have {_words(room.may)}" if room.known else \
                 "it cannot be looked through"
             if no_room := self._no_room_for_another(room):
+                remove = f"remove what is not needed any more in {self.aside}, " if self._entries() else ""
                 raise Held(f"its folder has grown too large: {much}. There is no room to begin another beside it: "
-                           f"{no_room}. Remove what is not needed any more in {self.aside}, make room on the disk, or raise "
-                           "member_folder_mb or member_folder_files")
+                           f"{no_room}. What helps: {remove}make room on the disk, or raise member_folder_mb or "
+                           "member_folder_files")
             where = self._lay_aside(f"it had grown too large: {much}")
             self.fruitless = 0                          # said of that one
             logger.warning("%s: members' conversations begin again in a new folder; the old one, which had grown too "

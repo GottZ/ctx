@@ -790,7 +790,7 @@ def test_a_folder_that_grew_too_large_on_a_full_disk_is_kept_and_its_profile_hel
     assert "interrupted" in (said := world.ask("FILL 270"))["text"] or said["text"].startswith("heard")
     status = world.until("held", 20)
     assert status["pid"] is None and status["folder"] == str(world.home.parent) and status["starts"] == 1
-    assert "grown too large" in status["why"] and "set-aside" in status["why"] and "another folder needs" in status["why"]
+    assert "grown too large" in status["why"] and "another folder needs" in status["why"]
     said = world.ask("two")
     assert "not available" in said["text"] and said["seconds"] < 2
     time.sleep(2.5)                                     # looked at again, and still so: said once in the log

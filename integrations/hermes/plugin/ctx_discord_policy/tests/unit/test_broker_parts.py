@@ -869,6 +869,25 @@ def test_no_new_folder_is_tried_where_there_is_no_room_for_one(tmp_path, monkeyp
     assert second.laid_aside()[0]["comes_back"] is True
 
 
+def test_the_operator_takes_a_folder_back(tmp_path):
+    """As the README says: with the gateway stopped, what lies there and what is there change places."""
+    second = _filled(tmp_path, Settings(member_folder_files=1000))
+    second.runs.begin_anew("old")
+    second.fruitless = 3
+    second._folder()
+    second.runs.begin_anew("new")
+    second._trial_passed()
+    entry, spare = Path(second.laid_aside()[0]["folder"]), tmp_path / "spare"
+    for name in ("run", "runs.json"):
+        os.rename(tmp_path / name, spare)
+        os.rename(entry / name, tmp_path / name)
+        os.rename(spare, entry / name)
+    second = second_hermes.SecondHermes(second.member, second.settings)
+    second._folder()
+    assert _large(tmp_path) == ["run"] and second.runs.name("old") != "old" and second.runs.name("new") == "new"
+    assert "new~" in (entry / "runs.json").read_text() and len(second.laid_aside()) == 1
+
+
 def test_an_old_folder_the_operator_took_away_ends_the_trial(tmp_path):
     """And what is there then is no longer on trial: it is laid aside or stays, like any other."""
     second = _filled(tmp_path, Settings(member_folder_files=1000))
@@ -893,7 +912,11 @@ def test_what_was_laid_aside_and_cannot_be_weighed_begins_no_other(tmp_path, mon
 
     monkeypatch.setattr(second_hermes, "weigh", too_deep)
     second.outgrown = True
-    with pytest.raises(second_hermes.Held, match="cannot be weighed"):
+    with pytest.raises(second_hermes.Held, match="cannot be weighed") as held:
+        second._folder()
+    assert "set-aside" not in str(held.value)           # there is nothing in it to remove
+    (tmp_path / "set-aside" / "then" / "run").mkdir(parents=True)
+    with pytest.raises(second_hermes.Held, match="remove what is not needed any more in .*set-aside"):
         second._folder()
     assert _large(tmp_path) == ["run"]
 
