@@ -96,9 +96,10 @@ var extensionCompanions = map[string]string{
 }
 
 // undeclaredExtensions names the installed extensions that are neither of the
-// Manifest nor the companion of one that is. Notes and not unknown_object drifts
-// as an index or a table of public is: those stand among ctx's own objects,
-// while an extension's are left out of the comparison whichever it is.
+// Manifest nor the companion of one that is. Notes and not unknown_object drifts,
+// as an index or a table of public is: those stand among ctx's own objects, and
+// a drift would hold /health at degraded on every store whose operator installed
+// pg_stat_statements.
 func undeclaredExtensions(m Manifest, live LiveSnapshot) []Note {
 	var notes []Note
 	for name, ext := range live.Extensions {

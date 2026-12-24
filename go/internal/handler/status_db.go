@@ -35,8 +35,8 @@ type dbStatus struct {
 	Relations         []relRow `json:"relations"`
 	HNSW              hnswRow  `json:"hnsw"`
 	// ContractNotes are the contract report's findings that are no drift, null
-	// when there are none: Contract is ok with them, so nothing else in this
-	// section points at them.
+	// when there are none. Contract can be ok with them, and Extensions lists
+	// every extension without saying which of them ctx does not declare.
 	ContractNotes []schemacontract.Note `json:"contract_notes"`
 	// EmbedBacklog is a pointer: null when the Introspektions-Guard (§4.7)
 	// finds no partial index covering the backfill predicate — NEVER a

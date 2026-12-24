@@ -86,9 +86,10 @@ const (
 	// unchecked beside it, which ends a boot in mode enforce as ever.
 	ClassTextEncoding DriftClass = "text_encoding"
 	// ClassUndeclaredExtension: an extension is installed that the Manifest
-	// does not declare. The class of a Note, never of a Drift: what belongs to
-	// an extension is not compared (Introspect leaves its members out), and
-	// operators install extensions on purpose, pg_stat_statements for one.
+	// does not declare. The class of a Note, never of a Drift: operators
+	// install extensions on purpose, pg_stat_statements for one. What it
+	// creates in public is another matter: Introspect leaves its tables and
+	// functions out, not its rules or the indexes on its tables.
 	ClassUndeclaredExtension DriftClass = "undeclared_extension"
 )
 

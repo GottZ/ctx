@@ -338,11 +338,14 @@ func TestUndeclaredExtensions(t *testing.T) {
 		t.Errorf("declared extensions updated: notes %+v, want none", notes)
 	}
 
-	live.Extensions["pg_stat_statements"] = LiveExtension{Version: "1.12"}
-	live.Extensions["pageinspect"] = LiveExtension{Version: "1.13"}
-	want := []Note{
-		{Class: ClassUndeclaredExtension, Object: "extension:pageinspect", Detail: "version 1.13 installed, not declared by ctx"},
-		{Class: ClassUndeclaredExtension, Object: "extension:pg_stat_statements", Detail: "version 1.12 installed, not declared by ctx"},
+	// Enough of them that the order of a map does not pass for the sorted one.
+	var want []Note
+	for _, ext := range [][2]string{
+		{"amcheck", "1.5"}, {"btree_gin", "1.3"}, {"dblink", "1.2"}, {"pageinspect", "1.13"},
+		{"pg_buffercache", "1.6"}, {"pg_stat_statements", "1.12"}, {"unaccent", "1.1"},
+	} {
+		live.Extensions[ext[0]] = LiveExtension{Version: ext[1]}
+		want = append(want, Note{Class: ClassUndeclaredExtension, Object: "extension:" + ext[0], Detail: "version " + ext[1] + " installed, not declared by ctx"})
 	}
 	if notes := undeclaredExtensions(m, live); !slices.Equal(notes, want) {
 		t.Errorf("notes = %+v, want %+v", notes, want)
