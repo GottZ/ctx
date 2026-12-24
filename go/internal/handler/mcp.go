@@ -371,7 +371,7 @@ func registerTools(server *mcp.Server, cfg MCPConfig) {
 	// generic miss (the store/update tools never stage for them).
 	addMCPTool(server, &mcp.Tool{
 		Name:        "confirm",
-		Description: "Execute a staged write. A key with the confirm_writes capability gets store/update/archive calls STAGED (response carries a payload_hash); calling confirm with that hash executes the exact server-held write.",
+		Description: "Execute a staged write. A key with the confirm_writes capability gets store/update/archive calls STAGED (response carries a payload_hash); calling confirm with that hash executes the exact server-held write. If the answer is lost, call confirm with the same hash again: it executes the write, or says that it was executed.",
 	}, mcpConfirmHandler(cfg))
 
 	// W12: issue-content write tools (issue_create/issue_comment/issue_state,

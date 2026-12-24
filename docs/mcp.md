@@ -195,12 +195,14 @@ as long as another call waits for it, and for 5 seconds after the last one. `get
 [read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
 Every other tool ends with its client as well, but only up to the commit of its write, like the same
 write over REST: a write that waits, for a lock or for a database that does not answer, is given up,
-and nothing of it is stored. A `COMMIT` that is on its way is waited for, up to 5 seconds, and what
+nothing of it is stored and nothing is booked on the key's write budget. A `COMMIT` that is on its way is waited for, up to 5 seconds, and what
 belongs to a committed write (its booking, its type, its dates) is done without the client, so a
 client that gives up does not cut a write from its booking; only behind a database that takes longer
 than that over a `COMMIT` can a write land without them. To know what became of the write, read the
-block. A `confirm` spends its card before it writes: when the client leaves in between, nothing is
-stored and the write has to be staged again, as over `POST /api/confirm`. A `notifications/cancelled`
+block; for a [`confirm`](#confirm), send it again: a staged write is spent only together with its write,
+so the same hash executes the write, or answers that it was executed. A `guard_resolve` with `keep`
+brings each block the guard's verdict archived back in a transaction of its own; those of a call whose
+client leaves between them are still done, for up to 10 seconds. A `notifications/cancelled`
 reaches a call only from the same batch, since every POST stands alone here, and does not stop such
 a tool once it runs.
 
@@ -782,7 +784,27 @@ Execute a staged write.
 | `payload_hash` | string | required | the `payload_hash` a staged call returned |
 
 Only meaningful for `confirm_writes` keys; for every other key each hash is unknown.
-A hash is bound to the key that staged it and expires. **Answer:**
+A hash is bound to the key that staged it and expires.
+
+**A lost answer.** The staged write is spent in the transaction of the write it executes, so
+it is spent exactly when the write is stored. A client that does not know what became of its
+`confirm` (the connection broke, the server restarted, the answer was a fault) sends the same
+hash again, and the answer decides it:
+
+| Answer to the same hash | What holds |
+|---|---|
+| `Confirmed and …` | the first call wrote nothing, this one executed the write |
+| `no confirmable staged write for this payload_hash: if this key staged it, it was confirmed and its write was executed, so do not stage it again (…)` | the first call executed the write |
+| `… its confirm was refused and nothing of it is written — stage the corrected write` | the first call was refused and its answer was lost |
+| `… it expired at <time> and nothing of it is written — stage the write again` | the write was never executed |
+
+A second call while the first is still writing waits for it. A hash that is unknown, that another
+key staged or that is older than `writes.confirm_retention` answers like an executed one: whether
+another key staged it is not disclosed. `confirmed … failed to execute: internal error` is a fault
+and spends nothing; the same hash can be confirmed again. `POST /api/confirm` answers the same,
+the second to fourth row with 404.
+
+**Answer:**
 `Confirmed and stored: …` / `Confirmed and updated: <title> (id: <uuid>, category: <category>)` /
 `Confirmed and archived: <title> (id: <uuid>, category: <category>)`,
 for a staged [`store_batch`](#store_batch)

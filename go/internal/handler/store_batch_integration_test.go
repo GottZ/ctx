@@ -183,7 +183,7 @@ func (f *sbFixture) counts(t *testing.T, k sbKey) sbCounts {
 		(SELECT count(*) FROM context_blocks)::int,
 		(SELECT count(*) FROM context_dream_links)::int,
 		(SELECT count(*) FROM context_access_log WHERE action = 'write')::int,
-		(SELECT count(*) FROM context_pending_writes WHERE consumed_at IS NULL)::int,
+		(SELECT count(*) FROM context_pending_writes WHERE consumed_at IS NULL AND (expires_at IS NULL OR expires_at > now()))::int,
 		(SELECT count(*) FROM context_block_count_deltas)::int`).Scan(
 		&c.blocks, &c.links, &c.writes, &c.openStages, &c.deltas); err != nil {
 		t.Fatalf("counts: %v", err)
@@ -559,7 +559,7 @@ func TestStoreBatchStaged(t *testing.T) {
 		}
 	})
 
-	t.Run("a refusal after the consume writes nothing and spends the card", func(t *testing.T) {
+	t.Run("a refusal writes nothing and spends the card", func(t *testing.T) {
 		k := f.key(t, true)
 		target := f.seed(t, "sb-pc-target", "target body")
 		hash := stage(t, k, sbItems(sbItem("sb-pc-1", "first"), sbItem("sb-pc-2", "second", "supersedes", target)))
@@ -576,7 +576,7 @@ func TestStoreBatchStaged(t *testing.T) {
 		}
 		after := f.counts(t, k)
 		if after.blocks != before.blocks || after.links != before.links || after.openStages != before.openStages-1 {
-			t.Fatalf("before %+v after %+v; want nothing written and the card consumed", before, after)
+			t.Fatalf("before %+v after %+v; want nothing written and the card spent", before, after)
 		}
 	})
 }

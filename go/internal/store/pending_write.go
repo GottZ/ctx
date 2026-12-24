@@ -16,7 +16,31 @@ import (
 // ErrPendingWriteNotFound is the fail-closed consume/lookup result: no OPEN,
 // non-expired stage matches (unknown hash, foreign key, already consumed, or
 // expired). The caller rejects the confirm — it never "helpfully" executes.
+//
+// A stage of the caller's own key that expired or was refused answers with
+// *PendingWriteLapsedError, which is this error too: since a stage is consumed
+// by the transaction of its write and by nothing else (SpendPendingWrite), the
+// row still tells that its write never happened. What is left for the bare
+// error is a stage whose write was executed, or none of this key's.
 var ErrPendingWriteNotFound = errors.New("store: pending write not found")
+
+// PendingWriteLapsedError is the miss of a stage the caller's key made and
+// whose write was never executed and never will be. It says nothing about
+// another key's stages: the row is found by the caller's key.
+type PendingWriteLapsedError struct {
+	// Refused: its confirm refused it (RefusePendingWrite); else it expired.
+	Refused   bool
+	ExpiresAt time.Time
+}
+
+func (e *PendingWriteLapsedError) Error() string {
+	if e.Refused {
+		return "store: pending write was refused when it was confirmed; it was not executed"
+	}
+	return "store: pending write expired at " + e.ExpiresAt.UTC().Format(time.RFC3339) + "; it was not executed"
+}
+
+func (e *PendingWriteLapsedError) Is(target error) bool { return target == ErrPendingWriteNotFound }
 
 // ErrPendingWriteKeyGone is StagePendingWrite's answer when the staging key's
 // row is gone (deleted between the caller's authentication and the stage):
@@ -62,7 +86,7 @@ type PendingWrite struct {
 	PayloadHash string
 	CreatedAt   time.Time
 	ExpiresAt   *time.Time // nil = never expires (writes.confirm_ttl = 0)
-	ConsumedAt  *time.Time // nil = open
+	ConsumedAt  *time.Time // nil = not executed (SpendPendingWrite)
 }
 
 // StagePendingWrite records a staged write and returns the stored row.
@@ -158,92 +182,153 @@ func StagePendingWriteTx(ctx context.Context, tx pgx.Tx, apiKeyID, scope, op, or
 	return &pw, nil
 }
 
-// ConsumePendingWrite atomically consumes the newest OPEN, non-expired stage
-// for (api_key_id, payload_hash) and returns it for execution. ONE statement:
-// the row transitions consumed_at NULL→now() exactly once — a replayed
-// confirm, an expired stage, a foreign key or an unknown hash all yield
-// 0 rows ⇒ ErrPendingWriteNotFound (fail-closed). The outer guards re-check
-// open+unexpired so a race between the selecting subquery and the UPDATE
-// rejects instead of double-consuming. The key row is read FOR KEY SHARE
-// before the stage is locked (pendingWriteKeySQL): a key that is gone
-// consumes nothing, and a consume and the tenant prune are ordered. Cost: one
-// primary-key read and one row lock of the key per confirm.
+// SpendPendingWrite returns the context for the ONE store write that executes
+// the looked-up stage pw: that write's transaction consumes the stage first
+// (pgxdb.WithOpening), so the stage is spent exactly when the write is
+// committed. A write that fails, or whose client leaves before the commit,
+// leaves the stage open: before, the consume committed on its own, and a
+// client that left in between had spent its confirmation for nothing.
+//
+// The consume is ONE statement: the row transitions consumed_at NULL→now()
+// exactly once. A second confirm of the stage waits for the first one's
+// transaction at the row and then finds it consumed, or, if the first rolled
+// back, consumes it itself. A replayed confirm and an expired stage both yield
+// 0 rows, and the write answers ErrPendingWriteNotFound without having written
+// (fail-closed; *PendingWriteLapsedError for the stage that expired). The key
+// row is read FOR KEY SHARE before the stage is locked (pendingWriteKeySQL): a
+// key that is gone consumes nothing, and a consume and the tenant prune are
+// ordered.
 //
 // scopes are those the card writes into, as the caller read them: its row's
 // and, of a staged batch, its items' (none: a key that lost any scope is
-// refused). The request key's gate comes first (holdRequestKey, issue #593):
-// the prune's sweep of the stages other keys left for its scopes deletes
-// nothing when it waited for a consume of the row (pendingWriteKeySQL), so a
-// consume of such a key must end before the key step or not begin.
-// ErrRequestKeyGone then: the stage is not consumed, and the prune takes it.
-func ConsumePendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, payloadHash string, scopes ...string) (*PendingWrite, error) {
-	var pw *PendingWrite
-	if err := pgxdb.Write(ctx, pool, pgxdb.At("pending write: consume"), func(tx pgx.Tx) error {
+// refused). The request key's gate comes first (holdRequestKey, issue #593),
+// as in every write: the prune's sweep of the stages other keys left for its
+// scopes deletes nothing when it waited for a consume of the row
+// (pendingWriteKeySQL), so a consume of such a key must end before the key
+// step or not begin. ErrRequestKeyGone then: nothing is consumed or written,
+// and the prune takes the stage.
+//
+// The stage row and the key's share are held as long as the write takes. Who
+// waits for the row holds nothing but its gate and that share (a second
+// confirm, a re-arm), so no lock cycle runs through it.
+func SpendPendingWrite(ctx context.Context, pw *PendingWrite, scopes ...string) context.Context {
+	return pgxdb.WithOpening(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := holdRequestKey(ctx, tx, scopes...); err != nil {
 			return fmt.Errorf("pending write: consume: %w", err)
 		}
-		var err error
-		pw, err = consumePendingWrite(ctx, tx, apiKeyID, payloadHash)
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	return pw, nil
+		return consumePendingWrite(ctx, tx, pw)
+	})
 }
 
-// consumePendingWrite is ConsumePendingWrite's statement.
-func consumePendingWrite(ctx context.Context, tx pgx.Tx, apiKeyID, payloadHash string) (*PendingWrite, error) {
-	row := tx.QueryRow(ctx, `
+// consumePendingWrite consumes the stage pw in the transaction of its write.
+//
+// It names the row by id AND created_at, and is planned with the value of
+// created_at (QueryExecModeExec: no prepared statement, so no generic plan):
+// the statement then locks the one hourly chunk the stage lies in. Without the
+// time it locked every chunk, and the eviction of the oldest one
+// (EvictPendingWrites) would wait as long as a confirmed write waits for a
+// lock of its own.
+func consumePendingWrite(ctx context.Context, tx pgx.Tx, pw *PendingWrite) error {
+	tag, err := tx.Exec(ctx, `
 		UPDATE context_pending_writes
 		   SET consumed_at = now()
-		 WHERE id = (SELECT id
-		               FROM context_pending_writes
-		              WHERE api_key_id = `+pendingWriteKeySQL+`
-		                AND payload_hash = $2
-		                AND consumed_at IS NULL
-		                AND (expires_at IS NULL OR expires_at > now())
-		              ORDER BY created_at DESC
-		              LIMIT 1)
+		 WHERE id = $2::uuid AND created_at = $3
+		   AND api_key_id = `+pendingWriteKeySQL+`
 		   AND consumed_at IS NULL
-		   AND (expires_at IS NULL OR expires_at > now())
-		RETURNING id, scope, op, origin, payload, created_at, expires_at, consumed_at`,
-		apiKeyID, payloadHash)
-
-	pw := PendingWrite{APIKeyID: apiKeyID, PayloadHash: payloadHash}
-	err := row.Scan(&pw.ID, &pw.Scope, &pw.Op, &pw.Origin, &pw.Payload, &pw.CreatedAt, &pw.ExpiresAt, &pw.ConsumedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrPendingWriteNotFound
-	}
+		   AND (expires_at IS NULL OR expires_at > now())`,
+		pgx.QueryExecModeExec, pw.APIKeyID, pw.ID, pw.CreatedAt)
 	if err != nil {
-		return nil, fmt.Errorf("pending write: consume: %w", err)
+		return fmt.Errorf("pending write: consume: %w", err)
 	}
-	return &pw, nil
+	if tag.RowsAffected() == 0 {
+		return lapsedPendingWrite(ctx, tx, pw)
+	}
+	return nil
+}
+
+// RefusePendingWrite ends a stage whose confirm was refused for a cause in its
+// payload or its target: the write rolled back and the stage's consume with
+// it, and a stage that stayed open could send the refused statement to the
+// database again and again for the one write it paid for. It is not consumed,
+// which would say that its write was executed: it expires at the time it was
+// created, which no other statement writes and which is past for every
+// transaction that can see the row. A stage that another confirm has consumed
+// meanwhile stays consumed. scopes as in SpendPendingWrite.
+func RefusePendingWrite(ctx context.Context, pool *pgxpool.Pool, pw *PendingWrite, scopes ...string) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("pending write: refuse"), func(tx pgx.Tx) error {
+		if err := holdRequestKey(ctx, tx, scopes...); err != nil {
+			return fmt.Errorf("pending write: refuse: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE context_pending_writes
+			   SET expires_at = created_at
+			 WHERE id = $2::uuid AND created_at = $3
+			   AND api_key_id = `+pendingWriteKeySQL+`
+			   AND consumed_at IS NULL`,
+			pgx.QueryExecModeExec, pw.APIKeyID, pw.ID, pw.CreatedAt); err != nil {
+			return fmt.Errorf("pending write: refuse: %w", err)
+		}
+		return nil
+	})
 }
 
 // LookupPendingWrite returns the newest OPEN, non-expired stage for
 // (api_key_id, payload_hash) WITHOUT consuming it — the card re-render /
-// diagnosis read. Same fail-closed miss semantics as consume.
+// diagnosis read. Without one it answers why, as far as the key's own rows
+// tell it: *PendingWriteLapsedError for a stage that expired or was refused,
+// the bare ErrPendingWriteNotFound otherwise (consumed, unknown, another
+// key's, evicted). Only rows that are not consumed are read, which is what the
+// partial index idx_pending_open holds.
 func LookupPendingWrite(ctx context.Context, pool *pgxpool.Pool, apiKeyID, payloadHash string) (*PendingWrite, error) {
 	row := pool.QueryRow(ctx, `
-		SELECT id, scope, op, origin, payload, created_at, expires_at, consumed_at
+		SELECT id, scope, op, origin, payload, created_at, expires_at, consumed_at,
+		       (expires_at IS NULL OR expires_at > now()) AS open
 		  FROM context_pending_writes
 		 WHERE api_key_id = $1
 		   AND payload_hash = $2
 		   AND consumed_at IS NULL
-		   AND (expires_at IS NULL OR expires_at > now())
-		 ORDER BY created_at DESC
+		 ORDER BY open DESC, created_at DESC
 		 LIMIT 1`,
 		apiKeyID, payloadHash)
 
 	pw := PendingWrite{APIKeyID: apiKeyID, PayloadHash: payloadHash}
-	err := row.Scan(&pw.ID, &pw.Scope, &pw.Op, &pw.Origin, &pw.Payload, &pw.CreatedAt, &pw.ExpiresAt, &pw.ConsumedAt)
+	var open bool
+	err := row.Scan(&pw.ID, &pw.Scope, &pw.Op, &pw.Origin, &pw.Payload, &pw.CreatedAt, &pw.ExpiresAt, &pw.ConsumedAt, &open)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrPendingWriteNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("pending write: lookup: %w", err)
 	}
+	if !open {
+		return nil, lapsedPendingWrite(ctx, pool, &pw)
+	}
 	return &pw, nil
+}
+
+// lapsedPendingWrite says why the stage pw cannot be consumed:
+// *PendingWriteLapsedError when it expired or was refused,
+// ErrPendingWriteNotFound when it is consumed or gone. It locks the row: a
+// confirm that began before the stage expired may still be writing, and only
+// its end tells whether the stage was executed.
+func lapsedPendingWrite(ctx context.Context, db pgxdb.Rower, pw *PendingWrite) error {
+	var expires *time.Time
+	var lapsed bool
+	err := db.QueryRow(ctx, `
+		SELECT expires_at, COALESCE(expires_at <= now(), false)
+		  FROM context_pending_writes
+		 WHERE id = $1::uuid AND created_at = $2 AND consumed_at IS NULL
+		   FOR SHARE`,
+		pgx.QueryExecModeExec, pw.ID, pw.CreatedAt).Scan(&expires, &lapsed)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ErrPendingWriteNotFound
+	case err != nil:
+		return fmt.Errorf("pending write: lapsed: %w", err)
+	case !lapsed:
+		return ErrPendingWriteNotFound // open: its key is gone (pendingWriteKeySQL)
+	}
+	return &PendingWriteLapsedError{Refused: !expires.After(pw.CreatedAt), ExpiresAt: *expires}
 }
 
 // EvictPendingWrites drops whole hypertable chunks of context_pending_writes
