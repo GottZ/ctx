@@ -79,7 +79,7 @@ func (c *wireCapture) only(t *testing.T) []byte {
 // guardFakeQuery is the QueryRunner that hands the executor hostile blocks.
 type guardFakeQuery struct{ blocks []QueryBlock }
 
-func (f *guardFakeQuery) RunQuery(context.Context, string, []string, string, int) (QueryResult, error) {
+func (f *guardFakeQuery) RunQuery(context.Context, string, []string, backends.Sensitivity, string, int) (QueryResult, error) {
 	return QueryResult{Confidence: "high", Blocks: f.blocks}, nil
 }
 
