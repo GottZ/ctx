@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -266,69 +267,113 @@ func forgeSeenJSON(seen *ForgeSeen) (any, error) {
 	return string(b), nil
 }
 
-// ResetForgeStamps sets forge_updated_at to NULL — on the mapping of blockID
-// when it belongs to projectID and its block is live in scope, on every
-// mapping of the project when blockID is "" — and drops their forge
-// snapshots: the way out of a forge stamp that went back behind the recorded
-// one (docs/architecture.md, forge sync), whose fetches every pull skipped
-// as older. found=false: blockID names no such mapping (an archived block, a
-// block out of the project's scope, one of a repository the project synced
-// with before (setSyncMapsAside) — the 404 a resolution gives there; nothing
-// written). Only rows with a stamp or a snapshot to drop are
-// written — a repeated reset of 100 000 mappings rewrote every row (WAL,
-// dead tuples) to change nothing; n counts the rows it changed. kinds are
-// the entity kinds of the mappings the reset covers, written or not: the
-// legs whose fetch cursor the caller holds — an entity whose forge stamp
-// went back behind the leg's since is listed again by the leg, not by the
-// NULL stamp, so a mapping without a stamp needs the hold as much. Tx-bound;
-// the caller holds the project row, the mapping rows come after it.
-func ResetForgeStamps(ctx context.Context, tx pgx.Tx, projectID, scope, blockID string) (found bool, n int, kinds []string, err error) {
-	var block any
-	if blockID != "" {
-		var kind string
-		err := tx.QueryRow(ctx, `
-			SELECT m.entity_kind FROM context_project_sync_map m
-			  JOIN context_blocks b ON b.id = m.block_id
-			 WHERE m.project_id = $1::uuid AND m.block_id = $2::uuid AND b.scope = $3 AND NOT b.is_archived
-			   AND m.entity_kind IN ('issue', 'comment')
-			   FOR NO KEY UPDATE OF m`, projectID, blockID, scope).Scan(&kind)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, 0, nil, nil
-		}
-		if err != nil {
-			return false, 0, nil, fmt.Errorf("store: reset forge stamps: %w", err)
-		}
-		block, kinds = blockID, []string{kind}
-	} else {
-		if err := lockSyncMaps(ctx, tx, projectID); err != nil {
-			return false, 0, nil, err
-		}
-		// One index probe per kind on the mapping's primary key
-		// (project_id, entity_kind, …), not a scan of the project's rows.
-		var issues, comments bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM context_project_sync_map WHERE project_id = $1::uuid AND entity_kind = 'issue'),
-			       EXISTS (SELECT 1 FROM context_project_sync_map WHERE project_id = $1::uuid AND entity_kind = 'comment')`,
-			projectID).Scan(&issues, &comments); err != nil {
-			return false, 0, nil, fmt.Errorf("store: reset forge stamps: %w", err)
-		}
-		if issues {
-			kinds = append(kinds, "issue")
-		}
-		if comments {
-			kinds = append(kinds, "comment")
-		}
-	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE context_project_sync_map
+// A stamp reset sets forge_updated_at to NULL on a mapping and drops its forge
+// snapshot: the way out of a forge stamp that went back behind the recorded one
+// (docs/architecture.md, forge sync), whose fetches every pull skipped as older.
+// Only mappings with a stamp or a snapshot to drop are written and counted.
+const (
+	resetStampsSQL = `UPDATE context_project_sync_map
 		   SET forge_updated_at = NULL, metadata = metadata - 'forge_seen'
-		 WHERE project_id = $1::uuid AND ($2::uuid IS NULL OR block_id = $2::uuid)
-		   AND entity_kind IN ('issue', 'comment')
-		   AND (forge_updated_at IS NOT NULL OR metadata ? 'forge_seen')`, projectID, block)
-	if err != nil {
-		return false, 0, nil, fmt.Errorf("store: reset forge stamps: %w", err)
+		 WHERE project_id = $1::uuid AND ` + stampedSQL
+	// IS TRUE keeps the kinds out of the conditions the index is entered by: with
+	// them NextStamped starts at the first mapping of the kind and not behind the
+	// last page, 5 s of its reads instead of 0.4 s at 200 000 mappings.
+	stampedSQL = `(entity_kind IN ('issue', 'comment')) IS TRUE AND (forge_updated_at IS NOT NULL OR metadata ? 'forge_seen')`
+)
+
+// ResetForgeStamp resets the mapping of blockID when it belongs to projectID and
+// its block is live in scope. found=false: blockID names no such mapping (an
+// archived block, a block out of the project's scope, one of a repository the
+// project synced with before (setSyncMapsAside) — the 404 a resolution gives
+// there; nothing written). kind is the entity kind of the mapping, reset or not:
+// the leg whose fetch cursor the caller holds — an entity whose forge stamp went
+// back behind the leg's since is listed again by the leg, not by the NULL stamp,
+// so a mapping without a stamp needs the hold as much. Tx-bound; the caller holds
+// the project row, the mapping row comes after it.
+func ResetForgeStamp(ctx context.Context, tx pgx.Tx, projectID, scope, blockID string) (found, reset bool, kind string, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT m.entity_kind FROM context_project_sync_map m
+		  JOIN context_blocks b ON b.id = m.block_id
+		 WHERE m.project_id = $1::uuid AND m.block_id = $2::uuid AND b.scope = $3 AND NOT b.is_archived
+		   AND m.entity_kind IN ('issue', 'comment')
+		   FOR NO KEY UPDATE OF m`, projectID, blockID, scope).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, "", nil
 	}
-	return true, int(tag.RowsAffected()), kinds, nil
+	if err != nil {
+		return false, false, "", fmt.Errorf("store: reset forge stamp: %w", err)
+	}
+	tag, err := tx.Exec(ctx, resetStampsSQL+` AND block_id = $2::uuid`, projectID, blockID)
+	if err != nil {
+		return false, false, "", fmt.Errorf("store: reset forge stamp: %w", err)
+	}
+	return true, tag.RowsAffected() > 0, kind, nil
+}
+
+// StampedMapping names a mapping by the order of its primary key within its
+// project; the zero value stands before the first.
+type StampedMapping struct {
+	EntityKind string
+	ForgeID    int64
+	BlockID    uuid.UUID
+}
+
+// NextStamped returns the next page of the mappings of the project a stamp reset
+// has something to do on, in the order of the primary key behind after; last says
+// that none stands behind them. It takes no lock and waits for nobody.
+func NextStamped(ctx context.Context, pool *pgxpool.Pool, projectID string, after StampedMapping) (page []StampedMapping, last bool, err error) {
+	rows, err := pool.Query(ctx, `
+		SELECT entity_kind, forge_id, block_id FROM context_project_sync_map
+		 WHERE project_id = $1::uuid AND (entity_kind, forge_id, block_id) > ($2::text, $3::bigint, $4::uuid) AND `+stampedSQL+`
+		 ORDER BY entity_kind, forge_id, block_id LIMIT $5`, projectID, after.EntityKind, after.ForgeID, after.BlockID, syncMapAheadPage)
+	if err == nil {
+		page, err = pgx.CollectRows(rows, pgx.RowToStructByPos[StampedMapping])
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("store: the mappings with a forge stamp: %w", err)
+	}
+	return page, len(page) < syncMapAheadPage, nil
+}
+
+// ResetForgeStamps resets one page of the project's mappings (NextStamped) and
+// returns how many it changed. It holds the lock of the project's mappings, which
+// every write of a mapped block takes (lockSyncMaps), to the end of tx, so tx is
+// one page: a reset of the whole project in one transaction held every write of
+// its blocks for as long as it took, 1.5 s with 100 000 mappings (issue #839). The
+// caller holds the project row, the mapping rows come after it.
+func ResetForgeStamps(ctx context.Context, tx pgx.Tx, projectID string, page []StampedMapping) (int, error) {
+	if len(page) == 0 {
+		return 0, nil
+	}
+	if err := lockSyncMaps(ctx, tx, projectID); err != nil {
+		return 0, err
+	}
+	ids := make([]uuid.UUID, len(page))
+	for i, m := range page {
+		ids[i] = m.BlockID
+	}
+	tag, err := tx.Exec(ctx, resetStampsSQL+` AND block_id = ANY($2::uuid[])`, projectID, ids)
+	if err != nil {
+		return 0, fmt.Errorf("store: reset forge stamps: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// MappedKinds are the entity kinds the project has mappings of: the legs a stamp
+// reset of all of them holds, whether it changed one or not (ResetForgeStamp).
+// One index probe per kind on the mapping's primary key.
+func MappedKinds(ctx context.Context, tx pgx.Tx, projectID string) ([]string, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT k FROM unnest(ARRAY['issue', 'comment']) k
+		 WHERE EXISTS (SELECT 1 FROM context_project_sync_map WHERE project_id = $1::uuid AND entity_kind = k)`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("store: mapped kinds: %w", err)
+	}
+	kinds, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("store: mapped kinds: %w", err)
+	}
+	return kinds, nil
 }
 
 // LockProjectForCursor locks the project row FOR NO KEY UPDATE inside the

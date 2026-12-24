@@ -56,6 +56,10 @@ const (
 // nothing judged it (PairVerdict.NotAsked).
 const VerdictDetailNotAsked = "not_asked"
 
+// VerdictNotArchivedSupersedes is the not_archived of a pair whose verdict would
+// archive a block that replaces another by a supersedes link.
+const VerdictNotArchivedSupersedes = "supersedes"
+
 // VerdictNotArchivedKept is the not_archived of a pair whose verdict would
 // archive a block a person kept (issue #481).
 const VerdictNotArchivedKept = "kept"
@@ -615,6 +619,10 @@ type VerdictPlan struct {
 	Pairs []PairVerdict
 	// Archive is the index into Pairs of the pair that archives N, -1 for none.
 	Archive int
+	// Unasked says that N has candidates no pair stands for: the archive
+	// settles N without them. A plan whose archive the write finds barred is
+	// no verdict on N then, and N is read again.
+	Unasked bool
 	// Model is the serving model the pass was bound to when it read the
 	// candidates (blocktype.Set.GuardServingModel; "" = none named).
 	Model string
@@ -814,10 +822,10 @@ func writeVerdict(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan Verdi
 	// the only current statement of it. The pass judges no such
 	// candidate; this covers a C replaced while the model was asked.
 	if plan.Archive >= 0 && superseded[plan.Archive] {
-		if kept && slices.ContainsFunc(plan.Pairs, PairVerdict.NotAsked) {
-			// The review this C stood for left another candidate unasked
-			// (dream.judgeCandidates). Without the review N would be clean
-			// beside it: read N again.
+		if plan.Unasked || kept && slices.ContainsFunc(plan.Pairs, PairVerdict.NotAsked) {
+			// The archive, or the review, this C stood for left another
+			// candidate unasked (dream.judgeCandidates). Without it N would
+			// be clean beside that one: read N again.
 			return false, ErrVerdictStale
 		}
 		plan = keepInstead(plan, "candidate_superseded")
@@ -830,8 +838,11 @@ func writeVerdict(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan Verdi
 		if archived, err = applyVerdictArchive(ctx, tx, set, plan, typeName); err != nil {
 			return false, err
 		}
+		if !archived && plan.Unasked {
+			return false, ErrVerdictStale // the link came while the model was asked: the next pass judges the others too
+		}
 		if !archived {
-			plan = keepInstead(plan, "supersedes")
+			plan = keepInstead(plan, VerdictNotArchivedSupersedes)
 		}
 	}
 	switch {
@@ -901,6 +912,19 @@ func keepInstead(plan VerdictPlan, why string) VerdictPlan {
 // verdictSupersedesSourceSQL: the block is the source of a supersedes link.
 const verdictSupersedesSourceSQL = `SELECT EXISTS (SELECT 1 FROM context_dream_links
 	WHERE source_block_id = $1::uuid AND relationship = 'supersedes')`
+
+// VerdictArchiveBarred reports whether a supersedes link from n bars its archive
+// (applyVerdictArchive): n replaces another block. A block of a flag-mode type
+// is flagged and not archived, so nothing bars it.
+func VerdictArchiveBarred(ctx context.Context, q pgxdb.Rower, set *blocktype.Set, n *VerdictBlock) (barred bool, err error) {
+	if set.GuardMode(n.TypeName) == blocktype.GuardModeFlag {
+		return false, nil
+	}
+	if err := q.QueryRow(ctx, verdictSupersedesSourceSQL, n.ID).Scan(&barred); err != nil {
+		return false, fmt.Errorf("guard: verdict: supersedes source: %w", err)
+	}
+	return barred, nil
+}
 
 // applyVerdictArchive archives N against the archiving pair's candidate.
 // archived is false, with nothing written, when N is the source of a

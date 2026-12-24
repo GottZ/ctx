@@ -279,7 +279,10 @@ const asideUnknown = "@unknown"
 // and no push reads: the pull creates the new repository's issue of that
 // number, the push sends an edit of the block nowhere. Its conflict and its
 // push gate go, they were questions about the other forge; the pull asks them
-// again when the mapping is taken up. A deleted mapping instead would have the
+// again when the mapping is taken up. So does its forge stamp, an observation of
+// that forge: the listing starts at the first issue then and decides on content,
+// and a stamp reset that finds the mapping gone from its next page has nothing left
+// to do on it (issue #839). A deleted mapping instead would have the
 // pull create each issue a second time when the project returns to that
 // repository. A number that is set aside under key already keeps that mapping,
 // and the second one goes under asideUnknown: a wrong "keep" had another
@@ -300,7 +303,7 @@ func setSyncMapsAside(ctx context.Context, tx pgx.Tx, projectID, key string) err
 		    SET entity_kind = m.entity_kind || CASE WHEN m.forge_id > 0 AND EXISTS (
 		            SELECT 1 FROM context_project_sync_map o WHERE o.project_id = m.project_id
 		               AND o.entity_kind = m.entity_kind || $2 AND o.forge_id = m.forge_id) THEN $3 ELSE $2 END,
-		        conflict = false, conflict_at = NULL,
+		        conflict = false, conflict_at = NULL, forge_updated_at = NULL,
 		        metadata = m.metadata - 'forge_seen' - 'hold_pending'
 		  WHERE m.project_id = $1::uuid AND m.entity_kind IN ('issue', 'comment')
 		    AND (m.forge_id > 0 OR m.entity_kind = 'comment' AND EXISTS (

@@ -158,12 +158,15 @@ func LastRun(ctx context.Context, pool *pgxpool.Pool) (time.Duration, bool, erro
 	return time.Duration(*seconds * float64(time.Second)), true, nil
 }
 
-// LastStratum is the one of strata that was measured last, "" if none was.
+// LastStratum is the one of strata that was measured last, "" if none was. A row
+// in the future, after the database's clock was set back, does not count: it
+// would name the same stratum at every start until the clock comes to it.
 func LastStratum(ctx context.Context, pool *pgxpool.Pool, strata ...string) (string, error) {
 	var last *string
 	if err := pool.QueryRow(ctx,
 		`SELECT (SELECT stratum FROM context_recall_runs
-		          WHERE stratum = ANY($1) ORDER BY ran_at DESC LIMIT 1)`, strata).Scan(&last); err != nil {
+		          WHERE stratum = ANY($1) AND ran_at <= clock_timestamp()
+		          ORDER BY ran_at DESC LIMIT 1)`, strata).Scan(&last); err != nil {
 		return "", fmt.Errorf("recall: last stratum: %w", err)
 	}
 	if last == nil {

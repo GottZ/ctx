@@ -4,6 +4,8 @@ package events
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -149,16 +151,76 @@ func TestArmTurnsWaitsBeforeItTakesTheTurn(t *testing.T) {
 	}
 }
 
+// TestArmTurnsARecordInTheFuture: after the database's clock was set back the last
+// run lies in the future. That does not say when it was, so the arm is due, and
+// what its run writes is what the next start reads. A process that counted from
+// its own start would never come to the arm where it is deployed more often than
+// the interval.
+func TestArmTurnsARecordInTheFuture(t *testing.T) {
+	const ahead = -9 * 24 * time.Hour
+	record := func(age time.Duration, ok bool) func(context.Context) (time.Duration, bool, error) {
+		return func(context.Context) (time.Duration, bool, error) { return age, ok, nil }
+	}
+	for name, tc := range map[string]struct {
+		row     bool
+		journal func(context.Context) (time.Duration, bool, error)
+		due     bool
+	}{
+		"its row":                                {true, nil, true},
+		"its row, and no journal row":            {true, record(0, false), true},
+		"its journal":                            {false, record(ahead, true), true},
+		"both":                                   {true, record(ahead, true), true},
+		"its row, and a run in the journal":      {true, record(10*time.Minute, true), false},
+		"its row, and an old run in the journal": {true, record(2*time.Hour, true), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			if tc.row {
+				if _, err := pool.Exec(context.Background(), `
+					INSERT INTO context_arm_runs VALUES ('probe', now() + interval '9 days', 3)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			logs := &lockedBuf{}
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+			defer slog.SetDefault(prev)
+
+			ran := func(within time.Duration) bool {
+				ctx, cancel := context.WithTimeout(context.Background(), within)
+				defer cancel()
+				a := armTurns{s: dfScheduler(pool, &config.Config{}, nil), arm: "probe", began: time.Now(), interval: every(time.Hour), journal: tc.journal}
+				if !a.next(ctx) {
+					return false
+				}
+				a.done(ctx)
+				return true
+			}
+			if !tc.due {
+				if ran(armStands) {
+					t.Error("the arm runs beside a run ten minutes ago")
+				}
+			} else if !ran(armRuns) {
+				t.Error("the arm waits for a run in the future")
+			}
+			if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "arm=probe") {
+				t.Errorf("no warning that names the arm: %q", out)
+			}
+			if ran(armStands) {
+				t.Error("the next start runs the arm again")
+			}
+		})
+	}
+}
+
 // TestArmTurnsAHotInterval: an interval that was off or long is read again while
-// the arm waits. The last run lies in the future here, as after a clock set back:
-// the arm counts from its own start then, not from that run.
+// the arm waits.
 func TestArmTurnsAHotInterval(t *testing.T) {
 	prev := armPoll
 	t.Cleanup(func() { armPoll = prev })
 	armPoll = 10 * time.Millisecond
 	pool := testdb.SetupTestDB(t)
-	if _, err := pool.Exec(context.Background(), `
-		INSERT INTO context_arm_runs VALUES ('probe', now() + interval '9 days', 3)`); err != nil {
+	if _, err := pool.Exec(context.Background(), `INSERT INTO context_arm_runs VALUES ('probe', now(), 3)`); err != nil {
 		t.Fatal(err)
 	}
 	var interval atomic.Int64
@@ -212,5 +274,20 @@ func TestRecallResume(t *testing.T) {
 		if age := time.Since(last); cursor != tc.cursor || age < 59*time.Minute-time.Duration(i)*time.Minute || age > 62*time.Minute {
 			t.Errorf("after %s: %s ago, cursor %d; want cursor %d", tc.stratum, age, cursor, tc.cursor)
 		}
+	}
+
+	// The clock was set back: the check is due, and a row in the future does not
+	// name the stratum of every off-peak run until its time has come.
+	elapse(t, pool, -9*24*time.Hour)
+	if last, cursor := resume(); time.Since(last) < 24*time.Hour || cursor != 0 {
+		t.Errorf("all runs in the future: %v, %d", last, cursor)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO context_recall_runs (ran_at, run_group, stratum, corpus_embedded, k, n_queries, query_source, ef_search, iterative_scan, valid)
+		VALUES (now() - interval '1 minute', gen_random_uuid(), 'large', 1, 10, 1, 'loo', 0, 'off', true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, cursor := resume(); cursor != 1 {
+		t.Errorf("large was measured last before now: cursor %d, want 1", cursor)
 	}
 }

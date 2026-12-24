@@ -1734,7 +1734,8 @@ func sweepForeignServingVectors(ctx context.Context, db *pgxpool.Pool, wantModel
 // swap those blocks match the regular pending predicate (serving column
 // NULL), and WITHOUT a backfill-scoped park Pfad A/B would wire-retry them
 // forever against the same structural limit. COPY, not move: the
-// migration-scoped originals stay as that migration's bookkeeping (§5
+// migration-scoped originals stay as that migration's bookkeeping until the
+// block's text changes (store.InvalidateEmbeddingTx; §5
 // Bruchpfad 10 keeps the copied rows deliberately persistent + visible).
 //
 // Page by page, each a transaction: a park writes the block's row as well

@@ -35,10 +35,12 @@ import (
 )
 
 // stmtLog records the statements of a pool in the order they are sent, those
-// of a batch included.
+// of a batch included. ended, when set (before the pool's first statement),
+// runs at the end of each statement outside a batch, on its goroutine.
 type stmtLog struct {
-	mu   sync.Mutex
-	sqls []string
+	mu    sync.Mutex
+	sqls  []string
+	ended func()
 }
 
 func (l *stmtLog) add(sql string) {
@@ -51,7 +53,11 @@ func (l *stmtLog) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQ
 	l.add(d.SQL)
 	return ctx
 }
-func (l *stmtLog) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (l *stmtLog) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+	if l.ended != nil {
+		l.ended()
+	}
+}
 func (l *stmtLog) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
 	for _, q := range d.Batch.QueuedQueries {
 		l.add(q.SQL)
@@ -610,10 +616,17 @@ func TestTenantDeleteThatStopsWaitingForARunIsIncomplete(t *testing.T) {
 	pool, log := loggedPool(t, f.dsn)
 	dctx, stop := context.WithCancel(ctx)
 	defer stop()
+	// Stopped by its own goroutine at the end of its second look at the run,
+	// so between two looks, where it waits. A cancel that meets a statement on
+	// its way out is the driver's "write failed: i/o timeout", which does not
+	// name the cancellation.
+	log.ended = func() {
+		if len(log.at("ctx:run-tenant")) >= 2 {
+			stop()
+		}
+	}
 	pruned := make(chan error, 1)
 	go func() { pruned <- store.PruneTenant(dctx, pool, tenantID, store.AuditStamp{}) }()
-	eventually(t, "the delete waits for the run", pruned, func() bool { return len(log.at("ctx:run-tenant")) >= 2 })
-	stop()
 	if err := ends(t, "the stopped delete", pruned); !errors.Is(err, store.ErrTenantPruneIncomplete) || !errors.Is(err, context.Canceled) {
 		t.Errorf("a delete stopped while it waited: %v, want ErrTenantPruneIncomplete and the cancellation", err)
 	}
