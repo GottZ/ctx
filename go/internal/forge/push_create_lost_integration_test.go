@@ -461,10 +461,7 @@ func TestAPushThatFindsALostCreateHasItListedAgain(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = sync_cursor || jsonb_build_object($2::text, jsonb_build_object('etag', '', 'since', '2027-01-01T00:00:00Z'))
-				WHERE id = $1::uuid`, e.proj.ID, legOf(kind)); err != nil {
-				t.Fatal(err)
-			}
+			e.listedUpTo2027(t, kind)
 			if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 || st.Applied != 0 {
 				t.Errorf("the run whose push finds it: %+v %v", st, err)
 			}
@@ -476,6 +473,15 @@ func TestAPushThatFindsALostCreateHasItListedAgain(t *testing.T) {
 				t.Errorf("SENT OVER an edit nobody saw: the forge holds %q", at)
 			}
 		})
+	}
+}
+
+// listedUpTo2027 has the pull of kind begin behind everything the forge holds.
+func (e i491Env) listedUpTo2027(t *testing.T, kind string) {
+	t.Helper()
+	if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET sync_cursor = sync_cursor || jsonb_build_object($2::text, jsonb_build_object('etag', '', 'since', '2027-01-01T00:00:00Z'))
+		WHERE id = $1::uuid`, e.proj.ID, legOf(kind)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -526,14 +532,24 @@ func TestALostCreateAnOlderReleaseHasPulled(t *testing.T) {
 			t.Errorf("run %d looks for what is found: %d pages", run+1, n)
 		}
 	}
+	// What is written there meanwhile the other block takes, and no listing carries it
+	// again on its own.
+	e.gh.edit(t, 6, func(it *fakeIssue) { it.Body = "said there: " + it.Body })
+	if st, err := e.i509RunOn(m); err != nil || st.Applied != 1 {
+		t.Errorf("the pull of an edit: %+v %v", st, err)
+	}
 	_, _, other, _ := readMapping(t, e.pool, e.proj.ID, entityKindIssue, 6)
 	if _, err := e.pool.Exec(ctx, `DELETE FROM context_blocks WHERE id = $1::uuid`, other); err != nil || other == id {
 		t.Fatalf("delete block %s (the draft is %s): %v", other, id, err)
 	}
-	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 {
-		t.Errorf("the run once it is gone: %+v %v", st, err)
+	e.listedUpTo2027(t, entityKindIssue)
+	for range 2 {
+		if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 {
+			t.Errorf("a run once it is gone: %+v %v", st, err)
+		}
 	}
 	e.once(t, id)
+	e.has(t, id, "said there: draft body")
 }
 
 // A mark says something to the project it is of.

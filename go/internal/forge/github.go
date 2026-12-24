@@ -685,7 +685,6 @@ func projectIssue(it ghIssue) IssueRemote {
 		Body:      it.Body,
 		State:     it.State,
 		UpdatedAt: it.UpdatedAt,
-		CreatedAt: it.CreatedAt.Time,
 		Author:    int64(it.User),
 	}
 	for _, l := range it.Labels {
@@ -706,7 +705,6 @@ type ghComment struct {
 	ID        int64     `json:"id"`
 	Body      string    `json:"body"`
 	UpdatedAt time.Time `json:"updated_at"`
-	CreatedAt anyTime   `json:"created_at"`
 	User      anyUser   `json:"user"`
 	IssueURL  string    `json:"issue_url"` // .../issues/<number>
 }
@@ -766,7 +764,6 @@ func (c *githubClient) fetchComments(ctx context.Context, url, etag string) (Com
 			IssueNumber: issueNumberFromURL(it.IssueURL),
 			Body:        it.Body,
 			UpdatedAt:   it.UpdatedAt,
-			CreatedAt:   it.CreatedAt.Time,
 			Author:      int64(it.User),
 		})
 	}

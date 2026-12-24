@@ -65,8 +65,7 @@ type IssueRemote struct {
 	Labels    []string
 	Assignees []string
 	Milestone string
-	CreatedAt time.Time // zero where the forge sends none that can be read
-	Author    int64     // the forge's id of the account that opened it, 0 for none
+	Author    int64 // the forge's id of the account that opened it, 0 for none
 	// Cut names the fields ctx shortened before it took the issue in
 	// (capIssue, store.CapForgeMeta); the forge does not send it.
 	Cut       []string
@@ -99,8 +98,7 @@ type CommentRemote struct {
 	IssueNumber int64
 	Body        string
 	UpdatedAt   time.Time
-	CreatedAt   time.Time // as IssueRemote.CreatedAt
-	Author      int64     // as IssueRemote.Author
+	Author      int64 // as IssueRemote.Author
 }
 
 // CommentPage is one fetched page of comments.

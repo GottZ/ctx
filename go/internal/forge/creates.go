@@ -28,23 +28,21 @@ const createTimeout = 2 * requestTimeout
 
 // markedEntity is an issue or a comment of the forge that names a mark.
 type markedEntity struct {
-	mark        string
-	id, issue   int64 // issue: the number of a comment's issue, 0 for an issue
-	at, created time.Time
-	author      int64
+	mark      string
+	id, issue int64 // issue: the number of a comment's issue, 0 for an issue
+	at        time.Time
+	author    int64
 }
 
 // canBeOf says whether e can be what the create of p made. The mark is in the open
 // from then on, and who may write an entity can put it there: into one of his own,
 // or one that was there before. So it is an entity of the account that sent the
 // create, on the issue it was sent to, and none that was there before: its number is
-// higher than those the project knew when the create was marked, and it is not older
-// than where the listing stood. What the forge does not say of e or of the account
-// counts for it.
+// higher than those the project knew when the create was marked. Where the forge does
+// not say whose e or the token is, that counts for it.
 func (e markedEntity) canBeOf(p store.PendingCreate) bool {
 	return e.mark == p.Mark && e.issue == p.Issue && e.id > p.Above &&
-		(e.author == 0 || p.By == 0 || e.author == p.By) &&
-		(e.created.IsZero() || !e.created.Before(p.Since))
+		(e.author == 0 || p.By == 0 || e.author == p.By)
 }
 
 // markedIn are the entities of a page's issues or comments, and of what the client
@@ -58,10 +56,10 @@ func markedIn(issues []IssueRemote, comments []CommentRemote, unread []refusedEn
 		}
 	}
 	for _, iss := range issues {
-		add(marksIn(iss.Body), markedEntity{id: iss.Number, at: iss.UpdatedAt, created: iss.CreatedAt, author: iss.Author})
+		add(marksIn(iss.Body), markedEntity{id: iss.Number, at: iss.UpdatedAt, author: iss.Author})
 	}
 	for _, c := range comments {
-		add(marksIn(c.Body), markedEntity{id: c.ID, issue: c.IssueNumber, at: c.UpdatedAt, created: c.CreatedAt, author: c.Author})
+		add(marksIn(c.Body), markedEntity{id: c.ID, issue: c.IssueNumber, at: c.UpdatedAt, author: c.Author})
 	}
 	for _, r := range unread {
 		add(r.marks, markedEntity{id: r.id, issue: r.issue, at: r.at})
@@ -100,11 +98,20 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 	if err != nil {
 		return s, err
 	}
+	give := func(p store.PendingCreate, id int64, at time.Time) error {
+		numbered, err := giveNumber(ctx, pool, projectID, kind, p, id)
+		if numbered {
+			if s.found++; s.found == 1 || at.Before(s.from) {
+				s.from = at
+			}
+		}
+		return err
+	}
 	s.absent = map[string]bool{}
 	byIssue := map[int64][]store.PendingCreate{}
 	for _, p := range pending {
 		if p.Found > 0 { // it was another block's: nothing to look for
-			if _, err := giveNumber(ctx, pool, projectID, kind, p, p.Found); err != nil {
+			if err := give(p, p.Found, p.Since); err != nil {
 				return s, err
 			}
 			continue
@@ -142,14 +149,8 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 			e, ok := first[p.Mark]
 			switch {
 			case ok:
-				numbered, err := giveNumber(ctx, pool, projectID, kind, p, e.id)
-				if err != nil {
+				if err := give(p, e.id, e.at); err != nil {
 					return s, err
-				}
-				if numbered {
-					if s.found++; s.found == 1 || e.at.Before(s.from) {
-						s.from = e.at
-					}
 				}
 			case early != "":
 				slog.Warn("forge: the listing that was to show what became of a create ended early; the draft waits for the next sync", "project", projectID, "kind", kind, "block", p.BlockID, "reason", early)
