@@ -2349,3 +2349,53 @@ def test_a_channels_own_provider_from_such_a_plugin_is_a_problem_beside_a_main_o
                                    "333": {"provider": "anthropic"}})
     assert len(problems) == 1 and "111, 222" in problems[0] and "333" not in problems[0], problems
     assert "members in those channels would get no answer" in problems[0]
+
+
+# ── the folder of the profile's browser ──────────────────────────────────────────────────────────────
+
+def _with_browser_folder(world, monkeypatch, value) -> Path:
+    """The member profile with ``value`` as ``browser.user_data_dir``, its Hermes root reached through a link too (as
+    ``~/.hermes`` often is) and a link in the user's home into a cache folder."""
+    home = world.home("members")
+    monkeypatch.setenv("HOME", str(world.root.parent))
+    (world.root.parent / "hermes").symlink_to(world.root)
+    (world.root.parent / "pictures").symlink_to(home / "cache")
+    if isinstance(value, str):
+        value = value.format(home=home, root=world.root)
+    world.write("members", {**world.read("members"), "browser": {"user_data_dir": value}})
+    return home
+
+
+@pytest.mark.parametrize("folder", [
+    "cache/documents/browser", "cache/documents", "./cache/../cache/images", "attachments/b", "images", "composer-pastes",
+    "cache/a-folder-hermes-adds", "{home}/document_cache/b", "~/hermes/profiles/members/cache/audio",
+    "{home}/downloads/connectors/b", "../../cache/documents/b", "../other/cache/videos", "{root}/kanban/attachments/b",
+    "~/pictures", "  cache/documents "])
+def test_the_browsers_folder_is_refused_where_its_files_could_reach_members(world, monkeypatch, folder):
+    """``browser.user_data_dir`` holds the logins of the browser on the profile's Bot Desktop, and Hermes attaches a file
+    from its media caches to a member's answer that names it, whatever ``gateway.strict`` says. Red on 4.2.12: each passed.
+    No entry of the operator opens it."""
+    _with_browser_folder(world, monkeypatch, folder)
+    for unlocked in ((), ("browser.user_data_dir", "browser")):
+        result = check(world, unlocked=unlocked)
+        assert [(f.path, f.kind) for f in result.findings] == [("browser.user_data_dir", "locked")], result.problems
+        assert "remove the key" in result.problems[0] and not result.findings[0].unlockable
+
+
+@pytest.mark.parametrize("folder", [
+    "", None, "browser", "bot-desktop/browser-profile", "~/browser", "~/cache/documents", "/srv/browser", "{home}/cache-of-mine",
+    "{root}/profiles/cache", "{root}/browser", "../other/browser", [], False])
+def test_the_browsers_folder_elsewhere_passes(world, monkeypatch, folder):
+    _with_browser_folder(world, monkeypatch, folder)
+    assert check(world).ok, check(world).problems
+
+
+def test_a_browsers_folder_that_is_no_path_is_refused(world, monkeypatch):
+    _with_browser_folder(world, monkeypatch, "a" + chr(0) + "b")
+    assert len(check(world).problems) == 1 and "is no path of a folder" in check(world).problems[0]
+
+
+def test_the_browsers_folder_of_a_root_that_is_a_profile_of_none_is_looked_at_in_that_home(world):
+    """A home outside ``profiles/`` (a custom HERMES_HOME) is a root of its own."""
+    assert restricted.browser_folder_problem(world.root, "cache/documents") is not None
+    assert restricted.browser_folder_problem(world.root, "browser") is None

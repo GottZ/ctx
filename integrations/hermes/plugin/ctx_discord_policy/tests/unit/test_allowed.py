@@ -780,6 +780,19 @@ def test_the_choice_of_a_browser_is_no_finding_and_opens_nothing_beside_it(value
     assert paths(found) == [("browser.allow_private_urls", LOCKED)]
 
 
+@pytest.mark.parametrize("value", [0, None, "", 40, -1, "7", 0.5, "$5", True, [], [5], {}, {"a": 1}, float("inf")], ids=repr)
+@pytest.mark.parametrize("key", ["max_tasks_per_call", "max_cost_usd_per_call"])
+def test_the_limits_of_a_delegation_call_are_no_finding_and_open_nothing_beside_them(key, value):
+    """``delegation.max_tasks_per_call`` and ``max_cost_usd_per_call`` (Hermes main ce69b19d5a11): a member's turn has no
+    delegate_task (tests/contract/test_member_profile_reach.py), so no value of them counts, and no value of them takes the
+    two lists away that keep the tool out."""
+    assert classify(f"delegation.{key}") == ALLOWED
+    assert findings(base(delegation={key: value}), context=CTX) == []
+    without = base(delegation={key: value})
+    del without["platform_toolsets"]
+    assert paths(findings(without, context=CTX)) == [("platform_toolsets.discord", REQUIRED)]
+
+
 def test_a_browser_key_hermes_adds_is_not_classified():
     assert classify("browser") == UNCLASSIFIED and classify("browser.brand_new") == UNCLASSIFIED
     found = findings(base(browser={"brand_new": True, "headed": True}), context=CTX)

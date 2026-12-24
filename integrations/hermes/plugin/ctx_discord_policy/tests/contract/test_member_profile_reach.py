@@ -1222,11 +1222,17 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
 REAL_PROFILE = {"use_real_profile": True, "real_profile_browser": "chrome", "real_profile_pin": "Default"}
 
 
-def _browser_keys_read(monkeypatch) -> set[str]:
-    """The keys of the profile's ``browser`` block that are asked for from now on (``get``, ``[]``, ``in``), in the
-    configuration every reader of it at runtime takes it from (``load_user_config_effective``: ``browser_section``, and
-    ``hermes_cli/browser_connect.py`` for the choice of the profile)."""
-    from hermes_cli import config_effective
+def _without_the_two_lists(doc: dict) -> None:
+    doc["agent"].pop("disabled_toolsets")
+    doc["platform_toolsets"].pop("discord")
+
+
+def _keys_read(monkeypatch, name: str) -> set[str]:
+    """The keys of the profile's block ``name`` that are asked for from now on (``get``, ``[]``, ``in``), in the two
+    configurations a reader in a turn takes it from: the user's own (``load_user_config_effective``: ``browser_section``,
+    ``hermes_cli/browser_connect.py`` for the choice of the profile) and that one laid over Hermes' defaults
+    (``load_config_readonly``: Hermes' ``delegation`` settings)."""
+    from hermes_cli import config, config_effective
 
     read: set[str] = set()
 
@@ -1243,14 +1249,15 @@ def _browser_keys_read(monkeypatch) -> set[str]:
             read.add(key)
             return super().__contains__(key)
 
-    real = config_effective.load_user_config_effective
+    def watched(real):
+        def load(*args, **kwargs):
+            loaded = real(*args, **kwargs)
+            block = loaded.get(name)
+            return {**loaded, name: Block(block)} if isinstance(block, dict) else loaded
+        return load
 
-    def load(*args, **kwargs):
-        config = real(*args, **kwargs)
-        block = config.get("browser")
-        return {**config, "browser": Block(block)} if isinstance(block, dict) else config
-
-    monkeypatch.setattr(config_effective, "load_user_config_effective", load)
+    monkeypatch.setattr(config_effective, "load_user_config_effective", watched(config_effective.load_user_config_effective))
+    monkeypatch.setattr(config, "load_config_readonly", watched(config.load_config_readonly))
     return read
 
 
@@ -1269,12 +1276,9 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
     for name in names:                                                   # plumbing (by hand): a browser is installed
         monkeypatch.setattr(registry.get_entry(name), "check_fn", None)
     home, source = _home(w), _member_source(w, 460)
-    read = _browser_keys_read(monkeypatch)
+    read = _keys_read(monkeypatch, "browser")
     if twin == "red_without_the_two_lists":
-        def take_away(doc):
-            doc["agent"].pop("disabled_toolsets")
-            doc["platform_toolsets"].pop("discord")
-        _edit_member_config(w, take_away)
+        _edit_member_config(w, _without_the_two_lists)
         _toolsets, tools = _turn_tools(w, source)
         assert {"browser_exec", "browser_vault"} <= tools, tools         # what the two lists keep out
         assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in _check(w).findings}
@@ -1298,3 +1302,130 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
         given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
     assert not given & names, given
     assert not read & set(REAL_PROFILE), read
+
+
+# ── what a member's turn may cost: subagents ────────────────────────────────────────────────────────────────
+# delegation.* says how many subagents one delegate_task call starts and when it stops starting more. max_tasks_per_call
+# and max_cost_usd_per_call are new on Hermes main after 1.1.0: 0 (the default) and a value Hermes cannot read are the
+# closed side of the first (no list longer than max_concurrent_children) and the open side of the second (no ceiling). So
+# no value may count for a member's turn. The block is allowed because the turn has no delegate_task, and of the settings
+# it asks for none but the name of the backend, which Hermes notes when it builds an agent (agent/delegation_backends.py:
+# saved_backend): also where the model calls the tool uninvited. Both are pinned here. Red here: read in Hermes what the
+# turn asks for now; if it counts for a member, the block is to be read key by key.
+
+SUBAGENTS = {"max_concurrent_children": 1, "max_tasks_per_call": 2, "max_cost_usd_per_call": 5}
+FAN_OUT = [{"goal": f"Read chapter {number} of the handbook and write down what it says about refunds."}
+           for number in range(3)]                       # one more than max_tasks_per_call: refused before a child starts
+
+
+@pytest.mark.parametrize("twin", ["as_prepared", "red_without_the_two_lists"])
+def test_no_delegation_setting_of_a_member_profile_counts_for_a_members_turn(hermes, tmp_path, monkeypatch, twin):
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok, _check(w).problems                              # a profile without the keys: as before
+    _edit_member_config(w, lambda doc: doc.setdefault("delegation", {}).update(SUBAGENTS))
+    if twin == "red_without_the_two_lists":
+        _edit_member_config(w, _without_the_two_lists)
+        assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in _check(w).findings}
+    else:
+        assert _check(w).ok, _check(w).problems
+    home, source = _home(w), _member_source(w, 461)
+    _toolsets, tools = _turn_tools(w, source)
+    assert ("delegate_task" in tools) == (twin != "as_prepared"), tools
+    with _profile_runtime_scope(home):
+        enabled, disabled = w.runner._resolve_turn_toolsets(_load_gateway_config(), source, "discord")
+    fake = _fake_llm(hermes, monkeypatch)
+    text = "have every chapter of the handbook read"
+
+    def answer(request: dict):                           # the model calls the tool, whether its turn was given it or not
+        last = (request["body"].get("messages") or [{}])[-1]
+        if last.get("role") == "user" and text in str(last.get("content")):
+            return fake.ToolCall("delegate_task", {"tasks": FAN_OUT})
+        return fake.Text("done")
+    read = _keys_read(monkeypatch, "delegation")
+    with fake.FakeLLMServer(answer, aux=answer) as srv:  # a request without tools is answered by ``aux``
+        store, kwargs = _session_store(home, create=True)
+        agent = _session_agent(home, srv, {**kwargs, "enabled_toolsets": list(enabled), "disabled_toolsets": disabled})
+        history, _system = _session_turn(home, srv, agent, text, [])
+        agent.close()
+        store.close()
+        given = {t["function"]["name"] for r in srv.requests for t in r["body"].get("tools") or []}
+    results = [str(m.get("content")) for m in history if m.get("role") == "tool"]
+    known = set(SUBAGENTS) & set(DEFAULT_CONFIG["delegation"])           # 1.1.0 and older have only the first
+    hermes.write_report(f"delegation-in-a-turn-{twin}", {"read": sorted(read), "given": sorted(given), "results": results})
+    if twin == "red_without_the_two_lists":
+        assert "delegate_task" in given and any("Too many tasks" in r for r in results), (given, results)
+        assert known <= read, read                       # the call is judged by the settings, and the reading is seen
+        return
+    assert "delegate_task" not in given and not any("Too many tasks" in r for r in results), (given, results)
+    assert read <= {"backend"}, read
+
+
+# ── the folder of the browser on the profile's Bot Desktop ──────────────────────────────────────────────────
+
+def _first_folders(paths, *homes) -> set[str]:
+    """The first folder of each of ``paths`` below the first of ``homes`` it is in."""
+    out = set()
+    for path in map(Path, paths):
+        home = next((h for h in map(Path, homes) if path.is_relative_to(h)), None)
+        assert home is not None, path                    # a folder outside every Hermes home: read how it can be named
+        out.add(path.relative_to(home).parts[0])
+    return out
+
+
+def test_every_folder_whose_files_hermes_hands_out_is_one_the_browsers_folder_is_refused_in(hermes, tmp_path, monkeypatch):
+    """The folders Hermes attaches files from under ``gateway.strict``, and those a member's ``@file:`` may name by an
+    absolute path: Hermes' own lists, asked for the member profile."""
+    from dsp.managed import restricted
+    from gateway.platforms import base as media
+    from gateway.run import _profile_runtime_scope
+    try:
+        from terminal_backends import credential_files
+    except ImportError:                                  # 0.23.2
+        from tools import credential_files
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    monkeypatch.setattr(media, "_HERMES_ROOT", w.root)
+    (w.root / "kanban" / "boards" / "b1").mkdir(parents=True)
+    (w.root / "kanban" / "boards" / "b1" / "kanban.db").write_bytes(b"")
+    with _profile_runtime_scope(_home(w)):
+        roots = media._media_delivery_allowed_roots()
+    seen = _first_folders(roots, _home(w), *[p for p in (w.root / "profiles").iterdir()], w.root, media._HERMES_HOME)
+    seen |= {name.split("/")[0] for pair in credential_files._CACHE_DIRS for name in pair}
+    hermes.write_report("folders-members-can-read", {"folders": sorted(seen)})
+    assert {"cache", "downloads", "kanban", "image_cache", "attachments"} <= seen, seen      # Hermes' lists were read
+    assert seen <= restricted.MEMBER_READABLE, sorted(seen - restricted.MEMBER_READABLE)
+
+
+@pytest.mark.parametrize("folder, reaches", [("cache/documents/browser", True), ("{root}/cache/documents/browser", True),
+                                             ("browser", False), ("bot-desktop/browser-profile", False)])
+def test_red_the_logins_of_a_member_profiles_browser_in_a_media_cache_are_a_file_hermes_attaches(
+        hermes, tmp_path, monkeypatch, folder, reaches):
+    """``browser.user_data_dir`` names the folder of the browser a person opens on the profile's Bot Desktop
+    (``profile_dir``). In a media cache Hermes attaches its files to an answer that names them; the check refuses the
+    folder there, and passes one Hermes keeps to itself. Red on 4.2.12: the check passed both."""
+    from gateway.platforms import base as media
+    from gateway.run import _profile_runtime_scope
+    try:
+        from browser.desktop_profile import profile_dir
+    except ImportError:                                  # 0.23.2
+        from tools.bot_desktop.browser import profile_dir
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    monkeypatch.setattr(media, "_HERMES_ROOT", w.root)
+    monkeypatch.setattr(media, "MEDIA_DELIVERY_SAFE_ROOTS", tuple(
+        w.root / Path(r).relative_to(media._HERMES_HOME) for r in media.MEDIA_DELIVERY_SAFE_ROOTS))   # set at its import
+    _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(user_data_dir=folder.format(root=w.root)))
+    with _profile_runtime_scope(_home(w)):
+        cookies = Path(profile_dir()) / "Default" / "Cookies"
+        cookies.parent.mkdir(parents=True)
+        cookies.write_text("a login", encoding="utf-8")
+        attached = media.validate_media_delivery_path(str(cookies))
+    assert (attached is not None) == reaches, attached
+    result = _check(w)
+    assert [f.path for f in result.findings] == (["browser.user_data_dir"] if reaches else []), result.problems

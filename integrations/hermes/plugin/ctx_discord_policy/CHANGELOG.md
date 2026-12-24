@@ -2,6 +2,34 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.13
+
+Two settings Hermes main added since 4.2.12 are taken in, and one folder is refused. No setting of the plugin changed. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it
+again until the profile passes, restart the gateway, then apply.
+
+### Security
+
+- **`browser.user_data_dir` is refused in a folder whose files Hermes hands out.** The folder it names holds the logins of the
+  browser on the profile's Bot Desktop, which a person opens and signs in with where the profile has no browser tool. Hermes
+  attaches any file from its media caches to an answer that names it, whatever `gateway.strict` says, and reads a member's
+  `@file:` line from the member profile's own; only the loaded plugin holds such an answer or line back. A folder there
+  (`cache/documents/browser`, say) passed the check. It is a finding now in `cache/`, `images/`, `attachments/`,
+  `composer-pastes/`, `downloads/`, `kanban/` and the older `image_cache/`, `document_cache/` and the like of the profile's
+  home, of the Hermes root and of every other profile, links followed. Name a folder elsewhere, or remove the key: Hermes'
+  own choice, `bot-desktop/browser-profile`, is not handed out.
+
+### Changed
+
+- **`delegation.max_tasks_per_call` and `delegation.max_cost_usd_per_call` were read and stay allowed in a member profile**,
+  as the whole `delegation` block is. Hermes main (ce69b19d5a11) has the two new settings: how many tasks one
+  `delegate_task` call may list, and how much its subagents may spend before Hermes starts no more of them; `0`, the default,
+  is no longer list than `delegation.max_concurrent_children`, and no ceiling. Neither value costs you anything in a member's
+  turn: it has no `delegate_task`, and Hermes refuses a call the model makes all the same. A contract test pins that, and that
+  the turn asks for no setting of the block but the name of its backend. Without `agent.disabled_toolsets` and
+  `platform_toolsets.discord`, which every member profile must hold, Hermes gives the turn the tool, and the check refuses the
+  profile.
+
 ## 4.2.12
 
 What Hermes main added since 1.1.0 is taken in. No setting of the plugin changed, and what passed under 4.2.11 passes. As after

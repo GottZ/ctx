@@ -67,7 +67,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own (a
   streamer pinned in `tts.streaming.provider` too), a
   terminal backend other than `local` (`terminal.backend`, or its legacy name `terminal.env_type`), phone numbers
-  left unmasked, `browser.cloud_provider: camofox` and a toolset in `platform_toolsets` or `toolsets` that Hermes
+  left unmasked, a `browser.user_data_dir` in a folder whose files Hermes hands out (`cache/`, `images/`, `attachments/`
+  and the like of any Hermes home: it holds the logins of the browser on the profile's Bot Desktop),
+  `browser.cloud_provider: camofox` and a toolset in `platform_toolsets` or `toolsets` that Hermes
   reads as use of a feature that left its core (`spotify`, `homeassistant`, `hermes-qqbot`, ...; below), a plugin
   other than this one, Hermes'
   platform adapters and the platform plugins Hermes installs into every profile by default (from Hermes 0.24.0 QQ
@@ -755,6 +757,18 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.12
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. No setting changed. A member profile that passed under 4.2.12 passes, unless its
+`browser.user_data_dir` names a folder in `cache/`, `images/`, `attachments/`, `composer-pastes/`, `downloads/`, `kanban/` or an
+older `*_cache/` of a Hermes home: there only the loaded plugin keeps the files of that browser, its logins included, out of
+members' answers. Close the browser, move the folder elsewhere and name its new place, or remove the key and sign in again
+(Hermes then uses `bot-desktop/browser-profile`).
 
 ## Upgrading from 4.2.10
 
