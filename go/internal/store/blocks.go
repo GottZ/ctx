@@ -3026,14 +3026,18 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // title (#343) is the exact-title filter: only the blocks with exactly this
 // title. "" = no filter. SearchBlocks has no such argument either.
 //
+// rootSession (#343) is the root-session filter: only the checkpoint blocks of
+// this conversation, searched without the stored vectors (searchRootSessionSQL).
+// "" = no filter; CheckRootSession says which types it goes with.
+//
 // sens is the optional sensitivity ceiling. nil is the statement this
 // function ran before the feature, argument for argument — the unfiltered
 // route is untouched. Set, the ceiling and the scope floor are bind parameters
 // of the SAME statement, so the page (its `limit`, its keyset `after`, its
 // probe row) is decided by the database.
-func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
+func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category, title, rootSession string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
 	return searchBlocks(ctx, pool, set, searchParams{
-		Query: query, ReadScopes: readScopes, Category: category, Title: title, Tags: tags, TagsAll: tagsAll,
+		Query: query, ReadScopes: readScopes, Category: category, Title: title, RootSession: rootSession, Tags: tags, TagsAll: tagsAll,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster, ProbeNext: true,
 		Sensitivity: sens,
@@ -3044,6 +3048,9 @@ func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p searchParams) ([]BlockPreview, bool, error) {
 	if err := RequireScopes(p.ReadScopes); err != nil { // T07 fail-closed (design/01 §5.4)
 		return nil, false, err
+	}
+	if p.RootSession != "" { // #343: the blocks of one session, by a statement of its own
+		return searchRootSession(ctx, pool, set, p)
 	}
 	// A full-text search over never-ranked types reads a block titled exactly
 	// like its text first (#343); without one it goes on below as before.
@@ -3092,6 +3099,7 @@ type searchParams struct {
 	ReadScopes      []string
 	Category        string
 	Title           string // #343: only the blocks with exactly this title (searchTitleSQL); empty = no filter
+	RootSession     string // #343: only the checkpoint blocks of this root session (searchRootSessionSQL); empty = no filter
 	Tags            []string
 	TagsAll         []string // #219: rows that carry every one of these tags; empty = no filter
 	Limit           int

@@ -203,7 +203,10 @@ type searchInput struct {
 	// Title (#343) is POST /api/search's field of the same name, through the
 	// same core. Absent ⇒ the call binds what it bound before the field.
 	Title string   `json:"title,omitempty" jsonschema:"only the blocks with exactly this title, whatever their type (use it without query to look a block up by its title)"`
-	Tags  []string `json:"tags,omitempty" jsonschema:"filter by tags: blocks that carry at least one of these tags"`
+	// RootSession (#343) is POST /api/search's field of the same name, through
+	// the same core. Absent ⇒ the call binds what it bound before the field.
+	RootSession string   `json:"root_session,omitempty" jsonschema:"only the checkpoint blocks of this conversation, by its root session id (the root_session_id in the metadata of its checkpoint head): with query the passages that match, without it all of them; needs types [\"checkpoint\"]"`
+	Tags        []string `json:"tags,omitempty" jsonschema:"filter by tags: blocks that carry at least one of these tags"`
 	// TagsAll (#219) is POST /api/search's field of the same name, through the
 	// same core: containment beside the overlap of `tags`. Absent ⇒ the call
 	// binds exactly what it bound before the field existed.
@@ -256,6 +259,7 @@ func (input searchInput) coreArgs(facetEnabled, leaveOutNeverRanked bool) search
 		Query:             input.Query,
 		Category:          input.Category,
 		Title:             input.Title,
+		RootSession:       input.RootSession,
 		Cluster:           input.Cluster,
 		Tags:              input.Tags,
 		TagsAll:           input.TagsAll,

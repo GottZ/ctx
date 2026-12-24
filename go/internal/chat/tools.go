@@ -347,14 +347,18 @@ func (ex *Executor) runQuery(ctx context.Context, scope string, readScopes []str
 
 func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json.RawMessage) ToolOutcome {
 	var a struct {
-		Query    string   `json:"query"`
-		Category string   `json:"category"`
-		Tags     []string `json:"tags"`
-		Types    []string `json:"types"`
-		Limit    int      `json:"limit"`
+		Query       string   `json:"query"`
+		Category    string   `json:"category"`
+		RootSession string   `json:"root_session"`
+		Tags        []string `json:"tags"`
+		Types       []string `json:"types"`
+		Limit       int      `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return errOutcome("invalid arguments: " + err.Error())
+	}
+	if err := store.CheckRootSession(a.RootSession, a.Types); err != nil {
+		return errOutcome(err.Error())
 	}
 	limit := clamp(a.Limit, 10, 1, 20)
 	// grantedBlockIDs nil (T40a): the chat-tool read path is NOT live-wired for
@@ -369,7 +373,13 @@ func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json
 	// types binds like REST's (any name; an unknown one matches nothing), and
 	// the exclusion is the rule every search surface shares (#342).
 	exclude := store.SearchTypesExclude(ex.searchTypes, ex.leaveOutNeverRanked, a.Query, a.Types, nil)
-	previews, err := store.SearchBlocks(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, a.Tags, limit, true, nil, nil, a.Types, exclude, nil)
+	var previews []store.BlockPreview
+	var err error
+	if a.RootSession != "" { // #343: a model reads the id in the text of a checkpoint head or manifest
+		previews, _, err = store.SearchBlocksPage(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, "", a.RootSession, a.Tags, nil, limit, true, nil, nil, a.Types, exclude, nil, nil)
+	} else {
+		previews, err = store.SearchBlocks(ctx, ex.pool, ex.searchTypes, a.Query, readScopes, a.Category, a.Tags, limit, true, nil, nil, a.Types, exclude, nil)
+	}
 	if err != nil {
 		return errOutcome("search failed")
 	}
@@ -632,6 +642,7 @@ var toolDefs = []llm.ToolDef{
 			`"category":{"type":"string"},` +
 			`"tags":{"type":"array","items":{"type":"string"}},` +
 			`"types":{"type":"array","items":{"type":"string"},"description":"restrict to these block types; name checkpoint or system-meta to search them by keywords. An empty answer lists the types it did not search in types_left_out"},` +
+			`"root_session":{"type":"string","description":"only the checkpoint blocks of one saved conversation, by the root session id its checkpoint head and manifests state; needs types [\"checkpoint\"]"},` +
 			`"limit":{"type":"integer","minimum":1,"maximum":20,"default":10}}}`),
 	}},
 	{Type: "function", Function: llm.ToolDefFunction{
