@@ -31,13 +31,14 @@ import tempfile
 import time
 import uuid
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 from . import confine
 from .inside import ORDERS
-from .keeper import adopt_orphans, clear, end_strays, regain, weigh
+from .keeper import _free, adopt_orphans, clear, end_strays, regain, weigh
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -338,9 +339,7 @@ class SecondHermes:
         """``top``: the plugin's folder for all of them, where the member's lies in it."""
         self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
         self.folder = Path(member.folder)
-        self.way = _way(top or self.folder, self.folder)
-        for place in self.way:                          # one that is closed would be none to the next line
-            regain(place)
+        self.way = _open_way(top or self.folder, self.folder)
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.run = self.folder / "run"
         self.open_to_us()
@@ -361,7 +360,10 @@ class SecondHermes:
         self.trial_began = 0                            # with so many of them
         self.grew = self.folder / "run.grew-too-large"  # written down: a broker that ends now leaves it to the next one
         self.outgrown = self.grew.exists()              # its folder grew beyond what it may hold
-        self._may: tuple[float, float] = math.inf, math.inf     # what the last one's folder might hold
+        # What its folder might hold, in bytes and files, written down before each start: a folder that has more now grew
+        # in the meantime, whoever was there to see it. One that has more than it may now, but no more than that, did not.
+        self.limit = self.folder / "run.limit.json"
+        self._might = self._last_limit()
         self._given: dict[str, Any] = {}                # the system's single files it was given, and which they were
         if not self.trial and self.runs_before.exists():        # it ended between two steps of beginning or ending one
             os.replace(self.runs_before, self.runs.path)
@@ -450,12 +452,15 @@ class SecondHermes:
         self.starts += 1
         port, member, settings = _free_port(), self.member, self.settings
         (has, files), (most, most_files) = await asyncio.to_thread(folder_room, settings, self.run, self.members)
+        if has > self._might[0] or files > self._might[1]:
+            self.outgrown = True
+            await asyncio.to_thread(self._folder)
+            (has, files), (most, most_files) = await asyncio.to_thread(folder_room, settings, self.run, self.members)
         if has > most or files > most_files:            # it did not grow: something else filled the disk, or the setting
-            self.outgrown |= has > self._may[0] or files > self._may[1]         # it did, and its keeper was killed
             raise StartFailed(f"its folder holds {has >> 20} MiB in {files} files, and it may hold {most >> 20} in "
                               f"{most_files} now: the disk is nearly full, or member_folder_mb or member_folder_files "
                               "too small", of_the_folder=False)
-        self._may = most, most_files
+        self._write_limit(most, most_files)
         reads = [*confine.SYSTEM_READS, *(v for name in CERTIFICATES if (v := os.environ.get(name)))]
         self._given = _which(reads)
         orders = {
@@ -463,8 +468,7 @@ class SecondHermes:
             "cwd": str(self.folder), "log": str(self.folder / "second.log"), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "way": self.way, "folder_bytes": most,
-            "folder_entries": most_files, "folder_has": [has, files], "grew": str(self.grew),
-            "processes": settings.member_processes,
+            "folder_entries": most_files, "folder_has": [has, files], "processes": settings.member_processes,
             "open_files": settings.member_open_files,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
@@ -576,8 +580,11 @@ class SecondHermes:
                 if "limits" in word:
                     life.limits.update(word["limits"])
                     self.changed()
-                self.outgrown |= bool(word.get("folder") or word.get("grew"))
                 if "too_much" in word:                  # its keeper has ended it already
+                    if word.get("folder"):
+                        self.outgrown = True
+                        with suppress(OSError):         # a full disk: then only this broker knows
+                            self.grew.touch(0o600)
                     self.failures += bool(life.answered)        # one that answered nobody counts by itself
                     self.end(life, word["too_much"], hard=True)
                 if "exit" in word:
@@ -674,7 +681,7 @@ class SecondHermes:
         needs the same (``keeper.regain``)."""
         for place in self.way:
             regain(place)
-        for name in ("run.lock", "runs.json", "second.log", "second.log.1"):
+        for name in ("run.lock", "run.limit.json", "runs.json", "second.log", "second.log.1"):
             regain(str(self.folder / name), folder=False)
         for place in (self.run, *(self.run / name for name in _FOLDERS)):
             regain(str(place), below=str(self.run))
@@ -683,7 +690,6 @@ class SecondHermes:
         """Before each start, in a thread: its folder is there, with the files the plugin gives it. Wherever a broker ends
         in here, the next one can go on from what is left."""
         self.open_to_us()
-        self.outgrown |= self.grew.exists()             # its keeper says so there too: this broker may not have heard it
         try:
             _discard(None, self.folder)                 # what a broker had out of the way, and did not come to remove
         except OSError as exc:                          # it takes room, and nothing else
@@ -691,6 +697,7 @@ class SecondHermes:
         if self.trial == "new" and (self.outgrown or self.fruitless > self.trial_began):     # it did no better
             _discard(self.run)
             self.grew.unlink(missing_ok=True)           # said of that one: the old one would be laid aside for it
+            self._forget_limit()
             os.replace(self.before, self.run)
             if self.runs_before.exists():
                 os.replace(self.runs_before, self.runs.path)
@@ -701,18 +708,21 @@ class SecondHermes:
             kept = str(aside)
             if self.run.exists():                       # it is not where a broker ended between here and the mark's end
                 _discard(aside)
-                _, (most, _) = folder_room(self.settings, self.run, self.members)
-                if shutil.disk_usage(self.folder).free < most:          # it would leave the gateway with a full disk
+                _, may = folder_room(self.settings, self.run, self.members)
+                if any(left is not None and left < most for left, most in zip(_free(str(self.folder)), may)):
+                    # Kept, it would leave the gateway with a full disk.
                     _discard(self.run)
                     kept = "removed, as the disk is nearly full"
                 else:
                     os.replace(self.run, aside)
+            self._forget_limit()
             self.runs.path.unlink(missing_ok=True)
             self.runs = Runs(self.runs.path, self.way)
             logger.warning("%s: members' conversations begin again in a new folder; the old one, which had grown too "
                            "large: %s", self.member.name, kept)
         elif not self.trial and self.fruitless >= self.settings.member_lives_before_new_folder and self.run.exists():
             self.runs.save_as(self.runs_before)
+            self._forget_limit()
             os.replace(self.run, self.before)
             self.runs, self.trial, self.trial_began = Runs(self.runs.path, self.way), "new", self.fruitless
             logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
@@ -727,6 +737,27 @@ class SecondHermes:
                 (self.run / name).mkdir(parents=True, exist_ok=True)
         for name, text in self.member.files.items():
             put(self.run / "hermes", name, text)
+
+    def _last_limit(self) -> tuple[float, float]:
+        regain(str(self.limit), folder=False)
+        try:
+            most, files = json.loads(self.limit.read_text(encoding="utf-8"))
+            return float(most), float(files)
+        except (OSError, ValueError, TypeError):        # none yet
+            return math.inf, math.inf
+
+    def _write_limit(self, most: int, files: int) -> None:
+        """Raises ``OSError`` where there is no room for it: none for a second Hermes either."""
+        fresh = self.limit.with_name(self.limit.name + ".new")
+        fresh.unlink(missing_ok=True)
+        fresh.write_text(json.dumps([most, files]), encoding="utf-8")
+        os.replace(fresh, self.limit)
+        self._might = most, files
+
+    def _forget_limit(self) -> None:
+        """Another folder takes the place: what was written down was said of the last one."""
+        self.limit.unlink(missing_ok=True)
+        self._might = math.inf, math.inf
 
     def _trial_passed(self) -> None:
         """Somebody was answered in the new folder: it stays, the old one is kept under another name."""
@@ -787,11 +818,14 @@ class SecondHermes:
         return task
 
 
-def _way(top: Path, folder: Path) -> list[str]:
-    """The plugin's own folders from ``top`` to ``folder``, the outermost first. The operator may have put any of them
-    elsewhere, with a link."""
-    way = [p for p in reversed(folder.parents) if p == top or p.is_relative_to(top)]
-    return [os.path.realpath(p) for p in (*way, folder)]
+def _open_way(top: Path, folder: Path) -> list[str]:
+    """The plugin's own folders from ``top`` to ``folder``, the outermost first, each opened to us before it is gone
+    through. The operator may have put any of them elsewhere, with a link."""
+    way = []
+    for place in (*(p for p in reversed(folder.parents) if p == top or p.is_relative_to(top)), folder):
+        way.append(os.path.realpath(place))
+        regain(way[-1])
+    return way
 
 
 def confined(limits: Mapping[str, Any]) -> bool:

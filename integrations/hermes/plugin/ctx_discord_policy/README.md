@@ -1187,9 +1187,9 @@ What there will be on your machine then:
 
   On x86-64 and ARM64 a filter on system calls also keeps it from putting limits on the gateway's processes until they
   end, from leaving memory in use that belongs to no process, from closing your files to you or making you wait for
-  them (`chmod` and `chown` change nothing in it, on its own files either: what it makes is closed to others from the
-  start, and stays no program to run), and from hiding its open files from being counted. Where the gateway runs as
-  root, or with some of root's rights, the second Hermes has none of them, and it can make no device in its folder.
+  them (`chmod` and `chown` change nothing in it, on its own files either; what it makes is closed to others from the
+  start), and from hiding its open files from being counted. Where the gateway runs as root, or with some of root's
+  rights, the second Hermes has none of them, and it can make no device in its folder.
 
   The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
   same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or

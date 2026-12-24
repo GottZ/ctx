@@ -229,7 +229,8 @@ class Keeper:
             if used > most:
                 return self._too_much(f"its folder and the files it has open that are in no folder any more take more "
                                       f"than the {most >> 20} MiB it may (member_folder_mb)")
-            self.disk.has(now, (used, entries))
+            # What was free before and after: what it writes or removes while it is weighed would count twice.
+            self.disk.has(tuple(map(_least, now, _free(places[0]))), (used, entries))
             took = time.monotonic() - began
             due, left = began + took + max(WEIGH, 50 * took), most - used
 
@@ -246,15 +247,6 @@ class Keeper:
                 what = f"{size >> 20} MiB" if size else f"{files} files"
                 return self._too_much(f"the disk runs full, and {what} of it went since it started. With its folder that "
                                       "is more than it may have, and it may be the one that has them")
-
-    def _grew(self) -> bool:
-        """Whether its folder has more in it than it may, now that nothing of it runs any more: it can have grown since
-        it was last weighed, or have been ended for something else while that was done."""
-        try:
-            used, entries = weigh(self.orders["places"], *self.disk.may)
-        except OSError as exc:
-            return exc.errno in _TOO_DEEP
-        return used > self.disk.may[0] or entries > self.disk.may[1]
 
     def _too_much(self, what: str, folder: bool = False) -> None:
         say(too_much=what, **({"folder": True} if folder else {}))
@@ -316,10 +308,6 @@ class Keeper:
                 helper.join(1)                                      # its pipe has closed with the process
             say(exit=os.waitstatus_to_exitcode(status))
             self.end_the_rest()
-            if self._grew():                                        # the next one is not given it, whoever starts that
-                with contextlib.suppress(OSError), open(self.orders["grew"], "ab"):
-                    pass
-                say(grew=True)
             if self.sockets:
                 try:
                     clear(self.sockets)
@@ -555,6 +543,10 @@ def _free(place: str) -> "tuple[int | None, int | None, int | None]":
         return disk.f_bavail * disk.f_frsize, *files
     except OSError:
         return None, None, None
+
+
+def _least(one: "int | None", other: "int | None") -> "int | None":
+    return None if one is None or other is None else min(one, other)
 
 
 def short_folder(name: str, places: list) -> "str | None":
