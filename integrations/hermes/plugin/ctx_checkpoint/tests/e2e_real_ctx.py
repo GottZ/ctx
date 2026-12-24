@@ -38,6 +38,8 @@ TYPES_REFUSED = json.loads((ENGINE_DIR / "tests" / "mcp_answers.json").read_text
 ]
 TITLE_REFUSED = 'validating "arguments": validating root: unexpected additional properties ["title"]'
 NEVER_RANKED = ("checkpoint", "system-meta")
+# What the endpoint itself is, comma-separated: a checkout of an older ctx with this driver, or a setting.
+THIS_SERVER = os.environ.get("CTX_E2E_SERVER", "").split(",")
 SESSION_DIGEST = json.loads((ENGINE_DIR / "tests" / "mcp_answers.json").read_text(encoding="utf-8"))["session_digest"]
 
 
@@ -140,8 +142,8 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
     """The head lookups of both plugins (GottZ/ctx#343, #342) against this endpoint: by title on this server, and on
     the same server answering as one without the field ``title``, as one before #342, as one that leaves never-ranked
     types out, and as one that is updated from an older to the last while the client runs. ``CTX_E2E_SERVER``
-    ``before-343`` and ``before-342`` say the endpoint itself is such a server (a checkout of v5.103.84 or v5.52.x
-    with this driver): then the first lookup must be refused and fall back."""
+    ``before-343`` or ``before-342`` says the endpoint itself is such a server (a checkout of v5.103.84, or of
+    v5.52.0 as ``before-342,before-196``): then the first lookup must be refused and fall back."""
     from hermes_cli.plugins import PluginContext
 
     try:  # since Hermes 1.0.0 (GottZ/ctx#579)
@@ -150,9 +152,8 @@ def _head_lookups(registry, McpClient, ChainWriter, first) -> dict:
         from tools.mcp_tool_handlers import _make_tool_handler
 
     ctxrecords = _load_handover_records()
-    real_before_342 = os.environ.get("CTX_E2E_SERVER", "") == "before-342"
-    real_before_343 = os.environ.get("CTX_E2E_SERVER", "") == "before-343"
-    real_leaves_out = os.environ.get("CTX_E2E_SERVER", "") == "leaves-out-never-ranked"
+    real_before_342, real_before_343 = "before-342" in THIS_SERVER, "before-343" in THIS_SERVER
+    real_leaves_out = "leaves-out-never-ranked" in THIS_SERVER
     out: dict = {}
     by_title, by_text, untyped = ["title"], ["title", "text"], ["title", "text", "text-untyped"]
 
@@ -279,7 +280,7 @@ def _session_digest_type(client) -> dict:
     ``CTX_E2E_SERVER=before-196`` says the endpoint itself does not know ``session-digest``."""
     from ctx_plugin.checkpoint import EntryState, store_typed
 
-    before_196 = os.environ.get("CTX_E2E_SERVER", "") == "before-196"
+    before_196 = "before-196" in THIS_SERVER
     out: dict = {}
     for label, block_type in (("plugin_type", SESSION_DIGEST["type"]), ("unknown_type", "session-digest-e2e-unknown")):
         entry = EntryState()
