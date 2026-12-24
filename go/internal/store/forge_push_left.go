@@ -89,18 +89,18 @@ type PushLeft struct {
 }
 
 // CountPushLeft counts what a push of the project left. seen are blocks the push
-// came to and left for a reason of its own, which are neither in Rest nor in
-// Refused: a draft the forge refused once and whose next create has no known outcome
-// is one of them. It reads every mapping of the project that is ahead.
+// came to and left for a reason of its own, which are in none of the counts: a draft
+// the forge refused once and whose next create has no known outcome is one of them.
+// It reads every mapping of the project that is ahead.
 func CountPushLeft(ctx context.Context, pool *pgxpool.Pool, projectID string, seen []string) (PushLeft, error) {
 	var l PushLeft
 	if err := pool.QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE NOT waits AND NOT refused AND NOT block = ANY($2::uuid[])),
-		       count(*) FILTER (WHERE NOT waits AND refused AND NOT block = ANY($2::uuid[])),
+		SELECT count(*) FILTER (WHERE NOT waits AND NOT refused),
+		       count(*) FILTER (WHERE NOT waits AND refused),
 		       count(*) FILTER (WHERE waits AND NOT numbered), count(*) FILTER (WHERE waits AND numbered),
-		       COALESCE(min(block::text) FILTER (WHERE NOT waits AND refused AND NOT block = ANY($2::uuid[])), ''), COALESCE(min(block::text) FILTER (WHERE waits), '')
+		       COALESCE(min(block::text) FILTER (WHERE NOT waits AND refused), ''), COALESCE(min(block::text) FILTER (WHERE waits), '')
 		  FROM (SELECT m.block_id AS block, `+pushRefusedSQL+` AS refused, `+commentWaitsSQL+` AS waits, COALESCE(pm.forge_id > 0, false) AS numbered
-		       `+pushAheadSQL+`) c`, projectID, append([]string{}, seen...)).
+		       `+pushAheadSQL+` AND NOT m.block_id = ANY($2::uuid[])) c`, projectID, append([]string{}, seen...)).
 		Scan(&l.Rest, &l.Refused, &l.NoIssue, &l.Gated, &l.RefusedBlock, &l.WaitingBlock); err != nil {
 		return PushLeft{}, fmt.Errorf("store: count what a push left: %w", err)
 	}

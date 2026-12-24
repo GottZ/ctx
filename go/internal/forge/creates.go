@@ -295,10 +295,12 @@ func (m *SyncManager) settleListed(ctx context.Context, project store.ProjectRow
 // read, and says whether the draft may be sent again: only where that create made
 // nothing. A draft whose entity is found has its number then, and that is all: no pull
 // has seen the entity, or it would have found it, so the next one lists it and
-// decides, and nothing is sent over what stands there before that.
-func (p *Pusher) lookFor(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind, mark string) (again bool, err error) {
+// decides, and nothing is sent over what stands there before that
+// (PushResult.leaves). New comments on an issue it found are no edit of it.
+func (p *Pusher) lookFor(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind, mark string, res *PushResult) (again bool, err error) {
 	s, err := settleCreates(ctx, p.pool, client, repo, project.ID, kind, []string{mark}, nil, maxPagesPerLeg)
 	if s.found > 0 {
+		res.found += s.found
 		err = errors.Join(err, p.relist(context.WithoutCancel(ctx), project.ID, legOf(kind), s.from))
 	}
 	return err == nil && s.absent[mark], err

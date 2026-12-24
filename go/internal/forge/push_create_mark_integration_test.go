@@ -441,6 +441,89 @@ func TestAWaitingDraftThatWasRefusedIsNotSentBesideItsEntity(t *testing.T) {
 	}
 }
 
+// The comment of a lost create is found by the push, and the same push comes to it a
+// second time: it lists the comments again once an issue the forge refused has its
+// number. What somebody wrote into the comment meanwhile is not sent over; the next
+// pull sees it, and it is a conflict with the edit here.
+func TestAWaitingDraftThatIsFoundIsNotSentLaterInThePass(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(map[bool]string{false: "found among the comments", true: "found among the refused"}[refused], func(t *testing.T) {
+			e, m := lostEnv(t, "pmp")
+			id := e.draft(t, entityKindComment)
+			if refused {
+				e.gh.refuse("issues/5/comments", http.StatusUnprocessableEntity)
+				if st, err := e.i509RunOn(m); err == nil || st.PushRefused != 1 {
+					t.Fatalf("the run whose comment is refused: %+v %v", st, err)
+				}
+				e.gh.refuse("issues/5/comments", 0)
+			}
+			seedLocalIssue(t, e.pool, e.proj, 2, "Quay", "refused at first")
+			e.gh.refuse("issues", http.StatusUnprocessableEntity)
+			e.gh.loseCreate(loss502)
+			if st, err := e.i509RunOn(m); err == nil || st.PushRefused != 1 || e.copies() != 1 {
+				t.Fatalf("the run whose issue is refused and whose comment gets no answer: %+v %v", st, err)
+			}
+			e.gh.refuse("issues", 0)
+			there := strings.Replace(e.gh.comment(t, 900).Body, "draft body", "said there", 1)
+			e.gh.editComment(t, 900, there)
+			e.editComment(t, id, "said here")
+			res := e.pushOn(t, e.pool)
+			if n, _, _ := mapByBlock(t, e.pool, id); n != 900 || e.gh.titled("Quay") != 1 {
+				t.Fatalf("the push finds the comment and creates the issue, or this shows nothing: comment %d, %+v", n, res)
+			}
+			if res.Pushed != 1 || res.Skipped != 1 {
+				t.Errorf("the push: %+v, want the issue sent and the comment skipped", res)
+			}
+			if on := e.gh.comment(t, 900).Body; on != there {
+				t.Errorf("SENT OVER an edit nobody saw: the forge holds %q", on)
+			}
+			if st, err := e.i509RunOn(m); err != nil || st.Conflicts != 1 || st.Pushed != 0 {
+				t.Errorf("the run after it: %+v %v, want the conflict", st, err)
+			}
+		})
+	}
+}
+
+// The issue of a new comment is one the push finds behind everything else: the
+// comment goes out in the same push, as behind an issue it creates there.
+func TestAWaitingDraftThatIsFoundTakesItsCommentsAlong(t *testing.T) {
+	e, m := lostEnv(t, "pmq")
+	id := e.draft(t, entityKindIssue)
+	e.gh.refuse("issues", http.StatusUnprocessableEntity)
+	if st, err := e.i509RunOn(m); err == nil || st.PushRefused != 1 {
+		t.Fatalf("the run whose create is refused: %+v %v", st, err)
+	}
+	e.gh.refuse("issues", 0)
+	e.gh.loseCreate(loss502)
+	if _, err := e.i509RunOn(m); err == nil {
+		t.Fatal("no answer was lost")
+	}
+	comment := seedLocalComment(t, e.pool, e.proj, id, "#L1.cL1", "on the draft")
+	res := e.pushOn(t, e.pool)
+	if n, _, _ := mapByBlock(t, e.pool, comment); n == 0 || res.Pushed != 1 || len(e.gh.posted("on the draft")) != 1 {
+		t.Errorf("LEFT without a word: comment %d, %+v", n, res)
+	}
+}
+
+// Two comments on an issue that turns out to be gone: one is skipped, because its
+// create has no known outcome, and one waits for the issue. None is both.
+func TestAWaitingDraftIsCountedOnce(t *testing.T) {
+	e, m := lostEnv(t, "pmu")
+	e.draft(t, entityKindComment)
+	e.gh.loseCreate(lossBefore)
+	if _, err := e.i509RunOn(m); err == nil {
+		t.Fatal("no create failed")
+	}
+	seedLocalComment(t, e.pool, e.proj, e.id(t), "#5.cL2", "another")
+	e.gh.remove(t, 5, "")
+	if st, err := e.i509RunOn(m); err == nil || st.PushSkipped != 1 || st.PushWaiting != 1 {
+		t.Errorf("COUNTED TWICE: %+v %v", st, err)
+	}
+	if st, err := e.i509RunOn(m); err == nil || st.PushSkipped != 0 || st.PushWaiting != 2 {
+		t.Errorf("the run after it: %+v %v, want both to wait for the issue", st, err)
+	}
+}
+
 // Another instance finds the entity of a closed draft while the one that creates it
 // waits for the answer: that one reads the draft again, with its number, and the
 // close goes out once.

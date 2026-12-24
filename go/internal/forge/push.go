@@ -65,7 +65,8 @@ type PushResult struct {
 	said        []string // what Left, Refused and Waiting are, for last_error
 	full        bool     // a listing had more than it takes
 	late        bool     // the run's time ended before the new comments on issues created last
-	skipped     []string // the blocks of Skipped
+	skipped     []string // the blocks of Skipped: the pass leaves them alone from then on (leaves)
+	found       int      // drafts of earlier runs that got the number of their entity (lookFor)
 	refused     []string // the blocks of Failed that stand behind the others now
 }
 
@@ -146,7 +147,7 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 // order, and so does one whose write ended the run, so each has its turn (issue
 // #839). A run whose deadline has passed asks for none. Before, every run sent all of them,
 // ahead of everything else, and thirty took the whole rate of the token. created
-// says that an issue was among those it took.
+// says that an issue has its number by it, taken now or found (lookFor).
 func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
 	allow func() bool, res *PushResult) (created bool, err error) {
 
@@ -173,9 +174,9 @@ func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, cli
 		return false, err
 	}
 	for _, r := range refused {
-		pushed, failed := res.Pushed, res.Failed
+		numbered, failed := res.Pushed+res.found, res.Failed
 		cont, err := again(r)
-		created = created || r.EntityKind == entityKindIssue && res.Pushed > pushed
+		created = created || r.EntityKind == entityKindIssue && res.Pushed+res.found > numbered
 		if err != nil {
 			return created, errors.Join(err, store.PushRefusedLast(context.WithoutCancel(ctx), p.pool, r.BlockID))
 		}
@@ -219,11 +220,21 @@ func (p *Pusher) countLeft(ctx context.Context, projectID string, failed bool, r
 	}
 }
 
+// leaves says whether the pass left the entity of blockID to the next run already.
+// It comes to some a second time: it lists the comments again behind issues it
+// created last (drain), and asks for the refused after everything else. What it left
+// stays left: an entity it has just found at the forge (lookFor) no pull has seen, and
+// an edit of it could go over one that is there.
+func (res *PushResult) leaves(blockID string) bool { return slices.Contains(res.skipped, blockID) }
+
 // pushIssue pushes one candidate issue. Returns cont=false when the throttle ran
 // dry (the caller stops the pass).
 func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef,
 	pol issueTypePolicy, allow func() bool, c *store.IssuePushCandidate, res *PushResult) (bool, error) {
 
+	if res.leaves(c.Block.ID) {
+		return true, nil
+	}
 	ctxFields, ctxH := pol.ctxIssueBase(&c.Block, c.BaseFields)
 	base, baseOK := parseIssueProjection(c.BaseFields)
 	baseCut := bodyIsCut(base)
@@ -422,7 +433,7 @@ func (p *Pusher) underPushLock(ctx context.Context, blockID, listedBase string, 
 // noteSkip counts an entity a section left to the next run, in the
 // result the sync run reports (push_skipped), and names the reason at DEBUG.
 func noteSkip(res *PushResult, blockID string, skip store.PushSkip) {
-	if skip == "" || slices.Contains(res.skipped, blockID) {
+	if skip == "" || res.leaves(blockID) {
 		return
 	}
 	res.Skipped++
@@ -573,7 +584,7 @@ func (p *Pusher) create(ctx context.Context, project store.ProjectRow, client Fo
 		return false, err
 	}
 	if had != "" {
-		if again, err := p.lookFor(ctx, project, client, repo, kind, had); err != nil {
+		if again, err := p.lookFor(ctx, project, client, repo, kind, had, res); err != nil {
 			return false, err
 		} else if !again {
 			noteSkip(res, d.BlockID, store.PushSkipCreating)
@@ -646,6 +657,9 @@ func (p *Pusher) recordCreated(ctx context.Context, err error, kind, blockID str
 func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef,
 	allow func() bool, c *store.CommentPushCandidate, res *PushResult) (bool, error) {
 
+	if res.leaves(c.BlockID) {
+		return true, nil
+	}
 	block := &store.Block{Content: c.Content, Metadata: c.Metadata}
 	ctxFields, ctxH := ctxCommentBase(block, c.BaseFields)
 	base, _ := parseIssueProjection(c.BaseFields)
