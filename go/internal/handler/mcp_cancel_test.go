@@ -291,6 +291,63 @@ func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
 	}
 }
 
+// A notifications/cancelled ends the call of a tool with ReadOnlyHint and not
+// that of a tool without it.
+func TestMCPCancelNotificationEndsReadToolsOnly(t *testing.T) {
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "probe", Version: "0"}, nil)
+	started := make(chan struct{}, 2)
+	ended := map[string]chan error{"read": make(chan error, 1), "write": make(chan error, 1)}
+	release := make(chan struct{})
+	for name := range ended {
+		addMCPTool(server, &mcp.Tool{Name: name, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: name == "read"}},
+			func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+				started <- struct{}{}
+				select {
+				case <-ctx.Done():
+				case <-release:
+				}
+				ended[name] <- ctx.Err()
+				return &mcp.CallToolResult{}, nil, nil
+			})
+	}
+	serverT, clientT := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "mc3", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	call := func(name string) (cancel context.CancelFunc) {
+		cctx, cancel := context.WithCancel(ctx)
+		go func() { _, _ = cs.CallTool(cctx, &mcp.CallToolParams{Name: name, Arguments: map[string]any{}}) }()
+		recvWithin(t, started, "the call of "+name)
+		return cancel
+	}
+	cancelWrite, cancelRead := call("write"), call("read")
+	defer cancelRead()
+	cancelWrite()
+	time.Sleep(50 * time.Millisecond) // the cancel of the write is sent before the read's
+	cancelRead()
+	if err := recvWithin(t, ended["read"], "the read tool to end"); err == nil {
+		t.Error("the read tool returned on a live context")
+	}
+	select {
+	case err := <-ended["write"]:
+		t.Errorf("the write tool was cut off: %v", err)
+	default:
+		close(release)
+		if err := recvWithin(t, ended["write"], "the write tool"); err != nil {
+			t.Errorf("the write tool ended on a dead context: %v", err)
+		}
+	}
+}
+
 // postInBackground sends one /mcp POST and returns what makes its client leave.
 func postInBackground(t *testing.T, url, body string, hdr map[string]string) (leave func()) {
 	t.Helper()
@@ -375,7 +432,7 @@ func TestMCPReadToolLeavesTheConfigBuildToTheOthers(t *testing.T) {
 func TestMCPToolsThatEndWithTheirClient(t *testing.T) {
 	reads, _ := mcpToolsByHint(t, MCPConfig{})
 	if want := []string{"blob_fetch", "get", "guard_list", "query", "recent", "search"}; !slices.Equal(reads, want) {
-		t.Errorf("tools with ReadOnlyHint = %v, want %v", reads, want)
+		t.Errorf("tools with ReadOnlyHint = %v, want %v: does the new one write, book or lock on the call's context?", reads, want)
 	}
 }
 

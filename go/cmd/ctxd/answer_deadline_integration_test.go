@@ -6,7 +6,7 @@
 // 120 s; a lock parks each request in a statement past it, and the test looks
 // at what the database still runs.
 //
-//	go test -tags=integration ./cmd/ctxd/ -run 'EndWithTheirAnswer|EndsWithItsAnswer|RunsPastItsAnswer' -count=1 -v
+//	go test -tags=integration ./cmd/ctxd/ -run 'EndWithTheirAnswer|EndsWithItsAnswer|PastItsAnswer' -count=1 -v
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -23,13 +24,14 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/handler"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // getsPastTheirAnswer are the GET routes that are not mounted with
-// handler.EndsWithAnswer, with the reason. A new GET route goes into one of
-// the two lists: bound when nothing it runs on the request's context writes,
-// books, locks or stores a result other requests read.
+// handler.EndsWithAnswer, with the reason. A new GET route goes into this
+// list or into readsByGet.
 var getsPastTheirAnswer = map[string]string{
 	"/health": "its checks run on contexts of their own, under 4 s",
 	"/.well-known/oauth-authorization-server":   "no statement",
@@ -39,31 +41,43 @@ var getsPastTheirAnswer = map[string]string{
 	"/auth/login/{provider}":    "writes the login state",
 	"/auth/callback/{provider}": "writes the session",
 	"/mcp":                      "bound per tool (handler/mcp_cancel.go)",
-	"/api/graph/ego":            "books its row on the request's context",
-	"/api/graph/all":            "books its row on the request's context",
-	"/api/graph/overview":       "books its row on the request's context",
-	"/api/graph/cluster":        "books its row on the request's context",
 	"/api/contract":             "?refresh=1 stores the report /health reads",
-	"/api/status":               "the first call stores the snapshot every later one reads",
 	"/api/events":               "a stream, it moves its own deadline",
 	"/api/project/events":       "a stream, it moves its own deadline",
 	"/api/img/{sig}":            "no statement",
 }
 
-// readsByPost are the POST routes that only read. No other route that is not
-// a GET is mounted with handler.EndsWithAnswer.
+// readsByGet are the GET routes mounted with handler.EndsWithAnswer, by name.
+// Whoever adds one has read what it runs on the request's context, down into
+// the store: nothing there writes, books or locks a row, and no failed read
+// passes for a whole one, in a result kept for other requests or in front of a
+// booking. The write deadline can cut it off at any of its statements. What
+// must outlive the request runs on a context of its own: the record of the
+// read (store.RecordBlockReads, the row of a graph read), a build others wait
+// for (sharedbuild).
+var readsByGet = []string{
+	"/api/audit", "/api/chat/sessions", "/api/chat/sessions/{id}",
+	"/api/graph/all", "/api/graph/category-hues", "/api/graph/cluster", "/api/graph/ego", "/api/graph/overview",
+	"/api/llmlog", "/api/llmlog/{id}",
+	"/api/project", "/api/project/{id}", "/api/project/{id}/board", "/api/project/{id}/issues",
+	"/api/project/{id}/issues/{block_id}", "/api/project/{id}/issues/{block_id}/comments", "/api/project/{id}/sync",
+	"/api/secrets", "/api/session/keys", "/api/settings", "/api/settings/{key}", "/api/status",
+	"/api/types", "/api/types/{name}", "/api/usage", "/api/usage/consumers", "/api/whoami",
+}
+
+// readsByPost are the POST routes that only read, under the same rule. No
+// other route that is not a GET is mounted with handler.EndsWithAnswer.
 var readsByPost = []string{"/api/blob/fetch", "/api/blob/search", "/api/recent", "/api/search"}
 
-// TestRoutesThatEndWithTheirAnswer: every GET route is bound to its answer or
-// named above with its reason, and of the others exactly the reading POSTs
-// are bound.
+// TestRoutesThatEndWithTheirAnswer: every GET route is named above, as bound
+// to its answer or as not bound, and mounted the way it is named; of the
+// others exactly the reading POSTs are bound.
 func TestRoutesThatEndWithTheirAnswer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	mark := reflect.ValueOf(handler.EndsWithAnswer).Pointer()
-	var posts []string
-	bound := 0
+	var gets, posts []string
 	seen := map[string]bool{}
 	err := chi.Walk(darkLaunchRouter(t), func(method, route string, _ http.Handler, mws ...func(http.Handler) http.Handler) error {
 		route = strings.ReplaceAll(route, "/*/", "/")
@@ -74,9 +88,6 @@ func TestRoutesThatEndWithTheirAnswer(t *testing.T) {
 		for _, mw := range mws {
 			marked = marked || reflect.ValueOf(mw).Pointer() == mark
 		}
-		if marked {
-			bound++
-		}
 		if method != http.MethodGet {
 			if marked && route != "/mcp" {
 				posts = append(posts, method+" "+route)
@@ -85,11 +96,17 @@ func TestRoutesThatEndWithTheirAnswer(t *testing.T) {
 		}
 		reason, named := getsPastTheirAnswer[route]
 		seen[route] = true
+		if marked {
+			gets = append(gets, route)
+		}
 		switch {
 		case marked && named:
 			t.Errorf("GET %s is bound to its answer, and named as not bound: %s", route, reason)
+		case marked && !slices.Contains(readsByGet, route):
+			t.Errorf("GET %s is bound to its answer and not in readsByGet: does anything it runs on the request's context write, book or lock, or keep or book a read that was cut off? "+
+				"If not, name it there; if so, mount it without handler.EndsWithAnswer and name the reason in getsPastTheirAnswer", route)
 		case !marked && !named:
-			t.Errorf("GET %s is not bound to its answer: mount it with handler.EndsWithAnswer or name the reason here", route)
+			t.Errorf("GET %s is not bound to its answer: mount it with handler.EndsWithAnswer or name the reason in getsPastTheirAnswer", route)
 		}
 		return nil
 	})
@@ -101,6 +118,11 @@ func TestRoutesThatEndWithTheirAnswer(t *testing.T) {
 			t.Errorf("GET %s is named here and not mounted", route)
 		}
 	}
+	for _, route := range readsByGet {
+		if !slices.Contains(gets, route) {
+			t.Errorf("GET %s is in readsByGet and not mounted with handler.EndsWithAnswer", route)
+		}
+	}
 	sort.Strings(posts)
 	var want []string
 	for _, p := range readsByPost {
@@ -109,7 +131,7 @@ func TestRoutesThatEndWithTheirAnswer(t *testing.T) {
 	if !reflect.DeepEqual(posts, want) {
 		t.Errorf("bound routes that are no GET = %v, want %v", posts, want)
 	}
-	t.Logf("%d routes end with their answer", bound)
+	t.Logf("%d GET and %d POST routes end with their answer", len(gets), len(posts))
 }
 
 // answerWindow is the WriteTimeout of the test servers.
@@ -205,14 +227,16 @@ func mcpCall(tool, args string) string {
 // pg_stat_activity once the write deadline has passed, with its lock still
 // held and its client still there. One case and more per kind of route: a
 // POST and a GET that read, an action of /api/manage and of /api/blob/manage,
-// a tool of /mcp.
+// a tool of /mcp. A graph route that is cut off in its read has not read: it
+// books no row.
 func TestReadStatementEndsWithItsAnswer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	f := nulSweepRouter(t, nil)
+	f := nulSweepRouter(t, mapsOn)
 	base, over := f.answerServer(t)
 	const blocks, blobs = "context_blocks", "context_blobs"
+	id := f.answerBlock(t)
 	for _, tc := range []struct{ name, method, path, body, table string }{
 		{"search", "POST", "/api/search", `{"query":"q"}`, blocks},
 		{"recent", "POST", "/api/recent", `{}`, blocks},
@@ -222,6 +246,12 @@ func TestReadStatementEndsWithItsAnswer(t *testing.T) {
 		{"settings", "GET", "/api/settings", "", "context_settings"},
 		{"llmlog", "GET", "/api/llmlog", "", "context_llm_log"},
 		{"chat sessions", "GET", "/api/chat/sessions", "", "context_chat_sessions"},
+		{"graph all", "GET", "/api/graph/all", "", blocks},
+		{"graph ego", "GET", "/api/graph/ego?block=" + id, "", blocks},
+		{"graph overview", "GET", "/api/graph/overview", "", "graph_cluster_node"},
+		{"graph overview, at its last read", "GET", "/api/graph/overview", "", "graph_overview_meta"},
+		{"graph cluster", "GET", "/api/graph/cluster?cluster=" + id, "", "graph_cluster_topic"},
+		{"graph cluster, at its last read", "GET", "/api/graph/cluster?cluster=" + id, "", "graph_overview_meta"},
 		{"manage stats", "POST", "/api/manage", `{"action":"stats"}`, blocks},
 		{"manage guard-list", "POST", "/api/manage", `{"action":"guard-list"}`, blocks},
 		{"blob manage list", "POST", "/api/blob/manage", `{"action":"list"}`, blobs},
@@ -248,6 +278,78 @@ func TestReadStatementEndsWithItsAnswer(t *testing.T) {
 				t.Error("the client got a whole answer past the write deadline")
 			}
 			<-over
+		})
+	}
+	if n := f.graphBookings(t); n != 0 {
+		t.Errorf("%d graph rows booked for reads that were cut off", n)
+	}
+}
+
+// mapsOn opens the two gates of the topic map's routes.
+var mapsOn = map[string]string{"CTX_GRAPH_OVERVIEW_ENABLED": "true", "CTX_CLUSTER_ROUTE_ENABLED": "true"}
+
+// answerBlock writes one block, a topic of the map that holds it, and returns
+// the id of both: not over a route, whose work after the answer would park at
+// the locks of these tests as well.
+func (f *nulSweepFixture) answerBlock(t *testing.T) string {
+	t.Helper()
+	b, err := store.UpsertBlock(context.Background(), f.pool, "learnings", "mc3", "a block of the graph", nil, nil, "private", true,
+		store.SensitivityWrite{Value: backends.SensPublic, Manual: true}, "knowledge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		`INSERT INTO graph_cluster_topic (topic_id, scope, label, label_source, label_built_at, label_stale) VALUES ($1::uuid, 'private', 'mc3', 'fallback', now(), false)`,
+		`INSERT INTO graph_cluster_node (cluster_id, scope, size, repr_block_id, repr_title, repr_quality, category_counts, topic_id)
+		 VALUES ($1::uuid, 'private', 1, $1::uuid, 'mc3', 1, '{"learnings":1}'::jsonb, $1::uuid)`,
+		`INSERT INTO graph_cluster_member (block_id, cluster_id, scope) VALUES ($1::uuid, $1::uuid, 'private')`,
+	} {
+		if _, err := f.pool.Exec(context.Background(), sql, b.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.ID
+}
+
+func (f *nulSweepFixture) graphBookings(t *testing.T) (n int) {
+	t.Helper()
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*)::int FROM context_access_log WHERE action LIKE 'graph%'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// TestGraphReadIsBookedPastItsAnswer: a graph read whose answer runs out of
+// time after its read, at its booking, books the one row of it.
+func TestGraphReadIsBookedPastItsAnswer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	f := nulSweepRouter(t, mapsOn)
+	base, over := f.answerServer(t)
+	id := f.answerBlock(t)
+	for i, tc := range []struct{ name, path string }{
+		{"all", "/api/graph/all"}, {"ego", "/api/graph/ego?block=" + id}, {"overview", "/api/graph/overview"}, {"cluster", "/api/graph/cluster?cluster=" + id},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// SHARE parks the booking and lets the rate limit count the rows.
+			pid, release := holdTable(t, f.pool, "context_access_log", "SHARE")
+			got := f.send(t, base, "GET", tc.path, "")
+			if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+				t.Fatal("the request never reached its booking")
+			}
+			if waitParked(t, f.pool, pid, false, 3*answerWindow) {
+				t.Error("the booking was cut off at the write deadline of the answer")
+			}
+			release()
+			if err := <-got; err == nil {
+				t.Error("the client got its answer: the booking did not run past the deadline, the test proves nothing")
+			}
+			<-over
+			if n := f.graphBookings(t); n != i+1 {
+				t.Errorf("%d graph rows after %d reads", n, i+1)
+			}
 		})
 	}
 }
