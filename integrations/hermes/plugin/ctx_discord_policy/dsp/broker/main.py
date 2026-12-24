@@ -22,6 +22,7 @@ if __package__ in (None, ""):                           # run as a file: the plu
     __package__ = "dsp.broker"
 
 from dsp.broker.confine import no_core_dump  # noqa: E402
+from dsp.broker.keeper import adopt_orphans  # noqa: E402
 from dsp.broker.second_hermes import Member, SecondHermes, confined, trim  # noqa: E402
 from dsp.broker.settings import Settings, read  # noqa: E402
 
@@ -154,6 +155,7 @@ def _signals() -> list[int]:
 def main() -> None:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     os.umask(0o077)
+    adopt_orphans()
     no_core_dump()                                      # it would hold the keys; the processes it starts inherit this
     try:
         asyncio.run(_main(sys.stdin.readline()))

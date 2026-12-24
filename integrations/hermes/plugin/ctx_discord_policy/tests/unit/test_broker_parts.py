@@ -40,20 +40,23 @@ def test_a_value_that_says_nothing_counts_as_the_default_and_is_named(name, valu
 # ── hung ──────────────────────────────────────────────────────────────────────────────────────────
 
 class Play:
-    """A clock and a processor time, both moved by the test."""
+    """A clock, a processor time and a process that wants one or not, all moved by the test."""
 
-    def __init__(self, wants=0.0):
-        self.now, self.wanted, self.wants = 100.0, 5.0, wants
-
-    def __call__(self):
-        return self.now
+    def __init__(self, uses=0.0, wants=False, said=True):
+        self.now, self.used, self.uses, self.wants, self.said = 100.0, 5.0, uses, wants, said
 
     def go(self, seconds):
         self.now += seconds
-        self.wanted += self.wants * seconds
+        self.used += self.uses * seconds
+
+    def clock(self):
+        return self.now
+
+    def work(self, pid):
+        return second_hermes.Work(pid, self.clock, lambda pid: self.used if self.said else None, lambda pid: self.wants)
 
     def watch(self, silence=30.0):
-        return second_hermes.Watch(1, silence, self, lambda pid: self.wanted)
+        return second_hermes.Watch(1, silence, self.clock, self.work)
 
 
 def silent_for(play, watch, seconds, step=5.0):
@@ -77,9 +80,19 @@ def test_silence_without_work_is_hung_and_not_before_its_time():
 def test_one_question_says_nothing_however_long_it_took():
     play = Play()
     watch = play.watch()
-    watch.not_heard(play.now)
+    asked = play.now
     play.go(1000)
+    watch.not_heard(asked)
     assert not watch.hung()
+
+
+def test_the_silence_begins_with_the_first_question_not_with_the_last_answer():
+    """Nobody asked for a long time (nobody wrote, or the broker was held up): that says nothing."""
+    play = Play()
+    watch = play.watch()
+    watch.heard()
+    play.go(1000)
+    assert not silent_for(play, watch, 15, step=1.0)
 
 
 def test_an_answer_begins_the_silence_anew():
@@ -90,27 +103,50 @@ def test_an_answer_begins_the_silence_anew():
     assert not silent_for(play, watch, 25)
 
 
-def test_one_that_works_is_not_hung_and_is_once_it_stands_still():
-    play = Play(wants=0.5)
+@pytest.mark.parametrize("how", [{"uses": 0.5}, {"wants": True}])
+def test_one_that_works_or_would_is_not_hung_and_is_once_it_stands_still(how):
+    """``wants``: it gets no processor time at all, as in a container that has used up its share."""
+    play = Play(**how)
     watch = play.watch()
     assert not silent_for(play, watch, 300)
-    play.wants = 0.02                                   # what an idle one uses
+    play.uses, play.wants = 0.026, False                # what an idle one was measured to use
     assert silent_for(play, watch, 70)
 
 
 def test_where_the_system_says_nothing_about_work_silence_alone_counts():
-    play = Play()
-    watch = second_hermes.Watch(1, 30, play, lambda pid: None)
-    assert silent_for(play, watch, 40)
+    play = Play(said=False)
+    assert silent_for(play, play.watch(), 40)
 
 
-def test_what_this_process_wanted():
-    before = second_hermes.wanted_seconds(os.getpid())
-    if before is None:
-        pytest.skip("no /proc")
-    while second_hermes.wanted_seconds(os.getpid()) - before < 0.05:
-        pass
-    assert second_hermes.wanted_seconds(2 ** 22 + 1) is None
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="no /proc")
+def test_work_as_the_system_reports_it(tmp_path):
+    """A process that computes, one that waits on a FIFO, one that is stopped, and none."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    os.mkfifo(tmp_path / "fifo")
+    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    waits = subprocess.Popen([sys.executable, "-c", f"open({str(tmp_path / 'fifo')!r})"])
+    stopped = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        time.sleep(1)
+        stopped.send_signal(signal.SIGSTOP)
+        time.sleep(0.2)
+        works = {p: second_hermes.Work(p.pid) for p in (busy, waits, stopped)}
+        for _ in range(20):
+            time.sleep(0.05)
+            for work in works.values():
+                work.look()
+        assert [works[p].enough() for p in (busy, waits, stopped)] == [True, False, False]
+    finally:
+        for process in (busy, waits, stopped):
+            process.kill()
+            process.wait()
+    gone = second_hermes.Work(busy.pid)
+    gone.look()
+    assert not gone.enough()
 
 
 # ── its folder, its key ───────────────────────────────────────────────────────────────────────────
@@ -158,6 +194,39 @@ def test_its_key_is_its_own_and_always_the_same():
     assert "a-long-key" not in second_hermes.second_key("a-long-key") and len(second_hermes.second_key("a")) == 64
 
 
+def test_the_mark_of_a_key_is_not_the_key():
+    assert second_hermes.key_mark("a") == second_hermes.key_mark("a") != second_hermes.key_mark("b")
+    assert second_hermes.key_mark("a") not in second_hermes.second_key("a")
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="Linux")
+def test_who_listens_on_a_port():
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        port = sock.getsockname()[1]
+        assert second_hermes.listens(os.getpid(), port) is True
+        assert second_hermes.listens(os.getppid(), port) in (False, None)
+    assert second_hermes.listens(os.getpid(), port) is False
+
+
+def test_a_log_that_is_full_is_emptied_in_place(tmp_path, monkeypatch):
+    monkeypatch.setattr(second_hermes, "LOG_BYTES", 100)
+    log = tmp_path / "second.log"
+    with open(log, "ab") as writer:
+        writer.write(b"a" * 90)
+        writer.flush()
+        second_hermes.trim(log)
+        assert log.stat().st_size == 90
+        writer.write(b"b" * 20)
+        writer.flush()
+        second_hermes.trim(log)
+        writer.write(b"after")
+    assert log.read_bytes() == b"after" and (tmp_path / "second.log.1").stat().st_size == 110
+
+
 def test_the_memory_it_gets(monkeypatch):
     gib = 1 << 30
     assert second_hermes.memory_bytes(Settings(member_memory_mb=700)) == 700 << 20
@@ -171,10 +240,11 @@ def test_the_memory_it_gets(monkeypatch):
 
 def test_the_message_is_kept_only_until_hermes_has_named_the_run(tmp_path):
     runs = Runs(tmp_path / "runs.json")
-    runs.handing_over("k1", "s1", {"input": "a private word", "session_id": "s1"})
+    runs.handing_over("k1", "s1", {"input": "a private word", "session_id": "s1"}, "mark")
     assert Runs(tmp_path / "runs.json").left("s1")["k1"]["body"]["input"] == "a private word"
     runs.accepted("k1", "run_1")
     assert "a private word" not in (tmp_path / "runs.json").read_text()
+    assert runs.left("s1")["k1"] == {"session": "s1", "by": "mark", "run_id": "run_1"}
     runs.handing_over("k2", "s2", {"input": "b"})
     assert set(runs.left()) == {"k1", "k2"} and set(runs.left("s1")) == {"k1"}
     runs.settled("k1")
@@ -184,12 +254,23 @@ def test_the_message_is_kept_only_until_hermes_has_named_the_run(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["runs.json"]
 
 
-@pytest.mark.parametrize("content", ["", "[]", "{", '{"k": 1}'])
+def test_a_conversation_nobody_can_let_go_begins_anew_and_stays_there(tmp_path):
+    runs = Runs(tmp_path / "runs.json")
+    runs.handing_over("k1", "s1", {})
+    runs.handing_over("k2", "s2", {})
+    assert runs.name("s1") == "s1"
+    runs.begin_anew("s1")
+    name = runs.name("s1")
+    assert name != "s1" and set(runs.left()) == {"k2"}
+    assert Runs(tmp_path / "runs.json").name("s1") == name and runs.name("s2") == "s2"
+
+
+@pytest.mark.parametrize("content", ["", "[]", "{", '{"k": 1}', '{"runs": {"k": 1}, "names": {}}'])
 def test_a_damaged_file_stops_nothing(tmp_path, content):
     (tmp_path / "runs.json").write_text(content)
     runs = Runs(tmp_path / "runs.json")
     runs.handing_over("k", "s", {})
-    assert "k" in json.loads((tmp_path / "runs.json").read_text())
+    assert "k" in json.loads((tmp_path / "runs.json").read_text())["runs"]
 
 
 # ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────
@@ -203,7 +284,7 @@ def test_a_root_below_what_it_may_read_stays_open(tmp_path):
 
 
 def test_etc_as_a_whole_is_not_given():
-    assert "/etc" not in confine.SYSTEM_READS and "/etc/shadow" not in confine.SYSTEM_READS
+    assert "/etc" not in confine.SYSTEM_READS and "/run" not in confine.SYSTEM_READS
     assert not [p for p in confine.SYSTEM_WRITES if not p.startswith("/dev/")]
 
 
@@ -217,3 +298,36 @@ def test_hermes_code_is_found_and_the_root_is_not_on_the_path(tmp_path, monkeypa
     monkeypatch.delitem(__import__("sys").modules, "hermes_cli", raising=False)
     found = launch.hermes_code(root)
     assert found[0] == str(code) and str(root / "plugins" / "x") not in found
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
+def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
+    """The lock is the second Hermes' own as well: it outlives a killed keeper as long as that one does."""
+    import fcntl
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    orders = {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": {}, "cwd": str(tmp_path),
+              "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
+              "inside_env": "INSIDE", "inside": {}}
+    keeper = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    keeper.stdin.write(json.dumps(orders) + "\n")
+    keeper.stdin.flush()
+    child = json.loads(keeper.stdout.readline())["pid"]
+    keeper.kill()
+    keeper.wait()
+    with open(tmp_path / "lock") as lock:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.kill(child, signal.SIGKILL)
+        for _ in range(100):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("the lock outlived the last process")

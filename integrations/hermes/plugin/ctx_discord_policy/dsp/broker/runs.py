@@ -6,8 +6,9 @@ conversation waits behind it until somebody says that this run will not finish (
 conversation goes on after a second Hermes, the broker or the gateway was killed in the middle of an answer.
 
 Per run: the conversation, the key it was handed over with, and Hermes' id for it. Until Hermes has given the id, the
-message itself: asking again with the same key and the same message is how Hermes says which run it made of it. The
-file lies beside the second Hermes' folder, readable by its owner only.
+message itself: asking again with the same key and the same message is how Hermes says which run it made of it. And
+per conversation that nobody can let go any more, under which name it goes on (:meth:`Runs.begin_anew`). The file lies
+beside the second Hermes' folder, readable by its owner only.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import json
 import logging
 import os
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -26,46 +28,58 @@ class Runs:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._open: dict[str, dict[str, Any]] = {}
+        self._names: dict[str, str] = {}
         for left in self.path.parent.glob(self.path.name + ".*"):       # a write a kill cut short
             left.unlink(missing_ok=True)
         try:
             stored = json.loads(self.path.read_text(encoding="utf-8"))
-            self._open = {str(k): dict(v) for k, v in stored.items()}
+            self._open = {str(k): dict(v) for k, v in stored["runs"].items()}
+            self._names = {str(k): str(v) for k, v in stored["names"].items()}
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, AttributeError, TypeError):
+        except (OSError, ValueError, AttributeError, TypeError, KeyError):
             logger.warning("%s cannot be read; conversations with an unfinished run may wait for it", self.path,
                            exc_info=True)
+
+    def name(self, session: str) -> str:
+        """Under which name Hermes knows the conversation."""
+        return self._names.get(session, session)
+
+    def begin_anew(self, session: str) -> None:
+        """Its next message begins a conversation under a new name: in the old one everything would wait forever."""
+        self._names[session] = f"{session}~{uuid.uuid4().hex[:8]}"
+        self._open = {k: v for k, v in self._open.items() if v.get("session") != session}
+        self._write()
 
     def left(self, session: Optional[str] = None) -> dict[str, dict[str, Any]]:
         """The runs not settled yet, by key; of one conversation, or of all."""
         return {k: dict(v) for k, v in self._open.items() if session is None or v.get("session") == session}
 
-    def handing_over(self, key: str, session: str, body: dict[str, Any]) -> None:
-        self._open[key] = {"session": session, "body": body}
+    def handing_over(self, key: str, session: str, body: dict[str, Any], by: str = "") -> None:
+        """Before Hermes is asked. ``by``: a mark of the API key it is asked with; no other can settle the run."""
+        self._open[key] = {"session": session, "by": by, "body": body}
         self._write()
 
     def accepted(self, key: str, run_id: str) -> None:
         if key in self._open:
-            self._open[key] = {"session": self._open[key]["session"], "run_id": run_id}
+            self._open[key] = {"session": self._open[key]["session"], "by": self._open[key]["by"], "run_id": run_id}
             self._write()
 
     def settled(self, key: str) -> None:
         if self._open.pop(key, None) is not None:
             self._write()
 
-    def forget_all(self) -> None:
-        """The folder they were in is gone."""
-        if self._open:
-            self._open = {}
-            self._write()
+    def save_as(self, path: Path) -> None:
+        """Lay the file aside with the folder its runs are in."""
+        self._write()
+        os.replace(self.path, path)
 
     def _write(self) -> None:
         """As a whole, by a new file in its place: a killed broker leaves the old one or the new one."""
         try:
             fd, name = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump(self._open, out)
+                json.dump({"runs": self._open, "names": self._names}, out)
             os.replace(name, self.path)
         except OSError:
             logger.warning("%s cannot be written; a kill in the middle of an answer would leave its conversation "

@@ -4,8 +4,9 @@ a process by the broker's own keeper (``Member.path``), so everything around it 
 
 A message says what its run does: ``HANG`` never ends and does not stop, ``MUTE`` makes the whole process answer
 nothing from then on, ``SPIN`` the same while using a processor, ``SLOW <s>`` takes that long and can be stopped,
-``DIE`` ends the process, ``LEAVE`` starts a process in a session of its own, ``FAIL`` fails. A file ``start`` in its
-home says how it starts: ``stuck``, ``slow <s>``, ``exit``, or ``port`` (something else answers there)."""
+``LATE`` ends two seconds after it was stopped and uses a processor until then, ``DIE`` ends the process, ``LEAVE``
+starts a process in a session of its own, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
+``slow <s>``, ``exit``, or ``port`` (another process answers there, and writes down whether it was shown a key)."""
 
 import json
 import os
@@ -56,6 +57,10 @@ def work(run_id):
         speaking.clear()
         while True:
             pass
+    elif text == "LATE":
+        while not run.get("stop"):
+            pass
+        busy(2)
     elif text == "DIE":
         os._exit(3)
     elif text == "FAIL":
@@ -88,11 +93,13 @@ class Api(BaseHTTPRequestHandler):
     def handle_one(self, body):
         speaking.wait()
         if self.path == "/health":
+            if self.headers.get("Authorization"):
+                (HOME / "shown-a-key").touch()
             return self.say(200, {"status": "ok"})
         if self.headers.get("Authorization") != f"Bearer {KEY}":
             return self.say(401, {"error": {"code": "invalid_api_key"}})
         if self.path == "/health/detailed":
-            return self.say(200, {"pid": os.getpid() + (start == "port")})
+            return self.say(200, {"pid": os.getpid()})
         if self.path == "/v1/runs":
             if body["input"] == "FULL":
                 return self.say(429, {"error": {"code": "too_many_runs"}})
@@ -102,14 +109,14 @@ class Api(BaseHTTPRequestHandler):
                 known = next((i for i, r in runs.items() if r["key"] == self.headers["Idempotency-Key"]), None)
                 run_id = known or f"run_{len(runs)}_{os.getpid()}"
                 if known is None:
-                    runs[run_id] = {"key": self.headers["Idempotency-Key"], "session": body["session_id"],
-                                    "text": body["input"], "status": "queued"}
+                    runs[run_id] = {"owner": KEY[:8], "key": self.headers["Idempotency-Key"], "status": "queued",
+                                    "session": body["session_id"], "text": body["input"]}
                     save()
                     threading.Thread(target=work, args=(run_id,), daemon=True).start()
             return self.say(202, {"run_id": run_id, "status": "started"})
         run_id, _, what = self.path.removeprefix("/v1/runs/").partition("/")
         run = runs.get(run_id)
-        if run is None:
+        if run is None or run["owner"] != KEY[:8]:      # Hermes shows a run to the key that started it, to no other
             return self.say(404, {"error": {"code": "run_not_found"}})
         with lock:
             if what == "stop":
@@ -166,4 +173,6 @@ class Server(ThreadingHTTPServer):
         pass
 
 
+if start == "port" and os.fork():
+    time.sleep(3600)
 Server(("127.0.0.1", int(os.environ["API_SERVER_PORT"])), Api).serve_forever()

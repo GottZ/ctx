@@ -5,8 +5,9 @@
     broker.running()        # asked before a member's message is let through
     broker.stop()           # when the plugin is unloaded; a gateway that just ends needs no call
 
-Nothing here waits: it is called on the gateway's event loop. A plain ``Popen``, whose pipe
-is the only tie between the two. Its closing, by whatever end of the gateway, ends the broker and all it started.
+Nothing here waits (but :meth:`Broker.stop` when told to): it is called on the gateway's event loop. A plain ``Popen``,
+whose pipe is the only tie between the two: its closing, by whatever end of the gateway, ends the broker and all it
+started. One thread holds the pipe, as writing to it may wait.
 """
 
 from __future__ import annotations
@@ -51,12 +52,16 @@ class Broker:
         self._orders = {"port": port, "status_file": str(self.status_file), "log_file": str(self.log_file),
                         "settings": dict(settings), "members": [dict(asdict(m), folder=str(m.folder)) for m in members]}
         self.process: Optional[subprocess.Popen] = None
+        self._let_go = threading.Event()
+        self._ending: list[subprocess.Popen] = []
 
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
     def start(self) -> None:
-        """Raises ``OSError`` where the process cannot be started."""
+        """Raises ``OSError`` where the process cannot be started. One that was told to end is no hindrance: the new one
+        waits for its port and its folders."""
+        self._ending = [p for p in self._ending if p.poll() is None]
         if self.running():
             return
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -67,28 +72,33 @@ class Broker:
                 [sys.executable, "-P", str(MAIN)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log,
                 env=_passed(os.environ), cwd=str(self.folder), start_new_session=os.name == "posix")
         line = json.dumps(dict(self._orders, gateway_pid=os.getpid())).encode() + b"\n"
-        # The line may be longer than the pipe holds until the new process reads: written by a thread, which then ends.
-        threading.Thread(target=self._hand_over, args=(self.process, line), daemon=True).start()
+        self._let_go = threading.Event()
+        threading.Thread(target=self._hold, args=(self.process, line, self._let_go), daemon=True).start()
 
     @staticmethod
-    def _hand_over(process: subprocess.Popen, line: bytes) -> None:
+    def _hold(process: subprocess.Popen, line: bytes, let_go: threading.Event) -> None:
+        """Hand the orders over, then keep the pipe open until told otherwise."""
         try:
             process.stdin.write(line)
             process.stdin.flush()
-        except (OSError, ValueError):
+            let_go.wait()
+        except OSError:
             logger.warning("ctx_discord_policy: the broker ended before it was told what to do; its log: broker.log")
-
-    def stop(self, seconds: float = 0) -> None:
-        """Tell it to end; with ``seconds``, also wait that long and then end it."""
-        if self.process is None:
-            return
         try:
-            self.process.stdin.close()
+            process.stdin.close()
         except OSError:
             pass
+
+    def stop(self, seconds: float = 0) -> None:
+        """Tell it to end. With ``seconds``: wait that long for it, then end it."""
+        process, self.process = self.process, None
+        if process is None:
+            return
+        self._let_go.set()
+        self._ending.append(process)
         if seconds:
             try:
-                self.process.wait(seconds)
+                process.wait(seconds)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+                process.kill()
+                process.wait()

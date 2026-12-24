@@ -5,16 +5,19 @@ it may use is set by ``inside.py``; ``keeper.py`` ends it. This module decides *
 
 * **It counts as hung only when it neither answers nor works** (:class:`Watch`). One question without an answer says
   nothing: right after a start a healthy one was silent for more than 5 seconds. What separates the two is measured: a
-  process that waits on a FIFO or a lock uses no processor time at all, one that starts uses a core.
-* **A start that works is left alone** for as long as an answer may take; one that stands still is ended after
-  ``member_start_seconds``. A member waits for a start no longer than that either way.
+  process that waits on a FIFO or a lock uses no processor time and wants none, one that starts uses a core.
+* **A start that works is left alone** ten times as long as one that stands still (``member_start_seconds``). A member
+  waits for a start no longer than that one time either way.
 * **After an end the next one starts at once**, and after a second failure in a row with a pause that doubles. After
-  ``member_lives_before_new_folder`` in a row that answered nobody, the folder is set aside and made anew, once.
+  ``member_lives_before_new_folder`` in a row that answered nobody, a new folder is tried, once. Where that does no
+  better the old one comes back: the folder was not the reason, and it holds the members' conversations. One that was
+  killed from outside, as the kernel does where memory runs out, or that nobody asked anything, says nothing about it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import json
@@ -23,6 +26,7 @@ import os
 import shutil
 import socket
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +34,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from . import confine
 from .inside import ORDERS
+from .keeper import adopt_orphans, end_strays
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -39,15 +44,19 @@ HERE = Path(__file__).resolve().parent
 NICE = 5                # behind the gateway for the processor, not starved: a third of its share where both want it
 AT_WORK = 0.1           # of one core. Measured: 0.00 where a start waits on a FIFO, 0.03 idle, about 1 during a start
 LOG_BYTES = 8 << 20     # of its output kept, and as much of the time before
+# What is wrong with a folder in which something lies where a folder or a file belongs.
+MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOTEMPTY)
+PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
+FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
 # The only names of the gateway's environment the second Hermes gets. Everything else there may be a key: the bot's
 # token, the operators' providers.
 PASSED_ENV = (
-    "PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy",
-    "https_proxy", "all_proxy", "no_proxy", "LD_LIBRARY_PATH", "HERMES_BUNDLED_PLUGINS", "HERMES_BUNDLED_SKILLS",
-    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "LOGNAME", "USER", "XDG_RUNTIME_DIR", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE", "HTTP_PROXY", "HTTPS_PROXY",
+    "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "LD_LIBRARY_PATH",
+    "HERMES_BUNDLED_PLUGINS", "HERMES_BUNDLED_SKILLS", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
 )
 
 
@@ -81,6 +90,11 @@ def second_key(key: str) -> str:
     return hmac.new(key.encode(), b"ctx_discord_policy second hermes", hashlib.sha256).hexdigest()
 
 
+def key_mark(key: str) -> str:
+    """Tells one API key from another without giving it away."""
+    return hashlib.sha256(b"mark " + second_key(key).encode()).hexdigest()[:12]
+
+
 def memory_bytes(settings: Settings) -> int:
     """The address space one process of it may have: the setting, or a quarter of the machine's or the container's
     memory, not less than 2 GiB (Hermes had 1.1 with ten answers at once) and not more than 6."""
@@ -99,56 +113,86 @@ def memory_bytes(settings: Settings) -> int:
     return max(2 * GIB, min(6 * GIB, min(found, default=0) // 4))
 
 
-def wanted_seconds(pid: int) -> Optional[float]:
-    """How long the process has used or waited for a processor so far; None where the system does not say. The waiting
-    belongs to it: on a machine with too much to do, a healthy process gets little and wants much."""
-    base = f"/proc/{pid}"
+def used_seconds(pid: int) -> Optional[float]:
+    """The processor time the process has used so far; None where the system does not say."""
     try:
-        with open(f"{base}/stat", encoding="utf-8", errors="replace") as stat:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stat:
             fields = stat.read().rpartition(")")[2].split()
-        used = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-        waited = 0
-        for thread in os.listdir(f"{base}/task"):
-            try:
-                with open(f"{base}/task/{thread}/schedstat", encoding="ascii") as schedstat:
-                    waited += int(schedstat.read().split()[1])
-            except (OSError, ValueError, IndexError):
-                pass
-        return used + waited / 1e9
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError):
         return None
 
 
+def wants_to_run(pid: int) -> bool:
+    """Whether one of its threads runs, or would if it were given a processor or its disk answered. One that waits for
+    a FIFO, a lock or a message sleeps."""
+    try:
+        threads = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return False
+    for thread in threads:
+        try:
+            with open(f"/proc/{pid}/task/{thread}/stat", encoding="utf-8", errors="replace") as stat:
+                if stat.read().rpartition(")")[2].split()[0] in "RD":
+                    return True
+        except (OSError, IndexError):
+            continue
+    return False
+
+
+class Work:
+    """How much a process works, from now on: the processor time it uses, and the time it was seen wanting some. The
+    second belongs to it: on a machine or in a container with too much to do, a healthy process gets next to nothing."""
+
+    def __init__(self, pid: int, clock: Callable[[], float] = time.monotonic,
+                 used: Callable[[int], Optional[float]] = used_seconds,
+                 wants: Callable[[int], bool] = wants_to_run) -> None:
+        self.pid, self._clock, self._used, self._wants = pid, clock, used, wants
+        self.began = self._seen = clock()
+        self._first, self._wanted = used(pid), 0.0
+
+    def look(self) -> None:
+        now = self._clock()
+        if self._wants(self.pid):
+            self._wanted += now - self._seen
+        self._seen = now
+
+    def enough(self) -> bool:
+        """Whether it works, on the whole of the time looked at. False where the system does not say."""
+        used = self._used(self.pid)
+        if used is None or self._first is None:
+            return False
+        return used - self._first + self._wanted >= AT_WORK * (self._clock() - self.began)
+
+
 class Watch:
-    """Whether the second Hermes still lives, from the questions put to it and the processor time it wants.
+    """Whether the second Hermes still lives, from the questions put to it and the work it does.
 
     The clock runs from the first question that went unanswered, not from the last answer: a broker that was itself
     held up has asked nothing in that time and knows nothing."""
 
     def __init__(self, pid: int, silence: float, clock: Callable[[], float] = time.monotonic,
-                 wanted: Callable[[int], Optional[float]] = wanted_seconds) -> None:
-        self.pid, self.silence, self.clock, self._wanted = pid, silence, clock, wanted
-        self.since: Optional[float] = None
+                 work: Callable[[int], Work] = Work) -> None:
+        self.pid, self.silence, self._clock, self._new_work = pid, silence, clock, work
         self.missed = 0
-        self._mark: Optional[float] = None
+        self.since: Optional[float] = None              # of the first question it owes an answer to
+        self._work: Optional[Work] = None
 
     def heard(self) -> None:
-        self.since, self.missed, self._mark = None, 0, None
+        self.since, self._work, self.missed = None, None, 0
 
     def not_heard(self, asked_at: float) -> None:
-        if self.since is None:
-            self.since, self.missed, self._mark = asked_at, 0, self._wanted(self.pid)
+        if self.since is None or self._work is None:
+            self.since, self._work, self.missed = asked_at, self._new_work(self.pid), 0
+        self._work.look()
         self.missed += 1
 
     def hung(self) -> bool:
-        if self.since is None or self.missed < MIN_QUESTIONS:
+        if self.since is None or self._work is None or self.missed < MIN_QUESTIONS \
+                or self._clock() - self.since < self.silence:
             return False
-        passed = self.clock() - self.since
-        if passed < self.silence:
-            return False
-        now = self._wanted(self.pid)
-        if now is not None and self._mark is not None and now - self._mark >= AT_WORK * passed:
-            self.since, self._mark, self.missed = self.clock(), now, 0      # it works: look at the next while
+        if self._work.enough():                         # look at the next while
+            self.since, self._work, self.missed = self._clock(), self._new_work(self.pid), 0
             return False
         return True
 
@@ -166,22 +210,25 @@ class Life:
         self.over = asyncio.Event()                     # the keeper has said that nothing of it is left
         self.why = ""
         self.exit: Optional[int] = None
-        self.answered = 0
+        self.asked = self.answered = 0                  # turns
         self.took = 1.0                                 # its start, in seconds
         self._http: Any = None
 
     async def ask(self, method: str, path: str, body: Any = None, *, headers: Optional[dict[str, str]] = None,
-                  seconds: Optional[float] = None) -> tuple[int, dict[str, Any]]:
-        """One question to its API: ``(status, answer)``. Raises :class:`NoAnswer`, or :class:`Ended`."""
+                  seconds: float = 0, with_key: bool = True) -> tuple[int, dict[str, Any]]:
+        """One question to its API: ``(status, answer)``. Raises :class:`NoAnswer`, or :class:`Ended`. Waits
+        ``seconds``, where given and less than it would by itself."""
         import aiohttp
 
         if self.ended.is_set():
             raise Ended(self.why)
         if self._http is None:
             self._http = aiohttp.ClientSession(
-                base_url=f"http://127.0.0.1:{self.port}", connector=aiohttp.TCPConnector(limit=0),
-                headers={"Authorization": f"Bearer {second_key(self.member.key)}"})
-        timeout = aiohttp.ClientTimeout(total=seconds or self.settings.member_silence_seconds / (2 * MIN_QUESTIONS))
+                base_url=f"http://127.0.0.1:{self.port}", connector=aiohttp.TCPConnector(limit=0))
+        if with_key:
+            headers = {**(headers or {}), "Authorization": f"Bearer {second_key(self.member.key)}"}
+        usual = self.settings.member_silence_seconds / (2 * MIN_QUESTIONS)
+        timeout = aiohttp.ClientTimeout(total=max(0.05, min(seconds, usual)) if seconds else usual)
         most, asked_at = self.settings.member_answer_bytes, time.monotonic()
         try:
             async with self._http.request(method, path, json=body, headers=headers, timeout=timeout) as answer:
@@ -238,8 +285,13 @@ class SecondHermes:
         self.starts = 0
         self.failures = 0                               # in a row: starts that failed, ones that answered nobody
         self.fruitless = 0                              # those of them its folder may be the reason of
-        self.renewed = False                            # the folder was made anew since the last answer
+        # Of a new folder since the last answer: "", "new" or "over". A broker that ended in the middle of one goes on
+        # with it: the old folder is still under its name for the trial.
+        self.before, self.runs_before = self.folder / "run.before-trial", self.folder / "runs.before-trial.json"
+        self.trial = "new" if self.before.exists() else ""
+        self.trial_began = 0                            # with so many failures
         self.at_work = 0                                # turns running
+        self.settling = asyncio.Lock()                  # the runs an earlier one left
         self.quiet_since = time.monotonic()
         self._start: Optional[asyncio.Task] = None
         self._tasks: set[asyncio.Task] = set()
@@ -265,7 +317,9 @@ class SecondHermes:
 
     def answered(self, life: Life) -> None:
         life.answered += 1
-        self.failures, self.fruitless, self.renewed = 0, 0, False
+        if self.trial == "new":
+            self._keep(asyncio.to_thread(self._trial_passed))
+        self.failures, self.fruitless, self.trial = 0, 0, ""
 
     # ── start ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -285,12 +339,15 @@ class SecondHermes:
             began = time.monotonic()
             self._say("starting", self.why)
             try:
-                await asyncio.to_thread(self._folder)
+                try:
+                    await asyncio.to_thread(self._folder)
+                except OSError as exc:                  # not a full disk, say: a new folder would be no better
+                    raise StartFailed(f"its folder: {exc}", of_the_folder=exc.errno in MADE_WRONG) from exc
                 self.life = await self._begin()
-            except (OSError, ValueError, StartFailed) as exc:
+            except Exception as exc:                    # health: allow BLE001 -- whatever it was, there is a next try
                 self.failures += 1
-                self.fruitless += getattr(exc, "of_the_folder", True)
-                self.why = f"it did not start: {exc}"
+                self.fruitless += getattr(exc, "of_the_folder", False)
+                self.why = f"it did not start: {exc if isinstance(exc, StartFailed) else repr(exc)}"
                 logger.warning("%s: %s (after %.1f s)", self.member.name, self.why, time.monotonic() - began)
                 took = max(1.0, time.monotonic() - began)
                 continue
@@ -309,8 +366,9 @@ class SecondHermes:
         port, member, settings = _free_port(), self.member, self.settings
         log = self.folder / "second.log"
         await asyncio.to_thread(_fresh_log, log)
+        sockets = await asyncio.to_thread(short_folder, self.folder)
         orders = {
-            "argv": [sys.executable, "-P", str(HERE / "inside.py")], "env": self._environment(port),
+            "argv": [sys.executable, "-P", str(HERE / "inside.py")], "env": self._environment(port, sockets),
             "cwd": str(self.run / "home"), "log": str(log), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "inside_env": ORDERS,
@@ -320,19 +378,23 @@ class SecondHermes:
                 "reads": [*confine.SYSTEM_READS, *dict.fromkeys([sys.base_prefix, sys.prefix, sys.exec_prefix,
                                                                  str(Path(sys.executable).resolve().parent),
                                                                  *member.code])],
-                "writes": [*confine.SYSTEM_WRITES, str(self.run)], "keep_out": list(member.keep_out),
+                "writes": [*confine.SYSTEM_WRITES, str(self.run), *([sockets] if sockets else [])],
+                "keep_out": list(member.keep_out),
                 "module": "" if member.path else member.module, "path": member.path, "argv": list(member.argv)},
         }
-        with open(log, "ab") as out:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable, "-P", str(HERE / "keeper.py"), stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=out, env=_passed(os.environ), start_new_session=True)
+        async with CHILDREN:
+            with open(log, "ab") as out:
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-P", str(HERE / "keeper.py"), stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=out, env=_passed(os.environ), start_new_session=True)
+            KEEPERS.add(process.pid)
         life: Optional[Life] = None
         try:
             process.stdin.write(json.dumps(orders).encode() + b"\n")
             await process.stdin.drain()
             first = await self._first_word(process)
             life = Life(member, settings, port, process, int(first["pid"]))
+            life.limits["first_out_of_memory"] = bool(first.get("first_out_of_memory"))
             self._keep(self._listen(life))
             await self._until_up(life)
             return life
@@ -342,8 +404,6 @@ class SecondHermes:
             else:
                 self.end(life, str(exc) or type(exc).__name__, hard=True)
                 await asyncio.shield(life.over.wait())
-            if isinstance(exc, OSError):                # the keeper's pipe broke
-                raise StartFailed(f"{type(exc).__name__}: {exc}", of_the_folder=False) from exc
             raise
 
     async def _dismiss(self, process: asyncio.subprocess.Process) -> None:
@@ -354,6 +414,8 @@ class SecondHermes:
         except (asyncio.TimeoutError, OSError):
             process.kill()
             await process.wait()
+            await _sweep()
+        KEEPERS.discard(process.pid)
 
     async def _first_word(self, process: asyncio.subprocess.Process) -> dict[str, Any]:
         """The keeper's first line: the process it started, or why there is none."""
@@ -369,15 +431,18 @@ class SecondHermes:
     async def _until_up(self, life: Life) -> None:
         """Answers ``/health``, and is the process that was started: its port was free a moment ago, no more."""
         stands = Watch(life.pid, self.settings.member_start_seconds)
+        most = PATIENCE * self.settings.member_start_seconds
         while True:
             asked_at = time.monotonic()
             try:
-                status, _ = await life.ask("GET", "/health")
+                status, _ = await life.ask("GET", "/health", with_key=False)
+                its_own = await asyncio.to_thread(listens, life.pid, life.port)
+                if its_own is None and status == 200:   # not Linux: only its answer to the key can say so
+                    status, said = await life.ask("GET", "/health/detailed")
+                    its_own = said.get("pid") == life.pid
+                if not its_own:
+                    raise StartFailed("something else answers on its port", of_the_folder=False)
                 if status == 200:
-                    status, said = await life.ask("GET", "/health/detailed",
-                                                  seconds=self.settings.member_silence_seconds)
-                    if status != 200 or said.get("pid") != life.pid:
-                        raise StartFailed(f"something else answers on its port (HTTP {status})", of_the_folder=False)
                     return
             except NoAnswer:
                 pass
@@ -386,8 +451,8 @@ class SecondHermes:
             stands.not_heard(asked_at)
             if stands.hung():
                 raise StartFailed(f"it stood still for {self.settings.member_start_seconds:g} s")
-            if time.monotonic() - life.started > self.settings.member_turn_seconds:
-                raise StartFailed(f"it was not up after {self.settings.member_turn_seconds:g} s")
+            if time.monotonic() - life.started > most:
+                raise StartFailed(f"it was not up after {most:g} s")
             try:
                 await life.pause(0.1)
             except Ended:
@@ -397,27 +462,33 @@ class SecondHermes:
         if self.settings.member_confinement_required and not confined(life.limits):
             return StartFailed("it cannot be confined to its own folder here, and the settings require it",
                                of_the_folder=False)
-        return StartFailed(life.why)
+        return StartFailed(life.why, of_the_folder=life.exit not in FROM_OUTSIDE)
 
     async def _listen(self, life: Life) -> None:
         """The keeper's lines, to its end, which is the second Hermes' end."""
-        while line := await life.process.stdout.readline():
-            try:
-                word = json.loads(line)
-            except ValueError:
-                continue
-            if "limits" in word:
-                life.limits = word["limits"]
-                self.changed()
-            if "exit" in word:
-                life.exit = word["exit"]
-        await life.process.wait()
-        by_itself = not life.ended.is_set()
-        if by_itself:
-            life.why = f"it ended by itself (exit {life.exit})"
-            life.ended.set()
-        await life.close()
-        life.over.set()
+        try:
+            while line := await life.process.stdout.readline():
+                try:
+                    word = json.loads(line)
+                except ValueError:
+                    continue
+                if "limits" in word:
+                    life.limits.update(word["limits"])
+                    self.changed()
+                if "exit" in word:
+                    life.exit = word["exit"]
+            await life.process.wait()
+            KEEPERS.discard(life.process.pid)
+            if life.exit is None:                       # its keeper was killed: see to what that one looked after
+                await _sweep()
+            await life.close()
+            await asyncio.to_thread(clear_short_folders, self.folder)
+        finally:                                        # whoever waits for its end must hear of it
+            by_itself = not life.ended.is_set()
+            if by_itself:
+                life.why = f"it ended by itself (exit {life.exit})"
+                life.ended.set()
+            life.over.set()
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
         if self.life is life:
             self.why = life.why
@@ -459,12 +530,13 @@ class SecondHermes:
                 pass
 
     def _after(self, life: Life) -> None:
-        """The next one. One that answered nobody counts as a failure."""
+        """The next one. One that answered nobody counts as a failure; as one of its folder only where somebody had
+        asked and nothing from outside had ended it."""
         if self._closed:
             return
         if not life.answered:
             self.failures += 1
-            self.fruitless += 1
+            self.fruitless += bool(life.asked) and life.exit not in FROM_OUTSIDE
         self._say("starting", life.why)
         self.start_now()
 
@@ -478,6 +550,7 @@ class SecondHermes:
         if life is not None:
             self.end(life, "the gateway has ended", hard=False, again=False)
             await life.over.wait()
+        await asyncio.to_thread(clear_short_folders, self.folder)
         for task in list(self._tasks):
             task.cancel()
         self._say("closed")
@@ -486,27 +559,43 @@ class SecondHermes:
 
     def _folder(self) -> None:
         """Before each start, in a thread: its folder is there, with the files the plugin gives it."""
-        if self.fruitless >= self.settings.member_lives_before_new_folder and not self.renewed and self.run.exists():
-            aside = self.folder / "run.set-aside"
-            if aside.exists():
-                shutil.rmtree(aside, ignore_errors=True)
-            os.replace(self.run, aside)
-            self.runs.forget_all()
-            self.renewed = True
-            logger.warning("%s: %d in a row answered nobody; its folder is made anew and members' conversations begin "
-                           "again (the old one: %s)", self.member.name, self.fruitless, aside)
+        if self.trial == "new" and self.failures > self.trial_began:    # it did no better: it was not the folder
+            shutil.rmtree(self.run, ignore_errors=True)
+            os.replace(self.before, self.run)
+            if self.runs_before.exists():
+                os.replace(self.runs_before, self.runs.path)
+            self.runs, self.trial = Runs(self.runs.path), "over"
+            logger.warning("%s: a new folder did no better; the old one is back", self.member.name)
+        elif not self.trial and self.fruitless >= self.settings.member_lives_before_new_folder and self.run.exists():
+            self.runs.save_as(self.runs_before)
+            os.replace(self.run, self.before)
+            self.runs, self.trial, self.trial_began = Runs(self.runs.path), "new", self.failures
+            logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
+                           "begin again", self.member.name, self.fruitless)
         for name in ("hermes", "home", "tmp", "locks", "pycache"):
             (self.run / name).mkdir(parents=True, exist_ok=True, mode=0o700)
         for name, text in self.member.files.items():
             put(self.run / "hermes", name, text)
 
-    def _environment(self, port: int) -> dict[str, str]:
-        run = self.run
+    def _trial_passed(self) -> None:
+        """Somebody was answered in the new folder: it stays, the old one is kept under another name."""
+        aside = self.folder / "run.set-aside"
+        try:
+            shutil.rmtree(aside, ignore_errors=True)
+            os.replace(self.before, aside)
+            self.runs_before.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("%s: the old folder stays where it is", self.member.name, exc_info=True)
+        logger.warning("%s: the new folder stays; the old one: %s", self.member.name, aside)
+
+    def _environment(self, port: int, sockets: Optional[str]) -> dict[str, str]:
+        run, name = self.run, os.environ.get("LOGNAME") or os.environ.get("USER") or "hermes"
         return {
             **_passed(os.environ), **{str(k): str(v) for k, v in self.member.env.items()},
             "HERMES_HOME": str(run / "hermes"), "HOME": str(run / "home"),
             "TMPDIR": str(run / "tmp"), "TMP": str(run / "tmp"), "TEMP": str(run / "tmp"),
-            "XDG_RUNTIME_DIR": str(run / "tmp"), "XDG_CONFIG_HOME": str(run / "home/.config"),
+            "LOGNAME": name, "USER": name,
+            "XDG_RUNTIME_DIR": sockets or str(run / "tmp"), "XDG_CONFIG_HOME": str(run / "home/.config"),
             "XDG_CACHE_HOME": str(run / "home/.cache"), "XDG_DATA_HOME": str(run / "home/.local/share"),
             "XDG_STATE_HOME": str(run / "home/.local/state"),
             "HERMES_GATEWAY_LOCK_DIR": str(run / "locks"), "PYTHONPYCACHEPREFIX": str(run / "pycache"),
@@ -551,6 +640,36 @@ class StartFailed(Exception):
         self.of_the_folder = of_the_folder              # whether a new folder could be the cure
 
 
+# The broker's own children are keepers, and what a killed keeper leaves (``keeper.adopt_orphans``). The lock is held
+# while one is started: until its number is known, it looks like one of the others.
+CHILDREN = asyncio.Lock()
+KEEPERS: set[int] = set()
+
+
+async def _sweep() -> None:
+    async with CHILDREN:
+        while end_strays(KEEPERS):
+            await asyncio.sleep(0.02)
+
+
+def listens(pid: int, port: int) -> Optional[bool]:
+    """Whether ``pid`` is the process that listens on 127.0.0.1:``port``; None where the system does not say."""
+    try:
+        with open("/proc/net/tcp", encoding="ascii") as table:
+            sockets = {f"socket:[{line.split()[9]}]" for line in table
+                       if line.split()[1:4:2] == [f"0100007F:{port:04X}", "0A"]}
+        names = os.listdir(f"/proc/{pid}/fd")
+    except (OSError, IndexError, ValueError):
+        return None
+    for name in names:
+        try:
+            if os.readlink(f"/proc/{pid}/fd/{name}") in sockets:
+                return True
+        except OSError:                                             # closed in the meantime
+            continue
+    return False
+
+
 def _passed(environ: Mapping[str, str]) -> dict[str, str]:
     return {name: environ[name] for name in PASSED_ENV if name in environ}
 
@@ -559,6 +678,39 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def short_folder(folder: Path) -> Optional[str]:
+    """A folder for sockets with a short name, of this user alone: a socket's path has about 100 characters at most, and
+    the second Hermes' home lies deep. Hermes takes ``XDG_RUNTIME_DIR`` where its home is too long for one. Those an
+    ended broker for the same folder left are removed."""
+    clear_short_folders(folder)
+    for place in _short_places():
+        try:
+            return tempfile.mkdtemp(prefix=_short_name(folder), dir=place)
+        except OSError:
+            continue
+    return None
+
+
+def clear_short_folders(folder: Path) -> None:
+    for place in _short_places():
+        for left in Path(place).glob(_short_name(folder) + "*"):
+            try:
+                if left.lstat().st_uid == os.getuid():
+                    shutil.rmtree(left, ignore_errors=True)
+            except OSError:
+                continue
+
+
+def _short_places() -> list[str]:
+    if os.name != "posix":                                          # Windows has no such sockets
+        return []
+    return [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir()) if p and os.path.isabs(p)]
+
+
+def _short_name(folder: Path) -> str:
+    return "dsp-" + hashlib.sha256(str(folder).encode()).hexdigest()[:8] + "-"
 
 
 def _fresh_log(path: Path) -> None:

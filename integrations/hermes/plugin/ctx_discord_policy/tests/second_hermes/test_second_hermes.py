@@ -1,7 +1,7 @@
 """The broker with a real second Hermes (``dsp/broker``): its turns over ``/v1/runs``, its time limits, its end.
 
 Everything here runs as real processes; the model is a stand-in on 127.0.0.1 (``standin_model.py``). The second Hermes
-carries a small plugin of these tests, which does in a turn what a message asks for: use memory, look
+carries a small plugin of these tests, which does in a turn what a message asks for: wait on a FIFO, use memory, look
 outside of its folder, leave a process behind.
 
 These tests end processes, by the numbers the broker and the kernel give them and never by a name. They run where a
@@ -11,6 +11,7 @@ real gateway cannot be in reach all the same: with one in the same process names
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -18,15 +19,16 @@ from pathlib import Path
 
 import pytest
 from fakes import standin_model
-from fakes.broker_world import KEY, World, _children, below, gone
+from fakes.broker_world import KEY, World, below, gone
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 
 ROOT = Path(__file__).resolve().parents[2]
 UP = 300            # a first start on a slow runner, nothing compiled yet
+BURNERS = 4 * min(os.cpu_count() or 1, 8)
 LIMIT = 40          # for an answer; the first one of a process loads most of Hermes and took 25 s on a busy machine
 PROBE = '''
-import json, os, subprocess, sys
+import json, os, socket, subprocess, sys
 
 def try_(what):
     try:
@@ -41,6 +43,7 @@ def look(outside, gateway):
         "write into the root": try_(lambda: open(outside + "/new", "w")),
         "a FIFO in the root": try_(lambda: os.mkfifo(outside + "/fifo")),
         "the gateway's environment": try_(lambda: len(open("/proc/%d/environ" % gateway, "rb").read())),
+        "ask a local socket": try_(lambda: socket.socket(socket.AF_UNIX).connect(outside + "/socket")),
         "a signal to the gateway": try_(lambda: os.kill(gateway, 0)),
         "from a process it starts": subprocess.run(["cat", outside + "/config.yaml"], capture_output=True).returncode,
         "write its own folder": try_(lambda: open(os.environ["HERMES_HOME"] + "/own", "w").close()),
@@ -69,8 +72,14 @@ def hook(*args, **kwargs):
             with open(home + "/left", "w") as out:
                 out.write(str(left.pid))
 
+def answered(*args, **kwargs):
+    home = os.environ["HERMES_HOME"]
+    if os.path.exists(home + "/pipe"):
+        open(home + "/pipe").read()
+
 def register(ctx):
     ctx.register_hook("pre_llm_call", hook)
+    ctx.register_hook("transform_llm_output", answered)
 '''
 
 
@@ -98,8 +107,10 @@ def files(port: int) -> dict:
                         "api_key": "${TEST_PROVIDER_KEY}"},
               "platform_toolsets": {"api_server": ["no_mcp"]}, "plugins": {"enabled": ["probe"]},
               "memory": {"memory_enabled": False, "user_profile_enabled": False}}
-    return {"config.yaml": json.dumps(config), "plugins/probe/__init__.py": PROBE, "plugins/probe/plugin.yaml":
-            "manifest_version: 2\nname: probe\nversion: 1.0.0\ndescription: a test\nprovides_hooks: [pre_llm_call]\n"}
+    manifest = {"manifest_version": 2, "name": "probe", "version": "1.0.0", "description": "a test",
+                "provides_hooks": ["pre_llm_call", "transform_llm_output"]}
+    return {"config.yaml": json.dumps(config), "plugins/probe/plugin.yaml": json.dumps(manifest),
+            "plugins/probe/__init__.py": PROBE}
 
 
 @pytest.fixture(scope="module")
@@ -170,6 +181,14 @@ def test_the_second_hermes_reaches_nothing_outside_of_its_folder(world):
     from dsp.broker.confine import landlock_abi
 
     status = world.until("up", UP)
+    local = socket.socket(socket.AF_UNIX)
+    here = os.getcwd()
+    os.chdir(world.root)                                # the whole path may be too long for a socket
+    try:
+        local.bind("socket")
+        local.listen()
+    finally:
+        os.chdir(here)
     assert world.ask(f"LOOK {world.root} {os.getpid()}", "look")["text"] == "heard 1"
     seen = json.loads((world.home / "look.json").read_text())
     assert seen["write its own folder"] == "None"
@@ -185,6 +204,8 @@ def test_the_second_hermes_reaches_nothing_outside_of_its_folder(world):
     assert seen["from a process it starts"] != 0
     if landlock_abi() >= 6:
         assert seen["a signal to the gateway"] == "PermissionError"
+    if landlock_abi() >= 9:
+        assert seen["ask a local socket"] in ("PermissionError", "OSError"), seen      # OSError: too long a path
 
 
 def test_a_slow_answer_is_stopped_at_its_time_limit_and_nothing_else(world):
@@ -199,25 +220,22 @@ def test_a_slow_answer_is_stopped_at_its_time_limit_and_nothing_else(world):
 
 def test_an_answer_that_does_not_stop_takes_the_second_hermes_with_it(world):
     """T10: the turn's thread waits on a FIFO in its own folder, the process answers. Stop, hard end, new start, the
-    conversation let go. Another conversation in the same process hears that it was interrupted, and goes on with what
-    it knew."""
+    conversation let go. Another conversation in the same process hears that it was interrupted. Both go on with what
+    they knew. (The FIFO is met 30 s into the turn: Hermes 1.0 leaves a plugin's hook alone after 30 s more.)"""
     before = world.until("up", UP)
-    assert world.ask("one", "beside")["text"] == "heard 1"
-    identity = world.home / "SOUL.md"
-    identity.unlink(missing_ok=True)
-    os.mkfifo(identity)
-    hanging = world.ask_meanwhile("one", "hang")
-    time.sleep(15)
+    assert world.ask("one", "hang")["text"] == world.ask("one", "beside")["text"] == "heard 1"
+    os.mkfifo(world.home / "pipe")
+    hanging = world.ask_meanwhile("SLOW 30", "hang")
+    time.sleep(20)
     beside = world.ask_meanwhile("SLOW 90", "beside")
-    first = hanging.answer(LIMIT + 20)
-    identity.unlink()
+    first, other = hanging.answer(LIMIT + 20), beside.answer(LIMIT)
+    (world.home / "pipe").unlink()
     assert "took too long" in first["text"] and first["seconds"] < LIMIT + 3 + 3
-    other = beside.answer(LIMIT)
     assert "interrupted" in other["text"] and other["done"], world.log()
     after = world.until("up", UP, starts=before["starts"] + 1)
     assert after["pid"] != before["pid"] and not gone({before["pid"]}, 0)
-    assert world.ask("two", "hang")["text"].startswith("heard"), world.log()
-    assert int(world.ask("three", "beside")["text"].split()[1]) >= 2, "the conversation lost what it knew"
+    assert int(world.ask("two", "hang")["text"].split()[1]) >= 2, "the conversation lost what it knew"
+    assert int(world.ask("two", "beside")["text"].split()[1]) >= 2, "the conversation lost what it knew"
 
 
 def test_a_second_hermes_that_falls_silent_is_replaced(world):
@@ -287,9 +305,9 @@ def test_one_that_does_not_start_gets_a_new_folder(make, world):
 def test_a_slow_healthy_start_is_not_ended(make, world):
     """T13: nothing compiled, every processor taken several times over. It takes longer than a member waits; the member
     is told, the start goes on."""
-    slow = make({"member_start_seconds": 5, "member_silence_seconds": 5, "member_turn_seconds": UP})
+    slow = make({"member_start_seconds": 10, "member_silence_seconds": 5, "member_turn_seconds": UP})
     subprocess.run(["rm", "-rf", str(slow.member.folder / "run" / "pycache")], check=True)
-    busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(4 * (os.cpu_count() or 1))]
+    busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(BURNERS)]
     try:
         began = time.monotonic()
         slow.broker.start()
@@ -301,7 +319,7 @@ def test_a_slow_healthy_start_is_not_ended(make, world):
         for process in busy:
             process.kill()
             process.wait()
-    assert took > 5, "this start was not slow: the test shows nothing"
+    assert took > 10, "this start was not slow: the test shows nothing"
     assert "not available" in early["text"]
     assert status["starts"] == 1 and slow.status()["starts"] == 1, slow.log()
     assert said["text"].startswith("heard"), (said, slow.log())
@@ -323,7 +341,8 @@ time.sleep(3600)
 def test_nothing_is_left_of_a_killed_gateway(source, model, make, world, tmp_path):
     """T15: ``kill -9`` of the gateway in the middle of an answer. The broker, the keeper, the second Hermes and a
     process it started in a session of its own are gone. The conversation goes on with the next gateway."""
-    folder, settings = tmp_path / "broker", {"member_turn_seconds": 60}
+    # A home too deep for a socket's path, which Hermes needs one of.
+    folder, settings = tmp_path / ("a-long-way-down-" * 5), {"member_turn_seconds": 60}
     run = folder / "members" / "run"
     run.mkdir(parents=True)
     subprocess.run(["cp", "-a", str(make.compiled[0]), str(run / "pycache")], check=True)
@@ -333,7 +352,7 @@ def test_nothing_is_left_of_a_killed_gateway(source, model, make, world, tmp_pat
                               files=json.dumps(files(model)), src=str(source))
         process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
         there = World(folder, settings)
-        there.port, broker = json.loads(process.stdout.readline())
+        there.port, there.pid = json.loads(process.stdout.readline())
         there.broker.running = lambda: process.poll() is None
         return process, there
 
@@ -353,9 +372,8 @@ def test_nothing_is_left_of_a_killed_gateway(source, model, make, world, tmp_pat
         there.until("up", UP)
         assert int(there.ask("two", "s")["text"].split()[1]) >= 2, there.log()
         every = below(process.pid)
-        broker = next(p for p in every if there.status()["pid"] in below(p) and p in _children(process.pid))
-        os.kill(broker, signal.SIGKILL)                 # the broker alone: its keeper ends the rest
-        assert not gone(every - {broker}, 25), there.log()
+        os.kill(there.pid, signal.SIGKILL)              # the broker alone: its keeper ends the rest
+        assert not gone(every - {there.pid}, 25), there.log()
     finally:
         process.kill()
         process.wait()

@@ -1,5 +1,6 @@
 """The gateway's side of the broker as tests play it: starts one broker with one member profile and talks to it the way
-Hermes' proxy mode does. Used with a real Hermes (``tests/second_hermes``) and with a stand-in for it (``tests/unit``)."""
+Hermes' proxy mode does. Used with a real Hermes (``tests/second_hermes``) and with a stand-in for it
+(``tests/unit``)."""
 
 from __future__ import annotations
 
@@ -62,20 +63,25 @@ def _line(pid: int) -> str:
 class World:
     """``folder``: the plugin's folder of the broker; ``settings``: the broker's; the rest as ``Member``."""
 
-    def __init__(self, folder: Path, settings: dict, **member) -> None:
+    def __init__(self, folder: Path, settings: dict, key: str = KEY, **member) -> None:
         from dsp.broker.launch import Broker
         from dsp.broker.second_hermes import Member, _free_port
 
         self.folder, self.port = Path(folder), _free_port()
-        self.member = Member(name="members", folder=self.folder / "members", key=KEY, **member)
+        self.key, self.pid = key, 0
+        self.member = Member(name="members", folder=self.folder / "members", key=key, **member)
         self.home = self.member.folder / "run" / "hermes"
         self.broker = Broker(port=self.port, folder=self.folder, settings=settings, members=[self.member])
 
     def status(self) -> dict:
+        """What the running broker wrote; an earlier one's is none. ``pid``: the broker's, where it is not our child."""
         try:
-            return json.loads((self.folder / "broker.json").read_text())["members"]["members"]
+            said = json.loads((self.folder / "broker.json").read_text())
+            if (self.broker.process.pid if self.broker.process else self.pid) in (0, said["pid"]):
+                return said["members"]["members"]
         except (OSError, ValueError, KeyError):
-            return {"state": "?", "starts": 0, "pid": None}
+            pass
+        return {"state": "?", "starts": 0, "pid": None}
 
     def until(self, state: str, seconds: float, starts: int = 0) -> dict:
         end = time.monotonic() + seconds
@@ -94,7 +100,7 @@ class World:
                 text += f"--- {path.name}\n{path.read_text(errors='replace')[-6000:]}\n"
         return text
 
-    def ask(self, text: str, session: str = "s1", *, key: str = KEY, give_up_after: float = 0) -> dict:
+    def ask(self, text: str, session: str = "s1", *, key: "str | None" = None, give_up_after: float = 0) -> dict:
         """One message as Hermes' proxy mode sends it: ``{"status", "text", "done", "seconds"}``."""
         began = time.monotonic()
         link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=give_up_after or 600)
@@ -109,7 +115,8 @@ class World:
                 time.sleep(0.02)
         began = time.monotonic()
         link.request("POST", "/v1/chat/completions", json.dumps(body), {
-            "Authorization": f"Bearer {key}", "Content-Type": "application/json", "X-Hermes-Session-Id": session})
+            "Authorization": f"Bearer {self.key if key is None else key}", "Content-Type": "application/json",
+            "X-Hermes-Session-Id": session})
         answer, said, done = link.getresponse(), "", False
         try:
             for line in answer:

@@ -37,7 +37,7 @@ class Settings:
     member_confinement_required: bool = False
     # The longest pause between two starts that failed.
     member_restart_pause_seconds: float = 300.0
-    # After so many second Hermes in a row that answered nobody, its folder is set aside once and made anew.
+    # After so many second Hermes in a row that answered nobody, a new folder is tried once.
     member_lives_before_new_folder: int = 3
     # The most the broker reads of one answer, in bytes. The longest answer measured had 13 000 characters.
     member_answer_bytes: int = 1 << 20

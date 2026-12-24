@@ -11,7 +11,10 @@ and leads a process group of its own; what left that group and lost its parent b
 the numbers used here can meanwhile mean another process.
 
 The lock on the folder is taken before the start and handed to the second Hermes as an open file: it is free when the
-last process of an earlier second Hermes is gone, and not before, so no two of them ever share a folder.
+earlier second Hermes and its keeper are gone, and not before, so no two of them ever share a folder.
+
+A keeper that is killed itself takes the second Hermes with it (``confine.end_with``). What that one had started is the
+broker's child then and ended there (:func:`end_strays`).
 """
 
 import ctypes
@@ -67,8 +70,7 @@ class Keeper:
                 time.sleep(0.05)
 
     def start(self) -> None:
-        if sys.platform.startswith("linux"):
-            ctypes.CDLL(None).prctl(_SUBREAPER, 1, 0, 0, 0)
+        adopt_orphans()
         lock = self.take_folder()
         inside = dict(self.orders["inside"], parent=os.getpid())
         env, extra, read = dict(self.orders["env"]), {}, None
@@ -82,11 +84,21 @@ class Keeper:
         with self.guard, open(self.orders["log"], "ab") as log:
             self.child = subprocess.Popen(self.orders["argv"], env=env, cwd=self.orders["cwd"],
                                           stdin=subprocess.DEVNULL, stdout=log, stderr=log, **extra)
-        say(pid=self.child.pid)
+        say(pid=self.child.pid, first_out_of_memory=self._first_out_of_memory())
         if read is not None:
             os.close(write)
             self.reporting = threading.Thread(target=self._report, args=(read,), daemon=True)
             self.reporting.start()
+
+    def _first_out_of_memory(self) -> bool:
+        """Where the memory of the machine or container runs out, the kernel ends the process with the highest score:
+        the second Hermes and what it starts, not the gateway. Raising it takes no privileges."""
+        try:
+            with open(f"/proc/{self.child.pid}/oom_score_adj", "w", encoding="ascii") as score:
+                score.write("1000")
+            return True
+        except OSError:
+            return False
 
     def _report(self, fd: int) -> None:
         with os.fdopen(fd, encoding="utf-8", errors="replace") as lines:
@@ -145,25 +157,31 @@ class Keeper:
                     pass
                 self.gone.set()
                 _, status = os.waitpid(self.child.pid, 0)
-            self._sweep()
+            while end_strays():                                     # what it started in groups of their own
+                time.sleep(0.02)
             return os.waitstatus_to_exitcode(status)
 
-    def _sweep(self) -> None:
-        """What it started in groups of their own is this process' child by now (Linux): ended the same way."""
-        while True:
-            for pid in _children():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-            try:
-                if os.waitpid(-1, os.WNOHANG) == (0, 0):
-                    time.sleep(0.02)
-            except ChildProcessError:
-                return
+
+def adopt_orphans() -> None:
+    """Processes below this one that lose their parent become its children, not those of the system's first process
+    (Linux; elsewhere they are out of reach)."""
+    if sys.platform.startswith("linux"):
+        ctypes.CDLL(None).prctl(_SUBREAPER, 1, 0, 0, 0)
 
 
-def _children() -> list:
+def end_strays(but: "tuple | set" = ()) -> int:
+    """End every child of this process except ``but``. How many there still were: called until there is none."""
+    strays = [pid for pid in children() if pid not in but]
+    for pid in strays:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            pass
+    return len(strays)
+
+
+def children() -> list:
     """The processes whose parent this one is, as the kernel lists them."""
     found, me = [], os.getpid()
     try:

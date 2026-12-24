@@ -1,25 +1,28 @@
 """The limits of the second Hermes, set by itself before Hermes is loaded (``inside.py``): memory, priority, what it may
 open. Standard library only.
 
-Linux' Landlock closes everything the process is not given: it may write its own folder, read the system's and Hermes'
-own files, and open nothing else, the Hermes root with the bot's configuration and keys included. It takes no
-privileges, holds for every process the second Hermes starts, and cannot be taken back. From ABI 6 on the process may
-also signal no process outside of it. Network is not limited: the second Hermes has to reach its model.
+Linux' Landlock closes what the process is not given: it may write its own folder, read the system's and Hermes' own
+files, and read, write, create or delete nothing else, the Hermes root with the bot's configuration and keys included.
+It takes no privileges, holds for every process the second Hermes starts, and cannot be taken back. From ABI 6 on the
+process may also signal no process outside of it, from ABI 9 on connect to no local socket outside of it.
+
+What stays open: the network (the second Hermes has to reach its model), and what Landlock does not know: whether a
+file exists, and the mode and times of files of the same user (``chmod``, ``utime``).
 """
 
 from __future__ import annotations
 
 import ctypes
 import os
+import stat
 import struct
 import sys
-from pathlib import Path
 from typing import Any, Iterable
 
 # Landlock's own numbers (linux/landlock.h); the system call numbers are the same on every architecture.
 _CREATE, _ADD_RULE, _RESTRICT = 444, 445, 446
 _EXECUTE, _WRITE_FILE, _READ_FILE, _READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
-_REFER, _TRUNCATE, _IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15          # since ABI 2, 3 and 5
+_REFER, _TRUNCATE, _IOCTL_DEV, _RESOLVE_UNIX = 1 << 13, 1 << 14, 1 << 15, 1 << 16      # since ABI 2, 3, 5 and 9
 _BASE = (1 << 13) - 1                                              # the thirteen rights of ABI 1
 _SCOPE_ABSTRACT_UNIX, _SCOPE_SIGNAL = 1 << 0, 1 << 1               # since ABI 6
 _READ = _EXECUTE | _READ_FILE | _READ_DIR
@@ -28,17 +31,18 @@ _NO_NEW_PRIVS, _PDEATHSIG = 38, 1                                  # prctl
 _SIGKILL = 9
 
 # What a Python program needs of the system. Single files and folders of /etc, not all of it: a gateway that runs as
-# root could read every secret there.
+# root could read every secret there. Not the list of the system's users either: the second Hermes is told its name.
 SYSTEM_READS = (
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/nix/store", "/proc", "/sys",
     "/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/etc/ca-certificates.conf", "/etc/crypto-policies",
     "/etc/resolv.conf", "/etc/hosts", "/etc/hostname", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf",
-    "/etc/services", "/etc/protocols", "/etc/localtime", "/etc/timezone", "/etc/passwd", "/etc/group",
+    "/etc/services", "/etc/protocols", "/etc/localtime", "/etc/timezone",
     "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/os-release", "/etc/mime.types", "/etc/machine-id",
-    "/run/systemd/resolve", "/run/resolvconf", "/var/lib/ca-certificates",
+    "/run/resolvconf", "/var/lib/ca-certificates",
     "/dev/zero", "/dev/random", "/dev/urandom",
 )
 SYSTEM_WRITES = ("/dev/null", "/dev/tty")
+NAME_SERVICE = "/run/systemd/resolve"                              # read, and its sockets asked
 
 
 def _libc():
@@ -77,7 +81,9 @@ def landlock(reads: Iterable[str], writes: Iterable[str]) -> int:
     abi = landlock_abi()
     if not abi:
         raise OSError("this kernel has no Landlock")
-    every = _BASE | (_REFER if abi >= 2 else 0) | (_TRUNCATE if abi >= 3 else 0) | (_IOCTL_DEV if abi >= 5 else 0)
+    sockets = _RESOLVE_UNIX if abi >= 9 else 0
+    every = _BASE | (_REFER if abi >= 2 else 0) | (_TRUNCATE if abi >= 3 else 0) | (_IOCTL_DEV if abi >= 5 else 0) \
+        | sockets
     attr = struct.pack("=Q", every)
     if abi >= 4:
         attr += struct.pack("=Q", 0)                                # no rule for the network
@@ -87,7 +93,7 @@ def landlock(reads: Iterable[str], writes: Iterable[str]) -> int:
     if ruleset < 0:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
     try:
-        for paths, access in ((reads, _READ), (writes, every)):
+        for paths, access in ((reads, _READ), ([NAME_SERVICE], _READ | sockets), (writes, every)):
             for path in paths:
                 _allow(ruleset, path, access)
         if _libc().prctl(_NO_NEW_PRIVS, 1, 0, 0, 0):
@@ -105,7 +111,7 @@ def _allow(ruleset: int, path: str, access: int) -> None:
     except OSError:
         return
     try:
-        if not os.path.isdir(f"/proc/self/fd/{fd}"):
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
             access &= _ON_FILES
         if _syscall(_ADD_RULE, ruleset, 1, struct.pack("=Qi", access, fd), 0):
             raise OSError(ctypes.get_errno(), f"landlock_add_rule {path}")
@@ -137,8 +143,7 @@ def limits(memory_bytes: int, nice: int) -> dict[str, Any]:
     """Memory and priority of this process and its children: what was set, by name.
 
     ``memory_bytes`` bounds the address space of each process. Where the memory of the machine or container runs out
-    before that, the kernel ends a process: the second Hermes asks to be the first (the highest ``oom_score_adj``), so
-    it is not the gateway."""
+    before that, the kernel ends a process: the keeper has seen to it that it is this one, not the gateway."""
     done: dict[str, Any] = {}
     try:
         import resource
@@ -152,11 +157,6 @@ def limits(memory_bytes: int, nice: int) -> dict[str, Any]:
             done["memory_bytes"] = limit
         except (OSError, ValueError):                               # macOS does not know the limit
             pass
-    try:
-        Path("/proc/self/oom_score_adj").write_text("1000", encoding="ascii")
-        done["first_out_of_memory"] = True
-    except OSError:
-        pass
     try:
         done["nice"] = os.nice(nice)
     except OSError:
