@@ -38,6 +38,19 @@ import (
 // resolution, no version; '-infinity' is no version either and lists the row.
 const aheadOfBaseSQL = `(b.updated_at <> m.synced_at AND m.synced_at <> 'infinity')`
 
+// pushRefusedSQL is the condition under which the forge has refused what a push
+// would send of the mapping m of the project p, whose block is b, as it is now:
+// MarkPushRefused noted it, and neither the block nor the base has changed since,
+// nor the repository. Such a mapping stays a push candidate, behind all others
+// (ListRefusedPushes).
+var pushRefusedSQL = `(m.metadata ? 'push_refused' AND m.metadata->'push_refused' @> jsonb_build_object('version', ` + utcJSON(`b.updated_at`) + `,
+	'base', m.base_hash, 'repository', COALESCE(p.sync_cursor->'repository'->>'id', '')))`
+
+// commentWaitsSQL is the condition under which a push does not send the new
+// comment m: the mapping of its issue, pm, has no number yet, is not there or
+// stands behind the push gate.
+const commentWaitsSQL = `(m.entity_kind = 'comment' AND m.forge_id = 0 AND NOT COALESCE(pm.forge_id > 0 AND NOT pm.synced_at = 'infinity'::timestamptz, false))`
+
 // IssuePushCandidate is one ctx-ahead issue mapping + the block fields the push
 // field-diff needs. BaseFields is the last-synced canonical projection (nil on a
 // legacy row); ForgeID 0 = a local draft (push-create).
@@ -46,7 +59,7 @@ type IssuePushCandidate struct {
 	BaseHash   string
 	BaseFields json.RawMessage
 	ForgeStamp *time.Time // the mapping's forge_updated_at
-	Block      Block      // ID, Title, Content, Metadata, Scope, WorkflowStatus
+	Block      Block      // ID, Title, Content, Metadata, Scope, WorkflowStatus, UpdatedAt
 }
 
 // CommentPushCandidate is one ctx-ahead comment mapping. ParentForgeID is the
@@ -60,26 +73,40 @@ type CommentPushCandidate struct {
 	BlockID       string
 	Content       string
 	Metadata      map[string]any
+	UpdatedAt     time.Time
 	ParentForgeID int64
 }
+
+const issuePushCandidatesSQL = `
+	SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
+	       b.id::text, b.title, b.content, b.metadata, b.scope, COALESCE(b.workflow_status,''), b.updated_at
+	  FROM context_project_sync_map m
+	  JOIN context_projects p ON p.id = m.project_id
+	  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
+	 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND m.ahead AND NOT m.conflict
+	   AND NOT b.is_archived
+	   AND (m.forge_id = 0 OR ` + aheadOfBaseSQL + `)`
 
 // ListIssuePushCandidates returns up to `limit` ctx-ahead issue mappings for a
 // project, forge_id ASC (drafts first). conflict rows are excluded (a conflict is
 // the user's domain — 0 wire writes, §4.5.2), and so is a block that was moved
 // out of the project's scope: the pull writes none, and what another scope holds
-// is not the project's to send.
+// is not the project's to send. What the forge refuses as it is stands in a list
+// of its own (ListRefusedPushes): first in this one, it took the rate of the run,
+// and from limit on the listing, from everything behind it in every run (issue
+// #839).
 func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]IssuePushCandidate, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
-		       b.id::text, b.title, b.content, b.metadata, b.scope, COALESCE(b.workflow_status,'')
-		  FROM context_project_sync_map m
-		  JOIN context_projects p ON p.id = m.project_id
-		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
-		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'issue' AND m.ahead AND NOT m.conflict
-		   AND NOT b.is_archived
-		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
-		 ORDER BY m.forge_id ASC
-		 LIMIT $2`, projectID, limit)
+	return issuePushCandidates(ctx, pool, ` AND NOT `+pushRefusedSQL+` ORDER BY m.forge_id ASC LIMIT $2`, projectID, limit)
+}
+
+// IssuePushCandidateOf is the candidate of one block, refused or not; none when
+// it is no candidate any more.
+func IssuePushCandidateOf(ctx context.Context, pool *pgxpool.Pool, projectID, blockID string) ([]IssuePushCandidate, error) {
+	return issuePushCandidates(ctx, pool, ` AND m.block_id = $2::uuid`, projectID, blockID)
+}
+
+func issuePushCandidates(ctx context.Context, pool *pgxpool.Pool, which string, args ...any) ([]IssuePushCandidate, error) {
+	rows, err := pool.Query(ctx, issuePushCandidatesSQL+which, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list issue push candidates: %w", err)
 	}
@@ -88,7 +115,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 	for rows.Next() {
 		var c IssuePushCandidate
 		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp,
-			&c.Block.ID, &c.Block.Title, &c.Block.Content, &c.Block.Metadata, &c.Block.Scope, &c.Block.WorkflowStatus); err != nil {
+			&c.Block.ID, &c.Block.Title, &c.Block.Content, &c.Block.Metadata, &c.Block.Scope, &c.Block.WorkflowStatus, &c.Block.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan issue push candidate: %w", err)
 		}
 		out = append(out, c)
@@ -96,31 +123,41 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 	return out, rows.Err()
 }
 
+const commentPushCandidatesSQL = `
+	SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
+	       b.id::text, b.content, b.metadata, b.updated_at, COALESCE(pm.forge_id, 0)
+	  FROM context_project_sync_map m
+	  JOIN context_projects p ON p.id = m.project_id
+	  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
+	  LEFT JOIN context_project_sync_map pm
+	         ON pm.block_id = b.parent_id AND pm.project_id = m.project_id AND pm.entity_kind = 'issue'
+	 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND m.ahead AND NOT m.conflict
+	   AND NOT b.is_archived
+	   AND (m.forge_id = 0 OR ` + aheadOfBaseSQL + `)
+	   AND NOT ` + commentWaitsSQL
+
 // ListCommentPushCandidates returns up to `limit` ctx-ahead comment mappings for a
 // project, forge_id ASC. It resolves each comment's parent issue forge number via
 // the parent block's issue mapping (0 = parent not pushed yet). Run AFTER the
 // issue leg so a freshly written parent number is visible (§4.5.2 issue-first).
-// Of the project's scope alone, as the issues.
+// Of the project's scope alone and without what the forge refuses as it is, as
+// the issues.
 //
 // A drafted comment whose issue has no number yet, or stands behind the push
 // gate, is not listed: the push sends none of them, and as the first in the order
 // they took the places of the comments behind them, all of a run's from limit on
-// (issue #509).
+// (issue #509). CountPushLeft counts them.
 func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]CommentPushCandidate, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
-		       b.id::text, b.content, b.metadata, COALESCE(pm.forge_id, 0)
-		  FROM context_project_sync_map m
-		  JOIN context_projects p ON p.id = m.project_id
-		  JOIN context_blocks b ON b.id = m.block_id AND b.scope = p.scope
-		  LEFT JOIN context_project_sync_map pm
-		         ON pm.block_id = b.parent_id AND pm.project_id = m.project_id AND pm.entity_kind = 'issue'
-		 WHERE m.project_id = $1::uuid AND m.entity_kind = 'comment' AND m.ahead AND NOT m.conflict
-		   AND NOT b.is_archived
-		   AND (m.forge_id = 0 OR `+aheadOfBaseSQL+`)
-		   AND (m.forge_id > 0 OR pm.forge_id > 0 AND NOT pm.synced_at = 'infinity'::timestamptz)
-		 ORDER BY m.forge_id ASC
-		 LIMIT $2`, projectID, limit)
+	return commentPushCandidates(ctx, pool, ` AND NOT `+pushRefusedSQL+` ORDER BY m.forge_id ASC LIMIT $2`, projectID, limit)
+}
+
+// CommentPushCandidateOf is IssuePushCandidateOf for a comment.
+func CommentPushCandidateOf(ctx context.Context, pool *pgxpool.Pool, projectID, blockID string) ([]CommentPushCandidate, error) {
+	return commentPushCandidates(ctx, pool, ` AND m.block_id = $2::uuid`, projectID, blockID)
+}
+
+func commentPushCandidates(ctx context.Context, pool *pgxpool.Pool, which string, args ...any) ([]CommentPushCandidate, error) {
+	rows, err := pool.Query(ctx, commentPushCandidatesSQL+which, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list comment push candidates: %w", err)
 	}
@@ -129,7 +166,7 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 	for rows.Next() {
 		var c CommentPushCandidate
 		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp,
-			&c.BlockID, &c.Content, &c.Metadata, &c.ParentForgeID); err != nil {
+			&c.BlockID, &c.Content, &c.Metadata, &c.UpdatedAt, &c.ParentForgeID); err != nil {
 			return nil, fmt.Errorf("store: scan comment push candidate: %w", err)
 		}
 		out = append(out, c)

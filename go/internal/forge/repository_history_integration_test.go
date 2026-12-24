@@ -243,7 +243,7 @@ func TestForgeHistoryOfAnotherRepositoryStopsUntilItIsDecided(t *testing.T) {
 	reset := func(id string) (found bool) {
 		t.Helper()
 		if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) (err error) {
-			found, _, _, err = store.ResetForgeStamps(ctx, tx, e.proj.ID, e.proj.Scope, id)
+			found, _, _, err = store.ResetForgeStamp(ctx, tx, e.proj.ID, e.proj.Scope, id)
 			return err
 		}); err != nil {
 			t.Fatal(err)
