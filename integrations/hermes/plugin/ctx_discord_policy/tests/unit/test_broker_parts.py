@@ -334,7 +334,7 @@ async def test_what_became_of_handing_a_message_over(answers, handed):
 def test_a_trial_cut_off_between_two_steps(tmp_path, left):
     """What belongs to the folder was moved and the folder not yet; or the folder is back and the rest is not."""
     member = second_hermes.Member(name="m", folder=tmp_path, key="k")
-    entry = tmp_path / "set-aside" / "then"
+    entry = tmp_path / "set-aside" / "then.moving"
     (tmp_path / "run" / "hermes").mkdir(parents=True)
     entry.mkdir(parents=True)
     stored = {"runs": {"k": {"session": "s", "by": "b", "run_id": "r"}}, "names": {"s1": "s1~x"}}
@@ -786,7 +786,7 @@ def test_nothing_that_was_laid_aside_makes_way_for_another(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("trial", [True, False])
-@pytest.mark.parametrize("step", range(1, 16))
+@pytest.mark.parametrize("step", range(1, 20))
 def test_a_broker_that_ends_while_a_folder_is_laid_aside_loses_nothing(tmp_path, monkeypatch, trial, step):
     """Whatever step was its last: the next ones come to the same, and every folder is still there with its runs. In a
     trial the old one comes back."""
@@ -1094,6 +1094,13 @@ def test_the_disk_has_something_in_reserve_for_the_gateway(tmp_path, monkeypatch
     assert "ending" in reserve.take("a") and not list(tmp_path.iterdir())      # nobody would come to remove it
 
 
+def test_half_a_reserve_of_an_earlier_broker_holds_nobody_up(tmp_path):
+    """It takes the room that a start is refused for."""
+    (tmp_path / "reserve.new").write_bytes(b"half")
+    second_hermes.Reserve(tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
 def test_a_reserve_that_cannot_be_made_starts_nothing(tmp_path, monkeypatch):
     def full(*args):
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -1143,6 +1150,19 @@ def test_a_turn_that_has_not_heard_yet_writes_nothing_for_the_next_folder(tmp_pa
     assert second.runs.left() == {} and set(Runs(entry / "runs.json").left()) == {"k"}
     second.runs.handing_over("k3", "s", {"input": "three"})
     assert set(second.runs.left()) == {"k3"}
+
+
+def test_what_the_operator_is_removing_gives_nothing_to_the_folder_in_use(tmp_path):
+    """`rm -r` takes the folder first, say, and a start comes in between: its runs are about nothing that is left."""
+    second = _filled(tmp_path)
+    second.runs.handing_over("k", "s", {"input": "one"})
+    second.outgrown = True
+    second._folder()
+    entry = Path(second.laid_aside()[0]["folder"])
+    shutil.rmtree(entry / "run")
+    second = second_hermes.SecondHermes(second.member, second.settings)
+    second._folder()
+    assert second.runs.left() == {} and (entry / "runs.json").exists() and second.laid_aside() == []
 
 
 def test_a_folder_that_could_not_be_laid_aside_goes_on_with_its_runs(tmp_path, monkeypatch):

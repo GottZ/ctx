@@ -54,6 +54,7 @@ HERE = Path(__file__).resolve().parent
 AT_WORK = 0.1           # of one core. Measured: 0.00 where a start waits on a FIFO, 0.03 idle, about 1 during a start
 LEAST_FOLDER = 1 << 29  # 512 MiB: several times what a new folder has (settings.py), however full the disk is
 LEAST_FILES = 30_000    # the same: a new one had 4 700 to 5 400
+MOVING = ".moving"
 _WITH_IT = ("runs.json", "run.limit.json")              # what was written down about a folder, beside it
 _FOLDERS = ("home", "home/.git", "hermes", "tmp", "locks", "pycache", "managed")          # made in its folder
 # What is wrong with a folder in which something lies where a folder or a file belongs, or that was closed to its owner.
@@ -197,6 +198,9 @@ class Reserve:
         """Without a folder: none is asked for."""
         self.file, self.users, self._lock = folder and Path(folder) / "reserve", set(), threading.Lock()
         self._over = False
+        if self.file:                                   # one that a broker which ended had not made to the end
+            with suppress(OSError):
+                self.file.with_name("reserve.new").unlink()
 
     def take(self, user: str) -> str:
         """Before a start of ``user``'s, until :meth:`let_go`. Why there is none, in words."""
@@ -947,7 +951,8 @@ class SecondHermes:
 
     def _lay_aside(self, why: str, entry: Optional[Path] = None) -> Path:
         """Its folder, with all that was said of it: another takes the place. Beside those laid aside before."""
-        entry = entry or self._new_entry()
+        named = entry or self._new_entry()
+        entry = _moving(named)
         entry.mkdir(parents=True, mode=0o700)
         (entry / "why.json").write_text(json.dumps({"since": _when(time.time()), "why": why}), encoding="utf-8")
         self.runs.retire()                              # a turn that has not heard yet would write them anew
@@ -955,19 +960,24 @@ class SecondHermes:
             if (self.folder / name).exists():
                 os.replace(self.folder / name, entry / name)
         os.replace(self.run, entry / "run")             # last: without it the rest is put back, see _tidy
+        os.replace(entry, named)
         self.runs, self._might = Runs(self.runs.path, self.way), (math.inf, math.inf)
-        return entry
+        return named
 
     def _entries(self) -> list[Path]:
         return sorted(self.aside.iterdir()) if self.aside.exists() else []
 
     def _tidy(self) -> bool:
-        """What is left of an entry whose folder is not in it: a broker ended before it was moved there, or it was taken
-        back. Its runs and its limit go to the folder they were said of. Returns whether there were any. Raises
-        :class:`Held` where they cannot be: it would write runs of its own, and the names of its conversations be lost."""
+        """What was on its way when a broker ended. With its folder in it, it is laid aside. Else that is still, or again,
+        in its place, and its runs and its limit go there too. Not what lies there without its folder under the name of
+        one that was laid aside: that is the operator, removing it. Returns whether anything was put back. Raises
+        :class:`Held` where it cannot be: it would write runs of its own, and the names of its conversations be lost."""
         put_back = False
         for entry in self._entries():
-            if os.path.lexists(entry / "run") or not entry.is_dir():
+            if entry.suffix != MOVING:
+                continue
+            if os.path.lexists(entry / "run"):
+                os.replace(entry, entry.with_suffix(""))
                 continue
             for name in _WITH_IT:
                 if (entry / name).exists() and not (self.folder / name).exists():
@@ -1020,7 +1030,9 @@ class SecondHermes:
         for name in _WITH_IT:
             (self.folder / name).unlink(missing_ok=True)
         self.grew.unlink(missing_ok=True)               # said of the new one: the old one would be laid aside for it
-        os.replace(self.old / "run", self.run)
+        entry = _moving(self.old)
+        os.replace(self.old, entry)
+        os.replace(entry / "run", self.run)
         self._tidy()                                    # its runs and its limit come back too
         self.runs, self._might, self.outgrown = Runs(self.runs.path, self.way), self._last_limit(), False
         self._trial_over("over")
@@ -1194,6 +1206,11 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _moving(entry: Path) -> Path:
+    """What it is called while something is moved into it or out of it."""
+    return entry.with_name(entry.name + MOVING)
 
 
 def _words(much: tuple[int, int]) -> str:
