@@ -42,8 +42,8 @@ The source references (``file:line``) are to Hermes main ``1c995639`` unless a r
 commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
-classification was checked against (``tests/contract/hermes_defaults.json``: Hermes main 1c995639, 6e1207a8890 and
-77ab3783930, 0.23.2, 1.0.4 to 1.0.6, 1.0.8).
+classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
+1.0.6, 1.0.8, 1.1.0 and main up to ccf7a54a5d31).
 """
 
 from __future__ import annotations
@@ -460,24 +460,30 @@ RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_rea
                 "tools/code_execution_tool.py:703; tools/file_tools.py:63")
 # browser: key by key since the review of 4.2.3 (lines at Hermes main 6e1207a8890). Hermes reads the block in its
 # browser tools' sessions (browser/session_cloud.py:browser_section,browser_cfg; browser/session_cdp.py:108-126), the
-# CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. One key is
-# read beside them, by the gateway's private-address guard: allow_private_urls (locked below), so a key Hermes adds
-# here is a finding until it is read. camofox is the block of a browser engine that left Hermes' core for a plugin.
+# CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. Two keys are
+# read beside them: allow_private_urls by the gateway's private-address guard (locked below), and headed at the end of
+# each turn, to leave a visible window open (there is none). So a key Hermes adds here is a finding until it is read.
+# camofox is the block of a browser engine that left Hermes' core for a plugin.
 # cdp_url, use_gateway and cloud_provider are also read when an agent or the gateway starts in the profile, to decide
 # whether the home uses Camofox (hermes_cli/left_core_migration/feature_use.py:camofox_in_use): cdp_url (or
 # BROWSER_CDP_URL) and a truthy use_gateway only say it does not, and stay allowed; cloud_provider: camofox says it
 # does, and Hermes installs the camofox plugin into a home without a config stamp or one from before the split
 # (migrate.py:_predates_split, _pending), so that value is refused (as CAMOFOX_URL in the profile's .env is locked).
+# use_real_profile runs those browser tools on a copy of the profile of the browser on the host, with its logins;
+# real_profile_pin and real_profile_browser (Hermes main ccf7a54a5d31, after 1.1.0) only say whose. All three are read by
+# the browser tools, the CLI, the Desktop app and the dashboard. A member's turn has no browser tool, and nothing else in
+# it reads them: tests/contract/test_member_profile_reach.py pins both; should it turn red, these three belong locked.
 RULES += _rules(ALLOWED, "browser.cloud_provider", f"{_N} unless camofox: the provider of a browser tool the member's "
                 "turn does not have", "browser/session_cloud.py:browser_cfg; "
                 "hermes_cli/left_core_migration/feature_use.py:camofox_in_use", refuse=_browser_provider)
 RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox cdp_url chromium_args "
                                            "command_timeout dialog_policy dialog_timeout_s engine executable_path "
-                                           "headed inactivity_timeout real_profile_autoclose real_profile_pin "
-                                           "use_gateway use_real_profile user_data_dir"),
+                                           "headed inactivity_timeout real_profile_autoclose real_profile_browser "
+                                           "real_profile_pin use_gateway use_real_profile user_data_dir"),
                 f"{_N}: only with a browser tool the member's turn does not have, or read by the CLI and dashboard",
                 "browser/session_cloud.py:browser_cfg; tools/browser_url_policy.py:123-150; "
-                "hermes_cli/browser_connect.py:575-585")
+                "hermes_cli/browser_connect.py:575-585; hermes_cli/browser_connect.py:real_profile_choice_in "
+                "(main ccf7a54a5d31)")
 RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database sessions session human_delay "
                          "streaming timezone context_file_max_chars context_file_read_timeout tools vision",
                 f"{_N}: compaction, limits, timing, display",
