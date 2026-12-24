@@ -38,6 +38,7 @@ from .gitops import (
     GitCommandError,
     GitEnvSpec,
     GitProbe,
+    add_unsent,
     compute_state,
     display_path,
     encode_pathspec,
@@ -49,6 +50,7 @@ from .gitops import (
     name_report,
     object_format,
     put_bytes,
+    put_left,
     put_stream,
     worktree_state,
 )
@@ -92,6 +94,8 @@ class GitPackResult:
     reused: bool = False
     case_collisions: tuple[tuple[str, str], ...] = ()
     ntfs_invalid: tuple[str, ...] = ()
+    left: str | None = None
+    """Object that lists everything still here that was not sent (``gitops.LeftOut``)."""
 
 
 @dataclass
@@ -99,15 +103,23 @@ class _Scan:
     excluded: list[NotTransferred] = field(default_factory=list)
     skipped: list[NotTransferred] = field(default_factory=list)
     pathspecs: set[str] = field(default_factory=set)
-    withheld: dict[str, NotTransferred] = field(default_factory=dict)
+    withheld: dict[bytes, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    names: dict[bytes, str] = field(default_factory=dict)
+    """Raw path and reason of everything left out (``gitops.LeftOut``)."""
 
-    def withhold(self, spec: str, left: NotTransferred) -> None:
+    def withhold(self, rec: bytes, why: str) -> None:
         """What the policy does not release: named as left behind, and a reason to read the repository again when it
         came in while git did (``pack_repo``)."""
-        self.excluded.append(left)
-        self.pathspecs.add(spec)
-        self.withheld[spec] = left
+        self.excluded.append(NotTransferred(display_path(rec), why))
+        self.pathspecs.add(encode_pathspec(rec))
+        self.withheld[rec] = self.names[rec] = why
+
+    def skip(self, rec: bytes, why: str) -> None:
+        """What cannot travel for what it is (too large, gone, unreadable …)."""
+        self.skipped.append(NotTransferred(display_path(rec), why))
+        self.pathspecs.add(encode_pathspec(rec))
+        self.names[rec] = why
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -135,6 +147,7 @@ def _scan_untracked(
             continue
         if rec.endswith(b"/"):
             out.excluded.append(NotTransferred(display_path(rec.rstrip(b"/")), "nested_repo"))
+            out.names[rec.rstrip(b"/")] = "nested_repo"
             continue
         count += 1
         top = rec.split(b"/", 1)[0] if b"/" in rec else b"."
@@ -145,16 +158,14 @@ def _scan_untracked(
         try:
             st = os.lstat(path)
         except OSError:
-            out.skipped.append(NotTransferred(display_path(rec), "missing"))
-            out.pathspecs.add(encode_pathspec(rec))
+            out.skip(rec, "missing")
             continue
         if stat.S_ISLNK(st.st_mode):
             if is_denied_name(os.fsdecode(rec), case_insensitive=cfg.case_insensitive) and not _lifted(cfg, path):
-                out.withhold(encode_pathspec(rec), NotTransferred(display_path(rec), "secret"))
+                out.withhold(rec, "secret")
             continue
         if not stat.S_ISREG(st.st_mode):
-            out.skipped.append(NotTransferred(display_path(rec), "special"))
-            out.pathspecs.add(encode_pathspec(rec))
+            out.skip(rec, "special")
             continue
         explicit = os.path.normpath(str(path)) in include
         verdict = check_source_file(path, cfg, explicit=explicit, item_root=root, cache=policy_cache)
@@ -162,10 +173,9 @@ def _scan_untracked(
             continue
         why = verdict.reason or "special"
         if why in {"size", "missing", "unreadable", "special"}:
-            out.skipped.append(NotTransferred(display_path(rec), why))
-            out.pathspecs.add(encode_pathspec(rec))
+            out.skip(rec, why)
         else:
-            out.withhold(encode_pathspec(rec), NotTransferred(display_path(rec), why))
+            out.withhold(rec, why)
     if count > cfg.max_untracked_files:
         top = [name for name, _ in per_dir.most_common(5)]
         raise PolicyDenied(
@@ -245,13 +255,23 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
         in_head = head is not None and (
             git.run(["cat-file", "-e", b"HEAD:" + rec], cwd=root, spec=spec, check=False).returncode == 0
         )
-        out.withhold(encode_pathspec(rec), NotTransferred(display_path(rec), why))
+        out.withhold(rec, why)
         if in_head:
             is_what = "cannot be read" if why == "unreadable" else "looks like a secret file"
             out.warnings.append(
                 f"{display_path(rec)} {is_what}, but git tracks it: the version in the last commit "
                 "travels with the git history, its uncommitted changes do not travel"
             )
+
+
+def _ignored(git: Git, root: Path, cancelled: Callable[[], bool]) -> dict[bytes, str]:
+    """What git ignores in the work tree: a folder the rules name as one entry, elsewhere each file. git lists a folder
+    that merely holds nothing else too, with its files after it: the files say it."""
+    spec = GitEnvSpec(profile="source", ceiling=root.parent)
+    args = ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"]
+    found = [rec for rec in git.iter_z(args, cwd=root, spec=spec, cancelled=cancelled) if rec]
+    above = {rec[: i + 1] for rec in found for i, ch in enumerate(rec[:-1]) if ch == 0x2F}
+    return {rec.rstrip(b"/"): "ignored" for rec in found if rec not in above}
 
 
 def _scan_all(git: Git, root: Path, cfg: PolicyConfig, include: frozenset[str], cancelled: Callable[[], bool]) -> _Scan:
@@ -721,9 +741,9 @@ def pack_repo(
         again = _scan_all(git, r, cfg, include, cancelled)
         if again.withheld.keys() <= scan.withheld.keys():
             break
-        for path, left in scan.withheld.items():  # once withheld, withheld: names that come and go end this too
+        for path, why in scan.withheld.items():  # once withheld, withheld: names that come and go end this too
             if path not in again.withheld:
-                again.withhold(path, left)
+                again.withhold(path, why)
         scan = again
     state = GitState(
         head=sw.head or "",
@@ -788,10 +808,11 @@ def pack_repo(
         )
         reused = False
     head_doc = {"ref": sw.branch, "commit": sw.head}
-    case_pairs, ntfs_invalid, name_warnings = name_report(
-        GitProbe(git, profile="received").ls_tree_paths(str(repo), state.worktree_tree)
-    )
+    paths = GitProbe(git, profile="received").ls_tree_paths(str(repo), state.worktree_tree)
+    case_pairs, ntfs_invalid, name_warnings = name_report(paths)
     warnings += name_warnings
+    names = {**_ignored(git, r, cancelled), **again.names, **scan.names}
+    add_unsent(r, {os.fsencode(p) for p in paths}, names, cancelled)
     return GitPackResult(
         state=state,
         index_commit=index_commit,
@@ -812,6 +833,7 @@ def pack_repo(
         reused=reused,
         case_collisions=tuple((a, b) for a, b in case_pairs),
         ntfs_invalid=tuple(ntfs_invalid),
+        left=put_left(store, names),
     )
 
 
@@ -836,6 +858,7 @@ def pack_item(item_id: str, result: GitPackResult) -> dict:
         "excluded": [{"path": n.path, "why": n.why} for n in result.excluded],
         "skipped": [{"path": n.path, "why": n.why} for n in result.skipped],
         "exclude_pathspecs": list(result.state.exclude_pathspecs),
+        "left": result.left,
         "lfs_objects": result.lfs_manifest,
         "case_collisions": [list(pair) for pair in result.case_collisions],
         "ntfs_invalid": list(result.ntfs_invalid),

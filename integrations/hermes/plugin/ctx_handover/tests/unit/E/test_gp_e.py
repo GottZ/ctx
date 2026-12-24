@@ -459,22 +459,22 @@ def test_tree_update_whose_undo_fails_needs_attention(user_home, cfg, store, han
     (a backup cannot be moved back), the step must report ``needs_attention`` — not re-raise the first error as if
     the destination were untouched (the orchestration would then roll back the other steps and call it undone)."""
     _dest, state = _tree_update(user_home, cfg, store, handover_root, tmp_path)
-    real_replace, real_move = os.replace, filetree._move
+    real_link, real_move = os.link, filetree._move
     swaps = {"n": 0}
 
-    def replace(src, dst, *a, **kw):
+    def link(src, dst, *a, **kw):
         if ".ctxh-gpe001" in os.fspath(src):
             swaps["n"] += 1
             if swaps["n"] == 2:
                 raise OSError(errno.ENOSPC, "No space left on device")
-        return real_replace(src, dst, *a, **kw)
+        return real_link(src, dst, *a, **kw)
 
     def move(src, dst):
         if Path(src).parent == tmp_path / "backup":
             raise OSError(errno.EIO, "Input/output error")
         return real_move(src, dst)
 
-    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "link", link)
     monkeypatch.setattr(filetree, "_move", move)
     with pytest.raises(ConflictError) as got:
         filetree.commit(state)

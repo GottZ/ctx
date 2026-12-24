@@ -38,7 +38,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO
@@ -54,7 +54,7 @@ from .errors import (
     PayloadTooLarge,
     PolicyDenied,
 )
-from .jsonutil import OBJECT_BLOCK_SIZE, check_object_manifest, loads_bounded, object_manifest_doc
+from .jsonutil import OBJECT_BLOCK_SIZE, canonical_bytes, check_object_manifest, loads_bounded, object_manifest_doc
 from .jsonutil import object_id as _object_id
 from .jsonutil import object_manifest as _split_object
 from .ledger import held_lock
@@ -275,6 +275,16 @@ def partial_exists(path: str | os.PathLike, dest: str | os.PathLike | None = Non
         kind="partial_exists",
         path=os.fspath(path),
         **({"dest": os.fspath(dest)} if dest is not None else {}),
+    )
+
+
+def prepared_by_older(path: str | os.PathLike) -> ConflictError:
+    """A step prepared by a plugin before 0.1.9 that has not finished: what it would delete was never checked."""
+    return ConflictError(
+        "this handover was prepared by an older version of ctx_handover, which could delete files here that the other "
+        "machine only did not send; nothing was changed, hand over again",
+        kind="prepared_by_older",
+        path=str(path),
     )
 
 
@@ -1928,6 +1938,146 @@ def dec_path(text: str) -> str:
     if text.startswith("b64:"):
         return os.fsdecode(base64.b64decode(text[4:], validate=True))
     return text
+
+
+# ---------------------------------------------------------------------------------------------------------
+# What a machine still has but did not send (pack document ``left``)
+# ---------------------------------------------------------------------------------------------------------
+
+LEFT_KIND = "ctxh.left"
+DOC_LIST_CAP = 1000
+"""Most ``excluded``/``skipped`` entries a file-tree pack item lists (the rest is counted in a warning)."""
+
+
+class LeftOut:
+    """What the machine that packed a folder still has in it and did not send — too large, held back by the policy,
+    ignored, no regular file, unreadable, a repository of its own, changed while it was read. ``names`` maps raw paths
+    (``/``-separated, relative to the folder) to the reason; the name of a folder stands for everything in it.
+
+    ``complete``: the list says all of it, so a path that is neither here nor in the pack is gone there. Only then may
+    the receiver take a missing path for deleted. ``shown`` holds names as plugins before 0.1.9 list them, for people
+    (``display_path``)."""
+
+    def __init__(self, names: Mapping[bytes, str], complete: bool, shown: Mapping[str, str] | None = None):
+        self.names = dict(names)
+        self.complete = complete
+        self.shown = dict(shown or {})
+
+    def why(self, rel: bytes) -> str | None:
+        """The reason ``rel`` or a folder above it was not sent, None when the list does not name it."""
+        while rel:
+            why = self.names.get(rel) or self.shown.get(display_path(rel))
+            if why is not None:
+                return why
+            rel = rel.rpartition(b"/")[0]
+        return self.names.get(b".") or self.shown.get(".")
+
+
+def add_unsent(
+    root: Path, sent: Collection[bytes], names: dict[bytes, str], cancelled: Callable[[], bool] = _never
+) -> None:
+    """Complete ``names`` (``LeftOut``) from the disk: every file, link or other thing under ``root`` that is neither
+    in ``sent`` nor named yet, so that what no list names is not there. Named folders and a repository's ``.git`` are
+    not entered, nor is a folder that travels as one entry (a submodule)."""
+    base = os.fsencode(root)
+    stack = [b""]
+    while stack:
+        if cancelled():
+            raise Cancelled("cancelled while reading the folder")
+        rel_dir = stack.pop()
+        try:
+            with os.scandir(os.path.join(base, rel_dir) if rel_dir else base) as it:
+                children = [(c.name, c.is_dir(follow_symlinks=False), c) for c in it]
+        except FileNotFoundError:
+            continue
+        except OSError:
+            names.setdefault(rel_dir or b".", "unreadable")
+            continue
+        for name, is_dir, child in children:
+            rel = rel_dir + b"/" + name if rel_dir else name
+            if rel in names or (not rel_dir and name == b".git"):
+                continue
+            if is_dir:
+                if rel in sent:
+                    names[rel] = "nested_repo"
+                else:
+                    stack.append(rel)
+            elif rel not in sent:
+                plain = child.is_file(follow_symlinks=False) or child.is_symlink()
+                names[rel] = "changed" if plain else "special"
+
+
+def put_left(store: BlockSink, names: Mapping[bytes, str]) -> str | None:
+    """Store ``names`` for the pack item's ``left`` field and return the object id; None when the list is larger than
+    a receiver reads (it then deletes nothing without other proof)."""
+    listed = [[enc_path(os.fsdecode(name)), why] for name, why in sorted(names.items())]
+    data = canonical_bytes({"kind": LEFT_KIND, "v": 1, "names": listed})
+    return put_bytes(store, data, "application/json").object_id if len(data) <= OBJECT_JSON_CAP else None
+
+
+def read_left(store: BlockSource, item_pack: Mapping) -> LeftOut:
+    """What the sender of a pack item left out. Without a readable ``left`` list (a plugin before 0.1.9) the lists for
+    people stand in: a folder's are complete while neither was cut (``DOC_LIST_CAP``); a repository's never are, they
+    do not name what git ignores."""
+    oid = item_pack.get("left")
+    if is_sha(oid):
+        try:
+            doc = read_json_object(store, oid)
+            if isinstance(doc, dict) and doc.get("kind") == LEFT_KIND and doc.get("v") == 1:
+                return LeftOut({os.fsencode(dec_path(name)): str(why) for name, why in doc["names"]}, True)
+        except (HandoverError, ValueError, TypeError, KeyError, AttributeError):
+            pass  # unreadable is unknown: nothing counts as deleted
+    lists = [item_pack.get(key) for key in ("excluded", "skipped")]
+    known = [e for part in lists if isinstance(part, list) for e in part if isinstance(e, dict)]
+    whole = item_pack.get("kind") == "file_tree" and oid is None
+    return LeftOut(
+        {},
+        whole and all(isinstance(part, list) and len(part) < DOC_LIST_CAP for part in lists),
+        {str(e.get("path")): str(e.get("why")) for e in known},
+    )
+
+
+_WHY_LEFT = {
+    "size": "too large",
+    "special": "no regular file",
+    "unreadable": "unreadable",
+    "secret": "held back as a possible secret",
+    "hermes": "held back, it may be a credential of Hermes",
+    "ignored": "ignored there",
+    "nested_repo": "inside a repository of its own",
+    "symlink": "a link that does not travel",
+    "missing": "changed while it was read",
+    "changed": "changed while it was read",
+    "refused": "not accepted here",
+}
+_KEPT_LINE = 450
+"""Names of one warning line (characters): the report cuts a warning at 600."""
+
+
+def kept_warnings(dest: str | os.PathLike, kept: Iterable[tuple[str, str | None]]) -> list[str]:
+    """The lines that name what a receiver left as it was although the pack does not hold it: ``(name, reason)``, the
+    reason None where the sender did not say whether it still has the file."""
+    known, unknown = [], []
+    for name, why in kept:
+        if why is None:
+            unknown.append(name)
+        else:
+            known.append(f"{name} ({_WHY_LEFT.get(why, why)})")
+    out: list[str] = []
+    for names, head in (
+        (known, "kept here, the other machine did not send it"),
+        (unknown, "kept here, the other machine did not send it and did not say that it deleted it"),
+    ):
+        line = ""
+        for name in names[:DOC_LIST_CAP]:
+            if line and len(line) + len(name) > _KEPT_LINE:
+                out.append(f"{dest}: {head}: {line}")
+                line = ""
+            line += (", " if line else "") + name
+        if line:
+            more = f" and {len(names) - DOC_LIST_CAP} more" if len(names) > DOC_LIST_CAP else ""
+            out.append(f"{dest}: {head}: {line}{more}")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------

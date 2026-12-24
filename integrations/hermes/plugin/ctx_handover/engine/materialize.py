@@ -56,8 +56,10 @@ from . import filetree, gitapply, gitpack, pathmap
 from .contracts import BlockSink
 from .errors import BadRequest, ConflictError, InsufficientStorage, PayloadTooLarge, PolicyDenied
 from .gitops import (
+    DOC_LIST_CAP,
     Git,
     GitProbe,
+    add_unsent,
     dec_path,
     enc_path,
     git_dirs,
@@ -66,6 +68,8 @@ from .gitops import (
     name_report,
     object_manifest,
     partial_exists,
+    put_left,
+    read_left,
     sha256_file,
     undo_failed,
     worktree_state,
@@ -97,8 +101,6 @@ SNAPSHOT_VERSION = 2
 STEP_DIR = "ws-steps"
 """Staging subdirectory of the transaction's durable step records (with ``quarantine/``, ``git-tmp/``,
 ``tree-backup/``)."""
-DOC_LIST_CAP = 1000
-"""Most ``excluded``/``skipped`` entries a file-tree pack item lists (the rest is counted in a warning)."""
 
 
 def _never() -> bool:
@@ -823,6 +825,7 @@ class WorkspaceTxn:
                         qdir=self.staging / "quarantine" / item.item_id,
                         rules=self.rules,
                         room=self._room.check,
+                        tmp=self.staging / "git-tmp" / item.item_id,
                     )
                 return _Prepared(item.item_id, "git", state.mode, dest, pack_item, state)
             except ConflictError as exc:
@@ -864,6 +867,7 @@ class WorkspaceTxn:
                     max_files=cfg.max_files,
                     max_bytes=cfg.max_total_bytes,
                     room=self._room.check,
+                    left=read_left(self.store, pack_item),
                 )
                 self.skipped.extend(state.skipped)
                 return _Prepared(item.item_id, "tree", decision.mode, dest, pack_item, state)
@@ -1340,8 +1344,8 @@ def pack_plan_item(
       ``case_collisions``, ``ntfs_invalid``; ``state`` = the outgoing git state (R4).
     * ``file_tree`` and ``extra_dir`` — ``filetree.scan`` (ignore rules incl. ``extra_ignore``, the policy) and
       ``pack_tree``; one ``file_tree`` item with ``manifest``, ``entries``, ``bytes``, ``excluded`` (secrets,
-      Hermes files, links left out: ``_LEFT_BEHIND``), ``skipped``, ``case_collisions``, ``ntfs_invalid``;
-      ``state`` = ``{"tree": fingerprint}``.
+      Hermes files, links left out: ``_LEFT_BEHIND``), ``skipped``, ``left`` (everything that is still here and was
+      not sent, ``gitops.LeftOut``), ``case_collisions``, ``ntfs_invalid``; ``state`` = ``{"tree": fingerprint}``.
     * ``extra_file`` — the policy again (``check_source_file``, explicit, no link following), then
       ``filetree.pack_file`` (modes ``100644``/``100755``).
     * ``hermes_file`` — kind from ``PlanItem.hermes_kind``, the session-file check of planning again
@@ -1371,13 +1375,18 @@ def pack_plan_item(
         )
     if item.kind in (ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
         root = Path(item.source_path)
-        entries, left = filetree.scan(root, IgnoreMatcher.for_tree(root, tuple(extra_ignore)), cfg, cancelled)
+        names: dict[bytes, str] = {}
+        entries, left = filetree.scan(
+            root, IgnoreMatcher.for_tree(root, tuple(extra_ignore)), cfg, cancelled, names=names
+        )
         dropped: list[NotTransferred] = []
         manifest = filetree.pack_tree(entries, root, store, cancelled, cfg=cfg, dropped=dropped)
         if dropped:  # gone or changed since the scan: reported, not counted
-            gone = {n.path for n in dropped}
+            gone = {n.path: n.why for n in dropped}
+            names |= {filetree.entry_rel_bytes(e): gone[e.path] for e in entries if e.type == "file" and e.path in gone}
             entries = [e for e in entries if not (e.type == "file" and e.path in gone)]
             left = [*left, *dropped]
+        add_unsent(root, {filetree.entry_rel_bytes(e) for e in entries if e.type != "dir"}, names, cancelled)
         pairs, invalid, warnings = name_report(os.fsdecode(filetree.entry_rel_bytes(e)) for e in entries)
         excluded = tuple(n for n in left if n.why in _LEFT_BEHIND)
         # what the project ignores comes last: the list is cut at ``DOC_LIST_CAP``, and that is no loss
@@ -1390,6 +1399,7 @@ def pack_plan_item(
             "bytes": sum(int(e.size) for e in entries if e.type == "file"),
             "excluded": _listed(excluded, "excluded", warnings),
             "skipped": _listed(skipped, "skipped", warnings),
+            "left": put_left(store, names),
             "case_collisions": pairs,
             "ntfs_invalid": invalid,
         }
