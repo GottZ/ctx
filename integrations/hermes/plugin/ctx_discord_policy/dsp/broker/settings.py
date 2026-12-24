@@ -38,16 +38,25 @@ class Settings:
     # How many processes and threads a second Hermes may have, counted twice a second; with more it is ended. Measured:
     # 30 to 40 at rest, 71 with ten answers at once.
     member_processes: int = 300
-    # And how many open files, connections among them: each takes one of the 28 000 ports a machine has for them.
-    # Measured: 33 at rest, 54 with ten answers at once.
+    # And how many open files, connections among them: each takes one of the 28 000 ports a machine has for them. Twice as
+    # many it could have on their way from one of its processes to another. Not counted: a connection that a program waits
+    # on or has mapped into its memory stays when it is closed, without an open file. Measured: 33 at rest, 54 with ten
+    # answers at once.
     member_open_files: int = 2000
     # The most its folder may hold, in MiB: the members' conversations and Hermes' own files. 0 = a quarter of the space
     # there is for it, shared between the member profiles. Measured: 80 to 118 after the first answer, nearly all of it
     # compiled code, and 8 KiB for each further one. So 256 is the least.
     member_folder_mb: int = 0
+    # The most files and folders in it. 0 = a quarter of those the disk has room for, shared likewise. Measured: 4 700 to
+    # 5 400 in a new one. So 10 000 is the least.
+    member_folder_files: int = 0
     # How much is kept of what the second Hermes prints, and as much of the broker's own log, in MiB. Measured: 2 to 5
     # KiB for a start and nothing for an answer; the broker writes about 100 bytes for each.
     member_log_mb: float = 16.0
+    # How far it comes behind the gateway for the processor: 0 (not at all) to 19. Measured on one core that both want: at
+    # 5 the gateway gets 75 % beside one process at work, 23 % beside ten and 3 % beside a hundred; at 19 it gets 97, 90
+    # and 41 %, and then a second Hermes gets next to nothing on a busy machine.
+    member_nice: int = 5
     # What happens where the system cannot confine the second Hermes to its own folder, or not altogether: run and say
     # what it could do (False), or do not run (True). True asks for all that ``confine.SINCE`` names, so for Linux 7.1.
     member_confinement_required: bool = False
@@ -62,12 +71,13 @@ class Settings:
 LEAST: dict[str, float] = {
     "member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
     "member_end_seconds": 0, "member_idle_minutes": 0, "member_memory_mb": 0, "member_folder_mb": 256,
+    "member_folder_files": 10_000, "member_nice": 0,
     "member_processes": 100, "member_open_files": 256, "member_log_mb": 0.1, "member_restart_pause_seconds": 1,
     "member_lives_before_new_folder": 1, "member_answer_bytes": 1024,
 }
 
 
-OR_ZERO = ("member_folder_mb",)                         # 0 has a meaning of its own there
+OR_ZERO = ("member_folder_mb", "member_folder_files")   # 0 has a meaning of its own there
 
 
 def read(raw: Mapping[str, Any]) -> tuple[Settings, list[str]]:

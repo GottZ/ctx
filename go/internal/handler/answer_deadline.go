@@ -28,7 +28,11 @@ import (
 // EndsWithAnswer, the /api/manage actions whose row says reads, and the tools
 // of /mcp with ReadOnlyHint. A request that writes or books runs on: cut off
 // between its commit and its booking it would leave half of its work, and the
-// client that got no answer finds the whole of it on its next read.
+// client that got no answer finds the whole of it on its next read. For the
+// same reason a bound request does two things on a context of their own: the
+// record that it has read (store.RecordBlockReads, the row of a graph read),
+// and what it builds with others (sharedbuild, the first snapshot of
+// GET /api/status).
 
 // errAnswerDeadline is the cause of a context that ended because its answer's
 // write deadline passed.

@@ -116,6 +116,8 @@ class Turns:
                 await asyncio.wait_for(self.settle(second, life, turn.session), settings.member_turn_seconds)
             except asyncio.TimeoutError:
                 return refusal("too_long", "a run an ended process left could not be settled in time")
+            if life.ended.is_set():                     # what is written down from here on is the next one's
+                raise Ended(life.why)
             body = turn.body(second.runs.name(turn.session))
             try:
                 second.runs.handing_over(turn.key, turn.session, body, key_mark(second.member.key))
@@ -268,7 +270,7 @@ class Turns:
 
     def _hung(self, second: SecondHermes, life: Life) -> None:
         if life.watch.replaced:
-            return second.end(life, "another process has its port", hard=True)
+            return second.end(life, "another process has its port", hard=True, from_outside=True)
         second.end(life, f"it neither answered nor worked for {second.settings.member_silence_seconds:g} s", hard=True)
 
     def _still_there(self, life: Life) -> None:

@@ -124,17 +124,14 @@ identifiers. That class has no gate; measured, not assumed (T02-13).
 
 **Integration containers and the reaper.** `internal/testdb` starts one
 Postgres container per test binary and leaves its removal to the
-Testcontainers reaper (Ryuk). All test binaries of one `go test` invocation
-share one reaper session: when the last binary connected to it exits, the
-reaper waits its reconnection timeout (10 s by default), removes the
-session's containers and exits. A package whose first container start lands
-in that shutdown window finds the dying reaper, and testcontainers-go waits
-60 s for it before failing. `testdb` starts the container a second time on
-exactly that error (`wait for reaper …: context deadline exceeded`), logging
-`testdb: container start attempt 1 of 2 hit the reaper reuse timeout`
-(visible with `-v` or when the package fails), so such a package runs about
-60 s longer instead of failing; every other setup error fails at once as
-before, and a second failure names both attempts.
+Testcontainers reaper (Ryuk). Each test binary has a Testcontainers session of
+its own (`TESTCONTAINERS_SESSION_ID`, set in `testdb/session.go` unless the
+environment names one), and with it its own reaper: 10 s after the process is
+gone the reaper removes the container and ends. By default all test binaries
+of one `go test` invocation share a session, and a package whose first
+container started just as the reaper of the package before went down lost the
+container to it. If the database does not come up, the first test that needs
+it fails with the reason and the others of the package are skipped.
 
 **Integration tests against the production image.** `CTX_TEST_PG_IMAGE` names
 the image `internal/testdb` starts; unset, it is `timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1`,

@@ -68,9 +68,51 @@ func TestBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
 	})
 }
 
-// TestBuildEndsWithItsLastCaller: a build nobody waits for ends, and the next
-// caller starts one of its own instead of joining the ended one.
-func TestBuildEndsWithItsLastCaller(t *testing.T) {
+// TestBuildLingers: the only caller leaves, and the build goes on. A caller
+// that comes meanwhile joins it instead of starting over.
+func TestBuildLingers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Group[int]
+		var builds atomic.Int32
+		build := func(ctx context.Context) (int, error) {
+			builds.Add(1)
+			select {
+			case <-time.After(Linger - time.Second):
+				return 7, nil
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		alone, leave := context.WithTimeout(context.Background(), time.Second)
+		defer leave()
+		if got := <-ask(alone, &g, build); !errors.Is(got.err, context.DeadlineExceeded) {
+			t.Errorf("the caller that left got %+v, want its own deadline", got)
+		}
+		if got := <-ask(context.Background(), &g, build); got != (answer{7, nil}) || builds.Load() != 1 {
+			t.Errorf("the next caller got %+v after %d builds, want 7 from the one build", got, builds.Load())
+		}
+	})
+}
+
+// TestEndedCallerStartsNoBuild: nobody would wait for it.
+func TestEndedCallerStartsNoBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Group[int]
+		ended, end := context.WithCancel(context.Background())
+		end()
+		builds := 0
+		_, err := g.Do(ended, "k", func(context.Context) (int, error) { builds++; return 0, nil })
+		synctest.Wait()
+		if !errors.Is(err, context.Canceled) || builds != 0 {
+			t.Errorf("Do = %v after %d builds, want the caller's cancellation and no build", err, builds)
+		}
+	})
+}
+
+// TestBuildEndsAfterItsLastCaller: a build nobody waits for ends Linger after
+// its last caller has left, and the next caller starts one of its own instead
+// of joining the ended one.
+func TestBuildEndsAfterItsLastCaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g Group[int]
 		ended := make(chan struct{})
@@ -87,7 +129,7 @@ func TestBuildEndsWithItsLastCaller(t *testing.T) {
 		synctest.Wait()
 		leaveA()
 		<-a
-		synctest.Wait()
+		time.Sleep(2 * Linger)
 		select {
 		case <-ended:
 			t.Fatal("the build ended while a caller still waited")
@@ -95,7 +137,11 @@ func TestBuildEndsWithItsLastCaller(t *testing.T) {
 		}
 		leaveB()
 		<-b
+		left := time.Now()
 		<-ended
+		if took := time.Since(left); took != Linger {
+			t.Errorf("the build ended %v after its last caller, want %v", took, Linger)
+		}
 
 		next := ask(context.Background(), &g, func(context.Context) (int, error) { return 9, nil })
 		if got := <-next; got != (answer{9, nil}) {

@@ -339,15 +339,15 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		// the MCP recent tool (T03-8b): one statement, two surfaces.
 		r.With(handler.EndsWithAnswer).Post("/api/recent", recentH.HandleRecent)
 		// Graph — scope-filtered k-hop ego subgraph (read-only, no LLM)
-		r.Get("/api/graph/ego", graphH.HandleEgo)
+		r.With(handler.EndsWithAnswer).Get("/api/graph/ego", graphH.HandleEgo)
 		// Graph load-all — flat visible-corpus seed (SPA "load all" button)
-		r.Get("/api/graph/all", graphH.HandleAll)
+		r.With(handler.EndsWithAnswer).Get("/api/graph/all", graphH.HandleAll)
 		// Graph overview — scope-pure Louvain cluster supergraph (F5-W6, gated)
-		r.Get("/api/graph/overview", overviewH.HandleOverview)
+		r.With(handler.EndsWithAnswer).Get("/api/graph/overview", overviewH.HandleOverview)
 		// Graph cluster ego — the members + neighbour topics of ONE handle
 		// (Cluster-Topic-Map C7). Double-gated; a closed gate answers the same
 		// 404 as an absent route.
-		r.Get("/api/graph/cluster", clusterH.HandleCluster)
+		r.With(handler.EndsWithAnswer).Get("/api/graph/cluster", clusterH.HandleCluster)
 		// Graph category-hue overrides (AM-2, U02-W5): GET is member-tier (the
 		// resolved {_global, tenant} map), PUT/DELETE are tenant-admin inside the
 		// mount (design/02a §A4-W5). FE renders the map atop the hash seed (W6).
@@ -439,7 +439,7 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		// ship together (K-T1).
 		r.Group(func(r chi.Router) {
 			r.Use(handler.RequireAdminOrTenantAdmin)
-			r.Get("/api/status", statusH.HandleStatus)
+			r.With(handler.EndsWithAnswer).Get("/api/status", statusH.HandleStatus)
 			r.With(handler.EndsWithAnswer).Get("/api/llmlog", llmlogH.HandleLLMLog)
 			// Gated per-id body fetch behind a history-row click (D1b): the list
 			// stays body-free, the prompt/reply bodies live ONLY here, per-id and

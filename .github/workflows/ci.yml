@@ -960,6 +960,7 @@ jobs:
             --filter type=container \
             --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}} image={{.Actor.Attributes.image}} exitCode={{.Actor.Attributes.exitCode}} signal={{.Actor.Attributes.signal}}' \
             > "$RUNNER_TEMP/docker-events.log" 2>&1 &
+          nohup bash .github/scripts/dead-containers.sh "$TESTDB_IMAGE" > "$RUNNER_TEMP/dead-containers.log" 2>&1 &
 
       - name: Resolve shard packages
         id: shard
@@ -1068,12 +1069,14 @@ jobs:
           # OOM), every later test fails with connection resets and the root
           # cause is invisible in Go output. This dumps the hard evidence:
           # docker's OOMKilled flag + exit code + the container's last log
-          # lines, for every container of the test image.
+          # lines, for every container of the test image that is still there
+          # and for every one that died before (dead-containers.sh).
           for id in $(docker ps -aq --filter "ancestor=$TESTDB_IMAGE"); do
             echo "=== container ${id} ==="
             docker inspect "${id}" --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}'
             docker logs --tail 60 "${id}" 2>&1 || true
           done
+          cat "$RUNNER_TEMP/dead-containers.log" 2>/dev/null || true
           echo "=== docker events (recorder) ==="
           grep -vE " (create|attach|connect|disconnect|start|exec_) " "$RUNNER_TEMP/docker-events.log" 2>/dev/null | tail -40 || true
           echo "=== kernel log (oom traces) ==="
@@ -1310,7 +1313,9 @@ jobs:
         run: bash .github/scripts/production-image.sh probe
 
       - name: Start docker-events recorder
-        run: bash .github/scripts/production-image.sh record "$RUNNER_TEMP/docker-events.log"
+        run: |
+          bash .github/scripts/production-image.sh record "$RUNNER_TEMP/docker-events.log"
+          nohup bash .github/scripts/dead-containers.sh "$CTX_TEST_PG_IMAGE" > "$RUNNER_TEMP/dead-containers.log" 2>&1 &
 
       - name: Resolve shard packages
         id: shard
@@ -1334,8 +1339,8 @@ jobs:
           read -r -a packages <<<"$PKGS"
           go test -v -tags=integration -count=1 -p 1 -timeout="$PKG_TIMEOUT" "${packages[@]}" 2>&1 | tee "$RUNNER_TEMP/go-test.log"
 
-      # Right after the tests: the reaper removes the containers about 10 s
-      # after the last test binary exits.
+      # Right after the tests: the reaper of a package removes its container
+      # about 10 s after the test binary exits.
       - name: Container post-mortem (on failure)
         if: failure()
         run: |
@@ -1344,6 +1349,7 @@ jobs:
             docker inspect "${id}" --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}'
             docker logs --tail 60 "${id}" 2>&1 || true
           done
+          cat "$RUNNER_TEMP/dead-containers.log" 2>/dev/null || true
           echo "=== docker events (recorder) ==="
           grep -vE " (create|start) " "$RUNNER_TEMP/docker-events.log" 2>/dev/null | tail -40 || true
           echo "=== memory snapshot ==="

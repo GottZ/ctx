@@ -151,14 +151,15 @@ func inactiveTriggerDrift(key, enabled string) Drift {
 	}
 }
 
-// unvalidatedNotNullDrift classifies a declared not-null column whose
-// constraint is NOT VALID: new rows are checked, the rows before it are not
-// proven. Param, as a not-null difference is.
-func unvalidatedNotNullDrift(table, column, constraint string) Drift {
+// unvalidatedDrift classifies a declared constraint, or a declared not-null
+// column by its constraint, that is NOT VALID and that no migration leaves so:
+// new rows are checked, the rows before it are not proven. Param, as a missing
+// constraint and a not-null difference are.
+func unvalidatedDrift(object, table, constraint, what string) Drift {
 	return Drift{
-		Class: ClassInactiveObject, Severity: SeverityParam, Object: "table:" + table + "." + column,
-		Detail: fmt.Sprintf("not null by constraint %s, which is NOT VALID: new rows are checked, the rows before it are not proven. "+
+		Class: ClassInactiveObject, Severity: SeverityParam, Object: object,
+		Detail: fmt.Sprintf("%s: new rows are checked, the rows before it are not proven. "+
 			"ALTER TABLE public.%s VALIDATE CONSTRAINT %s (a scan under SHARE UPDATE EXCLUSIVE: readers and writers go on)",
-			constraint, quoteIdent(table), quoteIdent(constraint)),
+			what, quoteIdent(table), quoteIdent(constraint)),
 	}
 }

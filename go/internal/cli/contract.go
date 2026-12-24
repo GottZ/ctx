@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -66,9 +67,12 @@ type contractDriftRow struct {
 // structs (queryResult, settingRow, ...) rather than importing
 // internal/schemacontract's Report type directly.
 type contractReportBody struct {
-	Success                bool               `json:"success"`
-	Status                 string             `json:"status"`
-	CheckedAt              string             `json:"checked_at"`
+	Success    bool   `json:"success"`
+	Status     string `json:"status"`
+	CheckedAt  string `json:"checked_at"`
+	AgeSeconds int64  `json:"age_seconds"`
+	// Stale: why the server no longer takes its stored report for a check.
+	Stale                  string             `json:"stale"`
 	ManifestMax            int                `json:"manifest_max"`
 	LiveMax                int                `json:"live_max"`
 	Mode                   string             `json:"mode"`
@@ -92,7 +96,8 @@ func contractCmd(getClient func() (*Client, error)) *cobra.Command {
 		Short: "Schema-contract check (drift, mode, migrations integrity)",
 		Long: "Fetches GET /api/contract (admin-gated). Default forces a fresh check " +
 			"(?refresh=1) — a CI/state.sh gate must never confirm a cached boot report. " +
-			"--cached serves the last stored report instead (max one re-check interval old).",
+			"--cached serves the last stored report instead, with its age; one that has outlived " +
+			"several re-checks (contract.recheck_interval) is unchecked.",
 		Example: `  ctx contract
   ctx contract --cached`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -152,8 +157,11 @@ func contractCmd(getClient func() (*Client, error)) *cobra.Command {
 func renderContract(cmd *cobra.Command, r contractReportBody) {
 	out := cmd.OutOrStdout()
 	_, _ = fmt.Fprintf(out, "Schema Contract: %s  (mode=%s source=%s)\n", r.Status, r.Mode, r.ModeSource)
-	_, _ = fmt.Fprintf(out, "  checked_at=%s manifest_max=%d live_max=%d excluded_snapshot_tables=%d\n",
-		r.CheckedAt, r.ManifestMax, r.LiveMax, r.ExcludedSnapshotTables)
+	_, _ = fmt.Fprintf(out, "  checked_at=%s age=%s manifest_max=%d live_max=%d excluded_snapshot_tables=%d\n",
+		r.CheckedAt, time.Duration(r.AgeSeconds)*time.Second, r.ManifestMax, r.LiveMax, r.ExcludedSnapshotTables)
+	if r.Stale != "" {
+		_, _ = fmt.Fprintf(out, "  unchecked: %s\n", r.Stale)
+	}
 
 	if len(r.Drifts) == 0 {
 		_, _ = fmt.Fprintln(out, "  no drift findings")

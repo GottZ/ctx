@@ -72,6 +72,12 @@ class World:
         self.home = self.member.folder / "run" / "hermes"
         self.broker = Broker(port=0, folder=self.folder, settings=settings, members=[self.member])
 
+    def aside(self) -> list[Path]:
+        """The folders that were laid aside, the oldest first; the state says the same."""
+        found = sorted((self.member.folder / "set-aside").glob("*/run"))
+        assert [str(p.parent) for p in found] == [e["folder"] for e in self.status().get("set_aside", [])]
+        return found
+
     @property
     def port(self) -> int:
         return self.broker.port

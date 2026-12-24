@@ -11,15 +11,13 @@ import (
 // key, a unique and an exclusion constraint as their index, a constraint trigger
 // as its trigger, a not-null constraint as its column.
 //
-// Whether a constraint is VALID is no part of its definition here: migration 144
-// leaves its CHECK NOT VALID, and an operator may validate it.
+// Whether a constraint is VALID is no part of its definition: migration 144
+// leaves its CHECK NOT VALID, and an operator may validate it (NotValid).
 //
-// Only the tables asked for, ctx's in a check: pg_get_constraintdef takes ACCESS
-// SHARE on the table of a CHECK, so the read of a table that is not ctx's would
-// wait while somebody rebuilds that one, and fail when it is dropped meanwhile.
+// Only the tables asked for, ctx's in a check (introspect).
 func introspectConstraints(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	const sqlCon = `
-SELECT tab.relname, con.conname, COALESCE(pg_get_constraintdef(con.oid), '')
+SELECT tab.relname, con.conname, COALESCE(pg_get_constraintdef(con.oid), ''), NOT con.convalidated AND con.conenforced
   FROM pg_constraint con
   JOIN pg_class tab ON tab.oid = con.conrelid
  WHERE tab.relnamespace = 'public'::regnamespace AND tab.relkind = 'r' AND con.contype IN ('c', 'f')
@@ -33,7 +31,8 @@ SELECT tab.relname, con.conname, COALESCE(pg_get_constraintdef(con.oid), '')
 	live.Constraints, live.ConstraintDefs = map[string]ConstraintSpec{}, map[string]string{}
 	for rows.Next() {
 		var table, name, def string
-		if err := rows.Scan(&table, &name, &def); err != nil {
+		var notValid bool
+		if err := rows.Scan(&table, &name, &def, &notValid); err != nil {
 			return err
 		}
 		if def == "" {
@@ -41,7 +40,7 @@ SELECT tab.relname, con.conname, COALESCE(pg_get_constraintdef(con.oid), '')
 		}
 		key := table + "." + name
 		live.ConstraintDefs[key] = normalizeConstraintDef(def)
-		live.Constraints[key] = ConstraintSpec{DefHash: sha256Hex(live.ConstraintDefs[key])}
+		live.Constraints[key] = ConstraintSpec{DefHash: sha256Hex(live.ConstraintDefs[key]), NotValid: notValid}
 	}
 	return rows.Err()
 }
@@ -54,7 +53,7 @@ func normalizeConstraintDef(def string) string {
 // schema holds the table that has it and whether or not an extension made that:
 // PostgreSQL enforces the key by triggers on the table it refers to. The key a
 // chunk of a hypertable or a partition repeats from its parent is left out.
-func introspectReferences(ctx context.Context, q Querier, live *LiveSnapshot) error {
+func introspectReferences(ctx context.Context, q Querier, live *LiveSnapshot, tables []string) error {
 	const sqlRef = `
 SELECT CASE WHEN n.nspname = 'public' THEN '' ELSE n.nspname || '.' END || tab.relname, con.conname,
        ref.relname, COALESCE(pg_get_constraintdef(con.oid), '')
@@ -69,7 +68,7 @@ SELECT CASE WHEN n.nspname = 'public' THEN '' ELSE n.nspname || '.' END || tab.r
         WHERE h.inhrelid = con.conrelid AND pg_get_constraintdef(p.oid) = pg_get_constraintdef(con.oid)
    )
  ORDER BY 1, 2`
-	rows, err := q.Query(ctx, sqlRef, declaredTables())
+	rows, err := q.Query(ctx, sqlRef, tables)
 	if err != nil {
 		return err
 	}
@@ -117,6 +116,9 @@ func diffConstraints(m Manifest, live LiveSnapshot) ([]Drift, []Note) {
 				Class: ClassDefinitionDrift, Severity: SeverityParam,
 				Object: "constraint:" + key, Detail: "constraint definition differs, live: " + live.ConstraintDefs[key],
 			})
+		} else if liveC.NotValid && !spec.NotValid {
+			_, name, _ := strings.Cut(key, ".")
+			drifts = append(drifts, unvalidatedDrift("constraint:"+key, table, name, "the constraint is NOT VALID"))
 		}
 	}
 	for key := range live.Constraints {

@@ -125,27 +125,54 @@ func TestDiff_UnvalidatedNotNull(t *testing.T) {
 	}
 }
 
-// TestDiff_AnotherIndexUnderADeclaredName: the finding says what stands there
-// and how the declared index comes back; a parameter of the declared one that was
-// tuned is no other index.
+// TestDiff_AnotherIndexUnderADeclaredName: the finding says how the index that
+// stands there differs and how the declared one takes its place; a parameter of
+// the declared one that was tuned is no other index. (That the statements do so
+// is TestAdvice_AnotherIndexUnderADeclaredName.)
 func TestDiff_AnotherIndexUnderADeclaredName(t *testing.T) {
 	const name = "idx_embedding_pending_sens"
-	m := Manifest{Indexes: map[string]IndexSpec{name: {DefHash: "a"}}}
+	spec := Embedded().Indexes[name]
+	m := Manifest{Indexes: map[string]IndexSpec{name: spec}}
 	live := LiveSnapshot{Indexes: map[string]IndexSpec{name: {DefHash: "b"}},
 		IndexDefs: map[string]string{name: "CREATE INDEX " + name + " ON context_blocks (sensitivity)"}}
 	drifts := Diff(m, live)
 	if len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || drifts[0].Severity != SeverityParam {
 		t.Fatalf("drifts %+v, want one definition_drift/param", drifts)
 	}
-	for _, want := range []string{live.IndexDefs[name], "ALTER INDEX public." + name + " RENAME TO", "contract.build_indexes", "by the statement in "} {
+	for _, want := range []string{"Declared: " + spec.Def, "Live: " + live.IndexDefs[name],
+		"CREATE INDEX CONCURRENTLY " + name + "_declared ON public.context_blocks", "SET LOCAL lock_timeout = '200ms'", "200ms are an example", "The swap drops the other index", "ACCESS EXCLUSIVE", "drop that constraint, then run the swap again",
+		"DROP INDEX IF EXISTS public." + name + "; ALTER INDEX public." + name + "_declared RENAME TO " + name + "; END $$",
+		"The migration that builds it, and sets what else it needs: "} {
 		if !strings.Contains(drifts[0].Detail, want) {
 			t.Errorf("detail %q lacks %q", drifts[0].Detail, want)
 		}
 	}
 	tuned := map[string]string{"ef_construction": "64"}
-	live.Indexes[name] = IndexSpec{DefHash: "b", RelOptions: tuned}
+	live.Indexes[name] = IndexSpec{DefHash: "b", Def: strings.Replace(spec.Def, ") WHERE", ") WITH (ef_construction='64') WHERE", 1), RelOptions: tuned}
 	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "RENAME") {
 		t.Errorf("drifts %+v, want the parameter alone", drifts)
+	}
+
+	// What a primary key brings is not put right by an index.
+	const key = "context_blocks_pkey"
+	m = Manifest{Indexes: map[string]IndexSpec{key: Embedded().Indexes[key]}}
+	live = LiveSnapshot{Indexes: map[string]IndexSpec{key: {DefHash: "b"}}, IndexDefs: map[string]string{key: "CREATE UNIQUE INDEX " + key + " ON context_blocks (title)"}}
+	if drifts := Diff(m, live); len(drifts) != 1 || strings.Contains(drifts[0].Detail, "DROP") || !strings.Contains(drifts[0].Detail, "primary key") {
+		t.Errorf("drifts %+v, want one that gives no statement", drifts)
+	}
+}
+
+// TestManifestDefinitionsAreTheOnesHashed: the text of an index, which a finding
+// gives as the statement to run, is the definition the contract compares; and the
+// name it is built under beside another one is no longer than PostgreSQL takes.
+func TestManifestDefinitionsAreTheOnesHashed(t *testing.T) {
+	for name, spec := range Embedded().Indexes {
+		if sha256Hex(withoutOperatorParams(name, spec.Def)) != spec.DefHash {
+			t.Errorf("%s: def and def_hash are not of one definition: %s", name, spec.Def)
+		}
+		if len(name+besideSuffix) > 63 && migrationBuilding(name) != "" {
+			t.Errorf("%s%s is cut to 63 bytes", name, besideSuffix)
+		}
 	}
 }
 

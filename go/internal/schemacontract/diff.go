@@ -227,7 +227,7 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 					Object: "table:" + name + "." + colName, Detail: diff,
 				})
 			} else if unvalidated && mc.NotNull {
-				drifts = append(drifts, unvalidatedNotNullDrift(name, colName, constraint))
+				drifts = append(drifts, unvalidatedDrift("table:"+name+"."+colName, name, constraint, "not null by constraint "+constraint+", which is NOT VALID"))
 			}
 		}
 		for colName := range lCols {
@@ -267,6 +267,9 @@ func describeColumnDiff(mc, lc ColumnSpec) string {
 	if mc.NotNull != lc.NotNull {
 		parts = append(parts, fmt.Sprintf("not_null: manifest=%v live=%v", mc.NotNull, lc.NotNull))
 	}
+	if mc.Default != lc.Default {
+		parts = append(parts, fmt.Sprintf("default: manifest=%s live=%s", cmp.Or(mc.Default, "(none)"), cmp.Or(lc.Default, "(none)")))
+	}
 	if mc.GeneratedExprHash != lc.GeneratedExprHash {
 		parts = append(parts, "generated_expr_hash differs")
 	}
@@ -296,7 +299,7 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 			if def := live.IndexDefs[name]; diff == otherIndexDef && spec.definedAs(sha256Hex(sinceParked(def))) {
 				diff += supersededIndex
 			} else if diff == otherIndexDef {
-				diff += otherIndexAdvice(name, def)
+				diff += otherIndexAdvice(name, spec.Def, live)
 			}
 			if invalid {
 				diff += "; " + invalidState(inv)
@@ -347,17 +350,41 @@ const otherIndexDef = "indexdef hash differs"
 const supersededIndex = ": the definition of a release before migration 212, on which every statement runs meanwhile. Nothing to rename or build: " +
 	"ctxd builds the declared one beside it and puts it in its place, within minutes of a start while contract.build_indexes is on (docs/operations.md, \"Migration 212\")"
 
-// otherIndexAdvice says what stands under the name and what gives the name back
-// to the declared index (issue #536). It renames and drops nothing: the index is
-// not ctx's.
-func otherIndexAdvice(name, def string) string {
-	s := fmt.Sprintf(": another index holds the name (%s), and the statements that read the declared one run without it. "+
-		"Rename it (ALTER INDEX public.%s RENAME TO <another name>). ctxd then builds the declared one where it is one of those it keeps "+
-		"(contract.build_indexes): within an hour while its log still names the index, else with its next start", def, quoteIdent(name))
-	if file := migrationBuilding(name); file != "" {
-		s += "; any other is built by hand, by the statement in " + file
+// besideSuffix names the declared index while it is built beside the one that
+// has its name.
+const besideSuffix = "_declared"
+
+// otherIndexAdvice says how the index that stands under the name differs from the
+// declared one, and what puts that in its place: it is built beside the other,
+// which serves and, a unique one, refuses until the swap. A build that failed
+// leaves its index INVALID, and the swap is one statement that then refuses:
+// pasted into psql it runs whatever became of the one before it. It gives up on
+// a lock it does not get, since everybody who comes to the table meanwhile
+// queues behind it. An index a migration does not build by its name comes with a
+// primary key, a unique constraint or a hypertable; what a change of those takes
+// depends on what refers to them, so for one there is no statement to give.
+func otherIndexAdvice(name, declared string, live LiveSnapshot) string {
+	s := fmt.Sprintf(": another definition has the name, and the statements that read the declared one run without it. Declared: %s. Live: %s. ", declared, live.IndexDefs[name])
+	file := migrationBuilding(name)
+	head, on, ok := strings.Cut(declared, " "+quoteIdent(name)+" ON ")
+	if file == "" || !ok {
+		return s + "It comes with a primary key, a unique constraint or a hypertable, so what puts it right is a change of the table"
 	}
-	return s
+	beside := quoteIdent(name + besideSuffix)
+	build := head + " " + beside + " ON " + on
+	table, _, _ := strings.Cut(strings.TrimPrefix(on, "public."), " ")
+	if onHypertable(live, table) {
+		build += " (on a hypertable TimescaleDB refuses CONCURRENTLY, so writers wait for the build)"
+	} else {
+		build = concurrentBuild(build)
+	}
+	return s + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s; "+
+		"DO $$ BEGIN SET LOCAL lock_timeout = '200ms'; IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
+		"RAISE EXCEPTION 'the build of %[3]s failed: DROP INDEX public.%[3]s and build it again'; END IF; "+
+		"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; END $$. "+
+		"The swap drops the other index, whose definition is the live one above. It needs the table to itself for a moment (ACCESS EXCLUSIVE): "+
+		"behind a transaction that has read the table it ends at the lock_timeout, whose 200ms are an example, with nothing changed, and is run again by itself. "+
+		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again. The migration that builds it, and sets what else it needs: %[4]s", build, quoteIdent(name), beside, file)
 }
 
 func describeIndexDiff(spec, liveI IndexSpec) string {
@@ -384,8 +411,12 @@ func describeIndexDiff(spec, liveI IndexSpec) string {
 			parts = append(parts, fmt.Sprintf("reloptions %s: manifest=%s live=%s", k, mv, lv))
 		}
 	}
-	if !spec.definedAs(liveI.DefHash) && len(parts) == 0 {
-		parts = append(parts, otherIndexDef)
+	// An index that differs in more than its parameters is another one, whatever
+	// they are. (Without them it can be the declared one as a restore reads.)
+	plain := storageParamsRe.ReplaceAllString(liveI.Def, "")
+	beyond := plain != storageParamsRe.ReplaceAllString(spec.Def, "") && !spec.definedAs(sha256Hex(plain))
+	if !spec.definedAs(liveI.DefHash) && (len(parts) == 0 || beyond) {
+		return otherIndexDef
 	}
 	return strings.Join(parts, "; ")
 }

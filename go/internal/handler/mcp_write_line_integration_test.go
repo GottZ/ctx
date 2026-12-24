@@ -97,8 +97,17 @@ func (f *mcpLineFixture) serve(t *testing.T, ar *auth.AuthResult, reqCtx chan<- 
 // mcpToolRequest builds the tools/call POST of tool with args.
 func mcpToolRequest(t *testing.T, ctx context.Context, url, plain, tool string, args map[string]any) *http.Request {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": tool, "arguments": args}})
+	return mcpBodyRequest(t, ctx, url, plain, mcpToolCall(1, tool, args))
+}
+
+func mcpToolCall(id int, tool string, args map[string]any) map[string]any {
+	return map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}}
+}
+
+// mcpBodyRequest is the /mcp POST of a call, or of a batch of them.
+func mcpBodyRequest(t *testing.T, ctx context.Context, url, plain string, calls any) *http.Request {
+	t.Helper()
+	body, err := json.Marshal(calls)
 	if err != nil {
 		t.Fatal(err)
 	}
