@@ -186,6 +186,17 @@ The record says the text came from an agent session (tool output, a transcript, 
 it survives later re-types and edits, no update can set or clear it, and a block that never left
 such a type carries neither the field nor the line.
 
+**A client that leaves.** A call of a read-only tool (`query`, `search`, `get`, `recent`,
+`guard_list`, `blob_fetch`) ends with its client: when the client closes the connection, the
+server cancels the running statement or backend call, as on the REST routes, and gives the
+database connection back. A call that still waits for a connection stops waiting. This holds on
+every protocol version. One read goes on: the first call after a change of the tenant's settings
+or block types loads them to the end, because every other call of the tenant waits for the same
+load. `get`, `search` and `recent` book no
+[read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
+Every other tool runs to its end whether or not its client is still there, so that a client that
+gives up never cuts a write from its booking; to know what became of the write, read the block.
+
 ## Retrieval
 
 ### query
@@ -230,11 +241,9 @@ retrieved but never entered the synthesis prompt. A source another block superse
 ends its line with ` superseded_by:<uuid>` (only a question with a date returns a block
 whose supersedes is declared or confirmed; see `store`).
 
-The call ends with its client: a client that closes the connection while the
-pipeline runs cancels it, as on `POST /api/query`, so no further backend call or
-quota is spent on an answer that can no longer be delivered. This holds on every
-protocol version. Only `query` is bound to the connection this way; the other
-tools are not.
+The call [ends with its client](#results-and-errors): a client that closes the
+connection while the pipeline runs cancels it, as on `POST /api/query`, so no further
+backend call or quota is spent on an answer that can no longer be delivered.
 
 With `synthesize: false` the tool passes `synthesize` and `include_content` to
 `POST /api/query` under the same names and skips the synthesis step, as that route

@@ -108,6 +108,9 @@ type searchArgs struct {
 	// (#342): with it on, a full-text search that names no type leaves the
 	// caller's never-ranked types out (store.SearchTypesExclude).
 	LeaveOutNeverRanked bool
+	// WorkMemMaxKB is search.work_mem_max out of the same snapshot
+	// (config.SearchConfig.WorkMemMaxKB); nil = no bound, as shipped.
+	WorkMemMaxKB *int64
 	// Sensitivity is the optional `sensitivity` ceiling of POST /api/search;
 	// nil = no filter and the store call is the one before the feature. The
 	// ceiling travels WITH the floor the transport resolved for the caller's
@@ -301,7 +304,7 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	leaveOut, asked := a.LeaveOutNeverRanked && a.Title == "", a.effectiveTypesExclude()
 	exclude := store.SearchTypesExclude(set, leaveOut, a.Query, types, asked)
 	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Title, a.RootSession, a.Tags, a.TagsAll,
-		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity)
+		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity, store.SearchWorkMemMax(a.WorkMemMaxKB))
 	if err != nil {
 		return searchPage{}, err
 	}

@@ -566,8 +566,9 @@ services:
       # ── mcp.* (1) ──
       CTX_MCP_READ_LOG_TYPES: ${CTX_MCP_READ_LOG_TYPES:-}
 
-      # ── search.* (1) ──
+      # ── search.* (2) ──
       CTX_SEARCH_LEAVE_OUT_NEVER_RANKED: ${CTX_SEARCH_LEAVE_OUT_NEVER_RANKED:-}
+      CTX_SEARCH_WORK_MEM_MAX: ${CTX_SEARCH_WORK_MEM_MAX:-}
 
       # ── guard.* (5) ──
       CTX_GUARD_EF_SEARCH: ${CTX_GUARD_EF_SEARCH:-}

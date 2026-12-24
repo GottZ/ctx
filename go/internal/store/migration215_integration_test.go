@@ -126,7 +126,9 @@ func ftStore(ctx context.Context, pool *pgxpool.Pool) error {
 // never-ranked types out goes through the two full-text indexes also while
 // their pending lists are three quarters full. Without migration 215 the lists grow to 4 MB
 // each, and the planner takes the scan of the whole table for the cheaper way,
-// which reads the text vectors of every ranked block.
+// which reads the text vectors of every ranked block. The statement is explained
+// as it stands: the planner settings a search runs it under hold the plan beside
+// longer lists as well (TestSearchRankedFullTextFrequentWord).
 func TestFullTextPendingListLeavesThePlan(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
