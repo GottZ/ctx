@@ -702,12 +702,13 @@ def test_a_folder_that_grew_right_before_its_end_is_laid_aside(make, which):
     """Between two looks nobody weighs it. The next one would not start in it, and it did not shrink by itself."""
     world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
     world.broker.start()
-    pid = world.until("up", 20)["pid"]
+    pid, broker = world.until("up", 20)["pid"], world.broker.process
+    ended = {"second": pid, "keeper": processes()[pid][0], "broker": broker.pid}[which]
     with open(world.home / "large", "wb") as large:
         for _ in range(300):
             large.write(bytes(1 << 20))
-    broker = world.broker.process
-    os.kill({"second": pid, "keeper": processes()[pid][0], "broker": broker.pid}[which], signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):       # on a slow disk its keeper has seen it before that
+        os.kill(ended, signal.SIGKILL)
     if which == "broker":                               # nobody is left who heard of it but its keeper
         broker.wait()
         world.broker.start()

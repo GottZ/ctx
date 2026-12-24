@@ -615,12 +615,17 @@ def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, lo
 
 def test_one_that_has_no_part_in_it_and_no_more_than_it_may_is_ended_on_a_full_disk(monkeypatch):
     """The gateway needs what is left, whatever a folder may hold."""
-    left = iter([(300 * MIB, None, None), (117 * MIB, None, None)])
-    watcher, said, watch = _watched(monkeypatch, "watch_disk", {"places": [""]}, _free=lambda _: next(left, (
-        117 * MIB, None, None)), written=lambda: 0)
+    left = iter([300] + [117] * 9)
+
+    def free(place):
+        if (now := next(left, None)) is None:
+            watcher.gone.set()
+        return now and now * MIB, None, None
+
+    watcher, said, watch = _watched(monkeypatch, "watch_disk", {"places": [""]}, _free=free, written=lambda: 0)
     watcher.disk = keeper.Room((1 << 40, 1000), (300 * MIB, None, None), (0, 0))
     watch()
-    assert "nearly full" in said[0]["too_much"] and "folder" not in said[0] and said[1] == 9
+    assert said and "nearly full" in said[0]["too_much"] and "folder" not in said[0] and said[1] == 9
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
@@ -670,6 +675,14 @@ def test_one_that_cannot_be_watched_is_ended(tmp_path, monkeypatch, trouble, new
     watcher.disk = keeper.Room((1 << 30, 1000), (None, None, None), (0, 0))
     watch()
     assert str(trouble.args[-1]) in said[0]["too_much"] and said[0].get("folder", False) is new_folder and said[1] == 9
+
+
+def test_why_it_was_ended_is_said_before_its_exit(monkeypatch):
+    """What waits for its end holds this lock and says the exit after that: the broker goes by what comes first."""
+    watcher, said, _ = _watched(monkeypatch, "watch_disk", {})
+    monkeypatch.setattr(keeper, "say", lambda **event: said.append((event, watcher.guard.locked())))
+    watcher._too_much("it did")
+    assert said == [({"too_much": "it did"}, True), 9]
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
@@ -891,6 +904,21 @@ def test_an_answer_ends_the_trial_of_the_folder_it_came_from(tmp_path, trial, it
     assert second.failures == second.fruitless == second.trial_began == 0
 
 
+def test_the_operator_takes_the_old_folder_back_in_the_middle_of_a_trial(tmp_path):
+    """What is there is moved away: the old one comes back by itself, with its runs, and nothing is on trial."""
+    second = _filled(tmp_path, Settings(member_folder_files=1000))
+    second.runs.begin_anew("old")
+    second.fruitless = 3
+    second._folder()
+    second.runs.begin_anew("new")
+    for name in ("run", "runs.json"):
+        os.rename(tmp_path / name, tmp_path / f"{name}-away")
+    second = second_hermes.SecondHermes(second.member, second.settings)
+    second._folder()
+    assert _large(tmp_path) == ["run"] and second.runs.name("old") != "old" and second.runs.name("new") == "new"
+    assert second.trial == "over" and not second.on_trial.exists() and second.laid_aside() == []
+
+
 def test_the_operator_takes_a_folder_back(tmp_path):
     """As the README says: with the gateway stopped, what lies there and what is there change places."""
     second = _filled(tmp_path, Settings(member_folder_files=1000))
@@ -985,23 +1013,26 @@ def test_the_disk_has_something_in_reserve_for_the_gateway(tmp_path, monkeypatch
     now, reserve = [236], second_hermes.Reserve(tmp_path)
     monkeypatch.setattr(second_hermes, "_free", lambda _: (now[0] and now[0] * MIB, None, None))
     now[0] = 235
-    assert "235 MiB left, and a start needs 118, and as many in reserve" in reserve.take() and not reserve.file.exists()
+    assert "235 MiB left, and a start needs 118, and as many in reserve" in reserve.take("a") and not reserve.file.exists()
     now[0] = 236
-    assert reserve.take() == "" and reserve.file.stat().st_blocks * 512 >= 118 * MIB
+    assert reserve.take("a") == "" and reserve.file.stat().st_blocks * 512 >= 118 * MIB
     now[0] = 117
-    reserve.running = 1
     reserve.give_back()
-    assert reserve.take() == "" and reserve.file.exists()
-    reserve.running = 0
+    assert reserve.take("a") == "" and reserve.file.exists()
+    assert reserve.take("b") == ""
+    reserve.let_go("a")
+    reserve.give_back()
+    assert reserve.file.exists()                        # b may be on its way, or run
+    reserve.let_go("b")
     now[0] = 118
     reserve.give_back()
     assert reserve.file.exists()
     now[0] = 117
     reserve.give_back()
-    assert not reserve.file.exists() and "117 MiB left" in reserve.take()
+    assert not reserve.file.exists() and "117 MiB left" in reserve.take("a")
     now[0] = None
     reserve.file.write_bytes(b"half")
-    assert reserve.take() == "" and reserve.file.stat().st_size == 118 * MIB
+    assert reserve.take("a") == "" and reserve.file.stat().st_size == 118 * MIB
     reserve.give_back(now=True)
     assert not list(tmp_path.iterdir())
 

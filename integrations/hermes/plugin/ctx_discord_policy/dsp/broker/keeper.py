@@ -258,7 +258,8 @@ class Keeper:
                                       "is more than it may have, and it may be the one that has them")
 
     def _too_much(self, what: str, folder: bool = False) -> None:
-        say(too_much=what, **({"folder": True} if folder else {}))
+        with self.guard:                                            # while it lives: before its exit is said
+            say(too_much=what, **({"folder": True} if folder else {}))
         self._signal(signal.SIGKILL if POSIX else 0)
 
     # ── end ───────────────────────────────────────────────────────────────────────────────────────

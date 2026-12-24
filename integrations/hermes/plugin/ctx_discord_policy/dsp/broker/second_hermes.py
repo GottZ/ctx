@@ -192,37 +192,49 @@ class Reserve:
     and its folder stays. Then this is given back: the gateway can write, and so can the broker, to say what is the
     matter."""
 
-    def __init__(self, folder: Path) -> None:
-        self.file, self.running, self._lock = Path(folder) / "reserve", 0, threading.Lock()
+    def __init__(self, folder: Optional[Path]) -> None:
+        """Without a folder: none is asked for."""
+        self.file, self.users, self._lock = folder and Path(folder) / "reserve", set(), threading.Lock()
 
-    def take(self) -> str:
-        """Before a start. Why there is none, in words."""
+    def take(self, user: str) -> str:
+        """Before a start of ``user``'s, until :meth:`let_go`. Why there is none, in words."""
         with self._lock:
-            with suppress(OSError):
-                if self.file.stat().st_size >= NEEDS[0]:
-                    return ""
-            free = _free(str(self.file.parent))[0]
-            if free is not None and free < 2 * NEEDS[0]:
-                return f"it has {free >> 20} MiB left, and a start needs {NEEDS[0] >> 20}, and as many in reserve"
-            fresh = self.file.with_name("reserve.new")
-            try:
-                with open(fresh, "wb") as file:
-                    if hasattr(os, "posix_fallocate"):
-                        os.posix_fallocate(file.fileno(), 0, NEEDS[0])
-                    else:
-                        for _ in range(NEEDS[0] >> 20):
-                            file.write(os.urandom(1 << 20))
-                os.replace(fresh, self.file)
-            except OSError as exc:
-                with suppress(OSError):
-                    fresh.unlink()
-                return f"there is no reserve to be had: {exc}"
+            if not (why := self._make()):
+                self.users.add(user)
+            return why
+
+    def let_go(self, user: str) -> None:
+        with self._lock:
+            self.users.discard(user)
+
+    def _make(self) -> str:
+        if not self.file:
             return ""
+        with suppress(OSError):
+            if self.file.stat().st_size >= NEEDS[0]:
+                return ""
+        free = _free(str(self.file.parent))[0]
+        if free is not None and free < 2 * NEEDS[0]:
+            return f"it has {free >> 20} MiB left, and a start needs {NEEDS[0] >> 20}, and as many in reserve"
+        fresh = self.file.with_name("reserve.new")
+        try:
+            with open(fresh, "wb") as file:
+                if hasattr(os, "posix_fallocate"):
+                    os.posix_fallocate(file.fileno(), 0, NEEDS[0])
+                else:
+                    for _ in range(NEEDS[0] >> 20):
+                        file.write(os.urandom(1 << 20))
+            os.replace(fresh, self.file)
+        except OSError as exc:
+            with suppress(OSError):
+                fresh.unlink()
+            return f"there is no reserve to be had: {exc}"
+        return ""
 
     def give_back(self, now: bool = False) -> None:
         """Where the disk is nearly full and no second Hermes is left that could take it, or ``now``."""
         with self._lock:
-            if now or not self.running and nearly_full(_free(str(self.file.parent))):
+            if self.file and (now or not self.users and nearly_full(_free(str(self.file.parent)))):
                 with suppress(OSError):
                     self.file.unlink()
 
@@ -442,7 +454,7 @@ class SecondHermes:
                  on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1,
                  top: Optional[Path] = None, reserve: Optional[Reserve] = None) -> None:
         """``top``: the plugin's folder for all of them, where the member's lies in it."""
-        self.reserve = reserve
+        self.reserve = reserve or Reserve(None)
         self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
         self.folder = Path(member.folder)
         self.way = _open_way(top or self.folder, self.folder)
@@ -547,6 +559,7 @@ class SecondHermes:
                 began = time.monotonic()                # what it waited for room is no part of a start
                 self.life = await self._begin(room)
             except Exception as exc:                    # health: allow BLE001 -- whatever it was, there is a next try
+                self.reserve.let_go(self.member.name)
                 self.failures += 1
                 self.fruitless += getattr(exc, "of_the_folder", False) and not self._nothing_left()
                 self.why = f"it did not start: {exc if isinstance(exc, StartFailed) else repr(exc)}"
@@ -577,6 +590,7 @@ class SecondHermes:
                         self._say("starting")
                     return room
                 except Held as exc:
+                    self.reserve.let_go(self.member.name)
                     if not self._held.is_set():
                         logger.warning("%s: held, nothing is started: %s", self.member.name, exc)
                     self._held.set()
@@ -702,8 +716,6 @@ class SecondHermes:
 
     async def _listen(self, life: Life) -> None:
         """The keeper's lines, to its end, which is the second Hermes' end."""
-        if self.reserve:
-            self.reserve.running += 1
         try:
             while line := await life.process.stdout.readline():
                 try:
@@ -732,8 +744,7 @@ class SecondHermes:
                     await _sweep()
                 await life.close()
             finally:
-                if self.reserve:
-                    self.reserve.running -= 1
+                self.reserve.let_go(self.member.name)
                 life.over.set()                         # whoever waits for that must hear of it, whatever failed here
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
 
@@ -828,9 +839,9 @@ class SecondHermes:
         in it; raises :class:`Held` where there is no room for that. Wherever a broker ends in here, the next one can go
         on from what is left. No folder is removed, whatever has become of it."""
         self.open_to_us()
-        if full := nearly_full(_free(str(self.folder))) or (self.reserve.take() if self.reserve else ""):
-            if self.reserve:
-                self.reserve.give_back()
+        if full := nearly_full(_free(str(self.folder))) or self.reserve.take(self.member.name):
+            self.reserve.let_go(self.member.name)
+            self.reserve.give_back()
             raise Held(f"the disk is nearly full: {full}. {self._size()}")
         if self._tidy():
             self.runs, self._might = Runs(self.runs.path, self.way), self._last_limit()
