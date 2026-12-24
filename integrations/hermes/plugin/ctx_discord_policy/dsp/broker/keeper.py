@@ -20,9 +20,11 @@ broker's child then and ended there (:func:`end_strays`).
 import ctypes
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -50,6 +52,7 @@ class Keeper:
         self.gone = threading.Event()
         self.child = None
         self.reporting = None
+        self.sockets = None
 
     # ── start ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -74,6 +77,11 @@ class Keeper:
         lock = self.take_folder()
         inside = dict(self.orders["inside"], parent=os.getpid())
         env, extra, read = dict(self.orders["env"]), {}, None
+        if lock is not None:
+            self.sockets = short_folder(self.orders["short_name"], self.orders["short_places"])
+        if self.sockets:
+            env["XDG_RUNTIME_DIR"] = self.sockets
+            inside["writes"] = [*inside.get("writes", ()), self.sockets]
         if POSIX:
             read, write = os.pipe()
             inside["report_fd"] = write
@@ -159,7 +167,25 @@ class Keeper:
                 _, status = os.waitpid(self.child.pid, 0)
             while end_strays():                                     # what it started in groups of their own
                 time.sleep(0.02)
+            if self.sockets:
+                shutil.rmtree(self.sockets, ignore_errors=True)
             return os.waitstatus_to_exitcode(status)
+
+
+def short_folder(name: str, places: list) -> "str | None":
+    """A folder for sockets with a short path, of this user alone: a socket's path has about 100 characters at most, and
+    the second Hermes' home lies deep. Hermes takes ``XDG_RUNTIME_DIR`` where its home is too long for one. ``name``
+    begins the names of all that were made for the same home: what a killed keeper left is removed. Called with the
+    home's lock held, so none of them is in use."""
+    for place in places:
+        try:
+            for left in os.scandir(place):
+                if left.name.startswith(name) and left.stat(follow_symlinks=False).st_uid == os.getuid():
+                    shutil.rmtree(left.path, ignore_errors=True)
+            return tempfile.mkdtemp(prefix=name, dir=place)
+        except OSError:                                             # no such folder, or not ours to write in
+            continue
+    return None
 
 
 def adopt_orphans() -> None:

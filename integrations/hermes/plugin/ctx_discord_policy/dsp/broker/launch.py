@@ -72,6 +72,7 @@ class Broker:
                 [sys.executable, "-P", str(MAIN)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log,
                 env=_passed(os.environ), cwd=str(self.folder), start_new_session=os.name == "posix")
         line = json.dumps(dict(self._orders, gateway_pid=os.getpid())).encode() + b"\n"
+        self._let_go.set()                              # of one that ended by itself
         self._let_go = threading.Event()
         threading.Thread(target=self._hold, args=(self.process, line, self._let_go), daemon=True).start()
 

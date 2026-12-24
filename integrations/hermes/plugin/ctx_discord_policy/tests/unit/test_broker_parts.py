@@ -1,15 +1,18 @@
 """The broker's parts without a process: settings, when a second Hermes counts as hung, what is written into its folder,
 what it may reach, which key it has."""
 
+import asyncio
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 import pytest
 from dsp.broker import confine, launch, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, Settings, read
+from dsp.broker.turns import FULL, Turns
 
 
 # ── settings ──────────────────────────────────────────────────────────────────────────────────────
@@ -77,11 +80,18 @@ def test_silence_without_work_is_hung_and_not_before_its_time():
     assert silent_for(play, watch, 10)
 
 
-def test_one_question_says_nothing_however_long_it_took():
-    play = Play()
+@pytest.mark.parametrize("said", [True, False])
+def test_one_question_says_nothing_however_long_it_took(said):
+    """Nor a second one right after it: the broker itself was held up in the first. Also where the system says nothing
+    about the work of a process."""
+    play = Play(said=said)
     watch = play.watch()
     asked = play.now
     play.go(1000)
+    watch.not_heard(asked)
+    assert not watch.hung()
+    asked = play.now
+    play.go(1)
     watch.not_heard(asked)
     assert not watch.hung()
 
@@ -273,6 +283,53 @@ def test_a_damaged_file_stops_nothing(tmp_path, content):
     assert "k" in json.loads((tmp_path / "runs.json").read_text())["runs"]
 
 
+class Scripted:
+    """A second Hermes that answers what the test says, one after the other; ``None`` is no answer."""
+
+    def __init__(self, *answers):
+        self.answers, self.watch = list(answers), second_hermes.Watch(os.getpid(), 1000)
+
+    async def ask(self, method, path, body=None, *, headers=None, seconds=0):
+        answer = self.answers.pop(0) if self.answers else None
+        if answer is None:
+            raise second_hermes.NoAnswer(path)
+        self.watch.heard()                              # as an answer to anybody does
+        return answer
+
+    async def pause(self, seconds):
+        await asyncio.sleep(min(seconds, 0.02))
+
+
+@pytest.mark.parametrize("answers,handed", [
+    ([(202, {"run_id": "r"})], ("r", "", False)),
+    ([(429, {}), (202, {"run_id": "r"})], ("r", "", False)),
+    ([None, None, (202, {"run_id": "r"})], ("r", "", False)),
+    ([(400, {"error": "no"})], ("", "HTTP 400: no", True)),
+    ([(500, {"error": "oh"})], ("", "HTTP 500: oh", False)),
+    ([None] * 99, ("", "", False)),
+    ([(429, {})] * 99, ("", FULL, True)),
+    ([(429, {})] * 3 + [None] * 99, ("", "", False)),
+])
+async def test_what_became_of_handing_a_message_over(answers, handed):
+    """Only what certainly made no run is forgotten: a place may have come free just as the answer was lost."""
+    said = await Turns({})._hand_over(Scripted(*answers), "k", {}, time.monotonic() + 0.3)
+    assert tuple(said) == handed
+
+
+@pytest.mark.parametrize("left", ["beginning", "ending"])
+def test_a_trial_cut_off_between_two_steps(tmp_path, left):
+    """The runs were laid aside and the folder not yet; or the folder is back and they are not."""
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    (tmp_path / "run" / "hermes").mkdir(parents=True)
+    stored = {"runs": {"k": {"session": "s", "by": "b", "run_id": "r"}}, "names": {"s1": "s1~x"}}
+    (tmp_path / "runs.before-trial.json").write_text(json.dumps(stored))
+    if left == "ending":
+        (tmp_path / "runs.json").write_text(json.dumps({"runs": {}, "names": {}}))
+    second = second_hermes.SecondHermes(member, Settings())
+    assert second.runs.left() == stored["runs"] and second.runs.name("s1") == "s1~x" and second.trial == ""
+    assert not (tmp_path / "runs.before-trial.json").exists()
+
+
 # ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────
 
 def test_a_root_below_what_it_may_read_stays_open(tmp_path):
@@ -311,7 +368,7 @@ def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
 
     orders = {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": {}, "cwd": str(tmp_path),
               "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
-              "inside_env": "INSIDE", "inside": {}}
+              "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)]}
     keeper = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     keeper.stdin.write(json.dumps(orders) + "\n")

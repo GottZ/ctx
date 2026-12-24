@@ -6,7 +6,8 @@ A message says what its run does: ``HANG`` never ends and does not stop, ``MUTE`
 nothing from then on, ``SPIN`` the same while using a processor, ``SLOW <s>`` takes that long and can be stopped,
 ``LATE`` ends two seconds after it was stopped and uses a processor until then, ``DIE`` ends the process, ``LEAVE``
 starts a process in a session of its own, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
-``slow <s>``, ``exit``, or ``port`` (another process answers there, and writes down whether it was shown a key)."""
+``slow <s>``, ``exit``, or ``port`` (another process answers there, and writes down whether it was shown a key). A file
+``trouble`` holds the end of a path: the next question for it is answered with HTTP 500, once."""
 
 import json
 import os
@@ -96,6 +97,10 @@ class Api(BaseHTTPRequestHandler):
             if self.headers.get("Authorization"):
                 (HOME / "shown-a-key").touch()
             return self.say(200, {"status": "ok"})
+        trouble = HOME / "trouble"
+        if trouble.exists() and self.path.endswith(trouble.read_text()):
+            trouble.unlink()
+            return self.say(500, {"error": {"message": "database is locked"}})
         if self.headers.get("Authorization") != f"Bearer {KEY}":
             return self.say(401, {"error": {"code": "invalid_api_key"}})
         if self.path == "/health/detailed":
@@ -145,6 +150,11 @@ def busy(seconds):
         pass
 
 
+shipped = HOME / "skills" / "shipped"                    # Hermes' own, read-only where it was installed read-only
+if not shipped.exists():
+    shipped.mkdir(parents=True)
+    (shipped / "SKILL.md").write_text("a skill")
+    shipped.chmod(0o500)
 start = (HOME / "start").read_text().strip() if (HOME / "start").is_file() else ""
 if start == "stuck":
     time.sleep(3600)

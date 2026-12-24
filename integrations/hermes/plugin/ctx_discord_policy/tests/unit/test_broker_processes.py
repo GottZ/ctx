@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -260,6 +261,15 @@ def test_a_new_folder_that_does_no_better_is_given_back(make):
     assert not list(world.member.folder.glob("run.*-*"))
 
 
+def test_a_death_from_outside_does_not_end_the_trial(make):
+    world = make({"member_lives_before_new_folder": 1}, start="exit")
+    world.broker.start()
+    for starts in (2, 3):
+        os.kill(world.until("up", 20, starts=starts)["pid"], signal.SIGKILL)
+    world.until("up", 20, starts=4)
+    assert world.ask("hello")["text"] == "heard 1" and "the old one is back" not in world.log()
+
+
 def test_a_new_folder_nobody_has_written_to_yet_is_kept(make):
     """It starts in it, is ended as nobody writes, and starts in it again."""
     world = make({"member_lives_before_new_folder": 1, "member_idle_minutes": 0.02}, start="stuck")
@@ -418,8 +428,16 @@ def test_the_second_hermes_goes_with_its_keeper_when_the_broker_is_gone_too(worl
     world.broker.process.wait()
 
 
-def test_two_of_them_never_share_a_folder(world, make):
-    """A second broker for the same folder: its second Hermes waits for the first one to be gone, and says why."""
+def test_two_of_them_never_share_a_folder(make, monkeypatch, tmp_path):
+    """A second broker for the same folder: its second Hermes waits for the first one to be gone, and says why. What the
+    living one uses is left alone."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    world = make()
+    world.broker.start()
+    world.until("up", 20)
+    (sockets,) = runtime.iterdir()
     twin = World(world.folder.parent / "twin", QUICK, path=FAKE, code=(str(TESTS),))
     object.__setattr__(twin.member, "folder", world.member.folder)
     twin.broker._orders["members"][0]["folder"] = str(world.member.folder)
@@ -427,10 +445,57 @@ def test_two_of_them_never_share_a_folder(world, make):
     twin.until("paused", 30, starts=2)
     assert "an earlier process still uses the folder" in twin.log()
     assert "new folder" not in twin.log() and world.ask("hello")["text"] == "heard 1"
+    assert list(runtime.iterdir()) == [sockets]
     world.broker.stop(10)
     twin.until("up", 20)
     assert twin.ask("hello")["text"] == "heard 2"
     twin.broker.stop(10)
+
+
+def test_trouble_of_the_moment_costs_no_conversation(world):
+    """An HTTP 500, as Hermes gives where its database is locked: while the next one settles what an ended one left, and
+    while an answer is waited for."""
+    world.ask("one")
+    waiting = world.ask_meanwhile("SLOW 60", "s1")
+    time.sleep(0.5)
+    (world.home / "trouble").write_text("/resolve-unknown")
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    waiting.answer(5)
+    world.until("up", 20, starts=2)
+    assert world.ask("two")["text"] == "heard 3" and not (world.home / "trouble").exists()
+    slow = world.ask_meanwhile("SLOW 2", "s1")
+    time.sleep(1)
+    (run_id,) = [i for i, r in json.loads((world.home / "runs.json").read_text()).items() if r["text"] == "SLOW 2"]
+    (world.home / "trouble").write_text(run_id)
+    assert slow.answer(10)["text"] == "heard 4" and not (world.home / "trouble").exists()
+
+
+def test_a_run_the_next_one_takes_up_by_itself_blocks_nothing(world):
+    """A member sent the message that hangs twice: the second one waits in the conversation, and Hermes begins it once
+    the first is settled, with nobody waiting for it."""
+    first = world.ask_meanwhile("HANG", "s1")
+    time.sleep(0.5)
+    second = world.ask_meanwhile("HANG", "s1")
+    first.answer(20), second.answer(20)
+    for _ in range(4):
+        said = world.ask("next")
+        if said["text"].startswith("heard"):
+            break
+    assert said["text"].startswith("heard"), world.log()
+    assert _all_settled(world)
+
+
+def test_nothing_stays_in_the_gateway_of_a_broker_that_ended(world):
+    threads = threading.active_count()
+    for _ in range(3):
+        world.broker.process.kill()
+        world.broker.process.wait()
+        world.broker.start()
+    end = time.monotonic() + 5
+    while threading.active_count() > threads and time.monotonic() < end:
+        time.sleep(0.05)
+    assert threading.active_count() <= threads
+    world.until("up", 30)
 
 
 def test_the_end_in_the_middle_of_a_start(make, monkeypatch, tmp_path):
@@ -541,11 +606,13 @@ def test_its_folder_for_sockets_is_short_its_own_and_goes_with_it(make, monkeypa
     assert f"XDG_RUNTIME_DIR={sockets}".encode() in environment and len(sockets.name) < 24
     assert sockets.stat().st_mode & 0o777 == 0o700
     every = below(world.broker.process.pid)
-    os.kill(world.broker.process.pid, signal.SIGKILL)   # nobody removes it
+    os.kill(world.broker.process.pid, signal.SIGKILL)   # its keeper removes it
     world.broker.process.wait()
-    assert not gone(every, 5) and len(list(runtime.iterdir())) == 1
+    assert not gone(every, 5) and not list(runtime.iterdir())
     world.broker.start()
-    world.until("up", 20)
+    second = world.until("up", 20)["pid"]
+    os.kill(processes()[second][0], signal.SIGKILL)     # nobody does; the next keeper finds it
+    world.until("up", 20, starts=2)
     assert len(list(runtime.iterdir())) == 1
     world.broker.stop(10)
     assert not list(runtime.iterdir())

@@ -293,7 +293,10 @@ class SecondHermes:
         # with it: the old folder is still under its name for the trial.
         self.before, self.runs_before = self.folder / "run.before-trial", self.folder / "runs.before-trial.json"
         self.trial = "new" if self.before.exists() else ""
-        self.trial_began = 0                            # with so many failures
+        self.trial_began = 0                            # with so many of them
+        if not self.trial and self.runs_before.exists():        # it ended between two steps of beginning or ending one
+            os.replace(self.runs_before, self.runs.path)
+            self.runs = Runs(self.runs.path)
         self.at_work = 0                                # turns running
         self.settling = asyncio.Lock()                  # the runs an earlier one left
         self.quiet_since = time.monotonic()
@@ -370,20 +373,20 @@ class SecondHermes:
         port, member, settings = _free_port(), self.member, self.settings
         log = self.folder / "second.log"
         await asyncio.to_thread(_fresh_log, log)
-        sockets = await asyncio.to_thread(short_folder, self.folder)
         orders = {
-            "argv": [sys.executable, "-P", str(HERE / "inside.py")], "env": self._environment(port, sockets),
+            "argv": [sys.executable, "-P", str(HERE / "inside.py")], "env": self._environment(port),
             "cwd": str(self.run / "home"), "log": str(log), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
-            "inside_env": ORDERS,
+            "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
+            "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
+                             if p and os.path.isabs(p)],
             "inside": {
                 "memory_bytes": memory_bytes(settings), "nice": NICE,
                 "confinement": "required" if settings.member_confinement_required else "available",
                 "reads": [*confine.SYSTEM_READS, *dict.fromkeys([sys.base_prefix, sys.prefix, sys.exec_prefix,
                                                                  str(Path(sys.executable).resolve().parent),
                                                                  *member.code])],
-                "writes": [*confine.SYSTEM_WRITES, str(self.run), *([sockets] if sockets else [])],
-                "keep_out": list(member.keep_out),
+                "writes": [*confine.SYSTEM_WRITES, str(self.run)], "keep_out": list(member.keep_out),
                 "module": "" if member.path else member.module, "path": member.path, "argv": list(member.argv)},
         }
         async with CHILDREN:
@@ -492,7 +495,6 @@ class SecondHermes:
                 if life.exit is None:                   # its keeper was killed: see to what that one looked after
                     await _sweep()
                 await life.close()
-                await asyncio.to_thread(clear_short_folders, self.folder)
             finally:
                 life.over.set()                         # whoever waits for that must hear of it, whatever failed here
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
@@ -556,7 +558,6 @@ class SecondHermes:
         if life is not None:
             self.end(life, "the gateway has ended", hard=False, again=False)
             await life.over.wait()
-        await asyncio.to_thread(clear_short_folders, self.folder)
         for task in list(self._tasks):
             task.cancel()
         self._say("closed")
@@ -565,8 +566,8 @@ class SecondHermes:
 
     def _folder(self) -> None:
         """Before each start, in a thread: its folder is there, with the files the plugin gives it."""
-        if self.trial == "new" and self.failures > self.trial_began:    # it did no better: it was not the folder
-            shutil.rmtree(self.run, ignore_errors=True)
+        if self.trial == "new" and self.fruitless > self.trial_began:   # it did no better: it was not the folder
+            _discard(self.run)
             os.replace(self.before, self.run)
             if self.runs_before.exists():
                 os.replace(self.runs_before, self.runs.path)
@@ -575,7 +576,7 @@ class SecondHermes:
         elif not self.trial and self.fruitless >= self.settings.member_lives_before_new_folder and self.run.exists():
             self.runs.save_as(self.runs_before)
             os.replace(self.run, self.before)
-            self.runs, self.trial, self.trial_began = Runs(self.runs.path), "new", self.failures
+            self.runs, self.trial, self.trial_began = Runs(self.runs.path), "new", self.fruitless
             logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
                            "begin again", self.member.name, self.fruitless)
         for name in ("hermes", "home", "tmp", "locks", "pycache"):
@@ -587,21 +588,21 @@ class SecondHermes:
         """Somebody was answered in the new folder: it stays, the old one is kept under another name."""
         aside = self.folder / "run.set-aside"
         try:
-            shutil.rmtree(aside, ignore_errors=True)
-            os.replace(self.before, aside)
+            _discard(aside)
             self.runs_before.unlink(missing_ok=True)
+            os.replace(self.before, aside)
         except OSError:
             logger.warning("%s: the old folder stays where it is", self.member.name, exc_info=True)
         logger.warning("%s: the new folder stays; the old one: %s", self.member.name, aside)
 
-    def _environment(self, port: int, sockets: Optional[str]) -> dict[str, str]:
+    def _environment(self, port: int) -> dict[str, str]:
         run, name = self.run, os.environ.get("LOGNAME") or os.environ.get("USER") or "hermes"
         return {
             **_passed(os.environ), **{str(k): str(v) for k, v in self.member.env.items()},
             "HERMES_HOME": str(run / "hermes"), "HOME": str(run / "home"),
             "TMPDIR": str(run / "tmp"), "TMP": str(run / "tmp"), "TEMP": str(run / "tmp"),
             "LOGNAME": name, "USER": name,
-            "XDG_RUNTIME_DIR": sockets or str(run / "tmp"), "XDG_CONFIG_HOME": str(run / "home/.config"),
+            "XDG_RUNTIME_DIR": str(run / "tmp"), "XDG_CONFIG_HOME": str(run / "home/.config"),
             "XDG_CACHE_HOME": str(run / "home/.cache"), "XDG_DATA_HOME": str(run / "home/.local/share"),
             "XDG_STATE_HOME": str(run / "home/.local/state"),
             "HERMES_GATEWAY_LOCK_DIR": str(run / "locks"), "PYTHONPYCACHEPREFIX": str(run / "pycache"),
@@ -653,8 +654,10 @@ KEEPERS: set[int] = set()
 
 
 async def _sweep() -> None:
+    """For ten seconds at most: a process the kernel cannot end yet does not hold up the next start of any profile."""
     async with CHILDREN:
-        while end_strays(KEEPERS):
+        until = time.monotonic() + 10
+        while end_strays(KEEPERS) and time.monotonic() < until:
             await asyncio.sleep(0.02)
 
 
@@ -686,37 +689,22 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def short_folder(folder: Path) -> Optional[str]:
-    """A folder for sockets with a short name, of this user alone: a socket's path has about 100 characters at most, and
-    the second Hermes' home lies deep. Hermes takes ``XDG_RUNTIME_DIR`` where its home is too long for one. Those an
-    ended broker for the same folder left are removed."""
-    clear_short_folders(folder)
-    for place in _short_places():
-        try:
-            return tempfile.mkdtemp(prefix=_short_name(folder), dir=place)
-        except OSError:
-            continue
-    return None
-
-
-def clear_short_folders(folder: Path) -> None:
-    for place in _short_places():
-        for left in Path(place).glob(_short_name(folder) + "*"):
-            try:
-                if left.lstat().st_uid == os.getuid():
-                    shutil.rmtree(left, ignore_errors=True)
-            except OSError:
-                continue
-
-
-def _short_places() -> list[str]:
-    if os.name != "posix":                                          # Windows has no such sockets
-        return []
-    return [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir()) if p and os.path.isabs(p)]
-
-
-def _short_name(folder: Path) -> str:
-    return "dsp-" + hashlib.sha256(str(folder).encode()).hexdigest()[:8] + "-"
+def _discard(folder: Path) -> None:
+    """Out of the way at once, then removed as far as that goes: what lies in it may be read-only."""
+    if not folder.exists():
+        return
+    gone = Path(tempfile.mkdtemp(prefix=".gone-", dir=folder.parent))
+    os.chmod(folder, 0o700)
+    os.replace(folder, gone / folder.name)
+    for place in folder.parent.glob(".gone-*"):
+        for name, folders, _ in os.walk(place):
+            for path in [name, *(os.path.join(name, f) for f in folders)]:
+                try:
+                    if not os.path.islink(path):
+                        os.chmod(path, 0o700)
+                except OSError:
+                    pass
+        shutil.rmtree(place, ignore_errors=True)
 
 
 def _fresh_log(path: Path) -> None:

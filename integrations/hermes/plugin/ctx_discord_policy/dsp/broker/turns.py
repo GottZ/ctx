@@ -16,7 +16,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from .second_hermes import Ended, Life, NoAnswer, SecondHermes, Work, key_mark
 
@@ -29,6 +29,7 @@ REFUSALS = {
     "failed": "I could not answer this. Please try again later.",
 }
 DONE = ("completed", "failed", "cancelled", "interrupted")
+FULL = "all the places Hermes has for answers were taken"
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,15 @@ def refusal(kind: str, why: str) -> Answer:
     return Answer(REFUSALS[kind], kind, why)
 
 
+class Handed(NamedTuple):
+    """What became of handing a message over: a run, or why there is none (empty: no answer in time), and whether
+    Hermes certainly made none of it. Where that is open, the run stays written down and is looked for later."""
+
+    run_id: str = ""
+    why: str = ""
+    no_run: bool = False
+
+
 class Hung(Exception):
     """The second Hermes answers nothing and does nothing."""
 
@@ -65,6 +75,7 @@ class Turns:
     def __init__(self, helpers: Mapping[str, SecondHermes]) -> None:
         self.helpers = dict(helpers)
         self._active: set[str] = set()                  # keys of the turns running now
+        self._stopping: set[str] = set()                # and of runs being stopped
         self._after: set[asyncio.Task] = set()
 
     def place(self, turn: Turn) -> SecondHermes:
@@ -99,7 +110,7 @@ class Turns:
             return refusal("not_ready", f"{second.state}: {second.why}")
         life.asked += 1
         settings, until = second.settings, time.monotonic() + second.settings.member_turn_seconds
-        run_id: Optional[str] = None
+        run_id = ""
         try:
             try:
                 await asyncio.wait_for(self.settle(second, life, turn.session), settings.member_turn_seconds)
@@ -107,18 +118,17 @@ class Turns:
                 return refusal("too_long", "a run an ended process left could not be settled in time")
             body = turn.body(second.runs.name(turn.session))
             second.runs.handing_over(turn.key, turn.session, body, key_mark(second.member.key))
-            run_id, refused = await self._hand_over(life, turn.key, body, until)
-            if refused:                                 # Hermes took no run
+            handed = await self._hand_over(life, turn.key, body, until)
+            run_id = handed.run_id
+            if handed.no_run:
                 second.runs.settled(turn.key)
-                return refusal("failed", refused)
-            if run_id is not None:
+            if handed.why:
+                return refusal("not_ready" if handed.why == FULL else "failed", handed.why)
+            if run_id:
                 second.runs.accepted(turn.key, run_id)
                 status = await self._result(life, run_id, until)
                 if status is not None:
                     return self._outcome(second, life, turn, run_id, status)
-            elif life.watch.since is None:              # it answers, and had no place for this one
-                second.runs.settled(turn.key)
-                return refusal("not_ready", "all the places Hermes has for answers were taken")
             work = Work(life.pid)
             stopped = await self._stop(life, run_id, settings.member_stop_seconds, work) if run_id else None
             if stopped is not None:
@@ -126,7 +136,7 @@ class Turns:
                 if stopped.get("status") == "completed":        # it was done in the meantime
                     return self._outcome(second, life, turn, run_id, stopped)
                 return refusal("too_long", f"stopped after {settings.member_turn_seconds:g} s")
-            self._keep(self._make_it_stop(second, life, turn, run_id, work))
+            self._keep(self._make_it_stop(second, life, turn.session, turn.key, run_id, work))
             return refusal("too_long", "it did not stop when asked")
         except Hung:
             self._hung(second, life)
@@ -134,28 +144,33 @@ class Turns:
         except Ended as exc:
             return refusal("ended", str(exc))
         except asyncio.CancelledError:
-            self._keep(self._make_it_stop(second, life, turn, run_id, None))
+            self._keep(self._make_it_stop(second, life, turn.session, turn.key, run_id, None))
             raise
 
     # ── the steps ─────────────────────────────────────────────────────────────────────────────────
 
-    async def _hand_over(self, life: Life, key: str, body: Mapping[str, Any],
-                         until: float, wait_for_a_place: bool = True) -> tuple[Optional[str], str]:
-        """``(run id, "")``, ``(None, why)`` where Hermes refused, ``(None, "")`` at the time limit. Asked again with
-        the same key until there is an answer: Hermes makes one run of one key, however often it is asked."""
+    async def _hand_over(self, life: Life, key: str, body: Mapping[str, Any], until: float,
+                         wait_for_a_place: bool = True) -> Handed:
+        """Asked again with the same key until there is an answer: Hermes makes one run of one key, however often it is
+        asked, and says which before it looks whether it has a place."""
+        full = False                                    # its last answer; none at all may mean that it took the run
         while (left := until - time.monotonic()) > 0:
             try:
                 status, said = await life.ask("POST", "/v1/runs", body, headers={"Idempotency-Key": key}, seconds=left)
             except NoAnswer:
+                full = False
                 self._still_there(life)
                 await life.pause(0.2)
                 continue
             if said.get("run_id") and status < 300:
-                return str(said["run_id"]), ""
-            if status not in (429, 503) or not wait_for_a_place:        # its places are taken, or it starts or ends
-                return None, f"HTTP {status}: {_error(said)}"
+                return Handed(run_id=str(said["run_id"]))
+            full = status in (429, 503)
+            if not full:
+                return Handed(why=f"HTTP {status}: {_error(said)}", no_run=_refused(status))
+            if not wait_for_a_place:
+                break
             await life.pause(min(1.0, max(0.0, until - time.monotonic())))
-        return None, ""
+        return Handed(why=FULL, no_run=True) if full else Handed()
 
     async def _result(self, life: Life, run_id: str, until: float) -> Optional[dict[str, Any]]:
         """The run's last state, or None at the time limit."""
@@ -168,7 +183,7 @@ class Turns:
             else:
                 if status < 300 and (said.get("status") in (*DONE, "unknown") or _asks_somebody(said)):
                     return said
-                if status >= 400 and status not in (429, 503):
+                if _refused(status):                    # not a 5xx: that is trouble of the moment, asked again
                     return {"status": "failed", "error": f"HTTP {status}: {_error(said)}"}
             waited = time.monotonic() - began
             await life.pause(min(0.05 + waited / 20, 1.0, max(0.0, until - time.monotonic())))
@@ -181,7 +196,7 @@ class Turns:
             second.answered(life)
             return Answer(str(status.get("output") or ""))
         if _asks_somebody(status):
-            self._keep(self._make_it_stop(second, life, turn, run_id, None))
+            self._keep(self._make_it_stop(second, life, turn.session, turn.key, run_id, None))
             return refusal("failed", "the run waits for a person")
         if state != "unknown":                          # an unknown one still holds its conversation: settled next time
             second.runs.settled(turn.key)
@@ -207,30 +222,31 @@ class Turns:
             await life.pause(min(0.1, left / 2))
         return None
 
-    async def _make_it_stop(self, second: SecondHermes, life: Life, turn: Turn, run_id: Optional[str],
+    async def _make_it_stop(self, second: SecondHermes, life: Life, session: str, key: str, run_id: str,
                             asked: Optional[Work]) -> None:
-        """After a turn nobody waits for any more: stop what became of it, however far it had come. Where it goes on
-        although it was asked to stop, the second Hermes goes with it: at once where that answers and does nothing
-        (a thread of it waits for something that does not come), else after ``member_silence_seconds`` more. That is
-        time for a machine under load to get to it, and for the other answers in it to end.
+        """After a run nobody waits for any more: stop it, however far it had come. Where it goes on although it was
+        asked to stop, the second Hermes goes with it: at once where that answers and does nothing (a thread of it waits
+        for something that does not come), else after ``member_silence_seconds`` more. That is time for a machine under
+        load to get to it, and for the other answers in it to end.
 
         ``asked``: how much the process has worked since it was asked; None: it is not asked yet."""
-        settings, key = second.settings, turn.key
-        left = second.runs.left(turn.session).get(key)
-        if left is None:                                # it had not been handed over, or is settled
+        settings, left = second.settings, second.runs.left(session).get(key)
+        if left is None or key in self._stopping:       # it had not been handed over, or is settled, or seen to
             return
         second.at_work += 1
-        self._active.add(key)
+        self._stopping.add(key)
         try:
-            if run_id is None:                          # did Hermes take it? A question or two without an answer
+            if not run_id:                              # did Hermes take it? A question or two without an answer
                 until = time.monotonic() + settings.member_silence_seconds      # do not say, and end nothing
-                run_id, refused = await self._hand_over(life, key, left["body"], until, wait_for_a_place=False)
-                if refused:
+                handed = await self._hand_over(life, key, left["body"], until, wait_for_a_place=False)
+                if handed.no_run:
                     return second.runs.settled(key)
-                if run_id is None:
+                if handed.why:                          # trouble of its own: the next turn of the conversation asks
+                    return None
+                if not handed.run_id:
                     return second.end(life, "it did not answer, long after the time limit of an answer", hard=True)
+                run_id, asked = handed.run_id, None
                 second.runs.accepted(key, run_id)
-                asked = None
             if asked is None:
                 asked = Work(life.pid)
                 if await self._stop(life, run_id, settings.member_stop_seconds, asked) is not None:
@@ -244,7 +260,7 @@ class Turns:
         except Hung:
             return self._hung(second, life)
         finally:
-            self._active.discard(key)
+            self._stopping.discard(key)
             second.at_work -= 1
 
     def _hung(self, second: SecondHermes, life: Life) -> None:
@@ -261,7 +277,7 @@ class Turns:
         Hermes took up again by itself, as nobody waits for it. Of one conversation, or of all."""
         async with second.settling:                     # a turn and the start of its second Hermes may both want to
             for key, left in second.runs.left(session).items():
-                if key in self._active:
+                if key in self._active or key in self._stopping:
                     continue
                 try:
                     settled = await self._settle(second, life, key, left)
@@ -275,7 +291,7 @@ class Turns:
                     logger.warning("%s: %s: nobody can say any more that a run an ended process left will not finish; "
                                    "the conversation begins anew", second.member.name, name)
                 else:
-                    logger.warning("%s: %s: a run an ended process left is not settled yet", second.member.name, name)
+                    logger.info("%s: %s: a run an ended process left is not settled yet", second.member.name, name)
 
     async def _settle(self, second: SecondHermes, life: Life, key: str, left: Mapping[str, Any]) -> Optional[bool]:
         """Whether it is settled; None where it never can be."""
@@ -286,25 +302,34 @@ class Turns:
             status, said = await life.ask("POST", "/v1/runs", left.get("body"), headers={"Idempotency-Key": key})
             run_id = said.get("run_id")
             if not run_id:
-                return status not in (429, 503)         # else Hermes knows no such run and wants none
+                return _refused(status)                 # then Hermes knows no such run and wants none
+            second.runs.accepted(key, str(run_id))
         status, said = await life.ask("GET", f"/v1/runs/{run_id}")
         if status == 404:                               # Hermes shows a run to the key that started it, to no other
             return True if ours else None
-        if said.get("status") in DONE:
-            return True
         if said.get("status") == "unknown":
-            status, _ = await life.ask("POST", f"/v1/runs/{run_id}/resolve-unknown", {
-                "admission_id": said.get("admission_id"), "execution_generation": said.get("execution_generation")})
-            if status < 300:
+            which = {name: said.get(name) for name in ("admission_id", "execution_generation")}
+            refused, _ = await life.ask("POST", f"/v1/runs/{run_id}/resolve-unknown", which)
+            if refused < 300:
                 return True
             _, said = await life.ask("GET", f"/v1/runs/{run_id}")           # or its answer to that was lost once
-            return True if said.get("status") in DONE else False if status in (429, 503) else None
-        return await self._stop(life, run_id, life.settings.member_stop_seconds) is not None
+            if _refused(refused) and said.get("status") == "unknown" and which.items() <= said.items():
+                return None                             # it says no to exactly this, and would again
+        if said.get("status") in DONE:
+            return True
+        if status < 300 and said.get("status") not in (None, "unknown"):    # this Hermes took it up, for nobody
+            self._keep(self._make_it_stop(second, life, str(left.get("session")), key, str(run_id), None))
+        return False
 
     def _keep(self, work: Any) -> None:
         task = asyncio.ensure_future(work)
         self._after.add(task)
         task.add_done_callback(self._after.discard)
+
+
+def _refused(status: int) -> bool:
+    """Hermes says no to this, and would say it again. All its places taken (429) or trouble of its own (5xx) is not."""
+    return 400 <= status < 500 and status != 429
 
 
 def _asks_somebody(said: Mapping[str, Any]) -> bool:
