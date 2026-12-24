@@ -126,7 +126,7 @@ type SyncStatus struct {
 	Pages       int       `json:"pages"`
 	Applied     int       `json:"applied"`      // I-G writes; 0 in I-F (no-op apply)
 	Pushed      int       `json:"pushed"`       // I-H: entities written back to the forge
-	PushSkipped int       `json:"push_skipped"` // I-H: entities the push left to the next run (another instance's push held them, wrote them since the listing, or a pull flagged them since)
+	PushSkipped int       `json:"push_skipped"` // I-H: entities the push left to the next run (another instance's push held them, wrote them since the listing, or a pull flagged them since; or a new one whose last create has no known outcome yet, issue #839)
 	PullSkipped int       `json:"pull_skipped"` // I-G: fetched entities not written — older than the forge observation their mapping records, with content other than the recorded base (a WARN names each)
 	PullFailed  int       `json:"pull_failed"`  // I-G: fetched entities the pull could not take in — unreadable, or refused by the database (a WARN names them, last_error the first); tried again by every run until they are
 	PushFailed  int       `json:"push_failed"`  // I-H: entities the forge did not take — gone from the repository, or refused as sent (a WARN names each, last_error the first); the push went on behind them

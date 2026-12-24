@@ -34,7 +34,7 @@ func (f *recordingForge) CreateIssue(_ context.Context, _ RepoRef, c IssueCreate
 }
 
 func (f *recordingForge) CreateComment(_ context.Context, _ RepoRef, _ int64, body string) (int64, *time.Time, error) {
-	f.sent = append(f.sent, "comment "+body)
+	f.sent = append(f.sent, "comment "+withoutMark(body))
 	if f.during != nil {
 		f.during()
 	}

@@ -280,7 +280,7 @@ func TestForgeHistoryOfAnotherRepositoryStopsUntilItIsDecided(t *testing.T) {
 	if p := e.a.landed(); len(p) != 1 || p[0].Number != 5 {
 		t.Errorf("the push after the way back sent %+v, want the edit of #5", p)
 	}
-	if c := comments(e.a); len(c) != 2 || c[1] != "drafted for A's #5" {
+	if c := comments(e.a); len(c) != 2 || withoutMark(c[1]) != "drafted for A's #5" {
 		t.Errorf("A's comments after the way back: %q, want its own and the drafted one", c)
 	}
 	var commentBlocks int

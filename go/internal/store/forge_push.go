@@ -186,7 +186,7 @@ func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID 
 			}
 			// The rename below gives the row this transaction's now(), so its
 			// time here is of no account.
-			if recorded, err := c.record(ctx, tx, holds, nil); err != nil || !recorded {
+			if known, err := c.record(ctx, tx, holds, nil); err != nil || known {
 				return err
 			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
@@ -241,11 +241,11 @@ type pushCreated struct {
 // block_id (the per-block unique index), so the change of the primary key is a
 // plain UPDATE. holds says that the block is still at that version, at its
 // updated_at (nil: the transaction's now()); it stays a push candidate else. The
-// mark of the create goes. A mapping that has a number by now is left alone
-// (recorded false): the entity was found by its mark, and what a pull wrote since,
-// a newer base or a flag, stands. Another number than this one is an error: the
-// draft is at the forge twice.
-func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *time.Time) (recorded bool, err error) {
+// mark of the create goes. A mapping that has the number by now is left alone
+// (known): the entity was found by its mark, and what a pull wrote since, a newer
+// base or a flag, stands. Another number than this one is an error: the draft is at
+// the forge twice.
+func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *time.Time) (known bool, err error) {
 	tag, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map
 		   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN COALESCE($7::timestamptz, now()) ELSE '-infinity' END,
@@ -258,7 +258,7 @@ func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *t
 		return false, fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
 	}
 	if tag.RowsAffected() > 0 {
-		return true, nil
+		return false, nil
 	}
 	var has int64
 	err = db.QueryRow(ctx, `SELECT forge_id FROM context_project_sync_map WHERE block_id = $1::uuid AND entity_kind = $2`, c.blockID, c.kind).Scan(&has)
@@ -270,7 +270,7 @@ func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *t
 	case has != c.forgeID:
 		return false, fmt.Errorf("store: finalize push create: the forge created %s %d for block %s, which has the number %d already", c.kind, c.forgeID, c.blockID, has)
 	}
-	return false, nil
+	return true, nil
 }
 
 // pushDB is what a finalize writes on: the connection that holds the push lock
