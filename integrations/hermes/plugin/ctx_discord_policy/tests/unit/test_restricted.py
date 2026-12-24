@@ -2370,7 +2370,8 @@ def _with_browser_folder(world, monkeypatch, value) -> Path:
     "cache/documents/browser", "cache/documents", "./cache/../cache/images", "attachments/b", "images", "composer-pastes",
     "cache/a-folder-hermes-adds", "{home}/document_cache/b", "~/hermes/profiles/members/cache/audio",
     "{home}/downloads/connectors/b", "../../cache/documents/b", "../other/cache/videos", "{root}/kanban/attachments/b",
-    "~/pictures", "  cache/documents "])
+    "{root}/kanban/boards/b1/attachments", "ctx_discord_policy/workspace/browser", "Cache/Documents/b", "~/pictures",
+    "  cache/documents "])
 def test_the_browsers_folder_is_refused_where_its_files_could_reach_members(world, monkeypatch, folder):
     """``browser.user_data_dir`` holds the logins of the browser on the profile's Bot Desktop, and Hermes attaches a file
     from its media caches to a member's answer that names it, whatever ``gateway.strict`` says. Red on 4.2.12: each passed.
@@ -2393,6 +2394,24 @@ def test_the_browsers_folder_elsewhere_passes(world, monkeypatch, folder):
 def test_a_browsers_folder_that_is_no_path_is_refused(world, monkeypatch):
     _with_browser_folder(world, monkeypatch, "a" + chr(0) + "b")
     assert len(check(world).problems) == 1 and "is no path of a folder" in check(world).problems[0]
+
+
+@pytest.mark.parametrize("link, folder", [
+    ("{home}/cache", "cache/documents/b"), ("{home}/cache", "{disk}/documents/b"), ("{home}/cache/images", "{disk}/b"),
+    ("{home}/downloads/connectors", "{disk}"), ("{root}/cache", "{disk}/videos/b"), ("{root}/profiles/third", "../third/cache/audio/b"),
+    ("{root}/profiles/third", "{disk}/cache/audio/b"), ("{root}/kanban/boards/b1/attachments", "{disk}/b")])
+def test_a_folder_hermes_hands_out_that_is_a_link_is_followed(world, monkeypatch, tmp_path, link, folder):
+    """A cache or a profile kept on another disk (the fresh review of 4.2.13): Hermes follows both sides
+    (gateway/platforms/base.py:validate_media_delivery_path)."""
+    home, disk = world.home("members"), tmp_path / "disk"
+    disk.mkdir()
+    where = Path(link.format(home=home, root=world.root))
+    shutil.rmtree(where, ignore_errors=True)
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.symlink_to(disk)
+    folder = folder.format(disk=disk)
+    assert restricted.browser_folder_problem(home, folder) is not None
+    assert restricted.browser_folder_problem(home, str(tmp_path / "elsewhere")) is None
 
 
 def test_the_browsers_folder_of_a_root_that_is_a_profile_of_none_is_looked_at_in_that_home(world):

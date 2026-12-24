@@ -1308,47 +1308,71 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
 # delegation.* says how many subagents one delegate_task call starts and when it stops starting more. max_tasks_per_call
 # and max_cost_usd_per_call are new on Hermes main after 1.1.0: 0 (the default) and a value Hermes cannot read are the
 # closed side of the first (no list longer than max_concurrent_children) and the open side of the second (no ceiling). So
-# no value may count for a member's turn. The block is allowed because the turn has no delegate_task, and of the settings
-# it asks for none but the name of the backend, which Hermes notes when it builds an agent (agent/delegation_backends.py:
-# saved_backend): also where the model calls the tool uninvited. Both are pinned here. Red here: read in Hermes what the
-# turn asks for now; if it counts for a member, the block is to be read key by key.
+# no value may count for a member's conversation. The block is allowed because a member's turn has no delegate_task, and of
+# the block it asks for no more than TURN_READS, which start nothing: the name of the backend, noted when Hermes builds an
+# agent (agent/delegation_backends.py:saved_backend), and the width by which Hermes drops delegate_task calls from each round
+# of tool calls (run_agent.py:_cap_delegate_task_calls). The one subagent a member's conversation can have, /review's where
+# the operator lets members run it, starts no other while max_spawn_depth is 1. All of it is pinned here. Red here: read in
+# Hermes what is asked for now; if it counts for a member, the block is to be read key by key.
 
 SUBAGENTS = {"max_concurrent_children": 1, "max_tasks_per_call": 2, "max_cost_usd_per_call": 5}
 FAN_OUT = [{"goal": f"Read chapter {number} of the handbook and write down what it says about refunds."}
            for number in range(3)]                       # one more than max_tasks_per_call: refused before a child starts
+TURN_READS = {"backend", "max_concurrent_children"}
 
 
-@pytest.mark.parametrize("twin", ["as_prepared", "red_without_the_two_lists"])
-def test_no_delegation_setting_of_a_member_profile_counts_for_a_members_turn(hermes, tmp_path, monkeypatch, twin):
+def _last(request: dict) -> dict:
+    return (request["body"].get("messages") or [{}])[-1]
+
+
+def _member_agent(w, source, srv, home: Path):
+    """``(store, agent)``: a member's session as the gateway builds it, with the toolsets it resolves for the turn."""
     from gateway.run import _load_gateway_config, _profile_runtime_scope
+
+    with _profile_runtime_scope(home):
+        enabled, disabled = w.runner._resolve_turn_toolsets(_load_gateway_config(), source, "discord")
+    store, kwargs = _session_store(home, create=True)
+    return store, _session_agent(home, srv, {**kwargs, "enabled_toolsets": list(enabled), "disabled_toolsets": disabled})
+
+
+@pytest.mark.parametrize("twin", ["uninvited", "beside_the_plugins_tool", "red_without_the_two_lists"])
+def test_no_delegation_setting_of_a_member_profile_counts_for_a_members_turn(hermes, tmp_path, monkeypatch, twin):
+    """The model calls delegate_task: alone, without having been given it; in one round with the plugin's own tool, which
+    a member's turn has while the plugin is loaded; and, the red half, in a turn that has it."""
+    from dsp.managed import restricted
     from hermes_cli.config import DEFAULT_CONFIG
 
     _test_home(tmp_path, monkeypatch)
-    w = build_world(hermes, tmp_path, monkeypatch)
-    assert _check(w).ok, _check(w).problems                              # a profile without the keys: as before
+    with_plugin = twin == "beside_the_plugins_tool"
+    if with_plugin:
+        from contract.test_with_plugin import _store_activate, loaded_world
+
+        w = loaded_world(hermes, tmp_path, monkeypatch)
+        _store_activate(w)
+    else:
+        w = build_world(hermes, tmp_path, monkeypatch)
+        assert _check(w).ok, _check(w).problems                          # a profile without the keys: as before
     _edit_member_config(w, lambda doc: doc.setdefault("delegation", {}).update(SUBAGENTS))
     if twin == "red_without_the_two_lists":
         _edit_member_config(w, _without_the_two_lists)
         assert {"agent.disabled_toolsets", "platform_toolsets.discord"} <= {f.path for f in _check(w).findings}
+    elif with_plugin:                                    # (_check would take the loaded plugin's modules away)
+        assert restricted.check("members", w.root).ok, restricted.check("members", w.root).problems
     else:
         assert _check(w).ok, _check(w).problems
     home, source = _home(w), _member_source(w, 461)
-    _toolsets, tools = _turn_tools(w, source)
-    assert ("delegate_task" in tools) == (twin != "as_prepared"), tools
-    with _profile_runtime_scope(home):
-        enabled, disabled = w.runner._resolve_turn_toolsets(_load_gateway_config(), source, "discord")
+    _toolsets, tools = _turn_tools(w, source, with_copy=with_plugin)
+    assert ("delegate_task" in tools) == (twin == "red_without_the_two_lists"), tools
     fake = _fake_llm(hermes, monkeypatch)
-    text = "have every chapter of the handbook read"
+    text, call = "have every chapter of the handbook read", ("delegate_task", {"tasks": FAN_OUT})
 
-    def answer(request: dict):                           # the model calls the tool, whether its turn was given it or not
-        last = (request["body"].get("messages") or [{}])[-1]
-        if last.get("role") == "user" and text in str(last.get("content")):
-            return fake.ToolCall("delegate_task", {"tasks": FAN_OUT})
-        return fake.Text("done")
+    def answer(request: dict):
+        if _last(request).get("role") != "user" or text not in str(_last(request).get("content")):
+            return fake.Text("done")
+        return fake.ToolCall("policy_channel_history", {"limit": 5}, parallel=[call]) if with_plugin else fake.ToolCall(*call)
     read = _keys_read(monkeypatch, "delegation")
     with fake.FakeLLMServer(answer, aux=answer) as srv:  # a request without tools is answered by ``aux``
-        store, kwargs = _session_store(home, create=True)
-        agent = _session_agent(home, srv, {**kwargs, "enabled_toolsets": list(enabled), "disabled_toolsets": disabled})
+        store, agent = _member_agent(w, source, srv, home)
         history, _system = _session_turn(home, srv, agent, text, [])
         agent.close()
         store.close()
@@ -1360,25 +1384,62 @@ def test_no_delegation_setting_of_a_member_profile_counts_for_a_members_turn(her
         assert "delegate_task" in given and any("Too many tasks" in r for r in results), (given, results)
         assert known <= read, read                       # the call is judged by the settings, and the reading is seen
         return
-    assert "delegate_task" not in given and not any("Too many tasks" in r for r in results), (given, results)
-    assert read <= {"backend"}, read
+    assert "delegate_task" not in given and bool(given) == with_plugin, given        # (Hermes' tool_search bridge as well)
+    assert len(results) == 1 + with_plugin, results      # each call has its answer, delegate_task's names no such tool
+    assert sum("delegate_task' does not exist" in r for r in results) == 1, results
+    assert read <= TURN_READS and ("max_concurrent_children" in read) == with_plugin, read
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_red_the_subagent_of_a_review_starts_others_only_past_the_depth_the_check_lets_through(
+        hermes, tmp_path, monkeypatch, depth):
+    """``/review`` starts a subagent without delegate_task (``agent/review_engine.py:start_review``), for a member only
+    where the operator's ``user_allowed_commands`` names it. With ``delegation.max_spawn_depth`` over 1 Hermes gives that one
+    the tool, whatever the profile turns off (``agent/subagents/toolsets.py``), and the block's other limits count. Red on
+    4.2.12: the check passed both."""
+    from agent.review_engine import start_review
+    from gateway.run import _profile_runtime_scope
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, lambda doc: doc.setdefault("delegation", {}).update({**SUBAGENTS, "max_spawn_depth": depth}))
+    assert [f.path for f in _check(w).findings] == (["delegation.max_spawn_depth"] if depth > 1 else [])
+    home, source = _home(w), _member_source(w, 462)
+    _turn_tools(w, source)                               # Hermes loads the profile's plugins, as before a turn
+    fake = _fake_llm(hermes, monkeypatch)
+    reviews: list[set] = []
+
+    def answer(request: dict):
+        if "spawned by the /review command" in json.dumps(request["body"].get("messages")):
+            reviews.append({t["function"]["name"] for t in request["body"].get("tools") or []})
+        return fake.Text("done")
+    with fake.FakeLLMServer(answer, aux=answer) as srv:
+        store, agent = _member_agent(w, source, srv, home)
+        history, _system = _session_turn(home, srv, agent, "hello there", [])
+        with _profile_runtime_scope(home):
+            started = start_review(agent, history, "look at it again")
+        deadline = time.monotonic() + 60
+        while not reviews and time.monotonic() < deadline:
+            time.sleep(0.05)
+        agent.close()
+        store.close()
+    assert reviews, started                              # the subagent asked the model
+    assert ("delegate_task" in reviews[0]) == (depth > 1), reviews
 
 
 # ── the folder of the browser on the profile's Bot Desktop ──────────────────────────────────────────────────
 
-def _first_folders(paths, *homes) -> set[str]:
-    """The first folder of each of ``paths`` below the first of ``homes`` it is in."""
-    out = set()
-    for path in (Path(os.path.normpath(p)) for p in paths):
-        home = next((h for h in map(Path, homes) if path.is_relative_to(h)), None)
-        assert home is not None, path                    # a folder outside every Hermes home: read how it can be named
-        out.add(path.relative_to(home).parts[0])
-    return out
+def _below(where, *homes) -> str:
+    """``where`` relative to the first of ``homes`` it is in."""
+    where = Path(os.path.normpath(where))
+    home = next((h for h in map(Path, homes) if where.is_relative_to(h)), None)
+    assert home is not None, where                       # a folder outside every Hermes home: read how it can be named
+    return where.relative_to(home).as_posix()
 
 
 def test_every_folder_whose_files_hermes_hands_out_is_one_the_browsers_folder_is_refused_in(hermes, tmp_path, monkeypatch):
     """The folders Hermes attaches files from under ``gateway.strict``, and those a member's ``@file:`` may name by an
-    absolute path: Hermes' own lists, asked for the member profile."""
+    absolute path: Hermes' own lists, asked for the member profile. Each by its whole path, since each can be a link."""
     from dsp.managed import restricted
     from gateway.platforms import base as media
     from gateway.run import _profile_runtime_scope
@@ -1394,15 +1455,24 @@ def test_every_folder_whose_files_hermes_hands_out_is_one_the_browsers_folder_is
     (w.root / "kanban" / "boards" / "b1" / "kanban.db").write_bytes(b"")
     with _profile_runtime_scope(_home(w)):
         roots = media._media_delivery_allowed_roots()
-    seen = _first_folders(roots, _home(w), *[p for p in (w.root / "profiles").iterdir()], w.root, media._HERMES_HOME)
-    seen |= {name.split("/")[0] for pair in credential_files._CACHE_DIRS for name in pair}
+    seen = {_below(root, *(w.root / "profiles").iterdir(), w.root, media._HERMES_HOME) for root in roots}
+    seen |= {name for pair in credential_files._CACHE_DIRS for name in pair}
     hermes.write_report("folders-members-can-read", {"folders": sorted(seen)})
-    assert {"cache", "downloads", "kanban", "image_cache", "attachments"} <= seen, seen      # Hermes' lists were read
-    assert seen <= restricted.MEMBER_READABLE, sorted(seen - restricted.MEMBER_READABLE)
+    board = "kanban/boards/b1/attachments"
+    assert {"cache/documents", "downloads/connectors", board, "image_cache", "attachments"} <= seen, seen  # they were read
+    assert seen - {board} <= set(restricted.HANDED_OUT), sorted(seen - {board} - set(restricted.HANDED_OUT))
+    for name in seen:                                    # each a link of its own to another disk
+        disk = tmp_path / "disk" / name.replace("/", "-")
+        disk.mkdir(parents=True)
+        (w.root / name).parent.mkdir(parents=True, exist_ok=True)
+        if not (w.root / name).exists():
+            (w.root / name).symlink_to(disk)
+            assert restricted.browser_folder_problem(_home(w), str(disk / "browser")), name
 
 
 @pytest.mark.parametrize("folder, reaches", [("cache/documents/browser", True), ("{root}/cache/documents/browser", True),
-                                             ("browser", False), ("bot-desktop/browser-profile", False)])
+                                             ("{disk}/documents/browser", True), ("browser", False),
+                                             ("bot-desktop/browser-profile", False), ("{disk}-of-mine/browser", False)])
 def test_red_the_logins_of_a_member_profiles_browser_in_a_media_cache_are_a_file_hermes_attaches(
         hermes, tmp_path, monkeypatch, folder, reaches):
     """``browser.user_data_dir`` names the folder of the browser a person opens on the profile's Bot Desktop
@@ -1420,7 +1490,14 @@ def test_red_the_logins_of_a_member_profiles_browser_in_a_media_cache_are_a_file
     monkeypatch.setattr(media, "_HERMES_ROOT", w.root)
     monkeypatch.setattr(media, "MEDIA_DELIVERY_SAFE_ROOTS", tuple(
         w.root / Path(r).relative_to(media._HERMES_HOME) for r in media.MEDIA_DELIVERY_SAFE_ROOTS))   # set at its import
-    _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(user_data_dir=folder.format(root=w.root)))
+    disk = tmp_path / "disk"                             # the profile's cache is kept on another disk
+    if (_home(w) / "cache").exists():
+        (_home(w) / "cache").rename(disk)
+    else:
+        disk.mkdir()
+    (_home(w) / "cache").symlink_to(disk)
+    folder = folder.format(root=w.root, disk=disk)
+    _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(user_data_dir=folder))
     with _profile_runtime_scope(_home(w)):
         cookies = Path(profile_dir()) / "Default" / "Cookies"
         cookies.parent.mkdir(parents=True)

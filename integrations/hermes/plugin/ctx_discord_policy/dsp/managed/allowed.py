@@ -49,6 +49,7 @@ classification was checked against (``tests/contract/hermes_defaults.json`` name
 from __future__ import annotations
 
 import ast
+import math
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -351,6 +352,21 @@ def _browser_provider(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
     return f"names camofox: {_INSTALLS}" if _text(value) == "camofox" else None
 
 
+def _delegation(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/subagents/config.py: int() of an infinite number raises OverflowError, which _knob does not catch;
+    # _get_max_spawn_depth (int(), 1 for what is no number)
+    if isinstance(value, float) and math.isinf(value):
+        return "Hermes fails on an infinite number there, in a member's turn too, in each round of tool calls"
+    if path[1:] != ("max_spawn_depth",):
+        return None
+    try:
+        deeper = int(value) > 1
+    except (TypeError, ValueError):
+        return None
+    return ("with more than 1, the subagent of a /review can start subagents of its own, as many as the block's other limits "
+            "let it, though the profile turns the tool off") if deeper else None
+
+
 def _browser_folder(path: Path_, value: Any, ctx: Context) -> Optional[str]:
     return ctx.browser_folder(value) if ctx.browser_folder is not None else None
 
@@ -465,18 +481,23 @@ RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_rea
                          "checkpoints proxy",
                 f"{_N}: only with a tool the member's turn does not have",
                 "tools/code_execution_tool.py:703; tools/file_tools.py:63")
-# delegation: the settings of subagents, whose cost is the operator's. Hermes reads them where delegate_task is offered and
-# run (tools/delegate_task_tool.py, agent/subagents/spawn.py). A member's turn has no delegate_task, and Hermes refuses a
-# call the model makes uninvited. Of the block such a turn asks for two values, and neither starts anything: the name of
-# the backend, noted when the agent is built (agent/delegation_backends.py:saved_backend), and gateway_mode, by which the
-# gateway words the tool. So no value costs the operator anything in a member's turn, the open ones included. Absent, 0 or
-# nothing Hermes can read, max_cost_usd_per_call is no ceiling, and max_tasks_per_call allows no longer list than
-# max_concurrent_children (both on Hermes main ce69b19d5a11, after 1.1.0). /review starts one subagent without the tool,
-# for a member only where the operator's user_allowed_commands names it, and neither key makes it more.
-# tests/contract/test_member_profile_reach.py pins what the turn has and asks for; should it turn red, the block is to be
-# read key by key.
-RULES += _rules(ALLOWED, "delegation", f"{_N}: only with a tool the member's turn does not have (delegate_task)",
-                "agent/subagents/config.py:_load_config; agent/subagents/spawn.py:_spawn (main ce69b19d5a11)")
+# delegation: the settings of subagents, whose cost is the operator's. Hermes acts on them where delegate_task runs
+# (agent/subagents/spawn.py). A member's turn has no delegate_task, and Hermes refuses a call the model makes uninvited. Such
+# a turn asks the block for three values, and none starts anything: the name of the backend, noted when the agent is built
+# (agent/delegation_backends.py:saved_backend); gateway_mode, by which the gateway words the tool; and
+# max_concurrent_children, above which Hermes drops delegate_task calls from a round of tool calls
+# (run_agent.py:_cap_delegate_task_calls; an infinite one fails there, so none passes). /review starts one subagent without
+# the tool, for a member only where the operator's user_allowed_commands names it. With max_spawn_depth at 1, Hermes'
+# default, that one starts no other; with more it gets delegate_task whatever the profile turns off
+# (agent/subagents/toolsets.py), so more is refused. So no value that passes lets a member's conversation start more than
+# without it, max_tasks_per_call and max_cost_usd_per_call (Hermes main ce69b19d5a11, after 1.1.0) included: absent, 0 or
+# nothing Hermes can read, the first allows no longer list than max_concurrent_children, and the second is no ceiling.
+# tests/contract/test_member_profile_reach.py pins what the turn has and asks for, and the subagent of /review; should it
+# turn red, the block is to be read key by key.
+RULES += _rules(ALLOWED, "delegation", f"{_N}: only with a tool the member's turn does not have (delegate_task), unless "
+                "more than one level of subagents or an infinite number",
+                "agent/subagents/config.py:_load_config; agent/subagents/spawn.py:_spawn; agent/subagents/toolsets.py; "
+                "run_agent.py:_cap_delegate_task_calls (main ce69b19d5a11)", refuse=_delegation)
 # browser: key by key since the review of 4.2.3 (lines at Hermes main 6e1207a8890). Hermes reads the block in its
 # browser tools' sessions (browser/session_cloud.py:browser_section,browser_cfg; browser/session_cdp.py:108-126), the
 # CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. Two keys are

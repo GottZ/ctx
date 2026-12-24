@@ -780,7 +780,7 @@ def test_the_choice_of_a_browser_is_no_finding_and_opens_nothing_beside_it(value
     assert paths(found) == [("browser.allow_private_urls", LOCKED)]
 
 
-@pytest.mark.parametrize("value", [0, None, "", 40, -1, "7", 0.5, "$5", True, [], [5], {}, {"a": 1}, float("inf")], ids=repr)
+@pytest.mark.parametrize("value", [0, None, "", 40, -1, "7", 0.5, "$5", True, [], [5], {}, {"a": 1}, "inf"], ids=repr)
 @pytest.mark.parametrize("key", ["max_tasks_per_call", "max_cost_usd_per_call"])
 def test_the_limits_of_a_delegation_call_are_no_finding_and_open_nothing_beside_them(key, value):
     """``delegation.max_tasks_per_call`` and ``max_cost_usd_per_call`` (Hermes main ce69b19d5a11): a member's turn has no
@@ -791,6 +791,24 @@ def test_the_limits_of_a_delegation_call_are_no_finding_and_open_nothing_beside_
     without = base(delegation={key: value})
     del without["platform_toolsets"]
     assert paths(findings(without, context=CTX)) == [("platform_toolsets.discord", REQUIRED)]
+
+
+@pytest.mark.parametrize("key", ["max_concurrent_children", "max_tasks_per_call", "max_cost_usd_per_call", "max_spawn_depth"])
+def test_an_infinite_number_in_the_delegation_block_is_refused(key):
+    """Hermes' ``int()`` fails on it with an ``OverflowError`` nothing catches: with ``max_concurrent_children: .inf`` in
+    each round of a member's tool calls. Red on 4.2.12: each passed."""
+    for value in (float("inf"), float("-inf")):
+        found = findings(base(delegation={key: value}), context=CTX, unlocked=["delegation"])
+        assert paths(found) == [(f"delegation.{key}", LOCKED)] and "infinite" in found[0].text
+
+
+@pytest.mark.parametrize("value, refused", [(2, True), ("2", True), (3.5, True), (99, True), (1, False), (0, False), (-1, False),
+                                            (1.9, False), (True, False), ("many", False), (None, False), ("", False),
+                                            ([2], False), ({"a": 2}, False)], ids=repr)
+def test_more_than_one_level_of_subagents_is_refused(value, refused):
+    """``delegation.max_spawn_depth`` as Hermes reads it (``int()``, 1 for what is no number). Red on 4.2.12: each passed."""
+    found = findings(base(delegation={"max_spawn_depth": value}), context=CTX, unlocked=["delegation.max_spawn_depth"])
+    assert paths(found) == ([("delegation.max_spawn_depth", LOCKED)] if refused else [])
 
 
 def test_a_browser_key_hermes_adds_is_not_classified():
