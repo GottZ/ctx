@@ -11,7 +11,8 @@ and written there, under the operator's limits of time and memory. It takes one 
 * ``settled``: that preparation written into the profile, read back, and kept as Hermes' good copy. It is written only
   while the file is the one the order names and the preparation comes out as the order's record says: the caller has
   claimed exactly that in the plugin's ledger before it asks;
-* ``commands``: the names a member could type as a skill or a bundle of the profile, where the profile passes.
+* ``commands``: the names a member could type as a skill or a bundle of the profile, where the profile passes;
+* ``second``: what its second Hermes runs with (:mod:`dsp.second.home`), where the order asks for it and the profile passes.
 """
 
 from __future__ import annotations
@@ -63,6 +64,11 @@ def _examine(order: dict[str, Any], stage: Callable[[str], None]) -> dict[str, A
     if not answer["check"]["problems"]:
         stage("listing its skills")
         answer["commands"] = _commands(name, root)
+        if order.get("second"):
+            stage("making the second Hermes' configuration")
+            from ..second import home
+
+            answer["second"] = home.make(hermes_api.profile_home(name, root))
     return answer
 
 

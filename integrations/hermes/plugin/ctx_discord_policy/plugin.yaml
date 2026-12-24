@@ -59,6 +59,60 @@ config_schema:
     default: 512
     label: Most memory for the check of a member profile (MiB)
     description: "The memory that process may take for data. A check that needs more is ended, and the profile does not pass. An ordinary profile fits into 144."
+  member_second_hermes:
+    default: ""
+    label: Member profiles whose turns run in a second Hermes
+    description: "Names of member profiles, separated by commas. Empty (the default) = members' turns run inside the gateway, as they always did. For a profile named here, members' turns run in a second Hermes with a folder of its own, a time limit on every answer and no access to the Hermes root; what goes wrong there does not hold the gateway up. The plugin creates a profile <name>-front for it, which members' routes then lead to. It takes effect with an operator's apply (/policy → Apply configuration, or hermes ctx-discord-policy apply) and a restart of the gateway; until then the members of that profile get no answers. It needs about 0.5 GB of memory for each profile and 354 MB of free disk for the first start. Not there yet: the channel-history tool, and attachments (images, documents) members send. README: Members' turns in a second Hermes."
+  member_turn_seconds:
+    type: int
+    default: 300
+    label: Longest answer of a second Hermes (seconds)
+    description: "Only for the profiles in member_second_hermes, like every setting below that starts with member_ and is not about the check. A turn that takes longer is stopped, and the member is asked to try again. At least 5."
+  member_idle_minutes:
+    type: int
+    default: 30
+    label: End a second Hermes nobody writes to after (minutes)
+    description: "It gives its memory back; the next message waits for a start (3 to 20 seconds, longer on a busy machine). 0 = never."
+  member_confinement_required:
+    type: bool
+    default: false
+    label: Give members no answers where a second Hermes cannot be confined
+    description: "false = where the system cannot confine it to its own folder, or not altogether (macOS, Windows, older Linux kernels), it runs all the same, and `hermes ctx-discord-policy status` says so. true = it does not run then; that asks for everything the README lists, so for Linux 7.1 or newer."
+  member_memory_mb:
+    type: int
+    default: 0
+    label: Most memory of one process of a second Hermes (MiB)
+    description: "0 = a quarter of the machine's or the container's memory, not less than 2048 and not more than 6144."
+  member_folder_mb:
+    type: int
+    default: 0
+    label: Most a second Hermes may keep on disk (MiB)
+    description: "The members' conversations and Hermes' own files. 0 = a quarter of the space there is for it, shared between the profiles. Otherwise at least 256."
+  member_folder_files:
+    type: int
+    default: 0
+    label: Most files a second Hermes may keep
+    description: "0 = a quarter of those the disk has room for, shared between the profiles. Otherwise at least 10000."
+  member_log_mb:
+    type: int
+    default: 16
+    label: Most log kept of a second Hermes (MiB)
+    description: "And as much of the plugin's own process beside it."
+  member_processes:
+    type: int
+    default: 300
+    label: Most processes and threads of a second Hermes
+    description: "With more it is ended. 30 to 40 are usual, 71 were measured with ten answers at once. This number times the profiles in member_second_hermes, and the gateway's own, should fit under the limit of the container (pids_limit); status says when it does not. At least 100."
+  member_open_files:
+    type: int
+    default: 2000
+    label: Most open files and connections of a second Hermes
+    description: "With more it is ended. 33 are usual, 54 were measured with ten answers at once. At least 256."
+  member_nice:
+    type: int
+    default: 5
+    label: How far a second Hermes stands back for the processor
+    description: "0 (not at all) to 19. At 5 the gateway gets three quarters of a processor both want; at 19 it gets nearly all of it, and members wait on a busy machine."
   member_search:
     type: str
     default: auto
