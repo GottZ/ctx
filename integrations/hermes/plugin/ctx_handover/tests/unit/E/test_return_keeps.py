@@ -1106,6 +1106,7 @@ def test_folder_a_resumed_step_that_refuses_puts_everything_back_first(folder, m
     with pytest.raises(gitops.ConflictError) as got:
         folder.commit(again)
     assert "needs_attention" not in got.value.details
+    assert (folder.a / away[0]).read_text() == MINE, "undone by the step itself, not by the clean-up"
     again.discard()
     shutil.rmtree(txn.staging)
     assert (folder.a / away[0]).read_text() == MINE
