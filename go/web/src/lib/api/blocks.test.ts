@@ -44,13 +44,14 @@ describe('searchBlocks', () => {
     expect(sentBody(mock)).toMatchObject({ query: '' })
   })
 
-  it('forwards category, tags, compact and limit', async () => {
+  it('forwards category, tags, types, compact and limit', async () => {
     const mock = stubFetch(jsonResponse(200, { success: true, count: 0, results: [] }))
-    await searchBlocks({ query: 'go', category: 'learnings', tags: ['a', 'b'], compact: true, limit: 20 })
+    await searchBlocks({ query: 'go', category: 'learnings', tags: ['a', 'b'], types: ['checkpoint'], compact: true, limit: 20 })
     expect(sentBody(mock)).toMatchObject({
       query: 'go',
       category: 'learnings',
       tags: ['a', 'b'],
+      types: ['checkpoint'],
       compact: true,
       limit: 20,
     })

@@ -1,7 +1,7 @@
 // URL-carried filter state for /issues (design 04 §3.3 / §4 URL-state, wave
-// U05). The workflow surface is the ONE deliberate exception to the "kein
-// URL-State"-Konvention (web-frontend.md §5): every filter — scope FIRST — lives
-// in the query string so (a) each filter combination has a deep-linkable,
+// U05). The workflow surface was the first deliberate exception to the "kein
+// URL-State"-Konvention (web-frontend.md §5; /blocks followed with #342): every
+// filter — scope FIRST — lives in the query string so (a) each filter combination has a deep-linkable,
 // Playwright-addressable URL and (b) issue lists are shareable (§3.3). Only
 // filters travel in the URL — never content, never keys.
 //

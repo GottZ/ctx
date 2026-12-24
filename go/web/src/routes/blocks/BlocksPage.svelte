@@ -3,7 +3,15 @@
   import FilterPanel from './FilterPanel.svelte'
   import BlockDetail from './BlockDetail.svelte'
   import BlockDialog from './BlockDialog.svelte'
-  import { scopeVisible, type BlockFilters } from '../../lib/blocks/filters'
+  import {
+    blockFiltersToQuery,
+    defaultFilters,
+    hasServerFacet,
+    includeTypes,
+    parseBlockFilters,
+    scopeVisible,
+    type BlockFilters,
+  } from '../../lib/blocks/filters'
   import { BlocksModel } from './blocks.svelte'
   import { BlockDetailModel } from './detail.svelte'
   import { BlockEditModel, type EditMode } from './edit.svelte'
@@ -54,10 +62,14 @@
   // Local input mirror — submitting commits the query into the one filter
   // state; clearing it collapses to the empty-query default (newest-first).
   let input = $state('')
+  let listEl = $state<HTMLElement>()
 
   onMount(() => {
-    void model.load()
+    const fromUrl = parseBlockFilters(location.search)
+    input = fromUrl.query
+    void model.load(fromUrl)
     void model.loadCategories()
+    void model.loadTypes()
   })
 
   function openCreate(): void {
@@ -90,14 +102,23 @@
 
   async function submit(event: SubmitEvent): Promise<void> {
     event.preventDefault()
-    await model.setFilters({ ...model.filters, query: input.trim() })
+    await applyFilters({ ...model.filters, query: input.trim() })
   }
 
   async function applyFilters(next: BlockFilters): Promise<void> {
     // The query lives in the filter state too — keep the search box in sync
-    // when the panel (e.g. its reset button) rewrites it.
+    // when something else than the box (the reset button) rewrites it.
     input = next.query
+    // replaceState: no navigation event for the router (IssuesPage pattern).
+    history.replaceState(history.state, '', `${location.pathname}${blockFiltersToQuery(next)}`)
     await model.setFilters(next)
+  }
+
+  /** The offer of the empty text search: the same search over every type. */
+  async function searchLeftOut(): Promise<void> {
+    // The button goes away with the empty state: keep the focus at the list.
+    listEl?.focus()
+    await applyFilters(includeTypes(model.filters, model.types, model.leftOut))
   }
 
   /** Per-hit pick — lazy-loads the full block into the W3 detail sidebar. */
@@ -135,12 +156,14 @@
   <FilterPanel
     filters={model.filters}
     categories={model.categories}
+    types={model.types}
     scopes={scopeOptions}
-    onchange={applyFilters}
+    onchange={(next) => applyFilters({ ...next, query: input.trim() })}
+    onreset={() => applyFilters(defaultFilters())}
   />
 
   <div class="workbench">
-    <div class="list">
+    <div class="list" tabindex="-1" bind:this={listEl}>
       {#if model.status === 'loading'}
         <p class="state" aria-busy="true">loading…</p>
       {:else if model.status === 'error'}
@@ -156,6 +179,8 @@
             title="No blocks in this scope"
             copy="Nothing matches the selected scope filter — clear it to see every block visible to this key."
           />
+        {:else if model.query === '' && hasServerFacet(model.filters)}
+          <EmptyState title="No matches" copy="No block matches these filters — reset them to see every block visible to this key." />
         {:else if model.query === ''}
           {#if homeScope !== ''}
             <EmptyState
@@ -169,6 +194,17 @@
           {:else}
             <EmptyState title="No blocks yet" copy="No blocks are visible to this read-only key yet." />
           {/if}
+        {:else if model.leftOut.length > 0}
+          <!-- The search named no type and the server left some out
+               (search.leave_out_never_ranked, #342): say which, offer them. -->
+          <EmptyState
+            title="No matches"
+            copy="No full-text match — words are stemmed, so substrings and typos don’t match. Not searched, because no type is named: {model.leftOut.join(', ')}."
+          >
+            {#snippet cta()}
+              <button type="button" class="empty-cta" onclick={searchLeftOut}>Search them too</button>
+            {/snippet}
+          </EmptyState>
         {:else}
           <EmptyState
             title="No matches"
