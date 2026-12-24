@@ -805,7 +805,7 @@ jobs:
   # .github/scripts/test-parts.sh, and integration-tests-complete checks that
   # the parts together ran every test. Its jobs carry the shards' names, which
   # the ruleset requires.
-  # Every row says how much of its package budget it took (its last step). Past
+  # Every row says how much of its package budget it took (the last step). Past
   # half of it that is an annotation, and in the nightly run it is red, so
   # nightly-report opens an issue while there is still room: a migration made
   # one test of handler-2 fifteen times as slow on 2026-12-23, 340s became 720s
@@ -1127,8 +1127,9 @@ jobs:
           retention-days: 7
 
       # After a red run too: of a package that ran into its -timeout it names
-      # the tests that grew. On a push and a pull request no more than an
-      # annotation: the runner may be a slow one, the change not the cause.
+      # the tests that ended slower than recorded. On a push and a pull request
+      # no more than an annotation: the runner may be a slow one, the change not
+      # the cause.
       - name: The time against the package budget
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         env:

@@ -404,11 +404,13 @@ cd go && go test -tags=integration -list . ./internal/handler/... > /var/tmp/han
 go test -tags=integration -p 1 -count=1 "$(bash ../.github/scripts/test-parts.sh flags handler-1 /var/tmp/handler.log)" ./internal/handler/...
 ```
 
-The last step of every integration job, "The time against the package budget",
-says how much of its budget a package took. Past half of it that is an annotation
-of the run which names the tests that are slower than recorded, and the nightly
-run is red, so the issue of the red nightly opens. Half, because the same tests
-take up to 1.5 times as long from one runner to the next. In this order:
+The last step of every job of `integration-tests`, "The time against the package
+budget", says how much of its budget a package took. Past half of it that is an
+annotation of the run which names the tests that are slower than recorded, and
+the nightly run is red, so the issue of the red nightly opens. Half, because the
+same tests take up to 1.5 times as long from one runner to the next. (The nightly
+jobs on the production image have budgets of their own and no such step.) In this
+order:
 
 1. A test that got much slower than its record has a cause, in the test or in what
    it tests. Find that first.
@@ -416,8 +418,10 @@ take up to 1.5 times as long from one runner to the next. In this order:
    from the last runs of root, and commit it:
 
    ```bash
-   for run in $(gh run list --workflow ci.yml --branch root --event push --status success --limit 5 --json databaseId --jq '.[].databaseId'); do gh run download "$run" --pattern 'integration-tests-*' --dir "/var/tmp/parts/$run"; done
-   bash .github/scripts/test-parts.sh record /var/tmp/parts/*
+   runs=$(mktemp -d /var/tmp/parts.XXXXXX)
+   gh run list --workflow ci.yml --branch root --event push --status success --limit 5 --json databaseId --jq '.[].databaseId' |
+     xargs -I{} gh run download {} --pattern 'integration-tests-*' --dir "$runs/{}"
+   bash .github/scripts/test-parts.sh record "$runs"/*
    ```
 3. All parts take about as long: one more part. That is a number in
    `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;

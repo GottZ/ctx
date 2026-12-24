@@ -153,12 +153,13 @@ cmd_complete() {
 # Half of the budget is where to act: the same tests take up to 1.5 times as
 # long from one runner to the next (handler-1 in 111 runs of 2026-12-24: 272 to
 # 405 s), so a part past half on one is at three quarters on another. go test
-# prints a package's seconds when it ran into its -timeout too, and the tests
-# that ended before that have theirs.
+# prints a package's seconds when it ran into its -timeout too, and so do the
+# tests that ended before that; the ones still running are in its panic.
 cmd_budget() {
   local name=${1:?shard or part} budget=${2:?-timeout} log=${3:?go test log} level=${OVER_BUDGET:-warning} packages over slower line
   [[ "$budget" =~ ^[1-9][0-9]*m$ ]] || fail "budget $budget: want whole minutes, 15m"
   budget=$((${budget%m} * 60))
+  [ -f "$log" ] || { echo "$name: no test ran"; return 0; } # the step before is red
   packages=$(awk -v budget="$budget" '($1 == "ok" || $1 == "FAIL") && $3 ~ /^[0-9.]+s$/ {
     s = substr($3, 1, length($3) - 1)
     printf "%.1f %s took %.0f s of the %d s of go test -timeout (%.0f %%)\n", 100 * s / budget, $2, s, budget, 100 * s / budget }' "$log" | LC_ALL=C sort -k1,1gr)
@@ -168,7 +169,7 @@ cmd_budget() {
   [ -n "$over" ] || return 0
   slower=$(cmd_seconds "$log" | awk -v shard="${name%-[0-9]*}" '
       from == "record" { if ($1 == shard) seconds[$2] = $3; next }
-      !("*" in seconds) { exit }
+      !("*" in seconds) { next } # a shard without a record
       { known = $1 in seconds; was = known ? seconds[$1] : seconds["*"]
         if ($2 > was) printf "%.2f %s %.0f s (%s)\n", $2 - was, $1, $2, known ? sprintf("%.0f s recorded", was) : "not recorded" }' from=record "$RECORD" from=log - |
     LC_ALL=C sort -k1,1gr | awk 'NR <= 5 { sub(/^[^ ]* /, ""); printf "%s%s", sep, $0; sep = ", " }')

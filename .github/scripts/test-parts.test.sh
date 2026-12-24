@@ -191,26 +191,31 @@ handler * 0.100
 handler TestBig 10.0
 handler TestMid 6.0
 TXT
-log_of() { # <seconds of the package>
+log_of() { # <the package's line>
   printf '%s\n' '=== RUN   TestBig' '--- PASS: TestBig (400.25s)' '    --- PASS: TestBig/sub (400.00s)' '--- PASS: TestNew (20.00s)' \
-    '--- FAIL: TestMid (5.00s)' "FAIL	example.com/handler	$1s" 'ok  	example.com/small	1.0s' 'FAIL	example.com/broken [build failed]' >"$WORK/budget.log"
+    '--- FAIL: TestMid (3.00s)' '--- PASS: TestMid (2.00s)' "$1" 'ok  	example.com/small	1.0s' 'FAIL	example.com/broken [build failed]' >"$WORK/budget.log"
 }
-log_of 900.2
+log_of 'FAIL	example.com/handler	900.2s'
 run seconds "$WORK/budget.log"
-check "the seconds of a log are those of its top-level tests" test "$out" = "$(printf '%s\n' 'TestBig 400.25' 'TestMid 5.00' 'TestNew 20.00')"
+check "the seconds of a log are those of its top-level tests, two of one name together" test "$out" = "$(printf '%s\n' 'TestBig 400.25' 'TestMid 5.00' 'TestNew 20.00')"
 run budget handler-2 15m "$WORK/budget.log"
 check "past half of the budget there is an annotation, and no red" says 0 "::warning title=handler-2 is past half of its time budget::example.com/handler took 900 s of the 900 s of go test -timeout (100 %)"
 check "it names the tests that are slower than recorded, the worst first" says 0 "Slower than recorded: TestBig 400 s (10 s recorded), TestNew 20 s (not recorded)."
 OVER_BUDGET=error run budget handler-2 15m "$WORK/budget.log"
 check "the nightly run is red then" says 1 "::error title=handler-2 is past half of its time budget::"
-log_of 450.0
+log_of 'ok  	example.com/handler	450.0s	coverage: 50.0% of statements'
 OVER_BUDGET=error run budget handler-2 15m "$WORK/budget.log"
 in_budget() { says 0 "handler-2: example.com/handler took 450 s of the 900 s" && ! says 0 "::"; }
 check "up to half of it there is the number alone" in_budget
-log_of 500.0
+log_of 'ok  	example.com/handler	450.9s	coverage: 50.0% of statements'
+run budget handler-2 15m "$WORK/budget.log"
+check "a green package just past half of it is one too" says 0 "::warning title=handler-2 is past half of its time budget::example.com/handler took 451 s"
+printf 'ok  	example.com/second	500.0s\n' >>"$WORK/budget.log"
 run budget rest 15m "$WORK/budget.log"
-unrecorded() { says 0 "::warning title=rest is" && ! says 0 "Slower than recorded"; }
-check "a shard without a record says its time" unrecorded
+unrecorded() { says 0 "::example.com/handler took 451 s" && says 0 "::example.com/second took 500 s" && ! says 0 "Slower than recorded"; }
+check "a shard without a record says the time of each such package" unrecorded
+run budget handler-2 15m "$WORK/none.log"
+check "without a log there is nothing to add to the red step before" says 0 "no test ran"
 run budget handler-2 1h "$WORK/budget.log"
 check "a budget in another unit is refused" says 1 "want whole minutes"
 
@@ -222,8 +227,9 @@ ran_as() { # <run> <part> <seconds of TestBig> <of TestMid>
   printf '%s\n' TestBig TestMid TestNew >"$WORK/runs/$1/integration-tests-handler-$2/listed.txt"
   printf '%s\n' "TestBig $3" "TestMid $4" >"$WORK/runs/$1/integration-tests-handler-$2/seconds.txt"
 }
+big=(0 9.00 10.00 50.00)
 for i in 1 2 3; do
-  ran_as "$i" 1 "${i}0.00" 1.00
+  ran_as "$i" 1 "${big[i]}" 1.00
   mkdir -p "$WORK/runs/$i/integration-tests-handler-2"
   cp "$WORK/runs/$i/integration-tests-handler-1/listed.txt" "$WORK/runs/$i/integration-tests-handler-2/"
   echo "TestNew 0.50" >"$WORK/runs/$i/integration-tests-handler-2/seconds.txt"
@@ -233,7 +239,7 @@ printf 'store * 2.000\nstore TestKept 7.0\n' >>"$RECORD"
 run record "$WORK"/runs/[1-4]
 check "a run without one of the parts does not count" says 0 "runs/4: not every test of handler has its seconds"
 check "the record is the median of the runs, and a shard without one keeps its rows" \
-  diff "$RECORD" <(printf '%s\n' '# head' 'handler * 0.750' 'handler TestBig 20.0' 'store * 2.000' 'store TestKept 7.0')
+  diff "$RECORD" <(printf '%s\n' '# head' 'handler * 0.750' 'handler TestBig 10.0' 'store * 2.000' 'store TestKept 7.0')
 unset RECORD
 
 # ci.yml: a row in integration-tests for every part of every shard, and a row
@@ -253,6 +259,13 @@ rows_match_the_parts() {
   [ -n "$shards" ] && [ "$(tr ' ' '\n' <<<"$have" | sort)" = "$(tr ' ' '\n' <<<"$want" | sort)" ]
 }
 check "ci.yml runs every part and checks the shard" rows_match_the_parts
+every_job_says_its_time() {
+  out=$(job integration-tests | grep -A6 'name: The time against the package budget')
+  grep -qF "if: \${{ !cancelled() && steps.tests.outcome != 'skipped' }}" <<<"$out" &&
+    grep -qF "OVER_BUDGET: \${{ github.event_name == 'schedule' && 'error' || 'warning' }}" <<<"$out" &&
+    grep -qF 'test-parts.sh budget "${{ matrix.shard }}" "${{ matrix.pkg_timeout }}"' <<<"$out"
+}
+check "every integration job ends with its time, red in the nightly run alone" every_job_says_its_time
 recorded_shards() {
   out=$(diff <(awk '!/^#/ && NF == 3 && $2 == "*" { print $1 }' "$HERE/test-parts.seconds" | sort) <(cut -d' ' -f1 <<<"$shards" | sort)) &&
     out=$(awk '!/^#/ && !(NF == 3 && $2 ~ /^([A-Z]|\*$)/ && $3 ~ /^[0-9]+\.[0-9]+$/)' "$HERE/test-parts.seconds") && [ -z "$out" ]
