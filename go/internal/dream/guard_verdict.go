@@ -373,7 +373,8 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 		// retry would ask about the others again.
 		return fmt.Errorf("%w: candidate %s: %w", errVerdictDeferred, lacks, errVerdictNoWindow)
 	}
-	for _, c := range cands {
+	bars := "" // why the archive verdict that stands does not end N, "" while none does
+	for i, c := range cands {
 		cb := cblocks[c.ID]
 		if cb == nil {
 			continue
@@ -389,8 +390,8 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 		if err != nil {
 			return err
 		}
-		p, err := judgePair(ctx, pool, r, n, cb, linked, plan.Archive < 0, asked)
-		if err != nil && plan.Archive >= 0 && ctx.Err() == nil && !errors.Is(err, errVerdictPreempted) {
+		p, err := judgePair(ctx, pool, r, n, cb, linked, bars, asked)
+		if err != nil && bars == guard.VerdictNotArchivedKept && ctx.Err() == nil && !errors.Is(err, errVerdictPreempted) {
 			// N is one a person kept, and what it is put up for stands
 			// already: this candidate could only have added a link.
 			slog.Warn("dream: guard verdict: a kept block goes to its person without a verdict on this candidate",
@@ -410,14 +411,25 @@ func judgeCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router, set *bl
 		}
 		plan.Archive = len(plan.Pairs) - 1
 		// An archived N needs no word on its other candidates. One a
-		// person kept is not archived but put up for that person
+		// person kept is not archived but put up for that person, and one
+		// that replaces another block is not archived at all
 		// (guard.ApplyVerdict), so it stays live and the others are
 		// judged: an update among them gets its link (#674, point 5).
-		if !n.Kept {
+		if n.Kept {
+			bars = guard.VerdictNotArchivedKept
+			continue
+		}
+		replaces, err := guard.VerdictReplaces(ctx, pool, n.ID)
+		if err != nil {
+			return err
+		}
+		if !replaces {
+			plan.Unasked = i < len(cands)-1
 			break
 		}
+		bars = guard.VerdictNotArchivedSupersedes
 	}
-	if plan.Archive < 0 && slices.ContainsFunc(plan.Pairs, func(p guard.PairVerdict) bool {
+	if (plan.Archive < 0 || bars == guard.VerdictNotArchivedSupersedes) && slices.ContainsFunc(plan.Pairs, func(p guard.PairVerdict) bool {
 		return p.Detail[guard.VerdictDetailNotAsked] == notAskedWindow
 	}) {
 		// The same where the rows changed since the look above, or a shortcut
@@ -630,11 +642,12 @@ var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 // model in the order N, C — and, when that answer would archive, again in the
 // order C, N.
 //
-// archives says whether the pair may still archive N. It is false for the
-// candidates after the one whose verdict would archive an N a person kept
-// (judgeWaitingBlock): they are judged for their link, and an answer that
-// would archive is recorded without the second order, which could change
-// nothing (not_archived "kept").
+// bars says why the pair may not archive N, "" where it may. It is set for the
+// candidates after the one whose verdict would archive an N that is not to be
+// archived, because a person kept it or it replaces another block
+// (judgeCandidates): they are judged for their link, and an answer that would
+// archive is recorded without the second order, which could change nothing
+// (not_archived "kept" or "supersedes").
 //
 // An N longer than the measured ones (guardVerdictContentCap) is asked about
 // whole where a row holds the pair, and archived on the two answers only if
@@ -644,13 +657,13 @@ var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 // Of the 222 measured pairs with such an N that must not be archived the
 // comparison alone stops every one, and it stops the five that may be as well
 // (guard.VerdictValuesMissing).
-func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked, archives bool, asked *verdictAsked) (guard.PairVerdict, error) {
+func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked bool, bars string, asked *verdictAsked) (guard.PairVerdict, error) {
 	p := guard.PairVerdict{CandidateID: c.ID, Candidate: c.State(), Similarity: c.Similarity, Detail: map[string]any{}}
 	if kind := guard.VerdictShortcut(n, c); kind != "" && !linked {
 		p.Verdict, p.Action, p.Source = kind, guard.VerdictActionArchive, guard.VerdictSourceShortcut
 		p.Detail["shortcut"] = kind
-		if !archives {
-			p.Action, p.Detail["not_archived"] = guard.VerdictActionNone, guard.VerdictNotArchivedKept
+		if bars != "" {
+			p.Action, p.Detail["not_archived"] = guard.VerdictActionNone, bars
 		}
 		return p, nil
 	}
@@ -695,8 +708,8 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 			p.Detail["not_archived"] = why
 			return p, nil
 		}
-		if !archives {
-			return barred(guard.VerdictNotArchivedKept)
+		if bars != "" {
+			return barred(bars)
 		}
 		if !eligible(first) {
 			// The model would archive, but not in the form it was measured in

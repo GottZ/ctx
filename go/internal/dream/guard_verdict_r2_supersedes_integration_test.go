@@ -4,6 +4,7 @@ package dream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -131,5 +132,105 @@ func TestGuardVerdictR2_B8_NoDeadlockWithADreamBatch(t *testing.T) {
 	}
 	if derr != nil || cerr != nil {
 		t.Fatalf("dream batch: reconcile %v, commit %v", derr, cerr)
+	}
+}
+
+// TestGuardVerdictR2_ABarredArchiveJudgesTheOthers: the pass ends at the
+// candidate whose verdict archives the block. Where that archive is barred the
+// block stays, and it was written clean with no word on its other candidates:
+// an update among them got no link. A block that replaces another one is known
+// to stay and is judged against all of them; one whose archive falls after the
+// others were left out is read again.
+func TestGuardVerdictR2_ABarredArchiveJudgesTheOthers(t *testing.T) {
+	const x = "019f0000-0000-7000-8000-0000000000a5" // no candidate of N
+	for name, during := range map[string]string{
+		"N replaces another block":               "",
+		"N comes to replace one during the call": "link",
+		"C is replaced during the call":          "pointer",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			ctx := context.Background()
+			gvSeed(t, pool)
+			third := gvVec(0)
+			third[1] = 0.2 // cosine 0.98 to N, behind C's 1
+			gvInsert(t, pool, gvOther, "private", "Messung Dritte", "DRITTER Inhalt.", third, time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+			gvInsert(t, pool, x, "private", "Etwas anderes", "Ein Text ohne Bezug.", gvVec(9), time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+			gvR2Batch(t, pool)
+			gvKeep(t, pool, gvOther, x)
+			replace := func() {
+				if _, err := pool.Exec(ctx, `INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, scope)
+					VALUES ($1::uuid, $2::uuid, 'supersedes', 0.95, 0.95, 'private')`, gvNew, x); err != nil {
+					t.Error(err)
+				}
+			}
+			if during == "" {
+				replace()
+			}
+			gvR2Seam(t, func(i int, user string) (*llm.ChatResponse, error) {
+				if i == 1 && during == "link" {
+					replace()
+				}
+				if i == 1 && during == "pointer" {
+					if _, err := pool.Exec(ctx, `UPDATE context_blocks SET superseded_by = $2::uuid WHERE id = $1::uuid`, gvOld, x); err != nil {
+						t.Error(err)
+					}
+				}
+				if strings.Contains(user, "DRITTER Inhalt.") {
+					return gvLetter("C"), nil // an update of the third
+				}
+				return gvLetter("A"), nil // the same as C, the nearest
+			})
+			if st := gvRun(t, pool); during == "pointer" {
+				if n := gvRead(t, pool, gvNew); st.Stale != 1 || n.status != "needs_review" {
+					t.Fatalf("%+v, N %+v; want N read again", st, n)
+				}
+				gvR2Due(t, pool, gvNew)
+				gvRun(t, pool)
+			}
+			if n := gvRead(t, pool, gvNew); n.archived || n.status != "clean" {
+				t.Errorf("N: %+v, want it live and clean", n)
+			}
+			var nearest, other string
+			var links int
+			audit := `COALESCE((SELECT decision || ' ' || COALESCE(metadata->>'not_archived', '') FROM context_write_log
+				WHERE block_id = $1::uuid AND matched_block_id = %s::uuid AND starts_with(decision, 'verdict_')), '')`
+			if err := pool.QueryRow(ctx, fmt.Sprintf(`SELECT `+audit+`, `+audit+`, (SELECT count(*)::int FROM context_dream_links
+				WHERE source_block_id = $1::uuid AND target_block_id = $3::uuid AND pinned)`, "$2", "$3"), gvNew, gvOld, gvOther).Scan(&nearest, &other, &links); err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool]string{true: "", false: "verdict_same supersedes"}[during == "pointer"]; nearest != want {
+				t.Errorf("the nearest candidate's audit %q, want %q", nearest, want)
+			}
+			if other != "verdict_update " || links != 1 {
+				t.Errorf("the less similar candidate: audit %q and %d links, want verdict_update and 1", other, links)
+			}
+		})
+	}
+}
+
+// TestGuardVerdictR2_AnArchiveBarredAtTheWrite: a plan that left candidates out
+// because the block would be archived is no verdict on a block that is not.
+func TestGuardVerdictR2_AnArchiveBarredAtTheWrite(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvSeed(t, pool)
+	bl, err := guard.LoadVerdictBlocks(ctx, pool, []string{gvNew, gvOld})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, scope)
+		VALUES ($1::uuid, $2::uuid, 'supersedes', 0.95, 0.95, 'private')`, gvNew, gvOld); err != nil {
+		t.Fatal(err)
+	}
+	for _, unasked := range []bool{true, false} {
+		archived, err := guard.ApplyVerdict(ctx, pool, blocktype.NewRegistry().Snapshot(), guard.VerdictPlan{
+			BlockID: gvNew, Block: bl[gvNew].State(), ContentHash: bl[gvNew].ContentHash, Unasked: unasked,
+			Pairs: []guard.PairVerdict{{CandidateID: gvOld, Candidate: bl[gvOld].State(), Similarity: 1, Verdict: guard.VerdictSame,
+				Action: guard.VerdictActionArchive, Source: guard.VerdictSourceLLM, Detail: map[string]any{}}},
+		})
+		if archived || errors.Is(err, guard.ErrVerdictStale) != unasked || (err != nil && !unasked) {
+			t.Errorf("candidates left out %t: archived %t, %v", unasked, archived, err)
+		}
 	}
 }
