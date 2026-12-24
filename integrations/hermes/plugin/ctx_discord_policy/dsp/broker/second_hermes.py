@@ -10,9 +10,11 @@ it may use is set by ``inside.py``; ``keeper.py`` ends it. This module decides *
   waits for a start no longer than that one time either way.
 * **After an end the next one starts at once**, and after a second failure in a row with a pause that doubles. After
   ``member_lives_before_new_folder`` in a row that answered nobody, a new folder is tried, once. Where that does no
-  better the old one comes back: the folder was not the reason, and it holds the members' conversations. One that was
-  killed from outside, as the kernel does where memory runs out, that ended because the disk ran full, or that nobody
-  asked anything, says nothing about it.
+  better the old one comes back: the folder was not the reason, and it holds the members' conversations. Only an end of
+  its own says something about its folder, while somebody waits for an answer. Not one from outside, as by the kernel
+  where memory runs out, nor one by its keeper for what it used too much of: another program, or another member
+  profile, can bring that about (it fills the disk, or opens connections to it). Nor one on a machine that has no room
+  on the disk, no processes or no processor time left for it.
 * **A folder is never removed here.** It is the only place where the members' conversations are, so what becomes of it
   is for the operator to say. One that is of no use any more is laid aside (``set-aside/``), beside those laid aside
   before. Where there is no room to begin another, the profile is held (:class:`Held`): its folder stays where it is,
@@ -32,6 +34,7 @@ import os
 import socket
 import sys
 import tempfile
+import threading
 import time
 import weakref
 from contextlib import suppress
@@ -41,7 +44,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, NamedTuple, Opti
 
 from . import confine
 from .inside import ORDERS
-from .keeper import NEEDS, WEIGH, _free, adopt_orphans, end_strays, nearly_full, regain, weigh
+from .keeper import NEEDS, TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, nearly_full, regain, weigh
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -55,6 +58,7 @@ _WITH_IT = ("runs.json", "run.limit.json")              # what was written down 
 _FOLDERS = ("home", "home/.git", "hermes", "tmp", "locks", "pycache", "managed")          # made in its folder
 # What is wrong with a folder in which something lies where a folder or a file belongs, or that was closed to its owner.
 MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOTEMPTY, errno.EACCES)
+PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
@@ -132,10 +136,10 @@ class Space(NamedTuple):
     may: tuple[int, int]                                # as things are now
     given: tuple[int, int]                              # at best: what it may once whatever fills the disk has gone
     free: tuple[Optional[int], Optional[int]]           # None: the system does not say
-    known: bool = True                                  # False: it cannot be looked through
+    trouble: Optional[OSError] = None                   # it cannot be looked through
 
     def fits(self) -> bool:
-        return self.known and all(has <= may for has, may in zip(self.has, self.may))
+        return self.trouble is None and all(has <= may for has, may in zip(self.has, self.may))
 
 
 def folder_room(settings: Settings, folder: Path, members: int,
@@ -146,11 +150,11 @@ def folder_room(settings: Settings, folder: Path, members: int,
     ``before``: what it was given for the last start (infinite: nobody knows). Where another program took so much since
     then that a quarter is less than it has, that is no fault of its own, and no reason not to start: it may go up to
     what it was given, by a quarter of what is free at a time."""
-    free, known, share = _free(str(folder))[:2], True, 4 * max(members, 1)
+    free, trouble, share = _free(str(folder))[:2], None, 4 * max(members, 1)
     try:
         has = weigh([folder])
-    except OSError:                                     # its keeper will say so
-        has, known = (0, 0), False
+    except OSError as exc:
+        has, trouble = (0, 0), exc
     may, given = [], []
     for left, holds, least, earlier, asked in zip(free, has, (LEAST_FOLDER, LEAST_FILES), before, (
             settings.member_folder_mb << 20, settings.member_folder_files)):
@@ -161,24 +165,81 @@ def folder_room(settings: Settings, folder: Path, members: int,
         quarter, further = max(least, (left + holds) // share), holds + left // share
         given.append(max(quarter, further if earlier == math.inf else int(earlier)))
         may.append(max(quarter, min(given[-1], further)))
-    return Space(has, (may[0], may[1]), (given[0], given[1]), free, known)
+    return Space(has, (may[0], may[1]), (given[0], given[1]), free, trouble)
 
 
 def no_room_for_another(room: Space, aside: tuple[int, int], members: int) -> str:
-    """Why no new folder can be begun beside one that stays, in words; empty where it can. ``aside``: what was laid aside
+    """Why the folder cannot be laid aside for a new one, in words; empty where it can. ``aside``: what was laid aside
     before. A new one needs what a start needs, and is ended when less than that is left (``keeper.NEEDS``): so twice
     that has to be there. And as nothing laid aside is ever removed, one that grows too large over and over would fill
-    the disk with those: another is begun only while they have no more than half of the space there is for the profile.
-    A quarter is what one may have; the other half is the gateway's."""
+    the disk with those. So together they may have half of the space there is for the profile. A new one may have a
+    quarter of what is left, and so more than a third stays the gateway's, but where a setting says how large one may
+    be. A first one may be laid aside in any case: it is as large as it is because it was given that much."""
     for what, free, needs, has, there in zip(("{} MiB", "{} files"), room.free, NEEDS, room.has, aside):
         if free is None:
             continue
         said = (lambda n, what=what: what.format(n >> 20 if what.endswith("MiB") else n))
         if free < 2 * needs:
             return f"the disk has room for {said(free)}, and another folder needs {said(2 * needs)}"
-        if there > (free + has + there) // (2 * max(members, 1)):
-            return f"what was laid aside before has {said(there)}, more than half of the space there is for it"
+        if there and there + has > (free + has + there) // (2 * max(members, 1)):
+            return f"what was laid aside before has {said(there)}, and with this one more than half of the space there is"
     return ""
+
+
+class Reserve:
+    """Room on the gateway's disk for the gateway, as much as a start needs, held by a file while a second Hermes runs.
+    One that writes as fast as the disk takes it has filled that before it is ended (its keeper looks twice a second),
+    and its folder stays. Then this is given back: the gateway can write, and so can the broker, to say what is the
+    matter."""
+
+    def __init__(self, folder: Path) -> None:
+        self.file, self.running, self._lock = Path(folder) / "reserve", 0, threading.Lock()
+
+    def take(self) -> str:
+        """Before a start. Why there is none, in words."""
+        with self._lock:
+            with suppress(OSError):
+                if self.file.stat().st_size >= NEEDS[0]:
+                    return ""
+            free = _free(str(self.file.parent))[0]
+            if free is not None and free < 2 * NEEDS[0]:
+                return f"it has {free >> 20} MiB left, and a start needs {NEEDS[0] >> 20}, and as many in reserve"
+            fresh = self.file.with_name("reserve.new")
+            try:
+                with open(fresh, "wb") as file:
+                    if hasattr(os, "posix_fallocate"):
+                        os.posix_fallocate(file.fileno(), 0, NEEDS[0])
+                    else:
+                        for _ in range(NEEDS[0] >> 20):
+                            file.write(os.urandom(1 << 20))
+                os.replace(fresh, self.file)
+            except OSError as exc:
+                with suppress(OSError):
+                    fresh.unlink()
+                return f"there is no reserve to be had: {exc}"
+            return ""
+
+    def give_back(self, now: bool = False) -> None:
+        """Where the disk is nearly full and no second Hermes is left that could take it, or ``now``."""
+        with self._lock:
+            if now or not self.running and nearly_full(_free(str(self.file.parent))):
+                with suppress(OSError):
+                    self.file.unlink()
+
+
+def processes_left(mine: str = "/proc/self/cgroup", groups: str = "/sys/fs/cgroup") -> float:
+    """How many processes and threads more the containers or services this process is in may have (Linux)."""
+    left = math.inf
+    try:
+        with open(mine, encoding="utf-8") as said:
+            place = next((line.strip()[3:] for line in said if line.startswith("0::")), "/")
+        for group in (Path(place), *Path(place).parents):
+            here = Path(groups) / str(group).lstrip("/")
+            with suppress(OSError, ValueError):         # no limit here ("max"), or none can be set
+                left = min(left, int((here / "pids.max").read_text()) - int((here / "pids.current").read_text()))
+    except OSError:
+        pass
+    return left
 
 
 def used_seconds(pid: int) -> Optional[float]:
@@ -355,6 +416,8 @@ def _only_to(life: Life) -> Any:
             if link.transport not in self.known:
                 try:
                     its_own = await asyncio.to_thread(listens, life.pid, life.port)
+                    if link.transport is None:
+                        raise ProcessLookupError        # hung up in the meantime: it has too many, or is on its way out
                 except ProcessLookupError as exc:       # its keeper will say how it went
                     link.close()
                     raise aiohttp.ClientConnectionError("it has ended") from exc
@@ -377,8 +440,9 @@ class SecondHermes:
 
     def __init__(self, member: Member, settings: Settings, changed: Callable[[], None] = lambda: None,
                  on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1,
-                 top: Optional[Path] = None) -> None:
+                 top: Optional[Path] = None, reserve: Optional[Reserve] = None) -> None:
         """``top``: the plugin's folder for all of them, where the member's lies in it."""
+        self.reserve = reserve
         self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
         self.folder = Path(member.folder)
         self.way = _open_way(top or self.folder, self.folder)
@@ -401,8 +465,9 @@ class SecondHermes:
         # Of a new folder since the last answer: "", "new" or "over". A broker that ended in the middle of one goes on
         # with it: which one was laid aside for it, and comes back if it does no better, is written down.
         self.on_trial = self.folder / "run.on-trial"
-        self.old = self._old_one()
-        self.trial = "new" if self.old else ""
+        self.old, self.trial = None, ""
+        with suppress(OSError):                         # read again before each start
+            self._see_trial()
         self.trial_began = 0                            # with so many of them
         self.grew = self.folder / "run.grew-too-large"  # written down: a broker that ends now leaves it to the next one
         self.outgrown = self.grew.exists()              # its folder grew beyond what it may hold
@@ -444,9 +509,11 @@ class SecondHermes:
 
     def answered(self, life: Life) -> None:
         life.answered += 1
-        if self.trial == "new":
+        self.failures = self.fruitless = self.trial_began = 0
+        if self.trial == "new" and self.life is life:   # else its folder is being seen to already, in a thread
             self._trial_passed()
-        self.failures, self.fruitless, self.trial = 0, 0, ""
+        elif self.trial == "over":
+            self.trial = ""
 
     # ── start ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -481,7 +548,7 @@ class SecondHermes:
                 self.life = await self._begin(room)
             except Exception as exc:                    # health: allow BLE001 -- whatever it was, there is a next try
                 self.failures += 1
-                self.fruitless += getattr(exc, "of_the_folder", False) and not self._no_room_now()
+                self.fruitless += getattr(exc, "of_the_folder", False) and not self._nothing_left()
                 self.why = f"it did not start: {exc if isinstance(exc, StartFailed) else repr(exc)}"
                 logger.warning("%s: %s (after %.1f s)", self.member.name, self.why, time.monotonic() - began)
                 took = max(1.0, time.monotonic() - began)
@@ -523,7 +590,6 @@ class SecondHermes:
         self.starts += 1
         port, member, settings = _free_port(), self.member, self.settings
         (has, files), (most, most_files) = room.has, room.may
-        self._write_limit(*room.given)
         reads = [*confine.SYSTEM_READS, *(v for name in CERTIFICATES if (v := os.environ.get(name)))]
         self._given = _which(reads)
         orders = {
@@ -620,7 +686,9 @@ class SecondHermes:
             if stands.hung():
                 raise StartFailed(f"it stood still for {self.settings.member_start_seconds:g} s")
             if time.monotonic() - life.started > most:
-                raise StartFailed(f"it was not up after {most:g} s")
+                used = used_seconds(life.pid)           # one that got less of a processor than a start takes says nothing
+                raise StartFailed(f"it was not up after {most:g} s", of_the_folder=used is None
+                                  or used >= self.settings.member_start_seconds)
             try:
                 await life.pause(0.1)
             except Ended:
@@ -634,6 +702,8 @@ class SecondHermes:
 
     async def _listen(self, life: Life) -> None:
         """The keeper's lines, to its end, which is the second Hermes' end."""
+        if self.reserve:
+            self.reserve.running += 1
         try:
             while line := await life.process.stdout.readline():
                 try:
@@ -649,7 +719,7 @@ class SecondHermes:
                         with suppress(OSError):         # a full disk: then only this broker knows
                             self.grew.touch(0o600)
                     self.failures += bool(life.answered)        # one that answered nobody counts by itself
-                    self.end(life, word["too_much"], hard=True, from_outside=bool(word.get("outside")))
+                    self.end(life, word["too_much"], hard=True, from_outside=True)
                 if "exit" in word:
                     life.exit = word["exit"]
                     self._ended_by_itself(life)         # what it started may take longer
@@ -662,6 +732,8 @@ class SecondHermes:
                     await _sweep()
                 await life.close()
             finally:
+                if self.reserve:
+                    self.reserve.running -= 1
                 life.over.set()                         # whoever waits for that must hear of it, whatever failed here
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
 
@@ -715,12 +787,12 @@ class SecondHermes:
 
     def _after(self, life: Life, from_outside: bool = False) -> None:
         """The next one. One that answered nobody counts as a failure; as one of its folder only where somebody had
-        asked, nothing from outside had ended it, and the disk was not full."""
+        asked, nothing from outside had ended it, and there was enough of everything."""
         if self._closed:
             return
         if not life.answered:
             self.failures += 1
-            self.fruitless += bool(life.asked) and not from_outside and not self._no_room_now()
+            self.fruitless += bool(life.asked) and not from_outside and not self._nothing_left()
         self._say("starting", life.why)
         self.start_now()
 
@@ -752,32 +824,35 @@ class SecondHermes:
             regain(str(place), below=str(self.run))
 
     def _folder(self) -> Space:
-        """Before each start, in a thread: its folder is there, with the files the plugin gives it, and it can be started in
-        it; raises :class:`Held` where there is no room for that. Wherever a broker ends in here, the next one can go on
-        from what is left. No folder is removed, whatever has become of it."""
+        """Before each start, in a thread: its folder is there, with the files the plugin gives it, and it can be started
+        in it; raises :class:`Held` where there is no room for that. Wherever a broker ends in here, the next one can go
+        on from what is left. No folder is removed, whatever has become of it."""
         self.open_to_us()
-        if full := nearly_full(_free(str(self.folder))):
-            raise Held(f"the disk is nearly full: {full}")
+        if full := nearly_full(_free(str(self.folder))) or (self.reserve.take() if self.reserve else ""):
+            if self.reserve:
+                self.reserve.give_back()
+            raise Held(f"the disk is nearly full: {full}. {self._size()}")
         if self._tidy():
             self.runs, self._might = Runs(self.runs.path, self.way), self._last_limit()
-        if self.trial == "new" and self._old_one() is None:     # the operator removed it: there is no way back
-            self._trial_over("")
+        self._see_trial()
+        if self.trial == "new" and not os.path.lexists(self.run):       # a broker ended before one of the two was there
+            self._take_back()
         room = self._weighed()
+        if room.trouble and room.trouble.errno not in TOO_DEEP:         # its keeper would end it at once
+            raise Held(f"its folder cannot be looked through: {room.trouble}. What helps: give what lies there to the "
+                       "gateway's user, or remove it")
+        self.outgrown |= room.trouble is not None
         # One that was said to be too large may fit by now: the operator made room, or raised the setting. It goes on.
         grew = self.outgrown or any(has > might for has, might in zip(room.has, self._might))
         self.outgrown = grew and not room.fits()
         if self.trial == "new" and (self.outgrown or self.fruitless > self.trial_began):     # it did no better
             self._lay_aside("a new folder on trial, which did no better than the one before")
-            self.grew.unlink(missing_ok=True)           # said of that one: the old one would be laid aside for it
-            os.replace(self.old / "run", self.run)
-            self._tidy()                                # its runs and its limit come back too
-            self.runs, self._might = Runs(self.runs.path, self.way), self._last_limit()
-            self._trial_over("over")
+            self._take_back()
             logger.warning("%s: a new folder did no better; the old one is back", self.member.name)
             room = self._weighed()
         elif self.outgrown:
-            much = f"it has {_words(room.has)}, and it may have {_words(room.may)}" if room.known else \
-                "it cannot be looked through"
+            much = f"it cannot be looked through ({room.trouble.strerror})" if room.trouble else \
+                f"it has {_words(room.has)}, and it may have {_words(room.may)}"
             if no_room := self._no_room_for_another(room):
                 remove = f"remove what is not needed any more in {self.aside}, " if self._entries() else ""
                 raise Held(f"its folder has grown too large: {much}. There is no room to begin another beside it: "
@@ -802,7 +877,7 @@ class SecondHermes:
                 room = self._weighed()
         self.outgrown = False
         self.grew.unlink(missing_ok=True)
-        if room.known and not room.fits():              # it did not grow: the setting was made smaller
+        if not room.fits():                             # it did not grow: the setting was made smaller
             raise Held(f"its folder has {_words(room.has)}, and it may have {_words(room.may)}: member_folder_mb or "
                        "member_folder_files is too small for it")
         for name in _FOLDERS:
@@ -812,6 +887,7 @@ class SecondHermes:
                 (self.run / name).mkdir(parents=True, exist_ok=True)
         for name, text in self.member.files.items():
             put(self.run / "hermes", name, text)
+        self._write_limit(*room.given)                  # not what it may now: others may have filled the disk
         return room
 
     def _weighed(self) -> Space:
@@ -820,14 +896,23 @@ class SecondHermes:
 
     def _no_room_for_another(self, room: Space) -> str:
         try:
+            if self.aside.exists() and self.aside.stat().st_dev != self.run.stat().st_dev:
+                return f"{self.aside} is on another disk, and a folder cannot be moved there in one step"
             aside = weigh([str(self.aside)])
         except OSError as exc:
             return f"what was laid aside before cannot be weighed ({exc})"
         return no_room_for_another(room, aside, self.members)
 
-    def _no_room_now(self) -> bool:
-        """What goes wrong on a full disk says nothing about its folder."""
-        return bool(nearly_full(_free(str(self.folder))))
+    def _nothing_left(self) -> bool:
+        """What goes wrong where the disk is full or no process can be started says nothing about its folder."""
+        return bool(nearly_full(_free(str(self.folder)))) or processes_left() < PROCESSES
+
+    def _size(self) -> str:
+        """So that the operator sees which one fills the disk."""
+        try:
+            return f"Its folder has {_words(weigh([str(self.run)]))}"
+        except OSError as exc:
+            return f"Its folder cannot be looked through: {exc}"
 
     # What was laid aside lies in ``set-aside/<when>/``: the folder itself as ``run``, its runs and its limit, and in
     # ``why.json`` when and why. All of it is one folder for the operator to remove, or to take back.
@@ -887,17 +972,32 @@ class SecondHermes:
                         self._said[entry.name] = {name: str(said[name]) for name in ("since", "why")}
                     except (OSError, ValueError, TypeError, KeyError):
                         self._said[entry.name] = {"since": "", "why": ""}
-                comes_back = {"comes_back": True} if self.trial == "new" and entry == self.old else {}
+                comes_back = {"comes_back": True} if entry == self.old else {}
                 found.append({"folder": str(entry), **self._said[entry.name], **comes_back})
         return found
 
-    def _old_one(self) -> Optional[Path]:
-        """What was laid aside for a trial that is not over."""
+    def _see_trial(self) -> None:
+        """Whether a trial is under way: what was laid aside for it is written down and still there. Where the operator
+        removed that there is no way back, and what is there now stays. Raises ``OSError`` where nobody can say."""
         try:
             name = self.on_trial.read_text(encoding="utf-8")
-        except (OSError, ValueError):
-            return None
-        return next((e for e in self._entries() if e.name == name and (e / "run").is_dir()), None)
+        except FileNotFoundError:
+            name = ""
+        except ValueError:
+            name = "?"
+        self.old = next((e for e in self._entries() if e.name == name and os.path.lexists(e / "run")), None)
+        if self.old:
+            self.trial = "new"
+        elif self.trial == "new" or name:
+            self._trial_over("")
+
+    def _take_back(self) -> None:
+        """The old folder: nothing is in its place."""
+        self.grew.unlink(missing_ok=True)               # said of the new one: the old one would be laid aside for it
+        os.replace(self.old / "run", self.run)
+        self._tidy()                                    # its runs and its limit come back too
+        self.runs, self._might, self.outgrown = Runs(self.runs.path, self.way), self._last_limit(), False
+        self._trial_over("over")
 
     def _trial_over(self, trial: str) -> None:
         self.on_trial.unlink(missing_ok=True)

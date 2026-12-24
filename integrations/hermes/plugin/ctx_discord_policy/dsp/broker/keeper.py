@@ -4,8 +4,7 @@ the broker is gone, however it went (``kill -9`` included). Standard library onl
 Standard input: one line of JSON, what to start; then ``stop`` (ask, wait, end) or ``kill`` (end now). Its end means the
 broker is gone and counts as ``stop``: the kernel closes the pipe of a killed process. Standard output: one line of JSON
 per event: ``{"pid": …}``, ``{"limits": …}``, ``{"too_much": …}`` (why this process ended it; with ``"folder"`` where its
-folder grew too large, with ``"outside"`` where that may be somebody else's doing), ``{"exit": …}``, or ``{"error": …}``
-where nothing was started.
+folder grew too large), ``{"exit": …}``, or ``{"error": …}`` where nothing was started.
 
 Processes are ended by what the kernel says about them, never by a name: the second Hermes is this process' own child
 and leads a process group of its own; what left that group and lost its parent becomes this process' child (it is a
@@ -53,7 +52,7 @@ except ImportError:                                                 # Windows: n
 
 _SUBREAPER = 36                                                     # prctl
 _ENDING = 0x4                                                       # PF_EXITING, one of the flags in "stat"
-_TOO_DEEP = errno.ENAMETOOLONG, errno.ELOOP, errno.EMFILE
+TOO_DEEP = errno.ENAMETOOLONG, errno.ELOOP, errno.EMFILE
 # What the kernel answers about a process that is gone, or that is not for this user to see. Any other error (no file may
 # be opened any more, say) is this process' own trouble, and what it counts then would be wrong.
 _NOT_SHOWN = FileNotFoundError, ProcessLookupError, PermissionError
@@ -65,8 +64,8 @@ SOCKETS = 1 << 20, 1000                                             # bytes and 
                                                                     # had one there, in a folder of its own
 # The room on the disk a start needs, in bytes and in files: the most a new folder was seen to have after the first answer
 # (80 to 118 MiB, 4 700 to 5 400 files). "The disk is nearly full" means that less than this is left, and nothing else:
-# a second Hermes is not started then, and one that runs is ended, so that the gateway has this much. How much a folder
-# may hold says nothing about it: of a disk with 90 GB left, a limit of 100 GB makes no full one.
+# a second Hermes is not started then, and one that runs is ended. How much a folder may hold says nothing about it: a
+# limit of 100 GB does not make a disk with 90 GB left a full one.
 NEEDS = 118 << 20, 5_400
 
 
@@ -184,7 +183,7 @@ class Keeper:
         try:
             what()
         except Exception as exc:                                    # health: allow BLE001 -- else nobody would watch it
-            self._too_much(f"it cannot be watched: {exc!r}", outside=True)
+            self._too_much(f"it cannot be watched: {exc!r}")
 
     def watch_processes(self) -> None:
         """End it when it has more processes or open files than it may: what a container allows of the one, and the ports
@@ -226,8 +225,7 @@ class Keeper:
             except OSError as exc:                                  # it made it so that nobody can look: no better
                 # A new folder helps only against one that was made too deep: not against a disk with an error, or where
                 # somebody closes it again and again, which may be another profile.
-                deep = exc.errno in _TOO_DEEP
-                return self._too_much(f"its folder cannot be looked through: {exc}", folder=deep, outside=not deep)
+                return self._too_much(f"its folder cannot be looked through: {exc}", folder=exc.errno in TOO_DEEP)
             if used > most or entries > most_entries:
                 what = f"{most >> 20} MiB it may (member_folder_mb)" if used > most \
                     else f"{most_entries} files it may (member_folder_files)"
@@ -244,8 +242,7 @@ class Keeper:
     def watch_disk(self) -> None:
         """End it when the disk runs full: where it may be the reason (:class:`Room`), and in any case where less is left
         than a start needs (``NEEDS``). Weighs nothing itself, as that can be made to take long. Nobody knows here who
-        filled it, another program or another member profile, so this is never said of its folder: three ends of this
-        kind would else be taken for a folder that is of no use, and members' conversations begin again."""
+        filled it, another program or another member profile."""
         looks = 0
         while not self.gone.wait(LOOK):
             free = _free(self.orders["places"][0])
@@ -255,15 +252,13 @@ class Keeper:
             # Not at the first look: if it is its folder that grew, that is said, and what is done about it is another.
             if looks > OTHERS_FIRST or looks > 1 and self.disk.wrote_most(free):
                 if full:
-                    return self._too_much(f"the disk is nearly full: {full}", outside=True)
+                    return self._too_much(f"the disk is nearly full: {full}")
                 what = f"{size >> 20} MiB" if size else f"{files} files"
                 return self._too_much(f"the disk runs full, and {what} of it went since it started. With its folder that "
-                                      "is more than it may have, and it may be the one that has them", outside=True)
+                                      "is more than it may have, and it may be the one that has them")
 
-    def _too_much(self, what: str, **said: bool) -> None:
-        """``folder``: its folder is too large, or was made so that nobody can look through it. ``outside``: it may have
-        had no part in it."""
-        say(too_much=what, **{name: True for name, so in said.items() if so})
+    def _too_much(self, what: str, folder: bool = False) -> None:
+        say(too_much=what, **({"folder": True} if folder else {}))
         self._signal(signal.SIGKILL if POSIX else 0)
 
     # ── end ───────────────────────────────────────────────────────────────────────────────────────
@@ -553,6 +548,8 @@ def _free(place: str) -> "tuple[int | None, int | None, int | None]":
         if not hasattr(os, "statvfs"):                              # Windows
             return shutil.disk_usage(place).free, None, None
         disk = os.statvfs(place)
+        if not disk.f_blocks:                                       # some that are served by a program know of no size
+            return None, None, None
         files = (disk.f_favail, disk.f_files - disk.f_ffree) if disk.f_files else (None, None)
         return disk.f_bavail * disk.f_frsize, *files
     except OSError:

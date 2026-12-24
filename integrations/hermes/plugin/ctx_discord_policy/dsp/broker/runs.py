@@ -81,11 +81,6 @@ class Runs:
         if self._open.pop(key, None) is not None:
             self._write()
 
-    def save_as(self, path: Path) -> None:
-        """Lay the file aside with the folder its runs are in."""
-        self._write()
-        os.replace(self.path, path)
-
     def _store(self) -> None:
         """As a whole, by a new file in its place: a killed broker leaves the old one or the new one."""
         for place in self._way:

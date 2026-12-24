@@ -1207,9 +1207,9 @@ What there will be on your machine then:
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
   moment until Hermes has taken it. Where a second Hermes answers nobody three times in a row, it gets a new folder on
   trial, and members' conversations begin again in it; if that helps, the old folder stays laid aside (below), else it
-  comes back. One that ended because memory or the disk ran out does not count for that, whoever used them up. A
-  second Hermes that fails for want of processes does count, so keep to what `member_processes` says below. A small
-  folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
+  comes back. Only an end of its own counts for that, not one by the plugin for something it used too much of, and
+  none where memory, the disk, processes or the processor ran out: another member profile can bring those about. A
+  small folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
   temporary folder while it runs. If these files or folders lose the rights they were made with, they get them back
   before each use and every few seconds. On a processor without the filter a second Hermes could take them away again
   and again, those of other member profiles too, and hold them up for as long as it runs.
@@ -1220,26 +1220,38 @@ What there will be on your machine then:
   it. One that has more is ended. The logs take 16 MB for each second Hermes and as much for the plugin's process
   (`member_log_mb`).
 - **When the disk runs full.** A start needs 118 MB and room for 5 400 files: that is the most a new folder was seen to
-  have. With less than that left, every second Hermes is ended and none is started, so that the gateway has the rest.
-  There are also ways to keep a file on the disk where nobody finds it. So when less space is left than a second
-  Hermes may take, and more than that went since it started, it is ended as well, whoever used it; the one that wrote
-  most of it last goes first. Both can end one that had no part in it. The answer it was working on is lost, and the
-  member is asked to try again. The conversations are not: its folder stays, and it goes on in it. Code that runs in
-  the second Hermes of one member profile can cost another one answers that way, again and again, but no conversation.
+  have. With less than that left, every second Hermes is ended and none is started. There are also ways to keep a file
+  on the disk where nobody finds it. So when less space is left than a second Hermes may take, and more than that went
+  since it started, it is ended as well, whoever used it; the one that wrote most of it last goes first. Both can end
+  one that had no part in it. The answer it was working on is lost, and the member is asked to try again. The
+  conversations are not: its folder stays, and it goes on in it.
+
+  A program that writes as fast as the disk takes it can fill the last gigabyte before anybody has looked. For that the
+  plugin keeps 118 MB in reserve, in a file (`reserve` in the plugin's folder) that is there while a second Hermes
+  runs. When the disk is full and all of them have ended, the file goes, and the gateway has that room. The member
+  profiles are then held (below) until you make room: a start needs those 118 MB again as well. There is no such
+  reserve for the number of files a disk has room for.
 - **No conversation is removed.** The plugin removes no folder of a second Hermes, whatever has become of it: nobody
   else has the conversations in it. One that grew too large is laid aside, and members' conversations begin again in a
   new one. Where there is no room for a new one, the folder stays where it is and the member profile is **held**:
-  nothing is started for it, members are told to try again later, and it goes on by itself once there is room. There is
-  room for another folder while the disk has twice what a start needs, and while those laid aside have no more than
-  half of the space there is, shared between the member profiles.
+  nothing is started for it, members are told to try again later, and it goes on by itself once there is room. The same
+  goes for one whose folder holds something the gateway's user cannot read, until that is mended. There is
+  room for another folder while the disk has twice what a start needs, and while all that would lie aside then have no
+  more than half of the space there is, shared between the member profiles; a first one is laid aside in any case.
 
   What is up to you: the state (`broker.json` in the plugin's folder) names each member profile that is held (`state`,
   `why`, `since`, `folder`) and each folder that was laid aside (`set_aside`: `folder`, `why`, `since`; the one with
   `comes_back` is still needed). To make room, remove one of those you do not need, at any time, as a whole:
-  `rm -r <member profile's folder>/set-aside/<time>`. More room on the disk or a larger `member_folder_mb` helps as well;
+  `rm -r <member profile's folder>/set-aside/<time>`. `set-aside` has to stay on the same disk; what was laid aside can
+  be moved anywhere. Where the folder of a held profile fills the disk by itself, which `why` tells by its size, what
+  to keep of it is up to you: nothing runs in it. More room on the disk or a larger `member_folder_mb` helps as well;
   a profile whose folder fits then goes on with its conversations. To take a folder back, stop the gateway and swap
   `run` and `runs.json` in the member profile's folder with those in `set-aside/<time>`. One that had grown too large
   needs a larger `member_folder_mb` or `member_folder_files` first, else it is laid aside again.
+- **What one member profile can do to another.** Code that runs in its second Hermes can fill the disk, take the
+  processor, or open connections to another second Hermes until that has more than it may and is ended. This costs the
+  other profile answers, again and again, and holds it for as long as the disk is full. It does not cost it a
+  conversation.
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections

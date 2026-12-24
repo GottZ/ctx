@@ -25,7 +25,7 @@ if __package__ in (None, ""):                           # run as a file: the plu
 
 from dsp.broker.confine import no_core_dump  # noqa: E402
 from dsp.broker.keeper import Log, adopt_orphans, open_enough, regain  # noqa: E402
-from dsp.broker.second_hermes import Member, SecondHermes, _when, confined  # noqa: E402
+from dsp.broker.second_hermes import Member, Reserve, SecondHermes, _when, confined  # noqa: E402
 from dsp.broker.settings import Settings, read  # noqa: E402
 
 logger = logging.getLogger("ctx_discord_policy.broker")
@@ -59,8 +59,9 @@ class Broker:
         self.over = asyncio.Event()
         self.open_to_us()
         self._written: dict[str, Any] = {}
-        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent)
-                        for m in members}
+        self.reserve = Reserve(log.parent)
+        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent,
+                                             self.reserve) for m in members}
         self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
@@ -97,11 +98,13 @@ class Broker:
                 for second in self.helpers.values():
                     second.open_to_us()
                     second.rest()
+                self.reserve.give_back()
                 self._bound_log()
                 self._write_status()
         finally:
             await asyncio.gather(self.server.close(), *(second.close() for second in self.helpers.values()),
                                  return_exceptions=True)
+            self.reserve.give_back(now=True)
             self._write_status()
             held.close()
 

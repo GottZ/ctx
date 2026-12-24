@@ -2,11 +2,13 @@
 (``tests/fakes/second_hermes.py``). The same with a real Hermes: ``tests/second_hermes``."""
 
 import calendar
+import contextlib
 import http.client
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -756,22 +758,38 @@ def disk(tmp_path, monkeypatch):
     return disk
 
 
-@pytest.mark.parametrize("left", [130, 100], ids=["it may have had a part in it", "nearly full"])
-def test_a_disk_that_others_fill_costs_no_conversation(make, disk, left):
-    """Another program, or another member profile, does that while somebody waits for an answer, again and again. The
-    answer is lost, the conversation is not: nobody takes it for a fault of the folder."""
-    world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
+def _port_of(pid: int) -> int:
+    from dsp.broker.second_hermes import listens
+
+    ports = {int(line.split()[1][-4:], 16) for line in Path("/proc/net/tcp").read_text().splitlines()[1:]}
+    return next(port for port in ports if listens(pid, port))
+
+
+@pytest.mark.parametrize("left", [130, 100, 0], ids=["it may have had a part in it", "nearly full", "calls"])
+def test_what_others_do_costs_no_conversation(make, disk, left):
+    """Another program, or another member profile, fills the disk or opens connections to it, while somebody waits for an
+    answer, again and again. The answer is lost, the conversation is not: nobody takes it for a fault of the folder."""
+    world = make({"member_folder_mb": 256, "member_open_files": 256, "member_turn_seconds": 60,
+                  "member_memory_mb": 8192})            # the stand-in has a thread for each call
     world.broker.start()
     first = world.until("up", 20)["pid"]
     assert world.ask("one")["text"] == "heard 1"
     os.kill(first, signal.SIGKILL)                      # the ones after it answer nobody
     for starts in (2, 3, 4):
-        world.until("up", 20, starts=starts)
-        asked = world.ask_meanwhile("SLOW 60", "beside")
+        port = _port_of(world.until("up", 20, starts=starts)["pid"])
+        asked, calls = world.ask_meanwhile("SLOW 60", "beside"), []
         time.sleep(0.5)
-        disk.has(left)
-        assert "interrupted" in asked.answer(10)["text"]
+        if left:
+            disk.has(left)
+        else:
+            end = time.monotonic() + 20
+            while asked.result is None and time.monotonic() < end:
+                with contextlib.suppress(OSError):      # it takes a few at a time, and none when it has been ended
+                    calls.append(socket.create_connection(("127.0.0.1", port), timeout=0.1))
+        assert "interrupted" in asked.answer(10)["text"], world.log()
         disk.has(10_000)
+        for call in calls:
+            call.close()
     world.until("up", 20, starts=5)
     assert world.ask("two")["text"] == "heard 2", world.log()
     assert "new folder" not in (log := (world.folder / "broker.log").read_text()) and world.aside() == []
@@ -816,9 +834,12 @@ def test_nothing_is_started_on_a_disk_that_is_nearly_full(make, disk):
     assert "not available" in said["text"] and said["seconds"] < 2
     status = world.status()
     assert status["state"] == "held" and "117 MiB left, and a start needs 118" in status["why"] and status["starts"] == 1
-    disk.has(119)
+    assert "Its folder has" in status["why"] and not (world.folder / "reserve").exists()       # the gateway has that now
+    disk.has(236)
     world.until("up", 20, starts=2)
-    assert world.ask("two")["text"] == "heard 2" and world.aside() == []
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == [] and (world.folder / "reserve").exists()
+    world.broker.close(10)
+    assert not (world.folder / "reserve").exists()
 
 
 def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
