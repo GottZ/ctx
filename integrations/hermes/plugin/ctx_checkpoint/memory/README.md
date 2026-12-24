@@ -207,6 +207,7 @@ that names no type, `--all-types` included.
   text finds no block of the title, then the next one goes by `title` again. A refusal of an argument has two forms
   over MCP, ctx's own (`unexpected additional properties ["title"]`) and, through the tool dispatch of Hermes 0.23.2
   and later, Hermes' (`title: not a parameter of …. The tool was NOT invoked.`); every fallback here reads both.
+  Mostly there is none to read: an argument that is missing in the schema Hermes registered the tool with is not sent.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument

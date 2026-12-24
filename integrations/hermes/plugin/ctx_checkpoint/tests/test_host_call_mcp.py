@@ -79,11 +79,6 @@ def _hermes_tool_schema(release: str, tool: str) -> dict:
     )
 
 
-def _hermes_refuses_undeclared() -> bool:
-    """Whether the running Hermes checks a closed schema itself (since v0.23.2)."""
-    return importlib.util.find_spec("tools.arg_validation") is not None
-
-
 class TinyCtx:
     """ctx's search/get/store over a dict, answering like its MCP tools (the store texts are the ones
     go/internal/handler/mcp_checkpoint_answers_integration_test.go pins)."""
@@ -599,12 +594,18 @@ def test_with_the_grant_a_tool_the_entry_filters_out_still_goes_through_the_disp
 
 @pytest.mark.parametrize("release", list(RELEASES))
 @pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
-def test_every_ctx_release_continues_the_chain(hermes_mcp, _isolated_hermes_home, granted, release):
+@pytest.mark.parametrize("readable", [True, False], ids=["schema read", "refusal read"])
+def test_every_ctx_release_continues_the_chain(
+    hermes_mcp, _isolated_hermes_home, monkeypatch, granted, release, readable
+):
     """The checkpoints of a root on every kind of ctx, through Hermes' own argument check (the dispatch) and through
     ``call_mcp``, which has none: one head, each manifest names the one before it, also from the next process, and a
     recall gets an answer. An older ctx takes no ``title`` (5.103.85), no ``fields`` (5.71.0), no ``synthesize``
     (5.36.0) and no ``types`` (5.8.0); before 0.21.4 the plugin knew only ctx's own refusal, so without the grant the
-    second checkpoint failed on ctx before 5.71.0 and the first one before 5.8.0."""
+    second checkpoint failed on ctx before 5.71.0 and the first one before 5.8.0. The plugin leaves out what the
+    registered schema does not declare; where it cannot read that (``refusal read``), it reads the refusal."""
+    if not readable:
+        monkeypatch.setattr(_MODULE, "_declared_arguments", lambda name: None)
     hermes_mcp.serve(release)
     _write_config(_isolated_hermes_home, granted=granted)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
@@ -623,6 +624,27 @@ def test_every_ctx_release_continues_the_chain(hermes_mcp, _isolated_hermes_home
     if release == NEWEST:
         searches = [args for tool, args in hermes_mcp.ctx.calls if tool == "search"]
         assert searches and all("title" in args and "query" not in args for args in searches)
+
+
+@pytest.mark.parametrize("release", list(RELEASES))
+@pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
+def test_an_older_ctx_costs_no_strike_of_hermes_breaker(hermes_mcp, _isolated_hermes_home, granted, release):
+    """Hermes pauses an entry for a minute after three error answers in a row, whoever got them. The agent got two;
+    the first checkpoint still passes: an argument the registered schema does not declare is not sent, so ctx refuses
+    none. Only a type ctx refuses by name (before 5.53.0) is one error answer, as before: there the agent got one."""
+    from tools.registry import registry
+
+    hermes_mcp.serve(release)
+    _write_config(_isolated_hermes_home, granted=granted)
+    provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
+    hidden = release in ("v5.35.0", "v5.52.0")
+    for _ in range(1 if hidden else 2):
+        answer = registry.dispatch(mcp_tool_name("ctx", "get"), {"id": "019f7000-0000-7000-8000-00000000dead"})
+        assert "block not found" in answer
+    provider.on_pre_compress(_turns("first"), require_checkpoint=True)
+    assert len(hermes_mcp.ctx.heads()) == 1
+    for tool, args in hermes_mcp.ctx.calls:
+        assert set(args) <= set(RELEASES[release][tool]), (tool, args)
 
 
 @pytest.mark.parametrize("release", [NEWEST, BEFORE_FIELDS], ids=["ctx", "a ctx before 5.71.0"])
@@ -654,8 +676,7 @@ def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolate
     third = provider._last_chain_receipt
     assert (second.parent_manifest_id, third.parent_manifest_id) == (first.manifest_id, second.manifest_id)
     asked = [args for tool, args in hermes_mcp.ctx.calls if tool == "get" and "fields" in args]
-    refused = 0 if _hermes_refuses_undeclared() and not granted else 1  # by Hermes the call does not reach ctx
-    assert len(asked) == (2 if takes_fields else refused), "an older ctx refuses the argument once per connection"
+    assert len(asked) == (2 if takes_fields else 0), "an argument the registered schema does not declare is not sent"
 
 
 def test_the_largest_head_and_manifest_reads_pass_call_mcp_whole():

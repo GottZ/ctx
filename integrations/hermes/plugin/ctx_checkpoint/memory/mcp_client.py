@@ -401,6 +401,7 @@ class McpClient:
         synthesis_timeout: float = 90.0,
         secrets: Callable[[], Iterable[str]] | None = None,
         host_call: Callable[[str], Callable[..., Any] | None] | None = None,
+        declared: Callable[[str], frozenset[str] | None] | None = None,
     ):
         if not _SERVER_NAME_RE.fullmatch(server_name or ""):
             raise ValueError(f"MCP server name {server_name!r} may only contain letters, digits, '_' and '-'")
@@ -412,6 +413,9 @@ class McpClient:
         # that got it through the dispatch (forget_host_refusal ends it for the next one).
         self._host_call = host_call
         self._host_call_refused = False
+        # The arguments a tool declares as Hermes registered it (None: not known, or the schema is open).
+        # What it does not declare is not sent: see _call.
+        self._declared = declared
         # The ctx keys the provider binds (read per error): foreign error texts are redacted with
         # them where they enter the plugin (#304). The client itself holds no credential.
         self._secrets = secrets
@@ -457,8 +461,20 @@ class McpClient:
 
         With ``timeout`` the dispatch is bounded (see the module docstring) and an
         abandoned call raises ``CtxApiError(code="timeout")``.
+
+        An argument the registered tool does not declare is refused here, as Hermes' dispatch does since
+        v0.23.2, and the call is not made: ctx's own refusal is an error answer, and after three of them in a
+        row Hermes pauses the entry for a minute. An older ctx refuses two arguments in one head search.
         """
         name = mcp_tool_name(self._server, tool)
+        declared = self._declared(tool) if self._declared is not None else None
+        undeclared = frozenset() if declared is None else frozenset(args) - declared
+        if undeclared:
+            refused = _ArgumentsRefused(
+                f"mcp {tool}: {', '.join(sorted(undeclared))}: not a parameter of {name}; not sent"
+            )
+            refused.names = undeclared
+            raise refused
         failure: CtxApiError | None = None
         try:
             if timeout is None:
