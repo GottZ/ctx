@@ -4,12 +4,14 @@ package schemacontract
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/testdb"
@@ -28,6 +30,21 @@ func follow(t *testing.T, pool *pgxpool.Pool, detail, after, before string) {
 func followOn(t *testing.T, pool *pgxpool.Pool, detail, after, before string, failed func(stmt string, err error)) {
 	t.Helper()
 	ctx := context.Background()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	for _, s := range statementsOf(t, detail, after, before) {
+		if _, err := conn.Exec(ctx, s); err != nil {
+			failed(s, err)
+		}
+	}
+}
+
+// statementsOf are the statements between two phrases of a detail.
+func statementsOf(t *testing.T, detail, after, before string) []string {
+	t.Helper()
 	_, stmts, ok := strings.Cut(detail, after)
 	if !ok {
 		t.Fatalf("%q is not in the detail: %s", after, detail)
@@ -37,22 +54,13 @@ func followOn(t *testing.T, pool *pgxpool.Pool, detail, after, before string, fa
 			t.Fatalf("%q is not in the detail: %s", before, detail)
 		}
 	}
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Release()
 	// What follows the statements in brackets is about them.
 	stmts = aboutHypertables.ReplaceAllString(stmts, "")
 	var swap string
 	if build, do, ok := strings.Cut(stmts, "; DO $$"); ok {
 		stmts, swap = build, "DO $$"+do
 	}
-	for _, s := range slices.DeleteFunc(append(strings.Split(stmts, "; "), swap), func(s string) bool { return s == "" }) {
-		if _, err := conn.Exec(ctx, s); err != nil {
-			failed(s, err)
-		}
-	}
+	return slices.DeleteFunc(append(strings.Split(stmts, "; "), swap), func(s string) bool { return s == "" })
 }
 
 var aboutHypertables = regexp.MustCompile(` \(on a hypertable[^;]*(; WITH \(.*\) builds it one chunk at a time)?\)`)
@@ -92,7 +100,7 @@ func TestAdvice_AnotherIndexUnderADeclaredName(t *testing.T) {
 		if spec := Embedded().Indexes[name]; !strings.Contains(detail, spec.Def) {
 			t.Errorf("%s: the detail lacks the declared definition: %s", name, detail)
 		}
-		follow(t, pool, detail, "swap the two: ", ". (Where")
+		follow(t, pool, detail, "swap the two: ", ". The swap drops")
 		reportHolds(t, pool, name+" after its advice", nil, nil)
 	}
 	var options []string
@@ -119,7 +127,7 @@ func TestAdvice_ABuildThatFails(t *testing.T) {
 	execAll(t, pool, `DROP INDEX `+name, `CREATE INDEX `+name+` ON context_blocks (title)`, twin, twin)
 	detail := adviceOn(t, pool, "index:"+name)
 	var failures []string
-	followOn(t, pool, detail, "swap the two: ", ". (Where", func(_ string, err error) { failures = append(failures, err.Error()) })
+	followOn(t, pool, detail, "swap the two: ", ". The swap drops", func(_ string, err error) { failures = append(failures, err.Error()) })
 	if len(failures) != 2 || !strings.Contains(failures[0], "could not create unique index") || !strings.Contains(failures[1], "DROP INDEX public."+name+"_declared") {
 		t.Errorf("failures %q, want the build's and the swap's, which says what to do", failures)
 	}
@@ -130,8 +138,84 @@ func TestAdvice_ABuildThatFails(t *testing.T) {
 		"index:" + name: "definition_drift/param", "index:" + name + "_declared": "unknown_object/param"}, nil)
 
 	execAll(t, pool, `DELETE FROM context_blocks WHERE ctid = (SELECT min(ctid) FROM context_blocks WHERE title = 'twice')`, `DROP INDEX public.`+name+`_declared`)
-	follow(t, pool, detail, "swap the two: ", ". (Where")
+	follow(t, pool, detail, "swap the two: ", ". The swap drops")
 	reportHolds(t, pool, "built again", nil, nil)
+}
+
+// TestAdvice_TheSwapBehindAReader: a dump, or a report somebody left open, has
+// read the table, and the DROP of the swap waits for it. It gives up, so that
+// the readers that came behind it go on; the built index stands, and the swap
+// alone, run again, ends the finding.
+func TestAdvice_TheSwapBehindAReader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testdb.CommitHoldBound)
+	defer cancel()
+	pool := testdb.SetupTestDB(t)
+	const name = "idx_blocks_scope_updated"
+	execAll(t, pool, `DROP INDEX `+name, `CREATE INDEX `+name+` ON context_blocks (title)`)
+	stmts := statementsOf(t, adviceOn(t, pool, "index:"+name), "swap the two: ", ". The swap drops")
+	if len(stmts) != 2 {
+		t.Fatalf("%d statements, want the build and the swap: %q", len(stmts), stmts)
+	}
+	build, swap := stmts[0], stmts[1]
+	execAll(t, pool, build)
+
+	reader, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Rollback(context.Background()) }()
+	count := `SELECT count(*) FROM context_blocks`
+	if _, err := reader.Exec(ctx, count); err != nil {
+		t.Fatal(err)
+	}
+	// The operator's own value, long enough to come behind the swap.
+	patient := strings.Replace(swap, "'200ms'", "'2s'", 1)
+	if patient == swap {
+		t.Fatalf("no lock_timeout to choose in %s", swap)
+	}
+	done := make(chan struct{})
+	var swapErr error
+	go func() {
+		defer close(done)
+		_, swapErr = pool.Exec(ctx, patient)
+	}()
+	testdb.WaitBlockedBy(t, pool, reader.Conn().PgConn().PID(), done, "the swap", "relation")
+	if _, err := pool.Exec(ctx, count); err != nil {
+		t.Errorf("a reader behind the swap: %v, want it to go on", err)
+	}
+	<-done
+	var pgErr *pgconn.PgError
+	if !errors.As(swapErr, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("the swap behind a reader: %v, want 55P03", swapErr)
+	}
+	reportHolds(t, pool, "after a swap that gave up", map[string]string{
+		"index:" + name: "definition_drift/param", "index:" + name + "_declared": "unknown_object/param"}, nil)
+
+	if err := reader.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execAll(t, pool, swap)
+	reportHolds(t, pool, "the swap run again", nil, nil)
+}
+
+// TestAdvice_AConstraintHoldsTheOtherIndex: the swap is refused and nothing
+// changes; without the constraint it ends the finding.
+func TestAdvice_AConstraintHoldsTheOtherIndex(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	const name = "uq_blocks_identity"
+	execAll(t, pool, `DROP INDEX `+name, `ALTER TABLE context_blocks ADD CONSTRAINT `+name+` UNIQUE (scope, category, title)`)
+	detail := adviceOn(t, pool, "index:"+name)
+	var failures []string
+	followOn(t, pool, detail, "swap the two: ", ". The swap drops", func(_ string, err error) { failures = append(failures, err.Error()) })
+	if len(failures) != 1 || !strings.Contains(failures[0], "constraint "+name) {
+		t.Errorf("failures %q, want the swap's, which names the constraint", failures)
+	}
+	if valid, _ := indexState(t, pool, name); !valid {
+		t.Errorf("%s no longer serves", name)
+	}
+	stmts := statementsOf(t, detail, "swap the two: ", ". The swap drops")
+	execAll(t, pool, `ALTER TABLE context_blocks DROP CONSTRAINT `+name, stmts[len(stmts)-1])
+	reportHolds(t, pool, "without the constraint", nil, nil)
 }
 
 // TestAdvice_IsFollowed: every other statement the contract gives in a finding

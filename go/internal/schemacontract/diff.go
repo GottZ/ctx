@@ -358,10 +358,11 @@ const besideSuffix = "_declared"
 // declared one, and what puts that in its place: it is built beside the other,
 // which serves and, a unique one, refuses until the swap. A build that failed
 // leaves its index INVALID, and the swap is one statement that then refuses:
-// pasted into psql it runs whatever became of the one before it. An index a migration
-// does not build by its name comes with a primary key, a unique constraint or a
-// hypertable; what a change of those takes depends on what refers to them, so
-// for one there is no statement to give.
+// pasted into psql it runs whatever became of the one before it. It gives up on
+// a lock it does not get, since everybody who comes to the table meanwhile
+// queues behind it. An index a migration does not build by its name comes with a
+// primary key, a unique constraint or a hypertable; what a change of those takes
+// depends on what refers to them, so for one there is no statement to give.
 func otherIndexAdvice(name, declared string, live LiveSnapshot) string {
 	s := fmt.Sprintf(": another definition has the name, and the statements that read the declared one run without it. Declared: %s. Live: %s. ", declared, live.IndexDefs[name])
 	file := migrationBuilding(name)
@@ -378,10 +379,12 @@ func otherIndexAdvice(name, declared string, live LiveSnapshot) string {
 		build = concurrentBuild(build)
 	}
 	return s + fmt.Sprintf("Build the declared one beside it, then swap the two: %[1]s; "+
-		"DO $$ BEGIN IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
+		"DO $$ BEGIN SET LOCAL lock_timeout = '200ms'; IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.%[3]s'::regclass) THEN "+
 		"RAISE EXCEPTION 'the build of %[3]s failed: DROP INDEX public.%[3]s and build it again'; END IF; "+
-		"DROP INDEX public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; END $$. "+
-		"(Where a constraint holds the index, PostgreSQL refuses the DROP: drop the constraint in its place.) The migration that builds it, and sets what else it needs: %[4]s", build, quoteIdent(name), beside, file)
+		"DROP INDEX IF EXISTS public.%[2]s; ALTER INDEX public.%[3]s RENAME TO %[2]s; END $$. "+
+		"The swap drops the other index, whose definition is the live one above. It needs the table to itself for a moment (ACCESS EXCLUSIVE): "+
+		"behind a transaction that has read the table it ends at the lock_timeout, whose 200ms are an example, with nothing changed, and is run again by itself. "+
+		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again. The migration that builds it, and sets what else it needs: %[4]s", build, quoteIdent(name), beside, file)
 }
 
 func describeIndexDiff(spec, liveI IndexSpec) string {
