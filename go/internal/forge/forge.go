@@ -65,6 +65,8 @@ type IssueRemote struct {
 	Labels    []string
 	Assignees []string
 	Milestone string
+	CreatedAt time.Time // zero where the forge sends none that can be read
+	Author    int64     // the forge's id of the account that opened it, 0 for none
 	// Cut names the fields ctx shortened before it took the issue in
 	// (capIssue, store.CapForgeMeta); the forge does not send it.
 	Cut       []string
@@ -97,6 +99,8 @@ type CommentRemote struct {
 	IssueNumber int64
 	Body        string
 	UpdatedAt   time.Time
+	CreatedAt   time.Time // as IssueRemote.CreatedAt
+	Author      int64     // as IssueRemote.Author
 }
 
 // CommentPage is one fetched page of comments.
@@ -164,6 +168,9 @@ type Forge interface {
 	// RepositoryID is the repository's identity at the forge, the same after a
 	// rename or a transfer (issue #619); one the forge does not give is an error.
 	RepositoryID(ctx context.Context, repo RepoRef) (string, error)
+	// Author is the forge's id of the account its writes are of, 0 where the
+	// forge does not say (GitHub: the token of an app).
+	Author(ctx context.Context, repo RepoRef) int64
 
 	// CreateIssue POSTs a new issue and returns its forge number (§4.5.2 create).
 	CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (number int64, updatedAt *time.Time, err error)

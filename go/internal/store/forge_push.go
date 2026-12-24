@@ -189,6 +189,16 @@ func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID 
 			if known, err := c.record(ctx, tx, holds, nil); err != nil || known {
 				return err
 			}
+			// A block that was moved out of the project's scope since it was sent
+			// is not the project's to write; neither is what moved with it.
+			var moved bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_projects p JOIN context_blocks b ON b.scope <> p.scope
+				WHERE p.id = $1::uuid AND b.id = $2::uuid)`, projectID, blockID).Scan(&moved); err != nil || moved {
+				if err != nil {
+					return fmt.Errorf("store: finalize push create: %w", err)
+				}
+				return nil
+			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
 			// passed as text to avoid an int→text concat encode).
 			newPrefix := fmt.Sprintf("#%d", number)

@@ -80,6 +80,9 @@ type fakeGitHub struct {
 	refusals    map[string]refusal    // the answer to a write of an entity that is refused (refuse)
 	afterLook   func()                // one-shot seam of the next GET of one entity, before its answer leaves
 	loss        loss                  // what becomes of the next create, one-shot (loseCreate)
+	account     int64                 // whose the token is (GET /user), and so what is created with it; 0 for a token that does not say
+	commentsBad int                   // when set, the status the comments of one issue fail with (setCommentsStatus)
+	stranger    int64                 // whose the entities are that a test puts there, 0 for nobody's
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
 
@@ -116,6 +119,8 @@ type fakeComment struct {
 	Issue   int64
 	Body    string
 	Updated time.Time
+	Created time.Time // as fakeIssue.Created
+	Author  int64     // as fakeIssue.Author
 }
 
 // fakeIssue is one issue as the forge holds it. A zero Title, State is served
@@ -124,6 +129,7 @@ type fakeIssue struct {
 	Number    int64
 	Updated   time.Time
 	Created   time.Time // zero: listed without a created_at
+	Author    int64     // zero: listed without a user
 	PR        bool      // listed with a pull_request field, as GitHub lists pull requests
 	Title     string
 	Body      string
@@ -208,7 +214,7 @@ func (f *fakeGitHub) addComment(id, n int64, body string) time.Time {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	at := f.nextUpdated()
-	f.comments = append(f.comments, fakeComment{ID: id, Issue: n, Body: body, Updated: at})
+	f.comments = append(f.comments, fakeComment{ID: id, Issue: n, Body: body, Updated: at, Created: at, Author: f.stranger})
 	return at
 }
 
@@ -232,6 +238,9 @@ func (f *fakeGitHub) editComment(t *testing.T, id int64, body string) time.Time 
 // addIssue puts another issue on the forge.
 func (f *fakeGitHub) addIssue(it fakeIssue) {
 	f.mu.Lock()
+	if it.Author == 0 {
+		it.Author = f.stranger
+	}
 	f.issues = append(f.issues, it)
 	f.mu.Unlock()
 }
@@ -454,6 +463,8 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		f.serveCommentsOn(w, r, n)
 	case r.Method == http.MethodGet && below && entity != "issues" && entity != "issues/comments":
 		f.serveEntity(w, r, entity)
+	case r.Method == http.MethodGet && r.URL.Path == "/user" && f.account != 0:
+		_, _ = fmt.Fprintf(w, `{"id":%d}`, f.account)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
 		f.serveRepository(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/comments":
@@ -622,10 +633,23 @@ func (f *fakeGitHub) serveRepository(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(body))
 }
 
+// setCommentsStatus makes the listing of one issue's comments fail with status, 0
+// for no longer.
+func (f *fakeGitHub) setCommentsStatus(status int) {
+	f.mu.Lock()
+	f.commentsBad = status
+	f.mu.Unlock()
+}
+
 // serveCommentsOn lists the comments of issue n, the first one first (GitHub's
 // /repos/{owner}/{repo}/issues/{n}/comments).
 func (f *fakeGitHub) serveCommentsOn(w http.ResponseWriter, r *http.Request, n int64) {
 	f.mu.Lock()
+	if status := f.commentsBad; status != 0 {
+		f.mu.Unlock()
+		http.Error(w, "no comments", status)
+		return
+	}
 	held := slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
 	var match []fakeComment
 	for _, c := range f.comments {
@@ -692,12 +716,24 @@ func (f *fakeGitHub) serveComments(w http.ResponseWriter, r *http.Request, match
 	}
 	items := make([]map[string]any, 0, len(match))
 	for _, c := range match {
-		items = append(items, map[string]any{
+		item := map[string]any{
 			"id": c.ID, "body": c.Body, "updated_at": c.Updated.UTC().Format(time.RFC3339),
 			"issue_url": f.srv.URL + "/repos/o/r/issues/" + strconv.FormatInt(c.Issue, 10),
-		})
+		}
+		origin(item, c.Created, c.Author)
+		items = append(items, item)
 	}
 	f.writeListing(w, r, items)
+}
+
+// origin puts when and by whom an entity was created into its entry of a listing.
+func origin(item map[string]any, created time.Time, author int64) {
+	if !created.IsZero() {
+		item["created_at"] = created.UTC().Format(time.RFC3339)
+	}
+	if author != 0 {
+		item["user"] = map[string]any{"login": "u" + strconv.FormatInt(author, 10), "id": author}
+	}
 }
 
 // writeListing writes a listing's body; with etags it carries an ETag
@@ -760,7 +796,7 @@ func (f *fakeGitHub) serveCommentCreate(w http.ResponseWriter, r *http.Request) 
 		id = max(id, c.ID+1)
 	}
 	at := f.nextUpdated()
-	f.comments = append(f.comments, fakeComment{ID: id, Issue: n, Body: in.Body, Updated: at})
+	f.comments = append(f.comments, fakeComment{ID: id, Issue: n, Body: in.Body, Updated: at, Created: at, Author: f.account})
 	f.mu.Unlock()
 	if f.lost(w, r, true) {
 		return
@@ -827,7 +863,7 @@ func (f *fakeGitHub) serveCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	n++
 	at := f.nextUpdated()
-	f.issues = append(f.issues, fakeIssue{Number: n, Updated: at, Created: at, Title: in.Title, Body: in.Body,
+	f.issues = append(f.issues, fakeIssue{Number: n, Updated: at, Created: at, Author: f.account, Title: in.Title, Body: in.Body,
 		State: "open", Labels: in.Labels, Assignees: in.Assignees})
 	f.mu.Unlock()
 	if f.lost(w, r, true) {
@@ -995,9 +1031,7 @@ func (f *fakeGitHub) serveListing(w http.ResponseWriter, r *http.Request) {
 			"body": it.Body, "state": it.servedState(), "updated_at": it.Updated.UTC().Format(time.RFC3339),
 			"labels": labels, "assignees": assignees,
 		}
-		if !it.Created.IsZero() {
-			item["created_at"] = it.Created.UTC().Format(time.RFC3339)
-		}
+		origin(item, it.Created, it.Author)
 		if it.PR {
 			item["pull_request"] = map[string]any{"url": "https://example.com/pulls/" + strconv.FormatInt(it.Number, 10)}
 		}

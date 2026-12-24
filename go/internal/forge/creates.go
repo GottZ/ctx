@@ -28,9 +28,23 @@ const createTimeout = 2 * requestTimeout
 
 // markedEntity is an issue or a comment of the forge that names a mark.
 type markedEntity struct {
-	mark      string
-	id, issue int64 // issue: the number of a comment's issue, 0 for an issue
-	at        time.Time
+	mark        string
+	id, issue   int64 // issue: the number of a comment's issue, 0 for an issue
+	at, created time.Time
+	author      int64
+}
+
+// canBeOf says whether e can be what the create of p made. The mark is in the open
+// from then on, and who may write an entity can put it there: into one of his own,
+// or one that was there before. So it is an entity of the account that sent the
+// create, on the issue it was sent to, and none that was there before: its number is
+// higher than those the project knew when the create was marked, and it is not older
+// than where the listing stood. What the forge does not say of e or of the account
+// counts for it.
+func (e markedEntity) canBeOf(p store.PendingCreate) bool {
+	return e.mark == p.Mark && e.issue == p.Issue && e.id > p.Above &&
+		(e.author == 0 || p.By == 0 || e.author == p.By) &&
+		(e.created.IsZero() || !e.created.Before(p.Since))
 }
 
 // markedIn are the entities of a page's issues or comments, and of what the client
@@ -44,10 +58,10 @@ func markedIn(issues []IssueRemote, comments []CommentRemote, unread []refusedEn
 		}
 	}
 	for _, iss := range issues {
-		add(marksIn(iss.Body), markedEntity{id: iss.Number, at: iss.UpdatedAt})
+		add(marksIn(iss.Body), markedEntity{id: iss.Number, at: iss.UpdatedAt, created: iss.CreatedAt, author: iss.Author})
 	}
 	for _, c := range comments {
-		add(marksIn(c.Body), markedEntity{id: c.ID, issue: c.IssueNumber, at: c.UpdatedAt})
+		add(marksIn(c.Body), markedEntity{id: c.ID, issue: c.IssueNumber, at: c.UpdatedAt, created: c.CreatedAt, author: c.Author})
 	}
 	for _, r := range unread {
 		add(r.marks, markedEntity{id: r.id, issue: r.issue, at: r.at})
@@ -61,7 +75,7 @@ type settled struct {
 	// nothing, and nothing is on its way.
 	absent map[string]bool
 	// found is how many drafts have their number now, from the earliest stamp
-	// of their entities on.
+	// of their entities, which no pull decided over yet.
 	found int
 	from  time.Time
 }
@@ -72,11 +86,12 @@ type settled struct {
 // forge holds since. listed are entities the caller has seen already.
 //
 // The mark is in the body, and whoever copies the body copies it. So the forge is
-// asked for every entity with it, and the one with the lowest number is the draft's:
-// no copy is older than what it was copied from. Issues are read from the newest
-// one back to where the fetch leg stood when the create was marked, comments on the
-// draft's own issue. Nothing is asked where no draft waits for one of marks, which
-// is so for every entity ctx created whose number is recorded.
+// asked for every entity with it, and of those that can be the create's (canBeOf)
+// the one with the lowest number is the draft's: no copy is older than what it was
+// copied from. Issues are read from the newest one back to where the fetch leg stood
+// when the create was marked, comments on the issue it was sent to. Nothing is asked
+// where no draft waits for one of marks, which is so for every entity ctx created
+// whose number is recorded.
 //
 // A listing that ends early (after bound pages, at a next link it has read already,
 // or with a marked entry that has no number) proves no absence.
@@ -88,19 +103,27 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 	s.absent = map[string]bool{}
 	byIssue := map[int64][]store.PendingCreate{}
 	for _, p := range pending {
+		if p.Found > 0 { // it was another block's: nothing to look for
+			if _, err := giveNumber(ctx, pool, projectID, kind, p, p.Found); err != nil {
+				return s, err
+			}
+			continue
+		}
 		byIssue[p.Issue] = append(byIssue[p.Issue], p)
 	}
 	for issue, drafts := range byIssue {
 		first := map[string]markedEntity{}
 		note := func(entities []markedEntity) {
-			for _, e := range entities {
-				if f, ok := first[e.mark]; e.issue == issue && (!ok || e.id < f.id) {
-					first[e.mark] = e
+			for _, p := range drafts {
+				for _, e := range entities {
+					if f, ok := first[p.Mark]; e.canBeOf(p) && (!ok || e.id < f.id) {
+						first[p.Mark] = e
+					}
 				}
 			}
 		}
 		note(listed)
-		early := "the draft's comment is on no issue of the forge"
+		var early string
 		if kind == entityKindIssue {
 			since := drafts[0].Since
 			for _, p := range drafts {
@@ -109,7 +132,7 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 				}
 			}
 			early, err = eachNewIssue(ctx, client, repo, since, bound, note)
-		} else if issue > 0 {
+		} else {
 			early, err = eachCommentOn(ctx, client, repo, issue, bound, note)
 		}
 		if err != nil {
@@ -140,7 +163,8 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 
 // giveNumber records that the forge created entity id for the draft of p. The
 // block can have moved on since it was sent: nothing says that it did not, so it
-// stays a push candidate, and the next look at it finds it in sync.
+// stays a push candidate, and the next look at it finds it in sync. A title that is
+// another block's keeps the block's old one, as after an answer that came.
 func giveNumber(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, p store.PendingCreate, id int64) (bool, error) {
 	maps, err := store.GetSyncMapsByForge(ctx, pool, projectID, kind, []int64{id})
 	if err != nil {
@@ -150,6 +174,7 @@ func giveNumber(ctx context.Context, pool *pgxpool.Pool, projectID, kind string,
 		if m.BlockID != p.BlockID { // a release before the marks pulled it
 			slog.Warn("forge: the forge's entity for a draft is another block's already; the draft is not sent again: archive it, or delete the other block",
 				"project", projectID, "kind", kind, "id", id, "draft", p.BlockID, "block", m.BlockID)
+			return false, store.NoteCreated(ctx, pool, p.BlockID, p.Mark, id)
 		}
 		return false, nil
 	}
@@ -160,7 +185,10 @@ func giveNumber(ctx context.Context, pool *pgxpool.Pool, projectID, kind string,
 		err = store.FinalizePushCreateComment(ctx, pool, projectID, p.BlockID, id, p.Hash, p.Fields, nil, moved)
 	}
 	if err != nil {
-		return false, err
+		if maps, again := store.GetSyncMapsByForge(ctx, pool, projectID, kind, []int64{id}); again != nil || maps[id].BlockID != p.BlockID {
+			return false, errors.Join(err, again)
+		}
+		slog.Warn("forge: the number of what the forge created for a draft is recorded, its block is not renamed", "project", projectID, "kind", kind, "id", id, "block", p.BlockID, "error", err)
 	}
 	slog.Info("forge: found what the forge created for a draft whose number was not recorded", "project", projectID, "kind", kind, "id", id, "block", p.BlockID)
 	return true, nil
@@ -191,11 +219,15 @@ func eachNewIssue(ctx context.Context, client Forge, repo RepoRef, since time.Ti
 }
 
 // eachCommentOn is eachNewIssue for the comments of issue. One the repository does
-// not hold has none, and the push asks what became of it.
+// not hold has none, and the push asks what became of it. Any other answer that is
+// no listing is about this one issue and ends no leg.
 func eachCommentOn(ctx context.Context, client Forge, repo RepoRef, issue int64, bound int, note func([]markedEntity)) (early string, err error) {
 	page, err := client.ListIssueComments(ctx, repo, issue)
-	if status := statusError(0); errors.As(err, &status) && (status == http.StatusNotFound || status == http.StatusGone) {
-		return "", nil
+	if status := statusError(0); errors.As(err, &status) {
+		if status == http.StatusNotFound || status == http.StatusGone {
+			return "", nil
+		}
+		return status.Error(), nil
 	}
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
@@ -252,8 +284,9 @@ func (m *SyncManager) settleListed(ctx context.Context, project store.ProjectRow
 
 // sendable is what a push may send of the candidates list names: a draft that waits
 // for the outcome of a create is sent again only where that made nothing. One whose
-// entity is found is a candidate like any other then, and the next pull lists the
-// entity, which no pull has seen, or it would have found it.
+// entity is found has its number, and that is all: no pull has seen the entity, or
+// it would have found it, so the next one lists it and decides, and nothing is sent
+// over what stands there before that.
 func sendable[C any](ctx context.Context, p *Pusher, project store.ProjectRow, client Forge, repo RepoRef, kind string, res *PushResult,
 	list func(context.Context, *pgxpool.Pool, string, int) ([]C, error), draft func(*C) (mark, blockID string)) ([]C, error) {
 
@@ -276,11 +309,6 @@ func sendable[C any](ctx context.Context, p *Pusher, project store.ProjectRow, c
 	}
 	if err != nil {
 		return nil, err
-	}
-	if s.found > 0 {
-		if all, err = list(ctx, p.pool, project.ID, pushBatchLimit); err != nil {
-			return nil, err
-		}
 	}
 	out := all[:0]
 	for i := range all {

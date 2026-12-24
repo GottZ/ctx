@@ -60,6 +60,7 @@ func (f *fakeForge) ListIssueComments(context.Context, RepoRef, int64) (CommentP
 func (f *fakeForge) RepositoryID(context.Context, RepoRef) (string, error) {
 	return "", nil
 }
+func (f *fakeForge) Author(context.Context, RepoRef) int64 { return 0 }
 func (f *fakeForge) CreateIssue(context.Context, RepoRef, IssueCreate) (int64, *time.Time, error) {
 	return 0, nil, nil
 }

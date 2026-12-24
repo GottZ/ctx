@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,6 +45,7 @@ type githubClient struct {
 	http  *http.Client
 	token string
 	ids   sync.Map // the number of every repository asked for (repository), by its repoURL
+	self  sync.Map // the account of the token (Author), by the API's base
 }
 
 // NewGitHubClient builds the production pull client with the SSRF-guarded
@@ -514,6 +516,7 @@ type ghIssue struct {
 	State       string         `json:"state"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 	CreatedAt   anyTime        `json:"created_at"`
+	User        anyUser        `json:"user"`
 	Labels      []ghLabel      `json:"labels"`
 	Assignees   []ghUser       `json:"assignees"`
 	Milestone   *ghMilestone   `json:"milestone"`
@@ -528,6 +531,20 @@ func (t *anyTime) UnmarshalJSON(raw []byte) error {
 	if json.Unmarshal(raw, &t.Time) != nil {
 		t.Time = time.Time{}
 	}
+	return nil
+}
+
+// anyUser is the id of an account, 0 where the forge sends none that can be read.
+type anyUser int64
+
+func (u *anyUser) UnmarshalJSON(raw []byte) error {
+	var user struct {
+		ID int64 `json:"id"`
+	}
+	if json.Unmarshal(raw, &user) != nil {
+		user.ID = 0
+	}
+	*u = anyUser(user.ID)
 	return nil
 }
 
@@ -548,6 +565,26 @@ func (c *githubClient) ListIssuesSince(ctx context.Context, repo RepoRef, since 
 		url += "&since=" + since.UTC().Format(time.RFC3339)
 	}
 	return c.fetchIssues(ctx, url, etag)
+}
+
+// Author asks once for each client; a client is a run's.
+func (c *githubClient) Author(ctx context.Context, repo RepoRef) int64 {
+	base := apiBase(repo)
+	if id, ok := c.self.Load(base); ok {
+		return id.(int64)
+	}
+	var user struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.getJSON(ctx, base+"/user", &user); err != nil {
+		slog.Debug("forge: the forge does not say whose the token is", "error", err)
+		var status statusError
+		if user.ID = 0; !errors.As(err, &status) || status >= 500 {
+			return 0 // it can say so yet
+		}
+	}
+	c.self.Store(base, user.ID)
+	return user.ID
 }
 
 // ListIssuesNewest has no since: an issue GitHub's clock put a moment before the
@@ -648,6 +685,8 @@ func projectIssue(it ghIssue) IssueRemote {
 		Body:      it.Body,
 		State:     it.State,
 		UpdatedAt: it.UpdatedAt,
+		CreatedAt: it.CreatedAt.Time,
+		Author:    int64(it.User),
 	}
 	for _, l := range it.Labels {
 		iss.Labels = append(iss.Labels, l.Name)
@@ -667,6 +706,8 @@ type ghComment struct {
 	ID        int64     `json:"id"`
 	Body      string    `json:"body"`
 	UpdatedAt time.Time `json:"updated_at"`
+	CreatedAt anyTime   `json:"created_at"`
+	User      anyUser   `json:"user"`
 	IssueURL  string    `json:"issue_url"` // .../issues/<number>
 }
 
@@ -725,6 +766,8 @@ func (c *githubClient) fetchComments(ctx context.Context, url, etag string) (Com
 			IssueNumber: issueNumberFromURL(it.IssueURL),
 			Body:        it.Body,
 			UpdatedAt:   it.UpdatedAt,
+			CreatedAt:   it.CreatedAt.Time,
+			Author:      int64(it.User),
 		})
 	}
 	return page, nil

@@ -377,8 +377,7 @@ func baseFieldsMeta(fields json.RawMessage) string {
 // decides again on the row this returns (issue #491). Lock order: the block
 // row first (LockPulledBlock, after the targets of its references below its
 // id, issue #503), then this one — the order of every writer of
-// both (AdvancePushBase, FinalizePushCreateIssue's rename aside, which runs
-// on a forge_id 0 row no pull reads). Between the two the lock of the project's
+// both (AdvancePushBase, FinalizePushCreateIssue). Between the two the lock of the project's
 // mappings (shareSyncMaps): the pull may write the block after this. ok=false: the
 // block has no mapping row.
 func LockSyncMap(ctx context.Context, tx pgx.Tx, blockID string) (SyncMap, bool, error) {

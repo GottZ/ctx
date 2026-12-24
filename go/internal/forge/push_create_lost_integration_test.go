@@ -7,6 +7,7 @@ package forge
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -23,7 +24,8 @@ func lostEnv(t *testing.T, slug string) (i491Env, *SyncManager) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	e := i491Setup(t, slug, "", fakeIssue{Title: "Crane", Body: "five"})
+	e := i491Setup(t, slug, "", fakeIssue{Title: "Crane", Body: "five", Created: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)})
+	e.gh.account = 17
 	return e, e.syncOn(t, e.pool)
 }
 
@@ -426,11 +428,15 @@ func TestTheSearchForALostCreateIsBounded(t *testing.T) {
 }
 
 // The search of the push finds what the pull passed: the next run lists the entity
-// from there, and what somebody wrote there meanwhile is pulled.
+// from there, and what somebody wrote there meanwhile is pulled, or is a conflict
+// with what was written here. Nothing is sent over it before.
 func TestAPushThatFindsALostCreateHasItListedAgain(t *testing.T) {
-	for _, kind := range bothKinds {
-		t.Run(kind, func(t *testing.T) {
-			ctx := context.Background()
+	for _, tc := range []struct {
+		kind string
+		here bool
+	}{{entityKindIssue, false}, {entityKindIssue, true}, {entityKindComment, false}, {entityKindComment, true}} {
+		t.Run(fmt.Sprintf("%s, edited here: %v", tc.kind, tc.here), func(t *testing.T) {
+			ctx, kind := context.Background(), tc.kind
 			e, m := lostEnv(t, "pcg")
 			id := e.draft(t, kind)
 			e.gh.loseCreate(loss502)
@@ -442,6 +448,19 @@ func TestAPushThatFindsALostCreateHasItListedAgain(t *testing.T) {
 			} else {
 				e.gh.editComment(t, 900, "said there: "+e.gh.comment(t, 900).Body)
 			}
+			said := func() string {
+				if kind == entityKindIssue {
+					return e.gh.issue(t, 6).Body
+				}
+				return e.gh.comment(t, 900).Body
+			}
+			text := "said there: draft body"
+			if tc.here {
+				text = "said here: draft body"
+				if _, _, err := store.UpdateBlock(ctx, e.pool, id, store.UpdateBlockData{Content: &text}, []string{e.proj.Scope}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET sync_cursor = sync_cursor || jsonb_build_object($2::text, jsonb_build_object('etag', '', 'since', '2027-01-01T00:00:00Z'))
 				WHERE id = $1::uuid`, e.proj.ID, legOf(kind)); err != nil {
 				t.Fatal(err)
@@ -449,10 +468,13 @@ func TestAPushThatFindsALostCreateHasItListedAgain(t *testing.T) {
 			if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 || st.Applied != 0 {
 				t.Errorf("the run whose push finds it: %+v %v", st, err)
 			}
-			if st, err := e.i509RunOn(m); err != nil || st.Applied != 1 {
-				t.Errorf("the run after it: %+v %v, want the edit pulled", st, err)
+			if st, err := e.i509RunOn(m); err != nil || (st.Applied == 1) == tc.here || (st.Conflicts == 1) != tc.here || st.Pushed != 0 {
+				t.Errorf("the run after it: %+v %v, want the edit pulled, or a conflict", st, err)
 			}
-			e.has(t, id, "said there: draft body")
+			e.has(t, id, text)
+			if at := said(); !strings.HasPrefix(at, "said there: ") {
+				t.Errorf("SENT OVER an edit nobody saw: the forge holds %q", at)
+			}
 		})
 	}
 }
@@ -495,9 +517,13 @@ func TestALostCreateAnOlderReleaseHasPulled(t *testing.T) {
 	}
 	e.pullOn(t, e.pool) // the page as it is, without a look at its marks
 	e.waited(t)
-	for range 2 {
+	for run := range 3 {
+		before := e.gh.pagesServed.Load()
 		if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 || st.PushSkipped != 1 || e.copies() != 1 {
 			t.Errorf("a run beside the other block: %+v %v, %d at the forge", st, err, e.copies())
+		}
+		if n := e.gh.pagesServed.Load() - before; run > 0 && n != 1 {
+			t.Errorf("run %d looks for what is found: %d pages", run+1, n)
 		}
 	}
 	_, _, other, _ := readMapping(t, e.pool, e.proj.ID, entityKindIssue, 6)

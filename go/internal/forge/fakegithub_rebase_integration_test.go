@@ -89,6 +89,14 @@ func (r rebasedForge) RepositoryID(ctx context.Context, repo RepoRef) (string, e
 	return r.inner.RepositoryID(ctx, repo)
 }
 
+func (r rebasedForge) Author(ctx context.Context, repo RepoRef) int64 {
+	repo, err := r.at(repo)
+	if err != nil {
+		return 0
+	}
+	return r.inner.Author(ctx, repo)
+}
+
 func (r rebasedForge) CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (int64, *time.Time, error) {
 	repo, err := r.at(repo)
 	if err != nil {

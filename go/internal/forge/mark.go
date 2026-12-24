@@ -7,7 +7,8 @@
 // POST. Titles, texts and times do not say whose an entity is: two drafts can be
 // alike, and somebody can have edited it since. An edit leaves the comment where
 // it is, unless it is the comment that is deleted: such an entity is somebody
-// else's as far as ctx can tell.
+// else's as far as ctx can tell. The mark alone proves nothing the other way round:
+// anybody can copy it (markedEntity.canBeOf).
 package forge
 
 import (

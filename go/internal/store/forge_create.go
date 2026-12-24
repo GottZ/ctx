@@ -33,8 +33,17 @@ type PendingCreate struct {
 	// Since is the fetch leg's cursor as the create was marked: the forge's own
 	// time, from before it created the entity. Zero for none.
 	Since time.Time
-	// Issue is the number of the issue a drafted comment is on; 0 for an issue.
+	// Above is the highest number of the draft's kind the project mapped as the
+	// create was marked. The entity's is higher.
+	Above int64
+	// Issue is the number of the issue a comment was sent to, whatever its block
+	// is on now; 0 for an issue.
 	Issue int64
+	// By is the forge's id of the account that sent the create, 0 where the
+	// token does not say.
+	By int64
+	// Found is the number of its entity, which is another block's (NoteCreated).
+	Found int64
 	// Hash and Fields are the version the create carried.
 	Hash   string
 	Fields json.RawMessage
@@ -43,19 +52,21 @@ type PendingCreate struct {
 	Over bool
 }
 
-// MarkCreate marks the draft blockID as being created with mark, for a push that
+// MarkCreate marks the draft c.BlockID as being created with c.Mark, for a push that
 // holds its push lock. had is the mark its listing read ("" for none): false says
 // that the mapping has another one by now, or a number, and that nothing is to be
-// sent. leg is the draft's fetch leg, hash and fields the version that is sent.
-func MarkCreate(ctx context.Context, db pgxdb.Execer, blockID, leg, had, mark, hash string, fields json.RawMessage) (bool, error) {
+// sent. leg is the draft's fetch leg, whose cursor becomes c.Since; c.Above is read
+// here too.
+func MarkCreate(ctx context.Context, db pgxdb.Execer, leg, had string, c PendingCreate) (bool, error) {
 	tag, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map m
 		   SET metadata = m.metadata || jsonb_build_object('creating', jsonb_build_object(
 		         'mark', $4::text, 'at', `+utcJSON(`clock_timestamp()`)+`, 'since', p.sync_cursor->$2::text->'since',
-		         'hash', $5::text, 'fields', $6::jsonb))
+		         'hash', $5::text, 'fields', $6::jsonb, 'issue', $7::bigint, 'by', $8::bigint,
+		         'above', (SELECT max(o.forge_id) FROM context_project_sync_map o WHERE o.project_id = m.project_id AND o.entity_kind = m.entity_kind)))
 		  FROM context_projects p
 		 WHERE m.block_id = $1::uuid AND p.id = m.project_id AND m.forge_id = 0
-		   AND COALESCE(m.metadata->'creating'->>'mark', '') = $3`, blockID, leg, had, mark, hash, string(fields))
+		   AND COALESCE(m.metadata->'creating'->>'mark', '') = $3`, c.BlockID, leg, had, c.Mark, c.Hash, string(c.Fields), c.Issue, c.By)
 	if err != nil {
 		return false, fmt.Errorf("store: mark create: %w", err)
 	}
@@ -72,6 +83,17 @@ func DropCreateMark(ctx context.Context, db pgxdb.Execer, blockID, mark string) 
 	return nil
 }
 
+// NoteCreated notes on the draft blockID that the entity of its create is id, where
+// that is mapped to another block: it is not looked for again.
+func NoteCreated(ctx context.Context, db pgxdb.Execer, blockID, mark string, id int64) error {
+	if _, err := db.Exec(ctx, `
+		UPDATE context_project_sync_map SET metadata = jsonb_set(metadata, '{creating,found}', to_jsonb($3::bigint))
+		 WHERE block_id = $1::uuid AND metadata->'creating'->>'mark' = $2`, blockID, mark, id); err != nil {
+		return fmt.Errorf("store: note created: %w", err)
+	}
+	return nil
+}
+
 // PendingCreates are the project's drafts of kind that wait for the outcome of a
 // create with one of marks; takes is how long a create takes at most
 // (PendingCreate.Over). A mark of another project is not found.
@@ -80,14 +102,11 @@ func PendingCreates(ctx context.Context, q pgxdb.Querier, projectID, kind string
 		return nil, nil
 	}
 	rows, err := q.Query(ctx, `
-		SELECT m.block_id::text, c.mark, c.since, COALESCE(i.forge_id, 0), c.hash, c.fields,
+		SELECT m.block_id::text, c.mark, c.since, COALESCE(c.above, 0), COALESCE(c.issue, 0), COALESCE(c.by, 0), COALESCE(c.found, 0), c.hash, c.fields,
 		       clock_timestamp() - c.at > make_interval(secs => $4)
 		  FROM context_project_sync_map m
 		 CROSS JOIN LATERAL jsonb_to_record(m.metadata->'creating')
-		       AS c(mark TEXT, at TIMESTAMPTZ, since TIMESTAMPTZ, hash TEXT, fields JSONB)
-		  JOIN context_blocks b ON b.id = m.block_id
-		  LEFT JOIN context_project_sync_map i
-		         ON i.block_id = b.parent_id AND i.project_id = m.project_id AND i.entity_kind = 'issue' AND m.entity_kind = 'comment'
+		       AS c(mark TEXT, at TIMESTAMPTZ, since TIMESTAMPTZ, hash TEXT, fields JSONB, above BIGINT, issue BIGINT, by BIGINT, found BIGINT)
 		 WHERE m.project_id = $1::uuid AND m.entity_kind = $2 AND m.forge_id = 0 AND m.metadata ? 'creating'
 		   AND m.metadata->'creating'->>'mark' = ANY($3)
 		 ORDER BY m.block_id`, projectID, kind, marks, takes.Seconds())
@@ -99,7 +118,7 @@ func PendingCreates(ctx context.Context, q pgxdb.Querier, projectID, kind string
 	for rows.Next() {
 		var c PendingCreate
 		var since *time.Time
-		if err := rows.Scan(&c.BlockID, &c.Mark, &since, &c.Issue, &c.Hash, &c.Fields, &c.Over); err != nil {
+		if err := rows.Scan(&c.BlockID, &c.Mark, &since, &c.Above, &c.Issue, &c.By, &c.Found, &c.Hash, &c.Fields, &c.Over); err != nil {
 			return nil, fmt.Errorf("store: pending creates: %w", err)
 		}
 		if since != nil {

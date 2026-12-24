@@ -401,7 +401,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	}
 	var number int64
 	var stamp *time.Time
-	cont, err := p.create(ctx, creating{c.Block.ID, c.BaseHash, entityKindIssue, c.Mark, ctxH, ctxFields}, allow, res, func(ctx context.Context, mark string) error {
+	cont, err := p.create(ctx, client, repo, entityKindIssue, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.Block.ID, Hash: ctxH, Fields: ctxFields}, allow, res, func(ctx context.Context, mark string) error {
 		var err error
 		number, stamp, err = client.CreateIssue(ctx, repo, IssueCreate{
 			Title: ctxProj.Title, Body: markedBody(ctxProj.Body, mark), Labels: ctxProj.Labels, Assignees: ctxProj.Assignees,
@@ -427,17 +427,9 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	return cont, err
 }
 
-// creating is one draft a push creates at the forge: its block and the base and the
-// mark its listing read, and the version that is sent.
-type creating struct {
-	blockID, listedBase string
-	kind, mark          string
-	hash                string
-	fields              []byte
-}
-
-// create sends one draft: post POSTs it and record finalizes its mapping on the
-// connection it is given, both under the entity's push lock, as an edit is sent
+// create sends one draft of kind, d with the version that is sent; listedBase and
+// had are the base and the mark its listing read. post POSTs it and record finalizes
+// its mapping on the connection it is given, both under the entity's push lock, as an edit is sent
 // (section). A draft another instance's push creates now, or created since this
 // one listed it, is left alone; without the lock both sent it (issue #509).
 //
@@ -452,33 +444,33 @@ type creating struct {
 // deadline instead of sending them all. The POST and the finalize run outside
 // the deadline: a POST cut on the wire may still create the entity, and a
 // finalize the deadline failed after it leaves it without its local number.
-func (p *Pusher) create(ctx context.Context, d creating, allow func() bool, res *PushResult,
+func (p *Pusher) create(ctx context.Context, client Forge, repo RepoRef, kind, listedBase, had string, d store.PendingCreate, allow func() bool, res *PushResult,
 	post func(ctx context.Context, mark string) error, record func(context.Context, *pgx.Conn) error) (bool, error) {
 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	skip, err := p.underPushLock(ctx, d.blockID, d.listedBase, false, func(ctx context.Context, conn *pgx.Conn) error {
+	skip, err := p.underPushLock(ctx, d.BlockID, listedBase, false, func(ctx context.Context, conn *pgx.Conn) error {
 		if !allow() {
 			return errThrottled
 		}
+		d.Mark, d.By = uuid.NewString(), client.Author(ctx, repo)
 		// The time runs from before the mark is written, so a mark that is older
 		// than it has no POST on the wire (store.PendingCreate.Over).
 		wire, cancel := context.WithTimeout(ctx, createTimeout)
 		defer cancel()
-		mark := uuid.NewString()
-		if marked, err := store.MarkCreate(ctx, conn, d.blockID, legOf(d.kind), d.mark, mark, d.hash, d.fields); err != nil {
+		if marked, err := store.MarkCreate(ctx, conn, legOf(kind), had, d); err != nil {
 			return err
 		} else if !marked {
 			return errOvertaken
 		}
-		if err := post(wire, mark); err != nil {
+		if err := post(wire, d.Mark); err != nil {
 			if !madeNothing(err) {
-				slog.Warn("forge: whether the forge created a draft is not known; the next sync looks for it before it sends it again", "kind", d.kind, "block", d.blockID, "error", err)
+				slog.Warn("forge: whether the forge created a draft is not known; the next sync looks for it before it sends it again", "kind", kind, "block", d.BlockID, "error", err)
 				return err
 			}
-			if err := store.DropCreateMark(ctx, conn, d.blockID, mark); err != nil {
-				slog.Warn("forge: the forge created nothing for a draft, and its mark could not be taken off; the next sync looks for it before it sends it again", "kind", d.kind, "block", d.blockID, "error", err)
+			if err := store.DropCreateMark(ctx, conn, d.BlockID, d.Mark); err != nil {
+				slog.Warn("forge: the forge created nothing for a draft, and its mark could not be taken off; the next sync looks for it before it sends it again", "kind", kind, "block", d.BlockID, "error", err)
 			}
 			return err
 		}
@@ -488,7 +480,7 @@ func (p *Pusher) create(ctx context.Context, d creating, allow func() bool, res 
 	if errors.Is(err, errOvertaken) {
 		skip, err = store.PushSkipOvertaken, nil
 	}
-	noteSkip(res, d.blockID, skip)
+	noteSkip(res, d.BlockID, skip)
 	if errors.Is(err, errThrottled) {
 		res.Throttled = true
 		return false, nil
@@ -592,7 +584,7 @@ func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, cl
 	}
 	var id int64
 	var created *time.Time
-	cont, err := p.create(ctx, creating{c.BlockID, c.BaseHash, entityKindComment, c.Mark, ctxH, ctxFields}, allow, res, func(ctx context.Context, mark string) error {
+	cont, err := p.create(ctx, client, repo, entityKindComment, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.BlockID, Hash: ctxH, Fields: ctxFields, Issue: c.ParentForgeID}, allow, res, func(ctx context.Context, mark string) error {
 		var err error
 		id, created, err = client.CreateComment(ctx, repo, c.ParentForgeID, markedBody(body, mark))
 		return err
