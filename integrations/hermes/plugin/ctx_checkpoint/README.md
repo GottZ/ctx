@@ -1100,7 +1100,7 @@ cd integrations/hermes/plugin/ctx_checkpoint && ruff check . && ruff format --ch
 
 The workflow `.github/workflows/hermes-ctx-checkpoint.yml` runs ruff,
 `hermes plugins validate` and both suites against two pinned hermes-agent checkouts (the
-commit of the reference deployment and a 1.0 release)
+commit of the reference deployment and a 1.x release)
 for every change of this directory, of `integrations/hermes/scripts/install.sh`,
 of the ctx MCP handlers (`go/internal/handler/mcp*.go`, whose answers the plugin
 parses) or of the server files an access-group binding goes through (keys, per-request

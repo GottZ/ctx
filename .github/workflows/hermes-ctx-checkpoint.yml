@@ -14,9 +14,10 @@
 # The suites import Hermes itself (agent.memory_provider, hermes_cli.config, the memory-provider dashboard routes,
 # the Plugins-hub settings writer): hermes-agent is checked out at two pinned commits (HERMES_AGENT_SHA, upstream main
 # that the Hermes build of the reference deployment is based on; it contains v0.23.1, the plugin's requires_hermes
-# floor; and HERMES_AGENT_RELEASE_SHA, a 1.0 release: its MCP client, storage and trust gate are laid out otherwise,
-# GottZ/ctx#579) and installed from its own uv.lock (`uv sync --locked`, dev group). Bump a pin deliberately, together
-# with a local run. What Hermes changes after them shows in the daily hermes-ctx-checkpoint-upstream.yml.
+# floor; and HERMES_AGENT_RELEASE_SHA, a 1.x release: its MCP client, storage and trust gate are laid out otherwise,
+# GottZ/ctx#579, and since 1.1.0 call_mcp hands a plugin JSON uncut, which the other pin cuts at 64 KB) and
+# installed from its own uv.lock (`uv sync --locked`, dev group). Bump a pin deliberately, together with a local run.
+# What Hermes changes after them shows in the daily hermes-ctx-checkpoint-upstream.yml.
 #
 # Not a required check (the ruleset is unchanged); a red run here is information for the PR.
 
@@ -71,7 +72,7 @@ env:
   PLUGIN_DIR: integrations/hermes/plugin/ctx_checkpoint
   HERMES_AGENT_REPO: NousResearch/hermes-agent
   HERMES_AGENT_SHA: 26cd2e6d83494c22a8b5e961f20e293285c48d0a
-  HERMES_AGENT_RELEASE_SHA: a6a705983d77be85fa50121eb5f7768f4f6c321d # v1.0.8
+  HERMES_AGENT_RELEASE_SHA: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d # v1.1.0
   PYTHON_VERSION: "3.14"
   UV_PIN: "uv==0.13.5"
   GO_VERSION: "1.27"

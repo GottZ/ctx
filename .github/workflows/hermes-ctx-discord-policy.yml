@@ -14,6 +14,8 @@
 #     a newer one pinned below and upstream main (main is reported, it does not block). They run Hermes' own
 #     admission, routing, authorization, toolsets, media, command and approval rules on the configuration the
 #     plugin writes, with the plugin not loaded, and the plugin's hooks with it loaded;
+#   - a second Hermes for members' turns (dsp/broker, not switched on yet) as real processes, a job of its own: it
+#     starts Hermes about ten times;
 #   - the settings page: the committed desktop/plugin.js is what tools/assemble_ui.py builds from ui/, and
 #     the component tests (jsdom, React) pass. Node is a test dependency only; users install no Node.
 # The daily run against upstream is hermes-ctx-discord-policy-upstream.yml.
@@ -188,6 +190,49 @@ jobs:
           path: contract-out/
           retention-days: 14
           if-no-files-found: warn
+
+  second-hermes:
+    name: ctx_discord_policy · second hermes@${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # As in the contract job: upstream main is reported and does not block.
+    continue-on-error: ${{ matrix.ref == 'main' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [v0.23.2, v1.0.8, v1.1.0, main]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Hermes at ${{ matrix.ref }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: hermes-agent
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.5"
+
+      - name: Hermes environment (locked dependencies + discord extra)
+        working-directory: hermes-agent
+        run: |
+          uv sync --frozen --no-install-project --extra discord
+          uv pip install --python .venv/bin/python pytest==9.1.1 pytest-asyncio==1.4.0
+
+      - name: The broker with a real second Hermes
+        env:
+          HERMES_SRC: ${{ github.workspace }}/hermes-agent
+          DSP_CONTRACT_REQUIRED: "1"
+        run: >-
+          "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs --durations=20 tests/second_hermes
+          --basetemp="$RUNNER_TEMP/pytest-second"
 
   browser:
     # A failing comparison in these tests must never format a rendered DOM node (tests/browser/harness.mjs

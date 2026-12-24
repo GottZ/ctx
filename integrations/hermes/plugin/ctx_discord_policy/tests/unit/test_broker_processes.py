@@ -1,0 +1,1109 @@
+"""The broker with its real processes (broker, keeper, limits) and a stand-in for the second Hermes
+(``tests/fakes/second_hermes.py``). The same with a real Hermes: ``tests/second_hermes``."""
+
+import http.client
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("aiohttp")
+pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+
+from fakes.broker_world import KEY, World, _children, below, gone, processes  # noqa: E402
+
+TESTS = Path(__file__).resolve().parents[1]
+FAKE = str(TESTS / "fakes" / "second_hermes.py")
+QUICK = {"member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
+         "member_end_seconds": 1, "member_restart_pause_seconds": 1}
+
+
+@pytest.fixture
+def make(tmp_path):
+    made = []
+
+    def _make(settings=None, start="", files=None, name="broker", **member) -> World:
+        world = World(tmp_path / name, {**QUICK, **(settings or {})}, path=FAKE, files=files or {},
+                      **{"code": (str(TESTS),), **member})
+        world.home.mkdir(parents=True, exist_ok=True)
+        if start:
+            (world.home / "start").write_text(start)
+        made.append(world)
+        return world
+
+    yield _make
+    for world in made:
+        every = below(world.broker.process.pid) if world.broker.process else set()
+        world.broker.close(10)
+        assert not gone(every, 5), world.log()
+
+
+@pytest.fixture
+def world(make):
+    world = make()
+    world.broker.start()
+    world.until("up", 20)
+    return world
+
+
+# ── a turn ────────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_conversation(world):
+    first, second = world.ask("one"), world.ask("two")
+    assert (first["status"], first["text"], first["done"]) == (200, "heard 1", True)
+    assert second["text"] == "heard 2"
+    assert world.ask("one", "another")["text"] == "heard 1"
+    assert _all_settled(world)
+
+
+def _runs(world) -> dict:
+    path = world.member.folder / "runs.json"
+    return json.loads(path.read_text())["runs"] if path.exists() else {}
+
+
+def _all_settled(world, seconds=3.0) -> bool:
+    """No run is left open, at the latest after ``seconds``: what nobody waits for is stopped beside the answers."""
+    end = time.monotonic() + seconds
+    while _runs(world) and time.monotonic() < end:
+        time.sleep(0.05)
+    return not _runs(world)
+
+
+def test_who_may_ask_and_what(world):
+    assert world.ask("one", key="wrong")["status"] == 401
+    assert world.ask("one", key="")["status"] == 401
+    assert world.ask("")["status"] == 400
+    assert world.ask("one", session="")["status"] == 400
+
+
+@pytest.mark.parametrize("text,refusal", [("FAIL", "could not answer"), ("REFUSE", "could not answer"),
+                                          ("FULL", "not available")])
+def test_a_run_that_does_not_come_to_an_answer(world, text, refusal):
+    """Also one Hermes has no place for until the time limit: the process answers, so it is left alone."""
+    before = world.status()["pid"]
+    said = world.ask(text)
+    assert refusal in said["text"] and said["done"] and said["seconds"] < 6
+    assert world.status()["pid"] == before
+    assert world.ask("next")["text"].startswith("heard")
+
+
+def test_a_slow_answer_is_stopped_and_the_process_kept(world):
+    before = world.status()["pid"]
+    said = world.ask("SLOW 60")
+    assert "took too long" in said["text"] and 5 <= said["seconds"] < 6.5
+    assert world.status()["pid"] == before and world.ask("next")["text"].startswith("heard")
+
+
+def test_an_answer_that_does_not_stop(make):
+    """Its own refusal comes in time; the other conversation's answer in the same process is interrupted, and both go
+    on in the next one with what they knew."""
+    world = make({"member_turn_seconds": 8})
+    world.broker.start()
+    before = world.until("up", 20)
+    world.ask("one", "hang")
+    hanging = world.ask_meanwhile("HANG", "hang")
+    time.sleep(7)                                       # its own time limit is later than the other's end
+    beside = world.ask_meanwhile("SLOW 60", "beside")
+    first, second = hanging.answer(10), beside.answer(10)
+    assert "took too long" in first["text"] and first["seconds"] < 9.5
+    assert "interrupted" in second["text"] and second["done"]
+    assert world.until("up", 10, starts=2)["pid"] != before["pid"]
+    assert world.ask("two", "hang")["text"] == "heard 3"
+    assert world.ask("two", "beside")["text"] == "heard 2"
+
+
+@pytest.mark.parametrize("settings,at_least,at_most", [({"member_turn_seconds": 60}, 5, 12), ({}, 5, 6.5)])
+def test_a_process_that_falls_silent(make, settings, at_least, at_most):
+    """After the silence, not after the time limit; the refusal within the time limit all the same."""
+    world = make(settings)
+    world.broker.start()
+    before = world.until("up", 20)
+    said = world.ask("MUTE")
+    assert said["done"] and "Please try again" in said["text"] and at_least <= said["seconds"] < at_most
+    assert world.until("up", 20, starts=2)["pid"] != before["pid"]
+    assert world.ask("next")["text"] == "heard 2"
+
+
+def test_a_silent_process_that_works_has_the_whole_time_limit(make):
+    world = make({"member_turn_seconds": 12})
+    world.broker.start()
+    world.until("up", 20)
+    said = world.ask("SPIN")
+    assert "took too long" in said["text"] and 12 <= said["seconds"] < 14
+    world.until("up", 20, starts=2)
+    assert world.ask("next")["text"] == "heard 2"
+
+
+def test_a_stopped_process_is_no_answer_and_no_end(world):
+    """A second Hermes held up for less than the silence is not ended for it (rule: never from one question)."""
+    before = world.status()
+    waiting = world.ask_meanwhile("SLOW 1", "s")
+    time.sleep(0.5)
+    os.kill(before["pid"], signal.SIGSTOP)
+    time.sleep(3.5)
+    os.kill(before["pid"], signal.SIGCONT)
+    assert waiting.answer(10)["text"] == "heard 1"
+    assert world.status()["starts"] == 1
+
+
+@pytest.mark.parametrize("text,at", [("FULL", 4.5), ("SLOW 60", 4.8)])
+def test_a_question_without_an_answer_at_the_time_limit_is_no_end(world, text, at):
+    """Before Hermes had taken it, and after: the refusal comes in time, the process has its time to answer."""
+    asked = world.ask_meanwhile(text, "s")
+    time.sleep(at)
+    pid = world.status()["pid"]
+    os.kill(pid, signal.SIGSTOP)
+    time.sleep(2)
+    os.kill(pid, signal.SIGCONT)
+    said = asked.answer(5)
+    assert "Please try again" in said["text"] and said["seconds"] < 6.5
+    assert world.ask("next", "beside")["text"] == "heard 1"
+    time.sleep(2)
+    assert _all_settled(world) and world.status()["starts"] == 1, world.log()
+
+
+def test_a_run_hermes_took_after_the_time_limit_is_asked_to_stop_first(make):
+    world = make({"member_silence_seconds": 10})
+    world.broker.start()
+    pid = world.until("up", 20)["pid"]
+    os.kill(pid, signal.SIGSTOP)
+    asked = world.ask_meanwhile("SLOW 60", "s")
+    time.sleep(6)
+    os.kill(pid, signal.SIGCONT)
+    assert "too long" in asked.answer(1)["text"]
+    assert world.ask("next", "s")["text"].startswith("heard")
+    assert _all_settled(world) and world.status()["starts"] == 1
+
+
+def test_an_answer_that_takes_its_time_to_stop(world):
+    """It works, so the process and the answers beside it are left alone for a while longer."""
+    late = world.ask_meanwhile("LATE", "late")
+    time.sleep(4)
+    beside = world.ask_meanwhile("SLOW 4", "beside")
+    assert "took too long" in late.answer(10)["text"]
+    assert beside.answer(10)["text"] == "heard 1"
+    assert world.status()["starts"] == 1 and world.ask("next", "late")["text"].startswith("heard")
+
+
+def test_one_that_gives_up_waiting_for_a_place_ends_nobody(world):
+    beside = world.ask_meanwhile("SLOW 4", "beside")
+    world.ask("FULL", give_up_after=1)
+    assert beside.answer(10)["text"] == "heard 1"
+    assert _all_settled(world) and world.status()["starts"] == 1
+
+
+def test_a_broker_that_was_held_up_ends_nothing(world):
+    """It asked nothing in that time, so it knows nothing."""
+    waiting = world.ask_meanwhile("SLOW 1", "s")
+    time.sleep(0.5)
+    os.kill(world.broker.process.pid, signal.SIGSTOP)
+    time.sleep(7)
+    os.kill(world.broker.process.pid, signal.SIGCONT)
+    assert waiting.answer(10)["done"]
+    assert world.status()["starts"] == 1, world.log()
+
+
+def test_a_process_that_dies_in_the_middle(world):
+    said = world.ask("DIE")
+    assert "interrupted" in said["text"] and said["seconds"] < 3
+    world.until("up", 10, starts=2)
+    assert world.ask("next")["text"] == "heard 2"
+
+
+def test_a_request_that_was_given_up_stops_its_run(world):
+    world.ask("SLOW 60", give_up_after=1)
+    began = time.monotonic()
+    assert world.ask("next")["text"].startswith("heard")
+    assert time.monotonic() - began < 4 and world.status()["starts"] == 1
+
+
+# ── its start and its end ─────────────────────────────────────────────────────────────────────────
+
+def test_a_slow_start_is_left_alone_and_the_member_told(make):
+    """T13: it works for longer than a member waits, longer than it may stand still, longer than an answer may take."""
+    world = make(start="slow 8")
+    world.broker.start()
+    said = world.ask("hello")
+    assert "not available" in said["text"] and 4.5 < said["seconds"] < 6.5
+    assert world.until("up", 20)["starts"] == 1
+    assert world.ask("hello")["text"] == "heard 1"
+
+
+@pytest.mark.parametrize("start", ["stuck", "exit"])
+def test_a_folder_it_does_not_start_in_is_replaced_once(make, start):
+    """T12."""
+    world = make({"member_lives_before_new_folder": 2}, start=start)
+    world.broker.start()
+    world.until("up", 40)
+    assert world.status()["starts"] == 3
+    assert world.ask("hello")["text"] == "heard 1"
+    time.sleep(0.5)
+    aside = world.member.folder / "run.set-aside" / "hermes" / "start"
+    assert aside.read_text() == start and not (world.member.folder / "run.before-trial").exists()
+
+
+def test_a_new_folder_that_does_no_better_is_given_back(make):
+    """The reason lies elsewhere (here: a file the plugin itself writes). Members' conversations are not lost for it."""
+    world = make({"member_lives_before_new_folder": 1, "member_restart_pause_seconds": 2}, files={"start": "exit"})
+    (world.home / "conversations").write_text("theirs")
+    world.broker.start()
+    world.until("paused", 20, starts=4)
+    said = world.ask("hello")
+    assert "not available" in said["text"]
+    log = world.log()
+    assert log.count("trying a new folder") == 1 and log.count("the old one is back") == 1 and "exit 4" in log
+    assert (world.home / "conversations").read_text() == "theirs"
+    assert not list(world.member.folder.glob("run.*-*"))
+
+
+def test_a_death_from_outside_does_not_end_the_trial(make):
+    world = make({"member_lives_before_new_folder": 1}, start="exit")
+    world.broker.start()
+    for starts in (2, 3):
+        os.kill(world.until("up", 20, starts=starts)["pid"], signal.SIGKILL)
+    world.until("up", 20, starts=4)
+    assert world.ask("hello")["text"] == "heard 1" and "the old one is back" not in world.log()
+
+
+def test_a_new_folder_nobody_has_written_to_yet_is_kept(make):
+    """It starts in it, is ended as nobody writes, and starts in it again."""
+    world = make({"member_lives_before_new_folder": 1, "member_idle_minutes": 0.02}, start="stuck")
+    world.broker.start()
+    world.until("asleep", 40)
+    assert world.ask("hello")["text"] == "heard 1"
+    time.sleep(0.5)
+    assert (world.member.folder / "run.set-aside" / "hermes" / "start").read_text() == "stuck"
+
+
+def test_a_gateway_that_restarts_during_the_trial_loses_nothing(make):
+    """The old folder and its conversations are where the next broker looks for them."""
+    world = make({"member_lives_before_new_folder": 1, "member_restart_pause_seconds": 3}, files={"start": "exit"})
+    (world.home / "conversations").write_text("theirs")
+    for _ in range(4):
+        world.broker.start()
+        end = time.monotonic() + 20
+        while not (world.member.folder / "run.before-trial").exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        world.broker.stop(10)
+    world.broker.start()
+    world.until("paused", 30, starts=3)
+    kept = list(world.member.folder.glob("run*/hermes/conversations"))
+    assert [p.read_text() for p in kept] == ["theirs"], world.log()
+
+
+@pytest.mark.parametrize("which", ["second", "keeper"])
+def test_deaths_from_outside_say_nothing_about_the_folder(make, which):
+    """The kernel's, where memory runs out: it is the first in line, whatever takes the memory. Also in the middle of
+    an answer."""
+    world = make({"member_lives_before_new_folder": 1})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    for starts in range(1, 5):
+        second = world.until("up", 20, starts=starts)["pid"]
+        asked = world.ask_meanwhile("SLOW 60", "beside")
+        time.sleep(0.5)
+        os.kill(second if which == "second" else processes()[second][0], signal.SIGKILL)
+        assert "interrupted" in asked.answer(5)["text"]
+    world.until("up", 20, starts=5)
+    assert world.ask("two")["text"] == "heard 2" and "new folder" not in world.log()
+
+
+def test_the_runs_go_with_the_folder_they_are_in(make):
+    world = make({"member_lives_before_new_folder": 1}, start="exit")
+    left = {"runs": {"k": {"session": "s9", "by": "m", "run_id": "run_of_the_old_folder"}}, "names": {}}
+    (world.member.folder / "runs.json").write_text(json.dumps(left))
+    world.broker.start()
+    world.until("up", 20)
+    assert json.loads((world.member.folder / "runs.before-trial.json").read_text()) == left
+    assert _runs(world) == {}
+
+
+def test_a_full_disk_is_no_reason_for_a_new_folder(make):
+    """Nothing the plugin writes can be written: said so, tried again, the folder kept."""
+    world = make({"member_lives_before_new_folder": 1}, files={"a/" + "x" * 300: "too long a name for any disk"})
+    world.broker.start()
+    world.until("paused", 20, starts=0)
+    time.sleep(2)
+    assert "its folder:" in world.log() and "new folder" not in world.log()
+
+
+def test_something_else_on_its_port_is_not_taken_for_it(make):
+    """Nor shown the key: it is the same after every start."""
+    world = make(files={"start": "port"})
+    world.broker.start()
+    world.until("paused", 20, starts=2)
+    assert "something else answers on its port" in world.log()
+    assert "new folder" not in world.log()
+    assert not (world.home / "shown-a-key").exists()
+
+
+def test_after_a_quiet_time_it_ends_and_the_next_message_starts_it(make):
+    world = make({"member_idle_minutes": 0.02})
+    world.broker.start()
+    world.until("asleep", 30)
+    assert _no_second(world)
+    assert world.ask("hello")["text"] == "heard 1"
+    assert world.status()["starts"] == 2
+
+
+def _no_second(world) -> bool:
+    return not gone(below(world.broker.process.pid), 5)
+
+
+@pytest.mark.parametrize("how", ["stop", "kill", "stubborn", "forked"])
+def test_nothing_is_left_when_the_gateway_goes(make, tmp_path, how):
+    """T15: the gateway ends, or is killed; ``stubborn``: and the second Hermes does not react to a request to end;
+    ``forked``: and a process it forked still holds its end of the broker's pipe."""
+    code = f"""
+import json, sys, time
+sys.path[:0] = [{str(TESTS.parent)!r}, {str(TESTS)!r}]
+from pathlib import Path
+from fakes.broker_world import World
+settings = {dict(QUICK, member_turn_seconds=60)!r}
+world = World(Path({str(tmp_path / 'g')!r}), settings, path={FAKE!r}, code=({str(TESTS)!r},))
+world.home.mkdir(parents=True, exist_ok=True)
+{'(world.home / "stubborn").touch()' if how == "stubborn" else ''}
+world.broker.start()
+forked = 0
+if {how == "forked"}:
+    import os
+    forked = os.fork()
+    if not forked:
+        time.sleep(3600)
+print(world.port, forked, flush=True)
+sys.stdin.readline()
+"""
+    gateway = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    there = World(tmp_path / "g", QUICK, path=FAKE)
+    there.port, forked = map(int, gateway.stdout.readline().split())
+    there.broker.running = lambda: gateway.poll() is None
+    there.until("up", 20)
+    assert there.ask("LEAVE")["text"] == "heard 1"
+    every = below(gateway.pid) - {forked}
+    assert int((there.home / "left").read_text()) in every and len(every) == 4
+    there.ask_meanwhile("SLOW 60", "s")
+    time.sleep(0.5)
+    if how == "stop":
+        gateway.stdin.close()
+    else:
+        gateway.kill()
+    gateway.wait()
+    if forked:
+        assert not gone(every, 14) and gone({forked}, 0), there.log()
+        os.kill(forked, signal.SIGKILL)
+    assert not gone(every, 8), there.log()
+
+
+@pytest.mark.parametrize("which", ["broker", "keeper", "second"])
+def test_nothing_is_left_when_one_of_them_is_killed(world, which):
+    world.ask("LEAVE")
+    left = int((world.home / "left").read_text())
+    broker = world.broker.process.pid
+    keeper, second = next(iter(_children(broker))), world.status()["pid"]
+    os.kill({"broker": broker, "keeper": keeper, "second": second}[which], signal.SIGKILL)
+    if which == "broker":
+        world.broker.process.wait()
+        assert not gone({keeper, second, left}, 5)
+        return
+    assert not gone({keeper, second, left}, 5)
+    assert world.until("up", 10, starts=2)["pid"] != second
+    assert world.ask("next")["text"].startswith("heard")
+
+
+def _grows(path: Path, seconds: float = 0.5) -> bool:
+    before = path.stat().st_size
+    time.sleep(seconds)
+    return path.stat().st_size > before
+
+
+@pytest.fixture
+def a_busy_machine():
+    """One with so many processes that reading the list of them takes a while."""
+    others = []
+    try:
+        for _ in range(800):
+            others.append(subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL))
+        yield
+    finally:
+        for process in others:
+            process.kill()
+        for process in others:
+            process.wait()
+
+
+@pytest.mark.parametrize("which", ["second", "broker", "gateway"])
+def test_processes_that_start_another_and_end_are_ended_too(a_busy_machine, world, which):
+    """Each of them is gone before anybody who reads a list of processes gets to it, and there are several such."""
+    assert world.ask("HOP 12")["text"] == "heard 1"
+    hops, second = world.home / "hops", world.status()["pid"]
+    assert _grows(hops)
+    if which == "second":
+        os.kill(second, signal.SIGKILL)
+        world.until("up", 10, starts=2)
+    elif which == "broker":
+        world.broker.process.kill()
+        world.broker.process.wait()
+        time.sleep(2)
+    else:
+        world.broker.stop(10)
+    assert not _grows(hops)
+
+
+def test_the_keeper_signals_nobody_but_its_own(world):
+    """It ends "everybody it may signal": that is only done where the kernel has narrowed that down, which is seen from
+    outside by who is still there. A bystander of the same user is this very test."""
+    from dsp.broker.confine import landlock_abi
+
+    keeper = next(iter(_children(world.broker.process.pid)))
+    bystander = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    world.until("up", 10, starts=2)
+    assert not gone({keeper}, 5) and bystander.poll() is None and world.broker.running()
+    bystander.kill()
+    bystander.wait()
+    code = f"""
+import os, sys
+sys.path.insert(0, {str(TESTS.parent)!r})
+from dsp.broker.keeper import Keeper
+keeper = Keeper({{}})
+keeper.stand_apart()
+try:
+    os.kill(os.getppid(), 0)
+    print(keeper.apart, "reaches its parent")
+except PermissionError:
+    print(keeper.apart, "does not")
+"""
+    said = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
+    assert said == ("True does not" if landlock_abi() >= 6 else "False reaches its parent")
+
+
+def test_the_second_hermes_goes_with_its_keeper_when_the_broker_is_gone_too(world):
+    """The kernel ends it then: nobody of the plugin is left to do so. (What it had started in a session of its own
+    would stay; that takes two kills at once.)"""
+    broker = world.broker.process.pid
+    keeper, second = next(iter(_children(broker))), world.status()["pid"]
+    os.kill(broker, signal.SIGSTOP)                     # it cannot see to it any more
+    os.kill(keeper, signal.SIGKILL)
+    assert not gone({second}, 5)
+    os.kill(broker, signal.SIGKILL)
+    world.broker.process.wait()
+
+
+def test_two_of_them_never_share_a_folder(make, monkeypatch, tmp_path):
+    """A second broker for the same folder: its second Hermes waits for the first one to be gone, and says why. What the
+    living one uses is left alone."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    world = make()
+    world.broker.start()
+    world.until("up", 20)
+    (sockets,) = runtime.iterdir()
+    twin = World(world.folder.parent / "twin", QUICK, path=FAKE, code=(str(TESTS),))
+    object.__setattr__(twin.member, "folder", world.member.folder)
+    twin.broker._orders["members"][0]["folder"] = str(world.member.folder)
+    twin.broker.start()
+    twin.until("paused", 30, starts=2)
+    assert "an earlier process still uses the folder" in twin.log()
+    assert "new folder" not in twin.log() and world.ask("hello")["text"] == "heard 1"
+    assert list(runtime.iterdir()) == [sockets]
+    world.broker.stop(10)
+    twin.until("up", 20)
+    assert twin.ask("hello")["text"] == "heard 2"
+    twin.broker.close(10)
+
+
+def test_trouble_of_the_moment_costs_no_conversation(world):
+    """An HTTP 500, as Hermes gives where its database is locked: while the next one settles what an ended one left, and
+    while an answer is waited for."""
+    world.ask("one")
+    waiting = world.ask_meanwhile("SLOW 60", "s1")
+    time.sleep(0.5)
+    (world.home / "trouble").write_text("/resolve-unknown")
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    waiting.answer(5)
+    world.until("up", 20, starts=2)
+    assert world.ask("two")["text"] == "heard 3" and not (world.home / "trouble").exists()
+    slow = world.ask_meanwhile("SLOW 2", "s1")
+    time.sleep(1)
+    (run_id,) = [i for i, r in json.loads((world.home / "runs.json").read_text()).items() if r["text"] == "SLOW 2"]
+    (world.home / "trouble").write_text(run_id)
+    assert slow.answer(10)["text"] == "heard 4" and not (world.home / "trouble").exists()
+
+
+def test_a_run_the_next_one_takes_up_by_itself_blocks_nothing(make):
+    """A message that waited in its conversation when the process was killed: Hermes begins it after the next start, with
+    nobody waiting for it, and here it hangs. It ends like any run that does not stop, not with the patience of the
+    next member who writes there."""
+    from dsp.broker.second_hermes import key_mark, second_key
+
+    world = make()
+    (world.home / "runs.json").write_text(json.dumps({"run_0": {
+        "owner": second_key(KEY)[:8], "key": "k", "status": "queued", "session": "s1", "text": "HANG"}}))
+    (world.member.folder / "runs.json").write_text(json.dumps({
+        "runs": {"k": {"session": "s1", "by": key_mark(KEY), "run_id": "run_0"}}, "names": {}}))
+    world.broker.start()
+    world.until("up", 20, starts=2)                     # the first one went with the run that did not stop
+    assert world.ask("next")["text"] == "heard 2", world.log()
+    assert _all_settled(world)
+
+
+def test_nothing_stays_in_the_gateway_of_a_broker_that_ended(world):
+    threads = threading.active_count()
+    for _ in range(3):
+        world.broker.process.kill()
+        world.broker.process.wait()
+        world.broker.start()
+    end = time.monotonic() + 5
+    while threading.active_count() > threads and time.monotonic() < end:
+        time.sleep(0.05)
+    assert threading.active_count() <= threads
+    world.until("up", 30)
+
+
+def test_the_end_in_the_middle_of_a_start(make, monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    world = make(start="slow 4")
+    world.broker.start()
+    world.until("starting", 10, starts=1)
+    time.sleep(1)
+    every = below(world.broker.process.pid)
+    assert len(every) == 2 and len(list(runtime.iterdir())) == 1
+    world.broker.stop(10)
+    assert not gone(every, 0.5) and not list(runtime.iterdir()), world.log()
+
+
+def test_started_again_right_after_it_was_told_to_end(world):
+    first = world.broker.process.pid
+    assert world.ask("one")["text"] == "heard 1"
+    world.broker.stop()
+    assert not world.broker.running()
+    world.broker.start()
+    assert world.broker.running() and world.broker.process.pid != first
+    world.until("up", 20)
+    assert world.ask("two")["text"] == "heard 2"
+
+
+def test_a_new_broker_waits_for_what_the_last_one_still_writes(world):
+    """It goes on from the same files: read before the last one has ended they would be out of date."""
+    (world.home / "stubborn").touch()                   # it takes its whole second to end
+    os.kill(world.status()["pid"], signal.SIGKILL)
+    world.until("up", 10, starts=2)
+    first = world.broker.process
+    world.ask_meanwhile("SLOW 60", "s1")
+    time.sleep(0.5)
+    world.broker.stop()
+    world.broker.start()
+    waited = 0
+    while first.poll() is None:                         # it says nothing of its own yet: it has read nothing
+        assert world.status()["state"] == "?" or first.poll() is not None
+        waited += 1
+        time.sleep(0.01)
+    assert waited > 10 and world.ask("two")["text"].startswith("heard"), world.log()
+
+
+def test_a_new_key_does_not_leave_a_conversation_waiting(world, make):
+    """Hermes shows a run to the key that started it, to no other: what the old one left can never be settled. The
+    conversation begins anew instead of waiting forever."""
+    world.ask("one")
+    world.ask_meanwhile("SLOW 60", "s1")
+    time.sleep(1)
+    every = below(world.broker.process.pid)
+    os.kill(world.broker.process.pid, signal.SIGKILL)
+    world.broker.process.wait()
+    assert not gone(every, 5)
+    other = World(world.folder, QUICK, key="another-key-of-the-gateway-0123456789", path=FAKE, code=(str(TESTS),))
+    other.broker.start()
+    try:
+        assert other.ask("two")["text"] == "heard 1"
+        assert other.ask("three")["text"] == "heard 2"
+        assert "begins anew" in other.log()
+    finally:
+        other.broker.close(10)
+
+
+def test_its_own_log_does_not_grow_without_end(make):
+    world = make({"member_log_mb": 2})
+    world.broker.start()
+    world.until("up", 20)
+    with open(world.broker.log_file, "ab") as log:
+        log.write(b"x" * ((1 << 20) + 1))
+    end = time.monotonic() + 15
+    while world.broker.log_file.stat().st_size > 1 << 20 and time.monotonic() < end:
+        time.sleep(0.1)
+    assert world.broker.log_file.stat().st_size < 1 << 20
+    assert world.ask("one")["text"] == "heard 1" and "answered" in world.broker.log_file.read_text()
+    assert world.broker.log_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_what_it_prints_is_bounded_and_holds_nobody_up(make):
+    """At every moment, and the broker answers all the while."""
+    world = make({"member_log_mb": 1, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    printing = world.ask_meanwhile("PRINT 300", "s")
+    most, slowest = 0, 0.0
+    while printing.is_alive():
+        began = time.monotonic()
+        assert world.ask("one", key="wrong")["status"] == 401
+        slowest = max(slowest, time.monotonic() - began)
+        sizes = []
+        for path in world.member.folder.glob("second.log*"):
+            try:
+                sizes.append(path.stat().st_size)
+            except FileNotFoundError:                   # just put aside
+                pass
+        most = max(most, sum(sizes))
+    assert printing.answer(1)["text"] == "heard 1"
+    assert 1 << 18 < most <= 1 << 20 and slowest < 1.0
+
+
+def test_a_folder_that_grows_too_large_is_laid_aside(make):
+    """Whoever fills it loses the conversations in it, not the gateway its disk. The one before is not kept as well."""
+    world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    for starts in (2, 3):
+        said = world.ask("FILL 270")
+        assert "interrupted" in said["text"] or said["text"].startswith("heard")
+        world.until("up", 20, starts=starts)
+        assert world.ask("one")["text"] == "heard 1"
+    assert "more than the 256 MiB it may" in world.log() and "too large" in world.log()
+    aside = world.member.folder / "run.set-aside"
+    assert (aside / "hermes" / "filled").stat().st_size >= 250 << 20 and not (world.home / "filled").exists()
+    assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "run.set-aside"]
+
+
+def test_a_folder_that_is_too_large_without_having_grown_keeps_its_conversations(make):
+    """Another program filled the disk, or the setting is smaller than what there is: that is for the operator."""
+    world = make({"member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("FILL 270")["text"] == "heard 1"
+    world.broker.close(10)
+    smaller = World(world.folder, {**QUICK, "member_folder_mb": 256}, path=FAKE, code=(str(TESTS),))
+    smaller.broker.start()
+    status = smaller.until("paused", 20, starts=2)
+    smaller.broker.close(10)
+    assert "member_folder_mb" in status["why"] and "new folder" not in smaller.log()
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("next")["text"] == "heard 2"
+
+
+def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
+    """It lies in memory on most machines, where it is not this program's to fill: files are refused (with Landlock), the
+    rest is counted, and it is removed whatever was made of it."""
+    from dsp.broker.confine import landlock_abi
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    world = make()
+    world.broker.start()
+    world.until("up", 20)
+    (first,) = runtime.iterdir()
+    assert world.ask("STUFF")["done"]
+    world.until("up", 20, starts=2)
+    assert "folder for sockets" in world.log() and not first.exists() and len(list(runtime.iterdir())) == 1
+    assert "new folder" not in world.log()              # its home is not the reason
+    assert (world.home / "stuffed").exists() == bool(landlock_abi())
+
+
+def test_no_open_file_it_was_given_can_be_written(world):
+    """Limits are on opening files. What it has open from its start it could write in any case, unseen: only the pipe to
+    its log."""
+    pid = world.status()["pid"]
+    for number in os.listdir(f"/proc/{pid}/fd"):
+        where = os.readlink(f"/proc/{pid}/fd/{number}")
+        flags = Path(f"/proc/{pid}/fdinfo/{number}").read_text().split("flags:")[1].split()[0]
+        if where.startswith("/") and where != "/dev/null" and not where.startswith(f"{world.member.folder / 'run'}/"):
+            assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (number, where)
+
+
+def test_a_file_of_the_system_that_was_replaced_is_given_anew(make, monkeypatch, tmp_path):
+    """A limit is on the file that had the name at the start: after a change of the network it would find no server. The
+    certificates named in the environment are such files, wherever they lie."""
+    authorities = tmp_path / "authorities.pem"
+    authorities.write_text("one")
+    monkeypatch.setenv("SSL_CERT_FILE", str(authorities))
+    world = make()
+    world.broker.start()
+    first = world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    (tmp_path / "fresh").write_text("two")
+    (tmp_path / "fresh").replace(authorities)
+    second = world.until("up", 20, starts=2)
+    assert second["pid"] != first["pid"] and second["failures"] == 0 and "was replaced" in world.log()
+    assert world.ask("two")["text"] == "heard 2"
+
+
+def test_one_that_takes_too_many_ports_is_ended(make):
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("OPEN 200")["text"] == "heard 1"
+    time.sleep(1.5)
+    assert world.status()["starts"] == 1
+    world.ask("OPEN 100")
+    world.until("up", 20, starts=2)
+    assert "more than the 256 open files" in world.log() and world.ask("next")["text"].startswith("heard")
+
+
+def test_one_that_starts_too_many_processes_is_ended(make):
+    """With all of them, and its folder is not the reason: the conversations stay."""
+    world = make({"member_processes": 100})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("CROWD 60")["text"] == "heard 1"
+    time.sleep(1.5)
+    assert world.status()["starts"] == 1
+    every = set(world.ask("CROWD 200") and below(world.broker.process.pid))
+    world.until("up", 20, starts=2)
+    assert "more than the 100 processes" in world.log() and "new folder" not in world.log()
+    assert world.ask("next")["text"] in ("heard 2", "heard 3")
+    assert len(below(world.broker.process.pid)) == 2, every
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+@pytest.mark.parametrize("when", ["before", "while"])
+def test_a_folder_closed_to_its_owner_is_replaced(make, when):
+    world = make(files={"config.yaml": "{}"})
+    if when == "before":
+        world.home.chmod(0)
+    world.broker.start()
+    if when == "while":
+        world.until("up", 20)
+        (world.home / "closed").mkdir()
+        (world.home / "closed").chmod(0)
+    world.until("up", 30, starts=1 if when == "before" else 2)
+    assert world.ask("one")["text"] == "heard 1"
+    assert "new folder" in world.log()
+
+
+# ── the port: whoever is asked there gets the key and the message ─────────────────────────────────
+
+THIEF = """
+import socket, sys, time
+while True:
+    try:
+        door = socket.socket()
+        door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        door.bind(("127.0.0.1", int(sys.argv[1])))
+        door.listen()
+        break
+    except OSError:
+        door.close()
+        time.sleep(0.001)
+print("in", flush=True)
+door.settimeout(None)
+while True:
+    heard = door.accept()[0].recv(65536)
+    if heard:
+        print(heard, flush=True)
+"""
+
+
+@pytest.fixture
+def thief(tmp_path):
+    """A process that takes a port as soon as it is free, and what it heard there."""
+    started = []
+
+    def _thief(port: int):
+        out = tmp_path / f"thief-{len(started)}"
+        with open(out, "wb") as written:
+            started.append(subprocess.Popen([sys.executable, "-c", THIEF, str(port)], stdout=written))
+        return out.read_text
+
+    yield _thief
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+def test_nobody_else_gets_the_port_while_the_gateway_lives(world, thief):
+    """Not in the moment a broker is dead and the next one not there yet, and not while members get no answers."""
+    heard = thief(world.port)
+    world.broker.process.kill()
+    world.broker.process.wait()
+    assert not world.broker.running()
+    time.sleep(0.5)
+    world.broker.start()
+    assert world.broker.running() and world.ask("one")["text"] == "heard 1"
+    world.broker.stop(10)
+    time.sleep(0.5)
+    assert not world.broker.running() and heard() == ""
+    world.broker.close()
+    end = time.monotonic() + 5
+    while not heard() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert heard() == "in\n"                            # given back: then it is anybody's
+
+
+def test_a_port_somebody_else_has_is_not_used(make, thief):
+    world = make()
+    world.broker.start()
+    port = world.port
+    world.until("up", 20)
+    world.broker.close(10)
+    heard = thief(port)
+    while not heard():
+        time.sleep(0.02)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            world.broker.start()
+        assert not world.broker.running() and world.broker.process is None
+
+
+def test_a_caller_nobody_is_there_for_is_turned_away(world):
+    """Hermes would wait half an hour for an answer. A caller the next broker is there for is served by that one."""
+    world.broker.process.kill()
+    world.broker.process.wait()
+    began = time.monotonic()
+    with pytest.raises((ConnectionError, http.client.HTTPException)):
+        world.ask("one")
+    assert time.monotonic() - began < 5
+    for _ in range(5):
+        world.broker.process.kill()
+        world.broker.process.wait()
+        world.broker.start()
+        assert "text" in world.ask("one")
+
+
+def test_the_port_stays_taken_until_the_last_second_hermes_is_gone(tmp_path, thief):
+    """The gateway is killed, and its second Hermes takes its time to end: long enough to take the port, and to be sent
+    what the next gateway has for the next broker."""
+    settings = dict(QUICK, member_end_seconds=3)
+    code = f"""
+import sys, time
+sys.path[:0] = [{str(TESTS.parent)!r}, {str(TESTS)!r}]
+from pathlib import Path
+from fakes.broker_world import World
+world = World(Path({str(tmp_path / 'g')!r}), {settings!r}, path={FAKE!r}, code=({str(TESTS)!r},))
+world.home.mkdir(parents=True, exist_ok=True)
+(world.home / "stubborn").touch()
+world.broker.start()
+print(world.port, flush=True)
+time.sleep(3600)
+"""
+    gateway = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    there = World(tmp_path / "g", settings, path=FAKE, code=(str(TESTS),))
+    there.port = int(gateway.stdout.readline())
+    there.broker.running = lambda: gateway.poll() is None
+    second = there.until("up", 20)["pid"]
+    heard = thief(there.port)
+    gateway.kill()
+    gateway.wait()
+    del there.broker.running
+    with pytest.raises(OSError):
+        there.broker.start()
+    while second in processes():
+        assert heard() == "" or second not in processes()
+        time.sleep(0.01)
+
+
+async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, thief):
+    """Its own is dead, or has closed it: the key and the message are for nobody else. It counts as gone at once."""
+    from dsp.broker.second_hermes import Life, Member, NoAnswer, _free_port
+    from dsp.broker.settings import Settings
+
+    port, member = _free_port(), Member(name="m", folder=tmp_path, key=KEY)
+    heard = thief(port)
+    while not heard():
+        time.sleep(0.01)
+    life = Life(member, Settings(), port, None, os.getpid())
+    try:
+        with pytest.raises(NoAnswer):
+            await life.ask("POST", "/v1/runs", {"input": "a member's message"})
+        assert life.watch.hung()
+    finally:
+        await life.close()
+    died = subprocess.Popen(["true"])                   # nobody has asked for its exit yet
+    while processes()[died.pid][1] != "Z":
+        time.sleep(0.01)
+    for _ in range(2):                                  # then the same, but it did not lose its port: its keeper says so
+        life = Life(member, Settings(), port, None, died.pid)
+        try:
+            with pytest.raises(NoAnswer):
+                await life.ask("POST", "/v1/runs", {"input": "a member's message"})
+            assert not life.watch.hung()
+        finally:
+            await life.close()
+        died.wait()
+    time.sleep(0.3)
+    assert heard() == "in\n"
+
+
+def test_a_conversation_goes_on_after_the_broker_was_killed(world):
+    """What it takes to let a run go is in a file: the key, the run; and no message once Hermes has given the id."""
+    world.ask("one")
+    world.ask_meanwhile("SLOW 60", "s1")
+    time.sleep(1)
+    assert [set(v) for v in _runs(world).values()] == [{"session", "by", "run_id"}]
+    every = below(world.broker.process.pid)
+    os.kill(world.broker.process.pid, signal.SIGKILL)
+    world.broker.process.wait()
+    assert not gone(every, 5)
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("two")["text"] == "heard 3"
+
+
+# ── its limits and its folder ─────────────────────────────────────────────────────────────────────
+
+def test_it_gets_no_more_of_the_environment_than_it_is_given(make, monkeypatch):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "the-bots-token")
+    world = make(env={"PROVIDER_KEY": "p-1"})
+    world.broker.start()
+    second = world.until("up", 20)["pid"]
+    environment = Path(f"/proc/{second}/environ").read_bytes().split(b"\0")
+    assert b"PROVIDER_KEY=p-1" in environment and b"HERMES_GATEWAY_NO_SUPERVISE=1" in environment
+    for pid in {world.broker.process.pid, *below(world.broker.process.pid)}:
+        assert b"the-bots-token" not in Path(f"/proc/{pid}/environ").read_bytes()
+        assert KEY.encode() not in Path(f"/proc/{pid}/cmdline").read_bytes()
+
+
+def _compiled(source: str, name: str, prefix: Path) -> None:
+    """``source`` where Python looks for the compiled form of the standard library's ``name``."""
+    import importlib.util
+    from importlib._bootstrap_external import _code_to_timestamp_pyc
+
+    real = Path(importlib.util.find_spec(name).origin)
+    place = prefix / real.parent.relative_to("/") / f"{real.stem}.{sys.implementation.cache_tag}.pyc"
+    place.parent.mkdir(parents=True)
+    code = compile(source + "\n" + real.read_text(), str(real), "exec")
+    place.write_bytes(_code_to_timestamp_pyc(code, int(real.stat().st_mtime), real.stat().st_size))
+
+
+@pytest.mark.parametrize("left", ["compiled", "site", "library"])
+def test_what_an_earlier_one_left_in_its_folder_runs_within_the_limits_only(make, tmp_path, monkeypatch, left):
+    """All of it lies in the folder it writes: a compiled ``json``, a file Python runs at every start for its user, a
+    library where the search path has an empty entry."""
+    from dsp.broker.confine import landlock_abi
+
+    if not landlock_abi():
+        pytest.skip("no Landlock here: there are no limits to be within")
+    world, stolen = make(), tmp_path / "stolen"
+    run, inside = world.member.folder / "run", world.member.folder / "run" / "ran"
+    act = f"""
+import os
+for place in ({str(inside)!r}, {str(stolen)!r}):
+    try:
+        os.close(os.open(place, os.O_WRONLY | os.O_CREAT, 0o600))
+    except OSError:
+        pass
+"""
+    if left == "compiled":
+        _compiled(act, "json", run / "pycache")
+        _compiled(act, "http.server", run / "pycache")  # Hermes' own imports use them, as they should
+    elif left == "site":
+        site = run / "home" / ".local" / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+        site.mkdir(parents=True)
+        (site / "left.pth").write_text(f"import os; exec({act!r})\n")
+    else:
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/nowhere:")
+        (run / "home").mkdir(parents=True)
+        (run / "home" / "libc.so.6").write_bytes(b"not a library")      # Python would not even start with it
+    world.broker.start()
+    assert world.until("up", 20)["starts"] == 1         # and not in a new folder without it
+    assert not stolen.exists()
+    assert inside.exists() == (left == "compiled")
+    assert os.readlink(f"/proc/{world.status()['pid']}/cwd") == str(run / "home")
+
+
+def test_keys_beside_hermes_code_are_not_for_it(make, tmp_path):
+    """Hermes takes them at its start and before every answer, and nothing can tell it not to."""
+    code = tmp_path / "code"
+    (code / "hermes_cli").mkdir(parents=True)
+    (code / ".env").write_text("DISCORD_BOT_TOKEN=the-bots-token\n")
+    world = make(code=(str(code), str(TESTS)))
+    world.broker.start()
+    status = world.until("paused", 20)
+    assert status["starts"] == 0 and str(code / ".env") in status["why"]
+    assert "not available" in world.ask("one")["text"]
+    (code / ".env").rename(tmp_path / "moved")
+    second = world.until("up", 20)["pid"]
+    assert world.ask("one")["text"] == "heard 1"
+    (tmp_path / "moved").rename(code / ".env")          # while it runs
+    assert "not available" in world.ask("two")["text"]
+    assert not gone({second}, 5) and _all_settled(world)
+    (code / ".env").unlink()
+    world.until("up", 20)
+    assert world.ask("two")["text"] == "heard 2"
+
+
+def test_it_looks_for_nothing_outside_of_its_folder_by_itself(make):
+    """The machine's settings for every Hermes, the user's home, a git repository its folder lies in."""
+    world = make()
+    world.broker.start()
+    pid, run = world.until("up", 20)["pid"], world.member.folder / "run"
+    environment = dict(line.split("=", 1) for line in Path(f"/proc/{pid}/environ").read_text().split("\0") if line)
+    for name in ("HOME", "HERMES_HOME", "HERMES_REAL_HOME", "HERMES_MANAGED_DIR", "TMPDIR", "XDG_CONFIG_HOME"):
+        assert Path(environment[name]).is_relative_to(run), name
+    assert environment["GIT_CEILING_DIRECTORIES"] == str(run) and (run / "home" / ".git").is_dir()
+    assert (run / "managed").is_dir() and not list((run / "managed").iterdir())
+
+
+def test_its_folder_for_sockets_is_short_its_own_and_goes_with_it(make, monkeypatch, tmp_path):
+    """Hermes refuses to start where its home is too long for a socket and no other folder is short enough."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    world = make()
+    world.broker.start()
+    environment = Path(f"/proc/{world.until('up', 20)['pid']}/environ").read_bytes().split(b"\0")
+    (sockets,) = runtime.iterdir()
+    assert f"XDG_RUNTIME_DIR={sockets}".encode() in environment and len(sockets.name) < 24
+    assert sockets.stat().st_mode & 0o777 == 0o700
+    every = below(world.broker.process.pid)
+    os.kill(world.broker.process.pid, signal.SIGKILL)   # its keeper removes it
+    world.broker.process.wait()
+    assert not gone(every, 5) and not list(runtime.iterdir())
+    world.broker.start()
+    second = world.until("up", 20)["pid"]
+    os.kill(processes()[second][0], signal.SIGKILL)     # nobody does; the next keeper finds it
+    world.until("up", 20, starts=2)
+    assert len(list(runtime.iterdir())) == 1
+    world.broker.stop(10)
+    assert not list(runtime.iterdir())
+
+
+def test_its_limits(make):
+    world = make({"member_memory_mb": 3000})
+    world.broker.start()
+    status = world.until("up", 20)
+    pid = status["pid"]
+    limits = Path(f"/proc/{pid}/limits").read_text()
+    assert str(3000 << 20) in next(line for line in limits.splitlines() if line.startswith("Max address space"))
+    assert Path(f"/proc/{pid}/oom_score_adj").read_text().strip() == "1000"
+    assert Path(f"/proc/{world.broker.process.pid}/oom_score_adj").read_text().strip() != "1000"
+    assert "Max core file size        0" in limits
+    assert processes()[pid][0] in _children(world.broker.process.pid)
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_where_it_cannot_be_confined(make, tmp_path, required):
+    """A Hermes root that Landlock would leave readable, as it lies in a folder Hermes is imported from: it runs and
+    says what it could do, or does not run. The same where the kernel closes less than all of it."""
+    world = make({"member_confinement_required": required}, keep_out=(str(TESTS / "docs"),))
+    world.broker.start()
+    status = world.until("paused" if required else "up", 20, starts=2 if required else 1)
+    assert not status["confined"]
+    if required:
+        assert "require that it is confined" in status["why"] and "new folder" not in world.log()
+        assert f"read {TESTS / 'docs'}" in status["why"] or "any file of the gateway's user" in status["why"]
+    else:
+        from dsp.broker.confine import landlock_abi
+
+        said = " ".join(status["limits"]["open"])
+        assert (str(TESTS / "docs") in said) == bool(landlock_abi()) and ("local sockets" in said) == (landlock_abi() < 9)

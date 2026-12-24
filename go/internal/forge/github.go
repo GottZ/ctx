@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,6 +34,8 @@ const (
 	// bodyCap bounds one response read (defense against a hostile/huge body; a
 	// 100-issue page is well under this).
 	bodyCap = 32 << 20
+	// requestTimeout bounds one request, from its dial to the end of the answer.
+	requestTimeout = 30 * time.Second
 )
 
 // githubClient implements Forge against the GitHub REST API. token "" = unauth
@@ -42,6 +45,7 @@ type githubClient struct {
 	http  *http.Client
 	token string
 	ids   sync.Map // the number of every repository asked for (repository), by its repoURL
+	self  sync.Map // the account of the token (Author), by the API's base
 }
 
 // NewGitHubClient builds the production pull client with the SSRF-guarded
@@ -50,7 +54,7 @@ func NewGitHubClient(token string) Forge {
 	return &githubClient{
 		token: token,
 		http: &http.Client{
-			Timeout:   30 * time.Second,
+			Timeout:   requestTimeout,
 			Transport: &http.Transport{DialContext: ssrfguard.GuardedDialer().DialContext, ForceAttemptHTTP2: true},
 		},
 	}
@@ -511,10 +515,37 @@ type ghIssue struct {
 	Body        string         `json:"body"`
 	State       string         `json:"state"`
 	UpdatedAt   time.Time      `json:"updated_at"`
+	CreatedAt   anyTime        `json:"created_at"`
+	User        anyUser        `json:"user"`
 	Labels      []ghLabel      `json:"labels"`
 	Assignees   []ghUser       `json:"assignees"`
 	Milestone   *ghMilestone   `json:"milestone"`
 	PullRequest map[string]any `json:"pull_request"`
+}
+
+// anyTime is a time that is zero where the forge sends none that can be read: it
+// makes no entry unreadable.
+type anyTime struct{ time.Time }
+
+func (t *anyTime) UnmarshalJSON(raw []byte) error {
+	if json.Unmarshal(raw, &t.Time) != nil {
+		t.Time = time.Time{}
+	}
+	return nil
+}
+
+// anyUser is the id of an account, 0 where the forge sends none that can be read.
+type anyUser int64
+
+func (u *anyUser) UnmarshalJSON(raw []byte) error {
+	var user struct {
+		ID int64 `json:"id"`
+	}
+	if json.Unmarshal(raw, &user) != nil {
+		user.ID = 0
+	}
+	*u = anyUser(user.ID)
+	return nil
 }
 
 type ghLabel struct {
@@ -534,6 +565,33 @@ func (c *githubClient) ListIssuesSince(ctx context.Context, repo RepoRef, since 
 		url += "&since=" + since.UTC().Format(time.RFC3339)
 	}
 	return c.fetchIssues(ctx, url, etag)
+}
+
+// Author asks once for each client; a client is a run's.
+func (c *githubClient) Author(ctx context.Context, repo RepoRef) (int64, error) {
+	base := apiBase(repo)
+	if id, ok := c.self.Load(base); ok {
+		return id.(int64), nil
+	}
+	var user struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.getJSON(ctx, base+"/user", &user); err != nil {
+		var status statusError
+		if refused := errors.As(err, &status) && status < 500; !refused && !errors.Is(err, errNoRepository) {
+			return 0, err
+		}
+		slog.Debug("forge: the forge does not say whose the token is", "error", err)
+		user.ID = 0
+	}
+	c.self.Store(base, user.ID)
+	return user.ID, nil
+}
+
+// ListIssuesNewest has no since: an issue GitHub's clock put a moment before the
+// cursor would be missing, and only that would say that it does not exist.
+func (c *githubClient) ListIssuesNewest(ctx context.Context, repo RepoRef) (IssuePage, error) {
+	return c.fetchIssues(ctx, fmt.Sprintf("%s/issues?state=all&sort=created&direction=desc&per_page=%d", repoURL(repo), perPage), "")
 }
 
 func (c *githubClient) ListIssuesPage(ctx context.Context, pageURL string) (IssuePage, error) {
@@ -565,9 +623,13 @@ func (c *githubClient) fetchIssues(ctx context.Context, url, etag string) (Issue
 		NextURL: next,
 		Issues:  make([]IssueRemote, 0, len(items)),
 	}
-	for _, item := range items {
+	for i, item := range items {
 		var it ghIssue
-		if err := json.Unmarshal(item, &it); err != nil {
+		err := json.Unmarshal(item, &it)
+		if at := it.CreatedAt.Time; i == 0 || at.Before(page.Oldest) {
+			page.Oldest = at
+		}
+		if err != nil {
 			unread, pr := unreadEntry(item, entityKindIssue, "number", page.Listed, err)
 			if pr {
 				page.PRsSkipped++
@@ -604,6 +666,15 @@ func unreadEntry(item json.RawMessage, kind, key string, before time.Time, err e
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(item, &fields)
 	_ = json.Unmarshal(fields[key], &r.id)
+	r.marks = marksIn(string(item))
+	var author anyUser
+	_ = json.Unmarshal(fields["user"], &author)
+	r.author = int64(author)
+	if kind == entityKindComment {
+		var issueURL string
+		_ = json.Unmarshal(fields["issue_url"], &issueURL)
+		r.issue = issueNumberFromURL(issueURL)
+	}
 	var at time.Time
 	if json.Unmarshal(fields["updated_at"], &at) == nil && !at.IsZero() {
 		r.at = at
@@ -618,6 +689,7 @@ func projectIssue(it ghIssue) IssueRemote {
 		Body:      it.Body,
 		State:     it.State,
 		UpdatedAt: it.UpdatedAt,
+		Author:    int64(it.User),
 	}
 	for _, l := range it.Labels {
 		iss.Labels = append(iss.Labels, l.Name)
@@ -637,6 +709,7 @@ type ghComment struct {
 	ID        int64     `json:"id"`
 	Body      string    `json:"body"`
 	UpdatedAt time.Time `json:"updated_at"`
+	User      anyUser   `json:"user"`
 	IssueURL  string    `json:"issue_url"` // .../issues/<number>
 }
 
@@ -647,6 +720,10 @@ func (c *githubClient) ListCommentsSince(ctx context.Context, repo RepoRef, sinc
 		url += "&since=" + since.UTC().Format(time.RFC3339)
 	}
 	return c.fetchComments(ctx, url, etag)
+}
+
+func (c *githubClient) ListIssueComments(ctx context.Context, repo RepoRef, issueNumber int64) (CommentPage, error) {
+	return c.fetchComments(ctx, fmt.Sprintf("%s/issues/%d/comments?per_page=%d", repoURL(repo), issueNumber, perPage), "")
 }
 
 func (c *githubClient) ListCommentsPage(ctx context.Context, pageURL string) (CommentPage, error) {
@@ -691,6 +768,7 @@ func (c *githubClient) fetchComments(ctx context.Context, url, etag string) (Com
 			IssueNumber: issueNumberFromURL(it.IssueURL),
 			Body:        it.Body,
 			UpdatedAt:   it.UpdatedAt,
+			Author:      int64(it.User),
 		})
 	}
 	return page, nil

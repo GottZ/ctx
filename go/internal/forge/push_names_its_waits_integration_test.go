@@ -36,7 +36,7 @@ func (f asked) UpdateIssue(ctx context.Context, r RepoRef, n int64, p IssuePatch
 }
 
 func (f asked) CreateComment(ctx context.Context, r RepoRef, n int64, body string) (int64, *time.Time, error) {
-	*f.sent = append(*f.sent, "new comment "+body)
+	*f.sent = append(*f.sent, "new comment "+withoutMark(body))
 	return f.Forge.CreateComment(ctx, r, n, body)
 }
 

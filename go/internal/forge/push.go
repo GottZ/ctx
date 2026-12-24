@@ -37,6 +37,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -63,7 +65,8 @@ type PushResult struct {
 	said        []string // what Left, Refused and Waiting are, for last_error
 	full        bool     // a listing had more than it takes
 	late        bool     // the run's time ended before the new comments on issues created last
-	skipped     []string // the blocks of Skipped
+	skipped     []string // the blocks of Skipped: the pass leaves them alone from then on (leaves)
+	found       int      // drafts of earlier runs that got the number of their entity (lookFor)
 	refused     []string // the blocks of Failed that stand behind the others now
 }
 
@@ -144,7 +147,7 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 // order, and so does one whose write ended the run, so each has its turn (issue
 // #839). A run whose deadline has passed asks for none. Before, every run sent all of them,
 // ahead of everything else, and thirty took the whole rate of the token. created
-// says that an issue was among those it took.
+// says that an issue has its number by it, taken now or found (lookFor).
 func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
 	allow func() bool, res *PushResult) (created bool, err error) {
 
@@ -171,9 +174,9 @@ func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, cli
 		return false, err
 	}
 	for _, r := range refused {
-		pushed, failed := res.Pushed, res.Failed
+		numbered, failed := res.Pushed+res.found, res.Failed
 		cont, err := again(r)
-		created = created || r.EntityKind == entityKindIssue && res.Pushed > pushed
+		created = created || r.EntityKind == entityKindIssue && res.Pushed+res.found > numbered
 		if err != nil {
 			return created, errors.Join(err, store.PushRefusedLast(context.WithoutCancel(ctx), p.pool, r.BlockID))
 		}
@@ -217,11 +220,21 @@ func (p *Pusher) countLeft(ctx context.Context, projectID string, failed bool, r
 	}
 }
 
+// leaves says whether the pass left the entity of blockID to the next run already.
+// It comes to some a second time: it lists the comments again behind issues it
+// created last (drain), and asks for the refused after everything else. What it left
+// stays left: an entity it has just found at the forge (lookFor) no pull has seen, and
+// an edit of it could go over one that is there.
+func (res *PushResult) leaves(blockID string) bool { return slices.Contains(res.skipped, blockID) }
+
 // pushIssue pushes one candidate issue. Returns cont=false when the throttle ran
 // dry (the caller stops the pass).
 func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef,
 	pol issueTypePolicy, allow func() bool, c *store.IssuePushCandidate, res *PushResult) (bool, error) {
 
+	if res.leaves(c.Block.ID) {
+		return true, nil
+	}
 	ctxFields, ctxH := pol.ctxIssueBase(&c.Block, c.BaseFields)
 	base, baseOK := parseIssueProjection(c.BaseFields)
 	baseCut := bodyIsCut(base)
@@ -420,7 +433,7 @@ func (p *Pusher) underPushLock(ctx context.Context, blockID, listedBase string, 
 // noteSkip counts an entity a section left to the next run, in the
 // result the sync run reports (push_skipped), and names the reason at DEBUG.
 func noteSkip(res *PushResult, blockID string, skip store.PushSkip) {
-	if skip == "" || slices.Contains(res.skipped, blockID) {
+	if skip == "" || res.leaves(blockID) {
 		return
 	}
 	res.Skipped++
@@ -516,14 +529,13 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	}
 	var number int64
 	var stamp *time.Time
-	cont, err := p.create(ctx, c.Block.ID, c.BaseHash, allow, res, func(ctx context.Context, conn *pgx.Conn) error {
+	cont, err := p.create(ctx, project, client, repo, entityKindIssue, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.Block.ID, Hash: ctxH, Fields: ctxFields}, allow, res, func(ctx context.Context, mark string) error {
 		var err error
-		if number, stamp, err = client.CreateIssue(ctx, repo, IssueCreate{
-			Title: ctxProj.Title, Body: ctxProj.Body, Labels: ctxProj.Labels, Assignees: ctxProj.Assignees,
-		}); err != nil {
-			return err
-		}
-		res.Pushed++ // it is at the forge, whatever becomes of the rest
+		number, stamp, err = client.CreateIssue(ctx, repo, IssueCreate{
+			Title: ctxProj.Title, Body: markedBody(ctxProj.Body, mark), Labels: ctxProj.Labels, Assignees: ctxProj.Assignees,
+		})
+		return err
+	}, func(ctx context.Context, conn *pgx.Conn) error {
 		noteNoStamp(c.Block.ID, "issue create", stamp)
 		return store.FinalizePushCreateIssue(ctx, conn, project.ID, c.Block.ID, number, ctxH, ctxFields, stamp, projected)
 	})
@@ -548,32 +560,89 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	return cont, err
 }
 
-// create sends one draft: post POSTs it and finalizes its mapping on the
-// connection it is given, both under the entity's push lock, as an edit is sent
+// create sends one draft of kind, d with the version that is sent; listedBase and
+// had are the base and the mark its listing read. post POSTs it and record finalizes
+// its mapping on the connection it is given, both under the entity's push lock, as an edit is sent
 // (section). A draft another instance's push creates now, or created since this
 // one listed it, is left alone; without the lock both sent it (issue #509).
+//
+// The draft is marked before the POST, and the POST carries the mark (issue #839).
+// An answer that says that nothing was created takes the mark off again. Any other
+// error leaves it: the entity can be there, and the next runs look for it before
+// the draft is sent again (settleCreates). So does a process that ends here.
 //
 // A run whose deadline passed starts no create (issue #474): the check comes
 // before the token is spent, so a batch stops at the first create after the
 // deadline instead of sending them all. The POST and the finalize run outside
 // the deadline: a POST cut on the wire may still create the entity, and a
 // finalize the deadline failed after it leaves it without its local number.
-func (p *Pusher) create(ctx context.Context, blockID, listedBase string, allow func() bool, res *PushResult, post func(context.Context, *pgx.Conn) error) (bool, error) {
+func (p *Pusher) create(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind, listedBase, had string, d store.PendingCreate, allow func() bool, res *PushResult,
+	post func(ctx context.Context, mark string) error, record func(context.Context, *pgx.Conn) error) (bool, error) {
+
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	skip, err := p.underPushLock(ctx, blockID, listedBase, false, func(ctx context.Context, conn *pgx.Conn) error {
+	if had != "" {
+		if again, err := p.lookFor(ctx, project, client, repo, kind, had, res); err != nil {
+			return false, err
+		} else if !again {
+			noteSkip(res, d.BlockID, store.PushSkipCreating)
+			return true, nil
+		}
+	}
+	skip, err := p.underPushLock(ctx, d.BlockID, listedBase, false, func(ctx context.Context, conn *pgx.Conn) error {
 		if !allow() {
 			return errThrottled
 		}
-		return post(ctx, conn)
+		var err error
+		if d.By, err = client.Author(ctx, repo); err != nil {
+			return err // nothing is sent whose entity could not be told from another's
+		}
+		d.Mark = uuid.NewString()
+		// The time runs from before the mark is written, so a mark that is older
+		// than it has no POST on the wire (store.PendingCreate.Over).
+		wire, cancel := context.WithTimeout(ctx, createTimeout)
+		defer cancel()
+		if marked, err := store.MarkCreate(ctx, conn, legOf(kind), had, d); err != nil {
+			return err
+		} else if !marked {
+			return errOvertaken
+		}
+		if err := post(wire, d.Mark); err != nil {
+			if !madeNothing(err) {
+				slog.Warn("forge: whether the forge created a draft is not known; the next sync looks for it before it sends it again", "kind", kind, "block", d.BlockID, "error", err)
+				noteSkip(res, d.BlockID, store.PushSkipCreating)
+				return err
+			}
+			if err := store.DropCreateMark(ctx, conn, d.BlockID, d.Mark); err != nil {
+				slog.Warn("forge: the forge created nothing for a draft, and its mark could not be taken off; the next sync looks for it before it sends it again", "kind", kind, "block", d.BlockID, "error", err)
+			}
+			return err
+		}
+		res.Pushed++ // it is at the forge, whatever becomes of the rest
+		return record(ctx, conn)
 	})
-	noteSkip(res, blockID, skip)
+	if errors.Is(err, errOvertaken) {
+		skip, err = store.PushSkipOvertaken, nil
+	}
+	noteSkip(res, d.BlockID, skip)
 	if errors.Is(err, errThrottled) {
 		res.Throttled = true
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// errOvertaken leaves a create because the draft's mapping has a number by now, or
+// the mark of another instance's create.
+var errOvertaken = errors.New("forge: draft overtaken")
+
+// madeNothing says that a create that ended with err created nothing: the forge
+// refused it, or it was not sent because another repository has the name. A forge
+// that failed, or did not answer, can have created it all the same.
+func madeNothing(err error) bool {
+	var limited *RateLimitError
+	return writeRefused(err) || errors.As(err, &limited) || errors.Is(err, errOtherRepository)
 }
 
 // recordCreated records the number of an entity the forge created and whose
@@ -591,6 +660,9 @@ func (p *Pusher) recordCreated(ctx context.Context, err error, kind, blockID str
 func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef,
 	allow func() bool, c *store.CommentPushCandidate, res *PushResult) (bool, error) {
 
+	if res.leaves(c.BlockID) {
+		return true, nil
+	}
 	block := &store.Block{Content: c.Content, Metadata: c.Metadata}
 	ctxFields, ctxH := ctxCommentBase(block, c.BaseFields)
 	base, _ := parseIssueProjection(c.BaseFields)
@@ -660,12 +732,11 @@ func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, cl
 	}
 	var id int64
 	var created *time.Time
-	cont, err := p.create(ctx, c.BlockID, c.BaseHash, allow, res, func(ctx context.Context, conn *pgx.Conn) error {
+	cont, err := p.create(ctx, project, client, repo, entityKindComment, c.BaseHash, c.Mark, store.PendingCreate{BlockID: c.BlockID, Hash: ctxH, Fields: ctxFields, Issue: c.ParentForgeID}, allow, res, func(ctx context.Context, mark string) error {
 		var err error
-		if id, created, err = client.CreateComment(ctx, repo, c.ParentForgeID, body); err != nil {
-			return err
-		}
-		res.Pushed++
+		id, created, err = client.CreateComment(ctx, repo, c.ParentForgeID, markedBody(body, mark))
+		return err
+	}, func(ctx context.Context, conn *pgx.Conn) error {
 		noteNoStamp(c.BlockID, "comment create", created)
 		return store.FinalizePushCreateComment(ctx, conn, project.ID, c.BlockID, id, ctxH, ctxFields, created, projected)
 	})
