@@ -297,7 +297,12 @@ def _ignored(git: Git, root: Path, cancelled: Callable[[], bool]) -> dict[bytes,
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
     args = ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"]
     found = [rec for rec in git.iter_z(args, cwd=root, spec=spec, cancelled=cancelled) if rec]
-    above = {rec[: i + 1] for rec in found for i, ch in enumerate(rec[:-1]) if ch == 0x2F}
+    above: set[bytes] = set()
+    for rec in found:
+        folder = rec[: rec.rfind(b"/", 0, -1) + 1]
+        while folder and folder not in above:
+            above.add(folder)
+            folder = folder[: folder.rfind(b"/", 0, -1) + 1]
     return {rec.rstrip(b"/"): "ignored" for rec in found if rec not in above}
 
 
@@ -406,12 +411,19 @@ def _entries(raw: bytes) -> list[tuple[str, bytes]]:
 
 
 def filter_stash(
-    git: Git, root: str, entries: Sequence[dict], cfg: PolicyConfig, *, scratch: Path | None = None
+    git: Git,
+    root: str,
+    entries: Sequence[dict],
+    cfg: PolicyConfig,
+    *,
+    scratch: Path | None = None,
+    names: dict[bytes, str] | None = None,
 ) -> tuple[list[dict], list[NotTransferred]]:
     """R23: keep a stash entry only when none of its work-tree, index and untracked (``stash -u``) commits adds or
     changes a path with a denied name or a key-sniffing blob relative to its base; such an entry is withheld as a
     whole and listed, unless the path was released locally with ``--include-secret``. Blobs are sniffed in memory
-    (``policy.sniff_bytes``); ``scratch`` is accepted for compatibility and no longer written to."""
+    (``policy.sniff_bytes``); ``scratch`` is accepted for compatibility and no longer written to. ``names`` (when given)
+    takes every path of a withheld entry (``gitops.LeftOut``): what it took out of the work tree is still here."""
     r = Path(root)
     spec = GitEnvSpec(profile="source", ceiling=r.parent)
     kept: list[dict] = []
@@ -448,6 +460,9 @@ def filter_stash(
                 break
         if bad:
             withheld.append(NotTransferred(f"stash@{{{n}}} ({entry.get('message', '')}): {bad}", "stash_secret"))
+            for left, right in pairs if names is not None else ():
+                args = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--end-of-options", left, right]
+                names |= {p: "stash" for p in git.iter_z(args, cwd=r, spec=spec) if p}
         else:
             kept.append({"commit": commit, "message": str(entry.get("message", ""))})
     return kept, withheld
@@ -782,7 +797,8 @@ def pack_repo(
     )
     refs = _refs(git, r)
     stash_all = _stash_entries(git, r)
-    stash, withheld = filter_stash(git, str(r), stash_all, cfg, scratch=workdir / "sniff")
+    stashed: dict[bytes, str] = {}
+    stash, withheld = filter_stash(git, str(r), stash_all, cfg, scratch=workdir / "sniff", names=stashed)
     remotes, upstreams = _remotes(git, r)
     basis = tuple(sorted(b for b in set(basis_candidates) if probe.has_commit(str(r), b)))
     lfs_wanted = (common / "lfs").is_dir()
@@ -839,7 +855,7 @@ def pack_repo(
     paths = GitProbe(git, profile="received").ls_tree_paths(str(repo), state.worktree_tree)
     case_pairs, ntfs_invalid, name_warnings = name_report(paths)
     warnings += name_warnings
-    names = {**_ignored(git, r, cancelled), **again.names, **scan.names}
+    names = {**stashed, **_ignored(git, r, cancelled), **again.names, **scan.names}
     add_unsent(r, {os.fsencode(p) for p in paths}, names, cancelled)
     return GitPackResult(
         state=state,

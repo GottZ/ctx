@@ -757,13 +757,20 @@ class WorkspaceTxn:
     # -- prepare ------------------------------------------------------------------------------------------
 
     def prepare_item(
-        self, item: PlanItem, decision: TargetDecision, pack_item: dict, *, out_row: MapRow | None = None
+        self,
+        item: PlanItem,
+        decision: TargetDecision,
+        pack_item: dict,
+        *,
+        out_row: MapRow | None = None,
+        in_row: MapRow | None = None,
     ) -> None:
         """PREPARE one item according to ``decision`` (DESIGN §3.4 step 1). Update/return attempts that turn out
         to conflict (dirty, diverged, changed since the handover, case collision) fall back to a fresh directory at
         the conflict's fallback. ``out_row`` is the map row whose state applies: the ``out`` row (return mode) or
-        the ``in`` row with the tree fingerprint (tree update mode). The target's byte cap and free space hold for
-        all items of the job together (``_JobRoom``, H11)."""
+        the ``in`` row with the tree fingerprint (tree update mode); ``in_row`` the ``in`` row in any case, which says
+        what the other machine sent here before. The target's byte cap and free space hold for all items of the job
+        together (``_JobRoom``, H11)."""
         self._room.reset()
         if decision.mode is DestMode.SKIP:
             self.journal("info", f"prepare:{item.item_id}", {"mode": "skip"})
@@ -771,7 +778,7 @@ class WorkspaceTxn:
         kind = pack_item.get("kind")
         prepared: _Prepared
         if kind == "git_repo":
-            prepared = self._prepare_git(item, decision, pack_item, out_row)
+            prepared = self._prepare_git(item, decision, pack_item, out_row, in_row)
         elif kind == "file_tree":
             prepared = self._prepare_tree(item, decision, pack_item, out_row)
         elif kind == "extra_file":
@@ -788,8 +795,10 @@ class WorkspaceTxn:
             {"mode": prepared.mode.value, "dest": str(prepared.dest), "warnings": warnings},
         )
 
-    def _prepare_git(self, item, decision, pack_item, out_row) -> _Prepared:
+    def _prepare_git(self, item, decision, pack_item, out_row, in_row) -> _Prepared:
         cfg = self._require_cfg()
+        before = git_state_of(in_row.state if in_row else None)
+        received = before.worktree_tree if before is not None else None
         if decision.mode in (DestMode.UPDATE, DestMode.RETURN) and decision.conflict is None:
             dest = Path(decision.dest)
             try:
@@ -813,6 +822,7 @@ class WorkspaceTxn:
                         qdir=self.staging / "quarantine" / item.item_id,
                         rules=self.rules,
                         room=self._room.check,
+                        received=received,
                     )
                 else:
                     state = gitapply.prepare_update(
@@ -826,6 +836,7 @@ class WorkspaceTxn:
                         rules=self.rules,
                         room=self._room.check,
                         tmp=self.staging / "git-tmp" / item.item_id,
+                        received=received,
                     )
                 return _Prepared(item.item_id, "git", state.mode, dest, pack_item, state)
             except ConflictError as exc:

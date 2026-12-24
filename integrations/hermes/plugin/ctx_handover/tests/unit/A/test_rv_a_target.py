@@ -50,7 +50,7 @@ def test_rv_a_workspace_warnings_reach_the_commit_ack(env):  # noqa: F811
     is told at the end: ``CommitAck.warnings``."""
 
     class WarningTxn(WorkspaceTxn):
-        def prepare_item(self, item, decision, pack_item, *, out_row) -> None:
+        def prepare_item(self, item, decision, pack_item, *, out_row, in_row=None) -> None:
             super().prepare_item(item, decision, pack_item, out_row=out_row)
             self.warnings = [
                 *getattr(self, "warnings", []),

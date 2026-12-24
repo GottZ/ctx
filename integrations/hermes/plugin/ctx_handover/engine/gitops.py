@@ -1990,6 +1990,10 @@ class LeftOut:
         self.names = dict(names)
         self.complete = complete
         self.shown = dict(shown or {})
+        self.stashed = {name for name, why in self.names.items() if why == "stash"}
+        """Paths of a stash entry the sender held back: what it took out of the work tree is still there."""
+        self.unnamed_stash = not complete and "stash_secret" in self.shown.values()
+        """An older sender held back a stash entry and does not say which paths it is about."""
 
     def why(self, rel: bytes) -> str | None:
         """The reason ``rel`` or a folder above it was not sent, None when the list does not name it."""
@@ -2057,7 +2061,7 @@ def read_left(store: BlockSource, item_pack: Mapping) -> LeftOut:
             pass  # unreadable is unknown: nothing counts as deleted
     lists = [item_pack.get(key) for key in ("excluded", "skipped")]
     known = [e for part in lists if isinstance(part, list) for e in part if isinstance(e, dict)]
-    whole = item_pack.get("kind") == "file_tree" and oid is None
+    whole = item_pack.get("kind") == "file_tree" and "left" not in item_pack
     return LeftOut(
         {},
         whole and all(isinstance(part, list) and len(part) < DOC_LIST_CAP for part in lists),
@@ -2077,6 +2081,7 @@ _WHY_LEFT = {
     "missing": "changed while it was read",
     "changed": "changed while it was read",
     "unwatched": "git there is told not to look at its changes",
+    "stash": "in a stash entry that was held back",
     "refused": "not accepted here",
 }
 _KEPT_LINE = 450
@@ -2086,16 +2091,19 @@ _KEPT_LINE = 450
 def kept_warnings(dest: str | os.PathLike, kept: Iterable[tuple[str, str | None]]) -> list[str]:
     """The lines that name what a receiver left as it was although the pack does not hold it: ``(name, reason)``, the
     reason None where the sender did not say whether it still has the file."""
-    known, unknown = [], []
+    known, unknown, own = [], [], []
     for name, why in kept:
         if why is None:
             unknown.append(name)
+        elif why == "own":
+            own.append(name)
         else:
             known.append(f"{name} ({_WHY_LEFT.get(why, why)})")
     out: list[str] = []
     for names, head in (
         (known, "kept here, the other machine did not send it"),
         (unknown, "kept here, the other machine did not send it and did not say that it deleted it"),
+        (own, "kept here as this machine has it, the other machine still has the version from before"),
     ):
         line = ""
         for name in names[:DOC_LIST_CAP]:

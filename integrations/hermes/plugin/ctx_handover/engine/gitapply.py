@@ -1298,9 +1298,12 @@ def _spare(
     A path the received work tree lacks goes only when the sender deleted it: git tracked it there and found it gone;
     ``left`` is complete and does not name it; something else has its place there; or a commit took it away and nothing
     here goes beyond the last commit, so the history keeps it. A path whose changes the sender held back arrives as its
-    last commit has it: that replaces what is here only where a commit there changed it. What stays keeps what is staged
-    of it. A link or a repository in place of a folder says nothing about what was in the folder: with uncommitted files
-    here that is a conflict (the caller puts the copy elsewhere)."""
+    last commit has it: that replaces what is here only where a commit there changed it. The same goes for a file whose
+    changes the sender stashed and held back with the stash entry. What stays keeps what is staged of it.
+
+    ``ConflictError`` (the caller puts the copy elsewhere) where neither is right: a link or a repository in place of a
+    folder says nothing about the uncommitted files that are in the folder here, and a version of a file of which the
+    sender held back other changes does not say what became of uncommitted changes here."""
     env = None
     if tmp is not None:
         for sub in ("info", "pack"):
@@ -1313,7 +1316,8 @@ def _spare(
 
     back = diff(worktree_tree, item.worktree_tree)
     lost = [p for p, c in back.items() if c.status == b"D"]
-    if not lost and not item.held:
+    held = item.held | left.stashed
+    if not lost and not held and not left.unnamed_stash:
         return item, []
     base = head or git.out([*_bare(q), "hash-object", "-t", "tree", "--stdin"], cwd=None, spec=RECEIVED, input=b"")
     here, there, staged = diff(base, worktree_tree), diff(base, item.worktree_tree), diff(base, index_tree)
@@ -1341,14 +1345,23 @@ def _spare(
             )
         trees[path] = back[path].old
         kept.append((display_path(path), why))
-    for path in item.held & back.keys():
+    for path in held & there.keys():
+        theirs = there[path]
+        mine = {c.new for c in (here.get(path), staged.get(path)) if c is not None}
+        if theirs.status != b"D" and mine - {theirs.new}:
+            raise ConflictError(
+                "the other machine held back changes to a file, and what it sent of the file would replace uncommitted "
+                f"changes here ({display_path(path)!r})",
+                kind="dirty",
+            )
+    for path in back.keys() if left.unnamed_stash else held & back.keys():
         change = back[path]
         if change.status == b"D" or path in there:
             continue
         trees[path] = change.old
         if change.status != b"A":
-            kept.append((display_path(path), left.why(path) or "secret"))
-    stays = {p for p in item.held if p not in there or there[p].status == b"D"} | trees.keys()
+            kept.append((display_path(path), left.why(path) or ("secret" if path in item.held else None)))
+    stays = {p for p in held if p not in there or there[p].status == b"D"} | trees.keys()
     index = {p: staged[p].new for p in stays & staged.keys()}
     if not trees and not index:
         return item, []
@@ -1386,28 +1399,106 @@ def _restage(git: Git, repo: Path, state: GitApplyState, spec: GitEnvSpec, alt: 
 
 
 def _refuse_private_changes(
-    git: Git, repo: Path, tree: str, changed: set[bytes], *, env: dict | None, scratch: Path
+    git: Git, repo: Path, changes: Mapping[bytes, _Change], *, env: dict | None, scratch: Path | None
 ) -> None:
-    """``changed``: files this machine held back when it handed the repository over (``tree``: what it handed over), and
-    that a commit of the other machine changes or deletes. Changes of its own in one of them are nowhere else: the copy
-    goes elsewhere. Asked as the forward step will ask, with an index of its own."""
-    if not changed:
+    """``changes``: what the step replaces or deletes, with what should lie here (what this machine handed over, or its
+    last commit). A file that is not that now was held back then, or changed where git does not look: its content is
+    nowhere else, so the copy goes elsewhere. Asked as the forward step will ask, with an index of its own."""
+    entries = {p: c.old for p, c in changes.items() if c.status != b"A" and c.old[0] != b"160000"}
+    if not entries:
         return
     spec = _wt_spec(repo)
     with tempfile.TemporaryDirectory(prefix="look-", dir=scratch) as tmp:
         env = {**(env or {}), "GIT_INDEX_FILE": os.path.join(tmp, "index")}
-        git.run(["read-tree", "--end-of-options", tree], cwd=repo, spec=spec, env_extra=env)
+        _index_info(git, [], entries, cwd=repo, spec=spec, env=env)
         git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=env, check=False)
         proc = git.run(["diff-files", "-z", "--name-only"], cwd=repo, spec=spec, env_extra=env)
-    mine = sorted(changed & set(proc.stdout.split(b"\x00")))
+    root = os.fsencode(repo)
+    mine = [p for p in proc.stdout.split(b"\x00") if p and os.path.lexists(os.path.join(root, p))]
     if mine:
         shown = ", ".join(repr(display_path(p)[:200]) for p in mine[:5])
         raise ConflictError(
-            "the other machine committed a change to a file that has changes of its own here, which were not handed "
-            f"over ({shown})",
+            f"the handover would replace files that have changes here which were not handed over ({shown})",
             kind="dirty",
             path=str(repo),
         )
+
+
+def _own_versions(
+    git: Git,
+    q: Path,
+    repo: Path,
+    new: Mapping[bytes, _Entry],
+    tree: str,
+    received: str | None,
+    env: dict | None,
+) -> dict[bytes, str | None]:
+    """The files of ``new`` (paths the received work tree ``tree`` adds) that already lie here and stay: the ones with
+    the same content (None) — and the ones this machine changed and held back while the other one still has what
+    ``received``, the work tree it sent here before, had (``"own"``)."""
+    root = os.fsencode(repo)
+    here = []
+    for path, (mode, _) in new.items():
+        with contextlib.suppress(OSError):
+            if mode in _PLAIN and b"\n" not in path and stat.S_ISREG(os.lstat(os.path.join(root, path)).st_mode):
+                here.append(path)
+    if not here:
+        return {}
+    args = ["hash-object", "--no-filters", "--stdin-paths"]
+    lines = b"".join(p + b"\n" for p in here)
+    proc = git.run(args, cwd=repo, spec=_wt_spec(repo), input=lines, check=False)
+    now = dict(zip(here, proc.stdout.split(), strict=False)) if proc.returncode == 0 else {}
+    out: dict[bytes, str | None] = {p: None for p in here if now.get(p) == new[p][1]}
+    if received is not None and len(out) < len(here):
+        listing = [*_bare(q), "diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options", received, tree]
+        with contextlib.suppress(GitCommandError):  # git may have dropped that tree by now: then nobody knows
+            since = _changes(git, listing, cwd=None, spec=RECEIVED, env=env)
+            out |= {p: "own" for p in here if p not in out and p not in since}
+    return out
+
+
+def _leave_own(
+    git: Git,
+    q: Path,
+    repo: Path,
+    base: str,
+    applied: _Item,
+    received: str | None,
+    tmp: Path | None,
+    kept: list[tuple[str, str | None]],
+) -> tuple[_Item, tuple[str, ...], dict[bytes, _Change]]:
+    """``applied`` without the files that lie here already and stay (``_own_versions``; named in ``kept``), the paths it
+    adds to ``base``, and every change from ``base``. The index gets them as they were received."""
+    env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(_out_objects(tmp))} if tmp is not None else None
+    tree = applied.worktree_tree
+    listing = [*_bare(q), "diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options", base, tree]
+    changes = _changes(git, listing, cwd=None, spec=RECEIVED, env=env)
+    if tmp is not None:
+        new = {p: c.new for p, c in changes.items() if c.status == b"A"}
+        own = _own_versions(git, q, repo, new, tree, received, env)
+        if own:
+            none = (b"0", b"0" * len(tree))
+            objects = {"GIT_OBJECT_DIRECTORY": str(_out_objects(tmp))}
+            objects["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(q / "objects")
+            without = _graft(
+                git, _bare(q), tree, dict.fromkeys(own, none), cwd=None, spec=RECEIVED, env=objects, scratch=tmp
+            )
+            applied = dataclasses.replace(applied, worktree_tree=without)
+            changes = {p: c for p, c in changes.items() if p not in own}
+            kept.extend((display_path(p), why) for p, why in sorted(own.items()) if why is not None)
+    return applied, tuple(os.fsdecode(p) for p, c in changes.items() if c.status == b"A"), changes
+
+
+def _store_tree(git: Git, repo: Path, tree: str, spec: GitEnvSpec, alt: dict | None, scratch: Path | None) -> None:
+    """Write ``tree`` into the repository where only ``alt`` holds it. git remembers with an index the tree it was read
+    from, and ``git gc`` fails later on one it cannot find. The files it names are in the repository already."""
+    if alt is None:
+        return
+    listing = git.run(["ls-tree", "-r", "-z", "--full-tree", tree], cwd=repo, spec=spec, env_extra=alt).stdout
+    with tempfile.TemporaryDirectory(prefix="store-", dir=scratch) as tmp:
+        env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        git.run(["update-index", "-z", "--index-info"], cwd=repo, spec=spec, env_extra=env, input=listing)
+        git.run(["write-tree"], cwd=repo, spec=spec, env_extra=env, check=False)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1634,27 +1725,6 @@ def _common_checks(
     return attribute_filter_names(git, q, item.worktree_tree), found
 
 
-def _added(git: Git, q: Path, base: str, tree: str, *, env: dict | None = None) -> tuple[str, ...]:
-    proc = git.run(
-        [
-            *_bare(q),
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=A",
-            "--end-of-options",
-            base,
-            tree,
-        ],
-        cwd=None,
-        spec=RECEIVED,
-        env_extra=env,
-    )
-    return tuple(os.fsdecode(p) for p in proc.stdout.split(b"\x00") if p)
-
-
 def prepare_update(
     git: Git,
     store: BlockSource,
@@ -1667,6 +1737,7 @@ def prepare_update(
     rules: PlatformRules | None = None,
     room: RoomCheck | None = None,
     tmp: Path | None = None,
+    received: str | None = None,
 ) -> GitApplyState:
     """Update mode PREPARE (DESIGN §9.5): the destination must be a clean repository (status empty incl.
     untracked, no in-progress operation, no ``index.lock``) whose HEAD is an ancestor of the source HEAD; only
@@ -1674,7 +1745,7 @@ def prepare_update(
     ``unsafe_paths`` | ``not_ours``) — the caller then materialises fresh at the fallback. ``dirty`` also when an
     ignored file or directory lies where the update writes (``obstructions``, B2). ``room``: as in ``prepare_fresh``.
     ``tmp`` holds the trees with what stays here (``_spare``) until the job is over; without it such a file is a
-    conflict."""
+    conflict. ``received``: the work tree the other machine sent here before (``_own_versions``)."""
     git.ensure_supported()
     item = parse_item(item_pack)
     dest = Path(dest)
@@ -1718,8 +1789,8 @@ def prepare_update(
         _, found = _common_checks(git, q, item, dest, cfg, rules, room, store=store, common=common)
         ci = (rules or cfg.platform_rules()).case_insensitive
         applied, kept = _spare(git, q, item, h0, h0, h0, read_left(store, item_pack), tmp, case_insensitive=ci)
-        alt = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(_out_objects(tmp))} if applied is not item else None
-        added = _added(git, q, h0, applied.worktree_tree, env=alt)
+        applied, added, changes = _leave_own(git, q, dest, h0, applied, received, tmp, kept)
+        _refuse_private_changes(git, dest, changes, env=None, scratch=tmp)
         _refuse_obstructions(git, dest, h0, added, case_insensitive=ci)
         new_dirs = _new_dirs(dest, added)
         lfs_warnings = place_lfs(git, dest, store, item.lfs, checkout=False) if item.lfs else []
@@ -1811,12 +1882,14 @@ def prepare_return(
     qdir: Path | None = None,
     rules: PlatformRules | None = None,
     room: RoomCheck | None = None,
+    received: str | None = None,
 ) -> GitApplyState:
     """Return mode PREPARE (R4, DESIGN §9.5): the destination's current ``(HEAD, index tree, work-tree tree)``,
     recomputed with the **recorded** exclusions, must equal ``out_state`` — "unchanged since the handover", dirty
     work included, not "clean". Otherwise ``ConflictError(kind=changed_since_handover)`` names what changed;
     ``ConflictError(kind=dirty)`` when an ignored file or directory lies where the return writes (B2), or a file this
-    machine held back has changes of its own that the return would replace. ``room``: as in ``prepare_fresh``."""
+    machine held back has changes of its own that the return would replace. ``room``: as in ``prepare_fresh``;
+    ``received``: as in ``prepare_update``."""
     git.ensure_supported()
     item = parse_item(item_pack)
     dest = Path(dest)
@@ -1853,14 +1926,9 @@ def prepare_return(
         alt = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(_out_objects(Path(tmp)))}
         ours = (out_state.head or None, out_state.index_tree, out_state.worktree_tree)
         applied, kept = _spare(git, q, item, *ours, read_left(store, item_pack), Path(tmp), case_insensitive=ci)
-        own = frozenset(pathspec_path(s) for s in out_state.exclude_pathspecs)
-        if own:
-            listing = [*_bare(q), "diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options"]
-            listing += [out_state.worktree_tree, applied.worktree_tree]
-            changed = own & _changes(git, listing, cwd=None, spec=RECEIVED, env=alt).keys()
-            _refuse_private_changes(git, dest, out_state.worktree_tree, changed, env=alt, scratch=Path(tmp))
-        staged = _staged_aside(git, dest, own)
-        added = _added(git, q, out_state.worktree_tree, applied.worktree_tree, env=alt)
+        applied, added, changes = _leave_own(git, q, dest, out_state.worktree_tree, applied, received, Path(tmp), kept)
+        _refuse_private_changes(git, dest, changes, env=alt, scratch=Path(tmp))
+        staged = _staged_aside(git, dest, frozenset(pathspec_path(s) for s in out_state.exclude_pathspecs))
         _refuse_obstructions(git, dest, out_state.worktree_tree, added, case_insensitive=ci, env=alt)
         new_dirs = _new_dirs(dest, added)
         lfs_warnings = place_lfs(git, dest, store, item.lfs, checkout=False) if item.lfs else []
@@ -2122,6 +2190,8 @@ def commit(
     _refuse_obstructions(git, repo, base, state.added_paths, case_insensitive=state.case_insensitive, env=alt)
     filters = attribute_filter_names(git, _bare_of(git, repo), received.worktree_tree)
     spec = _wt_spec(repo, filters=filters)
+    if state.index_tree is not None:
+        _store_tree(git, repo, state.index_tree, spec, alt, state.tmp)
     if mark is not None:
         mark()
     try:
@@ -2165,7 +2235,10 @@ def _step_back(git: Git, state: GitApplyState, item_pack: dict, repo: Path, scra
     """Undo what a forward step that stopped somewhere did. One that only read a tree into the index left the prepared
     state, except for what is staged outside the handover (``GitApplyState.staged``)."""
     if _pre_state(git, state, repo, scratch, peer):
-        _restage(git, repo, state, _wt_spec(repo), _alt_env(state))
+        spec, alt = _wt_spec(repo), _alt_env(state)
+        if state.out_state is not None:
+            _store_tree(git, repo, state.out_state.index_tree, spec, alt, state.tmp)
+        _restage(git, repo, state, spec, alt)
     else:
         rollback(git, state, item_pack, partial=True)
 
@@ -2337,6 +2410,26 @@ def _release_added(
     return bool(names)
 
 
+def _refuse_moved(git: Git, repo: Path, state: GitApplyState, item: _Item | None, current: Mapping[str, str]) -> None:
+    """The inverse never takes a commit off a branch or out of HEAD that it did not put there."""
+    moved = [n for n, new in state.planned_refs.items() if current.get(n) not in (None, new, state.old_refs.get(n))]
+    if item is not None and not moved:
+        head, ref = head_info(git, repo)
+        known = {state.h0, item.head_commit, state.planned_refs.get(state.head_ref_before or "")}
+        if head not in known or ref not in (state.head_ref_before, item.head_ref):
+            moved = [ref or "HEAD"]
+    if moved:
+        raise ConflictError(
+            f"{moved[0]} in {repo} was moved after the handover was interrupted (a commit or a checkout); the plugin "
+            "does not take that back: put new commits on a branch of their own and check out what was there, then try "
+            "again",
+            kind="changed_since_handover",
+            needs_attention=True,
+            path=str(repo),
+            ref=moved[0],
+        )
+
+
 def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, partial: bool = False) -> None:
     """Inverse of ``commit`` (DESIGN §3.4 c1 inverse); idempotent. For fresh mode ``state.dest`` must be the path
     ``commit`` returned. ``partial=True``: the forward step may have stopped anywhere (an exception or a crash in
@@ -2359,16 +2452,7 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
     alt = _alt_env(state)
     item = _applied(parse_item(item_pack), state) if item_pack is not None else None
     current = _current_refs(git, repo)
-    moved = [n for n, new in state.planned_refs.items() if current.get(n) not in (None, new, state.old_refs.get(n))]
-    if moved:
-        raise ConflictError(
-            f"{moved[0]} in {repo} has commits made after the handover was interrupted; the plugin does not take them "
-            "off the branch: move them to a branch of their own, then try again",
-            kind="changed_since_handover",
-            needs_attention=True,
-            path=str(repo),
-            ref=moved[0],
-        )
+    _refuse_moved(git, repo, state, item, current)
     if state.mode is DestMode.RETURN and partial and item is not None:
         out = state.out_state
         assert out is not None  # noqa: S101 - return states carry it
@@ -2376,6 +2460,7 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
         kept = _keep_changed(git, repo, state.added_paths, spec, alt)
         _release_added(git, repo, state, kept, spec, alt)
         _reset(git, repo, state, out.worktree_tree, foreign, spec, alt)
+        _store_tree(git, repo, out.index_tree, spec, alt, state.tmp)
         git.run(["read-tree", "--end-of-options", out.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
         git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)
@@ -2406,6 +2491,7 @@ def rollback(git: Git, state: GitApplyState, item_pack: dict | None = None, *, p
                 spec=spec,
                 env_extra=alt,
             )
+        _store_tree(git, repo, out.index_tree, spec, alt, state.tmp)
         git.run(["read-tree", "--end-of-options", out.index_tree], cwd=repo, spec=spec, env_extra=alt)
         _restage(git, repo, state, spec, alt)
         git.run(["update-index", "-q", "--refresh"], cwd=repo, spec=spec, env_extra=alt, check=False)

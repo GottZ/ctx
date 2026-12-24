@@ -140,19 +140,28 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **What a handover takes away in a folder that is already there.** A project that returns to its folder, or a later
   handover into the same folder, deletes a file there only when the other machine deleted it. Everything the other
   machine still has and did not send stays here as it was: too large, held back as a possible secret, ignored there, no
-  regular file, unreadable, inside a repository of its own, hidden from git, changed while it was read. The final message and
-  `/handover status` name it ("kept here, the other machine did not send it"); the newer content is only on the other
-  machine. In detail:
+  regular file, unreadable, inside a repository of its own, hidden from git, in a stash entry that was held back,
+  changed while it was read. The final
+  message and `/handover status` name it ("kept here, the other machine did not send it"); the newer content is only on
+  the other machine. In detail:
   - *Repositories.* Uncommitted and staged changes of a tracked file stay when the other machine held back its changes
-    to that file, unless it committed a change to it: then that commit arrives. A file it took out of the repository
-    and kept (`git rm --cached`) stays as an untracked one. Branches, tags and stash entries are never deleted.
+    to that file. A file it took out of the repository and kept (`git rm --cached`) stays as an untracked one; the
+    repository then counts as changed here until you ignore, commit or delete that file, and a later handover into it
+    goes to a new folder. Branches, tags and stash entries are never deleted.
+  - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
+    travel (`.env`, an ignored folder), nothing arrives for it.
   - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its
     lists of files not sent stand in, unless one is full (1000 names). In a repository only git's own record counts: an
     untracked file that was really deleted there stays here and is named ("… and did not say that it deleted it");
-    delete it yourself. The same holds when the list cannot be read.
+    delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
+    that machine still has it as an ignored file; the history keeps it. The same holds when the list cannot be read.
   - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
-    folder with uncommitted files; without git, a file has the place of a folder; the other machine committed a change
-    to a file that has changes of its own here which were not sent.
+    folder with uncommitted files; without git, a file has the place of a folder or the reverse; the other machine sends
+    a version of a file, holds back other changes to it, and the file has uncommitted changes here; what arrives would
+    replace changes here that were not handed over.
+  - *The way there again.* The machine that held a file back keeps its own version when the project comes the next time
+    and the other machine still has the one from before ("kept here as this machine has it"). In a folder without git,
+    and when both changed the file, the project goes to a new folder.
   - Without git, folders that are empty afterwards stay.
   - **A receiving machine with 0.1.8 or older deletes** what the sender does not send, whatever version the sender has.
     Update the machine that gets a project back first. Until then, hand back with `--no-workspace` and copy the files

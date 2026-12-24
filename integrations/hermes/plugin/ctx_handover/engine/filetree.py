@@ -795,7 +795,12 @@ def prepare_update(
     todo: list[_Checked] = []
     for c in (c for c in checked if c.entry["type"] in ("file", "symlink")):  # read-only: what must be staged
         final = _join(dest, c.rel)
-        _parents_real(dest, c.rel)
+        try:
+            _parents_real(dest, c.rel)
+        except PolicyDenied as exc:  # what lies here is what the plugin knows (checked above): no attack
+            raise ConflictError(
+                "a file at the destination is where the handover needs a folder", kind="foreign"
+            ) from exc
         rec = recorded.get(c.key)
         if c.entry["type"] == "file":
             m: ObjectManifest = object_manifest(store, c.entry["object"])
@@ -918,11 +923,19 @@ def _key_bytes(key: str) -> bytes:
     return key.encode("utf-8")
 
 
-def _move(src: Path, dst: Path) -> None:
+def _stamp(path: Path) -> tuple[int, int, int]:
+    st = os.lstat(path)
+    return st.st_size, st.st_mtime_ns, st.st_ino
+
+
+def _move(src: Path, dst: Path, expected: tuple[int, int, int] | None = None) -> None:
     """``os.replace`` across filesystems too. The copy goes to ``<dst>.part`` and is renamed into place before
-    ``src`` is removed, so ``dst`` existing always means a complete copy (crash resumption, contract X11)."""
+    ``src`` is removed, so ``dst`` existing always means a complete copy (crash resumption, contract X11).
+    ``expected`` (``_stamp``): what ``src`` is; a file written to until it was moved ⇒ ``ConflictError``."""
     try:
         os.replace(src, dst)
+        if expected is not None and _stamp(dst) != expected:
+            raise _changed(src)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
@@ -933,6 +946,9 @@ def _move(src: Path, dst: Path) -> None:
             os.symlink(os.readlink(src), part)
         else:
             shutil.copy2(src, part, follow_symlinks=False)
+        if expected is not None and _stamp(src) != expected:
+            os.unlink(part)
+            raise _changed(src) from None
         os.replace(part, dst)
         os.unlink(src)
 
@@ -1065,15 +1081,10 @@ def commit(state: TreeApplyState) -> dict:
             raise _appeared(final)
     try:
         for final, backup in pending:
-            _move(final, backup)
-            st = os.lstat(backup)
-            if (st.st_size, st.st_mtime_ns) != expected[final][:2]:  # written to between the check and the move
-                raise _changed(final)
+            _move(final, backup, expected[final])
         for final, backup in state.backups:  # a cross-device move that stopped after the copy left the original
-            if os.path.lexists(backup) and os.path.lexists(final):
-                st = os.lstat(final)
-                if (st.st_size, st.st_mtime_ns, st.st_ino) == expected.get(final):
-                    os.unlink(final)
+            if os.path.lexists(backup) and os.path.lexists(final) and _stamp(final) == expected.get(final):
+                os.unlink(final)
         for temp, final in state.staged:  # free at PREPARE or moved to its backup: filled only while free (H10)
             if os.path.lexists(temp):
                 _swap_in(temp, final)
@@ -1119,11 +1130,9 @@ def _undo_update(state: TreeApplyState) -> None:
     for final, backup in state.backups:
         if not os.path.lexists(backup):
             continue
-        if os.path.lexists(final) and final not in written:
-            st = os.lstat(final)
-            if (st.st_size, st.st_mtime_ns, st.st_ino) != originals.get(final):
-                changed.append((final, backup))
-                continue
+        if os.path.lexists(final) and final not in written and _stamp(final) != originals.get(final):
+            changed.append((final, backup))
+            continue
         _move(backup, final)
     if changed:
         final, backup = changed[0]

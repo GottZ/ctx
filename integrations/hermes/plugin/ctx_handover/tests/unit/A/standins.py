@@ -561,7 +561,7 @@ class WorkspaceTxn:
     def map_states(self) -> dict:
         return {k: {"tree": {"v": 1, "files": {}}} for k in self.items}
 
-    def prepare_item(self, item, decision, pack_item, *, out_row) -> None:
+    def prepare_item(self, item, decision, pack_item, *, out_row, in_row=None) -> None:
         partial = self.staging / "partial" / item.item_id
         partial.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(partial, 0o700)

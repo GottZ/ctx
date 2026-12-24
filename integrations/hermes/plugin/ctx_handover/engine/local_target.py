@@ -753,8 +753,9 @@ class LocalTarget:
                 if item.kind is ItemKind.HERMES_FILE:
                     hermes_files.append(pack_item)
                     continue
-                row = self.ledger.map_out(decision.dest, peer_id) or self.ledger.map_in(decision.dest, peer_id)
-                txn.prepare_item(item, decision, pack_item, out_row=row)
+                in_row = self.ledger.map_in(decision.dest, peer_id)
+                row = self.ledger.map_out(decision.dest, peer_id) or in_row
+                txn.prepare_item(item, decision, pack_item, out_row=row, in_row=in_row)
             dests = [list(d) for d in txn.dests()]
             # what the workspace fell back to (a conflict ⇒ fresh directory, no git-lfs …) is told at the end
             ws_warnings = [str(w) for w in getattr(txn, "warnings", ()) or ()]

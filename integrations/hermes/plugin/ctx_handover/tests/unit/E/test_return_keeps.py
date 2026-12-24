@@ -8,6 +8,7 @@ deleted, whatever the reason: too large, held back by the policy, ignored there,
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 from pathlib import Path
@@ -27,7 +28,7 @@ from ctx_handover.engine.model import (
     TargetDecision,
 )
 from ctx_handover.tests.fakes.git_fake import DirBlockStore
-from ctx_handover.tests.fakes.repo_builder import RepoBuilder
+from ctx_handover.tests.fakes.repo_builder import RepoBuilder, tree_digest
 from ctx_handover.tests.unit.E._support import make_cfg
 
 KEY = "-----BEGIN PRIVATE KEY-----\nMIIEfake\n-----END PRIVATE KEY-----\n"
@@ -59,6 +60,7 @@ class Trip:
         self.b = root / "proj"
         self.jobs = 0
         self.row: MapRow | None = None
+        self.in_row: MapRow | None = None
         self.warnings: list[str] = []
         self.skipped: list = []
         self.events: list[tuple[str, str, dict]] = []
@@ -115,7 +117,9 @@ class Trip:
             TargetDecision("w0", str(self.a), DestMode.RETURN, "return-mapping"),
             self.doc,
             out_row=self.row,
+            in_row=self.in_row,
         )
+        self.row_b_out = MapRow(str(self.b), "peer", str(self.a), "out", state=back.state)
         return txn
 
     def back(self, *, cfg=None, doc=None) -> Path:
@@ -123,6 +127,20 @@ class Trip:
         txn = self.prepare_back(cfg=cfg, doc=doc)
         self.commit(txn)
         self.landed(txn)
+        return Path(txn.dests()[0][1])
+
+    def forth(self, *, cfg=None) -> Path:
+        """A hands the folder over once more, and B gets it back in the place it handed it away from."""
+        out = self.pack(self.a, basis=self.basis(self.b), cfg=cfg)
+        txn = self.txn()
+        decision = TargetDecision("w0", str(self.b), DestMode.RETURN, "return-mapping")
+        txn.prepare_item(
+            _item(self.kind, self.a), decision, out.doc, out_row=self.row_b_out, in_row=getattr(self, "row_b", None)
+        )
+        self.commit(txn)
+        self.warnings = list(txn.warnings)
+        self.row = MapRow(str(self.a), "peer", str(self.b), "out", state=out.state)
+        self.row_b = MapRow(str(self.b), "peer", str(self.a), "in", state=txn.map_states()["w0"])
         return Path(txn.dests()[0][1])
 
     def landed(self, txn) -> None:
@@ -309,15 +327,44 @@ def test_git_staged_content_of_a_held_back_file_stays_staged(repo):
 
 def test_git_a_change_the_other_machine_committed_arrives_although_the_file_is_held_back(repo):
     """Its last commit is what arrived; keeping the old file would undo that commit in the folder."""
-    repo.rb.write("w.txt", "committed there\n")
     repo.rb.write("clean.txt", "committed there\n")
-    repo.rb.add("w.txt", "clean.txt")
-    repo.rb.commit("two")
+    repo.rb.run("commit", "-qm", "two", "clean.txt", identity=True)
+    repo.rb.run("commit", "-qm", "three", "w.txt", identity=True)
     for rel in ("w.txt", "clean.txt"):
         repo.rb.write(rel, KEY)
     assert repo.back() == repo.a
-    assert repo.ra.path("w.txt").read_text() == "committed there\n"
     assert repo.ra.path("clean.txt").read_text() == "committed there\n"
+    assert repo.ra.path("w.txt").read_text() == MINE, "what was uncommitted here is in the commit"
+
+
+@pytest.mark.parametrize("staged_only", [False, True])
+def test_git_a_commit_of_a_part_does_not_replace_the_whole(repo, staged_only):
+    """B commits one of two changes A had not committed (or what A had staged) and holds the rest back: A alone has it
+    all."""
+    if staged_only:
+        repo.rb.commit("what was staged")
+        repo.rb.write("s.txt", KEY)
+    else:
+        repo.rb.write("w.txt", "one of two\n")
+        repo.rb.run("commit", "-qm", "a part", "w.txt", identity=True)
+        repo.rb.write("w.txt", KEY)
+    before = _view(repo.ra)
+    assert repo.back() != repo.a
+    assert _view(repo.ra) == before
+
+
+@pytest.mark.parametrize("older", [False, True])
+@pytest.mark.parametrize("untracked", [False, True])
+def test_git_what_the_other_machine_stashed_and_held_back_stays(repo, untracked, older):
+    """``git stash`` with a secret in it does not travel, and what it took out of the work tree is nowhere in the pack.
+    An older sender does not say which files that is about."""
+    repo.rb.write("clean.txt" if not untracked else "key.txt", KEY)
+    repo.rb.stash("wip", untracked=untracked)
+    assert repo.back(doc=_older if older else None) == repo.a
+    for rel in ("w.txt", "s.txt", "new.txt", "u.txt", "gone.txt", "sub/d.txt"):
+        assert repo.ra.path(rel).read_text() == MINE, rel
+        assert repo.named(rel) or (not untracked and rel in ("u.txt", "gone.txt", "sub/d.txt")), rel
+    assert repo.ra.out("show", ":s.txt") == "staged here" and repo.ra.out("show", ":new.txt") == "staged new"
 
 
 def test_git_a_file_taken_out_of_the_repository_but_kept_there_stays(repo):
@@ -396,6 +443,26 @@ def test_git_update_keeps_a_file_that_left_the_repository_only(repo):
     assert not repo.b.joinpath("w.txt").exists()
 
 
+def test_git_update_does_not_replace_a_change_hidden_from_git(repo):
+    repo.ra.run("reset", "-q", "--hard")
+    for rel in ("u.txt", "gone.txt", "sub/d.txt"):
+        repo.ra.path(rel).unlink(missing_ok=True)
+    shutil.rmtree(repo.b)
+    repo.go()
+    repo.rb.run("update-index", "--assume-unchanged", "clean.txt")
+    repo.rb.write("clean.txt", "hidden there\n")
+    repo.ra.write("clean.txt", "two\n")
+    repo.ra.add("clean.txt")
+    repo.ra.commit("two")
+    pack = repo.pack(repo.a, basis=repo.basis(repo.b))
+    txn = repo.txn()
+    decision = TargetDecision("w0", str(repo.b), DestMode.UPDATE, "map")
+    txn.prepare_item(_item(repo.kind, repo.a), decision, pack.doc, out_row=repo.row_b)
+    repo.commit(txn)
+    assert Path(txn.dests()[0][1]) != repo.b
+    assert repo.b.joinpath("clean.txt").read_text() == "hidden there\n"
+
+
 # -- an older sender (its pack has no ``left`` list) ---------------------------------------------------------------
 
 
@@ -412,7 +479,7 @@ def test_folder_from_an_older_sender_its_lists_say_what_it_kept(folder):
     assert not (folder.a / "gone.txt").exists(), "both lists are whole, so it is gone there"
 
 
-@pytest.mark.parametrize("lists", ["cut", "missing", "unreadable"])
+@pytest.mark.parametrize("lists", ["cut", "missing", "unreadable", "too long"])
 def test_folder_an_uncertain_list_deletes_nothing(folder, lists):
     (folder.b / "gone.txt").unlink()
 
@@ -421,11 +488,28 @@ def test_folder_an_uncertain_list_deletes_nothing(folder, lists):
             return {**_older(d), "skipped": [{"path": f"n{i}", "why": "ignored"} for i in range(gitops.DOC_LIST_CAP)]}
         if lists == "missing":
             return {k: v for k, v in _older(d).items() if k not in ("excluded", "skipped")}
+        if lists == "too long":  # the sender's list was larger than a receiver reads
+            return {**d, "left": None}
         return {**d, "left": "0" * 64}
 
     assert folder.back(doc=doc) == folder.a
     assert (folder.a / "gone.txt").read_text() == MINE
     assert any("did not say that it deleted it" in w and "gone.txt" in w for w in folder.warnings)
+
+
+def test_folder_a_file_that_is_not_accepted_here_is_not_deleted_for_it(folder, monkeypatch):
+    """The sender sent it, this machine refuses the entry: that says nothing about the file that lies here."""
+    from ctx_handover.engine import filetree
+    from ctx_handover.engine.policy import Verdict
+
+    real = filetree.check_tree_entry
+    doc = folder.pack(folder.b).doc
+    monkeypatch.setattr(
+        filetree, "check_tree_entry", lambda e: Verdict(False, "special") if e["path"] == "u.txt" else real(e)
+    )
+    assert folder.back(doc=lambda _: doc) == folder.a
+    assert (folder.a / "u.txt").read_text() == MINE
+    assert any("u.txt (not accepted here)" in w for w in folder.warnings)
 
 
 def test_git_from_an_older_sender_only_git_itself_proves_a_deletion(repo):
@@ -482,6 +566,72 @@ def test_git_own_changes_of_a_file_this_machine_held_back_are_never_replaced(rep
     assert repo.ra.path("w.txt").read_text() == MINE
 
 
+def test_git_a_version_sent_beside_a_held_back_stash_does_not_replace_uncommitted_changes(repo):
+    """B stashes A's changes with a secret among them, then works on: what it sends is not built on them."""
+    repo.rb.write("key.txt", KEY)
+    repo.rb.stash("wip", untracked=True)
+    repo.rb.write("w.txt", "new work there\n")
+    assert repo.back() != repo.a
+    assert repo.ra.path("w.txt").read_text() == MINE
+
+
+def test_git_a_change_hidden_from_git_after_the_handover_is_never_replaced(repo):
+    repo.ra.run("update-index", "--skip-worktree", "clean.txt")
+    repo.ra.write("clean.txt", "hidden here\n")
+    repo.rb.write("clean.txt", "edited there\n")
+    assert repo.back() != repo.a
+    assert repo.ra.path("clean.txt").read_text() == "hidden here\n"
+
+
+def test_folder_a_folder_in_place_of_a_file_goes_to_a_new_folder(folder):
+    (folder.b / "u.txt").unlink()
+    (folder.b / "u.txt").mkdir()
+    (folder.b / "u.txt" / "in.txt").write_text("in\n")
+    assert folder.back() != folder.a
+    assert (folder.a / "u.txt").read_text() == MINE
+
+
+# -- the way there again: this machine's own version of a file it held back -------------------------------------------
+
+
+@pytest.mark.parametrize("why", ["size", "key", "ignored", "ignored-same"])
+def test_git_the_next_handover_still_lands_in_place(repo, why):
+    """B held ``u.txt`` back, so A kept the version from before and sends it again. B's own is the newer one: it stays,
+    and the repository is not put into a new folder for it."""
+    cfg = None
+    if why == "size":
+        cfg = _grown(repo, "u.txt")
+    elif why == "key":
+        repo.rb.write("u.txt", KEY)
+    else:
+        (repo.b / ".git/info").mkdir(exist_ok=True)
+        (repo.b / ".git/info/exclude").write_text("u.txt\n")
+        repo.rb.write("u.txt", MINE if why == "ignored-same" else "newer there\n")
+    own = repo.rb.path("u.txt").read_text()
+    for n in range(2):
+        assert repo.back(cfg=cfg) == repo.a
+        repo.ra.write("clean.txt", f"edited here {n}\n")
+        assert repo.forth() == repo.b, repo.warnings
+        assert repo.rb.path("u.txt").read_text() == own
+        assert repo.rb.path("clean.txt").read_text() == f"edited here {n}\n"
+        assert any("u.txt" in w for w in repo.warnings) == (why != "ignored-same"), repo.warnings
+    if why != "ignored-same":
+        repo.back(cfg=cfg)
+        repo.ra.write("u.txt", "changed at both\n")
+        assert repo.forth() != repo.b, "two versions of one file"
+        assert repo.rb.path("u.txt").read_text() == own
+
+
+def test_git_a_released_secret_travels_again_and_again(repo):
+    (repo.a / ".env").write_text("TOKEN=1\n")
+    released = make_cfg(repo.home, repo.hermes_home, include_secret=(str(repo.a / ".env"),))
+    shutil.rmtree(repo.b)
+    repo.go(cfg=released)
+    for _ in range(2):
+        assert repo.back() == repo.a
+        assert repo.forth(cfg=released) == repo.b, repo.warnings
+
+
 # -- a step that stopped in the middle ----------------------------------------------------------------------------
 
 STEPS = ("read-tree", "update-index", "update-ref", "symbolic-ref")
@@ -528,13 +678,14 @@ def _busy_return(t: Trip) -> None:
     t.go()
     t.rb.write("clean.txt", "stash me\n")
     t.rb.stash("there", paths=["clean.txt"])
+    t.rb.write("clean.txt", "committed there\n")
+    t.rb.run("commit", "-qm", "there", "clean.txt", identity=True)
     t.rb.write("clean.txt", "edited there\n")
     t.rb.write("w.txt", KEY)
     t.rb.write("s.txt", KEY)
     t.rb.write(".gitignore", "u.txt\n")
     t.rb.remove("gone.txt")
     t.rb.write("added/there.txt", "new\n")
-    t.rb.commit("there", allow_empty=True)
 
 
 @pytest.mark.parametrize("nth", range(1, 11))
@@ -681,6 +832,49 @@ def test_git_the_inverse_drops_only_its_own_stash_entries(repo):
     assert [m for _, m in repo.ra.stash_list()] == ["On main: mine since"]
 
 
+@pytest.mark.parametrize("nth", [4, 6, 8, 99])
+@pytest.mark.parametrize("detached", [False, True])
+def test_git_a_commit_made_since_an_interruption_stays_where_it_is(repo, monkeypatch, nth, detached):
+    """Also when the other machine committed nothing, so no branch was to move, and with a detached HEAD."""
+    if detached:
+        repo.ra.run("checkout", "-q", "--detach")
+        shutil.rmtree(repo.b)
+        repo.go()
+    repo.rb.write("w.txt", "edited there\n")
+    txn = repo.prepare_back()
+    snap = txn.snapshot()
+    with monkeypatch.context() as m:
+        _dies_at(m, repo.a, nth)
+        try:
+            repo.commit(txn)
+        except _Dies:
+            pass
+    repo.ra.write("mine.txt", "committed since\n")
+    repo.ra.add("mine.txt")
+    mine = repo.ra.commit("mine since")
+    before = _view(repo.ra)
+    with pytest.raises(gitops.ConflictError) as got:
+        repo.commit(_resumed(repo, snap, txn.staging))
+    assert got.value.details["needs_attention"] is True
+    assert repo.ra.head() == mine and _view(repo.ra) == before
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_git_the_repository_is_whole_when_the_staging_is_gone(repo, undo):
+    """git remembers the tree an index was read from; one that lies in the staging only breaks ``git gc`` later."""
+    repo.rb.write("s.txt", KEY)
+    repo.rb.write("new.txt", KEY)
+    txn = repo.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    if undo:
+        inverse()
+    shutil.rmtree(txn.staging)
+    repo.ra.run("fsck", "--no-dangling")
+    repo.ra.run("gc", "-q", "--prune=now")
+    assert repo.ra.out("show", ":new.txt") == "staged new"
+
+
 def test_git_the_inverse_leaves_a_commit_made_since(repo):
     repo.rb.commit("there", allow_empty=True)
     txn = repo.prepare_back()
@@ -726,6 +920,70 @@ def test_folder_a_file_written_while_the_step_waits_is_not_overwritten(folder, m
     with pytest.raises(gitops.ConflictError):
         folder.commit(_resumed(folder, snap, txn.staging))
     assert (folder.a / "w.txt").read_text() == "typed here since\n"
+
+
+def _two_file_systems(monkeypatch) -> None:
+    """The staging lies on another file system than the folder: ``os.replace`` between them fails."""
+    from ctx_handover.engine import filetree
+
+    real = os.replace
+
+    def replace(src, dst, **kw):
+        if ("tree-backup" in str(src)) != ("tree-backup" in str(dst)):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real(src, dst, **kw)
+
+    monkeypatch.setattr(filetree.os, "replace", replace)
+
+
+@pytest.mark.parametrize("apart", [False, True])
+def test_folder_files_and_links_are_replaced_and_deleted_and_come_back(trip, monkeypatch, apart):
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir()
+    for rel in ("changed.txt", "deleted.txt", "v1", "v2"):
+        (t.a / rel).write_text(f"{rel}\n")
+    os.symlink("v1", t.a / "current")
+    os.symlink("v1", t.a / "old")
+    t.go()
+    (t.b / "changed.txt").write_text("edited there\n")
+    (t.b / "deleted.txt").unlink()
+    (t.b / "old").unlink()
+    (t.b / "current").unlink()
+    os.symlink("v2", t.b / "current")
+    if apart:
+        _two_file_systems(monkeypatch)
+    before = tree_digest(t.a, exclude=())
+    txn = t.prepare_back()
+    ((_, forward, inverse),) = txn.commit_steps()
+    forward()
+    assert txn.dests()[0][1] == str(t.a)
+    assert os.readlink(t.a / "current") == "v2" and (t.a / "changed.txt").read_text() == "edited there\n"
+    assert not (t.a / "deleted.txt").exists() and not os.path.lexists(t.a / "old")
+    inverse()
+    assert tree_digest(t.a, exclude=()) == before
+
+
+@pytest.mark.parametrize("apart", [False, True])
+def test_folder_a_file_written_to_until_it_is_moved_aside_is_not_lost(folder, monkeypatch, apart):
+    """Somebody saves the file between the last look at it and the move."""
+    from ctx_handover.engine import filetree
+
+    (folder.b / "w.txt").write_text("edited there\n")
+    if apart:
+        _two_file_systems(monkeypatch)
+    txn = folder.prepare_back()
+    real, done = filetree._move, []
+
+    def move(src, dst, *args):
+        if not done:
+            done.append(1)
+            Path(src).write_text("typed in that moment\n")
+        return real(src, dst, *args)
+
+    monkeypatch.setattr(filetree, "_move", move)
+    with pytest.raises(gitops.ConflictError, match="changed while"):
+        folder.commit(txn)
+    assert (folder.a / "w.txt").read_text() == "typed in that moment\n"
 
 
 @pytest.mark.parametrize("kind", ["folder", "repo"])
