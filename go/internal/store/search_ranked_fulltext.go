@@ -100,19 +100,17 @@ func rankedFullTextSQL(arg int) string {
 // the indexes (rankedFullTextSQL). type_name is never NULL.
 const rankedExcludeSQL = "(type_name = ANY($%d::text[])) IS NOT TRUE"
 
-// rankedTypesSQL is the type filter of such a search, type_name = ANY(...), said
-// twice. The second part finds the rows: the list goes through text and back,
-// so the planner still reads it when it estimates rows, and the index on
-// type_name takes it, but it proves nothing by it, because a proof wants a
-// constant. From the plain list the planner proves the predicate of the
-// full-text indexes. Where the index of the type is the cheaper one to read it
-// then takes them for redundant beside it (choose_bitmap_and), never combines
-// the two and tests every block of the type: 188 618 buffers instead of 20 836
-// at 1 000 000 blocks, for two words that stand together in 10 % of them and a
-// type of 3 %. The first part is the test of a row. It says the same, costs the
-// planner next to nothing and drops no row in its estimate, so it comes before
-// the text conditions and a row of another type is not unpacked.
-const rankedTypesSQL = "array_position($%[1]d::text[], type_name) IS NOT NULL AND type_name = ANY($%[1]d::text[]::text::text[])"
+// rankedTypesSQL is the type filter of such a search: type_name = ANY(...) over
+// the list and a hundred NULLs, which no type equals. From the bare list the
+// planner proves the predicate of the full-text indexes. Where the index of the
+// type is the cheaper one to read it then takes them for redundant beside it
+// (choose_bitmap_and), never combines the two and tests every block of the
+// type: 188 618 buffers instead of 20 836 at 1 000 000 blocks, for two words
+// that stand together in 10 % of them and a type of 3 %. It takes no list of
+// more than a hundred values for a proof (MAX_SAOP_ARRAY_SIZE), still reads the
+// names when it estimates rows, and looks a row's type up in a hash of the
+// list, before the row's vectors.
+const rankedTypesSQL = "type_name = ANY($%d::text[] || array_fill(NULL::text, ARRAY[100]))"
 
 // searchRanksOverIndexes reports whether p is such a search: full text, not by
 // exact title (searchTitleSQL), and with filters that keep every type of the

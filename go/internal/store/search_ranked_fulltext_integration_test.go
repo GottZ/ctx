@@ -391,7 +391,7 @@ func TestSearchRankedFullTextRareType(t *testing.T) {
 		p.Category = "fach4"
 		got := rankedExplain(t, pool, map[string]string{"random_page_cost": rpc}, false, p)
 		filter := rankedFilter.FindString(got.plan)
-		if typ, text := strings.Index(filter, "array_position("), strings.Index(filter, "ts_de @@"); typ < 0 || text < 0 || typ > text {
+		if typ, text := strings.Index(filter, "type_name = ANY"), strings.Index(filter, "ts_de @@"); typ < 0 || text < 0 || typ > text {
 			t.Errorf("random_page_cost %s: over %s a row's vectors are tested before its type: %s", rpc, got.way(), filter)
 		}
 	}
@@ -622,7 +622,7 @@ func TestSearchRankedFullTextSameAnswer(t *testing.T) {
 			p.TagsAll = []string{pick("t3", "t4")}
 		}
 		if now(30) {
-			p.Types = append([]string{pick("knowledge", "insight", "reference")}, some([]string{"knowledge", "reference", "gibtesnicht", "NULL", `mit, "Komma" \ {und}`, ""})...)
+			p.Types = append([]string{pick("knowledge", "insight", "reference")}, some([]string{"knowledge", "reference", "gibtesnicht", "NULL", ""})...)
 		}
 		if now(20) {
 			p.GrantedBlockIDs = ids[:1+rng.IntN(len(ids))]

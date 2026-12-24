@@ -3230,6 +3230,8 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	// 035-line partial index (WHERE type_name != 'knowledge') covers
 	// non-knowledge filter values by predicate implication; the unfiltered
 	// default view stays the knowledge-dominated browse path.
+	// A full-text search over the ranked types must not imply a predicate by
+	// its list (rankedTypesSQL).
 	if len(types) > 0 {
 		only := "type_name = ANY($%d::text[])"
 		if ranked {

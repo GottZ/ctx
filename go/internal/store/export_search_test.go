@@ -58,10 +58,8 @@ func RankedStatementBeforeForTest(sql string, bare bool) string {
 		before += " AND " + hardFTSDenyConjunct
 	}
 	sql = strings.Replace(sql, rankedFullTextSQL(2), before, 1)
-	sql = rankedTypesRe.ReplaceAllString(sql, "type_name = ANY($$$1::text[])")
+	sql = strings.ReplaceAll(sql, "::text[] || array_fill(NULL::text, ARRAY[100]))", "::text[])")
 	return rankedExcludeRe.ReplaceAllString(sql, "NOT (type_name = ANY($$$1::text[]))")
 }
-
-var rankedTypesRe = regexp.MustCompile(`array_position\(\$(\d+)::text\[\], type_name\) IS NOT NULL AND type_name = ANY\(\$\d+::text\[\]::text::text\[\]\)`)
 
 var rankedExcludeRe = regexp.MustCompile(`\(type_name = ANY\(\$(\d+)::text\[\]\)\) IS NOT TRUE`)
