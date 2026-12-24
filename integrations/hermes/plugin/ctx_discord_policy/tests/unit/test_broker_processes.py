@@ -406,6 +406,18 @@ def test_nothing_is_left_when_one_of_them_is_killed(world, which):
     assert world.ask("next")["text"].startswith("heard")
 
 
+def test_the_second_hermes_goes_with_its_keeper_when_the_broker_is_gone_too(world):
+    """The kernel ends it then: nobody of the plugin is left to do so. (What it had started in a session of its own
+    would stay; that takes two kills at once.)"""
+    broker = world.broker.process.pid
+    keeper, second = next(iter(_children(broker))), world.status()["pid"]
+    os.kill(broker, signal.SIGSTOP)                     # it cannot see to it any more
+    os.kill(keeper, signal.SIGKILL)
+    assert not gone({second}, 5)
+    os.kill(broker, signal.SIGKILL)
+    world.broker.process.wait()
+
+
 def test_two_of_them_never_share_a_folder(world, make):
     """A second broker for the same folder: its second Hermes waits for the first one to be gone, and says why."""
     twin = World(world.folder.parent / "twin", QUICK, path=FAKE, code=(str(TESTS),))
@@ -442,6 +454,7 @@ def test_started_again_right_after_it_was_told_to_end(world):
     assert not world.broker.running()
     world.broker.start()
     assert world.broker.running() and world.broker.process.pid != first
+    world.until("up", 20)                               # until then the port may still be the old one's
     assert world.ask("two")["text"] == "heard 2"
 
 
