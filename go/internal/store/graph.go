@@ -1181,6 +1181,7 @@ func normalizeClassFilters(p *EgoParams) {
 // AFTER the focus visibility check; the 404 path writes nothing, so foreign
 // private blocks cannot be telemetrically "bumped" by UUID probing (the
 // manage-get pre-check logging is the anti-pattern F5 deliberately avoids).
+// The row is written past the end of ctx (bookGraphRead).
 func LogGraphAccess(ctx context.Context, pool *pgxpool.Pool, apiKeyID, focus string, hops, limit, nodeCount, structEdgeCount int) error {
 	meta, err := json.Marshal(map[string]any{
 		"focus":             focus,
@@ -1192,19 +1193,35 @@ func LogGraphAccess(ctx context.Context, pool *pgxpool.Pool, apiKeyID, focus str
 	if err != nil {
 		return fmt.Errorf("store: graph access metadata: %w", err)
 	}
+	return bookGraphRead(ctx, pool, apiKeyID, "graph", meta)
+}
 
+// bookGraphRead writes the one row of a graph read that has succeeded. The
+// read is done, so its row does not depend on whether its caller is still
+// there: the statement runs on a context of its own, which the end of the
+// request (its client left, its answer ran out of time) does not cut. A
+// request that ends in its read never gets here and books nothing: every
+// statement of the four reads returns its error.
+//
+// It is written before the answer, not queued like RecordBlockReads, because
+// the read rate limit of the graph routes counts these rows
+// (CheckRateLimitByAction): the next request of the key must find it. The
+// bound is the read record's, so a locked context_access_log keeps a graph
+// read no longer from its answer, and from the pool, than that.
+func bookGraphRead(ctx context.Context, pool *pgxpool.Pool, apiKeyID, action string, meta []byte) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), blockReadInsertTimeout)
+	defer cancel()
 	var keyID any // NULL-safe: empty key id must not break the uuid cast
 	if apiKeyID != "" {
 		keyID = apiKeyID
 	}
-	_, err = pool.Exec(ctx,
+	if _, err := pool.Exec(ctx,
 		`INSERT INTO context_access_log (api_key_id, block_id, action, metadata, principal_id)
-		 VALUES ($1::uuid, NULL, 'graph', $2::jsonb,
+		 VALUES ($1::uuid, NULL, $2, $3::jsonb,
 		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))`,
-		keyID, meta,
-	)
-	if err != nil {
-		return fmt.Errorf("store: log graph access: %w", err)
+		keyID, action, meta,
+	); err != nil {
+		return fmt.Errorf("store: log %s access: %w", action, err)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package oidc
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -84,7 +85,7 @@ func TestCacheTTLExpiry(t *testing.T) {
 	}
 }
 
-// W2 gate: singleflight — N concurrent misses collapse into one upstream
+// W2 gate: single flight — N concurrent misses collapse into one upstream
 // call. The handler blocks briefly so all goroutines are in flight together.
 func TestCacheSingleflightCollapsesConcurrentMisses(t *testing.T) {
 	var hits atomic.Int64
@@ -123,7 +124,7 @@ func TestCacheSingleflightCollapsesConcurrentMisses(t *testing.T) {
 		}
 	}
 	if got := hits.Load(); got != 1 {
-		t.Fatalf("upstream hits = %d, want 1 (singleflight)", got)
+		t.Fatalf("upstream hits = %d, want 1 (one shared fetch)", got)
 	}
 }
 
@@ -185,3 +186,52 @@ func TestCacheBodyCapRejectsOversizedResponse(t *testing.T) {
 		t.Fatal("want error for oversized body, got nil")
 	}
 }
+
+// TestCacheFetchOutlivesTheCallerThatStartedIt: the login that starts a fetch
+// is given up while another waits for it. The other gets the document, from
+// the one fetch, and it is cached.
+func TestCacheFetchOutlivesTheCallerThatStartedIt(t *testing.T) {
+	var hits atomic.Int64
+	fetching, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			close(fetching)
+		}
+		<-release
+		_, _ = w.Write([]byte(`{"a":1}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := NewCache(Options{Client: srv.Client()})
+
+	first, leave := context.WithCancel(context.Background())
+	left, joined := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := c.JWKS(first, srv.URL); left <- err }()
+	<-fetching
+	waiting := make(chan struct{})
+	go func() { _, err := c.JWKS(waitSignal{context.Background(), waiting}, srv.URL); joined <- err }()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Error("the second caller does not look at its own context while it waits")
+	}
+	leave()
+	if err := <-left; !errors.Is(err, context.Canceled) {
+		t.Errorf("the caller that left got %v, want its own cancellation", err)
+	}
+	close(release)
+	if err := <-joined; err != nil {
+		t.Errorf("the caller that waited got %v, want the document", err)
+	}
+	if _, err := c.JWKS(context.Background(), srv.URL); err != nil || hits.Load() != 1 {
+		t.Errorf("the next caller: %v after %d fetches, want the cached document of the one fetch", err, hits.Load())
+	}
+}
+
+// waitSignal closes waiting when a caller asks for its Done channel: from then
+// on it waits for the fetch.
+type waitSignal struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitSignal) Done() <-chan struct{} { close(c.waiting); return c.Context.Done() }

@@ -249,6 +249,7 @@ internal/testdb/explain.go	sqlLiteral	# testdb: integration-getaggter EXPLAIN-He
 internal/testdb/hangguard.go	HangGuard	# testdb: integration-getaggter Kontext für Aufrufe, die aufeinander warten, endet mit dem Test oder nach zwei Minuten Stillstand (issue #369), 0 Prod
 internal/testdb/planner.go	WithRandomPageCost	# testdb: integration-getaggter Pool mit random_page_cost 1.1/4 für die Kosten-Pins (issues #512, #513), 0 Prod
 internal/testdb/planner.go	WithSessionSettings	# testdb: integration-getaggter Pool mit Sitzungs-Settings für die Kosten-Pins (issues #512, #513), 0 Prod
+internal/testdb/session.go	ownSession	# testdb: integration-getaggtes Container-/Template-DB-Setup, eigene Testcontainers-Sitzung je Test-Binary, 0 Prod
 internal/testdb/setup.go	SetupSeededTestDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDBUpTo	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
@@ -258,11 +259,9 @@ internal/testdb/setup.go	buildSeeded	# testdb: integration-getaggtes Container-/
 internal/testdb/setup.go	buildShared	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	dsnForDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	ensureShared	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
-internal/testdb/setup.go	isReaperReuseTimeout	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	newDatabase	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	prepareDatabase	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	runPostgres	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
-internal/testdb/setup.go	startContainer	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	wantSyncMapMarks	# testdb: Prüfung jeder Test-DB am Testende auf eine Zuordnung, die ahead ist und es nicht sagt (Migration 213, issue #509), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.BeforeNext	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod
 internal/testdb/settingwatch.go	SettingWatch.PIDs	# testdb: integration-getaggter Tracer, der ein Server-Setting an der Verbindung einer Anweisung liest (issue #694), 0 Prod

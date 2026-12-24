@@ -71,8 +71,8 @@ const (
 	// it (the leftover of an aborted CREATE INDEX CONCURRENTLY), param while a
 	// build of it runs, so a boot in mode enforce during the build starts. A
 	// trigger that does not fire in an ordinary session (tgenabled D or R):
-	// breaking like a missing trigger. A not-null constraint that is NOT
-	// VALID: param like a not-null difference.
+	// breaking like a missing trigger. A not-null, CHECK or foreign-key
+	// constraint that is NOT VALID: param like a missing one.
 	ClassInactiveObject DriftClass = "inactive_object"
 	// ClassRollbackAnchor: an object the confirm of a re-embed migration left
 	// for its rollback is gone, INVALID or another one before the cleanup
@@ -87,6 +87,11 @@ const (
 	// conversion also keeps the check from reading the schema, the report is
 	// unchecked beside it, which ends a boot in mode enforce as ever.
 	ClassTextEncoding DriftClass = "text_encoding"
+	// ClassSessionSetting: a setting of ctx's sessions under which its own
+	// statements do something else (checkSessionSettings). The contract reads the
+	// schema under settings of its own and finds the definitions as declared, so
+	// it is this finding that says so. Param: most reads and writes work.
+	ClassSessionSetting DriftClass = "session_setting"
 	// ClassUndeclaredExtension: an extension is installed that the Manifest
 	// does not declare. The class of a Note, never of a Drift: operators
 	// install extensions on purpose, pg_stat_statements for one. What it
@@ -143,14 +148,19 @@ const (
 // struct shape). Mode/ModeSource are wire-shape placeholders in W03-2 (see
 // package doc); real resolution lands in W03-3.
 type Report struct {
-	Status                 string    `json:"status"` // ok | drift | unchecked
-	CheckedAt              time.Time `json:"checked_at"`
-	ManifestMax            int       `json:"manifest_max"`
-	LiveMax                int       `json:"live_max"`
-	Mode                   string    `json:"mode"`
-	ModeSource             string    `json:"mode_source"`
-	ExcludedSnapshotTables int       `json:"excluded_snapshot_tables"`
-	Drifts                 []Drift   `json:"drifts"`
+	Status    string    `json:"status"` // ok | drift | unchecked
+	CheckedAt time.Time `json:"checked_at"`
+	// AgeSeconds: how long ago that was, for a stored report (LatestReport).
+	AgeSeconds int64 `json:"age_seconds"`
+	// Stale: why a stored report that a check once made counts as unchecked now
+	// (LatestReport); its other fields are what that check found.
+	Stale                  string  `json:"stale,omitempty"`
+	ManifestMax            int     `json:"manifest_max"`
+	LiveMax                int     `json:"live_max"`
+	Mode                   string  `json:"mode"`
+	ModeSource             string  `json:"mode_source"`
+	ExcludedSnapshotTables int     `json:"excluded_snapshot_tables"`
+	Drifts                 []Drift `json:"drifts"`
 	// Notes are the findings that are no drift; Status can be ok with them.
 	// nil when there are none, and when the check could not run.
 	Notes []Note `json:"notes"`
@@ -159,6 +169,8 @@ type Report struct {
 	// entry of Drifts, and Status can be ok with them. nil when no confirmed
 	// migration waits for its cleanup, and when the check could not run.
 	RollbackAnchor *AnchorReport `json:"rollback_anchor"`
+
+	took time.Duration // how long the check ran
 }
 
 // GeneratedAgainst records the provenance of a generated Manifest
@@ -195,6 +207,9 @@ type ColumnSpec struct {
 	Name    string `json:"name"`
 	Type    string `json:"type"`
 	NotNull bool   `json:"not_null"`
+	// Default is the deparsed DEFAULT expression, empty for a column without one:
+	// what a write of ctx that leaves the column out stores.
+	Default string `json:"default,omitempty"`
 	// GeneratedExprHash is sha256(hex) of the deparsed GENERATED expression
 	// (pg_get_expr(adbin, adrelid)), empty for ordinary columns.
 	GeneratedExprHash string `json:"generated_expr_hash,omitempty"`
@@ -215,7 +230,10 @@ type TableSpec struct {
 // report can say "ef_construction: manifest=128 live=64" instead of just
 // "hash mismatch" (design/03 §4.3).
 type IndexSpec struct {
-	DefHash    string            `json:"def_hash"`
+	DefHash string `json:"def_hash"`
+	// Def is the definition as text, the operatorParams included: what a finding
+	// shows beside the live one, and the statement that builds the index.
+	Def        string            `json:"def"`
 	RelOptions map[string]string `json:"rel_options,omitempty"`
 	// RestoreHash is the hash of the definition a restore makes of this
 	// index where it differs from DefHash (issue #666, point 6): pg_dump
@@ -260,6 +278,9 @@ func (s TriggerSpec) definedAs(liveHash string) bool {
 // hash (introspectConstraints). Keyed by "table.constraint".
 type ConstraintSpec struct {
 	DefHash string `json:"def_hash"`
+	// NotValid: enforced and NOT VALID. In the Manifest, the constraint a
+	// migration leaves so (144); that one may be validated and is the same.
+	NotValid bool `json:"not_valid,omitempty"`
 	// RestoreHash as in IndexSpec (issue #666, point 6): an IN list over a
 	// varchar column.
 	RestoreHash string `json:"restore_hash,omitempty"`

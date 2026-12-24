@@ -6,9 +6,16 @@
 // leaves, or whose answer has run out of time, fails the build for everyone
 // who waits. The tenant generations of config.Store and blocktype.Registry
 // answer a failed build with the base generation, so a write that waited
-// would be stored under the base's default sensitivity. Here the build ends
-// only when its last caller has left, and a caller whose own context ends
-// stops waiting at once.
+// would be stored under the base's default sensitivity. Here a caller whose
+// own context ends stops waiting at once, and the build goes on for the others.
+//
+// It goes on for Linger when the last caller has left as well, because what it
+// builds is kept for the callers after them: ended at once, a build that takes
+// longer than each caller waits would start over with every call and never be
+// kept. It does not go on for ever. A build that hangs, at a lock say, holds a
+// connection of the pool, and there is one build per key: without an end, as
+// many as the pool has connections would keep everyone else out for as long as
+// the lock stands.
 package sharedbuild
 
 import (
@@ -18,7 +25,14 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"time"
 )
+
+// Linger is how long a build goes on for a caller that has left, counted from
+// its leaving. The number is that of config.Store.SnapshotForTenantResolved,
+// which let a build run without its caller before, for 5 s from the call
+// (issue #372).
+const Linger = 5 * time.Second
 
 // Group shares builds by key. The zero value is ready to use.
 type Group[T any] struct {
@@ -27,7 +41,7 @@ type Group[T any] struct {
 }
 
 type running[T any] struct {
-	callers int // guarded by Group.mu
+	callers int // those waiting and those that left within Linger; guarded by Group.mu
 	cancel  context.CancelFunc
 	done    chan struct{} // closed once the fields below are final
 
@@ -51,10 +65,15 @@ var errExited = errors.New("sharedbuild: the build ended without a result")
 // Do returns the result of the build that runs under key, and starts build
 // when none does. The build runs on a goroutine and a context of its own,
 // which carries the values of the ctx that started it, neither its deadline
-// nor its cancellation, and ends when no caller waits any more. When ctx ends
-// first, Do returns ctx.Err() and leaves the build to the others. A panic of
-// the build is raised in every caller.
+// nor its cancellation, and ends Linger after its last caller has left. When
+// ctx ends first, Do returns ctx.Err() and leaves the build to the others; a
+// ctx that has ended already starts none. A panic of the build is raised in
+// every caller.
 func (g *Group[T]) Do(ctx context.Context, key string, build func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	g.mu.Lock()
 	b, ok := g.builds[key]
 	if !ok {
@@ -72,8 +91,7 @@ func (g *Group[T]) Do(ctx context.Context, key string, build func(context.Contex
 	select {
 	case <-b.done:
 	case <-ctx.Done():
-		g.leave(key, b)
-		var zero T
+		time.AfterFunc(Linger, func() { g.leave(key, b) })
 		return zero, ctx.Err()
 	}
 	if b.panicked != nil {
@@ -82,7 +100,8 @@ func (g *Group[T]) Do(ctx context.Context, key string, build func(context.Contex
 	return b.val, b.err
 }
 
-// leave takes one caller off b; the last one ends the build. An ended build
+// leave takes one caller off b, Linger after it left; the last one ends the
+// build. An ended build
 // takes no more callers: the next one starts its own.
 func (g *Group[T]) leave(key string, b *running[T]) {
 	g.mu.Lock()
@@ -98,12 +117,11 @@ func (g *Group[T]) run(ctx context.Context, key string, b *running[T], build fun
 	defer func() {
 		if p := recover(); p != nil {
 			b.panicked = &Panic{Value: p, Stack: debug.Stack()}
+			// Logged here as well: its callers may all have left.
+			slog.Error("sharedbuild: build panicked", "key", key, "panic", p, "stack", string(b.panicked.Stack))
 		}
 		g.mu.Lock()
 		g.forget(key, b)
-		if b.panicked != nil && b.callers == 0 {
-			slog.Error("sharedbuild: build panicked with no caller left", "key", key, "panic", b.panicked.Value, "stack", string(b.panicked.Stack))
-		}
 		g.mu.Unlock()
 		b.cancel()
 		close(b.done)

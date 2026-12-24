@@ -3027,7 +3027,8 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // title. "" = no filter. SearchBlocks has no such argument either.
 //
 // rootSession (#343) is the root-session filter: only the checkpoint blocks of
-// this conversation, searched without the stored vectors (searchRootSessionSQL).
+// this conversation, by its stored vectors and, for a block that has none,
+// by those the statement computes (searchRootSessionSQL).
 // "" = no filter; CheckRootSession says which types it goes with.
 //
 // sens is the optional sensitivity ceiling. nil is the statement this
