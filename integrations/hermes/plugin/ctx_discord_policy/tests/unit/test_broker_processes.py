@@ -895,11 +895,11 @@ def test_files_closed_to_their_owner_are_opened_again(make):
             place.chmod(0)
 
     close_all()
-    until, said = time.monotonic() + 15, ""
-    while said != "heard 2" and time.monotonic() < until:       # the same one, after the broker's next look
+    until, said = time.monotonic() + 20, ""
+    while (said != "heard 2" or not world.status()["pid"]) and time.monotonic() < until:    # after the broker's next look
         time.sleep(0.2)
-        said = world.ask("two", "s1")["text"] if world.folder.stat().st_mode & 0o777 else ""
-    assert said.startswith("heard") and world.status()["pid"] == first, world.log()
+        said = said or (world.ask("two")["text"] if world.folder.stat().st_mode & 0o777 else "")
+    assert said == "heard 2" and world.status()["pid"] == first, world.log()
     close_all()
     os.kill(first, signal.SIGKILL)
     assert world.until("up", 20, starts=2) and world.ask("three")["text"].startswith("heard")

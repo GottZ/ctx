@@ -326,7 +326,7 @@ def test_a_slow_healthy_start_is_not_ended(make, world):
     assert took > 20, "this start was not slow: the test shows nothing"
     assert "not available" in early["text"]
     assert status["starts"] == 1 and slow.status()["starts"] == 1, slow.log()
-    assert said["text"].startswith("heard"), (said, slow.log())
+    assert said["text"].startswith("heard"), f"{said}\n{slow.log()}"
 
 
 GATEWAY = """

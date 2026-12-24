@@ -51,6 +51,7 @@ except ImportError:                                                 # Windows: n
     fcntl = None
 
 _SUBREAPER = 36                                                     # prctl
+_ENDING = 0x4                                                       # PF_EXITING, one of the flags in "stat"
 POSIX = os.name == "posix"
 LOOK = 0.5                                                          # seconds between two looks at the processes and
 WEIGH = 5.0                                                         # the free space, and at least at the whole folder
@@ -631,7 +632,8 @@ def _below():
 
 def _opened(pid: int, threads: list) -> "list | None":
     """What a process has open, as paths. All its threads have the same open (``confine.py`` lets none have its own); the
-    first can have ended while others go on, and then says nothing. None: it lives, and does not say."""
+    first can have ended while others go on, and then says nothing. None: it lives, and does not say. A dead one that
+    nobody has asked for yet has nothing open any more; kernels up to 7.0 at least refuse to list that."""
     lives = False
     if not threads:                                                 # gone, or hidden altogether
         try:
@@ -647,7 +649,8 @@ def _opened(pid: int, threads: list) -> "list | None":
                 with contextlib.suppress(FileNotFoundError):
                     os.readlink(f"{place}/fd/{names[0]}")
         except OSError:
-            lives = lives or bool(_stat(place))                     # everybody may read that
+            says = _stat(place)                                     # everybody may read that
+            lives = lives or bool(says) and says[0] not in "ZX" and not int(says[6]) & _ENDING
             continue
         if names:
             return [f"{place}/fd/{name}" for name in names]

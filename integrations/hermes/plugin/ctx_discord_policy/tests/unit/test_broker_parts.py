@@ -461,6 +461,8 @@ def test_a_thread_that_ends_while_it_is_looked_at_hides_nobody(family, monkeypat
     before, listdir, exists = keeper.below()[0], os.listdir, os.path.exists
 
     def one_more(place):
+        if str(place).endswith("/fd") and keeper._stat(str(place)[:-3])[:1] == ["Z"]:
+            raise PermissionError(place)                # as kernels do for a dead one, 7.3 no longer
         return [*(["999999999"] if str(place).endswith("/task") else []), *listdir(place)]
 
     monkeypatch.setattr(os, "listdir", one_more)
@@ -468,6 +470,38 @@ def test_a_thread_that_ends_while_it_is_looked_at_hides_nobody(family, monkeypat
     tasks, files, closed = keeper.below()
     assert before >= 7 and tasks >= before + 7 and files >= 6 * 3 and not closed
     assert family.pid in keeper.children()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
+def test_one_that_is_not_to_be_seen_counts_and_is_said_to_be_there(family, monkeypatch):
+    """As where /proc shows a user only what it may look into. One that has ended meanwhile counts, and no more."""
+    listdir = os.listdir
+
+    def closed(place):
+        if str(place) == f"/proc/{family.pid}/task":
+            raise FileNotFoundError(place)
+        return listdir(place)
+
+    monkeypatch.setattr(os, "listdir", closed)
+    without = keeper.below()
+    monkeypatch.setattr(os, "kill", lambda pid, number: (_ for _ in ()).throw(ProcessLookupError()))
+    ended = keeper.below()
+    monkeypatch.undo()
+    assert without[2] and not ended[2] and without[0] == ended[0] == keeper.below()[0] - 6
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
+def test_the_rest_is_ended_though_the_kernel_does_not_list_it():
+    """It leaves some out of a process' list of children while others end."""
+    def ends():
+        if os.fork() == 0:
+            os.execvp("sleep", ["sleep", "60"])
+        lists, listed = [[], [], []], keeper.children
+        keeper.children = lambda: lists.pop() if lists else listed()
+        keeper.Keeper({}).end_the_rest()
+        return [len(lists), keeper._childless()]
+
+    assert _in_a_child(ends) == [0, True]
 
 
 def test_what_nobody_finds_counts_when_the_disk_runs_full():
