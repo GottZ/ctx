@@ -31,8 +31,8 @@ import (
 // addMCPTool binds the call of every tool with ReadOnlyHint to it
 // (withClientBound), and to the write deadline of its answer
 // (answer_deadline.go). A tool without the hint is never bound: it runs to
-// its end whether or not its client is still there, also beside a read tool
-// in one batch and when a notifications/cancelled names it
+// its end whether or not its client is still there, also in one batch with a
+// read tool or with a notifications/cancelled that names it
 // (withToolWriteLine). The REST routes always ended with their client this
 // way.
 //

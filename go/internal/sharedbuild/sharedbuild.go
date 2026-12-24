@@ -28,9 +28,10 @@ import (
 	"time"
 )
 
-// Linger is how long a build goes on for a caller that has left. It is the
-// time config.Store.SnapshotForTenantResolved always gave a build whose caller
-// did not wait (issue #372).
+// Linger is how long a build goes on for a caller that has left, counted from
+// its leaving. The number is that of config.Store.SnapshotForTenantResolved,
+// which let a build run without its caller before, for 5 s from the call
+// (issue #372).
 const Linger = 5 * time.Second
 
 // Group shares builds by key. The zero value is ready to use.

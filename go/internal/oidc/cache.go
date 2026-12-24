@@ -54,7 +54,8 @@ type Options struct {
 	// Client is used for all HTTP calls. Default: client with
 	// DefaultFetchTimeout. Injection point for httptest AND for a
 	// hardened transport (e.g. ssrfguard dial control) at wiring time. Its
-	// Timeout is what ends a fetch: no caller's context does.
+	// Timeout bounds a fetch, not the context of a caller that waits for it
+	// (sharedbuild).
 	Client *http.Client
 	// DiscoveryTTL is the cache lifetime for discovery documents.
 	DiscoveryTTL time.Duration

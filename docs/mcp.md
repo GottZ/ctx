@@ -195,8 +195,8 @@ as long as another call waits for it, and for 5 seconds after the last one. `get
 [read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
 Every other tool runs to its end whether or not its client is still there, also beside a read-only
 tool in one JSON-RPC batch, so that a client that gives up never cuts a write from its booking; to
-know what became of the write, read the block. For the same reason a `notifications/cancelled` does
-not stop such a tool once it runs.
+know what became of the write, read the block. A `notifications/cancelled` reaches a call only from
+the same batch, since every POST stands alone here, and does not stop such a tool once it runs.
 
 **An answer that can no longer be written.** Every answer has a write deadline, 120 seconds after
 the request (`WriteTimeout`); `query` moves it ahead while it runs, so it has none in practice. A

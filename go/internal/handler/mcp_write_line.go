@@ -175,13 +175,14 @@ func addMCPTool[In any](server *mcp.Server, t *mcp.Tool, h mcp.ToolHandlerFor[In
 // panics (the deferred line runs while the panic unwinds to mcpRecover), with
 // what the tool noted up to then.
 //
-// The SDK cancels the calls of a connection on two occasions, and both can
-// come between a write and its booking. A notifications/cancelled names one
-// call. And once the client has left, the first answer that cannot be written
-// cancels every call still running, so in a JSON-RPC batch a read tool, which
-// ends with its client, took the write tool beside it along. The SDK waits for
-// a call that was cancelled as for any other, so the request, and with it the
-// server's shutdown, lasts until the write is done.
+// The SDK cancels running calls on two occasions, on /mcp both within one
+// JSON-RPC batch only, since every POST is a connection of its own. Once the
+// client has left, the first answer that cannot be written cancels every call
+// still running: a read tool, which ends with its client, took the write tool
+// beside it along, between its commit and its booking. And a
+// notifications/cancelled cancels the call it names. The SDK waits for a call
+// that was cancelled as for any other, so the request, which a shutdown waits
+// for, lasts until the write is done.
 func withToolWriteLine[In any](name string, h mcp.ToolHandlerFor[In, any]) mcp.ToolHandlerFor[In, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		tw := &toolWrite{tool: name, start: time.Now()}
