@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,6 +230,30 @@ func TestReadsUnbindFromTheirAnswer(t *testing.T) {
 	}
 	if rw.deadline.timer.Stop() {
 		t.Error("the timer still runs with no read bound")
+	}
+}
+
+// closingWriter records the last write deadline its connection was given.
+type closingWriter struct {
+	http.ResponseWriter
+	at atomic.Pointer[time.Time]
+}
+
+func (w *closingWriter) SetWriteDeadline(t time.Time) error { w.at.Store(&t); return nil }
+
+// TestAnswerIsClosedBeforeItsReadEnds: the connection's own deadline runs on
+// a timer that may come later than Logger's, and what the handler answers for
+// its cut-off read must not get out in between. So the connection has the
+// passed deadline by the time the read ends.
+func TestAnswerIsClosedBeforeItsReadEnds(t *testing.T) {
+	conn := &closingWriter{ResponseWriter: httptest.NewRecorder()}
+	rw := &responseWriter{ResponseWriter: conn, reqCtx: context.Background()}
+	rw.deadline.at = time.Now().Add(time.Millisecond)
+	ctx, unbind := withAnswerDeadline(context.WithValue(context.Background(), requestLogKey{}, rw))
+	defer unbind()
+	recvWithin(t, ctx.Done(), "the read to end with its answer")
+	if at := conn.at.Load(); at == nil || at.After(time.Now()) {
+		t.Errorf("the connection's write deadline when the read ended = %v, want one that has passed", at)
 	}
 }
 
