@@ -216,21 +216,38 @@ func TestMCPQueryNoDisconnectKeepsDelegate(t *testing.T) {
 	}
 }
 
-// addMCPTool binds a tool by its annotation: the call of a tool with
-// ReadOnlyHint ends when its client leaves, the call of a tool without it
-// goes on.
+// recvWithin waits for ch and fails the test when it does not come.
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("still waiting for %s after 5 s", what)
+	}
+	return v
+}
+
+// addMCPTool binds a tool by its annotation, on every protocol: the call of a
+// tool with ReadOnlyHint ends when its client leaves, the call of a tool
+// without it goes on.
 func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
-	for _, readOnly := range []bool{true, false} {
-		name := "write tool"
-		if readOnly {
-			name = "read tool"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		readOnly, modern bool
+	}{
+		{"read tool, default protocol", true, false},
+		{"read tool, 2026-07-28", true, true},
+		{"write tool, default protocol", false, false},
+		{"write tool, 2026-07-28", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
+			releaseNow := sync.OnceFunc(func() { close(release) })
 			ended := make(chan error, 1) // ctx.Err() of the tool when it returned
 			server := mcp.NewServer(&mcp.Implementation{Name: "probe", Version: "0"}, nil)
-			addMCPTool(server, &mcp.Tool{Name: "probe", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: readOnly}},
-				func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			// Named query, so the calls of mcpQueryCallFor reach it.
+			addMCPTool(server, &mcp.Tool{Name: "query", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: tc.readOnly}},
+				func(ctx context.Context, _ *mcp.CallToolRequest, _ queryInput) (*mcp.CallToolResult, any, error) {
 					close(started)
 					select {
 					case <-ctx.Done():
@@ -247,48 +264,53 @@ func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
 				h.ServeHTTP(w, r)
 			}))
 			defer srv.Close()
+			defer releaseNow() // before srv.Close, which waits for the call
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL,
-				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe","arguments":{}}}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "application/json, text/event-stream")
-			go func() {
-				if resp, err := http.DefaultTransport.RoundTrip(req); err == nil {
-					_ = resp.Body.Close()
-				}
-			}()
-			<-started
-			cancel()
-			<-requestOver
+			body, hdr := mcpQueryCallFor(tc.modern)
+			leave := postInBackground(t, srv.URL, body, hdr)
+			recvWithin(t, started, "the call of the tool")
+			leave()
+			recvWithin(t, requestOver, "the server to see the client leave")
 
-			if readOnly {
-				select {
-				case err := <-ended:
-					if err == nil {
-						t.Error("the read tool returned on a live context")
-					}
-				case <-time.After(mcpCancelBound):
-					t.Errorf("the read tool still runs %v after its client left", mcpCancelBound)
+			if tc.readOnly {
+				if err := recvWithin(t, ended, "the read tool to end with its client"); err == nil {
+					t.Error("the read tool returned on a live context")
 				}
-				close(release)
 				return
 			}
 			select {
 			case err := <-ended:
 				t.Errorf("the write tool was cut off: %v", err)
 			case <-time.After(100 * time.Millisecond):
-				close(release)
-				if err := <-ended; err != nil {
+				releaseNow()
+				if err := recvWithin(t, ended, "the write tool"); err != nil {
 					t.Errorf("the write tool ended on a dead context: %v", err)
 				}
 			}
 		})
 	}
+}
+
+// postInBackground sends one /mcp POST and returns what makes its client leave.
+func postInBackground(t *testing.T, url, body string, hdr map[string]string) (leave func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	go func() {
+		if resp, err := http.DefaultTransport.RoundTrip(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	return cancel
 }
 
 // The first read of a tenant's config after a change builds it for every
@@ -321,43 +343,29 @@ func TestMCPReadToolLeavesTheConfigBuildToTheOthers(t *testing.T) {
 		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authResultKey, ar)))
 	}))
 	defer srv.Close()
+	releaseNow := sync.OnceFunc(func() { close(release) })
+	defer releaseNow() // before srv.Close, which waits for the call
 
 	// A cursor beside a query: refused right after the config is read, so the
 	// call needs no database.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, strings.NewReader(
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"q","after":{}}}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	go func() {
-		if resp, err := http.DefaultTransport.RoundTrip(req); err == nil {
-			_ = resp.Body.Close()
-		}
-	}()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the search never read the tenant's config")
-	}
+	leave := postInBackground(t, srv.URL,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"q","after":{}}}}`, nil)
+	recvWithin(t, started, "the search to read the tenant's config")
 	joined := make(chan *config.Config, 1)
 	go func() { joined <- cs.SnapshotForRequest(other) }()
 	time.Sleep(50 * time.Millisecond) // let it join; one that comes later builds its own, and the test sees less
-	cancel()
-	<-requestOver
+	leave()
+	recvWithin(t, requestOver, "the server to see the client leave")
 	select {
 	case <-cut:
 		t.Error("the build ended with the client of the search")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
-	if got := (<-joined).Pool.DefaultBlockSensitivity; got != backends.SensPersonal {
+	releaseNow()
+	if got := recvWithin(t, joined, "the caller that joined the build").Pool.DefaultBlockSensitivity; got != backends.SensPersonal {
 		t.Errorf("the caller that waited for the same build got default sensitivity %q, want the tenant's %q", got, backends.SensPersonal)
 	}
-	<-handlerReturned
+	recvWithin(t, handlerReturned, "the search")
 }
 
 // The tools whose calls end with their client, by name. A tool that gains

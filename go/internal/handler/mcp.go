@@ -538,15 +538,6 @@ func (cfg MCPConfig) mcpTypeSnapshot(ctx context.Context) *blocktype.Set {
 	return cfg.Blocktypes.SnapshotForRequest(sharedBuildContext(ctx))
 }
 
-// mcpConfigSnapshot is the per-call config view of the read tools; nil in
-// tests without config wiring.
-func (cfg MCPConfig) mcpConfigSnapshot(ctx context.Context) *config.Config {
-	if cfg.Cfg == nil {
-		return nil
-	}
-	return cfg.Cfg.SnapshotForRequest(sharedBuildContext(ctx))
-}
-
 // mcpQuerySource is the part of /api/query's source DTO (sourceResponse,
 // query.go) the query tool renders. CitationIndex is deliberately NOT
 // `omitempty`-shaped as a value: absent and 0 have to stay distinguishable,
@@ -1029,7 +1020,10 @@ func mcpSearchHandler(cfg MCPConfig) mcp.ToolHandlerFor[searchInput, any] {
 		// reads as off, the fail-closed direction for a dark feature.
 		//
 		// The same snapshot names the types the read record books (#345).
-		snap := cfg.mcpConfigSnapshot(ctx)
+		var snap *config.Config
+		if cfg.Cfg != nil {
+			snap = cfg.Cfg.SnapshotForRequest(sharedBuildContext(ctx))
+		}
 		facetEnabled := snap != nil && snap.ClusterOps.FacetEnabled
 		// search.leave_out_never_ranked out of the same snapshot (#342); no
 		// config wiring reads as off, the behaviour before the key.
@@ -1181,7 +1175,10 @@ func mcpRecentHandler(cfg MCPConfig) mcp.ToolHandlerFor[recentInput, any] {
 				Content: []mcp.Content{textContent("No blocks found.")},
 			}, nil, nil
 		}
-		snap := cfg.mcpConfigSnapshot(ctx)
+		var snap *config.Config
+		if cfg.Cfg != nil {
+			snap = cfg.Cfg.SnapshotForRequest(sharedBuildContext(ctx))
+		}
 		store.RecordBlockReads(cfg.Pool, ar.ApiKeyID, store.ActionMCPRecent, readLogIDs(snap, previews))
 
 		var sb strings.Builder
@@ -1253,8 +1250,9 @@ func resolveGrants(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult)
 			return nil, err
 		}
 		// fail-closed for grant visibility: proceed scope-only, never crash the
-		// read. A lookup cut off with its caller is no failure of the lookup:
-		// the read that follows ends on the same context and writes the line.
+		// read. A lookup cut off with its caller is no failure of the lookup,
+		// and nothing is read on its empty answer: ctx has ended for the reads
+		// that follow as well.
 		if ctx.Err() == nil {
 			slog.Warn("mcp: resolve granted block ids failed — scope-only visibility", "error", err)
 		}

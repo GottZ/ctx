@@ -37,7 +37,7 @@ import (
 // leave a trace that a cancel could cut in half. Two things of the read tools
 // are therefore not on it. The read record is booked after the last read, on
 // the writer's own context (store.RecordBlockReads), so a call that was cut
-// off books nothing. And the tenant's config and block types are read on a
+// off in a read books nothing. And the tenant's config and block types are read on a
 // context that does not end with the client (sharedBuildContext).
 
 type mcpRequestContextKey struct{}
@@ -81,7 +81,8 @@ func withClientBound[In any](h mcp.ToolHandlerFor[In, any]) mcp.ToolHandlerFor[I
 // meanwhile (config.Store and blocktype.Registry, single-flight), and a
 // failed build answers all of them with the base generation: a read whose
 // client left would hand a store of the same tenant the base's default
-// sensitivity. The build is one short read and is cached for the next call.
+// sensitivity. So a read tool that starts a build finishes it, client or not:
+// a few short reads, cached for the next call.
 func sharedBuildContext(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }

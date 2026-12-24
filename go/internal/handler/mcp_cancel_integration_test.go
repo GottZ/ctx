@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -56,12 +58,8 @@ func (f *mcpLineFixture) leaveParked(t *testing.T, ar *auth.AuthResult, tool str
 	if err := <-errc; !errors.Is(err, context.Canceled) {
 		t.Fatalf("client: want its own cancellation, got %v", err)
 	}
-	select {
-	case rc := <-reqCtx:
-		<-rc.Done()
-	case <-time.After(10 * time.Second):
-		t.Fatal("no request context")
-	}
+	rc := recvWithin(t, reqCtx, "the request on the server")
+	recvWithin(t, rc.Done(), "the server to see the client leave")
 	return done
 }
 
@@ -85,11 +83,36 @@ func textBlobArgs(title string) map[string]any {
 	return map[string]any{"category": "mc1", "title": title, "filename": "p.txt", "mime_type": "text/plain", "text": "payload"}
 }
 
+// settleBlobBookings waits until every booked blob write names its blob:
+// blob_store and blob_link write that reference after their answer, on a
+// goroutine whose UPDATE would park behind the next case's lock and be taken
+// for the call.
+func (f *mcpLineFixture) settleBlobBookings(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var open int
+		if err := f.pool.QueryRow(context.Background(),
+			`SELECT count(*)::int FROM context_access_log WHERE action = $1 AND blob_id IS NULL`, store.ActionBlobWrite).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		if open == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d blob bookings without their blob after 10 s", open)
+		}
+	}
+}
+
 func TestMCPReadToolEndsWithItsClient(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	f := newMCPLineFixture(t)
+	f.cfg.Cfg = staticConfigStore{cfg: &config.Config{
+		Pool: config.PoolConfig{DefaultBlockSensitivity: backends.SensPublic},
+		MCP:  config.MCPServerConfig{ReadLogTypes: []string{"knowledge"}}, // search and recent book what they answer
+	}}
 	url, _ := f.serve(t, nil, nil)
 	if text, isErr := callTool(t, url, f.plain, "store", storeArgs("mc1 read target", "a block to read")); isErr {
 		t.Fatalf("store: %s", text)
@@ -145,6 +168,9 @@ func TestMCPReadToolEndsWithItsClient(t *testing.T) {
 	}
 
 	// A call that was cut off read nothing for anybody: no read record.
+	if err := store.SettleBlockReads(context.Background(), f.pool); err != nil {
+		t.Fatal(err)
+	}
 	var reads int
 	if err := f.pool.QueryRow(context.Background(),
 		`SELECT count(*)::int FROM context_access_log WHERE action LIKE 'mcp-%'`).Scan(&reads); err != nil {
@@ -239,6 +265,7 @@ func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
 				}
 				return n
 			}
+			f.settleBlobBookings(t)
 			before := bookings()
 			logs := installRejectLogCapture(t)
 			// SHARE parks the writes and lets the reads of the gates pass.
@@ -298,7 +325,7 @@ func TestMCPReadToolLeavesTheTypeBuildToTheOthers(t *testing.T) {
 	}
 	release()
 	waitDone(t, done)
-	if set := <-joined; !slices.Contains(set.Names(), "mc1-notes") {
+	if set := recvWithin(t, joined, "the caller that joined the build"); !slices.Contains(set.Names(), "mc1-notes") {
 		t.Error("the caller that waited for the same build got the base set, without the tenant's type")
 	}
 }
