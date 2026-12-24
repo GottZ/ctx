@@ -136,17 +136,28 @@ def test_a_server_updated_meanwhile_is_asked_by_title_after_a_miss():
 
 
 @pytest.mark.parametrize("release", list(RELEASES))
-def test_an_argument_the_registered_tool_does_not_declare_is_not_sent(monkeypatch, release):
+def test_a_title_the_registered_tool_does_not_declare_is_not_sent(monkeypatch, release):
     """``call_mcp`` checks no arguments: each refusal is an error answer of the entry, and Hermes pauses it after three
-    in a row, for the checkpoints of the profile as well. Read from the schema, only a type refused by name is one."""
+    in a row, for the checkpoints of the profile as well. Read from the schema, the title costs none; the type costs
+    one on a server before #342, as before."""
     monkeypatch.setattr(
         hostcompat, "mcp_tool_arguments", lambda server, tool: frozenset(RELEASES[release][tool]), raising=False
     )
     ctx = Ctx(release)
     assert _head(ctx) == HEAD_ID
-    assert all(set(args) <= set(RELEASES[release]["search"]) for args in ctx.searches), ctx.searches
-    want = {NEWEST: ["title"], "v5.7.0": ["text-untyped"], "v5.70.0": ["text"], "v5.103.84": ["text"]}
+    want = {NEWEST: ["title"], "v5.70.0": ["text"], "v5.103.84": ["text"]}
     assert _asked(ctx) == want.get(release, ["text", "text-untyped"])
+
+
+def test_a_schema_hermes_kept_from_before_an_update_hides_no_head(monkeypatch):
+    """Hermes keeps the schema of its first connection while ctx is updated under it. The search still names the type,
+    which the server takes by now: it may leave checkpoints out of a search that names none."""
+    monkeypatch.setattr(
+        hostcompat, "mcp_tool_arguments", lambda server, tool: frozenset(RELEASES["v5.7.0"][tool]), raising=False
+    )
+    ctx = Ctx()
+    assert _head(ctx) == HEAD_ID
+    assert _asked(ctx) == ["text"]
 
 
 def test_the_registered_arguments_are_read_from_hermes_registry():

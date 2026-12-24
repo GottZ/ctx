@@ -64,6 +64,11 @@ _ARGUMENT_TYPES = {
 SCOPE = "private"
 
 
+def _hermes_refuses_undeclared() -> bool:
+    """Whether the running Hermes checks a closed schema itself (since v0.23.2)."""
+    return importlib.util.find_spec("tools.arg_validation") is not None
+
+
 def _hermes_tool_schema(release: str, tool: str) -> dict:
     """A ctx tool as Hermes registers it, through Hermes' own conversion: ctx closes its schemas
     (``additionalProperties: false``), and since v0.23.2 Hermes refuses an argument they do not declare itself,
@@ -86,6 +91,7 @@ class TinyCtx:
     def __init__(self) -> None:
         self.blocks: dict[tuple[str, str], dict] = {}
         self.release = NEWEST
+        self.leaves_out_checkpoints = False  # search.leave_out_never_ranked: of a text search without types
         self.counter = 0
         self.calls: list[tuple[str, dict]] = []
 
@@ -109,6 +115,8 @@ class TinyCtx:
         if tool == "search":
             if self.release in ("v5.35.0", "v5.52.0") and "checkpoint" in (args.get("types") or []):
                 return True, _ANSWERS["search"]["types_refused"]
+            if self.leaves_out_checkpoints and args.get("query") and not args.get("types"):
+                return False, "null"
             tags = set(args.get("tags") or [])
             rows = [
                 {"id": b["id"], "title": b["title"], "category": b["category"], "type": "checkpoint", "scope": SCOPE}
@@ -205,7 +213,8 @@ def _hermes_mcp_runtime() -> types.SimpleNamespace:
 def hermes_mcp(monkeypatch):
     """Hermes' MCP loop with one connected server entry ``ctx`` (the stand-in session), fresh breaker
     state, and the entry's tools in Hermes' tool registry with the handlers and the closed schemas Hermes
-    registers. ``serve(release)``: the entry is a ctx of that release from then on."""
+    registers. ``serve(release)``: the entry is a ctx of that release from then on. ``ctx.release`` alone is a ctx
+    updated under a running Hermes, which keeps the schemas."""
     runtime = _hermes_mcp_runtime()
     for owner, name in runtime.breaker:
         monkeypatch.setattr(owner, name, {})
@@ -602,7 +611,7 @@ def test_every_ctx_release_continues_the_chain(
     ``call_mcp``, which has none: one head, each manifest names the one before it, also from the next process, and a
     recall gets an answer. An older ctx takes no ``title`` (5.103.85), no ``fields`` (5.71.0), no ``synthesize``
     (5.36.0) and no ``types`` (5.8.0); before 0.21.4 the plugin knew only ctx's own refusal, so without the grant the
-    second checkpoint failed on ctx before 5.71.0 and the first one before 5.8.0. The plugin leaves out what the
+    second checkpoint failed on ctx before 5.71.0 and the first one before 5.8.0. The plugin leaves out a ``title`` the
     registered schema does not declare; where it cannot read that (``refusal read``), it reads the refusal."""
     if not readable:
         monkeypatch.setattr(_MODULE, "_declared_arguments", lambda name: None)
@@ -630,21 +639,38 @@ def test_every_ctx_release_continues_the_chain(
 @pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
 def test_an_older_ctx_costs_no_strike_of_hermes_breaker(hermes_mcp, _isolated_hermes_home, granted, release):
     """Hermes pauses an entry for a minute after three error answers in a row, whoever got them. The agent got two;
-    the first checkpoint still passes: an argument the registered schema does not declare is not sent, so ctx refuses
-    none. Only a type ctx refuses by name (before 5.53.0) is one error answer, as before: there the agent got one."""
+    the first checkpoint still passes: a ``title`` the registered schema does not declare is not sent. The ``types``
+    ctx refuses before 5.53.0 are one error answer, as before this version: there the agent got one."""
     from tools.registry import registry
 
     hermes_mcp.serve(release)
     _write_config(_isolated_hermes_home, granted=granted)
     provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)
-    hidden = release in ("v5.35.0", "v5.52.0")
-    for _ in range(1 if hidden else 2):
+    for _ in range(1 if release in ("v5.7.0", "v5.35.0", "v5.52.0") else 2):
         answer = registry.dispatch(mcp_tool_name("ctx", "get"), {"id": "019f7000-0000-7000-8000-00000000dead"})
         assert "block not found" in answer
     provider.on_pre_compress(_turns("first"), require_checkpoint=True)
     assert len(hermes_mcp.ctx.heads()) == 1
-    for tool, args in hermes_mcp.ctx.calls:
-        assert set(args) <= set(RELEASES[release][tool]), (tool, args)
+    takes_title = "title" in RELEASES[release]["search"]
+    assert all(("title" in args) == takes_title for tool, args in hermes_mcp.ctx.calls if tool == "search")
+
+
+@pytest.mark.parametrize("release", list(RELEASES)[:-1])
+def test_a_schema_hermes_kept_from_before_an_update_costs_no_chain(hermes_mcp, _isolated_hermes_home, release):
+    """ctx is updated under a running Hermes, which keeps the schemas of its first connection. Through ``call_mcp`` the
+    calls reach ctx: the head is found, also by a server that leaves checkpoints out of a text search without types,
+    and ``fields`` is asked for, so a part over 64 KB costs no checkpoint on a Hermes before 1.1.0 either."""
+    hermes_mcp.serve(release)
+    hermes_mcp.ctx.release, hermes_mcp.ctx.leaves_out_checkpoints = NEWEST, True
+    _write_config(_isolated_hermes_home, granted=True)
+    page = "".join(f'<li class="row"><a href="/p/{i}">Item {i}</a></li>\n' for i in range(3000))
+    messages, receipts = [{"role": "user", "content": page}, {"role": "assistant", "content": "ok"}], []
+    for turn in ("first", "second", "third"):
+        provider = _loaded_provider(hermes_mcp, _isolated_hermes_home)  # nothing of the chain in memory
+        messages = [*messages, *_turns(turn)]
+        provider.on_pre_compress(messages, require_checkpoint=True)
+        receipts.append(provider._last_chain_receipt)
+    assert [r.parent_manifest_id for r in receipts] == [None, receipts[0].manifest_id, receipts[1].manifest_id]
 
 
 def test_only_a_closed_schema_says_what_a_tool_does_not_take(hermes_mcp):
@@ -692,7 +718,8 @@ def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolate
     third = provider._last_chain_receipt
     assert (second.parent_manifest_id, third.parent_manifest_id) == (first.manifest_id, second.manifest_id)
     asked = [args for tool, args in hermes_mcp.ctx.calls if tool == "get" and "fields" in args]
-    assert len(asked) == (2 if takes_fields else 0), "an argument the registered schema does not declare is not sent"
+    refused = 0 if _hermes_refuses_undeclared() and not granted else 1  # by Hermes the call does not reach ctx
+    assert len(asked) == (2 if takes_fields else refused), "an older ctx refuses the argument once per connection"
 
 
 def test_the_largest_head_and_manifest_reads_pass_call_mcp_whole():

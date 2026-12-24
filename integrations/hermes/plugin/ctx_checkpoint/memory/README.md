@@ -204,10 +204,11 @@ that names no type, `--all-types` included.
   field `title` (5.103.85 on), over both transports. An older ctx gets the title as text, within the same
   timeout: over REST it ignores the field, so an answer counts only with the echo `filters.title`; over MCP it refuses
   the argument, and an answer with a row of another title counts as a refusal. The refusal is kept until a search by
-  text finds no block of the title, then the next one goes by `title` again. A refusal of an argument has two forms
+  text finds no block of the title, then the next one goes by `title` again. Over MCP `title` is not sent where the
+  schema Hermes registered the tool with lacks it. Hermes keeps that schema when ctx is updated under it, until it is
+  restarted or reloads its MCP servers: the head is found by text until then. A refusal of an argument has two forms
   over MCP, ctx's own (`unexpected additional properties ["title"]`) and, through the tool dispatch of Hermes 0.23.2
   and later, Hermes' (`title: not a parameter of …. The tool was NOT invoked.`); every fallback here reads both.
-  Mostly there is none to read: an argument that is missing in the schema Hermes registered the tool with is not sent.
 - `search` sends `types` (0.16.0, GottZ/ctx#342), over MCP too: a ctx server with #342 takes
   every registered type there. An older one refuses a type that retrieval never ranks
   (`block type "checkpoint" is not retrieval-visible`, or before ctx v5.8.0 the argument

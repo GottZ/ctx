@@ -324,12 +324,36 @@ def test_get_goes_on_without_the_keys_only_when_they_are_refused():
     assert not client._whole_blocks
 
 
-@pytest.mark.parametrize("answer", ['{"message": "try later"}', '{"success": false}', '{"results": "none"}'])
-def test_an_object_without_rows_is_no_word_on_the_head(answer):
-    """ctx answers a list. An object from something in front of it was read as "no head"."""
+@pytest.mark.parametrize(
+    "answer",
+    [
+        *('{"message": "try later"}', '{"success": false}', '{"results": "none"}', '{"results": null}'),
+        *('"busy"', "0", "false", '["busy"]', "", "busy"),
+    ],
+)
+def test_an_answer_that_is_no_list_of_rows_is_no_word_on_the_head(answer):
+    """ctx answers a list, or null without a row. Anything else comes from something in front of it, and was read as
+    "no head"."""
     client = McpClient(lambda name, args: json.dumps({"result": answer}))
-    with pytest.raises(CtxApiError, match="an object without rows"):
+    with pytest.raises(CtxApiError, match=r"no list of rows|not JSON"):
         client.search(TITLE, types=["checkpoint"], exact_title=True)
+
+
+@pytest.mark.parametrize("answer", ["null", "[]", '{"results": []}'])
+def test_an_answer_without_a_row_says_that_there_is_no_head(answer):
+    client = McpClient(lambda name, args: json.dumps({"result": answer}))
+    assert client.search(TITLE, types=["checkpoint"], exact_title=True)["results"] == []
+
+
+def test_a_title_the_registered_tool_does_not_declare_is_not_sent():
+    """The other arguments go out whatever the schema says: Hermes keeps it while ctx is updated under it."""
+    ctx = Ctx()
+    client = McpClient(ctx.dispatch, declared=lambda tool: frozenset(RELEASES["v5.7.0"][tool]))
+    assert _lookup(client) == MANIFEST_ID
+    assert _asked(ctx) == ["text"]
+    client = McpClient(ctx.dispatch, declared=lambda tool: None)
+    assert _lookup(client) == MANIFEST_ID
+    assert _asked(ctx) == ["title"]
 
 
 # -- REST --------------------------------------------------------------------------------------------

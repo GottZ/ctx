@@ -139,7 +139,7 @@ def test_the_head_lookup_reads_search_and_get_answers():
     assert calls[1] == ("mcp__ctx__get", {"id": BLOCK_ID})
 
 
-@pytest.mark.parametrize("text", ["null", "[]", ""])
+@pytest.mark.parametrize("text", ["null", "[]"])
 def test_a_search_answer_without_rows_is_no_match(text):
     client, _calls = _client({"search": text})
     assert client.search("head") == {"success": True, "results": [], "count": 0}

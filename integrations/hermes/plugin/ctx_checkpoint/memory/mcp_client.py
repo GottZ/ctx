@@ -9,9 +9,8 @@ registers (:func:`mcp_tool_name`): Hermes talks to the ctx MCP server configured
 
 What the ctx MCP tools answer (``go/internal/handler/mcp.go``) and how it is mapped:
 
-An argument an older ctx does not declare is not sent where Hermes registered the tool with ctx's closed schema
-(``_call``); where the schema cannot be read, the refusal is, in ctx's words or in those of Hermes' own check
-(:func:`_undeclared`). Below, "refuses the argument" means both.
+An argument an older ctx does not declare is refused in ctx's words or, before the call reaches it, in those of
+Hermes' own check (:func:`_undeclared`). Below, "refuses the argument" means both.
 
 - ``search`` → JSON list of block previews (``id``, ``title``, ``category``, ``type``,
   ``untrusted``, ``content``/``content_preview``, ``score`` …) → ``{"success", "results",
@@ -418,8 +417,8 @@ class McpClient:
         # that got it through the dispatch (forget_host_refusal ends it for the next one).
         self._host_call = host_call
         self._host_call_refused = False
-        # The arguments a tool declares as Hermes registered it (None: not known, or the schema is open).
-        # What it does not declare is not sent: see _call.
+        # The arguments a tool declares as Hermes registered it (None: not known, or the schema is open):
+        # see _search_title.
         self._declared = declared
         # The ctx keys the provider binds (read per error): foreign error texts are redacted with
         # them where they enter the plugin (#304). The client itself holds no credential.
@@ -466,20 +465,8 @@ class McpClient:
 
         With ``timeout`` the dispatch is bounded (see the module docstring) and an
         abandoned call raises ``CtxApiError(code="timeout")``.
-
-        An argument the registered tool does not declare is refused here, as Hermes' dispatch does since
-        v0.23.2, and the call is not made: ctx's own refusal is an error answer, and after three of them in a
-        row Hermes pauses the entry for a minute. An older ctx refuses two arguments in one head search.
         """
         name = mcp_tool_name(self._server, tool)
-        declared = self._declared(tool) if self._declared is not None else None
-        undeclared = frozenset() if declared is None else frozenset(args) - declared
-        if undeclared:
-            refused = _ArgumentsRefused(
-                f"mcp {tool}: {', '.join(sorted(undeclared))}: not a parameter of {name}; not sent"
-            )
-            refused.names = undeclared
-            raise refused
         failure: CtxApiError | None = None
         try:
             if timeout is None:
@@ -621,8 +608,7 @@ class McpClient:
         (GottZ/ctx#343). It goes out as ``title``. A ctx before v5.103.85 does not declare that argument, and
         the call is refused; whatever answers rows of another title did not keep to it either. The title is then
         searched as text, within the same *timeout*, and rows of other titles can come along. That a server lacks
-        the argument is kept until such a search finds no block of the title, so a server updated meanwhile gets
-        it again."""
+        the argument is kept until such a search finds no block of the title, then the next search asks again."""
         args: dict[str, Any] = {}
         if category:
             args["category"] = category
@@ -652,7 +638,16 @@ class McpClient:
     ) -> dict[str, Any] | None:
         """The search for the blocks titled exactly *title*; ``None`` when the server does not take the
         argument, or answered rows of another title: then it did not keep to it, and that no row has the title
-        does not say that no block has it. An answer without a row does: nothing lies under the other filters."""
+        does not say that no block has it. An answer without a row does: nothing lies under the other filters.
+
+        Where the tool as Hermes registered it does not declare ``title``, it is not sent. ctx's refusal is an error
+        answer, and after three of them in a row, whoever got them, Hermes pauses the entry for a minute; ``types`` can
+        be the second one in the same search. Hermes keeps the schema when ctx is updated under it, until it registers
+        the tools again. That costs nothing here: an updated ctx looks for a block of that title first when it gets
+        the title as text with ``types``. For ``types`` and ``fields`` it would, so those are always sent."""
+        declared = self._declared("search") if self._declared is not None else None
+        if declared is not None and "title" not in declared:
+            return None
         try:
             payload, body = self._call(
                 "search", {"title": title, **args, **({"types": wanted} if wanted else {})}, timeout
@@ -738,20 +733,17 @@ class McpClient:
         """The rows of a search answer. ctx answers every search as JSON (``null`` or ``[]`` when nothing
         matches), so a text that does not parse is no answer without rows: Hermes cut it (see the module
         docstring), and a chain that took it for "no head" would write its head over the one it missed. Nor is
-        a JSON object without a list of rows: ctx does not answer one, something in front of it may."""
+        JSON that is no list of rows: ctx does not answer that, something in front of it may."""
         results = self._as_json(body)
         if results is None and isinstance(payload, list):
             results = payload
-        if results is None and body.strip() not in ("", "null"):
+        if results is None and body.strip() != "null":
             # The text is not echoed: it can carry block content.
             raise CtxApiError(f"mcp search: the answer is not JSON ({len(body)} chars); not read")
-        if isinstance(results, dict):
-            if not isinstance(results.get("results"), list):
-                raise CtxApiError(f"mcp search: the answer is an object without rows ({len(body)} chars); not read")
-            results = results["results"]
-        if not isinstance(results, list):
-            results = []
-        return [r for r in results if isinstance(r, dict)]
+        rows = [] if results is None else results.get("results") if isinstance(results, dict) else results
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise CtxApiError(f"mcp search: the answer holds no list of rows ({len(body)} chars); not read")
+        return rows
 
     def _search_rows(self, payload: Any, body: str) -> dict[str, Any]:
         """The search answer as ``{"success", "results", "count"}``."""

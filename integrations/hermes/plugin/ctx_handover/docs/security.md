@@ -194,11 +194,11 @@ ctx_checkpoint shortens it in its titles (cut, with a hash of the full id), so t
 id. The search goes by that exact title (ctx's field `title`, 0.1.7, GottZ/ctx#343) and names the category
 ctx_checkpoint files its heads in (its setting `category`, by default `compaction-checkpoints`), the type
 `checkpoint` and the head tag `checkpoint-head` (0.1.2, GottZ/ctx#342). A ctx server without that field (before
-5.103.85) is searched by the title as text, and one without a filter by type (before 5.8.0), or that refuses this type
-(before #342), without the type. What a server takes is read from the arguments Hermes registered its `search` tool
-with. Where that does not tell, the server's refusal does; it is remembered per MCP server name in the process, not
-across servers. A later search as text that finds no head drops the memory, so the next record's search asks in full
-again: one refused call (two where the arguments cannot be read) after a record without a head, after every second one
+5.103.85) is searched by the title as text, and one that refuses the type there (before #342) without the type. Whether
+it has the field is read from the arguments Hermes registered its `search` tool with, and where that does not tell,
+from its refusal, as for the type; a refusal is remembered per MCP server name in the process, not across servers. A
+later search as text that finds no head drops the memory, so the next record's search asks in full again: on such a
+server one refused call (two where the arguments cannot be read) after a record without a head, after every second one
 when such records follow each other (a lookup keeps a memory it has just set). After an update from a server that refuses the type to one that leaves
 never-ranked types out of a search that names none, each record whose search still ran without the type is stored
 without the link: usually the first one, more when flushes overlap (the janitor's and the background flush each run

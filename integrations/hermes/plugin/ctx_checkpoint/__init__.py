@@ -683,7 +683,8 @@ _OPEN_SCHEMA_KEYWORDS = ("anyOf", "oneOf", "allOf", "$ref", "patternProperties")
 def _declared_arguments(name: str) -> frozenset[str] | None:
     """The arguments the MCP tool ``name`` declares in the schema Hermes registered it with, when that schema is
     closed (``additionalProperties: false``, as ctx's are); None otherwise. The reading of Hermes' own check, which
-    its tool dispatch makes since v0.23.2 and ``call_mcp`` does not."""
+    its tool dispatch makes since v0.23.2 and ``call_mcp`` does not. Hermes keeps the schema of its first connection
+    when the server is updated, until it registers the tools again (a restart, a reload of its MCP servers)."""
     try:
         from tools.registry import registry
 

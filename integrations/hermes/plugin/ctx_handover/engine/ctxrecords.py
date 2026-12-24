@@ -338,8 +338,8 @@ def _checkpoint_head(
     head tag and exactly the head's title, searched by ctx's field ``title`` (GottZ/ctx#343).
 
     An older server does not declare that field (``hostcompat.mcp_tool_arguments``) or refuses it, and is searched by
-    the title as text, and one before GottZ/ctx#342 without the type, all within the same ``timeout``; the form it takes
-    after a refusal is remembered for that MCP server name in this process. A later
+    the title as text, and one before GottZ/ctx#342 refuses the type and is searched without it, all within the same
+    ``timeout``; the form it takes after a refusal is remembered for that MCP server name in this process. A later
     search in a remembered form that finds no head drops the memory, so the next record's search starts with ``title``
     again: a server updated meanwhile finds a head by its title for sure, and may leave checkpoints out of a search
     that names no type. A lookup keeps a memory it has just set, so on an older server records without a head in a row
@@ -356,9 +356,9 @@ def _checkpoint_head(
         form = _older_servers.get(server, _BY_TITLE)
     remembered, remaining = form != _BY_TITLE, timeout
     declared = hostcompat.mcp_tool_arguments(server, "search")
-    if declared is not None and "types" not in declared:
-        form = _BY_TEXT_UNTYPED
-    elif declared is not None and "title" not in declared:
+    if declared is not None and "title" not in declared:
+        # Not so for ``types``: Hermes can hold the schema of a server that was updated since, and one that takes the
+        # type may leave checkpoints out of a search that names none.
         form = max(form, _BY_TEXT)
     while True:
         # Every head carries the tag (ctx_checkpoint HEAD_TAGS): in a search as text the tag index finds the heads,

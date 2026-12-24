@@ -922,8 +922,9 @@ MCP_SERVER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 def mcp_tool_arguments(server: str, tool: str) -> frozenset[str] | None:
     """The arguments the tool ``tool`` of the ``mcp_servers`` entry ``server`` declares in the schema Hermes registered
     it with (``tools.registry``), when that schema is closed (``additionalProperties: false``); None when it is open or
-    Hermes has no such tool. ``ctx.call_mcp`` checks no arguments: what the server refuses is an error answer, and after
-    three of them in a row Hermes pauses the entry for a minute."""
+    no tool has that name (Hermes shortens one over 64 characters, which is not followed here). ``ctx.call_mcp`` checks
+    no arguments: what the server refuses is an error answer, and after three of them in a row Hermes pauses the entry
+    for a minute. Hermes keeps the schema when the server is updated, until it registers the tools again."""
     name = f"mcp__{re.sub(r'[^A-Za-z0-9_]', '_', server)}__{tool}"
     try:
         from tools.registry import registry

@@ -18,20 +18,22 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   never read as "no head". Over MCP it refuses the argument; an answer with a row of another title (something between
   Hermes and ctx dropped the argument) counts as a refusal too. The client keeps the refusal until a search by text
   finds no head, then it asks by title again: on such a ctx a root's first checkpoint costs one or two more requests,
-  a later one none or one. Over MCP such a request reads nothing, and mostly it is not sent (below).
+  a later one none or one.
+- **Over MCP the field is not sent where the registered tool lacks it** (`__init__.py`, `_declared_arguments`;
+  `mcp_client.py`, `_search_title`). ctx's refusal is an error answer, and after three of them in a row, whoever got
+  them, Hermes pauses the entry for a minute. So the client reads the schema Hermes registered `search` with. Hermes
+  keeps that schema when ctx is updated under it, until it is restarted or reloads its MCP servers; until then the
+  search goes by text, which such a ctx answers with the block of that title.
 - **The fallbacks for an older ctx work through Hermes' tool dispatch again** (`mcp_client.py`, `_undeclared`). Since
   0.23.2 Hermes checks a closed tool schema itself and answers `fields: not a parameter of mcp__ctx__get. The tool
   was NOT invoked. …`; the plugin knew only ctx's own refusal. Without the `mcp_allowlist` grant the second
   checkpoint of a session failed on ctx before 5.71.0 (`fields`) and the first one before 5.8.0 (`types`); with and
   without the grant the recall and `ctx_query` failed before 5.36.0 (`synthesize`). One function reads both texts now, for
   `title` as well, and only the refused names: Hermes lists the arguments the tool does take behind them.
-- **An argument the tool does not declare is not sent** (`__init__.py`, `_declared_arguments`; `mcp_client.py`,
-  `_call`). The client reads the schema Hermes registered the tool with, as Hermes' own check does, and falls back at
-  once. ctx's refusal is an error answer, and after three of them in a row, whoever got them, Hermes pauses the entry
-  for a minute: through `call_mcp`, which has no check, a ctx without `title` and `types` would have refused the first
-  head search twice. Where the schema cannot be read, the refusal is read as described above.
-- **An answer that is an object without rows is no "no head"** (`_rows`, and the REST client's search by title). ctx
-  does not answer one, but something in front of it can; the chain then started anew and wrote its head over the old.
+- **An answer that is no list of rows is no "no head"** (`_rows`, and the REST client's search by title). ctx does not
+  answer one, but something in front of it can; the chain then started anew and wrote its head over the old.
+- After an update of ctx from before 5.8.0, restart Hermes or reload its MCP servers: with the schema it kept, its
+  tool dispatch refuses `types`, and a ctx with `search.leave_out_never_ranked` on (default off) then finds no head.
 - Unchanged: on ctx before 5.8.0 a recall over MCP fails, because `types_exclude` has no fallback.
 - **Tests** register the tools with ctx's closed schemas, converted by Hermes itself, for six ctx releases
   (`memory/tests/mcp_arguments.json`, read from the release tags).
