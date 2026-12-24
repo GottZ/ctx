@@ -139,6 +139,18 @@ func (f *leaving) card(t *testing.T, hash string) string {
 		  FROM context_pending_writes WHERE payload_hash = $1 ORDER BY created_at DESC LIMIT 1`, hash)
 }
 
+// parkedBehind waits until a statement waits for the one that waits for pid.
+func (f *leaving) parkedBehind(t *testing.T, pid int32) bool {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if f.one(t, `SELECT (count(*) > 0)::text FROM pg_stat_activity b JOIN pg_stat_activity a ON a.pid = ANY(pg_blocking_pids(b.pid))
+			WHERE b.datname = current_database() AND $1::int = ANY(pg_blocking_pids(a.pid))`, pid) == "true" {
+			return true
+		}
+	}
+	return false
+}
+
 func confirmOver(path, hash string) string {
 	body := `{"payload_hash":"` + hash + `"}`
 	if path == "/mcp" {
@@ -162,10 +174,10 @@ func executed(answer string) bool {
 }
 
 // Every op of a card. The client leaves while the write waits behind a lock:
-// the card is still open and nothing is written; the next confirm of the same
-// hash executes it, and the one after that says that it was executed. Before,
-// the first confirm had spent the card, nothing was written, and the second
-// answered "already confirmed".
+// the card is still open and nothing is written; of two confirms of the same
+// hash that come next, side by side, one executes it and the other says that it
+// was executed. Before, the first confirm had spent the card, nothing was
+// written, and the next answered "already confirmed".
 func TestClientLeavesBetweenTheCardAndItsWrite(t *testing.T) {
 	f := newLeaving(t)
 	for _, path := range confirmPaths {
@@ -202,17 +214,27 @@ func TestClientLeavesBetweenTheCardAndItsWrite(t *testing.T) {
 				if card, n := f.card(t, hash), f.one(t, c.written, c.id); card != "open" || n != "0" {
 					t.Errorf("the client left before the write: the card is %s and %s written, want open and 0", card, n)
 				}
-				if a := f.ask(t, path, confirmOver(path, hash)); !executed(a) {
+				pid, release = holdTable(t, f.pool, c.held, "SHARE")
+				one, _ := f.start(t, path, confirmOver(path, hash))
+				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+					release()
+					t.Fatalf("the next confirm does not get to its write: %s", <-one)
+				}
+				other, _ := f.start(t, path, confirmOver(path, hash))
+				if !f.parkedBehind(t, pid) {
+					t.Error("a second confirm does not wait for the one that is writing")
+				}
+				release()
+				<-f.over
+				<-f.over
+				if a := <-one; !executed(a) {
 					t.Errorf("the next confirm: %s, want the write executed", a)
 				}
+				if a := <-other; !strings.Contains(a, saysExecuted) {
+					t.Errorf("the confirm beside it: %s, want %q", a, saysExecuted)
+				}
 				if card, n := f.card(t, hash), f.one(t, c.written, c.id); card != "consumed" || n != "1" {
-					t.Errorf("after the next confirm the card is %s and %s written, want consumed and 1", card, n)
-				}
-				if a := f.ask(t, path, confirmOver(path, hash)); !strings.Contains(a, saysExecuted) {
-					t.Errorf("a confirm of the executed card: %s, want %q", a, saysExecuted)
-				}
-				if n := f.one(t, c.written, c.id); n != "1" {
-					t.Errorf("%s written after a replay, want 1", n)
+					t.Errorf("after them the card is %s and %s written, want consumed and 1", card, n)
 				}
 			})
 		}
@@ -285,17 +307,11 @@ func TestSecondConfirmWaitsForTheFirst(t *testing.T) {
 				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
 					t.Fatal("the first confirm never reached its statement")
 				}
-				firstPID := f.one(t, `SELECT pid::text FROM pg_stat_activity WHERE datname = current_database() AND $1::int = ANY(pg_blocking_pids(pid))`, pid)
 				if c.lapses {
 					time.Sleep(1700 * time.Millisecond)
 				}
 				second, _ := f.start(t, path, confirmOver(path, hash))
-				waits := false
-				for deadline := time.Now().Add(5 * time.Second); !waits && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-					waits = f.one(t, `SELECT (count(*) > 0)::text FROM pg_stat_activity
-						WHERE datname = current_database() AND $1::int = ANY(pg_blocking_pids(pid))`, firstPID) == "true"
-				}
-				if !waits {
+				if !f.parkedBehind(t, pid) {
 					t.Errorf("the second confirm does not wait for the first")
 				}
 				if c.leaves {
@@ -413,7 +429,7 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 	booked := func() string {
 		return f.one(t, `SELECT count(*)::text FROM context_access_log WHERE action = 'blob-write'`)
 	}
-	store := `{"category":"files","title":"clb intent","filename":"f","mime_type":"text/plain","text":"x"}`
+	put := `{"category":"files","title":"clb intent","filename":"f","mime_type":"text/plain","text":"x"}`
 	link := `{"id":"` + blob + `","context_block_id":"` + ref + `"}`
 	before := booked()
 	for _, c := range []struct {
@@ -421,9 +437,9 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 		staged                 bool
 	}{
 		{"REST store", "/api/blob/store", blobBody("clb intent"), "context_blobs", false},
-		{"blob_store", "/mcp", mcpCall("blob_store", store), "context_blobs", false},
+		{"blob_store", "/mcp", mcpCall("blob_store", put), "context_blobs", false},
 		{"blob_link", "/mcp", mcpCall("blob_link", link), "context_blobs", false},
-		{"staged blob_store", "/mcp", mcpCall("blob_store", store), "context_pending_writes", true},
+		{"staged blob_store", "/mcp", mcpCall("blob_store", put), "context_pending_writes", true},
 		{"staged blob_link", "/mcp", mcpCall("blob_link", link), "context_pending_writes", true},
 	} {
 		f.confirmWrites(t, c.staged)
@@ -443,6 +459,28 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 		}
 	}
 	f.confirmWrites(t, false)
+
+	// In its COMMIT the blob is stored, so its intent stands.
+	for _, ddl := range []string{
+		`CREATE TABLE clb_held ()`,
+		`CREATE FUNCTION clb_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM 1 FROM clb_held; RETURN NULL; END $$`,
+		`CREATE CONSTRAINT TRIGGER clb_hold AFTER INSERT ON context_blobs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION clb_hold()`,
+	} {
+		f.exec(t, ddl)
+	}
+	pid, release := holdTable(t, f.pool, "clb_held", "ACCESS EXCLUSIVE")
+	_, leave := f.start(t, "/mcp", mcpCall("blob_store", put))
+	if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		t.Fatal("blob_store: never reached its COMMIT")
+	}
+	leave()
+	time.Sleep(200 * time.Millisecond)
+	release()
+	<-f.over
+	if n := f.one(t, `SELECT count(*)::text FROM context_blobs WHERE title = 'clb intent'`); n != "1" || booked() == before {
+		t.Errorf("a client that left in the COMMIT: %s blobs, %s intents with %s before; want the blob and its intent", n, booked(), before)
+	}
+	before = booked()
 	f.ask(t, "/mcp", mcpCall("blob_link", `{"id":"`+blob+`","context_block_id":"00000000-0000-4000-8000-000000000000"}`))
 	if after := booked(); after == before {
 		t.Error("a refused blob_link booked no intent: probing ids costs the prober nothing")
