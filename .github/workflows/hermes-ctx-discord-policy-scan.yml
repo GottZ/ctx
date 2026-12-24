@@ -1,0 +1,84 @@
+# ctx_discord_policy (hermes-agent plugin) — the private-value scan (ci/private_scan.py).
+#
+# It reads the plugin directory and the plugin's files elsewhere (--also), every earlier version of each and the
+# messages of the commits that touch them (not the rest of the repository), plus the pull request's title and body.
+#
+# A workflow of its own because it alone reads the pull request's text: it runs again when the title or the body is
+# edited, the plugin's suites (hermes-ctx-discord-policy.yml) do not, and their results of the last push stay on the
+# commit. Conditions on the jobs of one workflow would not do: GitHub reports a skipped job as passed, and it takes the
+# place of an earlier, failed job of the same name on that commit. For the same reason every run on a pull request is
+# the whole scan: one of the text alone would replace a finding in the files with a pass.
+#
+# It needs the repository secret DSP_PRIVATE_SCAN_KEY; without it (forks) the job fails closed. Not a required check
+# (the ruleset is unchanged); a red run here is information for the PR.
+
+name: ctx_discord_policy private-value scan
+
+on:
+  push:
+    branches: [root]
+    paths:
+      - "integrations/hermes/plugin/ctx_discord_policy/**"
+      - ".github/workflows/hermes-ctx-discord-policy.yml"
+      - ".github/workflows/hermes-ctx-discord-policy-scan.yml"
+      - ".github/workflows/hermes-ctx-discord-policy-upstream.yml"
+      - "integrations/hermes/assets/ctx_discord_policy.webp"
+      - "integrations/hermes/assets/ctx_discord_policy_card.webp"
+  pull_request:
+    branches: [root]
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - "integrations/hermes/plugin/ctx_discord_policy/**"
+      - ".github/workflows/hermes-ctx-discord-policy.yml"
+      - ".github/workflows/hermes-ctx-discord-policy-scan.yml"
+      - ".github/workflows/hermes-ctx-discord-policy-upstream.yml"
+      - "integrations/hermes/assets/ctx_discord_policy.webp"
+      - "integrations/hermes/assets/ctx_discord_policy_card.webp"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A group per head commit of a pull request, not per pull request: GitHub does not promise the order of a group's runs,
+  # and a late run of an earlier commit must not cancel the scan of the newest one beside suites that pass. On one
+  # commit a newer text takes the place of an older one. A push run to root is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: integrations/hermes/plugin/ctx_discord_policy
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  scan:
+    name: ctx_discord_policy · private-value scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      # Keyed digests: without the secret the scanner exits 2 (never a silent pass).
+      - name: Private-value scan (keyed patterns)
+        env:
+          DSP_PRIVATE_SCAN_KEY: ${{ secrets.DSP_PRIVATE_SCAN_KEY }}
+          PR_TEXT: "${{ github.event.pull_request.title }}\n${{ github.event.pull_request.body }}"
+        run: >-
+          python ci/private_scan.py --text-env PR_TEXT
+          --also .github/workflows/hermes-ctx-discord-policy.yml
+          --also .github/workflows/hermes-ctx-discord-policy-scan.yml
+          --also .github/workflows/hermes-ctx-discord-policy-upstream.yml
+          --also integrations/hermes/assets/ctx_discord_policy.webp
+          --also integrations/hermes/assets/ctx_discord_policy_card.webp
