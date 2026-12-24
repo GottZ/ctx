@@ -92,7 +92,7 @@ func TestCheck_ForeignKeysOntoTheTables(t *testing.T) {
 			"constraint:zz_crm.more.zz_more_fk":                                        "undeclared_constraint",
 			"extension:pageinspect":                                                    "undeclared_extension",
 		})
-	want := "a table that is not ctx's refers to context_blocks; without an ON DELETE action it refuses to let ctx delete a row it refers to: " +
+	want := "a table that is not ctx's refers to context_blocks; unless it is ON DELETE CASCADE or SET NULL, it refuses to let ctx delete a row it refers to: " +
 		"FOREIGN KEY (block) REFERENCES context_blocks(id)"
 	if i := slices.IndexFunc(report.Notes, func(n Note) bool { return n.Object == "constraint:zz_crm.notes.zz_notes_fk" }); i < 0 || report.Notes[i].Detail != want {
 		t.Errorf("notes %+v, want one that reads %q", report.Notes, want)

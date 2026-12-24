@@ -143,7 +143,7 @@ func diffConstraints(m Manifest, live LiveSnapshot) ([]Drift, []Note) {
 		}
 		notes = append(notes, Note{
 			Class: ClassUndeclaredConstraint, Object: "constraint:" + r.Table + "." + r.Name,
-			Detail: "a table that is not ctx's refers to " + r.To + "; without an ON DELETE action it refuses to let ctx delete a row it refers to: " + r.Def,
+			Detail: "a table that is not ctx's refers to " + r.To + "; unless it is ON DELETE CASCADE or SET NULL, it refuses to let ctx delete a row it refers to: " + r.Def,
 		})
 	}
 	return drifts, notes
