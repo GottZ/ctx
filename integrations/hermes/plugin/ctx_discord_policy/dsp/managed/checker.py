@@ -130,14 +130,14 @@ class Question:
     prepare: bool = False
     record: Optional[str] = None           # JSON
     settle: Optional[str] = None           # JSON
-    toolsets: frozenset[str] = frozenset()     # the plugin toolsets this process knows
+    toolsets: Optional[frozenset[str]] = None      # the plugin toolsets this process knows; None: it cannot say
     environment: str = ""                  # a hash of this process's environment, which the check reads too
 
     def order(self, seconds: float) -> dict[str, Any]:
         return {"profile": self.profile, "root": self.root, "unlocked": list(self.unlocked), "prepare": self.prepare,
                 "record": json.loads(self.record) if self.record else None,
                 "settle": json.loads(self.settle) if self.settle else None,
-                "toolsets": sorted(self.toolsets), "seconds": seconds}
+                "toolsets": None if self.toolsets is None else sorted(self.toolsets), "seconds": seconds}
 
     @property
     def place(self) -> tuple[str, str]:
@@ -352,6 +352,17 @@ def _answer(flight: Flight, process: Any) -> tuple[Answer, Any]:
 
 
 def _land(flight: Flight, answer: Answer) -> None:
+    """Whatever happens here, those who wait get the answer."""
+    try:
+        _keep(flight, answer)
+    finally:
+        with _LOCK:
+            if _FLIGHTS.get(flight.question.place) is flight:
+                del _FLIGHTS[flight.question.place]
+        flight.future.set_result(answer)
+
+
+def _keep(flight: Flight, answer: Answer) -> None:
     place = flight.question.place
     if answer.unfinished is not None:
         with _LOCK:
@@ -365,9 +376,6 @@ def _land(flight: Flight, answer: Answer) -> None:
             _TRIES.pop(place, None)
         if flight.question.settle is None:
             _ANSWERS.setdefault(place, collections.deque(maxlen=KEPT)).append(answer)
-        if _FLIGHTS.get(place) is flight:
-            del _FLIGHTS[place]
-    flight.future.set_result(answer)
 
 
 def forget() -> None:
@@ -416,7 +424,8 @@ class Process:
             raise OSError("this Python does not say where its interpreter is (sys.executable)")
         self.popen = subprocess.Popen(
             [sys.executable, "-I", "-c", _BOOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**os.environ, "HERMES_HOME": str(root)}, start_new_session=True, close_fds=True)
+            env={**os.environ, "HERMES_HOME": str(root)}, start_new_session=True, close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self._reader = self._thread(self._read, "answers")
         self._error_reader = self._thread(self._read_errors, "errors")
         self._writer: Optional[threading.Thread] = None

@@ -195,10 +195,10 @@ def _serve(header: dict[str, Any], orders: queue.Queue, say: Any, memory: "_OutO
     while True:
         order = json.loads(orders.get())
         _alarm(float(order["seconds"]))
-        hermes_api.registered_toolsets(order.get("toolsets") or ())
+        hermes_api.registered_toolsets(order.get("toolsets"))
         with seen.noting(leave_out) as notes:
             answer = examine.examine(order, lambda text: say({"stage": text}))
-        answer["seen"] = seen.seen(notes).plain()
+        answer["seen"] = notes.seen().plain()
         answer["most"] = _most_used() or _rss()
         memory.look()
         say({"answer": answer})

@@ -2380,21 +2380,22 @@ def _with_stand_ins(loaded: dict[str, Any], stand_ins: dict[str, str]) -> dict[s
 _REGISTERED: Optional[frozenset[str]] = None
 
 
-def registered_toolsets(names: Iterable[str]) -> None:
+def registered_toolsets(names: Optional[Iterable[str]]) -> None:
     """Take ``names`` for the plugin toolsets :func:`toolset_names` counts, instead of asking this process: the checker's
     process answers for the one that asks it (the gateway, whose plugins a member's turn could get a toolset from), and
     loading every plugin of the default profile to learn the same would take longer than the check."""
     global _REGISTERED
-    _REGISTERED = frozenset(str(name) for name in names)
+    _REGISTERED = None if names is None else frozenset(str(name) for name in names)
 
 
-def plugin_toolset_names() -> frozenset[str]:
-    """The toolsets of the plugins loaded in this process (:func:`toolset_names`); none without Hermes."""
+def plugin_toolset_names() -> Optional[frozenset[str]]:
+    """The toolsets of the plugins loaded in this process (:func:`toolset_names`); None where they cannot be asked for."""
     try:
         from hermes_cli.tools_config import _get_plugin_toolset_keys
-    except ImportError:
-        return frozenset()
-    return frozenset(str(key) for key in _get_plugin_toolset_keys())
+
+        return frozenset(str(key) for key in _get_plugin_toolset_keys())
+    except Exception:
+        return None
 
 
 def toolset_names() -> Optional[frozenset[str]]:

@@ -24,7 +24,7 @@ class Here:
         order = json.loads(json.dumps(asked.order(1.0)))
         with seen.noting([str(root_data(asked.root))]) as notes:
             answer = examine.examine(order)
-        answer["seen"] = seen.seen(notes).plain()
+        answer["seen"] = notes.seen().plain()
         return checker._read_answer(asked, json.loads(json.dumps(answer)), 0.0)
 
     def end(self) -> None:
