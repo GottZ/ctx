@@ -198,7 +198,7 @@ write over REST: a write that waits, for a lock or for a database that does not 
 nothing of it is stored and nothing is booked on the key's write budget. A `COMMIT` that is on its way is waited for, up to 5 seconds, and what
 belongs to a committed write (its booking, its type, its dates) is done without the client, so a
 client that gives up does not cut a write from its booking; only behind a database that takes longer
-than that over a `COMMIT` can a write land without them. To know what became of the write, read the
+than that over a `COMMIT`, or longer than 10 seconds over what follows it, can a write land without them. To know what became of the write, read the
 block; for a [`confirm`](#confirm), send it again: a staged write is spent only together with its write,
 so the same hash executes the write, or answers that it was executed. A `guard_resolve` with `keep`
 brings each block the guard's verdict archived back in a transaction of its own; those of a call whose

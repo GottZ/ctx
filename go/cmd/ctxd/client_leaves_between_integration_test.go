@@ -21,14 +21,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/store"
 )
 
 // leaving is the production router behind a real connection, whose client can
-// leave, with a confirm_writes key ("confirm") beside the admin's.
+// leave.
 type leaving struct {
 	*nulSweepFixture
 	url  string
+	side *pgxpool.Pool // the test's own connections: the router's pool has four on two cores
 	over chan struct{} // one per request whose handler has returned
 }
 
@@ -44,6 +47,12 @@ func newLeaving(t *testing.T) *leaving {
 	}))
 	t.Cleanup(srv.Close)
 	f.url = srv.URL
+	side, err := pgxpool.NewWithConfig(context.Background(), f.pool.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(side.Close)
+	f.side = side
 	return f
 }
 
@@ -84,12 +93,12 @@ func (f *leaving) ask(t *testing.T, path, body string, mod ...func(*http.Request
 
 func (f *leaving) one(t *testing.T, sql string, args ...any) string {
 	t.Helper()
-	return nulSweepOne(t, f.pool, sql, args...)
+	return nulSweepOne(t, f.side, sql, args...)
 }
 
 func (f *leaving) exec(t *testing.T, sql string, args ...any) {
 	t.Helper()
-	if _, err := f.pool.Exec(context.Background(), sql, args...); err != nil {
+	if _, err := f.side.Exec(context.Background(), sql, args...); err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
 }
@@ -203,9 +212,9 @@ func TestClientLeavesBetweenTheCardAndItsWrite(t *testing.T) {
 		} {
 			t.Run(path+" "+c.name, func(t *testing.T) {
 				hash := f.stage(t, c.tool, c.args)
-				pid, release := holdTable(t, f.pool, c.held, "SHARE")
+				pid, release := holdTable(t, f.side, c.held, "SHARE")
 				_, leave := f.start(t, path, confirmOver(path, hash))
-				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+				if !waitParked(t, f.side, pid, true, 10*time.Second) {
 					t.Fatal("the confirmed write never reached its statement")
 				}
 				leave()
@@ -214,9 +223,9 @@ func TestClientLeavesBetweenTheCardAndItsWrite(t *testing.T) {
 				if card, n := f.card(t, hash), f.one(t, c.written, c.id); card != "open" || n != "0" {
 					t.Errorf("the client left before the write: the card is %s and %s written, want open and 0", card, n)
 				}
-				pid, release = holdTable(t, f.pool, c.held, "SHARE")
+				pid, release = holdTable(t, f.side, c.held, "SHARE")
 				one, _ := f.start(t, path, confirmOver(path, hash))
-				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+				if !waitParked(t, f.side, pid, true, 10*time.Second) {
 					release()
 					t.Fatalf("the next confirm does not get to its write: %s", <-one)
 				}
@@ -258,9 +267,9 @@ func TestClientLeavesInTheCommitOfAConfirm(t *testing.T) {
 	for _, path := range confirmPaths {
 		title := "clb commit " + path
 		hash := f.stage(t, "store", `{"category":"learnings","title":"`+title+`","content":"x"}`)
-		pid, release := holdTable(t, f.pool, "clb_held", "ACCESS EXCLUSIVE")
+		pid, release := holdTable(t, f.side, "clb_held", "ACCESS EXCLUSIVE")
 		_, leave := f.start(t, path, confirmOver(path, hash))
-		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		if !waitParked(t, f.side, pid, true, 10*time.Second) {
 			t.Fatalf("%s: the confirm never reached its COMMIT", path)
 		}
 		leave()
@@ -302,9 +311,9 @@ func TestSecondConfirmWaitsForTheFirst(t *testing.T) {
 				if c.lapses {
 					f.exec(t, `UPDATE context_pending_writes SET expires_at = clock_timestamp() + interval '1500 ms' WHERE payload_hash = $1`, hash)
 				}
-				pid, release := holdTable(t, f.pool, "context_blocks", "SHARE")
+				pid, release := holdTable(t, f.side, "context_blocks", "SHARE")
 				first, leave := f.start(t, path, confirmOver(path, hash))
-				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+				if !waitParked(t, f.side, pid, true, 10*time.Second) {
 					t.Fatal("the first confirm never reached its statement")
 				}
 				if c.lapses {
@@ -359,12 +368,12 @@ func TestSecondConfirmReadsTheBlockTheFirstOneWrote(t *testing.T) {
 				hash := f.stage(t, tool, args)
 				// The first waits for its write, a lock of the whole table waits
 				// behind it, and the second's read of the block behind that one.
-				pid, release := holdTable(t, f.pool, "context_blocks", "SHARE")
+				pid, release := holdTable(t, f.side, "context_blocks", "SHARE")
 				first, _ := f.start(t, path, confirmOver(path, hash))
-				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+				if !waitParked(t, f.side, pid, true, 10*time.Second) {
 					t.Fatal("the first confirm never reached its statement")
 				}
-				tx, err := f.pool.Begin(ctx)
+				tx, err := f.side.Begin(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -382,7 +391,7 @@ func TestSecondConfirmReadsTheBlockTheFirstOneWrote(t *testing.T) {
 					t.Fatal("the lock of the table does not wait behind the first confirm")
 				}
 				second, _ := f.start(t, path, confirmOver(path, hash))
-				if !waitParked(t, f.pool, between, true, 10*time.Second) {
+				if !waitParked(t, f.side, between, true, 10*time.Second) {
 					t.Fatal("the second confirm does not wait at its read of the block")
 				}
 				release()
@@ -453,6 +462,24 @@ func TestConfirmOfALapsedCardSaysThatNothingWasWritten(t *testing.T) {
 			t.Errorf("%s: and once more: %s, want %q", path, a, saysExecuted)
 		}
 
+		// The blob of a link is gone when it is confirmed: a verdict on the card,
+		// so over REST no 5xx, for which the web chat would offer it again.
+		linked, ref := f.blob(t, "clb gone"+tag), f.block(t, "clb gone ref"+tag)
+		gone := f.stage(t, "blob_link", `{"id":"`+linked+`","context_block_id":"`+ref+`"}`)
+		f.exec(t, `DELETE FROM context_blobs WHERE id = $1::uuid`, linked)
+		req := httptest.NewRequest("POST", path, strings.NewReader(confirmOver(path, gone)))
+		req.Header.Set("Authorization", "Bearer "+f.keys["admin"])
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, req)
+		if want := map[string]int{"/api/confirm": http.StatusConflict, "/mcp": http.StatusOK}[path]; rec.Code != want || !strings.Contains(rec.Body.String(), "blob no longer accessible") {
+			t.Errorf("%s: a confirm of a link whose blob is gone: %d %s, want %d", path, rec.Code, rec.Body, want)
+		}
+		if a := f.ask(t, path, confirmOver(path, gone)); !strings.Contains(a, saysRefused) {
+			t.Errorf("%s: and once more: %s, want %q", path, a, saysRefused)
+		}
+
 		// A card of another version of the server says neither.
 		later := f.stage(t, "store", `{"category":"learnings","title":"clb later`+tag+`","content":"x"}`)
 		f.exec(t, `UPDATE context_pending_writes SET payload = jsonb_set(payload, '{op}', '"later"') WHERE payload_hash = $1`, later)
@@ -503,9 +530,9 @@ func TestClientLeavesBetweenTheItemsOfABatch(t *testing.T) {
 		{"staged store_batch", "/mcp", mcpCall("store_batch", items), true},
 	} {
 		f.confirmWrites(t, c.staged)
-		pid, release := holdTable(t, f.pool, "clb_held", "ACCESS EXCLUSIVE")
+		pid, release := holdTable(t, f.side, "clb_held", "ACCESS EXCLUSIVE")
 		_, leave := f.start(t, c.path, c.body)
-		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		if !waitParked(t, f.side, pid, true, 10*time.Second) {
 			t.Fatalf("%s: the batch never reached its third item", c.name)
 		}
 		leave()
@@ -539,9 +566,9 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 		{"staged blob_link", "/mcp", mcpCall("blob_link", link), "context_pending_writes", true},
 	} {
 		f.confirmWrites(t, c.staged)
-		pid, release := holdTable(t, f.pool, c.held, "SHARE")
+		pid, release := holdTable(t, f.side, c.held, "SHARE")
 		_, leave := f.start(t, c.path, c.body)
-		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		if !waitParked(t, f.side, pid, true, 10*time.Second) {
 			t.Fatalf("%s: never reached its statement", c.name)
 		}
 		if during := booked(); during == before {
@@ -575,9 +602,9 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 	} {
 		f.confirmWrites(t, c.staged)
 		before := booked()
-		pid, release := holdTable(t, f.pool, "clb_held", "ACCESS EXCLUSIVE")
+		pid, release := holdTable(t, f.side, "clb_held", "ACCESS EXCLUSIVE")
 		_, leave := f.start(t, "/mcp", c.body)
-		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		if !waitParked(t, f.side, pid, true, 10*time.Second) {
 			t.Fatalf("%s: never reached its COMMIT", c.name)
 		}
 		leave()
@@ -622,7 +649,7 @@ func TestClientLeavesBetweenTheBlocksOfAGuardKeep(t *testing.T) {
 		f.exec(t, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, ids[0])
 		f.exec(t, `UPDATE context_blocks SET guard_status = 'archived_verdict', is_archived = true WHERE id = ANY($1::uuid[])`, ids[1:])
 		ctx := context.Background()
-		tx, err := f.pool.Begin(ctx)
+		tx, err := f.side.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -637,7 +664,7 @@ func TestClientLeavesBetweenTheBlocksOfAGuardKeep(t *testing.T) {
 			body = mcpCall("guard_resolve", `{"ids":`+list+`,"resolution":"keep"}`)
 		}
 		_, leave := f.start(t, path, body)
-		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		if !waitParked(t, f.side, pid, true, 10*time.Second) {
 			t.Fatalf("%s: the keep never waited for the scope's lock", path)
 		}
 		leave()
@@ -659,7 +686,7 @@ func TestClientLeavesBetweenTheBlocksOfAGuardKeep(t *testing.T) {
 func TestClientLeavesBetweenACodeAndItsToken(t *testing.T) {
 	f := newLeaving(t)
 	ctx := context.Background()
-	client, _, err := store.RegisterOAuthClient(ctx, f.pool, store.RegisterOAuthClientSpec{
+	client, _, err := store.RegisterOAuthClient(ctx, f.side, store.RegisterOAuthClientSpec{
 		Label: "clb", TokenEndpointAuthMethod: "none", Source: "admin", RedirectURIs: []string{"https://claude.ai/api/mcp/auth_callback"},
 	})
 	if err != nil {
@@ -667,7 +694,7 @@ func TestClientLeavesBetweenACodeAndItsToken(t *testing.T) {
 	}
 	const verifier = "clbverifierclbverifierclbverifierclbverifierclb"
 	challenge, codeHash := sha256.Sum256([]byte(verifier)), sha256.Sum256([]byte("clb-code"))
-	if err := store.PutOAuthCode(ctx, f.pool, hex.EncodeToString(codeHash[:]), store.OAuthCode{
+	if err := store.PutOAuthCode(ctx, f.side, hex.EncodeToString(codeHash[:]), store.OAuthCode{
 		APIKeyID: f.one(t, `SELECT id::text FROM context_api_keys`), PrincipalID: f.one(t, `SELECT principal_id::text FROM context_api_keys`),
 		ClientID: client.ClientID, RedirectURI: "https://claude.ai/api/mcp/auth_callback",
 		CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]), ExpiresAt: time.Now().Add(time.Minute),
@@ -683,9 +710,9 @@ func TestClientLeavesBetweenACodeAndItsToken(t *testing.T) {
 	}
 	cutOff := func(what, table, path, body string, mod func(*http.Request)) {
 		t.Helper()
-		pid, release := holdTable(t, f.pool, table, "SHARE")
+		pid, release := holdTable(t, f.side, table, "SHARE")
 		_, leave := f.start(t, path, body, mod)
-		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+		if !waitParked(t, f.side, pid, true, 10*time.Second) {
 			t.Fatalf("%s: never reached its write", what)
 		}
 		leave()

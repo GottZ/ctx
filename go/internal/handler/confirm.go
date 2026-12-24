@@ -141,12 +141,14 @@ func (h *ConfirmHandler) HandleConfirm(w http.ResponseWriter, r *http.Request) {
 			"error":   fmt.Sprintf("confirmed %s failed to execute — %s", noun, confirmAgain),
 		})
 	case confirmExecGone:
+		// 409 like the same cause before the execute (confirmTOCTOUGone): the
+		// card is ended, so this is a verdict and no fault to ask again for.
 		noun := confirmBlockOpNoun(out.Op)
 		gone := out.Item + fmt.Sprintf("confirmed %s failed to execute — block no longer accessible; the stage token is consumed; re-stage the %s", noun, noun)
 		if out.Op == store.OpBlobLink {
 			gone = "confirmed blob_link failed to execute — blob no longer accessible; the stage token is consumed; re-stage the link"
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": gone})
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": gone})
 	default: // confirmInfraErr
 		logRequestError(r.Context(), "confirm: infrastructure error", "error", out.Err, "request_id", reqID)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "internal error"})
