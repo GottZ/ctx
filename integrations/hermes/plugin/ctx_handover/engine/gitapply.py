@@ -1330,19 +1330,17 @@ def _spare(
     for path in lost:
         committed = path not in here
         above = next((new[path[:i]] for i, ch in enumerate(path) if ch == 0x2F and path[:i] in new), None)
-        if path in folders or above in _PLAIN or (case_insensitive and _fold(path) in folded):
-            continue
         why = left.why(path)
-        if above is None and why is None and (left.complete or committed or path in dropped):
-            continue
-        if above is not None:
-            if committed:
+        gone = path in folders or above in _PLAIN or (case_insensitive and _fold(path) in folded)
+        if gone or above is not None:  # something else has its place there
+            if committed or (gone and why is None):
                 continue
             raise ConflictError(
-                "a link or a repository is on its way to where the destination has a folder with uncommitted files "
-                f"({display_path(path)!r})",
+                f"something else is on its way to where the destination has uncommitted files ({display_path(path)!r})",
                 kind="dirty",
             )
+        if why is None and (left.complete or committed or path in dropped):
+            continue
         trees[path] = back[path].old
         kept.append((display_path(path), why))
     restaged = diff(index_tree, item.index_tree) if held & there.keys() & staged.keys() else {}
@@ -1358,7 +1356,7 @@ def _spare(
     for path in back.keys() if left.unnamed_stash else held & back.keys():
         change = back[path]
         if change.status == b"D" or path in there:
-            if path in there and path in here and path not in held:  # an older sender that held back a stash entry
+            if change.status != b"D" and path in here and path not in held:  # an older sender held back a stash entry
                 kept.append((display_path(path), "replaced"))
             continue
         trees[path] = change.old
@@ -1366,8 +1364,9 @@ def _spare(
             kept.append((display_path(path), left.why(path) or ("secret" if path in item.held else None)))
     stays = {p for p in held if p not in there or there[p].status == b"D"} | trees.keys()
     index = {p: staged[p].new for p in stays & staged.keys()}
+    kept.sort(key=lambda k: k[0])
     if not trees and not index:
-        return item, []
+        return item, kept
     if tmp is None:
         raise ConflictError("the destination has files that have to stay as they are", kind="dirty")
     env = {"GIT_OBJECT_DIRECTORY": str(_out_objects(tmp)), "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(q / "objects")}
@@ -1378,7 +1377,7 @@ def _spare(
     applied = dataclasses.replace(
         item, worktree_tree=graft(item.worktree_tree, trees), index_tree=graft(item.index_tree, index)
     )
-    return applied, sorted(kept, key=lambda k: k[0])
+    return applied, kept
 
 
 def _staged_aside(git: Git, repo: Path, held: frozenset[bytes]) -> tuple[tuple[str, str, str], ...]:

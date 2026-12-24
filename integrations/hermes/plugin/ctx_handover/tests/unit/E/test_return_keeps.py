@@ -591,8 +591,32 @@ def test_git_an_older_sender_with_a_held_back_stash_says_what_it_replaced(repo):
     repo.rb.write("w.txt", "new work there\n")
     assert repo.back(doc=_older) == repo.a
     assert repo.ra.path("w.txt").read_text() == "new work there\n"
-    assert any("replaced here" in w and "w.txt" in w for w in repo.warnings), repo.warnings
+    assert [w.partition("held back: ")[2] for w in repo.warnings if "replaced here" in w] == ["w.txt"], repo.warnings
     assert repo.ra.path("s.txt").read_text() == MINE and repo.named("s.txt")
+
+
+def test_git_an_older_sender_with_a_stash_says_it_also_when_nothing_is_kept(repo):
+    repo.ra.run("reset", "-q", "--hard")
+    for rel in ("u.txt", "gone.txt", "sub/d.txt"):
+        repo.ra.path(rel).unlink(missing_ok=True)
+    repo.ra.write("w.txt", MINE)
+    shutil.rmtree(repo.b)
+    repo.go()
+    repo.rb.write("key.txt", KEY)
+    repo.rb.stash("wip", untracked=True)
+    repo.rb.write("w.txt", "new work there\n")
+    assert repo.back(doc=_older) == repo.a
+    assert any("replaced here" in w and "w.txt" in w for w in repo.warnings), repo.warnings
+
+
+def test_git_a_file_in_place_of_a_folder_whose_files_lie_in_a_held_back_stash_is_a_conflict(repo):
+    repo.rb.write("key.txt", KEY)
+    repo.rb.stash("wip", untracked=True)
+    if (repo.b / "sub").is_dir():
+        (repo.b / "sub").rmdir()
+    repo.rb.write("sub", "a file now\n")
+    assert repo.back() != repo.a
+    assert repo.ra.path("sub/d.txt").read_text() == MINE
 
 
 def test_git_a_branch_that_went_apart_is_not_put_under_the_other_machines_files(repo):
