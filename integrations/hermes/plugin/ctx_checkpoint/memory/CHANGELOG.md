@@ -14,8 +14,8 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   text in the system prompt and in the receipt names it for the agent, the plugin's `ctx_search` has the parameter
   `root_session`, and `hermes ctx_checkpoint search` has `--root-session`. It is the id as the chain's metadata has it,
   not the token of the head's title, and it always goes with `types: ["checkpoint"]`. A hit counts in the scope of the
-  head: a key that reads several scopes can meet another conversation there that has the same id. Before, the agent searched the
-  saved turns of every conversation and compared each hit with the manifests' lists.
+  head: a key that reads several scopes can meet another conversation there that has the same id. Before, the agent
+  searched the saved turns of every conversation and compared each hit with the manifests' lists.
 - **An older ctx never passes for one that kept to the conversation.** Over REST it ignores the field and answers from
   every conversation, so the rows count as the conversation's only with the echo `filters.root_session`. Without it
   `ctx_search` answers with a `session_note` in front of the rows and the command prints it: which hits count, and to
@@ -27,7 +27,7 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   then. A ctx set back to an older version under a running Hermes refuses the argument: once per connection to the
   plugin's tool, at each search the agent sends itself; the text says which hits count then.
 - The root id `unknown` is never sent: every conversation without an id is saved under it. Neither is it named to the
-  agent, nor an id with characters that do not print.
+  agent, nor an id with a space or with characters that do not print: the client of Hermes' API server chooses the id.
 - **A failed question about the head is no "no head"** (`mcp_client.py`, `_search_text`). After a refusal of the type
   `checkpoint` (ctx before 5.53.0) the MCP client searches without it and asks with it again when it found nothing. When
   that ask failed (a rate limit, a timeout), the empty answer stood, and with ctx updated meanwhile and

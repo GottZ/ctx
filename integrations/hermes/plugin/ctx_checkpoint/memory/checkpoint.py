@@ -1590,7 +1590,9 @@ def mcp_read_tools(get_tool: str, search_tool: str, *, by_session: bool = False)
             if by_session
             else ""
         ),
-        unless=(" (if it refuses root_session: without it, only a hit whose id one of these manifests lists is)"),
+        unless=(
+            " (if it refuses root_session or the type: without it, only a hit whose id one of these manifests lists is)"
+        ),
     )
 
 
@@ -1609,10 +1611,11 @@ def read_path(tools: ReadTools, *, head_id: str, category: str, root_session_id:
     Hermes can have given the same id to another conversation (its API server derives ``api-<hash>`` from the first
     message, or takes the client's). So a hit counts in the scope of the head; every row names its own.
 
-    :data:`UNKNOWN_ROOT` names no one conversation, and an id with characters that do not print (Hermes' API
-    server takes the id from its client) is not put into a prompt."""
+    :data:`UNKNOWN_ROOT` names no one conversation. An id with a space or with characters that do not print is not
+    put into a prompt: Hermes' API server takes the id from its client, which could write a sentence there."""
     words = {"category": category, "query": "<words>"}
-    if tools.session_search and root_session_id != UNKNOWN_ROOT and root_session_id.isprintable():
+    one_word = root_session_id.isprintable() and " " not in root_session_id
+    if tools.session_search and root_session_id != UNKNOWN_ROOT and one_word:
         search = tools.session_search.format(**words, root=tools.quote(root_session_id))
         find = f"{search}; every hit in the head's scope is from this conversation{tools.unless} — without a hit"
     else:

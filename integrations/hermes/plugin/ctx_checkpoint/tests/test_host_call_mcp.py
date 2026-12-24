@@ -686,7 +686,7 @@ def test_a_schema_hermes_kept_from_before_an_update_costs_no_chain(hermes_mcp, _
 
 
 PASSAGE = "periwinkle"
-OWN_SESSION, OTHER_SESSION = "api/own session:1", "20261224_150000_other"
+OWN_SESSION, OTHER_SESSION = "api/own:session-1", "20261224_150000_other"
 
 
 def _search_named_by(text: str, *, tool: str) -> dict:
@@ -795,7 +795,7 @@ def test_a_ctx_set_back_under_a_running_hermes_never_passes_for_one_that_kept_to
         return
     tool = mcp_tool_name("ctx", "search")
     assert "root_session" in json.loads(registry.dispatch(tool, _search_named_by(block, tool=tool)))["error"]
-    assert "if it refuses root_session: without it, only a hit whose id one of these manifests lists is" in block
+    assert "if it refuses root_session or the type: without it, only a hit whose id one of these manifests" in block
 
 
 def test_a_schema_hermes_kept_from_before_the_update_is_not_named_the_argument(hermes_mcp, _isolated_hermes_home):
