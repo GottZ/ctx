@@ -468,12 +468,19 @@ def _retitle(title: str, peer: str, now: datetime | float | None, max_len: int, 
 
 
 def _pause_driver(raw: str) -> str | None:
+    """The driver paused by the handover, or None when it is quiet already. A goal Hermes paused because it waits for
+    something outside is not: it wakes itself at ``next_blocker_check_at`` (v1.0.3 and later)."""
     try:
         data = json.loads(raw)
     except ValueError:
         return None
-    if not isinstance(data, dict) or data.get("status") in ("paused", "done", "cleared"):
+    if not isinstance(data, dict) or data.get("status") in ("done", "cleared"):
         return None
+    wakes = bool(data.get("next_blocker_check_at"))
+    if data.get("status") == "paused" and not wakes:
+        return None
+    if wakes:
+        data["next_blocker_check_at"] = 0.0
     data["status"] = "paused"
     data["paused_reason"] = PAUSED_REASON
     return json.dumps(data, ensure_ascii=False)

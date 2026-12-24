@@ -68,7 +68,7 @@ def _tree_item(user_home, cfg, store, name: str = "notes"):
         (src / rel).parent.mkdir(parents=True, exist_ok=True)
         (src / rel).write_text(text)
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    pitem = {"item_id": "t0", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store)}
+    pitem = {"item_id": "t0", "kind": "file_tree", "manifest": filetree.pack_tree(entries, src, store, cfg=cfg)}
     return src, _plan_item(ItemKind.FILE_TREE, src, "t0"), pitem
 
 
@@ -230,7 +230,7 @@ def test_discard_without_a_snapshot_drops_what_a_cut_prepare_created(
     _, item, pitem = _git_item(git, user_home, tmp_path, cfg, store)
     todo = user_home / "todo.txt"
     todo.write_text("todo\n")
-    e1 = {"item_id": "e1", **filetree.pack_file(todo, store)}
+    e1 = {"item_id": "e1", **filetree.pack_file(todo, store, cfg=cfg)}
     e_item = _plan_item(ItemKind.EXTRA_FILE, todo, "e1")
     (handover_root / "keep.txt").write_text("the user's\n")
     before = sorted(str(p.relative_to(handover_root)) for p in handover_root.rglob("*"))
@@ -256,7 +256,7 @@ def _tree_update_setup(user_home, cfg, store, handover_root):
     (src / "a.md").write_text("a, changed\n")
     (src / "c.md").write_text("new\n")
     entries, _ = filetree.scan(src, IgnoreMatcher.for_tree(src, ()), cfg)
-    return src, dest, fp, filetree.pack_tree(entries, src, store)
+    return src, dest, fp, filetree.pack_tree(entries, src, store, cfg=cfg)
 
 
 def test_tree_update_prepared_again_reuses_its_own_staged_files(user_home, cfg, store, handover_root, tmp_path):

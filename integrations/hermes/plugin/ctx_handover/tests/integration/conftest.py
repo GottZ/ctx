@@ -1,11 +1,8 @@
 """Fixtures of the integration suite: two homes, a listener process for home A, pairing (see harness.py).
 
 ``fault_world``: home A behind a supervised listener with listener-side fault rules, home B paired with
-it — ``harness.FaultWorld``. Selection of the fault matrix (``test_int_fault_matrix_*.py``):
-
-* marker ``slow`` — the full cross matrix; deselected unless ``CTXH_RUN_SLOW=1`` or a ``-m`` expression is given;
-* ``CTXH_SHARD=<i>/<n>`` — keep only every n-th fault-matrix test starting at i (parallel runs on separate
-  ``--basetemp`` directories); other tests are not affected.
+it — ``harness.FaultWorld``. The full cross matrix (marker ``slow``, ``test_int_fault_matrix_full.py``) is deselected
+unless ``CTXH_RUN_SLOW=1`` or a ``-m`` expression is given. ``CTXH_SHARD`` (``tests/conftest.py``) splits what is left.
 """
 
 from __future__ import annotations
@@ -22,7 +19,6 @@ from ctx_handover.tests.fakes.sessiondb import SessionBuilder
 from ctx_handover.tests.integration.harness import FaultWorld, Home, Listener, pair
 
 _HERE = Path(__file__).resolve().parent
-_MATRIX_PREFIX = "test_int_fault_matrix"
 
 
 def pytest_configure(config):
@@ -30,28 +26,12 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    run_slow = os.environ.get("CTXH_RUN_SLOW") == "1" or bool(config.getoption("markexpr", default=""))
-    shard = os.environ.get("CTXH_SHARD", "")
-    index, count = (int(x) for x in shard.split("/", 1)) if shard else (0, 1)
-    keep, drop, seen = [], [], 0
-    for item in items:
-        path = Path(str(item.path))
-        if path.parent != _HERE or not path.name.startswith(_MATRIX_PREFIX):
-            keep.append(item)
-            continue
-        if item.get_closest_marker("slow") is not None and not run_slow:
-            drop.append(item)
-            continue
-        if count > 1:
-            mine = seen % count == index
-            seen += 1
-            if not mine:
-                drop.append(item)
-                continue
-        keep.append(item)
-    if drop:
-        config.hook.pytest_deselected(items=drop)
-        items[:] = keep
+    if os.environ.get("CTXH_RUN_SLOW") == "1" or bool(config.getoption("markexpr", default="")):
+        return
+    slow = [i for i in items if Path(str(i.path)).parent == _HERE and i.get_closest_marker("slow") is not None]
+    if slow:
+        config.hook.pytest_deselected(items=slow)
+        items[:] = [i for i in items if i not in slow]
 
 
 @pytest.fixture

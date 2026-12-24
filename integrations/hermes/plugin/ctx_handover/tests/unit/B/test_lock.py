@@ -427,6 +427,29 @@ def test_probe_busy_schema_drift_is_a_warning(session_db, make_session, hermes_h
 # ---------------------------------------------------------------------------------------------------------
 
 
+def test_prepare_silences_a_paused_goal_that_wakes_itself(session_db, make_session, ledger):
+    """★ Hermes (v1.0.3 and later) pauses a goal that waits for something outside and checks again by itself at
+    ``next_blocker_check_at``: ``paused`` alone does not mean quiet. A reclaim restores what was there; a goal the user
+    paused is left as it is.
+
+    Before: the check stayed due and started turns in the handed-over session."""
+    tip = build(make_session)
+    waits = {
+        "goal": "ship",
+        "status": "paused",
+        "paused_reason": "waiting on you: the review",
+        "last_verdict": "needs_external",
+        "next_blocker_check_at": 1_800_000_000.0,
+    }
+    session_db.set_meta(f"goal:{tip}", json.dumps(waits))
+    info, _ = prepared(session_db, ledger, tip)
+    now = driver(session_db, "goal", tip)
+    assert (now["status"], now["paused_reason"], now["next_blocker_check_at"]) == ("paused", "handed over", 0.0)
+    lock.release(session_db, ledger, info, None, JOB)
+    assert driver(session_db, "goal", tip) == waits
+    assert lock._pause_driver(json.dumps({"status": "paused", "paused_reason": "by the user"})) is None
+
+
 def test_prepare_applies_primary_lock(session_db, make_session, ledger):
     """p1–p7: ended, archived (``notify=False``), hidden, renamed, drivers paused, veto rows (DESIGN §7.4).
 

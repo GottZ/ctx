@@ -8,9 +8,13 @@
 # The suites import Hermes itself (the session store, plugin storage, the dashboard plugin router), so they run
 # against two pinned hermes-agent commits, one per session-store interface the plugin speaks: HERMES_AGENT_SHA, the
 # reading tree the plugin was built and reviewed against (the SessionDB class, Hermes up to v0.23.2), and
-# HERMES_AGENT_SHA_STORAGE, a commit with the storage interface (persistence_assembly, Hermes v0.23.3 and later).
-# Each is installed from its own uv.lock (`uv sync --locked`, dev group). Bump a pin deliberately, together with a
-# local run.
+# HERMES_AGENT_SHA_STORAGE, a release with the storage interface (persistence_assembly, Hermes v0.23.3 and later;
+# now v1.1.0). Each is installed from its own uv.lock (`uv sync --locked`, dev group). Bump a pin deliberately,
+# together with a local run. What Hermes ships next is tested daily by hermes-ctx-handover-upstream.yml.
+#
+# The unit and integration suites run in parts (CTXH_SHARD=<i>/<n>: every n-th test of the collected list, see
+# tests/conftest.py). tests/unit/test_shards.py checks that the parts are the whole suite and that this matrix starts
+# every one of them.
 #
 # Not a required check (the ruleset is unchanged); a red run here is information for the PR.
 
@@ -39,7 +43,7 @@ env:
   PLUGIN_DIR: integrations/hermes/plugin/ctx_handover
   HERMES_AGENT_REPO: NousResearch/hermes-agent
   HERMES_AGENT_SHA: 0f0e96fc8e7fd35aba406e4a9fa341fb969d0b41
-  HERMES_AGENT_SHA_STORAGE: c925e8bbc4db34232dd8ecbe2dd31b70af6b33c0
+  HERMES_AGENT_SHA_STORAGE: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d # v1.1.0
   PYTHON_VERSION: "3.14"
   UV_PIN: "uv==0.13.5"
   RUFF_PIN: "ruff==0.15.22"
@@ -71,9 +75,9 @@ jobs:
         run: ruff format --check .
 
   suites:
-    name: ctx_handover · ${{ matrix.suite }} · ${{ matrix.hermes }}
+    name: ctx_handover · ${{ matrix.run.suite }}${{ matrix.run.part && format(' {0}', matrix.run.part) || '' }} · ${{ matrix.hermes }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.timeout }}
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
@@ -81,14 +85,14 @@ jobs:
       matrix:
         # sessiondb = HERMES_AGENT_SHA, storage = HERMES_AGENT_SHA_STORAGE (the matrix cannot read env)
         hermes: [sessiondb, storage]
-        suite: [validate, unit, integration]
-        include:
-          - suite: validate
-            timeout: 15
-          - suite: unit
-            timeout: 60
-          - suite: integration
-            timeout: 90
+        run:
+          - { suite: validate }
+          - { suite: unit, part: 1/2 }
+          - { suite: unit, part: 2/2 }
+          - { suite: integration, part: 1/4 }
+          - { suite: integration, part: 2/4 }
+          - { suite: integration, part: 3/4 }
+          - { suite: integration, part: 4/4 }
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,21 +120,22 @@ jobs:
           uv sync --locked --python "$(command -v python)" --group dev
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: hermes plugins validate
-        if: matrix.suite == 'validate'
+        if: matrix.run.suite == 'validate'
         env:
           HERMES_HOME: ${{ runner.temp }}/hermes-home
         run: |
           mkdir -p "$HERMES_HOME"
           hermes plugins validate "$GITHUB_WORKSPACE/$PLUGIN_DIR"
-      - name: pytest tests/${{ matrix.suite }}
-        if: matrix.suite != 'validate'
+      - name: pytest tests/${{ matrix.run.suite }} ${{ matrix.run.part }}
+        if: matrix.run.suite != 'validate'
         working-directory: ${{ env.PLUGIN_DIR }}
         env:
           # Hermes from the pinned checkout, the plugin as package ctx_handover; temporary files outside the work
           # tree (a test that creates git repositories must not find this checkout above them)
           PYTHONPATH: ${{ github.workspace }}/hermes-agent:${{ github.workspace }}/integrations/hermes/plugin
           TMPDIR: ${{ runner.temp }}/tmp
+          CTXH_SHARD: ${{ matrix.run.part }}
+          SUITE: ${{ matrix.run.suite }}
         run: |
           mkdir -p "$TMPDIR"
-          python -m pytest "tests/${{ matrix.suite }}" -p no:cacheprovider -q -rfE \
-            --basetemp="$RUNNER_TEMP/pytest-${{ matrix.suite }}"
+          python -m pytest "tests/$SUITE" -p no:cacheprovider -q -rfE --durations=15 --basetemp="$RUNNER_TEMP/pytest-$SUITE"

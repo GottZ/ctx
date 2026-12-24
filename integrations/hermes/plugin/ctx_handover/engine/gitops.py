@@ -57,6 +57,7 @@ from .errors import (
 from .jsonutil import OBJECT_BLOCK_SIZE, check_object_manifest, loads_bounded, object_manifest_doc
 from .jsonutil import object_id as _object_id
 from .jsonutil import object_manifest as _split_object
+from .ledger import held_lock
 from .model import GitInfo, GitState, ObjectManifest
 from .paths import PlatformRules, check_rel, collisions, strip_url_userinfo
 from .policy import PolicyConfig, is_denied_name
@@ -560,6 +561,7 @@ class Git:
         limit = self.timeout_s if timeout is None else float(timeout)
         proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
             self._argv(args),
+            pass_fds=held_lock(),
             cwd=str(cwd) if cwd is not None else None,
             env=env,
             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
@@ -595,6 +597,7 @@ class Git:
         anonymous temp files so the process never blocks on them."""
         return subprocess.Popen(  # noqa: S603 - argv list, shell=False
             self._argv(args),
+            pass_fds=held_lock(),
             cwd=str(cwd) if cwd is not None else None,
             env=self.env(spec),
             stdin=subprocess.PIPE,
@@ -603,27 +606,44 @@ class Git:
         )
 
     def popen_stdout(
-        self, args: Sequence[str | bytes], *, cwd: Path | None, spec: GitEnvSpec, input_lines: Iterable[str]
+        self,
+        args: Sequence[str | bytes],
+        *,
+        cwd: Path | None,
+        spec: GitEnvSpec,
+        input_lines: Iterable[str],
+        answers: bool = False,
     ) -> subprocess.Popen:
         """A git process whose stdout the caller streams (``pack-objects --stdout``). ``input_lines`` are written
-        to stdin (one per line) and stdin is closed before the caller reads."""
-        proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
-            self._argv(args),
-            cwd=str(cwd) if cwd is not None else None,
-            env=self.env(spec),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=tempfile.TemporaryFile(),  # noqa: SIM115
-        )
-        assert proc.stdin is not None  # noqa: S101 - PIPE requested
-        try:
+        to stdin (one per line) and stdin is closed before the caller reads. ``answers``: git answers line by line
+        (``cat-file --batch``) and would wait for a reader while it is still being asked, so the lines come from a
+        file."""
+
+        def feed(stream: IO[bytes]) -> None:
             for line in input_lines:
                 if "\n" in line or "\x00" in line:
                     raise ValueError("input line contains a newline")
-                proc.stdin.write(line.encode("utf-8") + b"\n")
-        finally:
-            with contextlib.suppress(BrokenPipeError):
-                proc.stdin.close()
+                stream.write(line.encode("utf-8") + b"\n")
+
+        with tempfile.TemporaryFile() if answers else contextlib.nullcontext(subprocess.PIPE) as stdin:
+            if answers:
+                feed(stdin)
+                stdin.seek(0)
+            proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
+                self._argv(args),
+                pass_fds=held_lock(),
+                cwd=str(cwd) if cwd is not None else None,
+                env=self.env(spec),
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=tempfile.TemporaryFile(),  # noqa: SIM115
+            )
+        if proc.stdin is not None:
+            try:
+                feed(proc.stdin)
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    proc.stdin.close()
         return proc
 
     def iter_z(
@@ -647,6 +667,7 @@ class Git:
         with tempfile.TemporaryFile() as errf:
             proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False
                 self._argv(args),
+                pass_fds=held_lock(),
                 cwd=str(cwd) if cwd is not None else None,
                 env=self._env_with(spec, env_extra),
                 stdin=subprocess.DEVNULL,
@@ -1163,8 +1184,20 @@ def compute_state(
                 cancelled=cancelled,
             )
         else:
+            # git refuses to drop a staged file that has been edited (-f) or whose folder is a file by now (-r), and
+            # passes over one marked skip-worktree (--sparse); only the index copy is touched
             git.run(
-                ["rm", "-q", "--cached", "--ignore-unmatch", "--pathspec-from-file=" + str(ps), "--pathspec-file-nul"],
+                [
+                    "rm",
+                    "-q",
+                    "--cached",
+                    "-f",
+                    "-r",
+                    "--sparse",
+                    "--ignore-unmatch",
+                    "--pathspec-from-file=" + str(ps),
+                    "--pathspec-file-nul",
+                ],
                 cwd=root,
                 spec=spec,
                 env_extra={**extra, "GIT_INDEX_FILE": str(idx1)},

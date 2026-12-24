@@ -34,6 +34,7 @@ import contextlib
 import dataclasses
 import os
 import shutil
+import stat
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -914,6 +915,24 @@ class LocalTarget:
             return []
         return [k for k in ("goal", "heartbeat", "loop") if k in written]
 
+    def _never_left(self, entry: object, source_home: str) -> bool:
+        """A file the source could not send because the conversation names it on this machine, where it lies: a session
+        on its way back. Not when the source's Hermes home has the same path — then the source meant its own file."""
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(path, str) or not os.path.isabs(path) or Path(path).is_relative_to(source_home):
+            return False
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return False
+        except (OSError, ValueError):
+            return False
+        return any(
+            check_target_dest(
+                Path(path), self.policy, recorded=False, local_choice=False, hermes_file_kind=kind
+            ).allowed
+            for kind in HERMES_FILE_KINDS
+        )
+
     def _compose_note(
         self, job, req: PrepareRequest, final: FinalPlan, prepared: PreparedInfo, path_map, *, delta_message: bool
     ) -> tuple[str, str]:
@@ -938,6 +957,10 @@ class LocalTarget:
             # DESIGN §5.4 (re-import guard): every bundle import note says so — ``note`` renders the sentence
             # (``note.BUNDLE_IMPORT_SENTENCE``), the origin line names only the origin
             note_parts["bundle_import"] = True
+        if note_parts.get("not_transferred"):
+            note_parts["not_transferred"] = [
+                e for e in note_parts["not_transferred"] if not self._never_left(e, sf.host.hermes_home)
+            ]
         dests = {d.item_id: d.dest for d in final.decisions}
         note_parts["instruction_files"] = list(p.plan.instruction_files(final.plan.items, dests.get))
         pairs = ctx.get("case_pairs") or []
@@ -1101,7 +1124,8 @@ class LocalTarget:
         def side_fwd() -> None:
             if capsule is not None:
                 doc = p.session_export.read_capsule(self.store, capsule.capsule_id, max_json_bytes=MAX_DOC_BYTES)
-                p.session_import.write_side_state(db, doc, prepared.tip_id)
+                turns = p.session_import.goal_turns(self.config)
+                p.session_import.write_side_state(db, doc, prepared.tip_id, goal_max_turns=turns)
 
         steps.append(("c4:side_state", side_fwd, lambda d: p.session_import.clear_side_state(db, prepared.tip_id)))
         continue_prompt = None

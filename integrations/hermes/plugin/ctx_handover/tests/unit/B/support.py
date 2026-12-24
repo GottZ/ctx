@@ -16,12 +16,15 @@ bare protocol path. Both live in tests only; the real ledger and block store bel
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+
+import pytest
 
 from ctx_handover.engine.errors import AlreadyHandingOver, NotFound
 from ctx_handover.engine.model import MapRow, ObjectManifest, SessionInfo, SourceState
@@ -423,3 +426,72 @@ def spill_terminal_output(monkeypatch, task: str) -> str:
         return terminal_tool(f'python3 -c "{command}"', task_id=task)
     finally:
         cleanup_vm(task)
+
+
+def _core(*names: str):
+    """The first importable module of ``names`` (Hermes moves its helpers between releases)."""
+    for name in names:
+        try:
+            return importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name is None or not name.startswith(exc.name):
+                raise
+    pytest.fail(f"this Hermes has none of {', '.join(names)}: find where the function went")
+
+
+def hook_spill(text: str, session_id: str, directory: str | None = None) -> str:
+    """Hook output over its limit as the core's own writer leaves it in the conversation: a preview and the file."""
+    config = {"enabled": True, "max_chars": 100, "preview_head": 20, "preview_tail": 20}
+    if directory is not None:
+        config["directory"] = directory
+    writer = _core("agent.hook_output_spill", "tools.hook_output_spill").spill_if_oversized
+    return writer(text, session_id=session_id, source="plugin hook output", config=config)
+
+
+def persist_tool_result(text: str, call_id: str) -> str:
+    """A tool result over its limit as the core leaves it in the conversation (``Full output saved to: …``)."""
+    module = _core("tools.results", "tools.tool_result_storage")
+    return module.maybe_persist_tool_result(text, "read_file", call_id, threshold=100)
+
+
+def prune_original(text: str, session_id: str, call_id: str) -> str | None:
+    """The stub the core leaves for a tool result it shortened in the stored conversation, the original archived;
+    None on a Hermes that shortens without keeping the original (before v0.23.3)."""
+    archive = getattr(_core("tools.results", "tools.tool_result_storage"), "archive_pruned_originals", None)
+    if archive is None:
+        return None
+    call = {"id": call_id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    before = [
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call_id, "content": text},
+    ]
+    stub = [before[0], {**before[1], "content": "[read_file] read /x"}]
+    rows, written, reverted = archive(before, stub, session_id)
+    assert len(written) == 1 and not reverted, (written, reverted)
+    return rows[1]["content"]
+
+
+def exec_spill(text: str) -> str:
+    """The JSON result of an ``execute_code`` run whose output is over the inline limit."""
+    from tools.code_execution_tool import _truncate_stdout_text
+
+    shown, metadata = _truncate_stdout_text(text)
+    return json.dumps({"status": "success", "output": shown, **metadata})
+
+
+def _subagent_entry(text: str) -> dict:
+    module = _core("agent.subagents.results", "tools.delegate_tool_results")
+    shown, spilled = module._trim_summary_with_footer(text, 200, 0)
+    return {"task_index": 0, "status": "completed", "summary": shown, "summary_full_path": spilled}
+
+
+def subagent_spill(text: str) -> str:
+    """The JSON result of a delegated task the turn waited for, its answer over the limit."""
+    return json.dumps({"results": [_subagent_entry(text)]})
+
+
+def background_subagent_spill(text: str) -> str:
+    """The message a delegated task that ran in the background reports with, its answer over the limit."""
+    module = _core("agent.completion_notices.rendering", "tools.process_registry_notifications")
+    event = {"type": "async_delegation", "status": "completed", "goals": ["g"], "results": [_subagent_entry(text)]}
+    return module._format_batch_delegation(event, "deleg_1", time.time())

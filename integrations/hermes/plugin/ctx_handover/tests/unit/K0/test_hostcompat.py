@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextvars
+import importlib.metadata
+import importlib.util
 import inspect
 import os
 import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -106,6 +109,43 @@ def test_features_name_what_the_hosts_store_lacks(monkeypatch):
         hostcompat._static_features.cache_clear()
 
 
+def test_a_broken_storage_interface_is_not_an_older_hermes(monkeypatch, hermes_home):
+    """★ An import that fails *inside* the storage interface must not fall back to ``hermes_state.SessionDB``: that
+    class still exists there and would write past the interface. The store is named as missing instead.
+
+    Before: any ``ImportError`` counted as "this Hermes has no storage interface"."""
+    if not _store_host():
+        pytest.skip("this Hermes keeps its sessions in SessionDB")
+    empty = ModuleType("persistence_assembly")
+    empty.__spec__ = importlib.util.spec_from_loader("persistence_assembly", loader=None)
+    monkeypatch.setitem(sys.modules, "persistence_assembly", empty)
+    hostcompat._static_features.cache_clear()
+    try:
+        feats = hostcompat.features()
+        assert feats.session_store == hostcompat.SESSION_STORE_PERSISTENCE
+        assert not feats.session_db_ok and any(m.startswith("persistence.") for m in feats.missing)
+        with pytest.raises(CapabilityMissing):
+            hostcompat.session_db()
+    finally:
+        hostcompat._static_features.cache_clear()
+
+
+def test_hermes_version_is_the_release_not_the_distribution(monkeypatch):
+    """★ v1.0.7, v1.0.8 and v1.1.0 all carry the distribution version 1.0.6. Two hosts that report the same version must
+    repair a history alike, else the import fails (``verify_failed``): the plugin asks Hermes for its release.
+
+    Before: a handover from v1.0.7 to v1.1.0 counted as one version."""
+    from hermes_cli import version_info
+
+    monkeypatch.setattr(version_info, "hermes_user_agent", lambda product="hermes-cli": f"{product}/1.1.0")
+    assert hostcompat.hermes_version() == "1.1.0"
+    fallback = importlib.metadata.version("hermes-agent")
+    monkeypatch.setattr(version_info, "hermes_user_agent", lambda product="hermes-cli": f"{product}/unknown")
+    assert hostcompat.hermes_version() == fallback
+    monkeypatch.delattr(version_info, "hermes_user_agent")
+    assert hostcompat.hermes_version() == fallback
+
+
 def test_session_db_is_the_hosts_store(hermes_home):
     """``session_db`` hands out the store the host has: ``hermes_state.SessionDB`` without the storage interface,
     ``StoreSessionDB`` over ``open_persistence`` with it — both at the profile's ``state.db``. A ``StoreSessionDB`` path
@@ -149,7 +189,7 @@ def test_host_facts_from_the_profile_config(hermes_home):
     facts = hostcompat.host_facts()
     assert (facts.model, facts.provider, facts.context_length) == ("m-1", "openrouter", 64000)
     assert facts.terminal_backend == "local" and facts.profile == "default" and facts.multiplex is False
-    assert facts.hermes_home == str(hermes_home) and facts.plugin_version == "0.1.7"
+    assert facts.hermes_home == str(hermes_home) and facts.plugin_version == "0.1.8"
     assert isinstance(facts.hermes_version, str)
 
 

@@ -49,7 +49,14 @@ from .gitops import (
 from .ignore import IgnoreMatcher
 from .model import DestMode, NotTransferred, ObjectManifest
 from .paths import PlatformRules, check_rel, fold_key
-from .policy import PolicyConfig, SourceCheckCache, check_source_file, check_tree_entry, is_denied_name
+from .policy import (
+    PolicyConfig,
+    SourceCheckCache,
+    check_source_file,
+    check_tree_entry,
+    is_denied_name,
+    open_source_file,
+)
 
 TREE_KIND = "ctxh.tree"
 TREE_MEDIA = "application/json"
@@ -381,13 +388,15 @@ def pack_tree(
     store: BlockSink,
     cancelled: Callable[[], bool] = _never,
     *,
+    cfg: PolicyConfig,
     dropped: list[NotTransferred] | None = None,
 ) -> str:
-    """Stream every file of ``entries`` (read with ``O_NOFOLLOW``) into ``store`` and return the object id of the
-    tree manifest. A file that is gone (``missing``), cannot be opened (``unreadable``) or turned into something
-    else (``special``) since the scan is left out of the manifest and appended to ``dropped`` (when given) — the
-    caller reports it and does not count it."""
+    """Stream every file of ``entries`` into ``store`` and return the object id of the tree manifest. Each file is
+    opened and judged once more as what it is then (``policy.open_source_file``): one that is gone (``missing``), cannot
+    be opened (``unreadable``) or is no longer what the scan allowed (``special``, ``secret``, ``hermes`` …) is left out
+    of the manifest and appended to ``dropped`` (when given) — the caller reports it and does not count it."""
     root = Path(root)
+    policy_cache = SourceCheckCache()  # its own, not the scan's: this looks again
 
     def drop(e: TreeEntry, why: str) -> None:
         if dropped is not None:
@@ -400,7 +409,10 @@ def pack_tree(
                 continue
             path = _join(root, entry_rel_bytes(e))
             try:
-                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                fd = open_source_file(path, cfg, item_root=root, cache=policy_cache)
+            except PolicyDenied as exc:
+                drop(e, str(exc.details.get("reason") or "special"))
+                continue
             except FileNotFoundError:
                 drop(e, "missing")
                 continue
@@ -409,9 +421,6 @@ def pack_tree(
                 continue
             with os.fdopen(fd, "rb") as fh:
                 st = os.fstat(fh.fileno())
-                if not stat.S_ISREG(st.st_mode):
-                    drop(e, "special")
-                    continue
                 m = put_stream(store, fh, media=FILE_MEDIA, cancelled=cancelled)
             yield _entry_doc(TreeEntry(e.path, "file", e.mode, m.size, st.st_mtime_ns, m.object_id, None, e.raw))
 
@@ -1124,14 +1133,22 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def pack_file(path: Path, store: BlockSink, cancelled: Callable[[], bool] = _never) -> dict:
-    """Pack one extra file (``O_NOFOLLOW``, must be regular) into ``store``; returns the pack-document item fields
-    ``{"kind": "extra_file", "object", "size", "mode", "mtime_ns"}`` (the caller adds ``item_id``)."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+def pack_file(
+    path: Path,
+    store: BlockSink,
+    cancelled: Callable[[], bool] = _never,
+    *,
+    cfg: PolicyConfig,
+    session_file_kind: str | None = None,
+    cache: SourceCheckCache | None = None,
+) -> dict:
+    """Pack one extra file, or one session file of Hermes (``session_file_kind``), into ``store``; returns the
+    pack-document item fields ``{"kind": "extra_file", "object", "size", "mode", "mtime_ns"}`` (the caller adds
+    ``item_id``). The caller has checked the path; the open file is judged once more (``policy.open_source_file``, which
+    raises ``PolicyDenied`` or ``OSError``)."""
+    fd = open_source_file(path, cfg, explicit=True, session_file_kind=session_file_kind, cache=cache)
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise PolicyDenied("extra path is not a regular file", reason="special", path=str(path)[:300])
         m = put_stream(store, fh, media=FILE_MEDIA, cancelled=cancelled)
     return {
         "kind": "extra_file",

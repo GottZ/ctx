@@ -13,7 +13,9 @@ import os
 import signal
 import time
 
-from ctx_handover.engine.ledger import Ledger
+import pytest
+
+from ctx_handover.engine.ledger import Ledger, owner_dead
 from ctx_handover.engine.model import OpState
 from ctx_handover.engine.ops import OpRunner
 from ctx_handover.tests.unit.A import procs_helpers
@@ -79,3 +81,38 @@ def test_hung_holder_is_not_overtaken_then_dead_holder_is(tmp_path):
     assert other.wait("J2", st2.op_id).result == {"by": "M"}
     assert marker.read_text().count("M-start") == 1
     lg.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptors are passed to children on POSIX only")
+def test_a_git_that_outlives_its_process_keeps_the_job(tmp_path):
+    """★ Only the process is killed (``kill -9``, the kernel's out-of-memory killer); the git it started goes on. The
+    process is known dead at once, but the step must not start again beside that git: it holds the job lock until
+    it ends. Mutant: ``gitops`` starts git without ``pass_fds``."""
+    path, locks = tmp_path / "ledger.sqlite3", tmp_path / "locks"
+    go, running = tmp_path / "go", tmp_path / "running"
+    slow_git = tmp_path / "git"
+    script = f"#!/bin/sh\n: > '{running}'\nwhile [ ! -e '{go}' ]; do sleep 0.05; done\n"
+    slow_git.write_text(script, encoding="utf-8")
+    slow_git.chmod(0o755)
+    Ledger(path).close()
+    proc = CTX.Process(target=procs_helpers.git_op_owner, args=(str(path), str(locks), "J1", str(slow_git)))
+    proc.start()
+    _until(running.exists)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.join(60)
+    lg = Ledger(path)
+    (op,) = lg.ops_for_job("J1")
+    other = OpRunner(lg, None, lock_dir=locks)
+    assert owner_dead(op["owner"])
+    assert other.status("J1", op["op_id"]).state is OpState.RUNNING, "a second run would start beside the old git"
+    go.touch()
+    _until(lambda: other.status("J1", op["op_id"]).state is OpState.FAILED)
+    st = other.start("J1", "commit", "d", _second_run(tmp_path / "marker.txt"), exclusive=True)
+    assert other.wait("J1", st.op_id).state is OpState.DONE
+
+
+def _until(what, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not what():
+        assert time.monotonic() < deadline, "waited in vain"
+        time.sleep(0.05)

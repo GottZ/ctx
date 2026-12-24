@@ -29,11 +29,28 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   `hermes handover …` in a terminal.
 - Workspaces of remote terminal backends (docker, ssh, modal …) are not sources; the plugin moves files of the
   machine the gateway runs on.
+- **Long tool results named by another home's path.** With a remote terminal backend Hermes names a session's side
+  files by their path inside the sandbox, and a session that came from one machine and moves on to a third still names
+  the first one's paths. The plugin finds such a file by its name where the name is unique. A long tool result
+  (`cache/spillover`) is named after the provider's call id, which some providers count from 0 in every conversation;
+  it stays behind then and is listed under "Not transferred". When both homes have the same path, the plugin cannot
+  tell and takes the file that lies there.
+- Screenshots' element lists (`cache/computer_use`), live logs of subagents and documents a chat platform delivered
+  (`cache/documents`, except images Hermes keeps for replay) stay behind.
+- What the agent did on another computer (the `device` of a tool call, Hermes v1.0.0 and later: your own computer
+  through Desktop, or an SSH machine) stays there; the note does not list those files.
+- The stored full text of long web pages (`cache/web`) stays behind: Hermes answers later requests for the same address
+  from that folder, so another machine may not write there. The part of the page the agent saw is in the conversation.
+- A session you put into a project of the Hermes sidebar by hand (v1.0.0 and later) is sorted by its folder on the
+  other machine: the project's id means nothing there.
+- Files the agent wrote through other tools than `write_file`, `patch` and `terminal` (inside `execute_code`, or
+  `apply_patch` of the Codex runtime) are found only where the project folder travels or a later call names them.
 - Images attached before the handover replay only when their absolute path is identical on the other machine.
 - `git` 2.38 or newer is needed on both sides for repositories (`/handover doctor` checks it).
 - Hermes 0.22.6 or newer. Tested on Linux; the macOS and Windows code paths exist but have no end-to-end runs yet.
 - On Hermes v0.23.3 and later the plugin reaches sessions through Hermes' storage interface (before that, through the
-  `SessionDB` class); suites run in CI against one Hermes commit of each kind. Two things differ there, because the
+  `SessionDB` class); suites run in CI against one Hermes version of each kind, and every day against Hermes' latest
+  release and its main branch. Two things differ there, because the
   interface offers no public way to do them as before:
   - A `/handover reclaim` removes the blocked attempts from the session history by Hermes' own turn rule. When the
     first blocked attempt came right after a message of yours that never got an answer, Hermes counts both as one
@@ -108,9 +125,14 @@ Everything this version does not do, or does only partly. Words such as *dialer*
 - **Pulling from a machine that goes quiet.** When a pull stops talking to the source for
   `participant_idle_timeout_min` (15 minutes by default), the source releases its locks and the session there is
   usable again; `/handover resume` locks it again and continues.
-- **`/handover resume` right after Hermes starts.** When a Hermes process starts, the plugin's background clean-up
-  looks at unfinished handovers. A `/handover resume` typed in that moment can lose against it: the handover then
-  ends, the session here stays unlocked and usable, and you start the handover again.
+- **After a crash.** The plugin looks at unfinished handovers at its first use in a Hermes process and before each new
+  handover. One whose process is known to be gone is taken over then. Where the plugin cannot tell (the new process runs
+  in another container or PID namespace, as after `docker restart`, or on Windows or macOS) it must have been silent for
+  60 seconds: when Hermes is back sooner, the handover waits for the next start, the next handover or your
+  `/handover resume`. A
+  handover that was still planning, or was just being prepared on the two machines, ends: the session here is unlocked
+  and usable, and you start the handover again. One that was transferring is suspended; `/handover resume` continues
+  it. One the other machine was already taking over is finished.
 - **A git command that died mid-way.** A git process killed in the middle of a command in a destination
   repository (power loss, killed process) can leave `.git/index.lock` behind. The plugin never removes it (it may
   belong to another git process): the step that resumes the handover refuses that repository and the handover

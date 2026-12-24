@@ -909,6 +909,7 @@ class JobRunner:
         self._before_job = before_job
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
+        self._recovering: set[str] = set()
         self._owners: dict[str, tuple[str, int]] = {}
         self._ctxs: dict[str, object] = {}
         self._sides: dict[str, Callable[[str], str | None]] = {}
@@ -1190,20 +1191,36 @@ class JobRunner:
         finally:
             self._release(job_id)
             with self._lock:
-                self._threads.pop(job_id, None)
-                self._ctxs.pop(job_id, None)
-                self._sides.pop(job_id, None)
-                self._pairs.pop(job_id, None)
+                self._pairs.pop(job_id, None)  # every run composes its participants afresh
+                if self._threads.get(job_id) in (None, threading.current_thread()):  # else a resume waits for this run
+                    self._threads.pop(job_id, None)
+                    self._recovering.discard(job_id)
+                    self._ctxs.pop(job_id, None)
+                    self._sides.pop(job_id, None)
 
     def _spawn(self, job_id: str, how: str) -> threading.Thread:
+        """One worker per job. A ``resume`` that meets the janitor's ``recover`` of the same job (it starts with the
+        first use of a process, right after a crash at once) runs after it; every other request that finds a worker is
+        served by that one."""
         with self._lock:
-            thread = self._threads.get(job_id)
-            if thread is not None and thread.is_alive():
-                return thread
+            before = self._threads.get(job_id)
+            if before is not None and before.is_alive():
+                if how != "resume" or job_id not in self._recovering:
+                    return before
+            else:
+                before = None
+            if how == "recover":
+                self._recovering.add(job_id)
+            else:
+                self._recovering.discard(job_id)
             ctx = contextvars.copy_context()
-            thread = threading.Thread(
-                target=ctx.run, args=(self._run, job_id, how), name=f"ctxh-job-{short(job_id)}", daemon=True
-            )
+
+            def work() -> None:
+                if before is not None:
+                    before.join()
+                self._run(job_id, how)
+
+            thread = threading.Thread(target=ctx.run, args=(work,), name=f"ctxh-job-{short(job_id)}", daemon=True)
             self._threads[job_id] = thread
         thread.start()
         return thread
