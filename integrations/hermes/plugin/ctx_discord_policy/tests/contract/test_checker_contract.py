@@ -32,8 +32,7 @@ def skills(home: Path, count: int) -> None:
 
 
 def ways(root: Path) -> dict[str, bool]:
-    """Whether the profile passes, by each way that asks about it as the plugin would prepare it, then by the apply that
-    prepares it, then by each way that asks about it as it is."""
+    """Whether the profile passes by the four ways the plan names (T5); the unit suite asks by three more."""
     from dsp import cli, manage
 
     def ran(run) -> bool:
@@ -50,19 +49,10 @@ def ways(root: Path) -> dict[str, bool]:
         with contextlib.redirect_stdout(io.StringIO()):
             return cli.handler(parser.parse_args(["check-profile", "members"])) == 0
 
-    return {"the choice": manage.check_member_profile("members", root, prepared=True).ok,
-            "the list of choices": "members" in manage.eligible_profiles(root).eligible,
-            "/policy's preview": ran(lambda: manage.preview(BOT, root=root)),
+    return {"/policy's preview": ran(lambda: manage.preview(BOT, root=root)),
             "the dry run": ran(lambda: manage.reconcile(BOT, root=root, dry_run=True)),
             "the apply": ran(lambda: manage.reconcile(BOT, root=root)),
-            "check-profile": check_profile(),
-            "a member's message": bool(message_passes(root))}
-
-
-def message_passes(root: Path) -> bool:
-    from dsp.policy import hooks
-
-    return hooks.member_profile_ok("members", root)
+            "check-profile": check_profile()}
 
 
 @pytest.fixture
