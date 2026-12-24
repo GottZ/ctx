@@ -279,6 +279,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.12": changelog[changelog.index("## 4.2.12"):changelog.index("\n## ", changelog.index("## 4.2.12"))],
         "CHANGELOG 4.2.11": changelog[changelog.index("## 4.2.11"):changelog.index("\n## ", changelog.index("## 4.2.11"))],
         "CHANGELOG 4.2.10": changelog[changelog.index("## 4.2.10"):changelog.index("\n## ", changelog.index("## 4.2.10"))],
         "CHANGELOG 4.2.9": changelog[changelog.index("## 4.2.9"):changelog.index("\n## ", changelog.index("## 4.2.9"))],
