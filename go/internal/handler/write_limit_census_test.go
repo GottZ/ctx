@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // TestWriteLimitHasOneReader: Query.RateLimitWrite of a configuration is the
@@ -23,7 +25,7 @@ func TestWriteLimitHasOneReader(t *testing.T) {
 	}
 	got := map[string]int{}
 	for _, root := range []string{"..", "../../cmd"} {
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		err := testtree.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
 			}

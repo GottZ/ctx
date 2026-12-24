@@ -36,12 +36,15 @@ package promptguard
 
 import (
 	"maps"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // pipelineMarkers are the spellings that name a pipeline in production code:
@@ -325,7 +328,7 @@ func scanModuleForPipelines(t *testing.T, root string) (map[string]bool, []pipel
 	guardFiles := make(map[string]bool)
 	pkgHelper := make(map[string]bool)
 
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	err := testtree.WalkDir(root, func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -436,7 +439,7 @@ func checkConstPipelines(t *testing.T, root string, sites map[string]pipelineSit
 	values := map[string][]string{}
 	declFile := map[string]string{} // "<name>=<value>" → rel path
 	alias := map[string][]string{}
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	err := testtree.WalkDir(root, func(path string, info fs.DirEntry, err error) error {
 		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") {
 			return err
 		}
