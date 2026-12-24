@@ -50,7 +50,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,7 +62,6 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/distillsource"
-	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -79,7 +77,7 @@ import (
 const distillSkipBreaker = "breaker"
 
 // errDistillNotAsked: the call ended before a model had its prompt
-// (distillTurnedAway, or no request left at all).
+// (distillTurnedAway), as one with no row to go to does.
 var errDistillNotAsked = errors.New("distill: no model was asked")
 
 // distillTurnedAwayClasses are the attempt classes of a call a server, or the
@@ -99,23 +97,20 @@ var distillTurnedAwayClasses = map[string]bool{
 	"no_model":                            true,
 }
 
-// distillTurnedAway reports whether a failed call was turned away on every row
-// it was sent to, so that asking again can end otherwise. A 404 (no such model)
-// and a 503 (the engine is loading or full) are such answers too, read off the
-// error, which is the last attempt's. Any other failure can come from the
-// prompt itself: a timeout, a server fault, a request refused for what it
-// holds, a connection that broke or a proxy that gave up while the model ran.
-// Such a call would end the same on every retry and is booked, or its range
-// would be asked for ever.
-func distillTurnedAway(attempts []llm.ChainAttempt, err error) bool {
-	for i, a := range attempts {
-		var se *httpx.StatusError
-		if !distillTurnedAwayClasses[a.Class] && (i < len(attempts)-1 || !errors.As(err, &se) ||
-			(se.Code != http.StatusNotFound && se.Code != http.StatusServiceUnavailable)) {
-			return false
-		}
-	}
-	return true
+// distillTurnedAway reports whether no row a failed call went to can have shown
+// its prompt to a model, so that asking again can end otherwise. Each attempt is
+// judged by itself, whatever ended the others: its request was never written, or
+// the answer turned it away. A 404 (no such model) and a 503 (the engine is
+// loading or full) are such answers too. Any other end can come from the prompt
+// itself: a timeout, a server fault, a request refused for what it holds, a
+// connection that broke or a proxy that gave up while the model ran. Such a call
+// would end the same on every retry and is booked, or its range would be asked
+// for ever.
+func distillTurnedAway(attempts []llm.ChainAttempt) bool {
+	return !slices.ContainsFunc(attempts, func(a llm.ChainAttempt) bool {
+		return a.Sent && !distillTurnedAwayClasses[a.Class] &&
+			a.Status != http.StatusNotFound && a.Status != http.StatusServiceUnavailable
+	})
 }
 
 // distillWrapKind is the `kind` attribute of every guarded block of this
@@ -1482,15 +1477,6 @@ func distillCoverage(claim, chunk string) float64 {
 // An error after which no model had the prompt is errDistillNotAsked.
 func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string, arch *llm.Archive) (answer, backend, model, variant string, err error) {
 	var served, servedModel string
-	// Whether a request of the call was written to a server at all: not with no
-	// row in the chain, a refused admission, a host that does not answer or a
-	// certificate the client does not take, whatever class such an end gets.
-	var sent atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(w httptrace.WroteRequestInfo) {
-		if w.Err == nil {
-			sent.Store(true)
-		}
-	}})
 	var walked []llm.ChainAttempt
 	resp, err := llm.ChainCall{
 		Pool:     s.backendPool,
@@ -1519,7 +1505,7 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 		Archive:        arch,
 		WindowFallback: d.windowFallback,
 	}.Do(ctx, s.pool, s.backgroundAdmission())
-	if err != nil && (!sent.Load() || distillTurnedAway(walked, err)) {
+	if err != nil && distillTurnedAway(walked) {
 		err = fmt.Errorf("%w: %w", errDistillNotAsked, err)
 	}
 	if err != nil {
@@ -1805,9 +1791,14 @@ func distillCallBooks(items []distillsource.Item, rows llm.PromptRows, system, u
 }
 
 // distillWouldBook is distillCallBooks of a call over items that is not made
-// yet.
+// yet. A budget below the ceiling that holds no prompt at all is the windows'
+// fault: no call can be made, so none is booked, a chunk the ceiling would cut
+// not either.
 func distillWouldBook(items []distillsource.Item, rows llm.PromptRows, budget int) int {
 	system, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, distillSizingNonce, budget)
+	if err != nil && budget < promptguard.BudgetDistill {
+		return 0
+	}
 	if err != nil {
 		return distillBooks(items, distillSystemPrompt, shown)
 	}

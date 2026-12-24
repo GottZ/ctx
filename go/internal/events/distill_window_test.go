@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -399,5 +400,81 @@ func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
 		if res := s.distillExtract(context.Background(), tick, dvItems(3, 600)); res.processed != 3 || res.stop != "" {
 			t.Errorf("%s, once the row is back: %d of 3 chunks booked, stop %q", name, res.processed, res.stop)
 		}
+	}
+}
+
+// TestDistillBooksWhatOneOfItsRowsRead: a call that failed on every row is
+// booked when one of them can have shown its prompt to a model, and is not when
+// each row ended before that, whatever ended the others. Judged by the call as a
+// whole, one row that answered 401 made the refused connection of the next one
+// look like a prompt that broke the engine, and a 503 counted on the last row
+// only.
+func TestDistillBooksWhatOneOfItsRowsRead(t *testing.T) {
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	host := map[string]string{"refused": gone.URL}
+	for _, status := range []int{401, 404, 429, 503, 500, 502, distillTestHangUp} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if status == distillTestHangUp {
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(status)
+		}))
+		t.Cleanup(srv.Close)
+		host[strconv.Itoa(status)] = srv.URL
+	}
+	read := map[string]bool{"500": true, "502": true, strconv.Itoa(distillTestHangUp): true}
+	for first := range host {
+		for second := range host {
+			p := backends.NewPool(nil, nil)
+			p.SeedSnapshotForTest([]backends.Backend{dvRow("a", host[first], 2, nil), dvRow("b", host[second], 1, nil)})
+			s := &Scheduler{backendPool: p, distillBreak: &distillBreaker{}, dispatcher: d}
+			tick := distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, rowsPerCall: 1, breakerFailures: 9, breakerCooldown: time.Minute}}
+			res := s.distillExtract(context.Background(), tick, dvItems(2, 600))
+			want := 0
+			if read[first] || read[second] {
+				want = 2
+			}
+			if res.processed != want {
+				t.Errorf("%s, then %s: %d of 2 chunks booked, want %d", first, second, res.processed, want)
+			}
+		}
+	}
+}
+
+// TestDistillBooksNoChunkWithoutAPrompt: a chunk the ceiling cuts is booked with
+// the part a prompt showed of it. A window that has no room for any of it shows
+// none, and the chunk waits for a larger one.
+func TestDistillBooksNoChunkWithoutAPrompt(t *testing.T) {
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	shown := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		shown = strings.Contains(string(b), "chunk0")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"insights\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+	items := dvItems(1, promptguard.BudgetDistill+100)
+	booked := map[bool]int{}
+	for window := 900; window <= 2700; window += 20 {
+		row := dvRow("row", srv.URL, 1, nil)
+		row.NumCtx = window
+		p := backends.NewPool(nil, nil)
+		p.SeedSnapshotForTest([]backends.Backend{row})
+		s := &Scheduler{backendPool: p, distillBreak: &distillBreaker{}, dispatcher: d}
+		tick := distillTick{opts: distillCallOpts{numPredict: 512, timeout: 5 * time.Second, rowsPerCall: 5, breakerFailures: 3, breakerCooldown: time.Minute}}
+		shown = false
+		res := s.distillExtract(context.Background(), tick, items)
+		booked[res.processed == 1]++
+		if (res.processed == 1) != shown || (res.stop == distillSkipBudget) == shown {
+			t.Errorf("window %d: %d booked, stop %q, %d calls; the prompt showed the chunk: %t", window, res.processed, res.stop, res.calls, shown)
+		}
+	}
+	if booked[true] == 0 || booked[false] == 0 {
+		t.Fatalf("premise: the band has windows that hold a part and windows that do not: %v", booked)
 	}
 }
