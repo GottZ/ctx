@@ -5,6 +5,7 @@ import asyncio
 import errno
 import json
 import os
+import shutil
 import socket
 import stat
 import sys
@@ -17,6 +18,8 @@ from dsp.broker import confine, keeper, launch, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
 from dsp.broker.turns import FULL, Turns
+
+MIB = 1 << 20
 
 
 # ── settings ──────────────────────────────────────────────────────────────────────────────────────
@@ -329,16 +332,29 @@ async def test_what_became_of_handing_a_message_over(answers, handed):
 
 @pytest.mark.parametrize("left", ["beginning", "ending"])
 def test_a_trial_cut_off_between_two_steps(tmp_path, left):
-    """The runs were laid aside and the folder not yet; or the folder is back and they are not."""
+    """What belongs to the folder was moved and the folder not yet; or the folder is back and the rest is not."""
     member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    entry = tmp_path / "set-aside" / "then"
     (tmp_path / "run" / "hermes").mkdir(parents=True)
+    entry.mkdir(parents=True)
     stored = {"runs": {"k": {"session": "s", "by": "b", "run_id": "r"}}, "names": {"s1": "s1~x"}}
-    (tmp_path / "runs.before-trial.json").write_text(json.dumps(stored))
+    (entry / "runs.json").write_text(json.dumps(stored))
+    (entry / "why.json").write_text("{}")
     if left == "ending":
-        (tmp_path / "runs.json").write_text(json.dumps({"runs": {}, "names": {}}))
+        (entry / "run.limit.json").write_text("[7, 5]")
+    (tmp_path / "run.on-trial").write_text("then")
     second = second_hermes.SecondHermes(member, Settings())
     assert second.runs.left() == stored["runs"] and second.runs.name("s1") == "s1~x" and second.trial == ""
-    assert not (tmp_path / "runs.before-trial.json").exists()
+    assert second._might == ((7, 5) if left == "ending" else (float("inf"),) * 2)
+    assert not entry.exists() and second.laid_aside() == []
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../run", "nowhere", "/", "a\0b"])
+def test_what_does_not_lead_back_to_a_folder_is_no_trial(tmp_path, name):
+    (tmp_path / "run").mkdir()
+    (tmp_path / "set-aside" / "then" / "run").mkdir(parents=True)
+    (tmp_path / "run.on-trial").write_text(name)
+    assert second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings()).trial == ""
 
 
 # ── how much its folder may hold ──────────────────────────────────────────────────────────────────
@@ -387,7 +403,7 @@ def test_a_folder_is_removed_whatever_was_made_of_it(tmp_path):
         os.chmod(".", 0)
     finally:
         os.chdir(here)
-    second_hermes._discard(run)
+    keeper.clear(str(run))
     assert [p.name for p in tmp_path.iterdir()] == ["kept"]
     assert (tmp_path / "kept").stat().st_mode & 0o777 == 0o500
 
@@ -411,7 +427,7 @@ def test_a_folder_deeper_than_files_may_be_open_is_removed(tmp_path):
     resource.setrlimit(resource.RLIMIT_NOFILE, (fd + 100, before[1]))
     os.close(fd)
     try:
-        second_hermes._discard(here)
+        keeper.clear(str(here))
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, before)
     assert not list(tmp_path.iterdir())
@@ -545,14 +561,20 @@ def test_who_wrote_most_of_what_went_last(monkeypatch):
     """What it wrote while there was room says nothing about who filled the disk."""
     wrote = [0]
     monkeypatch.setattr(keeper, "written", lambda: wrote[0])
-    room = keeper.Room((256, 1000), (900, None, None), (100, 50))
-    wrote[0] = 5000
-    room.has((800, None, None), (100, 50))
-    assert not room.wrote_most((200, None, None))
-    wrote[0] = 5300
-    room.has((200, None, None), (100, 50))              # too little by now: what there was before is what counts
-    assert room.wrote_most((200, None, None)) and not room.wrote_most((199, None, None))
-    assert not room.wrote_most((900, None, None)) and not room.wrote_most((None, None, None))
+    room = keeper.Room((256 * MIB, 1000), (900 * MIB, None, None), (100 * MIB, 50))
+    wrote[0] = 5000 * MIB
+    room.has((800 * MIB, None, None), (100 * MIB, 50))
+    assert not room.wrote_most((200 * MIB, None, None))
+    wrote[0] = 5300 * MIB
+    room.has((200 * MIB, None, None), (100 * MIB, 50))              # too little by now: what there was before is what counts
+    assert room.wrote_most((200 * MIB, None, None)) and not room.wrote_most((199 * MIB, None, None))
+    assert not room.wrote_most((900 * MIB, None, None)) and not room.wrote_most((None, None, None))
+    room = keeper.Room((50 * MIB, 1000), (900 * MIB, None, None), (0, 50))
+    wrote[0] = 6000 * MIB
+    room.has((119 * MIB, None, None), (0, 50))
+    wrote[0] = 6100 * MIB
+    room.has((117 * MIB, None, None), (0, 50))          # nearly full is too little as well, whatever it may have
+    assert room.before == (119 * MIB, 6000 * MIB)
 
 
 def _watched(monkeypatch, what, orders, **patches) -> tuple:
@@ -567,8 +589,9 @@ def _watched(monkeypatch, what, orders, **patches) -> tuple:
 
 
 @pytest.mark.parametrize("left,wrote,looks", [
-    ([200] * 9, 350, 2), ([200] * 9, 349, 5), ([200] * 4 + [800] * 4, 0, 0), ([300] * 9, 900, 0), ([200, 300] * 5, 900, 0)],
-    ids=["it wrote that", "it did not", "another one had it", "there is room", "for a moment"])
+    ([200] * 9, 350, 2), ([200] * 9, 349, 5), ([200] * 4 + [800] * 4, 0, 0), ([300] * 9, 900, 0), ([200, 300] * 5, 900, 0),
+    ([117] * 9, 0, 5), ([117] * 9, 900, 2)],
+    ids=["it wrote that", "it did not", "another one had it", "there is room", "for a moment", "nearly full", "by it"])
 def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, looks):
     """At the second look where it wrote most of what went, and else when no other one's end has given the room back."""
     mib, seen = 1 << 20, iter(left)
@@ -583,7 +606,9 @@ def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, lo
     monkeypatch.setattr(keeper, "written", lambda: wrote * mib)
     watch()
     if looks:
-        assert "700 MiB of it went" in said[0]["too_much"] and "folder" not in said[0] and said[1] == 9
+        full = "nearly full: it has 117 MiB left, and a start needs 118"
+        assert ("700 MiB of it went" if left[0] == 200 else full) in said[0]["too_much"] and "folder" not in said[0] and said[1] == 9
+        assert said[0]["outside"] is True
         assert len(list(seen)) == len(left) - looks
     else:
         assert said == []
@@ -628,14 +653,16 @@ def test_a_keeper_that_cannot_look_says_so_and_not_that_there_is_nobody(family):
     (OSError(errno.ENAMETOOLONG, "too deep"), True), (OSError(errno.EIO, "a bad disk"), False),
     (PermissionError(errno.EACCES, "closed"), False), (RuntimeError("nobody thought of it"), False)])
 def test_one_that_cannot_be_watched_is_ended(tmp_path, monkeypatch, trouble, new_folder):
-    """And it keeps its folder, but where a new one is the cure."""
+    """And it keeps its folder, but where a new one is the cure: it is said not to be the folder's fault, as another
+    profile may be the one that closes it, over and over."""
     def fails(*args):
         raise trouble
 
     watcher, said, watch = _watched(monkeypatch, "watch_folder", {"places": [str(tmp_path)], "way": []}, weigh=fails)
     watcher.disk = keeper.Room((1 << 30, 1000), (None, None, None), (0, 0))
     watch()
-    assert str(trouble.args[-1]) in said[0]["too_much"] and said[0].get("folder", False) is new_folder and said[1] == 9
+    assert str(trouble.args[-1]) in said[0]["too_much"] and said[1] == 9
+    assert said[0].get("folder", False) is new_folder and said[0].get("outside", False) is not new_folder
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
@@ -673,8 +700,9 @@ def test_the_last_limit_is_kept_for_the_next_broker(tmp_path, wrote):
     assert first._might == ((100, 5) if wrote == "[100, 5]" else (float("inf"),) * 2)
     first._write_limit(300, 7)
     assert second_hermes.SecondHermes(member, Settings())._might == (300, 7) == first._might
-    first._forget_limit()
-    assert second_hermes.SecondHermes(member, Settings())._might == (float("inf"),) * 2
+    first._folder()
+    first._lay_aside("it was said of that one")
+    assert second_hermes.SecondHermes(member, Settings())._might == (float("inf"),) * 2 == first._might
 
 
 def test_folders_are_not_made_behind_a_link(tmp_path):
@@ -689,37 +717,68 @@ def test_folders_are_not_made_behind_a_link(tmp_path):
     assert (tmp_path / "run" / "a" / "b").stat().st_mode & 0o777 == 0o700
 
 
-@pytest.mark.parametrize("when", ["", "over", "next broker"])
-def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
-    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
-    second = second_hermes.SecondHermes(member, Settings())
+def _filled(tmp_path, settings=Settings(member_folder_files=10), name="large", **member):
+    """A second Hermes whose folder has 17 files: more than it may, where nothing else is said."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k", **member), settings)
     second._folder()
-    (tmp_path / "run" / "hermes" / "large").touch()
-    second._write_limit(1, 1)
+    for number in range(10):
+        (tmp_path / "run" / "hermes" / f"{name}{number}").touch()
+    return second
+
+
+def _large(tmp_path) -> list:
+    """Every folder that has it, by where it lies."""
+    return sorted("/".join(p.relative_to(tmp_path).parts[:-2:2]) for p in tmp_path.rglob("large0"))
+
+
+@pytest.mark.parametrize("when", ["", "over", "next broker", "unseen"])
+def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
+    second = _filled(tmp_path)
+    second.runs.begin_anew("s1")
+    second._write_limit(*((1 << 40, 10) if when == "unseen" else (1 << 40, 100)))
     if when == "next broker":
         second.grew.touch()
-        second = second_hermes.SecondHermes(member, Settings())
-    else:
+        second = second_hermes.SecondHermes(second.member, second.settings)
+    elif when != "unseen":
         second.outgrown, second.trial = True, when
     second._folder()
     assert not second.grew.exists() and not second.limit.exists()       # that was said of the other one
-    assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
-    assert (tmp_path / "run" / "hermes").is_dir() and not (tmp_path / "run" / "hermes" / "large").exists()
+    assert _large(tmp_path) == ["set-aside/run"] and (tmp_path / "run" / "hermes").is_dir()
+    (said,), entry = second.laid_aside(), next((tmp_path / "set-aside").iterdir())
+    assert said["folder"] == str(entry) and "in 17 files, and it may have" in said["why"] and said["since"].endswith("Z")
+    assert "s1~" in (entry / "runs.json").read_text() and second.runs.name("s1") == "s1"
+
+
+def test_nothing_that_was_laid_aside_makes_way_for_another(tmp_path, monkeypatch):
+    """Three in the same second, and one that lies there already."""
+    monkeypatch.setattr(second_hermes.time, "gmtime", lambda *_: time.struct_time((2026, 12, 24, 1, 2, 3, 3, 358, 0)))
+    second = _filled(tmp_path)
+    for number in range(3):
+        for file in range(10):
+            (tmp_path / "run" / "hermes" / f"large{file}").write_text(str(number))
+        second.outgrown = True
+        second._folder()
+    found = sorted((tmp_path / "set-aside").iterdir())
+    assert [p.name for p in found] == [f"2026-12-24T010203Z{more}" for more in ("", "-2", "-3")]
+    assert [(p / "run" / "hermes" / "large0").read_text() for p in found] == ["0", "1", "2"]
+    assert [said["folder"] for said in second.laid_aside()] == [str(p) for p in found]
 
 
 @pytest.mark.parametrize("trial", [True, False])
-@pytest.mark.parametrize("step", range(1, 6))
+@pytest.mark.parametrize("step", range(1, 13))
 def test_a_broker_that_ends_while_a_folder_is_laid_aside_loses_nothing(tmp_path, monkeypatch, trial, step):
-    """Whatever step was its last: the next ones come to the same. In a trial the old folder comes back or is still
-    there for it; else the one that grew too large is the one laid aside, and only that."""
-    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
-    (tmp_path / "run" / "hermes").mkdir(parents=True)
-    (tmp_path / "run" / "hermes" / "large").touch()
+    """Whatever step was its last: the next ones come to the same, and every folder is still there with its runs. In a
+    trial the old one comes back or is still there for it."""
+    second = _filled(tmp_path)
+    second.runs.begin_anew("large")
     if trial:
-        (tmp_path / "run.before-trial" / "hermes").mkdir(parents=True)
-        (tmp_path / "run.before-trial" / "hermes" / "good").touch()
-    (tmp_path / "run.grew-too-large").touch()
-    second, steps = second_hermes.SecondHermes(member, Settings()), []
+        old = tmp_path / "set-aside" / "then"
+        (old / "run" / "hermes").mkdir(parents=True)
+        (old / "run" / "hermes" / "good").touch()
+        (old / "runs.json").write_text(json.dumps({"runs": {}, "names": {"good": "good~1"}}))
+        (tmp_path / "run.on-trial").write_text("then")
+    second.grew.touch()
+    second, steps = second_hermes.SecondHermes(second.member, second.settings), []
 
     def cut(what):
         def _cut(*args, **kwargs):
@@ -730,67 +789,156 @@ def test_a_broker_that_ends_while_a_folder_is_laid_aside_loses_nothing(tmp_path,
         return _cut
 
     monkeypatch.setattr(os, "replace", cut(os.replace))
-    monkeypatch.setattr(second_hermes, "clear", cut(second_hermes.clear))
-    monkeypatch.setattr(Path, "unlink", cut(Path.unlink))
+    for name in ("unlink", "mkdir", "write_text", "rmdir"):
+        monkeypatch.setattr(Path, name, cut(getattr(Path, name)))
     try:
         second._folder()
     except KeyboardInterrupt:
         pass
     monkeypatch.undo()
-    second = second_hermes.SecondHermes(member, Settings())
-    second._folder()
-    second = second_hermes.SecondHermes(member, Settings())
-    second._folder()
-    assert not second.grew.exists() and not (tmp_path / "run" / "hermes" / "large").exists()
+    for _ in range(2):
+        second = second_hermes.SecondHermes(second.member, second.settings)
+        second._folder()
+    assert not second.grew.exists() and _large(tmp_path) == ["set-aside/run"]
+    entry = next((tmp_path / "set-aside").glob("*/run/hermes/large0")).parents[2]
+    assert "large~" in (entry / "runs.json").read_text() and second.runs.name("large") == "large"
     if trial:
-        old = tmp_path / ("run.before-trial" if second.trial else "run")
-        assert (old / "hermes" / "good").exists() and not (tmp_path / "run.set-aside").exists()
-    else:
-        assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
+        good, = tmp_path.rglob("good")
+        assert good.parents[1] == (second.old if second.trial else tmp_path) / "run"
+        assert "good~1" in (good.parents[2] / "runs.json").read_text()
+        assert (second.runs.name("good") == "good~1") is not bool(second.trial)
 
 
-@pytest.mark.parametrize("left", [(255 << 20, None, None), (256 << 20, 999, 7)], ids=["bytes", "files"])
-def test_a_folder_that_grew_too_large_is_not_kept_on_a_full_disk(tmp_path, monkeypatch, left):
-    """It would hold up the gateway. What a broker did not come to remove is removed by the next."""
-    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
-    second = second_hermes.SecondHermes(member, Settings(member_folder_mb=256, member_folder_files=1000))
-    second._folder()
-    (tmp_path / "run" / "hermes" / "large").touch()
-    (tmp_path / ".gone-x" / "in").mkdir(parents=True)
+@pytest.mark.parametrize("free,aside,members,says", [
+    ((236 * MIB, 99_999), (0, 0), 1, ""), ((236 * MIB - 1, 99_999), (0, 0), 1, "room for 235 MiB, and another folder needs 236"),
+    ((90 << 30, 10_799), (0, 0), 1, "room for 10799 files, and another folder needs 10800"), ((None, None), (9, 9), 1, ""),
+    ((90 << 30, None), (190 << 30, 9), 1, ""), ((90 << 30, None), ((190 << 30) + 1, 9), 1, "more than half"),
+    ((90 << 30, None), (30 << 30, 9), 4, "more than half"), ((90 << 30, None), (20 << 30, 9), 4, ""),
+    ((90 << 30, 100_000), (0, 100_009), 1, "100009 files, more than half")])
+def test_when_there_is_room_for_another_folder(free, aside, members, says):
+    """What a start needs decides, not what a folder may hold: 90 GiB are enough beside one of 100."""
+    room = second_hermes.Space((100 << 30, 7), (100 << 30, 9), (100 << 30, 9), free)
+    said = second_hermes.no_room_for_another(room, aside, members)
+    assert said == "" if not says else says in said
+
+
+@pytest.mark.parametrize("free", [(235 * MIB, None, None), (1 << 40, 10_799, 7)], ids=["bytes", "files"])
+@pytest.mark.parametrize("then", ["room", "raised", "the next broker"])
+def test_a_folder_that_grew_too_large_stays_where_there_is_no_room_for_another(tmp_path, monkeypatch, free, then):
+    """The profile is held, however often it is looked at, and goes on by itself."""
+    second, now = _filled(tmp_path), [free]
+    monkeypatch.setattr(second_hermes, "_free", lambda _: now[0])
+    second._write_limit(1 << 50, 10)
     second.outgrown = True
-    monkeypatch.setattr(second_hermes, "_free", lambda _: left)
+    second.grew.touch()
+    for _ in range(3):
+        with pytest.raises(second_hermes.Held) as held:
+            second._folder()
+        assert "another folder needs" in str(held.value) and _large(tmp_path) == ["run"]
+        if then == "the next broker":
+            second = second_hermes.SecondHermes(second.member, second.settings)
+    if then == "raised":
+        second = second_hermes.SecondHermes(second.member, Settings(member_folder_files=1000))
+    else:
+        now[0] = (1 << 40, 99_999, 7)
     second._folder()
-    assert not (tmp_path / "run" / "hermes" / "large").exists() and (tmp_path / "run" / "hermes").is_dir()
-    assert not list(tmp_path.glob("run.set-aside")) and not list(tmp_path.glob(".gone-*"))
-    (tmp_path / ".gone-y" / "in").mkdir(parents=True)
-    second._folder()
-    assert not list(tmp_path.glob(".gone-*"))
+    assert _large(tmp_path) == (["run"] if then == "raised" else ["set-aside/run"]) and not second.grew.exists()
 
 
-def test_a_folder_that_cannot_be_removed_ends_it(tmp_path, monkeypatch):
-    (tmp_path / "run").mkdir()
-    monkeypatch.setattr(keeper.shutil, "rmtree", lambda *a, **k: None)
-    with pytest.raises(OSError):
-        second_hermes._discard(tmp_path / "run")
-    with pytest.raises(OSError):                        # and again, though the folder itself is out of the way
-        second_hermes._discard(tmp_path / "run")
-    assert len(list(tmp_path.iterdir())) == 1
+@pytest.mark.parametrize("free,says", [((118 * MIB - 1, 9999, 7), "117 MiB left, and a start needs 118"),
+                                       ((1 << 40, 5399, 7), "room for 5399 more files, and a start needs 5400")])
+def test_nothing_is_begun_on_a_disk_that_is_nearly_full(tmp_path, monkeypatch, free, says):
+    """Not the end of a trial either, and no new folder where three in a row answered nobody."""
+    second = _filled(tmp_path)
+    second.outgrown, second.fruitless = True, 9
+    monkeypatch.setattr(second_hermes, "_free", lambda _: free)
+    with pytest.raises(second_hermes.Held, match=says):
+        second._folder()
+    assert _large(tmp_path) == ["run"] and second.outgrown and second._no_room_now()
+
+
+def test_no_new_folder_is_tried_where_there_is_no_room_for_one(tmp_path, monkeypatch):
+    second = _filled(tmp_path, Settings(member_folder_files=1000))
+    second.fruitless = 3
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (200 * MIB, None, None))
+    second._folder()
+    assert _large(tmp_path) == ["run"] and second.trial == ""
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (300 * MIB, None, None))
+    second._folder()
+    assert _large(tmp_path) == ["set-aside/run"] and second.trial == "new"
+    assert second.laid_aside()[0]["comes_back"] is True
+
+
+def test_an_old_folder_the_operator_took_away_ends_the_trial(tmp_path):
+    """And what is there then is no longer on trial: it is laid aside or stays, like any other."""
+    second = _filled(tmp_path, Settings(member_folder_files=1000))
+    second.fruitless = 3
+    second._folder()
+    (tmp_path / "run" / "hermes" / "new").touch()
+    shutil.rmtree(second.laid_aside()[0]["folder"])
+    second.fruitless = 0
+    second._folder()
+    assert second.trial == "" and second.laid_aside() == [] and (tmp_path / "run" / "hermes" / "new").exists()
+    assert not second.on_trial.exists()
+
+
+def test_what_was_laid_aside_and_cannot_be_weighed_begins_no_other(tmp_path, monkeypatch):
+    """Else one made too deep to be looked through, over and over, would fill the disk uncounted."""
+    second, weigh = _filled(tmp_path), keeper.weigh
+
+    def too_deep(places, *args):
+        if "set-aside" in str(places[0]):
+            raise OSError(errno.ENAMETOOLONG, "too deep")
+        return weigh(places, *args)
+
+    monkeypatch.setattr(second_hermes, "weigh", too_deep)
+    second.outgrown = True
+    with pytest.raises(second_hermes.Held, match="cannot be weighed"):
+        second._folder()
+    assert _large(tmp_path) == ["run"]
 
 
 def test_the_most_a_folder_may_hold(tmp_path, monkeypatch):
-    disk = SimpleNamespace(f_favail=8_000_000, f_files=9_000_000)
-    monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=80 << 30))
-    monkeypatch.setattr(os, "statvfs", lambda _: disk)
-    assert second_hermes.folder_room(Settings(member_folder_mb=100), tmp_path, 1)[1] == (100 << 20, 2_000_000)
-    assert second_hermes.folder_room(Settings(), tmp_path, 1) == ((0, 0), (20 << 30, 2_000_000))
-    assert second_hermes.folder_room(Settings(), tmp_path, 4)[1] == (5 << 30, 500_000)
-    monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
-    disk.f_favail = 0
-    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1] == (second_hermes.LEAST_FOLDER,
-                                                                     second_hermes.LEAST_FILES)
-    assert second_hermes.folder_room(Settings(member_folder_files=20_000), tmp_path, 1)[1][1] == 20_000
-    disk.f_files = 0                                    # it does not count them
-    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1][1] == sys.maxsize
+    now = [(80 << 30, 8_000_000, 7)]
+    monkeypatch.setattr(second_hermes, "_free", lambda _: now[0])
+    monkeypatch.setattr(second_hermes, "weigh", lambda _: has)
+    has, room = (0, 0), second_hermes.folder_room
+    assert room(Settings(member_folder_mb=100), tmp_path, 1).may == (100 * MIB, 2_000_000)
+    assert room(Settings(), tmp_path, 1).may == room(Settings(), tmp_path, 1).given == (20 << 30, 2_000_000)
+    assert room(Settings(), tmp_path, 4).may == (5 << 30, 500_000)
+    assert room(Settings(member_folder_files=20_000), tmp_path, 1).may[1] == 20_000
+    now[0] = 0, 0, 7
+    assert room(Settings(), tmp_path, 1).may == (second_hermes.LEAST_FOLDER, second_hermes.LEAST_FILES)
+    now[0] = 80 << 30, None, None                       # it does not count them
+    assert room(Settings(), tmp_path, 1).may[1] == sys.maxsize
+
+
+def test_what_others_take_makes_no_folder_too_large(tmp_path, monkeypatch):
+    """It was given 60 GiB, has 59, and another program left 100 free: a quarter of all that is less than it has. It goes
+    on, by a quarter of what is free at a time, up to what it was given; with a setting, that alone counts."""
+    has, given = (59 << 30, 7), (60 << 30, 1000)
+    monkeypatch.setattr(second_hermes, "weigh", lambda _: has)
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (100 << 30, None, None))
+    room = second_hermes.folder_room(Settings(), tmp_path, 1, given)
+    assert room.fits() and room.may[0] == room.given[0] == 60 << 30
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (2 << 30, None, None))
+    room = second_hermes.folder_room(Settings(), tmp_path, 1, given)
+    assert room.fits() and room.may[0] == (59 << 30) + (1 << 29) and room.given[0] == 60 << 30
+    assert second_hermes.folder_room(Settings(), tmp_path, 1).fits()    # nobody knows what it was given
+    assert not second_hermes.folder_room(Settings(member_folder_mb=1000), tmp_path, 1, given).fits()
+    has = (61 << 30, 7)
+    assert not second_hermes.folder_room(Settings(), tmp_path, 1, given).fits()
+
+
+@pytest.mark.parametrize("disk,answered,asked,outside,blamed", [
+    (300, 0, 1, False, 1), (300, 0, 1, True, 0), (300, 0, 0, False, 0), (300, 1, 1, False, 0), (100, 0, 1, False, 0)])
+def test_whose_fault_an_end_is(tmp_path, monkeypatch, disk, answered, asked, outside, blamed):
+    """The folder's only where somebody had asked, nobody was answered, and nothing from outside had a part in it."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    monkeypatch.setattr(second_hermes, "_free", lambda _: (disk * MIB, None, None))
+    monkeypatch.setattr(second, "start_now", lambda: None)
+    second._after(SimpleNamespace(answered=answered, asked=asked, why="it ended"), outside)
+    assert second.fruitless == blamed and second.failures == 1 - answered
 
 
 # ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────
@@ -955,7 +1103,7 @@ def made(call, *args):
     if number >= 0:
         {{"shmget": libc.shmctl, "msgget": libc.msgctl}}.get(call, lambda *_: libc.semctl(number, 0, 0))(number, 0, None)
     return number >= 0
-clone, rings, room = {{"x86_64": (56, 206, 285)}}.get(os.uname().machine, (220, 0, 47))
+clone, rings, room, watch = {{"x86_64": (56, 206, 285, 294)}}.get(os.uname().machine, (220, 0, 47, 26))
 kept = {kept!r}
 fd, folder = os.open(kept, os.O_RDONLY | os.O_CREAT, 0o600), os.open(os.path.dirname(kept), os.O_RDONLY)
 def error(call, *args):
@@ -993,6 +1141,7 @@ def tries():
         "its own locks": error("fcntl", fd, 1) != 1 and can(lambda: fcntl.flock(fd, fcntl.LOCK_SH)),
         "room by another call": error("ioctl", fd, 0x4030582A, 0) != 1, "no list": error("removexattr", b"/", b"user.x") != 95,
         "a list of who may": error("setxattr", kept.encode(), b"user.x", b"", 0, 0) != 95,
+        "watches on files": error("syscall", watch, 0) != 24, "the same by the old call": error("inotify_init") != 24,
         "its own reading": error("prctl", 3, 0, 0, 0, 0) != 1 and error("prctl", 4, 1, 0, 0, 0) != 1,
         "its own closing of files": error("close_range", 1000, 1000, 0) != 1,
         "its own limits": can(lambda: resource.setrlimit(core, resource.getrlimit(core))),
@@ -1066,28 +1215,28 @@ def test_a_run_that_cannot_be_written_down_is_not_begun(tmp_path, monkeypatch):
 
 
 def test_a_trial_that_was_cut_off_while_the_new_folder_was_kept(tmp_path, monkeypatch):
-    """Its runs go with the old folder at every moment: where that comes back after all, they do too."""
+    """The old one is where it was, with its runs: where it comes back after all, they do too."""
     member = second_hermes.Member(name="m", folder=tmp_path, key="k")
-    (tmp_path / "run.before-trial" / "hermes").mkdir(parents=True)
-    (tmp_path / "run" / "hermes").mkdir(parents=True)
-    stored = {"runs": {}, "names": {"s1": "s1~x"}}
-    (tmp_path / "runs.before-trial.json").write_text(json.dumps(stored))
-    second, replace = second_hermes.SecondHermes(member, Settings()), os.replace
+    second = second_hermes.SecondHermes(member, Settings())
+    second._folder()
+    (tmp_path / "run" / "hermes" / "good").touch()
+    second.runs.begin_anew("s1")
+    second.fruitless = 3
+    second._folder()
+    entry, = (tmp_path / "set-aside").iterdir()
 
-    def cut_off(source, target):
-        if Path(source).name == "run.before-trial":
-            raise KeyboardInterrupt
-        replace(source, target)
+    def cut_off(*args, **kwargs):
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(os, "replace", cut_off)
+    monkeypatch.setattr(Path, "unlink", cut_off)
     with pytest.raises(KeyboardInterrupt):
         second._trial_passed()
     monkeypatch.undo()
     second = second_hermes.SecondHermes(member, Settings())
-    assert second.trial == "new" and json.loads((tmp_path / "runs.before-trial.json").read_text()) == stored
+    assert second.trial == "new" and "s1~" in (entry / "runs.json").read_text() and second.runs.name("s1") == "s1"
     second._trial_passed()
-    assert (tmp_path / "run.set-aside" / "hermes").is_dir() and not (tmp_path / "run.before-trial").exists()
     assert second_hermes.SecondHermes(member, Settings()).trial == ""
+    assert (entry / "run" / "hermes" / "good").exists() and "comes_back" not in second.laid_aside()[0]
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")

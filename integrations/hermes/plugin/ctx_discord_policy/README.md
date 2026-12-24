@@ -1188,43 +1188,65 @@ What there will be on your machine then:
   On x86-64 and ARM64 a filter on system calls also keeps it from putting limits on the gateway's processes until they
   end, from leaving memory in use that belongs to no process, from closing your files to you or making you wait for
   them (`chmod` and `chown` change nothing in it, on its own files either; what it makes is closed to others from the
-  start), and from hiding its open files from being counted. Where the gateway runs as root, or with some of root's
-  rights, the second Hermes has none of them, and it can make no device in its folder.
+  start), from using up the watches on files (`inotify`) that the system gives to one user, and from hiding its open
+  files from being counted. The filter is a list of what is refused; everything else goes through. Where the gateway
+  runs as root, or with some of root's rights, the second Hermes has none of them, and it can make no device in its
+  folder.
 
   The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
   same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or
   Windows. On no kernel are its connections limited: it has to reach its model, and so it also reaches programs that
   listen on this machine, and could use up the ports the system gives out for connections: one that a program only
   waits on stays without an open file, and is not counted. Nor is it kept from the names of your files, from changing
-  their times, or from the command lines of other processes. Do not pass a key to a program on its command line.
+  their times, from locks (`flock`) on files it may read, which make another program wait that asks for the same lock,
+  from other things the system gives to a user as a whole (memory for pipes, what `epoll` watches), or from the command
+  lines of other processes. Do not pass a key to a program on its command line. Python code that makes a
+  `multiprocessing.Lock` does not run in it.
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
   moment until Hermes has taken it. Where a second Hermes answers nobody three times in a row, it gets a new folder on
-  trial, and members' conversations begin again in it; if that helps, the old folder is kept beside it
-  (`run.set-aside`), else it comes back. A small folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
+  trial, and members' conversations begin again in it; if that helps, the old folder stays laid aside (below), else it
+  comes back. One that ended because memory or the disk ran out does not count for that, whoever used them up. A
+  second Hermes that fails for want of processes does count, so keep to what `member_processes` says below. A small
+  folder for sockets lies in `$XDG_RUNTIME_DIR` or the system's
   temporary folder while it runs. If these files or folders lose the rights they were made with, they get them back
   before each use and every few seconds. On a processor without the filter a second Hermes could take them away again
   and again, those of other member profiles too, and hold them up for as long as it runs.
 - **Room on the disk.** A second Hermes' folder has about 120 MB at first and grows with the conversations. It may
   take a quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says, and a
-  quarter of the files the disk has room for, or `member_folder_files`. One that grows beyond that is ended, its
-  folder is laid aside in the place of an earlier one, and members' conversations begin again in a new one. If less
-  room is left on the disk then than it may take, the folder is removed instead: kept, it could leave the gateway with
-  a full disk. Where the space shrinks because something else fills the disk, the folder stays as it is, and the
-  second Hermes does not start again until there is room. The folder is weighed every few seconds, and at once when
-  the disk loses much, so what is written in between comes on top. A deleted file that it has open counts with it.
-  There are ways to keep a file on the disk where nobody finds it. So when less space is left than it may take, all
-  that went since it started counts with its folder, whoever used it. That can end one that had no part in it; the one
-  that wrote most of it last is ended first. It keeps its folder in both cases. The logs take 16 MB for each second
-  Hermes and as much for the plugin's process (`member_log_mb`).
+  quarter of the files the disk has room for, or `member_folder_files`. It is weighed every few seconds, and at once
+  when the disk loses much, so what is written in between comes on top. A deleted file that it has open counts with
+  it. One that has more is ended. The logs take 16 MB for each second Hermes and as much for the plugin's process
+  (`member_log_mb`).
+- **When the disk runs full.** A start needs 118 MB and room for 5 400 files: that is the most a new folder was seen to
+  have. With less than that left, every second Hermes is ended and none is started, so that the gateway has the rest.
+  There are also ways to keep a file on the disk where nobody finds it. So when less space is left than a second
+  Hermes may take, and more than that went since it started, it is ended as well, whoever used it; the one that wrote
+  most of it last goes first. Both can end one that had no part in it. The answer it was working on is lost, and the
+  member is asked to try again. The conversations are not: its folder stays, and it goes on in it. Code that runs in
+  the second Hermes of one member profile can cost another one answers that way, again and again, but no conversation.
+- **No conversation is removed.** The plugin removes no folder of a second Hermes, whatever has become of it: nobody
+  else has the conversations in it. One that grew too large is laid aside, and members' conversations begin again in a
+  new one. Where there is no room for a new one, the folder stays where it is and the member profile is **held**:
+  nothing is started for it, members are told to try again later, and it goes on by itself once there is room. There is
+  room for another folder while the disk has twice what a start needs, and while those laid aside have no more than
+  half of the space there is, shared between the member profiles.
+
+  What is up to you: the state (`broker.json` in the plugin's folder) names each member profile that is held (`state`,
+  `why`, `since`, `folder`) and each folder that was laid aside (`set_aside`: `folder`, `why`, `since`; the one with
+  `comes_back` is still needed). To make room, remove one of those you do not need, at any time, as a whole:
+  `rm -r <member profile's folder>/set-aside/<time>`. More room on the disk or a larger `member_folder_mb` helps as well;
+  a profile whose folder fits then goes on with its conversations. To take a folder back, stop the gateway and swap
+  `run` and `runs.json` in the member profile's folder with those in `set-aside/<time>`.
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
   counted twice a second, and until then it can use up what a container allows the gateway to start (measured with
-  room for 400: up to half a second in which the gateway could start nothing). Set `member_processes` so that all
-  second Hermes together stay below that number. For the processor it comes behind the gateway (`member_nice`), but
+  room for 400: up to half a second in which the gateway could start nothing). The number is for each member profile:
+  two with 300 each can go beyond a limit of 400 together, and none of them is ended for it. Set `member_processes` so
+  that all second Hermes and the gateway together stay below that number. For the processor it comes behind the gateway (`member_nice`), but
   many processes at work can still slow the gateway down: `dsp/broker/settings.py` says by how much.
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An

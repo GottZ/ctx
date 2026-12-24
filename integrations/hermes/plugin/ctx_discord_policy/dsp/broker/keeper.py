@@ -3,8 +3,9 @@ the broker is gone, however it went (``kill -9`` included). Standard library onl
 
 Standard input: one line of JSON, what to start; then ``stop`` (ask, wait, end) or ``kill`` (end now). Its end means the
 broker is gone and counts as ``stop``: the kernel closes the pipe of a killed process. Standard output: one line of JSON
-per event: ``{"pid": …}``, ``{"limits": …}``, ``{"too_much": …}``, ``{"exit": …}``, or ``{"error": …}`` where nothing was
-started.
+per event: ``{"pid": …}``, ``{"limits": …}``, ``{"too_much": …}`` (why this process ended it; with ``"folder"`` where its
+folder grew too large, with ``"outside"`` where that may be somebody else's doing), ``{"exit": …}``, or ``{"error": …}``
+where nothing was started.
 
 Processes are ended by what the kernel says about them, never by a name: the second Hermes is this process' own child
 and leads a process group of its own; what left that group and lost its parent becomes this process' child (it is a
@@ -62,6 +63,11 @@ WEIGH = 5.0                                                         # the free s
 OTHERS_FIRST = 4                                                    # looks: see Room
 SOCKETS = 1 << 20, 1000                                             # bytes and files in the folder for sockets: Hermes
                                                                     # had one there, in a folder of its own
+# The room on the disk a start needs, in bytes and in files: the most a new folder was seen to have after the first answer
+# (80 to 118 MiB, 4 700 to 5 400 files). "The disk is nearly full" means that less than this is left, and nothing else:
+# a second Hermes is not started then, and one that runs is ended, so that the gateway has this much. How much a folder
+# may hold says nothing about it: of a disk with 90 GB left, a limit of 100 GB makes no full one.
+NEEDS = 118 << 20, 5_400
 
 
 def say(**event) -> None:
@@ -178,7 +184,7 @@ class Keeper:
         try:
             what()
         except Exception as exc:                                    # health: allow BLE001 -- else nobody would watch it
-            self._too_much(f"it cannot be watched: {exc!r}")
+            self._too_much(f"it cannot be watched: {exc!r}", outside=True)
 
     def watch_processes(self) -> None:
         """End it when it has more processes or open files than it may: what a container allows of the one, and the ports
@@ -220,7 +226,8 @@ class Keeper:
             except OSError as exc:                                  # it made it so that nobody can look: no better
                 # A new folder helps only against one that was made too deep: not against a disk with an error, or where
                 # somebody closes it again and again, which may be another profile.
-                return self._too_much(f"its folder cannot be looked through: {exc}", folder=exc.errno in _TOO_DEEP)
+                deep = exc.errno in _TOO_DEEP
+                return self._too_much(f"its folder cannot be looked through: {exc}", folder=deep, outside=not deep)
             if used > most or entries > most_entries:
                 what = f"{most >> 20} MiB it may (member_folder_mb)" if used > most \
                     else f"{most_entries} files it may (member_folder_files)"
@@ -235,21 +242,28 @@ class Keeper:
             due, left = began + took + max(WEIGH, 50 * took), most - used
 
     def watch_disk(self) -> None:
-        """End it when the disk runs full and it may be the reason: see :class:`Room`. Weighs nothing itself, as that can
-        be made to take long."""
+        """End it when the disk runs full: where it may be the reason (:class:`Room`), and in any case where less is left
+        than a start needs (``NEEDS``). Weighs nothing itself, as that can be made to take long. Nobody knows here who
+        filled it, another program or another member profile, so this is never said of its folder: three ends of this
+        kind would else be taken for a folder that is of no use, and members' conversations begin again."""
         looks = 0
         while not self.gone.wait(LOOK):
             free = _free(self.orders["places"][0])
             size, files = self.disk.short(free)
-            looks = looks + 1 if size or files else 0
+            full = nearly_full(free)
+            looks = looks + 1 if size or files or full else 0
             # Not at the first look: if it is its folder that grew, that is said, and what is done about it is another.
             if looks > OTHERS_FIRST or looks > 1 and self.disk.wrote_most(free):
+                if full:
+                    return self._too_much(f"the disk is nearly full: {full}", outside=True)
                 what = f"{size >> 20} MiB" if size else f"{files} files"
                 return self._too_much(f"the disk runs full, and {what} of it went since it started. With its folder that "
-                                      "is more than it may have, and it may be the one that has them")
+                                      "is more than it may have, and it may be the one that has them", outside=True)
 
-    def _too_much(self, what: str, folder: bool = False) -> None:
-        say(too_much=what, **({"folder": True} if folder else {}))
+    def _too_much(self, what: str, **said: bool) -> None:
+        """``folder``: its folder is too large, or was made so that nobody can look through it. ``outside``: it may have
+        had no part in it."""
+        say(too_much=what, **{name: True for name, so in said.items() if so})
         self._signal(signal.SIGKILL if POSIX else 0)
 
     # ── end ───────────────────────────────────────────────────────────────────────────────────────
@@ -348,7 +362,7 @@ class Room:
         """Said whenever its folder was weighed."""
         there = free[0], None if free[2] is None else -free[2]      # used files, not free ones: see _free
         self.most = [most if left is None else max(most, left + has) for most, left, has in zip(self.most, there, found)]
-        if not any(self.short(free)):
+        if not any(self.short(free)) and not nearly_full(free):
             self.before = free[0], written()
 
     def short(self, free: tuple) -> tuple:
@@ -543,6 +557,15 @@ def _free(place: str) -> "tuple[int | None, int | None, int | None]":
         return disk.f_bavail * disk.f_frsize, *files
     except OSError:
         return None, None, None
+
+
+def nearly_full(free: tuple) -> str:
+    """Whether less is left than a start needs, in words. ``free``: as :func:`_free` says."""
+    if free[0] is not None and free[0] < NEEDS[0]:
+        return f"it has {free[0] >> 20} MiB left, and a start needs {NEEDS[0] >> 20}"
+    if free[1] is not None and free[1] < NEEDS[1]:
+        return f"it has room for {free[1]} more files, and a start needs {NEEDS[1]}"
+    return ""
 
 
 def _least(one: "int | None", other: "int | None") -> "int | None":

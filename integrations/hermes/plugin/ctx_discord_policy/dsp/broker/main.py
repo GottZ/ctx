@@ -25,7 +25,7 @@ if __package__ in (None, ""):                           # run as a file: the plu
 
 from dsp.broker.confine import no_core_dump  # noqa: E402
 from dsp.broker.keeper import Log, adopt_orphans, open_enough, regain  # noqa: E402
-from dsp.broker.second_hermes import Member, SecondHermes, confined  # noqa: E402
+from dsp.broker.second_hermes import Member, SecondHermes, _when, confined  # noqa: E402
 from dsp.broker.settings import Settings, read  # noqa: E402
 
 logger = logging.getLogger("ctx_discord_policy.broker")
@@ -115,12 +115,15 @@ class Broker:
             logger.warning("%s cannot be begun anew", self.log, exc_info=True)
 
     def _write_status(self) -> None:
-        """What ``status`` and ``/policy`` can show without asking this process. No key, no message."""
+        """What ``status`` and ``/policy`` can show without asking this process. No key, no message. A profile that is
+        held and every folder that was laid aside stand here for as long as that is so, with the reason, the time and
+        the place: it is the operator who has to do something about them, and the log forgets."""
         members = {}
         for name, second in self.helpers.items():
             life = second.life
             members[name] = {
-                "state": second.state, "why": second.why, "starts": second.starts, "failures": second.failures,
+                "state": second.state, "why": second.why, "since": _when(second.since), "starts": second.starts,
+                "failures": second.failures, "folder": str(second.run), "set_aside": second.laid_aside(),
                 "turns_running": second.at_work, "pid": life.pid if life else None,
                 "answered": life.answered if life else 0,
                 "confined": bool(life) and confined(life.limits),

@@ -268,7 +268,7 @@ class Turns:
 
     def _hung(self, second: SecondHermes, life: Life) -> None:
         if life.watch.replaced:
-            return second.end(life, "another process has its port", hard=True)
+            return second.end(life, "another process has its port", hard=True, from_outside=True)
         second.end(life, f"it neither answered nor worked for {second.settings.member_silence_seconds:g} s", hard=True)
 
     def _still_there(self, life: Life) -> None:

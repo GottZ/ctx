@@ -121,6 +121,8 @@ _CALLS = {
     "clone3":             (435, 435, [_end(errno.ENOSYS)]),         # its flags are out of sight; clone is asked then
     "close_range":        (436, 436, _not([(2, 2, None)])),         # 2: with a list of its own from here on
     "io_uring_setup":     (425, 425, _REFUSED), "io_setup": (206, 0, _REFUSED),
+    # A user has a fixed number of these, all processes together: 1 000 open here, and the gateway gets none any more.
+    "inotify_init": (253, None, [_end(errno.EMFILE)]), "inotify_init1": (294, 26, [_end(errno.EMFILE)]),
 }
 _PROCESSORS = {"x86_64": (0, 0xC000003E), "aarch64": (1, 0xC00000B7)}
 _X32 = 0x40000000                                                   # the same calls again under other numbers

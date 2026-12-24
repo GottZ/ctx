@@ -1,9 +1,11 @@
 """The broker with its real processes (broker, keeper, limits) and a stand-in for the second Hermes
 (``tests/fakes/second_hermes.py``). The same with a real Hermes: ``tests/second_hermes``."""
 
+import calendar
 import http.client
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -245,8 +247,11 @@ def test_a_folder_it_does_not_start_in_is_replaced_once(make, start):
     assert world.status()["starts"] == 3
     assert world.ask("hello")["text"] == "heard 1"
     time.sleep(0.5)
-    aside = world.member.folder / "run.set-aside" / "hermes" / "start"
-    assert aside.read_text() == start and not (world.member.folder / "run.before-trial").exists()
+    assert [(folder / "hermes" / "start").read_text() for folder in world.aside()] == [start]
+    said = world.status()["set_aside"][0]
+    assert said["why"] == "2 in a row answered nobody" and "comes_back" not in said
+    assert abs(calendar.timegm(time.strptime(said["since"], "%Y-%m-%dT%H:%M:%SZ")) - time.time()) < 60
+    assert not (world.member.folder / "run.on-trial").exists()
 
 
 def test_a_new_folder_that_does_no_better_is_given_back(make):
@@ -261,6 +266,7 @@ def test_a_new_folder_that_does_no_better_is_given_back(make):
     assert log.count("trying a new folder") == 1 and log.count("the old one is back") == 1 and "exit 4" in log
     assert (world.home / "conversations").read_text() == "theirs"
     assert not list(world.member.folder.glob("run.*-*"))
+    assert [(f / "hermes" / "conversations").exists() for f in world.aside()] == [False]    # the new one: kept as well
 
 
 def test_a_death_from_outside_does_not_end_the_trial(make):
@@ -279,7 +285,7 @@ def test_a_new_folder_nobody_has_written_to_yet_is_kept(make):
     world.until("asleep", 40)
     assert world.ask("hello")["text"] == "heard 1"
     time.sleep(0.5)
-    assert (world.member.folder / "run.set-aside" / "hermes" / "start").read_text() == "stuck"
+    assert [(folder / "hermes" / "start").read_text() for folder in world.aside()] == ["stuck"]
 
 
 def test_a_gateway_that_restarts_during_the_trial_loses_nothing(make):
@@ -289,12 +295,13 @@ def test_a_gateway_that_restarts_during_the_trial_loses_nothing(make):
     for _ in range(4):
         world.broker.start()
         end = time.monotonic() + 20
-        while not (world.member.folder / "run.before-trial").exists() and time.monotonic() < end:
+        while not (world.member.folder / "run.on-trial").exists() and time.monotonic() < end:
             time.sleep(0.02)
         world.broker.stop(10)
     world.broker.start()
     world.until("paused", 30, starts=3)
-    kept = list(world.member.folder.glob("run*/hermes/conversations"))
+    kept = [*world.member.folder.glob("run*/hermes/conversations"), *world.member.folder.glob(
+        "set-aside/*/run/hermes/conversations")]
     assert [p.read_text() for p in kept] == ["theirs"], world.log()
 
 
@@ -322,7 +329,8 @@ def test_the_runs_go_with_the_folder_they_are_in(make):
     (world.member.folder / "runs.json").write_text(json.dumps(left))
     world.broker.start()
     world.until("up", 20)
-    assert json.loads((world.member.folder / "runs.before-trial.json").read_text()) == left
+    assert json.loads((world.aside()[0].parent / "runs.json").read_text()) == left
+    assert world.status()["set_aside"][0]["comes_back"] is True
     assert _runs(world) == {}
 
 
@@ -669,7 +677,7 @@ def test_what_it_prints_is_bounded_and_holds_nobody_up(make):
 
 
 def test_a_folder_that_grows_too_large_is_laid_aside(make):
-    """Whoever fills it loses the conversations in it, not the gateway its disk. The one before is not kept as well."""
+    """Its conversations are kept, and so are those of the one before: what becomes of them is for the operator to say."""
     world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
     world.broker.start()
     world.until("up", 20)
@@ -680,9 +688,11 @@ def test_a_folder_that_grows_too_large_is_laid_aside(make):
         world.until("up", 20, starts=starts)
         assert world.ask("one")["text"] == "heard 1"
     assert "more than the 256 MiB it may" in world.log() and "too large" in world.log()
-    aside = world.member.folder / "run.set-aside"
-    assert (aside / "hermes" / "filled").stat().st_size >= 250 << 20 and not (world.home / "filled").exists()
-    assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "run.set-aside"]
+    assert [(folder / "hermes" / "filled").stat().st_size >= 250 << 20 for folder in world.aside()] == [True, True]
+    assert all(json.loads((f / "hermes" / "runs.json").read_text()) for f in world.aside())     # what was said in it
+    assert not (world.home / "filled").exists()
+    assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "set-aside"]
+    assert all("grown too large" in said["why"] for said in world.status()["set_aside"])
 
 
 @pytest.mark.parametrize("which", ["second", "keeper", "broker"])
@@ -712,12 +722,103 @@ def test_a_folder_that_is_too_large_without_having_grown_keeps_its_conversations
     world.broker.close(10)
     smaller = World(world.folder, {**QUICK, "member_folder_mb": 256}, path=FAKE, code=(str(TESTS),))
     smaller.broker.start()
-    status = smaller.until("paused", 20, starts=2)
+    status = smaller.until("held", 20)
+    assert "not available" in (said := smaller.ask("hello"))["text"] and said["seconds"] < 2
     smaller.broker.close(10)
-    assert "member_folder_mb" in status["why"] and "new folder" not in smaller.log()
+    assert "member_folder_mb" in status["why"] and status["starts"] == 0 and "new folder" not in smaller.log()
     world.broker.start()
     world.until("up", 20)
     assert world.ask("next")["text"] == "heard 2"
+
+
+class Disk:
+    """A disk that is as full as a test says, for the broker and the keeper: a copy of both that reads it from a file."""
+
+    def __init__(self, folder: Path) -> None:
+        self.said, self.code = folder / "left", folder / "dsp"
+        shutil.copytree(TESTS.parent / "dsp", self.code, ignore=shutil.ignore_patterns("__pycache__"))
+        keeper = self.code / "broker" / "keeper.py"
+        before, main, after = keeper.read_text().rpartition('if __name__ == "__main__":')
+        keeper.write_text(f"{before}def _free(place):\n    return int(open({str(self.said)!r}).read()), None, None\n\n\n"
+                          f"{main}{after}")
+        self.has(10_000)
+
+    def has(self, mib: int) -> None:
+        fresh = self.said.with_suffix(".new")
+        fresh.write_text(str(mib << 20))
+        os.replace(fresh, self.said)
+
+
+@pytest.fixture
+def disk(tmp_path, monkeypatch):
+    disk = Disk(tmp_path)
+    monkeypatch.setattr("dsp.broker.launch.MAIN", disk.code / "broker" / "main.py")
+    return disk
+
+
+@pytest.mark.parametrize("left", [130, 100], ids=["it may have had a part in it", "nearly full"])
+def test_a_disk_that_others_fill_costs_no_conversation(make, disk, left):
+    """Another program, or another member profile, does that while somebody waits for an answer, again and again. The
+    answer is lost, the conversation is not: nobody takes it for a fault of the folder."""
+    world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
+    world.broker.start()
+    first = world.until("up", 20)["pid"]
+    assert world.ask("one")["text"] == "heard 1"
+    os.kill(first, signal.SIGKILL)                      # the ones after it answer nobody
+    for starts in (2, 3, 4):
+        world.until("up", 20, starts=starts)
+        asked = world.ask_meanwhile("SLOW 60", "beside")
+        time.sleep(0.5)
+        disk.has(left)
+        assert "interrupted" in asked.answer(10)["text"]
+        disk.has(10_000)
+    world.until("up", 20, starts=5)
+    assert world.ask("two")["text"] == "heard 2", world.log()
+    assert "new folder" not in (log := (world.folder / "broker.log").read_text()) and world.aside() == []
+    assert log.count("ending process") == 3 and log.count("nearly full: it has 100 MiB left") >= 3 * (left == 100)
+
+
+@pytest.mark.parametrize("then", ["room", "less in it"])
+def test_a_folder_that_grew_too_large_on_a_full_disk_is_kept_and_its_profile_held(make, disk, then):
+    """There is no room to begin another one. Nothing is started and nothing removed, members are told at once, the
+    operator sees where and why, and it goes on by itself."""
+    world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    disk.has(200)
+    assert "interrupted" in (said := world.ask("FILL 270"))["text"] or said["text"].startswith("heard")
+    status = world.until("held", 20)
+    assert status["pid"] is None and status["folder"] == str(world.home.parent) and status["starts"] == 1
+    assert "grown too large" in status["why"] and "set-aside" in status["why"] and "another folder needs" in status["why"]
+    said = world.ask("two")
+    assert "not available" in said["text"] and said["seconds"] < 2
+    time.sleep(2.5)                                     # looked at again, and still so: said once in the log
+    assert world.status()["state"] == "held" and world.status()["since"] == status["since"]
+    assert world.log().count("held, nothing is started") == 1
+    assert (world.home / "filled").stat().st_size >= 250 << 20 and world.aside() == []
+    disk.has(10_000) if then == "room" else (world.home / "filled").unlink()
+    world.until("up", 20, starts=2)
+    kept = world.home if then == "less in it" else world.aside()[0] / "hermes"
+    assert json.loads((kept / "runs.json").read_text())
+    assert world.ask("two")["text"] == ("heard 3" if then == "less in it" else "heard 1")
+
+
+def test_nothing_is_started_on_a_disk_that_is_nearly_full(make, disk):
+    """The gateway has what is left. Another program filled it, so the folder stays, and the profile goes on by itself."""
+    world = make({"member_idle_minutes": 0.02})
+    world.broker.start()
+    world.until("up", 20)
+    assert world.ask("one")["text"] == "heard 1"
+    world.until("asleep", 20)
+    disk.has(117)
+    said = world.ask("two")
+    assert "not available" in said["text"] and said["seconds"] < 2
+    status = world.status()
+    assert status["state"] == "held" and "117 MiB left, and a start needs 118" in status["why"] and status["starts"] == 1
+    disk.has(119)
+    world.until("up", 20, starts=2)
+    assert world.ask("two")["text"] == "heard 2" and world.aside() == []
 
 
 def test_the_folder_for_sockets_is_for_sockets(make, monkeypatch, tmp_path):
