@@ -362,6 +362,27 @@ func TestSearchRankedFullTextNotCompiled(t *testing.T) {
 	}
 }
 
+// TestSearchRankedFullTextServerSettings: a search runs whatever values of the
+// settings it changes the server has.
+func TestSearchRankedFullTextServerSettings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupSeededTestDB(t, "h1-ranked-mixed", rankedMixed)
+	set := rankedRegistry(t, pool)
+	for name, values := range map[string][]string{
+		"parallel_setup_cost":  {"0", "1e+308"},
+		"work_mem":             {"64kB", "2147483647kB"},
+		"cpu_tuple_cost":       {"0", "1e+308"},
+		"cpu_index_tuple_cost": {"0"},
+		"jit":                  {"off"},
+	} {
+		for _, value := range values {
+			rankedExplain(t, pool, map[string]string{name: value}, false, rankedSearch(set, "segel1", "private"))
+		}
+	}
+}
+
 // TestSearchRankedFullTextSmallScope: a word in half of all blocks, for a key
 // that reads one small scope. The full-text indexes hold the entries of every
 // tenant, so the way over them costs what the store holds, though it reads few
