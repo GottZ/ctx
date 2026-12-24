@@ -8,7 +8,7 @@
 // every head: 320 309 buffers and 315 to 330 ms at 100 000 heads, 4 197 498
 // and 3.6 to 4.0 s at 1 000 000. By the title it reads the identity index
 // (uq_blocks_identity: scope, category, title), one descent for each read scope
-// with a category and, without one, one more for each category of the scope.
+// with a category and, without one, up to two for each category of the scope.
 //
 // TestSearchExactTitleCost seeds 100 000 heads of one category and one scope
 // beside exactTitleCategories other categories and a second scope that holds
@@ -153,9 +153,9 @@ type exactTitleCase struct {
 // exactTitleCases are the searches held to a bound. With a category a search
 // reads one descent for each scope: 3 to 5 buffers, and up to 10 for the first
 // statement of a session, which reads the catalog too. Without one the scan
-// skips over the 41 categories of the scope: 24 to 28 buffers. The bound of 40
+// skips over the 41 categories of the scope: 25 to 34 buffers. The bound of 40
 // leaves room for one more level of the index, not for a second way into the
-// table. Each granted block is one more probe of the primary key: 51 to 63
+// table. Each granted block is one more probe of the primary key: 41 to 65
 // buffers for 100 of them.
 func exactTitleCases(root int) []exactTitleCase {
 	title := exactTitleOf(root)

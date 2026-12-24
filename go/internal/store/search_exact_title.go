@@ -99,21 +99,22 @@ func runSearchTitle(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set,
 //     block holds it (uq_blocks_identity: scope, category, title). With a
 //     category that is one descent for each read scope. Without one the index
 //     scan skips from category to category of the scope (the skip scan of
-//     PostgreSQL 18), at most one descent for each: 36 buffers in a scope of 41
-//     categories, 883 in one of 2,001. One arm per read scope names the scope in
-//     the index condition. Without the fence, on a store of few scopes, a generic
-//     plan turned the arms into a join and read the title in every scope, other
-//     tenants' included, to drop their rows afterwards.
+//     PostgreSQL 18), up to two descents for each. One arm per read scope names
+//     the scope in the index condition. Without the fence, on a store of few
+//     scopes, a generic plan turned the arms into a join and read the title in
+//     every scope, other tenants' included, to drop their rows afterwards.
 //   - Each arm asks for its rows in the order of that index, and the statement
 //     runs with sorts off (runSearchTitle). No other index gives the order, so
 //     no other way into the table is left. Left to the cost, one was taken: the
 //     scope of an arm is a column of the statement, the planner counts the
 //     blocks of an average scope for it, and beside many small scopes it read
-//     every block of a large one (33,806 buffers for 200,000 heads beside 100
-//     tenants without a category, and with one too where an average scope holds
-//     a single block). The title is a range from itself to itself where the
-//     category is given, because an order by a column held to one value is no
-//     order to the planner.
+//     every block of a large one: 33,806 buffers for 200,000 heads beside 100
+//     tenants without a category, and the form with a category did the same where
+//     an average scope holds a single block (TestSearchExactTitleBesideManyTenants).
+//     Where the category is given the title is a range from itself to itself,
+//     because an order by a column held to one value is no order to the planner.
+//     A step per category of the scope, each asking for the identity
+//     (LiveIdentitySQL), would take that wrong way once for every category.
 //   - The filters come after the title. Beside it, a generic plan read the tag
 //     index as well, which holds an entry for every head.
 //   - The order comes last. With ORDER BY updated_at DESC and a LIMIT over the
