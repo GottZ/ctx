@@ -75,7 +75,7 @@ func MountProjectSync(r chi.Router, h *ProjectSyncHandler) {
 	r.Group(func(r chi.Router) {
 		r.Use(RequireMember)
 		r.Post("/api/project/{id}/sync", h.HandleStart)
-		r.Get("/api/project/{id}/sync", h.HandleStatus)
+		r.With(EndsWithAnswer).Get("/api/project/{id}/sync", h.HandleStatus)
 	})
 }
 

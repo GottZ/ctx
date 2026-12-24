@@ -101,3 +101,44 @@ func TestContractNamesAnUndeclaredExtension(t *testing.T) {
 		}
 	}
 }
+
+// TestContractNamesWhatActsBesideTheTables: an event trigger and the rights of a
+// role are notes on both surfaces and leave /health ok; a constraint on a table
+// of ctx and the rights of PUBLIC are drifts of severity param, and /health says
+// so.
+func TestContractNamesWhatActsBesideTheTables(t *testing.T) {
+	t.Setenv(schemacontract.EnvContractMode, "")
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	exec := func(stmts ...string) {
+		t.Helper()
+		for _, s := range stmts {
+			if _, err := pool.Exec(ctx, s); err != nil {
+				t.Fatalf("%s: %v", s, err)
+			}
+		}
+	}
+	exec(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contract_dashboard') THEN CREATE ROLE contract_dashboard; END IF; END $$`,
+		`GRANT SELECT ON context_blocks TO contract_dashboard`,
+		`CREATE SCHEMA dba`,
+		`CREATE FUNCTION dba.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN NULL; END $$`,
+		`CREATE EVENT TRIGGER log_ddl ON ddl_command_end EXECUTE FUNCTION dba.on_ddl()`)
+	want := []contractNoteRow{
+		{Class: "undeclared_event_trigger", Object: "event_trigger:log_ddl", Detail: "runs dba.on_ddl() on ddl_command_end, in ctx's statements too"},
+		{Class: "undeclared_grant", Object: "grant:contract_dashboard", Detail: "the role has SELECT on context_blocks"},
+	}
+	contract, status, health := contractSurfaces(t, pool)
+	if !slices.Equal(contract.Notes, want) || !slices.Equal(status.Notes, want) {
+		t.Errorf("notes of /api/contract %+v, of /api/status %+v, want %+v", contract.Notes, status.Notes, want)
+	}
+	if contract.Status != "ok" || contract.Drifts != 0 || health.SchemaContract != "ok" || health.Status != "ok" {
+		t.Errorf("contract %s with %d drifts, health %+v; want ok", contract.Status, contract.Drifts, health)
+	}
+
+	exec(`ALTER TABLE context_blocks ADD CONSTRAINT short_titles CHECK (length(title) < 20)`, `GRANT SELECT ON context_secrets TO PUBLIC`)
+	contract, status, health = contractSurfaces(t, pool)
+	if contract.Status != "drift" || contract.Drifts != 2 || status.Drifts != 2 || health.SchemaContract != "attention" || health.Status != "degraded" {
+		t.Errorf("contract %s with %d drifts, status with %d, health %+v; want the constraint and the grant as drifts, and degraded",
+			contract.Status, contract.Drifts, status.Drifts, health)
+	}
+}

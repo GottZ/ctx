@@ -85,19 +85,20 @@ func TestRestoredStoreHasNoDefinitionDrift(t *testing.T) {
 }
 
 // TestManifestRestoreHashes holds the checked-in manifest to the restore's
-// form of every index and trigger of a freshly migrated store: an object a
+// form of every index, trigger and constraint of a freshly migrated store: an object a
 // restore deparses differently carries that form as restore_hash, and no
 // other object carries one. A migration that adds such an object without a
 // regenerated manifest fails here, not on the first restored store.
 func TestManifestRestoreHashes(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
-	idx, trg, err := restoreForms(ctx, pool)
+	idx, trg, con, err := restoreForms(ctx, pool)
 	if err != nil {
 		t.Fatalf("restore forms: %v", err)
 	}
-	if len(idx) == 0 || len(trg) == 0 {
-		t.Fatalf("restore forms: %d index(es), %d trigger(s) — the store has objects a restore reads differently (issue #666); the probe found none", len(idx), len(trg))
+	if len(idx) == 0 || len(trg) == 0 || len(con) == 0 {
+		t.Fatalf("restore forms: %d index(es), %d trigger(s), %d constraint(s) — the store has objects a restore reads differently (issue #666); the probe found none",
+			len(idx), len(trg), len(con))
 	}
 	m := Embedded()
 	var off []string
@@ -109,6 +110,11 @@ func TestManifestRestoreHashes(t *testing.T) {
 	for key, spec := range m.Triggers {
 		if spec.RestoreHash != trg[key] {
 			off = append(off, "trigger "+key)
+		}
+	}
+	for key, spec := range m.Constraints {
+		if spec.RestoreHash != con[key] {
+			off = append(off, "constraint "+key)
 		}
 	}
 	if len(off) > 0 {
