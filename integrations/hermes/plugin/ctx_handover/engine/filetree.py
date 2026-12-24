@@ -759,6 +759,36 @@ def matches_fingerprint(
     return True, ""
 
 
+def _folders(root: Path) -> Iterator[str]:
+    """Every folder below ``root``, also an empty one (a fingerprint knows files and links only)."""
+    base = os.fsencode(root)
+    stack = [b""]
+    while stack:
+        rel_dir = stack.pop()
+        with os.scandir(os.path.join(base, rel_dir) if rel_dir else base) as it:
+            found = [os.path.join(rel_dir, c.name) for c in it if c.is_dir(follow_symlinks=False)]
+        stack.extend(found)
+        yield from (os.fsdecode(rel) for rel in found)
+
+
+def _left_out_there(
+    dest: Path, recorded: Mapping[str, list], lost: Sequence[str], checked: Sequence[_Checked]
+) -> set[str]:
+    """The names of the files and links of ``dest`` that did not come back (``lost``, keys of ``recorded``) and that the
+    other machine may have left out when it got the folder: by the name (``gitops.may_not_have_arrived``), or a link
+    that leads through such a link (``links_through_left_out``: a chain is left out as a whole)."""
+    if not lost:
+        return set()
+    handed = {key: os.fsdecode(_key_bytes(key)) for key in recorded}
+    names = {handed[key] for key in lost}
+    came = {os.fsdecode(c.rel) for c in checked if c.entry["type"] != "dir"}
+    doubtful = may_not_have_arrived(names, handed.values(), _folders(dest), came)
+    links = {handed[key]: str(rec[3]) for key, rec in recorded.items() if rec[0] == "symlink"}
+    rules = PlatformRules(windows=False, case_insensitive=True)
+    chained = set(links_through_left_out(links, doubtful & links.keys(), key=lambda s: fold_key(s, rules)))
+    return doubtful | {name for name in names if fold_key(name, rules) in chained}
+
+
 def _staged_name(final: Path, tag: str) -> Path:
     return final.parent / f".{final.name}.ctxh-{tag}"
 
@@ -831,8 +861,7 @@ def prepare_update(
     gone: list[bytes] = []
     kept: list[tuple[str, str | None]] = []
     lost = sorted(set(recorded) - {c.key for c in checked if c.entry["type"] != "dir"})
-    handed = {key: os.fsdecode(_key_bytes(key)) for key in recorded} if lost else {}
-    doubtful = may_not_have_arrived({handed[key] for key in lost}, handed.values())
+    doubtful = _left_out_there(dest, recorded, lost, checked)
     for key in lost:
         rel = _key_bytes(key)
         if fold_key(os.fsdecode(rel), rules) in arrives:

@@ -747,6 +747,7 @@ class LocalSource:
                 cancelled=job.cancelled,
                 cache=cache,
                 since=arrived.at if arrived is not None else None,
+                checked_out=self._checked_out(item.source_path) if item.kind is ItemKind.GIT_REPO else None,
             )
             items.append(dict(packed.doc))
             if packed.state is not None:
@@ -828,6 +829,24 @@ class LocalSource:
         self._sync_state(job)
         return PrepareResult(outcome=PrepareOutcome.OK)
 
+    def _checked_out(self, source_path: str) -> bool | None:
+        """Were the files of this repository ever put in place here, and where it came from? None when nobody knows."""
+        rows = [r for r in self.ledger.map_by_local(source_path) if r.direction == "in"]
+        if not rows:
+            return True  # it did not come from another machine
+        state = rows[-1].state or {}
+        if "checked_out" in state:
+            said = state["checked_out"]
+        else:
+            ack: object = None  # a plugin before 0.1.9 wrote the row: what it answered then is in the journal
+            for event in self.ledger.events(rows[-1].last_job_id, Role.TARGET):
+                kept = (event["data"] or {}).get("ctx")
+                ack = kept.get("ack", ack) if isinstance(kept, dict) else ack
+            said = self.ports.materialize.older_in_state(rows[-1], ack)
+        if said is False and self.ports.gitops.GitProbe(self.git).index_holds(source_path, str(state.get("head"))):
+            return True  # somebody checked it out since
+        return said
+
     def _out_rows(self, job: JobContext, ack: CommitAck) -> list[MapRow]:
         """r3: workspace-map ``out`` rows incl. the outgoing git state / tree fingerprint per item (R4, §9.8)."""
         ctx = self._ctx(job.job_id)
@@ -835,10 +854,14 @@ class LocalSource:
         states = ctx.get("pack_states") or {}
         peer_id = job.peer.peer_id if job.peer is not None else (ack.root_id and "bundle") or "local"
         dests = {item_id: dest for item_id, dest, _mode in ack.dests}
-        bare = {item_id for item_id, _dest, mode in ack.dests if mode is DestMode.NO_CHECKOUT}
+        modes = {item_id: mode for item_id, _dest, mode in ack.dests}
         rows = []
         for item in final.plan.items if final else ():
             if item.item_id in dests and item.kind in (ItemKind.GIT_REPO, ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
+                state = states.get(item.item_id)
+                if item.kind is ItemKind.GIT_REPO and state is not None:
+                    # without its files there, nothing that comes back says what became of them (``materialize.assess``)
+                    state = {**state, "checked_out": modes[item.item_id] is not DestMode.NO_CHECKOUT}
                 rows.append(
                     MapRow(
                         local_path=item.source_path,
@@ -846,10 +869,7 @@ class LocalSource:
                         remote_path=dests[item.item_id],
                         direction="out",
                         repo_identity=(item.git.root_commits[0] if item.git and item.git.root_commits else None),
-                        # nothing that comes back from there says what became of the files (``materialize.assess``)
-                        state={**(states.get(item.item_id) or {}), "not_checked_out": True}
-                        if item.item_id in bare
-                        else states.get(item.item_id),
+                        state=state,
                         last_job_id=job.job_id,
                     )
                 )

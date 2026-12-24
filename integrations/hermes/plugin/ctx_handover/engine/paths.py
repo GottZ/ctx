@@ -317,16 +317,26 @@ def fold_key(rel: str, rules: PlatformRules) -> str:
 
 
 def collisions(rels: Iterable[str], rules: PlatformRules) -> list[tuple[str, str]]:
-    """``(kept, colliding)`` pairs of paths with the same ``fold_key`` (exact duplicates included); the first
-    occurrence wins (DESIGN §10.5)."""
+    """``(kept, colliding)`` pairs of file paths with the same ``fold_key`` (exact duplicates included); the first
+    occurrence wins (DESIGN §10.5). A file ``build`` and a folder ``Build`` have one place too: the file and the first
+    path in the folder are a pair."""
+    names = list(rels)
     first: dict[str, str] = {}
     found: list[tuple[str, str]] = []
-    for rel in rels:
+    for rel in names:
         key = fold_key(rel, rules)
         if key in first:
             found.append((first[key], rel))
         else:
             first[key] = rel
+    folders: set[str] = set()
+    for rel in names:
+        folder = rel.rpartition("/")[0]
+        while folder and (key := fold_key(folder, rules)) not in folders:
+            folders.add(key)
+            if key in first:
+                found.append((first[key], rel))
+            folder = folder.rpartition("/")[0]
     return found
 
 

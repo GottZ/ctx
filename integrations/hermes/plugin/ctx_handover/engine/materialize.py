@@ -211,6 +211,45 @@ def map_state_of(state: GitState | Mapping | None, branch: str | None = None) ->
     return _flat_git(fields, branch)
 
 
+def _landed_mode(ack: object, dest: str) -> str | None:
+    """The mode the receiving machine named for ``dest`` in its answer (``CommitAck.dests``, as the ledger keeps it)."""
+    dests = ack.get("dests") if isinstance(ack, Mapping) else None
+    for entry in dests if isinstance(dests, (list, tuple)) else ():
+        if isinstance(entry, (list, tuple)) and len(entry) == 3 and entry[1] == dest:
+            return str(entry[2])
+    return None
+
+
+def older_out_state(row: MapRow, ack: object, held_since: float | None) -> dict:
+    """What the ``out`` row of a plugin before 0.1.9 leaves open, from the hold its handover left in the ledger
+    (``ack``: the answer of the receiving machine, ``held_since``: when the session was locked, before anything was
+    packed). Fields for ``MapRow.state``; none when the row says it itself or nobody knows.
+
+    * git: ``checked_out`` — False when the repository arrived without its files (``DestMode.NO_CHECKOUT``).
+    * folder: ``saved_while_packed`` — such a row was read from the disk after packing (``files`` without ``packed``),
+      so a file saved in between is in it as it was afterwards, and nobody knows that an older one travelled."""
+    state = row.state or {}
+    fp = tree_fingerprint_of(state)
+    if fp is None:
+        mode = None if "checked_out" in state else _landed_mode(ack, row.remote_path)
+        return {"checked_out": mode != DestMode.NO_CHECKOUT.value} if mode is not None else {}
+    if fp.get("packed"):
+        return {}
+    newest = max((int(f[2]) for f in fp["files"].values()), default=0)
+    if held_since is None or newest >= int((float(held_since) - _MTIME_SLACK_S) * 1e9):
+        return {"saved_while_packed": True}
+    return {}
+
+
+def older_in_state(row: MapRow, ack: object) -> bool | None:
+    """``checked_out`` of an ``in`` row that a plugin before 0.1.9 wrote, from this host's own answer to the sender."""
+    return False if _landed_mode(ack, row.local_path) == DestMode.NO_CHECKOUT.value else None
+
+
+_MTIME_SLACK_S = 2.0
+"""The coarsest file times (FAT) come in steps of two seconds."""
+
+
 def git_state_of(row_state: Mapping | None) -> GitState | None:
     """The ``GitState`` of a map row's ``state`` (every form ``map_state_of`` accepts), or None when the row holds
     no usable git state (a reader never raises: no state means no return mode)."""
@@ -228,6 +267,12 @@ def git_state_of(row_state: Mapping | None) -> GitState | None:
         branch=flat["branch"],
         exclude_pathspecs=tuple(flat["exclude_pathspecs"]),
     )
+
+
+_SAVED_WHILE_PACKED = (
+    "a file was saved here while an older version of the plugin handed the folder over, so the other machine may have "
+    "the version before"
+)
 
 
 def assess(
@@ -292,7 +337,7 @@ def assess(
         roots = set(probe.root_commits(str(d)))
         theirs = set(item.git.root_commits) if item.git else set()
         out_state = git_state_of(out_row.state) if out_row is not None and out_row.direction == "out" else None
-        if out_state is not None and (out_row.state or {}).get("not_checked_out"):
+        if out_state is not None and (out_row.state or {}).get("checked_out") is False:
             return conflict("dirty", "its files were never put in place on the other machine")
         if not (roots & theirs) and out_state is None:
             return conflict("foreign", "a different repository is at the destination")
@@ -319,6 +364,8 @@ def assess(
     same, why = filetree.matches_fingerprint(d, dict(fp.get("files") or {}))
     if not same:
         return conflict("foreign", f"the destination changed since the plugin wrote it ({why})")
+    if out_fp is not None and (out_row.state or {}).get("saved_while_packed"):
+        return conflict("foreign", _SAVED_WHILE_PACKED)
     return Assessment(mode, None, (), need, tuple(warnings))
 
 
@@ -500,6 +547,55 @@ class _StepLog:
             if data is not None and data["name"].startswith(prefix):
                 out.append(data)
         return sorted(out, key=lambda d: d["name"])
+
+
+def only_copies(staging: Path) -> list[Path]:
+    """What of the destinations of a job that did not finish lies only in its staging folder: files moved aside
+    (``tree-backup``), the versions from before of files changed since (``git-tmp/…/before``), and the objects of a
+    repository that a step left half done. Nothing of a finished job is one: there they are the replaced versions."""
+    staging = Path(staging)
+    found = [p for item in _entries(staging / "tree-backup") for p in _entries(item)]
+    for item in _entries(staging / "git-tmp"):
+        found += _entries(item / "before")
+    try:
+        half_done = _StepLog(staging).items("c1:")
+    except ConflictError:  # a record nobody can read may be one
+        return [*found, staging / STEP_DIR]
+    for record in half_done:
+        objects = staging / "git-tmp" / record["name"].removeprefix("c1:").removesuffix(":forward") / "out-objects"
+        if record["name"].endswith(":forward") and objects.is_dir():
+            found.append(objects)
+    return found
+
+
+_STAGED_HERE = frozenset({"assess", "git", "git-tmp", "quarantine", "recheck", "tree-backup", STEP_DIR})
+
+
+def unknown_entries(staging: Path) -> list[Path]:
+    """What else a staging folder has: of a job marked ``needs_attention`` it may be all that is left of something."""
+    return [p for p in _entries(Path(staging)) if p.name not in _STAGED_HERE]
+
+
+def files_named(lines: Sequence[str], most: int = 5) -> str:
+    return ", ".join(lines[:most]) + (f" and {len(lines) - most} more" if len(lines) > most else "")
+
+
+def backup_origins(snapshot: object) -> dict[str, str]:
+    """``{file in the staging folder: the path it was moved away from}`` of a journaled ``WorkspaceTxn.snapshot``."""
+    out: dict[str, str] = {}
+    items = snapshot.get("items") if isinstance(snapshot, Mapping) else None
+    for item in items or ():
+        state = item.get("state") if isinstance(item, Mapping) and item.get("kind") == "tree" else None
+        for origin, backup in (state or {}).get("backups") or ():
+            out[dec_path(backup)] = dec_path(origin)
+    return out
+
+
+def _entries(folder: Path) -> list[Path]:
+    try:
+        return sorted(folder.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
 
 
 class WorkspaceTxn:
@@ -826,6 +922,7 @@ class WorkspaceTxn:
                         rules=self.rules,
                         room=self._room.check,
                         received=received,
+                        checked_out=(out_row.state or {}).get("checked_out"),
                     )
                 else:
                     state = gitapply.prepare_update(
@@ -867,6 +964,8 @@ class WorkspaceTxn:
                         "the receiving machine has no record of what the plugin last wrote to that folder",
                         kind="foreign",
                     )
+                if (out_row.state or {}).get("saved_while_packed"):
+                    raise ConflictError(_SAVED_WHILE_PACKED, kind="foreign")
                 staged = "staged:" + enc_path(str(dest))
                 self._steps.put(staged, {"dest": enc_path(str(dest)), "tag": self.job6, "item": item.item_id})
                 state = filetree.prepare_update(
@@ -1294,6 +1393,8 @@ class WorkspaceTxn:
                         "exclude_pathspecs": list(pi.get("exclude_pathspecs") or []),
                     }
                 )
+                # what comes from here later says of itself whether its files were ever there (``pack_plan_item``)
+                state["checked_out"] = False if p.mode is DestMode.NO_CHECKOUT else pi.get("checked_out")
             elif p.kind == "tree":
                 state = map_state_of(dict(p.state.fingerprint))
             else:
@@ -1367,6 +1468,7 @@ def pack_plan_item(
     cancelled: Callable[[], bool] = _never,
     cache: SourceCheckCache | None = None,
     since: float | None = None,
+    checked_out: bool | None = None,
 ) -> PackedItem:
     """Pack one included plan item into ``store`` and build its pack-document item (DESIGN §9.1, §9.3, §9.6).
 
@@ -1384,7 +1486,9 @@ def pack_plan_item(
 
     Files are read through ``policy.open_source_file``: the policy judges the open file, not only its name. ``cache``:
     one look at the credential files for all single files of a pack. ``since``: when the folder last arrived here from
-    the machine it goes to now (``gitpack.pack_repo``).
+    the machine it goes to now (``gitpack.pack_repo``). ``checked_out``: False for a repository that arrived here, or
+    where it came from, without its files (``DestMode.NO_CHECKOUT``): it travels with the item, because what is missing
+    in it was not deleted by anybody; None when nobody knows.
     A single file the policy refuses at pack time becomes ``{"item_id", "kind", "object": None, "skipped": why}``
     (the target skips it; the conductor reports it as left behind).
 
@@ -1404,9 +1508,10 @@ def pack_plan_item(
             cancelled=cancelled,
             since=since,
         )
-        return PackedItem(
-            gitpack.pack_item(item.item_id, res), map_state_of(res.state), res.excluded, res.skipped, res.warnings
-        )
+        doc = gitpack.pack_item(item.item_id, res)
+        if checked_out is not None:
+            doc["checked_out"] = checked_out
+        return PackedItem(doc, map_state_of(res.state), res.excluded, res.skipped, res.warnings)
     if item.kind in (ItemKind.FILE_TREE, ItemKind.EXTRA_DIR):
         root = Path(item.source_path)
         names: dict[bytes, str] = {}
@@ -1438,7 +1543,7 @@ def pack_plan_item(
             "case_collisions": pairs,
             "ntfs_invalid": invalid,
         }
-        state = map_state_of({"v": filetree.FP_VERSION, "files": packed})
+        state = map_state_of({"v": filetree.FP_VERSION, "files": packed, "packed": True})
         return PackedItem(doc, state, excluded, skipped, tuple(warnings))
     if item.kind is ItemKind.EXTRA_FILE:
         path, cache = Path(item.source_path), cache or SourceCheckCache()

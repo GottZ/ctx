@@ -71,10 +71,10 @@ What does not work, or only partly:
   names them.
 - If both copies of a session go on, they are never merged.
 - **Up to 0.1.8 a project that came back could lose files** in its old folder: those the other machine had only held back
-  (secrets, files over `max_file_mb`, files ignored there). What counts is the version on the machine that gets the
-  project back, so update that one first. Until then check, before you hand a project back, what would stay behind ("Not
-  transferred" and "Secrets left out", and what only this machine ignores). When there is something, hand over with
-  `--no-workspace` and copy the files yourself.
+  (secrets, files over `max_file_mb`, files ignored there), and what was new when the folder had been handed over a
+  second time meanwhile. What counts is the version on the machine that gets the project back, so update that one first.
+  Until then check, before you hand a project back, what would stay behind ("Not transferred" and "Secrets left out", and
+  what only this machine ignores). When there is something, hand over with `--no-workspace` and copy the files yourself.
 - There is no Desktop page of its own yet. Everything runs through `/handover …` in a chat or `hermes handover …` in a
   terminal.
 

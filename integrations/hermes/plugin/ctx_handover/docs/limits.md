@@ -149,10 +149,20 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     repository then counts as changed here until you ignore, commit or delete that file, and a later handover into it
     goes to a new folder. Branches, tags and stash entries are never deleted.
   - *What never arrived there.* A repository with one name that is not valid on the other machine (a control character;
-    on Windows `<>:"|?*`, `aux.txt` and others) arrives without any of its files: only the history. When it comes back it
-    goes to a new folder. Without git only that file is missing there; it stays here and is named ("its name may not
-    have been accepted there"), also when it was really deleted there. Of names that differ only in upper and lower case
-    the other machine may have had one file for both: a repository in which one of them changed goes to a new folder.
+    on Windows `<>:"|?*`, `aux.txt` and others) arrives without any of its files: only the history, and the note to the
+    agent says so. When it comes back it goes to a new folder, also when somebody checked it out or committed there
+    meanwhile. This machine knows it from the answer the other one gave when it received the project, whichever versions
+    ran then. Where that answer is missing (the project reaches this machine by way of a third one that runs 0.1.8 or
+    older), such a name in the repository here is enough for a new folder as soon as a file is missing. Without git only that
+    file is missing there; it stays here and is named ("its name may not have been accepted there"), also when it was
+    really deleted there. So does a link that leads through such a link, and a file whose name comes back in another
+    Unicode form (then both are here).
+  - *Upper and lower case.* Of two names that differ only in case, or a file `build` and a folder `Build`, the other
+    machine may have had only one: a repository in which one of them changed or is missing goes to a new folder; without
+    git both stay. Without git, two such folders become one there; their files come back in that one and stay here in the
+    other too.
+  - *One folder handed over more than once.* When its copy there has changes, the next one lands beside it. Each copy is
+    compared with what went into it. The one that does not fit what lies here now goes to a new folder.
   - *Names count, not contents.* A file renamed there is deleted here under its old name. When the new name does not
     travel (`.env`, an ignored folder), nothing arrives for it.
   - *No proof, no deletion.* A machine with 0.1.8 or older does not say what it still has. From a folder without git its
@@ -161,7 +171,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     delete it yourself. A file a commit there took out of the repository goes when it has no changes here, also when
     that machine still has it as an ignored file; the history keeps it. When that machine held back a stash entry, the
     message names the files with uncommitted changes that were replaced here. The same holds when the list cannot be
-    read.
+    read. A folder without git that 0.1.8 or older handed over goes to a new folder when a file in it was saved after
+    the handover had begun: that version did not notice that the older one had travelled.
   - *A new folder* takes the project where the plugin cannot decide: a link or a repository of its own has the place of a
     folder with uncommitted files, or anything the place of a submodule that has files here; without git, a file has the
     place of a folder or the reverse; the other machine sends
@@ -178,7 +189,8 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   part of the handover) is left alone and the rest goes back to what it was. When its version from before was not
   committed, the handover ends marked `needs_attention` and the message says where that version lies. The same mark, and
   nothing is changed, when you committed, checked out another branch or started a merge in the meantime. The staging
-  folder of such a handover stays until `/handover gc --job`.
+  folder of such a handover stays. `/handover gc --all` passes over it and names the files, `/handover gc --job <id>`
+  refuses it while they are in there, and `/handover gc --job <id> --force` deletes them.
 - **Changes git is told not to look at** (`git update-index --skip-worktree` or `--assume-unchanged`) do not travel; the
   final message names the file. The marks themselves do not survive a return on the machine that gets the project back.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)

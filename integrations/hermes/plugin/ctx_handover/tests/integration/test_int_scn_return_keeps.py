@@ -4,6 +4,8 @@ or that grew over its size limit. The final message names what stayed on the lap
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ctx_handover.engine.model import Mode, SessionRef
@@ -74,10 +76,26 @@ def test_int_a_file_the_server_does_not_send_back_stays_on_the_laptop(online, gi
     assert "as this machine has it" in warnings and "w.txt" in warnings and "big.txt" in warnings
 
 
+def _rows_of_an_older_version(*homes) -> None:
+    """The workspace maps as a plugin before 0.1.9 leaves them: no word on what was put in place there, nor on how the
+    state was read."""
+    for home in homes:
+        with home.ledger()._w() as c:
+            for key, raw in c.execute("SELECT rowid, state FROM workspace_map").fetchall():
+                state = json.loads(raw)
+                state.pop("checked_out", None)
+                if "tree" in state:
+                    state["tree"].pop("packed", None)
+                c.execute("UPDATE workspace_map SET state=? WHERE rowid=?", (json.dumps(state), key))
+
+
+@pytest.mark.parametrize("act", ["", "add"], ids=["untouched", "file-added"])
+@pytest.mark.parametrize("sent_by", ["0.1.9", "0.1.8"])
 @pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
-def test_int_a_name_the_server_does_not_take_deletes_nothing_on_the_laptop(online, git):
+def test_int_a_name_the_server_does_not_take_deletes_nothing_on_the_laptop(online, git, sent_by, act):
     """One name with a control character (an umlaut read as Latin-1 once): the server leaves the file out, or checks the
-    whole repository out not at all. Nothing of that was deleted there."""
+    whole repository out not at all. Nothing of that was deleted there, whatever somebody does with the folder there and
+    whichever version handed it over. Both notes say what is there."""
     server, laptop, _listener, peer = online
     origin = laptop.home / "proj"
     if git:
@@ -95,6 +113,18 @@ def test_int_a_name_the_server_does_not_take_deletes_nothing_on_the_laptop(onlin
     said = "\n".join(there.row["result"]["ack"]["warnings"])
     assert "not put here" in said or "not checked out" in said
     tip = arrival(server, there.job_id)["session_id"]
+    dest = server.home / "hermes-handover" / "proj"
+    if git:
+        note = arrival(server, there.job_id)["note"]
+        assert sorted(p.name for p in dest.iterdir()) == [".git"]
+        assert "only the history is here and no files" in note and "restored" not in note
+        assert "uncommitted changes and untracked files are only on the previous machine" in note
+    if act:
+        (dest / "agent.txt").write_text("made there\n")
+        if git:
+            RepoBuilder(dest).add("agent.txt")
+    if sent_by == "0.1.8":
+        _rows_of_an_older_version(laptop, server)
     sb = builder(server)
     sb.user(tip, "work on")
     sb.assistant(tip, "done")
@@ -103,4 +133,55 @@ def test_int_a_name_the_server_does_not_take_deletes_nothing_on_the_laptop(onlin
     for name in names:
         assert (origin / name).read_text() == MINE, ascii(name)
     said = "\n".join(back.row["result"]["ack"]["warnings"])
-    assert "may not have been accepted there" in said or list(laptop.home.rglob("proj-handover-*"))
+    aside = list(laptop.home.rglob("proj-handover-*"))
+    assert len(aside) == int(git) and (aside or "may not have been accepted there" in said)
+    if act:
+        assert ((aside or [origin])[0] / "agent.txt").read_text() == "made there\n", "what was made there arrives"
+    if git:
+        assert f"what was here before is untouched in {origin}" in arrival(laptop, back.job_id)["note"]
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["repository", "folder"])
+def test_int_a_second_session_of_the_project_does_not_make_the_first_one_delete(online, git):
+    """Two sessions of one project go to the server one after the other. The first copy was worked on there, so the
+    second one lands beside it. When the first comes back, it says nothing about what only the second one took along."""
+    server, laptop, _listener, peer = online
+    origin = laptop.home / "proj"
+    if git:
+        repo = RepoBuilder.init(origin)
+        repo.write("w.txt", "committed\n")
+        repo.commit_all("one")
+    else:
+        origin.mkdir()
+    for name in ("w.txt", "a.txt"):
+        (origin / name).write_text("in the morning\n")
+
+    def push(title: str) -> str:
+        ref = SessionRef(id=session_in(laptop, origin, title))
+        job = run_job(laptop, Mode.PUSH, peer, ref, confirm=lambda q: "yes")
+        assert job.rc == 0, job.why()
+        return arrival(server, job.job_id)["session_id"]
+
+    def pull(tip: str) -> list[str]:
+        sb = builder(server)
+        sb.user(tip, "work on")
+        sb.assistant(tip, "done")
+        job = run_job(laptop, Mode.PULL, peer, SessionRef(id=tip), confirm=lambda q: "yes")
+        assert job.rc == 0, job.why()
+        return [e["target"] for e in job.row["result"]["ack"]["path_map"] if e["kind"] == "workspace"]
+
+    first = push("Morning")
+    there = server.home / "hermes-handover"
+    (there / "proj" / "a.txt").write_text("edited there\n")
+    (origin / "w.txt").write_text("in the afternoon\n")
+    (origin / "new.txt").write_text("in the afternoon\n")
+    second = push("Afternoon")
+    (beside,) = there.glob("proj-handover-*")
+    (beside / "a.txt").unlink()
+
+    (landed,) = pull(first)
+    assert landed != str(origin)
+    assert (origin / "w.txt").read_text() == (origin / "new.txt").read_text() == "in the afternoon\n"
+    assert (origin / "a.txt").read_text() == "in the morning\n"
+    assert pull(second) == [str(origin)], "this one is the way back of what lies here"
+    assert not (origin / "a.txt").exists() and (origin / "new.txt").read_text() == "in the afternoon\n"

@@ -145,7 +145,7 @@ _VERB_OPTIONS: dict[str, set[str]] = {
     "setup": set(),
     "doctor": {"--measure"},
     "identity": set(),
-    "gc": {"--job", "--all"},
+    "gc": {"--job", "--all", "--force"},
     "logs": set(),
     "help": set(),
 }
@@ -189,7 +189,7 @@ USAGE: dict[str, str] = {
     "doctor": "/handover doctor [--measure]   (--measure sends test uploads of 1, 2, 4 and 8 MiB to each paired "
     "machine to find a size limit of a proxy in front of it)",
     "identity": "/handover identity [show | rotate]",
-    "gc": "/handover gc [--job <id> | --all]",
+    "gc": "/handover gc [--job <id> [--force] | --all]",
     "logs": "/handover logs <job>",
     "help": "/handover help [<command>]",
 }
@@ -281,7 +281,8 @@ HELP: dict[str, tuple[str, ...]] = {
     ),
     "gc": (
         "Frees disk space: the transfer cache and what finished handovers left behind. --job <id> removes "
-        "everything of one finished handover; --all everything no running handover needs.",
+        "everything of one finished handover; --all everything no running handover needs. A handover that could not "
+        "be undone and still has the only copy of files of yours stays and is named; --job <id> --force deletes it.",
     ),
     "logs": ("Shows the last entries of a handover's log.",),
 }
@@ -479,6 +480,8 @@ def _verb_args(verb: str, args: dict, errors: list[str]) -> None:
         args.setdefault("job", None)
         if args.get("job") and args.get("all"):
             errors.append("Use either --job <id> or --all, not both.")
+        if args.get("force") and not args.get("job"):
+            errors.append("--force needs the handover it is about: /handover gc --job <id> --force.")
     elif verb == "pair":
         args["pair_string"] = first
         if first is not None and not first.startswith(PAIR_PREFIX):

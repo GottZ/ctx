@@ -226,8 +226,10 @@ def test_a_secret_released_on_the_way_there_survives_the_way_back(kind, name, re
 
 # -- what never arrived there --------------------------------------------------------------------------------------
 
+UMLAUT = "\u00c3\u0084nderung.txt"
+"""An umlaut read as Latin-1 once: no machine takes U+0084."""
 THERE = {
-    "control": ("\u00c3\u0084nderung.txt", None),  # an umlaut read as Latin-1 once: no machine takes U+0084
+    "control": (UMLAUT, None),
     "windows": ("a:b.txt", PlatformRules(windows=True, case_insensitive=True)),
     "case": ("Foo.txt", PlatformRules(windows=False, case_insensitive=True)),
 }
@@ -262,6 +264,94 @@ def test_what_the_other_machine_never_had_is_not_deleted(trip, case, kind, commi
         assert where == t.a and any("may not have been accepted there" in w for w in t.warnings), t.warnings
     elif case != "case":
         assert where != t.a
+
+
+NO_CASE = PlatformRules(windows=False, case_insensitive=True)
+WINDOWS = PlatformRules(windows=True, case_insensitive=True)
+
+
+def _merged(b: Path) -> None:
+    """What a file system without upper and lower case makes of ``Docs/`` and ``docs/``."""
+    if (b / "docs").is_dir():
+        os.rename(b / "docs/b.txt", b / "Docs/b.txt")
+        (b / "docs").rmdir()
+
+
+def _decomposed(b: Path) -> None:
+    """What HFS+ makes of a name (another Unicode form)."""
+    os.rename(b / "\u00fcbung.txt", b / "u\u0308bung.txt")
+
+
+BESIDE = {  # what A has, B's rules, what B's file system does with it, what does not come back under its name
+    "file-folder": (("Build/x.txt", "build"), NO_CASE, None, {"build"}),
+    "file-empty-folder": (("Build/", "build"), NO_CASE, None, {"build"}),
+    "deep": (("src/Lib/a.py", "src/lib"), NO_CASE, None, {"src/lib"}),
+    "folder-folder": (("Docs/a.txt", "docs/b.txt"), NO_CASE, _merged, {"docs/b.txt"}),
+    "unicode": (("\u00fcbung.txt",), NO_CASE, _decomposed, {"\u00fcbung.txt"}),
+    "too-long": (("d" * 150 + "/" + "e" * 150 + ".txt",), WINDOWS, None, {"d" * 150 + "/" + "e" * 150 + ".txt"}),
+    "link-chain": (("ok.txt", "con -> ok.txt", "latest -> con"), WINDOWS, None, {"con", "latest"}),
+}
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["B-0.1.9", "B-0.1.8"])
+@pytest.mark.parametrize("case", BESIDE)
+def test_folder_what_has_no_place_beside_another_name_there_stays(trip, case, older):
+    """A name B's file system cannot keep beside another one, or keeps in another form: it is not there because it never
+    was, or it is there under the other name. What was really deleted there still goes."""
+    rels, rules, disk, lost = BESIDE[case]
+    t = trip(ItemKind.FILE_TREE)
+    for rel in (*rels, "gone.txt"):
+        rel, _, target = rel.partition(" -> ")
+        (t.a / rel).parent.mkdir(parents=True, exist_ok=True)
+        if rel.endswith("/"):
+            (t.a / rel).mkdir()
+        elif target:
+            os.symlink(target, t.a / rel)
+        else:
+            (t.a / rel).write_text(f"{rel} of today\n")
+    before = tree_digest(t.a)
+    t.go(rules=rules)
+    if disk is not None:
+        disk(t.b)
+    assert not any(os.path.lexists(t.b / rel) for rel in lost), "this case has to be one"
+    (t.b / "gone.txt").unlink()
+    assert t.back(doc=_older if older else None) == t.a
+    after = tree_digest(t.a)
+    assert {k: v for k, v in after.items() if k in before} == {k: v for k, v in before.items() if k != b"gone.txt"}
+    said = "\n".join(t.warnings)
+    assert all(rel in said for rel in lost) and "may not have been accepted there" in said and "gone.txt" not in said
+
+
+def test_folder_a_name_that_only_changed_its_letters_there_is_a_new_name(trip):
+    """Nothing else here has that name: the old one was deleted there."""
+    t = trip(ItemKind.FILE_TREE)
+    t.a.mkdir(parents=True)
+    (t.a / "Readme").write_text(MINE)
+    (t.a / "sub").mkdir()
+    t.go()
+    os.rename(t.b / "Readme", t.b / "README")
+    assert t.back() == t.a
+    assert sorted(p.name for p in t.a.iterdir()) == ["README", "sub"]
+
+
+@pytest.mark.parametrize("missing", ["build", "Build/x.txt"])
+def test_git_a_file_and_a_folder_of_one_name_have_one_place_there(trip, missing):
+    """Which of the two is there depends on the order git writes them in; the other one was not deleted."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for rel in ("build", "Build/x.txt", "Docs/a.txt", "docs/b.txt"):
+        t.ra.write(rel, f"{rel}\n")
+    t.ra.commit_all("one")
+    t.go(rules=NO_CASE)
+    (said,) = t.warnings
+    assert "only one file of each pair" in said and "'build'/'Build/x.txt'" in said and "ocs/" not in said
+    (t.b / missing).unlink()
+    before = tree_digest(t.a)
+    assert t.back() != t.a and tree_digest(t.a) == before
+    (t.b / missing).parent.mkdir(exist_ok=True)
+    (t.b / missing).write_text(f"{missing}\n")
+    (t.b / "docs/b.txt").unlink()
+    assert t.back() == t.a and not (t.a / "docs/b.txt").exists(), "two folders become one, and no file is lost there"
 
 
 def test_git_one_file_for_two_names_does_not_replace_either(trip):
@@ -303,8 +393,139 @@ def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(git, t
         )
 
     assert assess(out.state).mode is DestMode.RETURN
-    bare = assess({**out.state, "not_checked_out": True})
+    assert assess({**out.state, "checked_out": True}).mode is DestMode.RETURN
+    bare = assess({**out.state, "checked_out": False})
     assert bare.mode is DestMode.FRESH and bare.conflict.fallback_dest == f"{t.a}-new"
+
+
+def _bare_there(trip, commits: int) -> Trip:
+    """A's repository has a name B does not take, so nothing but its history is there. The row of A does not say so: a
+    plugin before 0.1.9 wrote it."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    names = ("w.txt", "c.txt", UMLAUT)
+    for rel in names if commits else ():
+        t.ra.write(rel, "committed\n")
+    if commits:
+        t.ra.commit_all("one")
+    for rel in ("w.txt", "new.txt", UMLAUT):
+        t.ra.write(rel, MINE)
+    t.go()
+    assert [p.name for p in t.b.iterdir()] == [".git"] and "checked_out" not in t.row.state
+    t.rb = RepoBuilder(t.b)
+    return t
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["B-0.1.9", "B-0.1.8"])
+@pytest.mark.parametrize("commits", [0, 1])
+@pytest.mark.parametrize("act", ["newfile", "add", "commit", "one-file", "by-hand"])
+def test_git_handed_over_by_an_older_version_and_never_checked_out(trip, act, commits, older):
+    """Whatever somebody does with the empty folder there, it does not say that anything was deleted. Only the way there
+    ran with an older plugin; both machines are updated since (``older``: only this one)."""
+    if act in ("one-file", "by-hand") and not commits:
+        pytest.skip("nothing there to check out")
+    t = _bare_there(trip, commits)
+    t.rb.write("agent.txt", "made there\n")
+    if act in ("add", "commit"):
+        t.rb.add("agent.txt")
+    if act == "commit":
+        t.rb.commit("agent")
+    if act == "one-file":
+        t.rb.run("checkout", "HEAD", "--", "w.txt")
+    if act == "by-hand":
+        t.rb.run("reset", "-q", "--hard")
+        t.rb.remove("c.txt")
+    before = tree_digest(t.a)
+    assert t.back(doc=_older if older else None) != t.a
+    assert tree_digest(t.a) == before
+    assert any("new folder" in w for w in t.warnings), t.warnings
+
+
+def test_git_what_was_deleted_goes_where_the_files_did_arrive(trip):
+    """The answer of the other machine is the proof: with it a name that is not valid everywhere changes nothing."""
+    t = trip(ItemKind.GIT_REPO)
+    t.ra = RepoBuilder.init(t.a)
+    for rel in ("aux.c", "w.txt", "gone.txt"):
+        t.ra.write(rel, "committed\n")
+    t.ra.commit_all("one")
+    t.go()
+    (t.b / "gone.txt").unlink()
+    unknown, t.row = t.row, dataclasses.replace(t.row, state={**t.row.state, "checked_out": True})
+    assert t.back() == t.a and not (t.a / "gone.txt").exists()
+    t.ra.write("gone.txt", "committed\n")
+    t.row = unknown
+    assert t.back() != t.a and (t.a / "gone.txt").exists(), "nobody knows"
+
+
+def test_git_a_repository_without_its_files_says_so_when_it_moves_on(git, trip):
+    """A → B (not checked out) → C → A: A never handed anything to C, and what C has came from an empty folder. A's
+    repository is clean, and a commit made at B takes every file away."""
+    t = _bare_there(trip, 1)
+    t.ra.run("reset", "-q", "--hard")
+    t.ra.remove("new.txt")
+    t.rb.write("agent.txt", "made there\n")
+    t.rb.add("agent.txt")
+    t.rb.commit("agent")
+    assert t.row_b.state["checked_out"] is False
+
+    def pack(src: Path, said) -> dict:
+        t.jobs += 1
+        kw = {"workdir": t.tmp / f"on{t.jobs}", "created_at": 1.0, "checked_out": said}
+        return materialize.pack_plan_item(_item(t.kind, src), git=git, store=t.store, cfg=t.cfg, **kw).doc
+
+    def put(src: Path, dest: Path, mode: DestMode, doc: dict) -> materialize.WorkspaceTxn:
+        txn = t.txn()
+        txn.prepare_item(_item(t.kind, src), TargetDecision("w0", str(dest), mode, "x"), doc)
+        t.commit(txn)
+        return txn
+
+    c = t.b.parent / "c"
+    on = put(t.b, c, DestMode.FRESH, pack(t.b, t.row_b.state["checked_out"]))
+    assert on.map_states()["w0"]["checked_out"] is False, "C knows it from B"
+    before = tree_digest(t.a)
+    back = put(c, t.a, DestMode.UPDATE, pack(c, False))
+    assert back.dests()[0][1] != str(t.a) and tree_digest(t.a) == before
+    # an older plugin at B or C says nothing: the name is what is left to go by
+    silent = put(c, t.a, DestMode.UPDATE, pack(c, None))
+    assert silent.dests()[0][1] != str(t.a) and tree_digest(t.a) == before
+
+
+def test_what_an_older_row_leaves_open_is_read_from_its_handover():
+    """The answer the receiving machine gave is in the ledger of every version, with the hold of the session."""
+    state = {"head": "", "index_tree": "1" * 40, "worktree_tree": "1" * 40}
+    row = MapRow("/here", "peer", "/there", "out", state=state)
+
+    def said(mode: str, dest: str = "/there", state: dict | None = None) -> dict:
+        ack = {"dests": [["w1", "/elsewhere", "no_checkout"], ["w0", dest, mode]]}
+        return materialize.older_out_state(dataclasses.replace(row, state=state or row.state), ack, 1000.0)
+
+    assert said("no_checkout") == {"checked_out": False}
+    assert said("fresh") == said("return") == {"checked_out": True}
+    assert said("fresh", dest="/other") == {} and materialize.older_out_state(row, None, None) == {}
+    assert said("fresh", state={**state, "checked_out": False}) == {}, "a row of 0.1.9 speaks for itself"
+    come = dataclasses.replace(row, direction="in", local_path="/there")
+    assert materialize.older_in_state(come, {"dests": [["w0", "/there", "no_checkout"]]}) is False
+    assert materialize.older_in_state(come, {"dests": [["w0", "/there", "fresh"]]}) is None
+    assert materialize.older_in_state(come, None) is None
+
+
+def test_folder_an_older_version_did_not_see_what_was_saved_while_it_packed(folder):
+    """Its row was read from the disk after packing: it holds a file that was saved in between as it was afterwards, and
+    what travelled is the version before. Nobody can tell, so the copy goes to a new folder."""
+    files = folder.row.state["tree"]["files"]
+    saved = max(f[2] for f in files.values()) / 1e9
+
+    def older(held_since: float | None) -> dict:
+        row = dataclasses.replace(folder.row, state={"tree": {"v": 1, "files": files}})
+        return materialize.older_out_state(row, None, held_since)
+
+    assert older(saved + 60) == {}, "nothing was saved after the session was locked"
+    assert older(saved - 60) == older(None) == {"saved_while_packed": True}
+    assert materialize.older_out_state(folder.row, None, saved - 60) == {}, "0.1.9 records what it packed"
+    (folder.b / "gone.txt").unlink()
+    before = tree_digest(folder.a)
+    folder.row = dataclasses.replace(folder.row, state={**folder.row.state, **older(saved - 60)})
+    assert folder.back() != folder.a and tree_digest(folder.a) == before
 
 
 @pytest.mark.parametrize("by", ["file", "link", "files", "gone"])
@@ -605,7 +826,7 @@ def test_git_update_does_not_replace_a_change_hidden_from_git(repo):
 
 
 def _older(doc: dict) -> dict:
-    return {k: v for k, v in doc.items() if k != "left"}
+    return {k: v for k, v in doc.items() if k not in ("left", "checked_out")}
 
 
 def test_folder_from_an_older_sender_its_lists_say_what_it_kept(folder):
@@ -1034,6 +1255,7 @@ def test_git_a_file_changed_after_the_interruption_is_not_overwritten(repo, monk
     if uncommitted:  # its version from before was not committed: the staging has it, and stays
         assert got.value.details["needs_attention"] is True and got.value.details["count"] == 1
         assert Path(got.value.message.rpartition(" is ")[2]).read_text() == MINE
+        assert "before" in {p.parent.name for p in materialize.only_copies(txn.staging)}
     else:
         assert "needs_attention" not in got.value.details
     assert repo.ra.path("w.txt").read_text() == MINE, "the rest is as it was"
@@ -1061,6 +1283,7 @@ def test_git_a_merge_begun_since_an_interruption_keeps_the_staging(repo, monkeyp
     with pytest.raises(gitops.ConflictError) as kept:
         again.discard()
     assert kept.value.details["needs_attention"] is True and txn.staging.exists()
+    assert [p.name for p in materialize.only_copies(txn.staging)] == ["out-objects"]
     merging.unlink()
     command = got.value.message.rpartition("then run: ")[2]
     name, _, args = command.partition(" git -C ")
@@ -1129,9 +1352,11 @@ def test_folder_the_staging_is_not_given_up_while_it_has_the_only_copy(folder, m
     with pytest.raises(gitops.ConflictError) as got:
         _resumed(folder, snap, txn.staging).discard()
     assert got.value.details["needs_attention"] is True
+    (kept,) = materialize.only_copies(txn.staging)
+    assert kept.read_text() == MINE and materialize.backup_origins(snap)[str(kept)] == str(folder.a / "w.txt")
     (folder.a / "w.txt").unlink()
     _resumed(folder, snap, txn.staging).discard()
-    assert (folder.a / "w.txt").read_text() == MINE
+    assert (folder.a / "w.txt").read_text() == MINE and materialize.only_copies(txn.staging) == []
 
 
 def test_git_a_half_written_file_is_no_change_of_the_user(repo, monkeypatch):

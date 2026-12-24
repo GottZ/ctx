@@ -545,6 +545,13 @@ def test_ledger_workspace_map(led):
     assert led.map_out("/srv/app", "I1").state == {"head": "h"}
     assert led.map_out("/home/u/app", "I1") is None
     assert {r.direction for r in led.map_by_local("/srv/app")} == {"out"}
+    # handed over once more, into another folder there: each row speaks for its own folder
+    led.map_put(MapRow("/srv/app", "I1", "/home/u/app-2", "out", "rid", {"head": "i"}, "01JZJ300000000000000000000"))
+    assert led.map_out("/srv/app", "I1", "/home/u/app").state == {"head": "h"}
+    assert led.map_out("/srv/app", "I1", "/home/u/app-2").state == {"head": "i"}
+    assert led.map_out("/srv/app", "I1", "/home/u/other") is None
+    assert led.map_in("/home/u/app", "I1", "/srv/app") is not None
+    assert led.map_in("/home/u/app", "I1", "/srv/other") is None
 
 
 def test_ledger_objects_blocks_gc(led, clock):

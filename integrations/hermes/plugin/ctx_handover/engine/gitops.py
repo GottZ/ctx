@@ -1552,6 +1552,11 @@ class GitProbe:
             return False, "uncommitted changes: " + display_path(first)[:200]
         return True, ""
 
+    def index_holds(self, root: str, commit: str) -> bool:
+        """Is every file of ``commit`` in the index of the repository (its last commit put in place, by whoever)?"""
+        proc = self._run(root, ["diff-index", "--cached", "--diff-filter=D", "--name-only", "-z", commit, "--"])
+        return is_sha(commit) and proc.returncode == 0 and not proc.stdout
+
     def root_commits(self, root: str) -> tuple[str, ...]:
         """Up to 16 root commits reachable from any ref (repository identity, DESIGN §9.5)."""
         proc = self._run(root, ["rev-list", "--max-parents=0", "--all", "--max-count=16"])
@@ -2047,23 +2052,65 @@ def add_unsent(
                 names[rel] = "changed" if plain else "special"
 
 
-def may_not_have_arrived(lost: Collection[str], names: Iterable[str]) -> set[str]:
-    """The names among ``lost`` that not every machine takes: invalid somewhere (``paths.check_rel`` with the Windows
-    rules: control characters, reserved names …), or equal to another one of ``names`` but for upper and lower case.
-    The machine they were sent to may have left them out; that they do not come back says nothing."""
+def valid_everywhere(name: str) -> bool:
+    """Does every machine take this name (``paths.check_rel`` with the rules of Windows without long paths: control
+    characters, reserved names, more than 260 characters …)?"""
+    try:
+        check_rel(name, _STRICTEST)
+    except PolicyDenied:
+        return False
+    return True
+
+
+def _with_parents(name: str) -> Iterator[str]:
+    while name:
+        yield name
+        name = name.rpartition("/")[0]
+
+
+def one_file_for_two(some: Iterable[str], names: Iterable[str]) -> set[str]:
+    """Those of ``some`` (files and links of a tree, all of them in ``names``) that a file system without upper and
+    lower case cannot keep beside another one: the same name in other letters, or a file ``build`` beside a folder
+    ``Build``. Two folders are no collision: the files of both have their place in the one that is there."""
+    files = Counter(fold_key(name, _CASE_FOLDING) for name in names)
+    folders = {fold_key(up, _CASE_FOLDING) for name in names for up in _with_parents(name.rpartition("/")[0])}
+    found = set()
+    for name in some:
+        key = fold_key(name, _CASE_FOLDING)
+        above = (fold_key(up, _CASE_FOLDING) for up in _with_parents(name.rpartition("/")[0]))
+        if files[key] > 1 or key in folders or any(files[up] for up in above):
+            found.add(name)
+    return found
+
+
+def may_not_have_arrived(
+    lost: Collection[str], names: Iterable[str], folders: Iterable[str] = (), arrived: Iterable[str] = ()
+) -> set[str]:
+    """The names among ``lost`` that not every machine takes, or keeps as they are. The machine they were sent to may
+    have left them out, or have them under another name; that they do not come back says nothing. That is a name that is
+
+    * invalid somewhere (``valid_everywhere``),
+    * equal to another one but for upper and lower case, or in a folder that is. ``names`` and ``folders`` are what was
+      sent or lies here; of a file ``build`` and a folder ``Build`` only one has a place there, and two such folders
+      become one,
+    * equal to one of ``arrived`` but for the Unicode form: some file systems store another one (HFS+)."""
     if not lost:
         return set()
-    folded = Counter(fold_key(name, _CASE_FOLDING) for name in names)
-    found = set()
-    for name in lost:
-        try:
-            check_rel(name, _NTFS)
-        except PolicyDenied:
-            found.add(name)
-        else:
-            if folded[fold_key(name, _CASE_FOLDING)] > 1:
-                found.add(name)
-    return found
+    spelled: dict[str, set[str]] = {}
+    for name in {*names, *folders}:
+        for part in _with_parents(name):
+            known = spelled.setdefault(fold_key(part, _CASE_FOLDING), set())
+            if part in known:
+                break  # and everything above it
+            known.add(part)
+    composed = {unicodedata.normalize("NFC", name) for name in arrived}
+    return {
+        name
+        for name in lost
+        if not valid_everywhere(name)
+        or unicodedata.normalize("NFC", name) in composed
+        or any(len(spelled[fold_key(part, _CASE_FOLDING)]) > 1 for part in _with_parents(name))
+    }
 
 
 def put_left(store: BlockSink, names: Mapping[bytes, str]) -> str | None:
@@ -2164,6 +2211,7 @@ NAME_REPORT_CAP = 1000
 """Most entries per name list in a pack-document item; the rest is counted in a warning."""
 _CASE_FOLDING = PlatformRules(windows=False, case_insensitive=True)
 _NTFS = PlatformRules(windows=True, case_insensitive=True, long_paths=True)
+_STRICTEST = PlatformRules(windows=True, case_insensitive=True, long_paths=False)
 
 
 def name_report(rels: Iterable[str], *, cap: int = NAME_REPORT_CAP) -> tuple[list[list[str]], list[str], list[str]]:

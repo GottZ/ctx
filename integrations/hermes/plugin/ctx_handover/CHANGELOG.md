@@ -13,9 +13,19 @@ there:
   The pack now lists what is still there and was not sent. Such a file stays as it was, staged content included, and the
   final message names it ("kept here, the other machine did not send it").
 - **What never arrived there was not deleted there.** One file name the other machine does not take (a control character,
-  a name Windows forbids, two names that differ only in case) leaves a file out there, or a whole repository without its
-  files. The way back then deleted those files here. A folder without git keeps such a file now and names it; a
-  repository that was never checked out there comes back into a new folder. The way there says what it left out.
+  a name Windows forbids, two names that differ only in case, a file `build` beside a folder `Build`) leaves a file out
+  there, or a whole repository without its files. The way back then deleted those files here. A folder without git keeps
+  such a file now and names it; a repository that was never checked out there comes back into a new folder, whatever
+  somebody did in the empty one there. That holds too for a project that 0.1.8 or older handed over and that comes back
+  after the update. The way there says what it left out, and the note to the agent says when only the history of a
+  repository arrived and none of its files (it said that the uncommitted changes were restored).
+- **Two sessions of one project.** A folder that is handed over again while its first copy was worked on lands beside
+  that copy. When the first copy came back, the plugin compared the folder here with the second handover, found it
+  unchanged, and put the first copy in its place: files made since were deleted, changed ones went back to the older
+  version, without a word. A copy is now compared with what went into that copy; otherwise it goes to a new folder.
+- **`/handover gc --all` keeps the only copy of a file.** The folder of a handover that could not be undone was cleared
+  with the rest. It is passed over now, and named with the files in it. `/handover gc --job <id>` refuses it until the
+  files are back in their place; `--force` deletes them.
 - **Works with an older sender too.** Without that list (0.1.8 and older) nothing is taken for deleted unless git itself
   or the older lists prove it; the message says which files that left here. An older *receiving* machine still deletes:
   see [Limits](docs/limits.md).

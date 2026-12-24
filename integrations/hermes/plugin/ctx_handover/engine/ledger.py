@@ -1447,20 +1447,24 @@ class Ledger:
         )
         return None if row is None else self._map(row)
 
-    def map_out(self, local_path: str, peer_id: str) -> MapRow | None:
+    def _map_at(self, local_path: str, peer_id: str, direction: str, remote_path: str | None) -> MapRow | None:
         row = self._q1(
-            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction='out' ORDER BY at DESC",
-            (local_path, peer_id),
+            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction=?"
+            " AND remote_path=COALESCE(?, remote_path) ORDER BY at DESC",
+            (local_path, peer_id, direction, remote_path),
         )
         return None if row is None else self._map(row)
 
-    def map_in(self, local_path: str, peer_id: str) -> MapRow | None:
-        """This host's ``in`` row for a destination it received into from ``peer_id`` (tree fingerprint, §9.6)."""
-        row = self._q1(
-            "SELECT * FROM workspace_map WHERE local_path=? AND peer_id=? AND direction='in' ORDER BY at DESC",
-            (local_path, peer_id),
-        )
-        return None if row is None else self._map(row)
+    def map_out(self, local_path: str, peer_id: str, remote_path: str | None = None) -> MapRow | None:
+        """The last row that says ``local_path`` was handed to ``peer_id``; with ``remote_path`` only into that folder
+        there. One folder can have been handed over more than once, each time into another folder there: what comes
+        back from one says nothing about what went into another."""
+        return self._map_at(local_path, peer_id, "out", remote_path)
+
+    def map_in(self, local_path: str, peer_id: str, remote_path: str | None = None) -> MapRow | None:
+        """This host's ``in`` row for a destination it received into from ``peer_id`` (tree fingerprint, §9.6); with
+        ``remote_path`` only what came from that folder there."""
+        return self._map_at(local_path, peer_id, "in", remote_path)
 
     def map_find(self, peer_id: str, remote_path: str, direction: str) -> MapRow | None:
         """The row of ``direction`` that maps ``remote_path`` on ``peer_id`` to a local path (``pathmap`` lookup,

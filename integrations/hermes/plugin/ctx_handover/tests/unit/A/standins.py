@@ -441,6 +441,10 @@ class PackStandIn:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
+    @staticmethod
+    def older_in_state(row, ack):
+        return None
+
     def pack_plan_item(
         self,
         item,
@@ -457,6 +461,7 @@ class PackStandIn:
         cancelled=lambda: False,
         cache=None,
         since=None,
+        checked_out=None,
     ):
         from ctx_handover.engine.policy import check_source_file
 
@@ -696,7 +701,9 @@ def target_ports(txn_cls=WorkspaceTxn):
         envfacts=SimpleNamespace(probe=probe, delta=delta),
         gitops=SimpleNamespace(GitProbe=GitProbe),
         hermes_files=SimpleNamespace(target_path=target_path),
-        materialize=SimpleNamespace(assess=assess, WorkspaceTxn=txn_cls),
+        materialize=SimpleNamespace(
+            assess=assess, WorkspaceTxn=txn_cls, older_out_state=lambda *_: {}, only_copies=lambda _staging: []
+        ),
         note=SimpleNamespace(compose=compose, case_collision_texts=real_note.case_collision_texts),
         pathmap=SimpleNamespace(
             choose_dest=choose_dest, choose_all=choose_all, fallback_dest=fallback_dest, map_cwd=map_cwd

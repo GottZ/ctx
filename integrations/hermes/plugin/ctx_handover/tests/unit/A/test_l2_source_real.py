@@ -32,6 +32,7 @@ from ctx_handover.engine.model import (
     Include,
     ItemKind,
     ItemRole,
+    MapRow,
     Mode,
     OpState,
     Options,
@@ -263,6 +264,7 @@ def test_l2_source_pull_scope_holds_every_object_of_the_job(mk, make_session, tm
     expected = _closure(env, capsule["capsule_id"]) | _closure(env, pack["pack_id"]) | _closure(env, delta)
     pack_doc = env.doc(pack["pack_id"])
     assert {i["kind"] for i in pack_doc["items"]} >= {"git_repo", "extra_file"}
+    assert {i.get("checked_out") for i in pack_doc["items"] if i["kind"] == "git_repo"} == {True}
     leaves = {i.get("pack") or i.get("object") for i in pack_doc["items"]} - {None}
     assert leaves and leaves <= expected  # the git pack and the extra file object, beside the three roots
     assert len(expected - {capsule["capsule_id"], pack["pack_id"], delta}) >= len(leaves) + 1  # + capsule pages
@@ -313,7 +315,41 @@ def test_l2_source_remembers_a_repository_that_was_not_checked_out_there(mk, mod
         committed_at=1.0,
     )
     (row,) = env.source._out_rows(job, ack)
-    assert row.state["index_tree"] and row.state.get("not_checked_out", False) is (mode is DestMode.NO_CHECKOUT)
+    assert row.state["index_tree"] and row.state["checked_out"] is (mode is not DestMode.NO_CHECKOUT)
+
+
+def test_l2_source_says_whether_the_files_were_ever_here(mk):
+    """``LocalSource._checked_out``: from the ``in`` row, for a row of an older plugin from the answer it gave then, and
+    True once somebody checked the repository out."""
+    env = mk(remote_driven=True)
+    repo = env.repo
+    repo.run("reset", "-q", "--hard")
+    head = repo.head()
+    path, ask = str(repo.root), env.source._checked_out
+    assert ask(path) is True, "it never came from another machine"
+
+    def row(job: str, state: dict) -> None:
+        env.ledger.map_put(MapRow(path, "peer", "/here/proj", "in", state=state, last_job_id=job))
+
+    repo.run("rm", "-q", "-r", "--cached", ".")
+    state = {"head": head, "index_tree": "1" * 40, "worktree_tree": "1" * 40}
+    row(ulid(), {**state, "checked_out": False})
+    assert ask(path) is False
+    row(ulid(), {**state, "checked_out": None})
+    assert ask(path) is None
+    for mode, said in (("no_checkout", False), ("fresh", None)):
+        job = ulid()
+        env.ledger.create_job(job, Role.TARGET, Mode.PUSH, None, {})
+        epoch = env.ledger.claim_owner(job, Role.TARGET, "o", 60.0)
+        ack = {"dests": [["w0", path, mode]]}
+        env.ledger.event(job, Role.TARGET, "ctx", {"ctx": {"ack": ack}}, epoch=epoch)
+        env.ledger.event(job, Role.TARGET, "ctx", {"ctx": {"other": 1}}, epoch=epoch)
+        row(job, state)
+        assert ask(path) is said, mode
+        if said is False:
+            repo.run("reset", "-q")
+            assert ask(path) is True
+            repo.run("rm", "-q", "-r", "--cached", ".")
 
 
 def test_l2_source_remote_hints_never_add(mk):

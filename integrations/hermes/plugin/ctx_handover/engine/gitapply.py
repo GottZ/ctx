@@ -78,6 +78,7 @@ from .gitops import (
     iter_object,
     kept_warnings,
     lfs_pointer_blobs,
+    one_file_for_two,
     open_partial,
     parse_lfs_pointer,
     pathspec_path,
@@ -86,6 +87,7 @@ from .gitops import (
     read_left,
     sha256_file,
     undo_failed,
+    valid_everywhere,
     validate_ref,
     validate_remote,
     worktree_state,
@@ -161,6 +163,9 @@ class _Item:
     held: frozenset[bytes]
     """Paths the sender held back (its ``exclude_pathspecs``): in the trees they stand as the last commit has them, or
     not at all."""
+    checked_out: bool | None = None
+    """Whether the sender ever had the files of the repository in place (``materialize.pack_plan_item``); None: it does
+    not say."""
 
 
 def _sha(d: dict, key: str, *, optional: bool = False) -> str | None:
@@ -224,6 +229,7 @@ def parse_item(item_pack: dict) -> _Item:
         upstreams={k: v for k, v in upstreams.items() if isinstance(k, str) and isinstance(v, dict)},
         lfs=lfs,
         held=frozenset(pathspec_path(s) for s in held),
+        checked_out=item_pack["checked_out"] if isinstance(item_pack.get("checked_out"), bool) else None,
     )
     for sha in (item.index_commit, item.worktree_commit, item.index_tree, item.worktree_tree, *item.refs.values()):
         if len(sha) != hexlen:
@@ -1283,31 +1289,51 @@ def _index_info(
 
 
 def _refuse_never_arrived(
-    git: Git, q: Path, item: _Item, worktree_tree: str, back: Mapping[bytes, _Change], env: dict | None
+    git: Git,
+    q: Path,
+    item: _Item,
+    worktree_tree: str,
+    back: Mapping[bytes, _Change],
+    env: dict | None,
+    checked_out: bool | None,
 ) -> None:
     """``ConflictError`` where the other machine cannot say what became of files because it never had them: a repository
     with a name that is not valid there arrives without its files (``DestMode.NO_CHECKOUT``: no index, no work tree),
-    and of names that differ only in case one file is there for both. ``back``: what the pack changes here."""
+    and of names that differ only in case one file is there for both. ``back``: what the pack changes here.
+
+    ``checked_out``: what the other machine answered when it got the repository from here; the pack may say it too. When
+    neither does (it went out with a plugin before 0.1.9, or never went out from here), files are missing in it and
+    one of the names here is not valid everywhere, it may never have been checked out."""
+    never = "the repository was never checked out on the other machine, so what is missing in it was not deleted"
+    said = {checked_out, item.checked_out}
+    if False in said:
+        raise ConflictError(never, kind="dirty")
     empty = git.out([*_bare(q), "hash-object", "-t", "tree", "--stdin"], cwd=None, spec=RECEIVED, input=b"")
     if item.index_tree == empty and worktree_tree != empty:
         there = _rev(git, _bare(q), None, RECEIVED, f"{item.head_commit}^{{tree}}") if item.head_commit else None
         if there != empty and (there is not None or item.worktree_tree == empty):
+            raise ConflictError(never, kind="dirty")
+    touched = {os.fsdecode(p) for p, c in back.items() if c.status != b"A"}
+    if not touched:
+        return
+    args = [*_bare(q), "ls-tree", "-r", "-z", "--name-only", "--full-tree", worktree_tree]
+    listed = git.run(args, cwd=None, spec=RECEIVED, env_extra=env).stdout.split(b"\x00")
+    names = [os.fsdecode(p) for p in listed if p]
+    if True not in said and any(c.status == b"D" for c in back.values()):
+        refused = next((n for n in names if not valid_everywhere(n)), None)
+        if refused is not None:
             raise ConflictError(
-                "the repository was never checked out on the other machine, so what is missing in it was not deleted",
+                "the repository may never have been checked out on the other machine, so what is missing in it may not "
+                f"have been deleted (not every machine accepts the name {display_path(os.fsencode(refused))!r})",
                 kind="dirty",
             )
-    touched = {os.fsdecode(p) for p, c in back.items() if c.status != b"A"}
-    if touched:
-        args = [*_bare(q), "ls-tree", "-r", "-z", "--name-only", "--full-tree", worktree_tree]
-        proc = git.run(args, cwd=None, spec=RECEIVED, env_extra=env)
-        folded = Counter(_fold(p) for p in proc.stdout.split(b"\x00") if p)
-        twins = sorted(p for p in touched if folded[_fold(os.fsencode(p))] > 1)
-        if twins:
-            raise ConflictError(
-                "names that differ only in upper and lower case came back changed; the other machine may have had one "
-                f"file for both ({twins[0]!r})",
-                kind="case_collision",
-            )
+    twins = sorted(one_file_for_two(touched, names))
+    if twins:
+        raise ConflictError(
+            "names that differ only in upper and lower case came back changed; the other machine may have had one "
+            f"file for both ({display_path(os.fsencode(twins[0]))!r})",
+            kind="case_collision",
+        )
 
 
 def _spare(
@@ -1321,6 +1347,7 @@ def _spare(
     tmp: Path | None,
     *,
     case_insensitive: bool,
+    checked_out: bool | None = None,
 ) -> tuple[_Item, list[tuple[str, str | None]]]:
     """``item`` with the trees the destination gets, and the ``(name, reason)`` of what stays there as it is. ``head``,
     ``index_tree`` and ``worktree_tree`` are what the destination provably holds.
@@ -1345,7 +1372,7 @@ def _spare(
         return _changes(git, listing, cwd=None, spec=RECEIVED, env=env)
 
     back = diff(worktree_tree, item.worktree_tree)
-    _refuse_never_arrived(git, q, item, worktree_tree, back, env)
+    _refuse_never_arrived(git, q, item, worktree_tree, back, env, checked_out)
     lost = [p for p, c in back.items() if c.status == b"D"]
     held = item.held | left.stashed
     if not lost and not held and not left.unnamed_stash:
@@ -1928,13 +1955,15 @@ def prepare_return(
     rules: PlatformRules | None = None,
     room: RoomCheck | None = None,
     received: str | None = None,
+    checked_out: bool | None = None,
 ) -> GitApplyState:
     """Return mode PREPARE (R4, DESIGN §9.5): the destination's current ``(HEAD, index tree, work-tree tree)``,
     recomputed with the **recorded** exclusions, must equal ``out_state`` — "unchanged since the handover", dirty
     work included, not "clean". Otherwise ``ConflictError(kind=changed_since_handover)`` names what changed;
     ``ConflictError(kind=dirty)`` when an ignored file or directory lies where the return writes (B2), or a file this
     machine held back has changes of its own that the return would replace. ``room``: as in ``prepare_fresh``;
-    ``received``: as in ``prepare_update``."""
+    ``received``: as in ``prepare_update``; ``checked_out``: whether the other machine put the files in place when it
+    got the repository from here (``_refuse_never_arrived``)."""
     git.ensure_supported()
     item = parse_item(item_pack)
     dest = Path(dest)
@@ -1976,7 +2005,8 @@ def prepare_return(
         ci = (rules or cfg.platform_rules()).case_insensitive
         alt = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(_out_objects(Path(tmp)))}
         ours = (out_state.head or None, out_state.index_tree, out_state.worktree_tree)
-        applied, kept = _spare(git, q, item, *ours, read_left(store, item_pack), Path(tmp), case_insensitive=ci)
+        left = read_left(store, item_pack)
+        applied, kept = _spare(git, q, item, *ours, left, Path(tmp), case_insensitive=ci, checked_out=checked_out)
         applied, added = _leave_own(git, q, dest, out_state.worktree_tree, applied, received, Path(tmp), kept)
         staged = _staged_aside(git, dest, frozenset(pathspec_path(s) for s in out_state.exclude_pathspecs))
         _refuse_obstructions(git, dest, out_state.worktree_tree, added, case_insensitive=ci, env=alt)
