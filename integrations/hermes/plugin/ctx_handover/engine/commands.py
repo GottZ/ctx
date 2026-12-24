@@ -2776,7 +2776,7 @@ class EngineBackend:
         stored = 0
         result: dict[str, Any] = {"server": server}
         category = str(settings.get("ctx_category") or "handover")
-        heads = ctxrecords.head_category(config, hostcompat.hermes_paths().home)
+        heads = ctxrecords.head_category(config, hostcompat.state_db_path().parent)
         if not ctxrecords.allowed(config, server):
             result["error"] = (
                 f"recording in {server} is not allowed yet; run /handover setup to allow it (or set ctx_persist: off)"

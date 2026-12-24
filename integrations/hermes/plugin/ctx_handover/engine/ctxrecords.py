@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import hostcompat
 from . import settings as settings_rules
 
 logger = logging.getLogger(__name__)
@@ -119,7 +120,7 @@ def head_category(config: dict, home: str | Path) -> str:
     if value is None:
         try:
             stored = json.loads((Path(home) / "ctx.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             stored = None
         value = stored.get("checkpoint_category") if isinstance(stored, Mapping) else None
     return str(value or "").strip() or HEAD_CATEGORY
@@ -336,8 +337,9 @@ def _checkpoint_head(
     """The checkpoint head of ``root``: the block of type checkpoint in ``category`` (:func:`head_category`) with the
     head tag and exactly the head's title, searched by ctx's field ``title`` (GottZ/ctx#343).
 
-    An older server refuses that and is searched by the title as text, and one before GottZ/ctx#342 without the type,
-    each within the same ``timeout``; the form it takes is remembered for that MCP server name in this process. A later
+    An older server does not declare that field (``hostcompat.mcp_tool_arguments``) or refuses it, and is searched by
+    the title as text, and one before GottZ/ctx#342 without the type, all within the same ``timeout``; the form it takes
+    after a refusal is remembered for that MCP server name in this process. A later
     search in a remembered form that finds no head drops the memory, so the next record's search starts with ``title``
     again: a server updated meanwhile finds a head by its title for sure, and may leave checkpoints out of a search
     that names no type. A lookup keeps a memory it has just set, so on an older server records without a head in a row
@@ -353,6 +355,11 @@ def _checkpoint_head(
     with _older_servers_lock:
         form = _older_servers.get(server, _BY_TITLE)
     remembered, remaining = form != _BY_TITLE, timeout
+    declared = hostcompat.mcp_tool_arguments(server, "search")
+    if declared is not None and "types" not in declared:
+        form = _BY_TEXT_UNTYPED
+    elif declared is not None and "title" not in declared:
+        form = max(form, _BY_TEXT)
     while True:
         # Every head carries the tag (ctx_checkpoint HEAD_TAGS): in a search as text the tag index finds the heads,
         # where the title words alone read the text vectors of every checkpoint part.

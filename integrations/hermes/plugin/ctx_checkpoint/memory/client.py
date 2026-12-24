@@ -735,7 +735,13 @@ class CtxClient:
             if timeout <= 0:
                 raise CtxApiError("connection error: timed out")  # what the bound ends a call with
         data = self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout)
-        if remembered and not is_failure_envelope(data) and not has_title(data.get("results"), text):
+        if is_failure_envelope(data):
+            return data
+        if not isinstance(data.get("results", ""), list | None):
+            # ctx names ``results`` in every answer (null without a row). An object without it comes from something in
+            # front of ctx, and is no word on whether there is a block of this title.
+            raise CtxApiError("search: the answer lists no results")
+        if remembered and not has_title(data["results"], text):
             self._no_title_field = False
         return data
 

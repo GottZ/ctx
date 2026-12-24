@@ -30,6 +30,9 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
   once. ctx's refusal is an error answer, and after three of them in a row, whoever got them, Hermes pauses the entry
   for a minute: through `call_mcp`, which has no check, a ctx without `title` and `types` would have refused the first
   head search twice. Where the schema cannot be read, the refusal is read as described above.
+- **An answer that is an object without rows is no "no head"** (`_rows`, and the REST client's search by title). ctx
+  does not answer one, but something in front of it can; the chain then started anew and wrote its head over the old.
+- Unchanged: on ctx before 5.8.0 a recall over MCP fails, because `types_exclude` has no fallback.
 - **Tests** register the tools with ctx's closed schemas, converted by Hermes itself, for six ctx releases
   (`memory/tests/mcp_arguments.json`, read from the release tags).
 

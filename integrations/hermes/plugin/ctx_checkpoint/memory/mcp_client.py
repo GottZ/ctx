@@ -9,21 +9,26 @@ registers (:func:`mcp_tool_name`): Hermes talks to the ctx MCP server configured
 
 What the ctx MCP tools answer (``go/internal/handler/mcp.go``) and how it is mapped:
 
+An argument an older ctx does not declare is not sent where Hermes registered the tool with ctx's closed schema
+(``_call``); where the schema cannot be read, the refusal is, in ctx's words or in those of Hermes' own check
+(:func:`_undeclared`). Below, "refuses the argument" means both.
+
 - ``search`` → JSON list of block previews (``id``, ``title``, ``category``, ``type``,
   ``untrusted``, ``content``/``content_preview``, ``score`` …) → ``{"success", "results",
-  "count"}``. ``types`` is sent (0.16.0, GottZ/ctx#342): a ctx server with #342 takes every
-  registered type there, ``checkpoint`` included. An older one refuses a type that retrieval never
-  ranks — ``block type "checkpoint" is not retrieval-visible`` (ctx v5.8.0 to v5.52.x) — or, before
-  v5.8.0, the argument itself (``unexpected additional properties ["types"]``). On exactly that
-  refusal the call is repeated without ``types`` and the rows are narrowed here to the asked types
-  (a row without a ``type`` is kept: such a server names none). The refused type is remembered per
-  client; a search naming other types still sends them. A search whose types were refused before
-  goes without them first and asks with them again when the narrowed answer may differ from the
-  typed one (an asked type has no row, or the narrowing dropped rows), with at most half of the
-  time left, so a server updated meanwhile is not read through the fallback. ``unknown block
-  type`` is raised on every way, that ask included, whatever name it quotes (ctx names only a
-  name of ``types`` there; Hermes can mask or cut it). Any other error of that extra ask keeps
-  the fallback answer; any other error of the search itself is raised.
+  "count"}``. A block is looked up by its exact ``title`` (0.21.4, GottZ/ctx#343; ctx v5.103.85 on),
+  on an older ctx by the title as text (:meth:`McpClient.search`). ``types`` is sent (0.16.0,
+  GottZ/ctx#342): a ctx server with #342 takes every registered type there, ``checkpoint`` included.
+  An older one refuses a type that retrieval never ranks — ``block type "checkpoint" is not
+  retrieval-visible`` (ctx v5.8.0 to v5.52.x) — or, before v5.8.0, the argument itself (``unexpected
+  additional properties ["types"]``). On exactly that refusal the call is repeated without ``types``
+  and the rows are narrowed here to the asked types (a row without a ``type`` is kept: such a server
+  names none). The refused type is remembered per client; a search naming other types still sends
+  them. A search whose types were refused before goes without them first and asks with them again
+  when the narrowed answer may differ from the typed one (an asked type has no row, or the narrowing
+  dropped rows), with at most half of the time left, so a server updated meanwhile is not read
+  through the fallback. ``unknown block type`` is raised on every way, that ask included, whatever
+  name it quotes (ctx names only a name of ``types`` there; Hermes can mask or cut it). Any other
+  error of that extra ask keeps the fallback answer; any other error of the search itself is raised.
 - ``query`` → prose answer followed by ``Sources:`` lines ``[N] title (category) id:uuid``,
   ``key:value`` tokens after the id kept (`` superseded_by:<uuid>`` is read), and an indented
   ``untrusted_origin:<type> (…)`` line under a source with that record (ctx v5.41.0, #280), read
@@ -732,14 +737,17 @@ class McpClient:
     def _rows(self, payload: Any, body: str) -> list[dict[str, Any]]:
         """The rows of a search answer. ctx answers every search as JSON (``null`` or ``[]`` when nothing
         matches), so a text that does not parse is no answer without rows: Hermes cut it (see the module
-        docstring), and a chain that took it for "no head" would write its head over the one it missed."""
+        docstring), and a chain that took it for "no head" would write its head over the one it missed. Nor is
+        a JSON object without a list of rows: ctx does not answer one, something in front of it may."""
         results = self._as_json(body)
         if results is None and isinstance(payload, list):
             results = payload
         if results is None and body.strip() not in ("", "null"):
             # The text is not echoed: it can carry block content.
             raise CtxApiError(f"mcp search: the answer is not JSON ({len(body)} chars); not read")
-        if isinstance(results, dict) and isinstance(results.get("results"), list):
+        if isinstance(results, dict):
+            if not isinstance(results.get("results"), list):
+                raise CtxApiError(f"mcp search: the answer is an object without rows ({len(body)} chars); not read")
             results = results["results"]
         if not isinstance(results, list):
             results = []

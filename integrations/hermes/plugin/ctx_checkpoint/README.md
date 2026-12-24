@@ -916,7 +916,8 @@ ctx get <manifest-id>    # → source part IDs, parent manifest chain
 ```
 
 `title:` finds the block with exactly this title (ctx 5.103.85 on; the plugin searches the head the same way since
-0.21.4). On an older ctx use `query:"…" types:checkpoint`; the type is needed there because a server with
+0.21.4). The title holds the root id itself up to 48 characters of `A-Za-z0-9_.-`; another one, such as Hermes'
+`local-<sha256>`, is shortened there and ends in a hash, so take the head id from the status. On an older ctx use `query:"…" types:checkpoint`; the type is needed there because a server with
 `search.leave_out_never_ranked` on leaves checkpoint blocks out of a text search without it. On `transport: rest`,
 `hermes ctx_checkpoint search --type checkpoint` and `get` do the same; on MCP these
 commands need the REST transport (the CLI process has no MCP dispatch).

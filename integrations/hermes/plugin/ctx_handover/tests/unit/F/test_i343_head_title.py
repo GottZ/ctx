@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -134,6 +135,37 @@ def test_a_server_updated_meanwhile_is_asked_by_title_after_a_miss():
     assert _asked(ctx) == ["title"]
 
 
+@pytest.mark.parametrize("release", list(RELEASES))
+def test_an_argument_the_registered_tool_does_not_declare_is_not_sent(monkeypatch, release):
+    """``call_mcp`` checks no arguments: each refusal is an error answer of the entry, and Hermes pauses it after three
+    in a row, for the checkpoints of the profile as well. Read from the schema, only a type refused by name is one."""
+    monkeypatch.setattr(
+        hostcompat, "mcp_tool_arguments", lambda server, tool: frozenset(RELEASES[release][tool]), raising=False
+    )
+    ctx = Ctx(release)
+    assert _head(ctx) == HEAD_ID
+    assert all(set(args) <= set(RELEASES[release]["search"]) for args in ctx.searches), ctx.searches
+    want = {NEWEST: ["title"], "v5.7.0": ["text-untyped"], "v5.70.0": ["text"], "v5.103.84": ["text"]}
+    assert _asked(ctx) == want.get(release, ["text", "text-untyped"])
+
+
+def test_the_registered_arguments_are_read_from_hermes_registry():
+    pytest.importorskip("tools.registry")
+    from tools.registry import registry
+
+    parameters = {"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": False}
+    name = "mcp__ctx_prod__search"
+    schema = {"name": name, "description": "ctx search", "parameters": parameters}
+    registry.register(name=name, toolset="mcp-ctx-prod", schema=schema, handler=lambda args, **_: "{}")
+    try:
+        assert hostcompat.mcp_tool_arguments("ctx-prod", "search") == {"query"}
+        assert hostcompat.mcp_tool_arguments("ctx-prod", "store") is None
+        parameters["additionalProperties"] = True
+        assert hostcompat.mcp_tool_arguments("ctx-prod", "search") is None, "an open schema promises nothing"
+    finally:
+        registry.deregister(name)
+
+
 def test_a_block_of_that_title_in_another_category_is_not_the_head():
     """ctx_checkpoint looks for its head in its own category alone."""
     assert _head(Ctx(category="notes")) is None
@@ -202,11 +234,16 @@ def _outbox(tmp_path):
     return ledger
 
 
-@pytest.mark.parametrize("way", ["runtime", "command"])
-def test_a_flush_looks_in_the_category_ctx_checkpoint_is_set_to(tmp_path, monkeypatch, way):
-    """Both callers of ``flush`` hand it the category of the operator's config, not the records' own."""
-    config = _config(category="chains")
+@pytest.mark.parametrize("source", ["config.yaml", "ctx.json"])
+@pytest.mark.parametrize("way", ["runtime", "command", "status"])
+def test_a_flush_looks_in_the_category_ctx_checkpoint_is_set_to(tmp_path, monkeypatch, way, source):
+    """Every caller of ``flush`` hands it the category the operator set for ctx_checkpoint, in ``config.yaml`` or in
+    ``ctx.json`` of the Hermes home, not the records' own."""
+    config = _config(category="chains") if source == "config.yaml" else _config()
+    if source == "ctx.json":
+        (tmp_path / "ctx.json").write_text(json.dumps({"checkpoint_category": "chains"}), encoding="utf-8")
     monkeypatch.setattr(hostcompat, "load_config", lambda: config)
+    monkeypatch.setattr(hostcompat, "state_db_path", lambda: tmp_path / "state.db")
     ctx, ledger = Ctx(category="chains"), _outbox(tmp_path)
     if way == "runtime":
         assert jobs._flush(ctx)(ledger) == 1
@@ -215,7 +252,10 @@ def test_a_flush_looks_in_the_category_ctx_checkpoint_is_set_to(tmp_path, monkey
         monkeypatch.setattr(backend, "_ledger", lambda: ledger, raising=False)
         monkeypatch.setattr(backend, "settings", lambda: {"ctx_category": "handover"}, raising=False)
         monkeypatch.setattr(commands.time, "time", lambda: 5.0)
-        assert backend.flush_outbox(ctx.call_mcp)["stored"] == 1
+        in_background = types.SimpleNamespace(flush_in_background=lambda flush: flush(ledger))
+        monkeypatch.setattr(backend, "_started", lambda: in_background, raising=False)
+        answer = backend.flush_outbox(ctx.call_mcp, wait=way == "command")
+        assert answer["stored"] == 1 if way == "command" else answer["flushing"] is True
     assert [args["category"] for args in ctx.searches] == ["chains"]
     assert [(args["category"], args["metadata"].get("checkpoint_head")) for args in ctx.stores] == [
         ("handover", HEAD_ID)

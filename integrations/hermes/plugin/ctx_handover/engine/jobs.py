@@ -1858,7 +1858,7 @@ def _flush(ctx) -> Callable[[Ledger], object] | None:
     if server is None:
         return None
     category = str(settings["ctx_category"])
-    heads = ctxrecords.head_category(config, hostcompat.hermes_paths().home)
+    heads = ctxrecords.head_category(config, hostcompat.state_db_path().parent)
 
     def flush(ledger: Ledger) -> object:
         # the operator's grant (``mcp_allowlist``) is read at flush time, like ``/handover setup`` writes it: without

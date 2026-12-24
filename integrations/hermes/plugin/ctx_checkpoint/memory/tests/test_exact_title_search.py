@@ -308,6 +308,30 @@ def test_a_refusal_of_another_argument_is_raised(by_hermes):
     assert not client._refused_types and client._query_retrieval_state == "unknown"
 
 
+def test_only_a_refusal_before_the_call_counts():
+    """Hermes says so of a built-in tool that ran as well: ``x: not a parameter of … and was probably ignored``."""
+    text = "fields: not a parameter of mcp__ctx__get and was probably ignored. Valid parameters: id."
+    client = McpClient(lambda name, args: json.dumps({"error": text}))
+    with pytest.raises(CtxApiError, match="probably ignored"):
+        client.get_block(HEAD_ID, fields=["scope"])
+    assert not client._whole_blocks
+
+
+def test_get_goes_on_without_the_keys_only_when_they_are_refused():
+    client = McpClient(lambda name, args: json.dumps({"error": _by_ctx("get", ["id"])}))
+    with pytest.raises(CtxApiError, match="unexpected additional"):
+        client.get_block(HEAD_ID, fields=["scope"])
+    assert not client._whole_blocks
+
+
+@pytest.mark.parametrize("answer", ['{"message": "try later"}', '{"success": false}', '{"results": "none"}'])
+def test_an_object_without_rows_is_no_word_on_the_head(answer):
+    """ctx answers a list. An object from something in front of it was read as "no head"."""
+    client = McpClient(lambda name, args: json.dumps({"result": answer}))
+    with pytest.raises(CtxApiError, match="an object without rows"):
+        client.search(TITLE, types=["checkpoint"], exact_title=True)
+
+
 # -- REST --------------------------------------------------------------------------------------------
 
 
@@ -459,6 +483,20 @@ def test_rest_hands_a_failure_on_without_a_second_search(rest, monkeypatch):
     monkeypatch.setattr(client, "_request", failing)
     assert client.search(TITLE, exact_title=True)["success"] is False
     assert len(asked) == 1 and not client._no_title_field
+
+
+@pytest.mark.parametrize("answer", [{}, {"message": "try later"}, {"success": True, "results": "none"}])
+def test_rest_takes_an_object_without_results_as_no_word_on_the_head(rest, monkeypatch, answer):
+    _server, client = rest(echoes=True)
+    monkeypatch.setattr(client, "_request", lambda *_args, **_kwargs: dict(answer))
+    with pytest.raises(CtxApiError, match="lists no results"):
+        client.search(TITLE, exact_title=True)
+
+
+def test_rest_takes_null_as_no_rows(rest, monkeypatch):
+    _server, client = rest(echoes=False)
+    monkeypatch.setattr(client, "_request", lambda *_args, **_kwargs: {"success": True, "results": None})
+    assert client.search(TITLE, exact_title=True)["results"] is None
 
 
 @pytest.mark.parametrize("transport", ["mcp", "rest"])

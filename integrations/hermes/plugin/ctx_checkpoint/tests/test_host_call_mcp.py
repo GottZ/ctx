@@ -647,6 +647,22 @@ def test_an_older_ctx_costs_no_strike_of_hermes_breaker(hermes_mcp, _isolated_he
         assert set(args) <= set(RELEASES[release][tool]), (tool, args)
 
 
+def test_only_a_closed_schema_says_what_a_tool_does_not_take(hermes_mcp):
+    """An open schema, or one whose root sends the reader elsewhere, promises nothing: the call goes out."""
+    from tools.registry import registry
+
+    name = mcp_tool_name("ctx", "search")
+    parameters = registry.get_entry(name).schema["parameters"]
+    assert _MODULE._declared_arguments(name) == set(RELEASES[NEWEST]["search"])
+    assert _MODULE._declared_arguments(mcp_tool_name("ctx", "no_such_tool")) is None
+    for change in ({"additionalProperties": True}, {"additionalProperties": None}, {"anyOf": [{}]}):
+        kept = dict(parameters)
+        parameters.update(change)
+        assert _MODULE._declared_arguments(name) is None, change
+        parameters.clear()
+        parameters.update(kept)
+
+
 @pytest.mark.parametrize("release", [NEWEST, BEFORE_FIELDS], ids=["ctx", "a ctx before 5.71.0"])
 @pytest.mark.parametrize("granted", [True, False], ids=["call_mcp", "dispatch"])
 def test_a_part_longer_than_64_kb_costs_no_later_checkpoint(hermes_mcp, _isolated_hermes_home, granted, release):
