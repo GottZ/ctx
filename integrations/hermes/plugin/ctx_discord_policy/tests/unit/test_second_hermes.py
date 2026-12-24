@@ -4,6 +4,7 @@ real second Hermes is ``tests/second_hermes/test_members_turn.py``."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
@@ -17,7 +18,7 @@ import pytest
 from fakes.managed_world import World, member_profile_config
 from fakes.members_turns import FakeBroker, post
 
-from dsp import config, hermes_api, manage
+from dsp import cli, config, hermes_api, manage
 from dsp.instance import Instance
 from dsp.managed import withdraw
 from dsp.policy import hooks
@@ -662,3 +663,21 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
     assert "no effect: 'Members'" in lines and "no effect: 'nobody'" in lines
     settle(world, None)
     assert needs.lines(world.root, world.pid) == []
+
+
+def test_check_profile_says_whether_the_second_hermes_is_ready(world, capsys):
+    parser = argparse.ArgumentParser()
+    cli.setup(parser)
+
+    def asked(name="members"):
+        return cli.handler(parser.parse_args(["check-profile", name])), capsys.readouterr().out
+
+    code, out = asked()
+    assert code == 1 and "members: passes" in out and "not ready" in out and "has not been set up" in out
+    applied(world)
+    assert asked()[0] == 0 and ": ready" in asked("members-front")[1]
+    (world.home("members") / "auth.json").write_text(json.dumps({"providers": {"nous": {"token": "t"}}}), encoding="utf-8")
+    code, out = asked()
+    assert code == 1 and "auth.json" in out
+    settle(world, None)
+    assert "second Hermes" not in asked()[1]

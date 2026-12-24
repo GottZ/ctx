@@ -1186,6 +1186,8 @@ What happens then:
   front in which the plugin is not loaded. The member is told to try again later. One case is left: where `config.yaml`
   and `.env` of the front are both deleted while the gateway runs and has not loaded the plugin there yet, a message
   within the next half minute would run as in any profile without a configuration, with a login of the default profile.
+  An administrator's managed settings (`/etc/hermes`) that name a model lie over the front's: there only the plugin's
+  copy in the front keeps a command or a picture from that model.
 
 Not there yet:
 
