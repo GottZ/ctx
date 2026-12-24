@@ -128,7 +128,7 @@ func searchRootSession(ctx context.Context, pool *pgxpool.Pool, set *blocktype.S
 //   - The vectors come last, for each row still there: the one the row holds,
 //     and where it holds none, one computed from the text and with the
 //     configurations of context_blocks_fulltext() (migration 178), which is the
-//     one it would hold. So the answer does not depend on which rows have
+//     one it would hold. So the answer does not depend on which rows lack
 //     theirs. The text is put together only for a row that lacks one.
 //
 // With a query the order is the ranked search's (rank, a tie by id descending)

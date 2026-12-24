@@ -8,6 +8,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -171,10 +173,13 @@ func TestSearchRootSessionRanksLikeTheStoredVectors(t *testing.T) {
 }
 
 // TestSearchRootSessionComputesOnlyMissingVectors: a vector the block holds is
-// read, not computed again. The two computations take 13 ms for a part of
+// read, not computed again. The two computations take some 10 ms for a part of
 // 40 000 characters, and the search holds a connection of the pool for as long
-// as they run. The vectors here are not those of the text, which no write
-// leaves behind, so the answer shows which of the two was searched.
+// as they run. The blocks here are none a write leaves behind. Their vectors
+// are not those of their text, so the answer shows which of the two was
+// searched. And the text of the block that holds both is one PostgreSQL
+// refuses to compute a vector from (54000), so a search that computed one all
+// the same would fail.
 func TestSearchRootSessionComputesOnlyMissingVectors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -191,6 +196,18 @@ func TestSearchRootSessionComputesOnlyMissingVectors(t *testing.T) {
 	}
 	rootWithoutVectors(t, pool, `ts_de = CASE WHEN title IN ('both', 'german') THEN to_tsvector('german', 'gespeichert') END,
 		ts_en = CASE WHEN title IN ('both', 'english') THEN to_tsvector('english', 'stored') END`, "true")
+	for _, sql := range []string{
+		`ALTER TABLE context_blocks DISABLE TRIGGER trg_block_fulltext_text`,
+		`UPDATE context_blocks SET content = (SELECT string_agg(md5(i::text), ' ') FROM generate_series(1, 40000) AS i) WHERE title = 'both'`,
+	} {
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	var pgErr *pgconn.PgError
+	if _, err := pool.Exec(ctx, `SELECT to_tsvector('german', content) FROM context_blocks WHERE title = 'both'`); !errors.As(err, &pgErr) || pgErr.Code != "54000" {
+		t.Fatalf("premise: the vector of the long text: %v, want SQLSTATE 54000", err)
+	}
 	for query, want := range map[string]string{
 		"gespeichert": "both german",
 		"stored":      "both english",
