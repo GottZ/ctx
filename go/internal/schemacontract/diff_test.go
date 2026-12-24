@@ -18,6 +18,7 @@ func snapshotOf(m Manifest) LiveSnapshot {
 		Extensions:  map[string]LiveExtension{},
 		Tables:      m.Tables,
 		Indexes:     m.Indexes,
+		Constraints: m.Constraints,
 		Functions:   m.Functions,
 		Triggers:    m.Triggers,
 		Rules:       m.Rules,
@@ -328,13 +329,13 @@ func TestUndeclaredExtensions(t *testing.T) {
 	m := Embedded()
 	live := snapshotOf(m)
 	live.Extensions["timescaledb_toolkit"] = LiveExtension{Version: "1.26.0"}
-	if notes := undeclaredExtensions(m, live); notes != nil {
+	if notes := notesOf(m, live); notes != nil {
 		t.Errorf("declared extensions and the companion: notes %+v, want none", notes)
 	}
 	for name := range m.Extensions {
 		live.Extensions[name] = LiveExtension{Version: "99.1-dev"} // after ALTER EXTENSION UPDATE
 	}
-	if notes := undeclaredExtensions(m, live); notes != nil {
+	if notes := notesOf(m, live); notes != nil {
 		t.Errorf("declared extensions updated: notes %+v, want none", notes)
 	}
 
@@ -347,7 +348,7 @@ func TestUndeclaredExtensions(t *testing.T) {
 		live.Extensions[ext[0]] = LiveExtension{Version: ext[1]}
 		want = append(want, Note{Class: ClassUndeclaredExtension, Object: "extension:" + ext[0], Detail: "version " + ext[1] + " installed, not declared by ctx"})
 	}
-	if notes := undeclaredExtensions(m, live); !slices.Equal(notes, want) {
+	if notes := notesOf(m, live); !slices.Equal(notes, want) {
 		t.Errorf("notes = %+v, want %+v", notes, want)
 	}
 	if drifts := Diff(m, live); len(drifts) != 0 {
@@ -357,7 +358,7 @@ func TestUndeclaredExtensions(t *testing.T) {
 	// Without its parent a companion is an extension like any other.
 	m.Extensions = maps.Clone(m.Extensions) // Embedded shares its maps
 	delete(m.Extensions, "timescaledb")
-	if notes := undeclaredExtensions(m, live); !slices.ContainsFunc(notes, func(n Note) bool { return n.Object == "extension:timescaledb_toolkit" }) {
+	if notes := notesOf(m, live); !slices.ContainsFunc(notes, func(n Note) bool { return n.Object == "extension:timescaledb_toolkit" }) {
 		t.Errorf("notes = %+v, want timescaledb_toolkit named where timescaledb is not declared", notes)
 	}
 }

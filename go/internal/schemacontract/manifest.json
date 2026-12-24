@@ -6632,6 +6632,576 @@
       "def_hash": "22b601d8cb6815dfceba6280d47f01cfe02f348f902c3853704a3a591825ecfb"
     }
   },
+  "constraints": {
+    "context_access_log.context_access_log_api_key_id_fkey": {
+      "def_hash": "943b43fd70ef6bc83cbf3ea841a150870033e38985dfdfd443e1138b07984db1"
+    },
+    "context_access_log.context_access_log_block_id_fkey": {
+      "def_hash": "d0763afba41826236d621bb0888be031a2b07c2963712b288aeebac4f0fcfa30"
+    },
+    "context_access_log.context_access_log_principal_id_fkey": {
+      "def_hash": "d2cfbff5d30ece1a29c57a3403dce8cccc31dec5eebac8fc8a2b95d9d564e022"
+    },
+    "context_access_tokens.context_access_tokens_api_key_id_fkey": {
+      "def_hash": "ee6b6db1167c1b498757ad38e1ba2b00a87d994cf07540dfa6f49f481ad7ca6c"
+    },
+    "context_access_tokens.context_access_tokens_issued_via_check": {
+      "def_hash": "ad3780fd9693d1b722578e04190068aae4800e11303199cf21abffb84ec297d6",
+      "restore_hash": "f39666133eed73f5022dbbb503801c0e221f0b9081c01814247d514a6b300be3"
+    },
+    "context_access_tokens.context_access_tokens_parent_id_fkey": {
+      "def_hash": "eef9ed988e854003e3028d2e0f4914ed5226cf25023c4efbd3a8abf0145edfdb"
+    },
+    "context_access_tokens.context_access_tokens_principal_id_fkey": {
+      "def_hash": "30e0de2945cc88e7c0924fa0161cf63af36551060aa0fb130c6a7bda86cc2e9c"
+    },
+    "context_access_tokens.context_access_tokens_token_type_check": {
+      "def_hash": "1c9e739aeeabbd5550f5b529db4f48a3ffb26cf248c0902a0a0bb26b499bb4a2",
+      "restore_hash": "6881561c40920986d6599f59ee70c2496f8b6ec3ce037277452234de84f0d7be"
+    },
+    "context_api_keys.context_api_keys_principal_id_fkey": {
+      "def_hash": "4b3313cd4cde5efcac96305f4d2dae34aa3ea00f92dec04777a2d8d4a3b8b4c8"
+    },
+    "context_api_keys.context_api_keys_scope_narrowing_check": {
+      "def_hash": "e13ddc5eac8fdb34c22327e79145deb3e9d989dcfbe03cb019e7abf88985c93c"
+    },
+    "context_api_keys.context_api_keys_tenant_id_fkey": {
+      "def_hash": "dfab48a4ef7782c76a953eb6047343d8f68929cd35c9bfaa66ec8ce9f28a9837"
+    },
+    "context_api_keys.context_api_keys_tenant_role_check": {
+      "def_hash": "4d7ee3a131416623f2877f0eee423198d884bf5cd8f6a9e1733b6b6c1adbd1d1"
+    },
+    "context_backends.context_backends_locality_check": {
+      "def_hash": "c1f65acc4f7111ba4ff9f9dbceec83bbd94963ec559b83d206894c4e4e91afce"
+    },
+    "context_backends.context_backends_protocol_check": {
+      "def_hash": "249aa8cf4845ca4f840e9153dee516dc9bf2e8388a17db1c1ddf0eceb9791699"
+    },
+    "context_backends.context_backends_provider_class_check": {
+      "def_hash": "54bd954f02bf2dc70e85c7ebdaed740fbe987abfbea4d73c698d061f704e5cc8"
+    },
+    "context_backends.context_backends_trust_check": {
+      "def_hash": "285ac2cb1219f9ef8a036abb60afa21da860b6b8140777bd9f35618ef68446b7"
+    },
+    "context_blobs.context_blobs_check": {
+      "def_hash": "5cb1648b977db2637ff4b3b116fcdee487b39f19ea54557c2778bb550dd9814e"
+    },
+    "context_blobs.context_blobs_context_block_id_fkey": {
+      "def_hash": "76dde7d72b9cc1fd6f445facd07a787ba0f909949bc00101ffc1e63f05b3b28d"
+    },
+    "context_block_grants.context_block_grants_block_id_fkey": {
+      "def_hash": "45302e6b58563fdcc2a28d873604df8ae85be77399109782fa0f8b39420d8509"
+    },
+    "context_block_grants.context_block_grants_granted_by_fkey": {
+      "def_hash": "0103a3335714302b77a97d5151c13c4062b0b36ef9aefe0845a0868637907805"
+    },
+    "context_block_grants.context_block_grants_granted_by_principal_fkey": {
+      "def_hash": "a9e4cdb0da9e6bb44410bcfd3b1b4c8a01d80689d2345d14c19476284ceeaaea"
+    },
+    "context_block_grants.context_block_grants_grantee_tenant_fkey": {
+      "def_hash": "8cbfe5a1529eb5e3548534e30cfc9d23677bd079db558216d91fdc1584facdd0"
+    },
+    "context_blocks.context_blocks_sensitivity_check": {
+      "def_hash": "920b9bf7a338306e2ed40862c0470670c9589a1260e24e3b1af80bf744027f9d"
+    },
+    "context_blocks.context_blocks_sensitivity_source_check": {
+      "def_hash": "2a982bfd28f44cd86150c021d93f9149ea9513948ef333458d351e76236d347a"
+    },
+    "context_blocks.context_blocks_type_source_check": {
+      "def_hash": "b3091bfd062b67d2c0a31715fc75a0407ad6a945d38cf3e068ce3f5b052b3d2f"
+    },
+    "context_blocks.fk_blocks_parent": {
+      "def_hash": "098a947b032d0194f68659954dbffd91f09a8e45d6d2ad25a73a5cc3fe96f069"
+    },
+    "context_blocks.fk_blocks_source": {
+      "def_hash": "edac7b01f7c50df2207e3868c973e45838d0c5990b2443704d2d9934841296ab"
+    },
+    "context_call_archive.context_call_archive_kind_check": {
+      "def_hash": "d15466af7d156158743efb6645e68186acb5fd5e8ecf2a107eebbcd77f5436b4"
+    },
+    "context_call_archive.context_call_archive_scopes_check": {
+      "def_hash": "413bedfc4ad0e3a21b3b55c77b9d3f54791e6ccd2088abe8c7ff5fd8913c6851"
+    },
+    "context_call_archive.context_call_archive_stored_bytes_check": {
+      "def_hash": "60446f477161d2a903b2e68d3398d2931dbed7a72d4e31915b5ca85441fbd845"
+    },
+    "context_chat_messages.context_chat_messages_role_check": {
+      "def_hash": "8a7c892cb8d0c9b4246927b6f96d8029ac1b85f8bbb9cde18757260f84800ebc",
+      "restore_hash": "1aa36bc19baf887107f108df707b08775efdd8f5eb81cc03f0afdd8e7811ee2f"
+    },
+    "context_chat_messages.context_chat_messages_sensitivity_check": {
+      "def_hash": "920b9bf7a338306e2ed40862c0470670c9589a1260e24e3b1af80bf744027f9d"
+    },
+    "context_chat_messages.context_chat_messages_session_id_fkey": {
+      "def_hash": "7836343facdb4b537c4cc11030867fcaa0505e20229626dc5a3aa3249e3959ea"
+    },
+    "context_chat_sessions.context_chat_sessions_created_by_fkey": {
+      "def_hash": "99c370cfe3018469c2b2bf06b3ddc160aaf343a8cfa5ac10d6db804396a7e500"
+    },
+    "context_chat_sessions.context_chat_sessions_created_by_principal_fkey": {
+      "def_hash": "f58841c3d18999fa3274b01c0d582b70acf0b65233e3a07abd16f72179a5ff48"
+    },
+    "context_chat_sessions.context_chat_sessions_max_sensitivity_check": {
+      "def_hash": "f401fb4cca1152f078e4df0de0de8392c786ce405c4f03681735171231b3e6ba"
+    },
+    "context_disable_profile_backends.context_disable_profile_backends_backend_id_fkey": {
+      "def_hash": "87d2af4214415ec09d510ec9c4aab65c06b182607f30a081ce056c2a879dc9f5"
+    },
+    "context_disable_profile_backends.context_disable_profile_backends_profile_id_fkey": {
+      "def_hash": "9ce9b66255d62d364af675e61d39695b7b0eae71183b4faffd7a0baa48e81173"
+    },
+    "context_disable_profiles.context_disable_profiles_description_check": {
+      "def_hash": "17c23a16c1b668eae0ff8a8b38f47d52f860080e9a3bdda9fb2d126c7572a928"
+    },
+    "context_disable_profiles.context_disable_profiles_label_check": {
+      "def_hash": "466a04863898c0749cc8581fdf3214176f21d4dcb4f8eb2fa2a6de822e455911"
+    },
+    "context_disable_profiles.context_disable_profiles_name_check": {
+      "def_hash": "b047caed5da2b5d83f8e1f90acafcb74ce2100ac51ca99bb515e5d409c4efd85"
+    },
+    "context_dream_links.context_dream_links_check": {
+      "def_hash": "86678a60a65c22dbda3c26ee444fe7d9cb57e0e0fe119f0bc0cf754ce28ede2e"
+    },
+    "context_dream_links.context_dream_links_raw_confidence_check": {
+      "def_hash": "44382185a70d3615a2fab6e2e260be1ff0bbb030201b3793b1472271c46bf623"
+    },
+    "context_dream_links.context_dream_links_relationship_check": {
+      "def_hash": "751bce1ce0c00057b5365a5e7a0e2c531fdb56f45084b2b9e7d7a91ba47961e4"
+    },
+    "context_dream_links.context_dream_links_source_block_id_fkey": {
+      "def_hash": "743f9ca507a243336f48c156b526aad5f84c3bef7fa3a07c44e66c8d6c5e468d"
+    },
+    "context_dream_links.context_dream_links_target_block_id_fkey": {
+      "def_hash": "4b3e157d0d97a818ac5ba46eb0d070170b917654b37fe36b7d79afa9668072a5"
+    },
+    "context_embed_cache_meta.context_embed_cache_meta_singleton_check": {
+      "def_hash": "0a780c77dfabbc15def3d17957997d352de196c1233a0d25fccc97a40d2d6f41"
+    },
+    "context_embed_failures.context_embed_failures_block_id_fkey": {
+      "def_hash": "45302e6b58563fdcc2a28d873604df8ae85be77399109782fa0f8b39420d8509"
+    },
+    "context_embed_failures.fk_embed_failures_migration": {
+      "def_hash": "2fc3c6230cd258279b489d95fd212a4e04be47c859e7c00c420af22741181c31"
+    },
+    "context_embed_migrations.context_embed_migrations_check": {
+      "def_hash": "7757974b0334985c7df4c7541df6c96811953a7b378f5103113bebf4924c2416"
+    },
+    "context_embed_migrations.context_embed_migrations_from_model_fkey": {
+      "def_hash": "a7e1e85275ab672c2447f9c84f9a8d75e4f0bdb5955cff7d339e009c41eb22fc"
+    },
+    "context_embed_migrations.context_embed_migrations_mode_check": {
+      "def_hash": "bc5e2c786a51c6c95e090c431955c8f1a513941b08a7a2906b8fbc5a949e1681"
+    },
+    "context_embed_migrations.context_embed_migrations_status_check": {
+      "def_hash": "d026fa775188bdae7a63eac0a5ea78ba1235fa669aca29dd7f970ff3ad46ce4e"
+    },
+    "context_embed_migrations.context_embed_migrations_to_model_fkey": {
+      "def_hash": "e3d5c34e8abb5bd5bfa736908d1df96f0bbfd727c40134e16edf8eebeca3df51"
+    },
+    "context_embed_models.chk_context_embed_models_calibration_object": {
+      "def_hash": "8631801e68ad5599dc0c5549c9167e8e2af437de346dff50e01e8cffab3262f5"
+    },
+    "context_external_identities.context_external_identities_principal_id_fkey": {
+      "def_hash": "30e0de2945cc88e7c0924fa0161cf63af36551060aa0fb130c6a7bda86cc2e9c"
+    },
+    "context_gateway_limits.ck_gl_daily_requests": {
+      "def_hash": "d7399a8259ad8ac7902954655d125c21e7b74e5d9acbe3a90525f94ab93d7a47"
+    },
+    "context_gateway_limits.ck_gl_daily_tokens": {
+      "def_hash": "85344599f2b6d4419b9f0a0baf14fc7d4917183d787064c849bdc9aa0e9bc4ec"
+    },
+    "context_gateway_limits.ck_gl_envelope": {
+      "def_hash": "f28414de737f3f8d24735f232c565166aff1cb88ccd072210d950cd3fb0bd602"
+    },
+    "context_gateway_limits.ck_gl_max_concurrency": {
+      "def_hash": "e354e6d2c041ea74e791936d6577a97486fbcff6f981cd890937d2232720cacd"
+    },
+    "context_gateway_limits.ck_gl_monthly_cost_usd": {
+      "def_hash": "10b65736f4177bdd177828409e6c4ecab4962cb3fbf1fb01b85eb3dd96aa2736"
+    },
+    "context_gateway_limits.ck_gl_monthly_tokens": {
+      "def_hash": "9480c1b0b527ba644140cd5bfcdb6515fcc4374c32f051e56628203a1a5abf93"
+    },
+    "context_gateway_limits.ck_gl_op": {
+      "def_hash": "032fb223150e51638d809ecb76e69e3999358969d957bff5a657ac60c56f1be8"
+    },
+    "context_gateway_limits.ck_gl_rpm": {
+      "def_hash": "1b117a2ae038e423ccbcd9c5d63759fa70315f77556f8cf43ddc50be7611b496"
+    },
+    "context_gateway_limits.ck_gl_subject": {
+      "def_hash": "45882b7ae42af979691be76304163da26bdb25fb894d84caf6754d88f3bc1b20"
+    },
+    "context_gateway_limits.ck_gl_subject_kind": {
+      "def_hash": "a59049a795081b2a7e162b10da8e70c772fca7bfabb980530b10d07d55a5ce6c"
+    },
+    "context_gateway_limits.ck_gl_tenant_narrow": {
+      "def_hash": "4d9cff7b6aaa3c916fd34ef51b7ca1536ae57b245d27740174cb6de88882f95c"
+    },
+    "context_gateway_limits.ck_gl_tier": {
+      "def_hash": "1a3fec05f012cc7f5972240282d5dbd33eb3fe02045bbce86854a1856df8a2c6"
+    },
+    "context_gateway_limits.ck_gl_tier_value": {
+      "def_hash": "cc3eb3d87141801a538873207bffe3685f703a6c1f3485de76fc8895a686e191"
+    },
+    "context_gateway_limits.ck_gl_tpm": {
+      "def_hash": "cdb897ed6eecac4cd0e8a22e26f43e36c6008eb83c8b27ac06082dac9964d054"
+    },
+    "context_gateway_limits.context_gateway_limits_consumer_id_fkey": {
+      "def_hash": "0e32ff4ecf836c9f8b3b57bf282981a01a5d7a80488262bc4250817c2636050a"
+    },
+    "context_gateway_limits.context_gateway_limits_tenant_id_fkey": {
+      "def_hash": "e5505061d5fc5483d2567c6b5279d38ad5da88bc762f5d78e54356831c4e8a3c"
+    },
+    "context_gateway_limits.context_gateway_limits_updated_by_fkey": {
+      "def_hash": "f27d287534184c6126cd01cf439ed8d0752f435edd1c9d1a9893f92fd883e46c"
+    },
+    "context_gateway_limits.context_gateway_limits_updated_by_principal_fkey": {
+      "def_hash": "f55f98d82dd14bd1520f68a10f188877223174672fcfbabaa907114ccdd19b0f"
+    },
+    "context_graph_category_hues.context_graph_category_hues_category_check": {
+      "def_hash": "e09448c95a3202742288ea72dbd3e1941060ceab69854be6797292d0e2c83404",
+      "restore_hash": "b78c35b9cbf916458b86aaf3bbeb2c5b7c8199d951a7c28b30ecbd0a6afc2462"
+    },
+    "context_graph_category_hues.context_graph_category_hues_hue_check": {
+      "def_hash": "60e390092a0beac56352a6948f3a4a225e708eee742dffaff5fea89107e3834c"
+    },
+    "context_guard_state.context_guard_state_id_check": {
+      "def_hash": "cb1fe0a9f570761c433b25cf2c88c28b1f14b9b547ac07842f101569fcb474dd"
+    },
+    "context_install.ck_install_singleton": {
+      "def_hash": "0a780c77dfabbc15def3d17957997d352de196c1233a0d25fccc97a40d2d6f41"
+    },
+    "context_instance.ck_instance_secret_length": {
+      "def_hash": "56af5b8920436d9b8d72cf02ce808a51712da1356f3b02e32782bd375e94c1e6"
+    },
+    "context_instance.ck_instance_singleton": {
+      "def_hash": "0a780c77dfabbc15def3d17957997d352de196c1233a0d25fccc97a40d2d6f41"
+    },
+    "context_llm_log.ck_llm_log_one_identity": {
+      "def_hash": "58fb16d7b58c07bcb1d7147e6e43cd57dd1ff7f95c262384335aa1dfea5eec5d"
+    },
+    "context_llm_recordings.context_llm_recordings_check": {
+      "def_hash": "e84ba15368692f0aa071169b72480ce0653eb6ac59ecbe372018b185fe948788"
+    },
+    "context_llm_recordings.context_llm_recordings_state_check": {
+      "def_hash": "d55faf9ed917aa0091fa6049151364170b89fc7a255e8095657812e0b1311f57"
+    },
+    "context_llm_rejections_hourly.ck_llm_rejections_reason": {
+      "def_hash": "d56a15904752312c50d6bba17434d45df30aaddeb7303db9668cbdccdd6a7245"
+    },
+    "context_llm_usage_hourly.ck_llm_usage_one_identity": {
+      "def_hash": "febef754891a6ba846022cb3fdc7b83c0ea0238f0502a7dde99bd6688adaf39c"
+    },
+    "context_model_aliases.ck_model_aliases_description": {
+      "def_hash": "3aa4aff9aaf89a048dc2bace550896449650c5116cd5dd3e3144ffdb3cc09362"
+    },
+    "context_model_aliases.ck_model_aliases_kind": {
+      "def_hash": "d69e4d0e6652b0554ab74b897d6406fd8002344ccf2d224b3af6ff0119e0cad0"
+    },
+    "context_model_aliases.ck_model_aliases_name": {
+      "def_hash": "3c8cf8d163dece9db6bcb81140aa781143d1fdaa92d0325d159dd1c75c0b99d2"
+    },
+    "context_model_aliases.ck_model_aliases_policy": {
+      "def_hash": "1a7375c5b48548287bd036f39dee8a5f2bd9842b8a35f30e631e15c49a82ecc9"
+    },
+    "context_model_aliases.ck_model_aliases_role": {
+      "def_hash": "6aec754823a76e4602e501fcf7f98500458a76823f9bf449bf9a407c91395d96"
+    },
+    "context_model_aliases.ck_model_aliases_scope": {
+      "def_hash": "2b3669f2f0df9214fc9bccd5a5688de410df920817f6d0f4a5746acc366d852d"
+    },
+    "context_model_aliases.ck_model_aliases_sensitivity": {
+      "def_hash": "e84d879a08348b250ba1b1ec35127858b93f47995b9fc38cb353ae0b84d151bc"
+    },
+    "context_model_consumer_grants.context_model_consumer_grants_created_by_key_fkey": {
+      "def_hash": "0e3851d6571af1e6a0c161dc9bffa6c55fe1add9709d8bc289af9ac1a815dc9c"
+    },
+    "context_model_consumer_grants.context_model_consumer_grants_created_by_principal_fkey": {
+      "def_hash": "8f48ab3529fbc704349091b42c1fd05d95461ec14bbf192288aca4cf90c8ce3b"
+    },
+    "context_model_consumer_grants.fk_model_grants_alias": {
+      "def_hash": "6c83488d21207ca06f6d593e472f3503914ac9df32355a44ab8bb520827c8d93"
+    },
+    "context_model_consumer_grants.fk_model_grants_consumer": {
+      "def_hash": "0e32ff4ecf836c9f8b3b57bf282981a01a5d7a80488262bc4250817c2636050a"
+    },
+    "context_model_consumers.ck_model_consumers_peer_binding_kind": {
+      "def_hash": "a1b81741e10c69bdad43421779bfedd224af29679d0461f4ec3de181c7d32d62"
+    },
+    "context_model_consumers.ck_model_consumers_peer_binding_pair": {
+      "def_hash": "4354d0137633d6902ea0071ab0ddd865c5702fe535c29721f3c1e7b7290aae05"
+    },
+    "context_model_consumers.ck_model_consumers_plaintext_private": {
+      "def_hash": "87ffb3b312de9228236f89e43c433545c58edd594ccfe5f66620a968261d94dc"
+    },
+    "context_model_consumers.context_model_consumers_admission_lane_check": {
+      "def_hash": "70dfcb84a0f6bd61087caa0a4ceb76ec04ad656ddc60fc724253c932b407ea65"
+    },
+    "context_model_consumers.context_model_consumers_created_by_key_fkey": {
+      "def_hash": "0e3851d6571af1e6a0c161dc9bffa6c55fe1add9709d8bc289af9ac1a815dc9c"
+    },
+    "context_model_consumers.context_model_consumers_created_by_principal_fkey": {
+      "def_hash": "8f48ab3529fbc704349091b42c1fd05d95461ec14bbf192288aca4cf90c8ce3b"
+    },
+    "context_model_consumers.context_model_consumers_fair_weight_check": {
+      "def_hash": "74902faa0d1e6fdb964d88928cfb4fcc641e6f9866a1ae7c8fb0d5b3d17c6747"
+    },
+    "context_model_consumers.context_model_consumers_kind_check": {
+      "def_hash": "bfa4adec4f3ac155a6cc711fea8d55964accbddaa1d7cd22c333fb060a11ea6c"
+    },
+    "context_model_consumers.context_model_consumers_prompt_sensitivity_check": {
+      "def_hash": "10edcf0af1d5e22d3ced3a83c2c0495d5e8cdb2f103edf2b5dfc8ea5321bfdd9"
+    },
+    "context_model_consumers.context_model_consumers_tenant_id_fkey": {
+      "def_hash": "dfab48a4ef7782c76a953eb6047343d8f68929cd35c9bfaa66ec8ce9f28a9837"
+    },
+    "context_model_consumers.context_model_consumers_tenant_scope_check": {
+      "def_hash": "44acc4f6b8ecdcadb6b7677dac851855b2e5cf9fb84070e09c5f6b7c7582be01"
+    },
+    "context_model_keys.ck_model_keys_revoke_order": {
+      "def_hash": "c0488024fa85eca6eb2c98f6da94d816ce73ff2e687bfc13f86f56aa0c9e7e2a"
+    },
+    "context_model_keys.context_model_keys_consumer_id_fkey": {
+      "def_hash": "7ea564f030c91955ad93184f3319ce116d668d679807092e98a7143aa045c364"
+    },
+    "context_model_keys.context_model_keys_created_by_key_fkey": {
+      "def_hash": "0e3851d6571af1e6a0c161dc9bffa6c55fe1add9709d8bc289af9ac1a815dc9c"
+    },
+    "context_model_keys.context_model_keys_created_by_principal_fkey": {
+      "def_hash": "8f48ab3529fbc704349091b42c1fd05d95461ec14bbf192288aca4cf90c8ce3b"
+    },
+    "context_model_keys.context_model_keys_key_hash_check": {
+      "def_hash": "550ac4099cc3779ab4626b4734d5c42e6400f9ba10eddec2f4c3eabfb5365a96"
+    },
+    "context_model_keys.context_model_keys_revoked_by_key_fkey": {
+      "def_hash": "cd6cba314da425b193b632d90ce3b2db1d09858bf0c66a754cc57f73eb599d30"
+    },
+    "context_model_keys.context_model_keys_revoked_by_principal_fkey": {
+      "def_hash": "a9389143efbdddd412a2aacf4d3c9e29e29182111a3d10ecfc069201a9b93915"
+    },
+    "context_model_keys.context_model_keys_rotated_from_fkey": {
+      "def_hash": "9f2f65ebf4e923cd0a7f791169e9a889ea561e660b448549402bb63a4fc5e8fe"
+    },
+    "context_oauth_clients.context_oauth_clients_created_by_fkey": {
+      "def_hash": "99c370cfe3018469c2b2bf06b3ddc160aaf343a8cfa5ac10d6db804396a7e500"
+    },
+    "context_oauth_clients.context_oauth_clients_created_by_principal_fkey": {
+      "def_hash": "f58841c3d18999fa3274b01c0d582b70acf0b65233e3a07abd16f72179a5ff48"
+    },
+    "context_oauth_codes.context_oauth_codes_api_key_id_fkey": {
+      "def_hash": "ee6b6db1167c1b498757ad38e1ba2b00a87d994cf07540dfa6f49f481ad7ca6c"
+    },
+    "context_oauth_codes.context_oauth_codes_principal_id_fkey": {
+      "def_hash": "30e0de2945cc88e7c0924fa0161cf63af36551060aa0fb130c6a7bda86cc2e9c"
+    },
+    "context_oauth_providers.context_oauth_providers_created_by_fkey": {
+      "def_hash": "99c370cfe3018469c2b2bf06b3ddc160aaf343a8cfa5ac10d6db804396a7e500"
+    },
+    "context_oauth_providers.context_oauth_providers_created_by_principal_fkey": {
+      "def_hash": "f58841c3d18999fa3274b01c0d582b70acf0b65233e3a07abd16f72179a5ff48"
+    },
+    "context_oauth_providers.context_oauth_providers_slug_check": {
+      "def_hash": "8233c5aa616ad4be92f1fc90c679c563be6186bc6d46a62e3c790c94b2219070"
+    },
+    "context_oauth_providers.context_oauth_providers_token_auth_check": {
+      "def_hash": "fc31d1af2fec4da54d10cb58eb43c884cb99e2c7b66cfab57171b440eb31a81b",
+      "restore_hash": "71c9f589653f97c69753ea2ecd67f39e60f09b26929d881a7a9608edc79c9d02"
+    },
+    "context_oauth_providers.context_oauth_providers_type_check": {
+      "def_hash": "25f96344d18ab625d279123258e29b0e02878c90392c34dccf6e431593671cc2",
+      "restore_hash": "8a114f1c518eb534189220cd0f18adbddb60f1eeeab185c788ebd7e28ea41e76"
+    },
+    "context_project_sync_map.context_project_sync_map_block_id_fkey": {
+      "def_hash": "45302e6b58563fdcc2a28d873604df8ae85be77399109782fa0f8b39420d8509"
+    },
+    "context_project_sync_map.context_project_sync_map_project_id_fkey": {
+      "def_hash": "9a46123b5a6e04b8ff38c93356b7e71c0c65799fa57344d3e16731ae11462f2f"
+    },
+    "context_project_sync_runs.context_project_sync_runs_project_id_fkey": {
+      "def_hash": "9a46123b5a6e04b8ff38c93356b7e71c0c65799fa57344d3e16731ae11462f2f"
+    },
+    "context_projects.context_projects_created_by_fkey": {
+      "def_hash": "99c370cfe3018469c2b2bf06b3ddc160aaf343a8cfa5ac10d6db804396a7e500"
+    },
+    "context_projects.context_projects_created_by_principal_fkey": {
+      "def_hash": "f58841c3d18999fa3274b01c0d582b70acf0b65233e3a07abd16f72179a5ff48"
+    },
+    "context_projects.context_projects_scope_fkey": {
+      "def_hash": "4ea22757aba7f11c229068b18fce97cd2d8ec79fb2990bc8787796caeb9c1834"
+    },
+    "context_projects.context_projects_tenant_id_fkey": {
+      "def_hash": "305323e2e9f03d8daf44d6561d20a44da2ac98cb0dd997d7bc7187c9ac18a59b"
+    },
+    "context_secrets.context_secrets_created_by_fkey": {
+      "def_hash": "99c370cfe3018469c2b2bf06b3ddc160aaf343a8cfa5ac10d6db804396a7e500"
+    },
+    "context_secrets.context_secrets_created_by_principal_fkey": {
+      "def_hash": "f58841c3d18999fa3274b01c0d582b70acf0b65233e3a07abd16f72179a5ff48"
+    },
+    "context_secrets.context_secrets_rotated_by_fkey": {
+      "def_hash": "e283caffd9de7316574a80a164fdffad8a1e316013936084187f8b5f234d9d5d"
+    },
+    "context_secrets.context_secrets_rotated_by_principal_fkey": {
+      "def_hash": "b3ac14cd311a02e03ef0fe593aa038244c8128c6866fadcbfcfb2b69c8e8ec55"
+    },
+    "context_settings.context_settings_updated_by_fkey": {
+      "def_hash": "f27d287534184c6126cd01cf439ed8d0752f435edd1c9d1a9893f92fd883e46c"
+    },
+    "context_settings.context_settings_updated_by_principal_fkey": {
+      "def_hash": "5a8f3788f744fbd113f684359eadf9b83593a5597d0aae155b98c835556f8e0a"
+    },
+    "context_sources.chk_source_status": {
+      "def_hash": "fa75e3ad8645d8e4c8075f49d41e4b889e3b4733c411be0e3c273cfa7661c62f",
+      "restore_hash": "8e7b2db30a2596e07bf8cfa395afb18363e6b15a406ff1cea6bc2cac37ed7b15"
+    },
+    "context_structural_links.context_structural_links_check": {
+      "def_hash": "86678a60a65c22dbda3c26ee444fe7d9cb57e0e0fe119f0bc0cf754ce28ede2e"
+    },
+    "context_structural_links.context_structural_links_source_block_id_fkey": {
+      "def_hash": "cbfff9f36f33ffab7f88967ca230adca5518a28ae586501786d9a4143099d061"
+    },
+    "context_structural_links.context_structural_links_target_block_id_fkey": {
+      "def_hash": "65afefb64c1d2fb5877afb5f2e2b99da093fceadffcdb977875e8985574dde4e"
+    },
+    "context_temporal.context_temporal_block_id_fkey": {
+      "def_hash": "45302e6b58563fdcc2a28d873604df8ae85be77399109782fa0f8b39420d8509"
+    },
+    "context_temporal_reviews.context_temporal_reviews_block_id_fkey": {
+      "def_hash": "45302e6b58563fdcc2a28d873604df8ae85be77399109782fa0f8b39420d8509"
+    },
+    "context_tenant_grants.context_tenant_grants_created_by_fkey": {
+      "def_hash": "99c370cfe3018469c2b2bf06b3ddc160aaf343a8cfa5ac10d6db804396a7e500"
+    },
+    "context_tenant_grants.context_tenant_grants_created_by_principal_fkey": {
+      "def_hash": "f58841c3d18999fa3274b01c0d582b70acf0b65233e3a07abd16f72179a5ff48"
+    },
+    "context_tenant_grants.context_tenant_grants_granted_scope_fkey": {
+      "def_hash": "bf8eedce9657bf00155b7033af2584744c3260868c9d0f753c02452f43d91748"
+    },
+    "context_tenant_grants.context_tenant_grants_grantee_tenant_fkey": {
+      "def_hash": "8cbfe5a1529eb5e3548534e30cfc9d23677bd079db558216d91fdc1584facdd0"
+    },
+    "context_tenant_quota.context_tenant_quota_on_exceed_check": {
+      "def_hash": "3db5627ac30efcbb5dd93ac07f256d0e671581aae373382954c7685bcc1464bb"
+    },
+    "context_tenant_quota.context_tenant_quota_updated_by_fkey": {
+      "def_hash": "f27d287534184c6126cd01cf439ed8d0752f435edd1c9d1a9893f92fd883e46c"
+    },
+    "context_tenant_quota.context_tenant_quota_updated_by_principal_fkey": {
+      "def_hash": "5a8f3788f744fbd113f684359eadf9b83593a5597d0aae155b98c835556f8e0a"
+    },
+    "context_tenant_scopes.context_tenant_scopes_tenant_id_fkey": {
+      "def_hash": "e5505061d5fc5483d2567c6b5279d38ad5da88bc762f5d78e54356831c4e8a3c"
+    },
+    "context_tenants.context_tenants_max_keys_check": {
+      "def_hash": "9faf31e22b70682b93df685975fe7ee654513e1fc84c55895d892fb55771758c"
+    },
+    "context_tenants.context_tenants_max_model_consumers_check": {
+      "def_hash": "1861b9d749156d3c0c3cba1f940b25663e8b19cead3b08d7c22af79ad99dd6ca"
+    },
+    "context_tenants.context_tenants_max_scopes_check": {
+      "def_hash": "e2971119eb7e6ae8269062f3d484e8340640e72840131ab7175074a0cd1a10ec"
+    },
+    "context_tenants.context_tenants_status_check": {
+      "def_hash": "9be4741b7913f87f384d596111dcc8007557e2d78a1b991e406c8fb0fbc68d1e"
+    },
+    "context_web_sessions.context_web_sessions_access_token_id_fkey": {
+      "def_hash": "76b94061920814fceee6bab9cc33dd4393c1428783d75c8fc58bb30358a6e27a"
+    },
+    "context_web_sessions.context_web_sessions_principal_id_fkey": {
+      "def_hash": "30e0de2945cc88e7c0924fa0161cf63af36551060aa0fb130c6a7bda86cc2e9c"
+    },
+    "context_webhook_events.context_webhook_events_project_id_fkey": {
+      "def_hash": "9a46123b5a6e04b8ff38c93356b7e71c0c65799fa57344d3e16731ae11462f2f"
+    },
+    "context_write_log.context_write_log_api_key_id_fkey": {
+      "def_hash": "943b43fd70ef6bc83cbf3ea841a150870033e38985dfdfd443e1138b07984db1"
+    },
+    "context_write_log.context_write_log_block_id_fkey": {
+      "def_hash": "d0763afba41826236d621bb0888be031a2b07c2963712b288aeebac4f0fcfa30"
+    },
+    "context_write_log.context_write_log_matched_block_id_fkey": {
+      "def_hash": "788bb6ba738ae92c97d0432f2330e6c0c5a45bc6ca37e73a6cc25bf8975d47aa"
+    },
+    "context_write_log.context_write_log_principal_id_fkey": {
+      "def_hash": "d2cfbff5d30ece1a29c57a3403dce8cccc31dec5eebac8fc8a2b95d9d564e022"
+    },
+    "distill_run.dr_error_class_known": {
+      "def_hash": "e95554dbdbe0bc68021a505e0a0b5ddcec6069e6915a2d29f6f28f7bc8fa610b"
+    },
+    "distill_run.dr_finished_iff_done": {
+      "def_hash": "1a6da2592b0efee590e4681c1f38acd93b3a9ba62915a7fd98938ebfb2848ae1"
+    },
+    "distill_run.dr_outcome_known": {
+      "def_hash": "b66b00c53188720d579c11ff7d75087053aa0c96aee6281fe0d15813e4de32d9"
+    },
+    "distill_run.dr_plan_strategy_known": {
+      "def_hash": "4f22126a15e84c1f754dc8aa65f25bd254f1b3742c95bba094494043ccc1218c"
+    },
+    "distill_run.dr_skip_reason_known": {
+      "def_hash": "0470fa69fe2ca0ba052537f2d4ce78ebaeed79f76c8b4545cf25c44ed71878e4"
+    },
+    "distill_run.dr_watermark_forward": {
+      "def_hash": "4e786fb4f9279c99eecd4d4daa7fb4bf93fcdfe7c2d339fb1df9e56ecef6b165"
+    },
+    "graph_cluster_centroid.gcc_embedded_n_covered": {
+      "def_hash": "b93a2f38a9f8af53262c2cd2dec3a9bbe8cda06cbd7b1602964aa4d2881e7b13"
+    },
+    "graph_cluster_centroid.gcc_member_n_positive": {
+      "def_hash": "6631beb5a62120d5bce3ffe22206066ccc872f8f95a49aba10a572ec37553e83"
+    },
+    "graph_cluster_centroid.graph_cluster_centroid_topic_id_fkey": {
+      "def_hash": "25e5edd1799b9279095ed6e7810a679ee595d400036f5aa82ad9cbf80212c24d"
+    },
+    "graph_cluster_edge.graph_cluster_edge_check": {
+      "def_hash": "2cb581c6f79170bc72d6c21546cec3473f103fe9977bf0b6b270f312b3f78987"
+    },
+    "graph_cluster_member.graph_cluster_member_block_id_fkey": {
+      "def_hash": "45302e6b58563fdcc2a28d873604df8ae85be77399109782fa0f8b39420d8509"
+    },
+    "graph_cluster_node.graph_cluster_node_topic_id_fkey": {
+      "def_hash": "53069fb569cab0e24df771b2c49bcf293bdcd6ed7fa87ed5f89aa2fb7dea9ab1"
+    },
+    "graph_cluster_topic.gct_label_len": {
+      "def_hash": "237973fcba4618e54bbc5f77457b746ca6491dd3b7b72a0f96477ef68d70f964"
+    },
+    "graph_cluster_topic.gct_label_present": {
+      "def_hash": "03374e6bc672c30a807ba410124e9913c18e7ba4a4b02af1a43907aa7e936dff"
+    },
+    "graph_cluster_topic.gct_label_source_vocab": {
+      "def_hash": "f3e4f4a887b9e9cfd9d1481878ac9e3d14b910183f931ababac95a6680d52603"
+    },
+    "graph_cluster_topic.gct_merge_implies_retired": {
+      "def_hash": "6ceae0d42dc132ca069691330d281fe253c9a90bfe15620ece33c650547c6110"
+    },
+    "graph_cluster_topic.gct_no_self_merge": {
+      "def_hash": "9bcc21b1415be492e96d34eda14f49adc6dd3dcaa28b7f84b3a05cf1095d24a7"
+    },
+    "graph_cluster_topic.gct_no_self_origin": {
+      "def_hash": "d487eec1ba1c57e86e0a4ca6965556b34703ca7759e4c26fba89b09a0f1c46b0"
+    },
+    "graph_cluster_topic.gct_origin_kind_vocab": {
+      "def_hash": "f9fdc8f4b404f529f1de8065c241c20b26fae8f204570695a4bd4978d6d1e7c2"
+    },
+    "graph_cluster_topic.graph_cluster_topic_merged_into_fkey": {
+      "def_hash": "48581a1638d1c1cb7eecea894817c7e000e82c67462840f5cbf907f9b54d2f6c"
+    },
+    "graph_cluster_topic.graph_cluster_topic_origin_topic_id_fkey": {
+      "def_hash": "4ae7218bdf7defac01eb3bc1b53e3f64271bc795daa7b98389517a2308b267f9"
+    },
+    "graph_cluster_topic_edge.gcte_ordered": {
+      "def_hash": "b7b9edbd77fb811cf6ea9e7537bead30c65641e6e3aa368db52daa2f3ccf2f10"
+    },
+    "graph_overview_meta.chk_gom_skip_reason": {
+      "def_hash": "a4caaca3780c0426df7ae4547084eac89644c776ba7ffda876c537df96f0f2de"
+    },
+    "graph_overview_run.gor_finished_iff_done": {
+      "def_hash": "1a6da2592b0efee590e4681c1f38acd93b3a9ba62915a7fd98938ebfb2848ae1"
+    },
+    "graph_overview_run.gor_outcome_known": {
+      "def_hash": "1446153197729eac98afc899d57b285f5e93960dacfe61bdd027c9c2cfa98b7d"
+    }
+  },
   "functions": {
     "audit_actor_meta(p_fallback_actor uuid)": {
       "src_hash": "462948f7604dfdf2ee73ecb85b3d7e86973865139bf56e864b0fb750c581d08e"

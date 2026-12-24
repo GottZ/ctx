@@ -33,10 +33,11 @@ type DriftClass string
 const (
 	// ClassMissingObject: declared in the Manifest, absent from the live
 	// catalog (table, column, index, function, trigger, rule, hypertable,
-	// extension). Always breaking.
+	// extension). Always breaking, a constraint apart (param, diffConstraints).
 	ClassMissingObject DriftClass = "missing_object"
 	// ClassUnknownObject: present live, not declared — passive/structural
-	// object (table, column, index). Always param. The *_snapshot_*
+	// object (table, column, index, constraint), or a right of PUBLIC on a
+	// table of ctx. Always param. The *_snapshot_*
 	// exception (Diff, tables only) removes matching hand-added tables from
 	// this class entirely (counted separately, never silently).
 	ClassUnknownObject DriftClass = "unknown_object"
@@ -46,7 +47,7 @@ const (
 	// The *_snapshot_* exception never applies here (design/03 §4.4).
 	ClassUnknownActiveObject DriftClass = "unknown_active_object"
 	// ClassDefinitionDrift: present in both, definitions differ (indexdef,
-	// reloptions, function src hash, GENERATED expr, trigger def). Param,
+	// reloptions, function src hash, GENERATED expr, trigger def, constraint). Param,
 	// EXCEPT a row-security flip on a declared table, which is breaking
 	// (design/03 §4.3/§4.4).
 	ClassDefinitionDrift DriftClass = "definition_drift"
@@ -89,9 +90,19 @@ const (
 	// ClassUndeclaredExtension: an extension is installed that the Manifest
 	// does not declare. The class of a Note, never of a Drift: operators
 	// install extensions on purpose, pg_stat_statements for one. What it
-	// creates in public is another matter: Introspect leaves its tables and
-	// functions out, not its rules or the indexes on its tables.
+	// brings to public is no drift either (ofExtension).
 	ClassUndeclaredExtension DriftClass = "undeclared_extension"
+	// ClassUndeclaredEventTrigger: an event trigger of no extension the
+	// Manifest declares. The class of a Note (undeclaredEventTriggers).
+	ClassUndeclaredEventTrigger DriftClass = "undeclared_event_trigger"
+	// ClassUndeclaredConstraint: a foreign key of a table that is not ctx's onto
+	// one that is, or a key a migration left to the operator. The class of a
+	// Note; a constraint on a table of ctx is ClassUnknownObject.
+	ClassUndeclaredConstraint DriftClass = "undeclared_constraint"
+	// ClassUndeclaredGrant: a role that is neither the owner nor ctx's own holds
+	// rights on tables of ctx. The class of a Note; rights of PUBLIC are
+	// ClassUnknownObject (diffGrants).
+	ClassUndeclaredGrant DriftClass = "undeclared_grant"
 )
 
 // Drift is a single finding of the bidirectional diff.
@@ -245,6 +256,20 @@ func (s TriggerSpec) definedAs(liveHash string) bool {
 	return liveHash == s.DefHash || (s.RestoreHash != "" && liveHash == s.RestoreHash)
 }
 
+// ConstraintSpec is one CHECK or foreign-key constraint's pg_get_constraintdef
+// hash (introspectConstraints). Keyed by "table.constraint".
+type ConstraintSpec struct {
+	DefHash string `json:"def_hash"`
+	// RestoreHash as in IndexSpec (issue #666, point 6): an IN list over a
+	// varchar column.
+	RestoreHash string `json:"restore_hash,omitempty"`
+}
+
+// definedAs as IndexSpec.definedAs.
+func (s ConstraintSpec) definedAs(liveHash string) bool {
+	return liveHash == s.DefHash || (s.RestoreHash != "" && liveHash == s.RestoreHash)
+}
+
 // RuleSpec is one rewrite rule's definition hash. Keyed by "table.rulename".
 // The Manifest is expected to declare none in v1 (design/03 §4.3).
 type RuleSpec struct {
@@ -264,16 +289,17 @@ type GucProbe struct {
 // migration chain (design/03 §4.1 — VERBINDLICH struct shape). All maps are
 // keyed by object name (see each Spec type's doc for the exact key shape).
 type Manifest struct {
-	ManifestVersion  int                    `json:"manifest_version"`
-	GeneratedAgainst GeneratedAgainst       `json:"generated_against"`
-	Extensions       map[string]ExtSpec     `json:"extensions"`
-	Tables           map[string]TableSpec   `json:"tables"`
-	Indexes          map[string]IndexSpec   `json:"indexes"`
-	Functions        map[string]FuncSpec    `json:"functions"`
-	Triggers         map[string]TriggerSpec `json:"triggers"`
-	Rules            map[string]RuleSpec    `json:"rules"`
-	Hypertables      []string               `json:"hypertables"`
-	GucProbes        []GucProbe             `json:"guc_probes"`
+	ManifestVersion  int                       `json:"manifest_version"`
+	GeneratedAgainst GeneratedAgainst          `json:"generated_against"`
+	Extensions       map[string]ExtSpec        `json:"extensions"`
+	Tables           map[string]TableSpec      `json:"tables"`
+	Indexes          map[string]IndexSpec      `json:"indexes"`
+	Constraints      map[string]ConstraintSpec `json:"constraints"`
+	Functions        map[string]FuncSpec       `json:"functions"`
+	Triggers         map[string]TriggerSpec    `json:"triggers"`
+	Rules            map[string]RuleSpec       `json:"rules"`
+	Hypertables      []string                  `json:"hypertables"`
+	GucProbes        []GucProbe                `json:"guc_probes"`
 }
 
 // LiveExtension is one introspected extension's installed version.
@@ -303,6 +329,21 @@ type LiveSnapshot struct {
 	// public that belongs to no extension. The contract expects none, as it
 	// expects no policy: always unknown_active_object.
 	Aggregates []string
+	// Constraints are the CHECK and foreign-key constraints of the public
+	// tables, ConstraintDefs their normalized definitions, both keyed
+	// "table.constraint".
+	Constraints    map[string]ConstraintSpec
+	ConstraintDefs map[string]string
+	// References are the foreign keys onto public tables, the keys of ctx's own
+	// tables included.
+	References []Reference
+	// EventTriggers and Grants: the Manifest declares none, as no migration
+	// creates one.
+	EventTriggers []EventTrigger
+	Grants        []Grant
+	// TablesOfExtension: the tables of ctx that an extension has taken in, with
+	// its name; nil when there are none.
+	TablesOfExtension map[string]string
 	// IndexDefs is the normalized pg_get_indexdef of every index of Indexes,
 	// less the operatorParams: the text their DefHash is taken from, which the
 	// comparison of a rollback anchor needs (anchor.go).
@@ -324,6 +365,32 @@ type LiveSnapshot struct {
 	// constraint is NOT VALID, with the constraint's name. PostgreSQL 18 sets
 	// attnotnull for such a column, so Tables reads it as not null.
 	UnvalidatedNotNull map[string]string
+}
+
+// Reference is a foreign key onto a public table.
+type Reference struct {
+	// Table has the key: a bare name in public, else schema-qualified.
+	Table, Name string
+	// To is the public table it refers to.
+	To  string
+	Def string
+}
+
+// EventTrigger is one row of pg_event_trigger.
+type EventTrigger struct {
+	Name, Event string
+	Tags        string // evttags, "" for every statement of the event
+	Enabled     string // evtenabled, the letters of tgenabled: O, A, R, D
+	Function    string
+	Extension   string // the extension it is a member of, or ""
+}
+
+// Grant is a right on a public table held by neither its owner nor the role of
+// the check's session.
+type Grant struct {
+	Table     string
+	Role      string // publicRole, or the role quoted as PostgreSQL quotes it
+	Privilege string // "SELECT", or "SELECT (content, title)" on columns
 }
 
 // InvalidIndex is what the catalog says about an index with indisvalid false.
