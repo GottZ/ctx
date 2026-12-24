@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="re
 
 ROOT = Path(__file__).resolve().parents[2]
 UP = 300            # a first start on a slow runner, nothing compiled yet
-BURNERS = 4 * min(os.cpu_count() or 1, 8)
+BURNERS = 2 * min(os.cpu_count() or 1, 8)
 LIMIT = 40          # for an answer; the first one of a process loads most of Hermes and took 25 s on a busy machine
 PROBE = '''
 import json, os, socket, subprocess, sys
@@ -297,15 +297,16 @@ def test_one_that_does_not_start_gets_a_new_folder(make, world):
     said = stuck.ask("hello", "s")
     assert "not available" in said["text"] and said["seconds"] < 8 + 3
     status = stuck.until("up", UP, starts=3)
-    assert (stuck.member.folder / "run.set-aside" / "hermes" / "SOUL.md").is_fifo()
     assert status["starts"] == 3
     assert stuck.ask("hello", "s")["text"] == "heard 1"
+    time.sleep(0.5)
+    assert (stuck.member.folder / "run.set-aside" / "hermes" / "SOUL.md").is_fifo()
 
 
 def test_a_slow_healthy_start_is_not_ended(make, world):
     """T13: nothing compiled, every processor taken several times over. It takes longer than a member waits; the member
     is told, the start goes on."""
-    slow = make({"member_start_seconds": 10, "member_silence_seconds": 5, "member_turn_seconds": UP})
+    slow = make({"member_start_seconds": 20, "member_silence_seconds": 5, "member_turn_seconds": UP})
     subprocess.run(["rm", "-rf", str(slow.member.folder / "run" / "pycache")], check=True)
     busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(BURNERS)]
     try:
@@ -319,7 +320,7 @@ def test_a_slow_healthy_start_is_not_ended(make, world):
         for process in busy:
             process.kill()
             process.wait()
-    assert took > 10, "this start was not slow: the test shows nothing"
+    assert took > 20, "this start was not slow: the test shows nothing"
     assert "not available" in early["text"]
     assert status["starts"] == 1 and slow.status()["starts"] == 1, slow.log()
     assert said["text"].startswith("heard"), (said, slow.log())

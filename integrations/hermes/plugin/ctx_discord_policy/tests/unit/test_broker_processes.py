@@ -57,12 +57,20 @@ def test_a_conversation(world):
     assert (first["status"], first["text"], first["done"]) == (200, "heard 1", True)
     assert second["text"] == "heard 2"
     assert world.ask("one", "another")["text"] == "heard 1"
-    assert _runs(world) == {}
+    assert _all_settled(world)
 
 
 def _runs(world) -> dict:
     path = world.member.folder / "runs.json"
     return json.loads(path.read_text())["runs"] if path.exists() else {}
+
+
+def _all_settled(world, seconds=3.0) -> bool:
+    """No run is left open, at the latest after ``seconds``: what nobody waits for is stopped beside the answers."""
+    end = time.monotonic() + seconds
+    while _runs(world) and time.monotonic() < end:
+        time.sleep(0.05)
+    return not _runs(world)
 
 
 def test_who_may_ask_and_what(world):
@@ -90,16 +98,18 @@ def test_a_slow_answer_is_stopped_and_the_process_kept(world):
     assert world.status()["pid"] == before and world.ask("next")["text"].startswith("heard")
 
 
-def test_an_answer_that_does_not_stop(world):
+def test_an_answer_that_does_not_stop(make):
     """Its own refusal comes in time; the other conversation's answer in the same process is interrupted, and both go
     on in the next one with what they knew."""
-    before = world.status()
+    world = make({"member_turn_seconds": 8})
+    world.broker.start()
+    before = world.until("up", 20)
     world.ask("one", "hang")
     hanging = world.ask_meanwhile("HANG", "hang")
-    time.sleep(2)
+    time.sleep(7)                                       # its own time limit is later than the other's end
     beside = world.ask_meanwhile("SLOW 60", "beside")
     first, second = hanging.answer(10), beside.answer(10)
-    assert "took too long" in first["text"] and first["seconds"] < 6.5
+    assert "took too long" in first["text"] and first["seconds"] < 9.5
     assert "interrupted" in second["text"] and second["done"]
     assert world.until("up", 10, starts=2)["pid"] != before["pid"]
     assert world.ask("two", "hang")["text"] == "heard 3"
@@ -153,14 +163,26 @@ def test_a_question_without_an_answer_at_the_time_limit_is_no_end(world, text, a
     assert "Please try again" in said["text"] and said["seconds"] < 6.5
     assert world.ask("next", "beside")["text"] == "heard 1"
     time.sleep(2)
-    assert world.status()["starts"] == 1, world.log()
-    assert _runs(world) == {}
+    assert _all_settled(world) and world.status()["starts"] == 1, world.log()
+
+
+def test_a_run_hermes_took_after_the_time_limit_is_asked_to_stop_first(make):
+    world = make({"member_silence_seconds": 10})
+    world.broker.start()
+    pid = world.until("up", 20)["pid"]
+    os.kill(pid, signal.SIGSTOP)
+    asked = world.ask_meanwhile("SLOW 60", "s")
+    time.sleep(6)
+    os.kill(pid, signal.SIGCONT)
+    assert "too long" in asked.answer(1)["text"]
+    assert world.ask("next", "s")["text"].startswith("heard")
+    assert _all_settled(world) and world.status()["starts"] == 1
 
 
 def test_an_answer_that_takes_its_time_to_stop(world):
     """It works, so the process and the answers beside it are left alone for a while longer."""
     late = world.ask_meanwhile("LATE", "late")
-    time.sleep(3)
+    time.sleep(4)
     beside = world.ask_meanwhile("SLOW 4", "beside")
     assert "took too long" in late.answer(10)["text"]
     assert beside.answer(10)["text"] == "heard 1"
@@ -171,7 +193,7 @@ def test_one_that_gives_up_waiting_for_a_place_ends_nobody(world):
     beside = world.ask_meanwhile("SLOW 4", "beside")
     world.ask("FULL", give_up_after=1)
     assert beside.answer(10)["text"] == "heard 1"
-    assert world.status()["starts"] == 1 and _runs(world) == {}
+    assert _all_settled(world) and world.status()["starts"] == 1
 
 
 def test_a_broker_that_was_held_up_ends_nothing(world):

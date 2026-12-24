@@ -120,7 +120,7 @@ class Turns:
                 second.runs.settled(turn.key)
                 return refusal("not_ready", "all the places Hermes has for answers were taken")
             work = Work(life.pid)
-            stopped = await self._stop(life, run_id, settings.member_stop_seconds, work)
+            stopped = await self._stop(life, run_id, settings.member_stop_seconds, work) if run_id else None
             if stopped is not None:
                 second.runs.settled(turn.key)
                 if stopped.get("status") == "completed":        # it was done in the meantime
@@ -188,11 +188,9 @@ class Turns:
         second.answered(life)                           # Hermes itself works: it said what became of the run
         return refusal("failed" if state == "failed" else "ended", f"{state}: {_error(status)}")
 
-    async def _stop(self, life: Life, run_id: Optional[str], seconds: float,
+    async def _stop(self, life: Life, run_id: str, seconds: float,
                     work: Optional[Work] = None) -> Optional[dict[str, Any]]:
-        """Ask a run to stop: its last state, or None where it goes on (or nothing is known of it)."""
-        if run_id is None:
-            return None
+        """Ask a run to stop: its last state, or None where it goes on."""
         until, asked = time.monotonic() + seconds, False
         while (left := until - time.monotonic()) > 0:
             try:
@@ -232,6 +230,7 @@ class Turns:
                 if run_id is None:
                     return second.end(life, "it did not answer, long after the time limit of an answer", hard=True)
                 second.runs.accepted(key, run_id)
+                asked = None
             if asked is None:
                 asked = Work(life.pid)
                 if await self._stop(life, run_id, settings.member_stop_seconds, asked) is not None:
