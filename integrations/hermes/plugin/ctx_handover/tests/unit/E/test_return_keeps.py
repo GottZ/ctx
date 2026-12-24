@@ -635,6 +635,7 @@ def test_git_a_refused_return_changes_nothing(repo, committed, user_home):
 def test_git_a_file_changed_after_the_interruption_is_not_overwritten(repo, monkeypatch, nth):
     repo.rb.write("clean.txt", "edited there\n")
     repo.rb.write("w.txt", "edited there too\n")
+    repo.rb.remove("gone.txt")
     txn = repo.prepare_back()
     snap = txn.snapshot()
     with monkeypatch.context() as m:
@@ -644,9 +645,11 @@ def test_git_a_file_changed_after_the_interruption_is_not_overwritten(repo, monk
         except _Dies:
             pass
     repo.ra.write("clean.txt", "typed here since\n")
+    repo.ra.write("gone.txt", "written again since\n")
     with pytest.raises(gitops.ConflictError, match="changed while"):
         repo.commit(_resumed(repo, snap, txn.staging))
     assert repo.ra.path("clean.txt").read_text() == "typed here since\n"
+    assert repo.ra.path("gone.txt").read_text() == "written again since\n"
     assert repo.ra.path("w.txt").read_text() == MINE, "the rest is as it was"
 
 

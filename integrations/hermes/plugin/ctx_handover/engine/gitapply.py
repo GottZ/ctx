@@ -2200,8 +2200,6 @@ def _is_part_of(git: Git, repo: Path, tree: str, path: bytes, spec: GitEnvSpec, 
                     got = fh.read(len(chunk))
                     if got != chunk[: len(got)]:
                         break
-                    if len(got) < len(chunk):
-                        return True
                 else:
                     if not fh.read(1):
                         return True
