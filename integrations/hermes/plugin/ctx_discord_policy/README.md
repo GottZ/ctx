@@ -282,7 +282,9 @@ profile, the gateway also checks every 30 seconds whether a member profile lost 
 | `member_check_megabytes` | 512 | the memory the process may take for data, in MiB |
 
 A check that reaches a limit is ended, with every process it started, and the profile has not passed: its members' messages are
-dropped, it cannot be chosen, and an apply writes nothing into it and lets nobody in through it. The finding says which
+dropped, it cannot be chosen, and an apply lets nobody in through it. An apply writes nothing into a profile whose check ended
+before the write; where the write was made and what came after it was ended (reading the file back, the check of it), the apply
+says so, keeps its record of the file, and the next one goes on from there. The finding says which
 limit, what the check was reading, and what to do: take out of the profile what a member profile does not need, or raise the
 setting where the host is slow. The defaults are measured (Hermes 1.0.5, Python 3.14): the profiles above took 2.2 to 6.6 s
 and up to 16 s on a host with four times more to run than processors, and fit into 144 MiB; the most the check looks at,

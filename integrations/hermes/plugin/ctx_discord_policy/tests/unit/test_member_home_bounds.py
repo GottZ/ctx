@@ -390,11 +390,11 @@ def test_a_folder_is_not_listed_whole_to_see_whether_a_check_still_holds(tmp_pat
     monkeypatch.setattr(seen, "_scandir", Counted)
     folder = tmp_path / "plugins"
     _wide(folder, 9)
-    assert seen.listing(folder) == "more than 5" and len(listed) == 6, listed
+    assert seen.listing(folder) == seen._MORE and len(listed) == 6, listed
     _wide(tmp_path / "few", 3)
     before = seen.listing(tmp_path / "few")
     (tmp_path / "few" / "another").mkdir()
-    assert "more" not in before and seen.listing(tmp_path / "few") not in (before, "more than 5")
+    assert before != seen._MORE and seen.listing(tmp_path / "few") not in (before, seen._MORE)
 
 
 def test_the_plain_copy_of_a_document_is_bounded_and_needs_no_recursion():

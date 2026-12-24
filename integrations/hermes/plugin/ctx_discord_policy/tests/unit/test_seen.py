@@ -147,6 +147,32 @@ def test_a_link_led_elsewhere_shows(tmp_path, link):
     assert not found.same()
 
 
+def test_a_folder_with_more_entries_than_the_look_takes_is_the_same_only_while_nothing_moved_in_it(tmp_path, monkeypatch):
+    """The review bot: one more entry changed nothing in what was kept of such a folder, a FIFO among Hermes' caches say."""
+    monkeypatch.setattr(seen, "MOST", 5)
+    for i in range(9):
+        _write(tmp_path / "cache" / f"f{i}.txt")
+    found = look(lambda: os.listdir(tmp_path / "cache"))
+    assert found.same()
+    os.mkfifo(tmp_path / "cache" / "new.txt")
+    assert not found.same()
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_path_up_from_a_link_is_the_one_the_system_reads(tmp_path, monkeypatch, relative):
+    """The review bot: ``link/../bundles`` is beside what the link leads to, not beside the link."""
+    (tmp_path / "b" / "inner").mkdir(parents=True)
+    (tmp_path / "b" / "bundles").mkdir()
+    (tmp_path / "a" / "bundles").mkdir(parents=True)
+    (tmp_path / "a" / "link").symlink_to(tmp_path / "b" / "inner")
+    monkeypatch.chdir(tmp_path / "a")
+    folder = "link/../bundles" if relative else f"{tmp_path}/a/link/../bundles"
+    found = look(lambda: os.listdir(folder), leave_out=[tmp_path / "a"])       # and not left out for its first letters
+    assert found.same()
+    _write(tmp_path / "b" / "bundles" / "new.yaml")
+    assert not found.same()
+
+
 def test_what_other_threads_read_is_noted_too(tmp_path):
     """Hermes loads a profile's plugins in threads."""
     paths = [tmp_path / f"p{i}" / f"f{j}" for i in range(16) for j in range(40)]

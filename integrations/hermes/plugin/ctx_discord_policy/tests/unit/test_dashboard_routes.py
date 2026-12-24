@@ -784,3 +784,17 @@ def test_every_page_field_has_a_catalogue_entry_and_exists_in_the_schema(web):
         for path in section.fields:
             assert path in leaves, path
             assert path in web.catalog.FIELDS or path in web.catalog.HIDDEN, path
+
+
+def test_the_limits_of_the_check_are_saved_and_read_as_the_check_reads_them(web):
+    """The review bot: a limit above the longest guidance text came back as that, and one below 1 as 0."""
+    got = web.call("GET", "/settings").body
+    assert got["values"]["member_check_seconds"] == 120 and got["values"]["member_check_megabytes"] == 512
+    saved = web.call("PUT", "/settings", {"expected_digest": got["digest"], "values": {"member_check_megabytes": 32768}})
+    assert saved.status == 200 and saved.body["values"]["member_check_megabytes"] == 32768, saved.body
+    assert web.backend.writes[-1] == {"member_check_megabytes": 32768}
+    for refused in (0, -5, True, "300", 1.5):
+        assert web.call("PUT", "/settings", {"expected_digest": saved.body["digest"],
+                                             "values": {"member_check_seconds": refused}}).status == 422, refused
+    web.backend.settings["member_check_seconds"] = 0
+    assert web.call("GET", "/settings").body["values"]["member_check_seconds"] == 120

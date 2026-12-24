@@ -126,7 +126,10 @@ def normalise(raw: Mapping[str, Any]) -> dict[str, Any]:
             out[key] = value if isinstance(value, bool) else default
         elif isinstance(default, int):
             ok = isinstance(value, int) and not isinstance(value, bool)
-            out[key] = max(0, min(value, HARD_PROMPT_LIMIT)) if ok else default
+            if key == "guild_prompt_max_chars":
+                out[key] = max(0, min(value, HARD_PROMPT_LIMIT)) if ok else default
+            else:                                           # the limits of the check, as config.setting reads them
+                out[key] = value if ok and value >= 1 else default
         else:
             out[key] = value if isinstance(value, str) else default
     out["member_search"] = member_search_of(raw)

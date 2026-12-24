@@ -31,6 +31,7 @@ from .. import hermes_api
 # leave one and the same signature.
 TICK = 2.0
 MOST = hermes_api.HOME_ENTRIES
+_MORE = "more"
 _VIRTUAL = ("/proc", "/sys", "/dev")
 _stat, _lstat, _scandir = os.stat, os.lstat, os.scandir
 
@@ -64,7 +65,7 @@ def _times(path: Any) -> Any:
 
 def listing(folder: Any, large: Optional[dict[str, bool]] = None) -> str:
     """A hash of the names of a folder's entries with their kinds, a link with the kind of what it leads to; of a folder with
-    more than :data:`MOST` entries only that: a check does not look at more of them, and such a profile fails. ``large``
+    more than :data:`MOST` entries only that (:data:`_MORE`), which says nothing of what is in it. ``large``
     gets, for each ``.json`` file in it, whether it is larger than what Hermes may read of one: the look takes that from the
     listing (``hermes_api._state_kind``), and nobody opens the file."""
     rows: list[bytes] = []
@@ -72,7 +73,7 @@ def listing(folder: Any, large: Optional[dict[str, bool]] = None) -> str:
         with _scandir(folder) as found:
             for entry in found:
                 if len(rows) >= MOST:
-                    return f"more than {MOST}"
+                    return _MORE
                 path = os.path.join(folder, entry.name)
                 if entry.is_symlink():
                     kind = "l" + _kind(path)
@@ -120,7 +121,8 @@ class Seen:
         for path, noted in self.folders.items():
             times = _times(path)
             if noted[0] is None or noted[0] != times:
-                if listing(path) != noted[1]:
+                now = listing(path)
+                if now != noted[1] or now == _MORE:
                     return False
                 noted[0] = None if _young(times) else times       # moved, and holds what it held
         return True
@@ -154,10 +156,11 @@ class Notes:
             path = os.fsdecode(path)
         except TypeError:                     # a descriptor, or nothing
             return
-        path = os.path.abspath(path or ".")
+        # not normalised: what "link/.." is the system knows, the text of the path does not
+        path = os.path.join(os.getcwd(), path) if path else os.getcwd()
         if path in self.paths and not (listed and path not in self.folders):
             return
-        if os.path.join(path, "").startswith(self.leave_out):
+        if os.path.join(path, "").startswith(self.leave_out) and os.pardir not in path.split(os.sep):
             return
         if path not in self.paths:
             signature = self.paths[path] = sign(path)
