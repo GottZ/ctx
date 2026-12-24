@@ -129,7 +129,8 @@ never merged. The answer says whether the other machine was told.
 Moves to the other machine:
 
 - The whole conversation, with every tool call and tool output, and the session's side files (long tool outputs, hook
-  outputs, terminal outputs). Attached images show again only where the same file path exists on the other machine.
+  outputs, terminal, script and subagent outputs, and the originals of tool results Hermes shortened to save context).
+  Attached images show again only where the same file path exists on the other machine.
 - The project folder. In a git project: all branches, the stash, and changes you have not committed yet, new files
   included. Files that git ignores (build outputs, caches) stay here. Without git: the session's working folder, as it
   is.

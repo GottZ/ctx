@@ -97,7 +97,7 @@ def test_copy_equals_a_direct_build(tmp_path, store):
 
 
 def test_copy_keeps_the_target_file_identity(tmp_path, store):
-    """★ The copy keeps the target's ``application_id`` and ``state_meta`` identity rows, so the open
+    """★ The copy keeps the target's ``application_id`` and its own ``state_meta`` rows, so the open
     ``SessionDB`` — which compares the header id on every write (``hermes_state.py:1240-1250``) — keeps writing,
     also after a checkpoint moved the copied pages into the main file.
 
@@ -108,19 +108,40 @@ def test_copy_keeps_the_target_file_identity(tmp_path, store):
     try:
         probe = sqlite3.connect(path)
         app_before = probe.execute("PRAGMA application_id").fetchone()[0]
-        meta_before = sorted(probe.execute("SELECT key, value FROM state_meta").fetchall())
+        meta_before = dict(probe.execute("SELECT key, value FROM state_meta").fetchall())
         probe.close()
         builder = SessionBuilder(db, clock=FakeClock(), templates=store)
         sid = large_segment(builder, **SHAPE)
         assert store.copies == 1
         probe = sqlite3.connect(path)
         assert probe.execute("PRAGMA application_id").fetchone()[0] == app_before != 0
-        assert sorted(probe.execute("SELECT key, value FROM state_meta").fetchall()) == meta_before
+        meta = dict(probe.execute("SELECT key, value FROM state_meta").fetchall())
+        assert "store_instance_id" in meta_before
+        assert {key: meta.get(key) for key in meta_before} == meta_before
+        # rows a fresh store does not have yet and the first session writes (v1.1.0: ``sessions_list_revision``)
+        # are what a direct build writes
+        assert {k: v for k, v in meta.items() if k not in meta_before} == _written_meta(tmp_path / "direct")
         probe.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         probe.close()
         builder.turns(sid, 2)
         db.set_session_title(sid, "after copy")
         assert db.get_session(sid)["title"] == "after copy"
+    finally:
+        db.close()
+
+
+def _written_meta(path) -> dict[str, str]:
+    """The ``state_meta`` rows a direct build of the shape adds to a fresh store."""
+    db = _db(path)
+    try:
+        probe = sqlite3.connect(path / "state.db")
+        try:
+            before = dict(probe.execute("SELECT key, value FROM state_meta").fetchall())
+            large_segment(SessionBuilder(db, clock=FakeClock()), **SHAPE)
+            after = dict(probe.execute("SELECT key, value FROM state_meta").fetchall())
+        finally:
+            probe.close()
+        return {k: v for k, v in after.items() if k not in before}
     finally:
         db.close()
 

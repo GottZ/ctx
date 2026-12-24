@@ -102,7 +102,7 @@ def test_r3_e_h11_job_cap_counts_git_and_extra_items(
     _, git_item = pack(git, src.root, staging, cfg, store, item_id="g")
     extra_src = user_home / "extra.bin"
     extra_src.write_bytes(os.urandom(600 * 1024))
-    extra_item = {"item_id": "e", **filetree.pack_file(extra_src, store)}
+    extra_item = {"item_id": "e", **filetree.pack_file(extra_src, store, cfg=cfg)}
     steps = {
         "git": (
             _plan_item(ItemKind.GIT_REPO, "g", src.root),

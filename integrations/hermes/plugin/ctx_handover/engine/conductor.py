@@ -147,6 +147,9 @@ TARGET_PRE_COMMIT = frozenset(
     {"open", "context_staged", "negotiated", "data_staged", "preparing", "prepared", "delta_applying", "resetting"}
 )
 """Target states before ``committing`` (DESIGN §3.3): the target has not entered its commit."""
+_LOST = {"size": "too large", "special": "special file", "unreadable": "unreadable"}
+"""Reasons of a pack item's ``skipped`` list that name a file the user has and the copy lacks, in the words of the plan.
+The others are no loss: ignored by the project's rules, or gone while the folder was read."""
 BUSY_ELSEWHERE = "busy_elsewhere"
 """``InvalidState.details.reason`` of a participant whose job row another process owns (``_epoch``)."""
 PEER_SIDE = {Mode.PUSH: "target", Mode.PULL: "source"}
@@ -1472,7 +1475,9 @@ class Conductor:
     def _left_behind(self, pack_id: str, final: FinalPlan) -> list[dict]:
         """What stays behind although the plan includes its item (contracts V34, V09; R23): every pack item's
         ``excluded`` entries — secrets, stash entries withheld as a whole (``why == "stash_secret"``) and what the
-        source's policy refused — plus the suspected secrets a blanket *yes* dropped (R25), each ``{"path", "why",
+        source's policy refused —, the files of a folder that did not travel for what they are (``_LOST``; not the
+        ignored ones), every single file (an extra, a session file) that was not packed after all, with its
+        ``skipped`` reason, plus the suspected secrets a blanket *yes* dropped (R25), each ``{"path", "why",
         "item_id"}``. The pack document is read through ``VerifiedBlocks`` (id-checked, size-capped); a path inside a
         work tree is named below the item's directory name (``proj/.env`` — short enough that every name fits the
         note's lines), stash entries keep E's text."""
@@ -1484,10 +1489,16 @@ class Conductor:
             if not isinstance(item, dict):
                 continue
             item_id = str(item.get("item_id") or "")
-            for entry in item.get("excluded") or ():
+            why = item.get("skipped")
+            if isinstance(why, str) and not item.get("object") and roots.get(item_id):
+                out.append({"path": roots[item_id], "why": _LOST.get(why, why), "item_id": item_id})
+                continue
+            lost = [e for e in item.get("skipped") or () if isinstance(e, dict) and e.get("why") in _LOST]
+            for entry in (*(item.get("excluded") or ()), *lost):
                 if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
                     continue
                 why = str(entry.get("why") or "excluded")
+                why = _LOST.get(why, why)
                 path = entry["path"]
                 root = (roots.get(item_id) or "").rstrip("/\\")
                 name = root.replace("\\", "/").rsplit("/", 1)[-1]
