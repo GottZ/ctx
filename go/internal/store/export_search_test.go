@@ -47,8 +47,8 @@ var SearchRanksOverIndexesForTest = searchRanksOverIndexes
 
 // RankedStatementBeforeForTest turns a statement of such a search into the one
 // it was before: the two text conditions, the predicate of the full-text
-// indexes beside them, and the type exclusion as NOT. bare leaves the
-// predicate out. It returns "" for any other statement.
+// indexes beside them, the type filter over the plain list and the type
+// exclusion as NOT. bare leaves the predicate out. It returns "" for any other statement.
 func RankedStatementBeforeForTest(sql string, bare bool) string {
 	if strings.Count(sql, rankedFullTextSQL(2)) != 1 {
 		return ""
@@ -58,7 +58,10 @@ func RankedStatementBeforeForTest(sql string, bare bool) string {
 		before += " AND " + hardFTSDenyConjunct
 	}
 	sql = strings.Replace(sql, rankedFullTextSQL(2), before, 1)
+	sql = rankedTypesRe.ReplaceAllString(sql, "type_name = ANY($$$1::text[])")
 	return rankedExcludeRe.ReplaceAllString(sql, "NOT (type_name = ANY($$$1::text[]))")
 }
+
+var rankedTypesRe = regexp.MustCompile(`array_position\(\$(\d+)::text\[\], type_name\) IS NOT NULL AND type_name = ANY\(\$\d+::text\[\]::text::text\[\]\)`)
 
 var rankedExcludeRe = regexp.MustCompile(`\(type_name = ANY\(\$(\d+)::text\[\]\)\) IS NOT TRUE`)

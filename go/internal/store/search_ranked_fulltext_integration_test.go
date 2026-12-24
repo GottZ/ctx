@@ -272,7 +272,7 @@ func rankedRegistry(t *testing.T, pool *pgxpool.Pool) *blocktype.Set {
 //
 // The planner counts a block that both indexes hold twice, so it leaves them for
 // a word in more than half of the blocks it would test otherwise: a word in
-// every block, or, for a search that names its type, one in half of the blocks
+// every block, or, for a search that names its type, one in most of the blocks
 // of the type. Each ranked block is then tested once and those with the word
 // ranked, at most two and a half times the yardstick.
 func TestSearchRankedFullTextFrequentWord(t *testing.T) {
@@ -300,7 +300,7 @@ func TestSearchRankedFullTextFrequentWord(t *testing.T) {
 				for form, p := range map[string]store.SearchBlocksParams{"types left out": rankedSearch(set, word, "private"), "type named": rankedTypes(word, "private")} {
 					got := rankedExplain(t, pool, map[string]string{"random_page_cost": plan.rpc}, plan.generic, p)
 					bound := yard[word] + yard[word]/10 + int64(de+en) + 32
-					if share == 100 || share >= 50 && len(p.Types) > 0 {
+					if share == 100 || share >= 80 && len(p.Types) > 0 {
 						bound = yard[word]*5/2 + int64(de+en)
 					}
 					name := fmt.Sprintf("%s beside %d+%d pages, %s, %s", word, de, en, form, rrPlanName(plan.rpc, plan.generic))
@@ -340,6 +340,64 @@ func TestSearchRankedFullTextSmallVocabulary(t *testing.T) {
 		}
 	}
 }
+
+// rankedRare is rankedStore(8000, 0) with one ranked block in seventeen turned
+// into an insight, whatever words it holds: a rare type.
+func rankedRare(ctx context.Context, pool *pgxpool.Pool) error {
+	if err := rankedStore(8000, 0)(ctx, pool); err != nil {
+		return err
+	}
+	for _, sql := range []string{
+		`ALTER TABLE context_blocks DISABLE TRIGGER USER`,
+		`UPDATE context_blocks SET type_name = 'insight' WHERE type_name = 'knowledge' AND abs(hashtext(title)) % 17 = 0`,
+		`ALTER TABLE context_blocks ENABLE TRIGGER USER`,
+		`VACUUM ANALYZE context_blocks`,
+	} {
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			return fmt.Errorf("%.60s: %w", sql, err)
+		}
+	}
+	return nil
+}
+
+// TestSearchRankedFullTextRareType: a search that names a rare type reads the
+// vectors of the blocks of the type that hold its words, for words far more
+// frequent than the type as well: it combines the index of the type with the
+// full-text indexes. The planner took one of them for redundant beside the
+// other (rankedTypesSQL) and tested every block of the type. Where another
+// filter finds the rows, a row is asked for its type before its vectors.
+func TestSearchRankedFullTextRareType(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupSeededTestDB(t, "h1b-ranked-rare", rankedRare)
+	for _, words := range []string{rankedWord(5), rankedWord(20), rankedWord(50), rankedWord(20) + " " + rankedWord(50)} {
+		var all, holding int64
+		if err := pool.QueryRow(context.Background(), `SELECT count(*), count(*) FILTER (WHERE ts_en @@ plainto_tsquery('english', $1))
+			FROM context_blocks WHERE type_name = 'insight' AND scope = 'private'`, words).Scan(&all, &holding); err != nil {
+			t.Fatal(err)
+		}
+		for _, rpc := range testdb.RandomPageCosts {
+			p := store.SearchBlocksParams{Query: words, ReadScopes: []string{"private"}, Limit: store.SearchDefaultLimit, Compact: true, Types: []string{"insight"}}
+			got := rankedExplain(t, pool, map[string]string{"random_page_cost": rpc}, false, p)
+			t.Logf("%s, random_page_cost %s: %d buffers over %s (%.1f ms), %d of %d blocks of the type hold it", words, rpc, got.buffers, got.way(), got.ms, holding, all)
+			if bound := 9*holding + 100; got.buffers > bound {
+				t.Errorf("%s, random_page_cost %s: %d buffers over %s, more than %d: it tests the blocks of the type without the word", words, rpc, got.buffers, got.way(), bound)
+			}
+		}
+	}
+	for _, rpc := range testdb.RandomPageCosts {
+		p := rankedTypes(rankedWord(100), "zweite")
+		p.Category = "fach4"
+		got := rankedExplain(t, pool, map[string]string{"random_page_cost": rpc}, false, p)
+		filter := rankedFilter.FindString(got.plan)
+		if typ, text := strings.Index(filter, "array_position("), strings.Index(filter, "ts_de @@"); typ < 0 || text < 0 || typ > text {
+			t.Errorf("random_page_cost %s: over %s a row's vectors are tested before its type: %s", rpc, got.way(), filter)
+		}
+	}
+}
+
+var rankedFilter = regexp.MustCompile(`"Filter": ".*ts_de @@.*"`)
 
 // TestSearchRankedFullTextNotCompiled: the higher costs do not have the
 // statement compiled, which takes longer than most searches run.
@@ -505,7 +563,7 @@ func TestSearchRankedFullTextSameAnswer(t *testing.T) {
 			p.TagsAll = []string{pick("t3", "t4")}
 		}
 		if now(30) {
-			p.Types = append([]string{pick("knowledge", "insight", "reference")}, some([]string{"knowledge", "reference", "gibtesnicht"})...)
+			p.Types = append([]string{pick("knowledge", "insight", "reference")}, some([]string{"knowledge", "reference", "gibtesnicht", "NULL", `mit, "Komma" \ {und}`, ""})...)
 		}
 		if now(20) {
 			p.GrantedBlockIDs = ids[:1+rng.IntN(len(ids))]

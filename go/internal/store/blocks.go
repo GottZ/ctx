@@ -3211,7 +3211,11 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	// non-knowledge filter values by predicate implication; the unfiltered
 	// default view stays the knowledge-dominated browse path.
 	if len(types) > 0 {
-		whereClauses = append(whereClauses, fmt.Sprintf("type_name = ANY($%d::text[])", argIdx))
+		only := "type_name = ANY($%d::text[])"
+		if ranked {
+			only = rankedTypesSQL
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf(only, argIdx))
 		args = append(args, types)
 		argIdx++
 	}
