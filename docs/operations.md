@@ -403,7 +403,7 @@ docker compose logs ctx | grep '"store: write reject' | grep '"api_key_id":"<key
 `search.leave_out_never_ranked` (env `CTX_SEARCH_LEAVE_OUT_NEVER_RANKED`, default `false`, hot, tenant-overridable) decides what a full-text search answers when it names no `types`. It applies to every surface that reaches the block search: `POST /api/search`, the MCP `search` tool, `ctx search … query:…` and the web chat's `ctx_search`.
 
 - **`false` (the default):** every type, as before the key existed. The two full-text GIN indexes have been partial since migration 145 (they leave out `checkpoint` and `system-meta`), so such a search cannot use them and reads the text vectors of every visible block. On a store with many checkpoint parts this is most of its cost: at 10,000 blocks with 57 % checkpoint parts it read 95,200 buffers (`TestSearchUntypedFullTextLeavesOutNeverRankedCost`), and it grows with the checkpoint volume.
-- **`true`:** a full-text search without `types` also excludes the types `query` never ranks — every type whose retrieval policy is `excluded` in the caller's tenant-resolved registry (`checkpoint`, `system-meta`, `insight`, `catalog` on a stock registry; a tenant's own excluded type for that tenant). The search then uses both partial indexes, under a custom and a generic plan: 105 buffers instead of 95,200 in the same measurement. Before [Migration 215](#migration-215-a-full-pending-list-no-longer-turns-a-full-text-search-into-a-scan-of-the-table) it did so only while the lists in which these indexes collect new entries were short. A search that names `types` gets exactly those types, `types_exclude`, `category`, `tags` and `limit` work as before, and a listing (empty query) and `recent` are not affected. `POST /api/search` echoes the types it left out in `filters.types_exclude`, and on their own in `filters.types_left_out`. When a search finds nothing, the MCP tool, the chat tool and `ctx search --lines` (on stderr) name them as well, so the caller knows to ask again with one of them in `types`. The names are those of the caller's registry, the ones `GET /api/types` lists for the key.
+- **`true`:** a full-text search without `types` also excludes the types `query` never ranks — every type whose retrieval policy is `excluded` in the caller's tenant-resolved registry (`checkpoint`, `system-meta`, `insight`, `catalog` on a stock registry; a tenant's own excluded type for that tenant). The search then uses both partial indexes, under a custom and a generic plan: 105 buffers instead of 95,200 in the same measurement. Before [Migration 215](#migration-215-a-full-pending-list-no-longer-turns-a-full-text-search-into-a-scan-of-the-table) it did so only while the lists in which these indexes collect new entries were short, and only for words that are not frequent ([What a search over the ranked types costs](#what-a-search-over-the-ranked-types-costs)). A search that names `types` gets exactly those types, `types_exclude`, `category`, `tags` and `limit` work as before, and a listing (empty query) and `recent` are not affected. `POST /api/search` echoes the types it left out in `filters.types_exclude`, and on their own in `filters.types_left_out`. When a search finds nothing, the MCP tool, the chat tool and `ctx search --lines` (on stderr) name them as well, so the caller knows to ask again with one of them in `types`. The names are those of the caller's registry, the ones `GET /api/types` lists for the key.
 - **A block looked up by its title** costs the same in both states. A search whose `types` names only never-ranked types reads the block titled exactly like its text from the unique index on (scope, category, title) before it ranks anything ([api](api.md), "Exact title"). The head search of `ctx_checkpoint` and `ctx_handover` is such a search. In a category of 100,000 heads it reads 4 to 10 buffers with a category and 24 to 34 without one, in a scope of 41 categories (`TestSearchExactTitleCost`); the ranked search read 320,309. Without a category the cost follows the number of categories in the scope, up to two index descents for each: 25 to 36 buffers at 41 categories and 1,000,000 heads, 877 at 2,001, 2,036 at 5,001 (where every category holds 500 blocks the two descents show: 3,093 buffers at 502 categories). What the other scopes of the store hold does not matter: the search runs with sorts off and takes its rows in the order of that index, so the planner has no other index to choose (`TestSearchExactTitleBesideManyTenants`). A search that finds no such title, the first checkpoint of every chain among them, still ranks and reads the vectors of every row of the type; the `title` filter does not, and it leaves no type out, so `ctx search "title:…"` finds such a block without `types:`.
 - **Tenants:** the caller's registry decides. A tenant's own excluded type is left out for that tenant. The type API refuses a tenant overlay that ranks `checkpoint` or `system-meta`; should a registry rank one of them all the same, the type stays in, the search cannot declare the index predicate and costs what it costs with the key off. A type the caller's registry does not know stays in, because the MCP tool could not name it.
 
@@ -422,6 +422,42 @@ ctx settings unset search.leave_out_never_ranked        # back to the default (o
 - `insight` and `catalog` blocks drop out as well: `ctx_checkpoint` with `prefetch_mode: search`, and its `ctx_search` without `types`, no longer get the session insights it otherwise keeps visible.
 
 **The planned change of the default.** The default is meant to become `true` in a later release, once the shipped clients that look these blocks up without a type are gone: that waits on the Hermes plugin catalog pinning `ctx_checkpoint` 0.16.0 or later, and on the one pointer in ctx itself that still names no type (the insight prefetch above). Until then, switch it on per instance or per tenant where every client names the type.
+
+### What a search over the ranked types costs
+
+This is every full-text search that leaves `checkpoint` and `system-meta` out, by the setting above or by the `types` or `types_exclude` it names. It reads the text vectors of the blocks that hold its words, whether the words are rare or frequent, and never those of a type it leaves out.
+
+PostgreSQL does not know what it takes to read a block's two text vectors: it counts a row as a hundredth of a page, and testing or ranking one reads about six. So for a frequent word it scanned the table and tested every ranked block, which looked cheaper than the two full-text indexes. The search now runs in a read-only transaction of its own. Its planner settings say what a row and an index entry cost here, and it is planned with its words and scopes every time, which takes about 1 ms (`go/internal/store/search_ranked_fulltext.go`). The settings end with the search. The answer is the same, row for row (`TestSearchRankedFullTextSameAnswer`).
+
+Buffers read by a search for one word, before and now, on a store of 12,600 blocks. Half of them are checkpoint parts, the caller reads four of five, and the word stands in the same share of every type (`TestSearchRankedFullTextMeasure`, `random_page_cost` 4, planned with the word, on the production image):
+
+| The word stands in | Pending lists empty | Full at 1 MB each | At 3.4 MB each |
+|---:|---:|---:|---:|
+| 1 % | 437 → 406 | 693 → 662 | 34,403 → 1,286 |
+| 5 % | 1,869 → 1,882 | 33,923 → 2,138 | 35,015 → 2,762 |
+| 20 % | 7,424 → 7,165 | 36,206 → 7,422 | 37,298 → 8,046 |
+| 50 % | 17,513 → 17,247 | 40,829 → 17,504 | 41,921 → 18,128 |
+| 80 % | 44,926 → 26,520 | 45,374 → 26,777 | 46,466 → 27,401 |
+| every block | 47,977 → 47,956 | 48,425 → 48,405 | 49,517 → 49,497 |
+
+At `random_page_cost` 1.1 the search left the indexes later (from 50 % on beside lists of 1 MB, from 20 % on beside the longer ones) and reads the same now.
+
+On a store of 1,000,000 blocks, half of them checkpoint parts, with empty lists:
+
+| Caller | The word stands in | Before | Now |
+|---|---:|---:|---:|
+| reads 600,000 blocks | 1 % | 27,358 buffers, 87 ms | 28,872, 60 ms |
+| | 20 % | 538,314, 1.1 s | 538,314, 1.0 s |
+| | 80 % | 3,524,461, 2.5 s | 2,064,346, 2.2 s |
+| the same, with `work_mem` at 4 MB | 20 % | 3,768,076, 2.7 s | 538,314, 1.3 s |
+| reads 1,000 blocks | 50 % | 2,410, 85 ms | 6,042, 12 ms |
+
+- **A word in more than half of the blocks.** The planner counts a block twice when both language indexes hold it, as nearly every match is. So it leaves the indexes for a word in more than half of the blocks it would have to test otherwise: a word in nearly every block, or, when the search names its type, one in more than half of the blocks of that type. The search then tests each ranked block the caller reads, at most two and a half times what the indexes would read.
+- **A caller with few blocks in a large store** gets them from the index of its scope when the word is frequent. The full-text indexes hold the entries of every tenant.
+- **Memory.** Where `work_mem` holds no exact bitmap of the matching rows, PostgreSQL keeps whole pages and tests every row on them, the types left out included. For this search `work_mem` is therefore raised to 64 bytes for each page of `context_blocks` where it is smaller: 10 MB at 1,000,000 blocks, about 107 MB at 10,000,000, for each bitmap of the plan. A search uses it only as far as the blocks with its words spread. An operator who sizes `work_mem` for many connections has to count that in.
+- **Parallel workers** start when they are worth as many rows as in any other statement, so not on a small store.
+
+A search that leaves none of these types out is planned as before.
 
 ## The read record in `context_access_log`
 
@@ -3884,7 +3920,7 @@ Issue #342. One storage parameter, `gin_pending_list_limit = 1024` (kB), on the 
 
 A GIN index collects new entries in a list and sorts them in when the list is full. Every search reads the whole list, and the planner counts each of its pages like a page read at random. PostgreSQL lets a list grow to 4 MB unless told otherwise. Two such lists cost the planner about 4,100 points; the scan of the whole table cost it 2,300 on a store of 12,600 blocks, because it does not count what it takes to unpack the text vectors. So whenever the two lists together passed about 500 pages, a search read the vector of every ranked block: 128 ms at the median of 40 real searches with `search.leave_out_never_ranked` on, instead of under 10.
 
-**What the planner does at which limit.** The 585 searches of five weeks on that store, planned again there (`EXPLAIN`, 2026-12-24). A search leaves the indexes when the two lists together hold more pages than it has room for: 413 at the least, 532 at the median.
+**What the planner did at which limit,** before the search told it what a row costs ("A frequent word" below). The 585 searches of five weeks on that store, planned again there (`EXPLAIN`, 2026-12-24). A search leaves the indexes when the two lists together hold more pages than it has room for: 413 at the least, 532 at the median.
 
 | Limit of each list | Pages of two full lists | Searches that scan the table beside two full lists |
 |---|---:|---:|
@@ -3907,7 +3943,7 @@ A GIN index collects new entries in a list and sorts them in when the list is fu
 
 **From which size on it decides nothing.** The scan grows with the table, the lists do not. By proportion, with rows as wide as on that store, two full lists of 1 MB change none of those plans from about 8,000 blocks on, two of 4 MB from about 31,000 on; below, a scan reads few vectors.
 
-**A frequent word still tips the plan.** Beside two full lists of 1 MB, a search for one word scans the table when the word stands in about one of twenty ranked blocks or more, on a store of 12,600 (6,300 of them ranked, custom plan): at 5 % it took 57 ms instead of the 3.4 ms beside empty lists; at 1, 2 and 3 % it stayed on the indexes. Beside empty lists it scans only when the word stands in most of them (at 80 %, not yet at 50 %). The answer is the same, it only takes longer. The room grows with the table: by proportion, full lists stop tipping the plan from about 30,000 blocks on for a word in one of ten ranked blocks, and only from the order of 100,000 on for one in a fifth to half of them. So this migration alone is no ground for turning the default of `search.leave_out_never_ranked` to `true`: that takes a search that never scans the table for such a word.
+**A frequent word.** With the limit alone, a search for one word still scanned the table beside two full lists of 1 MB when the word stood in about one of twenty ranked blocks or more, and beside empty lists when it stood in most of them. Since the next change (PR #855) it does so only for a word in nearly every block ([What a search over the ranked types costs](#what-a-search-over-the-ranked-types-costs)), and the plan no longer hangs on the limit: beside two lists of 4 MB the search stays on the indexes as well. The limit still bounds what every search reads of the lists and how long the write that finds one full takes.
 
 **Another value.** The number belongs to the store, so an operator may change it, and the schema contract does not compare it on these two indexes (`TestPendingListLimitIsTheOperators`):
 
