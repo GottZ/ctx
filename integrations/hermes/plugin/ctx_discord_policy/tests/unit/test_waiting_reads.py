@@ -140,6 +140,31 @@ def test_a_folder_of_bundles_that_cannot_be_listed_is_none_without_bundles(tmp_p
     assert hermes_api.bundle_names(tmp_path) is None
 
 
+@pytest.mark.parametrize("name", ["cache/revoked-skills.json", ".hub/lock.json", "skills/.hub/lock.json",
+                                  "skills/notes/.hub/lock.json"])
+def test_what_hermes_asks_about_revoked_skills_is_looked_at_and_may_grow(tmp_path, name):
+    """Hermes main (a223631c1d15) reads the list of revoked skills and the hub's record of installed ones while the check
+    runs. It writes both itself and they grow: only what it may read of the home together bounds them. Red on 4.2.9: the
+    record was not looked at but below ``skills/``, and there not for its size."""
+    home = tmp_path / "members"
+    path = home / name
+    path.parent.mkdir(parents=True)
+    assert name.startswith("skills/notes") or path in hermes_api.home_paths(home)       # Hermes opens it without asking
+    with path.open("wb") as grown:
+        grown.truncate(4 * hermes_api.SMALL_FILE_LIMIT)
+    assert path in hermes_api.home_paths(home) and hermes_api.home_paths(home).count(path) == 1
+    assert hermes_api.home_unreadable(home) == []
+    with path.open("wb") as grown:
+        grown.truncate(hermes_api.HOME_READ_BYTES + 1)
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_MUCH)]
+    path.unlink()
+    path.symlink_to("/proc/version")
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.VIRTUAL)]
+    path.unlink()
+    os.mkfifo(path)
+    assert hermes_api.home_unreadable(home) == [(path, "a FIFO")]
+
+
 def test_json_hermes_could_not_hold_is_named_and_other_large_files_are_not(world):
     home = world.home("members")
     for name in ("state.db", "cache/thumbs.bin", "cache/routes.json"):

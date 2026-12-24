@@ -2,6 +2,39 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.10
+
+What the review of 4.2.9 left open (#738). None of it needs a member of a server: each point takes a damaged file, a full
+disk or someone who edits the files on the host. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway,
+then apply.
+
+### Security
+
+- **A profile nobody can say is for members holds its answers until they are filtered.** Hermes asks for that once, when it
+  loads a profile's plugins, and the plugin took "the policy cannot be read" for "no", and a `config.yaml` that is there and
+  cannot be read for one without its Discord row. A member profile whose Discord row was edited by hand, loaded while the
+  policy was damaged, was not held. The hold is also what makes Hermes withhold an answer whose filter fails or takes longer
+  than `plugins.hook_callback_timeout`; without it the text goes out as the model wrote it. A contract test runs a filter
+  past that limit. The price: an operators' profile loaded in such a moment answers in one piece, on every platform, until
+  the gateway restarts.
+
+### Fixed
+
+- **A full disk no longer ends an apply with a bare error of the system.** The plugin's record of what it wrote
+  (`managed.json`) could not be saved, and nothing said which profiles were written before. The error names them now, on the
+  command line and in `/policy`, with what is left to do. `release` names those it gave back, and those it could not.
+- A refused run that took members out of Hermes' allowlist and then could not save that record said that the removals could
+  not be written. It says that they are written, and that the record is not saved.
+- A damaged policy is one traceback in the log for each tool call, not two.
+- What Hermes main added since (a223631c1d15) is taken in: `plugins.system_prompt_sections_max_chars` is allowed in a member
+  profile, and `cron.proactive` falls under `cron`, which stays with the operator. Hermes asks for each skill whether it was
+  revoked, so the look lists the two files it reads for that (`cache/revoked-skills.json` and the skills hub's
+  `.hub/lock.json`) before Hermes is asked. A member profile fails for one that is no regular file, or that comes to more
+  than 32 MiB with the other files Hermes reads whole; 4.2.9 passed most of these.
+- README: what the look allows of spaces in a `.env` is a sum over the file. One row of more than 2 048 is named, and so are
+  five of 1 000.
+
 ## 4.2.9
 
 What was left of #738, the list of points the checks of 4.2.5 to 4.2.8 did not settle. A member of a server reaches none of

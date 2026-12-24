@@ -534,7 +534,12 @@ def runs_as_member(instance: Instance, turn: Any) -> bool:
     """Whether a turn is a member's to the hooks, and its answer goes through the filter: every turn of a member profile.
     Where the policy cannot be read, so that nobody can say which profile is one, every turn but an operator's, which then
     gets no tool at all: a turn Hermes let run past the time limit of ``pre_llm_call`` has no other check."""
-    member = instance.is_member_profile()
+    return _as_a_members(instance, turn, instance.is_member_profile())
+
+
+def _as_a_members(instance: Instance, turn: Any, member: Optional[bool]) -> bool:
+    """:func:`runs_as_member` with the answer of ``is_member_profile`` at hand: asking again reads the policy again, and
+    writes its failure into the log a second time."""
     return not (turn.actor_id and _is_operator(instance.root, turn.actor_id)) if member is None else member
 
 
@@ -593,7 +598,7 @@ def make_pre_tool_call(instance: Instance):
             if not turn.is_discord:
                 return None
             member = instance.is_member_profile()
-            if member is None and runs_as_member(instance, turn):
+            if member is None and _as_a_members(instance, turn, member):
                 return {"action": "block", "message": BLOCK_NOT_OPERATOR}       # nobody can say whether it is one
             if member:
                 from .. import tools
@@ -633,15 +638,20 @@ def hook_names(instance: Instance) -> list[str]:
 def holds_stream(instance: Instance) -> bool:
     """Whether a member's answer must not stream: a profile the policy names for members, or one the plugin
     prepared for them (its Discord toolsets are the plugin's). Hermes then sends the answer once, after the
-    filter (``hold_stream``); an operators' profile keeps its streaming."""
+    filter (``hold_stream``), and a fixed notice where the filter fails or takes longer than Hermes waits for a hook; without
+    the hold it sends the answer as the model wrote it then. An operators' profile keeps its streaming, but where the policy
+    or the profile's ``config.yaml`` cannot be read: Hermes asks once, when the profile's plugins load, so "nobody can say"
+    counts as a yes until they load again."""
     if instance.is_bot_profile:
         return False
-    if instance.is_member_profile():
+    if instance.is_member_profile() is not False:
         return True
     from .. import hermes_api
     from ..managed.desired import MEMBER_TOOLSETS
 
-    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home), distinct=False) or {}
+    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home), distinct=False)
+    if config is None:
+        return not hermes_api.config_is_empty(instance.home)            # there, and nobody can read it
     toolsets = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
     return list(toolsets.get("discord") or ()) == list(MEMBER_TOOLSETS)
 

@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 
 from .. import hermes_api, manage
 from ..managed.apply import Refused, Report
-from ..managed.ledger import LedgerError
+from ..managed.ledger import LedgerError, LedgerNotSaved
 from ..managed.restricted import ProfileCheck
 from ..store.file import StoreError
 from ..store.schema import GENERAL_PROFILE_KEY, SchemaError
@@ -50,6 +50,10 @@ def problem_text(exc: BaseException) -> str:
         text = f"Hermes' configuration can't be read or written: {exc}"
     elif isinstance(exc, StoreError):
         text = f"the policy file can't be written: {exc}"
+    elif isinstance(exc, LedgerNotSaved):
+        text = (f"the plugin's record of what it wrote into Hermes' configuration (managed.json in its plugin-data "
+                f"directory on the host) {exc.reason}. Next step: the operator fixes that on the host (a full disk?), "
+                "then the action is run again")
     elif isinstance(exc, LedgerError):
         text = (f"the plugin's record of what it wrote into Hermes' configuration (managed.json in its plugin-data "
                 f"directory on the host) {exc.reason}, so nothing is changed. Next step: the operator restores it "
