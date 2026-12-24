@@ -1563,7 +1563,7 @@ PLUGIN_READ_TOOLS = ReadTools(
 CLI_READ_TOOLS = ReadTools(
     get="`hermes ctx_checkpoint get {id}` in a terminal",
     search='`hermes ctx_checkpoint search "{query}" --category {category} --type checkpoint`',
-    session_search='`hermes ctx_checkpoint search "{query}" --category {category} --root-session {root}`',
+    session_search='`hermes ctx_checkpoint search "{query}" --category {category} --root-session={root}`',
     unless=", unless the output starts with a note",
     quote=shlex.quote,
 )
@@ -1605,12 +1605,16 @@ def read_path(tools: ReadTools, *, head_id: str, category: str, root_session_id:
     other conversations' parts can fill the page: without a verified hit the agent reads the
     listed parts along the chain. Parts written before 0.15.0 match the same words.
 
+    ctx answers from every scope the key reads, and a chain is the conversation's only within its scope: another
+    Hermes can have given the same id to another conversation (its API server derives ``api-<hash>`` from the first
+    message, or takes the client's). So a hit counts in the scope of the head; every row names its own.
+
     :data:`UNKNOWN_ROOT` names no one conversation, and an id with characters that do not print (Hermes' API
     server takes the id from its client) is not put into a prompt."""
     words = {"category": category, "query": "<words>"}
     if tools.session_search and root_session_id != UNKNOWN_ROOT and root_session_id.isprintable():
         search = tools.session_search.format(**words, root=tools.quote(root_session_id))
-        find = f"{search}; every hit is from this conversation{tools.unless} — without a hit"
+        find = f"{search}; every hit in the head's scope is from this conversation{tools.unless} — without a hit"
     else:
         find = (
             f"{tools.search.format(**words)}; a hit is from this conversation when one of these manifests lists "

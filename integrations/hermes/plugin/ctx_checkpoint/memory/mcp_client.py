@@ -169,8 +169,8 @@ EXTRA_ASK_SHARE = 0.5
 share of what is left of the call's timeout: the rest stays with the caller's next call. An ask that
 decides whether there is what the search looks for gets all of it."""
 MIN_EXTRA_ASK_S = 0.5
-"""The ask with ``types`` again is not sent with less time than this, unless it decides that: the shortest
-timeout the chain writer gives a call (``ChainWriter._call``)."""
+"""The ask with ``types`` again is not sent with less time than this: the shortest timeout the chain
+writer gives a call (``ChainWriter._call``)."""
 HOST_CALL_MIN_TIMEOUT_S = 1.0
 """Hermes clamps a ``call_mcp`` timeout to at least this (``PluginContext.call_mcp``: 1 to 600 s)."""
 HOST_CALL_GRACE_S = 1.0
@@ -421,7 +421,7 @@ class McpClient:
         self._host_call = host_call
         self._host_call_refused = False
         # The arguments a tool declares as Hermes registered it (None: not known, or the schema is open):
-        # see _search_title.
+        # see _search_with.
         self._declared = declared
         # The ctx keys the provider binds (read per error): foreign error texts are redacted with
         # them where they enter the plugin (#304). The client itself holds no credential.
@@ -737,13 +737,13 @@ class McpClient:
             # spent those places on rows of the asked types). So it is asked again — extra, with a share
             # of the time left, and when that ask fails, the answer is the one an older server gave. Where
             # that lacks what is looked for, only this ask can say that it is not there: it gets all the
-            # time left, and its failure is the search's.
+            # time left, and its failure is the search's. With less than the minimum left it is not sent for
+            # that either: an older server that slow would never get past it.
             needed = found is not None and not found(kept)
-            if needed or deadline is None:
-                left = self._remaining(deadline)
-            else:
-                left = (deadline - time.monotonic()) * EXTRA_ASK_SHARE
-            if needed or left is None or left >= MIN_EXTRA_ASK_S:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and not needed:
+                left *= EXTRA_ASK_SHARE
+            if left is None or left >= MIN_EXTRA_ASK_S:
                 try:
                     data = self._search_with_types(args, wanted, left)
                 except _TypesUnknown:

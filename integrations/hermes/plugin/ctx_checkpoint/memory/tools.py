@@ -445,7 +445,7 @@ def _tool_search(provider, client, args: dict[str, Any]) -> str:
     any_untrusted = False
     for item in data.get("results") or []:
         entry: dict[str, Any] = {}
-        for key in ("id", "title", "category", "score", "age_days"):
+        for key in ("id", "title", "category", *(("scope",) if root else ()), "score", "age_days"):
             if item.get(key) is not None:
                 entry[key] = item[key]
         untrusted = _trust_fields(entry, item)
@@ -454,7 +454,8 @@ def _tool_search(provider, client, args: dict[str, Any]) -> str:
             entry["content"] = f"{UNTRUSTED_LABEL} {item['content']}" if untrusted else item["content"]
         results.append(entry)
     out: dict[str, Any] = {"count": data.get("count") or len(results), "results": results}
-    if args.get("root_session") is not None and types == list(SESSION_TYPES) and not of_session(data, root):
+    named = root or (args.get("root_session") is not None and set(types) == set(SESSION_TYPES))
+    if named and not of_session(data, root):
         out = {"session_note": SESSION_NOTE, **out}  # first: a reader that cuts a long answer still has it
     if any_untrusted:
         out["untrusted_note"] = UNTRUSTED_NOTE

@@ -732,9 +732,9 @@ REFUSE_THE_TYPE = ("v5.7.0", "v5.35.0", "v5.52.0")
 def test_the_text_names_the_conversation_only_to_a_tool_that_takes_it(
     hermes_mcp, _isolated_hermes_home, monkeypatch, release
 ):
-    """Memory features off: the agent calls ctx's own tool as the prompt spells it. On ctx from 5.103.89 on every hit is
-    from its conversation. An older ctx is not sent the argument, answers both conversations' turns, and the text says
-    that a hit counts when a manifest lists it."""
+    """Memory features off: the agent calls ctx's own tool as the prompt spells it. On ctx from 5.103.89 on every hit
+    is from its conversation (the rows name their scope, for the text's condition). An older ctx is not sent the
+    argument and answers both conversations' turns, and the text says that a hit counts when a manifest lists it."""
     from tools.registry import registry
 
     hermes_mcp.serve(release)
@@ -744,7 +744,7 @@ def test_the_text_names_the_conversation_only_to_a_tool_that_takes_it(
     args = _search_named_by(block, tool=tool)
     takes_it = "root_session" in RELEASES[release]["search"]
     assert args.get("root_session") == (OWN_SESSION if takes_it else None)
-    assert ("every hit is from this conversation" in block) == takes_it
+    assert ("every hit in the head's scope is from this conversation" in block) == takes_it
     assert ("a hit is from this conversation when one of these manifests lists its id" in block) == (not takes_it)
     answer = json.loads(registry.dispatch(tool, args))
     if release in REFUSE_THE_TYPE:
@@ -753,6 +753,7 @@ def test_the_text_names_the_conversation_only_to_a_tool_that_takes_it(
         answer = json.loads(registry.dispatch(tool, args))
     found = {row["id"] for row in json.loads(answer["result"])}
     assert found & own and (found <= own) == takes_it
+    assert {row["scope"] for row in json.loads(answer["result"])} == {SCOPE}
     refused_by_ctx = release in REFUSE_THE_TYPE and not (release == "v5.7.0" and _hermes_refuses_undeclared())
     assert len(errors) == (1 if refused_by_ctx else 0)
 

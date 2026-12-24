@@ -178,7 +178,7 @@ hermes ctx_checkpoint status                                  # profile, connect
 hermes ctx_checkpoint sync                                    # push MEMORY.md/USER.md entries to CTX
 hermes ctx_checkpoint query "what port does X use?"           # [--synthesize] [--all-types]
 hermes ctx_checkpoint store infrastructure "INFRA-GIT" "Host 192.0.2.10, user hermes" --sensitivity internal --tag git
-hermes ctx_checkpoint search "docker compose" --category reference   # [--tag T]... [--all-types] [--type T]... [--root-session ID]
+hermes ctx_checkpoint search "docker compose" --category reference   # [--tag T]... [--all-types] [--type T]... [--root-session=ID]
 hermes ctx_checkpoint get <block-id>
 ```
 
@@ -187,7 +187,7 @@ CLI writes use `sensitivity_default` unless `--sensitivity` is given and are tag
 block that has the record. Error lines are redacted with the keys the provider binds
 (`CTX_KEY` and `status.profile_ctx_keys`) and the checkpoint rules. `--all-types` disables `prefetch_types_exclude`;
 `search --type checkpoint` searches only checkpoint blocks (repeatable; named types replace `prefetch_types_exclude`),
-`search --root-session ID` those of one conversation (`root_session_id` in the metadata of its head); a first line
+`search --root-session=ID` those of one conversation (`root_session_id` in the metadata of its head); a first line
 `Note: …` says that the ctx server did not narrow the answer to it.
 A ctx server with `search.leave_out_never_ranked` on leaves checkpoints out of a text search
 that names no type, `--all-types` included.
@@ -243,7 +243,7 @@ that names no type, `--all-types` included.
   Any other error of that extra ask keeps the fallback answer; any other error of the
   search itself is raised. A search by exact title and one inside a conversation differ (0.21.5):
   where the answer without `types` lacks the title, or any row, only that ask can say that there is
-  none, so it gets all the time left and its error is raised.
+  none, so it gets all the time left and its error is raised. Below 0.5 s it is not sent there either.
 - Hits with `untrusted: true` (foreign text — server V-11: `checkpoint`, `tool-evidence`,
   `tool-overview`, `insight`) are labelled in the injected context (or dropped with
   `prefetch_untrusted: drop`), and the context tells the model to treat them as data.

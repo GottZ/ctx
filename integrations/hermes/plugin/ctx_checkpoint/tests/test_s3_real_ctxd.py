@@ -842,6 +842,7 @@ def test_a_passage_is_searched_inside_its_conversation(world):
     for root, receipt in zip(roots, receipts, strict=True):
         found = client.search(f"{PROBE} harbour", category="compaction-checkpoints", root_session=root)
         assert [row["id"] for row in found["results"]] == receipt.part_ids and client_mod.of_session(found, root), found
+        assert {row["scope"] for row in found["results"]} == {scopes["membersA"]}
     everywhere = client.search(f"{PROBE} harbour", types=["checkpoint"])
     assert {row["id"] for row in everywhere["results"]} >= {part for r in receipts for part in r.part_ids}
     assert not client_mod.of_session(everywhere, roots[0])

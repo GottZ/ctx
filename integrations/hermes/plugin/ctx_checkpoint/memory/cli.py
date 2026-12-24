@@ -155,10 +155,11 @@ def _parse_memory_file(path: Path) -> list[str]:
     return [text for text in ("\n".join(entry).strip() for entry in entries) if text]
 
 
-def _hit_line(item: dict[str, Any]) -> str:
+def _hit_line(item: dict[str, Any], *, scope: bool = False) -> str:
     marker = f"{UNTRUSTED_LABEL} " if item.get("untrusted") is True else ""
     btype = f" <{item['type']}>" if item.get("type") else ""
-    line = f"- {marker}[{item.get('category')}] {item.get('title')}{btype}  (id: {item.get('id')})"
+    where = f", scope: {item['scope']}" if scope and item.get("scope") else ""
+    line = f"- {marker}[{item.get('category')}] {item.get('title')}{btype}  (id: {item.get('id')}{where})"
     note = untrusted_origin_note(untrusted_origin(item))
     return f"{line}\n  {note}" if note else line
 
@@ -292,7 +293,10 @@ def cmd_search(args, home: Path, config: dict[str, Any]) -> int:
     client = _client(config)
     if client is None:
         return 1
-    root = getattr(args, "root_session", None) or ""
+    root = getattr(args, "root_session", None)
+    if root == "":
+        print("✗ --root-session needs the root session id of a saved conversation")
+        return 1
     resp = client.search(
         args.text,
         category=args.category or None,
@@ -309,7 +313,7 @@ def cmd_search(args, home: Path, config: dict[str, Any]) -> int:
         print(f"Note: {SESSION_NOTE}")
     print(f"{resp.get('count', len(results))} result(s):")
     for item in results:
-        print(_hit_line(item))
+        print(_hit_line(item, scope=bool(root)))
     return 0
 
 

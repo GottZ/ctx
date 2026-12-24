@@ -12,6 +12,7 @@ The host-path tests run Hermes' own functions: the pre-compress handoff, the pro
 the commit boundary and the system prompt builder.
 """
 
+import argparse
 import importlib
 import importlib.util
 import json
@@ -138,7 +139,9 @@ def test_with_memory_features_the_block_keeps_the_memory_text_and_names_the_plug
     assert "`ctx_search`" in after and 'types=["checkpoint"]' in after and "types_exclude" not in after
     assert "mcp__ctx__get" not in after
     # The plugin's tool searches this conversation (0.21.5) and says itself when an older ctx did not.
-    assert f'types=["checkpoint"] root_session="{ROOT}"; every hit is from this conversation' in after
+    assert (
+        f'types=["checkpoint"] root_session="{ROOT}"; every hit in the head\'s scope is from this conversation' in after
+    )
     assert "`session_note`" in after and "lists its id" not in after
 
 
@@ -167,8 +170,8 @@ def test_on_rest_without_memory_features_the_block_names_the_plugin_cli():
     block = provider.system_prompt_block()
 
     assert f"`hermes ctx_checkpoint get {head}`" in block
-    assert f'search "<words>" --category compaction-checkpoints --root-session {ROOT}`' in block
-    assert "every hit is from this conversation, unless the output starts with a note" in block
+    assert f'search "<words>" --category compaction-checkpoints --root-session={ROOT}`' in block
+    assert "every hit in the head's scope is from this conversation, unless the output starts with a note" in block
     assert "mcp__" not in block and "ctx_get" not in block
 
 
@@ -276,6 +279,7 @@ def test_the_receipt_names_the_read_path_and_survives_the_host_sanitizer():
 
 
 cp = importlib.import_module(f"{_SPEC.name}.memory.checkpoint")
+cli = importlib.import_module(f"{_SPEC.name}.memory.cli")
 ALL_TOOLS = {
     "plugin": cp.PLUGIN_READ_TOOLS,
     "cli": cp.CLI_READ_TOOLS,
@@ -293,18 +297,20 @@ def test_the_text_names_the_raw_root_id_and_the_host_sanitizer_keeps_it(tools, r
     """The id as the metadata of the chain has it, not the token of the head's title: ctx compares it exactly."""
     text = _read_path(tools, root)
     quoted = shlex.quote(root) if tools is cp.CLI_READ_TOOLS else json.dumps(root, ensure_ascii=False)
-    assert quoted in text and "every hit is from this conversation" in text
+    assert quoted in text and "every hit in the head's scope is from this conversation" in text
     assert "without a hit, read the listed parts (and those of the parent manifests)" in text
     assert sanitize_memory_context(text) == text
 
 
 @pytest.mark.parametrize("tools", ALL_TOOLS.values(), ids=ALL_TOOLS)
-def test_a_root_id_that_ends_its_quotes_stays_inside_them(tools):
-    root = """x" y' `z` $(id)"""
+@pytest.mark.parametrize("root", ["""x" y' `z` $(id)""", "-x1"])
+def test_a_root_id_that_ends_its_quotes_stays_inside_them(tools, root):
     text = _read_path(tools, root)
     if tools is cp.CLI_READ_TOOLS:
         command = text.split("Find a passage: `", 1)[1].split("; every hit", 1)[0].removesuffix("`")
-        assert shlex.split(command)[-2:] == ["--root-session", root]
+        parser = argparse.ArgumentParser()
+        cli.register_cli(parser)
+        assert parser.parse_args(shlex.split(command)[2:]).root_session == root
     else:
         assert json.JSONDecoder().raw_decode(text.split("root_session=", 1)[1])[0] == root
 

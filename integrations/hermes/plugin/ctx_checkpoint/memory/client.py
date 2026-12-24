@@ -440,11 +440,11 @@ UNKNOWN_ROOT = "unknown"
 """The root session id a chain is saved under where Hermes names no session: it holds the turns of any conversation
 without an id, so no search is narrowed to it."""
 SESSION_NOTE = (
-    "Not narrowed to that conversation: the rows can come from any saved conversation (the ctx server is older than "
-    "root_session, or the conversation has no id of its own). A hit is from it only when one of its manifests lists "
-    "the hit's id: checkpoint head → metadata.latest_manifest_id → metadata.source_block_ids, and the manifests "
-    "before along metadata.parent_manifest_id. Without such a hit, read the listed parts before concluding it is not "
-    "saved."
+    "Not narrowed to that conversation: the rows can come from any saved conversation (the ctx server, or its tool as "
+    "Hermes registered it, is older than root_session, or the conversation has no id of its own). A hit is from it "
+    "only when one of its manifests lists the hit's id: checkpoint head → metadata.latest_manifest_id → "
+    "metadata.source_block_ids, and the manifests before along metadata.parent_manifest_id. Without such a hit, read "
+    "the listed parts before concluding it is not saved."
 )
 """What an answer says whose rows are not known to be of the conversation the search named (:func:`of_session`)."""
 

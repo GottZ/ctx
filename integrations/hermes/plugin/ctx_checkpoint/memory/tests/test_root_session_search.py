@@ -37,6 +37,7 @@ CATEGORY = "compaction-checkpoints"
 ROOT = "api/Müller:20261224 120000 — the whole id is longer than the 48 characters of a title"
 OTHER_ROOT = "20261224_130000_other"
 WORDS = "staging proxy"
+SCOPE = "t:main"
 OWN, FOREIGN, KNOWLEDGE = (f"019f6000-0000-7000-8000-00000000000{n}" for n in (1, 2, 3))
 
 
@@ -65,7 +66,8 @@ class Ctx:
             rows = [r for r in rows if r[2] == args["root_session"]]
         named = "types" in self.declared  # a server from before the type filter names none
         return [
-            {"id": i, "title": "Compaction source part", "category": CATEGORY, **({"type": t} if named else {})}
+            {"id": i, "title": "Compaction source part", "category": CATEGORY, "scope": SCOPE}
+            | ({"type": t} if named else {})
             for i, t, _root in rows
         ]
 
@@ -291,32 +293,55 @@ def test_a_head_is_not_reported_missing_when_the_ask_with_the_types_fails(error)
 
 
 def test_the_ask_that_decides_whether_there_is_a_head_gets_all_the_time_left(monkeypatch):
-    """With a call's timeout of a second the ask was not sent (half of what is left is under the minimum)."""
+    """At a timeout of a second it was not sent: half of what is left is under the minimum an extra ask needs."""
     ctx = UpdatedTitleCtx("v5.52.0", by_hermes=False)
     client = McpClient(ctx.dispatch)
     client.search(TITLE, exact_title=True, types=["checkpoint"])
     ctx.release, ctx.leaves_out = "v5.103.85", True
-    clock, timeouts = SimpleNamespace(now=1000.0), []
+    clock, timeouts, cost = SimpleNamespace(now=1000.0), [], 0.3
     monkeypatch.setattr(mcp_client, "time", SimpleNamespace(monotonic=lambda: clock.now))
     call = client._call
 
     def timed(tool, args, timeout=None):
         timeouts.append(timeout)
-        clock.now += 0.4
+        clock.now += cost
         return call(tool, args, None)
 
     client._call = timed
     found = client.search(TITLE, exact_title=True, types=["checkpoint"], timeout=1.0)
     assert found["results"][0]["id"] == HEAD_ID
-    assert timeouts == [pytest.approx(1.0), pytest.approx(0.6)]
+    assert timeouts == [pytest.approx(1.0), pytest.approx(0.7)]
+
+
+def test_a_slow_older_ctx_still_gets_its_first_checkpoint(monkeypatch):
+    """With less left than the minimum the ask is not sent, as before: a failure there would come back at every
+    checkpoint of a conversation without a head, on a server that refuses the type each time."""
+    ctx = UpdatedTitleCtx("v5.52.0", by_hermes=False, head=False, others=0)
+    client = McpClient(ctx.dispatch)
+    asked = {"exact_title": True, "types": ["checkpoint"], "tags": ["checkpoint-head"]}
+    client.search(TITLE, **asked)
+    ctx.searches.clear()
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(mcp_client, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    call = client._call
+
+    def timed(tool, args, timeout=None):
+        clock.now += 0.6
+        if timeout < 0.6:
+            raise CtxApiError("mcp search: no answer", code="timeout")
+        return call(tool, args, None)
+
+    client._call = timed
+    assert client.search(TITLE, **asked, timeout=1.0)["results"] == []
+    assert len(ctx.searches) == 1
 
 
 @pytest.mark.parametrize("by_hermes", [True, False], ids=["refused by Hermes", "refused by ctx"])
-@pytest.mark.parametrize("head", [True, False])
+@pytest.mark.parametrize("head", [True, False], ids=["with a head", "an empty store"])
 def test_a_refusal_that_names_the_types_too_is_not_asked_for_again(head, by_hermes):
     """ctx before v5.8.0 names ``title`` and ``types`` in one refusal: one error answer for the first head search,
     not two or three."""
-    ctx = TitleCtx("v5.7.0", by_hermes=by_hermes, head=head)
+    ctx = TitleCtx("v5.7.0", by_hermes=by_hermes, head=head, others=12 if head else 0)
     McpClient(ctx.dispatch).search(TITLE, exact_title=True, types=["checkpoint"], tags=["checkpoint-head"])
     refused = [args for args in ctx.searches if set(args) - set(RELEASES["v5.7.0"]["search"])]
     assert len(refused) == 1 and len(ctx.searches) == 2
@@ -340,9 +365,12 @@ def _tool(client, args: dict) -> dict:
 def test_the_search_tool_answers_a_conversation_without_a_note(transport, monkeypatch):
     ctx = Ctx()
     client = _client(transport, ctx, monkeypatch)
-    for args in ({"types": ["checkpoint"]}, {}):  # the field implies the type
+    for args in ({"types": ["checkpoint"]}, {}, {"types": "checkpoint,checkpoint"}):  # the field implies the type
         out = _tool(client, {"root_session": ROOT, **args})
         assert [row["id"] for row in out["results"]] == [OWN] and "session_note" not in out
+        assert out["results"][0]["scope"] == SCOPE, "the text asks to compare it with the head's"
+    assert "scope" not in _tool(client, {"types": ["checkpoint"]})["results"][0]
+    ctx.searches = [{**args, "types": sorted(set(args["types"]))} for args in ctx.searches[:-1]]
     assert {json.dumps(args, sort_keys=True) for args in ctx.searches} == {
         json.dumps(
             {"query": WORDS, "category": CATEGORY, "types": ["checkpoint"], "root_session": ROOT}, sort_keys=True
@@ -351,18 +379,22 @@ def test_the_search_tool_answers_a_conversation_without_a_note(transport, monkey
 
 
 @transports
+@pytest.mark.parametrize("types", [["checkpoint"], ["checkpoint", "checkpoint"], None], ids=["named", "twice", "none"])
 @pytest.mark.parametrize("release", OLDER)
-def test_the_search_tool_says_first_that_an_older_ctx_searched_every_conversation(transport, release, monkeypatch):
-    out = _tool(_client(transport, Ctx(release), monkeypatch), {"types": ["checkpoint"], "root_session": ROOT})
+def test_the_search_tool_says_first_that_an_older_ctx_searched_every_conversation(
+    transport, release, types, monkeypatch
+):
+    out = _tool(_client(transport, Ctx(release), monkeypatch), {"types": types, "root_session": ROOT})
     assert next(iter(out)) == "session_note" and out["session_note"] == SESSION_NOTE
     assert "source_block_ids" in SESSION_NOTE and "read the listed parts" in SESSION_NOTE
     assert FOREIGN in [row["id"] for row in out["results"]]
 
 
+@pytest.mark.parametrize("types", [["checkpoint"], ["checkpoint", "checkpoint"]], ids=["named", "twice"])
 @pytest.mark.parametrize("root", [UNKNOWN_ROOT, ""])
-def test_the_search_tool_says_so_as_well_for_a_conversation_without_an_id(root):
+def test_the_search_tool_says_so_as_well_for_a_conversation_without_an_id(root, types):
     ctx = Ctx()
-    assert "session_note" in _tool(_mcp(ctx), {"types": ["checkpoint"], "root_session": root})
+    assert "session_note" in _tool(_mcp(ctx), {"types": types, "root_session": root})
     assert "root_session" not in ctx.searches[-1]
 
 
@@ -383,5 +415,14 @@ def test_the_search_command_names_the_conversation(release, monkeypatch, capsys)
     assert cli.cmd_search(args, None, {"prefetch_types_exclude": ["checkpoint"]}) == 0
     out = capsys.readouterr().out
     assert out.startswith(f"Note: {SESSION_NOTE}") == (release != NEWEST)
-    assert (FOREIGN in out) == (release != NEWEST) and OWN in out
+    assert (FOREIGN in out) == (release != NEWEST) and f"(id: {OWN}, scope: {SCOPE})" in out
     assert ctx.searches == [{"query": WORDS, "category": CATEGORY, "types": ["checkpoint"], "root_session": ROOT}]
+
+
+def test_the_search_command_takes_no_empty_id(monkeypatch, capsys):
+    """An unset shell variable: the search went over every conversation without a word."""
+    ctx = Ctx()
+    monkeypatch.setattr(cli, "_client", lambda config: _rest(ctx, monkeypatch))
+    args = SimpleNamespace(text=WORDS, category=None, tag=None, type=["checkpoint"], all_types=False, root_session="")
+    assert cli.cmd_search(args, None, {}) == 1
+    assert "--root-session needs" in capsys.readouterr().out and ctx.searches == []

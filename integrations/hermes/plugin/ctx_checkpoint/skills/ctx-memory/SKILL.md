@@ -109,8 +109,8 @@ explicit stores so provenance tags stay consistent (`source:hermes`, `profile:<n
   passage, search category `compaction-checkpoints` with its words (`<words>`), the type
   filter `checkpoint` and `root_session`, the conversation's root session id (`root_session_id`
   in the head's metadata, exactly as it stands there; not the token of the title, and never
-  `unknown`, which holds every conversation without an id): every hit is from that
-  conversation. An older ctx searches the saved turns of every conversation instead: then a hit
+  `unknown`, which holds every conversation without an id): every hit in the head's `scope` is from
+  that conversation. An older ctx searches the saved turns of every conversation instead: then a hit
   is from this one only when one of its manifests lists the hit's id, and other conversations'
   parts can fill the top matches. Without a hit (there: without a verified one), `get` the parts
   the manifest lists (and those of the manifests along `parent_manifest_id`) before concluding
