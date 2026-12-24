@@ -403,13 +403,19 @@ def test_folders_are_not_made_behind_a_link(tmp_path):
     assert (tmp_path / "run" / "a" / "b").stat().st_mode & 0o777 == 0o700
 
 
-@pytest.mark.parametrize("trial", ["", "over"])
-def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, trial):
-    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+@pytest.mark.parametrize("when", ["", "over", "next broker"])
+def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    second = second_hermes.SecondHermes(member, Settings())
     second._folder()
     (tmp_path / "run" / "hermes" / "large").touch()
-    second.outgrown, second.trial = True, trial
+    if when == "next broker":
+        second.grew.touch()
+        second = second_hermes.SecondHermes(member, Settings())
+    else:
+        second.outgrown, second.trial = True, when
     second._folder()
+    assert not second.grew.exists()
     assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
     assert (tmp_path / "run" / "hermes").is_dir() and not (tmp_path / "run" / "hermes" / "large").exists()
 

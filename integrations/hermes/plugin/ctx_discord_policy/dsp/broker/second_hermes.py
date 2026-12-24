@@ -17,6 +17,7 @@ it may use is set by ``inside.py``; ``keeper.py`` ends it. This module decides *
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -350,7 +351,8 @@ class SecondHermes:
         if self.trial and not self.runs_before.exists() and self.runs_aside.exists():   # it ended while keeping the new
             os.replace(self.runs_aside, self.runs_before)
         self.trial_began = 0                            # with so many of them
-        self.outgrown = False                           # its folder has more in it than it may
+        self.grew = self.folder / "run.grew-too-large"  # written down: a broker that ends now leaves it to the next one
+        self.outgrown = self.grew.exists()              # its folder grew beyond what it may hold
         self._given: dict[str, Any] = {}                # the system's single files it was given, and which they were
         if not self.trial and self.runs_before.exists():        # it ended between two steps of beginning or ending one
             os.replace(self.runs_before, self.runs.path)
@@ -558,7 +560,10 @@ class SecondHermes:
                     life.limits.update(word["limits"])
                     self.changed()
                 if "too_much" in word:                  # its keeper has ended it already
-                    self.outgrown = bool(word.get("folder"))
+                    if word.get("folder"):
+                        self.outgrown = True
+                        with contextlib.suppress(OSError):      # a full disk: then only this broker knows
+                            self.grew.touch(0o600)
                     self.failures += bool(life.answered)        # one that answered nobody counts by itself
                     self.end(life, word["too_much"], hard=True)
                 if "exit" in word:
@@ -674,6 +679,7 @@ class SecondHermes:
             logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
                            "begin again", self.member.name, self.fruitless)
         self.outgrown = False
+        self.grew.unlink(missing_ok=True)
         self.run.mkdir(exist_ok=True, mode=0o700)
         for name in ("hermes", "home/.git", "tmp", "locks", "pycache", "managed"):
             if os.name == "posix":
