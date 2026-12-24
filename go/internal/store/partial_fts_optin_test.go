@@ -100,8 +100,8 @@ func TestC22SearchBlocksDeclaresIndexPredicateOnTypeOptIn(t *testing.T) {
 				Types: tc.types, TypesExclude: tc.typesExclude,
 			})
 			got := strings.Count(sql, c22SearchBlocksConjunct)
-			if tc.want && got != 1 {
-				t.Errorf("statement declares the index predicate %d times, want exactly 1\nSQL: %s", got, sql)
+			if tc.want && got != 2 {
+				t.Errorf("statement declares the index predicate %d times, want it beside each of the two text conditions\nSQL: %s", got, sql)
 			}
 			if !tc.want && got != 0 {
 				t.Errorf("statement declares the index predicate %d times, want 0 (result set would change)\nSQL: %s", got, sql)
@@ -127,8 +127,8 @@ func TestC22SearchBlocksOptInKeepsBindArgs(t *testing.T) {
 	if len(baseArgs) != len(optInArgs) {
 		t.Fatalf("opt-in changed the arg count: %d vs %d", len(baseArgs), len(optInArgs))
 	}
-	stripped := strings.Replace(optIn, " AND "+c22SearchBlocksConjunct, "", 1)
-	if stripped == optIn {
+	stripped := RankedStatementBeforeForTest(optIn, true)
+	if stripped == "" {
 		t.Fatalf("opt-in statement does not carry the conjunct at all:\n%s", optIn)
 	}
 	// The type list is a BIND parameter, so both statements are the same

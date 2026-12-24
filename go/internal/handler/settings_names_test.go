@@ -21,7 +21,7 @@ var settingsWithoutNames = []string{
 	"mcp.instructions", // sent to every MCP client as it is
 	"mcp.read_log_types", "query.prompt_version", "query.translate", "recall_check.k_list", "recall_check.strata_bounds",
 	"rerank.confident_model", // a model name, no tenant and no scope
-	"server.db", "server.db_host", "server.db_password", "server.db_sslmode", "server.db_user", "server.instance_kind",
+	"search.work_mem_max", "server.db", "server.db_host", "server.db_password", "server.db_sslmode", "server.db_user", "server.instance_kind",
 	"server.listen_addr",
 }
 
