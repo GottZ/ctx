@@ -18,8 +18,9 @@ A gateway that runs as root hands none of root's rights on (:func:`give_up_privi
 second Hermes' folder: one would lead past all of this.
 
 What stays open on every kernel: connections, but those to the plugin's own processes (the second Hermes has to reach its
-model, and with that reaches what else listens on this machine), and what neither of the two knows: the names of files, their times where they are the same
-user's (``utime``), and the command lines of other processes (``/proc`` has to be readable).
+model, and with that reaches what else listens on this machine), and what neither of the two knows: the names of files,
+their times where they are the same user's (``utime``), and the command lines of other processes (``/proc`` has to be
+readable).
 """
 
 from __future__ import annotations
@@ -183,11 +184,11 @@ def _inside(path: str, folder: str) -> bool:
 # What an older version of Landlock does not know of, and what the second Hermes can do for that. Not here: ABI 2 (moving
 # files between folders, which ABI 1 refuses altogether) and ABI 5 (commands to devices; it has no device but those of
 # SYSTEM_READS and SYSTEM_WRITES, and no terminal, which take none that matter).
+OTHERS_CONNECTIONS = "take up the connections other member profiles need"
 SINCE = (
     (1, "read, change and delete any file of the gateway's user (no Landlock: Linux 5.13, and turned on)"),
     (3, "empty files of the gateway's user, its settings and conversations among them (Linux 6.2)"),
-    (4, "open any free port of this machine that it knows of and answer there, and take up the connections other member "
-        "profiles need (Linux 6.7)"),
+    (4, f"open any free port of this machine that it knows of and answer there, and {OTHERS_CONNECTIONS} (Linux 6.7)"),
     (6, "end processes of the gateway's user, the gateway among them (Linux 6.12)"),
     (9, "use local sockets of other programs of the gateway's user (Linux 7.1)"),
 )
@@ -202,8 +203,7 @@ def missing(abi: int, filtered: bool, unprivileged: bool) -> list[str]:
 
 UNFILTERED = ("limit other processes of the gateway's user until they end, close files to that user, fill memory "
               "with what outlives it, have more files open than are counted, open any free port of this machine that it "
-              "knows of, and take up the connections other member profiles need (no filter on system calls for this "
-              "processor or system)")
+              f"knows of, and {OTHERS_CONNECTIONS} (no filter on system calls for this processor or system)")
 PRIVILEGED = "do what only root may: the gateway has rights of root, and they could not be given up"
 
 

@@ -36,6 +36,20 @@ def _as_hermes_has_it(python: dict) -> None:
     os.chdir(python["cwd"])
 
 
+def _close(confine, orders: dict, done: dict) -> list:
+    """Landlock, as far as it goes: the rules for connections are many, and where the kernel has no memory for them the
+    others count for more. What is open for that reason."""
+    done["landlock"] = 0
+    for shut in dict.fromkeys((tuple(orders["shut"]), ())):
+        try:
+            done["landlock"] = confine.landlock(orders["reads"], orders["writes"], orders["port"],
+                                                orders.get("for_sockets", ()), shut)
+            return [] if shut or not orders["shut"] else [f"{confine.OTHERS_CONNECTIONS} ({done['landlock_error']})"]
+        except OSError as exc:
+            done["landlock_error"] = str(exc)
+    return []
+
+
 def main() -> None:
     orders = json.loads(os.environ.pop(ORDERS))
     confine = _confine()
@@ -43,15 +57,10 @@ def main() -> None:
     os.umask(0o077)
     done = confine.limits(int(orders["memory_bytes"]), int(orders["nice"]), int(orders["open_files"]))
     unprivileged = confine.give_up_privileges()
-    done["landlock"] = 0
-    try:
-        done["landlock"] = confine.landlock(orders["reads"], orders["writes"], orders["port"],
-                                            orders.get("for_sockets", ()), orders["shut"])
-    except OSError as exc:
-        done["landlock_error"] = str(exc)
+    connects = _close(confine, orders, done)
     done["filtered"] = confine.refuse_calls()
     # What it can do all the same, for the state and for a setting that asks for everything. Nothing here: confined.
-    done["open"] = confine.missing(done["landlock"], done["filtered"], unprivileged) + [
+    done["open"] = confine.missing(done["landlock"], done["filtered"], unprivileged) + connects + [
         f"read {path}, which lies in a folder Hermes needs"
         for path in confine.left_open([*orders["reads"], *orders["writes"]], orders["keep_out"]) if done["landlock"]]
     report = orders.get("report_fd")

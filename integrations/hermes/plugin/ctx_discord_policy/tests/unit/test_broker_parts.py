@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from dsp.broker import confine, keeper, launch, main, second_hermes
+from dsp.broker import confine, inside, keeper, launch, main, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
 from dsp.broker.turns import FULL, Turn, Turns
@@ -734,6 +734,16 @@ def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, lo
         assert len(list(seen)) == len(left) - looks
     else:
         assert said == []
+
+
+def test_nobody_can_wait_for_the_end_of_a_look_at_the_disk(monkeypatch):
+    """A second Hermes sees when its keeper has looked. The next look can come at once, and is never late."""
+    waits, orders = [], {"places": [""]}
+    watcher, _, watch = _watched(monkeypatch, "watch_disk", orders, _free=lambda _: (900 * MIB, None, None), written=lambda: 0)
+    watcher.disk = keeper.Room((256 * MIB, 1000), (900 * MIB, None, None), (0, 0), LEAST_FREE)
+    watcher.gone = SimpleNamespace(wait=lambda seconds: waits.append(seconds) or len(waits) > 200)
+    watch()
+    assert min(waits) < keeper.LOOK / 5 and keeper.LOOK / 5 * 4 < max(waits) <= keeper.LOOK and len(set(waits)) > 150
 
 
 def test_one_that_has_no_part_in_it_and_no_more_than_it_may_is_ended_on_a_full_disk(monkeypatch):
@@ -1869,6 +1879,24 @@ def test_no_port_of_its_choice_is_opened_by_any_kind_of_socket(tmp_path, filtere
     can = _in_a_child(opens)
     assert can[-1] == 0 and can.count(0) == 1 and (not filtered or can == [0])
     assert ("free port" in " ".join(confine.missing(4, filtered, True))) is not filtered
+
+
+@pytest.mark.parametrize("fails,asked,landlock,opened", [
+    (0, [[7, 8], []], 11, []), (1, [[7, 8], []], 11, ["take up the connections other member profiles need (no memory)"]),
+    (2, [[7, 8], []], 0, []), (0, [[], []], 11, []), (1, [[], []], 0, [])])
+def test_the_other_limits_hold_where_there_is_no_memory_for_the_rules_about_connections(fails, asked, landlock, opened):
+    """Those take five megabytes of the kernel's. And the state says what is open for it."""
+    tried, done = [], {}
+
+    def closes(reads, writes, port, for_sockets, shut):
+        tried.append(list(shut))
+        if len(tried) <= fails:
+            raise OSError("no memory")
+        return 11
+
+    here = SimpleNamespace(landlock=closes, OTHERS_CONNECTIONS=confine.OTHERS_CONNECTIONS)
+    said = inside._close(here, {"reads": [], "writes": [], "port": 1, "shut": asked[0]}, done)
+    assert said == opened and done["landlock"] == landlock and tried == [asked[0], []][:min(fails + 1, 1 + bool(asked[0]))]
 
 
 def test_etc_as_a_whole_is_not_given():
