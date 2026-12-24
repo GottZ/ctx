@@ -73,9 +73,10 @@ const staleAfter = 3
 // as a check takes, is unchecked. What it found stays in it.
 //
 // A check takes what its own took or the one before it, whichever was shorter:
-// one that waited for a lock tells how long the lock stood. Its age counts from
-// read: the wall clock can be set back, and CheckedAt, which is for the reader,
-// is by that.
+// one that waited for a lock tells how long the lock stood. For the same reason
+// the age of r counts from read, the end of its check: one that waited read the
+// tables behind the lock once that was gone. CheckedAt, which is for the reader,
+// is the begin, by the wall clock, which can be set back.
 func (r Report) at(now time.Time) Report {
 	since := r.read
 	if since.IsZero() {
@@ -214,7 +215,8 @@ func runFlight(ctx context.Context, pool *pgxpool.Pool, f *flight) {
 
 	checkRunCount.Add(1)
 	report, err := Check(ctx, pool)
-	report.took = time.Since(f.began)
+	report.read = time.Now()
+	report.took = report.read.Sub(f.began)
 	if before := latestReport.Load(); before != nil {
 		report.tookBefore = before.took
 	}

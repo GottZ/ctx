@@ -150,7 +150,8 @@ const (
 type Report struct {
 	Status    string    `json:"status"` // ok | drift | unchecked
 	CheckedAt time.Time `json:"checked_at"`
-	// AgeSeconds: how long ago that was, for a stored report (LatestReport).
+	// AgeSeconds: how long ago the check ended, for a stored report (LatestReport);
+	// CheckedAt is its begin.
 	AgeSeconds int64 `json:"age_seconds"`
 	// Stale: why a stored report that a check once made counts as unchecked now
 	// (LatestReport); its other fields are what that check found.
@@ -170,8 +171,9 @@ type Report struct {
 	// migration waits for its cleanup, and when the check could not run.
 	RollbackAnchor *AnchorReport `json:"rollback_anchor"`
 
-	// read is when the check read the schema, by a clock that nobody sets; the
-	// zero time for a report that none made.
+	// read is when the check had read the schema, its end, by a clock that nobody
+	// sets; took before it the check began. The zero time for a report that none
+	// made.
 	read time.Time
 	// took is how long the check ran, tookBefore how long the one before it did; 0
 	// without one.
