@@ -321,6 +321,7 @@ def test_l2_source_remembers_a_repository_that_was_not_checked_out_there(mk, mod
     )
     (row,) = env.source._out_rows(job, ack)
     assert row.state["index_tree"] and row.state["checked_out"] is (mode is not DestMode.NO_CHECKOUT)
+    assert row.state["inode"] == Path(repo.source_path).stat().st_ino
 
 
 def test_l2_source_says_whether_the_files_were_ever_here(mk):

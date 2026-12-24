@@ -366,29 +366,46 @@ def test_git_one_file_for_two_names_does_not_replace_either(trip):
     assert tree_digest(t.a) == before
 
 
-def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(git, trip, user_home, handover_root):
+def _assess(t: Trip, state: dict | None, came: dict | None = None) -> materialize.Assessment:
+    """The decision before anything moves: ``state`` of the ``out`` row, ``came`` of the ``in`` row."""
+    info = GitProbe(t.git).info(str(t.a), t.cfg) if t.kind is ItemKind.GIT_REPO else None
+    return materialize.assess(
+        dataclasses.replace(_item(t.kind, t.b), git=info),
+        str(t.a),
+        git=t.git,
+        probe=GitProbe(t.git),
+        out_row=None if state is None else MapRow(str(t.a), "peer", str(t.b), "out", state=state),
+        tree_fingerprint=came,
+        target_facts=env_facts(t.home, workspace_root=t.root),
+        fallback=lambda d: d + "-new",
+        tmp=t.tmp / "assess",
+        cfg=t.cfg,
+        recorded=True,
+        local_choice=False,
+    )
+
+
+@pytest.mark.parametrize("kind", ["folder", "repo"])
+def test_a_base_nobody_is_sure_of_is_named_before_anything_moves(kind, request):
+    """``LocalTarget`` marks a row that may belong to another copy: the plan says that the copy goes elsewhere."""
+    t = request.getfixturevalue(kind)
+    assert _assess(t, t.row.state).mode is DestMode.RETURN
+    got = _assess(t, {**t.row.state, "unsure": "why"})
+    assert got.mode is DestMode.FRESH and got.conflict.detail == "why"
+    if kind == "folder":
+        assert _assess(t, None, t.row.state).mode is DestMode.UPDATE
+        assert _assess(t, None, {**t.row.state, "unsure": "why"}).conflict.detail == "why"
+
+
+def test_git_a_repository_never_checked_out_there_is_not_updated_in_place(trip):
     """Also when somebody checked it out by hand there since: it has the last commit then, not what was uncommitted
     here. This machine knows from the answer of the handover, whatever version the other one runs."""
     t = trip(ItemKind.GIT_REPO)
     RepoBuilder.init(t.a).write("w.txt", MINE)
     out = t.pack(t.a)
-    facts = env_facts(user_home, workspace_root=handover_root)
 
-    def assess(state) -> materialize.Assessment:
-        return materialize.assess(
-            dataclasses.replace(_item(t.kind, t.b), git=GitProbe(git).info(str(t.a), t.cfg)),
-            str(t.a),
-            git=git,
-            probe=GitProbe(git),
-            out_row=MapRow(str(t.a), "peer", str(t.b), "out", state=state),
-            tree_fingerprint=None,
-            target_facts=facts,
-            fallback=lambda d: d + "-new",
-            tmp=t.tmp / "assess",
-            cfg=t.cfg,
-            recorded=True,
-            local_choice=False,
-        )
+    def assess(state: dict) -> materialize.Assessment:
+        return _assess(t, state)
 
     assert assess(out.state).mode is DestMode.RETURN
     assert assess({**out.state, "checked_out": True}).mode is DestMode.RETURN
