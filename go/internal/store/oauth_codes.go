@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // OAuthCode is one pending authorization code (098, design 03 §3 / wave S1).
@@ -49,19 +51,61 @@ func PutOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string, c OA
 	return nil
 }
 
-// TakeOAuthCode atomically consumes the code row (single use): DELETE …
+// RedeemOAuthCode is one authorization_code grant: it takes the code and mints
+// the token that grant answers for it, in one transaction, so a code is spent
+// for its token or for a refusal and for nothing else. Before, the take
+// committed on its own, and a client that left before the mint had to send its
+// user through the authorization again.
+//
+// grant decides on the taken row (nil: unknown or already taken). Its error is
+// returned unchanged and the code stays taken: a wrong verifier must not leave
+// the code for another try.
+func RedeemOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string, withRefresh bool, accessTTL, refreshTTL time.Duration, grant func(*OAuthCode) (OAuthToken, error)) (*TokenPair, error) {
+	var pair *TokenPair
+	var refused error
+	if err := pgxdb.Write(ctx, pool, pgxdb.At("oauth codes: redeem"), func(tx pgx.Tx) error {
+		code, err := takeOAuthCode(ctx, tx, codeHash)
+		if err != nil {
+			return err
+		}
+		tok, err := grant(code)
+		if err != nil {
+			refused = err
+			return nil //nolint:nilerr // the refusal is committed: it spends the code
+		}
+		if withRefresh {
+			pair, err = mintTokenPair(ctx, tx, tok, accessTTL, refreshTTL)
+		} else {
+			pair, err = mintAccessToken(ctx, tx, tok, accessTTL)
+		}
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return pair, refused
+}
+
+// takeOAuthCode atomically consumes the code row (single use): DELETE …
 // RETURNING guarantees that of two racing /token calls exactly one gets the
-// row — the in-memory map's HA gap, closed (design 03 §5). A miss returns
+// row — the in-memory map's HA gap, closed (design 03 §5); the second waits
+// for the first one's transaction. A miss returns
 // (nil, nil). Expiry is checked by the CALLER against ExpiresAt (the row is
 // gone either way — a replayed expired code stays a miss).
-func TakeOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string) (*OAuthCode, error) {
+//
+// The code's key is read FOR KEY SHARE before the code is locked: the mint
+// after it needs that lock, and a tenant-delete takes the two in this order
+// (the key row, then by the cascade its codes). A key that is gone has no code.
+func takeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash string) (*OAuthCode, error) {
 	var (
 		c                  OAuthCode
 		clientID, resource *string
 	)
-	err := pool.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`DELETE FROM context_oauth_codes
 		  WHERE code_hash = $1
+		    AND api_key_id = (SELECT k.id FROM context_api_keys k
+		                       WHERE k.id = (SELECT c.api_key_id FROM context_oauth_codes c WHERE c.code_hash = $1)
+		                         FOR KEY SHARE)
 		 RETURNING api_key_id, principal_id, client_id, redirect_uri, code_challenge, resource, expires_at`,
 		codeHash,
 	).Scan(&c.APIKeyID, &c.PrincipalID, &clientID, &c.RedirectURI, &c.CodeChallenge, &resource, &c.ExpiresAt)
@@ -83,7 +127,7 @@ func TakeOAuthCode(ctx context.Context, pool *pgxpool.Pool, codeHash string) (*O
 // EvictExpiredOAuthCodes deletes codes past their expiry plus a grace hour
 // (scheduler janitor tick, design 03 §4 GC). The grace keeps very recent
 // expiries around for debugging; correctness never depends on this sweep —
-// TakeOAuthCode's expiry check rejects stale codes regardless.
+// the expiry check of the grant rejects stale codes regardless.
 func EvictExpiredOAuthCodes(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	tag, err := pool.Exec(ctx,
 		`DELETE FROM context_oauth_codes WHERE expires_at < now() - interval '1 hour'`)

@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -646,27 +647,43 @@ func (h *OAuthHandler) tokenRefresh(w http.ResponseWriter, r *http.Request, req 
 // when the client's grant_types include refresh_token (withRefresh) — the S4
 // rotating refresh token.
 func (h *OAuthHandler) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request, req tokenRequest, withRefresh bool) {
-	// Atomic single-use take (098, S1): DELETE … RETURNING — of two racing
-	// /token calls exactly one gets the row, on ANY instance sharing the DB
-	// (the in-memory map's single-instance gap, closed). Expiry check follows
-	// the same order as the previous in-memory take (consume, then reject).
-	ac, err := store.TakeOAuthCode(r.Context(), h.pool, codeHash(req.code))
+	// The take of the code and the mint of its tokens are one transaction
+	// (store.RedeemOAuthCode). The take is atomic and single-use (098, S1): of
+	// two racing /token calls exactly one gets the row, on ANY instance sharing
+	// the DB. A refusal of codeGrant spends the code.
+	pair, err := store.RedeemOAuthCode(r.Context(), h.pool, codeHash(req.code), withRefresh, accessTokenTTL(), refreshTokenTTL(),
+		func(ac *store.OAuthCode) (store.OAuthToken, error) { return h.codeGrant(r, req, ac) })
+	var refused *grantRefusal
+	if errors.As(err, &refused) {
+		oauthError(w, refused.code, refused.desc)
+		return
+	}
 	if err != nil {
-		logRequestError(r.Context(), "oauth: take authorization code", "error", err)
+		logRequestError(r.Context(), "oauth: redeem authorization code", "error", err)
 		oauthError(w, "invalid_grant", "code expired or not found")
 		return
 	}
+	writeTokenPair(w, pair)
+}
+
+// grantRefusal is an RFC 6749 §5.2 refusal of a grant: error and
+// error_description of the answer.
+type grantRefusal struct{ code, desc string }
+
+func (e *grantRefusal) Error() string { return "oauth: " + e.code + ": " + e.desc }
+
+// codeGrant checks a /token request against the code row it took (nil: unknown
+// or already taken) and answers the token to mint, or a *grantRefusal.
+func (h *OAuthHandler) codeGrant(r *http.Request, req tokenRequest, ac *store.OAuthCode) (store.OAuthToken, error) {
 	if ac == nil || time.Now().After(ac.ExpiresAt) {
-		oauthError(w, "invalid_grant", "code expired or not found")
-		return
+		return store.OAuthToken{}, &grantRefusal{"invalid_grant", "code expired or not found"}
 	}
 
 	// Verify PKCE: SHA256(code_verifier) must match code_challenge.
 	hash := sha256.Sum256([]byte(req.codeVerifier))
 	computed := base64.RawURLEncoding.EncodeToString(hash[:])
 	if computed != ac.CodeChallenge {
-		oauthError(w, "invalid_grant", "code_verifier mismatch")
-		return
+		return store.OAuthToken{}, &grantRefusal{"invalid_grant", "code_verifier mismatch"}
 	}
 
 	// code↔client binding (S2/W03-2; OAuth 2.1 §4.1.3 MUST: "the code MUST
@@ -676,8 +693,7 @@ func (h *OAuthHandler) tokenAuthorizationCode(w http.ResponseWriter, r *http.Req
 	// /authorize, every code row carries one — an empty ac.ClientID can
 	// only be a pre-S2 leftover row and fails closed.
 	if ac.ClientID == "" || req.client != ac.ClientID {
-		oauthError(w, "invalid_grant", "code was not issued to this client")
-		return
+		return store.OAuthToken{}, &grantRefusal{"invalid_grant", "code was not issued to this client"}
 	}
 
 	// redirect_uri rebind (S5/W03-6; RFC 6749 §4.1.3): a redirect_uri
@@ -688,8 +704,7 @@ func (h *OAuthHandler) tokenAuthorizationCode(w http.ResponseWriter, r *http.Req
 	// exactly the historic code-injection shape it exists for (a presented
 	// but different URI).
 	if req.redirectURI != "" && req.redirectURI != ac.RedirectURI {
-		oauthError(w, "invalid_grant", "redirect_uri does not match the authorization request")
-		return
+		return store.OAuthToken{}, &grantRefusal{"invalid_grant", "redirect_uri does not match the authorization request"}
 	}
 
 	// resource consistency (S5/W03-6; RFC 8707 §2.2): a resource presented
@@ -698,8 +713,7 @@ func (h *OAuthHandler) tokenAuthorizationCode(w http.ResponseWriter, r *http.Req
 	// validated-or-empty, so equality against the canonical value covers
 	// both the rebind and the fresh-parameter case.)
 	if req.resource != "" && req.resource != h.canonicalOrHostIssuer(r)+"/mcp" {
-		oauthError(w, "invalid_target", "unknown resource")
-		return
+		return store.OAuthToken{}, &grantRefusal{"invalid_target", "unknown resource"}
 	}
 
 	// Issue tokens — an OPAQUE, revocable, key-bound access token (S3/W03-3;
@@ -711,25 +725,13 @@ func (h *OAuthHandler) tokenAuthorizationCode(w http.ResponseWriter, r *http.Req
 	// 03 §4: E2 × RFC-8707 — the membership CHECK at /mcp lands in S5).
 	// A client registered without refresh_token gets the access token alone
 	// (RFC 6749 §5.1: refresh_token is OPTIONAL) — no family is opened.
-	tok := store.OAuthToken{
+	return store.OAuthToken{
 		APIKeyID:    ac.APIKeyID,
 		PrincipalID: ac.PrincipalID,
 		ClientID:    ac.ClientID,
 		Audiences:   []string{h.canonicalOrHostIssuer(r) + "/mcp"},
 		IssuedVia:   "oauth",
-	}
-	var pair *store.TokenPair
-	if withRefresh {
-		pair, err = store.MintTokenPair(r.Context(), h.pool, tok, accessTokenTTL(), refreshTokenTTL())
-	} else {
-		pair, err = store.MintAccessToken(r.Context(), h.pool, tok, accessTokenTTL())
-	}
-	if err != nil {
-		logRequestError(r.Context(), "oauth: mint token pair", "error", err)
-		oauthError(w, "invalid_grant", "code expired or not found")
-		return
-	}
-	writeTokenPair(w, pair)
+	}, nil
 }
 
 // writeTokenPair emits the RFC 6749 §5.1 success response for a fresh or

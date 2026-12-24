@@ -10,7 +10,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // leaving is the production router behind a real connection, whose client can
@@ -44,8 +48,8 @@ func newLeaving(t *testing.T) *leaving {
 }
 
 // start sends body to path; the answer arrives on the channel ("" for a client
-// that left), and leave ends the client.
-func (f *leaving) start(t *testing.T, path, body string) (answer <-chan string, leave context.CancelFunc) {
+// that left), and leave ends the client. mod changes the request before it goes.
+func (f *leaving) start(t *testing.T, path, body string, mod ...func(*http.Request)) (answer <-chan string, leave context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -56,6 +60,9 @@ func (f *leaving) start(t *testing.T, path, body string) (answer <-chan string, 
 	req.Header.Set("Authorization", "Bearer "+f.keys["admin"])
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	for _, m := range mod {
+		m(req)
+	}
 	got := make(chan string, 1)
 	go func() {
 		var b []byte
@@ -68,9 +75,9 @@ func (f *leaving) start(t *testing.T, path, body string) (answer <-chan string, 
 	return got, cancel
 }
 
-func (f *leaving) ask(t *testing.T, path, body string) string {
+func (f *leaving) ask(t *testing.T, path, body string, mod ...func(*http.Request)) string {
 	t.Helper()
-	answer, _ := f.start(t, path, body)
+	answer, _ := f.start(t, path, body, mod...)
 	<-f.over
 	return <-answer
 }
@@ -482,5 +489,79 @@ func TestClientLeavesBetweenTheBlocksOfAGuardKeep(t *testing.T) {
 		if n := f.one(t, `SELECT count(*)::text FROM context_blocks WHERE id = ANY($1::uuid[]) AND NOT is_archived AND guard_status = 'active'`, ids); n != "3" {
 			t.Errorf("%s: %s of 3 blocks are kept", path, n)
 		}
+	}
+}
+
+// An authorization code and a refresh token are spent like a card: by the
+// transaction that writes the token they are for. The client that left in
+// between sends the same one again and gets its token; before, it had to send
+// its user through the authorization, or was logged out.
+func TestClientLeavesBetweenACodeAndItsToken(t *testing.T) {
+	f := newLeaving(t)
+	ctx := context.Background()
+	client, _, err := store.RegisterOAuthClient(ctx, f.pool, store.RegisterOAuthClientSpec{
+		Label: "clb", TokenEndpointAuthMethod: "none", Source: "admin", RedirectURIs: []string{"https://claude.ai/api/mcp/auth_callback"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const verifier = "clbverifierclbverifierclbverifierclbverifierclb"
+	challenge, codeHash := sha256.Sum256([]byte(verifier)), sha256.Sum256([]byte("clb-code"))
+	if err := store.PutOAuthCode(ctx, f.pool, hex.EncodeToString(codeHash[:]), store.OAuthCode{
+		APIKeyID: f.one(t, `SELECT id::text FROM context_api_keys`), PrincipalID: f.one(t, `SELECT principal_id::text FROM context_api_keys`),
+		ClientID: client.ClientID, RedirectURI: "https://claude.ai/api/mcp/auth_callback",
+		CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]), ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	form := func(r *http.Request) {
+		r.Header.Del("Authorization")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	token := func(code string) string {
+		return "grant_type=authorization_code&code=" + code + "&code_verifier=" + verifier + "&client_id=" + client.ClientID
+	}
+	cutOff := func(what, table, path, body string, mod func(*http.Request)) {
+		t.Helper()
+		pid, release := holdTable(t, f.pool, table, "SHARE")
+		_, leave := f.start(t, path, body, mod)
+		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+			t.Fatalf("%s: never reached its write", what)
+		}
+		leave()
+		<-f.over
+		release()
+	}
+
+	cutOff("code", "context_access_tokens", "/token", token("clb-code"), form)
+	if a := f.ask(t, "/token", token("clb-code"), form); !strings.Contains(a, `"access_token"`) {
+		t.Errorf("the code again, after its client left before the token: %s, want the token", a)
+	}
+	if a := f.ask(t, "/token", token("clb-code"), form); !strings.Contains(a, "invalid_grant") {
+		t.Errorf("a code whose token was minted, once more: %s", a)
+	}
+
+	var cookies []*http.Cookie
+	keep := func(r *http.Request) {
+		r.Header.Del("Authorization")
+		for _, c := range cookies {
+			r.AddCookie(c)
+		}
+	}
+	login, err := http.Post(f.url+"/auth/login", "application/json", strings.NewReader(`{"api_key":"`+f.keys["admin"]+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = login.Body.Close()
+	<-f.over
+	if cookies = login.Cookies(); len(cookies) != 2 {
+		t.Fatalf("login: %d, %d cookies", login.StatusCode, len(cookies))
+	}
+	cutOff("refresh", "context_web_sessions", "/auth/refresh", "", keep)
+	if a := f.ask(t, "/auth/refresh", "", keep); !strings.Contains(a, `"success":true`) {
+		t.Errorf("the refresh again, after its client left before the session followed: %s", a)
+	}
+	if n := f.one(t, `SELECT count(*)::text FROM context_access_tokens a JOIN context_web_sessions s ON s.access_token_id = a.id WHERE a.revoked_at IS NULL`); n != "1" {
+		t.Errorf("%s live sessions, want the one that was refreshed", n)
 	}
 }
