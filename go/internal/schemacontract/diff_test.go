@@ -1,6 +1,8 @@
 package schemacontract
 
 import (
+	"maps"
+	"slices"
 	"testing"
 )
 
@@ -316,6 +318,44 @@ func TestDiff_ExtensionAboveMinimum_NoDrift(t *testing.T) {
 	live := LiveSnapshot{Extensions: map[string]LiveExtension{"vector": {Version: "0.8.4"}}}
 	if drifts := Diff(m, live); len(drifts) != 0 {
 		t.Fatalf("want 0 drifts on an above-minimum upgrade, got %+v", drifts)
+	}
+}
+
+// TestUndeclaredExtensions: an installed extension of no manifest is a note with
+// its version, whatever else stands; a declared one at or above its minimum and
+// the companion its vendor's image creates are none. No drift comes of either.
+func TestUndeclaredExtensions(t *testing.T) {
+	m := Embedded()
+	live := snapshotOf(m)
+	live.Extensions["timescaledb_toolkit"] = LiveExtension{Version: "1.26.0"}
+	if notes := undeclaredExtensions(m, live); notes != nil {
+		t.Errorf("declared extensions and the companion: notes %+v, want none", notes)
+	}
+	for name := range m.Extensions {
+		live.Extensions[name] = LiveExtension{Version: "99.1-dev"} // after ALTER EXTENSION UPDATE
+	}
+	if notes := undeclaredExtensions(m, live); notes != nil {
+		t.Errorf("declared extensions updated: notes %+v, want none", notes)
+	}
+
+	live.Extensions["pg_stat_statements"] = LiveExtension{Version: "1.12"}
+	live.Extensions["pageinspect"] = LiveExtension{Version: "1.13"}
+	want := []Note{
+		{Class: ClassUndeclaredExtension, Object: "extension:pageinspect", Detail: "version 1.13 installed, not declared by ctx"},
+		{Class: ClassUndeclaredExtension, Object: "extension:pg_stat_statements", Detail: "version 1.12 installed, not declared by ctx"},
+	}
+	if notes := undeclaredExtensions(m, live); !slices.Equal(notes, want) {
+		t.Errorf("notes = %+v, want %+v", notes, want)
+	}
+	if drifts := Diff(m, live); len(drifts) != 0 {
+		t.Errorf("an undeclared extension is a drift: %+v", drifts)
+	}
+
+	// Without its parent a companion is an extension like any other.
+	m.Extensions = maps.Clone(m.Extensions) // Embedded shares its maps
+	delete(m.Extensions, "timescaledb")
+	if notes := undeclaredExtensions(m, live); !slices.ContainsFunc(notes, func(n Note) bool { return n.Object == "extension:timescaledb_toolkit" }) {
+		t.Errorf("notes = %+v, want timescaledb_toolkit named where timescaledb is not declared", notes)
 	}
 }
 

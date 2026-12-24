@@ -128,6 +128,7 @@ func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedM
 	sortDrifts(drifts)
 	report.Drifts = drifts
 	report.RollbackAnchor = anchor
+	report.Notes = undeclaredExtensions(m, live)
 
 	if len(drifts) == 0 {
 		report.Status = StatusOK

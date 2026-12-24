@@ -33,6 +33,9 @@ func TestCheck_FreshDB_NoDrift(t *testing.T) {
 	if len(report.Drifts) != 0 {
 		t.Errorf("want 0 drifts against a fresh DB, got %d: %+v", len(report.Drifts), report.Drifts)
 	}
+	if len(report.Notes) != 0 {
+		t.Errorf("want 0 notes against a fresh DB, whichever image it runs on, got %+v", report.Notes)
+	}
 	if report.ExcludedSnapshotTables != 0 {
 		t.Errorf("ExcludedSnapshotTables = %d, want 0 on a fresh DB with no hand-added tables", report.ExcludedSnapshotTables)
 	}

@@ -85,6 +85,11 @@ const (
 	// conversion also keeps the check from reading the schema, the report is
 	// unchecked beside it, which ends a boot in mode enforce as ever.
 	ClassTextEncoding DriftClass = "text_encoding"
+	// ClassUndeclaredExtension: an extension is installed that the Manifest
+	// does not declare. The class of a Note, never of a Drift: what belongs to
+	// an extension is not compared (Introspect leaves its members out), and
+	// operators install extensions on purpose, pg_stat_statements for one.
+	ClassUndeclaredExtension DriftClass = "undeclared_extension"
 )
 
 // Drift is a single finding of the bidirectional diff.
@@ -93,6 +98,14 @@ type Drift struct {
 	Severity Severity   `json:"severity"`
 	Object   string     `json:"object"` // e.g. "index:idx_embedding_hnsw", "table:context_blocks.embed_status"
 	Detail   string     `json:"detail"` // e.g. "reloptions ef_construction: manifest=128 live=64"
+}
+
+// Note is a finding that is no drift: it is named in the Report and changes
+// neither its Status nor /health, and no boot ends for it.
+type Note struct {
+	Class  DriftClass `json:"class"`
+	Object string     `json:"object"` // e.g. "extension:pageinspect"
+	Detail string     `json:"detail"`
 }
 
 // Report status values (design/03 §4.1/§4.6). "off" is a W03-3
@@ -125,6 +138,9 @@ type Report struct {
 	ModeSource             string    `json:"mode_source"`
 	ExcludedSnapshotTables int       `json:"excluded_snapshot_tables"`
 	Drifts                 []Drift   `json:"drifts"`
+	// Notes are the findings that are no drift; Status can be ok with them.
+	// nil when there are none, and when the check could not run.
+	Notes []Note `json:"notes"`
 	// RollbackAnchor names the objects a confirmed re-embed migration keeps
 	// for its rollback until its cleanup (issue #693). They are expected: no
 	// entry of Drifts, and Status can be ok with them. nil when no confirmed
