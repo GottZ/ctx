@@ -1369,7 +1369,7 @@ def test_no_delegation_setting_of_a_member_profile_counts_for_a_members_turn(her
 def _first_folders(paths, *homes) -> set[str]:
     """The first folder of each of ``paths`` below the first of ``homes`` it is in."""
     out = set()
-    for path in map(Path, paths):
+    for path in (Path(os.path.normpath(p)) for p in paths):
         home = next((h for h in map(Path, homes) if path.is_relative_to(h)), None)
         assert home is not None, path                    # a folder outside every Hermes home: read how it can be named
         out.add(path.relative_to(home).parts[0])
