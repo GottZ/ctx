@@ -371,17 +371,26 @@ def apply(desired: Desired, *, dry_run: bool = False, **options: Any) -> Report:
             exc.problems[-1:] = [exc.problems[-1] + _written_note(report.written)]
             exc.args = ("; ".join(exc.problems),)
         raise
-    except (hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable, ledger_mod.LedgerError) as exc:
+    except ledger_mod.LedgerError as exc:
+        if report.written:
+            exc.add(_written_note(report.written))
+        raise
+    except (hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable) as exc:
         if report.written:
             exc.args = (str(exc) + _written_note(report.written),)
         raise
 
 
 def _written_note(profiles: list[str]) -> str:
-    """What the end of a run adds that wrote ``profiles`` and then was refused or failed."""
-    one = len(profiles) == 1
-    return (f" (written before that, and left so: the config.yaml of profile{'' if one else 's'} "
-            f"{', '.join(repr(p) for p in profiles)}; what the plugin sets there only narrows)")
+    """What the end of a run adds that wrote ``profiles`` and then was refused or failed. The default profile is written
+    last and lets members in, so what is left to do after it is the record of the run."""
+    after = "what the plugin sets there only narrows" if "default" not in profiles else \
+        "run it again once that is fixed, so that the plugin's record follows"
+    return f" (written before that, and left so: the config.yaml of {_named(profiles)}; {after})"
+
+
+def _named(profiles: list[str]) -> str:
+    return f"profile{'' if len(profiles) == 1 else 's'} " + ", ".join(repr(p) for p in profiles)
 
 
 def _apply(desired: Desired, report: Report, *, root: Optional[Path] = None, dry_run: bool = False,
@@ -922,12 +931,16 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
     else:
         final.pop(ledger_mod.ADMISSION, None)
     ledger_mod.prune(final)
+    unsaved = []
     if final != saved:
-        ledger_mod.save(data_dir, final)
+        try:
+            ledger_mod.save(data_dir, final)
+        except ledger_mod.LedgerNotSaved as exc:            # the file is written by now: the record on disk claims more
+            unsaved = [f"the plugin's record of it ({ledger_mod.FILENAME}) {exc.reason}"]
     if not done.written:
-        return []
+        return unsaved
     return ["default: written with removals only, so members of the servers this run does not let in are out of "
-            "Hermes' allowlist all the same: " + "; ".join(c.line() for c in done.changes)]
+            "Hermes' allowlist all the same: " + "; ".join(c.line() for c in done.changes)] + unsaved
 
 
 def _problem_text(exc: BaseException) -> str:
@@ -1228,5 +1241,10 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
                     entry.pop("workspace", None)
         if not dry_run:
             ledger_mod.prune(work)
-            ledger_mod.save(data_dir, work)
+            try:
+                ledger_mod.save(data_dir, work)
+            except ledger_mod.LedgerNotSaved as exc:
+                given = [f"given back before that: the config.yaml of {_named(report.written)}"] if report.written else []
+                exc.add("; ".join(["", *given, "run release again once that is fixed", *report.problems]))
+                raise
     return report

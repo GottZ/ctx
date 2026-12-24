@@ -188,8 +188,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   is a folder of the home the check looks into and cannot list: Hermes opens files there by names it knows, and what is in it
   cannot be looked at. The `.env` and `.op.env` may set 1 000 names in 5 000 lines together, and their values may come to 4 MiB with their
   `${...}` references filled in (Hermes fills them in from the lines before, so a few lines can grow without end), as may the
-  references of `config.yaml` with the longest value of the `.env`; a row of more than 2 000 spaces is named too (Hermes'
-  parser of the file takes the square of it). The
+  references of `config.yaml` with the longest value of the `.env`. Hermes' parser of the file takes the square of each row
+  of spaces in it, so a file is named too where the squares of its rows come to more than 4 194 304 together: one row of
+  more than 2 048 spaces, or five of 1 000. The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. An Apply, `plan` and the choice of a
   profile look at `config.yaml` as it would be written, the plugin's own entries in it: a file they would push over one
@@ -600,6 +601,10 @@ these turns on every Hermes, for the releases before.
   plugin does in that hook grows with the length of the text and stays below a second but for texts near a million
   characters (up to 1.3 seconds of CPU there), beside a check of the member profile where one is due ("When it runs");
   keep that setting well above it.
+- **The filter of a member's answer has the same time limit** (executed on Hermes 0.23.2, 1.0.5 and main). An answer it does
+  not get to in time is not sent: the member reads Hermes' "This reply was withheld", as does everyone the profile answers
+  in the 60 seconds after that. Hermes does this because the plugin has a member profile hold its answers until they are
+  filtered. A profile that streams its answers would send the text as the model wrote it.
 
 ## Before you start
 
@@ -725,6 +730,22 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.9
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. Then restart the gateway, and only
+then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
+after every update. No setting changed. An ordinary member profile that passed under 4.2.9 passes; one fails only where
+`.hub/lock.json` (in its home, in `skills/` or below it) or `cache/revoked-skills.json` is no regular file (a link is
+followed), leads into `/proc`, `/sys` or `/dev`, or comes to more than 32 MiB with the other files Hermes reads whole. Hermes
+main reads them while the check runs. Put an ordinary file in its place; a list of revoked skills you can remove, Hermes
+fetches it again. Without the hub's record Hermes no longer knows which skills came from the hub.
+
+Where the policy, or a profile's own `config.yaml`, cannot be read while Hermes loads the plugin in that profile, the
+profile's answers come in one piece instead of streaming, on every platform and in an operators' profile too. Repair the
+file, then restart the gateway.
+
 ## Upgrading from 4.2.8
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
@@ -749,7 +770,8 @@ after every update. An ordinary member profile that passed under 4.2.8 passes; o
    `weixin/accounts/`, `skills/` or a folder below it, or a folder of its YAML files: let it list the folder, or remove the
    folder;
 4. its `.env` and `.op.env` set more than 1 000 names or have more than 5 000 lines, `${...}` references in them grow to more
-   than 4 MiB, or a value holds a row of more than 2 000 spaces.
+   than 4 MiB, or one of the two files holds a row of more than 2 048 spaces, or shorter ones whose squares come to as much
+   together (five rows of 1 000).
 
 The choice of a profile and `plan` also name a feature that left Hermes' core where the profile uses it for another reason
 than its Discord row; an apply kept such a profile's servers out before, too. A profile that failed only for what an old or

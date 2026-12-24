@@ -37,3 +37,17 @@ def load_in(home: Path):
         return manager
     finally:
         reset_hermes_home_override(token)
+
+
+def edit_config(home: Path, edit) -> None:
+    """``edit(document)`` on ``home``'s config.yaml, read and written by Hermes."""
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        edit(doc)
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)

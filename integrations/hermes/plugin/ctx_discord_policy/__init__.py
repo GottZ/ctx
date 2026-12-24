@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-PLUGIN_VERSION = "4.2.9"   # the docs tests check it against plugin.yaml and dsp.__version__
+PLUGIN_VERSION = "4.2.10"   # the docs tests check it against plugin.yaml and dsp.__version__
 
 
 def register(ctx: Any) -> None:
