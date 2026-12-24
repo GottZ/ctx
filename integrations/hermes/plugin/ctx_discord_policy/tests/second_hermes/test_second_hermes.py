@@ -301,7 +301,7 @@ def test_one_that_does_not_start_gets_a_new_folder(make, world):
     assert status["starts"] == 3
     assert stuck.ask("hello", "s")["text"] == "heard 1"
     time.sleep(0.5)
-    assert (stuck.member.folder / "run.set-aside" / "hermes" / "SOUL.md").is_fifo()
+    assert [(folder / "hermes" / "SOUL.md").is_fifo() for folder in stuck.aside()] == [True]
 
 
 def test_a_slow_healthy_start_is_not_ended(make, world):
@@ -326,7 +326,7 @@ def test_a_slow_healthy_start_is_not_ended(make, world):
     assert took > 20, "this start was not slow: the test shows nothing"
     assert "not available" in early["text"]
     assert status["starts"] == 1 and slow.status()["starts"] == 1, slow.log()
-    assert said["text"].startswith("heard"), (said, slow.log())
+    assert said["text"].startswith("heard"), f"{said}\n{slow.log()}"
 
 
 GATEWAY = """

@@ -32,6 +32,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
+from .keeper import regain
 from .second_hermes import Member, _passed
 
 logger = logging.getLogger("ctx_discord_policy")
@@ -102,6 +103,8 @@ class Broker:
     def status(self) -> dict[str, Any]:
         """What the broker this process started says about itself; empty while it has said nothing. The file of an
         earlier one says nothing about this one."""
+        regain(os.path.realpath(self.folder))
+        regain(str(self.status_file), folder=False)
         try:
             said = json.loads(self.status_file.read_text(encoding="utf-8"))
             return said if self.process is not None and said["pid"] == self.process.pid else {}
@@ -119,6 +122,7 @@ class Broker:
             self._listener = _listen(self.port)
             self.port = self._listener.getsockname()[1]
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        regain(os.path.realpath(self.folder))
         if self.log_file.exists():
             os.replace(self.log_file, self.log_file.with_name("broker.log.1"))
         handed = {"pass_fds": [self._listener.fileno()], "start_new_session": True} if os.name == "posix" else {}

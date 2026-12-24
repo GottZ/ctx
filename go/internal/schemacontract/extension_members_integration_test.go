@@ -130,13 +130,17 @@ func TestCheck_AnExtensionHidesNothingOnATableOfCtx(t *testing.T) {
 	note := map[string]string{"extension:pageinspect": "undeclared_extension"}
 	reportHolds(t, pool, "on a table of ctx", named, note)
 
-	// context_pending_writes is a hypertable of ctx; the last one is a table of
-	// the extension whose rows a read of context_sources returns.
+	// context_pending_writes is a hypertable of ctx; the last two are tables of
+	// the extension whose rows a read of context_sources returns, one of them
+	// through two tables of another schema.
 	execAll(t, pool, `ALTER EXTENSION pageinspect ADD TABLE context_blocks`, `ALTER EXTENSION pageinspect ADD TABLE context_pending_writes`,
-		`CREATE TABLE zz_kid (PRIMARY KEY (id)) INHERITS (context_sources)`, `ALTER EXTENSION pageinspect ADD TABLE zz_kid`)
+		`CREATE TABLE zz_kid (PRIMARY KEY (id)) INHERITS (context_sources)`, `ALTER EXTENSION pageinspect ADD TABLE zz_kid`,
+		`CREATE SCHEMA zz`, `CREATE TABLE zz.kid () INHERITS (context_sources)`, `CREATE TABLE zz.grandkid () INHERITS (zz.kid)`,
+		`CREATE TABLE zz_great_grandkid () INHERITS (zz.grandkid)`, `ALTER EXTENSION pageinspect ADD TABLE zz_great_grandkid`)
 	named["table:context_blocks"] = "missing_object/breaking"
 	named["table:context_pending_writes"] = "missing_object/breaking"
 	named["table:zz_kid"] = "unknown_object/param"
+	named["table:zz_great_grandkid"] = "unknown_object/param"
 	named["index:zz_kid_pkey"] = "unknown_object/param"
 	report := reportHolds(t, pool, "on a table of ctx that is a member", named, note)
 	if d := findDrift(report.Drifts, "table:context_blocks"); d == nil ||
