@@ -16,6 +16,7 @@ import pytest
 pytest.importorskip("aiohttp")
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 
+from dsp.broker.settings import Settings  # noqa: E402
 from fakes.broker_world import KEY, World, _children, below, gone, processes  # noqa: E402
 
 TESTS = Path(__file__).resolve().parents[1]
@@ -775,20 +776,142 @@ def test_one_that_starts_too_many_processes_is_ended(make):
     assert len(below(world.broker.process.pid)) == 2, every
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
-@pytest.mark.parametrize("when", ["before", "while"])
-def test_a_folder_closed_to_its_owner_is_replaced(make, when):
-    world = make(files={"config.yaml": "{}"})
-    if when == "before":
-        world.home.chmod(0)
+# What code that got into a second Hermes could do not to be counted, each with 200 processes or files.
+DOING = """
+import ctypes, os, socket, threading, time
+libc, home = ctypes.CDLL(None, use_errno=True), os.environ["HERMES_HOME"]
+def crowd():
+    for _ in range(200):
+        if os.fork() == 0:
+            time.sleep(3600)
+    print("done", flush=True)
+    time.sleep(3600)
+def run_only(program, *args):
+    fd = os.open(home + "/program", os.O_WRONLY | os.O_CREAT, 0o111)
+    os.write(fd, open(program, "rb").read())
+    os.close(fd)
+    os.execv(home + "/program", [os.path.basename(program), *args])
+"""
+CROWDS = {
+    "closed to a look": "libc.prctl(4, 0, 0, 0, 0); crowd()",
+    "a program to be run and not read": "run_only('/bin/sh', '-c', 'i=0; while [ $i -lt 200 ]; do sleep 3600 & "
+                                        "i=$((i+1)); done; echo done; wait')",
+}
+
+
+@pytest.mark.parametrize("how", CROWDS)
+def test_processes_are_counted_whatever_they_do(make, how):
+    world = make({"member_processes": 100})
     world.broker.start()
-    if when == "while":
-        world.until("up", 20)
-        (world.home / "closed").mkdir()
-        (world.home / "closed").chmod(0)
-    world.until("up", 30, starts=1 if when == "before" else 2)
+    world.until("up", 20)
+    world.ask("DO " + DOING + CROWDS[how])
+    world.until("up", 20, starts=2)
+    assert "more than the 100 processes" in world.log() and "new folder" not in world.log()
+
+
+def test_a_process_nobody_can_look_into_ends_it(make):
+    """How many files it has open is not to be seen, so it counts as too many."""
+    if int(Path("/proc/self/status").read_text().split("CapEff:")[1].split()[0], 16) >> 19 & 1:
+        pytest.skip("a keeper with this right (CAP_SYS_PTRACE) may look into every process")
+    world = make()
+    world.broker.start()
+    world.until("up", 20)
+    world.ask("DO " + DOING + "print('done', flush=True); run_only('/bin/sleep', '3600')")
+    world.until("up", 20, starts=2)
+    assert "does not let itself be looked into" in world.log() and world.ask("next")["text"].startswith("heard")
+
+
+def test_files_are_counted_when_the_first_thread_has_ended(make):
+    """Then the kernel lists none for it, while the others still have them."""
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    world.ask("DO " + DOING + """
+def hold():
+    global kept
+    kept = [socket.socket() for _ in range(253)]
+    print("done", flush=True)
+    time.sleep(3600)
+threading.Thread(target=hold).start()
+libc.syscall({"x86_64": 60}.get(os.uname().machine, 93), 0)""")
+    world.until("up", 20, starts=2)
+    assert "more than the 256 open files" in world.log()
+
+
+def test_files_on_their_way_through_a_socket_are_bounded_too(make):
+    """They are in no process' list."""
+    world = make({"member_open_files": 256})
+    world.broker.start()
+    world.until("up", 20)
+    world.ask("DO " + DOING + """
+kept, sent = [], 0
+try:
+    while sent < 2000:
+        kept.append(socket.socketpair())
+        some = [socket.socket() for _ in range(50)]
+        socket.send_fds(kept[-1][0], [b"x"], [s.fileno() for s in some])
+        sent += len(some)
+        [s.close() for s in some]
+except OSError as exc:
+    pass
+print(sent, flush=True)
+time.sleep(3600)""")
+    assert 0 < int((world.home / "did").read_text()) <= 300
+
+
+def test_a_file_without_a_name_counts_with_its_folder(make):
+    """Deleted and still open: it is in no folder. Its end gives the room back, so the conversations stay."""
+    world = make({"member_folder_mb": 256})
+    world.broker.start()
+    world.until("up", 20)
     assert world.ask("one")["text"] == "heard 1"
-    assert "new folder" in world.log()
+    world.ask("DO " + DOING + """
+with open(home + "/x", "wb") as kept:
+    os.unlink(home + "/x")
+    for _ in range(300):
+        kept.write(bytes(1 << 20))
+    print("done", flush=True)
+    time.sleep(3600)""")
+    world.until("up", 20, starts=2)
+    assert "in no folder any more" in world.log() and "new folder" not in world.log()
+    assert world.ask("next")["text"] in ("heard 2", "heard 3")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+def test_files_closed_to_their_owner_are_opened_again(make):
+    """The second Hermes is the same user, and where nothing refuses it that call it could close every file of the
+    plugin: while one runs, before the next one of it, and before the next broker. No conversation begins anew."""
+    world = make(files={"config.yaml": "{}"})
+    world.broker.start()
+    first = world.until("up", 20)["pid"]
+    assert world.ask("one")["text"] == "heard 1"
+
+    def close_all():
+        (world.home / "closed").mkdir(exist_ok=True)
+        run = world.home.parent
+        for place in (world.home / "closed", world.home, run / "home" / ".git", run / "home", run / "tmp", run,
+                      *world.member.folder.glob("run*.*"), *world.member.folder.glob("second.log*"),
+                      world.member.folder, *world.folder.glob("broker*"), world.folder):
+            place.chmod(0)
+
+    close_all()
+    until, said = time.monotonic() + 15, ""
+    while said != "heard 2" and time.monotonic() < until:       # the same one, after the broker's next look
+        time.sleep(0.2)
+        said = world.ask("two", "s1")["text"] if world.folder.stat().st_mode & 0o777 else ""
+    assert said.startswith("heard") and world.status()["pid"] == first, world.log()
+    close_all()
+    os.kill(first, signal.SIGKILL)
+    assert world.until("up", 20, starts=2) and world.ask("three")["text"].startswith("heard")
+    close_all()
+    world.broker.stop(10)
+    close_all()
+    world.broker.start()
+    world.until("up", 20)
+    assert int(world.ask("four")["text"].split()[1]) >= 4 and "new folder" not in world.log()
+    for place in (world.folder, world.member.folder, world.home, *world.folder.glob("broker*"),
+                  world.member.folder / "run.lock"):
+        assert place.stat().st_mode & 0o777 == (0o700 if place.is_dir() else 0o600), place
 
 
 # ── the port: whoever is asked there gets the key and the message ─────────────────────────────────
@@ -1088,6 +1211,10 @@ def test_its_limits(make):
     assert Path(f"/proc/{pid}/oom_score_adj").read_text().strip() == "1000"
     assert Path(f"/proc/{world.broker.process.pid}/oom_score_adj").read_text().strip() != "1000"
     assert "Max core file size        0" in limits
+    assert f"{Settings().member_open_files + 1}" in next(
+        line for line in limits.splitlines() if line.startswith("Max open files"))
+    rights = [line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Cap")]
+    assert set(rights[:3] + rights[4:]) == {"0" * 16}   # all but those it could be given: nobody gives it any
     assert processes()[pid][0] in _children(world.broker.process.pid)
 
 

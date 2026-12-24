@@ -19,18 +19,24 @@ import os
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+
+from .keeper import regain
 
 logger = logging.getLogger("ctx_discord_policy.broker")
 
 
 class Runs:
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
+    def __init__(self, path: Path, way: Iterable[str] = ()) -> None:
+        """``way``: the plugin's folders that lead to it, from the outermost on."""
+        self.path, self._way = Path(path), tuple(way) or (os.path.realpath(path.parent),)
+        for place in self._way:
+            regain(place)
         self._open: dict[str, dict[str, Any]] = {}
         self._names: dict[str, str] = {}
         for left in self.path.parent.glob(self.path.name + ".*"):       # a write a kill cut short
             left.unlink(missing_ok=True)
+        regain(str(self.path), folder=False)
         try:
             stored = json.loads(self.path.read_text(encoding="utf-8"))
             self._open = {str(k): dict(v) for k, v in stored["runs"].items()}
@@ -82,6 +88,8 @@ class Runs:
 
     def _store(self) -> None:
         """As a whole, by a new file in its place: a killed broker leaves the old one or the new one."""
+        for place in self._way:
+            regain(place)
         fd, name = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:

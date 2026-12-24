@@ -36,7 +36,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 from . import confine
 from .inside import ORDERS
-from .keeper import adopt_orphans, clear, end_strays, weigh
+from .keeper import adopt_orphans, clear, end_strays, regain, weigh
 from .runs import Runs
 from .settings import GIB, Settings
 
@@ -47,6 +47,7 @@ NICE = 5                # behind the gateway for the processor, not starved: a t
 AT_WORK = 0.1           # of one core. Measured: 0.00 where a start waits on a FIFO, 0.03 idle, about 1 during a start
 LEAST_FOLDER = 1 << 29  # 512 MiB: several times what a new folder has (settings.py), however full the disk is
 LEAST_FILES = 30_000    # the same: a new one had 4 700 to 5 400
+_FOLDERS = ("home", "home/.git", "hermes", "tmp", "locks", "pycache", "managed")          # made in its folder
 # What is wrong with a folder in which something lies where a folder or a file belongs, or that was closed to its owner.
 MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOTEMPTY, errno.EACCES)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
@@ -331,12 +332,18 @@ class SecondHermes:
     """The second Hermes of one member profile. All methods run on the broker's event loop."""
 
     def __init__(self, member: Member, settings: Settings, changed: Callable[[], None] = lambda: None,
-                 on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1) -> None:
+                 on_up: Callable[[Life], Awaitable[None]] = _nothing, members: int = 1,
+                 top: Optional[Path] = None) -> None:
+        """``top``: the plugin's folder for all of them, where the member's lies in it."""
         self.member, self.settings, self.changed, self.on_up, self.members = member, settings, changed, on_up, members
         self.folder = Path(member.folder)
+        self.way = _way(top or self.folder, self.folder)
+        for place in self.way:                          # one that is closed would be none to the next line
+            regain(place)
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.run = self.folder / "run"
-        self.runs = Runs(self.folder / "runs.json")
+        self.open_to_us()
+        self.runs = Runs(self.folder / "runs.json", self.way)
         self.life: Optional[Life] = None
         self.state = "down"                             # down, starting, up, paused, asleep, closed
         self.why = ""                                   # the last end or failure, in words
@@ -356,7 +363,7 @@ class SecondHermes:
         self._given: dict[str, Any] = {}                # the system's single files it was given, and which they were
         if not self.trial and self.runs_before.exists():        # it ended between two steps of beginning or ending one
             os.replace(self.runs_before, self.runs.path)
-            self.runs = Runs(self.runs.path)
+            self.runs = Runs(self.runs.path, self.way)
         self.at_work = 0                                # turns running
         self.settling = asyncio.Lock()                  # the runs an earlier one left
         self.quiet_since = time.monotonic()
@@ -417,7 +424,8 @@ class SecondHermes:
                         raise StartFailed(_theirs(keys), of_the_folder=False)
                     await asyncio.to_thread(self._folder)
                 except OSError as exc:                  # not a full disk, say: a new folder would be no better
-                    raise StartFailed(f"its folder: {exc}", of_the_folder=exc.errno in MADE_WRONG) from exc
+                    raise StartFailed(f"its folder: {exc}", of_the_folder=exc.errno in MADE_WRONG
+                                      and os.access(self.folder, os.W_OK | os.X_OK)) from exc
                 self.life = await self._begin()
             except Exception as exc:                    # health: allow BLE001 -- whatever it was, there is a next try
                 self.failures += 1
@@ -449,14 +457,15 @@ class SecondHermes:
             "argv": [sys.executable, "-I", "-u", str(HERE / "inside.py")], "env": self._environment(port),
             "cwd": str(self.folder), "log": str(self.folder / "second.log"), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
-            "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "folder_bytes": most,
+            "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "way": self.way, "folder_bytes": most,
             "folder_entries": most_files, "processes": settings.member_processes,
             "open_files": settings.member_open_files,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
                              if p and os.path.isabs(p)],
             "inside": {
-                "memory_bytes": memory_bytes(settings), "nice": NICE,
+                # One more than all of them may have open together: one process alone can go beyond, and is ended.
+                "memory_bytes": memory_bytes(settings), "nice": NICE, "open_files": settings.member_open_files + 1,
                 "confinement_required": settings.member_confinement_required,
                 "reads": [*reads, *dict.fromkeys([sys.base_prefix, sys.prefix, sys.exec_prefix,
                                                                  str(Path(sys.executable).resolve().parent),
@@ -655,33 +664,47 @@ class SecondHermes:
 
     # ── its folder ────────────────────────────────────────────────────────────────────────────────
 
+    def open_to_us(self) -> None:
+        """What is made here is open to this user: before it is used, and now and then while a second Hermes runs, which
+        needs the same (``keeper.regain``)."""
+        for place in self.way:
+            regain(place)
+        for name in ("run.lock", "runs.json", "second.log", "second.log.1"):
+            regain(str(self.folder / name), folder=False)
+        for place in (self.run, *(self.run / name for name in _FOLDERS)):
+            regain(str(place))
+
     def _folder(self) -> None:
-        """Before each start, in a thread: its folder is there, with the files the plugin gives it."""
+        """Before each start, in a thread: its folder is there, with the files the plugin gives it. Wherever a broker ends
+        in here, the next one can go on from what is left."""
+        self.open_to_us()
         if self.trial == "new" and (self.outgrown or self.fruitless > self.trial_began):     # it did no better
             _discard(self.run)
+            self.grew.unlink(missing_ok=True)           # said of that one: the old one would be laid aside for it
             os.replace(self.before, self.run)
             if self.runs_before.exists():
                 os.replace(self.runs_before, self.runs.path)
-            self.runs, self.trial = Runs(self.runs.path), "over"
+            self.runs, self.trial = Runs(self.runs.path, self.way), "over"
             logger.warning("%s: a new folder did no better; the old one is back", self.member.name)
         elif self.outgrown:                             # nothing to try: this one is no longer of use
             aside = self.folder / "run.set-aside"
-            _discard(aside)
-            os.replace(self.run, aside)
+            if self.run.exists():                       # it is not where a broker ended between here and the mark's end
+                _discard(aside)
+                os.replace(self.run, aside)
             self.runs.path.unlink(missing_ok=True)
-            self.runs = Runs(self.runs.path)
+            self.runs = Runs(self.runs.path, self.way)
             logger.warning("%s: members' conversations begin again in a new folder; the old one, which had grown too "
                            "large: %s", self.member.name, aside)
         elif not self.trial and self.fruitless >= self.settings.member_lives_before_new_folder and self.run.exists():
             self.runs.save_as(self.runs_before)
             os.replace(self.run, self.before)
-            self.runs, self.trial, self.trial_began = Runs(self.runs.path), "new", self.fruitless
+            self.runs, self.trial, self.trial_began = Runs(self.runs.path, self.way), "new", self.fruitless
             logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
                            "begin again", self.member.name, self.fruitless)
         self.outgrown = False
         self.grew.unlink(missing_ok=True)
         self.run.mkdir(exist_ok=True, mode=0o700)
-        for name in ("hermes", "home/.git", "tmp", "locks", "pycache", "managed"):
+        for name in _FOLDERS:
             if os.name == "posix":
                 os.close(folder_in(self.run, Path(name).parts))
             else:
@@ -746,6 +769,13 @@ class SecondHermes:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+
+def _way(top: Path, folder: Path) -> list[str]:
+    """The plugin's own folders from ``top`` to ``folder``, the outermost first. The operator may have put any of them
+    elsewhere, with a link."""
+    way = [p for p in reversed(folder.parents) if p == top or p.is_relative_to(top)]
+    return [os.path.realpath(p) for p in (*way, folder)]
 
 
 def confined(limits: Mapping[str, Any]) -> bool:
@@ -832,7 +862,7 @@ def _discard(folder: Path) -> None:
     """Out of the way at once, then removed. Raises ``OSError`` where something stays (:func:`dsp.broker.keeper.clear`)."""
     if folder.exists():
         gone = Path(tempfile.mkdtemp(prefix=".gone-", dir=folder.parent))
-        os.chmod(folder, 0o700)
+        regain(str(folder))                             # to be moved it has to be open
         os.replace(folder, gone / folder.name)
     for place in folder.parent.glob(".gone-*"):
         clear(str(place))
@@ -854,13 +884,14 @@ def _which(paths: Iterable[str]) -> dict[str, Any]:
 def folder_in(home: Path, parts: Iterable[str]) -> int:
     """Go down from ``home``, a folder the second Hermes writes in, making what is missing: the last one, opened. A link
     or a FIFO in the place of one is refused."""
+    regain(str(home))
     folder = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     for part in parts:
         try:
             try:
                 os.mkdir(part, 0o700, dir_fd=folder)
             except FileExistsError:
-                pass
+                regain(part, at=folder)
             below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder)
         finally:
             os.close(folder)

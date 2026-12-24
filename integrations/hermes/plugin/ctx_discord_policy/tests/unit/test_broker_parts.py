@@ -2,6 +2,7 @@
 what it may reach, which key it has."""
 
 import asyncio
+import errno
 import json
 import os
 import socket
@@ -391,6 +392,151 @@ def test_a_folder_is_removed_whatever_was_made_of_it(tmp_path):
     assert (tmp_path / "kept").stat().st_mode & 0o777 == 0o500
 
 
+@pytest.mark.skipif(not hasattr(os, "fwalk"), reason="no such folders there")
+def test_a_folder_deeper_than_files_may_be_open_is_removed(tmp_path):
+    import resource
+
+    here = tmp_path / "run"
+    here.mkdir()
+    (here / "beside").mkdir()
+    (here / "beside" / "file").touch()
+    fd = os.open(here, os.O_RDONLY)
+    for _ in range(300):
+        os.mkdir("d", dir_fd=fd)
+        os.close(os.open("file", os.O_CREAT, dir_fd=fd))
+        below = os.open("d", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = below
+    before = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (fd + 100, before[1]))
+    os.close(fd)
+    try:
+        second_hermes._discard(here)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux")
+def test_rights_are_given_back_to_the_thing_itself(tmp_path):
+    """Whatever became of it, and to nobody else; never to what a link in its place leads to."""
+    (tmp_path / "theirs").mkdir(mode=0o755)
+    (tmp_path / "theirs").chmod(0o755)
+    (tmp_path / "link").symlink_to(tmp_path / "theirs")
+    (tmp_path / "file").touch(0o644)
+    for mode in (0, 0o777, 0o500):
+        (tmp_path / "run").mkdir(exist_ok=True)
+        (tmp_path / "run").chmod(mode)
+        keeper.regain(str(tmp_path / "run"))
+        assert (tmp_path / "run").stat().st_mode & 0o7777 == 0o700
+    keeper.regain(str(tmp_path / "link"))
+    keeper.regain(str(tmp_path / "file"))               # a file where a folder belongs is left for what comes next
+    assert (tmp_path / "theirs").stat().st_mode & 0o777 == 0o755 and (tmp_path / "file").stat().st_mode & 0o100 == 0
+    keeper.regain(str(tmp_path / "file"), folder=False)
+    assert (tmp_path / "file").stat().st_mode & 0o777 == 0o600
+    keeper.regain(str(tmp_path / "gone"))
+
+
+# ── how much it takes ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def family(tmp_path):
+    """A child of this process with 5 of its own and one that has ended, for which it has not asked."""
+    import subprocess
+
+    code = ("import os, time\nfor _ in range(5):\n    if os.fork() == 0:\n        time.sleep(60)\n        os._exit(0)\n"
+            "if os.fork() == 0:\n    os._exit(0)\nprint('there', flush=True)\ntime.sleep(60)")
+    child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True)
+    child.stdout.readline()
+    yield child
+    os.killpg(child.pid, 9)
+    child.wait()
+    child.stdout.close()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_thread_that_ends_while_it_is_looked_at_hides_nobody(family, monkeypatch, listed):
+    """And a kernel that keeps no list of a process' children hides nobody either."""
+    before, listdir, exists = keeper.below()[0], os.listdir, os.path.exists
+
+    def one_more(place):
+        return [*(["999999999"] if str(place).endswith("/task") else []), *listdir(place)]
+
+    monkeypatch.setattr(os, "listdir", one_more)
+    monkeypatch.setattr(os.path, "exists", lambda p: exists(p) and (listed or not str(p).endswith("/children")))
+    tasks, files, closed = keeper.below()
+    assert before >= 7 and tasks >= before + 7 and files >= 6 * 3 and not closed
+    assert family.pid in keeper.children()
+
+
+def test_what_nobody_finds_counts_when_the_disk_runs_full():
+    """More than it may have is gone, and less than that is left: both, whoever has freed or used some meanwhile."""
+    mib, room = 1 << 20, keeper.Room(256 << 20, 1000)
+    assert room.short((900 * mib, 5000), (100 * mib, 50)) == []
+    assert room.short((600 * mib, 5000), (120 * mib, 50)) == []             # lost, and there is room all the same
+    assert room.short((200 * mib, 5000), (700 * mib, 50)) == []             # its folder grew: not hidden
+    assert room.short((200 * mib, 5000), (100 * mib, 50)) == [700 * mib, 0] and room.looks == 1
+    assert room.short((200 * mib, 900), (100 * mib, 60)) == [700 * mib, 4090] and room.looks == 2
+    assert room.short((1200 * mib, 5000), (100 * mib, 50)) == [] and room.looks == 0        # somebody made room
+    assert room.short((255 * mib, None), (100 * mib, 50)) == [945 * mib, 0]
+    begins_low = keeper.Room(256 << 20, 1000)           # the next one, after an innocent one was ended
+    assert begins_low.short((200 * mib, 10), (100 * mib, 50)) == [] == begins_low.short((0, 0), (100 * mib, 50))
+
+
+def _watched(tmp_path, monkeypatch, free, **patches):
+    """What the keeper says when it watches a folder on a disk with these bytes free, one after the other."""
+    orders = {"places": [str(tmp_path)], "way": [], "folder_bytes": 256 << 20, "folder_entries": 1000}
+    watcher, said, left = keeper.Keeper(orders), [], iter(free)
+
+    def next_free(place):
+        now = next(left, None)
+        if now is None:
+            watcher.gone.set()
+        return now, None
+
+    monkeypatch.setattr(keeper, "LOOK", 0.001)
+    monkeypatch.setattr(keeper, "say", lambda **event: said.append(event))
+    monkeypatch.setattr(keeper, "_free", next_free)
+    for name, value in patches.items():
+        monkeypatch.setattr(keeper, name, value)
+    monkeypatch.setattr(watcher, "_signal", lambda number: said.append(number))
+    watcher._watch(watcher.watch_folder)
+    return said, len(list(left))
+
+
+def test_one_that_may_have_filled_the_disk_is_ended(tmp_path, monkeypatch):
+    """At once where it wrote that much, and else when no other one's end has given the room back. Its folder stays."""
+    mib = 1 << 20
+    low = [900 * mib, 200 * mib, 200 * mib, 200 * mib, 200 * mib, 200 * mib, 200 * mib, 200 * mib]
+    said, unseen = _watched(tmp_path, monkeypatch, low, written=lambda: 700 * mib)
+    assert "700 MiB went where nobody finds them" in said[0]["too_much"] and "folder" not in said[0]
+    assert said[1] == 9 and unseen == 6
+    said, unseen = _watched(tmp_path, monkeypatch, low, written=lambda: 0)
+    assert "700 MiB" in said[0]["too_much"] and unseen == 2
+    assert _watched(tmp_path, monkeypatch, [*low[:4], 800 * mib, 800 * mib], written=lambda: 0)[0] == []
+
+
+def test_one_that_cannot_be_watched_is_ended(tmp_path, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("nobody thought of it")
+
+    said, _ = _watched(tmp_path, monkeypatch, [1 << 40] * 3, weigh=broken)
+    assert "nobody thought of it" in said[0]["too_much"] and said[1] == 9
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
+def test_what_is_written_below_it_is_seen(tmp_path):
+    import subprocess
+
+    before = keeper.written()
+    code = f"open({str(tmp_path / 'x')!r}, 'wb').write(bytes(3 << 20)); print('done', flush=True); input()"
+    child = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    child.stdout.readline()
+    assert keeper.written() - before >= 3 << 20
+    child.communicate(b"\n")
+
+
 def test_folders_are_not_made_behind_a_link(tmp_path):
     """The broker makes them, and nothing holds the broker back."""
     (tmp_path / "run").mkdir()
@@ -418,6 +564,48 @@ def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
     assert not second.grew.exists()
     assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
     assert (tmp_path / "run" / "hermes").is_dir() and not (tmp_path / "run" / "hermes" / "large").exists()
+
+
+@pytest.mark.parametrize("trial", [True, False])
+@pytest.mark.parametrize("step", range(1, 6))
+def test_a_broker_that_ends_while_a_folder_is_laid_aside_loses_nothing(tmp_path, monkeypatch, trial, step):
+    """Whatever step was its last: the next ones come to the same. In a trial the old folder comes back or is still
+    there for it; else the one that grew too large is the one laid aside, and only that."""
+    member = second_hermes.Member(name="m", folder=tmp_path, key="k")
+    (tmp_path / "run" / "hermes").mkdir(parents=True)
+    (tmp_path / "run" / "hermes" / "large").touch()
+    if trial:
+        (tmp_path / "run.before-trial" / "hermes").mkdir(parents=True)
+        (tmp_path / "run.before-trial" / "hermes" / "good").touch()
+    (tmp_path / "run.grew-too-large").touch()
+    second, steps = second_hermes.SecondHermes(member, Settings()), []
+
+    def cut(what):
+        def _cut(*args, **kwargs):
+            steps.append(what)
+            if len(steps) == step:
+                raise KeyboardInterrupt
+            return what(*args, **kwargs)
+        return _cut
+
+    monkeypatch.setattr(os, "replace", cut(os.replace))
+    monkeypatch.setattr(second_hermes, "clear", cut(second_hermes.clear))
+    monkeypatch.setattr(Path, "unlink", cut(Path.unlink))
+    try:
+        second._folder()
+    except KeyboardInterrupt:
+        pass
+    monkeypatch.undo()
+    second = second_hermes.SecondHermes(member, Settings())
+    second._folder()
+    second = second_hermes.SecondHermes(member, Settings())
+    second._folder()
+    assert not second.grew.exists() and not (tmp_path / "run" / "hermes" / "large").exists()
+    if trial:
+        old = tmp_path / ("run.before-trial" if second.trial else "run")
+        assert (old / "hermes" / "good").exists() and not (tmp_path / "run.set-aside").exists()
+    else:
+        assert (tmp_path / "run.set-aside" / "hermes" / "large").exists()
 
 
 def test_a_folder_that_cannot_be_removed_ends_it(tmp_path, monkeypatch):
@@ -504,18 +692,78 @@ def test_what_it_says_is_left_open_is_that_and_nothing_else(tmp_path, abi):
     if abi > confine.landlock_abi():
         pytest.skip(f"this kernel has version {confine.landlock_abi()}")
     can = _confined_with(abi, tmp_path, second_hermes._free_port())
-    says = " ".join(confine.missing(abi, True))
+    says = " ".join(confine.missing(abi, True, True))
     assert can.pop("its own port") is True and can.pop("some port") is True
     assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says,
                    "end": "end processes" in says, "socket": "local sockets" in says}
-    assert second_hermes.confined({"open": confine.missing(abi, True)}) == (abi >= 9)
+    assert second_hermes.confined({"open": confine.missing(abi, True, True)}) == (abi >= 9)
 
 
 @pytest.mark.parametrize("limits,confined", [({}, False), ({"landlock": 11}, False), ({"open": []}, True),
-                                             ({"open": confine.missing(0, True)}, False),
-                                             ({"open": confine.missing(99, False)}, False)])
+                                             ({"open": confine.missing(0, True, True)}, False),
+                                             ({"open": confine.missing(99, False, True)}, False),
+                                             ({"open": confine.missing(99, True, False)}, False),
+                                             ({"open": confine.missing(99, True, True)}, True)])
 def test_only_one_that_said_so_counts_as_confined(limits, confined):
-    assert second_hermes.confined(limits) is confined and len(confine.missing(0, True)) == len(confine.SINCE)
+    assert second_hermes.confined(limits) is confined and len(confine.missing(0, True, True)) == len(confine.SINCE)
+
+
+def _in_a_child(what) -> list:
+    """What ``what`` says in a process of its own, which can give up what this one needs."""
+    out, into = os.pipe()
+    if not (child := os.fork()):
+        try:
+            os.write(into, json.dumps(what()).encode())
+        except BaseException as exc:
+            os.write(into, json.dumps([repr(exc)]).encode())
+        finally:
+            os._exit(0)
+    os.close(into)
+    os.waitpid(child, 0)
+    with os.fdopen(out) as said:
+        return json.loads(said.read())
+
+
+@pytest.mark.skipif(not confine.landlock_abi(), reason="no Landlock here")
+def test_no_device_can_be_made_in_its_folder(tmp_path):
+    """Not by root either: that is the first question (EACCES), who may make one at all the second (EPERM)."""
+    def confined():
+        confine.landlock([], [str(tmp_path)], 1)
+        said = []
+        for kind in (stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO):
+            try:
+                os.mknod(tmp_path / f"{kind}", kind | 0o600, os.makedev(7, 0))
+                said.append(0)
+            except OSError as exc:
+                said.append(exc.errno)
+        return said
+
+    assert _in_a_child(confined) == [errno.EACCES, errno.EACCES, 0]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux")
+def test_a_gateway_that_runs_as_root_hands_none_of_its_rights_on(tmp_path):
+    """Nor does a program get them back that is started later. (Run as root to see a difference.)"""
+    def gives_up():
+        rights = "import re; print(*re.findall(r'Cap(?:Inh|Prm|Eff|Amb):.(\\w+)', open('/proc/self/status').read()))"
+        done, own = confine.give_up_privileges(), Path("/proc/self/status").read_text()
+        out = os.popen(f'"{sys.executable}" -c "{rights}"').read()
+        try:
+            os.mknod(tmp_path / "disk", stat.S_IFBLK | 0o600, os.makedev(7, 0))
+        except PermissionError:
+            out += "refused"
+        return [done, [line.split()[1] for line in own.splitlines() if line[:6] in ("CapPrm", "CapEff")], out.split()]
+
+    none = "0" * 16
+    assert _in_a_child(gives_up) == [True, [none, none], [none] * 4 + ["refused"]]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux")
+def test_rights_that_cannot_be_given_up_are_said_to_be_there(monkeypatch):
+    """What counts is what the kernel says afterwards."""
+    libc = SimpleNamespace(prctl=lambda *a: 0, capset=lambda *a: -1, capget=lambda *a: 0)
+    monkeypatch.setattr(confine, "_libc", lambda: libc)
+    assert confine.give_up_privileges() is False
 
 
 CALLS = """
@@ -533,6 +781,16 @@ def made(call, *args):
     if number >= 0:
         {{"shmget": libc.shmctl, "msgget": libc.msgctl}}.get(call, lambda *_: libc.semctl(number, 0, 0))(number, 0, None)
     return number >= 0
+clone, kept = {{"x86_64": 56}}.get(os.uname().machine, 220), {kept!r}
+fd, folder = os.open(kept, os.O_RDONLY | os.O_CREAT, 0o600), os.open(os.path.dirname(kept), os.O_RDONLY)
+def error(call, *args):
+    ctypes.set_errno(0)
+    return ctypes.get_errno() if getattr(libc, call)(*args) == -1 else 0
+def closes(what):
+    what()
+    closed = os.stat(kept).st_mode & 0o777 != 0o600
+    os.chmod(kept, 0o600)
+    return closed
 def tries():
     core = resource.RLIMIT_CORE
     return {{
@@ -543,6 +801,17 @@ def tries():
         "policy of another": can(lambda: os.sched_setscheduler(other, os.SCHED_OTHER, os.sched_param(0))),
         "shared memory": made("shmget", 0, 4096, 0o1600), "semaphores": made("semget", 0, 1, 0o1600),
         "messages": made("msgget", 0, 0o1600),
+        # 1: refused by this error, and by nothing the kernel itself has against it.
+        "not to be read": error("prctl", 4, 0, 0, 0, 0) != 1, "own files": error("unshare", 0x400) != 1,
+        "own files, closed": error("close_range", 1000, 1000, 2) != 1, "a ring": error("syscall", 425, 0, 0) != 1,
+        "a thread with own files": error("syscall", clone, 0x10000, 0, 0, 0, 0) != 1,
+        "own users": error("syscall", clone, 0x10000200, 0, 0, 0, 0) != 1, "clone3": error("syscall", 435, 0, 0) != 38,
+        "closes a file": closes(lambda: os.chmod(kept, 0)), "closes an open one": closes(lambda: os.fchmod(fd, 0)),
+        "closes it from a folder": closes(lambda: os.chmod(os.path.basename(kept), 0, dir_fd=folder)),
+        "closes it by the new call": closes(lambda: libc.syscall(452, folder, os.path.basename(kept).encode(), 0, 0)),
+        "a list of who may": error("setxattr", kept.encode(), b"user.x", b"", 0, 0) != 95,
+        "its own reading": error("prctl", 3, 0, 0, 0, 0) != 1 and error("prctl", 4, 1, 0, 0, 0) != 1,
+        "its own closing of files": error("close_range", 1000, 1000, 0) != 1,
         "its own limits": can(lambda: resource.setrlimit(core, resource.getrlimit(core))),
         "its own priority": can(lambda: os.nice(0) + 1), "its own processors": can(lambda: os.sched_setaffinity(0, os.sched_getaffinity(0)))}}
 before = tries()
@@ -552,15 +821,18 @@ print(json.dumps([before, confine.refuse_calls(), tries(), os.system("true")]))
 
 @pytest.mark.skipif(not sys.platform.startswith("linux") or os.uname().machine not in ("x86_64", "aarch64"),
                     reason="no filter there, and it says so")
-def test_calls_that_reach_other_processes_without_a_file_are_refused():
-    """All of them go through before, with what is set already; after it none does, but for what concerns itself."""
+def test_calls_that_reach_other_processes_without_a_file_are_refused(tmp_path):
+    """All of them go through before, with what is set already, but for those a container refuses too; after it none
+    does, but for what concerns itself."""
     import subprocess
 
-    said = subprocess.run([sys.executable, "-c", CALLS.format(root=str(second_hermes.HERE.parents[1]))],
+    said = subprocess.run([sys.executable, "-c", CALLS.format(root=str(second_hermes.HERE.parents[1]),
+                                                              kept=str(tmp_path / "kept"))],
                           capture_output=True, text=True)
     before, filtered, after, works = json.loads(said.stdout or said.stderr)
     others = {name for name in after if not name.startswith("its own")}
-    assert filtered and works == 0 and {name for name in before if before[name]} >= set(before) - {"of all of the user"}
+    assert filtered and works == 0 and {name for name in before if before[name]} >= set(before) - {
+        "of all of the user", "own files", "a ring", "own users", "clone3", "a list of who may", "closes it by the new call"}
     assert {name for name in after if after[name]} == set(after) - others, after
 
 
@@ -646,7 +918,7 @@ def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
     orders = {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": {}, "cwd": str(tmp_path),
               "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
               "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)],
-              "log_bytes": 1000, "places": [str(tmp_path)], "folder_bytes": 1 << 30, "folder_entries": 1000,
+              "log_bytes": 1000, "places": [str(tmp_path)], "way": [str(tmp_path)], "folder_bytes": 1 << 30, "folder_entries": 1000,
               "processes": 100, "open_files": 256}
     watcher = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
