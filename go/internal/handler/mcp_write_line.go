@@ -26,7 +26,7 @@ import (
 //
 // "Client gone" is read from the request, not from the tool's context:
 // go-sdk v1.8.0 hides the request's cancellation from every tool handler
-// (mcp_cancel.go) and only the query tool binds itself to it again, so a
+// (mcp_cancel.go) and only the read tools are bound to it again, so a
 // write tool runs to its end whether or not its client is still there. The
 // line asks the request logger's record (responseWriter.clientGone), which
 // travels in the context's values; the SDK's handler waits for the tool, so
@@ -155,13 +155,16 @@ func (tw *toolWrite) log(ctx context.Context) {
 }
 
 // addMCPTool registers a tool: mcp.AddTool, and for a tool without
-// ReadOnlyHint the handler writes the call's server line. Every tool of the
-// server is registered through it, so a new write tool gets its line from
-// its annotations, and every tool refuses a NUL in its arguments
-// (withNULRefusal).
+// ReadOnlyHint the handler writes the call's server line, while the call of a
+// tool with it ends with its client (withClientBound). Every tool of the
+// server is registered through it, so a new write tool gets its line and a
+// new read tool its end from its annotations, and every tool refuses a NUL in
+// its arguments (withNULRefusal).
 func addMCPTool[In any](server *mcp.Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, any]) {
 	h = withNULRefusal(t.Name, h)
-	if t.Annotations == nil || !t.Annotations.ReadOnlyHint {
+	if t.Annotations != nil && t.Annotations.ReadOnlyHint {
+		h = withClientBound(h)
+	} else {
 		h = withToolWriteLine(t.Name, h)
 	}
 	mcp.AddTool(server, t, h)
