@@ -1080,6 +1080,46 @@ Hermes root whatever `gateway.strict` says; the only other switch, its host feat
 hosted scope alone, not by a setting of a profile). Until then only the loaded plugin holds those back ("Without
 the plugin").
 
+## Members' turns in a process of their own (not switched on yet)
+
+This version carries the first half of a change to how members' turns run. **Nothing starts it: no hook, no command, no
+setting and no page of this version uses it, and none of the processes, ports or files below exist on your machine.**
+It is described here because its code is in the plugin (`dsp/broker/`) and you can read it.
+
+Today a member's turn runs inside the gateway. Whoever can write a member profile's files on the host can hold the whole
+gateway up with a file that keeps its reader waiting, and the member-profile check has to name each such file in
+advance. Once this is switched on, members' turns run in a second Hermes, one for each member profile, with a time
+limit on every answer. What goes wrong in it costs that process, and the gateway does not read its files.
+
+What there will be on your machine then:
+
+- **Background processes that stay.** One small process of the plugin (about 50 MB), and for each member profile one
+  second Hermes (300 to 450 MB) with a small process that watches it. They are started by the gateway and end with it,
+  also when the gateway is killed. A second Hermes nobody writes to for 30 minutes ends (`member_idle_minutes`, 0 keeps
+  it) and starts with the next message, which then waits for the start.
+- **Local ports.** The plugin's process listens on one port of 127.0.0.1, and each second Hermes on another. Both ask
+  for a key. Nothing listens on an address other machines reach.
+- **Where keys go.** The gateway hands the member profile's provider keys to the plugin's process through a pipe, and
+  that process puts them into the second Hermes' environment. No key is written to a file or a command line. The second
+  Hermes gets none of the gateway's other keys: of the gateway's environment it gets the path, the language, the time
+  zone, the proxy and the certificates.
+- **What it can reach.** On Linux with Landlock (kernel 5.13 and newer, where it is turned on) the second Hermes, and
+  all it starts, can write its own folder and read the system and Hermes' code, and nothing else: not the Hermes root
+  with your configuration and keys. From kernel 6.12 on it can also send no signal to the gateway. Its network is not
+  limited: it has to reach its model. Where the system has no Landlock (macOS, Windows, older kernels) it runs without
+  that limit and the state says so; with `member_confinement_required` it is not started there.
+- **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
+  conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
+  answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
+  moment until Hermes has taken it.
+- **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
+  and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
+  answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members
+  who waited for an answer from it are asked to try again. `dsp/broker/settings.py` has all of them with what they were
+  measured on.
+
+Tested on Linux only.
+
 ## Safety in short
 
 - **The boundary is Hermes' configuration**, in a pattern Hermes documents. It is not a tenant boundary:

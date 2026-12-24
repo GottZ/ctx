@@ -1,0 +1,164 @@
+"""The limits of the second Hermes, set by itself before Hermes is loaded (``inside.py``): memory, priority, what it may
+open. Standard library only.
+
+Linux' Landlock closes everything the process is not given: it may write its own folder, read the system's and Hermes'
+own files, and open nothing else, the Hermes root with the bot's configuration and keys included. It takes no
+privileges, holds for every process the second Hermes starts, and cannot be taken back. From ABI 6 on the process may
+also signal no process outside of it. Network is not limited: the second Hermes has to reach its model.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import struct
+import sys
+from pathlib import Path
+from typing import Any, Iterable
+
+# Landlock's own numbers (linux/landlock.h); the system call numbers are the same on every architecture.
+_CREATE, _ADD_RULE, _RESTRICT = 444, 445, 446
+_EXECUTE, _WRITE_FILE, _READ_FILE, _READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+_REFER, _TRUNCATE, _IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15          # since ABI 2, 3 and 5
+_BASE = (1 << 13) - 1                                              # the thirteen rights of ABI 1
+_SCOPE_ABSTRACT_UNIX, _SCOPE_SIGNAL = 1 << 0, 1 << 1               # since ABI 6
+_READ = _EXECUTE | _READ_FILE | _READ_DIR
+_ON_FILES = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
+_NO_NEW_PRIVS, _PDEATHSIG = 38, 1                                  # prctl
+_SIGKILL = 9
+
+# What a Python program needs of the system. Single files and folders of /etc, not all of it: a gateway that runs as
+# root could read every secret there.
+SYSTEM_READS = (
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/nix/store", "/proc", "/sys",
+    "/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/etc/ca-certificates.conf", "/etc/crypto-policies",
+    "/etc/resolv.conf", "/etc/hosts", "/etc/hostname", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf",
+    "/etc/services", "/etc/protocols", "/etc/localtime", "/etc/timezone", "/etc/passwd", "/etc/group",
+    "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/os-release", "/etc/mime.types", "/etc/machine-id",
+    "/run/systemd/resolve", "/run/resolvconf", "/var/lib/ca-certificates",
+    "/dev/zero", "/dev/random", "/dev/urandom",
+)
+SYSTEM_WRITES = ("/dev/null", "/dev/tty")
+
+
+def _libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _syscall(number: int, *args: Any) -> int:
+    wide = [ctypes.c_long(a) if isinstance(a, int) else a for a in args]
+    return int(_libc().syscall(ctypes.c_long(number), *wide))
+
+
+def landlock_abi() -> int:
+    """The Landlock version of the running kernel, 0 where there is none (other systems, old kernels, turned off)."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        return max(0, _syscall(_CREATE, None, 0, 1))
+    except (OSError, AttributeError, ValueError):
+        return 0
+
+
+def _inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def left_open(reads: Iterable[str], keep_out: Iterable[str]) -> list[str]:
+    """Which of ``keep_out`` a rule for ``reads`` leaves readable: Landlock gives a folder with all that is below it, so
+    a Hermes root below Hermes' own code or below ``/usr`` stays open."""
+    given = [os.path.realpath(p) for p in reads]
+    return sorted({p for p in keep_out if any(_inside(os.path.realpath(p), g) for g in given)})
+
+
+def landlock(reads: Iterable[str], writes: Iterable[str]) -> int:
+    """Close everything but ``reads`` (read and execute) and ``writes`` (everything) for this process and its children.
+    Returns the ABI used; raises ``OSError`` where the kernel refuses. Paths that do not exist are left out."""
+    abi = landlock_abi()
+    if not abi:
+        raise OSError("this kernel has no Landlock")
+    every = _BASE | (_REFER if abi >= 2 else 0) | (_TRUNCATE if abi >= 3 else 0) | (_IOCTL_DEV if abi >= 5 else 0)
+    attr = struct.pack("=Q", every)
+    if abi >= 4:
+        attr += struct.pack("=Q", 0)                                # no rule for the network
+    if abi >= 6:
+        attr += struct.pack("=Q", _SCOPE_ABSTRACT_UNIX | _SCOPE_SIGNAL)
+    ruleset = _syscall(_CREATE, attr, len(attr), 0)
+    if ruleset < 0:
+        raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
+    try:
+        for paths, access in ((reads, _READ), (writes, every)):
+            for path in paths:
+                _allow(ruleset, path, access)
+        if _libc().prctl(_NO_NEW_PRIVS, 1, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+        if _syscall(_RESTRICT, ruleset, 0):
+            raise OSError(ctypes.get_errno(), "landlock_restrict_self")
+    finally:
+        os.close(ruleset)
+    return abi
+
+
+def _allow(ruleset: int, path: str, access: int) -> None:
+    try:
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)                # O_PATH opens nothing: a FIFO does not wait
+    except OSError:
+        return
+    try:
+        if not os.path.isdir(f"/proc/self/fd/{fd}"):
+            access &= _ON_FILES
+        if _syscall(_ADD_RULE, ruleset, 1, struct.pack("=Qi", access, fd), 0):
+            raise OSError(ctypes.get_errno(), f"landlock_add_rule {path}")
+    finally:
+        os.close(fd)
+
+
+def end_with(parent: int) -> None:
+    """Have the kernel end this process when ``parent``, which started it, is gone. Linux only: elsewhere the keeper's
+    pipe alone does it. The keeper starts this process from its main thread, which is what the kernel watches."""
+    if not sys.platform.startswith("linux"):
+        return
+    _libc().prctl(_PDEATHSIG, _SIGKILL, 0, 0, 0)
+    if os.getppid() != parent:
+        os._exit(1)                                                 # it was gone before the kernel was asked
+
+
+def no_core_dump() -> None:
+    """For this process and its children: a core dump would hold the keys of its environment."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, OSError, ValueError):                      # Windows has none
+        pass
+
+
+def limits(memory_bytes: int, nice: int) -> dict[str, Any]:
+    """Memory and priority of this process and its children: what was set, by name.
+
+    ``memory_bytes`` bounds the address space of each process. Where the memory of the machine or container runs out
+    before that, the kernel ends a process: the second Hermes asks to be the first (the highest ``oom_score_adj``), so
+    it is not the gateway."""
+    done: dict[str, Any] = {}
+    try:
+        import resource
+    except ImportError:                                             # Windows
+        return done
+    if memory_bytes > 0:
+        try:
+            hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+            limit = memory_bytes if hard == resource.RLIM_INFINITY else min(memory_bytes, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+            done["memory_bytes"] = limit
+        except (OSError, ValueError):                               # macOS does not know the limit
+            pass
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000", encoding="ascii")
+        done["first_out_of_memory"] = True
+    except OSError:
+        pass
+    try:
+        done["nice"] = os.nice(nice)
+    except OSError:
+        pass
+    return done

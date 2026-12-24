@@ -1,0 +1,72 @@
+"""The time limits and bounds of a second Hermes: each a setting with a default, and what the default was measured on.
+
+The names are those the plugin's settings (``plugins.entries.ctx_discord_policy.settings.<name>``) take once the broker
+is switched on; ``plugin.yaml`` does not list them before that. A value that is no number, or below its least value,
+counts as the default and is named by :func:`read`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from typing import Any, Mapping
+
+GIB = 1 << 30
+
+
+@dataclass(frozen=True)
+class Settings:
+    # How long one answer may take, from the moment the second Hermes has the message. Measured on a running gateway:
+    # of 140 Discord, Telegram and app turns with one or two model calls (a member's turn has one tool) 138 ended
+    # within 223 s, half of them within 4.1 s, 95 % within 27 s; the other two were chains of an operator's follow-ups.
+    member_turn_seconds: float = 300.0
+    # How long a member waits for a second Hermes that is starting, and how long a start may stand still. Measured:
+    # 3 to 14 s, 20 s confined, 29 s with nothing compiled yet.
+    member_start_seconds: float = 60.0
+    # How long a second Hermes may answer nothing at all before it counts as hung. A healthy one that had just started
+    # was silent for 5 s.
+    member_silence_seconds: float = 30.0
+    # How long a turn may take to stop after it was asked to. Measured: 0.4 s in the middle of a slow model call.
+    member_stop_seconds: float = 5.0
+    # How long the second Hermes has to end by itself when the gateway stops or nobody writes.
+    member_end_seconds: float = 10.0
+    # End the second Hermes after so many minutes without a message; the next one waits for a start. 0 = never.
+    member_idle_minutes: float = 30.0
+    # The most memory one process of the second Hermes may address, in MiB. 0 = from the machine or container.
+    member_memory_mb: int = 0
+    # What happens where the system cannot confine the second Hermes to its own folder: run and say so, or refuse.
+    member_confinement_required: bool = False
+    # The longest pause between two starts that failed.
+    member_restart_pause_seconds: float = 300.0
+    # After so many second Hermes in a row that answered nobody, its folder is set aside once and made anew.
+    member_lives_before_new_folder: int = 3
+    # The most the broker reads of one answer, in bytes. The longest answer measured had 13 000 characters.
+    member_answer_bytes: int = 1 << 20
+
+
+LEAST: dict[str, float] = {
+    "member_turn_seconds": 5, "member_start_seconds": 5, "member_silence_seconds": 5, "member_stop_seconds": 0.5,
+    "member_end_seconds": 0, "member_idle_minutes": 0, "member_memory_mb": 0, "member_restart_pause_seconds": 1,
+    "member_lives_before_new_folder": 1, "member_answer_bytes": 1024,
+}
+
+
+def read(raw: Mapping[str, Any]) -> tuple[Settings, list[str]]:
+    """The settings in ``raw`` and what was wrong with it, one sentence each. Unknown names are left to the caller."""
+    values, wrong = {}, []
+    for field in fields(Settings):
+        if field.name not in raw or raw[field.name] is None:
+            continue
+        value = raw[field.name]
+        if isinstance(field.default, bool):
+            if isinstance(value, bool):
+                values[field.name] = value
+            else:
+                wrong.append(f"{field.name}: {value!r} is neither true nor false; {field.default} counts")
+            continue
+        number = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+        if number is None or number != number or number in (float("inf"), float("-inf")) or number < LEAST[field.name]:
+            wrong.append(f"{field.name}: {value!r} is no number of at least {LEAST[field.name]:g}; "
+                         f"{field.default:g} counts")
+            continue
+        values[field.name] = int(number) if isinstance(field.default, int) else number
+    return Settings(**values), wrong
