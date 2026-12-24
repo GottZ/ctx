@@ -466,8 +466,10 @@ class SecondHermes:
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
                              if p and os.path.isabs(p)],
             "inside": {
-                # One more than all of them may have open together: one process alone can go beyond, and is ended.
-                "memory_bytes": memory_bytes(settings), "nice": settings.member_nice, "open_files": settings.member_open_files + 1,
+                # Twice what all of them may have open together: one process alone can go beyond that, and is ended for
+                # it, instead of going on at the edge with no file left to open.
+                "memory_bytes": memory_bytes(settings), "nice": settings.member_nice,
+                "open_files": 2 * settings.member_open_files,
                 "confinement_required": settings.member_confinement_required,
                 "reads": [*reads, *dict.fromkeys([sys.base_prefix, sys.prefix, sys.exec_prefix,
                                                                  str(Path(sys.executable).resolve().parent),
