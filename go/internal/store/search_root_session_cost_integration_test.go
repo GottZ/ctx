@@ -269,7 +269,7 @@ func rootSessionRun(t *testing.T, pool *pgxpool.Pool, planners *rrPlanners, c ro
 }
 
 // rootSessionBound is the most buffers a search in a session of rootBlocks
-// blocks may read. The searches read 60 to 145: a descent of the index of the
+// blocks may read. The searches read 60 to 146: a descent of the index of the
 // sessions and of the primary key, and a page for each block that is not on the
 // page before it. The 300 blocks of other tenants under the same session id
 // add a page each (360).

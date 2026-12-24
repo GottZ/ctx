@@ -27,8 +27,8 @@ import (
 //
 // The cost is processor time for the text of the session, 7 to 20 ms for a part
 // of 36 000 characters, whatever else the store holds. A session of 50 small
-// blocks reads 60 to 145 buffers beside 100 000 saved blocks and beside
-// 1 000 000, where the search over the type reads 25 126 and 250 031
+// blocks reads 60 to 146 buffers beside 100 000 saved blocks and beside
+// 1 000 000, where the search over the type reads 25 126 and 250 079
 // (search_root_session_cost_integration_test.go).
 
 // rootSessionType is the one block type a root session consists of. The blocks
@@ -61,7 +61,7 @@ func CheckRootSession(rootSession string, types []string) error {
 // SearchBlocksPage for `more`. It runs in a read-only transaction of its own,
 // under the planner settings of the search by title. Sorts off holds the first
 // step to its index. jit off: the planner's price follows the size of the store
-// (2 707 at 100 000 blocks, 26 206 at 1 000 000), not that of the session, and
+// (2 700 at 100 000 blocks, 22 000 to 26 000 at 1 000 000), not that of the session, and
 // from some 4 000 000 blocks on it would have the statement compiled.
 func searchRootSession(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p searchParams) ([]BlockPreview, bool, error) {
 	sql, args := searchRootSessionSQL(p)
