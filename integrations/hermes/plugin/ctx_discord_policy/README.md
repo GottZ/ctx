@@ -1188,15 +1188,15 @@ What there will be on your machine then:
   On x86-64 and ARM64 a filter on system calls also keeps it from putting limits on the gateway's processes until they
   end, from leaving memory in use that belongs to no process, from closing your files to you or making you wait for
   them (`chmod` and `chown` change nothing in it, on its own files either: what it makes is closed to others from the
-  start), and from having files open where they are not counted. Where the gateway runs as root, or with some of
-  root's rights, the second Hermes has none of them, and it can make no device in its folder.
+  start, and stays no program to run), and from hiding its open files from being counted. Where the gateway runs as
+  root, or with some of root's rights, the second Hermes has none of them, and it can make no device in its folder.
 
   The state calls it confined only where all of this holds, and else names what is open. By default it runs all the
   same; with `member_confinement_required` it runs only where all of it holds, so not on kernels before 7.1, macOS or
   Windows. On no kernel are its connections limited: it has to reach its model, and so it also reaches programs that
-  listen on this machine, and could use up the ports the system gives out for connections. Nor is it kept from the
-  names of your files, from changing their times, or from the command lines of other processes. Do not pass a key to a
-  program on its command line.
+  listen on this machine, and could use up the ports the system gives out for connections: one that a program only
+  waits on stays without an open file, and is not counted. Nor is it kept from the names of your files, from changing
+  their times, or from the command lines of other processes. Do not pass a key to a program on its command line.
 - **Files**, in `plugin-data/ctx_discord_policy/`, readable by you alone: the second Hermes' own folder with the members'
   conversations, its log and the one before, the log and the state of the plugin's process, and `runs.json`: which
   answers are being worked on, so that a conversation goes on after a crash. A member's message stands in it for the
@@ -1216,18 +1216,16 @@ What there will be on your machine then:
   the disk loses much, so what is written in between comes on top. A deleted file that it has open counts with it.
   There are ways to keep a file on the disk where nobody finds it. So when less space is left than it may take, all
   that went since it started counts with its folder, whoever used it. That can end one that had no part in it; the one
-  that wrote most of it is ended first. It keeps its folder in both cases. The logs take 16 MB for each second Hermes
-  and as much for the plugin's process (`member_log_mb`).
+  that wrote most of it last is ended first. It keeps its folder in both cases. The logs take 16 MB for each second
+  Hermes and as much for the plugin's process (`member_log_mb`).
 - **Memory, processes, processor.** One process of a second Hermes gets a quarter of the memory, 2 to 6 GB
   (`member_memory_mb`); several of them can take more together. Where memory runs out, the system ends a second Hermes
   first. One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
-  (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. A connection
-  can be kept without an open file: more than that number of them, come since it started and shown by none of its
-  processes, end it as well, whichever program of your user has them. All of this is counted twice a second, and until
-  then it can use up what a container allows the gateway to start (measured with room for 400: up to half a second in
-  which the gateway could start nothing). Set `member_processes` so that all second Hermes together stay below that
-  number. For the processor it comes behind the gateway (`member_nice`), but many processes at work can still slow the
-  gateway down: `dsp/broker/settings.py` says by how much.
+  (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
+  counted twice a second, and until then it can use up what a container allows the gateway to start (measured with
+  room for 400: up to half a second in which the gateway could start nothing). Set `member_processes` so that all
+  second Hermes together stay below that number. For the processor it comes behind the gateway (`member_nice`), but
+  many processes at work can still slow the gateway down: `dsp/broker/settings.py` says by how much.
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members

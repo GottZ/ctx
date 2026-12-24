@@ -17,12 +17,12 @@ it may use is set by ``inside.py``; ``keeper.py`` ends it. This module decides *
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import errno
 import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -361,6 +361,7 @@ class SecondHermes:
         self.trial_began = 0                            # with so many of them
         self.grew = self.folder / "run.grew-too-large"  # written down: a broker that ends now leaves it to the next one
         self.outgrown = self.grew.exists()              # its folder grew beyond what it may hold
+        self._may: tuple[float, float] = math.inf, math.inf     # what the last one's folder might hold
         self._given: dict[str, Any] = {}                # the system's single files it was given, and which they were
         if not self.trial and self.runs_before.exists():        # it ended between two steps of beginning or ending one
             os.replace(self.runs_before, self.runs.path)
@@ -450,9 +451,11 @@ class SecondHermes:
         port, member, settings = _free_port(), self.member, self.settings
         (has, files), (most, most_files) = await asyncio.to_thread(folder_room, settings, self.run, self.members)
         if has > most or files > most_files:            # it did not grow: something else filled the disk, or the setting
+            self.outgrown |= has > self._may[0] or files > self._may[1]         # it did, and its keeper was killed
             raise StartFailed(f"its folder holds {has >> 20} MiB in {files} files, and it may hold {most >> 20} in "
                               f"{most_files} now: the disk is nearly full, or member_folder_mb or member_folder_files "
                               "too small", of_the_folder=False)
+        self._may = most, most_files
         reads = [*confine.SYSTEM_READS, *(v for name in CERTIFICATES if (v := os.environ.get(name)))]
         self._given = _which(reads)
         orders = {
@@ -460,7 +463,8 @@ class SecondHermes:
             "cwd": str(self.folder), "log": str(self.folder / "second.log"), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "log_bytes": int(settings.member_log_mb * (1 << 20)), "places": [str(self.run)], "way": self.way, "folder_bytes": most,
-            "folder_entries": most_files, "folder_has": [has, files], "processes": settings.member_processes,
+            "folder_entries": most_files, "folder_has": [has, files], "grew": str(self.grew),
+            "processes": settings.member_processes,
             "open_files": settings.member_open_files,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
@@ -572,11 +576,8 @@ class SecondHermes:
                 if "limits" in word:
                     life.limits.update(word["limits"])
                     self.changed()
+                self.outgrown |= bool(word.get("folder") or word.get("grew"))
                 if "too_much" in word:                  # its keeper has ended it already
-                    if word.get("folder"):
-                        self.outgrown = True
-                        with contextlib.suppress(OSError):      # a full disk: then only this broker knows
-                            self.grew.touch(0o600)
                     self.failures += bool(life.answered)        # one that answered nobody counts by itself
                     self.end(life, word["too_much"], hard=True)
                 if "exit" in word:
@@ -682,7 +683,11 @@ class SecondHermes:
         """Before each start, in a thread: its folder is there, with the files the plugin gives it. Wherever a broker ends
         in here, the next one can go on from what is left."""
         self.open_to_us()
-        _discard(None, self.folder)                     # what a broker had out of the way, and did not come to remove
+        self.outgrown |= self.grew.exists()             # its keeper says so there too: this broker may not have heard it
+        try:
+            _discard(None, self.folder)                 # what a broker had out of the way, and did not come to remove
+        except OSError as exc:                          # it takes room, and nothing else
+            logger.warning("%s: %s", self.member.name, exc)
         if self.trial == "new" and (self.outgrown or self.fruitless > self.trial_began):     # it did no better
             _discard(self.run)
             self.grew.unlink(missing_ok=True)           # said of that one: the old one would be laid aside for it

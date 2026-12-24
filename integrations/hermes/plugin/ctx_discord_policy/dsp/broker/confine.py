@@ -11,7 +11,8 @@ Landlock says nothing about the calls below, so a filter on system calls sees to
 change what another process of the same user may use, until the kernel ends that process; those that make things which
 belong to no process and stay in memory when all are gone; ``chmod`` and what else could close a file of the same user to
 that user or make it wait for it, the plugin's own, Hermes' code and the Hermes root among them; and those by which a
-process has files open where the keeper does not find them, which counts them.
+process has files open that are not in the list the keeper counts by. (One way stays: a connection or a pipe that a
+program waits on, or has mapped into its memory, is not gone when it is closed, and in no list.)
 
 A gateway that runs as root hands none of root's rights on (:func:`give_up_privileges`), and no device can be made in the
 second Hermes' folder: one would lead past all of this.

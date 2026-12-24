@@ -516,19 +516,32 @@ def test_the_rest_is_ended_though_the_kernel_does_not_list_it():
 
 def test_what_went_on_a_disk():
     """All that went since it started counts with what it had, where less is left than it may have."""
-    room, may = keeper.Room(), (256, 1000)
-    room.has((900, 5000), (100, 50))
-    assert room.short((900, 5000), may) == (0, 0) == room.short((300, 1100), may)    # there is room all the same
-    assert room.short((200, 1100), may) == (700, 0) and room.short((200, 900), may) == (700, 4100)
-    room.has((1200, 5000), (300, 60))                                                # somebody made room
-    assert room.short((200, 5000), may) == (1200, 0)
-    assert room.short((None, None), may) == (0, 0)                                   # the system does not say
-    with_folder = keeper.Room()                         # neither is too much without the other
-    with_folder.has((440, None), (100, 50))
-    assert with_folder.short((240, None), may) == (200, 0) and with_folder.short((290, None), may) == (0, 0)
-    late = keeper.Room()                                # the next one, on a disk that is low already
-    late.has((200, None), (50, 50))
-    assert late.short((0, None), may) == (0, 0)
+    may = 256, 1000
+    room = keeper.Room(may, (900, 5000, 70), (100, 50))
+    assert room.short((900, 5000, 70)) == (0, 0) == room.short((300, 1100, 9000))    # there is room all the same
+    assert room.short((200, 1100, 9000)) == (700, 0) and room.short((200, 900, 4170)) == (700, 4100)
+    assert room.short((300, 900, 80)) == (0, 0)         # room for files that went for bytes: nobody made any
+    room.has((1200, 5000, 70), (300, 60))               # somebody made room
+    assert room.short((200, 5000, 70)) == (1200, 0)
+    assert room.short((None, None, None)) == (0, 0)     # the system does not say
+    with_folder = keeper.Room(may, (440, None, None), (100, 50))        # neither is too much without the other
+    assert with_folder.short((240, None, None)) == (200, 0) and with_folder.short((290, None, None)) == (0, 0)
+    late = keeper.Room(may, (200, None, None), (50, 50))                # the next one, on a disk that is low already
+    assert late.short((0, None, None)) == (0, 0)
+
+
+def test_who_wrote_most_of_what_went_last(monkeypatch):
+    """What it wrote while there was room says nothing about who filled the disk."""
+    wrote = [0]
+    monkeypatch.setattr(keeper, "written", lambda: wrote[0])
+    room = keeper.Room((256, 1000), (900, None, None), (100, 50))
+    wrote[0] = 5000
+    room.has((800, None, None), (100, 50))
+    assert not room.wrote_most((200, None, None))
+    wrote[0] = 5300
+    room.has((200, None, None), (100, 50))              # too little by now: what there was before is what counts
+    assert room.wrote_most((200, None, None)) and not room.wrote_most((199, None, None))
+    assert not room.wrote_most((900, None, None)) and not room.wrote_most((None, None, None))
 
 
 def _watched(monkeypatch, what, orders, **patches) -> tuple:
@@ -552,11 +565,11 @@ def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, lo
     def free(place):
         if (now := next(seen, None)) is None:
             watcher.gone.set()
-        return now and now * mib, None
+        return now and now * mib, None, None
 
-    orders = {"places": [""], "folder_bytes": 256 * mib, "folder_entries": 1000}
-    watcher, said, watch = _watched(monkeypatch, "watch_disk", orders, _free=free, written=lambda: wrote * mib)
-    watcher.disk.has((900 * mib, None), (100 * mib, 50))
+    watcher, said, watch = _watched(monkeypatch, "watch_disk", {"places": [""]}, _free=free, written=lambda: 0)
+    watcher.disk = keeper.Room((256 * mib, 1000), (900 * mib, None, None), (100 * mib, 50))
+    monkeypatch.setattr(keeper, "written", lambda: wrote * mib)
     watch()
     if looks:
         assert "700 MiB of it went" in said[0]["too_much"] and "folder" not in said[0] and said[1] == 9
@@ -566,39 +579,13 @@ def test_one_that_may_have_filled_the_disk_is_ended(monkeypatch, left, wrote, lo
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
-def test_connections_nobody_shows_are_seen(monkeypatch):
-    """Those of this user that came since; not what was there, what its processes show, or what lasts a moment."""
-    now = {"all": 5000, "ours": list(range(10))}
-    monkeypatch.setattr(keeper, "_sockets", lambda: now["all"])
-    monkeypatch.setattr(keeper, "_of_this_user", lambda: [str(n) for n in now["ours"]])
-    monkeypatch.setattr(keeper, "_all_open", lambda: range(1000, 1200))
-    monkeypatch.setattr(keeper, "_where", lambda number: f"socket:[{number}]")
-    monkeypatch.setattr(keeper, "OTHERS_FIRST", 2)
-    seen = keeper.Connections()
-
-    def looks(**new):
-        now.update(new)
-        said = []
-        for _ in range(4):
-            seen.due = 0
-            said.append(seen.hidden(100))
-        return said
-
-    assert looks() == looks(all=5101) == [0, 0, 0, 0]                           # somebody else's
-    assert looks(ours=range(1000, 1200)) == [0, 0, 0, 0]                        # its own, to be seen
-    assert looks(ours=range(10, 120)) == [0, 0, 110, 110] and looks(all=5100) == [0, 0, 0, 0]
-    now.update(ours=range(150), all=5000)
-    seen = keeper.Connections()
-    assert looks(all=5200) == [0, 0, 0, 0] and looks(ours=range(251)) == [0, 0, 101, 101]     # those were there before
-
-
-@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="Linux")
 def test_what_there_was_is_looked_up_before_anything_is_started(tmp_path, monkeypatch):
     """What an earlier one left in the folder may run before the first look."""
     def starts():
         orders = {"places": [str(tmp_path)], "way": [], "folder_has": [7, 1], "log": str(tmp_path / "log"),
                   "log_bytes": 1000, "lock": str(tmp_path / "lock"), "lock_seconds": 1, "inside": {}, "env": {},
-                  "short_name": "dsp-x-", "short_places": [], "inside_env": "X", "argv": ["/nowhere"], "cwd": "/"}
+                  "short_name": "dsp-x-", "short_places": [], "inside_env": "X", "argv": ["/nowhere"], "cwd": "/",
+                  "folder_bytes": 100, "folder_entries": 100}
         begins = keeper.Keeper(orders)
         try:
             begins.start()
@@ -634,8 +621,8 @@ def test_one_that_cannot_be_watched_is_ended(tmp_path, monkeypatch, trouble, new
     def fails(*args):
         raise trouble
 
-    orders = {"places": [str(tmp_path)], "way": [], "folder_bytes": 1 << 30, "folder_entries": 1000}
-    _, said, watch = _watched(monkeypatch, "watch_folder", orders, weigh=fails)
+    watcher, said, watch = _watched(monkeypatch, "watch_folder", {"places": [str(tmp_path)], "way": []}, weigh=fails)
+    watcher.disk = keeper.Room((1 << 30, 1000), (None, None, None), (0, 0))
     watch()
     assert str(trouble.args[-1]) in said[0]["too_much"] and said[0].get("folder", False) is new_folder and said[1] == 9
 
@@ -664,7 +651,7 @@ def test_folders_are_not_made_behind_a_link(tmp_path):
     assert (tmp_path / "run" / "a" / "b").stat().st_mode & 0o777 == 0o700
 
 
-@pytest.mark.parametrize("when", ["", "over", "next broker"])
+@pytest.mark.parametrize("when", ["", "over", "next broker", "its keeper says"])
 def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
     member = second_hermes.Member(name="m", folder=tmp_path, key="k")
     second = second_hermes.SecondHermes(member, Settings())
@@ -673,6 +660,8 @@ def test_a_folder_that_grew_too_large_is_laid_aside_whenever(tmp_path, when):
     if when == "next broker":
         second.grew.touch()
         second = second_hermes.SecondHermes(member, Settings())
+    elif when == "its keeper says":
+        second.grew.touch()
     else:
         second.outgrown, second.trial = True, when
     second._folder()
@@ -1076,7 +1065,7 @@ def test_the_folder_is_free_when_the_last_process_in_it_is_gone(tmp_path):
               "log": str(tmp_path / "log"), "lock": str(tmp_path / "lock"), "lock_seconds": 1, "end_seconds": 1,
               "inside_env": "INSIDE", "inside": {}, "short_name": "dsp-test-", "short_places": [str(tmp_path)],
               "log_bytes": 1000, "places": [str(tmp_path)], "way": [str(tmp_path)], "folder_bytes": 1 << 30, "folder_entries": 1000,
-              "processes": 100, "open_files": 256, "folder_has": [0, 0]}
+              "processes": 100, "open_files": 256, "folder_has": [0, 0], "grew": str(tmp_path / "grew")}
     watcher = subprocess.Popen([sys.executable, "-P", str(second_hermes.HERE / "keeper.py")], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     watcher.stdin.write(json.dumps(orders) + "\n")

@@ -22,8 +22,8 @@ earlier second Hermes and its keeper are gone, and not before, so no two of them
 It also stands between the second Hermes and the disk, as nobody but that profile waits for it here: what the second
 Hermes prints comes through a pipe into a log of bounded size (:class:`Log`), its processes and open files are counted
 (:meth:`Keeper.watch_processes`) and its folder is weighed (:meth:`Keeper.watch_folder`). Neither takes "I cannot look at
-it" for "it is gone": what is there and does not let itself be looked at ends the second Hermes, and what it hides shows
-in the space the disk has left (:meth:`Keeper.watch_disk`) and among the user's connections (:class:`Connections`).
+it" for "it is gone": what is there and does not let itself be looked at ends the second Hermes, and what it hides from
+the scales shows in the space the disk has left (:meth:`Keeper.watch_disk`).
 
 A keeper that is killed itself takes the second Hermes with it (``confine.end_with``). What that one had started is the
 broker's child then and ended there (:func:`end_strays`).
@@ -79,7 +79,7 @@ class Keeper:
         self.gone = threading.Event()
         self.child = None
         self.reports, self.logs = [], []
-        self.sockets, self.disk, self.connections = None, Room(), None
+        self.sockets, self.disk = None, None
         self.apart = False                                          # whether "everybody" means its own only
 
     # ── start ─────────────────────────────────────────────────────────────────────────────────────
@@ -141,8 +141,8 @@ class Keeper:
         else:
             extra = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
         env[self.orders["inside_env"]] = json.dumps(inside)
-        self.disk.has(_free(self.orders["places"][0]), self.orders["folder_has"])       # before it can take any
-        self.connections = Connections()
+        self.disk = Room((int(self.orders["folder_bytes"]), int(self.orders["folder_entries"])),     # before it can take any
+                         _free(self.orders["places"][0]), self.orders["folder_has"])
         with self.guard:
             self.child = subprocess.Popen(self.orders["argv"], env=env, cwd=self.orders["cwd"], bufsize=0,
                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -193,10 +193,6 @@ class Keeper:
                 return self._too_much(f"it had more than the {most} processes and threads it may (member_processes)")
             if files > most_files:
                 return self._too_much(f"it had more than the {most_files} open files it may (member_open_files)")
-            if hidden := self.connections.hidden(most_files):
-                return self._too_much(f"{hidden} connections came since it started that are in no process' list of open "
-                                      "files, more than it may have (member_open_files), and it may be the one that has "
-                                      "them")
             if unseen > 1:
                 return self._too_much("one of its processes does not let itself be looked into, so nobody can say how "
                                       "many files it has open")
@@ -207,8 +203,8 @@ class Keeper:
         of what was left to it. With the folder go the files it has open that are in none any more. Those take no
         conversation with them, so the folder stays then."""
         places = self.orders["places"]
-        most, most_entries = int(self.orders["folder_bytes"]), int(self.orders["folder_entries"])
-        due, left, free, disk = 0.0, most, None, self.disk
+        most, most_entries = self.disk.may
+        due, left, free = 0.0, most, None
         while not self.gone.wait(LOOK):
             if self.sockets:
                 regain(self.sockets)
@@ -233,22 +229,32 @@ class Keeper:
             if used > most:
                 return self._too_much(f"its folder and the files it has open that are in no folder any more take more "
                                       f"than the {most >> 20} MiB it may (member_folder_mb)")
-            disk.has(now, (used, entries))
+            self.disk.has(now, (used, entries))
             took = time.monotonic() - began
             due, left = began + took + max(WEIGH, 50 * took), most - used
 
     def watch_disk(self) -> None:
         """End it when the disk runs full and it may be the reason: see :class:`Room`. Weighs nothing itself, as that can
         be made to take long."""
-        may, looks = (int(self.orders["folder_bytes"]), int(self.orders["folder_entries"])), 0
+        looks = 0
         while not self.gone.wait(LOOK):
-            size, files = self.disk.short(_free(self.orders["places"][0]), may)
+            free = _free(self.orders["places"][0])
+            size, files = self.disk.short(free)
             looks = looks + 1 if size or files else 0
             # Not at the first look: if it is its folder that grew, that is said, and what is done about it is another.
-            if looks > OTHERS_FIRST or looks > 1 and size and written() >= size / 2:
+            if looks > OTHERS_FIRST or looks > 1 and self.disk.wrote_most(free):
                 what = f"{size >> 20} MiB" if size else f"{files} files"
                 return self._too_much(f"the disk runs full, and {what} of it went since it started. With its folder that "
                                       "is more than it may have, and it may be the one that has them")
+
+    def _grew(self) -> bool:
+        """Whether its folder has more in it than it may, now that nothing of it runs any more: it can have grown since
+        it was last weighed, or have been ended for something else while that was done."""
+        try:
+            used, entries = weigh(self.orders["places"], *self.disk.may)
+        except OSError as exc:
+            return exc.errno in _TOO_DEEP
+        return used > self.disk.may[0] or entries > self.disk.may[1]
 
     def _too_much(self, what: str, folder: bool = False) -> None:
         say(too_much=what, **({"folder": True} if folder else {}))
@@ -310,6 +316,10 @@ class Keeper:
                 helper.join(1)                                      # its pipe has closed with the process
             say(exit=os.waitstatus_to_exitcode(status))
             self.end_the_rest()
+            if self._grew():                                        # the next one is not given it, whoever starts that
+                with contextlib.suppress(OSError), open(self.orders["grew"], "ab"):
+                    pass
+                say(grew=True)
             if self.sockets:
                 try:
                     clear(self.sockets)
@@ -338,48 +348,30 @@ class Room:
     or on its way through a socket), and one that is moved about without a pause is not found where it was listed. None
     of that has to be known: the disk has less room. So when less is left than the second Hermes may have, all that went
     since it started counts with what it had, whoever took it. That ends one that had no part in it as well, but not
-    before the one that had: one that wrote the most of it is ended at once, and the others only if that did not give the
-    room back after a while (``OTHERS_FIRST``)."""
+    before the one that had: one that wrote the most of what went last is ended at once, and the others only if that did
+    not give the room back after a while (``OTHERS_FIRST``)."""
 
-    def __init__(self) -> None:
-        self.most, self.had = [0, 0], None                          # bytes and files: free, and found in its folder
+    def __init__(self, may: tuple, free: tuple, found: tuple) -> None:
+        """Before it starts. ``may``: the bytes and files it may have; ``found``: what its folder has."""
+        self.may, self.had, self.most, self.before = may, tuple(found), [-math.inf, -math.inf], (free[0], 0)
+        self.has(free, found)
 
     def has(self, free: tuple, found: tuple) -> None:
-        """Said before it starts, and whenever its folder was weighed."""
-        self.had = self.had or tuple(found)
-        self.most = [max(most, left + there) if left is not None else most
-                     for most, left, there in zip(self.most, free, found)]
+        """Said whenever its folder was weighed."""
+        there = free[0], None if free[2] is None else -free[2]      # used files, not free ones: see _free
+        self.most = [most if left is None else max(most, left + has) for most, left, has in zip(self.most, there, found)]
+        if not any(self.short(free)):
+            self.before = free[0], written()
 
-    def short(self, free: tuple, may: tuple) -> tuple:
+    def short(self, free: tuple) -> tuple:
         """How many bytes and files went since it started, where that counts, and 0 where not."""
-        return tuple(most - left - had if left is not None and most - left > most_it_may > left else 0
-                     for most, left, had, most_it_may in zip(self.most, free, self.had, may))
+        there = free[0], None if free[2] is None else -free[2]
+        return tuple(most - now - had if now is not None and most - now > may > left else 0
+                     for most, now, had, may, left in zip(self.most, there, self.had, self.may, free))
 
-
-class Connections:
-    """Connections and open ports of this user. One that a program waits on or has mapped into its memory stays without
-    an open file, so it is in no process' list. The system lists it, but not whose it is. So what came since the second
-    Hermes started and is in no list of its own counts as many together as it may have files open."""
-
-    def __init__(self) -> None:
-        self.all, self.others, self.due, self.looks = _sockets(), len(_of_this_user()), 0.0, 0
-
-    def hidden(self, most: int) -> int:
-        """How many, where that is more than ``most`` for a while (``OTHERS_FIRST``); else 0. The long lists are read only
-        where the system has that many more, and no longer than a fiftieth of the time."""
-        now, began = _sockets(), time.monotonic()
-        self.all = min(self.all, now)
-        if now - self.all <= most:
-            self.looks = 0
-        elif began >= self.due:
-            shown = set(map(_where, _all_open()))
-            unknown = sum(f"socket:[{inode}]" not in shown for inode in _of_this_user())
-            self.others = min(self.others, unknown)
-            self.looks = self.looks + 1 if unknown - self.others > most else 0
-            self.due = began + 50 * (time.monotonic() - began)
-            if self.looks > OTHERS_FIRST:
-                return unknown - self.others
-        return 0
+    def wrote_most(self, free: tuple) -> bool:
+        """Of what went since there was room."""
+        return None not in (free[0], self.before[0]) and 0 < self.before[0] - free[0] <= 2 * (written() - self.before[1])
 
 
 def _beside(work, *args) -> threading.Thread:
@@ -552,15 +544,17 @@ def _entries(folder: str, place: str):
         return
 
 
-def _free(place: str) -> "tuple[int | None, int | None]":
-    """How many bytes and how many files more there is room for; None where the system does not say."""
+def _free(place: str) -> "tuple[int | None, int | None, int | None]":
+    """How many bytes and how many files more there is room for, and how many files there are; None where the system does
+    not say. (XFS makes room for files as it needs it: how many more it could have goes down with every byte.)"""
     try:
         if not hasattr(os, "statvfs"):                              # Windows
-            return shutil.disk_usage(place).free, None
+            return shutil.disk_usage(place).free, None, None
         disk = os.statvfs(place)
-        return disk.f_bavail * disk.f_frsize, disk.f_favail if disk.f_files else None
+        files = (disk.f_favail, disk.f_files - disk.f_ffree) if disk.f_files else (None, None)
+        return disk.f_bavail * disk.f_frsize, *files
     except OSError:
-        return None, None
+        return None, None, None
 
 
 def short_folder(name: str, places: list) -> "str | None":
@@ -717,47 +711,17 @@ def _opened(pid: int, threads: list) -> "list | None":
     return None if lives else []
 
 
-def _all_open():
-    """What the processes below this one have open, as paths; they may be closed in the meantime."""
-    for pid, threads, _ in _below():
-        yield from _opened(pid, threads) or ()
-
-
-def _where(path: str) -> str:
-    try:
-        return os.readlink(path)
-    except _NOT_SHOWN:                                              # closed in the meantime
-        return ""
-
-
 def unnamed() -> int:
     """The bytes on disk of files that one of the processes below has open and that have no name any more: they are in no
     folder, and the disk has them until the last one that has them open is gone."""
     found = {}
-    for path in _all_open():
-        with contextlib.suppress(*_NOT_SHOWN):                      # closed in the meantime
-            info = os.stat(path)
-            if stat.S_ISREG(info.st_mode) and not info.st_nlink and not _where(path).startswith("/memfd:"):
-                found[info.st_dev, info.st_ino] = info.st_blocks * 512
+    for pid, threads, _ in _below():
+        for path in _opened(pid, threads) or ():
+            with contextlib.suppress(*_NOT_SHOWN):                  # closed in the meantime
+                info = os.stat(path)
+                if stat.S_ISREG(info.st_mode) and not info.st_nlink and not os.readlink(path).startswith("/memfd:"):
+                    found[info.st_dev, info.st_ino] = info.st_blocks * 512
     return sum(found.values())
-
-
-def _sockets() -> int:
-    """How many connections and open ports there are, whoever has them."""
-    found = 0
-    for name in ("sockstat", "sockstat6"):
-        with contextlib.suppress(FileNotFoundError), open(f"/proc/net/{name}", encoding="ascii") as said:
-            found += sum(int(line.split()[2]) for line in said if line.startswith(("TCP", "UDP:", "UDP6:")))
-    return found
-
-
-def _of_this_user() -> list:
-    """Which of them are this user's, by number. One that is only being closed has none."""
-    found, me = [], str(os.getuid()) if POSIX else ""
-    for name in ("tcp", "tcp6", "udp", "udp6"):
-        with contextlib.suppress(FileNotFoundError), open(f"/proc/net/{name}", encoding="ascii") as listed:
-            found += [fields[9] for fields in map(str.split, listed) if fields[7] == me and fields[9] != "0"]
-    return found
 
 
 def written() -> int:

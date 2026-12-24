@@ -685,6 +685,20 @@ def test_a_folder_that_grows_too_large_is_laid_aside(make):
     assert sorted(p.name for p in world.member.folder.iterdir() if p.is_dir()) == ["run", "run.set-aside"]
 
 
+@pytest.mark.parametrize("which", ["second", "keeper"])
+def test_a_folder_that_grew_right_before_its_end_is_laid_aside(make, which):
+    """Between two looks nobody weighs it. The next one would not start in it, and it did not shrink by itself."""
+    world = make({"member_folder_mb": 256, "member_turn_seconds": 60})
+    world.broker.start()
+    pid = world.until("up", 20)["pid"]
+    with open(world.home / "large", "wb") as large:
+        for _ in range(300):
+            large.write(bytes(1 << 20))
+    os.kill(pid if which == "second" else processes()[pid][0], signal.SIGKILL)
+    world.until("up", 20, starts=2)
+    assert "new folder" in world.log() and world.ask("next")["text"] == "heard 1"
+
+
 def test_a_folder_that_is_too_large_without_having_grown_keeps_its_conversations(make):
     """Another program filled the disk, or the setting is smaller than what there is: that is for the operator."""
     world = make({"member_turn_seconds": 60})
@@ -836,27 +850,6 @@ threading.Thread(target=hold).start()
 libc.syscall({"x86_64": 60}.get(os.uname().machine, 93), 0)""")
     world.until("up", 20, starts=2)
     assert "more than the 256 open files" in world.log()
-
-
-def test_connections_without_an_open_file_are_counted_too(make):
-    """A program that waits on them keeps them, though they are closed."""
-    world = make({"member_open_files": 256})
-    world.broker.start()
-    world.until("up", 20)
-    world.ask("DO " + DOING + """
-import select
-def wait(doors):
-    waits = select.poll()
-    [waits.register(door) for door in doors]
-    waits.poll()
-for _ in range(4):
-    doors = [socket.create_server(("127.0.0.1", 0)).detach() for _ in range(100)]
-    threading.Thread(target=wait, args=(doors,)).start()
-    time.sleep(0.2)
-    [os.close(door) for door in doors]
-print("done", flush=True)""")
-    world.until("up", 20, starts=2)
-    assert "400 connections came since" in world.log() and "new folder" not in world.log()
 
 
 def test_files_on_their_way_through_a_socket_are_bounded_too(make):
