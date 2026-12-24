@@ -417,10 +417,10 @@ ctx settings unset search.leave_out_never_ranked        # back to the default (o
 
 - `ctx_checkpoint` before 0.16.0 looks its chain head up through MCP `search` without a type. It no longer finds the head and starts a new chain at every compaction. From 0.16.0 on, the plugin names the type; `ctx_handover` does so from 0.1.2.
 - Manual lookups: `ctx search index query:topic-map` (the linear topic map) and a checkpoint head search by title need `types:system-meta` resp. `types:checkpoint`. The pointer the topic map becomes with `digest.mode=stub` (`ctx search index query:root-map`) names no type and finds nothing with the key on.
-- The web UI's block search sends no `types`, so it no longer finds those blocks by text; an empty-query listing by category still does.
+- The web UI's block search (`/blocks`) named no type before it had its type filter (issue #342), so it could not find those blocks by text. Now it sends the types picked there; with none picked it leaves these types out like any other caller, and an empty text search lists what was not searched and offers to search it. The graph's search box names no type: the graph does not show these blocks, so its empty text lists them and links to the block search.
 - `insight` and `catalog` blocks drop out as well: `ctx_checkpoint` with `prefetch_mode: search`, and its `ctx_search` without `types`, no longer get the session insights it otherwise keeps visible.
 
-**The planned change of the default.** The default is meant to become `true` in a later release, once the shipped clients that look these blocks up without a type are gone: that waits on the Hermes plugin catalog pinning `ctx_checkpoint` 0.16.0 or later, and on the pointers in ctx itself that still name no type (the web UI's block search, the `digest.mode=stub` text, the insight prefetch above). Until then, switch it on per instance or per tenant where every client names the type.
+**The planned change of the default.** The default is meant to become `true` in a later release, once the shipped clients that look these blocks up without a type are gone: that waits on the Hermes plugin catalog pinning `ctx_checkpoint` 0.16.0 or later, and on the pointers in ctx itself that still name no type (the `digest.mode=stub` text, the insight prefetch above). Until then, switch it on per instance or per tenant where every client names the type.
 
 ## The read record in `context_access_log`
 

@@ -105,14 +105,25 @@
     "Chunks, je -12 bis +67 B) ist Verschiebung durch neue Chunk-Hashes. Kein Ausgleich ohne",
     "Funktionsverlust. total_transfer_bytes 770000 -> 771000: der Messwert 770281 B plus",
     "719 B Reserve, nach der Regel vom 2026-12-17 (größer als die Verschiebung ohne",
-    "Funktionsänderung, kleiner als ein Zuwachs dieser Art)."
+    "Funktionsänderung, kleiner als ein Zuwachs dieser Art).",
+    "",
+    "RE-KALIBRIERT 2026-12-24 (#342, Typ-Filter der Block-Suche; sichtbare Gate-Entscheidung).",
+    "Im gepinnten Container gemessen (toolchain.lock c7e39bf6a70e, Release-Build ohne",
+    "VITE_E2E, zwei Bauten byte-gleich): root 65df74d0 770757 B in 124 Artefakten, mit dem",
+    "Filter 772577 B in 126 (+1820 B). BlocksPage.js 7101 -> 7770 B br (+669 B) ist die",
+    "Funktion auf der Seite: Typ-Facette, Filter in der URL, Leertext mit den ausgelassenen",
+    "Typen. Der neue Chunk filters (js 1400, css 467 B br) trägt, was /blocks und /graph jetzt",
+    "teilen: MultiSelect, das vorher in GraphPage lag (js -480, css -250 B br), und das",
+    "Filter-Modell. Der Rest ist Verschiebung durch neue Chunk-Hashes. Kein Ausgleich ohne",
+    "Funktionsverlust. total_transfer_bytes 771000 -> 773300: der Messwert 772577 B plus",
+    "723 B Reserve, nach der Regel vom 2026-12-17."
   ],
   "calibrated": true,
   "calibrated_at": "2026-09-19",
   "toolchain_lock_sha256_12": "c7e39bf6a70e",
   "brotli_quality": 11,
   "raw_threshold_bytes": 1024,
-  "total_transfer_bytes": 771000,
+  "total_transfer_bytes": 773300,
   "defaults": {
     "js_br_bytes": 6144,
     "css_br_bytes": 3072

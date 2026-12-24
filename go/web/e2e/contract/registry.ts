@@ -18,6 +18,7 @@
 import { expect } from '@playwright/test'
 import type { PageContract } from './contract'
 import { KEY, REVEAL_MARKER, SENTINEL, modelApiCapabilities, sseRoute, type RecordedCall, type SseFrame } from '../fixtures'
+import { installLeftOutCorpus } from '../block-types-fixtures'
 import { PANEL_CALL_ID, PANEL_CONSUMER_A } from '../gateway-panels-fixtures'
 import { REC_CONSUMER, REC_CONSUMER_GONE, REC_ID, REC_LONG_ADDRESS, REC_USER_TEXT } from '../recordings-fixtures'
 
@@ -240,6 +241,20 @@ export const contracts: PageContract[] = [
           // retried click must not scroll the list (#416).
           await page.locator('main.content ul.results li button').first().click({ scroll: 'none' })
           await expect(page.locator('aside.detail-pane')).toContainText('canvas-first surface')
+        },
+      },
+      {
+        // #342: a text search without a type on an instance that leaves the
+        // never-ranked types out — the empty text names them and offers them.
+        name: 'left-out',
+        seed: { role: 'server-admin' },
+        prepare: async (page) => {
+          await installLeftOutCorpus(page)
+          await page.reload()
+          await expect(page.locator('.shell')).toBeVisible()
+          await page.getByPlaceholder(/search blocks by keyword/).fill('chain head')
+          await page.getByRole('button', { name: 'Search', exact: true }).click()
+          await expect(page.getByRole('button', { name: 'Search them too' })).toBeVisible()
         },
       },
     ],

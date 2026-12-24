@@ -2,6 +2,7 @@
   import { toApiError, type ApiError } from '../../lib/api'
   import { searchBlocks, type SearchResult } from '../../lib/graph/api'
   import TrustMarks from '../../lib/blocks/TrustMarks.svelte'
+  import { blockFiltersToQuery, defaultFilters } from '../../lib/blocks/filters'
 
   // U03-W1 (§4.2): der Pick liefert das Fokus-Rückgabe-Ziel mit. `origin` ist
   // das Such-INPUT-Element (stabil über beide Stages, überlebt den Pick) — NIE
@@ -20,6 +21,12 @@
   let busy = $state(false)
   let error = $state<ApiError | null>(null)
   let searched = $state(false)
+  // Types the server left out of the last search (#342). They are the ones the
+  // graph does not show either (blocktype.Set.GraphVisible reads the same list),
+  // so a hit of theirs could not be focused here: the empty text names them and
+  // links to the block search instead of offering to include them.
+  let leftOut = $state<string[]>([])
+  let elsewhere = $state('')
   // Fokus-Rückgabe-Ziel: das Such-Input (bind:this), stabil über den Pick hinweg.
   let inputEl = $state<HTMLInputElement | null>(null)
   // U03-W4 (§4.7.2): die Trefferliste (bind:this) — Quelle der nativen Treffer-
@@ -38,6 +45,8 @@
     try {
       const res = await searchBlocks(q, 10)
       results = res.results
+      leftOut = res.filters?.types_exclude ?? []
+      elsewhere = `/blocks${blockFiltersToQuery({ ...defaultFilters(), query: q, types: leftOut })}`
       searched = true
     } catch (err) {
       error = toApiError(err)
@@ -131,7 +140,10 @@
   {#if error}
     <p class="error" role="alert">{error.message}</p>
   {:else if searched && results.length === 0}
-    <p class="empty" role="status">no FTS match — words are stemmed, substrings don't match</p>
+    <p class="empty" role="status">
+      no FTS match — words are stemmed, substrings don't match{#if leftOut.length > 0}. Not searched, the graph does
+        not show them: {leftOut.join(', ')} — <a href={elsewhere}>search them in Blocks</a>{/if}
+    </p>
   {:else if results.length > 0}
     <ul class="results" bind:this={listEl}>
       {#each results as r (r.id)}
