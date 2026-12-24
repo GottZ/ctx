@@ -391,9 +391,14 @@ func (ex *Executor) runSearch(ctx context.Context, readScopes []string, raw json
 		ids[i] = p.ID
 		events[i] = EventBlock{ID: p.ID, Title: p.Title, Category: p.Category}
 	}
-	content := mustJSON(map[string]any{"count": len(blocks), "blocks": blocks})
+	answer := map[string]any{"count": len(blocks), "blocks": blocks}
+	// Nothing found, and types were left out: the model learns which, so it can
+	// name one in types (#342). With rows the answer is the one before.
+	if leftOut := store.SearchTypesLeftOut(ex.searchTypes, ex.leaveOutNeverRanked, a.Query, a.Types, nil); len(blocks) == 0 && len(leftOut) > 0 {
+		answer["types_left_out"] = leftOut
+	}
 	return ToolOutcome{
-		Content:     content,
+		Content:     mustJSON(answer),
 		Sensitivity: ex.annotate(ctx, ids),
 		OK:          true,
 		Summary:     fmt.Sprintf("%d blocks", len(blocks)),
@@ -626,7 +631,7 @@ var toolDefs = []llm.ToolDef{
 			`"query":{"type":"string"},` +
 			`"category":{"type":"string"},` +
 			`"tags":{"type":"array","items":{"type":"string"}},` +
-			`"types":{"type":"array","items":{"type":"string"},"description":"restrict to these block types; name checkpoint or system-meta to search them by keywords"},` +
+			`"types":{"type":"array","items":{"type":"string"},"description":"restrict to these block types; name checkpoint or system-meta to search them by keywords. An empty answer lists the types it did not search in types_left_out"},` +
 			`"limit":{"type":"integer","minimum":1,"maximum":20,"default":10}}}`),
 	}},
 	{Type: "function", Function: llm.ToolDefFunction{

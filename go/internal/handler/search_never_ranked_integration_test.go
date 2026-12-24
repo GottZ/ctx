@@ -408,3 +408,121 @@ func TestSearchLeaveOutNeverRankedTenantRegistry_Integration(t *testing.T) {
 		t.Errorf("tenant B, key on, types=[%s]: %v", own, got)
 	}
 }
+
+// TestSearchLeaveOutNeverRankedIsSaid: a full-text search that finds nothing
+// names the types it did not search, on every surface, and only those: not with
+// the key off, not when the call names a type, not next to a hit (REST echoes
+// its filters either way), and never a type the caller does not see on
+// GET /api/types. Tenant B's own excluded type is said to B and not to A.
+func TestSearchLeaveOutNeverRankedIsSaid_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	blocktype.SetRequestScopeHook(RequestTenantScope)
+	t.Cleanup(func() { blocktype.SetRequestScopeHook(nil) })
+	const own = "i342c-b-log"
+	if _, err := store.CreateBlockType(context.Background(), pool, store.BlockTypeWrite{Name: own, Scope: "i342c-b",
+		Config: json.RawMessage(`{"v":1,"retrieval":{"policy":"excluded"}}`)}, nil, ""); err != nil {
+		t.Fatalf("create tenant B's type: %v", err)
+	}
+	i342cSeed(t, pool, "i342c-a", "checkpoint", "knowledge")
+	i342cSeed(t, pool, "i342c-b", "checkpoint", "knowledge", own)
+	reg := vw6Cfg(t, pool).Blocktypes
+
+	// said reads the names from the three answers to one request, and whether
+	// each carries the key at all.
+	type answer struct {
+		Filters struct {
+			LeftOut []string `json:"types_left_out"`
+		} `json:"filters"`
+		LeftOut []string `json:"types_left_out"`
+	}
+	said := func(t *testing.T, s i342cSurfaces, body string) (rest, tool, page, chatTool []string) {
+		t.Helper()
+		var a answer
+		if err := json.Unmarshal(s.restRaw(t, body), &a); err != nil {
+			t.Fatalf("REST: %v", err)
+		}
+		rest = a.Filters.LeftOut
+		var in searchInput
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			t.Fatalf("decode %s: %v", body, err)
+		}
+		res, _, err := mcpSearchHandler(s.mcp)(s.ctx(), nil, in)
+		if err != nil || res.IsError {
+			t.Fatalf("MCP %s: %v %s", body, err, mcpTextOf(res))
+		}
+		if sig, ok := res.Meta[mcpSearchPageMetaKey].(mcpSearchSignals); ok {
+			tool = sig.TypesLeftOut
+		}
+		in.IncludeContent = true
+		if res, _, err = mcpSearchHandler(s.mcp)(s.ctx(), nil, in); err != nil || res.IsError {
+			t.Fatalf("MCP %s with content: %v %s", body, err, mcpTextOf(res))
+		}
+		a = answer{}
+		if err := json.Unmarshal([]byte(mcpTextOf(res)), &a); err != nil {
+			t.Fatalf("MCP page: %v", err)
+		}
+		page = a.LeftOut
+		a = answer{}
+		if err := json.Unmarshal([]byte(s.chatRaw(t, body)), &a); err != nil {
+			t.Fatalf("chat: %v", err)
+		}
+		return rest, tool, page, a.LeftOut
+	}
+	withOwn := append(slices.Clone(i342cNeverRanked), own)
+	sort.Strings(withOwn)
+	for _, tc := range []struct {
+		scope string
+		want  []string
+	}{{"i342c-a", i342cNeverRanked}, {"i342c-b", withOwn}} {
+		ar := &auth.AuthResult{IsValid: true, TenantRole: auth.RoleMember, HomeScope: tc.scope, ReadScopes: []string{tc.scope}}
+		on, off := i342cWire(t, pool, reg, ar, true), i342cWire(t, pool, reg, ar, false)
+
+		rec := httptest.NewRecorder()
+		NewTypesHandler(pool, reg).HandleList(rec, httptest.NewRequest(http.MethodGet, "/api/types", nil).WithContext(on.ctx()))
+		var listed struct {
+			Types []struct {
+				Name string `json:"name"`
+			} `json:"types"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil || len(listed.Types) == 0 {
+			t.Fatalf("%s: /api/types: %v (%s)", tc.scope, err, rec.Body.String())
+		}
+		for _, name := range tc.want {
+			if !slices.ContainsFunc(listed.Types, func(x struct {
+				Name string `json:"name"`
+			}) bool {
+				return x.Name == name
+			}) {
+				t.Errorf("%s: premise: /api/types does not list %s", tc.scope, name)
+			}
+		}
+
+		rest, tool, page, chatTool := said(t, on, `{"query":"gibtesnicht"}`)
+		for surface, got := range map[string][]string{"REST": rest, "MCP array": tool, "MCP page": page, "chat": chatTool} {
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s, %s: a search without a hit says %v, want %v", tc.scope, surface, got, tc.want)
+			}
+		}
+		// A type the request excludes itself is not said: the caller knows.
+		if rest, tool, page, _ := said(t, on, `{"query":"gibtesnicht","types_exclude":["checkpoint"]}`); slices.Contains(rest, "checkpoint") || slices.Contains(tool, "checkpoint") || slices.Contains(page, "checkpoint") || len(rest) != len(tc.want)-1 {
+			t.Errorf("%s: with checkpoint excluded by the caller: REST %v, MCP %v / %v", tc.scope, rest, tool, page)
+		}
+		for body, s := range map[string]i342cSurfaces{
+			`{"query":"gibtesnicht","types":["checkpoint"]}`: on,
+			`{"query":"gibtesnicht"}`:                        off,
+			`{"category":"gibtesnicht"}`:                     on,
+			`{"query":"gibtesnicht","types":["knowledge"]}`:  on,
+		} {
+			if rest, tool, page, chatTool := said(t, s, body); len(rest)+len(tool)+len(page)+len(chatTool) != 0 {
+				t.Errorf("%s: %s says %v / %v / %v / %v, want nothing", tc.scope, body, rest, tool, page, chatTool)
+			}
+		}
+		// Next to a hit REST echoes the filter that ran, the tools say nothing.
+		if rest, tool, page, chatTool := said(t, on, `{"query":"`+i342cTerm+`"}`); !reflect.DeepEqual(rest, tc.want) || len(tool)+len(page)+len(chatTool) != 0 {
+			t.Errorf("%s: with a hit: REST %v, MCP %v / %v, chat %v", tc.scope, rest, tool, page, chatTool)
+		}
+	}
+}
