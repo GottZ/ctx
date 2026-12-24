@@ -228,7 +228,7 @@ func decideForgeHistory(ctx context.Context, tx pgx.Tx, projectID string, forge 
 	} else {
 		// The same issues under the same numbers, but an import names other
 		// authors, and its comments can have other ids.
-		if err := forgetOnDrafts(ctx, tx, projectID, "by", "above"); err != nil {
+		if err := forgetOnDrafts(ctx, tx, projectID, "by", "above", "found"); err != nil {
 			return err
 		}
 		if synced {

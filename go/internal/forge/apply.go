@@ -234,9 +234,10 @@ type refusedEntity struct {
 	at   time.Time // its forge updated_at
 	err  error
 
-	draft string   // the block of one the push creates, which has no number yet
-	marks []string // the marks of one the client could not read (marksIn)
-	issue int64    // the number of the issue such a comment is on, 0 where it cannot be read
+	draft  string   // the block of one the push creates, which has no number yet
+	marks  []string // the marks of one the client could not read (marksIn)
+	issue  int64    // the number of the issue such a comment is on, 0 where it cannot be read
+	author int64    // whose such an entity is, 0 as well
 }
 
 func (r refusedEntity) String() string {

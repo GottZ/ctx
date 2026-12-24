@@ -89,10 +89,10 @@ func (r rebasedForge) RepositoryID(ctx context.Context, repo RepoRef) (string, e
 	return r.inner.RepositoryID(ctx, repo)
 }
 
-func (r rebasedForge) Author(ctx context.Context, repo RepoRef) int64 {
+func (r rebasedForge) Author(ctx context.Context, repo RepoRef) (int64, error) {
 	repo, err := r.at(repo)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	return r.inner.Author(ctx, repo)
 }

@@ -568,23 +568,24 @@ func (c *githubClient) ListIssuesSince(ctx context.Context, repo RepoRef, since 
 }
 
 // Author asks once for each client; a client is a run's.
-func (c *githubClient) Author(ctx context.Context, repo RepoRef) int64 {
+func (c *githubClient) Author(ctx context.Context, repo RepoRef) (int64, error) {
 	base := apiBase(repo)
 	if id, ok := c.self.Load(base); ok {
-		return id.(int64)
+		return id.(int64), nil
 	}
 	var user struct {
 		ID int64 `json:"id"`
 	}
 	if err := c.getJSON(ctx, base+"/user", &user); err != nil {
-		slog.Debug("forge: the forge does not say whose the token is", "error", err)
 		var status statusError
-		if user.ID = 0; !errors.As(err, &status) || status >= 500 {
-			return 0 // it can say so yet
+		if refused := errors.As(err, &status) && status < 500; !refused && !errors.Is(err, errNoRepository) {
+			return 0, err
 		}
+		slog.Debug("forge: the forge does not say whose the token is", "error", err)
+		user.ID = 0
 	}
 	c.self.Store(base, user.ID)
-	return user.ID
+	return user.ID, nil
 }
 
 // ListIssuesNewest has no since: an issue GitHub's clock put a moment before the
@@ -666,6 +667,9 @@ func unreadEntry(item json.RawMessage, kind, key string, before time.Time, err e
 	_ = json.Unmarshal(item, &fields)
 	_ = json.Unmarshal(fields[key], &r.id)
 	r.marks = marksIn(string(item))
+	var author anyUser
+	_ = json.Unmarshal(fields["user"], &author)
+	r.author = int64(author)
 	if kind == entityKindComment {
 		var issueURL string
 		_ = json.Unmarshal(fields["issue_url"], &issueURL)

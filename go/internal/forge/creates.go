@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -62,7 +63,7 @@ func markedIn(issues []IssueRemote, comments []CommentRemote, unread []refusedEn
 		add(marksIn(c.Body), markedEntity{id: c.ID, issue: c.IssueNumber, at: c.UpdatedAt, author: c.Author})
 	}
 	for _, r := range unread {
-		add(r.marks, markedEntity{id: r.id, issue: r.issue, at: r.at})
+		add(r.marks, markedEntity{id: r.id, issue: r.issue, at: r.at, author: r.author})
 	}
 	return found
 }
@@ -72,10 +73,10 @@ type settled struct {
 	// absent are the marks the forge holds no entity with: their creates made
 	// nothing, and nothing is on its way.
 	absent map[string]bool
-	// found is how many drafts have their number now, from the earliest stamp
-	// of their entities, which no pull decided over yet.
+	// undecided are those of a search that did not come to its end.
+	undecided map[string]bool
+	// found is how many drafts have their number now.
 	found int
-	from  time.Time
 }
 
 // settleCreates gives the drafts of project that wait for the outcome of a create
@@ -92,13 +93,17 @@ type settled struct {
 // whose number is recorded.
 //
 // A listing that ends early (after bound pages, at a next link it has read already,
-// or with a marked entry that has no number) proves no absence.
-func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo RepoRef, projectID, kind string, marks []string, listed []markedEntity, bound int) (s settled, err error) {
+// or with a marked entry that has no number) decides nothing: neither that there is no
+// entity, nor that the lowest number it showed is the lowest there is. hold is a
+// push's, nil for a pull: it has the next pull list the entity of a draft that gets its
+// number here, and runs before the number is written, so nothing ends between the two.
+// A pull whose search fails goes on without it, but for a limit of the rate.
+func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo RepoRef, projectID, kind string, marks []string, listed []markedEntity, bound int, hold func(context.Context, time.Time) error) (s settled, err error) {
 	pending, err := store.PendingCreates(ctx, pool, projectID, kind, marks, createTimeout)
 	if err != nil {
 		return s, err
 	}
-	s.absent = map[string]bool{}
+	s.absent, s.undecided = map[string]bool{}, map[string]bool{}
 	byIssue := map[int64][]store.PendingCreate{}
 	for _, p := range pending {
 		if p.Found > 0 { // while it is another block's there is nothing to look for
@@ -137,23 +142,25 @@ func settleCreates(ctx context.Context, pool *pgxpool.Pool, client Forge, repo R
 			early, err = eachCommentOn(ctx, client, repo, issue, bound, note)
 		}
 		if err != nil {
-			return s, err
+			if limited := (*RateLimitError)(nil); hold != nil || ctx.Err() != nil || errors.As(err, &limited) {
+				return s, err
+			}
+			early = sanitizeErr(err)
 		}
 		for _, p := range drafts {
 			e, ok := first[p.Mark]
 			switch {
+			case early != "":
+				s.undecided[p.Mark] = true
+				slog.Warn("forge: the listing that was to show what became of a create ended early; the draft waits for the next sync", "project", projectID, "kind", kind, "block", p.BlockID, "reason", early)
 			case ok:
-				numbered, err := giveNumber(ctx, pool, projectID, kind, p, e.id)
-				if numbered {
-					if s.found++; s.found == 1 || e.at.Before(s.from) {
-						s.from = e.at
-					}
-				}
+				numbered, err := giveNumber(ctx, pool, projectID, kind, p, e, hold)
 				if err != nil {
 					return s, err
 				}
-			case early != "":
-				slog.Warn("forge: the listing that was to show what became of a create ended early; the draft waits for the next sync", "project", projectID, "kind", kind, "block", p.BlockID, "reason", early)
+				if numbered {
+					s.found++
+				}
 			case p.Over:
 				s.absent[p.Mark] = true
 			}
@@ -175,31 +182,31 @@ func heldByAnother(ctx context.Context, pool *pgxpool.Pool, projectID, kind stri
 	return true, nil
 }
 
-// giveNumber records that the forge created entity id for the draft of p. The
-// block can have moved on since it was sent: nothing says that it did not, so it
-// stays a push candidate, and the next look at it finds it in sync. A title that is
-// another block's keeps the block's old one, as after an answer that came.
-func giveNumber(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, p store.PendingCreate, id int64) (bool, error) {
-	other, err := heldByAnother(ctx, pool, projectID, kind, p, id)
+// giveNumber records that the forge created e for the draft of p (store.RecordFound).
+// A title that is another block's keeps the block's old one, as after an answer that
+// came.
+func giveNumber(ctx context.Context, pool *pgxpool.Pool, projectID, kind string, p store.PendingCreate, e markedEntity, hold func(context.Context, time.Time) error) (bool, error) {
+	other, err := heldByAnother(ctx, pool, projectID, kind, p, e.id)
 	if err != nil {
 		return false, err
 	}
 	if other {
-		return false, store.NoteCreated(ctx, pool, p.BlockID, p.Mark, id)
+		return false, store.NoteCreated(ctx, pool, p.BlockID, p.Mark, e.id)
 	}
-	moved := func(*store.Block) string { return "" }
-	if kind == entityKindIssue {
-		err = store.FinalizePushCreateIssue(ctx, pool, projectID, p.BlockID, id, p.Hash, p.Fields, nil, moved)
-	} else {
-		err = store.FinalizePushCreateComment(ctx, pool, projectID, p.BlockID, id, p.Hash, p.Fields, nil, moved)
-	}
-	if err != nil {
-		if maps, again := store.GetSyncMapsByForge(ctx, pool, projectID, kind, []int64{id}); again != nil || maps[id].BlockID != p.BlockID {
-			return false, errors.Join(err, again)
+	if hold != nil {
+		if err := hold(ctx, e.at); err != nil {
+			return false, err
 		}
-		slog.Warn("forge: the number of what the forge created for a draft is recorded, its block is not renamed", "project", projectID, "kind", kind, "id", id, "block", p.BlockID, "error", err)
 	}
-	slog.Info("forge: found what the forge created for a draft whose number was not recorded", "project", projectID, "kind", kind, "id", id, "block", p.BlockID)
+	recorded, err := store.RecordFound(ctx, pool, projectID, kind, p, e.id)
+	switch {
+	case !recorded:
+		return false, err
+	case err != nil:
+		slog.Warn("forge: the number of what the forge created for a draft is recorded, its block is not renamed", "project", projectID, "kind", kind, "id", e.id, "block", p.BlockID, "error", err)
+	default:
+		slog.Info("forge: found what the forge created for a draft whose number was not recorded", "project", projectID, "kind", kind, "id", e.id, "block", p.BlockID)
+	}
 	return true, nil
 }
 
@@ -280,15 +287,60 @@ func nameless(unread []refusedEntity) bool {
 	return false
 }
 
-// settleListed settles the creates whose entities a page of the pull lists, before
-// the page is applied: the pull would make a second block of each (issue #839).
-func (m *SyncManager) settleListed(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind string, listed []markedEntity) error {
+// errUndecided is why a pull does not take an entity in whose mark a draft waits for,
+// while the forge does not show which entity is the draft's.
+var errUndecided = errors.New("forge: whether it is what a draft's create made is not known yet")
+
+// settleIssues settles the creates whose entities page lists, before the page is
+// applied: the pull would make a second block of each (issue #839). An entity whose
+// mark stays undecided is one the pull cannot take in in this run, like one the client
+// cannot read; the rest of the page is applied.
+func (m *SyncManager) settleIssues(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, page IssuePage) (IssuePage, error) {
+	undecided, err := m.settleListed(ctx, project, client, repo, entityKindIssue, markedIn(page.Issues, nil, page.Unread))
+	if err != nil || len(undecided) == 0 {
+		return page, err
+	}
+	var rest []IssueRemote
+	for _, iss := range page.Issues {
+		if namesOneOf(iss.Body, undecided) {
+			page.Unread = append(page.Unread, refusedEntity{kind: entityKindIssue, id: iss.Number, at: iss.UpdatedAt, err: errUndecided})
+			continue
+		}
+		rest = append(rest, iss)
+	}
+	page.Issues = rest
+	return page, nil
+}
+
+// settleComments is settleIssues for a page of comments.
+func (m *SyncManager) settleComments(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, page CommentPage) (CommentPage, error) {
+	undecided, err := m.settleListed(ctx, project, client, repo, entityKindComment, markedIn(nil, page.Comments, page.Unread))
+	if err != nil || len(undecided) == 0 {
+		return page, err
+	}
+	var rest []CommentRemote
+	for _, c := range page.Comments {
+		if namesOneOf(c.Body, undecided) {
+			page.Unread = append(page.Unread, refusedEntity{kind: entityKindComment, id: c.ID, at: c.UpdatedAt, err: errUndecided})
+			continue
+		}
+		rest = append(rest, c)
+	}
+	page.Comments = rest
+	return page, nil
+}
+
+func namesOneOf(body string, marks map[string]bool) bool {
+	return slices.ContainsFunc(marksIn(body), func(mark string) bool { return marks[mark] })
+}
+
+func (m *SyncManager) settleListed(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind string, listed []markedEntity) (undecided map[string]bool, err error) {
 	marks := make([]string, len(listed))
 	for i, e := range listed {
 		marks[i] = e.mark
 	}
-	_, err := settleCreates(ctx, m.pool, client, repo, project.ID, kind, marks, listed, m.legBound())
-	return err
+	s, err := settleCreates(ctx, m.pool, client, repo, project.ID, kind, marks, listed, m.legBound(), nil)
+	return s.undecided, err
 }
 
 // lookFor looks for the entity of a draft's earlier create, whose mark its listing
@@ -298,11 +350,10 @@ func (m *SyncManager) settleListed(ctx context.Context, project store.ProjectRow
 // decides, and nothing is sent over what stands there before that
 // (PushResult.leaves). New comments on an issue it found are no edit of it.
 func (p *Pusher) lookFor(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, kind, mark string, res *PushResult) (again bool, err error) {
-	s, err := settleCreates(ctx, p.pool, client, repo, project.ID, kind, []string{mark}, nil, maxPagesPerLeg)
-	if s.found > 0 {
-		res.found += s.found
-		err = errors.Join(err, p.relist(context.WithoutCancel(ctx), project.ID, legOf(kind), s.from))
-	}
+	s, err := settleCreates(ctx, p.pool, client, repo, project.ID, kind, []string{mark}, nil, maxPagesPerLeg, func(ctx context.Context, at time.Time) error {
+		return p.relist(ctx, project.ID, legOf(kind), at)
+	})
+	res.found += s.found
 	return err == nil && s.absent[mark], err
 }
 

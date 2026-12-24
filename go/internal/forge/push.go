@@ -569,8 +569,7 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 // The draft is marked before the POST, and the POST carries the mark (issue #839).
 // An answer that says that nothing was created takes the mark off again. Any other
 // error leaves it: the entity can be there, and the next runs look for it before
-// the draft is sent again (settleListed, and lookFor here). So does a process that
-// ends here.
+// the draft is sent again (settleCreates). So does a process that ends here.
 //
 // A run whose deadline passed starts no create (issue #474): the check comes
 // before the token is spent, so a batch stops at the first create after the
@@ -595,7 +594,11 @@ func (p *Pusher) create(ctx context.Context, project store.ProjectRow, client Fo
 		if !allow() {
 			return errThrottled
 		}
-		d.Mark, d.By = uuid.NewString(), client.Author(ctx, repo)
+		var err error
+		if d.By, err = client.Author(ctx, repo); err != nil {
+			return err // nothing is sent whose entity could not be told from another's
+		}
+		d.Mark = uuid.NewString()
 		// The time runs from before the mark is written, so a mark that is older
 		// than it has no POST on the wire (store.PendingCreate.Over).
 		wire, cancel := context.WithTimeout(ctx, createTimeout)

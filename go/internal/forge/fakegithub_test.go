@@ -83,6 +83,7 @@ type fakeGitHub struct {
 	account     int64                 // whose the token is (GET /user), and so what is created with it; 0 for a token that does not say
 	commentsBad int                   // when set, the status the comments of one issue fail with (setCommentsStatus)
 	badFrom     int                   // from which page of them on
+	accountBad  int                   // when set, the status GET /user fails with
 	stranger    int64                 // whose the entities are that a test puts there, 0 for nobody's
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
@@ -464,6 +465,8 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		f.serveCommentsOn(w, r, n)
 	case r.Method == http.MethodGet && below && entity != "issues" && entity != "issues/comments":
 		f.serveEntity(w, r, entity)
+	case r.Method == http.MethodGet && r.URL.Path == "/user" && f.accountBad != 0:
+		http.Error(w, "no account", f.accountBad)
 	case r.Method == http.MethodGet && r.URL.Path == "/user" && f.account != 0:
 		_, _ = fmt.Fprintf(w, `{"id":%d}`, f.account)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":

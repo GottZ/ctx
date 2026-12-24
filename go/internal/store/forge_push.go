@@ -210,7 +210,11 @@ func commentPushCandidates(ctx context.Context, pool *pgxpool.Pool, which string
 // or since the create left a state behind that is still to be sent, stays a push
 // candidate (synced_at -infinity), as in AdvancePushBase (issue #452).
 func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID string, number int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
-	c := pushCreated{"issue", blockID, number, ctxHash, ctxFields, forgeUpdatedAt}
+	return pushCreated{kind: "issue", blockID: blockID, forgeID: number, hash: ctxHash, fields: ctxFields, stamp: forgeUpdatedAt}.finalizeIssue(ctx, db, projectID, project)
+}
+
+func (c pushCreated) finalizeIssue(ctx context.Context, db pushDB, projectID string, project PushProjection) error {
+	blockID, number, ctxHash, ctxFields := c.blockID, c.forgeID, c.hash, c.fields
 	return c.finalize(ctx, db, projectID,
 		pgxdb.Stages{Begin: "store: finalize push create begin", Commit: "store: finalize push create commit"},
 		func(tx pgx.Tx) error {
@@ -282,6 +286,9 @@ type pushCreated struct {
 	hash    string
 	fields  json.RawMessage
 	stamp   *time.Time
+
+	mark  string // RecordFound: the create it was found for; "" for the push that got the answer
+	wrote *bool  // RecordFound: whether the last record wrote the number
 }
 
 // record writes the mapping: forge_id 0→id, base := the version sent, keyed on
@@ -292,6 +299,9 @@ type pushCreated struct {
 // (known): the entity was found by its mark, and what a pull wrote since, a newer
 // base or a flag, stands. Another number than this one is an error: the draft is at
 // the forge twice.
+//
+// With a mark it writes only while the mapping waits for that very create: the draft
+// can have been sent again since the entity was seen.
 func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *time.Time) (known bool, err error) {
 	tag, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map
@@ -299,13 +309,19 @@ func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *t
 		       conflict = false, conflict_at = NULL,
 		       metadata = (metadata - 'creating') || $4::jsonb,
 		       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
-		 WHERE block_id = $1::uuid AND entity_kind = $8 AND forge_id = 0`,
-		c.blockID, c.forgeID, c.hash, baseFieldsMeta(c.fields), c.stamp, holds, at, c.kind)
+		 WHERE block_id = $1::uuid AND entity_kind = $8 AND forge_id = 0 AND ($9::text = '' OR metadata->'creating'->>'mark' = $9)`,
+		c.blockID, c.forgeID, c.hash, baseFieldsMeta(c.fields), c.stamp, holds, at, c.kind, c.mark)
+	if c.wrote != nil {
+		*c.wrote = err == nil && tag.RowsAffected() > 0
+	}
 	if err != nil {
 		return false, fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
 	}
 	if tag.RowsAffected() > 0 {
 		return false, nil
+	}
+	if c.mark != "" {
+		return true, nil // it has its number, or waits for another create
 	}
 	var has int64
 	err = db.QueryRow(ctx, `SELECT forge_id FROM context_project_sync_map WHERE block_id = $1::uuid AND entity_kind = $2`, c.blockID, c.kind).Scan(&has)
@@ -359,7 +375,7 @@ func (c pushCreated) finalize(ctx context.Context, db pushDB, projectID string, 
 // the connection still stands: the push calls it on another connection. A mapping
 // that has its number already is left as it is.
 func RecordPushCreate(ctx context.Context, db createdDB, kind, blockID string, forgeID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time) error {
-	_, err := pushCreated{kind, blockID, forgeID, ctxHash, ctxFields, forgeUpdatedAt}.record(ctx, db, false, nil)
+	_, err := pushCreated{kind: kind, blockID: blockID, forgeID: forgeID, hash: ctxHash, fields: ctxFields, stamp: forgeUpdatedAt}.record(ctx, db, false, nil)
 	return err
 }
 
@@ -393,9 +409,12 @@ func renamedBlockIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([
 // failed they keep their "#L<seq>.cL<n>"). Keyed on block_id. The block as it is once locked decides whether the
 // comment stays a push candidate, as for an issue.
 func FinalizePushCreateComment(ctx context.Context, db pushDB, projectID, blockID string, commentID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time, project PushProjection) error {
-	c := pushCreated{"comment", blockID, commentID, ctxHash, ctxFields, forgeUpdatedAt}
+	return pushCreated{kind: "comment", blockID: blockID, forgeID: commentID, hash: ctxHash, fields: ctxFields, stamp: forgeUpdatedAt}.finalizeComment(ctx, db, projectID, project)
+}
+
+func (c pushCreated) finalizeComment(ctx context.Context, db pushDB, projectID string, project PushProjection) error {
 	return c.finalize(ctx, db, projectID, pgxdb.At("store: finalize push create comment"), func(tx pgx.Tx) error {
-		at, holds, err := lockPushed(ctx, tx, blockID, ctxHash, project)
+		at, holds, err := lockPushed(ctx, tx, c.blockID, c.hash, project)
 		if err != nil {
 			return fmt.Errorf("store: finalize push create comment: %w", err)
 		}

@@ -612,7 +612,7 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
 		if m.applyIssues != nil && !dryRun {
-			if err := m.settleListed(ctx, project, client, repo, entityKindIssue, markedIn(page.Issues, nil, page.Unread)); err != nil {
+			if page, err = m.settleIssues(ctx, project, client, repo, page); err != nil {
 				return err
 			}
 		}
@@ -670,7 +670,7 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
-		if err := m.settleListed(ctx, project, client, repo, entityKindComment, markedIn(nil, page.Comments, page.Unread)); err != nil {
+		if page, err = m.settleComments(ctx, project, client, repo, page); err != nil {
 			return err
 		}
 		res, err := m.applyComments(ctx, project, page.Comments)

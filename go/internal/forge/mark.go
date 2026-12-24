@@ -23,8 +23,9 @@ const createMark = `ctx:create ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})`
 var (
 	createMarkRe = regexp.MustCompile(createMark)
 	// bodyMarkRe is the mark as markedBody writes it. An edit in the browser
-	// turns the line ends into CRLF.
-	bodyMarkRe = regexp.MustCompile(`(?:\r?\n){0,2}<!-- ` + createMark + ` -->\s*$`)
+	// turns the line ends into CRLF, both of them: a lone CR before them is the
+	// text's.
+	bodyMarkRe = regexp.MustCompile(`(?:\r\n\r\n|\n\n|\r\n|\n)?<!-- ` + createMark + ` -->\s*$`)
 )
 
 // markedBody is body with mark behind it.

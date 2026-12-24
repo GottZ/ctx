@@ -167,8 +167,9 @@ type Forge interface {
 	// rename or a transfer (issue #619); one the forge does not give is an error.
 	RepositoryID(ctx context.Context, repo RepoRef) (string, error)
 	// Author is the forge's id of the account its writes are of, 0 where the
-	// forge does not say (GitHub: the token of an app).
-	Author(ctx context.Context, repo RepoRef) int64
+	// forge does not say (GitHub: the token of an app). A forge that fails to
+	// answer is an error.
+	Author(ctx context.Context, repo RepoRef) (int64, error)
 
 	// CreateIssue POSTs a new issue and returns its forge number (§4.5.2 create).
 	CreateIssue(ctx context.Context, repo RepoRef, c IssueCreate) (number int64, updatedAt *time.Time, err error)

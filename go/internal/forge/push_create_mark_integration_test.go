@@ -23,6 +23,7 @@ import (
 type aroundCreate struct {
 	Forge
 	before, searched func()
+	failing          error // what the search for an issue fails with, nil for not
 }
 
 func (f *aroundCreate) once(fn *func()) {
@@ -43,6 +44,9 @@ func (f *aroundCreate) CreateComment(ctx context.Context, repo RepoRef, issue in
 }
 
 func (f *aroundCreate) ListIssuesNewest(ctx context.Context, repo RepoRef) (IssuePage, error) {
+	if f.failing != nil {
+		return IssuePage{}, f.failing
+	}
 	page, err := f.Forge.ListIssuesNewest(ctx, repo)
 	f.once(&f.searched)
 	return page, err
@@ -218,20 +222,34 @@ func TestAWaitingDraftIsNotSentOnHalfAProof(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			ctx := context.Background()
 			e, m := lostEnv(t, "pmh")
-			e.draft(t, kind)
+			id := e.draft(t, kind)
 			e.gh.loseCreate(loss502)
 			if _, err := e.i509RunOn(m); err == nil {
 				t.Fatal("no answer was lost")
 			}
 			key := map[string]string{entityKindIssue: "number", entityKindComment: "id"}[kind]
 			e.gh.setEntry(func(it map[string]any) {
-				if body, _ := it["body"].(string); strings.Contains(body, "draft body") {
+				if body, _ := it["body"].(string); strings.Contains(body, "draft body") && !strings.Contains(body, "a copy") {
 					it[key] = "none"
 				}
 			})
 			e.waited(t)
 			if res := e.pushOn(t, e.pool); res.Pushed != 0 || res.Skipped != 1 {
 				t.Errorf("SENT AGAIN beside an entry without a number: %+v", res)
+			}
+			// A copy of the same account is the lowest number the listing shows, and
+			// not the lowest there is.
+			e.gh.stranger = 17
+			if kind == entityKindIssue {
+				e.gh.addIssue(fakeIssue{Number: 7, Title: "Quay", Body: "a copy: " + e.gh.issue(t, 6).Body})
+			} else {
+				e.gh.addComment(901, 5, "a copy: "+e.gh.comment(t, 900).Body)
+			}
+			if res := e.pushOn(t, e.pool); res.Pushed != 0 || res.Skipped != 1 {
+				t.Errorf("the push beside a copy: %+v", res)
+			}
+			if n, _, _ := mapByBlock(t, e.pool, id); n != 0 {
+				t.Errorf("A COPY'S: the draft is %s %d", kind, n)
 			}
 			e.gh.setEntry(func(it map[string]any) { it["body"] = "" }) // the forge does not list it yet
 			if _, err := e.pool.Exec(ctx, `UPDATE context_project_sync_map SET metadata = jsonb_set(metadata, '{creating,at}', to_jsonb(now() - interval '50 seconds'))
@@ -240,6 +258,122 @@ func TestAWaitingDraftIsNotSentOnHalfAProof(t *testing.T) {
 			}
 			if res := e.pushOn(t, e.pool); res.Pushed != 0 || res.Skipped != 1 {
 				t.Errorf("SENT AGAIN while the first can be under way: %+v", res)
+			}
+		})
+	}
+}
+
+// The pull lists the entity of a draft that waits, and the search that is to show
+// whether it is the lowest with the mark fails: the pull takes the rest of the page in
+// and this one not, neither as the draft's nor as a new block, until a run knows.
+func TestAWaitingDraftWhoseSearchFailsHoldsUpNothingElse(t *testing.T) {
+	for _, kind := range bothKinds {
+		t.Run(kind, func(t *testing.T) {
+			e, m := lostEnv(t, "pmv")
+			id := e.draft(t, kind)
+			e.gh.loseCreate(loss502)
+			if _, err := e.i509RunOn(m); err == nil {
+				t.Fatal("no answer was lost")
+			}
+			other := int64(7)
+			if kind == entityKindIssue {
+				at := e.gh.issue(t, 6).Updated.Add(time.Second)
+				e.gh.addIssue(fakeIssue{Number: other, Title: "Quay", Body: "seven", Updated: at, Created: at})
+				m.newForge = func(string) Forge {
+					return &aroundCreate{Forge: e.gh.syncClient(), failing: &transportFailure{what: "forge: request failed", class: "timeout"}}
+				}
+			} else {
+				other = 901
+				e.gh.addComment(other, 5, "another")
+				e.gh.setCommentsStatus(http.StatusBadGateway, 1)
+			}
+			pushes := func(on bool) { // the pull alone: a push that cannot search ends its run
+				if _, err := e.pool.Exec(context.Background(), `UPDATE context_projects SET push_enabled = $2 WHERE id = $1::uuid`, e.proj.ID, on); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pushes(false)
+			st, err := e.i509RunOn(m)
+			if err == nil || st.PullFailed != 1 || st.Applied != 1 || st.Pushed != 0 || !strings.Contains(st.LastError, "could not take in 1") {
+				t.Errorf("the run whose search fails: %+v %v", st, err)
+			}
+			if _, _, block, _ := readMapping(t, e.pool, e.proj.ID, kind, other); block == "" {
+				t.Error("the rest of the page is not taken in")
+			}
+			if n, _, _ := mapByBlock(t, e.pool, id); n != 0 {
+				t.Errorf("the draft is %s %d", kind, n)
+			}
+			m.newForge = func(string) Forge { return e.gh.syncClient() }
+			e.gh.setCommentsStatus(0, 0)
+			pushes(true)
+			for range 2 {
+				if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 {
+					t.Errorf("a run once it answers: %+v %v", st, err)
+				}
+			}
+			e.once(t, id)
+		})
+	}
+}
+
+// Where the forge fails to say whose the token is, nothing is sent: the entity could
+// not be told from another account's.
+func TestAWaitingDraftIsNotSentByNobody(t *testing.T) {
+	e, m := lostEnv(t, "pml")
+	id := e.draft(t, entityKindIssue)
+	e.gh.accountBad = http.StatusBadGateway
+	if st, err := e.i509RunOn(m); err == nil || st.Pushed != 0 || st.PushSkipped != 0 || e.copies() != 0 {
+		t.Errorf("the run without an account: %+v %v, %d at the forge", st, err, e.copies())
+	}
+	e.gh.accountBad = http.StatusForbidden // the token of an app
+	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 {
+		t.Errorf("the run whose token does not say it: %+v %v", st, err)
+	}
+	e.once(t, id)
+}
+
+// What was found of one create is not written over the next: the draft was sent again
+// since, and that is the create whose entity it waits for. And nothing is written
+// before the next pull is told to list the entity.
+func TestAWaitingDraftTakesTheNumberOfItsOwnCreate(t *testing.T) {
+	for _, kind := range bothKinds {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			e, m := lostEnv(t, "pmy")
+			id := e.draft(t, kind)
+			e.gh.loseCreate(loss502)
+			if _, err := e.i509RunOn(m); err == nil {
+				t.Fatal("no answer was lost")
+			}
+			body := ""
+			if kind == entityKindIssue {
+				body = e.gh.issue(t, 6).Body
+			} else {
+				body = e.gh.comment(t, 900).Body
+			}
+			marks := marksIn(body)
+			ended := errors.New("ended")
+			_, err := settleCreates(ctx, e.pool, e.gh.client(), e.gh.repo(), e.proj.ID, kind, marks, nil, 10, func(context.Context, time.Time) error { return ended })
+			if n, _, _ := mapByBlock(t, e.pool, id); n != 0 || !errors.Is(err, ended) {
+				t.Errorf("THE NUMBER BEFORE THE HOLD: %d, %v", n, err)
+			}
+			seen, err := store.PendingCreates(ctx, e.pool, e.proj.ID, kind, marks, createTimeout)
+			if err != nil || len(seen) != 1 {
+				t.Fatalf("%d drafts wait: %v", len(seen), err)
+			}
+			next := seen[0]
+			next.Mark = "0b8f2a54-6d3e-4c1f-9a77-1c2d3e4f5a6b"
+			if ok, err := store.MarkCreate(ctx, e.pool, legOf(kind), marks[0], next); err != nil || !ok {
+				t.Fatalf("the next create: %v %v", ok, err)
+			}
+			for _, c := range []struct {
+				of   store.PendingCreate
+				want bool
+			}{{seen[0], false}, {next, true}} {
+				recorded, err := store.RecordFound(ctx, e.pool, e.proj.ID, kind, c.of, 999)
+				if n, _, _ := mapByBlock(t, e.pool, id); err != nil || recorded != c.want || (n != 0) != c.want {
+					t.Errorf("found for create %s: recorded %v, %v, the draft is %d", c.of.Mark, recorded, err, n)
+				}
 			}
 		})
 	}
@@ -340,6 +474,37 @@ func TestAWaitingDraftGoesWithTheProject(t *testing.T) {
 			e.has(t, id, "draft body")
 		})
 	}
+	t.Run("the same one, with other comment ids", func(t *testing.T) {
+		ctx := context.Background()
+		e, m := lostEnv(t, "pmj")
+		id := e.draft(t, entityKindComment)
+		e.gh.loseCreate(loss502)
+		if _, err := e.i509RunOn(m); err == nil {
+			t.Fatal("no answer was lost")
+		}
+		page, err := e.gh.client().ListCommentsSince(ctx, e.gh.repo(), time.Time{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.applier(e.pool).ApplyComments(ctx, e.proj, page.Comments); err != nil { // a release before the marks
+			t.Fatal(err)
+		}
+		e.waited(t)
+		if st, err := e.i509RunOn(m); err != nil || st.PushSkipped != 1 {
+			t.Fatalf("the run beside the other block: %+v %v", st, err)
+		}
+		e.gh.mu.Lock()
+		e.gh.comments[0].ID = 40
+		e.gh.mu.Unlock()
+		e.gh.setRepository(repositoryB)
+		e.decide(t, store.ForgeHistoryKeep)
+		if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 {
+			t.Errorf("a run there: %+v %v", st, err)
+		}
+		if n, _, _ := mapByBlock(t, e.pool, id); n != 40 || e.copies() != 1 {
+			t.Errorf("the draft is comment %d, %d at the forge", n, e.copies())
+		}
+	})
 	for _, kind := range bothKinds {
 		t.Run("the same one, "+kind, func(t *testing.T) {
 			e, m := lostEnv(t, "pmk")

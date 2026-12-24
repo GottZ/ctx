@@ -12,7 +12,7 @@ import (
 // wrote about a mark stays.
 func TestAMarkLeavesTheTextAsItWas(t *testing.T) {
 	const mark = "0b8f2a54-6d3e-4c1f-9a77-1c2d3e4f5a6b"
-	for _, body := range []string{"", "text", "text\n", "text\n\n", "\n", "a\r\nb", "ends in <!-- a comment -->", "a <!-- ctx:create " + mark + " --> b"} {
+	for _, body := range []string{"", "text", "text\n", "text\n\n", "text\r\n", "\n", "a\r\nb", "ends in <!-- a comment -->", "a <!-- ctx:create " + mark + " --> b"} {
 		marked := markedBody(body, mark)
 		if got := withoutMark(marked); got != body {
 			t.Errorf("%q came back as %q", body, got)
@@ -27,6 +27,9 @@ func TestAMarkLeavesTheTextAsItWas(t *testing.T) {
 		if raw, _ := json.Marshal(map[string]string{"body": marked}); !slices.Contains(marksIn(string(raw)), mark) {
 			t.Errorf("no mark in the listing's %s", raw)
 		}
+	}
+	if body := "text\r"; withoutMark(markedBody(body, mark)) != body {
+		t.Errorf("%q came back as %q", body, withoutMark(markedBody(body, mark)))
 	}
 	for _, body := range []string{
 		"<!-- ctx:create " + mark + " -->\nand more", // somebody wrote below it

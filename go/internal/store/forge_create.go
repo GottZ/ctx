@@ -112,6 +112,24 @@ func NoteCreated(ctx context.Context, db pgxdb.Execer, blockID, mark string, id 
 	return nil
 }
 
+// RecordFound records that the entity the create of c made has the number id, as the
+// push does with the answer (FinalizePushCreateIssue, FinalizePushCreateComment), for
+// a caller that does not hold the push lock: only while the draft waits for this very
+// create, which recorded says. The block can have moved on since it was sent, and
+// nothing says that it did not: it stays a push candidate, and the next look at it
+// finds it in sync. With recorded and an error the number is written and the block is
+// not renamed.
+func RecordFound(ctx context.Context, db pushDB, projectID, kind string, c PendingCreate, id int64) (recorded bool, err error) {
+	found := pushCreated{kind: kind, blockID: c.BlockID, forgeID: id, hash: c.Hash, fields: c.Fields, mark: c.Mark, wrote: &recorded}
+	moved := func(*Block) string { return "" }
+	if kind == "issue" {
+		err = found.finalizeIssue(ctx, db, projectID, moved)
+	} else {
+		err = found.finalizeComment(ctx, db, projectID, moved)
+	}
+	return recorded, err
+}
+
 // PendingCreates are the project's drafts of kind that wait for the outcome of a
 // create with one of marks; takes is how long a create takes at most
 // (PendingCreate.Over). A mark of another project is not found.
