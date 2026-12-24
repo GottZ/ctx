@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -65,6 +66,12 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	if err := introspectIndexes(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect indexes: %w", err)
 	}
+	if err := introspectConstraints(ctx, q, &live, declaredTables()); err != nil {
+		return live, fmt.Errorf("introspect constraints: %w", err)
+	}
+	if err := introspectReferences(ctx, q, &live); err != nil {
+		return live, fmt.Errorf("introspect references: %w", err)
+	}
 	if err := introspectFunctions(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect functions: %w", err)
 	}
@@ -77,6 +84,12 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	if err := introspectPolicies(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect policies: %w", err)
 	}
+	if err := introspectEventTriggers(ctx, q, &live); err != nil {
+		return live, fmt.Errorf("introspect event triggers: %w", err)
+	}
+	if err := introspectGrants(ctx, q, &live); err != nil {
+		return live, fmt.Errorf("introspect grants: %w", err)
+	}
 	if err := introspectHypertables(ctx, q, &live); err != nil {
 		return live, fmt.Errorf("introspect hypertables: %w", err)
 	}
@@ -85,6 +98,28 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	}
 
 	return live, nil
+}
+
+// ofExtension is the condition that the relation with that alias (of pg_class)
+// belongs to an extension and is no table of ctx ($1, declaredTables), nor
+// inherits from one, whose rows a read of ctx's table would return. PostgreSQL
+// makes an index, a rule, a trigger, a policy or a constraint no member of an
+// extension, also when the extension's script creates it, so the read of each
+// asks for the relation it stands on. On a table of ctx nothing is left out,
+// whoever made it, and whatever an extension has made of the table.
+func ofExtension(alias string) string {
+	return `(` + alias + `.relname <> ALL($1::text[]) AND EXISTS (
+       SELECT 1 FROM pg_depend dep
+        WHERE dep.classid = 'pg_class'::regclass AND dep.objid = ` + alias + `.oid
+          AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e')
+       AND NOT EXISTS (
+       SELECT 1 FROM pg_inherits h JOIN pg_class parent ON parent.oid = h.inhparent
+        WHERE h.inhrelid = ` + alias + `.oid AND parent.relnamespace = 'public'::regnamespace
+          AND parent.relname = ANY($1::text[])))`
+}
+
+func declaredTables() []string {
+	return slices.Collect(maps.Keys(Embedded().Tables))
 }
 
 func introspectExtensions(ctx context.Context, q Querier, live *LiveSnapshot) error {
@@ -105,31 +140,38 @@ func introspectExtensions(ctx context.Context, q Querier, live *LiveSnapshot) er
 
 // introspectTables reads public.relkind='r' tables, their live (non-dropped)
 // columns, GENERATED expressions, and row-security flag. Extension-owned
-// tables (pg_depend deptype='e' — none exist in public today, but the
-// filter is the documented invariant, design/03 §4.3) are excluded.
+// tables are excluded (design/03 §4.3); a table of ctx that an extension has
+// taken in (ALTER EXTENSION ... ADD TABLE) stays and is in TablesOfExtension.
 func introspectTables(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	const sqlTables = `
-SELECT c.relname, c.relrowsecurity
+	sqlTables := `
+SELECT c.relname, c.relrowsecurity,
+       COALESCE((SELECT e.extname
+                   FROM pg_depend dep JOIN pg_extension e ON e.oid = dep.refobjid
+                  WHERE dep.classid = 'pg_class'::regclass AND dep.objid = c.oid
+                    AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e'), '')
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'public' AND c.relkind = 'r'
-   AND NOT EXISTS (
-       SELECT 1 FROM pg_depend dep
-        WHERE dep.objid = c.oid AND dep.deptype = 'e'
-   )
+   AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname`
-	rows, err := q.Query(ctx, sqlTables)
+	rows, err := q.Query(ctx, sqlTables, declaredTables())
 	if err != nil {
 		return err
 	}
 	names := []string{}
 	rowSec := map[string]bool{}
 	for rows.Next() {
-		var name string
+		var name, extension string
 		var rls bool
-		if err := rows.Scan(&name, &rls); err != nil {
+		if err := rows.Scan(&name, &rls, &extension); err != nil {
 			rows.Close()
 			return err
+		}
+		if extension != "" {
+			if live.TablesOfExtension == nil {
+				live.TablesOfExtension = map[string]string{}
+			}
+			live.TablesOfExtension[name] = extension
 		}
 		names = append(names, name)
 		rowSec[name] = rls
@@ -142,7 +184,7 @@ SELECT c.relname, c.relrowsecurity
 
 	// nn_unvalidated: PostgreSQL 18 keeps a not-null constraint in
 	// pg_constraint and sets attnotnull for it valid or not (issue #753).
-	const sqlColumns = `
+	sqlColumns := `
 SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
        a.attnotnull, a.attgenerated,
        CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) ELSE NULL END AS gen_expr,
@@ -156,12 +198,9 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
   LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
  WHERE n.nspname = 'public' AND c.relkind = 'r'
-   AND NOT EXISTS (
-       SELECT 1 FROM pg_depend dep
-        WHERE dep.objid = c.oid AND dep.deptype = 'e'
-   )
+   AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname, a.attnum`
-	crows, err := q.Query(ctx, sqlColumns)
+	crows, err := q.Query(ctx, sqlColumns, declaredTables())
 	if err != nil {
 		return err
 	}
@@ -334,7 +373,7 @@ func leftovers(m Manifest, live LiveSnapshot) map[string]uint32 {
 // normalized definition, and what the catalog says about the ones with
 // indisvalid false.
 func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[string]string, map[string]InvalidIndex, error) {
-	const sqlIdx = `
+	sqlIdx := `
 SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
        quote_ident(pgi.schemaname) || '.' || quote_ident(pgi.tablename) AS tbl, pgi.tablename,
        CASE WHEN NOT i.indisvalid THEN COALESCE((
@@ -358,13 +397,11 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
   JOIN pg_namespace n ON n.nspname = pgi.schemaname
   JOIN pg_class c ON c.relname = pgi.indexname AND c.relnamespace = n.oid
   JOIN pg_index i ON i.indexrelid = c.oid
+  JOIN pg_class tab ON tab.oid = i.indrelid
  WHERE pgi.schemaname = 'public'
-   AND NOT EXISTS (
-       SELECT 1 FROM pg_depend dep
-        WHERE dep.objid = c.oid AND dep.deptype = 'e'
-   )
+   AND NOT ` + ofExtension("tab") + `
  ORDER BY c.relname`
-	rows, err := q.Query(ctx, sqlIdx)
+	rows, err := q.Query(ctx, sqlIdx, declaredTables())
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -458,7 +495,8 @@ SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prokind =
  WHERE n.nspname = 'public'
    AND NOT EXISTS (
        SELECT 1 FROM pg_depend dep
-        WHERE dep.objid = p.oid AND dep.deptype = 'e'
+        WHERE dep.classid = 'pg_proc'::regclass AND dep.objid = p.oid
+          AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e'
    )
  ORDER BY p.proname, args`
 	rows, err := q.Query(ctx, sqlFn)
@@ -487,14 +525,15 @@ SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prokind =
 // session_replication_role origin (every session of ctx), A in every session,
 // R only in replica sessions, D never.
 func introspectTriggers(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	const sqlTrig = `
+	sqlTrig := `
 SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def, t.tgenabled::text
   FROM pg_trigger t
   JOIN pg_class c ON c.oid = t.tgrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'public' AND NOT t.tgisinternal
+   AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname, t.tgname`
-	rows, err := q.Query(ctx, sqlTrig)
+	rows, err := q.Query(ctx, sqlTrig, declaredTables())
 	if err != nil {
 		return err
 	}
@@ -519,12 +558,15 @@ SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def, t.tgenabled::text
 // introspectRules reads pg_rules, which already excludes the implicit
 // `_RETURN` view rules (design/03 §4.3).
 func introspectRules(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	const sqlRules = `
-SELECT tablename, rulename, definition
-  FROM pg_rules
- WHERE schemaname = 'public'
- ORDER BY tablename, rulename`
-	rows, err := q.Query(ctx, sqlRules)
+	sqlRules := `
+SELECT r.tablename, r.rulename, r.definition
+  FROM pg_rules r
+  JOIN pg_namespace n ON n.nspname = r.schemaname
+  JOIN pg_class c ON c.relname = r.tablename AND c.relnamespace = n.oid
+ WHERE r.schemaname = 'public'
+   AND NOT ` + ofExtension("c") + `
+ ORDER BY r.tablename, r.rulename`
+	rows, err := q.Query(ctx, sqlRules, declaredTables())
 	if err != nil {
 		return err
 	}
@@ -544,14 +586,15 @@ SELECT tablename, rulename, definition
 // declares policies (design/03 §4.3: expected empty) — every row found here
 // becomes an unconditional unknown_active_object drift in Diff.
 func introspectPolicies(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	const sqlPol = `
+	sqlPol := `
 SELECT c.relname, pol.polname
   FROM pg_policy pol
   JOIN pg_class c ON c.oid = pol.polrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'public'
+   AND NOT ` + ofExtension("c") + `
  ORDER BY c.relname, pol.polname`
-	rows, err := q.Query(ctx, sqlPol)
+	rows, err := q.Query(ctx, sqlPol, declaredTables())
 	if err != nil {
 		return err
 	}
@@ -569,8 +612,15 @@ SELECT c.relname, pol.polname
 func introspectHypertables(ctx context.Context, q Querier, live *LiveSnapshot) error {
 	// public only, as every other read: a hypertable of the same name in
 	// another schema is not the public table.
-	const sqlHt = `SELECT hypertable_name FROM timescaledb_information.hypertables WHERE hypertable_schema = 'public' ORDER BY hypertable_name`
-	rows, err := q.Query(ctx, sqlHt)
+	sqlHt := `
+SELECT h.hypertable_name
+  FROM timescaledb_information.hypertables h
+  JOIN pg_namespace n ON n.nspname = h.hypertable_schema
+  JOIN pg_class c ON c.relname = h.hypertable_name AND c.relnamespace = n.oid
+ WHERE h.hypertable_schema = 'public'
+   AND NOT ` + ofExtension("c") + `
+ ORDER BY h.hypertable_name`
+	rows, err := q.Query(ctx, sqlHt, declaredTables())
 	if err != nil {
 		return err
 	}

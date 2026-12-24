@@ -44,7 +44,7 @@ func NewGraphCategoryHuesHandler(pool *pgxpool.Pool) *GraphCategoryHuesHandler {
 // server.go and the gate tests, so the 403/200 probes exercise exactly the chain
 // production mounts.
 func MountGraphCategoryHues(r chi.Router, h *GraphCategoryHuesHandler) {
-	r.Get("/api/graph/category-hues", h.HandleList) // member-tier (02a §A4-W5)
+	r.With(EndsWithAnswer).Get("/api/graph/category-hues", h.HandleList) // member-tier (02a §A4-W5)
 	r.Group(func(r chi.Router) {
 		r.Use(RequireAdminOrTenantAdmin)
 		r.Put("/api/graph/category-hues/{category}", h.HandlePut)

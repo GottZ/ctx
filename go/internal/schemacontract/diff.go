@@ -1,6 +1,7 @@
 package schemacontract
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -49,6 +50,10 @@ func diffDetailed(m Manifest, live LiveSnapshot) ([]Drift, int) {
 	drifts = append(drifts, tableDrifts...)
 	excluded += exc
 	drifts = append(drifts, diffIndexes(m, live)...)
+	constraintDrifts, _ := diffConstraints(m, live)
+	drifts = append(drifts, constraintDrifts...)
+	grantDrifts, _ := diffGrants(m, live)
+	drifts = append(drifts, grantDrifts...)
 	drifts = append(drifts, diffFunctions(m, live)...)
 	drifts = append(drifts, diffTriggers(m, live)...)
 	drifts = append(drifts, diffRules(m, live)...)
@@ -95,6 +100,28 @@ var extensionCompanions = map[string]string{
 	"timescaledb_toolkit": "timescaledb",
 }
 
+// expectedExtension reports whether an extension is the Manifest's or the
+// companion of one that is.
+func expectedExtension(m Manifest, name string) bool {
+	if _, ok := m.Extensions[name]; ok {
+		return true
+	}
+	_, ok := m.Extensions[extensionCompanions[name]]
+	return ok
+}
+
+// notesOf are the findings that are no drift, ordered as the drifts are; nil
+// when there are none.
+func notesOf(m Manifest, live LiveSnapshot) []Note {
+	_, constraints := diffConstraints(m, live)
+	_, grants := diffGrants(m, live)
+	notes := slices.Concat(undeclaredExtensions(m, live), undeclaredEventTriggers(m, live), constraints, grants)
+	slices.SortFunc(notes, func(a, b Note) int {
+		return cmp.Or(strings.Compare(string(a.Class), string(b.Class)), strings.Compare(a.Object, b.Object))
+	})
+	return notes
+}
+
 // undeclaredExtensions names the installed extensions that are neither of the
 // Manifest nor the companion of one that is. Notes and not unknown_object drifts,
 // as an index or a table of public is: those stand among ctx's own objects, and
@@ -103,10 +130,7 @@ var extensionCompanions = map[string]string{
 func undeclaredExtensions(m Manifest, live LiveSnapshot) []Note {
 	var notes []Note
 	for name, ext := range live.Extensions {
-		if _, ok := m.Extensions[name]; ok {
-			continue
-		}
-		if _, ok := m.Extensions[extensionCompanions[name]]; ok {
+		if expectedExtension(m, name) {
 			continue
 		}
 		notes = append(notes, Note{
@@ -114,7 +138,6 @@ func undeclaredExtensions(m Manifest, live LiveSnapshot) []Note {
 			Detail: "version " + ext.Version + " installed, not declared by ctx",
 		})
 	}
-	slices.SortFunc(notes, func(a, b Note) int { return strings.Compare(a.Object, b.Object) })
 	return notes
 }
 
@@ -157,6 +180,14 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 				Object: "table:" + name, Detail: "table missing",
 			})
 			continue
+		}
+
+		if extension := live.TablesOfExtension[name]; extension != "" {
+			drifts = append(drifts, Drift{
+				Class: ClassMissingObject, Severity: SeverityBreaking, Object: "table:" + name,
+				Detail: fmt.Sprintf("the table belongs to extension %[1]s: DROP EXTENSION drops it, and pg_dump leaves it and its rows out. "+
+					"ALTER EXTENSION %[1]s DROP TABLE public.%[2]s gives it back", quoteIdent(extension), quoteIdent(name)),
+			})
 		}
 
 		if spec.RowSecurity != liveT.RowSecurity {

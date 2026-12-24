@@ -316,6 +316,10 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 	})
 
 	// ── API routes (canonical) ──────────────────────────────────────
+	// A route that only reads is mounted with handler.EndsWithAnswer: once its
+	// answer can no longer be written, its statement ends
+	// (answer_deadline.go). TestRoutesThatEndWithTheirAnswer names every GET
+	// that is not, and why.
 	r.Group(func(r chi.Router) {
 		r.Use(handler.Auth(pool))
 		r.Use(loopGuard)
@@ -330,10 +334,10 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		// the core the MCP store_batch tool runs, under the same 1 MB cap.
 		r.Post("/api/store/batch", storeH.HandleStoreBatch)
 		// Search — Lightweight FTS (no LLM)
-		r.Post("/api/search", searchH.HandleSearch)
+		r.With(handler.EndsWithAnswer).Post("/api/search", searchH.HandleSearch)
 		// Recent — newest visible blocks (no LLM, no FTS). Same store read as
 		// the MCP recent tool (T03-8b): one statement, two surfaces.
-		r.Post("/api/recent", recentH.HandleRecent)
+		r.With(handler.EndsWithAnswer).Post("/api/recent", recentH.HandleRecent)
 		// Graph — scope-filtered k-hop ego subgraph (read-only, no LLM)
 		r.Get("/api/graph/ego", graphH.HandleEgo)
 		// Graph load-all — flat visible-corpus seed (SPA "load all" button)
@@ -349,12 +353,12 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		// mount (design/02a §A4-W5). FE renders the map atop the hash seed (W6).
 		handler.MountGraphCategoryHues(r, handler.NewGraphCategoryHuesHandler(pool))
 		// Whoami — key identity for the SPA login gate (F4-W3)
-		r.Get("/api/whoami", whoamiH.HandleWhoami)
+		r.With(handler.EndsWithAnswer).Get("/api/whoami", whoamiH.HandleWhoami)
 		// Key-/Tenant-Selektor (OAuth R6, design 05 §4.6): Keys des
 		// Session-Principals listen + mint-fresh auf einen anderen eigenen
 		// Key wechseln. select-key ist Cookie-only (400 am Header-Pfad);
 		// das CSRF-Gate der Auth-Middleware greift beim POST automatisch.
-		r.Get("/api/session/keys", sessH.HandleSessionKeys)
+		r.With(handler.EndsWithAnswer).Get("/api/session/keys", sessH.HandleSessionKeys)
 		r.Post("/api/session/select-key", sessH.HandleSelectKey)
 		// Manage — CRUD + Guard API
 		r.Post("/api/manage", manageH.HandleManage)
@@ -436,22 +440,22 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		r.Group(func(r chi.Router) {
 			r.Use(handler.RequireAdminOrTenantAdmin)
 			r.Get("/api/status", statusH.HandleStatus)
-			r.Get("/api/llmlog", llmlogH.HandleLLMLog)
+			r.With(handler.EndsWithAnswer).Get("/api/llmlog", llmlogH.HandleLLMLog)
 			// Gated per-id body fetch behind a history-row click (D1b): the list
 			// stays body-free, the prompt/reply bodies live ONLY here, per-id and
 			// under the SAME tenant gate (server-admin = any row; tenant-admin =
 			// only its own keys' rows, uniform 404 otherwise).
-			r.Get("/api/llmlog/{id}", llmlogH.HandleLLMLogDetail)
+			r.With(handler.EndsWithAnswer).Get("/api/llmlog/{id}", llmlogH.HandleLLMLogDetail)
 			// Audit history (W06-7): a tenant-admin reads only rows whose
 			// metadata.tenant_id is its own tenant, with server-admin and
 			// foreign actors masked; a server-admin reads everything.
-			r.Get("/api/audit", auditH.HandleAudit)
+			r.With(handler.EndsWithAnswer).Get("/api/audit", auditH.HandleAudit)
 			// Usage of the model API (W06-16, K18): a tenant-admin reads
 			// its own consumers only (membership per request, a foreign id
 			// answers like a consumer without traffic); the meter's live
 			// part is wired below, once the gateway exists.
-			r.Get("/api/usage", usageH.HandleUsage)
-			r.Get("/api/usage/consumers", usageH.HandleUsageConsumers)
+			r.With(handler.EndsWithAnswer).Get("/api/usage", usageH.HandleUsage)
+			r.With(handler.EndsWithAnswer).Get("/api/usage/consumers", usageH.HandleUsageConsumers)
 		})
 		// Web-chat (F6-C4/G37): POST /api/chat/stream runs one turn and streams
 		// SSE — wrapped in WithScheduler so the turn raises the interactive-demand
@@ -465,8 +469,8 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		// LLM, no demand signal).
 		chatH := handler.NewChatHandler(pool, cfgStore, backendPool, quota, http.HandlerFunc(queryHTTPHandler), blocktypeReg, dispatcher)
 		r.Post("/api/chat/stream", handler.WithScheduler(dispatcher, chatH.HandleStream))
-		r.Get("/api/chat/sessions", chatH.HandleListSessions)
-		r.Get("/api/chat/sessions/{id}", chatH.HandleGetSession)
+		r.With(handler.EndsWithAnswer).Get("/api/chat/sessions", chatH.HandleListSessions)
+		r.With(handler.EndsWithAnswer).Get("/api/chat/sessions/{id}", chatH.HandleGetSession)
 		r.Delete("/api/chat/sessions/{id}", chatH.HandleDeleteSession)
 		// Write-confirmation (F6-C6 D-W6b): the SPA ConfirmCard executes a
 		// staged chat write here. Header-auth ONLY (this Auth group; no cookie
@@ -474,8 +478,8 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		confirmH := handler.NewConfirmHandler(pool, blocktypeReg)
 		r.Post("/api/confirm", confirmH.HandleConfirm)
 		// Blob — fetch, search, manage
-		r.Post("/api/blob/fetch", blobH.HandleBlobFetch)
-		r.Post("/api/blob/search", blobH.HandleBlobSearch)
+		r.With(handler.EndsWithAnswer).Post("/api/blob/fetch", blobH.HandleBlobFetch)
+		r.With(handler.EndsWithAnswer).Post("/api/blob/search", blobH.HandleBlobSearch)
 		r.Post("/api/blob/manage", blobH.HandleBlobManage)
 	})
 

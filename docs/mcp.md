@@ -190,12 +190,18 @@ such a type carries neither the field nor the line.
 `guard_list`, `blob_fetch`) ends with its client: when the client closes the connection, the
 server cancels the running statement or backend call, as on the REST routes, and gives the
 database connection back. A call that still waits for a connection stops waiting. This holds on
-every protocol version. One read goes on: the first call after a change of the tenant's settings
-or block types loads them to the end, because every other call of the tenant waits for the same
-load. `get`, `search` and `recent` book no
+every protocol version. The load of the tenant's settings and block types after a change goes on
+as long as another call waits for it. `get`, `search` and `recent` book no
 [read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
 Every other tool runs to its end whether or not its client is still there, so that a client that
 gives up never cuts a write from its booking; to know what became of the write, read the block.
+
+**An answer that can no longer be written.** Every answer has a write deadline, 120 seconds after
+the request (`WriteTimeout`); `query` moves it ahead while it runs, so it has none in practice. A
+call of a read-only tool ends at that deadline like one whose client left: nobody can receive its
+answer any more, so its statement does not run on. The client sees its connection close then. A
+call of any other tool runs to its end here too
+([operations](operations.md#reads-end-with-their-answer)).
 
 ## Retrieval
 
