@@ -800,6 +800,7 @@ def test_an_infinite_number_in_the_delegation_block_is_refused(key):
     for value in (float("inf"), float("-inf")):
         found = findings(base(delegation={key: value}), context=CTX, unlocked=["delegation"])
         assert paths(found) == [(f"delegation.{key}", LOCKED)] and "infinite" in found[0].text
+        assert "remove the key" in found[0].text
 
 
 @pytest.mark.parametrize("value, refused", [(2, True), ("2", True), (3.5, True), (99, True), (1, False), (0, False), (-1, False),
@@ -809,6 +810,7 @@ def test_more_than_one_level_of_subagents_is_refused(value, refused):
     """``delegation.max_spawn_depth`` as Hermes reads it (``int()``, 1 for what is no number). Red on 4.2.12: each passed."""
     found = findings(base(delegation={"max_spawn_depth": value}), context=CTX, unlocked=["delegation.max_spawn_depth"])
     assert paths(found) == ([("delegation.max_spawn_depth", LOCKED)] if refused else [])
+    assert all("remove the key, or set it to 1" in f.text for f in found)
 
 
 def test_a_browser_key_hermes_adds_is_not_classified():

@@ -300,7 +300,8 @@ def _installed_from(row: Any, name: str, repo: str) -> bool:
 # @folder: read the staging folders of the member profile's home (terminal_backends/credential_files.py:_CACHE_DIRS) and its
 # working directory (:mod:`.workspace`). ``cache``, ``downloads`` and ``kanban`` are refused whole, with what a later Hermes
 # puts there; a folder below them is named too because it can be a link of its own. The contract suite checks that Hermes'
-# own lists name no other.
+# own lists name no other. Not looked at: a board's folder moved by HERMES_KANBAN_HOME or HERMES_KANBAN_ATTACHMENTS_ROOT in
+# the gateway's own environment, which the check does not see.
 HANDED_OUT = tuple(
     "cache cache/audio cache/delegation cache/documents cache/generated cache/images cache/pruned cache/screenshots "
     "cache/spillover cache/videos cache/web downloads downloads/connectors kanban kanban/attachments attachments "

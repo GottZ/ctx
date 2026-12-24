@@ -21,7 +21,7 @@ what it finds and run it again until the profile passes, restart the gateway, th
   remove the key: Hermes' own choice, `bot-desktop/browser-profile`, is not handed out.
 - **`delegation.max_spawn_depth` over 1 is refused.** A member's turn has no `delegate_task`, but `/review` starts a subagent
   without it, where your `user_allowed_commands` lets members run that command. Over 1, Hermes gives that subagent the tool,
-  whatever the profile turns off, and it starts more at your cost. At 1, Hermes' default, it starts none.
+  whatever toolsets the profile turns off, and it starts more at your cost. At 1, Hermes' default, it starts none.
 - **An infinite number (`.inf`) in `delegation` is refused.** With `delegation.max_concurrent_children: .inf` Hermes failed in
   each round of tool calls of a member's turn and asked the model again and again before it gave up.
 

@@ -1311,7 +1311,8 @@ def test_a_member_profile_that_names_the_operators_browser_opens_it_to_no_member
 # no value may count for a member's conversation. The block is allowed because a member's turn has no delegate_task, and of
 # the block it asks for no more than TURN_READS, which start nothing: the name of the backend, noted when Hermes builds an
 # agent (agent/delegation_backends.py:saved_backend), and the width by which Hermes drops delegate_task calls from each round
-# of tool calls (run_agent.py:_cap_delegate_task_calls). The one subagent a member's conversation can have, /review's where
+# of tool calls (run_agent.py:_cap_delegate_task_calls). (Its provider, read as an agent starts for the plugin of one that
+# left Hermes' core, goes through another loader and is the check's own subject, above.) The one subagent a member's conversation can have, /review's where
 # the operator lets members run it, starts no other while max_spawn_depth is 1. All of it is pinned here. Red here: read in
 # Hermes what is asked for now; if it counts for a member, the block is to be read key by key.
 
@@ -1395,7 +1396,7 @@ def test_red_the_subagent_of_a_review_starts_others_only_past_the_depth_the_chec
         hermes, tmp_path, monkeypatch, depth):
     """``/review`` starts a subagent without delegate_task (``agent/review_engine.py:start_review``), for a member only
     where the operator's ``user_allowed_commands`` names it. With ``delegation.max_spawn_depth`` over 1 Hermes gives that one
-    the tool, whatever the profile turns off (``agent/subagents/toolsets.py``), and the block's other limits count. Red on
+    the tool, whatever toolsets the profile turns off (``agent/subagents/toolsets.py``), and the block's other limits count. Red on
     4.2.12: the check passed both."""
     from agent.review_engine import start_review
     from gateway.run import _profile_runtime_scope

@@ -768,9 +768,9 @@ then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 after every update. No setting changed. A member profile that passed under 4.2.12 passes, unless
 
 - its `browser.user_data_dir` names a folder in `cache/`, `downloads/`, `kanban/`, `images/`, `attachments/`,
-  `composer-pastes/`, `ctx_discord_policy/` or an older `*_cache/` of a Hermes home. Hermes hands files out of these, and
-  only the loaded plugin keeps such a file out of members' answers. Close the browser, move the folder elsewhere and name its
-  new place, or remove the key and sign in again (Hermes then uses `bot-desktop/browser-profile`);
+  `composer-pastes/`, `ctx_discord_policy/` or an older `*_cache/` of a Hermes home. Hermes hands files out of these or of
+  folders in them, and only the loaded plugin keeps such a file out of members' answers. Close the browser, move the folder
+  elsewhere and name its new place, or remove the key and sign in again (Hermes then uses `bot-desktop/browser-profile`);
 - it sets `delegation.max_spawn_depth` to more than 1, or a number in `delegation` to `.inf`. Remove the key: a member's turn
   has no use for it.
 
