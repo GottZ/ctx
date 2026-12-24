@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import json
 import os
+import resource
 import shutil
 import signal
 import socket
@@ -1357,7 +1358,9 @@ def test_its_limits(make):
     assert Path(f"/proc/{pid}/oom_score_adj").read_text().strip() == "1000"
     assert Path(f"/proc/{world.broker.process.pid}/oom_score_adj").read_text().strip() != "1000"
     assert "Max core file size        0" in limits and os.getpriority(os.PRIO_PROCESS, pid) == min(os.nice(0) + 7, 19)
-    assert f"{2 * Settings().member_open_files}" in next(
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    most = 2 * Settings().member_open_files
+    assert f"{most if hard == resource.RLIM_INFINITY else min(most, hard)}" in next(
         line for line in limits.splitlines() if line.startswith("Max open files"))
     rights = [line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Cap")]
     assert set(rights[:3] + rights[4:]) == {"0" * 16}   # all but those it could be given: nobody gives it any

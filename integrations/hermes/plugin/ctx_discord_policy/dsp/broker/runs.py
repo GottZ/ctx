@@ -33,7 +33,7 @@ class Runs:
         self.path, self._way = Path(path), tuple(way) or (os.path.realpath(path.parent),)
         for place in self._way:
             regain(place)
-        self._retired, self._lock = False, threading.Lock()
+        self.retired, self._lock = False, threading.Lock()
         self._open: dict[str, dict[str, Any]] = {}
         self._names: dict[str, str] = {}
         for left in self.path.parent.glob(self.path.name + ".*"):       # a write a kill cut short
@@ -86,11 +86,11 @@ class Runs:
     def retire(self) -> None:
         """From here on nothing is written: the file goes with the folder its runs are in, and another takes its place."""
         with self._lock:
-            self._retired = True
+            self.retired = True
 
     def _store(self) -> None:
         with self._lock:
-            if self._retired:
+            if self.retired:
                 raise OSError("its folder has been laid aside")
             self._replace()
 

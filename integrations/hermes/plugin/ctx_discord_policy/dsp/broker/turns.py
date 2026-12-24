@@ -116,6 +116,8 @@ class Turns:
                 await asyncio.wait_for(self.settle(second, life, turn.session), settings.member_turn_seconds)
             except asyncio.TimeoutError:
                 return refusal("too_long", "a run an ended process left could not be settled in time")
+            if life.ended.is_set():                     # what is written down from here on is the next one's
+                raise Ended(life.why)
             body = turn.body(second.runs.name(turn.session))
             try:
                 second.runs.handing_over(turn.key, turn.session, body, key_mark(second.member.key))

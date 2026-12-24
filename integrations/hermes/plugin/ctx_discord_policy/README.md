@@ -1247,8 +1247,9 @@ What there will be on your machine then:
   to keep of it is up to you: nothing runs in it. More room on the disk or a larger `member_folder_mb` helps as well;
   a profile whose folder fits then goes on with its conversations. To take a folder back, stop the gateway and swap
   `run`, `runs.json` and `run.limit.json` in the member profile's folder with those in `set-aside/<time>`, and remove
-  `run.on-trial` there if it exists: that ends the trial of what you just swapped out. One that had grown too large
-  needs a larger `member_folder_mb` or `member_folder_files` first, else it is laid aside again.
+  `run.on-trial` there if it exists: that ends the trial of what you just swapped out. Remove `why.json` in
+  `set-aside/<time>` too: it was about the folder you took back. One that had grown too large needs a larger
+  `member_folder_mb` or `member_folder_files` first, else it is laid aside again.
 - **What one member profile can do to another.** Code that runs in its second Hermes can fill the disk, take the
   processor, or open connections to another second Hermes until that has more than it may and is ended. This costs the
   other profile answers, again and again, and holds it for as long as the disk is full. It does not cost it a

@@ -561,8 +561,6 @@ class SecondHermes:
             try:
                 try:
                     room = await self._room()
-                    if keys := foreign_keys(self.member.code):
-                        raise StartFailed(_theirs(keys), of_the_folder=False)
                 except OSError as exc:                  # not a full disk, say: a new folder would be no better
                     raise StartFailed(f"its folder: {exc}", of_the_folder=exc.errno in MADE_WRONG
                                       and os.access(self.folder, os.W_OK | os.X_OK)) from exc
@@ -593,6 +591,8 @@ class SecondHermes:
         try:
             while True:
                 began = time.monotonic()
+                if keys := foreign_keys(self.member.code):      # each time, and before anything is moved
+                    raise StartFailed(_theirs(keys), of_the_folder=False)
                 try:
                     room = await asyncio.to_thread(self._folder)
                     if self._held.is_set():
@@ -853,7 +853,7 @@ class SecondHermes:
             self.reserve.let_go(self.member.name)
             self.reserve.give_back()
             raise Held(f"the disk is nearly full: {full}. {self._size()}")
-        if self._tidy():
+        if self._tidy() or self.runs.retired:           # retired: it could not be laid aside after all
             self.runs, self._might = Runs(self.runs.path, self.way), self._last_limit()
         self._see_trial()
         if self.trial == "new" and not os.path.lexists(self.run):       # a broker ended before one of the two was there
@@ -951,14 +951,11 @@ class SecondHermes:
         entry.mkdir(parents=True, mode=0o700)
         (entry / "why.json").write_text(json.dumps({"since": _when(time.time()), "why": why}), encoding="utf-8")
         self.runs.retire()                              # a turn that has not heard yet would write them anew
-        try:
-            for name in _WITH_IT:
-                if (self.folder / name).exists():
-                    os.replace(self.folder / name, entry / name)
-            os.replace(self.run, entry / "run")         # last: without it the rest is put back, see _tidy
-        finally:
-            self.runs = Runs(self.runs.path, self.way)
-        self._might = math.inf, math.inf
+        for name in _WITH_IT:
+            if (self.folder / name).exists():
+                os.replace(self.folder / name, entry / name)
+        os.replace(self.run, entry / "run")             # last: without it the rest is put back, see _tidy
+        self.runs, self._might = Runs(self.runs.path, self.way), (math.inf, math.inf)
         return entry
 
     def _entries(self) -> list[Path]:
@@ -1018,7 +1015,10 @@ class SecondHermes:
             self._trial_over("")
 
     def _take_back(self) -> None:
-        """The old folder: nothing is in its place."""
+        """The old folder: nothing is in its place. What is still written down here is not about it."""
+        self.runs.retire()
+        for name in _WITH_IT:
+            (self.folder / name).unlink(missing_ok=True)
         self.grew.unlink(missing_ok=True)               # said of the new one: the old one would be laid aside for it
         os.replace(self.old / "run", self.run)
         self._tidy()                                    # its runs and its limit come back too

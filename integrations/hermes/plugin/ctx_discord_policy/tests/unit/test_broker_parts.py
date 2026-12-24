@@ -17,7 +17,7 @@ import pytest
 from dsp.broker import confine, keeper, launch, second_hermes
 from dsp.broker.runs import Runs
 from dsp.broker.settings import LEAST, OR_ZERO, Settings, read
-from dsp.broker.turns import FULL, Turns
+from dsp.broker.turns import FULL, Turn, Turns
 
 MIB = 1 << 20
 
@@ -1115,9 +1115,9 @@ def test_a_disk_that_does_not_say_how_large_it_is_is_not_full(tmp_path, monkeypa
     assert keeper._free(str(tmp_path)) == (None, None, None) and keeper.nearly_full((None, None, None)) == ""
 
 
-@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("fails", ["", "run", "runs.json"])
 def test_a_turn_that_has_not_heard_yet_writes_nothing_for_the_next_folder(tmp_path, monkeypatch, fails):
-    """It ends in the moment in which the runs were moved and the folder not yet."""
+    """It ends in the moment in which the runs were moved and the folder not yet; or neither could be."""
     second, replace = _filled(tmp_path), os.replace
     second.runs.handing_over("k", "s", {"input": "one"})
     second.outgrown, before = True, second.runs
@@ -1127,8 +1127,8 @@ def test_a_turn_that_has_not_heard_yet_writes_nothing_for_the_next_folder(tmp_pa
             before.settled("k")
             with pytest.raises(OSError, match="laid aside"):
                 before.handing_over("k2", "s", {"input": "two"})
-            if fails:
-                raise OSError(errno.EIO, "Input/output error")
+        if Path(source).name == fails:
+            raise OSError(errno.EIO, "Input/output error")
         replace(source, target)
 
     monkeypatch.setattr(os, "replace", meanwhile)
@@ -1136,11 +1136,77 @@ def test_a_turn_that_has_not_heard_yet_writes_nothing_for_the_next_folder(tmp_pa
         with pytest.raises(OSError):
             second._folder()
         monkeypatch.undo()
+        second.runs.begin_anew("late")
     second._folder()
     entry, = (tmp_path / "set-aside").iterdir()
+    assert "late" not in (entry / "runs.json").read_text()
     assert second.runs.left() == {} and set(Runs(entry / "runs.json").left()) == {"k"}
     second.runs.handing_over("k3", "s", {"input": "three"})
     assert set(second.runs.left()) == {"k3"}
+
+
+def test_a_folder_that_could_not_be_laid_aside_goes_on_with_its_runs(tmp_path, monkeypatch):
+    """The operator raised the setting: it stays, and can be written about again."""
+    second = _filled(tmp_path)
+    second.runs.handing_over("k", "s", {"input": "one"})
+    second.outgrown = True
+
+    def fails(source, target):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "replace", fails)
+    with pytest.raises(OSError):
+        second._folder()
+    monkeypatch.undo()
+    second.settings = Settings(member_folder_files=1000)
+    second._folder()
+    second.runs.handing_over("k2", "s", {"input": "two"})
+    assert _large(tmp_path) == ["run"] and set(second.runs.left()) == {"k", "k2"}
+
+
+def test_the_old_folder_comes_back_with_its_own_runs(tmp_path, monkeypatch):
+    """Whatever was written down in the meantime is not about it."""
+    second = _filled(tmp_path, Settings(member_folder_files=1000))
+    second.runs.begin_anew("old")
+    second.fruitless = 3
+    second._folder()
+    second.fruitless, lay_aside = 4, second._lay_aside
+
+    def then_a_late_one(*args):
+        entry = lay_aside(*args)
+        second.runs.begin_anew("late")
+        return entry
+
+    monkeypatch.setattr(second, "_lay_aside", then_a_late_one)
+    second._folder()
+    assert _large(tmp_path) == ["run"] and second.runs.name("old") != "old" and second.runs.name("late") == "late"
+
+
+async def test_a_turn_whose_second_hermes_has_ended_is_not_written_down(tmp_path, monkeypatch):
+    """It is told so; the next one would else be asked for an answer nobody waits for."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), Settings())
+    life, turns = SimpleNamespace(asked=0, ended=asyncio.Event(), why="it is gone"), Turns({"m": second})
+
+    async def ready():
+        return life
+
+    async def settle(*args):
+        life.ended.set()
+
+    monkeypatch.setattr(second, "ready", ready)
+    monkeypatch.setattr(turns, "settle", settle)
+    answer = await turns.run(Turn(member="m", session="s", text="hello"))
+    assert (answer.refused, answer.why) == ("ended", "it is gone") and second.runs.left() == {}
+
+
+async def test_keys_beside_hermes_code_move_no_folder(tmp_path, monkeypatch):
+    """That is for the operator to mend, and the conversations are where they were then."""
+    second = _filled(tmp_path)
+    second.outgrown = True
+    monkeypatch.setattr(second_hermes, "foreign_keys", lambda _: "/code/.env")
+    with pytest.raises(second_hermes.StartFailed, match="/code/.env"):
+        await second._room()
+    assert _large(tmp_path) == ["run"] and second.laid_aside() == []
 
 
 def test_a_folder_is_not_used_without_what_was_written_down_about_it(tmp_path, monkeypatch):
