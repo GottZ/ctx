@@ -10,8 +10,18 @@ package llm
 // difference visible.
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
@@ -62,5 +72,66 @@ func TestEmbedWireEntryWritesNoChainOnAnEmptyWalk(t *testing.T) {
 		nil, nil, nil, nil, "", dispatch.ClassBackground)
 	if entry.Metadata != nil {
 		t.Errorf("metadata = %#v, want nil (an empty walk writes no chain key)", entry.Metadata)
+	}
+}
+
+// TestChatWalkTellsWhatEachRowGot: an attempt says whether its request was
+// written and what the server answered, each row for itself, and the persisted
+// chain keeps its keys.
+func TestChatWalkTellsWhatEachRowGot(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	answers := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	var asked atomic.Int64
+	crash := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if asked.Add(1) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(crash.Close)
+	var chain []backends.Backend
+	for name, host := range map[string]string{
+		"a": answers(http.StatusServiceUnavailable), "b": gone.URL, "c": crash.URL, "d": answers(http.StatusOK),
+	} {
+		chain = append(chain, backends.Backend{
+			ID: name, Name: name, Host: host, Protocol: backends.ProtocolOpenAI,
+			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}},
+		})
+	}
+	slices.SortFunc(chain, func(a, b backends.Backend) int { return strings.Compare(a.Name, b.Name) })
+	_, _, attempts, err := ChatChain(context.Background(), chain, backends.RoleDigest, "s", "u", Options{}, "", 5*time.Second, nil, testAdmission(t, dispatch.ClassBackground))
+	if err != nil || len(attempts) != 4 {
+		t.Fatalf("%d attempts, %v", len(attempts), err)
+	}
+	for i, want := range []ChainAttempt{
+		{Sent: true, Status: http.StatusServiceUnavailable},
+		{},
+		{Sent: true, Dropped: true, Status: http.StatusServiceUnavailable},
+		{Sent: true},
+	} {
+		if a := attempts[i]; a.Sent != want.Sent || a.Dropped != want.Dropped || a.Status != want.Status {
+			t.Errorf("attempt %d: sent %t, dropped %t, status %d; want %t, %t, %d", i, a.Sent, a.Dropped, a.Status, want.Sent, want.Dropped, want.Status)
+		}
+	}
+	raw, err := json.Marshal(attempts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	if got := slices.Sorted(maps.Keys(keys)); !slices.Equal(got, []string{"backend", "err_class", "ms", "wait_ms"}) {
+		t.Errorf("metadata.chain keys %v", got)
 	}
 }

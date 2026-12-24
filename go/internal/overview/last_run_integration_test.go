@@ -84,4 +84,21 @@ func TestLongestWaiting(t *testing.T) {
 		t.Fatalf("swept %d, %v", n, err)
 	}
 	want("a killed run", 0)
+
+	// The clock was set back: a record in the future does not count, one of the
+	// partition before now does.
+	exec(`TRUNCATE graph_overview_run, graph_overview_meta`)
+	for _, p := range partitions {
+		run(p, 1)
+	}
+	stamp("c", -200)
+	run(partitions[1], -200)
+	want("ahead of the clock beside a run before it", 0)
+	exec(`DELETE FROM graph_overview_run WHERE scope_set = '{c}' AND started_at < now()`)
+	want("ahead of the clock alone", 1)
+	if age, ok, err := LastRun(ctx, pool); !ok || err != nil || age >= 0 {
+		t.Errorf("last run: %s, %t, %v; want one in the future", age, ok, err)
+	}
+	stamp("c", 0)
+	want("attempted since", 0)
 }

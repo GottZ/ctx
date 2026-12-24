@@ -341,7 +341,7 @@ func TestGuardVerdictWithoutRoomMakesNoCall(t *testing.T) {
 	if _, err := askVerdict(context.Background(), nil, r, n, c, true, false, &asked); !errors.Is(err, errVerdictNoRoom) {
 		t.Errorf("err %v, want errVerdictNoRoom", err)
 	}
-	p, err := judgePair(context.Background(), nil, r, n, c, false, true, &asked)
+	p, err := judgePair(context.Background(), nil, r, n, c, false, "", &asked)
 	if err != nil {
 		t.Fatalf("judgePair: %v; want the pair recorded, the block going on", err)
 	}

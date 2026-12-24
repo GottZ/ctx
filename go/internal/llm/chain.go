@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http/httptrace"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -370,6 +372,8 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			}
 			callCtx = callarchive.WithAttempt(runCtx, att)
 		}
+		var asked askTrace
+		callCtx = httptrace.WithClientTrace(callCtx, asked.trace())
 
 		start := time.Now()
 		resp, err := func() (*ChatResponse, error) {
@@ -384,9 +388,14 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			return resp, err
 		}()
 		elapsed := time.Since(start)
+		attempt := ChainAttempt{
+			Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant,
+			Status: statusOf(err),
+		}
+		attempt.Sent, attempt.Dropped = asked.read()
 
 		if err == nil {
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+			attempts = append(attempts, attempt)
 			if resp != nil {
 				resp.PromptVariant = variant
 				resp.OutputCap = outputCap(opts, &resolved)
@@ -413,14 +422,16 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// context.Canceled match would only cover an UNwrapped cause — this
 		// rule is errors.Is over context.Cause and therefore wrap-safe.
 		if abort := llmlog.AbortClass(runCtx); abort != "" {
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: abort, Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+			attempt.Class = abort
+			attempts = append(attempts, attempt)
 			slog.Warn("llm: chain attempt aborted by dispatcher", "role", role,
 				"backend", b.Name, "attempt", i+1, "abort", abort, "error", err)
 			return nil, nil, attempts, err
 		}
 
 		class := b.Classify(err)
-		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+		attempt.Class = class.String()
+		attempts = append(attempts, attempt)
 		lastErr = err
 		if report != nil && class.Reports() {
 			report(b.ID, class, retryAfterOf(err))
@@ -779,6 +790,45 @@ func embedWireEntry(pipeline, role string, required backends.Sensitivity,
 	StampServed(&entry, role, served)
 	applyDispatchTelemetry(&entry, chain, class)
 	return entry
+}
+
+// askTrace follows the requests of one attempt: httpx.DoRetryOnce makes a
+// second one where the first ended without an answer.
+type askTrace struct {
+	mu                         sync.Mutex // the write loop of a connection reports from its own goroutine
+	written, answered, dropped bool
+}
+
+func (a *askTrace) trace() *httptrace.ClientTrace {
+	with := func(f func()) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		f()
+	}
+	return &httptrace.ClientTrace{
+		// The next request begins.
+		GetConn: func(string) {
+			with(func() { a.written, a.answered, a.dropped = false, false, a.dropped || a.written && !a.answered })
+		},
+		WroteRequest:         func(w httptrace.WroteRequestInfo) { with(func() { a.written = a.written || w.Err == nil }) },
+		GotFirstResponseByte: func() { with(func() { a.answered = true }) },
+	}
+}
+
+// read is what the attempt's record says of them (llmlog.WireAttempt).
+func (a *askTrace) read() (sent, dropped bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.written, a.dropped
+}
+
+// statusOf is the HTTP status err stands for, 0 for an error that is none.
+func statusOf(err error) int {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return 0
 }
 
 // retryAfterOf extracts the parsed Retry-After of a 429 (zero otherwise).

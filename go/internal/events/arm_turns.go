@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/GottZ/ctx/internal/store"
@@ -14,6 +15,10 @@ import (
 // a const, so the tests shorten it.
 var armPoll = time.Minute
 
+// longAgo is the age of a last run whose time is not known: due whatever the
+// interval is.
+const longAgo = time.Duration(math.MaxInt64)
+
 // armTurns is the cadence of a background arm whose interval is long against the
 // life of a process: the interval counts from the end of the arm's last run,
 // whichever process ran it, not from the start of this one (issue #838). An
@@ -22,7 +27,9 @@ var armPoll = time.Minute
 //
 // The last run stands in context_arm_runs (migration 214). It is bookkeeping: an
 // arm whose row cannot be read counts from the start of its process, and one
-// whose row cannot be written runs all the same.
+// whose row cannot be written runs all the same. A row that lies in the future,
+// after the database's clock was set back, does not say when the last run was:
+// the arm is due, and its run writes the row anew.
 //
 //	for turns.next(ctx) {
 //		// one run
@@ -118,32 +125,44 @@ func (a *armTurns) next(ctx context.Context) bool {
 }
 
 // last is the last run of the arm by its row, its journal and this process, the
-// youngest of them; false = it never ran.
+// youngest of them; false = it never ran. A record in the future says that the
+// arm ran and not when: it counts for nothing beside another record, and alone
+// it makes the arm due. To count from the start of the process instead would
+// keep an arm from its turn until the clock comes to that record, wherever the
+// starts are closer together than its interval is long.
 func (a *armTurns) last(ctx context.Context) (store.ArmRun, bool, error) {
 	r, err := store.LastArmRun(ctx, a.s.pool, a.arm)
 	if err != nil {
 		return r, false, err
 	}
 	ran := r.Turns > 0
+	var ahead time.Duration // how far in the future a record lies that would count
+	unknown := func(age time.Duration) { r.Age, ran, ahead = longAgo, true, -age }
 	younger := func(age time.Duration) {
 		if !ran || age < r.Age {
 			r.Age, ran = age, true
 		}
 	}
+	if r.Age < 0 {
+		unknown(r.Age)
+	}
 	if a.journal != nil {
 		age, ok, err := a.journal(ctx)
-		if err != nil {
+		switch {
+		case err != nil:
 			return r, false, err
-		}
-		if ok && (age >= 0 || !ran) {
+		case ok && age >= 0:
 			younger(age)
+		case ok && !ran:
+			unknown(age)
 		}
-	}
-	if r.Age < 0 { // the database's clock was set back: the record says nothing
-		r.Age = time.Since(a.own())
 	}
 	if !a.ended.IsZero() {
 		younger(time.Since(a.ended)) // a row that cannot be written must not make the arm due at once
+	}
+	if ahead > 0 {
+		slog.Warn("scheduler: the record of an arm's last run lies in the future, it does not count",
+			"arm", a.arm, "ahead", ahead, "due_at_once", r.Age == longAgo)
 	}
 	return r, ran, nil
 }
