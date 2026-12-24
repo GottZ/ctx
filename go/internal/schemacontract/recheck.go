@@ -130,6 +130,7 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 	report, err := checks.Do(ctx, "", func(ctx context.Context) (Report, error) { return runCheck(ctx, pool) })
 	if report.Status == "" { // no report: ctx ended
 		report.Status = StatusUnchecked
+		report.Mode, report.ModeSource, _ = gatherModeResolution(ctx, pool) // a boot in mode enforce that is stopped acts on it
 	}
 	return report, err
 }

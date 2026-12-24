@@ -275,6 +275,20 @@ func TestRunCheckSingleFlight_CallerGoneAtTheModeStoresAWholeReport(t *testing.T
 	}
 }
 
+// TestRunCheckSingleFlight_CallerGoneKnowsTheMode: a caller whose context has
+// ended gets no report of a check, but the mode of the environment: a boot that
+// is stopped during its check still refuses to start in mode enforce.
+func TestRunCheckSingleFlight_CallerGoneKnowsTheMode(t *testing.T) {
+	t.Setenv(EnvContractMode, ModeEnforce)
+	pool := testdb.SetupTestDB(t)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	r, err := RunCheckSingleFlight(gone, pool)
+	if !errors.Is(err, context.Canceled) || r.Status != StatusUnchecked || r.Mode != ModeEnforce || r.ModeSource == "" {
+		t.Errorf("status=%s mode=%q source=%q err=%v, want unchecked in mode enforce", r.Status, r.Mode, r.ModeSource, err)
+	}
+}
+
 // holdCheckInPause makes the next pause before a second read of the indexes
 // signal entered and wait for release; any later pause is the real one.
 func holdCheckInPause(t *testing.T) (entered, release chan struct{}) {

@@ -295,19 +295,17 @@ func TestContractRefreshEndsWithItsAnswer(t *testing.T) {
 	}
 	f := nulSweepRouter(t, nil)
 	base, over := f.answerServer(t)
-	refresh := func() <-chan error { return f.send(t, base, "GET", "/api/contract?refresh=1", "") }
-	if err := <-refresh(); err != nil {
+	if _, err := schemacontract.RunCheckSingleFlight(context.Background(), f.pool); err != nil {
 		t.Fatalf("a check that nothing holds: %v", err)
 	}
-	<-over
-	before, ok := schemacontract.LatestReport()
-	if !ok || before.Status != schemacontract.StatusOK {
-		t.Fatalf("the report before: %v %s %+v", ok, before.Status, before.Drifts)
+	before, _ := schemacontract.LatestReport()
+	if before.Status != schemacontract.StatusOK {
+		t.Fatalf("the report before: %s %+v", before.Status, before.Drifts)
 	}
 
 	pid, release := holdTable(t, f.pool, "_migrations", "ACCESS EXCLUSIVE")
 	start := time.Now()
-	got := refresh()
+	got := f.send(t, base, "GET", "/api/contract?refresh=1", "")
 	if !waitParked(t, f.pool, pid, true, 10*time.Second) {
 		t.Fatal("the check never reached its statement")
 	}

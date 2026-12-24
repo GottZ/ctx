@@ -89,8 +89,9 @@ func rollbackDetached(ctx context.Context, tx pgx.Tx) {
 
 type awaitedCommitKey struct{}
 
-// WithAwaitedCommit marks ctx: when it ends while a bracket's COMMIT is on its
-// way, the answer to the COMMIT is waited for, at most rollbackGrace longer.
+// WithAwaitedCommit marks ctx: when it is cancelled while a bracket's COMMIT is
+// on its way, the answer to the COMMIT is waited for, at most rollbackGrace
+// longer and never past ctx's own deadline.
 // A COMMIT that is cut off on the wire may have landed, and whoever cut it
 // cannot tell, so what belongs to the write (its booking, its classification)
 // never follows. The request logger marks every request with it, whose client
@@ -101,13 +102,18 @@ func WithAwaitedCommit(ctx context.Context) context.Context {
 }
 
 // commit sends tx's COMMIT on ctx, or under WithAwaitedCommit on a context
-// that ends rollbackGrace after it.
+// that has its deadline and ends rollbackGrace after its cancellation.
 func commit(ctx context.Context, tx pgx.Tx) error {
 	if ctx.Value(awaitedCommitKey{}) == nil || ctx.Err() != nil {
 		return tx.Commit(ctx)
 	}
 	cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		var stop context.CancelFunc
+		cctx, stop = context.WithDeadline(cctx, deadline)
+		defer stop()
+	}
 	defer context.AfterFunc(ctx, func() {
 		grace := time.NewTimer(rollbackGrace)
 		defer grace.Stop()

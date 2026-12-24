@@ -197,7 +197,8 @@ Every other tool ends with its client as well, but only up to the commit of its 
 write over REST: a write that waits, for a lock or for a database that does not answer, is given up,
 and nothing of it is stored. A `COMMIT` that is on its way is waited for, up to 5 seconds, and what
 belongs to a committed write (its booking, its type, its dates) is done without the client, so a
-client that gives up never cuts a write from its booking. To know what became of the write, read the
+client that gives up does not cut a write from its booking; only behind a database that takes longer
+than that over a `COMMIT` can a write land without them. To know what became of the write, read the
 block. A `confirm` spends its card before it writes: when the client leaves in between, nothing is
 stored and the write has to be staged again, as over `POST /api/confirm`. A `notifications/cancelled`
 reaches a call only from the same batch, since every POST stands alone here, and does not stop such

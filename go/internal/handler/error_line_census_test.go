@@ -54,7 +54,6 @@ var rawErrorLines = map[string]int{
 	"mcp_archive.go":          1, // payload canonicalization
 	"mcp_blob.go":             3, // detached attribution, payload canonicalization
 	"mcp_confirm.go":          1, // payload canonicalization
-	"mcp_issues.go":           1, // MCP tool error without a request context in view
 	"mcp_recover.go":          2, // recovered panics
 	"mcp_store_batch.go":      2, // payload canonicalization; an update item's edits failing at stage for a cause other than a refusal
 	"mcp_update.go":           2, // content edits and payload canonicalization
