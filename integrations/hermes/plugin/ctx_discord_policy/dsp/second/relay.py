@@ -337,6 +337,8 @@ class Relay:
         guild = manage.configured_guilds(self.root).get(last.guild) if last.guild else None
         if guild is None:
             return None, "", asker
+        # The channel-history tool is not in the second Hermes yet, and the model must not be told of it.
+        guild = {**guild, "lanes": {**(guild.get("lanes") or {}), "channel_history": {"enabled": False}}}
         about = facts.read(self.root, last.message, wait=2.0) if asker and len(marks) == 1 and last.message else None
         return None, context.build(guild, lane="public", facts=about, channel_id=last.channel, root=self.root,
                                    history_tool=tools.HISTORY_TOOL), asker

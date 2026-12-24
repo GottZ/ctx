@@ -460,6 +460,7 @@ def test_a_turn_goes_through_with_the_guidance_and_without_the_mark(running):
     assert asked["session"] == "s1" and asked["key"] == "member-key"
     assert "Speak like a pirate." in asked["system"] and "[Quoted: the plan]" in asked["system"]
     assert "what Hermes says about the chat" not in asked["system"]
+    assert "Tools available: none." in asked["system"] and "policy_channel_history" not in asked["system"]
 
 
 def test_two_quick_messages_of_one_session_are_each_their_own(running):
