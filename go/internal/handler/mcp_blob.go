@@ -239,7 +239,7 @@ func mcpBlobLinkHandler(cfg MCPConfig) mcp.ToolHandlerFor[blobLinkInput, any] {
 			return errResultReject(rej), nil, nil
 		}
 		defer intent.settle(ctx, cfg.Pool, reqID)
-		if rej := blobBlockRefGate(ctx, cfg.Pool, ar, input.ContextBlockID, reqID); rej != nil {
+		if rej := intent.gated(blobBlockRefGate(ctx, cfg.Pool, ar, input.ContextBlockID, reqID)); rej != nil {
 			return errResultReject(rej), nil, nil
 		}
 
@@ -296,12 +296,13 @@ func mcpStageBlobLink(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, i
 	// The intent stays unattributed, as on the blob_store stage arm: at
 	// stage time the write has not happened, so there is nothing to attribute
 	// the booked row to. Charging at INTENT is why executeConfirm books nothing.
-	if rej := blobBlockRefGate(ctx, cfg.Pool, ar, input.ContextBlockID, reqID); rej != nil {
+	if rej := intent.gated(blobBlockRefGate(ctx, cfg.Pool, ar, input.ContextBlockID, reqID)); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
 
 	scope, blobID, err := store.BlobWriteScope(ctx, cfg.Pool, input.ID, writableBlockScopes(ar))
 	if err != nil {
+		intent.ended(err)
 		logRequestError(ctx, "mcp blob_link: stage scope lookup error", "error", err, "request_id", reqID)
 		return classInternal.errResult("stage failed: internal error"), nil, nil
 	}
@@ -423,7 +424,7 @@ func mcpStageBlobStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, 
 	// The A1 gate at STAGE time, in the direct path's order (D1-M2: a staged
 	// card is a promise the confirm will succeed). executeConfirm runs it again
 	// on the un-consumed row, because a read right can shrink in between.
-	if rej := blobBlockRefGate(ctx, cfg.Pool, ar, in.ContextBlockID, reqID); rej != nil {
+	if rej := intent.gated(blobBlockRefGate(ctx, cfg.Pool, ar, in.ContextBlockID, reqID)); rej != nil {
 		return errResultReject(rej), nil, nil
 	}
 	// blobWriteGate booked the write INTENT, which stays unattributed: at

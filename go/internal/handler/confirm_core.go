@@ -34,7 +34,7 @@ const (
 	// confirmOK — the staged write executed; Outcome.Block/Op are set.
 	confirmOK confirmKind = iota
 	// confirmMiss — the indistinguishable miss cases (unknown hash, consumed,
-	// evicted, foreign key) plus a tampered row (op/scope mismatch).
+	// evicted, foreign key).
 	confirmMiss
 	// confirmLapsed — a stage of this key that expired or was refused: its
 	// write was not executed and never will be. Outcome.Lapsed says which. No
@@ -62,7 +62,10 @@ const (
 	// would have answered at stage time. Also the refusal of the execute for a
 	// key a tenant-delete took while the confirm ran (issues #555, #593).
 	confirmClaimRejected
-	// confirmUnreadable — the server-held payload failed to unmarshal.
+	// confirmUnreadable — the server-held payload failed to unmarshal, or names
+	// an op this binary does not know or a scope its row does not (a tampered
+	// row, or one of another version). Nothing is written and the stage stays;
+	// a miss would say that it was executed.
 	confirmUnreadable
 	// confirmInfraErr — lookup/TOCTOU-read infrastructure error before the
 	// execute; Outcome.Err is set.
@@ -266,6 +269,27 @@ func confirmMissed(err error, op string) *confirmOutcome {
 	return &confirmOutcome{Kind: confirmMiss, Op: op}
 }
 
+// confirmDrifted is out, the refusal of a card whose block changed or is gone,
+// unless the change is the card's own write: another confirm of the hash
+// executed it since this one looked it up. The block's change and the card's
+// consume are one commit, so a look at the card after the one at the block
+// tells them apart.
+func confirmDrifted(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, pw *store.PendingWrite, out confirmOutcome) confirmOutcome {
+	if out.Kind != confirmTOCTOUDrift && out.Kind != confirmTOCTOUGone {
+		return out
+	}
+	now, err := store.LookupPendingWrite(ctx, pool, ar.ApiKeyID, pw.PayloadHash)
+	switch {
+	case errors.Is(err, store.ErrPendingWriteNotFound):
+		return *confirmMissed(err, out.Op)
+	case err != nil:
+		return confirmOutcome{Kind: confirmInfraErr, Op: out.Op, Err: err}
+	case now.ID != pw.ID: // staged anew since
+		return confirmOutcome{Kind: confirmMiss, Op: out.Op}
+	}
+	return out
+}
+
 // refuseCard ends a card whose execute was refused, also for a client that has
 // left: the refusal rolled the write back and with it the card's consume. A
 // card it cannot end stays open and is logged; a confirm of it is refused
@@ -300,9 +324,8 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 		return confirmOutcome{Kind: confirmUnreadable}
 	}
 	if !confirmOpKnown(cw.Op) || cw.Scope != pw.Scope {
-		// A row/payload scope or op mismatch would mean the stage row was
-		// tampered with — indistinguishable from a miss on purpose.
-		return confirmOutcome{Kind: confirmMiss}
+		slog.Error("confirm: staged payload names an unknown op or another scope", "op", cw.Op, "pending_id", pw.ID)
+		return confirmOutcome{Kind: confirmUnreadable}
 	}
 
 	// D1-M1: re-validate against the CURRENT key rights, on the un-consumed
@@ -352,12 +375,12 @@ func executeConfirm(ctx context.Context, pool *pgxpool.Pool, blocktypes *blockty
 	// Also on the un-consumed row — drift rejects, the client re-reads and
 	// re-stages.
 	if out := confirmDriftReject(ctx, pool, ar, cw); out != nil {
-		return *out
+		return confirmDrifted(ctx, pool, ar, pw, *out)
 	}
 	// A staged batch (#211): the claim re-check above, for each of its items
 	// (their scopes: confirmScopeReject) — on the un-consumed row, like theirs.
 	if out := confirmBatchReject(ctx, pool, blocktypes, ar, cw); out != nil {
-		return *out
+		return confirmDrifted(ctx, pool, ar, pw, *out)
 	}
 
 	card := stagedCard{PendingWrite: pw, scopes: []string{pw.Scope}}
@@ -499,7 +522,7 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 // confirmOpKnown is the op whitelist of the staged-write surface. An op the
 // execute cannot run must never reach it: a row carrying one is either
 // tampered with or written by a version this binary is not, and both collapse
-// into the generic miss (no oracle).
+// into confirmUnreadable.
 func confirmOpKnown(op string) bool {
 	switch op {
 	case "store", "update", store.OpBlobStore, store.OpBlobLink, store.OpArchive, store.OpStoreBatch:

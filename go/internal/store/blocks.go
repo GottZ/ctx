@@ -3753,7 +3753,8 @@ const ActionBlobWrite = "blob-write"
 // an INTENT: the expensive work must cost budget even when it ends in a
 // constraint violation, and the id it would carry is not known yet. The caller
 // fills it in afterwards via AttributeAccessBlob, addressing the returned id, or
-// takes the row back (TakeBackAccess) when its request ends before the write.
+// takes the row back (TakeBackAccess) when the write ends with nothing stored
+// for a cause that is not the request's.
 //
 // principal_id is derived from the acting key in SQL exactly as in LogAccess.
 func LogAccessRef(ctx context.Context, pool *pgxpool.Pool, apiKeyID, blobID, action string) (string, error) {
@@ -3762,21 +3763,25 @@ func LogAccessRef(ctx context.Context, pool *pgxpool.Pool, apiKeyID, blobID, act
 		blob = &blobID
 	}
 	var logID string
-	err := pool.QueryRow(ctx,
-		`INSERT INTO context_access_log (api_key_id, blob_id, action, metadata, principal_id)
-		 VALUES ($1::uuid, $2::uuid, $3, '{}'::jsonb,
-		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))
-		 RETURNING id::text`,
-		apiKeyID, blob, action,
-	).Scan(&logID)
+	// In a bracket, so that a request that ends in the commit learns the id of
+	// the row (pgxdb.WithAwaitedCommit): without it nobody can take it back.
+	err := pgxdb.Write(ctx, pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`INSERT INTO context_access_log (api_key_id, blob_id, action, metadata, principal_id)
+			 VALUES ($1::uuid, $2::uuid, $3, '{}'::jsonb,
+			         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))
+			 RETURNING id::text`,
+			apiKeyID, blob, action,
+		).Scan(&logID)
+	})
 	if err != nil {
 		return "", fmt.Errorf("store: log access ref: %w", requestKeyGoneOr(err))
 	}
 	return logID, nil
 }
 
-// TakeBackAccess removes an intent booked by LogAccessRef whose write is given
-// up with nothing stored. By primary key, like the attribution.
+// TakeBackAccess removes an intent booked by LogAccessRef whose write ended with
+// nothing stored. By primary key, like the attribution.
 func TakeBackAccess(ctx context.Context, pool *pgxpool.Pool, logID string) error {
 	if _, err := pool.Exec(ctx, `DELETE FROM context_access_log WHERE id = $1::uuid`, logID); err != nil {
 		return fmt.Errorf("store: take back access: %w", err)

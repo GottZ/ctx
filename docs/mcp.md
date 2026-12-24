@@ -793,12 +793,14 @@ hash again, and the answer decides it:
 
 | Answer to the same hash | What holds |
 |---|---|
-| `Confirmed and …` | the first call wrote nothing, this one executed the write |
-| `no confirmable staged write for this payload_hash: if this key staged it, it was confirmed and its write was executed, so do not stage it again (…)` | the first call executed the write |
-| `… its confirm was refused and nothing of it is written — stage the corrected write` | the first call was refused and its answer was lost |
+| `Confirmed and …` | the write was still open, and this call executed it |
+| `no confirmable staged write for this payload_hash: if this key staged it, it was confirmed and its write was executed, so do not stage it again (…)` | an earlier call executed the write |
+| `… its confirm was refused and nothing of it is written — stage the corrected write` | an earlier call was refused and its answer was lost |
 | `… it expired at <time> and nothing of it is written — stage the write again` | the write was never executed |
 
-A second call while the first is still writing waits for it. A hash that is unknown, that another
+A second call while the first is still writing waits for it. The same payload staged again
+has the same hash: while the write is open that only extends it, and after its end it is a new
+staged write, for which the answers hold from then on. A hash that is unknown, that another
 key staged or that is older than `writes.confirm_retention` answers like an executed one: whether
 another key staged it is not disclosed. `confirmed … failed to execute: internal error` is a fault
 and spends nothing; the same hash can be confirmed again. `POST /api/confirm` answers the same,

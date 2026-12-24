@@ -30,6 +30,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/sensitivity"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -177,27 +178,40 @@ type blobIntent struct {
 	logID string
 	// stands: the write or its card is stored, or may be.
 	stands bool
+	// fault: a step after the booking failed for a cause that is not the
+	// request's.
+	fault bool
 }
 
 // ended takes in what the write, or the stage of its card, answered; err comes
-// from a labeled bracket (writeOutcome).
+// from a labeled bracket (writeOutcome). A constraint violation is the
+// request's (blobConstraintError).
 func (b *blobIntent) ended(err error) {
 	b.stands = err == nil || writeOutcome(err) != writeRolledBack
+	var pgErr *pgconn.PgError
+	b.fault = pgxdb.Fault(err) && (!errors.As(err, &pgErr) || !strings.HasPrefix(pgErr.Code, "23"))
 }
 
-// settle takes the intent back when the request ended with nothing stored: the
-// booking comes before the write, and a client that left in between had paid
-// for a blob there is none of. A request that is answered keeps its intent,
-// refused or not: probing and payloads that never commit cost budget
-// (meterBlobWrite). Deferred by the handler that booked.
+// gated takes in the verdict of a gate that ran after the booking.
+func (b *blobIntent) gated(rej *writeReject) *writeReject {
+	b.fault = rej != nil && rej.Status >= http.StatusInternalServerError
+	return rej
+}
+
+// settle takes the intent back when nothing was stored and the request is not
+// to blame: its client left, or the server failed. The booking comes before the
+// write, and either had paid for a blob there is none of; a block write books
+// nothing then. While the write runs the intent counts, for every write beside
+// it. A refused request keeps it: probing and payloads that break a constraint
+// cost budget (meterBlobWrite). Deferred by the handler that booked.
 func (b *blobIntent) settle(ctx context.Context, pool *pgxpool.Pool, reqID string) {
-	if b.stands || ctx.Err() == nil {
+	if b.stands || !b.fault && ctx.Err() == nil {
 		return
 	}
 	ctx, cancel := followUpContext(ctx)
 	defer cancel()
 	if err := store.TakeBackAccess(ctx, pool, b.logID); err != nil {
-		logRequestError(ctx, "blob-store: the intent of a write given up with its client stays booked", "error", err, "request_id", reqID)
+		logRequestError(ctx, "blob-store: the intent of a write that stored nothing stays booked", "error", err, "request_id", reqID)
 	}
 }
 
@@ -216,7 +230,9 @@ func (b *blobIntent) settle(ctx context.Context, pool *pgxpool.Pool, reqID strin
 // The booking is SYNCHRONOUS and precedes the upsert, on purpose. A write that
 // dies in a constraint violation has already cost the decode, the checksum and
 // an INSERT attempt of up to 50 MB, so it must cost budget too — otherwise the
-// surface is free to hammer with payloads that never commit. The same reading
+// surface is free to hammer with payloads the database refuses. (A write that
+// ends with its client or for a fault of the server is not paid for,
+// blobIntent.settle: it is counted while it runs.) The same reading
 // puts the block-ref gate (W02-10 A1) AFTER this booking: a reference to a
 // block the caller cannot see is an invalid request of exactly that class, and
 // probing block ids must cost the prober its budget. And the row IS the
@@ -398,7 +414,7 @@ func executeBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, 
 	// taste: a block is capped at 50 KB and its scan is free, a blob is capped
 	// at 50 MB and its scan is regex work over every byte — a request that the
 	// scope gate is about to refuse must not pay for it first.
-	if rej := blobBlockRefGate(ctx, pool, ar, in.ContextBlockID, reqID); rej != nil {
+	if rej := intent.gated(blobBlockRefGate(ctx, pool, ar, in.ContextBlockID, reqID)); rej != nil {
 		return nil, blobRejection(rej)
 	}
 

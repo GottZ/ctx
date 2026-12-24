@@ -114,5 +114,90 @@ func TestRefusePendingWrite(t *testing.T) {
 		if n := pwCount(t, pool, "id = $1 AND consumed_at IS NOT NULL AND (expires_at IS NULL OR expires_at > created_at)", again.ID); n != 1 {
 			t.Errorf("ttl %v: a late refusal changed the executed stage", ttl)
 		}
+		// The refused stage is still there; the executed one speaks for the payload.
+		if _, err := store.LookupPendingWrite(ctx, pool, key.ID, first.PayloadHash); errors.As(err, &lapsed) || !errors.Is(err, store.ErrPendingWriteNotFound) {
+			t.Errorf("ttl %v: a lookup after the stage made anew was executed: %v, want the bare ErrPendingWriteNotFound", ttl, err)
+		}
+	}
+}
+
+// A stage of the same payload that is being made while its open one is
+// confirmed, refused or staged by another call. An update of the stage
+// hypertable that waited for another one of its row changes nothing, so a
+// confirm that waited for a re-arm consumed nothing; and two first stages each
+// saw no open one and left two, of which a client that confirms twice would
+// have executed both.
+func TestAStageBesideAnotherOfItsPayload(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithTimeout(testdb.HangGuard(t), time.Minute)
+	defer cancel()
+	key, _, err := store.CreateApiKey(ctx, pool, "pw-beside", "private", nil, store.DefaultTenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageTx := func(tx pgx.Tx, hash string) error {
+		_, err := store.StagePendingWriteTx(ctx, tx, key.ID, "private", "store", "mcp", []byte(`{"op":"store"}`), hash, time.Hour)
+		return err
+	}
+	stage := func(hash string) error {
+		return pgxdb.Write(ctx, pool, pgxdb.At("stage"), func(tx pgx.Tx) error { return stageTx(tx, hash) })
+	}
+	for _, c := range []struct {
+		name         string
+		first        bool // there is an open stage before the one that is held
+		beside       func(hash string) error
+		open, closed int // stages after both: open, and refused or executed
+	}{
+		{"a confirm", true, func(hash string) error {
+			_, err := store.ConsumePendingWrite(ctx, pool, key.ID, hash, "private")
+			return err
+		}, 0, 1},
+		{"a refusal", true, func(hash string) error {
+			pw, err := store.LookupPendingWrite(ctx, pool, key.ID, hash)
+			if err != nil {
+				return err
+			}
+			return store.RefusePendingWrite(ctx, pool, pw, "private")
+		}, 0, 1},
+		{"a stage, one open", true, stage, 1, 0},
+		{"a stage, none open", false, stage, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.first {
+				if err := stage(c.name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			var pid uint32
+			if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			if err := stageTx(tx, c.name); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var besideErr error
+			go func() { defer close(done); besideErr = c.beside(c.name) }()
+			testdb.WaitBlockedBy(t, pool, pid, done, c.name, "")
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if besideErr != nil {
+				t.Errorf("%s beside the stage: %v", c.name, besideErr)
+			}
+			const open = "consumed_at IS NULL AND expires_at > now()"
+			if n := pwCount(t, pool, "payload_hash = $1 AND "+open, c.name); n != c.open {
+				t.Errorf("%d open stages, want %d", n, c.open)
+			}
+			if n := pwCount(t, pool, "payload_hash = $1 AND NOT ("+open+")", c.name); n != c.closed {
+				t.Errorf("%d ended stages, want %d", n, c.closed)
+			}
+		})
 	}
 }

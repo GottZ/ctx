@@ -337,6 +337,72 @@ func TestSecondConfirmWaitsForTheFirst(t *testing.T) {
 	}
 }
 
+// A second confirm that looked its card up before the first one committed and
+// reads the block after it finds the block changed or gone: by the card's own
+// write. It must not tell its client to stage that again.
+func TestSecondConfirmReadsTheBlockTheFirstOneWrote(t *testing.T) {
+	f := newLeaving(t)
+	ctx := context.Background()
+	for _, path := range confirmPaths {
+		for _, tool := range []string{"update", "archive", "store_batch"} {
+			t.Run(path+" "+tool, func(t *testing.T) {
+				f.confirmWrites(t, false)
+				id := f.block(t, "clb own "+tool+" "+path)
+				f.confirmWrites(t, true)
+				args := `{"id":"` + id + `"}`
+				switch tool {
+				case "update":
+					args = `{"id":"` + id + `","content":"second"}`
+				case "store_batch":
+					args = `{"items":[{"id":"` + id + `","content":"second"}]}`
+				}
+				hash := f.stage(t, tool, args)
+				// The first waits for its write, a lock of the whole table waits
+				// behind it, and the second's read of the block behind that one.
+				pid, release := holdTable(t, f.pool, "context_blocks", "SHARE")
+				first, _ := f.start(t, path, confirmOver(path, hash))
+				if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+					t.Fatal("the first confirm never reached its statement")
+				}
+				tx, err := f.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				var between int32
+				if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&between); err != nil {
+					t.Fatal(err)
+				}
+				locked := make(chan error, 1)
+				go func() {
+					_, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`)
+					locked <- err
+				}()
+				if !f.parkedBehind(t, pid) {
+					t.Fatal("the lock of the table does not wait behind the first confirm")
+				}
+				second, _ := f.start(t, path, confirmOver(path, hash))
+				if !waitParked(t, f.pool, between, true, 10*time.Second) {
+					t.Fatal("the second confirm does not wait at its read of the block")
+				}
+				release()
+				if err := <-locked; err != nil {
+					t.Fatal(err)
+				}
+				_ = tx.Rollback(ctx)
+				<-f.over
+				<-f.over
+				if a := <-first; !executed(a) {
+					t.Errorf("the first confirm: %s", a)
+				}
+				if a := <-second; !strings.Contains(a, saysExecuted) {
+					t.Errorf("the second confirm: %s, want %q", a, saysExecuted)
+				}
+			})
+		}
+	}
+}
+
 // A card that was not executed and never will be answers so: it expired, or
 // its confirm was refused, also when the client left before it read the
 // refusal. Another key learns none of that.
@@ -353,8 +419,9 @@ func TestConfirmOfALapsedCardSaysThatNothingWasWritten(t *testing.T) {
 			t.Errorf("%s: a confirm of an expired card: %s", path, a)
 		}
 		// The title is taken only after the stage: the write refuses it.
-		refused := f.stage(t, "update", `{"id":"`+id+`","title":"clb taken`+tag+`"}`)
-		f.block(t, "clb taken"+tag)
+		rename := `{"id":"` + id + `","title":"clb taken` + tag + `"}`
+		refused := f.stage(t, "update", rename)
+		taken := f.block(t, "clb taken"+tag)
 		if a := f.ask(t, path, confirmOver(path, refused)); !strings.Contains(a, "confirmed update not executed, the stage token is consumed: ") {
 			t.Errorf("%s: the refused confirm: %s", path, a)
 		}
@@ -364,9 +431,38 @@ func TestConfirmOfALapsedCardSaysThatNothingWasWritten(t *testing.T) {
 		if a := f.ask(t, path, confirmOver(path, refused)); !strings.Contains(a, saysRefused) {
 			t.Errorf("%s: the next confirm of the refused card: %s, want %q", path, a, saysRefused)
 		}
-		f.exec(t, `UPDATE context_pending_writes SET api_key_id = gen_random_uuid() WHERE payload_hash = ANY($1)`, []string{expired, refused})
+
+		// Staged anew and executed, the same hash no longer says otherwise.
+		if again := f.stage(t, "store", `{"category":"learnings","title":"clb expired`+tag+`","content":"x"}`); again != expired {
+			t.Fatalf("%s: the same payload has another hash", path)
+		}
+		if a := f.ask(t, path, confirmOver(path, expired)); !executed(a) {
+			t.Errorf("%s: a confirm after staging anew: %s", path, a)
+		}
+		if a := f.ask(t, path, confirmOver(path, expired)); !strings.Contains(a, saysExecuted) {
+			t.Errorf("%s: and once more: %s, want %q", path, a, saysExecuted)
+		}
+		f.exec(t, `UPDATE context_blocks SET is_archived = true WHERE id = $1::uuid`, taken)
+		if again := f.stage(t, "update", rename); again != refused {
+			t.Fatalf("%s: the same update of an unchanged block has another hash", path)
+		}
+		if a := f.ask(t, path, confirmOver(path, refused)); !executed(a) {
+			t.Errorf("%s: a confirm of the refused update staged anew: %s", path, a)
+		}
+		if a := f.ask(t, path, confirmOver(path, refused)); !strings.Contains(a, saysExecuted) {
+			t.Errorf("%s: and once more: %s, want %q", path, a, saysExecuted)
+		}
+
+		// A card of another version of the server says neither.
+		later := f.stage(t, "store", `{"category":"learnings","title":"clb later`+tag+`","content":"x"}`)
+		f.exec(t, `UPDATE context_pending_writes SET payload = jsonb_set(payload, '{op}', '"later"') WHERE payload_hash = $1`, later)
+		if a := f.ask(t, path, confirmOver(path, later)); !strings.Contains(a, "staged payload unreadable") {
+			t.Errorf("%s: a confirm of an op this server does not know: %s", path, a)
+		}
+
+		f.exec(t, `UPDATE context_pending_writes SET api_key_id = gen_random_uuid() WHERE payload_hash = ANY($1)`, []string{expired, refused, later})
 		unknown := f.ask(t, path, confirmOver(path, strings.Repeat("0", 64)))
-		for _, hash := range []string{expired, refused} {
+		for _, hash := range []string{expired, refused, later} {
 			if a := f.ask(t, path, confirmOver(path, hash)); a != unknown {
 				t.Errorf("%s: another key's card answers %s, an unknown hash %s", path, a, unknown)
 			}
@@ -458,29 +554,55 @@ func TestClientLeavesBetweenTheIntentAndItsBlob(t *testing.T) {
 			t.Errorf("%s: %s intents after a write given up with its client, want the %s from before", c.name, after, before)
 		}
 	}
-	f.confirmWrites(t, false)
 
-	// In its COMMIT the blob is stored, so its intent stands.
+	// In its COMMIT the blob, or its card, is stored, so the intent stands.
 	for _, ddl := range []string{
 		`CREATE TABLE clb_held ()`,
 		`CREATE FUNCTION clb_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM 1 FROM clb_held; RETURN NULL; END $$`,
-		`CREATE CONSTRAINT TRIGGER clb_hold AFTER INSERT ON context_blobs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION clb_hold()`,
+		`CREATE CONSTRAINT TRIGGER clb_hold AFTER INSERT OR UPDATE ON context_blobs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION clb_hold()`,
+		`CREATE CONSTRAINT TRIGGER clb_hold AFTER INSERT ON context_pending_writes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION clb_hold()`,
 	} {
 		f.exec(t, ddl)
 	}
-	pid, release := holdTable(t, f.pool, "clb_held", "ACCESS EXCLUSIVE")
-	_, leave := f.start(t, "/mcp", mcpCall("blob_store", put))
-	if !waitParked(t, f.pool, pid, true, 10*time.Second) {
-		t.Fatal("blob_store: never reached its COMMIT")
+	for _, c := range []struct {
+		name, body, stored string
+		staged             bool
+	}{
+		{"blob_store", mcpCall("blob_store", put), `SELECT count(*)::text FROM context_blobs WHERE title = 'clb intent'`, false},
+		{"blob_link", mcpCall("blob_link", link), `SELECT count(context_block_id)::text FROM context_blobs`, false},
+		{"staged blob_store", mcpCall("blob_store", put), `SELECT count(*)::text FROM context_pending_writes WHERE op = 'blob_store'`, true},
+		{"staged blob_link", mcpCall("blob_link", link), `SELECT count(*)::text FROM context_pending_writes WHERE op = 'blob_link'`, true},
+	} {
+		f.confirmWrites(t, c.staged)
+		before := booked()
+		pid, release := holdTable(t, f.pool, "clb_held", "ACCESS EXCLUSIVE")
+		_, leave := f.start(t, "/mcp", c.body)
+		if !waitParked(t, f.pool, pid, true, 10*time.Second) {
+			t.Fatalf("%s: never reached its COMMIT", c.name)
+		}
+		leave()
+		time.Sleep(200 * time.Millisecond)
+		release()
+		<-f.over
+		if n := f.one(t, c.stored); n != "1" || booked() == before {
+			t.Errorf("%s: a client that left in the COMMIT: %s stored, %s intents with %s before; want one of each", c.name, n, booked(), before)
+		}
 	}
-	leave()
-	time.Sleep(200 * time.Millisecond)
-	release()
-	<-f.over
-	if n := f.one(t, `SELECT count(*)::text FROM context_blobs WHERE title = 'clb intent'`); n != "1" || booked() == before {
-		t.Errorf("a client that left in the COMMIT: %s blobs, %s intents with %s before; want the blob and its intent", n, booked(), before)
-	}
+	f.confirmWrites(t, false)
+	f.exec(t, `DROP TRIGGER clb_hold ON context_blobs`)
+
 	before = booked()
+	// A fault of the server is not the request's either; a refusal is.
+	f.exec(t, `CREATE FUNCTION clb_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'clb'; END $$`)
+	f.exec(t, `CREATE TRIGGER clb_fault BEFORE INSERT OR UPDATE ON context_blobs FOR EACH ROW EXECUTE FUNCTION clb_fault()`)
+	for _, body := range []string{mcpCall("blob_store", put), mcpCall("blob_link", link)} {
+		if a := f.ask(t, "/mcp", body); !strings.Contains(a, `"isError":true`) {
+			t.Errorf("a write the server fails: %s", a)
+		}
+	}
+	if after := booked(); after != before {
+		t.Errorf("%s intents after writes the server failed, want the %s from before", after, before)
+	}
 	f.ask(t, "/mcp", mcpCall("blob_link", `{"id":"`+blob+`","context_block_id":"00000000-0000-4000-8000-000000000000"}`))
 	if after := booked(); after == before {
 		t.Error("a refused blob_link booked no intent: probing ids costs the prober nothing")
