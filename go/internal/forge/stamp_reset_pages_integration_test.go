@@ -204,6 +204,28 @@ func TestAStampResetOfAProjectGoesOnWithTheRest(t *testing.T) {
 	}
 }
 
+// A PATCH that sets the mappings aside between two pages takes them out of what the
+// reset reads. It leaves none with its stamp, so the reset has them all.
+func TestAStampResetOfAProjectHasTheMappingsASwitchSetsAside(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	p := lockOrderProject(t, pool, "f839s")
+	stampedMappings(t, pool, p, 10)
+	if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB), store.ForgeHistoryNew); err != nil {
+		t.Fatal(err)
+	}
+	var aside int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_project_sync_map WHERE project_id = $1::uuid AND entity_kind LIKE '%@%'`, p.ID).Scan(&aside); err != nil {
+		t.Fatal(err)
+	}
+	if left := stamped(t, pool, p); aside != 10 || left != 0 {
+		t.Errorf("%d mappings set aside, %d of them with the stamp of the other forge", aside, left)
+	}
+}
+
 // TestAStampResetOfAProjectMeasure measures how long a write of a mapped block
 // waits beside the writers of all mappings of its project, at the sizes
 // CTX_F839_MAPPINGS names (skipped without it). Measurement only; it runs on a

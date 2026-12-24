@@ -62,6 +62,7 @@ type PushResult struct {
 	firstFailed string   // the first of Failed
 	said        []string // what Left, Refused and Waiting are, for last_error
 	full        bool     // a listing had more than it takes
+	late        bool     // the run's time ended before the new comments on issues created last
 	skipped     []string // the blocks of Skipped
 	refused     []string // the blocks of Failed that stand behind the others now
 }
@@ -130,7 +131,9 @@ func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client For
 	if err != nil || !created || res.Throttled {
 		return err
 	}
-	_, err = comments() // on the issues that have their number now
+	if res.late = ctx.Err() != nil; !res.late {
+		_, err = comments() // on the issues that have their number now
+	}
 	return err
 }
 
@@ -193,11 +196,14 @@ func (p *Pusher) countLeft(ctx context.Context, projectID string, failed bool, r
 		return
 	}
 	res.Refused, res.Waiting = left.Refused, left.NoIssue+left.Gated
-	if failed || res.Throttled || res.full {
+	if failed || res.Throttled || res.full || res.late {
 		res.Left = left.Rest
 	}
 	if res.Left > 0 && !failed {
 		why := fmt.Sprintf("one sync looks at %d issues and %d comments at most", pushBatchLimit, pushBatchLimit)
+		if res.late {
+			why = "the time of the sync was over"
+		}
 		if res.Throttled {
 			why = fmt.Sprintf("the rate of its token, %d writes a minute, was used up", contentPOSTsPerMin)
 		}
@@ -530,10 +536,14 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	case !cont || !closed || number == 0:
 		return cont, nil
 	}
-	created := *c
-	created.ForgeID, created.BaseHash, created.BaseFields, created.ForgeStamp = number, ctxH, ctxFields, stamp
+	// The record gave the block its new title and with it another version, which a
+	// refusal of the close is noted for.
+	created, err := store.IssuePushCandidateOf(ctx, p.pool, project.ID, c.Block.ID)
+	if err != nil || len(created) == 0 {
+		return err == nil, err
+	}
 	pushed := res.Pushed
-	cont, err = p.pushIssue(ctx, project, client, repo, pol, allow, &created, res)
+	cont, err = p.pushIssue(ctx, project, client, repo, pol, allow, &created[0], res)
 	res.Pushed = pushed // one entity
 	return cont, err
 }

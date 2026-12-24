@@ -304,6 +304,40 @@ func TestAPushThatEndsOnAnErrorCountsWhatItLeaves(t *testing.T) {
 	}
 }
 
+// endsWithACreate ends the context of a push with the answer to its next create.
+type endsWithACreate struct {
+	Forge
+	end context.CancelFunc
+}
+
+func (f endsWithACreate) CreateIssue(ctx context.Context, r RepoRef, in IssueCreate) (int64, *time.Time, error) {
+	defer f.end()
+	return f.Forge.CreateIssue(ctx, r, in)
+}
+
+// The time of a run ends with the create of an issue the forge had refused: nothing
+// was cut, and the comment on it that is left is named.
+func TestAPushWhoseTimeEndsWithACreateNamesTheCommentsItLeaves(t *testing.T) {
+	for _, comments := range []int{0, 1} {
+		e, m := notTakenEnv(t, "oct")
+		e.gh.refuse("issues", http.StatusUnprocessableEntity)
+		issue := seedLocalIssue(t, e.pool, e.proj, 1, "Kettle", "a new one")
+		for i := range comments {
+			seedLocalComment(t, e.pool, e.proj, issue, fmt.Sprintf("#L1.cL%d", i+1), "a new comment")
+		}
+		if st, _, _ := rated(e, m, 30); st.Pushed != 4 || st.PushRefused != 1 {
+			t.Fatalf("the first run: %+v", st)
+		}
+		e.gh.refuse("issues", 0)
+		ctx, end := context.WithCancel(context.Background())
+		r, err := NewPusher(e.pool, e.reg.SnapshotForTenant).PushProject(ctx, e.proj, endsWithACreate{e.gh.client(), end}, e.gh.repo(), alwaysAllow)
+		end()
+		if err != nil || r.Pushed != 1 || r.Left != comments || (len(r.said) == 1) != (comments == 1) {
+			t.Errorf("with %d comments on it: %+v %v", comments, r, err)
+		}
+	}
+}
+
 // A refused entity whose write ends the run does not keep the others from their
 // turn.
 func TestRefusedEntityThatEndsTheRunGoesToTheEndOfTheOrder(t *testing.T) {
