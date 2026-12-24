@@ -533,52 +533,13 @@ type waitSignal struct {
 
 func (c waitSignal) Done() <-chan struct{} { close(c.waiting); return c.Context.Done() }
 
-// TestStoreKeepsNoGenerationOfAnEndedBuild: the overlay takes some of its
-// reads as optional (settings.TenantOverlay: the shared secrets) and answers
-// without them. A build whose last caller left during such a read is not
-// cached for the callers after it.
-func TestStoreKeepsNoGenerationOfAnEndedBuild(t *testing.T) {
-	s := NewStore(generation(t, "base"))
-	partial, whole := generation(t, "partial"), generation(t, "whole")
-	reading := make(chan struct{})
-	var builds atomic.Int32
-	returned := make(chan struct{})
-	s.overlay = func(ctx context.Context, _ *Config, _ string) (*Config, error) {
-		if builds.Add(1) > 1 {
-			return whole, nil
-		}
-		defer close(returned)
-		close(reading)
-		<-ctx.Done() // the optional read fails, the overlay goes on without it
-		return partial, nil
-	}
-	ctx, leave := context.WithCancel(context.Background())
-	left := make(chan struct{})
-	go func() { defer close(left); s.SnapshotForTenant(ctx, "acme") }()
-	<-reading
-	m := s.tenants.Load()
-	v, _ := m.Load("acme")
-	leave()
-	<-left
-	<-returned
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) { // the ended build takes its slot out
-		if _, kept := m.Load("acme"); !kept {
-			break
-		}
-		if v.(*tenantSlot).entry.Load() != nil || time.Now().After(deadline) {
-			t.Fatal("the generation of the ended build is cached")
-		}
-	}
-	if got := s.SnapshotForTenant(context.Background(), "acme"); got != whole {
-		t.Errorf("the next read got %s, want a build of its own", brandOf(got)[0])
-	}
-}
-
 // TestStoreBuildOutlivesTheCallerThatStartedIt: the caller that started a
 // tenant's build ends while a second one waits for it. The second gets the
 // tenant's generation, not the base, and it is cached: the caller that left
-// took neither the build nor its slot with it. A build whose callers have all
-// left ends, and leaves no slot.
+// took neither the build nor its slot with it. A build whose only caller has
+// left runs to its end as well, and the next caller gets its generation:
+// ended with that caller, it would start over with every caller that waits
+// for less time than the build takes.
 func TestStoreBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
 	base, tcfg := generation(t, "base"), generation(t, "tenant")
 	s := NewStore(base)
@@ -613,18 +574,15 @@ func TestStoreBuildOutlivesTheCallerThatStartedIt(t *testing.T) {
 		t.Errorf("the next read got %s after %d builds, want the tenant's generation from the one build", brandOf(got)[0], builds.Load())
 	}
 
+	builds.Store(0)
 	release = make(chan struct{})
 	alone, leaveAlone := context.WithCancel(context.Background())
 	go func() { left <- s.SnapshotForTenant(alone, "solo") }()
 	<-started
 	leaveAlone()
 	<-left
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		if _, kept := s.tenants.Load().Load("solo"); !kept {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("a build nobody waits for still runs after 5 s")
-		}
+	close(release)
+	if got := s.SnapshotForTenant(context.Background(), "solo"); got != tcfg || builds.Load() != 1 {
+		t.Errorf("after the only caller left, the next one got %s after %d builds, want the tenant's generation from the one build", brandOf(got)[0], builds.Load())
 	}
 }

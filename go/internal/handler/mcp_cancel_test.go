@@ -375,7 +375,7 @@ func TestMCPReadToolLeavesTheConfigBuildToTheOthers(t *testing.T) {
 func TestMCPToolsThatEndWithTheirClient(t *testing.T) {
 	reads, _ := mcpToolsByHint(t, MCPConfig{})
 	if want := []string{"blob_fetch", "get", "guard_list", "query", "recent", "search"}; !slices.Equal(reads, want) {
-		t.Errorf("tools with ReadOnlyHint = %v, want %v", reads, want)
+		t.Errorf("tools with ReadOnlyHint = %v, want %v: does the new one write, book or lock on the call's context?", reads, want)
 	}
 }
 

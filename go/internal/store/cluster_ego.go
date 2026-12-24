@@ -283,18 +283,6 @@ func clusterEgoNeighbors(ctx context.Context, pool *pgxpool.Pool, clusterID, sco
 // path, where UUID probing could otherwise bump telemetry for handles the
 // caller cannot see.
 func LogGraphClusterAccess(ctx context.Context, pool *pgxpool.Pool, apiKeyID string, memberCount, neighborCount int) error {
-	meta := fmt.Sprintf(`{"member_count":%d,"neighbor_count":%d}`, memberCount, neighborCount)
-	var keyID any // NULL-safe: an empty key id must not break the uuid cast
-	if apiKeyID != "" {
-		keyID = apiKeyID
-	}
-	if _, err := pool.Exec(ctx,
-		`INSERT INTO context_access_log (api_key_id, block_id, action, metadata, principal_id)
-		 VALUES ($1::uuid, NULL, 'graph-cluster', $2::jsonb,
-		         (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))`,
-		keyID, meta,
-	); err != nil {
-		return fmt.Errorf("store: log graph cluster access: %w", err)
-	}
-	return nil
+	meta := fmt.Appendf(nil, `{"member_count":%d,"neighbor_count":%d}`, memberCount, neighborCount)
+	return bookGraphRead(ctx, pool, apiKeyID, "graph-cluster", meta)
 }

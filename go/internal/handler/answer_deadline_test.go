@@ -442,7 +442,22 @@ func TestManageActionsThatEndWithTheirAnswer(t *testing.T) {
 	}
 	slices.Sort(got)
 	if !slices.Equal(got, readsActions) {
-		t.Errorf("actions marked reads = %v, want %v", got, readsActions)
+		t.Errorf("actions marked reads = %v, want %v: does the new one write, book or lock on the request's context?", got, readsActions)
+	}
+}
+
+// TestBlobActionsThatEndWithTheirAnswer is the same list for
+// /api/blob/manage, under the same rule.
+func TestBlobActionsThatEndWithTheirAnswer(t *testing.T) {
+	var got []string
+	for name, action := range blobActions {
+		if action.reads {
+			got = append(got, name)
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"get", "list", "stats"}; !slices.Equal(got, want) {
+		t.Errorf("blob actions marked reads = %v, want %v: does the new one write, book or lock on the request's context?", got, want)
 	}
 }
 
