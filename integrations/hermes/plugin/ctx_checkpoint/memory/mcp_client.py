@@ -15,8 +15,10 @@ Hermes' own check (:func:`_undeclared`). Below, "refuses the argument" means bot
 - ``search`` → JSON list of block previews (``id``, ``title``, ``category``, ``type``,
   ``untrusted``, ``content``/``content_preview``, ``score`` …) → ``{"success", "results",
   "count"}``. A block is looked up by its exact ``title`` (0.21.4, GottZ/ctx#343; ctx v5.103.85 on),
-  on an older ctx by the title as text (:meth:`McpClient.search`). ``types`` is sent (0.16.0,
-  GottZ/ctx#342): a ctx server with #342 takes every registered type there, ``checkpoint`` included.
+  on an older ctx by the title as text (:meth:`McpClient.search`). The passages of one conversation are
+  searched with ``root_session`` (0.21.5, GottZ/ctx#343; ctx v5.103.89 on), on an older ctx among those of
+  every conversation. ``types`` is sent (0.16.0, GottZ/ctx#342): a ctx server with #342 takes every
+  registered type there, ``checkpoint`` included.
   An older one refuses a type that retrieval never ranks — ``block type "checkpoint" is not
   retrieval-visible`` (ctx v5.8.0 to v5.52.x) — or, before v5.8.0, the argument itself (``unexpected
   additional properties ["types"]``). On exactly that refusal the call is repeated without ``types``
@@ -27,7 +29,8 @@ Hermes' own check (:func:`_undeclared`). Below, "refuses the argument" means bot
   dropped rows), with at most half of the time left, so a server updated meanwhile is not read
   through the fallback. ``unknown block type`` is raised on every way, that ask included, whatever
   name it quotes (ctx names only a name of ``types`` there; Hermes can mask or cut it). Any other
-  error of that extra ask keeps the fallback answer; any other error of the search itself is raised.
+  error of that extra ask keeps the fallback answer, unless that lacks what was looked for (the block of an
+  exact title, any row of a conversation; 0.21.5); any other error of the search itself is raised.
 - ``query`` → prose answer followed by ``Sources:`` lines ``[N] title (category) id:uuid``,
   ``key:value`` tokens after the id kept (`` superseded_by:<uuid>`` is read), and an indented
   ``untrusted_origin:<type> (…)`` line under a source with that record (ctx v5.41.0, #280), read
@@ -105,7 +108,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .client import CtxApiError, has_title
+from .client import UNKNOWN_ROOT, CtxApiError, has_title, session_types
 from .config import ORIGIN_NOTE_PREFIX, UNTRUSTED_ORIGIN_FIELD, untrusted_origin, with_untrusted_origin_checked
 
 logger = logging.getLogger(__name__)
@@ -163,8 +166,8 @@ _STAGING_TOOLS = frozenset({"store", "update", "archive", "blob_store", "blob_li
 _TYPES_ARGUMENT = ""
 EXTRA_ASK_SHARE = 0.5
 """After a remembered refusal, the ask with ``types`` again (:meth:`McpClient.search`) takes at most this
-share of what is left of the call's timeout: the rest stays with the caller's next call, as the chain
-writer's read of the head the search found."""
+share of what is left of the call's timeout: the rest stays with the caller's next call. An ask that
+decides whether there is what the search looks for gets all of it."""
 MIN_EXTRA_ASK_S = 0.5
 """The ask with ``types`` again is not sent with less time than this: the shortest timeout the chain
 writer gives a call (``ChainWriter._call``)."""
@@ -418,7 +421,7 @@ class McpClient:
         self._host_call = host_call
         self._host_call_refused = False
         # The arguments a tool declares as Hermes registered it (None: not known, or the schema is open):
-        # see _search_title.
+        # see _search_with.
         self._declared = declared
         # The ctx keys the provider binds (read per error): foreign error texts are redacted with
         # them where they enter the plugin (#304). The client itself holds no credential.
@@ -440,6 +443,8 @@ class McpClient:
         self._search_types_lock = threading.Lock()
         # The server's search tool did not take ``title`` (before v5.103.85): see :meth:`search`.
         self._no_title_argument = False
+        # The server refused ``root_session`` though the registered tool declares it: see _search_session.
+        self._no_session_argument = False
         # The server refused ``fields`` of ``get`` (before v5.71.0): blocks are read whole.
         self._whole_blocks = False
 
@@ -603,8 +608,12 @@ class McpClient:
         limit: int | None = None,
         timeout: float | None = None,
         exact_title: bool = False,
+        root_session: str | None = None,
     ) -> dict[str, Any]:
-        """``exact_title``: *text* is a block's title, and only the blocks titled exactly so are wanted
+        """``root_session``: only the saved blocks of the conversation with this root session id
+        (:meth:`_search_session`), with the types ctx wants there (:func:`client.session_types`).
+
+        ``exact_title``: *text* is a block's title, and only the blocks titled exactly so are wanted
         (GottZ/ctx#343). It goes out as ``title``. A ctx before v5.103.85 does not declare that argument, and
         the call is refused; whatever answers rows of another title did not keep to it either. The title is then
         searched as text, within the same *timeout*, and rows of other titles can come along. That a server lacks
@@ -619,51 +628,96 @@ class McpClient:
         if limit:
             args["limit"] = int(limit)
         wanted = list(dict.fromkeys(str(t) for t in types or () if t))
+        if root_session:
+            return self._search_session(root_session, {"query": text, **args}, session_types(wanted), timeout)
         if not exact_title:
             return self._search_text({"query": text, **args}, wanted, timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
-        remembered = self._no_title_argument
+        remembered, types_refused = self._no_title_argument, False
         if not remembered:
-            data = self._search_title(text, args, wanted, timeout)
-            if data is not None:
+            data, types_refused = self._search_with("title", text, args, wanted, timeout)
+            # Rows of another title: whatever answered did not keep to it, and that no row has the title does not
+            # say that no block has it. An answer without a row does: nothing lies under the other filters.
+            if data is not None and all(row.get("title") == text for row in data["results"]):
                 return data
             self._no_title_argument = True
-        data = self._search_text({"query": text, **args}, wanted, self._remaining(deadline))
+        data = self._search_text(
+            {"query": text, **args},
+            wanted,
+            self._remaining(deadline),
+            types_refused=types_refused,
+            found=lambda rows: has_title(rows, text),
+        )
         if remembered and not has_title(data["results"], text):
             self._no_title_argument = False
         return data
 
-    def _search_title(
-        self, title: str, args: dict[str, Any], wanted: list[str], timeout: float | None
-    ) -> dict[str, Any] | None:
-        """The search for the blocks titled exactly *title*; ``None`` when the server does not take the
-        argument, or answered rows of another title: then it did not keep to it, and that no row has the title
-        does not say that no block has it. An answer without a row does: nothing lies under the other filters.
+    def _search_session(
+        self, root: str, args: dict[str, Any], wanted: list[str], timeout: float | None
+    ) -> dict[str, Any]:
+        """The search inside the conversation *root* (``root_session``, ctx v5.103.89 on), or, on an older ctx, the
+        same search over every saved conversation. The answer carries REST's echo (``filters.root_session``,
+        :func:`client.of_session`) only where ctx kept to the conversation: the tool as Hermes registered it declares
+        the argument, and ctx took it. It is not sent to any other tool: a refusal is an error answer
+        (:meth:`_search_with`), and a tool with an open schema can drop what it does not know without a word. A ctx set
+        back to an older version under the schema Hermes keeps refuses it, which is remembered for this client.
+        :data:`client.UNKNOWN_ROOT` is not sent."""
+        types_refused = False
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if root != UNKNOWN_ROOT and self._declares("root_session") and not self._no_session_argument:
+            data, types_refused = self._search_with("root_session", root, args, wanted, timeout)
+            if data is not None:
+                return {**data, "filters": {"root_session": root}}
+            self._no_session_argument = True
+        return self._search_text(args, wanted, self._remaining(deadline), types_refused=types_refused, found=bool)
 
-        Where the tool as Hermes registered it does not declare ``title``, it is not sent. ctx's refusal is an error
+    def _declares(self, argument: str) -> bool | None:
+        """Whether the search tool declares *argument* in the schema Hermes registered it with; ``None`` when that is
+        not known (the provider hands no schema over, or it is open)."""
+        declared = self._declared("search") if self._declared is not None else None
+        return None if declared is None else argument in declared
+
+    def _search_with(
+        self, argument: str, value: str, args: dict[str, Any], wanted: list[str], timeout: float | None
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """The search with an *argument* that only a newer ctx declares, and whether its refusal named ``types`` too
+        (before v5.8.0). No answer (``None``): the server does not take the argument.
+
+        Where the tool as Hermes registered it does not declare it, it is not sent. ctx's refusal is an error
         answer, and after three of them in a row, whoever got them, Hermes pauses the entry for a minute; ``types`` can
         be the second one in the same search. Hermes keeps the schema when ctx is updated under it, until it registers
-        the tools again. That costs nothing here: an updated ctx looks for a block of that title first when it gets
-        the title as text with ``types``. For ``types`` and ``fields`` it would, so those are always sent."""
-        declared = self._declared("search") if self._declared is not None else None
-        if declared is not None and "title" not in declared:
-            return None
+        the tools again. That loses nothing: an updated ctx looks for a block of a title first when it gets the title
+        as text with ``types``, and a conversation is searched among all of them until then. Without ``types`` and
+        ``fields`` something would be lost, so those are always sent."""
+        if self._declares(argument) is False:
+            return None, False
         try:
-            payload, body = self._call(
-                "search", {"title": title, **args, **({"types": wanted} if wanted else {})}, timeout
-            )
-        except (_ArgumentsRefused, _TypeRefused):
+            answer = self._call("search", {argument: value, **args, **({"types": wanted} if wanted else {})}, timeout)
+        except (_ArgumentsRefused, _TypeRefused) as exc:
             logger.info(
-                "ctx MCP server %r does not search by exact title (a server before v5.103.85); a title is searched "
-                "as text there",
+                "ctx MCP server %r does not take %s in a search (an older server); it is searched without",
                 self._server,
+                argument,
             )
-            return None
-        data = self._search_rows(payload, body)
-        return data if all(row.get("title") == title for row in data["results"]) else None
+            types_refused = isinstance(exc, _ArgumentsRefused) and "types" in exc.names
+            if types_refused:
+                self._remember_refused_types(_TYPES_ARGUMENT)
+            return None, types_refused
+        return self._search_rows(*answer), False
 
-    def _search_text(self, args: dict[str, Any], wanted: list[str], timeout: float | None) -> dict[str, Any]:
-        """The search for ``args["query"]``, narrowed to the types *wanted* here where the server refuses them."""
+    def _search_text(
+        self,
+        args: dict[str, Any],
+        wanted: list[str],
+        timeout: float | None,
+        *,
+        types_refused: bool = False,
+        found: Callable[[list[dict[str, Any]]], bool] | None = None,
+    ) -> dict[str, Any]:
+        """The search for ``args["query"]``, narrowed to the types *wanted* here where the server refuses them.
+        ``types_refused``: it just did, in this search. ``found`` tells whether rows hold what is looked for. Where
+        they do not and the server is asked with the types again, a failure of that ask is raised (0.21.5): a head
+        that is there was reported as none, and a new chain begun over it."""
         if not wanted:
             return self._search_rows(*self._call("search", args, timeout))
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -676,19 +730,27 @@ class McpClient:
         payload, body = self._call("search", args, self._remaining(deadline))
         rows = self._rows(payload, body)
         kept = [row for row in rows if not row.get("type") or row.get("type") in wanted]
-        if remembered and _worth_asking_again(wanted, rows, kept):
+        if remembered and not types_refused and _worth_asking_again(wanted, rows, kept):
             # The refusal was remembered from an earlier search, and this answer is one a typed search
             # might answer otherwise: an asked type has no row (a server updated since may leave it out
             # of a search that names no type), or the narrowing dropped rows (a typed search would have
             # spent those places on rows of the asked types). So it is asked again — extra, with a share
-            # of the time left, and when that ask fails, the answer is the one an older server gave.
-            left = None if deadline is None else (deadline - time.monotonic()) * EXTRA_ASK_SHARE
+            # of the time left, and when that ask fails, the answer is the one an older server gave. Where
+            # that lacks what is looked for, only this ask can say that it is not there: it gets all the
+            # time left, and its failure is the search's. With less than the minimum left it is not sent for
+            # that either: an older server that slow would never get past it.
+            needed = found is not None and not found(kept)
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and not needed:
+                left *= EXTRA_ASK_SHARE
             if left is None or left >= MIN_EXTRA_ASK_S:
                 try:
                     data = self._search_with_types(args, wanted, left)
                 except _TypesUnknown:
                     raise
                 except CtxApiError as exc:
+                    if needed:
+                        raise
                     logger.debug("ctx MCP search with types asked again and failed: %s", self._redact(exc))
                     data = None
                 if data is not None:
@@ -705,19 +767,22 @@ class McpClient:
         except (_ArgumentsRefused, _TypeRefused) as exc:
             if isinstance(exc, _ArgumentsRefused) and "types" not in exc.names:
                 raise
-            with self._search_types_lock:
-                if not self._refused_types:
-                    logger.info(
-                        "ctx MCP server %r refuses a type in the search filter (a server before GottZ/ctx#342); "
-                        "such searches run without types and keep the rows of the asked types",
-                        self._server,
-                    )
-                self._refused_types.add(exc.refused if isinstance(exc, _TypeRefused) else _TYPES_ARGUMENT)
+            self._remember_refused_types(exc.refused if isinstance(exc, _TypeRefused) else _TYPES_ARGUMENT)
             return None
         with self._search_types_lock:
             self._refused_types.difference_update(wanted)
             self._refused_types.discard(_TYPES_ARGUMENT)
         return self._search_rows(payload, body)
+
+    def _remember_refused_types(self, refused: str) -> None:
+        with self._search_types_lock:
+            if not self._refused_types:
+                logger.info(
+                    "ctx MCP server %r refuses a type in the search filter (a server before GottZ/ctx#342); "
+                    "such searches run without types and keep the rows of the asked types",
+                    self._server,
+                )
+            self._refused_types.add(refused)
 
     @staticmethod
     def _remaining(deadline: float | None) -> float | None:

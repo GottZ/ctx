@@ -1271,12 +1271,15 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         if self.transport == "rest":
             return _cp.CLI_READ_TOOLS
         server = self._server_name()
-        return _cp.mcp_read_tools(mcp_tool_name(server, "get"), mcp_tool_name(server, "search"))
+        search = mcp_tool_name(server, "search")
+        by_session = "root_session" in (_declared_arguments(search) or ())
+        return _cp.mcp_read_tools(mcp_tool_name(server, "get"), search, by_session=by_session)
 
     def _receipt_read_path(self, head_id: str, root: str, lease: Any = None) -> str:
         if not self._chain_readable(lease):
             return ""
-        return _cp.read_path(self._read_tools(), head_id=head_id, category=self._category_of(lease))
+        category = self._category_of(lease)
+        return _cp.read_path(self._read_tools(), head_id=head_id, category=category, root_session_id=root)
 
     def _pointer_head(self) -> str:
         """The checkpoint head the pointer block names for the session root, ``""`` while none is

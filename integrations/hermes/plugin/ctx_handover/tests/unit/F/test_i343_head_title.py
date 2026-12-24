@@ -145,8 +145,9 @@ def test_a_title_the_registered_tool_does_not_declare_is_not_sent(monkeypatch, r
     )
     ctx = Ctx(release)
     assert _head(ctx) == HEAD_ID
-    want = {NEWEST: ["title"], "v5.70.0": ["text"], "v5.103.84": ["text"]}
-    assert _asked(ctx) == want.get(release, ["text", "text-untyped"])
+    takes_no_type = release in ("v5.7.0", "v5.35.0", "v5.52.0")
+    by_text = ["text", "text-untyped"] if takes_no_type else ["text"]
+    assert _asked(ctx) == (by_text if release in OLDER else ["title"])
 
 
 def test_a_schema_hermes_kept_from_before_an_update_hides_no_head(monkeypatch):
