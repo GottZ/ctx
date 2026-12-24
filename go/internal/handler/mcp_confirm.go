@@ -138,8 +138,11 @@ func mcpStageStore(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, inpu
 	// nothing; a re-armed duplicate stage IS a fresh call and is charged like
 	// one. Logged, never fatal: losing an audit row must not turn a persisted
 	// stage into an error result.
-	if err := store.LogAccess(ctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
-		logRequestError(ctx, "mcp: staged write log error", "error", err, "request_id", reqID)
+	// The card is committed: its booking does not end with the client.
+	bctx, booked := followUpContext(ctx)
+	defer booked()
+	if err := store.LogAccess(bctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
+		logRequestError(bctx, "mcp: staged write log error", "error", err, "request_id", reqID)
 	}
 
 	expiry := "never (writes.confirm_ttl = 0)"

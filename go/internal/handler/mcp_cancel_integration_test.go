@@ -2,7 +2,7 @@
 
 package handler
 
-// A read tool of /mcp ends with its client, a write tool does not
+// A tool of /mcp ends with its client, a write tool up to its commit
 // (mcp_cancel.go). The calls run through the production chain (RequestID,
 // Logger, Auth, NewMCPHandler) on a real httptest server over a real
 // database: a lock parks the tool in a statement, the client leaves, and the
@@ -190,12 +190,28 @@ func TestMCPReadToolEndsWithItsClient(t *testing.T) {
 	}
 }
 
-// TestMCPWriteToolRunsToItsEndWithoutItsClient parks each write tool in a
-// write, lets the client leave, and wants the whole of it: the write
-// committed and its booking in the access log. For store and for a staged
-// store or archive the parked statement IS the booking, after the commit of
-// what it books — the half state a bound write tool would leave.
-func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
+// trace is what the calls of these tests can leave behind: the blocks, blobs,
+// cards and bookings, as one value. The use of a card is not in it: a confirm
+// spends its card in a transaction of its own, before it writes.
+func (f *mcpLineFixture) trace(t *testing.T) (sum string) {
+	t.Helper()
+	if err := f.pool.QueryRow(context.Background(), `SELECT concat_ws(' ',
+		(SELECT md5(string_agg(b::text, '|' ORDER BY b.id)) FROM context_blocks b),
+		(SELECT md5(string_agg(b::text, '|' ORDER BY b.id)) FROM context_blobs b),
+		(SELECT count(*) FROM context_pending_writes),
+		(SELECT count(*) FROM context_access_log))`).Scan(&sum); err != nil {
+		t.Fatal(err)
+	}
+	return sum
+}
+
+// TestMCPWriteToolEndsWithItsClientUpToItsCommit parks each write tool in a
+// statement and lets the client leave. Before the commit of its write the call
+// ends like the same write over REST: the statement is cancelled with the lock
+// still held, and nothing is written or booked. After it, at the booking of a
+// store or of a staged card, it goes on: a write without its booking is the
+// half state such an end must not leave.
+func TestMCPWriteToolEndsWithItsClientUpToItsCommit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
@@ -242,28 +258,30 @@ func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
 	_, hash, _ := strings.Cut(card, "payload_hash: ")
 	hash, _, _ = strings.Cut(hash, "\n")
 
-	const blocks, log = "context_blocks", "context_access_log"
+	const blocks, log, cards = "context_blocks", "context_access_log", "context_pending_writes"
 	var covered []string
 	for _, tc := range []struct {
 		name, tool string
 		ar         *auth.AuthResult
 		args       map[string]any
-		park       string // the table whose lock parks the call's write
-		booked     int    // rows the call books in the access log
+		park       string // the table whose lock parks the call
+		outcome    string // of the line: committed when the write stands by then; the issue writes cannot tell (statementOutcome)
 	}{
-		{"store, at its booking", "store", nil, storeArgs("mc1 store", "stored"), log, 1},
-		{"store, staged, at its booking", "store", staging, storeArgs("mc1 staged", "staged"), log, 1},
-		{"store_batch", "store_batch", nil, map[string]any{"items": []map[string]any{storeArgs("mc1 b1", "one"), storeArgs("mc1 b2", "two")}}, log, 2},
-		{"update", "update", nil, map[string]any{"id": id("mc1 update"), "content": "changed"}, log, 1},
-		{"archive", "archive", nil, map[string]any{"id": id("mc1 archive")}, blocks, 0},
-		{"archive, staged, at its booking", "archive", staging, map[string]any{"id": id("mc1 staged archive")}, log, 1},
-		{"confirm", "confirm", staging, map[string]any{"payload_hash": hash}, blocks, 0},
-		{"issue_create", "issue_create", nil, map[string]any{"title": "mc1 issue"}, blocks, 0},
-		{"issue_comment", "issue_comment", nil, map[string]any{"issue_id": issue, "content": "a comment"}, blocks, 0},
-		{"issue_state", "issue_state", nil, map[string]any{"issue_id": issue, "status": "in-progress"}, blocks, 0},
-		{"guard_resolve", "guard_resolve", nil, map[string]any{"ids": []string{id("mc1 resolve")}, "resolution": "keep"}, blocks, 0},
-		{"blob_store, at its booking", "blob_store", nil, textBlobArgs("mc1 blob"), log, 1},
-		{"blob_link, at its booking", "blob_link", nil, map[string]any{"id": blob, "context_block_id": id("mc1 link")}, log, 1},
+		{"store", "store", nil, storeArgs("mc1 store", "stored"), blocks, writeRolledBack},
+		{"store, at its booking", "store", nil, storeArgs("mc1 store", "stored"), log, writeCommitted},
+		{"store, staged", "store", staging, storeArgs("mc1 staged", "staged"), cards, writeRolledBack},
+		{"store, staged, at its booking", "store", staging, storeArgs("mc1 staged", "staged"), log, writeCommitted},
+		{"store_batch, at the booking it commits with", "store_batch", nil, map[string]any{"items": []map[string]any{storeArgs("mc1 b1", "one"), storeArgs("mc1 b2", "two")}}, log, writeRolledBack},
+		{"update, at the booking it commits with", "update", nil, map[string]any{"id": id("mc1 update"), "content": "changed"}, log, writeRolledBack},
+		{"archive", "archive", nil, map[string]any{"id": id("mc1 archive")}, blocks, writeRolledBack},
+		{"archive, staged, at its booking", "archive", staging, map[string]any{"id": id("mc1 staged archive")}, log, writeCommitted},
+		{"confirm", "confirm", staging, map[string]any{"payload_hash": hash}, blocks, writeRolledBack},
+		{"issue_create", "issue_create", nil, map[string]any{"title": "mc1 issue"}, blocks, writeUnknown},
+		{"issue_comment", "issue_comment", nil, map[string]any{"issue_id": issue, "content": "a comment"}, blocks, writeUnknown},
+		{"issue_state", "issue_state", nil, map[string]any{"issue_id": issue, "status": "in-progress"}, blocks, writeUnknown},
+		{"guard_resolve", "guard_resolve", nil, map[string]any{"ids": []string{id("mc1 resolve")}, "resolution": "keep"}, blocks, writeRolledBack},
+		{"blob_store, at the booking before it", "blob_store", nil, textBlobArgs("mc1 blob"), log, writeNone},
+		{"blob_link, at the booking before it", "blob_link", nil, map[string]any{"id": blob, "context_block_id": id("mc1 link")}, log, writeNone},
 	} {
 		covered = append(covered, tc.tool)
 		t.Run(tc.name, func(t *testing.T) {
@@ -275,22 +293,33 @@ func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
 				return n
 			}
 			f.settleBlobBookings(t)
-			before := bookings()
+			before, trace := bookings(), f.trace(t)
 			logs := installRejectLogCapture(t)
 			// SHARE parks the writes and lets the reads of the gates pass.
 			release := lockedTx(t, f.pool, `LOCK TABLE `+tc.park+` IN SHARE MODE`)
 			done := f.leaveParked(t, tc.ar, tc.tool, tc.args)
-			if took, gone := f.waitNoLockWaiters(t, 100*time.Millisecond); gone {
-				t.Errorf("the write was cut off %v after the client left", took)
+			want := 0
+			if tc.outcome == writeCommitted {
+				want = 1
+				if took, gone := f.waitNoLockWaiters(t, 100*time.Millisecond); gone {
+					t.Errorf("the booking was cut off %v after the client left", took)
+				}
+				release()
+			} else if took, gone := f.waitNoLockWaiters(t, mcpCancelBound); !gone {
+				t.Errorf("the write still waits %v after the client left", took)
+				release()
 			}
-			release()
 			waitDone(t, done)
+			release()
 			assertClientGone(t, logs)
-			if line := toolLine(t, logs); line.attrs["write_outcome"] != writeCommitted || line.attrs["client_gone"] != true {
-				t.Errorf("tool line = %+v, want write_outcome=committed client_gone=true", line.attrs)
+			if line := toolLine(t, logs); line.attrs["write_outcome"] != tc.outcome || line.attrs["client_gone"] != true {
+				t.Errorf("tool line = %+v, want write_outcome=%s client_gone=true", line.attrs, tc.outcome)
 			}
-			if got := bookings() - before; got != tc.booked {
-				t.Errorf("%d rows booked, want %d", got, tc.booked)
+			if got := bookings() - before; got != want {
+				t.Errorf("%d rows booked, want %d", got, want)
+			}
+			if left := f.trace(t) != trace; left != (tc.outcome == writeCommitted) {
+				t.Errorf("the call left something behind: %v, at write_outcome=%s", left, tc.outcome)
 			}
 		})
 	}
@@ -301,12 +330,12 @@ func TestMCPWriteToolRunsToItsEndWithoutItsClient(t *testing.T) {
 	}
 }
 
-// TestMCPWriteToolInABatchRunsToItsEndWithoutItsClient: the client of a batch
+// TestMCPWriteToolInABatchBooksWithoutItsClient: the client of a batch
 // leaves while its store is parked at its booking, after the commit, and its
 // read tool in a read. The read ends, its answer cannot be written, and the
 // SDK cancels what still runs on the connection: the store books its block all
 // the same.
-func TestMCPWriteToolInABatchRunsToItsEndWithoutItsClient(t *testing.T) {
+func TestMCPWriteToolInABatchBooksWithoutItsClient(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}

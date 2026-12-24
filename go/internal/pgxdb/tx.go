@@ -29,9 +29,10 @@ import (
 // This one carries only the generic case: leave, roll back, no error.
 var ErrRollback = errors.New("pgxdb: rollback requested")
 
-// rollbackGrace bounds the deferred rollback of a transaction whose own
-// context is already done. It is the budget for one ROLLBACK on an open
-// connection, not for the work that failed.
+// rollbackGrace bounds the end of a transaction whose own context is already
+// done: the deferred rollback, and a COMMIT under WithAwaitedCommit. It is the
+// budget for one ROLLBACK or COMMIT on an open connection, not for the work
+// that failed.
 const rollbackGrace = 5 * time.Second
 
 // Beginner is anything that can open a transaction: *pgxpool.Pool, *pgx.Conn
@@ -84,6 +85,39 @@ func rollbackDetached(ctx context.Context, tx pgx.Tx) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackGrace)
 	defer cancel()
 	_ = tx.Rollback(rctx)
+}
+
+type awaitedCommitKey struct{}
+
+// WithAwaitedCommit marks ctx: when it ends while a bracket's COMMIT is on its
+// way, the answer to the COMMIT is waited for, at most rollbackGrace longer.
+// A COMMIT that is cut off on the wire may have landed, and whoever cut it
+// cannot tell, so what belongs to the write (its booking, its classification)
+// never follows. The request logger marks every request with it, whose client
+// can leave at any moment. A ctx that ends before the COMMIT is sent rolls
+// back as ever.
+func WithAwaitedCommit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, awaitedCommitKey{}, true)
+}
+
+// commit sends tx's COMMIT on ctx, or under WithAwaitedCommit on a context
+// that ends rollbackGrace after it.
+func commit(ctx context.Context, tx pgx.Tx) error {
+	if ctx.Value(awaitedCommitKey{}) == nil || ctx.Err() != nil {
+		return tx.Commit(ctx)
+	}
+	cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer context.AfterFunc(ctx, func() {
+		grace := time.NewTimer(rollbackGrace)
+		defer grace.Stop()
+		select {
+		case <-grace.C:
+			cancel()
+		case <-cctx.Done():
+		}
+	})()
+	return tx.Commit(cctx)
 }
 
 // WriteTxOptions are the options Write opens its transaction with: READ
@@ -146,7 +180,7 @@ func WriteOpts(ctx context.Context, db Beginner, opts pgx.TxOptions, s Stages, f
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return wrapCommit(s.Commit, tx.Commit(ctx))
+	return wrapCommit(s.Commit, commit(ctx, tx))
 }
 
 // commitError is the failed COMMIT of a bracket whose Stages name the commit.

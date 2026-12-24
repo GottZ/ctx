@@ -140,8 +140,11 @@ func mcpStageArchive(ctx context.Context, cfg MCPConfig, ar *auth.AuthResult, in
 	}
 	// Gap-C6-a: charge the write budget at INTENT, as the store and blob stage
 	// arms do — executeConfirm books nothing. Logged, never fatal.
-	if err := store.LogAccess(ctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
-		logRequestError(ctx, "mcp: staged archive log error", "error", err, "request_id", reqID)
+	// The card is committed: its booking does not end with the client.
+	bctx, booked := followUpContext(ctx)
+	defer booked()
+	if err := store.LogAccess(bctx, cfg.Pool, ar.ApiKeyID, "", "write"); err != nil {
+		logRequestError(bctx, "mcp: staged archive log error", "error", err, "request_id", reqID)
 	}
 
 	expiry := "never (writes.confirm_ttl = 0)"

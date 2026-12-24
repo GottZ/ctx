@@ -227,10 +227,9 @@ func recvWithin[T any](t *testing.T, ch <-chan T, what string) (v T) {
 	return v
 }
 
-// addMCPTool binds a tool by its annotation, on every protocol: the call of a
-// tool with ReadOnlyHint ends when its client leaves, the call of a tool
-// without it goes on.
-func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
+// addMCPTool binds every tool to its client, with ReadOnlyHint or without, on
+// every protocol: the call ends when its client leaves.
+func TestMCPToolEndsWithItsClient(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		readOnly, modern bool
@@ -242,7 +241,6 @@ func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
-			releaseNow := sync.OnceFunc(func() { close(release) })
 			ended := make(chan error, 1) // ctx.Err() of the tool when it returned
 			server := mcp.NewServer(&mcp.Implementation{Name: "probe", Version: "0"}, nil)
 			// Named query, so the calls of mcpQueryCallFor reach it.
@@ -264,7 +262,7 @@ func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
 				h.ServeHTTP(w, r)
 			}))
 			defer srv.Close()
-			defer releaseNow() // before srv.Close, which waits for the call
+			defer close(release) // before srv.Close, which waits for the call
 
 			body, hdr := mcpQueryCallFor(tc.modern)
 			leave := postInBackground(t, srv.URL, body, hdr)
@@ -272,20 +270,8 @@ func TestMCPToolEndsWithItsClientByItsHint(t *testing.T) {
 			leave()
 			recvWithin(t, requestOver, "the server to see the client leave")
 
-			if tc.readOnly {
-				if err := recvWithin(t, ended, "the read tool to end with its client"); err == nil {
-					t.Error("the read tool returned on a live context")
-				}
-				return
-			}
-			select {
-			case err := <-ended:
-				t.Errorf("the write tool was cut off: %v", err)
-			case <-time.After(100 * time.Millisecond):
-				releaseNow()
-				if err := recvWithin(t, ended, "the write tool"); err != nil {
-					t.Errorf("the write tool ended on a dead context: %v", err)
-				}
+			if err := recvWithin(t, ended, "the tool to end with its client"); err == nil {
+				t.Error("the tool returned on a live context")
 			}
 		})
 	}
@@ -425,11 +411,14 @@ func TestMCPReadToolLeavesTheConfigBuildToTheOthers(t *testing.T) {
 	recvWithin(t, handlerReturned, "the search")
 }
 
-// The tools whose calls end with their client, by name. A tool that gains
-// ReadOnlyHint is bound from then on, so whoever adds one says here that a
-// cancel at any of its statements leaves nothing half done, and gives it a
-// case in TestMCPReadToolEndsWithItsClient (query has its own above).
-func TestMCPToolsThatEndWithTheirClient(t *testing.T) {
+// The tools whose calls end with their answer as well as with their client, by
+// name. A tool that gains ReadOnlyHint is bound to both from then on, so
+// whoever adds one says here that a cancel at any of its statements leaves
+// nothing half done, and gives it a case in TestMCPReadToolEndsWithItsClient
+// (query has its own above). A tool without the hint ends with its client only
+// up to its commit; TestMCPWriteToolEndsWithItsClientUpToItsCommit has a case
+// for each.
+func TestMCPToolsThatEndWithTheirAnswer(t *testing.T) {
 	reads, _ := mcpToolsByHint(t, MCPConfig{})
 	if want := []string{"blob_fetch", "get", "guard_list", "query", "recent", "search"}; !slices.Equal(reads, want) {
 		t.Errorf("tools with ReadOnlyHint = %v, want %v: does the new one write, book or lock on the call's context?", reads, want)

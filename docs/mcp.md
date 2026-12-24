@@ -193,17 +193,22 @@ database connection back. A call that still waits for a connection stops waiting
 every protocol version. The load of the tenant's settings and block types after a change goes on
 as long as another call waits for it, and for 5 seconds after the last one. `get`, `search` and `recent` book no
 [read record](#the-read-record-of-get-search-and-recent) for a call that was cut off in a read.
-Every other tool runs to its end whether or not its client is still there, also beside a read-only
-tool in one JSON-RPC batch, so that a client that gives up never cuts a write from its booking; to
-know what became of the write, read the block. A `notifications/cancelled` reaches a call only from
-the same batch, since every POST stands alone here, and does not stop such a tool once it runs.
+Every other tool ends with its client as well, but only up to the commit of its write, like the same
+write over REST: a write that waits, for a lock or for a database that does not answer, is given up,
+and nothing of it is stored. A `COMMIT` that is on its way is waited for, up to 5 seconds, and what
+belongs to a committed write (its booking, its type, its dates) is done without the client, so a
+client that gives up never cuts a write from its booking. To know what became of the write, read the
+block. A `confirm` spends its card before it writes: when the client leaves in between, nothing is
+stored and the write has to be staged again, as over `POST /api/confirm`. A `notifications/cancelled`
+reaches a call only from the same batch, since every POST stands alone here, and does not stop such
+a tool once it runs.
 
 **An answer that can no longer be written.** Every answer has a write deadline, 120 seconds after
 the request (`WriteTimeout`); `query` moves it ahead while it runs, so it has none in practice. A
 call of a read-only tool ends at that deadline like one whose client left: nobody can receive its
 answer any more, so its statement does not run on. The client sees its connection close then. The
 statement that authenticates the call runs on, since it writes the key's `last_used_at`. A call of
-any other tool runs to its end here too
+any other tool runs on past it while its client is there
 ([operations](operations.md#reads-end-with-their-answer)).
 
 ## Retrieval

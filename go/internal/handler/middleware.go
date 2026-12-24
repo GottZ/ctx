@@ -451,7 +451,7 @@ func Logger(next http.Handler) http.Handler {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK, reqCtx: r.Context(), start: start}
 		rw.deadline.at = serverWriteDeadline(r, start)
-		inner := r.WithContext(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw))
+		inner := r.WithContext(pgxdb.WithAwaitedCommit(pgxdb.WithAcquireWaitNoter(context.WithValue(r.Context(), requestLogKey{}, rw), rw)))
 		if r.Body != nil && r.Body != http.NoBody {
 			inner.Body = &requestBody{ReadCloser: r.Body, rw: rw}
 		}
