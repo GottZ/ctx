@@ -24,13 +24,13 @@ if __package__ in (None, ""):                           # run as a file: the plu
     __package__ = "dsp.broker"
 
 from dsp.broker.confine import no_core_dump  # noqa: E402
-from dsp.broker.keeper import Log, adopt_orphans  # noqa: E402
-from dsp.broker.second_hermes import Member, SecondHermes, confined  # noqa: E402
+from dsp.broker.keeper import Log, adopt_orphans, open_enough, regain  # noqa: E402
+from dsp.broker.second_hermes import Member, Reserve, SecondHermes, _when, confined  # noqa: E402
 from dsp.broker.settings import Settings, read  # noqa: E402
 
 logger = logging.getLogger("ctx_discord_policy.broker")
 
-UPKEEP = 5.0            # seconds between two looks at what is idle and at the gateway
+UPKEEP = 5.0            # seconds between two looks at what is idle, at the gateway and at who may open the files
 
 
 def parse(line: str) -> tuple[Any, int, Path, Path, Settings, list[Member], list[str]]:
@@ -57,9 +57,11 @@ class Broker:
         self.listener, self.port = listener, int(listener.getsockname()[1])
         self.gateway, self.status, self.log, self.settings = gateway, status, log, settings
         self.over = asyncio.Event()
+        self.open_to_us()
         self._written: dict[str, Any] = {}
-        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members))
-                        for m in members}
+        self.reserve = Reserve(log.parent)
+        self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name), len(members), log.parent,
+                                             self.reserve) for m in members}
         self.turns = Turns(self.helpers)
         self.server = Server({m.name: m for m in members}, self.turns)
 
@@ -67,6 +69,14 @@ class Broker:
         async def settle(life: Any) -> None:
             await self.turns.settle(self.helpers[name], life)
         return settle
+
+    def open_to_us(self) -> None:
+        """Before anything here is opened, and now and then: a second Hermes that could close these files to this user
+        would hold up every member profile, and those of the next gateway (``keeper.regain``). What belongs to one
+        profile: ``SecondHermes.open_to_us``."""
+        regain(os.path.realpath(self.log.parent))
+        for file in (self.status, self.log, self.log.with_name(self.log.name + ".1")):
+            regain(str(file), folder=False)
 
     async def serve(self) -> None:
         # Kept open to the very end, also by a broker whose gateway was killed: the port is nobody else's before the last
@@ -84,13 +94,17 @@ class Broker:
                     pass
                 if os.name == "posix" and os.getppid() != self.gateway:
                     self.over.set()                     # its pipe may be held open by a process it forked
+                self.open_to_us()
                 for second in self.helpers.values():
+                    second.open_to_us()
                     second.rest()
+                self.reserve.give_back()
                 self._bound_log()
                 self._write_status()
         finally:
             await asyncio.gather(self.server.close(), *(second.close() for second in self.helpers.values()),
                                  return_exceptions=True)
+            self.reserve.give_back(now=True)
             self._write_status()
             held.close()
 
@@ -104,12 +118,15 @@ class Broker:
             logger.warning("%s cannot be begun anew", self.log, exc_info=True)
 
     def _write_status(self) -> None:
-        """What ``status`` and ``/policy`` can show without asking this process. No key, no message."""
+        """What ``status`` and ``/policy`` can show without asking this process. No key, no message. A profile that is
+        held and every folder that was laid aside stand here for as long as that is so, with the reason, the time and
+        the place: it is the operator who has to do something about them, and the log forgets."""
         members = {}
         for name, second in self.helpers.items():
             life = second.life
             members[name] = {
-                "state": second.state, "why": second.why, "starts": second.starts, "failures": second.failures,
+                "state": second.state, "why": second.why, "since": _when(second.since), "starts": second.starts,
+                "failures": second.failures, "folder": str(second.run), "set_aside": second.laid_aside(),
                 "turns_running": second.at_work, "pid": life.pid if life else None,
                 "answered": life.answered if life else 0,
                 "confined": bool(life) and confined(life.limits),
@@ -118,7 +135,9 @@ class Broker:
         if data == self._written:
             return
         fresh = self.status.with_name(self.status.name + ".new")
+        self.open_to_us()
         try:
+            fresh.unlink(missing_ok=True)               # one that a broker left which ended here may be closed
             fresh.write_text(json.dumps(data, indent=1), encoding="utf-8")
             os.replace(fresh, self.status)
             self._written = data
@@ -159,6 +178,8 @@ async def _only_one(lock: Path) -> Any:
         import fcntl
     except ImportError:                                 # Windows
         return None
+    regain(os.path.realpath(lock.parent))
+    regain(str(lock), folder=False)
     held = open(lock, "ab")
     while True:
         try:
@@ -184,6 +205,7 @@ def main() -> None:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     os.umask(0o077)
     adopt_orphans()
+    open_enough()
     no_core_dump()                                      # it would hold the keys; the processes it starts inherit this
     try:
         asyncio.run(_main(sys.stdin.readline()))

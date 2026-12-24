@@ -7,7 +7,8 @@ nothing from then on, ``SPIN`` the same while using a processor, ``SLOW <s>`` ta
 ``LATE`` ends two seconds after it was stopped and uses a processor until then, ``DIE`` ends the process, ``LEAVE``
 starts a process in a session of its own, ``HOP <n>`` so many that start another and end, over and over (each writes a
 byte into ``hops``), ``PRINT <n>`` prints and ``FILL <n>`` keeps so many MiB, ``CROWD <n>`` starts so many processes, ``OPEN <n>`` opens so many ports, ``STUFF``
-puts a file and 1100 folders into the folder for sockets and closes one, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
+puts a file and 1100 folders into the folder for sockets and closes one, ``DO <code>`` runs that Python in a process of
+its own (what somebody who got that far could do) and goes on when it has printed a line, ``FAIL`` fails. A file ``start`` in its home says how it starts: ``stuck``,
 ``slow <s>``, ``exit``, or ``port`` (another process answers there, and writes down whether it was shown a key). A file
 ``trouble`` holds the end of a path: the next question for it is answered with HTTP 500, once."""
 
@@ -91,6 +92,10 @@ def work(run_id):
     elif text.startswith("OPEN "):
         for _ in range(int(text.split()[1])):
             opened.append(socket.create_server(("127.0.0.1", 0)))
+    elif text.startswith("DO "):
+        doing = subprocess.Popen([sys.executable, "-c", text[3:]], stdout=subprocess.PIPE)
+        opened.append(doing)
+        (HOME / "did").write_bytes(doing.stdout.readline())
     elif text == "STUFF":
         place = Path(os.environ["XDG_RUNTIME_DIR"])
         try:
