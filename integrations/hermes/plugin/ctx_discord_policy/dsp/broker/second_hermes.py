@@ -471,7 +471,7 @@ class SecondHermes:
         self.starts = 0
         self.failures = 0                               # in a row: starts that failed, ones that answered nobody
         self.fruitless = 0                              # those of them its folder may be the reason of
-        with suppress(OSError):                         # done again before each start, which says what is wrong
+        with suppress(OSError, Held):                   # done again before each start, which says what is wrong
             self._tidy()
         self.runs = Runs(self.folder / "runs.json", self.way)
         # Of a new folder since the last answer: "", "new" or "over". A broker that ended in the middle of one goes on
@@ -952,21 +952,22 @@ class SecondHermes:
 
     def _tidy(self) -> bool:
         """What is left of an entry whose folder is not in it: a broker ended before it was moved there, or it was taken
-        back. Its runs and its limit go to the folder they were said of. Returns whether there were any."""
+        back. Its runs and its limit go to the folder they were said of. Returns whether there were any. Raises
+        :class:`Held` where they cannot be: it would write runs of its own, and the names of its conversations be lost."""
         put_back = False
         for entry in self._entries():
             if os.path.lexists(entry / "run") or not entry.is_dir():
                 continue
-            try:
-                for name in _WITH_IT:
-                    if (entry / name).exists() and not (self.folder / name).exists():
+            for name in _WITH_IT:
+                if (entry / name).exists() and not (self.folder / name).exists():
+                    try:
                         os.replace(entry / name, self.folder / name)
-                        put_back = True
+                    except OSError as exc:
+                        raise Held(f"what was written down about its folder cannot be put back: {exc}") from exc
+                    put_back = True
+            with suppress(OSError):                     # something else lies in it: not ours
                 for name in (*_WITH_IT, "why.json"):
                     (entry / name).unlink(missing_ok=True)
-            except OSError as exc:                      # it holds nobody up
-                logger.warning("%s: %s", self.member.name, exc)
-            with suppress(OSError):                     # something else lies in it: not ours
                 entry.rmdir()
         return put_back
 

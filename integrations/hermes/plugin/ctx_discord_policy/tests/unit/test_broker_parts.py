@@ -904,6 +904,32 @@ def test_an_answer_ends_the_trial_of_the_folder_it_came_from(tmp_path, trial, it
     assert second.failures == second.fruitless == second.trial_began == 0
 
 
+def test_what_was_said_of_a_new_folder_is_not_said_of_the_old_one(tmp_path, monkeypatch):
+    """The new one grew too large, and the broker ended right after the old one was back. That has more than the setting
+    allows by now, but it did not grow: it is held, not laid aside."""
+    second = _filled(tmp_path, Settings(member_folder_files=100))
+    second.fruitless = 3
+    second._folder()
+    second.settings = Settings(member_folder_files=10)
+    for number in range(10):
+        (tmp_path / "run" / "hermes" / f"new{number}").touch()
+    second.grew.touch()
+    second.outgrown, tidy, seen = True, second._tidy, []
+
+    def cut_off():
+        seen.append(tidy())
+        if len(seen) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(second, "_tidy", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        second._folder()
+    second = second_hermes.SecondHermes(second.member, second.settings)
+    with pytest.raises(second_hermes.Held, match="too small for it"):
+        second._folder()
+    assert _large(tmp_path) == ["run"] and len(second.laid_aside()) == 1
+
+
 def test_the_operator_takes_the_old_folder_back_in_the_middle_of_a_trial(tmp_path):
     """What is there is moved away: the old one comes back by itself, with its runs, and nothing is on trial."""
     second = _filled(tmp_path, Settings(member_folder_files=1000))
@@ -911,7 +937,7 @@ def test_the_operator_takes_the_old_folder_back_in_the_middle_of_a_trial(tmp_pat
     second.fruitless = 3
     second._folder()
     second.runs.begin_anew("new")
-    for name in ("run", "runs.json"):
+    for name in ("run", "runs.json", "run.limit.json"):
         os.rename(tmp_path / name, tmp_path / f"{name}-away")
     second = second_hermes.SecondHermes(second.member, second.settings)
     second._folder()
@@ -928,7 +954,7 @@ def test_the_operator_takes_a_folder_back(tmp_path):
     second.runs.begin_anew("new")
     second._trial_passed()
     entry, spare = Path(second.laid_aside()[0]["folder"]), tmp_path / "spare"
-    for name in ("run", "runs.json"):
+    for name in ("run", "runs.json", "run.limit.json"):
         os.rename(tmp_path / name, spare)
         os.rename(entry / name, tmp_path / name)
         os.rename(spare, entry / name)
@@ -1056,6 +1082,29 @@ def test_a_disk_that_does_not_say_how_large_it_is_is_not_full(tmp_path, monkeypa
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_blocks=0, f_bavail=0, f_frsize=4096, f_files=0,
                                                                  f_ffree=0, f_favail=0))
     assert keeper._free(str(tmp_path)) == (None, None, None) and keeper.nearly_full((None, None, None)) == ""
+
+
+def test_a_folder_is_not_used_without_what_was_written_down_about_it(tmp_path, monkeypatch):
+    """The names of its conversations: with runs of its own beside it, those would never come back."""
+    second = _filled(tmp_path, Settings(member_folder_files=1000))
+    second.runs.begin_anew("old")
+    second.fruitless = 3
+    second._folder()
+    second.fruitless, replace = 4, os.replace
+
+    def fails(source, target):
+        if Path(source).name == "runs.json" and "set-aside" in str(source):
+            raise OSError(errno.EIO, "Input/output error")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", fails)
+    for _ in range(3):
+        with pytest.raises(second_hermes.Held, match="cannot be put back"):
+            second._folder()
+    second = second_hermes.SecondHermes(second.member, second.settings)
+    monkeypatch.undo()
+    second._folder()
+    assert _large(tmp_path) == ["run"] and second.runs.name("old") != "old" and second.trial == ""
 
 
 def test_a_trial_that_cannot_be_read_about_is_not_over(tmp_path, monkeypatch):
