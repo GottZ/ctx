@@ -23,22 +23,30 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// stampedMappings gives p n mappings with a forge stamp, a fifth of them issues.
+// stampedMappings gives p n mappings with a forge stamp, a fifth of them issues,
+// each block at the version of its base. The triggers do not fire for them, so the
+// mark they compute is written here.
 func stampedMappings(t *testing.T, pool *pgxpool.Pool, p store.ProjectRow, n int) {
 	t.Helper()
-	for _, kind := range []struct {
-		name  string
-		first int
-		n     int
-	}{{"issue", 1, n / 5}, {"comment", 1000001, n - n/5}} {
-		if _, err := pool.Exec(context.Background(), `WITH b AS (
-				INSERT INTO context_blocks (category, title, content, scope, type_name, type_source)
-				SELECT $2::text, '#' || i || ' stamped ' || $2::text, repeat('text ', 40), $3, $2::text, 'manual' FROM generate_series($4::int, $4 + $5 - 1) i RETURNING id, title, updated_at)
-			INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, forge_updated_at, synced_at, metadata)
-			SELECT $1::uuid, $2::text, substring(title FROM '^#([0-9]+)')::bigint, id, repeat('a', 64), now(), updated_at, jsonb_build_object('base_fields', jsonb_build_object('body', repeat('lorem ipsum ', 20))) FROM b`,
-			p.ID, kind.name, p.Scope, kind.first, kind.n); err != nil {
-			t.Fatal(err)
+	ctx := context.Background()
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+			return err
 		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO context_blocks (category, title, content, scope, type_name, type_source, metadata)
+			SELECT k, '#' || g || ' stamped', repeat('text ', 40), $1, k, 'manual', jsonb_build_object('g', g)
+			  FROM generate_series(1, $2::int) g, LATERAL (SELECT CASE WHEN g <= $2::int / 5 THEN 'issue' ELSE 'comment' END AS k) kind`, p.Scope, n); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO context_project_sync_map (project_id, entity_kind, forge_id, block_id, base_hash, forge_updated_at, synced_at, ahead, metadata)
+			SELECT $1::uuid, type_name, (metadata->>'g')::bigint, id, repeat('a', 64), now(), updated_at, false,
+			       jsonb_build_object('base_fields', jsonb_build_object('body', repeat('lorem ipsum ', 20)))
+			  FROM context_blocks WHERE scope = $2`, p.ID, p.Scope)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -216,7 +224,12 @@ func TestAStampResetOfAProjectMeasure(t *testing.T) {
 			}
 			pool := testdb.SetupTestDB(t)
 			p := lockOrderProject(t, pool, "f839m")
+			if _, err := pool.Exec(ctx, `DROP INDEX IF EXISTS idx_embedding_hnsw, idx_blocks_guard_keys`); err != nil { // no part in this, and slow to fill
+				t.Fatal(err)
+			}
+			seeding := time.Now()
 			stampedMappings(t, pool, p, n)
+			t.Logf("seeded in %s", time.Since(seeding).Round(time.Second))
 			if _, err := pool.Exec(ctx, `VACUUM ANALYZE context_project_sync_map, context_blocks`); err != nil {
 				t.Fatal(err)
 			}
