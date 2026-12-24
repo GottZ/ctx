@@ -28,3 +28,10 @@ var ListMetaPageForTest = listMeta
 
 // ListMetaSQLForTest exposes ListMeta's statement builder for its cost gate.
 var ListMetaSQLForTest = listMetaSQL
+
+// RunSearchBlocksForTest runs a search statement and scans its rows, under
+// whatever planner settings the connection has. Production never calls it.
+var RunSearchBlocksForTest = runSearchBlocks
+
+// SearchRanksOverIndexesForTest says which searches run under searchRankedPlan.
+var SearchRanksOverIndexesForTest = searchRanksOverIndexes

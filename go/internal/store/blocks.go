@@ -3056,7 +3056,8 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 	if err != nil {
 		return nil, false, err
 	}
-	if customPlan {
+	ranked := searchRanksOverIndexes(p)
+	if customPlan || ranked {
 		// searchBlocksSQL's statement under a sensitivity ceiling, planned
 		// with its parameters on every execution (CustomPlanMode): which way
 		// into the table is cheap depends on the levels the ceiling admits
@@ -3065,12 +3066,17 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 		// first page (search_sensitivity_ceiling_cost_integration_test.go).
 		// The ceiling's walks (ceilingWalk) read one range per arm whatever
 		// the parameters are and are sent as every other statement.
+		// The full-text search over the ranked types is planned so as well:
+		// its way depends on the word and on the scopes (searchRankedPlan).
 		args = append([]any{CustomPlanMode(pool)}, args...)
 	}
 	var rows []BlockPreview
-	if p.Title != "" {
+	switch {
+	case p.Title != "":
 		rows, err = runSearchTitle(ctx, pool, set, sql, args, p.Compact)
-	} else {
+	case ranked:
+		rows, err = runSearchRanked(ctx, pool, set, sql, args, p.Compact)
+	default:
 		rows, err = runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
 	}
 	if err != nil {
