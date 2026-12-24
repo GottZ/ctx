@@ -509,9 +509,22 @@ def test_rest_hands_a_failure_on_without_a_second_search(rest, monkeypatch):
     assert len(asked) == 1 and not client._no_title_field
 
 
-@pytest.mark.parametrize("answer", [{}, {"message": "try later"}, {"success": True, "results": "none"}])
-def test_rest_takes_an_object_without_results_as_no_word_on_the_head(rest, monkeypatch, answer):
+@pytest.mark.parametrize("remembered", [False, True], ids=["by title", "as text"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"message": "try later"},
+        {"success": True, "results": "none"},
+        {"success": True, "results": ["busy"]},
+        {"success": True, "results": "busy", "filters": {"title": TITLE}},
+        {"success": True, "filters": {"title": TITLE}},
+    ],
+)
+def test_rest_takes_an_answer_without_rows_as_no_word_on_the_head(rest, monkeypatch, answer, remembered):
+    """Also one that echoes the title."""
     _server, client = rest(echoes=True)
+    client._no_title_field = remembered
     monkeypatch.setattr(client, "_request", lambda *_args, **_kwargs: dict(answer))
     with pytest.raises(CtxApiError, match="lists no results"):
         client.search(TITLE, exact_title=True)

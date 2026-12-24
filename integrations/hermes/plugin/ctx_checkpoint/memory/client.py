@@ -727,22 +727,27 @@ class CtxClient:
         end = _monotonic() + (timeout if timeout is not None else self._timeout)
         remembered = self._no_title_field
         if not remembered:
-            data = self._request("POST", "/api/search", {"title": text, **payload}, timeout=timeout)
+            data = self._with_rows(self._request("POST", "/api/search", {"title": text, **payload}, timeout=timeout))
             if is_failure_envelope(data) or _echoes_title(data, text):
                 return data
             self._no_title_field = True
             timeout = end - _monotonic()
             if timeout <= 0:
                 raise CtxApiError("connection error: timed out")  # what the bound ends a call with
-        data = self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout)
-        if is_failure_envelope(data):
-            return data
-        if not isinstance(data.get("results", ""), list | None):
-            # ctx names ``results`` in every answer (null without a row). An object without it comes from something in
-            # front of ctx, and is no word on whether there is a block of this title.
-            raise CtxApiError("search: the answer lists no results")
-        if remembered and not has_title(data["results"], text):
+        data = self._with_rows(self._request("POST", "/api/search", {"query": text, **payload}, timeout=timeout))
+        if remembered and not is_failure_envelope(data) and not has_title(data["results"], text):
             self._no_title_field = False
+        return data
+
+    @staticmethod
+    def _with_rows(data: dict[str, Any]) -> dict[str, Any]:
+        """A search answer that lists rows, or a failure envelope. ctx names ``results`` in every answer (null without
+        a row). One without a list of rows there comes from something in front of ctx, and is no word on whether there
+        is a block of the title that was asked for."""
+        if not is_failure_envelope(data):
+            rows = data.get("results", "")
+            if not isinstance(rows, list | None) or not all(isinstance(row, dict) for row in rows or ()):
+                raise CtxApiError("search: the answer lists no results")
         return data
 
     def store(
