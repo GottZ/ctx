@@ -33,7 +33,8 @@ class Settings:
     member_idle_minutes: float = 30.0
     # The most memory one process of the second Hermes may address, in MiB. 0 = from the machine or container.
     member_memory_mb: int = 0
-    # What happens where the system cannot confine the second Hermes to its own folder: run and say so, or refuse.
+    # What happens where the system cannot confine the second Hermes to its own folder, or not altogether: run and say
+    # what it could do (False), or do not run (True). True asks for all that ``confine.SINCE`` names, so for Linux 7.1.
     member_confinement_required: bool = False
     # The longest pause between two starts that failed.
     member_restart_pause_seconds: float = 300.0

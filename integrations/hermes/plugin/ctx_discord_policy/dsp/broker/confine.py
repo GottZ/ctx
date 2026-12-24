@@ -3,11 +3,13 @@ open. Standard library only.
 
 Linux' Landlock closes what the process is not given: it may write its own folder, read the system's and Hermes' own
 files, and read, write, create or delete nothing else, the Hermes root with the bot's configuration and keys included.
-It takes no privileges, holds for every process the second Hermes starts, and cannot be taken back. From ABI 6 on the
-process may also signal no process outside of it, from ABI 9 on connect to no local socket outside of it.
+It takes no privileges, holds for every process the second Hermes starts, and cannot be taken back. How much of that
+holds depends on the kernel: :func:`missing` says what the running one leaves open, and only where that is nothing does
+the second Hermes count as confined.
 
-What stays open: the network (the second Hermes has to reach its model), and what Landlock does not know: whether a
-file exists, and the mode and times of files of the same user (``chmod``, ``utime``).
+What stays open on every kernel: connections (the second Hermes has to reach its model, and with that reaches what else
+listens on this machine), and what Landlock does not know: whether a file exists, the mode and times of files of the
+same user (``chmod``, ``utime``), and the command lines of other processes (``/proc`` has to be readable).
 """
 
 from __future__ import annotations
@@ -24,7 +26,9 @@ _CREATE, _ADD_RULE, _RESTRICT = 444, 445, 446
 _EXECUTE, _WRITE_FILE, _READ_FILE, _READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 _REFER, _TRUNCATE, _IOCTL_DEV, _RESOLVE_UNIX = 1 << 13, 1 << 14, 1 << 15, 1 << 16      # since ABI 2, 3, 5 and 9
 _BASE = (1 << 13) - 1                                              # the thirteen rights of ABI 1
+_BIND_TCP = 1 << 0                                                 # since ABI 4
 _SCOPE_ABSTRACT_UNIX, _SCOPE_SIGNAL = 1 << 0, 1 << 1               # since ABI 6
+_RULE_PATH, _RULE_PORT = 1, 2
 _READ = _EXECUTE | _READ_FILE | _READ_DIR
 _ON_FILES = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
 _NO_NEW_PRIVS, _PDEATHSIG = 38, 1                                  # prctl
@@ -68,6 +72,23 @@ def _inside(path: str, folder: str) -> bool:
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+# What an older version of Landlock does not know of, and what the second Hermes can do for that. Not here: ABI 2 (moving
+# files between folders, which ABI 1 refuses altogether) and ABI 5 (commands to devices; it has no device but those of
+# SYSTEM_READS and SYSTEM_WRITES, and no terminal, which take none that matter).
+SINCE = (
+    (1, "read, change and delete any file of the gateway's user (no Landlock: Linux 5.13, and turned on)"),
+    (3, "empty files of the gateway's user, its settings and conversations among them (Linux 6.2)"),
+    (4, "open any free port of this machine that it knows of and answer there (Linux 6.7)"),
+    (6, "end processes of the gateway's user, the gateway among them (Linux 6.12)"),
+    (9, "use local sockets of other programs of the gateway's user (Linux 7.1)"),
+)
+
+
+def missing(abi: int) -> list[str]:
+    """What a process confined with this version of Landlock can still do that it should not, in words."""
+    return [what for since, what in SINCE if abi < since]
+
+
 def left_open(reads: Iterable[str], keep_out: Iterable[str]) -> list[str]:
     """Which of ``keep_out`` a rule for ``reads`` leaves readable: Landlock gives a folder with all that is below it, so
     a Hermes root below Hermes' own code or below ``/usr`` stays open."""
@@ -75,8 +96,10 @@ def left_open(reads: Iterable[str], keep_out: Iterable[str]) -> list[str]:
     return sorted({p for p in keep_out if any(_inside(os.path.realpath(p), g) for g in given)})
 
 
-def landlock(reads: Iterable[str], writes: Iterable[str]) -> int:
-    """Close everything but ``reads`` (read and execute) and ``writes`` (everything) for this process and its children.
+def landlock(reads: Iterable[str], writes: Iterable[str], port: int) -> int:
+    """Close everything but ``reads`` (read and execute) and ``writes`` (everything) for this process and its children,
+    and every TCP port to being opened but ``port`` and those the system picks: it cannot take the place of a program
+    whose port it knows. (Hermes needs the others: a library it uses looks for IPv6 that way.)
     Returns the ABI used; raises ``OSError`` where the kernel refuses. Paths that do not exist are left out."""
     abi = landlock_abi()
     if not abi:
@@ -86,7 +109,7 @@ def landlock(reads: Iterable[str], writes: Iterable[str]) -> int:
         | sockets
     attr = struct.pack("=Q", every)
     if abi >= 4:
-        attr += struct.pack("=Q", 0)                                # no rule for the network
+        attr += struct.pack("=Q", _BIND_TCP)                        # connecting stays free: it has to reach its model
     if abi >= 6:
         attr += struct.pack("=Q", _SCOPE_ABSTRACT_UNIX | _SCOPE_SIGNAL)
     ruleset = _syscall(_CREATE, attr, len(attr), 0)
@@ -96,6 +119,9 @@ def landlock(reads: Iterable[str], writes: Iterable[str]) -> int:
         for paths, access in ((reads, _READ), ([NAME_SERVICE], _READ | sockets), (writes, every)):
             for path in paths:
                 _allow(ruleset, path, access)
+        for number in (port, 0) if abi >= 4 else ():
+            if _syscall(_ADD_RULE, ruleset, _RULE_PORT, struct.pack("=QQ", _BIND_TCP, number), 0):
+                raise OSError(ctypes.get_errno(), f"landlock_add_rule port {number}")
         if _libc().prctl(_NO_NEW_PRIVS, 1, 0, 0, 0):
             raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
         if _syscall(_RESTRICT, ruleset, 0):
@@ -113,7 +139,7 @@ def _allow(ruleset: int, path: str, access: int) -> None:
     try:
         if not stat.S_ISDIR(os.fstat(fd).st_mode):
             access &= _ON_FILES
-        if _syscall(_ADD_RULE, ruleset, 1, struct.pack("=Qi", access, fd), 0):
+        if _syscall(_ADD_RULE, ruleset, _RULE_PATH, struct.pack("=Qi", access, fd), 0):
             raise OSError(ctypes.get_errno(), f"landlock_add_rule {path}")
     finally:
         os.close(fd)

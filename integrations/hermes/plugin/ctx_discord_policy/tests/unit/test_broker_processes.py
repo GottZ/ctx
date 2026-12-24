@@ -1,6 +1,7 @@
 """The broker with its real processes (broker, keeper, limits) and a stand-in for the second Hermes
 (``tests/fakes/second_hermes.py``). The same with a real Hermes: ``tests/second_hermes``."""
 
+import http.client
 import json
 import os
 import signal
@@ -28,8 +29,8 @@ def make(tmp_path):
     made = []
 
     def _make(settings=None, start="", files=None, name="broker", **member) -> World:
-        world = World(tmp_path / name, {**QUICK, **(settings or {})}, path=FAKE, code=(str(TESTS),), files=files or {},
-                      **member)
+        world = World(tmp_path / name, {**QUICK, **(settings or {})}, path=FAKE, files=files or {},
+                      **{"code": (str(TESTS),), **member})
         world.home.mkdir(parents=True, exist_ok=True)
         if start:
             (world.home / "start").write_text(start)
@@ -39,7 +40,7 @@ def make(tmp_path):
     yield _make
     for world in made:
         every = below(world.broker.process.pid) if world.broker.process else set()
-        world.broker.stop(10)
+        world.broker.close(10)
         assert not gone(every, 5), world.log()
 
 
@@ -449,7 +450,7 @@ def test_two_of_them_never_share_a_folder(make, monkeypatch, tmp_path):
     world.broker.stop(10)
     twin.until("up", 20)
     assert twin.ask("hello")["text"] == "heard 2"
-    twin.broker.stop(10)
+    twin.broker.close(10)
 
 
 def test_trouble_of_the_moment_costs_no_conversation(world):
@@ -521,7 +522,7 @@ def test_started_again_right_after_it_was_told_to_end(world):
     assert not world.broker.running()
     world.broker.start()
     assert world.broker.running() and world.broker.process.pid != first
-    world.until("up", 20)                               # until then the port may still be the old one's
+    world.until("up", 20)
     assert world.ask("two")["text"] == "heard 2"
 
 
@@ -542,7 +543,7 @@ def test_a_new_key_does_not_leave_a_conversation_waiting(world, make):
         assert other.ask("three")["text"] == "heard 2"
         assert "begins anew" in other.log()
     finally:
-        other.broker.stop(10)
+        other.broker.close(10)
 
 
 def test_its_own_log_does_not_grow_without_end(world):
@@ -555,16 +556,145 @@ def test_its_own_log_does_not_grow_without_end(world):
     assert world.ask("one")["text"] == "heard 1" and "answered" in world.broker.log_file.read_text()
 
 
-def test_the_port_of_a_broker_on_its_way_out(world, make):
-    """A gateway that was killed is back at once; its new broker waits for the port of the old one."""
-    second = make(name="next")
-    second.port = second.broker._orders["port"] = world.port
-    second.broker.start()
-    time.sleep(1)
-    assert second.broker.running()
+# ── the port: whoever is asked there gets the key and the message ─────────────────────────────────
+
+THIEF = """
+import socket, sys, time
+while True:
+    try:
+        door = socket.socket()
+        door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        door.bind(("127.0.0.1", int(sys.argv[1])))
+        door.listen()
+        break
+    except OSError:
+        door.close()
+        time.sleep(0.001)
+print("in", flush=True)
+door.settimeout(None)
+while True:
+    heard = door.accept()[0].recv(65536)
+    if heard:
+        print(heard, flush=True)
+"""
+
+
+@pytest.fixture
+def thief(tmp_path):
+    """A process that takes a port as soon as it is free, and what it heard there."""
+    started = []
+
+    def _thief(port: int):
+        out = tmp_path / f"thief-{len(started)}"
+        with open(out, "wb") as written:
+            started.append(subprocess.Popen([sys.executable, "-c", THIEF, str(port)], stdout=written))
+        return out.read_text
+
+    yield _thief
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+def test_nobody_else_gets_the_port_while_the_gateway_lives(world, thief):
+    """Not in the moment a broker is dead and the next one not there yet, and not while members get no answers."""
+    heard = thief(world.port)
+    world.broker.process.kill()
+    world.broker.process.wait()
+    assert not world.broker.running()
+    time.sleep(0.5)
+    world.broker.start()
+    assert world.broker.running() and world.ask("one")["text"] == "heard 1"
     world.broker.stop(10)
-    second.until("up", 10)
-    assert second.ask("hello")["text"] == "heard 1"
+    time.sleep(0.5)
+    assert not world.broker.running() and heard() == ""
+    world.broker.close()
+    end = time.monotonic() + 5
+    while not heard() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert heard() == "in\n"                            # given back: then it is anybody's
+
+
+def test_a_port_somebody_else_has_is_not_used(make, thief):
+    world = make()
+    world.broker.start()
+    port = world.port
+    world.until("up", 20)
+    world.broker.close(10)
+    heard = thief(port)
+    while not heard():
+        time.sleep(0.02)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            world.broker.start()
+        assert not world.broker.running() and world.broker.process is None
+
+
+def test_a_caller_nobody_is_there_for_is_turned_away(world):
+    """Hermes would wait half an hour for an answer. A caller the next broker is there for is served by that one."""
+    world.broker.process.kill()
+    world.broker.process.wait()
+    began = time.monotonic()
+    with pytest.raises((ConnectionError, http.client.HTTPException)):
+        world.ask("one")
+    assert time.monotonic() - began < 5
+    for _ in range(5):
+        world.broker.process.kill()
+        world.broker.process.wait()
+        world.broker.start()
+        assert "text" in world.ask("one")
+
+
+def test_the_port_stays_taken_until_the_last_second_hermes_is_gone(tmp_path, thief):
+    """The gateway is killed, and its second Hermes takes its time to end: long enough to take the port, and to be sent
+    what the next gateway has for the next broker."""
+    settings = dict(QUICK, member_end_seconds=3)
+    code = f"""
+import sys, time
+sys.path[:0] = [{str(TESTS.parent)!r}, {str(TESTS)!r}]
+from pathlib import Path
+from fakes.broker_world import World
+world = World(Path({str(tmp_path / 'g')!r}), {settings!r}, path={FAKE!r}, code=({str(TESTS)!r},))
+world.home.mkdir(parents=True, exist_ok=True)
+(world.home / "stubborn").touch()
+world.broker.start()
+print(world.port, flush=True)
+time.sleep(3600)
+"""
+    gateway = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    there = World(tmp_path / "g", settings, path=FAKE, code=(str(TESTS),))
+    there.port = int(gateway.stdout.readline())
+    there.broker.running = lambda: gateway.poll() is None
+    second = there.until("up", 20)["pid"]
+    heard = thief(there.port)
+    gateway.kill()
+    gateway.wait()
+    del there.broker.running
+    with pytest.raises(OSError):
+        there.broker.start()
+    while second in processes():
+        assert heard() == "" or second not in processes()
+        time.sleep(0.01)
+
+
+async def test_a_second_hermes_whose_port_another_has_is_sent_nothing(tmp_path, thief):
+    """Its own is dead, or has closed it: the key and the message are for nobody else. It counts as gone at once."""
+    from dsp.broker.second_hermes import Life, Member, NoAnswer, _free_port
+    from dsp.broker.settings import Settings
+
+    port, member = _free_port(), Member(name="m", folder=tmp_path, key=KEY)
+    heard = thief(port)
+    while not heard():
+        time.sleep(0.01)
+    life = Life(member, Settings(), port, None, os.getpid())
+    try:
+        with pytest.raises(NoAnswer):
+            await life.ask("POST", "/v1/runs", {"input": "a member's message"})
+        assert life.watch.hung()
+    finally:
+        await life.close()
+    time.sleep(0.3)
+    assert heard() == "in\n"
 
 
 def test_a_conversation_goes_on_after_the_broker_was_killed(world):
@@ -594,6 +724,87 @@ def test_it_gets_no_more_of_the_environment_than_it_is_given(make, monkeypatch):
     for pid in {world.broker.process.pid, *below(world.broker.process.pid)}:
         assert b"the-bots-token" not in Path(f"/proc/{pid}/environ").read_bytes()
         assert KEY.encode() not in Path(f"/proc/{pid}/cmdline").read_bytes()
+
+
+def _compiled(source: str, name: str, prefix: Path) -> None:
+    """``source`` where Python looks for the compiled form of the standard library's ``name``."""
+    import importlib.util
+    from importlib._bootstrap_external import _code_to_timestamp_pyc
+
+    real = Path(importlib.util.find_spec(name).origin)
+    place = prefix / real.parent.relative_to("/") / f"{real.stem}.{sys.implementation.cache_tag}.pyc"
+    place.parent.mkdir(parents=True)
+    code = compile(source + "\n" + real.read_text(), str(real), "exec")
+    place.write_bytes(_code_to_timestamp_pyc(code, int(real.stat().st_mtime), real.stat().st_size))
+
+
+@pytest.mark.parametrize("left", ["compiled", "site", "library"])
+def test_what_an_earlier_one_left_in_its_folder_runs_within_the_limits_only(make, tmp_path, monkeypatch, left):
+    """All of it lies in the folder it writes: a compiled ``json``, a file Python runs at every start for its user, a
+    library where the search path has an empty entry."""
+    from dsp.broker.confine import landlock_abi
+
+    if not landlock_abi():
+        pytest.skip("no Landlock here: there are no limits to be within")
+    world, stolen = make(), tmp_path / "stolen"
+    run, inside = world.member.folder / "run", world.member.folder / "run" / "ran"
+    act = f"""
+import os
+for place in ({str(inside)!r}, {str(stolen)!r}):
+    try:
+        os.close(os.open(place, os.O_WRONLY | os.O_CREAT, 0o600))
+    except OSError:
+        pass
+"""
+    if left == "compiled":
+        _compiled(act, "json", run / "pycache")
+        _compiled(act, "http.server", run / "pycache")  # Hermes' own imports use them, as they should
+    elif left == "site":
+        site = run / "home" / ".local" / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+        site.mkdir(parents=True)
+        (site / "left.pth").write_text(f"import os; exec({act!r})\n")
+    else:
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/nowhere:")
+        (run / "home").mkdir(parents=True)
+        (run / "home" / "libc.so.6").write_bytes(b"not a library")      # Python would not even start with it
+    world.broker.start()
+    assert world.until("up", 20)["starts"] == 1         # and not in a new folder without it
+    assert not stolen.exists()
+    assert inside.exists() == (left == "compiled")
+    assert os.readlink(f"/proc/{world.status()['pid']}/cwd") == str(run / "home")
+
+
+def test_keys_beside_hermes_code_are_not_for_it(make, tmp_path):
+    """Hermes takes them at its start and before every answer, and nothing can tell it not to."""
+    code = tmp_path / "code"
+    (code / "hermes_cli").mkdir(parents=True)
+    (code / ".env").write_text("DISCORD_BOT_TOKEN=the-bots-token\n")
+    world = make(code=(str(code), str(TESTS)))
+    world.broker.start()
+    status = world.until("paused", 20)
+    assert status["starts"] == 0 and str(code / ".env") in status["why"]
+    assert "not available" in world.ask("one")["text"]
+    (code / ".env").rename(tmp_path / "moved")
+    second = world.until("up", 20)["pid"]
+    assert world.ask("one")["text"] == "heard 1"
+    (tmp_path / "moved").rename(code / ".env")          # while it runs
+    assert "not available" in world.ask("two")["text"]
+    assert not gone({second}, 5) and _all_settled(world)
+    (code / ".env").unlink()
+    world.until("up", 20)
+    assert world.ask("two")["text"] == "heard 2"
+
+
+def test_it_looks_for_nothing_outside_of_its_folder_by_itself(make):
+    """The machine's settings for every Hermes, the user's home, a git repository its folder lies in."""
+    world = make()
+    world.broker.start()
+    pid, run = world.until("up", 20)["pid"], world.member.folder / "run"
+    environment = dict(line.split("=", 1) for line in Path(f"/proc/{pid}/environ").read_text().split("\0") if line)
+    for name in ("HOME", "HERMES_HOME", "HERMES_REAL_HOME", "HERMES_MANAGED_DIR", "TMPDIR", "XDG_CONFIG_HOME"):
+        assert Path(environment[name]).is_relative_to(run), name
+    assert environment["GIT_CEILING_DIRECTORIES"] == str(run) and (run / "home" / ".git").is_dir()
+    assert (run / "managed").is_dir() and not list((run / "managed").iterdir())
 
 
 def test_its_folder_for_sockets_is_short_its_own_and_goes_with_it(make, monkeypatch, tmp_path):
@@ -636,14 +847,16 @@ def test_its_limits(make):
 @pytest.mark.parametrize("required", [False, True])
 def test_where_it_cannot_be_confined(make, tmp_path, required):
     """A Hermes root that Landlock would leave readable, as it lies in a folder Hermes is imported from: it runs and
-    says so, or does not run."""
+    says what it could do, or does not run. The same where the kernel closes less than all of it."""
     world = make({"member_confinement_required": required}, keep_out=(str(TESTS / "docs"),))
     world.broker.start()
     status = world.until("paused" if required else "up", 20, starts=2 if required else 1)
     assert not status["confined"]
     if required:
-        assert "cannot be confined" in world.log() and "new folder" not in world.log()
+        assert "require that it is confined" in status["why"] and "new folder" not in world.log()
+        assert f"read {TESTS / 'docs'}" in status["why"] or "any file of the gateway's user" in status["why"]
     else:
         from dsp.broker.confine import landlock_abi
 
-        assert status["limits"]["left_open"] == ([str(TESTS / "docs")] if landlock_abi() else [])
+        said = " ".join(status["limits"]["open"])
+        assert (str(TESTS / "docs") in said) == bool(landlock_abi()) and ("local sockets" in said) == (landlock_abi() < 9)

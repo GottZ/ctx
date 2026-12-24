@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import socket
 from typing import Any, Mapping, Optional
 
 from aiohttp import web
@@ -42,18 +43,12 @@ class Server:
         self.app.router.add_get("/health", self.health)
         self._runner: Optional[web.AppRunner] = None
 
-    async def listen(self, port: int) -> int:
-        """Returns the port. Raises ``OSError`` while another process has it."""
+    async def listen(self, listener: socket.socket) -> None:
+        """On a socket that is open already."""
         # Not 0, which means "however long": a request in the middle of an answer does not hold up the end.
         self._runner = web.AppRunner(self.app, access_log=None, shutdown_timeout=0.1)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, "127.0.0.1", port)
-        try:
-            await site.start()
-        except OSError:
-            await self.close()
-            raise
-        return int(self._runner.addresses[0][1])
+        await web.SockSite(self._runner, listener, backlog=socket.SOMAXCONN).start()
 
     async def close(self) -> None:
         if self._runner is not None:

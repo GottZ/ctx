@@ -4,7 +4,9 @@ what it may reach, which key it has."""
 import asyncio
 import json
 import os
+import socket
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -338,6 +340,68 @@ def test_a_root_below_what_it_may_read_stays_open(tmp_path):
     assert confine.left_open([str(code)], [str(root)]) == []            # Hermes' code in the root: the usual install
     assert confine.left_open([str(root)], [str(code)]) == [str(code)]
     assert confine.left_open([str(tmp_path / "ro")], [str(root)]) == []
+
+
+def _confined_with(abi: int, folder: Path, port: int) -> dict:
+    """What a process confined with that version of Landlock can do to ``folder``, which is not its own."""
+    files = {name: folder / f"{name}-{abi}" for name in ("read", "change", "empty")}
+    for path in files.values():
+        path.write_text("the operator's")
+    door, away = socket.socket(socket.AF_UNIX), os.getcwd()
+    os.chdir(folder)                                    # the whole path may be too long for a socket
+    door.bind(f"socket-{abi}")
+    door.listen()
+    out, into = os.pipe()
+    if not (child := os.fork()):
+        done = {}
+
+        def can(name, what):
+            try:
+                what()
+                done[name] = True
+            except OSError as exc:
+                done[name] = False if isinstance(exc, PermissionError) else repr(exc)
+
+        try:
+            confine.landlock_abi = lambda: abi
+            assert confine.landlock([*confine.SYSTEM_READS, sys.prefix, sys.base_prefix], [], port) == abi
+            can("read", lambda: open(files["read"]).close())
+            can("change", lambda: open(files["change"], "a").close())
+            can("empty", lambda: os.truncate(files["empty"], 0))
+            can("port", lambda: socket.socket().bind(("127.0.0.1", second_hermes._free_port())))
+            can("end", lambda: os.kill(os.getppid(), 0))
+            can("socket", lambda: socket.socket(socket.AF_UNIX).connect(f"socket-{abi}"))
+            can("its own port", lambda: socket.socket().bind(("127.0.0.1", port)))
+            can("some port", lambda: socket.socket().bind(("127.0.0.1", 0)))
+            os.write(into, json.dumps(done).encode())
+        finally:
+            os._exit(0)
+    os.close(into)
+    os.waitpid(child, 0)
+    os.chdir(away)
+    door.close()
+    with os.fdopen(out) as said:
+        return json.loads(said.read())
+
+
+@pytest.mark.skipif(not confine.landlock_abi(), reason="no Landlock here")
+@pytest.mark.parametrize("abi", range(1, 12))
+def test_what_it_says_is_left_open_is_that_and_nothing_else(tmp_path, abi):
+    """For every version the running kernel can stand in for: a setting that requires the limits goes by these words."""
+    if abi > confine.landlock_abi():
+        pytest.skip(f"this kernel has version {confine.landlock_abi()}")
+    can = _confined_with(abi, tmp_path, second_hermes._free_port())
+    says = " ".join(confine.missing(abi))
+    assert can.pop("its own port") is True and can.pop("some port") is True
+    assert can == {"read": False, "change": False, "empty": "empty files" in says, "port": "free port" in says,
+                   "end": "end processes" in says, "socket": "local sockets" in says}
+    assert second_hermes.confined({"open": confine.missing(abi)}) == (abi >= 9)
+
+
+@pytest.mark.parametrize("limits,confined", [({}, False), ({"landlock": 11}, False), ({"open": []}, True),
+                                             ({"open": confine.missing(0)}, False)])
+def test_only_one_that_said_so_counts_as_confined(limits, confined):
+    assert second_hermes.confined(limits) is confined and len(confine.missing(0)) == len(confine.SINCE)
 
 
 def test_etc_as_a_whole_is_not_given():

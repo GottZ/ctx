@@ -28,9 +28,10 @@ import socket
 import sys
 import tempfile
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 from . import confine
 from .inside import ORDERS
@@ -175,6 +176,7 @@ class Watch:
                  work: Callable[[int], Work] = Work) -> None:
         self.pid, self.silence, self._clock, self._new_work = pid, silence, clock, work
         self.missed = 0
+        self.replaced = False                           # another process has its port
         self.since: Optional[float] = None              # of the first question it owes an answer to
         self._work: Optional[Work] = None
 
@@ -188,6 +190,8 @@ class Watch:
         self.missed += 1
 
     def hung(self) -> bool:
+        if self.replaced:
+            return True
         if self.since is None or self._work is None or self.missed < MIN_QUESTIONS \
                 or self._clock() - self.since < self.silence:
             return False
@@ -217,14 +221,15 @@ class Life:
     async def ask(self, method: str, path: str, body: Any = None, *, headers: Optional[dict[str, str]] = None,
                   seconds: float = 0, with_key: bool = True) -> tuple[int, dict[str, Any]]:
         """One question to its API: ``(status, answer)``. Raises :class:`NoAnswer`, or :class:`Ended`. Waits
-        ``seconds``, where given and less than it would by itself."""
+        ``seconds``, where given and less than it would by itself. Nothing is sent to another process that has its
+        port (:func:`_only_to`)."""
         import aiohttp
 
         if self.ended.is_set():
             raise Ended(self.why)
         if self._http is None:
             self._http = aiohttp.ClientSession(
-                base_url=f"http://127.0.0.1:{self.port}", connector=aiohttp.TCPConnector(limit=0))
+                base_url=f"http://127.0.0.1:{self.port}", connector=_only_to(self))
         if with_key:
             headers = {**(headers or {}), "Authorization": f"Bearer {second_key(self.member.key)}"}
         usual = self.settings.member_silence_seconds / (2 * MIN_QUESTIONS)
@@ -269,6 +274,28 @@ class Life:
             await self._http.close()
 
 
+def _only_to(life: Life) -> Any:
+    """Connections to ``life``'s port that are given out only when the process at the other end is that one, looked at
+    once for each, before anything is sent on it. The port of a second Hermes that just died may be another's by now,
+    and what is sent there is the key and a member's message."""
+    import aiohttp
+
+    class OnlyTo(aiohttp.TCPConnector):
+        known: Any = weakref.WeakSet()                  # those looked at; one is used for many questions
+
+        async def connect(self, *args: Any, **kwargs: Any) -> Any:
+            link = await super().connect(*args, **kwargs)
+            if link.transport not in self.known:
+                if await asyncio.to_thread(listens, life.pid, life.port) is False:
+                    life.watch.replaced = True
+                    link.close()
+                    raise aiohttp.ClientConnectionError("another process has its port")
+                self.known.add(link.transport)
+            return link
+
+    return OnlyTo(limit=0)
+
+
 async def _nothing(life: Life) -> None:
     return None
 
@@ -310,7 +337,9 @@ class SecondHermes:
         """The running second Hermes; waits for one that is starting, at most ``member_start_seconds``. None: not now,
         ``state`` and ``why`` say what is the matter."""
         if self.life is not None and not self.life.ended.is_set():
-            return self.life
+            if not (keys := foreign_keys(self.member.code)):
+                return self.life
+            self.end(self.life, _theirs(keys), hard=True)       # Hermes reads it before every answer
         if self._closed or self.state == "paused":
             return None
         start = self.start_now()
@@ -347,6 +376,8 @@ class SecondHermes:
             self._say("starting", self.why)
             try:
                 try:
+                    if keys := foreign_keys(self.member.code):
+                        raise StartFailed(_theirs(keys), of_the_folder=False)
                     await asyncio.to_thread(self._folder)
                 except OSError as exc:                  # not a full disk, say: a new folder would be no better
                     raise StartFailed(f"its folder: {exc}", of_the_folder=exc.errno in MADE_WRONG) from exc
@@ -374,19 +405,22 @@ class SecondHermes:
         log = self.folder / "second.log"
         await asyncio.to_thread(_fresh_log, log)
         orders = {
-            "argv": [sys.executable, "-P", str(HERE / "inside.py")], "env": self._environment(port),
-            "cwd": str(self.run / "home"), "log": str(log), "lock": str(self.folder / "run.lock"),
+            "argv": [sys.executable, "-I", "-u", str(HERE / "inside.py")], "env": self._environment(port),
+            "cwd": str(self.folder), "log": str(log), "lock": str(self.folder / "run.lock"),
             "lock_seconds": settings.member_start_seconds, "end_seconds": settings.member_end_seconds,
             "inside_env": ORDERS, "short_name": f"dsp-{hashlib.sha256(str(self.folder).encode()).hexdigest()[:8]}-",
             "short_places": [p for p in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir())
                              if p and os.path.isabs(p)],
             "inside": {
                 "memory_bytes": memory_bytes(settings), "nice": NICE,
-                "confinement": "required" if settings.member_confinement_required else "available",
+                "confinement_required": settings.member_confinement_required,
                 "reads": [*confine.SYSTEM_READS, *dict.fromkeys([sys.base_prefix, sys.prefix, sys.exec_prefix,
                                                                  str(Path(sys.executable).resolve().parent),
                                                                  *member.code])],
-                "writes": [*confine.SYSTEM_WRITES, str(self.run)], "keep_out": list(member.keep_out),
+                "writes": [*confine.SYSTEM_WRITES, str(self.run)], "port": port, "keep_out": list(member.keep_out),
+                "python": {"cwd": str(self.run / "home"), "path": list(member.code), "environ": {
+                    "PYTHONPATH": os.pathsep.join(member.code), "PYTHONUNBUFFERED": "1",
+                    "PYTHONPYCACHEPREFIX": str(self.run / "pycache")}},
                 "module": "" if member.path else member.module, "path": member.path, "argv": list(member.argv)},
         }
         async with CHILDREN:
@@ -436,25 +470,25 @@ class SecondHermes:
         return word
 
     async def _until_up(self, life: Life) -> None:
-        """Answers ``/health``, and is the process that was started: its port was free a moment ago, no more."""
+        """Answers ``/health``. That it is the process that was started, and not one that took the port in the moment
+        since it was free, is seen to before the question goes out (:func:`_only_to`)."""
         stands = Watch(life.pid, self.settings.member_start_seconds)
         most = PATIENCE * self.settings.member_start_seconds
         while True:
             asked_at = time.monotonic()
             try:
                 status, _ = await life.ask("GET", "/health", with_key=False)
-                its_own = await asyncio.to_thread(listens, life.pid, life.port)
-                if its_own is None and status == 200:   # not Linux: only its answer to the key can say so
-                    status, said = await life.ask("GET", "/health/detailed")
-                    its_own = said.get("pid") == life.pid
-                if not its_own:
-                    raise StartFailed("something else answers on its port", of_the_folder=False)
-                if status == 200:
+                if status == 200 and listens(life.pid, life.port) is None:      # not Linux: only its answer to the key
+                    status, said = await life.ask("GET", "/health/detailed")    # can say so
+                    life.watch.replaced = said.get("pid") != life.pid
+                if status == 200 and not life.watch.replaced:
                     return
             except NoAnswer:
                 pass
             except Ended:
                 raise self._ended_early(life) from None
+            if life.watch.replaced:
+                raise StartFailed("something else answers on its port", of_the_folder=False)
             stands.not_heard(asked_at)
             if stands.hung():
                 raise StartFailed(f"it stood still for {self.settings.member_start_seconds:g} s")
@@ -467,8 +501,8 @@ class SecondHermes:
 
     def _ended_early(self, life: Life) -> "StartFailed":
         if self.settings.member_confinement_required and not confined(life.limits):
-            return StartFailed("it cannot be confined to its own folder here, and the settings require it",
-                               of_the_folder=False)
+            return StartFailed("the settings require that it is confined to its own folder, and here it could still "
+                               + ("; ".join(life.limits.get("open", ())) or "do anything"), of_the_folder=False)
         return StartFailed(life.why, of_the_folder=not life.killed())
 
     async def _listen(self, life: Life) -> None:
@@ -579,7 +613,7 @@ class SecondHermes:
             self.runs, self.trial, self.trial_began = Runs(self.runs.path), "new", self.fruitless
             logger.warning("%s: %d in a row answered nobody; trying a new folder, in which members' conversations "
                            "begin again", self.member.name, self.fruitless)
-        for name in ("hermes", "home", "tmp", "locks", "pycache"):
+        for name in ("hermes", "home/.git", "tmp", "locks", "pycache", "managed"):
             (self.run / name).mkdir(parents=True, exist_ok=True, mode=0o700)
         for name, text in self.member.files.items():
             put(self.run / "hermes", name, text)
@@ -605,9 +639,12 @@ class SecondHermes:
             "XDG_RUNTIME_DIR": str(run / "tmp"), "XDG_CONFIG_HOME": str(run / "home/.config"),
             "XDG_CACHE_HOME": str(run / "home/.cache"), "XDG_DATA_HOME": str(run / "home/.local/share"),
             "XDG_STATE_HOME": str(run / "home/.local/state"),
-            "HERMES_GATEWAY_LOCK_DIR": str(run / "locks"), "PYTHONPYCACHEPREFIX": str(run / "pycache"),
-            "PYTHONPATH": os.pathsep.join(self.member.code), "PYTHONUNBUFFERED": "1",
-            "HERMES_DISABLE_LAZY_INSTALLS": "1",
+            "HERMES_GATEWAY_LOCK_DIR": str(run / "locks"), "HERMES_DISABLE_LAZY_INSTALLS": "1",
+            # What Hermes looks for by itself outside of its home: the machine's own settings for every Hermes on it
+            # (/etc/hermes, a file with keys among them), the user's home, and a git repository around the folder it
+            # works in, whose AGENTS.md would go into every prompt (`_folder` makes that folder one of its own).
+            "HERMES_MANAGED_DIR": str(run / "managed"), "HERMES_REAL_HOME": str(run / "home"),
+            "GIT_CEILING_DIRECTORIES": str(run),
             # In Hermes' container image `gateway run` would otherwise start the image's own gateway service.
             "HERMES_GATEWAY_NO_SUPERVISE": "1",
             "API_SERVER_ENABLED": "true", "API_SERVER_HOST": "127.0.0.1", "API_SERVER_PORT": str(port),
@@ -637,8 +674,8 @@ class SecondHermes:
 
 
 def confined(limits: Mapping[str, Any]) -> bool:
-    """Whether the second Hermes said that it reaches nothing outside of its folder."""
-    return bool(limits.get("landlock")) and not limits.get("left_open")
+    """Whether the second Hermes said that everything ``confine.py`` closes is closed. One that said nothing is not."""
+    return limits.get("open") == []
 
 
 class StartFailed(Exception):
@@ -662,14 +699,18 @@ async def _sweep() -> None:
 
 
 def listens(pid: int, port: int) -> Optional[bool]:
-    """Whether ``pid`` is the process that listens on 127.0.0.1:``port``; None where the system does not say."""
+    """Whether ``pid`` is the process that listens on 127.0.0.1:``port``; None where the system does not say (it is not
+    Linux). One that is gone listens on nothing."""
     try:
         with open("/proc/net/tcp", encoding="ascii") as table:
             sockets = {f"socket:[{line.split()[9]}]" for line in table
                        if line.split()[1:4:2] == [f"0100007F:{port:04X}", "0A"]}
-        names = os.listdir(f"/proc/{pid}/fd")
-    except (OSError, IndexError, ValueError):
+    except OSError:
         return None
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
     for name in names:
         try:
             if os.readlink(f"/proc/{pid}/fd/{name}") in sockets:
@@ -677,6 +718,24 @@ def listens(pid: int, port: int) -> Optional[bool]:
         except OSError:                                             # closed in the meantime
             continue
     return False
+
+
+def foreign_keys(code: Iterable[str]) -> str:
+    """A ``.env`` beside Hermes' own code, or "". Every Hermes takes what is missing in its environment from it, and
+    where its home has no ``.env``, everything: the keys of whoever put it there, the bot's among them. There is no
+    switch for that, and no limit helps: the folder has to be readable."""
+    for folder in dict.fromkeys(code):
+        package = os.path.dirname(os.path.realpath(os.path.join(folder, "hermes_cli")))
+        for place in dict.fromkeys((folder, package, os.path.dirname(package))):
+            if os.path.isdir(os.path.join(place, "hermes_cli")) or os.path.isdir(os.path.join(place, "hermes_agent")):
+                if os.path.lexists(found := os.path.join(place, ".env")):
+                    return found
+    return ""
+
+
+def _theirs(keys: str) -> str:
+    return (f"{keys} would give it the keys of other Hermes processes; move what is in it to the .env of the Hermes "
+            "root")
 
 
 def _passed(environ: Mapping[str, str]) -> dict[str, str]:

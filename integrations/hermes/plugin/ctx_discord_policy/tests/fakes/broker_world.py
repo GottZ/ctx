@@ -65,13 +65,20 @@ class World:
 
     def __init__(self, folder: Path, settings: dict, key: str = KEY, **member) -> None:
         from dsp.broker.launch import Broker
-        from dsp.broker.second_hermes import Member, _free_port
+        from dsp.broker.second_hermes import Member
 
-        self.folder, self.port = Path(folder), _free_port()
-        self.key, self.pid = key, 0
+        self.folder, self.key, self.pid = Path(folder), key, 0
         self.member = Member(name="members", folder=self.folder / "members", key=key, **member)
         self.home = self.member.folder / "run" / "hermes"
-        self.broker = Broker(port=self.port, folder=self.folder, settings=settings, members=[self.member])
+        self.broker = Broker(port=0, folder=self.folder, settings=settings, members=[self.member])
+
+    @property
+    def port(self) -> int:
+        return self.broker.port
+
+    @port.setter
+    def port(self, port: int) -> None:
+        self.broker.port = port
 
     def status(self) -> dict:
         """What the running broker wrote; an earlier one's is none. ``pid``: the broker's, where it is not our child."""
@@ -106,14 +113,6 @@ class World:
         link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=give_up_after or 600)
         body = {"model": "hermes-agent", "stream": True, "messages": [
             {"role": "system", "content": "You talk to members."}, {"role": "user", "content": text}]}
-        while True:
-            try:
-                link.connect()
-                break
-            except ConnectionRefusedError:              # a broker that was just started does not listen yet
-                assert self.broker.running() and time.monotonic() - began < 20, self.log()
-                time.sleep(0.02)
-        began = time.monotonic()
         link.request("POST", "/v1/chat/completions", json.dumps(body), {
             "Authorization": f"Bearer {self.key if key is None else key}", "Content-Type": "application/json",
             "X-Hermes-Session-Id": session})

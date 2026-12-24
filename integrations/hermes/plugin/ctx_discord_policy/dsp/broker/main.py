@@ -1,8 +1,9 @@
 """The broker process: ``python -P main.py``, started by the gateway (``launch.py``) and ended by its end.
 
 Standard input: one line of JSON, what to serve (:func:`parse`), keys included: that way none is on a command line or
-in a file. After it nothing more comes, and the end of the input means that the gateway is gone, however it went. Its
-log is standard error, a file the gateway's side opens; what it is doing stands in the status file.
+in a file. After it nothing more comes, and the end of the input means that the gateway is gone, however it went. The
+port it answers on is the gateway's: it gets the open socket from there and opens none itself (``launch.py`` says why).
+Its log is standard error, a file the gateway's side opens; what it is doing stands in the status file.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -31,8 +33,9 @@ logger = logging.getLogger("ctx_discord_policy.broker")
 UPKEEP = 5.0            # seconds between two looks at what is idle and at the gateway
 
 
-def parse(line: str) -> tuple[int, int, Path, Path, Settings, list[Member], list[str]]:
-    """``(port, gateway's process, status file, log, settings, members, what was wrong with the settings)``."""
+def parse(line: str) -> tuple[Any, int, Path, Path, Settings, list[Member], list[str]]:
+    """``(the socket as it was handed over, gateway's process, status file, log, settings, members, what was wrong with
+    the settings)``."""
     raw = json.loads(line)
     settings, wrong = read(raw.get("settings") or {})
     members = [Member(name=m["name"], folder=Path(m["folder"]), key=m["key"], env=m.get("env") or {},
@@ -41,17 +44,18 @@ def parse(line: str) -> tuple[int, int, Path, Path, Settings, list[Member], list
                       **({"argv": tuple(m["argv"])} if "argv" in m else {})) for m in raw["members"]]
     if len({m.key for m in members}) != len(members) or not all(m.key for m in members):
         raise ValueError("each member profile needs a key of its own")
-    return (int(raw["port"]), int(raw["gateway_pid"]), Path(raw["status_file"]), Path(raw["log_file"]), settings,
+    return (raw["listener"], int(raw["gateway_pid"]), Path(raw["status_file"]), Path(raw["log_file"]), settings,
             members, wrong)
 
 
 class Broker:
-    def __init__(self, port: int, gateway: int, status: Path, log: Path, settings: Settings,
+    def __init__(self, listener: socket.socket, gateway: int, status: Path, log: Path, settings: Settings,
                  members: list[Member]) -> None:
         from dsp.broker.server import Server
         from dsp.broker.turns import Turns
 
-        self.port, self.gateway, self.status, self.log, self.settings = port, gateway, status, log, settings
+        self.listener, self.port = listener, int(listener.getsockname()[1])
+        self.gateway, self.status, self.log, self.settings = gateway, status, log, settings
         self.over = asyncio.Event()
         self._written: dict[str, Any] = {}
         self.helpers = {m.name: SecondHermes(m, settings, self._write_status, self._up(m.name)) for m in members}
@@ -64,16 +68,10 @@ class Broker:
         return settle
 
     async def serve(self) -> None:
-        # The broker of a gateway that was just killed may still have the port while it ends.
-        until = time.monotonic() + self.settings.member_start_seconds
-        while True:
-            try:
-                self.port = await self.server.listen(self.port)
-                break
-            except OSError as exc:
-                if time.monotonic() > until or self.over.is_set():
-                    raise OSError(f"port {self.port}: {exc}") from exc
-                await asyncio.sleep(0.2)
+        # Kept open to the very end, also by a broker whose gateway was killed: the port is nobody else's before the last
+        # second Hermes is gone, which could take it and be sent what the next gateway has for the next broker.
+        held = self.listener.dup()
+        await self.server.listen(self.listener)
         logger.info("listening on 127.0.0.1:%d", self.port)
         for second in self.helpers.values():
             second.start_now()
@@ -93,6 +91,7 @@ class Broker:
             await asyncio.gather(self.server.close(), *(second.close() for second in self.helpers.values()),
                                  return_exceptions=True)
             self._write_status()
+            held.close()
 
     def _write_status(self) -> None:
         """What ``status`` and ``/policy`` can show without asking this process. No key, no message."""
@@ -118,10 +117,11 @@ class Broker:
 
 
 async def _main(line: str) -> None:
-    port, gateway, status, log, settings, members, wrong = parse(line)
+    handed, gateway, status, log, settings, members, wrong = parse(line)
+    listener = socket.socket(fileno=handed) if isinstance(handed, int) else socket.fromshare(bytes.fromhex(handed))
     for sentence in wrong:
         logger.warning("setting %s", sentence)
-    broker, loop = Broker(port, gateway, status, log, settings, members), asyncio.get_running_loop()
+    broker, loop = Broker(listener, gateway, status, log, settings, members), asyncio.get_running_loop()
 
     def wait_for_the_end() -> None:
         while sys.stdin.readline():

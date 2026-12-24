@@ -135,7 +135,7 @@ def make(source, model, tmp_path_factory):
     _make.compiled = compiled
     yield _make
     for world in made:
-        world.broker.stop(40)
+        world.broker.close(40)
 
 
 @pytest.fixture(scope="module")
@@ -197,7 +197,7 @@ def test_the_second_hermes_reaches_nothing_outside_of_its_folder(world):
     assert not names & {"HERMES_SRC", "CONTRACT_OUT", "DISCORD_BOT_TOKEN"}, "more of the gateway's than it was given"
     if not landlock_abi():
         pytest.fail("this kernel has no Landlock; the test needs one that has it")
-    assert status["confined"], status
+    assert status["confined"] == (landlock_abi() >= 9), status
     for what in ("read the root's file", "list the root", "write into the root", "a FIFO in the root",
                  "the gateway's environment"):
         assert seen[what] == "PermissionError", (what, seen)
@@ -332,7 +332,6 @@ sys.path[:0] = [{root!r}, {tests!r}]
 from pathlib import Path
 from fakes.broker_world import World
 world = World(Path({folder!r}), {settings!r}, files=json.loads({files!r}), code=({src!r},))
-world.broker.port = world.port
 world.broker.start()
 print(json.dumps([world.port, world.broker.process.pid]), flush=True)
 time.sleep(3600)

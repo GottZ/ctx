@@ -1,7 +1,11 @@
 """The second Hermes' own first lines: set its limits (``confine.py``), then run Hermes in this very process.
 
-Started by the keeper as ``python -P inside.py``, with what to do as JSON in one environment variable (no key among
-it). Hermes is run the documented way, ``python -m hermes_cli.main gateway run``, from here instead of from a shell: a
+Started by the keeper as ``python -I inside.py``, with what to do as JSON in one environment variable (no key among
+it). ``-I``: until the limits are set, Python itself takes nothing from the environment or from a home folder. The
+second Hermes' own folder holds both, a place for compiled files (``PYTHONPYCACHEPREFIX``) and one Python runs files of
+at every start (``~/.local/lib/python…/site-packages/*.pth``), so what an earlier one left there would run in here
+without its limits. Both are given to Hermes after that (:func:`_as_hermes_has_it`), and only then does the process go
+to work in that folder: an empty entry in ``LD_LIBRARY_PATH`` means the folder it starts in. Hermes is run the documented way, ``python -m hermes_cli.main gateway run``, from here instead of from a shell: a
 process that was once started without its limits cannot be given them later, and this process is no ``hermes gateway
 run`` to anything that looks for one by its command line (``hermes gateway stop --all`` ends the gateway, and this
 with it).
@@ -24,25 +28,37 @@ def _confine():
     return module
 
 
+def _as_hermes_has_it(python: dict) -> None:
+    """What ``PYTHONPATH`` and the like would have done at the start, and for the processes Hermes starts."""
+    os.environ.update(python["environ"])
+    sys.path[:0] = python["path"]
+    sys.pycache_prefix = python["environ"].get("PYTHONPYCACHEPREFIX")
+    os.chdir(python["cwd"])
+
+
 def main() -> None:
     orders = json.loads(os.environ.pop(ORDERS))
     confine = _confine()
     confine.end_with(int(orders["parent"]))
     os.umask(0o077)
     done = confine.limits(int(orders["memory_bytes"]), int(orders["nice"]))
-    done.update(landlock=0, left_open=[])
-    if orders["confinement"] != "off":
-        try:
-            done["landlock"] = confine.landlock(orders["reads"], orders["writes"])
-            done["left_open"] = confine.left_open([*orders["reads"], *orders["writes"]], orders["keep_out"])
-        except OSError as exc:
-            done["landlock_error"] = str(exc)
+    done["landlock"] = 0
+    try:
+        done["landlock"] = confine.landlock(orders["reads"], orders["writes"], orders["port"])
+    except OSError as exc:
+        done["landlock_error"] = str(exc)
+    # What it can do all the same, for the state and for a setting that asks for everything. Nothing here: confined.
+    done["open"] = confine.missing(done["landlock"]) + [
+        f"read {path}, which lies in a folder Hermes needs"
+        for path in confine.left_open([*orders["reads"], *orders["writes"]], orders["keep_out"]) if done["landlock"]]
     report = orders.get("report_fd")
     if report is not None:
         with os.fdopen(int(report), "w", encoding="utf-8") as out:
             out.write(json.dumps(done) + "\n")
-    if orders["confinement"] == "required" and (not done["landlock"] or done["left_open"]):
-        sys.exit("ctx_discord_policy: this process cannot be confined to its own folder, and the settings require it")
+    if orders["confinement_required"] and done["open"]:
+        sys.exit("ctx_discord_policy: not started, as the settings require that it is confined to its own folder. "
+                 "It could still " + "; ".join(done["open"]))
+    _as_hermes_has_it(orders["python"])
     sys.argv = list(orders["argv"])
     if orders.get("module"):
         runpy.run_module(orders["module"], run_name="__main__", alter_sys=True)
