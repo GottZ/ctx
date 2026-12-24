@@ -306,7 +306,7 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 		if !ok {
 			drifts = append(drifts, Drift{
 				Class: ClassMissingObject, Severity: SeverityBreaking,
-				Object: "index:" + name, Detail: "index missing",
+				Object: "index:" + name, Detail: "index missing" + missingIndexAdvice(name, spec, live),
 			})
 			continue
 		}
@@ -415,6 +415,23 @@ func otherIndexAdvice(name string, spec IndexSpec, live LiveSnapshot) string {
 		"behind a transaction that has read the table it ends at the lock_timeout, whose 200ms are an example, with nothing changed, and is run again by itself. "+
 		"Where a constraint holds the other index PostgreSQL refuses the swap: drop that constraint, then run the swap again.%[7]s The migration that builds it: %[4]s",
 		build, quoteIdent(name), beside, file, setStatistics(beside, spec.Statistics, nil), undo, chunks)
+}
+
+// missingIndexAdvice is the build of a declared index that is not there: ctxd
+// builds some of them itself (contract.build_indexes) and the others not. "" for
+// one that no migration builds by its name (otherIndexAdvice).
+func missingIndexAdvice(name string, spec IndexSpec, live LiveSnapshot) string {
+	file := migrationBuilding(name)
+	if file == "" {
+		return ""
+	}
+	_, on, _ := strings.Cut(spec.Def, " ON public.")
+	table, _, _ := strings.Cut(on, " ")
+	build, chunks := concurrentBuild(spec.Def)+";", ""
+	if onHypertable(live, table) {
+		build, chunks = chunkwiseBuild(spec.Def), " "+hypertableBuild
+	}
+	return ". " + uniqueBuild(build) + "Build it: " + build + setStatistics(quoteIdent(name), spec.Statistics, nil) + " The migration that builds it: " + file + "." + chunks
 }
 
 // setStatistics are the statements that give an index the statistics targets

@@ -265,11 +265,19 @@ func TestAdvice_WhatCtxdSays(t *testing.T) {
 	})
 	t.Run("nothing but a setting", func(t *testing.T) {
 		quoting := testdb.WithSessionSettings(t, pool, map[string]string{"quote_all_identifiers": "on"})
-		execAll(t, pool, `CREATE UNIQUE INDEX uq_context_category_title_scope ON context_blocks (category, title, scope) WHERE NOT is_archived`)
+		execAll(t, pool, `CREATE UNIQUE INDEX uq_context_category_title_scope ON context_blocks (category, title, scope) WHERE NOT is_archived`,
+			`DROP INDEX idx_blobs_scope_updated`)
 		if err := settle(quoting); err != nil {
 			t.Errorf("ctxd takes its own indexes for somebody else's: %v", err)
 		}
-		reportHolds(t, pool, "the retired index went", nil, nil)
+		reportHolds(t, pool, "the retired index went, the missing one was built", nil, nil)
+		for _, conn := range quoting.AcquireAllIdle(ctx) {
+			var left string
+			if err := conn.QueryRow(ctx, `SELECT current_setting('quote_all_identifiers')`).Scan(&left); err != nil || left != "on" {
+				t.Errorf("the session's own setting afterwards: %s (%v), want on", left, err)
+			}
+			conn.Release()
+		}
 		// With nothing to build it asks for no lock another instance could hold.
 		other, err := pool.Acquire(ctx)
 		if err != nil {
@@ -284,10 +292,6 @@ func TestAdvice_WhatCtxdSays(t *testing.T) {
 		}
 		if _, err := other.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
 			t.Fatal(err)
-		}
-		var left string
-		if err := quoting.QueryRow(ctx, `SELECT current_setting('quote_all_identifiers')`).Scan(&left); err != nil || left != "on" {
-			t.Errorf("the session's own setting afterwards: %s (%v), want on", left, err)
 		}
 	})
 }
@@ -310,6 +314,10 @@ func TestAdvice_IsFollowed(t *testing.T) {
 			object: "trigger:context_blocks.trg_block_fulltext", after: "did not pass it: ", before: " (Behind"},
 		{what: "a leftover index", damage: []string{invalid("idx_temporal_source_time")},
 			object: "index:idx_temporal_source_time", after: "build it again: ", before: " The migration"},
+		{what: "a missing index whose migration sets more", damage: []string{`DROP INDEX idx_blocks_guard_keys`},
+			object: "index:idx_blocks_guard_keys", after: "Build it: ", before: " The migration"},
+		{what: "a missing unique index", damage: []string{`DROP INDEX uq_blocks_identity`},
+			object: "index:uq_blocks_identity", after: "Build it: ", before: " The migration"},
 		{what: "a leftover index whose migration sets more", damage: []string{invalid("idx_blocks_guard_keys")},
 			object: "index:idx_blocks_guard_keys", after: "build it again: ", before: " The migration"},
 		{what: "a leftover index on a hypertable", damage: []string{invalid("idx_llm_log_apikey")},
@@ -370,7 +378,7 @@ func TestAdvice_TheRollbackAnchor(t *testing.T) {
 	if d == nil {
 		t.Fatal("no finding about an index of the anchor that is gone")
 	}
-	follow(t, dsn, d.Detail, "Build it again: ", " Or give up")
+	follow(t, dsn, d.Detail, "Build it again: ", " or give up")
 	if d := anchor(); d != nil {
 		t.Errorf("after the advice: %+v", d)
 	}

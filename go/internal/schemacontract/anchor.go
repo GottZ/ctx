@@ -232,7 +232,7 @@ func anchorIndexFinding(m Manifest, live LiveSnapshot, id string, a *RollbackAnc
 	def, ok := live.IndexDefs[ix.Name]
 	if !ok {
 		return anchorLost(id) + ". Without it embed-migration rollback refuses, or ends without " + ix.Of + ". Build it again: " + concurrentBuild(ix.Definition) +
-			"; Or give up the way back with `ctx admin embed-migration cleanup`, which refuses while an object the rollback needs is missing. Then drop what is left of the anchor first: " + dropAnchor + briefNote
+			"; or give up the way back with `ctx admin embed-migration cleanup`, which refuses while an object the rollback needs is missing. Then drop what is left of the anchor first: " + dropAnchor + briefNote
 	}
 	if !a.isLeft(m.Indexes[ix.Of], ix, def) {
 		return "part of the rollback anchor of migration " + id + ", and not the index it left, so embed-migration rollback refuses: it would put " + def + " back as " + ix.Of +

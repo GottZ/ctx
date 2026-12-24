@@ -64,7 +64,7 @@ func rebuildAdvice(name string, spec IndexSpec, inv InvalidIndex, hypertable boo
 	drop, build, chunks := "DROP INDEX CONCURRENTLY "+qname+";", concurrentBuild(inv.Def)+";", ""
 	if hypertable {
 		drop, build = briefly("DROP INDEX "+qname+";"), chunkwiseBuild(inv.Def)
-		chunks = briefNote + " " + hypertableBuild
+		chunks = " " + hypertableBuild
 	}
 	s := uniqueBuild(build) + "Drop it and build it again: " + drop + " " + build + setStatistics(quoteIdent(name), spec.Statistics, nil)
 	if file := migrationBuilding(name); file != "" {
@@ -100,9 +100,10 @@ func briefly(stmt string) string { return "DO $$ BEGIN " + briefLock + " " + stm
 const briefNote = " (Behind a transaction that is still at the table this ends at the lock_timeout, an example, with nothing changed: run it again.)"
 
 // hypertableBuild says why the build of an index on a hypertable reads as it
-// does.
+// does. A build that gives up leaves nothing or an INVALID index, by where it was,
+// and each is a finding with its statements.
 const hypertableBuild = "On a hypertable TimescaleDB refuses CONCURRENTLY; this build takes one chunk at a time and keeps the writers of that one out. " +
-	"It gives up behind a writer it would wait for longer than the lock_timeout, an example; what it leaves INVALID then is dropped and built again."
+	"What would wait for a transaction longer than the lock_timeout, an example, gives up: go on then with what `ctx contract` says. (RESET gives your session its default back.)"
 
 // chunkwiseBuild turns pg_get_indexdef's statement into those that build the
 // index of a hypertable chunk by chunk (hypertableBuild). The wait for a writer,

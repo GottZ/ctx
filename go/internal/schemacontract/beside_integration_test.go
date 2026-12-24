@@ -95,6 +95,14 @@ func TestAdvice_AnIndexOfAHypertableBesideAWriter(t *testing.T) {
 	follow(t, dsn, detail, "build it again: ", " The migration")
 	reportHolds(t, pool, "built again", nil, nil)
 
+	// The writer came between the DROP and the build: nothing stands, and the
+	// finding has the build alone.
+	execAll(t, pool, `DROP INDEX `+name)
+	detail = adviceOn(t, pool, object)
+	givesUp(t, pool, dsn, row("2026-01-06"), statementsOf(t, detail, "Build it: ", " The migration"))
+	follow(t, dsn, detail, "Build it: ", " The migration")
+	reportHolds(t, pool, "built alone", nil, nil)
+
 	execAll(t, pool, `DROP INDEX `+name, `CREATE INDEX `+name+` ON context_llm_log (api_key_id)`)
 	detail = adviceOn(t, pool, object)
 	failures := givesUp(t, pool, dsn, row("2026-01-07"), statementsOf(t, detail, "swap the two: ", " The swap drops"))
