@@ -6,6 +6,25 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.3] — 2026-12-24
+
+Hermes 1.1.0 changed how much of an MCP answer a plugin gets (NousResearch/hermes-agent `ec9175fb7fad`). Up to
+1.0.8 `call_mcp` cut every answer at 64 KB and marked it; now JSON arrives whole, and only a text that is no JSON is
+cut, at another length, and marked.
+
+- **An answer Hermes cut is recognised by what arrives, not by a length** (`mcp_client.py`, `_host_answer`). The
+  mark fails the call on every Hermes, as before; the error no longer names 64 KB, which holds only before 1.1.0. On
+  Hermes 1.1.0 a part longer than that reaches the plugin whole, so a checkpoint through `call_mcp` also passes with
+  a ctx before 5.71.0, whose `get` answers whole blocks only.
+- **A cut search answer no longer counts as "no such block"** (`_rows`). Hermes' own MCP client cuts any text over
+  2,000,000 characters in the middle, on every supported Hermes, and says so only in the text. Through the tool
+  dispatch such an answer to the head search was read as one without a row: a process that had not written the
+  root's chain itself started a new one and wrote its head over the old, so nothing named the earlier manifests
+  any more. An answer that is not JSON now fails the search, also for recall and the agent's `ctx_search`; ctx
+  answers every search as JSON. `get` and the retrieval-only `query` failed on such an answer before.
+- **Tests** ask the running Hermes what it cuts instead of reading its constant, which 1.1.0 removed; the plugin's
+  workflow runs them on a Hermes of each kind (its release pin is 1.1.0 now).
+
 ## [ctx_checkpoint 0.21.2] — 2026-12-22
 
 `access provision` uses what `keyset-provision` of ctx 5.103.57 offers, and the points an independent review

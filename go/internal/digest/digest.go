@@ -261,17 +261,23 @@ func stubLanguage(lang string) string {
 //
 // What survives translation verbatim: the two CLI lines. They are commands, and
 // a translated command does not run.
+//
+// The search is a listing by the root map's own tags and not a text search. The
+// title is one word to the full-text index, which "root-map" does not match, and
+// a text search without types leaves the map out where
+// search.leave_out_never_ranked is on. By the type alone the maps of every scope
+// the caller reads share one page, newest first.
 func stubText(homeScope, language string) string {
 	if lang := stubLanguage(language); lang != "" && lang != "de" {
 		return "This map has been superseded.\n" +
 			"The root map of this scope is called: root-map-" + homeScope + "\n" +
-			"  ctx search index query:root-map    ·    ctx get <id from the result list>\n" +
+			"  ctx search index tags_all:root-map," + homeScope + "    ·    ctx get <id from the result list>\n" +
 			"It groups by topic clusters (Louvain over the dream graph) rather than by\n" +
 			"category and is capped at ~15 KB. Produced by the overview rebuild cycle.\n"
 	}
 	return "Diese Karte wurde abgelöst.\n" +
 		"Die Wurzel-Map dieses Scopes heißt: root-map-" + homeScope + "\n" +
-		"  ctx search index query:root-map    ·    ctx get <id aus der Trefferliste>\n" +
+		"  ctx search index tags_all:root-map," + homeScope + "    ·    ctx get <id aus der Trefferliste>\n" +
 		"Sie gliedert nach Themen-Clustern (Louvain über den Dream-Graphen) statt nach\n" +
 		"Kategorien und ist auf ~15 KB gedeckelt. Erzeugt am Overview-Rebuild-Zyklus.\n"
 }
@@ -281,9 +287,8 @@ func stubText(homeScope, language string) string {
 // block it wrote, "" when it wrote none.
 //
 // Why a stub rather than archiving the block: an archived block is gone from
-// `ctx get` and `ctx search`, so every consumer that looks the map up where the
-// ctx-digest skill tells them to (`ctx search index query:topic-map`) would find
-// nothing AND no hint where to go instead. 300 B is the cheapest possible
+// `ctx get` and `ctx search`, so every consumer that looks the map up by its
+// title or its tags would find nothing AND no hint where to go instead. 300 B is the cheapest possible
 // forwarding address, and it reaches the consumers exactly where they search
 // (E2-02/E9-02 — the stub carries the transition; archiving the two dead
 // scope blocks is its own decided wave).

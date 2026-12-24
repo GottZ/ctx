@@ -333,7 +333,7 @@ func searchCmd(getClient func() (*Client, error)) *cobra.Command {
   ctx search decisions query:guard tags:security limit:5
   ctx search tags_all:acme,invoice
   ctx search decisions "title:Guard thresholds are per type"
-  ctx search index query:topic-map types:system-meta
+  ctx search "query:compaction checkpoint head" types:checkpoint
   ctx search cluster:019c9629-0000-7000-9000-00000000a001
   ctx search learnings query:prompt --lines | cut -f1`,
 		RunE: func(cmd *cobra.Command, args []string) error {

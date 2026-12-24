@@ -167,7 +167,8 @@ func cappedCategoryHeader(name string, n, listed int) string {
 
 func truncationNote(listed, blocks, budget int) string {
 	return fmt.Sprintf("Truncated: %d of %d blocks listed, this map is capped at %d bytes. "+
-		"A category lists its first titles in title order; `ctx search <category> query:<words>` finds the others.\n",
+		"A category lists its first titles in title order; `ctx search <category> query:<words>` finds the others, "+
+		"those of type system-meta with types:system-meta.\n",
 		listed, blocks, budget)
 }
 

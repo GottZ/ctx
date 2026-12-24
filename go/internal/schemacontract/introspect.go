@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -379,10 +380,10 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 		if err := rows.Scan(&name, &oid, &def, &relopts, &valid, &ready, &table, &relname, &build); err != nil {
 			return nil, nil, nil, err
 		}
-		defs[name] = normalizeDef(def)
+		defs[name] = withoutOperatorParams(name, normalizeDef(def))
 		specs[name] = IndexSpec{
 			DefHash:    sha256Hex(defs[name]),
-			RelOptions: parseRelOptions(relopts),
+			RelOptions: parseRelOptions(name, relopts),
 		}
 		if valid {
 			continue
@@ -399,17 +400,46 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 	return specs, defs, invalid, rows.Err()
 }
 
-func parseRelOptions(opts []string) map[string]string {
-	if len(opts) == 0 {
-		return nil
-	}
+// operatorParams are, per index, the storage parameters the contract does not
+// compare: a migration sets a value, and the operator may set another for his
+// store, or none. Only one belongs here that decides what the index costs and
+// never what a statement on it answers, and whose index no part of ctx knows by
+// its whole definition: the guard reads idx_blocks_guard_keys only while
+// pg_get_indexdef is what migration 208 built, parameters included
+// (internal/guard/secondsource.go).
+var operatorParams = map[string][]string{
+	"idx_context_ts_de": {"gin_pending_list_limit"}, // migration 215
+	"idx_context_ts_en": {"gin_pending_list_limit"},
+}
+
+// withoutOperatorParams is the definition of an index as pg_get_indexdef shows
+// it, less the operatorParams of its WITH clause, and less the clause when
+// nothing else is in it.
+func withoutOperatorParams(index, def string) string {
+	return storageParamsRe.ReplaceAllStringFunc(def, func(clause string) string {
+		params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(clause, " WITH ("), ")"), ", ")
+		params = slices.DeleteFunc(params, func(p string) bool {
+			name, _, _ := strings.Cut(p, "=")
+			return slices.Contains(operatorParams[index], name)
+		})
+		if len(params) == 0 {
+			return ""
+		}
+		return " WITH (" + strings.Join(params, ", ") + ")"
+	})
+}
+
+func parseRelOptions(index string, opts []string) map[string]string {
 	m := make(map[string]string, len(opts))
 	for _, o := range opts {
 		parts := strings.SplitN(o, "=", 2)
-		if len(parts) != 2 {
+		if len(parts) != 2 || slices.Contains(operatorParams[index], parts[0]) {
 			continue
 		}
 		m[parts[0]] = parts[1]
+	}
+	if len(m) == 0 {
+		return nil
 	}
 	return m
 }

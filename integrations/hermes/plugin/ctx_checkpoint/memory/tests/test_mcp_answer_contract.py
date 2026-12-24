@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from ctx_plugin.checkpoint import ChainWriter, _ChainRun, window_writes
-from ctx_plugin.client import store_action, store_block_id
+from ctx_plugin.client import CtxApiError, store_action, store_block_id
 from ctx_plugin.mcp_client import McpClient
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "mcp_answers.json").read_text(encoding="utf-8"))
@@ -137,6 +137,22 @@ def test_the_head_lookup_reads_search_and_get_answers():
     assert search_args["query"] == FIXTURE["search"]["query"]
     assert search_args["types"] == FIXTURE["search"]["types"]
     assert calls[1] == ("mcp__ctx__get", {"id": BLOCK_ID})
+
+
+@pytest.mark.parametrize("text", ["null", "[]", ""])
+def test_a_search_answer_without_rows_is_no_match(text):
+    client, _calls = _client({"search": text})
+    assert client.search("head") == {"success": True, "results": [], "count": 0}
+
+
+def test_a_search_answer_that_is_not_json_fails_the_search_without_echoing_it():
+    """ctx answers every search as JSON: a text that does not parse was cut on the way (0.21.3)."""
+    whole = _search_answer()
+    cut = whole[: len(whole) // 2] + "\n\n... [MCP RESULT TRUNCATED] ...\n\n" + whole[-9:]
+    client, _calls = _client({"search": cut})
+    with pytest.raises(CtxApiError, match="the answer is not JSON") as raised:
+        client.search("head")
+    assert WRITE["title"] not in str(raised.value)
 
 
 def test_the_head_lookup_falls_back_on_the_refusal_of_a_server_before_342():
