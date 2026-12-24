@@ -234,7 +234,9 @@ type refusedEntity struct {
 	at   time.Time // its forge updated_at
 	err  error
 
-	draft string // the block of one the push creates, which has no number yet
+	draft string   // the block of one the push creates, which has no number yet
+	marks []string // the marks of one the client could not read (marksIn)
+	issue int64    // the number of the issue such a comment is on, 0 where it cannot be read
 }
 
 func (r refusedEntity) String() string {
@@ -297,9 +299,10 @@ func entityRefused(err error) bool {
 func withoutNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
 
 // capIssue cuts what iss puts into its block beside the body (which
-// ForgeIssueBase caps) and notes the fields it cut (store.CapForgeMeta).
+// ForgeIssueBase caps) and notes the fields it cut (store.CapForgeMeta). The mark
+// of the create is no part of the text (withoutMark).
 func capIssue(iss IssueRemote, most int) IssueRemote {
-	iss.Title, iss.Body, iss.State, iss.Milestone = withoutNUL(iss.Title), withoutNUL(iss.Body), withoutNUL(iss.State), withoutNUL(iss.Milestone)
+	iss.Title, iss.Body, iss.State, iss.Milestone = withoutNUL(iss.Title), withoutMark(withoutNUL(iss.Body)), withoutNUL(iss.State), withoutNUL(iss.Milestone)
 	for _, names := range []*[]string{&iss.Labels, &iss.Assignees} {
 		*names = slices.Clone(*names)
 		for i, name := range *names {
@@ -1002,7 +1005,7 @@ func (a *Applier) ApplyComments(ctx context.Context, project store.ProjectRow, c
 func (a *Applier) applyComment(ctx context.Context, project store.ProjectRow, writable []string,
 	c CommentRemote, parentBlockID string, m store.SyncMap, exists bool) (ApplyResult, error) {
 
-	forgeFields, forgeH, cappedBody, truncated := ForgeCommentBase(withoutNUL(c.Body))
+	forgeFields, forgeH, cappedBody, truncated := ForgeCommentBase(withoutMark(withoutNUL(c.Body)))
 	fUpdated := c.UpdatedAt
 
 	if !exists {

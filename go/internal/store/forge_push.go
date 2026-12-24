@@ -46,6 +46,7 @@ type IssuePushCandidate struct {
 	BaseHash   string
 	BaseFields json.RawMessage
 	ForgeStamp *time.Time // the mapping's forge_updated_at
+	Mark       string     // of a draft: the mark of a create without a recorded outcome (PendingCreate), "" for none
 	Block      Block      // ID, Title, Content, Metadata, Scope, WorkflowStatus
 }
 
@@ -57,6 +58,7 @@ type CommentPushCandidate struct {
 	BaseHash      string
 	BaseFields    json.RawMessage
 	ForgeStamp    *time.Time
+	Mark          string // as IssuePushCandidate.Mark
 	BlockID       string
 	Content       string
 	Metadata      map[string]any
@@ -70,7 +72,7 @@ type CommentPushCandidate struct {
 // is not the project's to send.
 func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]IssuePushCandidate, error) {
 	rows, err := pool.Query(ctx, `
-		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
+		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at, COALESCE(m.metadata->'creating'->>'mark', ''),
 		       b.id::text, b.title, b.content, b.metadata, b.scope, COALESCE(b.workflow_status,'')
 		  FROM context_project_sync_map m
 		  JOIN context_projects p ON p.id = m.project_id
@@ -87,7 +89,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 	var out []IssuePushCandidate
 	for rows.Next() {
 		var c IssuePushCandidate
-		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp,
+		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp, &c.Mark,
 			&c.Block.ID, &c.Block.Title, &c.Block.Content, &c.Block.Metadata, &c.Block.Scope, &c.Block.WorkflowStatus); err != nil {
 			return nil, fmt.Errorf("store: scan issue push candidate: %w", err)
 		}
@@ -108,7 +110,7 @@ func ListIssuePushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID 
 // (issue #509).
 func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectID string, limit int) ([]CommentPushCandidate, error) {
 	rows, err := pool.Query(ctx, `
-		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at,
+		SELECT m.forge_id, m.base_hash, m.metadata->'base_fields', m.forge_updated_at, COALESCE(m.metadata->'creating'->>'mark', ''),
 		       b.id::text, b.content, b.metadata, COALESCE(pm.forge_id, 0)
 		  FROM context_project_sync_map m
 		  JOIN context_projects p ON p.id = m.project_id
@@ -128,7 +130,7 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 	var out []CommentPushCandidate
 	for rows.Next() {
 		var c CommentPushCandidate
-		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp,
+		if err := rows.Scan(&c.ForgeID, &c.BaseHash, &c.BaseFields, &c.ForgeStamp, &c.Mark,
 			&c.BlockID, &c.Content, &c.Metadata, &c.ParentForgeID); err != nil {
 			return nil, fmt.Errorf("store: scan comment push candidate: %w", err)
 		}
@@ -157,8 +159,10 @@ func ListCommentPushCandidates(ctx context.Context, pool *pgxpool.Pool, projectI
 // fails, the number is recorded without it (pushCreated.finalize), and where the
 // connection is lost with it, on another one (RecordPushCreate). Where the
 // answer to the POST is lost, the database takes nothing any more, or the process
-// ends between the two, the forge issue exists without a local number and a
-// re-run creates a duplicate — the documented dual-write window (v1; §4.5.3).
+// ends between the two, the mapping keeps the mark of the create (MarkCreate), by
+// which the entity is found at the forge, and this runs for it then. A mapping that
+// has the number by then, because another instance found the entity, is left as it
+// is: a pull may have decided over the entity since.
 //
 // forgeUpdatedAt is the forge's updated_at the create's answer carried (nil:
 // none it could read): the mapping's forge stamp, as a pull records it
@@ -182,7 +186,7 @@ func FinalizePushCreateIssue(ctx context.Context, db pushDB, projectID, blockID 
 			}
 			// The rename below gives the row this transaction's now(), so its
 			// time here is of no account.
-			if err := c.record(ctx, tx, holds, nil); err != nil {
+			if recorded, err := c.record(ctx, tx, holds, nil); err != nil || !recorded {
 				return err
 			}
 			// Block title rename "#L<seq>"→"#<nr>" ($2 is the fully built "#<nr>" prefix,
@@ -236,27 +240,50 @@ type pushCreated struct {
 // record writes the mapping: forge_id 0→id, base := the version sent, keyed on
 // block_id (the per-block unique index), so the change of the primary key is a
 // plain UPDATE. holds says that the block is still at that version, at its
-// updated_at (nil: the transaction's now()); it stays a push candidate else. A
-// mapping that has another number by now is left alone.
-func (c pushCreated) record(ctx context.Context, db pgxdb.Execer, holds bool, at *time.Time) error {
-	if _, err := db.Exec(ctx, `
+// updated_at (nil: the transaction's now()); it stays a push candidate else. The
+// mark of the create goes. A mapping that has a number by now is left alone
+// (recorded false): the entity was found by its mark, and what a pull wrote since,
+// a newer base or a flag, stands. Another number than this one is an error: the
+// draft is at the forge twice.
+func (c pushCreated) record(ctx context.Context, db createdDB, holds bool, at *time.Time) (recorded bool, err error) {
+	tag, err := db.Exec(ctx, `
 		UPDATE context_project_sync_map
 		   SET forge_id = $2, base_hash = $3, synced_at = CASE WHEN $6 THEN COALESCE($7::timestamptz, now()) ELSE '-infinity' END,
 		       conflict = false, conflict_at = NULL,
-		       metadata = metadata || $4::jsonb,
+		       metadata = (metadata - 'creating') || $4::jsonb,
 		       forge_updated_at = COALESCE($5::timestamptz, forge_updated_at)
-		 WHERE block_id = $1::uuid AND entity_kind = $8 AND forge_id IN (0, $2)`,
-		c.blockID, c.forgeID, c.hash, baseFieldsMeta(c.fields), c.stamp, holds, at, c.kind); err != nil {
-		return fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
+		 WHERE block_id = $1::uuid AND entity_kind = $8 AND forge_id = 0`,
+		c.blockID, c.forgeID, c.hash, baseFieldsMeta(c.fields), c.stamp, holds, at, c.kind)
+	if err != nil {
+		return false, fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
 	}
-	return nil
+	if tag.RowsAffected() > 0 {
+		return true, nil
+	}
+	var has int64
+	err = db.QueryRow(ctx, `SELECT forge_id FROM context_project_sync_map WHERE block_id = $1::uuid AND entity_kind = $2`, c.blockID, c.kind).Scan(&has)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return false, nil // the mapping is gone, or its project syncs with another repository
+	case err != nil:
+		return false, fmt.Errorf("store: finalize push create %s mapping: %w", c.kind, err)
+	case has != c.forgeID:
+		return false, fmt.Errorf("store: finalize push create: the forge created %s %d for block %s, which has the number %d already", c.kind, c.forgeID, c.blockID, has)
+	}
+	return false, nil
 }
 
 // pushDB is what a finalize writes on: the connection that holds the push lock
 // of the entity, with no transaction open, or a pool.
 type pushDB interface {
 	pgxdb.Beginner
+	createdDB
+}
+
+// createdDB is what pushCreated.record writes on: also a transaction.
+type createdDB interface {
 	pgxdb.Execer
+	pgxdb.Rower
 }
 
 // finalize runs fn behind the gate of the project's tenant (HoldProjectTenant).
@@ -274,7 +301,8 @@ func (c pushCreated) finalize(ctx context.Context, db pushDB, projectID string, 
 		return fn(tx)
 	})
 	if err != nil {
-		return errors.Join(err, c.record(ctx, db, false, nil))
+		_, alone := c.record(ctx, db, false, nil)
+		return errors.Join(err, alone)
 	}
 	return nil
 }
@@ -282,9 +310,10 @@ func (c pushCreated) finalize(ctx context.Context, db pushDB, projectID string, 
 // RecordPushCreate writes the mapping of an entity (kind issue or comment) the
 // forge created for a draft and whose finalize failed, as finalize does where
 // the connection still stands: the push calls it on another connection. A mapping
-// that has its number already is written once more to the same end.
-func RecordPushCreate(ctx context.Context, db pgxdb.Execer, kind, blockID string, forgeID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time) error {
-	return pushCreated{kind, blockID, forgeID, ctxHash, ctxFields, forgeUpdatedAt}.record(ctx, db, false, nil)
+// that has its number already is left as it is.
+func RecordPushCreate(ctx context.Context, db createdDB, kind, blockID string, forgeID int64, ctxHash string, ctxFields json.RawMessage, forgeUpdatedAt *time.Time) error {
+	_, err := pushCreated{kind, blockID, forgeID, ctxHash, ctxFields, forgeUpdatedAt}.record(ctx, db, false, nil)
+	return err
 }
 
 // renamedBlockIDs runs a title UPDATE that returns (id, title changed) per row
@@ -323,7 +352,8 @@ func FinalizePushCreateComment(ctx context.Context, db pushDB, projectID, blockI
 		if err != nil {
 			return fmt.Errorf("store: finalize push create comment: %w", err)
 		}
-		return c.record(ctx, tx, holds, &at)
+		_, err = c.record(ctx, tx, holds, &at)
+		return err
 	})
 }
 
@@ -709,6 +739,9 @@ const (
 	// resolution wrote can equal the listed one, so the base check alone
 	// lets a pass that listed the entity before it send its listing.
 	PushSkipGated PushSkip = "gated"
+	// PushSkipCreating: a create of the draft was sent, and the forge does not
+	// say yet what became of it (PendingCreate).
+	PushSkipCreating PushSkip = "creating"
 )
 
 // pushLockSQL and pushUnlockSQL take and give back the advisory lock of one

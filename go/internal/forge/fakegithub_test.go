@@ -79,6 +79,7 @@ type fakeGitHub struct {
 	repoAsks    int                   // GET /repos/o/r so far
 	refusals    map[string]refusal    // the answer to a write of an entity that is refused (refuse)
 	afterLook   func()                // one-shot seam of the next GET of one entity, before its answer leaves
+	loss        loss                  // what becomes of the next create, one-shot (loseCreate)
 	repoStatus  int                   // when set, the status GET /repos/o/r fails with (failRepository)
 }
 
@@ -87,6 +88,18 @@ type refusal struct {
 	status int
 	body   string
 }
+
+// loss is what the fake does with a create beside answering it.
+type loss int
+
+const (
+	lossNone    loss = iota
+	loss502          // it lands, and the answer is a 502
+	lossCut          // it lands, and the connection ends
+	lossSilence      // it lands, and no answer comes until the client gives up
+	lossHalf         // it lands, and the answer ends in the middle
+	lossBefore       // it does not land, and the answer is a 502
+)
 
 // fakeStampAnswer is what a write's answer carries as updated_at.
 type fakeStampAnswer int
@@ -110,7 +123,8 @@ type fakeComment struct {
 type fakeIssue struct {
 	Number    int64
 	Updated   time.Time
-	PR        bool // listed with a pull_request field, as GitHub lists pull requests
+	Created   time.Time // zero: listed without a created_at
+	PR        bool      // listed with a pull_request field, as GitHub lists pull requests
 	Title     string
 	Body      string
 	State     string
@@ -435,6 +449,9 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, `{"number":1,"id":1}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/elsewhere/issues/1":
 		_, _ = fmt.Fprintf(w, `{"number":1,"url":%q}`, fakeAPI+r.URL.Path)
+	case r.Method == http.MethodGet && below && entity != "issues/comments" && strings.HasPrefix(entity, "issues/") && strings.HasSuffix(entity, "/comments"):
+		n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(entity, "issues/"), "/comments"), 10, 64)
+		f.serveCommentsOn(w, r, n)
 	case r.Method == http.MethodGet && below && entity != "issues" && entity != "issues/comments":
 		f.serveEntity(w, r, entity)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r":
@@ -502,11 +519,42 @@ func (f *fakeGitHub) posted(body string) (on []fakeComment) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, c := range f.comments {
-		if c.Body == body {
+		if withoutMark(c.Body) == body {
 			on = append(on, c)
 		}
 	}
 	return on
+}
+
+// loseCreate has the next create end in how.
+func (f *fakeGitHub) loseCreate(how loss) {
+	f.mu.Lock()
+	f.loss = how
+	f.mu.Unlock()
+}
+
+// lost carries out the loss armed for a create, landed or about to, and says
+// whether that was the answer.
+func (f *fakeGitHub) lost(w http.ResponseWriter, r *http.Request, landed bool) bool {
+	f.mu.Lock()
+	how := f.loss
+	if how == lossNone || landed == (how == lossBefore) {
+		f.mu.Unlock()
+		return false
+	}
+	f.loss = lossNone
+	f.mu.Unlock()
+	switch how {
+	case loss502, lossBefore:
+		http.Error(w, "the server took too long", http.StatusBadGateway)
+	case lossSilence:
+		<-r.Context().Done()
+	case lossHalf:
+		_, _ = fmt.Fprint(w, `{"number":`)
+	default:
+		panic(http.ErrAbortHandler)
+	}
+	return true
 }
 
 // removeComment deletes comment id.
@@ -574,6 +622,26 @@ func (f *fakeGitHub) serveRepository(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(body))
 }
 
+// serveCommentsOn lists the comments of issue n, the first one first (GitHub's
+// /repos/{owner}/{repo}/issues/{n}/comments).
+func (f *fakeGitHub) serveCommentsOn(w http.ResponseWriter, r *http.Request, n int64) {
+	f.mu.Lock()
+	held := slices.ContainsFunc(f.issues, func(it fakeIssue) bool { return it.Number == n })
+	var match []fakeComment
+	for _, c := range f.comments {
+		if c.Issue == n {
+			match = append(match, c)
+		}
+	}
+	f.mu.Unlock()
+	if !held {
+		http.NotFound(w, r)
+		return
+	}
+	sort.SliceStable(match, func(i, j int) bool { return match[i].ID < match[j].ID })
+	f.serveComments(w, r, match)
+}
+
 // serveCommentListing lists the comments updated at or after since,
 // ascending by updated_at, on one page (GitHub's
 // /repos/{owner}/{repo}/issues/comments?sort=updated&direction=asc&since=).
@@ -596,6 +664,11 @@ func (f *fakeGitHub) serveCommentListing(w http.ResponseWriter, r *http.Request)
 		}
 		return match[i].ID < match[j].ID
 	})
+	f.serveComments(w, r, match)
+}
+
+// serveComments answers the page of match r asks for.
+func (f *fakeGitHub) serveComments(w http.ResponseWriter, r *http.Request, match []fakeComment) {
 	f.mu.Lock()
 	per, hook := f.commentPage, f.commentHold
 	f.mu.Unlock()
@@ -678,6 +751,9 @@ func (f *fakeGitHub) serveCommentCreate(w http.ResponseWriter, r *http.Request) 
 		http.NotFound(w, r)
 		return
 	}
+	if f.lost(w, r, false) {
+		return
+	}
 	f.mu.Lock()
 	id := int64(900)
 	for _, c := range f.comments {
@@ -686,6 +762,9 @@ func (f *fakeGitHub) serveCommentCreate(w http.ResponseWriter, r *http.Request) 
 	at := f.nextUpdated()
 	f.comments = append(f.comments, fakeComment{ID: id, Issue: n, Body: in.Body, Updated: at})
 	f.mu.Unlock()
+	if f.lost(w, r, true) {
+		return
+	}
 	f.answer(w, http.StatusCreated, map[string]any{"id": id, "body": in.Body}, at)
 }
 
@@ -738,6 +817,9 @@ func (f *fakeGitHub) serveCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if f.lost(w, r, false) {
+		return
+	}
 	f.mu.Lock()
 	var n int64
 	for _, it := range f.issues {
@@ -745,9 +827,12 @@ func (f *fakeGitHub) serveCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	n++
 	at := f.nextUpdated()
-	f.issues = append(f.issues, fakeIssue{Number: n, Updated: at, Title: in.Title, Body: in.Body,
+	f.issues = append(f.issues, fakeIssue{Number: n, Updated: at, Created: at, Title: in.Title, Body: in.Body,
 		State: "open", Labels: in.Labels, Assignees: in.Assignees})
 	f.mu.Unlock()
+	if f.lost(w, r, true) {
+		return
+	}
 	f.answer(w, http.StatusCreated, map[string]any{"number": n, "title": in.Title, "state": "open"}, at)
 }
 
@@ -868,7 +953,10 @@ func (f *fakeGitHub) serveListing(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 	sort.SliceStable(match, func(i, j int) bool {
-		if !match[i].Updated.Equal(match[j].Updated) {
+		switch {
+		case q.Get("sort") == "created": // and descending
+			return match[i].Number > match[j].Number
+		case !match[i].Updated.Equal(match[j].Updated):
 			return match[i].Updated.Before(match[j].Updated)
 		}
 		return match[i].Number < match[j].Number
@@ -906,6 +994,9 @@ func (f *fakeGitHub) serveListing(w http.ResponseWriter, r *http.Request) {
 			"number": it.Number, "title": it.servedTitle(),
 			"body": it.Body, "state": it.servedState(), "updated_at": it.Updated.UTC().Format(time.RFC3339),
 			"labels": labels, "assignees": assignees,
+		}
+		if !it.Created.IsZero() {
+			item["created_at"] = it.Created.UTC().Format(time.RFC3339)
 		}
 		if it.PR {
 			item["pull_request"] = map[string]any{"url": "https://example.com/pulls/" + strconv.FormatInt(it.Number, 10)}

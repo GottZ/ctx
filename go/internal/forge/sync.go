@@ -604,6 +604,11 @@ func (m *SyncManager) pullIssues(ctx context.Context, project store.ProjectRow, 
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
+		if m.applyIssues != nil && !dryRun {
+			if err := m.settleListed(ctx, project, client, repo, entityKindIssue, markedIn(page.Issues, nil, page.Unread)); err != nil {
+				return err
+			}
+		}
 		res, err := m.applyPage(ctx, project, dryRun, page, later(since, maxSeen))
 		if err != nil {
 			return err // cursor NOT advanced for this page (commit is below the apply)
@@ -658,6 +663,9 @@ func (m *SyncManager) pullComments(ctx context.Context, project store.ProjectRow
 	var maxSeen, relist time.Time
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
+		if err := m.settleListed(ctx, project, client, repo, entityKindComment, markedIn(nil, page.Comments, page.Unread)); err != nil {
+			return err
+		}
 		res, err := m.applyComments(ctx, project, page.Comments)
 		err = m.addUnread(ctx, project.ID, entityKindComment, page.Unread, later(since, maxSeen), &res, err)
 		m.addApplied(project.ID, res) // a failed page's committed writes count too (issue #509)

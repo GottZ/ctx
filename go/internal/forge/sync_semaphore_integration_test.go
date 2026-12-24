@@ -63,6 +63,12 @@ func (b *blockingForge) ListCommentsSince(context.Context, RepoRef, time.Time, s
 func (b *blockingForge) ListCommentsPage(context.Context, string) (CommentPage, error) {
 	return CommentPage{}, nil
 }
+func (b *blockingForge) ListIssuesNewest(context.Context, RepoRef) (IssuePage, error) {
+	return IssuePage{}, nil
+}
+func (b *blockingForge) ListIssueComments(context.Context, RepoRef, int64) (CommentPage, error) {
+	return CommentPage{}, nil
+}
 func (*blockingForge) RepositoryID(context.Context, RepoRef) (string, error) {
 	return "", nil
 }

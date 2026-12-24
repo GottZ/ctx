@@ -84,6 +84,9 @@ type IssuePage struct {
 	// pull requests dropped from Issues included: the since cursor follows
 	// the listing, not only what is applied (#474).
 	Listed time.Time
+	// Oldest is the earliest created_at of every entry the page listed, the
+	// pull requests included; zero where one of them has none that can be read.
+	Oldest time.Time
 	// Unread are the entries the client could not read; the others are here.
 	Unread []refusedEntity
 }
@@ -151,6 +154,13 @@ type Forge interface {
 	ListIssuesPage(ctx context.Context, pageURL string) (IssuePage, error)
 	ListCommentsSince(ctx context.Context, repo RepoRef, since time.Time, etag string) (CommentPage, error)
 	ListCommentsPage(ctx context.Context, pageURL string) (CommentPage, error)
+	// ListIssuesNewest lists every issue, the one created last first, and
+	// ListIssueComments every comment of one issue, the first one first:
+	// where a create without an answer is looked for (settleCreates, issue
+	// #839). ListIssuesPage and ListCommentsPage read their further pages. An
+	// edit somebody makes meanwhile moves nothing in either.
+	ListIssuesNewest(ctx context.Context, repo RepoRef) (IssuePage, error)
+	ListIssueComments(ctx context.Context, repo RepoRef, issueNumber int64) (CommentPage, error)
 	// RepositoryID is the repository's identity at the forge, the same after a
 	// rename or a transfer (issue #619); one the forge does not give is an error.
 	RepositoryID(ctx context.Context, repo RepoRef) (string, error)
