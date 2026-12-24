@@ -47,11 +47,6 @@ def _bound(megabytes: int) -> bool:
         resource.setrlimit(resource.RLIMIT_DATA, (min(megabytes * _MIB, most), most))
     except (OSError, ValueError):
         return False
-    try:
-        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as f:
-            f.write("1000")                # short of memory, the kernel ends this process before the gateway
-    except OSError:
-        pass
     return True
 
 

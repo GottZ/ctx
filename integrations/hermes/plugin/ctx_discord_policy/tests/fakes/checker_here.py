@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import functools
 import importlib
+import importlib.machinery
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -54,14 +56,38 @@ class Here:
 
 def install(monkeypatch: Any) -> None:
     """Every question is asked anew: a test changes what a check reads by putting functions in the place of others, which no
-    signature shows. The tests about answers used again set ``seen.TICK`` themselves."""
-    from dsp.managed import checker, seen
+    signature shows. The tests about answers used again set ``seen.TICK`` themselves. Also for the package imported again:
+    the contract suite forgets the plugin's modules between building a world and testing it."""
+    from dsp.managed import checker
 
-    monkeypatch.setattr(seen, "TICK", ANEW)
     checker.forget()
     monkeypatch.setattr(Here, "asked", [])
     monkeypatch.setattr(Here, "before", None)
-    monkeypatch.setattr(checker, "start", Here)
+    _put_in(checker, monkeypatch.setattr)
+    monkeypatch.setattr(sys, "meta_path", [_Again(), *sys.meta_path])
+
+
+def _put_in(checker: Any, setattr_: Any) -> None:
+    setattr_(checker, "start", functools.partial(Here, checker=checker))
+    setattr_(importlib.import_module(".seen", checker.__package__), "TICK", ANEW)
+
+
+class _Again:
+    """Finds the checker as Python does, and puts the stand-in into the module once it is loaded."""
+
+    @staticmethod
+    def find_spec(name: str, path: Any = None, target: Any = None) -> Any:
+        if name != "dsp.managed.checker":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        load = spec.loader.exec_module
+
+        def exec_module(module: Any) -> None:
+            load(module)
+            _put_in(module, setattr)
+
+        spec.loader.exec_module = exec_module
+        return spec
 
 
 def install_in(manager: Any, monkeypatch: Any) -> None:

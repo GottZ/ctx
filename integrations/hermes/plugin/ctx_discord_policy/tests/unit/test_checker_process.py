@@ -156,12 +156,6 @@ def test_the_mark_of_a_refused_allocation_stands_where_the_end_had_no_memory(mon
     assert ended == [0] and "out_of_memory" in said[0]
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux's")
-def test_the_kernel_takes_this_process_first_when_the_host_runs_short_of_memory(ask):
-    ask(f"open({str(ask.note)!r}, 'w').write(open('/proc/self/oom_score_adj').read())")
-    assert int(ask.note.read_text(encoding="utf-8")) == 1000
-
-
 @pytest.mark.parametrize("fails", ["the first thread", "the last thread", "an answer that is no object"])
 def test_no_process_is_left_where_talking_to_it_fails(ask, monkeypatch, fails):
     """The independent reader: each question to a gateway without a thread to spare left one behind."""
