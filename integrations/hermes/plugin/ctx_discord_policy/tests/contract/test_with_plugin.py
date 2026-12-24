@@ -463,6 +463,57 @@ def test_a_members_answer_reaches_hermes_media_extraction_without_a_file_and_is_
     assert BasePlatformAdapter.extract_local_files(answer)[0] == [str(document)]
 
 
+@pytest.mark.parametrize("policy", ["readable", "damaged when the plugin loaded"])
+def test_an_answer_whose_filter_takes_longer_than_hermes_waits_for_a_hook_is_withheld(loaded, monkeypatch, policy):
+    """Hermes waits for a callback of ``transform_llm_output`` no longer than ``plugins.hook_callback_timeout`` and skips it for
+    a minute after that. Where the profile holds its stream the user then gets Hermes' notice
+    (``agent/turn_finalizer.py:_run_held_transforms``), where it does not the answer as the model wrote it. So a member
+    profile must hold it, also when the policy could not be read while Hermes loaded its plugins (red on 4.2.9 for one whose
+    Discord row was edited by hand: the path went out)."""
+    import inspect
+    import time
+
+    from agent.turn_finalizer import apply_llm_output_transform
+    from fakes.hermes_homes import edit_config
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_cli.plugins_dispatch import held_stream_transforms
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from dsp import manage
+
+    _store_activate(loaded)
+    edit_config(loaded.member_home, lambda doc: doc.setdefault("plugins", {}).__setitem__("hook_callback_timeout", 0.3))
+    if policy != "readable":
+        edit_config(loaded.member_home, lambda doc: doc["platform_toolsets"].__setitem__("discord", ["ctx_discord_policy"]))
+        path = manage.store_path(loaded.root)
+        text = path.read_text(encoding="utf-8")
+        path.write_text("{damaged", encoding="utf-8")
+        loaded.member_manager = load_in(loaded.member_home)
+        path.write_text(text, encoding="utf-8")
+    slow = [0.0]
+    callback, = loaded.member_manager._hooks["transform_llm_output"]
+    module = inspect.unwrap(callback).__globals__["answer"]                     # of the copy this profile loaded
+    real = module.member_answer
+    monkeypatch.setattr(module, "member_answer", lambda *a: (time.sleep(slow[0]), real(*a))[1])
+    token = set_hermes_home_override(str(loaded.member_home))
+    tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=MEMBER, scope_id=GUILD)
+
+    def answer(turn_id):
+        held = held_stream_transforms()
+        agent = SimpleNamespace(session_id="s", model="m", platform="discord", _held_transforms=held,
+                                _hold_stream=bool(held), _llm_output_transform=None)
+        return apply_llm_output_transform(agent, "It is in /srv/x.txt", turn_id=turn_id, platform="discord")[0]
+    try:
+        in_time = answer("t1")
+        slow[0] = 2.0
+        late, after = answer("t2"), answer("t3")
+    finally:
+        clear_session_vars(tokens)
+        reset_hermes_home_override(token)
+    assert "x.txt" in in_time and "/srv" not in in_time                        # the filter ran
+    assert late == after == "This reply was withheld: the plugin that rewrites replies in this session failed."
+
+
 # ── the channel-history tool on every supported Hermes ──────────────────────────────────────────────
 
 def _registered(home) -> bool:

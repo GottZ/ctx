@@ -105,7 +105,7 @@ func TestForgeSync_StateRoundTrip(t *testing.T) {
 		forge json.RawMessage
 		held  bool
 	}{{json.RawMessage(`{"kind":"github","owner":"a","repo":"other"}`), false}, {proj.Forge, true}} {
-		held, err := store.FailProjectSync(ctx, pool, proj.ID, ran.forge, msg, until, 2)
+		held, err := store.FailProjectSync(ctx, pool, proj.ID, store.SyncRunWith{Forge: ran.forge}, msg, until, 2)
 		got, _ := store.GetProjectByID(ctx, pool, proj.ID)
 		if err != nil || held != ran.held || (got.BackoffUntil != nil) != ran.held || strings.Contains(string(got.SyncCursor), "backoff_n") != ran.held {
 			t.Fatalf("a run that failed at %s: %v %v, %+v, want its backoff kept: %v", ran.forge, held, err, got, ran.held)

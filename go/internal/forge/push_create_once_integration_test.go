@@ -34,6 +34,9 @@ func TestAClosedDraftIsCreatedOnceWhateverBecomesOfItsClose(t *testing.T) {
 			e.gh.refuse("issues/7", tc.status)
 			for run := range 3 {
 				st, err := e.i509RunOn(m)
+				if tc.goesOn && st.PushRefused != 1 {
+					t.Errorf("run %d: %d refused, want the close noted for the version the create left", run+1, st.PushRefused)
+				}
 				if n := e.gh.titled("Kettle"); n != 1 || err == nil {
 					t.Fatalf("run %d: %d COPIES of the draft at the forge (%+v %v)", run+1, n, st, err)
 				}

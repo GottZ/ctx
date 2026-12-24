@@ -22,6 +22,10 @@
 // GATES (§5.6, §6.1): push_enabled=false ⇒ 0 wire writes; conflict ⇒ 0 wire
 // writes; every content-POST passes the token-scoped throttle (allow()) — an
 // empty bucket STOPS the pass (batch-wise, the rest drain next run).
+//
+// What a pass leaves unsent it names (PushResult.said, issue #839): the rest
+// behind an empty bucket, what the forge refuses as it is, and the new comments
+// that wait for their issue.
 package forge
 
 import (
@@ -53,8 +57,16 @@ type PushResult struct {
 	Skipped   int  // entities left to the next run: another instance's push held them, wrote them since the listing, or a pull flagged them since (a DEBUG line names which, issue #491)
 	Throttled bool // the token bucket ran dry — the pass stopped early
 	Failed    int  // entities the forge did not take, the pass went on behind them (Pusher.notTaken)
+	Left      int  // entities still to be sent when the pass ended before its end: the bucket ran dry, a listing was full, or an error
+	Refused   int  // entities the forge refuses as they are, those of this pass and of earlier ones (refusedAgain)
+	Waiting   int  // new comments whose issue is not at the forge or stands behind the push gate
 
-	firstFailed string // the first of Failed
+	firstFailed string   // the first of Failed
+	said        []string // what Left, Refused and Waiting are, for last_error
+	full        bool     // a listing had more than it takes
+	late        bool     // the run's time ended before the new comments on issues created last
+	skipped     []string // the blocks of Skipped
+	refused     []string // the blocks of Failed that stand behind the others now
 }
 
 // Pusher owns the I-H push pass. It holds the pool (candidate enumeration +
@@ -82,39 +94,129 @@ func (p *Pusher) PushProject(ctx context.Context, project store.ProjectRow, clie
 	if !project.PushEnabled {
 		return res, nil // §5.6: pull-only until an explicit tenant-admin toggle
 	}
-	pol := resolveIssuePolicy(p.snapshot(ctx, project.Scope))
-	client = askedBeforeAWrite(ctx, client, repo, project)
+	err := p.drain(ctx, project, askedBeforeAWrite(ctx, client, repo, project), repo, allow, &res)
+	p.countLeft(ctx, project.ID, err != nil, &res)
+	return res, err
+}
 
-	// ── issue leg (before comments so a freshly created number is visible) ──
+// drain is the pass: the issues before the comments, so a freshly created number
+// is visible, and what the forge refuses as it is behind both.
+func (p *Pusher) drain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, allow func() bool, res *PushResult) error {
+	pol := resolveIssuePolicy(p.snapshot(ctx, project.Scope))
 	issues, err := store.ListIssuePushCandidates(ctx, p.pool, project.ID, pushBatchLimit)
 	if err != nil {
-		return res, err
+		return err
 	}
+	res.full = len(issues) == pushBatchLimit
 	for i := range issues {
-		cont, err := p.pushIssue(ctx, project, client, repo, pol, allow, &issues[i], &res)
-		if err != nil {
-			return res, err
-		}
-		if !cont {
-			return res, nil // throttled — stop, next run continues
+		if cont, err := p.pushIssue(ctx, project, client, repo, pol, allow, &issues[i], res); err != nil || !cont {
+			return err // nil: throttled — stop, next run continues
 		}
 	}
+	comments := func() (bool, error) {
+		comments, err := store.ListCommentPushCandidates(ctx, p.pool, project.ID, pushBatchLimit)
+		if err != nil {
+			return false, err
+		}
+		res.full = res.full || len(comments) == pushBatchLimit
+		for i := range comments {
+			if cont, err := p.pushComment(ctx, project, client, repo, allow, &comments[i], res); err != nil || !cont {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	if cont, err := comments(); err != nil || !cont {
+		return err
+	}
+	created, err := p.refusedAgain(ctx, project, client, repo, pol, allow, res)
+	if err != nil || !created || res.Throttled {
+		return err
+	}
+	if res.late = ctx.Err() != nil; !res.late {
+		_, err = comments() // on the issues that have their number now
+	}
+	return err
+}
 
-	// ── comment leg ──
-	comments, err := store.ListCommentPushCandidates(ctx, p.pool, project.ID, pushBatchLimit)
+// refusedAgain asks the forge again for what it refused in earlier runs, the one
+// asked for longest ago first, and goes on for as long as it takes them: a rule of
+// the forge that changed lets all of them out in one run, and one that did not
+// costs each run a single write. One it refuses again goes to the end of the
+// order, and so does one whose write ended the run, so each has its turn (issue
+// #839). A run whose deadline has passed asks for none. Before, every run sent all of them,
+// ahead of everything else, and thirty took the whole rate of the token. created
+// says that an issue was among those it took.
+func (p *Pusher) refusedAgain(ctx context.Context, project store.ProjectRow, client Forge, repo RepoRef, pol issueTypePolicy,
+	allow func() bool, res *PushResult) (created bool, err error) {
+
+	again := func(r store.RefusedPush) (bool, error) {
+		if r.EntityKind == entityKindIssue {
+			c, err := store.IssuePushCandidateOf(ctx, p.pool, project.ID, r.BlockID)
+			if err != nil || len(c) == 0 {
+				return err == nil, err // none any more
+			}
+			return p.pushIssue(ctx, project, client, repo, pol, allow, &c[0], res)
+		}
+		c, err := store.CommentPushCandidateOf(ctx, p.pool, project.ID, r.BlockID)
+		if err != nil || len(c) == 0 {
+			return err == nil, err
+		}
+		return p.pushComment(ctx, project, client, repo, allow, &c[0], res)
+	}
+	over := func() bool { return ctx.Err() != nil }
+	if over() {
+		return false, nil // the run's time ended with its last write, which cut nothing
+	}
+	refused, err := store.ListRefusedPushes(ctx, p.pool, project.ID, res.refused, pushBatchLimit)
 	if err != nil {
-		return res, err
+		return false, err
 	}
-	for i := range comments {
-		cont, err := p.pushComment(ctx, project, client, repo, allow, &comments[i], &res)
+	for _, r := range refused {
+		pushed, failed := res.Pushed, res.Failed
+		cont, err := again(r)
+		created = created || r.EntityKind == entityKindIssue && res.Pushed > pushed
 		if err != nil {
-			return res, err
+			return created, errors.Join(err, store.PushRefusedLast(context.WithoutCancel(ctx), p.pool, r.BlockID))
 		}
-		if !cont {
-			return res, nil
+		if !cont || res.Failed > failed || over() {
+			break
 		}
 	}
-	return res, nil
+	return created, nil
+}
+
+// countLeft counts and names what the pass leaves unsent; failed says that an
+// error ended it, which is what the run says then. It is the run's bookkeeping: also
+// of a pass that failed, not bound by the run's deadline, and its own failure ends
+// no run. Of a pass that came to its end nothing is Left: a write that came in behind
+// its listing is the next run's anyway.
+func (p *Pusher) countLeft(ctx context.Context, projectID string, failed bool, res *PushResult) {
+	left, err := store.CountPushLeft(context.WithoutCancel(ctx), p.pool, projectID, res.skipped)
+	if err != nil {
+		slog.Warn("forge: what the push left unsent is not counted", "project", projectID, "error", err)
+		return
+	}
+	res.Refused, res.Waiting = left.Refused, left.NoIssue+left.Gated
+	if failed || res.Throttled || res.full || res.late {
+		res.Left = left.Rest
+	}
+	if res.Left > 0 && !failed {
+		why := fmt.Sprintf("one sync looks at %d issues and %d comments at most", pushBatchLimit, pushBatchLimit)
+		if res.late {
+			why = "the time of the sync was over"
+		}
+		if res.Throttled {
+			why = fmt.Sprintf("the rate of its token, %d writes a minute, was used up", contentPOSTsPerMin)
+		}
+		res.said = append(res.said, fmt.Sprintf("forge: the push ended with %d written issues and comments left, for %s; the next syncs go on with them", res.Left, why))
+	}
+	if res.Refused > 0 {
+		res.said = append(res.said, fmt.Sprintf("forge: the forge refuses %d issues and comments as they are, block %s among them; they no longer hold up what else is to be sent: each sync asks again for the one asked for longest ago, and for the next as long as the forge takes them; changing the block sends it at once, archiving it ends it", res.Refused, left.RefusedBlock))
+	}
+	if res.Waiting > 0 {
+		res.said = append(res.said, fmt.Sprintf("forge: %d new comments wait unsent, block %s among them (whose issue is not at the forge: %d, whose issue stands behind the push gate: %d); they go out once the forge has the issue and a pull has taken in its version, archiving their blocks ends the wait", res.Waiting, left.WaitingBlock, left.NoIssue, left.Gated))
+	}
 }
 
 // pushIssue pushes one candidate issue. Returns cont=false when the throttle ran
@@ -172,15 +274,16 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 		return err
 	}, rec.advance(true))
 	if err = rec.settle(ctx, p.pool, res, err); err != nil {
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, id: c.ForgeID, err: err},
-			store.SyncMap{BlockID: c.Block.ID, BaseHash: c.BaseHash, ForgeUpdatedAt: c.ForgeStamp}, res)
+		own := store.SyncMap{BlockID: c.Block.ID, BaseHash: c.BaseHash, ForgeUpdatedAt: c.ForgeStamp}
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, id: c.ForgeID, err: err}, own, c.Block.UpdatedAt, own, res)
 	}
 	return cont, nil
 }
 
 // notTaken decides about r, an issue or a comment whose PATCH or create failed;
-// needs is the mapping, as the push read it, of the entity the write needs: r's
-// own, or for a new comment its issue's. nil where that is about r alone, and
+// own is its mapping, as the push read it, with the version of the block that was
+// sent, and needs the mapping of the entity the write needs: own, or for a new
+// comment its issue's. nil where that is about r alone, and
 // the pass goes on with the next candidate (issue #509). Before, one such entity
 // ended the push of every run, and nothing behind it in the listing was sent any
 // more; what is new stands ahead of every edit there.
@@ -191,32 +294,47 @@ func (p *Pusher) pushIssue(ctx context.Context, project store.ProjectRow, client
 //     gated list shows it, and a pull that lists it once more opens the gate.
 //     One that is back as it was is not listed (its updated_at lies behind the
 //     cursor): a local resolution opens the gate then. Archiving the block ends
-//     it. A new comment waits while its issue is behind the gate (pushComment).
+//     it. A new comment waits while its issue is behind the gate (pushComment). One
+//     whose issue does not go there, because it is flagged, stands behind all other
+//     candidates, as one the forge refuses.
 //     Only while the repository is the one the run
 //     was started with: under a name another one has taken no entity is found.
-//   - The forge refuses what is sent (400, 413, 422): it stays a candidate, and
-//     every run tries it until the block or the forge's rule has changed, or the
-//     block is archived.
+//   - The forge refuses what is sent (400, 413, 422): it stays a candidate, but
+//     behind all others (store.MarkPushRefused, refusedAgain), until the block has
+//     changed, the forge takes it, or the block is archived.
 //
 // Any other error is the run's: the forge is down or limits the rate, or the
 // token may not write (SyncManager.handleWireError tells the two apart). So is
 // the 404, 410 or redirect of a new issue, which needs the repository alone.
-func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, needs store.SyncMap, res *PushResult) error {
+func (p *Pusher) notTaken(ctx context.Context, project store.ProjectRow, r refusedEntity, own store.SyncMap, sent time.Time, needs store.SyncMap, res *PushResult) error {
 	var left *leftRepository
 	var status writeStatusError
+	var repository string
+	run := decodeCursor(project.SyncCursor).Repository
+	if run != nil {
+		repository = run.ID
+	}
+	gated := false
 	switch {
 	case errors.As(r.err, &left):
-		if run := decodeCursor(project.SyncCursor).Repository; run == nil {
+		if run == nil {
 			return r.err
-		} else if run.ID != left.repository {
+		} else if repository != left.repository {
 			return errOtherRepository
 		}
-		if err := store.GateMissingEntity(ctx, p.pool, needs.BlockID, needs.BaseHash, needs.ForgeUpdatedAt); err != nil {
+		var err error
+		if gated, err = store.GateMissingEntity(ctx, p.pool, needs.BlockID, needs.BaseHash, needs.ForgeUpdatedAt); err != nil {
 			return err
 		}
 	case errors.As(r.err, &status) && (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity):
 	default:
 		return r.err
+	}
+	if !gated {
+		if err := store.MarkPushRefused(ctx, p.pool, own.BlockID, sent, own.BaseHash, repository); err != nil {
+			return err
+		}
+		res.refused = append(res.refused, own.BlockID)
 	}
 	slog.Warn("forge: the forge did not take an issue or a comment of the push; the push goes on behind it", "project", project.ID, "entity", r.String(), "mapping_of_block", needs.BlockID, "error", r.err)
 	if res.Failed++; res.Failed == 1 {
@@ -304,10 +422,11 @@ func (p *Pusher) underPushLock(ctx context.Context, blockID, listedBase string, 
 // noteSkip counts an entity a section left to the next run, in the
 // result the sync run reports (push_skipped), and names the reason at DEBUG.
 func noteSkip(res *PushResult, blockID string, skip store.PushSkip) {
-	if skip == "" {
+	if skip == "" || slices.Contains(res.skipped, blockID) {
 		return
 	}
 	res.Skipped++
+	res.skipped = append(res.skipped, blockID)
 	slog.Debug("forge: push left an entity to the next run", "block", blockID, "reason", string(skip))
 }
 
@@ -411,16 +530,21 @@ func (p *Pusher) createIssue(ctx context.Context, project store.ProjectRow, clie
 	})
 	switch {
 	case err != nil && number == 0:
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, draft: c.Block.ID, err: err}, store.SyncMap{BlockID: c.Block.ID}, res)
+		own := store.SyncMap{BlockID: c.Block.ID, BaseHash: c.BaseHash}
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindIssue, draft: c.Block.ID, err: err}, own, c.Block.UpdatedAt, own, res)
 	case err != nil:
 		return false, p.recordCreated(ctx, err, entityKindIssue, c.Block.ID, number, ctxH, ctxFields, stamp)
 	case !cont || !closed || number == 0:
 		return cont, nil
 	}
-	created := *c
-	created.ForgeID, created.BaseHash, created.BaseFields, created.ForgeStamp = number, ctxH, ctxFields, stamp
+	// The record gave the block its new title and with it another version, which a
+	// refusal of the close is noted for.
+	created, err := store.IssuePushCandidateOf(ctx, p.pool, project.ID, c.Block.ID)
+	if err != nil || len(created) == 0 {
+		return err == nil, err
+	}
 	pushed := res.Pushed
-	cont, err = p.pushIssue(ctx, project, client, repo, pol, allow, &created, res)
+	cont, err = p.pushIssue(ctx, project, client, repo, pol, allow, &created[0], res)
 	res.Pushed = pushed // one entity
 	return cont, err
 }
@@ -473,6 +597,7 @@ func (p *Pusher) create(ctx context.Context, project store.ProjectRow, client Fo
 		if err := post(wire, d.Mark); err != nil {
 			if !madeNothing(err) {
 				slog.Warn("forge: whether the forge created a draft is not known; the next sync looks for it before it sends it again", "kind", kind, "block", d.BlockID, "error", err)
+				noteSkip(res, d.BlockID, store.PushSkipCreating)
 				return err
 			}
 			if err := store.DropCreateMark(ctx, conn, d.BlockID, d.Mark); err != nil {
@@ -542,7 +667,7 @@ func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, clie
 
 	if c.ForgeID == 0 {
 		if c.ParentForgeID == 0 {
-			return true, nil // parent issue not pushed yet — this comment waits
+			return true, nil // parent issue not pushed yet — this comment waits (countLeft names it)
 		}
 		return p.createComment(ctx, project, client, repo, allow, c, body, ctxH, ctxFields, projected, res)
 	}
@@ -565,8 +690,8 @@ func (p *Pusher) pushComment(ctx context.Context, project store.ProjectRow, clie
 		return err
 	}, rec.advance(true))
 	if err = rec.settle(ctx, p.pool, res, err); err != nil {
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, id: c.ForgeID, err: err},
-			store.SyncMap{BlockID: c.BlockID, BaseHash: c.BaseHash, ForgeUpdatedAt: c.ForgeStamp}, res)
+		own := store.SyncMap{BlockID: c.BlockID, BaseHash: c.BaseHash, ForgeUpdatedAt: c.ForgeStamp}
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, id: c.ForgeID, err: err}, own, c.UpdatedAt, own, res)
 	}
 	return cont, nil
 }
@@ -600,7 +725,8 @@ func (p *Pusher) createComment(ctx context.Context, project store.ProjectRow, cl
 	})
 	switch {
 	case err != nil && id == 0:
-		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, draft: c.BlockID, err: err}, issue, res)
+		return true, p.notTaken(ctx, project, refusedEntity{kind: entityKindComment, draft: c.BlockID, err: err},
+			store.SyncMap{BlockID: c.BlockID, BaseHash: c.BaseHash}, c.UpdatedAt, issue, res)
 	case err != nil:
 		return false, p.recordCreated(ctx, err, entityKindComment, c.BlockID, id, ctxH, ctxFields, created)
 	}

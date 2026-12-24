@@ -30,11 +30,14 @@
 package promptguard_test
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 // promptPass is how a builder holds its prompt to its budget: the name the
@@ -300,7 +303,7 @@ func TestBudgetWiringCarriesItsTelemetry(t *testing.T) {
 		t.Fatalf("resolve module root: %v", err)
 	}
 	var checked int
-	err = filepath.Walk(root, func(path string, info os.FileInfo, werr error) error {
+	err = testtree.WalkDir(root, func(path string, info fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}

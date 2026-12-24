@@ -231,7 +231,17 @@ func (h *ManageHandler) handleForgeStampReset(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	res, err := h.forgeResolver.ResetStamps(r.Context(), *row, d.BlockID, auditStamp(r, ar))
+	ctx := r.Context()
+	if d.All {
+		// A reset of all mappings runs page by page, for minutes at a million of
+		// them. Once begun it goes to its end whatever the client does, for only the
+		// last page holds the legs, and its answer goes out past the server's
+		// WriteTimeout, as with a scope purge (handlePurge).
+		ka := armQueryKeepalive(ctx, w, false)
+		defer ka.close()
+		w, ctx = ka, context.WithoutCancel(ctx)
+	}
+	res, err := h.forgeResolver.ResetStamps(ctx, *row, d.BlockID, auditStamp(r, ar))
 	if refuseTenantOffboarding(w, err) {
 		return
 	}

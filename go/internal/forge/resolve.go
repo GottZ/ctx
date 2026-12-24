@@ -485,47 +485,103 @@ func (r *Resolver) openGate(ctx context.Context, tx pgx.Tx, project store.Projec
 // of each reset kind is held to a full listing (store.HoldFetchCursor at
 // the zero time), so the next run lists the entity although its stamp lies
 // behind the saved since; a run already under way cannot save a cursor past
-// it. The project row is locked first, then the mapping rows. Both steps
-// commit together, with the audit row. Only mappings with a stamp or a
-// snapshot to drop are written and counted (Reset); the legs of the covered
-// mappings are held either way — the leg, not the NULL stamp, lists an
-// entity whose forge stamp went back behind since, so a reset of a mapping
-// without a stamp is no no-op. A block that is archived or out of the
+// it. The project row is locked first, then the mapping rows. Only mappings
+// with a stamp or a snapshot to drop are written and counted (Reset); the legs
+// of the covered mappings are held either way — the leg, not the NULL stamp,
+// lists an entity whose forge stamp went back behind since, so a reset of a
+// mapping without a stamp is no no-op. A block that is archived or out of the
 // project's scope is ErrConflictNotFound.
+//
+// All mappings of a project are reset page by page, a transaction each, so that
+// a write of one of its blocks waits for a page and not for the project
+// (store.ResetForgeStamps, issue #839). The hold comes with the last page: a run
+// that listed an entity before its page came would save its cursor past it. A
+// reset that ends before that says so, and one asked for again goes on with what is
+// left; the caller sees to it that ctx is not its client's. The last page writes the audit row, and where more than one page is reset
+// the first one says that the reset began (more).
 func (r *Resolver) ResetStamps(ctx context.Context, project store.ProjectRow, blockID string, stamp store.AuditStamp) (ResetResult, error) {
-	var res ResetResult
-	err := pgxdb.Write(ctx, r.pool, pgxdb.Stages{Begin: "forge: stamp reset begin", Commit: "forge: stamp reset commit"}, func(tx pgx.Tx) error {
-		res = ResetResult{Legs: []string{}}
-		ok, err := store.LockProjectForCursor(ctx, tx, project.ID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return ErrConflictNotFound
-		}
-		found, n, kinds, err := store.ResetForgeStamps(ctx, tx, project.ID, project.Scope, blockID)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return ErrConflictNotFound
-		}
-		res.Reset = n
-		for _, k := range kinds {
-			leg := legOf(k)
-			if err := store.HoldFetchCursor(ctx, tx, project.ID, leg, time.Time{}); err != nil {
+	res := ResetResult{Legs: []string{}}
+	write := func(fn func(tx pgx.Tx) error) error {
+		return pgxdb.Write(ctx, r.pool, pgxdb.Stages{Begin: "forge: stamp reset begin", Commit: "forge: stamp reset commit"}, func(tx pgx.Tx) error {
+			ok, err := store.LockProjectForCursor(ctx, tx, project.ID)
+			if err != nil {
 				return err
 			}
-			res.Legs = append(res.Legs, leg)
-		}
-		slices.Sort(res.Legs)
-		key := blockID
-		if key == "" {
-			key = project.ID
-		}
+			if !ok {
+				return ErrConflictNotFound
+			}
+			return fn(tx)
+		})
+	}
+	audit := func(tx pgx.Tx, key string, after map[string]any) error {
 		return store.WriteForgeSyncAudit(ctx, tx, stamp, project.TenantID, project.Scope, key, "stamp-reset",
-			map[string]any{"project_id": project.ID, "block_id": blockID},
-			map[string]any{"reset": res.Reset, "legs": res.Legs})
-	})
-	return res, err
+			map[string]any{"project_id": project.ID, "block_id": blockID}, after)
+	}
+	// done is the end of the reset: the legs of kinds held, and what it did.
+	done := func(tx pgx.Tx, key string, reset int, kinds []string) error {
+		legs := make([]string, len(kinds))
+		for i, k := range kinds {
+			legs[i] = legOf(k)
+			if err := store.HoldFetchCursor(ctx, tx, project.ID, legs[i], time.Time{}); err != nil {
+				return err
+			}
+		}
+		slices.Sort(legs)
+		res.Legs = legs
+		return audit(tx, key, map[string]any{"reset": reset, "legs": legs})
+	}
+	if blockID != "" {
+		err := write(func(tx pgx.Tx) error {
+			found, reset, kind, err := store.ResetForgeStamp(ctx, tx, project.ID, project.Scope, blockID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return ErrConflictNotFound
+			}
+			if reset {
+				res.Reset = 1
+			}
+			return done(tx, blockID, res.Reset, []string{kind})
+		})
+		return res, err
+	}
+	for at := (store.StampedMapping{}); ; {
+		n := res.Reset
+		page, last, err := store.NextStamped(ctx, r.pool, project.ID, at)
+		if err == nil {
+			err = write(func(tx pgx.Tx) error {
+				changed, err := store.ResetForgeStamps(ctx, tx, project.ID, page)
+				if err != nil {
+					return err
+				}
+				n += changed
+				switch {
+				case last:
+					kinds, err := store.MappedKinds(ctx, tx, project.ID)
+					if err != nil {
+						return err
+					}
+					if err := done(tx, project.ID, n, kinds); err != nil {
+						return err
+					}
+				case at == store.StampedMapping{}:
+					if err := audit(tx, project.ID, map[string]any{"reset": n, "more": true}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		if err == nil {
+			res.Reset = n
+		}
+		switch {
+		case err != nil && res.Reset > 0:
+			return res, fmt.Errorf("forge: the stamp reset ended after %d mappings, another one goes on with the rest: %w", res.Reset, err)
+		case err != nil || last:
+			return res, err
+		}
+		at = page[len(page)-1]
+	}
 }

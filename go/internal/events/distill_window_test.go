@@ -16,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
+	"github.com/GottZ/ctx/internal/testrefused"
 )
 
 // Issue #745: the distill prompt is held to the window of the rows that
@@ -329,8 +330,9 @@ const distillTestHangUp = -1
 func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close)
-	gone := httptest.NewServer(http.NotFoundHandler())
-	gone.Close()
+	// Bound for the whole test: the port of a server closed here would go to
+	// one of the servers the loop starts, and that one answers.
+	gone := testrefused.URL(t)
 	for name, tc := range map[string]struct {
 		status int
 		row    func(b *backends.Backend, p *backends.Pool)
@@ -345,7 +347,7 @@ func TestDistillBooksNothingNoModelWasAsked(t *testing.T) {
 		}},
 		"no row": {row: func(_ *backends.Backend, p *backends.Pool) { p.SeedSnapshotForTest(nil) }},
 		"nobody listens": {row: func(b *backends.Backend, p *backends.Pool) {
-			b.Host = gone.URL
+			b.Host = gone
 			p.SeedSnapshotForTest([]backends.Backend{*b})
 		}},
 		"https to a port that speaks http": {row: func(b *backends.Backend, p *backends.Pool) {

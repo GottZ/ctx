@@ -270,8 +270,8 @@ func TestAWaitingDraftOnAnIssueThatDoesNotAnswer(t *testing.T) {
 	if st, err := e.i509RunOn(m); err == nil || st.PushFailed != 1 || e.gatedCount(t) != 1 {
 		t.Errorf("the run once the issue is gone: %+v %v, %d gated", st, err, e.gatedCount(t))
 	}
-	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 {
-		t.Errorf("the one after it: %+v %v", st, err)
+	if st, err := e.i509RunOn(m); err == nil || st.PushWaiting != 1 || st.Pushed != 0 || st.PushSkipped != 0 {
+		t.Errorf("the one after it: %+v %v, want the comment named as one that waits for its issue", st, err)
 	}
 	if n, _, _ := mapByBlock(t, e.pool, id); n != 0 {
 		t.Errorf("the draft is comment %d", n)
@@ -388,6 +388,84 @@ func TestAWaitingDraftWhoseEntityIsGone(t *testing.T) {
 	}
 	e.gh.remove(t, 6, "")
 	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 {
+		t.Errorf("the run after it: %+v %v", st, err)
+	}
+	e.once(t, id)
+}
+
+// A draft the forge refused is asked for again behind everything else. Where the
+// answer to that is lost, it is looked for on this way as well: not sent beside its
+// entity, sent again once it is known that nothing was made. Until then it is
+// skipped, and neither refused nor left.
+func TestAWaitingDraftThatWasRefusedIsNotSentBesideItsEntity(t *testing.T) {
+	for _, kind := range bothKinds {
+		for _, how := range []loss{loss502, lossBefore} {
+			t.Run(kind+map[loss]string{loss502: ", it landed", lossBefore: ", it did not"}[how], func(t *testing.T) {
+				ctx := context.Background()
+				e, m := lostEnv(t, "pmf")
+				id := e.draft(t, kind)
+				entity := map[string]string{entityKindIssue: "issues", entityKindComment: "issues/5/comments"}[kind]
+				e.gh.refuse(entity, http.StatusUnprocessableEntity)
+				if st, err := e.i509RunOn(m); err == nil || st.PushRefused != 1 {
+					t.Fatalf("the run whose create is refused: %+v %v", st, err)
+				}
+				e.gh.refuse(entity, 0)
+				e.gh.loseCreate(how)
+				st, err := e.i509RunOn(m)
+				if err == nil || st.PushSkipped != 1 || st.PushRefused != 0 || st.PushLeft != 0 {
+					t.Errorf("the run whose answer is lost: %+v %v", st, err)
+				}
+				refused, err := store.ListRefusedPushes(ctx, e.pool, e.proj.ID, nil, 10)
+				if err != nil || len(refused) != 1 || refused[0].BlockID != id {
+					t.Fatalf("the draft is not among the refused, so this is not their way: %+v %v", refused, err)
+				}
+				landed := e.copies()
+				res := e.pushOn(t, e.pool) // no pull before it: the refused ones' way alone
+				if res.Pushed != 0 || res.Skipped != 1 || res.Refused != 0 || res.Left != 0 || len(res.said) != 0 || e.copies() != landed {
+					t.Errorf("SENT AGAIN: %+v, %d at the forge, %d before", res, e.copies(), landed)
+				}
+				e.waited(t)
+				if how == lossBefore {
+					if res := e.pushOn(t, e.pool); res.Pushed != 1 {
+						t.Errorf("the push once nothing can be on its way: %+v", res)
+					}
+				}
+				for range 2 {
+					if st, err := e.i509RunOn(m); err != nil || st.Pushed != 0 || st.PushSkipped != 0 {
+						t.Errorf("a run after it: %+v %v", st, err)
+					}
+				}
+				e.once(t, id)
+			})
+		}
+	}
+}
+
+// Another instance finds the entity of a closed draft while the one that creates it
+// waits for the answer: that one reads the draft again, with its number, and the
+// close goes out once.
+func TestAWaitingDraftThatIsClosedIsClosedOnce(t *testing.T) {
+	e, m := lostEnv(t, "pmd")
+	other := e.syncOn(t, e.otherInstance(t))
+	id := e.draft(t, entityKindIssue)
+	e.move(t, id, "done")
+	m.newForge = func(string) Forge {
+		return afterCreate{e.gh.syncClient(), func() {
+			if st, err := e.i509RunOn(other); err != nil || st.Pushed != 0 {
+				t.Errorf("the other instance's run: %+v %v", st, err)
+			}
+			if n, _, _ := mapByBlock(t, e.pool, id); n != 6 {
+				t.Errorf("the other instance recorded #%d", n)
+			}
+		}}
+	}
+	if st, err := e.i509RunOn(m); err != nil || st.Pushed != 1 {
+		t.Errorf("the run that creates: %+v %v", st, err)
+	}
+	if n := len(e.gh.landed()); n != 1 || e.gh.issue(t, 6).State != "closed" {
+		t.Errorf("%d PATCHes, #6 is %s", n, e.gh.issue(t, 6).State)
+	}
+	if st, err := e.i509RunOn(other); err != nil || st.Pushed != 0 || st.Conflicts != 0 {
 		t.Errorf("the run after it: %+v %v", st, err)
 	}
 	e.once(t, id)

@@ -11,6 +11,8 @@ Since 4.2.5 an apply writes the member profiles before it decides anything. So
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 import types
 
 import pytest
@@ -72,19 +74,28 @@ def _default_write_fails(world, monkeypatch):
     return "simulated failure"
 
 
+def _full_disk(monkeypatch, *, after):
+    """The disk is full from the save of the plugin's record on that follows ``after`` good ones."""
+    real, saved = ledger._write_atomic, []
+
+    def write(path, data):
+        if len(saved) >= after:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        saved.append(real(path, data))
+    monkeypatch.setattr(ledger, "_write_atomic", write)
+
+
 def _record_fails(world, monkeypatch):
     """The record claims what the run is about to write in the member profiles, and cannot be saved after that."""
-    real, saved = ledger.save, []
+    _full_disk(monkeypatch, after=1)
+    _default_needs_a_write(world)
+    return "No space left on device"
 
-    def save(folder, data):
-        if saved:
-            raise ledger.LedgerError("simulated failure")
-        saved.append(real(folder, data))
-    monkeypatch.setattr(ledger, "save", save)
+
+def _default_needs_a_write(world):
     config = world.read("default")
     config["discord"]["group_allow_admin_from"] = []
     world.write("default", config)
-    return "simulated failure"
 
 
 @pytest.mark.parametrize("case", [_two_places, _opening, _default_write_fails, _record_fails],
@@ -109,6 +120,93 @@ def test_a_run_that_wrote_nothing_says_nothing_of_it(world, monkeypatch):
     with pytest.raises(Refused) as ended:
         manage.reconcile(BOT, root=world.root)
     assert "written before that" not in str(ended.value), str(ended.value)
+
+
+def test_a_full_disk_after_the_last_write_names_the_default_profile_too_and_not_as_narrowing(world, monkeypatch):
+    """The record is saved once more when every file is written. The default profile's holds what lets members in, so the
+    text does not call what the plugin wrote there narrowing. Red on 4.2.9: a bare "No space left on device"."""
+    _let_in(world)
+    _new_skill(monkeypatch)
+    _default_needs_a_write(world)
+    _full_disk(monkeypatch, after=2)
+    with pytest.raises(ledger.LedgerError) as ended:
+        manage.reconcile(BOT, root=world.root)
+    assert world.read("default")["discord"]["group_allow_admin_from"] and _disabled(world) == ["fresh-skill"]
+    text = str(ended.value)
+    assert "of profiles 'members', 'default'" in text and "only narrows" not in text and "run it again" in text, text
+
+
+@pytest.mark.parametrize("after", [0, 1, 2])
+def test_policy_says_what_a_full_disk_left_and_not_that_nothing_changed(world, monkeypatch, after):
+    """``/policy`` tells of a record that cannot be read that nothing is changed and that it is to be restored from a backup.
+    Neither holds for one that cannot be saved. Red on 4.2.9: the bare error of the system."""
+    from dsp.ui import managed_view
+
+    _let_in(world)
+    _new_skill(monkeypatch)
+    _default_needs_a_write(world)
+    _full_disk(monkeypatch, after=after)
+    with pytest.raises(managed_view.EXPECTED) as ended:
+        manage.reconcile(BOT, root=world.root)
+    text = managed_view.problem_text(ended.value)
+    assert "managed.json" in text and "No space left on device" in text and "backup" not in text, text
+    assert "nothing is changed" not in text and str(world.root) not in text, text
+    assert ("'members'" in text) is (after > 0) and ("'default'" in text) is (after > 1), text
+
+
+@pytest.mark.parametrize("by_hand", [False, True], ids=["the run takes the role out", "it is out already"])
+def test_removals_a_refused_run_wrote_are_not_called_unwritten_where_only_the_record_failed(world, monkeypatch, by_hand):
+    """A route into a member profile that fails its check refuses the run, and members of a paused server are taken out
+    all the same. With the disk full after that, the refusal said on 4.2.9 that the removals could not be written."""
+    from unit.test_apply_removals_only import ROLE2, _two_servers, member_profile_config
+
+    from dsp.store import ops
+
+    _two_servers(world)
+    world.make_profile("members3", member_profile_config())
+    manage.choose_profiles(BOT, GUILD, by=OP, members="members3", root=world.root)
+    hooks = world.home("members3") / "hooks" / "audit"
+    hooks.mkdir(parents=True)
+    (hooks / "HOOK.yaml").write_text("name: audit\n", encoding="utf-8")                     # members3 fails its check now
+    ops.set_state(manage.store(world.root), BOT, GUILD, "paused", by=OP)                  # the store only
+    if by_hand:
+        config = world.read("default")
+        config["discord"]["allowed_roles"].remove(ROLE)
+        world.write("default", config)
+    real = apply_mod.write_default
+
+    def write_default(root, edit):
+        done = real(root, edit)
+        _full_disk(monkeypatch, after=0)
+        return done
+    monkeypatch.setattr(apply_mod, "write_default", write_default)
+    with pytest.raises(Refused) as ended:
+        manage.reconcile(BOT, root=world.root)
+    text = str(ended.value)
+    assert ROLE not in roles(world) and ROLE2 in roles(world), text
+    assert "could not be written either" not in text and ("written with removals only" in text) is not by_hand, text
+    assert "record of it (managed.json) cannot be saved (No space left on device)" in text, text
+
+
+def test_a_release_whose_record_cannot_be_saved_names_the_profiles_it_gave_back(world, monkeypatch):
+    """Red on 4.2.9: the bare error of the system, though the files of the profiles were written."""
+    _let_in(world)
+    from fakes.managed_world import member_profile_config
+
+    world.make_profile("another", member_profile_config())
+    manage.set_general_profile(BOT, "another", by=OP, root=world.root)
+    world.restart()
+    manage.uninstall(BOT, by=OP, root=world.root, force=True)
+    world.restart()
+    world.fail_write = {"another"}
+    world.writes.clear()
+    _full_disk(monkeypatch, after=0)
+    with pytest.raises(ledger.LedgerError) as ended:
+        manage.release(root=world.root)
+    text = str(ended.value)
+    assert world.writes == ["members"], text
+    assert "No space left on device" in text and "of profile 'members'" in text and "run release again" in text, text
+    assert "profile 'another'" in text and "simulated failure" in text, text                # what it could not give back
 
 
 # ── 10. an error of the writer is no proof that nothing was written ─────────────────────────────────────────────

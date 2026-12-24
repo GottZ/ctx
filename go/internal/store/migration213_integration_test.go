@@ -369,6 +369,24 @@ func m213Pulled(t *testing.T, pool *pgxpool.Pool, p store.ProjectRow, title stri
 	return id
 }
 
+// m213Reset is the reset of the forge stamps of p's mappings, one page, in tx,
+// with stamped given a stamp to reset first.
+func m213Reset(ctx context.Context, pool *pgxpool.Pool, tx pgx.Tx, p store.ProjectRow, stamped string) error {
+	if stamped != "" {
+		if _, err := pool.Exec(ctx, `UPDATE context_project_sync_map SET forge_updated_at = now() WHERE block_id = $1::uuid`, stamped); err != nil {
+			return err
+		}
+	}
+	page, last, err := store.NextStamped(ctx, pool, p.ID, store.StampedMapping{})
+	if err != nil {
+		return err
+	}
+	if n, err := store.ResetForgeStamps(ctx, tx, p.ID, page); err != nil || n == 0 || !last {
+		return fmt.Errorf("the reset changed %d mappings, the last page %v: %w", n, last, err)
+	}
+	return nil
+}
+
 // TestSyncMapAheadFollowsEveryWriter: every way a block of a mapping and the
 // mapping itself are written, by the production code; then by hand, as an
 // instance of an older release beside this schema or an operator writes them.
@@ -521,7 +539,8 @@ func TestSyncMapAheadFollowsEveryWriter(t *testing.T) {
 			must(t, store.GateSyncMap(ctx, pool, id, "unread", nil))
 		}, false},
 		{"the gate over an entity that is gone", edited, func(t *testing.T, id string) {
-			must(t, store.GateMissingEntity(ctx, pool, id, "base", nil))
+			_, err := store.GateMissingEntity(ctx, pool, id, "base", nil)
+			must(t, err)
 		}, false},
 		{"an edit behind the gate", gated, edited, false},
 		{"the gate opened", gated, tx(func(tx pgx.Tx, id string) error {
@@ -530,14 +549,8 @@ func TestSyncMapAheadFollowsEveryWriter(t *testing.T) {
 		}), true},
 		{"a flag resolved to the local version", flagged, resolve(store.SyncMapResolution{BaseHash: "forge"}), true},
 		{"a flag resolved to the remote version", flagged, resolve(store.SyncMapResolution{BaseHash: "forge", PullGate: true}), false},
-		{"a stamp reset", none, tx(func(tx pgx.Tx, id string) error {
-			_, _, _, err := store.ResetForgeStamps(ctx, tx, p.ID, p.Scope, "")
-			return err
-		}), false},
-		{"a stamp reset of one that is ahead", edited, tx(func(tx pgx.Tx, id string) error {
-			_, _, _, err := store.ResetForgeStamps(ctx, tx, p.ID, p.Scope, "")
-			return err
-		}), true},
+		{"a stamp reset", none, tx(func(tx pgx.Tx, id string) error { return m213Reset(ctx, pool, tx, p, id) }), false},
+		{"a stamp reset of one that is ahead", edited, tx(func(tx pgx.Tx, id string) error { return m213Reset(ctx, pool, tx, p, id) }), true},
 
 		// By hand.
 		{"a write that leaves updated_at", none, hand(`UPDATE context_blocks SET quality_score = 0.5 WHERE id = $1::uuid`), false},
@@ -795,8 +808,7 @@ func TestWriterOfSeveralBlocksBesideAProjectsMappings(t *testing.T) {
 				if ok, err := store.LockProjectForCursor(ctx, tx, p.ID); err != nil || !ok {
 					return fmt.Errorf("project %v: %w", ok, err)
 				}
-				_, _, _, err := store.ResetForgeStamps(ctx, tx, p.ID, p.Scope, "")
-				return err
+				return m213Reset(ctx, pool, tx, p, "")
 			})
 		}},
 		{"the pending holds", func(p store.ProjectRow, _ string) error {
@@ -897,8 +909,7 @@ func TestPushCreateBesideAProjectsMappings(t *testing.T) {
 				if _, err := store.LockProjectForCursor(ctx, tx, p.ID); err != nil {
 					return err
 				}
-				_, _, _, err := store.ResetForgeStamps(ctx, tx, p.ID, p.Scope, "")
-				return err
+				return m213Reset(ctx, pool, tx, p, "")
 			})
 		}},
 		{"another repository", func(p store.ProjectRow) error {
@@ -973,7 +984,7 @@ func TestDraftedCommentsThatWaitTakeNoPlace(t *testing.T) {
 		return id
 	}
 	draft, gated, sent := m213Pulled(t, pool, p, "a draft", 0), m213Pulled(t, pool, p, "gone", 7), m213Pulled(t, pool, p, "sent", 8)
-	if err := store.GateMissingEntity(ctx, pool, gated, "base", nil); err != nil {
+	if _, err := store.GateMissingEntity(ctx, pool, gated, "base", nil); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

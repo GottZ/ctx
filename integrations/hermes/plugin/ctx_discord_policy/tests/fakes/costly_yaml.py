@@ -149,7 +149,9 @@ REFUSED = {"a mapping as a key": "note: {{ topic }}\n"}
 ENV = {
     "names": (lambda n: "".join(f"K{i}=v\n" for i in range(n)), 1_000, 1_001, "ENV_NAMES"),
     "comments": (lambda n: "# x\n" * n, 5_000, 5_001, "ENV_NAMES"),
-    "a row of spaces": (lambda n: "A=x" + " " * n + "y\n", 1_500, 3_000, "ENV_SPACES"),
+    # the numbers the README names: one row of so many spaces, or several of 1 000
+    "a row of spaces": (lambda n: "A=x" + " " * n + "y\n", 2_048, 2_049, "ENV_SPACES"),
+    "rows of 1 000 spaces": (lambda n: "".join(f"A{i}=x" + " " * 1_000 + "y\n" for i in range(n)), 4, 5, "ENV_SPACES"),
     "many rows of spaces": (lambda n: "A=x\n" + "B=" + ("x" + "\u00a0\t" * 40) * n + "\n", 100, 800, "ENV_SPACES"),
     "references nothing closes": (lambda n: "A=" + "${" * n + "\n", 1_000, 2_000, "ENV_TEXT"),
     "each names the one before it twice": (lambda n: "A0=" + "x" * 50 + "\n" + "".join(

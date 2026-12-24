@@ -8,6 +8,8 @@ in a temporary default home (``tests/fakes/managed_world.py``). The same hooks r
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -279,12 +281,10 @@ def test_a_failing_tool_check_blocks(world, monkeypatch):
     assert hooks.make_pre_tool_call(instance(world))(tool_name="terminal", args={})["action"] == "block"
 
 
-@pytest.mark.parametrize("how", ["damaged", "empty", "a newer schema", "a folder", "a ledger that does not parse"])
-def test_where_the_policy_cannot_be_read_every_turn_but_an_operators_is_held_to_a_members_rules(world, how):
-    """A turn Hermes let run past the time limit of ``pre_llm_call`` has no other check. Red before: a damaged store reads as
-    an empty one, so no profile was a member profile, the answer went out as the model wrote it, and a turn without a
-    sender got every tool. Not in the default profile, where no member's turn runs."""
-    configure(world)
+BROKEN_POLICY = ["damaged", "empty", "a newer schema", "a folder", "a ledger that does not parse"]
+
+
+def break_policy(world, how):
     path, ledger_path = manage.store_path(world.root), hermes_api.plugin_data_dir(world.root) / "managed.json"
     if how == "a folder":
         path.unlink()
@@ -294,6 +294,72 @@ def test_where_the_policy_cannot_be_read_every_turn_but_an_operators_is_held_to_
         ledger_path.write_text("{damaged", encoding="utf-8")
     else:
         path.write_text({"damaged": "{damaged", "empty": "", "a newer schema": '{"schema": 99}'}[how], encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", BROKEN_POLICY)
+@pytest.mark.parametrize("actor", [MEMBER, OP, ""], ids=["member", "operator", "nobody"])
+def test_a_policy_that_cannot_be_read_is_one_traceback_in_the_log_for_each_call_of_a_hook(world, caplog, how, actor):
+    """#738: the tool hook asked twice, each time with its traceback. The hook before the turn says two things, each once:
+    that nobody knows what the profile is, and why it ended the turn. Red on 4.2.9: two for each tool call."""
+    configure(world)
+    break_policy(world, how)
+    with contextlib.suppress(FileNotFoundError):
+        os.utime(manage.store_path(world.root), (1_700_000_000, 1_700_000_000))   # not of this second: read once, then kept
+    manage.store(world.root).read()                                               # says once that the file is damaged
+    turn(world, actor)
+    members = instance(world, "members")
+    calls = {"pre_tool_call": lambda: hooks.make_pre_tool_call(members)(tool_name="terminal", args={}),
+             "transform_llm_output": lambda: hooks.make_transform_llm_output(members)(response_text="x", platform="discord"),
+             "pre_llm_call": lambda: hooks.make_pre_llm_call(members)(platform="discord", user_message="hello")}
+    found = {}
+    for name, call in calls.items():
+        caplog.clear()
+        call()
+        found[name] = [record.getMessage() for record in caplog.records if record.exc_info]
+    unread = "ctx_discord_policy: whether profile 'members' is a member profile cannot be read"
+    ended = "ctx_discord_policy: checking a member's turn failed; the turn is ended"
+    assert found["pre_tool_call"] == found["transform_llm_output"] == [unread], found
+    assert found["pre_llm_call"] in ([unread], [unread, ended]), found
+
+
+@pytest.mark.parametrize("how", BROKEN_POLICY)
+def test_where_the_policy_cannot_be_read_no_profile_but_the_bots_streams(world, how):
+    """Hermes asks once, when the profile's plugins load. A stream it does not hold has left before the filter ran, and a
+    filter that fails then changes nothing. Red on 4.2.9: a profile whose Discord row was edited by hand, or whose
+    ``config.yaml`` cannot be read either, was not held."""
+    configure(world)
+    row = world.make_profile("edited", member_profile_config(platform_toolsets={"discord": ["ctx_discord_policy"]}))
+    broken = world.make_profile("broken", member_profile_config())
+    (broken / "config.yaml").write_text("a: [", encoding="utf-8")
+    assert row and hooks.holds_stream(instance(world, "edited")) is False          # the policy says: none for members
+    break_policy(world, how)
+    for profile in ("members", "edited", "broken", "owner"):
+        assert hooks.holds_stream(instance(world, profile)) is True, profile
+    assert hooks.holds_stream(instance(world)) is False                            # no member's turn runs there
+
+
+@pytest.mark.parametrize("text", ["a: [", "\xff\xfe", "- a list", "\ufeff\ufeffa: 1"], ids=ascii)
+def test_a_config_nobody_can_read_holds_the_stream_and_a_missing_one_does_not(world, text):
+    """The same "cannot be read" as a "no", for the profile's own file (a profile the plugin prepared and no server names
+    is told by its Discord row only). Red on 4.2.9."""
+    configure(world)
+    home = world.make_profile("other", {"model": {"default": "m"}})
+    assert hooks.holds_stream(instance(world, "other")) is False
+    (home / "config.yaml").write_bytes(text.encode("latin-1") if text.startswith("\xff") else text.encode("utf-8"))
+    assert hooks.holds_stream(instance(world, "other")) is True
+    (home / "config.yaml").write_text("# nothing yet\n", encoding="utf-8")
+    assert hooks.holds_stream(instance(world, "other")) is False                   # read, and it says nothing
+    (home / "config.yaml").unlink()
+    assert hooks.holds_stream(instance(world, "other")) is False
+
+
+@pytest.mark.parametrize("how", BROKEN_POLICY)
+def test_where_the_policy_cannot_be_read_every_turn_but_an_operators_is_held_to_a_members_rules(world, how):
+    """A turn Hermes let run past the time limit of ``pre_llm_call`` has no other check. Red before: a damaged store reads as
+    an empty one, so no profile was a member profile, the answer went out as the model wrote it, and a turn without a
+    sender got every tool. Not in the default profile, where no member's turn runs."""
+    configure(world)
+    break_policy(world, how)
     members, owner = instance(world, "members"), instance(world, "owner")
     assert members.is_member_profile() is None and instance(world).is_member_profile() is False
     says = {"response_text": "MEDIA:/srv/x.txt for @everyone", "platform": "discord"}

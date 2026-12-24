@@ -26,6 +26,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/testtree"
 )
 
 const modulePath = "github.com/GottZ/ctx"
@@ -477,7 +479,7 @@ func moduleSources(t *testing.T) map[string][]byte {
 	root := moduleRoot(t)
 	out := map[string][]byte{}
 	for _, top := range []string{"internal", "cmd"} {
-		err := filepath.WalkDir(filepath.Join(root, top), func(p string, d os.DirEntry, werr error) error {
+		err := testtree.WalkDir(filepath.Join(root, top), func(p string, d os.DirEntry, werr error) error {
 			if werr != nil {
 				return werr
 			}
