@@ -215,8 +215,9 @@ class Keeper:
                 return self._too_much(f"its folder cannot be looked through: {exc}",
                                       folder=not isinstance(exc, PermissionError))
             if used > most or entries > most_entries:
-                what = f"{most >> 20} MiB" if used > most else f"{most_entries} files"
-                return self._too_much(f"its folder holds more than the {what} it may (member_folder_mb)", folder=True)
+                what = f"{most >> 20} MiB it may (member_folder_mb)" if used > most \
+                    else f"{most_entries} files it may (member_folder_files)"
+                return self._too_much(f"its folder holds more than the {what}", folder=True)
             used += unnamed()
             if used > most:
                 return self._too_much(f"its folder and the files it has open that are in no folder any more take more "

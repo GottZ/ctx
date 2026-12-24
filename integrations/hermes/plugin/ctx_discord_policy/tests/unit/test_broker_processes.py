@@ -816,7 +816,7 @@ def test_a_process_nobody_can_look_into_ends_it(make):
     world = make()
     world.broker.start()
     world.until("up", 20)
-    world.ask("DO " + DOING + "print('done', flush=True); run_only('/bin/sleep', '3600')")
+    world.ask("DO " + DOING + "print('done', flush=True); run_only('/bin/sh', '-c', 'while :; do sleep 60; done')")
     world.until("up", 20, starts=2)
     assert "does not let itself be looked into" in world.log() and world.ask("next")["text"].startswith("heard")
 
@@ -1202,7 +1202,7 @@ def test_its_folder_for_sockets_is_short_its_own_and_goes_with_it(make, monkeypa
 
 
 def test_its_limits(make):
-    world = make({"member_memory_mb": 3000})
+    world = make({"member_memory_mb": 3000, "member_nice": 7})
     world.broker.start()
     status = world.until("up", 20)
     pid = status["pid"]
@@ -1210,7 +1210,7 @@ def test_its_limits(make):
     assert str(3000 << 20) in next(line for line in limits.splitlines() if line.startswith("Max address space"))
     assert Path(f"/proc/{pid}/oom_score_adj").read_text().strip() == "1000"
     assert Path(f"/proc/{world.broker.process.pid}/oom_score_adj").read_text().strip() != "1000"
-    assert "Max core file size        0" in limits
+    assert "Max core file size        0" in limits and os.getpriority(os.PRIO_PROCESS, pid) == min(os.nice(0) + 7, 19)
     assert f"{Settings().member_open_files + 1}" in next(
         line for line in limits.splitlines() if line.startswith("Max open files"))
     rights = [line.split()[1] for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Cap")]

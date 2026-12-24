@@ -1168,7 +1168,7 @@ What there will be on your machine then:
   and again, those of other member profiles too, and hold them up for as long as it runs.
 - **Room on the disk.** A second Hermes' folder has about 120 MB at first and grows with the conversations. It may take a
   quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says, and a quarter of
-  the files the disk has room for. One that grows beyond that is ended, its folder is laid aside in the place of an
+  the files the disk has room for, or `member_folder_files`. One that grows beyond that is ended, its folder is laid aside in the place of an
   earlier one, and members' conversations begin again in a new one. Where the space shrinks because something else
   fills the disk, the folder stays as it is, and the second Hermes does not start again until there is room. The folder
   is weighed every few seconds, and at once when the disk loses much, so what is written in between comes on top. A
@@ -1181,8 +1181,8 @@ What there will be on your machine then:
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are counted
   twice a second, and until then it can use up what a container allows the gateway to start (measured with room for 400:
   up to half a second in which the gateway could start nothing). Set `member_processes` so that all second Hermes
-  together stay below that number. For the processor it comes behind the gateway, but many processes at work can still
-  slow the gateway down.
+  together stay below that number. For the processor it comes behind the gateway (`member_nice`), but many processes at
+  work can still slow the gateway down: `dsp/broker/settings.py` says by how much.
 - **Time limits**, each a setting: 300 seconds for an answer (`member_turn_seconds`), 60 for a member to wait for a start
   and for a start to stand still (`member_start_seconds`), 30 without any sign of life (`member_silence_seconds`). An
   answer over its limit is stopped; if it does not stop, the second Hermes is ended and started anew, and other members

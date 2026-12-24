@@ -656,15 +656,16 @@ def test_the_most_a_folder_may_hold(tmp_path, monkeypatch):
     disk = SimpleNamespace(f_favail=8_000_000, f_files=9_000_000)
     monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=80 << 30))
     monkeypatch.setattr(os, "statvfs", lambda _: disk)
-    assert second_hermes.folder_room(Settings(member_folder_mb=100), tmp_path, 1) == (0, 100 << 20, 2_000_000)
-    assert second_hermes.folder_room(Settings(), tmp_path, 1) == (0, 20 << 30, 2_000_000)
-    assert second_hermes.folder_room(Settings(), tmp_path, 4) == (0, 5 << 30, 500_000)
+    assert second_hermes.folder_room(Settings(member_folder_mb=100), tmp_path, 1)[1] == (100 << 20, 2_000_000)
+    assert second_hermes.folder_room(Settings(), tmp_path, 1) == ((0, 0), (20 << 30, 2_000_000))
+    assert second_hermes.folder_room(Settings(), tmp_path, 4)[1] == (5 << 30, 500_000)
     monkeypatch.setattr(second_hermes.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
     disk.f_favail = 0
-    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1:] == (second_hermes.LEAST_FOLDER,
-                                                                      second_hermes.LEAST_FILES)
+    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1] == (second_hermes.LEAST_FOLDER,
+                                                                     second_hermes.LEAST_FILES)
+    assert second_hermes.folder_room(Settings(member_folder_files=20_000), tmp_path, 1)[1][1] == 20_000
     disk.f_files = 0                                    # it does not count them
-    assert second_hermes.folder_room(Settings(), tmp_path, 1)[2] == sys.maxsize
+    assert second_hermes.folder_room(Settings(), tmp_path, 1)[1][1] == sys.maxsize
 
 
 # ── what it may reach, where Hermes is ────────────────────────────────────────────────────────────

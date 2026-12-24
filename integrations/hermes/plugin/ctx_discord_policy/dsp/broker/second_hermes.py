@@ -43,7 +43,6 @@ from .settings import GIB, Settings
 logger = logging.getLogger("ctx_discord_policy.broker")
 
 HERE = Path(__file__).resolve().parent
-NICE = 5                # behind the gateway for the processor, not starved: a third of its share where both want it
 AT_WORK = 0.1           # of one core. Measured: 0.00 where a start waits on a FIFO, 0.03 idle, about 1 during a start
 LEAST_FOLDER = 1 << 29  # 512 MiB: several times what a new folder has (settings.py), however full the disk is
 LEAST_FILES = 30_000    # the same: a new one had 4 700 to 5 400
@@ -120,10 +119,10 @@ def memory_bytes(settings: Settings) -> int:
     return max(2 * GIB, min(6 * GIB, min(found, default=0) // 4))
 
 
-def folder_room(settings: Settings, folder: Path, members: int) -> tuple[int, int, int]:
-    """What its folder holds and the most it may, in bytes, and the most in files: a quarter of the space there is for it (what is free and what
-    it has already), shared with the other member profiles; or the setting for the bytes. With an earlier one that was
-    laid aside that makes half of the space at most, and the other half is the gateway's."""
+def folder_room(settings: Settings, folder: Path, members: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """What its folder holds and the most it may, each in bytes and in files: a quarter of the space there is for it (what
+    is free and what it has already), shared with the other member profiles; or the settings. With an earlier one that
+    was laid aside that makes half of the space at most, and the other half is the gateway's."""
     try:
         has, files = weigh([folder])
     except OSError:                                     # it cannot be looked through: its keeper will say so
@@ -132,9 +131,10 @@ def folder_room(settings: Settings, folder: Path, members: int) -> tuple[int, in
     bytes_ = settings.member_folder_mb << 20 or max(LEAST_FOLDER, (shutil.disk_usage(folder).free + has) // share)
     try:
         disk = os.statvfs(folder)                       # 0 where the file system does not count files
-        return has, bytes_, max(LEAST_FILES, (disk.f_favail + files) // share) if disk.f_files else sys.maxsize
+        room = max(LEAST_FILES, (disk.f_favail + files) // share) if disk.f_files else sys.maxsize
     except AttributeError:                              # Windows
-        return has, bytes_, sys.maxsize
+        room = sys.maxsize
+    return (has, files), (bytes_, settings.member_folder_files or room)
 
 
 def used_seconds(pid: int) -> Optional[float]:
@@ -447,10 +447,11 @@ class SecondHermes:
     async def _begin(self) -> Life:
         self.starts += 1
         port, member, settings = _free_port(), self.member, self.settings
-        has, most, most_files = await asyncio.to_thread(folder_room, settings, self.run, self.members)
-        if has > most:                                  # it did not grow: something else filled the disk, or the setting
-            raise StartFailed(f"its folder holds {has >> 20} MiB, and it may hold {most >> 20} now: the disk is nearly "
-                              "full, or member_folder_mb too small", of_the_folder=False)
+        (has, files), (most, most_files) = await asyncio.to_thread(folder_room, settings, self.run, self.members)
+        if has > most or files > most_files:            # it did not grow: something else filled the disk, or the setting
+            raise StartFailed(f"its folder holds {has >> 20} MiB in {files} files, and it may hold {most >> 20} in "
+                              f"{most_files} now: the disk is nearly full, or member_folder_mb or member_folder_files "
+                              "too small", of_the_folder=False)
         reads = [*confine.SYSTEM_READS, *(v for name in CERTIFICATES if (v := os.environ.get(name)))]
         self._given = _which(reads)
         orders = {
@@ -465,7 +466,7 @@ class SecondHermes:
                              if p and os.path.isabs(p)],
             "inside": {
                 # One more than all of them may have open together: one process alone can go beyond, and is ended.
-                "memory_bytes": memory_bytes(settings), "nice": NICE, "open_files": settings.member_open_files + 1,
+                "memory_bytes": memory_bytes(settings), "nice": settings.member_nice, "open_files": settings.member_open_files + 1,
                 "confinement_required": settings.member_confinement_required,
                 "reads": [*reads, *dict.fromkeys([sys.base_prefix, sys.prefix, sys.exec_prefix,
                                                                  str(Path(sys.executable).resolve().parent),
