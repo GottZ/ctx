@@ -3,8 +3,10 @@ package schemacontract
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -27,14 +29,55 @@ func StoreReport(r Report) {
 	latestReport.Store(&r)
 }
 
-// LatestReport returns the most recently stored Report. ok=false before the
-// first check has run in this process.
+// LatestReport returns the most recently stored Report as it reads now: with its
+// age, and unchecked when it is stale. ok=false before the first check has run in
+// this process.
 func LatestReport() (Report, bool) {
 	p := latestReport.Load()
 	if p == nil {
 		return Report{}, false
 	}
-	return *p, true
+	return p.at(time.Now()), true
+}
+
+// recheckEvery is the pause between two re-checks, 0 while none are due.
+var recheckEvery atomic.Int64
+
+// RecheckingEvery says that the next re-check begins this long after the last
+// one ended; 0 that none is due. The re-check ticker says it before each pause,
+// so a report is judged by the pause it was left with and not by a setting that
+// changed meanwhile.
+func RecheckingEvery(pause time.Duration) {
+	recheckEvery.Store(int64(pause))
+}
+
+// staleAfter is how many re-checks a report outlives before it counts as
+// unchecked. One is always due while it stands, and the next is late when the
+// check takes longer than the last did; with three nothing but a check that does
+// not end, or none that begins, is left.
+const staleAfter = 3
+
+// at is r as it reads at now. A check has no bound of its own: behind an ACCESS
+// EXCLUSIVE lock on a table of ctx it waits as long as the lock stands, and the
+// report of before it, an ok among them, says nothing about the schema of now.
+// So a report that is older than staleAfter re-checks, each a pause and as long
+// as its own check took, is unchecked. What it found stays in it.
+func (r Report) at(now time.Time) Report {
+	age := max(0, now.Sub(r.CheckedAt))
+	r.AgeSeconds = int64(age / time.Second)
+	pause := time.Duration(recheckEvery.Load())
+	if pause <= 0 || age <= staleAfter*(pause+r.took) {
+		return r
+	}
+	r.Status = StatusUnchecked
+	r.Stale = fmt.Sprintf("this is what the schema was %s ago; a re-check is due every %s", age.Round(time.Second), pause)
+	flightMu.Lock()
+	defer flightMu.Unlock()
+	if inFlight != nil {
+		r.Stale += fmt.Sprintf(", and the one that began %s ago has not ended: it waits, most likely for a lock on a table of ctx (SELECT * FROM pg_locks WHERE NOT granted)",
+			now.Sub(inFlight.began).Round(time.Second))
+	}
+	return r
 }
 
 // flight is one run of the check cycle. A caller that asks for a check while
@@ -46,6 +89,7 @@ func LatestReport() (Report, bool) {
 // re-check ticker is one goroutine; N concurrent ?refresh=1 callers still
 // cost one check.
 type flight struct {
+	began  time.Time
 	done   chan struct{}
 	report Report
 	err    error
@@ -100,7 +144,7 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 		flightMu.Lock()
 		f := inFlight
 		if f == nil {
-			f = &flight{done: make(chan struct{})}
+			f = &flight{began: time.Now(), done: make(chan struct{})}
 			inFlight = f
 			flightMu.Unlock()
 			runFlight(ctx, pool, f)
@@ -152,6 +196,7 @@ func runFlight(ctx context.Context, pool *pgxpool.Pool, f *flight) {
 
 	checkRunCount.Add(1)
 	report, err := Check(ctx, pool)
+	report.took = time.Since(f.began)
 
 	// Mode resolution + the dbOffFinding drift apply on EVERY run (boot,
 	// re-check, future refresh) regardless of whether Check itself

@@ -109,7 +109,9 @@ func TestGenerateManifest(t *testing.T) {
 	}
 	// Introspect reads the constraints of the tables the manifest of before
 	// declares; the chain may have made more.
-	if err := introspectConstraints(ctx, pool, &live, slices.Collect(maps.Keys(live.Tables))); err != nil {
+	if err := underFixedSettings(ctx, pool, func(q Querier) error {
+		return introspectConstraints(ctx, q, &live, slices.Collect(maps.Keys(live.Tables)))
+	}); err != nil {
 		t.Fatalf("generator: introspect constraints: %v", err)
 	}
 	// The definitions a restore makes where they differ (issue #666, point

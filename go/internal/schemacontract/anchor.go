@@ -287,7 +287,8 @@ type AnchorFlaw struct{ Name, Detail string }
 //     serves under its name now, which the verify gate built as its twin.
 //     Storage parameters may differ: a store may have confirmed with the ones
 //     of before migration 115.
-//   - The storage of a column is no flaw: a rollback restores the same values.
+//   - The storage and the default of a column are no flaw: a rollback restores
+//     the same values.
 //   - An object that does not stand is not named: which ones a rollback cannot
 //     do without is the rollback's own list.
 func RollbackAnchorFlaws(ctx context.Context, q Querier, columns, indexes []AnchorObject) ([]AnchorFlaw, error) {
@@ -296,11 +297,17 @@ func RollbackAnchorFlaws(ctx context.Context, q Querier, columns, indexes []Anch
 		return nil, err
 	}
 	live := LiveSnapshot{Tables: map[string]TableSpec{}}
-	if err := introspectTables(ctx, q, &live); err != nil {
-		return nil, fmt.Errorf("introspect tables: %w", err)
-	}
-	if err := introspectIndexes(ctx, q, &live); err != nil {
-		return nil, fmt.Errorf("introspect indexes: %w", err)
+	err = underFixedSettings(ctx, q, func(q Querier) error {
+		if err := introspectTables(ctx, q, &live); err != nil {
+			return fmt.Errorf("introspect tables: %w", err)
+		}
+		if err := introspectIndexes(ctx, q, &live); err != nil {
+			return fmt.Errorf("introspect indexes: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return anchorFlaws(Embedded(), live, c, columns, indexes), nil
 }
@@ -320,6 +327,7 @@ func anchorFlaws(m Manifest, live LiveSnapshot, c *confirmedMigration, columns, 
 		}
 		if mc, declared := columnOf(m.Tables[anchorTable], col.Of); declared {
 			live.Tables[anchorTable].Columns[i].Storage = mc.Storage
+			live.Tables[anchorTable].Columns[i].Default = mc.Default
 		}
 		finding, isGone := anchorColumnFinding(m, live, c.id, col)
 		if isGone {

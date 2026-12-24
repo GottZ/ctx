@@ -238,3 +238,50 @@ func TestSchemaContractBoot_RecheckTicker_FlipsWithoutRestart(t *testing.T) {
 	last, _ := schemacontract.LatestReport()
 	t.Fatalf("LatestReport never flipped to drift within the recheck window — status stayed %q; the re-check ticker did not run (rot against boot-only)", last.Status)
 }
+
+// TestSchemaContractBoot_ARecheckBehindALockEndsTheOk: a re-check that waits
+// for a table of ctx has no end of its own, and nothing replaced the ok of
+// before it, however long the lock stood.
+func TestSchemaContractBoot_ARecheckBehindALockEndsTheOk(t *testing.T) {
+	t.Setenv(schemacontract.EnvContractMode, schemacontract.ModeWarn)
+	pool := testdb.SetupTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	schemaContractBoot(ctx, pool, config.NewStore(&config.Config{Contract: config.ContractConfig{RecheckInterval: time.Second}}))
+
+	// Every report from now on is one of LatestReport: wait for the status.
+	wait := func(want string) schemacontract.Report {
+		t.Helper()
+		deadline := time.Now().Add(time.Minute)
+		for {
+			r, ok := schemacontract.LatestReport()
+			if ok && r.Status == want {
+				return r
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("status %s after a minute, want %s: %+v", r.Status, want, r)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	wait(schemacontract.StatusOK)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	stale := wait(schemacontract.StatusUnchecked)
+	if stale.AgeSeconds < 3 || !strings.Contains(stale.Stale, "has not ended") {
+		t.Errorf("age %d s, stale %q; want at least three pauses, and the check that waits named", stale.AgeSeconds, stale.Stale)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fresh := wait(schemacontract.StatusOK); fresh.Stale != "" || !fresh.CheckedAt.After(stale.CheckedAt) {
+		t.Errorf("behind the lock: %+v, want the report of a new check", fresh)
+	}
+}

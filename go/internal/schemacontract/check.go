@@ -75,6 +75,12 @@ func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedM
 		return report, fmt.Errorf("text encoding: %w", err)
 	}
 
+	session, err := checkSessionSettings(ctx, pool)
+	if err != nil {
+		report.Status = StatusUnchecked
+		return report, fmt.Errorf("session settings: %w", err)
+	}
+
 	live, err := Introspect(ctx, pool)
 	if err != nil {
 		report.Status = StatusUnchecked
@@ -124,6 +130,7 @@ func checkAgainst(ctx context.Context, pool *pgxpool.Pool, confirmed *confirmedM
 	}
 	drifts = append(drifts, gucDrifts...)
 	drifts = append(drifts, encoding...)
+	drifts = append(drifts, session...)
 
 	sortDrifts(drifts)
 	report.Drifts = drifts

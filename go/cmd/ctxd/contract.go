@@ -253,6 +253,7 @@ func logInvalidContractModeEnv() {
 // this neighbor).
 func startContractRecheckTicker(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store) {
 	go func() {
+		defer schemacontract.RecheckingEvery(0)
 		for {
 			interval := cfgStore.Snapshot().Contract.RecheckInterval //nolint:forbidigo // MT 06 BLIND: the contract re-check cadence is server-global process telemetry (one shared schema, no tenant dimension), not tenant-scoped.
 			wait := interval
@@ -262,6 +263,7 @@ func startContractRecheckTicker(ctx context.Context, pool *pgxpool.Pool, cfgStor
 				// positive interval is picked up without a restart.
 				wait = defaultContractRecheckPollWhileOff
 			}
+			schemacontract.RecheckingEvery(max(0, interval))
 			select {
 			case <-ctx.Done():
 				return

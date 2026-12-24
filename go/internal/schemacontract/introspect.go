@@ -13,20 +13,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // Querier is the minimal read surface Introspect needs — satisfied by
-// *pgxpool.Pool and pgx.Tx alike, so the same introspection code runs
-// unwrapped (Check's normal path) or pinned to one rolled-back transaction
-// (not currently exercised by Introspect itself, but kept generic per
-// design/03 §4.1's exact Introspect(ctx, q Querier) signature).
+// *pgxpool.Pool and pgx.Tx alike. Begin opens the transaction or the savepoint
+// the definitions are read in (underFixedSettings).
 //
 // The composition keeps its NAME because ten signatures in this package carry
 // it, Introspect's among them; the method signatures live once, in pgxdb.
 type Querier interface {
 	pgxdb.Querier
 	pgxdb.Rower
+	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
 func sha256Hex(s string) string {
@@ -47,7 +48,17 @@ func normalizeDef(s string) string {
 // shape the Manifest uses, so Diff can compare them directly (design/03
 // §4.1/§4.3). Catalog-only: no table data is ever read (the sole exception,
 // the GUC probe's vector-cast, lives in Check, not here — design/03 §6).
+// The read runs under fixedSettings, whatever the session's are.
 func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
+	var live LiveSnapshot
+	err := underFixedSettings(ctx, q, func(q Querier) (err error) {
+		live, err = introspect(ctx, q)
+		return err
+	})
+	return live, err
+}
+
+func introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 	live := LiveSnapshot{
 		Extensions: map[string]LiveExtension{},
 		Tables:     map[string]TableSpec{},
@@ -102,7 +113,8 @@ func Introspect(ctx context.Context, q Querier) (LiveSnapshot, error) {
 
 // ofExtension is the condition that the relation with that alias (of pg_class)
 // belongs to an extension and is no table of ctx ($1, declaredTables), nor
-// inherits from one, whose rows a read of ctx's table would return. PostgreSQL
+// inherits from one, through however many tables in between and whichever schema
+// they lie in: a read of ctx's table returns its rows. PostgreSQL
 // makes an index, a rule, a trigger, a policy or a constraint no member of an
 // extension, also when the extension's script creates it, so the read of each
 // asks for the relation it stands on. On a table of ctx nothing is left out,
@@ -113,9 +125,12 @@ func ofExtension(alias string) string {
         WHERE dep.classid = 'pg_class'::regclass AND dep.objid = ` + alias + `.oid
           AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e')
        AND NOT EXISTS (
-       SELECT 1 FROM pg_inherits h JOIN pg_class parent ON parent.oid = h.inhparent
-        WHERE h.inhrelid = ` + alias + `.oid AND parent.relnamespace = 'public'::regnamespace
-          AND parent.relname = ANY($1::text[])))`
+       WITH RECURSIVE above(oid) AS (
+           SELECT h.inhparent FROM pg_inherits h WHERE h.inhrelid = ` + alias + `.oid
+           UNION
+           SELECT h.inhparent FROM pg_inherits h JOIN above ON h.inhrelid = above.oid)
+       SELECT 1 FROM above JOIN pg_class parent ON parent.oid = above.oid
+        WHERE parent.relnamespace = 'public'::regnamespace AND parent.relname = ANY($1::text[])))`
 }
 
 func declaredTables() []string {
@@ -139,7 +154,7 @@ func introspectExtensions(ctx context.Context, q Querier, live *LiveSnapshot) er
 }
 
 // introspectTables reads public.relkind='r' tables, their live (non-dropped)
-// columns, GENERATED expressions, and row-security flag. Extension-owned
+// columns, defaults, GENERATED expressions, and row-security flag. Extension-owned
 // tables are excluded (design/03 §4.3); a table of ctx that an extension has
 // taken in (ALTER EXTENSION ... ADD TABLE) stays and is in TablesOfExtension.
 func introspectTables(ctx context.Context, q Querier, live *LiveSnapshot) error {
@@ -186,8 +201,8 @@ SELECT c.relname, c.relrowsecurity,
 	// pg_constraint and sets attnotnull for it valid or not (issue #753).
 	sqlColumns := `
 SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
-       a.attnotnull, a.attgenerated,
-       CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) ELSE NULL END AS gen_expr,
+       a.attnotnull, a.attgenerated <> '' AS generated,
+       pg_get_expr(ad.adbin, ad.adrelid) AS expr,
        a.attstorage,
        (SELECT con.conname FROM pg_constraint con
          WHERE con.conrelid = c.oid AND con.contype = 'n' AND NOT con.convalidated
@@ -208,15 +223,19 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 
 	cols := map[string][]ColumnSpec{}
 	for crows.Next() {
-		var table, colName, colType, generated, storage string
-		var notNull bool
-		var genExpr, nnUnvalidated *string
-		if err := crows.Scan(&table, &colName, &colType, &notNull, &generated, &genExpr, &storage, &nnUnvalidated); err != nil {
+		var table, colName, colType, storage string
+		var notNull, generated bool
+		var expr, nnUnvalidated *string // a column has one expression: generated by it, or its default
+		if err := crows.Scan(&table, &colName, &colType, &notNull, &generated, &expr, &storage, &nnUnvalidated); err != nil {
 			return err
 		}
 		cs := ColumnSpec{Name: colName, Type: colType, NotNull: notNull, Storage: storage}
-		if generated != "" && genExpr != nil {
-			cs.GeneratedExprHash = sha256Hex(normalizeDef(*genExpr))
+		if expr != nil {
+			if generated {
+				cs.GeneratedExprHash = sha256Hex(normalizeDef(*expr))
+			} else {
+				cs.Default = *expr
+			}
 		}
 		cols[table] = append(cols[table], cs)
 		if nnUnvalidated != nil {
@@ -312,11 +331,10 @@ func secondIndexRead(ctx context.Context, q Querier, m Manifest, live *LiveSnaps
 		if err := recheckInvalidIndexWait(ctx); err != nil {
 			return err
 		}
-		specs, defs, invalid, err := readIndexes(ctx, q)
-		if err != nil {
+		// Each read in a transaction of its own: none stays open over the pause.
+		if err := underFixedSettings(ctx, q, func(q Querier) error { return introspectIndexes(ctx, q, live) }); err != nil {
 			return err
 		}
-		live.Indexes, live.IndexDefs, live.InvalidIndexes = specs, defs, invalid
 		now := leftovers(m, *live)
 		confirmed := true
 		for name, oid := range now {
@@ -420,6 +438,7 @@ SELECT c.relname, c.oid, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
 		defs[name] = withoutOperatorParams(name, normalizeDef(def))
 		specs[name] = IndexSpec{
 			DefHash:    sha256Hex(defs[name]),
+			Def:        normalizeDef(def),
 			RelOptions: parseRelOptions(name, relopts),
 		}
 		if valid {

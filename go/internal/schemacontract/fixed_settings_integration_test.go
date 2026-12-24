@@ -1,0 +1,145 @@
+//go:build integration
+
+package schemacontract
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// otherPrints are settings of a session, each at a value under which PostgreSQL
+// writes a definition differently.
+var otherPrints = []struct{ name, value string }{
+	{"TimeZone", "Europe/Berlin"}, {"TimeZone", "America/New_York"},
+	{"DateStyle", "German, DMY"}, {"DateStyle", "SQL, DMY"},
+	{"IntervalStyle", "iso_8601"}, {"extra_float_digits", "0"}, {"bytea_output", "escape"},
+	{"quote_all_identifiers", "on"}, {"standard_conforming_strings", "off"},
+}
+
+// TestCheck_ReadsTheSameUnderEverySession: the verdict is the schema's and not
+// the session's. A database created under TZ=Europe/Berlin read
+// idx_temporal_source_time as another index and stood at degraded for good.
+func TestCheck_ReadsTheSameUnderEverySession(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	for _, s := range otherPrints {
+		report := mustCheck(t, testdb.WithSessionSettings(t, pool, map[string]string{s.name: s.value}))
+		var other []Drift
+		for _, d := range report.Drifts {
+			if d.Class != ClassSessionSetting {
+				other = append(other, d)
+			}
+		}
+		if len(other) != 0 {
+			t.Errorf("%s=%s: %d findings about the schema, want none; the first: %+v", s.name, s.value, len(other), other[0])
+		}
+	}
+
+	// The same as defaults of the database, which is where an operator has them.
+	var name string
+	if err := pool.QueryRow(ctx, `SELECT quote_ident(current_database())`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	execAll(t, pool, `ALTER DATABASE `+name+` SET TimeZone = 'Europe/Berlin'`, `ALTER DATABASE `+name+` SET DateStyle = 'German'`,
+		`ALTER DATABASE `+name+` SET default_transaction_isolation = 'serializable'`)
+	later := testdb.WithSessionSettings(t, pool, nil)
+	var zone string
+	if err := later.QueryRow(ctx, `SHOW TimeZone`).Scan(&zone); err != nil || zone != "Europe/Berlin" {
+		t.Fatalf("a session opened now has TimeZone %q (%v): the defaults are not under test", zone, err)
+	}
+	reportHolds(t, later, "as defaults of the database", nil, nil)
+	if err := later.QueryRow(ctx, `SHOW TimeZone`).Scan(&zone); err != nil || zone != "Europe/Berlin" {
+		t.Errorf("after a check the session has TimeZone %q (%v), want its own", zone, err)
+	}
+}
+
+// TestIntrospect_ConstantsOfEveryKind reads objects whose definitions hold a
+// constant each of the settings prints differently, more kinds than ctx has: a
+// migration may bring the next one.
+func TestIntrospect_ConstantsOfEveryKind(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	execAll(t, pool, `CREATE FUNCTION zz_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`, `
+		CREATE TABLE zz_forms (id int,
+			at timestamptz DEFAULT '2020-01-02 03:04:05+00', long interval DEFAULT '1 day 02:03:04',
+			third float8 DEFAULT '0.30000000000000004'::float8, raw bytea DEFAULT '\x00ff', path text DEFAULT 'a\b')`,
+		`CREATE INDEX zz_forms_at ON zz_forms (id) WHERE at > '2020-01-02 03:04:05+00'`,
+		`CREATE TRIGGER zz_forms_at AFTER INSERT ON zz_forms FOR EACH ROW WHEN (NEW.at > '2020-01-02 03:04:05+00') EXECUTE FUNCTION zz_fn()`,
+		`CREATE RULE zz_forms_at AS ON DELETE TO zz_forms WHERE OLD.at > '2020-01-02 03:04:05+00' DO ALSO NOTHING`)
+	read := func(q Querier) LiveSnapshot {
+		live, err := Introspect(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	want := read(pool)
+	if got := len(want.Tables["zz_forms"].Columns); got != 6 {
+		t.Fatalf("%d columns read, want 6", got)
+	}
+	for _, s := range otherPrints {
+		other := testdb.WithSessionSettings(t, pool, map[string]string{s.name: s.value})
+		if !reflect.DeepEqual(read(other), want) {
+			t.Errorf("%s=%s: another reading", s.name, s.value)
+		}
+		// In a transaction of the caller's, which keeps its settings.
+		tx, err := other.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(read(tx), want) {
+			t.Errorf("%s=%s: another reading inside a transaction", s.name, s.value)
+		}
+		var after string
+		if err := tx.QueryRow(ctx, `SELECT current_setting($1)`, s.name).Scan(&after); err != nil || after != s.value {
+			t.Errorf("%s in the caller's transaction after the read: %q (%v), want %q", s.name, after, err, s.value)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestCheck_SessionSettingsCtxNeeds: two settings change what the statements of
+// ctx do, so the check names them now that its own reads do not mind them. What
+// the detail says takes the finding away.
+func TestCheck_SessionSettingsCtxNeeds(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	var name string
+	if err := pool.QueryRow(ctx, `SELECT quote_ident(current_database())`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	execAll(t, pool, `ALTER DATABASE `+name+` SET quote_all_identifiers = on`, `ALTER DATABASE `+name+` SET standard_conforming_strings = off`)
+	fresh := func() *pgxpool.Pool { return testdb.WithSessionSettings(t, pool, nil) }
+	report := reportHolds(t, fresh(), "both", map[string]string{
+		"setting:quote_all_identifiers":       "session_setting/param",
+		"setting:standard_conforming_strings": "session_setting/param",
+	}, nil)
+	for _, d := range report.Drifts {
+		if !strings.Contains(d.Detail, "remove the setting") {
+			t.Errorf("%s says no way out: %s", d.Object, d.Detail)
+		}
+	}
+	execAll(t, pool, `ALTER DATABASE `+name+` RESET quote_all_identifiers`, `ALTER DATABASE `+name+` RESET standard_conforming_strings`)
+	reportHolds(t, fresh(), "without them", nil, nil)
+}
+
+// TestCheck_TheSearchPathStaysTheSessions: a table of another schema that comes
+// before public takes the place of ctx's in every statement of ctx, so a check
+// that read public whatever the path is would say ok over it.
+func TestCheck_TheSearchPathStaysTheSessions(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	execAll(t, pool, `CREATE SCHEMA zz`, `CREATE TABLE zz.context_blocks (id uuid)`)
+	report := mustCheck(t, testdb.WithSessionSettings(t, pool, map[string]string{"search_path": "zz, public"}))
+	if report.Status != StatusDrift || findDrift(report.Drifts, "constraint:context_dream_links.context_dream_links_source_block_id_fkey") == nil {
+		t.Errorf("status %s with %d drifts, want the foreign keys onto the hidden table among them", report.Status, len(report.Drifts))
+	}
+	reportHolds(t, testdb.WithSessionSettings(t, pool, map[string]string{"search_path": "zz_none, public"}), "a path that hides nothing", nil, nil)
+}
